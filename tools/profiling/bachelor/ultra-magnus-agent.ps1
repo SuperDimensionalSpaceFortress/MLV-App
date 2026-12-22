@@ -414,12 +414,20 @@ function Write-AsciiFileWithRetry {
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)][string]$Value,
         [int]$Attempts = 8,
-        [int]$DelayMs = 125
+        [int]$DelayMs = 125,
+        $DeadlineTicks = $null,
+        [long]$Frequency = 0
     )
 
+    # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r6: a caller inside a budget passes its deadline tick (-DeadlineTicks, at -Frequency). No attempt then starts at or
+    # after it, and a retry sleeps only when its whole delay ends inside it. Without a deadline the attempts and their delays are unchanged.
+    $capped = ($null -ne $DeadlineTicks -and $Frequency -gt 0)
+    $made = 0
     $bytes = [System.Text.Encoding]::ASCII.GetBytes($Value + [Environment]::NewLine)
     $lastError = $null
     for ($attempt = 1; $attempt -le $Attempts; $attempt++) {
+        if ($capped -and (& ${function:Get-AgentMonotonicTicks}) -ge [long]$DeadlineTicks) { break }
+        $made = $attempt
         $stream = $null
         try {
             $stream = [System.IO.File]::Open($Path,
@@ -433,6 +441,10 @@ function Write-AsciiFileWithRetry {
         catch {
             $lastError = $_.Exception.Message
             if ($attempt -lt $Attempts) {
+                if ($capped) {
+                    $retryLeftTicks = [long]$DeadlineTicks - (& ${function:Get-AgentMonotonicTicks})
+                    if ($retryLeftTicks -le 0 -or [Math]::Floor($retryLeftTicks * 1000.0 / [double]$Frequency) -lt $DelayMs) { break }
+                }
                 Start-Sleep -Milliseconds $DelayMs
             }
         }
@@ -442,26 +454,27 @@ function Write-AsciiFileWithRetry {
             }
         }
     }
+    if ($made -eq 0) { return $false }   # r6: the budget was spent before the first attempt; nothing was tried, so nothing is reported as failing
 
     # Get-AgentMonotonicTicks' reading, inlined (no command lookup, so no alias can replace it): this writer runs (and is lifted by suites) before
     # that helper is defined. r2 (pass 1 A1): integer ticks against 30 * Stopwatch.Frequency, never a difference of two absolute doubles.
     $nowTicks = [long][System.Diagnostics.Stopwatch]::GetTimestamp()
     if ($null -eq $script:LastHeartbeatWriteWarningTicks -or ($nowTicks - [long]$script:LastHeartbeatWriteWarningTicks) -ge [long]30 * [long][System.Diagnostics.Stopwatch]::Frequency) {
-        Add-AgentLogLine "heartbeat write skipped after ${Attempts} attempts: $lastError"
+        Add-AgentLogLine "heartbeat write skipped after ${made} attempts: $lastError"
         $script:LastHeartbeatWriteWarningTicks = $nowTicks
     }
     return $false
 }
 
 function Write-AgentHeartbeat {
-    param([string]$Activity = "")
+    param([string]$Activity = "", $DeadlineTicks = $null, [long]$Frequency = 0)
 
     $script:HeartbeatGeneration++
     $line = "alive $((Get-Date).ToString('o')) pid=$PID host=$env:COMPUTERNAME generation=$script:HeartbeatGeneration processStartUtc=$script:AgentProcessStartUtc imagePath=""$script:AgentImagePath"" agentScript=""$PSCommandPath"""
     if (![string]::IsNullOrWhiteSpace($Activity)) {
         $line += " $Activity"
     }
-    [void](Write-AsciiFileWithRetry -Path $heartbeat -Value $line)
+    [void](Write-AsciiFileWithRetry -Path $heartbeat -Value $line -DeadlineTicks $DeadlineTicks -Frequency $Frequency)
 }
 
 function Move-FileChecked {
@@ -472,8 +485,13 @@ function Move-FileChecked {
     # markers with Get-Content, which shares ReadWrite but not Delete -- denies a replacing rename only while its read
     # lasts (doctrine card mlv-app/atomic-replace-denied-while-a-reader-holds-the-destination).
     # Returns @{ ok; attempts; error }. ok=$true only when the rename completed; nothing else is ever success.
+    # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r6: a caller inside a budget passes its deadline tick (-DeadlineTicks, at -Frequency). The clock is then read right
+    # before each rename and none starts at or after the deadline (the read-only bit above may already be cleared), and a retry sleeps only when its
+    # whole delay ends inside it. Without a deadline the attempts and their delays are unchanged. The clock is Get-AgentMonotonicTicks' reading, inlined as in
+    # Write-AsciiFileWithRetry: the live reconcile path reaches this function, and its guard admits only calls it can name.
     param([Parameter(Mandatory = $true)][string]$Source, [Parameter(Mandatory = $true)][string]$Destination,
-        [bool]$Overwrite = $false, [int]$Attempts = 10, [int]$DelayMs = 200)
+        [bool]$Overwrite = $false, [int]$Attempts = 10, [int]$DelayMs = 200, $DeadlineTicks = $null, [long]$Frequency = 0)
+    $capped = ($null -ne $DeadlineTicks -and $Frequency -gt 0)
     $lastError = $null
     for ($i = 1; $i -le $Attempts; $i++) {
         try {
@@ -483,6 +501,9 @@ function Move-FileChecked {
                 $destAttributes = [System.IO.File]::GetAttributes($Destination)
                 if ($destAttributes.HasFlag([System.IO.FileAttributes]::ReadOnly)) { [System.IO.File]::SetAttributes($Destination, $destAttributes -bxor [System.IO.FileAttributes]::ReadOnly) }
             }
+            if ($capped -and [long][System.Diagnostics.Stopwatch]::GetTimestamp() -ge [long]$DeadlineTicks) {
+                return [pscustomobject]@{ ok = $false; attempts = ($i - 1); error = "the caller's budget is spent; no rename started lastError=[$lastError]" }
+            }
             [System.IO.File]::Move($Source, $Destination, $Overwrite)
             return [pscustomobject]@{ ok = $true; attempts = $i; error = $null }
         }
@@ -491,7 +512,15 @@ function Move-FileChecked {
             if ($null -ne $e.InnerException) { $e = $e.InnerException }
             $lastError = "$($e.GetType().Name): $($e.Message)"
         }
-        if ($i -lt $Attempts) { Start-Sleep -Milliseconds $DelayMs }
+        if ($i -lt $Attempts) {
+            if ($capped) {
+                $renameLeftTicks = [long]$DeadlineTicks - [long][System.Diagnostics.Stopwatch]::GetTimestamp()
+                if ($renameLeftTicks -le 0 -or [Math]::Floor($renameLeftTicks * 1000.0 / [double]$Frequency) -lt $DelayMs) {
+                    return [pscustomobject]@{ ok = $false; attempts = $i; error = $lastError }
+                }
+            }
+            Start-Sleep -Milliseconds $DelayMs
+        }
     }
     return [pscustomobject]@{ ok = $false; attempts = $Attempts; error = $lastError }
 }
@@ -500,7 +529,9 @@ function Write-JsonFileAtomic {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
         [Parameter(Mandatory = $true)]$InputObject,
-        [int]$Depth = 8
+        [int]$Depth = 8,
+        $DeadlineTicks = $null,
+        [long]$Frequency = 0
     )
 
     # r2d: a UNIQUE tmp per write, so a later write can never overwrite an earlier tmp that is still unresolved (sol
@@ -519,7 +550,8 @@ function Write-JsonFileAtomic {
     # r2c: ONE replacing rename (MoveFileEx MOVEFILE_REPLACE_EXISTING). Move-Item -Force deletes the destination first,
     # so a process killed between the two steps left no marker at all (sol r2b BLOCKER: a relaunch of a live job).
     # r2d: checked, with a short bounded retry (3 x 100 ms; Write-StartedMarkerVerified retries around it).
-    $mv = Move-FileChecked -Source $tmp -Destination $Path -Overwrite $true -Attempts 3 -DelayMs 100
+    # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r6: a caller's deadline (none by default) reaches the rename retries; a tmp it left unrenamed stays as the record.
+    $mv = Move-FileChecked -Source $tmp -Destination $Path -Overwrite $true -Attempts 3 -DelayMs 100 -DeadlineTicks $DeadlineTicks -Frequency $Frequency
     return [pscustomobject]@{ ok = $mv.ok; tmp = $(if ($mv.ok) { $null } else { $tmp }); error = $mv.error }
 }
 
@@ -1255,6 +1287,8 @@ function Write-StartedMarkerVerified {
     # (-DeadlineTicks, at -Frequency). It then starts no attempt at or after the deadline, and sleeps its 100 ms between attempts only when the
     # whole sleep ends inside it (whole milliseconds rounded down); otherwise it stops at once with $false (not done / cannot tell), so the
     # monitor's own deadline check is reached at the bound. 9ad4aba1 retried ten times whatever was left, up to ~3 s past the bound.
+    # r6: the same deadline goes down to the rename (Write-JsonFileAtomic, Move-FileChecked), so no rename inside an attempt starts at or after it
+    # either (82746979 capped only this loop; an attempt begun 50 ms before the deadline renamed again 50 ms and 150 ms past it).
     # Without a deadline (the recovery writers) the ten attempts are unchanged.
     param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Marker, $DeadlineTicks = $null, [long]$Frequency = 0)
     $lastError = $null
@@ -1270,7 +1304,7 @@ function Write-StartedMarkerVerified {
         $w = $null
         try {
             $ErrorActionPreference = "Stop"
-            $w = Write-JsonFileAtomic -Path $Path -InputObject $Marker
+            $w = Write-JsonFileAtomic -Path $Path -InputObject $Marker -DeadlineTicks $DeadlineTicks -Frequency $Frequency
         }
         catch { $lastError = $_.Exception.Message }
         finally { $ErrorActionPreference = "Continue" }
@@ -1659,11 +1693,15 @@ function Invoke-AdoptStartedJob {
         # r5 (adversary pass 7 A3): the FIRST anchor PRESENT decides. launchingMonoTicks serves only a marker with no startMonoTicks at all (a
         # launching marker that never got its launched write); a startMonoTicks that is present but unusable is a refusal, so the wait is the
         # base's toward the stored instant (9ad4aba1 skipped it and took the older launching tick, killing a healthy child early).
+        # r6 (sol r5 B2): a tick means something only on the host that read it, and two hosts can share a frequency. The marker names its host: when that
+        # name is present and is not this host's, no tick of the marker is an anchor and the wait is the base's toward the stored instant.
+        $adoptHost = $Marker.PSObject.Properties['host']
+        $adoptHostIsThis = ($null -eq $adoptHost -or ($adoptHost.Value -is [string] -and [string]::Equals($adoptHost.Value, [string]$env:COMPUTERNAME, [StringComparison]::OrdinalIgnoreCase)))
         foreach ($anchorName in @('startMonoTicks', 'launchingMonoTicks')) {
             $anchorProp = $Marker.PSObject.Properties[$anchorName]
             if ($null -eq $anchorProp) { continue }
             $anchorValue = $anchorProp.Value
-            if (($anchorValue -is [long] -or $anchorValue -is [int]) -and ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int]) -and
+            if ($adoptHostIsThis -and ($anchorValue -is [long] -or $anchorValue -is [int]) -and ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int]) -and
                 [long]$adoptFreqValue -eq $adoptFreq -and [long]$anchorValue -gt 0 -and [long]$anchorValue -le $adoptNowTicks) { $adoptAnchorTicks = [long]$anchorValue }
             break
         }
@@ -1681,7 +1719,7 @@ function Invoke-AdoptStartedJob {
             if (-not $currentMatch.matches) {
                 break
             }
-            Write-AgentHeartbeat -Activity "adopt job=$jobId"
+            Write-AgentHeartbeat -Activity "adopt job=$jobId" -DeadlineTicks $adoptDeadlineTicks -Frequency $adoptFreq   # r6: its write retries stay inside the bound
             $adoptSleepMs = $waitSliceMs
             if ($null -ne $adoptDeadlineTicks) {
                 # wake at the bound, not a whole slice past it. r4b (pass 6 A2, A3): never past it either (whole milliseconds rounded DOWN), and a
@@ -2358,6 +2396,7 @@ namespace MlvApp.Agent {
             if (System.Threading.Interlocked.CompareExchange(ref _utcTicks, utc, 0) == 0) { System.Threading.Interlocked.Exchange(ref _mono, mono); }
         }
         public bool Stamped { get { return System.Threading.Interlocked.Read(ref _utcTicks) != 0 && System.Threading.Interlocked.Read(ref _mono) != 0; } }
+        public long ExitMonoTicks { get { return System.Threading.Interlocked.Read(ref _mono); } }
         public double ExitMonoSec { get { return System.Threading.Interlocked.Read(ref _mono) / (double)System.Diagnostics.Stopwatch.Frequency; } }
         public System.DateTime ExitUtc { get { return new System.DateTime(System.Threading.Interlocked.Read(ref _utcTicks), System.DateTimeKind.Utc); } }
     }
@@ -2370,7 +2409,7 @@ namespace MlvApp.Agent {
 $null = Initialize-RenewExitStamp
 
 function New-RenewExitStamp {
-    # A RenewExitStamp on a started heavy-slot.py process, or $null (the type did not load, or the constructor threw). Never throws.
+    # A RenewExitStamp on a started process (a heavy-slot.py call; BACHELOR-LEASE-MONOTONIC-CLOCK-1 r6: also the job's root), or $null (the type did not load, or the constructor threw). Never throws.
     param($Process)
     if ($null -eq $Process -or $null -eq ('MlvApp.Agent.RenewExitStamp' -as [type])) { return $null }
     try { return [MlvApp.Agent.RenewExitStamp]::new([System.Diagnostics.Process]$Process) } catch { return $null }
@@ -2426,6 +2465,7 @@ function Invoke-HeavySlotStatus {
         $p = [System.Diagnostics.Process]::Start($si)
         $outTask = $p.StandardOutput.ReadToEndAsync()
         $errTask = $p.StandardError.ReadToEndAsync()
+        $statusDeadlineTicks = $statusStartTicks + $statusBoundTicks
         # Wait in 5 s slices, heartbeating between them, so a stalled probe never opens a heartbeat gap
         # (the VM client reads a heartbeat older than 30 s as a possibly-dead agent).
         # r4b (adversary pass 5 A3): what is left of the bound is read BEFORE every wait and each wait is capped at it, so a probe whose start
@@ -2439,16 +2479,30 @@ function Invoke-HeavySlotStatus {
             # r4b (pass 6 A2): whole milliseconds rounded DOWN, so no wait ends past the bound; under 1 ms left is a zero-length look.
             $statusWaitMs = [int][Math]::Min(5000.0, [Math]::Floor($statusLeftTicks * 1000.0 / [double]$statusFreq))
             if ($p.WaitForExit($statusWaitMs)) { break }
-            Write-AgentHeartbeat -Activity $HeartbeatActivity
+            # r6 (sol r5 B3): the heartbeat's write retries (7 x 125 ms when its file is held) stay inside what is left of the bound too.
+            Write-AgentHeartbeat -Activity $HeartbeatActivity -DeadlineTicks $statusDeadlineTicks -Frequency $statusFreq
         }
-        # r3 (adversary pass 3 A1): the clock is read again right AFTER the exit is seen. An answer first seen at or after the 30 s bound is a
-        # timeout (ok=$false: unknown occupancy), never an answer, as the job monitor treats a late exit; the root has exited, so nothing is killed.
+        # r6 (sol r5 B3): the answer is the root's stdout up to its end, and a child that inherited the pipe can hold it open after the root exited. The
+        # drain is waited for in the same slices, inside the same bound (82746979 blocked on it without one and returned ok=$true after the bound).
+        while (-not $outTask.IsCompleted) {
+            $statusLeftTicks = $statusBoundTicks - ((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks)
+            if ($statusLeftTicks -le 0) { break }
+            $statusWaitMs = [int][Math]::Min(5000.0, [Math]::Floor($statusLeftTicks * 1000.0 / [double]$statusFreq))
+            if ($outTask.Wait($statusWaitMs)) { break }
+            Write-AgentHeartbeat -Activity $HeartbeatActivity -DeadlineTicks $statusDeadlineTicks -Frequency $statusFreq
+        }
+        # r3 (adversary pass 3 A1): the clock is read again right AFTER the exit is seen (r6: and its answer is complete). An answer first complete at
+        # or after the 30 s bound is a timeout (ok=$false: unknown occupancy), never an answer; the root has exited, so nothing is killed.
         if (((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks) -ge $statusBoundTicks) {
             return @{ ok = $false; lines = @(); error = "status timed out after 30 s" }
         }
-        $p.WaitForExit()
         $lines = @($outTask.Result -split "`r?`n" | Where-Object { $_ -ne "" })
-        if ($p.ExitCode -ne 0) { return @{ ok = $false; lines = $lines; error = "status exit $($p.ExitCode): $($errTask.Result.Trim())" } }
+        if ($p.ExitCode -ne 0) {
+            # r6: the error text is detail of a refusal already decided, so a stderr still held open costs at most one capped slice, never the refusal.
+            $errLeftTicks = [Math]::Max([long]0, $statusBoundTicks - ((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks))
+            $errText = if ($errTask.Wait([int][Math]::Min(5000.0, [Math]::Floor($errLeftTicks * 1000.0 / [double]$statusFreq)))) { $errTask.Result.Trim() } else { "(stderr still open)" }
+            return @{ ok = $false; lines = $lines; error = "status exit $($p.ExitCode): $errText" }
+        }
         return @{ ok = $true; lines = $lines; error = $null }
     }
     catch {
@@ -4925,6 +4979,7 @@ function Invoke-QueuedJob {
     $killedProcessIds = @()
     $jobProcess = $null
     $launch = $null
+    $jobExitStamp = $null
     $leaseStop = $null
     $trackedDescendants = @{}
     $keepAwakeBeginUtc = $null
@@ -4998,6 +5053,8 @@ function Invoke-QueuedJob {
             $launch = Start-WindowlessRedirectedProcess -FilePath $psExe `
                 -ArgumentList @("-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $Job.FullName) `
                 -OutFile $outFile -ErrFile $errFile -WorkingDirectory $Root
+            # r6 (key3 r5 B1): the root's exit is stamped on the monotonic clock as it happens (New-RenewExitStamp), attached before anything slow runs.
+            $jobExitStamp = New-RenewExitStamp -Process $launch.Process
         }
         finally {
             # AGENT-LEASE-PENDING-HEAT-TRACE-1 r3 (Dot B2): the lease's coverage of the job timeout, re-read from its until= as the child is created.
@@ -5018,18 +5075,19 @@ function Invoke-QueuedJob {
         #                 command line, or orphans -- never re-queues (the out file exists from here on).
         Set-LaunchedMarkerFields -Marker $marker -Identity (Get-ProcessIdentity -ProcessId $jobProcess.Id)
         $marker | Add-Member -NotePropertyName childPid -NotePropertyValue $jobProcess.Id -Force
-        # r5 (adversary pass 7 A1): the deadline is known before the first launched write, and both launched writes are capped by it, so their
-        # retries never run the job past its bound before the monitor's deadline check below.
+        # r5 (adversary pass 7 A1): the deadline is known before the first launched write, and both launched writes are capped by it (r6: down to the
+        # rename), so neither starts an attempt, a rename or a retry sleep that runs the job past its bound before the monitor's deadline check below.
         $deadlineTicks = $jobStartTicks + $jobBoundTicks
         $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker -DeadlineTicks $deadlineTicks -Frequency $jobFreq
         if (-not $launchedPersisted) { Add-AgentLogLine "launched marker job=$jobId pid=$($jobProcess.Id) not verified; the child runs, the marker still reads launching; retrying each slice" }
 
         $waitSliceMs = [Math]::Max(250, [Math]::Min(5000, $PollSeconds * 1000))
-        # r2 pass 2 A2, r3 pass 3 A2: an exit first SEEN at or after the bound (say during the launched-marker retries above) is a timeout, never
-        # a success: late completion cannot succeed. The exit is looked at FIRST and the clock read AFTER it (r2 read the clock first, so an exit
-        # that landed between that read and the HasExited look was taken as in time). The instant of an observation is known only to the read
-        # that follows it: when the two straddle the bound the gap is charged to the job (toward timeout), the side that never lets a late exit
-        # succeed. Each slice's WaitForExit wakes at the exit or at the bound, so a child that ends inside its bound is seen inside it.
+        # r2 pass 2 A2, r3 pass 3 A2: late completion cannot succeed. The exit is looked at FIRST and the clock read AFTER it (r2 read the clock first,
+        # so an exit that landed between that read and the HasExited look was taken as in time). That read only bounds the exit from above: a slice's
+        # WaitForExit wakes at the exit or at the bound, but nothing waits on the child during the slice's own work (the walk, the renew tick, the
+        # heartbeat, a marker write), so a child that ended inside its bound can first be SEEN after it. r6 (key3 r5 B1): when the read says late, the
+        # exit's own stamp ($jobExitStamp, taken after the exit, so never earlier than it) decides below. With no stamp the gap is charged to the
+        # job (toward timeout), the side that never lets a late exit succeed.
         $deadlineHit = $false
         $exitSeen = $false
         $exitTimed = $false
@@ -5066,7 +5124,7 @@ function Invoke-QueuedJob {
             # lease-batch r3 (sol r2 B2): a batch job never runs on an expired, demoted or lost lease: it is stopped, with its whole tree, below.
             $leaseStop = Get-LeaseBatchJobStop -Admission $script:Admission -Lease $script:QuietLease
             if ($null -ne $leaseStop) { break }
-            Write-AgentHeartbeat -Activity "job=$jobId"
+            Write-AgentHeartbeat -Activity "job=$jobId" -DeadlineTicks $deadlineTicks -Frequency $jobFreq   # r6: its write retries stay inside the bound
             # r4b (pass 6 A2, A3 siblings): what is left is read before the wait; a budget the slice's work already spent starts no wait (the
             # loop top decides), and the wait is whole milliseconds rounded DOWN, so it never ends past the bound (b4a95da1 rounded to nearest
             # and waited at least 1 ms). Under 1 ms left is a zero-length look.
@@ -5086,6 +5144,13 @@ function Invoke-QueuedJob {
         }
         # -and short-circuits: a loop that ended on the loop-top look has not read the clock since it looked, so the clock is read now, after it.
         if ($exitSeen -and -not $exitTimed) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }
+        # r6 (key3 r5 B1): the look was late; was the exit? The stamp is taken after the exit, so a stamp before the deadline proves an exit before it, and
+        # an exit at or past the bound can never pass. A seen exit whose stamp is still being taken on its own thread gets up to 100 ms. An exit
+        # stamped in time that landed after the loop's last look counts as seen: it is the base's exited path (82746979 published 124 for all of these).
+        if ($deadlineHit -and $null -ne $jobExitStamp) {
+            if ($exitSeen -and -not $jobExitStamp.Stamped) { $null = [System.Threading.SpinWait]::SpinUntil([Func[bool]]{ $jobExitStamp.Stamped }, 100) }
+            if ($jobExitStamp.Stamped -and [long]$jobExitStamp.ExitMonoTicks -lt $deadlineTicks) { $exitSeen = $true; $deadlineHit = $false }
+        }
 
         if ($cancelled) {
             $exit = 130

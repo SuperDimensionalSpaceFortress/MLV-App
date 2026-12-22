@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -42,7 +43,8 @@ if ($errs.Count -ne 0) { throw "agent does not parse: $($errs.Count) errors" }
 $optional = @('Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks', 'Get-AgentMonotonicTicks', 'Get-AgentMonotonicFrequency')
 foreach ($n in @(__NAMES__)) {
     $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
-    if ($null -ne $f) { . ([scriptblock]::Create($f.Extent.Text)) } elseif ($n -notin $optional) { throw "agent defines $n" }
+    # r6: MLV_SWAP_CLOCK reads an inlined Stopwatch tick (Move-FileChecked's) through the virtual clock too; nothing else of the text changes
+    if ($null -ne $f) { $text = $f.Extent.Text; if ($env:MLV_SWAP_CLOCK) { $text = $text.Replace('[long][System.Diagnostics.Stopwatch]::GetTimestamp()', '(Get-AgentMonotonicTicks)') }; . ([scriptblock]::Create($text)) } elseif ($n -notin $optional) { throw "agent defines $n" }
 }
 # The wall-clock step: every bare Get-Date the lifted code makes is local time shifted by this many seconds.
 $script:WallStepSec = 0.0
@@ -85,6 +87,12 @@ def run_ps(names: list[str], body: str, timeout: int = 120, env_extra: dict[str,
     if not lines:
         raise AssertionError(f"no JSON from pwsh\nstdout:\n{p.stdout}\nstderr:\n{p.stderr}")
     return json.loads(lines[-1])
+
+
+def side_by_side(call, rows: list[tuple]) -> list[dict]:
+    """The independent rows of one test, each its own pwsh, three at a time (they mostly wait on real time); results in row order."""
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return list(pool.map(lambda row: call(*row), rows))
 
 
 @unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
@@ -302,7 +310,13 @@ if ($env:LAUNCHING_OLD) {
     # r5 (pass 7 A3's input): the launch-preparation anchor, 10 s older than the stored instant (a launching agent's, read before the launch)
     $marker | Add-Member -NotePropertyName launchingMonoTicks -NotePropertyValue ([long][System.Diagnostics.Stopwatch]::GetTimestamp() - [long](10 * [System.Diagnostics.Stopwatch]::Frequency)) -Force
 }
+if ($env:OLD_START) { $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue ([long][System.Diagnostics.Stopwatch]::GetTimestamp() - [long](10 * [System.Diagnostics.Stopwatch]::Frequency)) -Force }
 if ($env:NO_START) { $marker.PSObject.Properties.Remove('startMonoTicks') }
+if ($env:MARKER_HOST) {
+    # r6 (sol r5 B2's input): the host the marker names
+    $hostValue = switch ($env:MARKER_HOST) { '<empty>' { '' } '<null>' { $null } default { $env:MARKER_HOST } }
+    $marker | Add-Member -NotePropertyName host -NotePropertyValue $hostValue
+}
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
 catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-deadline' } else { 'threw: ' + $_.Exception.Message } }
@@ -659,6 +673,322 @@ foreach ($c in $cases) {
         self.assertEqual(wrong[:6], [], f"{len(wrong)} of {len(cases)} retry cooldowns shorter than LeaseRetrySec (case, cooldown ticks)")
 
 
+@unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
+class JobMonitorSweepTests(unittest.TestCase):
+    """r6 (key3 r5 B1, TB-01): the agent's REAL Invoke-QueuedJob, its launch and disk steps stubbed, judged by when the job's root exited."""
+
+    # A light job (no gate, no lease). Every step the monitor runs is a stub that can cost time; the root process is $script:Proc.
+    JOB = r"""
+$PollSeconds = 1; $psExe = 'unit'; $Root = $env:MLV_CASE_DIR; $GateExemptJobPattern = 'x'; $script:GateVersion = 'g'
+$logs = $Root; $cancel = $Root; $running = $Root; $inbox = $Root; $processed = $Root; $outbox = $Root
+$script:LeaseBatch = $null; $script:QuietLease = $null; $script:HeavySlotHolder = $null; $script:ExemptDuringWaitOf = $null; $script:Admission = $null
+function Get-JobMetadata { param($JobId) [pscustomobject]@{ timeoutSec = $script:TimeoutSec; maxQueueAgeSec = 0 } }
+function Get-QueueAgeSeconds { param($Job, $Metadata) 0 }
+function Get-JobNotAfterVerdict { param($Metadata, $Sidecar) [pscustomobject]@{ state = 'none' } }
+function Read-JobNotAfterSidecar { param($JobId) $null }
+function Test-LeaseBatchCloseJobId { param($JobId) $false }
+function Get-GateExemptClass { param($JobId) 'light' }
+function Sync-LeaseBatchForJob { param($JobId, $Light, $Mode) }
+function Get-AgentHeatRule { [pscustomobject]@{ rows = 1 } }
+function Get-LeaseBatchToken { param($JobId) $null }
+function New-LaunchingMarker { param($JobId, $Job, $Metadata, $OutFile, $ErrFile, $StartedUtc, $TimeoutSec) [pscustomobject]@{ jobId = $JobId; heartbeatGeneration = 0; childStartUtc = $null; childStartEpochMs = 1; childImagePath = 'x' } }
+function Set-LaunchedMarkerFields { param($Marker, $Identity) }
+function Set-LeaseCoverageAtLaunch { param($JobId, $Admission, $Lease, $TimeoutSec) }
+function Set-AgentKeepAwake { param($Enable) $true }
+function Update-LeaseSlotSnapshots { }
+function Get-LeaseSlotSnapshotWaitMs { param($MaxMs) $MaxMs }
+function Get-LeaseBatchJobStop { param($Admission, $Lease) $null }
+function Stop-VerifiedProcessIdentities { param($Identities) @() }
+function Complete-WindowlessRedirectedProcess { param($Launch) }
+function Complete-LeaseBatchJob { param($JobId, $ExitCode, $StartedUtc) $script:BatchExit = $ExitCode }
+function Publish-JobResult { param($JobId, $Result) $script:Result = $Result; 'r.json' }
+function Complete-StartedMarker { param($MarkerPath, $Status, $ResultPath) }
+function Move-JobArtifacts { param($JobId, $JobPath, $DestinationDirectory) }
+function Start-WindowlessRedirectedProcess { param($FilePath, $ArgumentList, $OutFile, $ErrFile, $WorkingDirectory) [pscustomobject]@{ Process = (& $script:NewProc) } }
+$job = [pscustomobject]@{ BaseName = 'j-mon.job'; FullName = 'j-mon.job.ps1' }
+"""
+
+    SWEEP = VCLOCK + JOB + r"""
+# The slice work: each kind costs WORK ticks each time it runs (post-launch identity lookup, first launched write, its per-slice retry, walk, renew, heartbeat).
+$script:VT = [long]0
+function Add-Work([string]$Kind) { if ($script:Kind -eq $Kind) { $script:VT += $script:Work } }
+function Get-ProcessIdentity { param($ProcessId) Add-Work 'identity'; [pscustomobject]@{ exists = $true; processId = $ProcessId } }
+function Write-StartedMarkerVerified { param($Path, $Marker, $DeadlineTicks, $Frequency) $script:Writes++; if ($script:Writes -eq 1) { Add-Work 'marker-first' } else { Add-Work 'marker-retry' }; return ($script:Kind -ne 'marker-retry') }
+function Get-DescendantProcessIdentities { param($ParentProcessId, $OnEach) if ($null -ne $OnEach) { Add-Work 'walk' } }
+function Invoke-QuietLeaseRenewTick { Add-Work 'renew' }
+function Write-AgentHeartbeat { param($Activity) Add-Work 'heartbeat' }
+function Stop-ProcessTree { param($RootProcessId, $RootStartUtc, $RootStartEpochMs, $RootImagePath) if ($null -eq $script:KillAt) { $script:KillAt = $script:VT }; @() }
+$script:NewProc = {
+    $p = [pscustomobject]@{ Id = 4242; ExitCode = 7 }
+    $p | Add-Member -MemberType ScriptProperty -Name HasExited -Value { $script:VT -ge $script:ExitAt }
+    $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    # wakes at the exit or after ms; a zero-length look costs 0.2 ms, so a loop with under 1 ms left still reaches its bound
+    $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms)
+        $cost = if ($ms -gt 0) { [long][Math]::Floor($ms * [double]$script:VF / 1000.0) } else { [long]($script:VF / 5000) }
+        if ($script:VT -lt $script:ExitAt) { $script:VT = [Math]::Min($script:VT + $cost, [Math]::Max($script:VT, $script:ExitAt)) }
+        return ($script:VT -ge $script:ExitAt) }
+    $p
+}
+# the exit stamp: taken on its own thread LAG ticks after the exit; STAMP 'none' = the type did not load
+function New-RenewExitStamp { param($Process)
+    if ($script:StampMode -eq 'none') { return $null }
+    $s = [pscustomobject]@{ }
+    $s | Add-Member -MemberType ScriptProperty -Name Stamped -Value { if ($script:VT -lt ($script:ExitAt + $script:Lag)) { $script:VT += [long]($script:VF / 5000) }; $script:VT -ge ($script:ExitAt + $script:Lag) }   # a look that is too early costs 0.2 ms
+    $s | Add-Member -MemberType ScriptProperty -Name ExitMonoTicks -Value { [long]($script:ExitAt + $script:Lag) }
+    $s
+}
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json)) {
+    $script:TimeoutSec = [int]$c.s; $script:VF = [long]$c.f; $script:VT = [long]1000000007; $script:Kind = [string]$c.kind; $script:Work = [long]$c.work
+    $script:StampMode = [string]$c.stamp; $script:Lag = [long]$c.lag; $script:Writes = 0; $script:Result = $null; $script:KillAt = $null; $script:BatchExit = $null
+    $start = $script:VT
+    $script:ExitAt = $start + [long]$c.exit
+    $null = Invoke-QueuedJob -Job $job
+    $out.Add(@{ exit = $script:Result.exitCode; timedOut = [bool]$script:Result.timedOut; batch = $script:BatchExit; killAfter = $(if ($null -ne $script:KillAt) { $script:KillAt - $start } else { $null }) })
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 4))
+"""
+    KINDS = ("identity", "marker-first", "marker-retry", "walk", "renew", "heartbeat")
+    S = 3
+
+    def cases(self, stamp: str, lags: tuple[int, ...] = (0,)) -> list[dict]:
+        out = []
+        for f in (10_000_000, 3_579_545):
+            bound = self.S * f
+            for kind in self.KINDS:
+                for work_ms in (0, 40, 700, 1000, 2999, 3000, 5000):
+                    for off in (-2 * f, -f // 2, -f // 1000, -1, 0, 1, f // 2, 60 * f):
+                        for lag in lags:
+                            out.append({"f": f, "s": self.S, "kind": kind, "work": work_ms * f // 1000, "exit": bound + off, "stamp": stamp, "lag": lag})
+        return out
+
+    def sweep(self, cases: list[dict]) -> list[dict]:
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cases.json"
+            cf.write_text(json.dumps(cases), encoding="utf-8")
+            got = run_ps(["Invoke-QueuedJob"], self.SWEEP, timeout=600, env_extra={"CASES_FILE": str(cf)})["got"]
+        self.assertEqual(len(got), len(cases))
+        return got
+
+    def test_r6_key3_b1_the_job_verdict_follows_the_exit_instant_whatever_the_slice_work_costs(self) -> None:
+        # key3's B1 as a sweep: a 3 s budget, the root exits rc 7 from 2 s before the bound to 57 s after it (bound -1, 0 and +1 tick included),
+        # and one step of the monitor (each in turn) costs 0 to 5 s, across the bound. The exact oracle is the exit instant alone: exit < bound is the real
+        # exit code, exit >= bound is a timeout. 82746979 published 124 for an in-budget exit whenever the slice work carried the look past the bound.
+        cases = self.cases("exact")
+        got = self.sweep(cases)
+        wrong = []
+        for c, g in zip(cases, got):
+            in_time = Fraction(c["exit"], c["f"]) < c["s"]
+            want = (7, False, 7) if in_time else (124, True, 124)
+            if (g["exit"], g["timedOut"], g["batch"]) != want:
+                wrong.append((c, g))
+        self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(cases)} verdicts do not follow the exit instant")
+        # and a root still live at the bound is stopped within one run of the slice work after it (plus the loop's and the stamp's 0.2 ms looks), never a slice later
+        late = [(c, g) for c, g in zip(cases, got) if g["killAfter"] is not None and g["killAfter"] > c["s"] * c["f"] + c["work"] + 2 * (c["f"] // 5000)]
+        self.assertEqual(late[:4], [], f"{len(late)} timeouts were decided more than one slice's work past the bound")
+
+    def test_r6_key3_b1_a_late_or_missing_stamp_never_lets_a_late_exit_succeed(self) -> None:
+        # The safe side. A stamp taken after the exit (0, 1 tick, 5 ms later) or no stamp at all may charge the gap to the job, but no exit at or past the
+        # bound is ever a success, and an exit the monitor saw in time (no slice work) keeps its code with no stamp at all.
+        cases = self.cases("exact", lags=(1, 50_000)) + self.cases("none")
+        got = self.sweep(cases)
+        late_ok = [(c, g) for c, g in zip(cases, got) if c["exit"] >= c["s"] * c["f"] and (g["exit"], g["timedOut"]) != (124, True)]
+        self.assertEqual(late_ok[:4], [], f"{len(late_ok)} late exits succeeded")
+        early_lost = [(c, g) for c, g in zip(cases, got) if c["work"] == 0 and c["exit"] <= c["s"] * c["f"] - c["f"] // 2 and (g["exit"], g["timedOut"]) != (7, False)]
+        self.assertEqual(early_lost[:4], [], f"{len(early_lost)} exits seen in time lost their code")
+
+    REAL = JOB + r"""
+# A real root process, the agent's real stamp type and the real clock; only the walk stalls, until STALL_SEC after the launch.
+$null = Initialize-RenewExitStamp
+$script:TimeoutSec = [int]$env:TIMEOUT_SEC; $script:Sw = $null
+function Get-ProcessIdentity { param($ProcessId) [pscustomobject]@{ exists = $true; processId = $ProcessId } }
+function Write-StartedMarkerVerified { param($Path, $Marker, $DeadlineTicks, $Frequency) $true }
+function Get-DescendantProcessIdentities { param($ParentProcessId, $OnEach) if ($null -ne $OnEach) { while ($script:Sw.Elapsed.TotalSeconds -lt [double]$env:STALL_SEC) { [Threading.Thread]::Sleep(20) } } }
+function Invoke-QuietLeaseRenewTick { }
+function Write-AgentHeartbeat { param($Activity) }
+function Stop-ProcessTree { param($RootProcessId, $RootStartUtc, $RootStartEpochMs, $RootImagePath) @() }
+$script:NewProc = {
+    $si = [System.Diagnostics.ProcessStartInfo]::new($env:FAKE_PY); $si.UseShellExecute = $false; $si.CreateNoWindow = $true
+    foreach ($a in @('-I', '-c', "import sys, time; time.sleep($($env:CHILD_SEC)); sys.exit(7)")) { [void]$si.ArgumentList.Add($a) }
+    $script:Sw = [Diagnostics.Stopwatch]::StartNew()
+    [System.Diagnostics.Process]::Start($si)
+}
+$null = Invoke-QueuedJob -Job $job
+[Console]::Out.WriteLine((@{ exit = $script:Result.exitCode; timedOut = [bool]$script:Result.timedOut } | ConvertTo-Json -Compress))
+"""
+
+    def test_r6_key3_b1_a_real_exit_during_a_stalled_walk_is_judged_by_its_own_stamp(self) -> None:
+        # key3's repro on a real process: exit 7 about 1 s into a 10 s budget, a walk that returns at 11 s: the real code. The control exits at about 4 s of
+        # a 2 s budget under a walk that returns at 6 s: a timeout. 82746979 published 124 for both.
+        names = CLOCK_NAMES + ["Invoke-QueuedJob", "New-RenewExitStamp", "Initialize-RenewExitStamp"]
+        rows = [("10", "1", "11"), ("2", "4", "6")]
+        got = side_by_side(lambda budget, child, stall: run_ps(names, self.REAL, timeout=90, env_extra={
+            "FAKE_PY": sys.executable, "TIMEOUT_SEC": budget, "CHILD_SEC": child, "STALL_SEC": stall}), rows)
+        for (budget, child, _), want, r in zip(rows, ((7, False), (124, True)), got):
+            with self.subTest(budget=budget, child=child):
+                self.assertEqual((r["exit"], r["timedOut"]), want, r)
+
+
+@unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
+class DeadlineReachTests(unittest.TestCase):
+    """r6 (sol r5 B1-B3): the caller's deadline reaches the rename retries, the heartbeat retries and the status answer's drain, and an adopt anchor counts
+    only on the host that wrote it."""
+
+    # The agent's real marker write on a virtual clock: a real reader (no delete sharing) denies the replacing rename until the Nth retry sleep.
+    RENAME = VCLOCK + r"""
+$script:OwnMarkerWriteIds = [System.Collections.Generic.HashSet[string]]::new(); $script:OwnPendingMarkerTmp = @{}
+$dir = $env:MLV_CASE_DIR
+function Start-Sleep { param([int]$Milliseconds, [int]$Seconds)
+    $script:Sleeps.Add(@{ at = $script:VT; ms = $Milliseconds }); $script:VT += [long][Math]::Ceiling($Milliseconds * [double]$script:VF / 1000.0)
+    if ($script:Sleeps.Count -eq $script:Release -and $null -ne $script:Reader) { $script:Reader.Dispose(); $script:Reader = $null } }
+# the tmp write costs WRITE ticks
+function Set-Content { [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, $Encoding, $LiteralPath) process { $script:VT += $script:WriteTicks; [IO.File]::WriteAllText($LiteralPath, [string]$InputObject) } }
+$out = [System.Collections.Generic.List[object]]::new(); $n = 0
+foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json)) {
+    $n++; $path = Join-Path $dir "m$n.json"; [IO.File]::WriteAllText($path, '{"writeId":"old"}')
+    $script:VF = [long]$c.f; $script:VT = [long]1000000007; $script:WriteTicks = [long]$c.write; $script:Release = [int]$c.release; $script:Sleeps = [System.Collections.Generic.List[object]]::new()
+    $script:Reader = if ($script:Release -ne 0) { [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite') } else { $null }
+    $deadline = $script:VT + [long]$c.left
+    $marker = [pscustomobject]@{ phase = 'launched' }
+    try { $ok = if ($c.capped) { Write-StartedMarkerVerified -Path $path -Marker $marker -DeadlineTicks $deadline -Frequency $script:VF } else { Write-StartedMarkerVerified -Path $path -Marker $marker } }
+    finally { if ($null -ne $script:Reader) { $script:Reader.Dispose(); $script:Reader = $null } }
+    $landed = ([IO.File]::ReadAllText($path) -notmatch '"old"')
+    $out.Add(@{ ok = [bool]$ok; landed = $landed; at = $script:VT; deadline = $deadline; sleeps = @($script:Sleeps); tmps = @(Get-ChildItem -LiteralPath $dir -Filter "m$n.json.*.tmp").Count })
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 5))
+"""
+    RENAME_NAMES = ["Write-StartedMarkerVerified", "Write-JsonFileAtomic", "Move-FileChecked", "Read-JsonFile", "Set-OwnPendingMarkerTmp", "Clear-OwnPendingMarkerTmp"]
+
+    def test_r6_sol_b1_no_rename_starts_at_or_after_the_job_deadline(self) -> None:
+        # sol's inputs (50 ms left, one or two sharing violations) as a sweep: 0 to 1000 ms left across the 100 ms retry edges, the reader letting go after the
+        # 0th to 3rd retry sleep or never, the tmp write costing 0 or 60 ms. A rename that landed, landed before the deadline; no retry sleep ends past it;
+        # a write that did not land keeps its tmp as the record. 82746979 landed one at 100 and 200 ms with 50 ms left.
+        cases = [{"capped": True, "f": f, "left": left * f // 1000, "release": rel, "write": w * f // 1000}
+                 for f in (10_000_000, 3_579_545) for left in (0, 1, 50, 99, 100, 101, 150, 200, 201, 250, 1000) for rel in (0, 1, 2, 3, -1) for w in (0, 60)]
+        # no deadline: today's retries exactly (ten attempts of three renames, a sleep after each: 30), and a reader that lets go is still outlasted
+        cases += [{"capped": False, "f": 10_000_000, "left": 0, "release": rel, "write": 0} for rel in (-1, 0, 2)]
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cases.json"
+            cf.write_text(json.dumps(cases), encoding="utf-8")
+            got = run_ps(self.RENAME_NAMES, self.RENAME, timeout=300, env_extra={"CASES_FILE": str(cf), "MLV_SWAP_CLOCK": "1"})["got"]
+        self.assertEqual(len(got), len(cases))
+        bad = []
+        for c, g in zip(cases, got):
+            if not c["capped"]:
+                continue
+            self.assertEqual(g["ok"], g["landed"], (c, g))
+            if g["landed"] and g["at"] >= g["deadline"]:
+                bad.append(("landed at or after the deadline", c, g["at"] - g["deadline"]))
+            bad += [("a retry sleep ends past the deadline", c, s) for s in g["sleeps"] if Fraction(s["at"]) + Fraction(s["ms"] * c["f"], 1000) > g["deadline"]]
+            if c["release"] == 0 and c["write"] < c["left"]:
+                self.assertTrue(g["landed"], f"a free marker with budget left was not written: {c} {g}")
+            if not g["landed"] and c["left"] > 0:
+                self.assertEqual(g["tmps"], 1, f"the unrenamed write's tmp is its record: {c} {g}")
+        self.assertEqual(bad[:4], [], f"{len(bad)} violations in {len(cases)} cases")
+        free = [(g["landed"], len(g["sleeps"])) for c, g in zip(cases, got) if not c["capped"]]
+        self.assertEqual(free, [(False, 30), (True, 0), (True, 2)], "a caller with no deadline keeps its retries")
+
+    HEARTBEAT = VCLOCK + r"""
+$heartbeat = Join-Path $env:MLV_CASE_DIR 'agent.heartbeat'; $script:HeartbeatGeneration = 0; $script:AgentProcessStartUtc = 'x'; $script:AgentImagePath = 'x'
+$script:LastHeartbeatWriteWarningTicks = $null
+function Start-Sleep { param([int]$Milliseconds, [int]$Seconds) $script:Sleeps.Add(@{ at = $script:VT; ms = $Milliseconds }); $script:VT += [long][Math]::Ceiling($Milliseconds * [double]$script:VF / 1000.0) }
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json)) {
+    [IO.File]::WriteAllText($heartbeat, 'old')
+    $script:VF = [long]$c.f; $script:VT = [long]1000000007; $script:Sleeps = [System.Collections.Generic.List[object]]::new()
+    $deadline = $script:VT + [long]$c.left
+    $held = if ($c.held) { [IO.File]::Open($heartbeat, 'Open', 'Read', 'None') } else { $null }
+    try { if ($c.capped) { Write-AgentHeartbeat -Activity 'unit' -DeadlineTicks $deadline -Frequency $script:VF } else { Write-AgentHeartbeat -Activity 'unit' } }
+    finally { if ($null -ne $held) { $held.Dispose() } }
+    $out.Add(@{ deadline = $deadline; sleeps = @($script:Sleeps); written = ([IO.File]::ReadAllText($heartbeat) -like 'alive*') })
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 5))
+"""
+
+    def test_r6_sol_b3_heartbeat_retries_stay_inside_the_callers_bound(self) -> None:
+        # sol's input (0.5 ms left, the heartbeat file held) as a sweep over the budget left, across every 125 ms retry edge. No retry sleep ends past the bound,
+        # a free file with budget left is written, and a caller with no bound keeps its seven sleeps. 82746979 slept 7 x 125 ms whatever was left.
+        cases = [{"capped": True, "held": held, "f": f, "left": us * f // 1_000_000} for f in (10_000_000, 3_579_545) for held in (True, False)
+                 for us in (0, 500, 1000, 124_000, 125_000, 126_000, 250_000, 874_000, 875_000, 876_000, 30_000_000)]
+        cases += [{"capped": False, "held": True, "f": 10_000_000, "left": 0}, {"capped": False, "held": False, "f": 10_000_000, "left": 0}]
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cases.json"
+            cf.write_text(json.dumps(cases), encoding="utf-8")
+            got = run_ps(["Write-AgentHeartbeat", "Write-AsciiFileWithRetry"], self.HEARTBEAT, timeout=120, env_extra={"CASES_FILE": str(cf)})["got"]
+        self.assertEqual(len(got), len(cases))
+        late = [(c, s) for c, g in zip(cases, got) if c["capped"] for s in g["sleeps"] if Fraction(s["at"]) + Fraction(s["ms"] * c["f"], 1000) > g["deadline"]]
+        self.assertEqual(late[:4], [], f"{len(late)} heartbeat retry sleeps end past the bound")
+        for c, g in zip(cases, got):
+            if not c["held"]:
+                self.assertEqual(g["written"], not c["capped"] or c["left"] > 0, (c, g))
+        self.assertEqual([len(g["sleeps"]) for g in got[-2:]], [7, 0])
+
+    # Invoke-HeavySlotStatus on real processes; the clock reads SPENT seconds into the bound plus real time (0 at the start tick).
+    DRAIN = r"""
+$HeavySlotPython = $env:FAKE_PY; $HeavySlotScript = $env:FAKE_SCRIPT; $HeavySlotCount = 2; $HeavySlotDir = $env:MLV_CASE_DIR; $HeavySlotFeed = $env:MLV_CASE_DIR
+$script:Beats = 0; $script:Uncapped = 0
+function Write-AgentHeartbeat { param([string]$Activity = '', $DeadlineTicks, $Frequency) $script:Beats++; if ($null -eq $DeadlineTicks -or $Frequency -ne 10000000) { $script:Uncapped++ } }
+$script:TickReads = 0; $script:Real = [Diagnostics.Stopwatch]::StartNew()
+function Get-AgentMonotonicFrequency { return [long]10000000 }
+function Get-AgentMonotonicTicks { $script:TickReads++; if ($script:TickReads -eq 1) { return [long]0 }; return [long]([double]$env:SPENT * 10000000) + [long]($script:Real.Elapsed.TotalSeconds * 10000000) }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-HeavySlotStatus
+[Console]::Out.WriteLine((@{ ok = [bool]$r.ok; error = $r.error; lines = @($r.lines); elapsedSec = $sw.Elapsed.TotalSeconds; beats = $script:Beats; uncapped = $script:Uncapped } | ConvertTo-Json -Compress))
+"""
+
+    def run_drain(self, spent: float, hold_sec: int, pipe: str, rc: int = 0) -> dict:
+        # the root prints its answer and exits at once; a child it started keeps the named pipe open for HOLD seconds
+        other = "stderr" if pipe == "stdout" else "stdout"
+        script = ("import subprocess, sys\nprint('slot 1: free', flush=True)\n"
+                  f"subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep({hold_sec})'], {pipe}=sys.{pipe}, {other}=subprocess.DEVNULL, stdin=subprocess.DEVNULL)\n"
+                  f"sys.exit({rc})\n")
+        with tempfile.TemporaryDirectory() as d:
+            fake = Path(d) / "fake_heavy_slot.py"
+            fake.write_text(script, encoding="utf-8")
+            return run_ps(["Resolve-HeavySlotPython", "Invoke-HeavySlotStatus"], self.DRAIN, timeout=90,
+                          env_extra={"FAKE_PY": sys.executable, "FAKE_SCRIPT": str(fake), "SPENT": str(spent)})
+
+    def test_r6_sol_b3_an_answer_complete_only_after_the_bound_is_unknown(self) -> None:
+        # sol's input, scaled: the root exits in time, a child holds its stdout open 12 s; the bound falls 0, 2 or 4 s in. It is the typed timeout at the bound.
+        # 82746979 blocked on the drain and returned ok=true at 12 s.
+        points = (26.0, 28.0, 30.0)
+        for spent, r in zip(points, side_by_side(self.run_drain, [(spent, 12, "stdout") for spent in points])):
+            with self.subTest(spent=spent):
+                self.assertEqual((r["ok"], r["error"]), (False, "status timed out after 30 s"), r)
+                self.assertLess(r["elapsedSec"], 30.0 - spent + 5.0, r)
+                self.assertEqual(r["uncapped"], 0, "a probe heartbeat ran without the bound")
+
+    def test_r6_sol_b3_controls_an_answer_complete_inside_the_bound_stands(self) -> None:
+        # a stdout held 6 s of the 30 s is an answer (with a heartbeat between the slices); a stderr held open delays neither a good answer nor a refusal's code
+        r, good, refused = side_by_side(self.run_drain, [(0.0, 6, "stdout"), (0.0, 12, "stderr"), (0.0, 12, "stderr", 3)])
+        self.assertEqual((r["ok"], r["lines"]), (True, ["slot 1: free"]), r)
+        self.assertGreaterEqual(r["beats"], 1, r)
+        r = good
+        self.assertEqual((r["ok"], r["lines"]), (True, ["slot 1: free"]), r)
+        self.assertLess(r["elapsedSec"], 9.0, r)
+        r = refused
+        self.assertFalse(r["ok"], r)
+        self.assertTrue(r["error"].startswith("status exit 3: "), r)
+        self.assertLess(r["elapsedSec"], 10.0, r)
+
+    def test_r6_sol_b2_an_anchor_from_another_host_is_refused(self) -> None:
+        # sol's input, scaled: a matching child, 3 s budget, this boot's frequency, an in-range tick 10 s old, and the marker's host. Another host's name (or one
+        # that cannot be read as a name) refuses the tick, for startMonoTicks and for launchingMonoTicks: the wait is toward the stored instant (killed at ~3 s).
+        # 82746979 took the tick and killed the child at once. This host's name, in any case, or no name keeps the anchor (killed at once: 10 s > 3 s).
+        run = WallStepBehaviourTests("run_adopt").run_adopt
+        this = os.environ["COMPUTERNAME"]
+        rows = [("OTHER-HOST", "", True), ("OTHER-HOST", "1", True), ("<empty>", "", True), ("<null>", "", True), (this, "", False), (this.lower(), "1", False), ("", "", False)]
+        got = side_by_side(lambda host, no_start, _: run("3", "0", "1", MARKER_HOST=host, OLD_START="1", LAUNCHING_OLD="1", NO_START=no_start), rows)
+        for (host, no_start, refused), r in zip(rows, got):
+            with self.subTest(host="this" if host.upper() == this.upper() else host, launching=bool(no_start)):
+                self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+                if refused:
+                    self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a tick from another host's clock was taken as an anchor: {r}")
+                    self.assertLess(r["killedAtSec"], 4.2, r)
+                else:
+                    self.assertLess(r["killedAtSec"], 1.0, f"this host's own anchor was not used: {r}")
+
+
 # Every Get-Date of the agent that is NOT a pure log stamp ((Get-Date).ToString(..) / (Get-Date).ToUniversalTime().ToString(..)), by the
 # function it is in and its statement text (comments stripped). Each is a stored-instant read, a renew-gap wall reading (BACHELOR-LEASE-
 # RENEW-MARGIN-1 pairs these with the monotonic clock, larger wins), or a label; none feeds an in-process interval. A new one fails the
@@ -931,6 +1261,22 @@ class StaticGuardTests(unittest.TestCase):
         self.assertEqual(qj.count(capped), 2, "both launched writes carry the job deadline")
         self.assertEqual(qj.count("Write-StartedMarkerVerified -Path $markerPath -Marker $marker"), 2)
         self.assertLess(qj.index("$deadlineTicks = $jobStartTicks + $jobBoundTicks"), qj.index(capped))
+
+    def test_r6_every_wait_inside_a_budget_hands_its_deadline_down(self) -> None:
+        # r6 (sol r5 B1, B3 and their siblings): each budgeted caller passes its own deadline to the heartbeat and the marker write, and the marker write
+        # passes it down to the rename.
+        for fn, call, count in (
+            ("Invoke-HeavySlotStatus", "Write-AgentHeartbeat -Activity $HeartbeatActivity -DeadlineTicks $statusDeadlineTicks -Frequency $statusFreq", 2),
+            ("Invoke-AdoptStartedJob", 'Write-AgentHeartbeat -Activity "adopt job=$jobId" -DeadlineTicks $adoptDeadlineTicks -Frequency $adoptFreq', 1),
+            ("Invoke-QueuedJob", 'Write-AgentHeartbeat -Activity "job=$jobId" -DeadlineTicks $deadlineTicks -Frequency $jobFreq', 1),
+            ("Write-StartedMarkerVerified", "Write-JsonFileAtomic -Path $Path -InputObject $Marker -DeadlineTicks $DeadlineTicks -Frequency $Frequency", 1),
+            ("Write-JsonFileAtomic", "-Attempts 3 -DelayMs 100 -DeadlineTicks $DeadlineTicks -Frequency $Frequency", 1),
+        ):
+            with self.subTest(fn=fn):
+                self.assertEqual(self.function(fn).count(call), count)
+        # the exit stamp is attached inside the launch try, before the lease-coverage read that follows it
+        qj = self.function("Invoke-QueuedJob")
+        self.assertLess(qj.index("$jobExitStamp = New-RenewExitStamp -Process $launch.Process"), qj.index("Set-LeaseCoverageAtLaunch -JobId"))
 
     def test_r4b_pass5_a1_a2_the_job_monitor_keeps_a_seen_exit_and_walks_only_after_one(self) -> None:
         # r4b pass 5 A2: the slice wait's own answer is kept, and an exit it saw is timed by a clock read made straight after it, with nothing

@@ -100,10 +100,12 @@ $script:LeaseSnapshotProbeSec = 30
 foreach ($name in @('Get-LeaseBatchToken', 'Test-LeaseBatchCloseJobId', 'Test-LeaseBatchClosePending', 'Get-QuietLeaseRemainingSec', 'Get-QuietLeaseRenewOkGapSec', 'ConvertTo-RenewGapCeilingSec',
         'Get-LeaseBatchAdmission', 'Open-LeaseBatch', 'Use-LeaseBatchForJob', 'Get-LeaseBatchJobStop', 'Complete-LeaseBatchJob', 'Write-LeaseBatchReceipt', 'Close-LeaseBatch',
         'Close-LeaseBatchAfterRelease', 'Sync-LeaseBatchForJob',
-        'Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks')) {   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age (lifted when present, like the rest; r2: in ticks)
+        'Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks',   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age (lifted when present, like the rest; r2: in ticks)
+        'Initialize-RenewExitStamp', 'New-RenewExitStamp')) {   # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r6: Invoke-QueuedJob stamps the job root's exit
     $fn = Find-Function $name
     if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
+if (Get-Command Initialize-RenewExitStamp -ErrorAction SilentlyContinue) { Assert-True (Initialize-RenewExitStamp) "the agent's RenewExitStamp type compiles and loads" }
 $script:LeaseBatch = $null
 $script:LeaseBatchKeep = $false
 $paramDefaults = @{}
