@@ -172,3 +172,49 @@ TEST(TranscodeRunner, CancelWaitsForChildExitBeforeFreeingSlot)
     ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
     ASSERT_EQ(runner.succeededOutputs().size(), 1);
 }
+
+TEST(TranscodeRunner, CancelledRunTimerDoesNotKillReusedSecondRun)
+{
+    TranscodeJobRunner runner;
+    bool finishedFired = false;
+    bool cancelledOut = false;
+    QStringList succeededOut;
+    QStringList errorsOut;
+
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &e, bool c) {
+        finishedFired = true;
+        succeededOut = s;
+        errorsOut = e;
+        cancelledOut = c;
+    });
+
+    // 1. Start a task that exits well before the 1500 ms kill timer, call cancel() while running,
+    //    and wait for it to finish (reproduces luna r1 A1 deterministically on Windows console apps too).
+#ifdef Q_OS_WIN
+    const QStringList fastExitArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 2 127.0.0.1 >nul")};
+#else
+    const QStringList fastExitArgs = {QStringLiteral("-c"), QStringLiteral("sleep 0.2")};
+#endif
+    ASSERT_TRUE(runner.start({{shellExe(), fastExitArgs, QStringLiteral("cancel_me.mlv")}}));
+    runner.cancel();
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+    ASSERT_TRUE(cancelledOut);
+
+    // 2. Immediately reuse the runner for a task lasting > 1500 ms (~3.0 s) and exiting 0.
+    //    luna r1 A1: an uncancelled/ungenerated singleShot timer from run 1 kills run 2 at 1500 ms.
+    finishedFired = false;
+    cancelledOut = true;
+    succeededOut.clear();
+    errorsOut.clear();
+#ifdef Q_OS_WIN
+    const QStringList waitArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 4 127.0.0.1 >nul")};
+#else
+    const QStringList waitArgs = {QStringLiteral("-c"), QStringLiteral("sleep 2.2")};
+#endif
+    ASSERT_TRUE(runner.start({{shellExe(), waitArgs, QStringLiteral("second_long.mlv")}}));
+    ASSERT_TRUE(pumpUntilDone(15000, [&]() { return finishedFired; }));
+    ASSERT_FALSE(cancelledOut);
+    ASSERT_TRUE(errorsOut.isEmpty());
+    ASSERT_EQ(succeededOut.size(), 1);
+    ASSERT_TRUE(succeededOut[0] == QStringLiteral("second_long.mlv"));
+}

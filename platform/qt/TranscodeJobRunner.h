@@ -22,6 +22,16 @@ public:
     explicit TranscodeJobRunner(QObject *parent = nullptr)
         : QObject(parent)
     {
+        m_killTimer.setSingleShot(true);
+        connect(&m_killTimer, &QTimer::timeout, this, [this]() {
+            if (m_killGeneration == m_generation
+                && m_cancelled
+                && m_hasActiveProcess
+                && m_process
+                && m_process->state() != QProcess::NotRunning) {
+                m_process->kill();
+            }
+        });
     }
 
     ~TranscodeJobRunner() override
@@ -43,6 +53,8 @@ public:
         m_nextIndex = 0;
         m_succeededOutputs.clear();
         m_errors.clear();
+        m_killTimer.stop();
+        ++m_generation;
         m_cancelled = false;
         m_hasActiveProcess = false;
 
@@ -64,12 +76,10 @@ public:
         m_cancelled = true;
         if (m_process && m_process->state() != QProcess::NotRunning) {
             m_process->terminate();
-            QProcess *proc = m_process;
-            QTimer::singleShot(1500, this, [this, proc]() {
-                if (m_process == proc && proc->state() != QProcess::NotRunning) {
-                    proc->kill();
-                }
-            });
+            if (!m_killTimer.isActive() || m_killGeneration != m_generation) {
+                m_killGeneration = m_generation;
+                m_killTimer.start(1500);
+            }
         }
     }
 
@@ -78,6 +88,8 @@ public:
         if (!m_slotBusy && (!m_process || m_process->state() == QProcess::NotRunning)) {
             return;
         }
+        m_killTimer.stop();
+        ++m_generation;
         m_cancelled = true;
         if (m_process && m_process->state() != QProcess::NotRunning) {
             m_process->terminate();
@@ -117,6 +129,8 @@ private:
                     if (m_process->state() != QProcess::NotRunning) {
                         return;
                     }
+                    m_killTimer.stop();
+                    ++m_generation;
                     m_hasActiveProcess = false;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
@@ -158,6 +172,8 @@ private:
                     if (m_process->state() != QProcess::NotRunning) {
                         return;
                     }
+                    m_killTimer.stop();
+                    ++m_generation;
                     m_hasActiveProcess = false;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
@@ -185,6 +201,8 @@ private:
             emit finished(m_succeededOutputs, m_errors, m_cancelled);
             return;
         }
+        m_killTimer.stop();
+        ++m_generation;
         ensureProcess();
         m_activeIndex = m_nextIndex++;
         const TranscodeTask &task = m_tasks.at(m_activeIndex);
@@ -194,6 +212,9 @@ private:
     }
 
     QProcess *m_process = nullptr;
+    QTimer m_killTimer;
+    quint64 m_generation = 0;
+    quint64 m_killGeneration = 0;
     QList<TranscodeTask> m_tasks;
     QStringList m_succeededOutputs;
     QStringList m_errors;
