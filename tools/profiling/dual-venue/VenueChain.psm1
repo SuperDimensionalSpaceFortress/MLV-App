@@ -1485,10 +1485,13 @@ function Get-VenueJobResult {
     .OUTPUTS
     [pscustomobject]@{ state (FOUND | ABSENT | UNKNOWN); result (the parsed result when FOUND); error }
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [string]$JobId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r5 (adversary-f3af8a4c.json A3): -EndUtc (the caller's absolute end) and -Clock/-EndSec (its end on its own stopwatch) go to the bounded
+    # read as they are: it starts nothing once either has passed, its worker's setup included, and never acts on an answer seen after it (UNKNOWN). Absent: -TimeoutSec alone, as before.
+    param([Parameter(Mandatory)][string]$AgentShare, [string]$JobId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [DateTime]$EndUtc, [Diagnostics.Stopwatch]$Clock = $null, [double]$EndSec = 0)
     if ($JobId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'no usable job id' } }
     $path = $AgentShare.TrimEnd('\') + '\outbox\' + $JobId + '.result.json'
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllText($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
+    $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc }; if ($null -ne $Clock) { $ends.Clock = $Clock; $ends.EndSec = $EndSec }
+    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllText($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec @ends
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = $r.error } }
     $text = [string](@($r.value) -join "`n")
     if ($text -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; result = $null; error = $null } }
@@ -1657,7 +1660,8 @@ function Test-VenueJobLivenessReadback {
     agent script whose functions cannot be lifted, is not live (fail closed). A live sidecar with state 'passed' means the job's own notAfterUtc has passed (the deadline
     crossed): the caller types that DEADLINE, not a liveness failure.
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][string]$JobId, [string]$NotAfterUtc = '', [string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][string]$JobId, [string]$NotAfterUtc = '', [DateTime]$EndUtc, [string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    # (LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r5, adversary-f3af8a4c.json A3: -EndUtc, the caller's absolute end, as Get-VenueJobResult: past it, no share read starts: not live)
     # r2: agentScriptSha256 is the hash of the checkout's agent script the parser was lifted from, so a later drift between the checkout and the deployed agent shows in the receipt.
     $sha = $null
     $no = { param($why) [pscustomobject]@{ live = $false; state = 'UNKNOWN'; livenessState = 'UNKNOWN'; livenessUntilUtc = $null; why = $why; error = $why; agentScriptSha256 = $sha } }
@@ -1674,7 +1678,8 @@ function Test-VenueJobLivenessReadback {
         })
         if ($fns.Count -ne 2) { return & $no 'the agent script does not define both Get-JobNotAfterVerdict and Read-JobNotAfterSidecar' }
         $arg = [pscustomobject]@{ functions = $fns; dir = ($AgentShare.TrimEnd('\') + '\notafter'); jobId = $JobId; notAfterUtc = $NotAfterUtc }
-        $r = Invoke-VenueBoundedRead -ScriptText $script:LivenessReadbackText -Argument $arg -TimeoutSec $TimeoutSec
+        $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc }
+        $r = Invoke-VenueBoundedRead -ScriptText $script:LivenessReadbackText -Argument $arg -TimeoutSec $TimeoutSec @ends
         if (-not $r.answered) { return & $no "read-back: $($r.error)" }
         $v = try { [string](@($r.value) -join '') | ConvertFrom-Json -ErrorAction Stop } catch { $null }
         if ($null -eq $v -or $null -eq $v.livenessState) { return & $no "read-back gave no verdict: $([string](@($r.value) -join ''))" }

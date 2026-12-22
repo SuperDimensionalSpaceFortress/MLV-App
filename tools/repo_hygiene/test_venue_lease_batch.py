@@ -6802,7 +6802,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # moment it first sees the agent hold the job, so the two together could hold the claim for about twice the time left. The runner's OWN sizing text and um-run call run on a
         # fake clock against a model of um-run's wait loop (its poll, its queue ceiling, its admission ceiling, no receipt ever): swept over the time left at the call (both sides
         # of every size the split turns on), -OpenAdmissionWaitSec and the instant the agent takes the job. No pair of waits may end after the deadline.
-        block = self._r5_cut("    if ($Open -and $NotAfterUtc) {", "@bound 6>$null)").replace("[DateTimeOffset]::UtcNow", "$script:now")
+        start = "    if ($Open -and $NotAfterUtc) {"
+        own = "    $admitSec = $WaitSec\n"   # the sizing's first line (a runner that sizes both waits as one has none, and is still run here)
+        start = own + start if own + start in RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n") else start
+        block = self._r5_cut(start, "@bound 6>$null)").replace("[DateTimeOffset]::UtcNow", "$script:now")
         got = self._r5_ps("timing-sweep-r5-a1.ps1", [
             "$ErrorActionPreference = 'Stop'",
             "$UmRunScript = { param($ScriptPath, $JobId, $AgentShare, $TimeoutSec, $MaxQueueWaitSec, $MaxClaimedWaitSec, $MaxAdmissionWaitSec, $NotAfterUtc, $PollSeconds = 3)",
