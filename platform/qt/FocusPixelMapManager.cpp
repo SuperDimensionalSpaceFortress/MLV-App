@@ -87,6 +87,7 @@ void FocusPixelMapManager::resetOperation()
     m_pendingNames.clear();
     m_currentName.clear();
     m_targetCredited = false;
+    m_creditedNames.clear();
     m_pendingLocalPaths.clear();
     m_pendingShas.clear();
     m_pendingCounted.clear();
@@ -154,6 +155,7 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
     m_pendingNames.clear();
     m_currentName.clear();
     m_targetCredited = false;
+    m_creditedNames.clear();
     m_pendingLocalPaths.clear();
     m_pendingShas.clear();
     m_pendingCounted.clear();
@@ -178,6 +180,14 @@ void FocusPixelMapManager::onRequestTimeout()
 {
     if( !m_operationInProgress || m_cancelled )
     {
+        return;
+    }
+    // fix iteration 1 (adversary e78bf75c A1): in All Maps a map of the set whose request times out is that map's failure
+    // only, as a failed download is: its request is aborted, and the abort's downloadsFinished( false ) moves the set on
+    // to its next map (onDownloadsFinished), so the clip's own map is still requested
+    if( m_mode == Mode::DownloadAll && m_step == Step::DownloadingFile && manager && !manager->isDownloadReady() )
+    {
+        manager->abortDownloads();
         return;
     }
     const Mode mode = m_mode;
@@ -360,12 +370,15 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
     {
         // CLEANUP-2 r1 (F1): a download is credited to its catalog entry only when it saved that entry's own name (a reply
         // whose URL names another map, or a catalog, is not this entry's install)
+        // fix iteration 1 (adversary e78bf75c A2): a save under another entry's name leaves that file holding this reply's
+        // bytes, so that entry's earlier credit is void; A8: only a focus pixel map name is credited (a metadata cache
+        // such as releases is not a map)
         const QStringList saved = manager->takeSavedFileNames();
-        if( !m_currentName.isEmpty() && saved.contains( m_currentName ) )
-        {
-            ++m_installedCount;
-            if( m_currentName == m_targetExactName ) m_targetCredited = true;
-        }
+        for( const QString &name : saved )
+            if( name != m_currentName ) m_creditedNames.remove( name );
+        if( isValidFpmName( m_currentName ) && saved.contains( m_currentName ) ) m_creditedNames.insert( m_currentName );
+        m_installedCount = m_creditedNames.size();
+        m_targetCredited = !m_targetExactName.isEmpty() && m_creditedNames.contains( m_targetExactName );
         advanceDownloadQueue();
     }
 }

@@ -17,6 +17,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QSet>
 #include <QStringList>
 #include <QTimer>
 #include <QUrl>
@@ -98,6 +99,9 @@ private:
     QStringList m_pendingNames;
     QString m_currentName;
     bool m_targetCredited = false;
+    // fix iteration 1 (adversary e78bf75c A2): the entries whose own map is on disk from this operation; a later save of the
+    // same name by another entry voids that entry's credit
+    QSet<QString> m_creditedNames;
     // InstallUpdates only (one per URL, same order): the installed map each pending URL replaces, its catalog blob id and
     // whether it was outdated at listing (already in m_expectedCount)
     QStringList m_pendingLocalPaths;
