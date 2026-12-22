@@ -1388,9 +1388,9 @@ def test_r35_wait_job_empty_sweep(tmp_path: Path):
 
 
 def test_r35_agy_deadline_sleep_sweep(tmp_path: Path):
-    """fable r34 TB-01: fake agy sleeping T-0.6..T+0.6 s in 0.2 s steps at -TimeoutSec T (never complete/exit 0 at or after deadline)."""
-    timeout_sec = 3
-    offsets = [-0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6]
+    """fable r34 TB-01: fake agy sleeping T-1.8..T+0.6 s at -TimeoutSec T (proves completion below boundary and 124 at/after deadline)."""
+    timeout_sec = 4
+    offsets = [-1.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6]
     # Run all 7 steps concurrently so the whole sweep finishes in a few seconds.
     procs = []
     for i, off in enumerate(offsets):
@@ -1439,6 +1439,8 @@ def test_r35_agy_deadline_sleep_sweep(tmp_path: Path):
             assert rcpt["timedOut"] is True, f"off={off} rcpt={rcpt}"
             assert rcpt["state"] != "complete", f"off={off} rcpt={rcpt}"
             assert rcpt["exitCode"] != 0, f"off={off} rcpt={rcpt}"
+        elif off <= -1.8:
+            assert p.returncode == 0 and rcpt["timedOut"] is False and rcpt["state"] == "complete" and rcpt["resolvedModel"] == "gemini-helium-high", f"off={off} rc={p.returncode} rcpt={rcpt} out={out} err={err}"
         else:
             if rcpt["state"] == "complete":
                 assert p.returncode == 0 and rcpt["timedOut"] is False and rcpt["resolvedModel"] == "gemini-helium-high"
@@ -1511,12 +1513,13 @@ def test_r35_sol_r34_ledger_mutex_deadline_loop_and_wait_cap(tmp_path: Path):
 
 
 def test_r35_sol_r34_pre_stamp_verdict_validation(tmp_path: Path):
-    """sol r34 #2: AGY Get-LaneWorkEvidence runs before $agyDeadlineExpired stamp so late verdict
-    validation yields timedOut=true and exit 124 (never state=complete / exit 0)."""
+    """sol r34 #2 + sol r35 #2: AGY checks deadline before validation (skipping expired work)
+    and re-checks after validation completes so late verdict validation yields timedOut=true and exit 124."""
     src = Path(INVOKE_LANE).read_text(encoding="utf-8")
-    pre_idx = src.index("$preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy'")
-    stamp_idx = src.index("$agyDeadlineExpired = $timedOut")
-    assert pre_idx < stamp_idx
+    pre_check_idx = src.index("if ($agyDeadlineExpired) {")
+    ev_idx = src.index("$preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy'")
+    post_check_idx = src.index("if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {", ev_idx)
+    assert pre_check_idx < ev_idx < post_check_idx
     assert "if ($cfg.engine -eq 'agy' -and $null -ne $preAgyWorkEvidence)" in src
     assert "if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) { throw }" in src
 
@@ -1528,14 +1531,14 @@ def test_r35_sol_r34_pre_stamp_verdict_validation(tmp_path: Path):
     # Inject deterministic deadline remaining = 40 ms right before AGY pre-stamp validation,
     # and make Get-LaneWorkEvidence sleep 120 ms so validation finishes after the deadline.
     patched = invoke_copy.read_text(encoding="utf-8")
-    write_needle = "    Write-Utf8NoBom $lastPath $final\n    $stdout = $final\n    # PR1145 r35 (sol r34 #2):"
+    write_needle = "    Write-Utf8NoBom $lastPath $final\n    $stdout = $final\n    # PR1145 r36 (sol r35 #2):"
     assert write_needle in patched
     patched = patched.replace(
         write_needle,
         "    Write-Utf8NoBom $lastPath $final\n"
         "    $stdout = $final\n"
         "    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long](0.04 * [System.Diagnostics.Stopwatch]::Frequency)\n"
-        "    # PR1145 r35 (sol r34 #2):",
+        "    # PR1145 r36 (sol r35 #2):",
         1,
     )
     ev_needle = "$preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy'"
@@ -1571,3 +1574,166 @@ def test_r35_sol_r34_pre_stamp_verdict_validation(tmp_path: Path):
     assert rcpt["state"] != "complete", rcpt
     assert rcpt["complete"] is False, rcpt
     assert rcpt["exitCode"] != 0, rcpt
+
+
+def test_r36_sol_r35_ledger_mutex_post_acq_cap_expiry(tmp_path: Path):
+    """sol r35 #1: if WaitOne acquires the mutex after WaitTimeoutMs elapsed (even with lane deadline remaining),
+    Add-DispatchLedgerRow must release the mutex without appending and throw lock timeout."""
+    src = Path(INVOKE_LANE).read_text(encoding="utf-8")
+    fn_start = src.index("function Add-DispatchLedgerRow(")
+    fn_end = src.index("\n# ----", fn_start) if "\n# ----" in src[fn_start:] else src.index("\nfunction ", fn_start + 10)
+    fn_text = src[fn_start:fn_end]
+    cs_code = _extract_cs_block(src, "public static class MlvLedgerIo")
+    unique_mutex = f"Local\\MLV-Test-R36-{os.getpid()}-{int(time.time() * 1000)}"
+    fn_text = fn_text.replace("Global\\MLV-App-DispatchLedger", unique_mutex)
+    # Inject a deterministic pause right before WaitOne so the last clock sample is <150 ms
+    # while WaitOne executes after WaitTimeoutMs=150 has elapsed and the holder has released.
+    wait_needle = "try { $held = $mutex.WaitOne($sliceMs) }"
+    assert wait_needle in fn_text
+    fn_text = fn_text.replace(wait_needle, "Start-Sleep -Milliseconds 280; " + wait_needle, 1)
+    ledger_path = tmp_path / "ledger.jsonl"
+    ready_file = tmp_path / "ready.txt"
+    probe_ps = tmp_path / "post_acq_probe.ps1"
+    probe_ps.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "$cs = @'\n" + cs_code + "\n'@\n"
+        "Add-Type -TypeDefinition $cs\n"
+        "function Get-AgyRemainingMs { param([long]$Deadline) (([double]($Deadline - [Diagnostics.Stopwatch]::GetTimestamp())) * 1000.0) / [double][Diagnostics.Stopwatch]::Frequency }\n"
+        + fn_text + "\n"
+        f"$path = '{str(ledger_path).replace(chr(39), chr(39)*2)}'\n"
+        f"$ready = '{str(ready_file).replace(chr(39), chr(39)*2)}'\n"
+        "$holder = Start-Process -FilePath pwsh -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-Command', @\"\n"
+        f"`$m = [Threading.Mutex]::new(`$false, '{unique_mutex}'); `$h = `$false\n"
+        "try { `$h = `$m.WaitOne(5000); [IO.File]::WriteAllText('$ready', '1'); Start-Sleep -Milliseconds 220 }\n"
+        "finally { if (`$h) { `$m.ReleaseMutex() }; `$m.Dispose() }\n"
+        "\"@)\n"
+        "try {\n"
+        "  $w = [Diagnostics.Stopwatch]::StartNew()\n"
+        "  while (-not (Test-Path -LiteralPath $ready) -and $w.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 10 }\n"
+        "  if (-not (Test-Path -LiteralPath $ready)) { throw 'holder did not acquire mutex' }\n"
+        "  $dlLong = [Diagnostics.Stopwatch]::GetTimestamp() + [long](5.0 * [Diagnostics.Stopwatch]::Frequency)\n"
+        "  try {\n"
+        "    Add-DispatchLedgerRow -Path $path -Row @{a=1} -WaitTimeoutMs 150 -DeadlineQpc $dlLong -UseDeadline:$true\n"
+        "    throw 'post-cap acquire did not throw'\n"
+        "  } catch [System.TimeoutException] {\n"
+        "    Write-Output \"POST_CAP_MSG=$($_.Exception.Message)\"\n"
+        "  }\n"
+        "  $check = [Threading.Mutex]::new($false, '" + unique_mutex + "')\n"
+        "  try {\n"
+        "    $reacquired = $check.WaitOne(500)\n"
+        "    Write-Output \"REACQUIRED=$reacquired\"\n"
+        "    if ($reacquired) { $check.ReleaseMutex() }\n"
+        "  } finally { $check.Dispose() }\n"
+        "} finally {\n"
+        "  [void]$holder.WaitForExit(5000)\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe_ps)], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "POST_CAP_MSG=dispatch ledger lock timeout" in proc.stdout, proc.stdout
+    assert "REACQUIRED=True" in proc.stdout, proc.stdout
+    assert not ledger_path.exists()
+
+
+def test_r36_sol_r35_skip_verdict_work_after_deadline(tmp_path: Path):
+    """sol r35 #2: when deadline expires before AGY validation (normal or fallback), skip prompt scan and verdict validation and exit 124."""
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", '{"verdict":"APPROVE"}')
+    sentinel = tmp_path / "validator_called.txt"
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    invoke_copy = _prepare_invoke_lane(tmp_path, fake)
+    patched = invoke_copy.read_text(encoding="utf-8")
+    write_needle = "    Write-Utf8NoBom $lastPath $final\n    $stdout = $final\n    # PR1145 r36 (sol r35 #2):"
+    assert write_needle in patched
+    sentinel_ps = str(sentinel).replace("'", "''")
+    patched = patched.replace(
+        write_needle,
+        "    Write-Utf8NoBom $lastPath $final\n"
+        "    $stdout = $final\n"
+        "    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() - [long](0.05 * [System.Diagnostics.Stopwatch]::Frequency)\n"
+        "    # PR1145 r36 (sol r35 #2):",
+        1,
+    )
+    patched = patched.replace(
+        "$preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy'",
+        f"[IO.File]::WriteAllText('{sentinel_ps}', 'ev'); $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy'",
+        1,
+    )
+    patched = patched.replace(
+        "Test-PromptDemandsVerdict -Prompt $Prompt",
+        f"$([IO.File]::WriteAllText('{sentinel_ps}', 'scan'); Test-PromptDemandsVerdict -Prompt $Prompt)",
+    )
+    assert "elseif ($cfg.engine -eq 'agy' -and ($timedOut -or $agyDeadlineExpired))" in patched
+    invoke_copy.write_text(patched, encoding="utf-8")
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "helium",
+            "-Prompt", 'Return a JSON verdict object: {"verdict":"APPROVE"}',
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+            "-NoWorktreeSweep",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    assert not sentinel.exists(), f"validator/scan ran after deadline: {sentinel.read_text(encoding='utf-8')}"
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True, rcpt
+    assert rcpt["state"] != "complete", rcpt
+    assert rcpt["complete"] is False, rcpt
+
+
+def test_r36_sol_r35_generic_prelaunch_failure_after_deadline(tmp_path: Path):
+    """sol r35 #3: a generic AGY prelaunch exception (e.g. missing launcher) observed after deadline
+    must exit 124 with timedOut=true and processEnded=false."""
+    missing = tmp_path / "does_not_exist_agy.cmd"
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    invoke_copy = _prepare_invoke_lane(tmp_path, missing)
+    patched = invoke_copy.read_text(encoding="utf-8")
+    lookup_needle = "    if (-not (Test-Path -LiteralPath $exe)) { throw \"launcher missing: $exe\" }"
+    assert lookup_needle in patched
+    patched = patched.replace(
+        lookup_needle,
+        "    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() - [long](0.05 * [System.Diagnostics.Stopwatch]::Frequency)\n"
+        + lookup_needle,
+        1,
+    )
+    invoke_copy.write_text(patched, encoding="utf-8")
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "helium",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+            "-NoWorktreeSweep",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True, rcpt
+    assert rcpt["processEnded"] is False, rcpt
+    assert rcpt["state"] != "complete", rcpt
+    assert rcpt["complete"] is False, rcpt

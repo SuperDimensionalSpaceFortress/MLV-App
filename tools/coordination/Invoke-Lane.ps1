@@ -1639,8 +1639,13 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
             $sliceMs = [int][math]::Min(200.0, [math]::Max(0.0, [math]::Floor($remWaitMs)))
             try { $held = $mutex.WaitOne($sliceMs) } catch [Threading.AbandonedMutexException] { $held = $true }
         }
+        if ($UseDeadline -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+            throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted')
+        }
+        if ($lockClock.Elapsed.TotalMilliseconds -ge [double]$WaitTimeoutMs) {
+            throw [System.TimeoutException]::new('dispatch ledger lock timeout')
+        }
         if ($UseDeadline) {
-            if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
             $appendRes = [MlvLedgerIo]::AppendBounded($Path, $bytes, $DeadlineQpc)
             $ioCompleted = $appendRes.IoCompleted
             if ($appendRes.RowWritten -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
@@ -4354,19 +4359,27 @@ if ($cfg.engine -eq 'claude') {
     }
     Write-Utf8NoBom $lastPath $final
     $stdout = $final
-    # PR1145 r35 (sol r34 #2): validate AGY work evidence (incl. required verdict) inside the deadline budget, before stamping expiry.
-    try {
-        $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy' -Answer $stdout -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
-    } catch {
-        $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
-    }
-    # PR1145 r32 (luna r85 A1): stamp deadline expiry after .last.txt write and work-evidence validation complete, before exit housekeeping.
+    # PR1145 r36 (sol r35 #2): check deadline BEFORE prompt scans / verdict validation so expired lanes never start them,
+    # then re-check after validation completes so late validation never passes as success.
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
     }
     $agyDeadlineExpired = $timedOut
-    if ($agyDeadlineExpired -and $null -ne $preAgyWorkEvidence -and $preAgyWorkEvidence.Contains('workCompleted')) {
-        $preAgyWorkEvidence.workCompleted = $false
+    if ($agyDeadlineExpired) {
+        $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
+    } else {
+        try {
+            $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy' -Answer $stdout -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+        } catch {
+            $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
+        }
+        if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+            $agyDeadlineExpired = $true
+            if ($null -ne $preAgyWorkEvidence -and $preAgyWorkEvidence.Contains('workCompleted')) {
+                $preAgyWorkEvidence.workCompleted = $false
+            }
+        }
     }
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
@@ -4473,6 +4486,9 @@ catch {
                 $providerRefusal = $null
                 $ResolvedModel = 'unknown'
                 $agyDeadlineExpired = $true
+                if ($null -eq $proc -or -not $jobAssigned) {
+                    $agyNoChildTimeout = $true
+                }
             }
         }
     }
@@ -4711,6 +4727,8 @@ $processEnded = ($exitCode -ne -999 -and -not $agyNoChildTimeout -and -not ([str
 try {
     if ($cfg.engine -eq 'agy' -and $null -ne $preAgyWorkEvidence) {
         $workEvidence = $preAgyWorkEvidence
+    } elseif ($cfg.engine -eq 'agy' -and ($timedOut -or $agyDeadlineExpired)) {
+        $workEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
     } else {
         $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
     }
