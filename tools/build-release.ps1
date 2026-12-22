@@ -457,8 +457,75 @@ public static class MLVBuildReleaseFinalPath {
     $lockTypeName = "MLVBuildReleaseFinalPath_$lockTypeHash"
     $lockType = $lockTypeName -as [type]
     if (-not $lockType) {
-        Add-Type -TypeDefinition $lockTypeSource.Replace('public static class MLVBuildReleaseFinalPath {', "public static class $lockTypeName {")
-        $lockType = $lockTypeName -as [type]
+        # PR 1098 r150 (sol r149 B-01/DC-02/TB-01): cold Add-Type runs in a killable child pwsh bounded
+        # by the SAME absolute $deadlineTicks so compilation can never overrun the acquisition budget.
+        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+            return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+        }
+        $compileDir = Join-Path ([IO.Path]::GetTempPath()) ("mlvlock-" + $lockTypeHash + "-" + [guid]::NewGuid().ToString('N'))
+        $null = New-Item -ItemType Directory -Path $compileDir -Force
+        try {
+            $csPath = Join-Path $compileDir 'helper.cs'
+            $dllPath = Join-Path $compileDir 'helper.dll'
+            $psPath = Join-Path $compileDir 'compile.ps1'
+            $renamedSource = $lockTypeSource.Replace('public static class MLVBuildReleaseFinalPath {', "public static class $lockTypeName {")
+            [IO.File]::WriteAllText($csPath, $renamedSource, [Text.UTF8Encoding]::new($false))
+            $compileScript = "param([string]`$CsPath, [string]`$DllPath)`n`$ErrorActionPreference = 'Stop'`nAdd-Type -TypeDefinition ([IO.File]::ReadAllText(`$CsPath, [Text.UTF8Encoding]::new(`$false))) -OutputAssembly `$DllPath`n"
+            [IO.File]::WriteAllText($psPath, $compileScript, [Text.UTF8Encoding]::new($false))
+            $pwshExe = (Get-Process -Id $PID).Path
+            if (-not $pwshExe) { $pwshExe = 'pwsh' }
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($pwshExe)
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $psi.RedirectStandardError = $true
+            $psi.RedirectStandardOutput = $true
+            [void]$psi.ArgumentList.Add('-NoProfile')
+            [void]$psi.ArgumentList.Add('-NonInteractive')
+            [void]$psi.ArgumentList.Add('-File')
+            [void]$psi.ArgumentList.Add($psPath)
+            [void]$psi.ArgumentList.Add($csPath)
+            [void]$psi.ArgumentList.Add($dllPath)
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            try {
+                $errTask = $proc.StandardError.ReadToEndAsync()
+                $outTask = $proc.StandardOutput.ReadToEndAsync()
+                $compileTimedOut = $false
+                while (-not $proc.HasExited) {
+                    $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
+                    if ($remMs -le 0) {
+                        $compileTimedOut = $true
+                        try { $proc.Kill($true) } catch {}
+                        try { [void]$proc.WaitForExit(1000) } catch {}
+                        break
+                    }
+                    $sliceMs = [Math]::Min(200, $remMs)
+                    if ($proc.WaitForExit($sliceMs)) { break }
+                }
+                if ($compileTimedOut -or ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)) {
+                    return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+                }
+                if ($proc.ExitCode -ne 0) {
+                    $errText = try { if ($errTask.Wait(1000)) { $errTask.Result } else { '' } } catch { '' }
+                    throw "the package lock helper $lockTypeName failed to compile (exit $($proc.ExitCode)): $errText"
+                }
+            } finally {
+                try { $proc.Dispose() } catch {}
+            }
+            if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+            }
+            $asmBytes = [IO.File]::ReadAllBytes($dllPath)
+            if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+            }
+            $asm = [System.Reflection.Assembly]::Load($asmBytes)
+            $lockType = $asm.GetType($lockTypeName)
+        } finally {
+            try { Remove-Item -LiteralPath $compileDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+        }
+        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+            return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
+        }
     }
     if (-not $lockType) { throw "the package lock helper $lockTypeName did not load" }
     $mutex = $null
@@ -507,23 +574,30 @@ public static class MLVBuildReleaseFinalPath {
     if ($held) {
         try {
             $mutex = [System.Threading.Mutex]::new($false, "Global\MLVAppBuildRelease-$destHash")
-            $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
-            if ($remMs -le 0) {
-                $held = $false
-            } else {
+            # PR 1098 r150 (sol r149 B-01/DC-02/TB-01): sliced WaitOne loop recomputes remaining
+            # time from $deadlineTicks immediately before each slice instead of reusing one stale sample.
+            while ($true) {
+                $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
+                if ($remMs -le 0) {
+                    $held = $false
+                    break
+                }
+                $sliceMs = [Math]::Min(200, $remMs)
                 try {
-                    if (-not $mutex.WaitOne([TimeSpan]::FromMilliseconds($remMs))) {
-                        $held = $false
-                    } elseif ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
-                        # adversary A5 (r1): a late acquisition is released before it is refused.
-                        try { $mutex.ReleaseMutex() } catch {}
-                        $held = $false
+                    if ($mutex.WaitOne($sliceMs)) {
+                        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
+                            # adversary A5 (r1): a late acquisition is released before it is refused.
+                            try { $mutex.ReleaseMutex() } catch {}
+                            $held = $false
+                        }
+                        break
                     }
                 } catch [System.Threading.AbandonedMutexException] {
                     if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
                         try { $mutex.ReleaseMutex() } catch {}
                         $held = $false
                     }
+                    break
                 }
             }
         } catch [System.UnauthorizedAccessException] {

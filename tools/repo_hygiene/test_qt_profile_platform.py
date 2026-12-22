@@ -1065,3 +1065,34 @@ $manifest = @{ deploy = $deploy }
                 preceding = post_lock[max(0, m.start() - 280):m.start()]
                 self.assertIn("Clear-BuildPackageLock", preceding, f"missing Clear-BuildPackageLock before {m.group(0)}")
             self.assertIn("if (!Directory.Exists(cur)) {\n                    if (expired()) return null;\n                    if (!File.Exists(cur)) continue;", build.replace("\r\n", "\n"))
+
+    @unittest.skipUnless(os.name == "nt", "Windows lock helper")
+    def test_r150_sol_package_lock_bounds_compile_and_slices_mutex_wait(self):
+        """sol r149 B-01/DC-02/TB-01: Enter-BuildPackageLock must check $deadlineTicks before compiling
+        the helper in a killable child pwsh (bounded by the same deadline), and must slice mutex.WaitOne
+        instead of passing one stale remaining-ms sample."""
+        build = (ROOT / "tools/build-release.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
+        self.assertIn("if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)", lock_src)
+        self.assertIn("$proc.Kill($true)", lock_src)
+        self.assertIn("$sliceMs = [Math]::Min(200, $remMs)", lock_src)
+        self.assertIn("if ($mutex.WaitOne($sliceMs))", lock_src)
+        self.assertNotIn("WaitOne([TimeSpan]::FromMilliseconds($remMs))", lock_src)
+        expired_src = lock_src.replace("$budgetMs = 600000", "$budgetMs = 0", 1)
+        self.assertNotEqual(expired_src, lock_src, "probe drift: $budgetMs = 600000 not found")
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "expired_budget.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + expired_src + "\n"
+                "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "\"HELD=$($l.held)\"\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+                capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, LOCK_DEST=str(Path(tmp) / "out" / "pkg")),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("HELD=False", proc.stdout, proc.stdout + proc.stderr)
