@@ -5116,7 +5116,7 @@ class ContactFramesAreHashListedTests(EvidenceFactory, ModuleMutationMixin, unit
             self.expect(result, "INVALID", "a path or a non-frame name", "CONTACT_FRAMES_UNLISTED")
 
     def test_mutation_without_the_unlisted_check_an_extra_png_is_accepted(self) -> None:
-        mutated = self.mutated_module([("if ($actual.PSIsContainer -or $isReparse -or -not $listed.Contains($actual.Name.ToLowerInvariant()) -or $listed[$actual.Name.ToLowerInvariant()].name -cne $actual.Name) {", "if ($false) {")])
+        mutated = self.mutated_module([("if ($isDirectory -or $isReparse -or -not $listed.Contains($actual.Name.ToLowerInvariant()) -or $listed[$actual.Name.ToLowerInvariant()].name -cne $actual.Name) {", "if ($false) {")])
         copy = self.edited("cf-mut")
         (copy / "contact-sheet" / "raw" / "extra.png").write_bytes(b"\x89PNG\r\n\x1a\nx")     # (INVALID / CONTACT_FRAME_UNLISTED in the test above)
         self.assertEqual(self.status_batch(self.repo, [(self.receipt, copy)], module=mutated)[0][:2], ("ADVISORY", False))
