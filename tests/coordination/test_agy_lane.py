@@ -1183,3 +1183,11 @@ def test_r27_sol_b1_b2_b3_invariants():
     assert "$WriteState['rowWritten'] = $false" in b3_block
     assert "$WriteState['writeUncertain'] = $true" in b3_block
 
+    # r28 (luna r81 A1): async AppendBounded marks WriteUncertain unless flushTask also RanToCompletion
+    r81_idx = src.find("if (writeTask != null && writeTask.Status == TaskStatus.RanToCompletion &&")
+    assert r81_idx != -1
+    r81_block = src[r81_idx:r81_idx + 420]
+    assert "flushTask != null && flushTask.Status == TaskStatus.RanToCompletion" in r81_block
+    assert "res.RowWritten = false;" in r81_block
+    assert "res.WriteUncertain = true;" in r81_block
+

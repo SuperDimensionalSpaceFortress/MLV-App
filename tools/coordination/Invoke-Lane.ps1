@@ -1533,9 +1533,11 @@ public static class MlvLedgerIo {
             } catch (Exception ex) {
                 res.Error = ex;
             } finally {
-                if (writeTask != null && writeTask.Status == TaskStatus.RanToCompletion) {
+                if (writeTask != null && writeTask.Status == TaskStatus.RanToCompletion &&
+                    flushTask != null && flushTask.Status == TaskStatus.RanToCompletion) {
                     res.RowWritten = true;
                 } else if (writeTask != null) {
+                    res.RowWritten = false;
                     res.WriteUncertain = true;
                 }
                 res.IoCompleted = openTask.IsCompleted &&
