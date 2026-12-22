@@ -1999,9 +1999,12 @@ function Text([int]$i){[Text.Encoding]::Unicode.GetString([Convert]::FromBase64S
 function Fail([string]$kind,$err){
   $baseErr = if ($err -is [System.Management.Automation.ErrorRecord]) { $err.Exception.GetBaseException() } elseif ($err -is [Exception]) { $err.GetBaseException() } else { $err }
   $detail = if ($baseErr -and $baseErr.Message) { $baseErr.Message } else { [string]$err }
+  $detail = ($detail -replace '[\r\n]+', ' ').Trim()
+  if ([string]::IsNullOrWhiteSpace($detail)) { $detail = 'unknown' }
   $msg="${kind}: $detail"
-  [Console]::Error.WriteLine("[mlv-agy-host:$(Text 5)] $msg")
-  try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$msg,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path,$true)}catch{}
+  $tagged="[mlv-agy-host:$(Text 5)] $msg"
+  [Console]::Error.WriteLine($tagged)
+  try{$path=Text 0; $tmp=$path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'; [IO.File]::WriteAllText($tmp,$tagged,[Text.UTF8Encoding]::new($false)); [IO.File]::Move($tmp,$path,$true)}catch{}
   exit 127
 }
 $p=[Diagnostics.ProcessStartInfo]::new(); $p.WorkingDirectory=Text 2; $p.FileName=Text 3
@@ -4170,13 +4173,34 @@ if ($null -ne $codexImageHost -and $exitCode -eq 127 -and (Test-Path -LiteralPat
 }
 if ($null -ne $agyHost -and $exitCode -eq 127) {
     $hostFailure = $null
-    $hasHostMarker = (Test-Path -LiteralPath $agyHost.FailurePath)
+    $hostMarkerNote = $null
+    $agyNonceProp = $agyHost.PSObject.Properties['Nonce']
+    $agyNonce = if ($null -ne $agyNonceProp -and -not [string]::IsNullOrWhiteSpace([string]$agyNonceProp.Value)) { [string]$agyNonceProp.Value } else { $null }
+    $agyHostPattern = if ($null -ne $agyNonce) { "\[mlv-agy-host:$([regex]::Escape($agyNonce))\] (agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)" } else { $null }
+    $hasHostMarker = $false
+    try {
+        $hasHostMarker = (Test-Path -LiteralPath $agyHost.FailurePath)
+    } catch {
+        $hostMarkerNote = "agy-host-failure-unreadable: $($_.Exception.Message)"
+    }
     if ($hasHostMarker) {
-        $hostFailure = try { [System.IO.File]::ReadAllText($agyHost.FailurePath).Trim() } catch { "agy-host-failure-unreadable: $($_.Exception.Message)" }
-        if ([string]::IsNullOrWhiteSpace($hostFailure)) {
-            $hostFailure = 'agy-host-failure-invalid: empty marker after host exit 127'
+        $rawMarker = $null
+        try {
+            $rawMarker = [System.IO.File]::ReadAllText($agyHost.FailurePath).Trim()
+        } catch {
+            $hostMarkerNote = "agy-host-failure-unreadable: $($_.Exception.Message)"
         }
-    } elseif ($agyHost.PSObject.Properties.Name -contains 'Nonce' -and $stderrText -match ("(?m)^\[mlv-agy-host:$([regex]::Escape($agyHost.Nonce))\] (agy-(?:timeout-before-start|start-failed|stdin-write-failed):[^\r\n]+)")) {
+        if ($null -eq $hostMarkerNote) {
+            if ([string]::IsNullOrWhiteSpace($rawMarker)) {
+                $hostMarkerNote = 'agy-host-failure-invalid: empty marker after host exit 127'
+            } elseif ($null -ne $agyHostPattern -and $rawMarker -match ("\A" + $agyHostPattern + "\z")) {
+                $hostFailure = $Matches[1]
+            } else {
+                $hostMarkerNote = 'agy-host-failure-unbound: marker missing current-run nonce or host kind'
+            }
+        }
+    }
+    if ($null -eq $hostFailure -and $null -ne $agyHostPattern -and $stderrText -match ("(?m)^" + $agyHostPattern)) {
         $hostFailure = $Matches[1]
     }
     if ($null -ne $hostFailure) {
@@ -4186,8 +4210,11 @@ if ($null -ne $agyHost -and $exitCode -eq 127) {
             $agyNoChildTimeout = $true
         } else {
             $failure = if ($failure) { "$hostFailure | $failure" } else { $hostFailure }
-            if ($hostFailure -notmatch '^(?:codex|agy)-stdin-write-failed:') { $exitCode = -999 }
+            if ($hostFailure -like 'agy-start-failed:*') { $exitCode = -999 }
         }
+    }
+    if ($null -ne $hostMarkerNote) {
+        $failure = if ($failure) { "$failure | $hostMarkerNote" } else { $hostMarkerNote }
     }
 }
 # The contained host runs the same bounded drain on the CHILD's pipes and leaves this marker when it had to give up on them.
@@ -4227,16 +4254,24 @@ if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not $stdoutTruncated) {
             $timedOut = $true; $exitCode = -1
         } else {
             $agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyParsed.Reason
-            $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyParsed.DuplicateKey -and -not $agyParsed.MalformedJson -and $agyParsed.OrderValid -and $agyParsed.InitSeen -and $agyParsed.ResultSeen -and
-                                  $null -ne $agyParsed.InitModel -and [string]::Equals($agyParsed.InitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
-                                  [string]::Equals($agyParsed.Status, 'SUCCESS', [System.StringComparison]::Ordinal) -and
-                                  -not $agyParsed.ReasonInvalid -and
-                                  -not ([string]::Equals($agyPreReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyPreReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)))
-            if ($agyPreCleanResult) { $agyRefusalAnswer = [string]$agyParsed.Response }
+            # PR1145 r39 (sol r38 #1): re-check deadline after reason normalization before refusal classification.
+            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                $timedOut = $true; $exitCode = -1
+            } else {
+                $agyPreCleanResult = ($exitCode -eq 0 -and -not $agyParsed.DuplicateKey -and -not $agyParsed.MalformedJson -and $agyParsed.OrderValid -and $agyParsed.InitSeen -and $agyParsed.ResultSeen -and
+                                      $null -ne $agyParsed.InitModel -and [string]::Equals($agyParsed.InitModel, $SelectedModel, [System.StringComparison]::Ordinal) -and
+                                      [string]::Equals($agyParsed.Status, 'SUCCESS', [System.StringComparison]::Ordinal) -and
+                                      -not $agyParsed.ReasonInvalid -and
+                                      -not ([string]::Equals($agyPreReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyPreReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)))
+                if ($agyPreCleanResult) { $agyRefusalAnswer = [string]$agyParsed.Response }
+            }
         }
     }
 }
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+    $timedOut = $true; $exitCode = -1
+}
 $providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
     $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
@@ -4343,8 +4378,20 @@ if ($cfg.engine -eq 'claude') {
     }
     if ($timedOut) { $providerRefusal = $null }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
-    $agyResponseBlank = (-not (Test-LaneAnswerHasSubstance -Answer $agyResponse))
-    $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
+    # PR1145 r39 (sol r38 #1): re-check deadline between substance scan, reason normalization, and final answer write.
+    $agyResponseBlank = $true
+    $agyReasonNorm = ''
+    if (-not $timedOut) {
+        $agyResponseBlank = (-not (Test-LaneAnswerHasSubstance -Answer $agyResponse))
+        if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+            $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+        } else {
+            $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
+            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+            }
+        }
+    }
     $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $stderrTruncated -and -not $captureFault -and -not $agyMalformedJson -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                         -not $agyReasonInvalid -and
@@ -4373,6 +4420,9 @@ if ($cfg.engine -eq 'claude') {
                 elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
             }
         }
+    }
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
     }
     Write-Utf8NoBom $lastPath $final
     $stdout = $final

@@ -1848,3 +1848,160 @@ def test_r38_sol_r37_stdin_write_resamples_deadline_after_send(tmp_path: Path):
     assert proc.returncode == 124, proc.stdout + proc.stderr
     rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
     assert rcpt["timedOut"] is True and rcpt["state"] != "complete" and rcpt["complete"] is False, rcpt
+
+
+def test_r39_sol_r38_refusal_and_response_stages_skip_after_deadline(tmp_path: Path):
+    """sol r38 #1: re-check deadline after reason normalization before refusal classification,
+    and between substance scan, reason normalization, and final answer write."""
+    # Case A: expiry during pre-refusal reason normalization skips Get-ProviderRefusal.
+    case_a = tmp_path / "case_a"
+    case_a.mkdir()
+    fake_a = _make_fake_agy(case_a, "gemini-helium-high", "SUCCESS", "OK")
+    run_a = case_a / "run"
+    board_a = case_a / "board"
+    board_a.mkdir()
+    inv_a = _prepare_invoke_lane(case_a, fake_a)
+    sentinel_a = case_a / "refusal_called.txt"
+    sentinel_a_ps = str(sentinel_a).replace("'", "''")
+    src_a = inv_a.read_text(encoding="utf-8")
+    norm_a = "$agyPreReasonNorm = Get-LaneBlankTrimmed -Text $agyParsed.Reason"
+    assert norm_a in src_a
+    src_a = src_a.replace(
+        norm_a,
+        "$deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long](0.02 * [System.Diagnostics.Stopwatch]::Frequency); "
+        + norm_a + "; Start-Sleep -Milliseconds 80",
+        1,
+    )
+    ref_call = "Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt"
+    assert ref_call in src_a
+    src_a = src_a.replace(
+        ref_call,
+        f"$([IO.File]::WriteAllText('{sentinel_a_ps}', 'called'); {ref_call})",
+        1,
+    )
+    inv_a.write_text(src_a, encoding="utf-8")
+    env_a = os.environ.copy()
+    env_a["MLV_BOARD_ROOT"] = str(board_a)
+    proc_a = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(inv_a),
+            "-Lane", "helium", "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_a),
+            "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+        ],
+        env=env_a, capture_output=True, text=True, timeout=30,
+    )
+    assert proc_a.returncode == 124, proc_a.stdout + proc_a.stderr
+    assert not sentinel_a.exists(), "Get-ProviderRefusal ran after deadline expired during reason normalization"
+    rcpt_a = json.loads((run_a / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt_a["timedOut"] is True and rcpt_a["complete"] is False, rcpt_a
+
+    # Case B: expiry during substance scan skips response-stage reason normalization.
+    case_b = tmp_path / "case_b"
+    case_b.mkdir()
+    fake_b = _make_fake_agy(case_b, "gemini-helium-high", "SUCCESS", "OK")
+    run_b = case_b / "run"
+    board_b = case_b / "board"
+    board_b.mkdir()
+    inv_b = _prepare_invoke_lane(case_b, fake_b)
+    sentinel_b = case_b / "reason_norm_called.txt"
+    sentinel_b_ps = str(sentinel_b).replace("'", "''")
+    src_b = inv_b.read_text(encoding="utf-8")
+    sub_b = "$agyResponseBlank = (-not (Test-LaneAnswerHasSubstance -Answer $agyResponse))"
+    assert sub_b in src_b
+    src_b = src_b.replace(
+        sub_b,
+        "$deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long](0.02 * [System.Diagnostics.Stopwatch]::Frequency); "
+        + sub_b + "; Start-Sleep -Milliseconds 80",
+        1,
+    )
+    norm_b = "$agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason"
+    assert norm_b in src_b
+    src_b = src_b.replace(
+        norm_b,
+        f"[IO.File]::WriteAllText('{sentinel_b_ps}', 'called'); {norm_b}",
+        1,
+    )
+    inv_b.write_text(src_b, encoding="utf-8")
+    env_b = os.environ.copy()
+    env_b["MLV_BOARD_ROOT"] = str(board_b)
+    proc_b = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(inv_b),
+            "-Lane", "helium", "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_b),
+            "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+        ],
+        env=env_b, capture_output=True, text=True, timeout=30,
+    )
+    assert proc_b.returncode == 124, proc_b.stdout + proc_b.stderr
+    assert not sentinel_b.exists(), "response-stage Get-LaneBlankTrimmed ran after substance-scan expiry"
+    rcpt_b = json.loads((run_b / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt_b["timedOut"] is True and rcpt_b["complete"] is False, rcpt_b
+
+
+def test_r39_sol_r38_marker_read_failure_and_unbound_marker_preserve_exit_127(tmp_path: Path):
+    """sol r38 #2: unreadable or unbound marker files must not turn observed child exit 127
+    into a no-child receipt (-999 / processEnded=false); only nonce-bound agy-start-failed does."""
+    def _exit127_fake(root: Path) -> Path:
+        script = root / "fake_agy_127.py"
+        script.write_text("import sys\nsys.stdin.read()\nsys.exit(127)\n", encoding="utf-8")
+        cmd = root / "fake_agy_127.cmd"
+        cmd.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8")
+        return cmd
+
+    def _run_case(name: str, hook_ps: str) -> tuple[subprocess.CompletedProcess[str], dict]:
+        d = tmp_path / name
+        d.mkdir()
+        run_d = d / "run"
+        board_d = d / "board"
+        board_d.mkdir()
+        inv = _prepare_invoke_lane(d, _exit127_fake(d))
+        src = inv.read_text(encoding="utf-8")
+        needle = "if ($null -ne $agyHost -and $exitCode -eq 127) {"
+        assert needle in src
+        inv.write_text(src.replace(needle, hook_ps + "\n" + needle, 1), encoding="utf-8")
+        env = os.environ.copy()
+        env["MLV_BOARD_ROOT"] = str(board_d)
+        proc = subprocess.run(
+            [
+                "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(inv),
+                "-Lane", "helium", "-Prompt", "Reply OK",
+                "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_d),
+                "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        rcpt = json.loads((run_d / "helium-001.receipt.json").read_text(encoding="utf-8"))
+        return proc, rcpt
+
+    # Case A: unbound marker text without current-run nonce.
+    proc_a, rcpt_a = _run_case(
+        "unbound",
+        "[IO.File]::WriteAllText($agyHost.FailurePath, 'agy-start-failed: fixture', [Text.UTF8Encoding]::new($false))",
+    )
+    assert proc_a.returncode == 127, proc_a.stdout + proc_a.stderr
+    assert rcpt_a["exitCode"] == 127 and rcpt_a["processEnded"] is True, rcpt_a
+    assert "agy-host-failure-unbound:" in str(rcpt_a.get("failure", "")), rcpt_a
+
+    # Case B: unreadable marker (exclusive sharing violation lock held during read).
+    proc_b, rcpt_b = _run_case(
+        "unreadable",
+        "[IO.File]::WriteAllText($agyHost.FailurePath, 'agy-start-failed: locked', [Text.UTF8Encoding]::new($false)); "
+        "$markerLock = [IO.File]::Open($agyHost.FailurePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)",
+    )
+    assert proc_b.returncode == 127, proc_b.stdout + proc_b.stderr
+    assert rcpt_b["exitCode"] == 127 and rcpt_b["processEnded"] is True, rcpt_b
+    assert "agy-host-failure-unreadable:" in str(rcpt_b.get("failure", "")), rcpt_b
+
+    # Case C: nonce-bound agy-start-failed marker still maps to -999 / processEnded=false.
+    proc_c, rcpt_c = _run_case(
+        "bound_start_failed",
+        "[IO.File]::WriteAllText($agyHost.FailurePath, \"[mlv-agy-host:$($agyHost.Nonce)] agy-start-failed: real host error\", [Text.UTF8Encoding]::new($false))",
+    )
+    assert proc_c.returncode != 0
+    assert rcpt_c["exitCode"] == -999 and rcpt_c["processEnded"] is False, rcpt_c
+    assert "agy-start-failed: real host error" in str(rcpt_c.get("failure", "")), rcpt_c
