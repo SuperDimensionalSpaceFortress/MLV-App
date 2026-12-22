@@ -1068,13 +1068,17 @@ $manifest = @{ deploy = $deploy }
 
     @unittest.skipUnless(os.name == "nt", "Windows lock helper")
     def test_r150_sol_package_lock_bounds_compile_and_slices_mutex_wait(self):
-        """sol r149 B-01/DC-02/TB-01: Enter-BuildPackageLock must check $deadlineTicks before compiling
-        the helper in a killable child pwsh (bounded by the same deadline), and must slice mutex.WaitOne
-        instead of passing one stale remaining-ms sample."""
+        """sol r149 B-01/DC-02/TB-01 + luna r150 A1: Enter-BuildPackageLock must check $deadlineTicks
+        before compiling the helper in a detached runspace whose killable child pwsh is waited in
+        <=200ms slices (no synchronous Process.Start or post-deadline WaitForExit(1000) on the caller),
+        and must slice mutex.WaitOne instead of passing one stale remaining-ms sample."""
         build = (ROOT / "tools/build-release.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
         lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
         self.assertIn("if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks)", lock_src)
+        self.assertIn("$compilePs.BeginInvoke()", lock_src)
+        self.assertIn("$ar.AsyncWaitHandle.WaitOne([Math]::Min(200, $remMs))", lock_src)
         self.assertIn("$proc.Kill($true)", lock_src)
+        self.assertNotIn("WaitForExit(1000)", lock_src)
         self.assertIn("$sliceMs = [Math]::Min(200, $remMs)", lock_src)
         self.assertIn("if ($mutex.WaitOne($sliceMs))", lock_src)
         self.assertNotIn("WaitOne([TimeSpan]::FromMilliseconds($remMs))", lock_src)
@@ -1096,3 +1100,25 @@ $manifest = @{ deploy = $deploy }
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("HELD=False", proc.stdout, proc.stdout + proc.stderr)
+            # Short budget during cold compile must time out cleanly within a tight bound.
+            short_src = lock_src.replace("$budgetMs = 600000", "$budgetMs = 150", 1)
+            short_script = Path(tmp) / "short_budget.ps1"
+            short_script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + short_src + "\n"
+                "$sw = [System.Diagnostics.Stopwatch]::StartNew()\n"
+                "$l = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "$sw.Stop()\n"
+                "\"HELD=$($l.held) MS=$($sw.ElapsedMilliseconds)\"\n",
+                encoding="utf-8",
+            )
+            t0 = time.monotonic()
+            proc2 = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(short_script)],
+                capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, LOCK_DEST=str(Path(tmp) / "out2" / "pkg")),
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            self.assertIn("HELD=False", proc2.stdout, proc2.stdout + proc2.stderr)
+            self.assertLess(elapsed, 15.0, f"short-budget compile waited too long: {elapsed:.2f}s {proc2.stdout}")
