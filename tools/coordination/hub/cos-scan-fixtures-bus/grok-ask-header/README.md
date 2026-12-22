@@ -45,6 +45,11 @@ The scanner is a detector: a Grok header ask is one more UNANSWERED / ANSWERED r
 | 9137 | comment | adversary 0799ec51:A1: a non-breaking hyphen makes a compound word | NOASK |
 | 9138 | bus | adversary 0799ec51:A3: `10:00Zebra` is no UTC stamp | ANSWERED ask_src=header |
 | 9139 | comment | adversary 0799ec51:A5: `<br-widget>` is no line break | NOASK |
+| 9140 | comment | adversary 465a382d:A1: the words are only an image's alt text | NOASK |
+| 9141 | bus | adversary 465a382d:A1: the stamp is only in an image's alt text | ANSWERED ask_src=header |
+| 9142 | comment | adversary 465a382d:A2: a letter beyond U+FFFF makes a longer word | NOASK |
+| 9143 | bus | adversary 465a382d:A2: the same letter after the time: no UTC stamp | ANSWERED ask_src=header |
+| 9144 | bus | adversary 465a382d:A3: an unusable first stamp does not hide the second | UNANSWERED ask_src=section |
 
 Headings are read by one CommonMark parse per document (Markdig, shipped with PowerShell 7), inside `HasAskText` (which
 `Post-CosReply.ps1` loads alone): only a top-level ATX `##` / `###` heading whose rendered text is "Grok CoS ask(s)"

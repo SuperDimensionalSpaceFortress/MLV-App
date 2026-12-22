@@ -331,7 +331,8 @@ def spell_heading(rng, phrase):
 
 
 GROK_ASK_PHRASES = ('Grok CoS ask', 'Grok CoS asks', 'grok cos ask')
-OTHER_PHRASES = ('Grok CoS asked', 'Grok CoS ask-response', 'Grok CoS ask\u2011response', '[Grok CoS ask] examples', 'Grok CoSask', 'The Grok CoS ask', 'Notes', 'Review')
+OTHER_PHRASES = ('Grok CoS asked', 'Grok CoS ask-response', 'Grok CoS ask\u2011response', '[Grok CoS ask] examples', 'Grok CoS ask\U00010400',
+                 'Grok CoSask', 'The Grok CoS ask', 'Notes', 'Review')
 
 
 def generated_document(rng):
@@ -349,7 +350,8 @@ def generated_document(rng):
             (['> ## Grok CoS ask (2026-12-30T10:00Z)'], False),
             (['ACK required for G1.'], True),
             (['Answer ACK or DISTINGUISH.'], not explicit)))
-        lines += [' ' * rng.randint(0, 3) + '#' * level + ' ' + spell_heading(rng, phrase) + (f' ({stamp}Z)' if stamp else ''), ''] + body + ['']
+        lines += [' ' * rng.randint(0, 3) + '#' * level + ' ' + spell_heading(rng, phrase) + (f' ({stamp}Z)' if stamp else '')
+                  + (' ![Grok CoS ask 2026-12-30T10:00Z](https://example.invalid/x.png)' if rng.random() < 0.2 else ''), ''] + body + ['']
         sections.append((level, stamp, (is_grok and level in (2, 3)) or text_ask))
     lines += ['[g]: https://example.invalid', '']
     stamps = []
@@ -571,6 +573,61 @@ class TestGrokAskHeader(ScanCase):
     def test_k43_a_tag_that_only_starts_like_br_is_no_space(self):
         self.assert_one(9139, r'^NOASK pr=9139 verdict=merge-when-ci-green$')
 
+    # r2c: adversary A1-A4 on 465a382d (adversary-465a382d.json); A4 is k49
+    def test_k44_image_alt_text_is_no_ask(self):
+        self.assert_one(9140, r'^NOASK pr=9140 verdict=merge-when-ci-green$')
+
+    def test_k45_image_alt_text_never_dates_an_ask(self):
+        self.assert_one(9141, r'^ANSWERED pr=9141 by=914101 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k46_a_letter_beyond_the_bmp_makes_a_longer_word(self):
+        self.assert_one(9142, r'^NOASK pr=9142 verdict=merge-when-ci-green$')
+
+    def test_k47_a_letter_beyond_the_bmp_after_the_time_is_no_stamp(self):
+        self.assert_one(9143, r'^ANSWERED pr=9143 by=914301 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k48_an_unusable_first_stamp_does_not_hide_the_second(self):
+        self.assert_one(9144, r'^UNANSWERED pr=9144 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
+    def test_k49_a_refused_document_counts_by_its_time_never_by_its_order(self):
+        # a refused owner comment / review matters only when it is newer than the newest known ask; every arrival order gives the same row
+        def row(cid, hour, body, created=None):
+            at = f'2026-12-18T{hour}:00:00Z'
+            return {'id': cid, 'user': {'login': 'layibabalola'}, 'created_at': created or at, 'updated_at': at, 'body': body}
+
+        refused = '>' * 400 + ' x\n\n## Grok CoS ask\n'
+        ask = '## Grok CoS ask\n'
+        old, mid, new = row(1, 16, refused), row(2, 17, ask), row(3, 18, refused)
+        # a comment edited late: created before the ask, refused text newer than it (and the reverse), so creation order differs from edit order
+        late_ask = row(4, 17, ask, created='2026-12-18T15:10:00Z')
+        known = r'^UNANSWERED pr=\d+ .* ask_utc=2026-12-18T17:00:00Z .* ask_src=(review|comment)$'
+        unknown = r'^UNKNOWN pr=\d+ reason=markdown-unparsable header_pr=\d+$'
+        cases = [([old, mid], known), ([mid, old], known), ([mid, new], unknown), ([new, mid], unknown), ([old, late_ask], known), ([old], unknown)]
+        d = self.tmp / 'order'
+        d.mkdir()
+        want = {}
+        # an owner reply newer than the refused document answers it, whether or not it was an ask; an older reply does not
+        ack17, ack19 = row(5, 17, 'ACK: fixed\n'), row(6, 19, 'ACK: fixed\n')
+        answered = r'^ANSWERED pr=\d+ by=6 2026-12-18T19:00:00Z .* ask_src=comment$'
+        for pr, rows, pattern in ((301, [old, ack19], r'^NOASK pr=301 '), (302, [mid, new, ack19], answered), (303, [new, ack17], unknown)):
+            (d / f'pr-{pr}.md').write_text(GREEN_FIXTURE.format(pr=pr), encoding='utf-8', newline='\n')
+            (d / f'{pr}.comments.json').write_text(json.dumps(rows), encoding='utf-8')
+            (d / f'{pr}.state.txt').write_text('OPEN', encoding='utf-8')
+            want[pr] = pattern
+        for k, (rows, pattern) in enumerate(cases):
+            for pr, reviews, comments in ((100 + k, rows, []), (200 + k, [], rows)):
+                (d / f'pr-{pr}.md').write_text(GREEN_FIXTURE.format(pr=pr), encoding='utf-8', newline='\n')
+                (d / f'{pr}.reviews.json').write_text(json.dumps(reviews), encoding='utf-8')
+                (d / f'{pr}.comments.json').write_text(json.dumps(comments), encoding='utf-8')
+                (d / f'{pr}.state.txt').write_text('OPEN', encoding='utf-8')
+                want[pr] = pattern
+        _, out, err = self.scan(*self.explicit_args(d))
+        for pr, pattern in want.items():
+            with self.subTest(pr=pr):
+                got = [ln for ln in out.splitlines() if re.match(rf'^[A-Z]+ pr={pr}(?!\d)', ln)]
+                self.assertEqual(len(got), 1, out[-3000:] + err)
+                self.assertRegex(got[0], pattern)
+
     def test_k36_reading_edges(self):
         stamp = '2026-12-19T10:00:00Z'
         rows = [
@@ -581,6 +638,11 @@ class TestGrokAskHeader(ScanCase):
             ('escaped bracket', '## \\[Grok CoS ask] (2026-12-19T10:00Z)\n', False, []),
             ('undefined reference', '## [Grok CoS ask][nope] (2026-12-19T10:00Z)\n', False, []),
             ('many open brackets', '## ' + '[' * 100 + 'Grok CoS ask (2026-12-19T10:00Z)\n', False, []),
+            ('adjacent emoji', '## Grok CoS ask\U0001F6A8 (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('soft hyphen inside a longer word', '## Grok CoS ask&shy;response (2026-12-19T10:00Z)\n', False, []),
+            ('zero-width space inside a word', '## Gr&#8203;ok CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('image before the words', '## ![logo](https://example.invalid/x.png) Grok CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('no date, then a stamp', '## Grok CoS ask (2026-13-45T10:00Z, 2026-12-19T10:00Z)\n', True, [stamp]),
             ('em dash', '## Grok CoS ask\u2014G7 (2026-12-19T10:00Z)\n', True, [stamp]),
         ]
         got = self.read_documents([(t, False) for _, t, _, _ in rows])
@@ -612,7 +674,7 @@ class TestGrokAskHeader(ScanCase):
                 self.assertRegex(ln, want)
         self.assertEqual(code, 20, out + err)
 
-    def test_k39_each_document_is_parsed_once(self):
+    def test_k39_the_bus_file_headings_are_read_once(self):
         # one parser call in the script, and every question about the bus file after the first is asked with the headings already read
         code_lines = [ln for ln in self.script.read_text(encoding='utf-8').splitlines() if not ln.lstrip().startswith('#')]
         self.assertEqual(sum('[Markdig.Markdown]::Parse(' in ln for ln in code_lines), 1)
