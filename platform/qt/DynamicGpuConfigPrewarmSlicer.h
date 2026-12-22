@@ -81,6 +81,19 @@ struct PassStats
     double totalMs = 0.0;
     double maxSliceMs = 0.0;
     bool done = false;         // true: completed; false: abandoned
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A3): the worker_ms and held figures of this record's line,
+    // captured at its first append and kept for every retry, so a retried append logs the same figures.
+    bool figuresCaptured = false;
+    double workerMs = 0.0;
+    int held = 0;
+
+    void captureFigures( double workerMsNow, int heldNow )
+    {
+        if( figuresCaptured ) return;
+        figuresCaptured = true;
+        workerMs = workerMsNow;
+        held = heldNow;
+    }
 };
 
 // The passes one call ends (Slicer::stepFrom, reset, deferStart), in order. A call ends at most an abandoned pass or an ended
@@ -191,6 +204,8 @@ struct DeferredRecords
 // through add(): nothing allocates), and the batch goes back to pending for the next flush. After kMaxFlushAttempts failed
 // flushes in a row the batch is dropped and counted in droppedRecords, so memory stays bounded while the sink stays down; a flush
 // that writes everything resets the attempt count. Passes are counted one each, folded ones included.
+// r8 (adversary pass on 2e2afb24, A3): writeRecord may take its record by non-const reference; what it captures there
+// (PassStats::captureFigures) stays with the record across a failed append.
 struct FlushResult
 {
     size_t written = 0; // passes the sink took in this flush
@@ -693,7 +708,8 @@ public:
     // worker holds the mutex the job is STAGED in a list only GUI-thread calls touch (under m_stagedMutex, which the worker never
     // takes); the next GUI call that gets the mutex (a submit or a drain) publishes the staged jobs in order, under the same
     // dedupe rules, before its own work. A staged job counts as outstanding. Returns true when the job was newly queued or
-    // staged (a staged job is deduped against the staged list only; its publish dedupes it against the rest).
+    // staged. r8 (adversary pass on 2e2afb24, A4): a staged duplicate of a build the worker already has (m_accepted) is staged,
+    // so its publish applies the render rank, but the answer is false: it is not a new build.
     // r7 (adversary pass on 96220c89, A1): the job's list node is made here, BEFORE either lock, and from then on it only moves
     // by splice (staged, queued, pruned or dropped), so no later publish or prune of it allocates (a playing drain allocates
     // nothing). A node refused here stays in the local list, freed after the unlock (declared before the locks); its snapshot
@@ -706,6 +722,10 @@ public:
         node.back().source = source;
         node.back().front = front;
         std::lock_guard<std::mutex> staged( m_stagedMutex );
+        // r8 (A4): room in m_accepted for this job, every staged one and a build in flight a lifecycle cancel forgot, made here,
+        // before m_mutex, so a drain (its publish, its relist) never allocates.
+        const size_t needed = m_accepted.size() + m_staged.size() + 2;
+        if( m_accepted.capacity() < needed ) m_accepted.reserve( needed * 2 );
         std::unique_lock<std::mutex> lock( m_mutex, std::defer_lock );
         if( mode == LockMode::Try )
         {
@@ -825,15 +845,18 @@ public:
                 if( !prepared )
                 {
                     publishStagedLocked();
+                    bool pruned = false;
                     for( auto it = m_queue.begin(); it != m_queue.end(); )
                     {
                         const auto next = std::next( it );
                         if( it->job.baseGen != baseGen || it->job.epoch != epoch )
                         {
                             m_droppedQueued.splice( m_droppedQueued.end(), m_queue, it ); // O(1), no allocation, no free
+                            pruned = true;
                         }
                         it = next;
                     }
+                    if( pruned ) relistAcceptedLocked();
                     prepared = true;
                 }
                 if( !m_cancelledDone.empty() ) // r5 (pass on 1cd33c83, A2): the free of a cancelled result is an admitted unit
@@ -860,6 +883,7 @@ public:
                     if( m_done.empty() ) break;
                     if( !admit() ) break;
                     taken.splice( taken.end(), m_done, m_done.begin() );
+                    forgetAcceptedLocked( taken.back().job ); // r8 (A4): one short scan, no allocation, no free
                 }
             }
             if( freeUnit ) continue; // freed now, after the unlock
@@ -915,6 +939,45 @@ public:
         droppedDone.splice( droppedDone.end(), m_cancelledDone );
         droppedSources.swap( m_droppedQueued ); // r6: the dropped snapshots go too, freed after the unlock
         lock.unlock();
+    }
+
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A2): Stop and pause. Drops every job the worker has not
+    // started; the build in flight and the finished results stay, so the next drain installs them and nobody builds them again
+    // (cancel dropped a result that finished after the paused drain, and the re-walk built it a second time). Never waits for a
+    // build. Returns how many of the dropped jobs were of (baseGen, epoch): those tuples now have no builder.
+    size_t cancelQueued( uint64_t baseGen, uint64_t epoch )
+    {
+        QueuedList dropped; // declared before the locks: the snapshots are freed after the unlock
+        std::lock_guard<std::mutex> staged( m_stagedMutex );
+        std::lock_guard<std::mutex> lock( m_mutex );
+        applyPendingCancelLocked();
+        dropped.splice( dropped.end(), m_staged );
+        dropped.splice( dropped.end(), m_queue );
+        relistAcceptedLocked();
+        size_t n = 0;
+        for( const Queued &q : dropped )
+        {
+            if( q.job.baseGen == baseGen && q.job.epoch == epoch ) ++n;
+        }
+        return n;
+    }
+
+    // r8 (A2): whether the worker already has this very build in flight or finished. A not-playing walk then leaves the tuple to it
+    // (the pass waits for its install, InstallWait) instead of building it a second time; never waits for the build. The result
+    // takes the walk stamp of this walk, as a build made here would, unless a render lookup claimed it.
+    bool leaveToWorker( const BuildJob &job )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        if( m_cancelPending.load( std::memory_order_acquire ) || m_stopped ) return false;
+        BuildJob *held = nullptr;
+        if( m_inFlight && sameBuild( m_current, job ) ) held = &m_current;
+        for( Done &d : m_done )
+        {
+            if( sameBuild( d.job, job ) ) held = &d.job;
+        }
+        if( !held ) return false;
+        if( held->walkStamp != 0 ) held->walkStamp = job.walkStamp;
+        return true;
     }
 
     // cancel, then wait until no job is in flight (adversary pass on a86c7e0b, A1): a snapshot, and every clone the worker makes
@@ -1021,13 +1084,47 @@ private:
             if( front && it != m_queue.begin() ) m_queue.splice( m_queue.begin(), m_queue, it ); // r6: a list, O(1)
             return false;
         }
+        m_accepted.push_back( job ); // r8 (A4): submit made the room, so a drain's publish allocates nothing here
         m_queue.splice( front ? m_queue.begin() : m_queue.end(), from, node );
         m_cv.notify_one();
         return true;
     }
 
+    // r8 (adversary pass on 2e2afb24, A4). m_accepted lists the builds the worker has (queued, in flight or finished) as the last
+    // GUI-thread call under both mutexes left them. Only GUI-thread calls add one (queueNodeLocked) or take one away (drain, the
+    // cancels), the worker only moves them along, so a submit that finds m_mutex busy still answers exactly.
+    // Exception: a lifecycle cancel (dropStaged) forgets the build in flight too; its epoch moved, so no later job matches it.
+    bool acceptedLocked( const BuildJob &job ) const
+    {
+        for( const BuildJob &a : m_accepted )
+        {
+            if( sameBuild( a, job ) ) return true;
+        }
+        return false;
+    }
+    void forgetAcceptedLocked( const BuildJob &job )
+    {
+        for( BuildJob &a : m_accepted )
+        {
+            if( !sameBuild( a, job ) ) continue;
+            a = m_accepted.back();
+            m_accepted.pop_back();
+            return;
+        }
+    }
+    // Under both mutexes: m_accepted again from the lists themselves, after a bulk drop (one pass; submit keeps room for all of
+    // them, so it neither allocates nor frees).
+    void relistAcceptedLocked( void )
+    {
+        m_accepted.clear();
+        if( m_inFlight ) m_accepted.push_back( m_current );
+        for( const Queued &q : m_queue ) m_accepted.push_back( q.job );
+        for( const Done &d : m_done ) m_accepted.push_back( d.job );
+    }
+
     // Under m_stagedMutex. Stages the one node of `node` unless the same build is staged already (a render miss makes it a
-    // render build and moves it first). Returns true when newly staged; a refused node stays in `node`.
+    // render build and moves it first). A refused node stays in `node`. Returns true when it is a new build: newly staged and not
+    // one the worker already has (r8, adversary pass on 2e2afb24, A4: the staged list alone counted a duplicate as built).
     // r7 (adversary pass on 96220c89, A1): the node was made by submit before its locks and is SPLICED in, so staging, the
     // drain's prune and the publish move nodes and never allocate. A2: a renewed render miss moves its staged job first even
     // when it is a front job already (the front flag alone left A, B, A published as B, A).
@@ -1045,8 +1142,9 @@ private:
             }
             return false;
         }
+        const bool isNew = !acceptedLocked( q.job );
         m_staged.splice( q.front ? m_staged.begin() : m_staged.end(), node, node.begin() );
-        return true;
+        return isNew;
     }
     // Under m_stagedMutex and m_mutex: the staged jobs join the queue under submit's rules, the back ones in staging order, then
     // the front ones (a prefix of m_staged: a front node always goes first) from the last to the first, so that the queue's
@@ -1085,6 +1183,7 @@ private:
         std::lock_guard<std::mutex> staged( m_stagedMutex );
         dropped.swap( m_staged );
         droppedSources.swap( m_droppedStaged );
+        m_accepted.clear(); // r8 (A4): the caller drops the queued and finished builds next
     }
 
     size_t outstandingLocked( uint64_t baseGen, uint64_t epoch ) const
@@ -1134,6 +1233,7 @@ private:
     mutable std::mutex m_stagedMutex;
     QueuedList m_staged; // r7: a list (nodes made by submit before its locks), so staging, prune and publish only splice
     QueuedList m_droppedStaged; // r6: staged jobs drain pruned; drain frees one per admitted unit
+    std::vector<BuildJob> m_accepted; // r8 (A4): the builds the worker has, for a submit that finds m_mutex busy (acceptedLocked)
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     std::condition_variable m_idle; // notified when the job in flight finishes (cancelAndWaitIdle)
@@ -1188,6 +1288,10 @@ Entry *installEntry( std::vector<Entry> &cache, size_t capacity, Entry &&entry, 
 // A pass that completed while some of its builds were still on the worker records its prewarmed digest only once every one of
 // them is installed (or refused by the install rules): begin() at the completion, settle() after each drain. A move of the base
 // generation or the cache epoch ends the wait without a digest (those builds are dropped; the next pass walks again).
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A1): a build that ended with no entry (its clone failed) is
+// remembered by lose() until the next pass is keyed (drop()), whether the walk is still running or already waiting. A pass with
+// a lost build never records its digest: waiting() is false, so the next start-capable call walks again, and active() stays
+// true with its digest, so Stop still knows which pass to re-walk.
 class InstallWait
 {
 public:
@@ -1198,7 +1302,14 @@ public:
         m_baseGen = baseGen;
         m_epoch = epoch;
     }
-    bool waiting( uint64_t digest ) const { return m_active && m_digest == digest; }
+    void lose( uint64_t baseGen, uint64_t epoch )
+    {
+        m_lost = true;
+        m_lostBaseGen = baseGen;
+        m_lostEpoch = epoch;
+    }
+    bool lost( uint64_t baseGen, uint64_t epoch ) const { return m_lost && m_lostBaseGen == baseGen && m_lostEpoch == epoch; }
+    bool waiting( uint64_t digest ) const { return m_active && m_digest == digest && !lost( m_baseGen, m_epoch ); }
     // True once: the builds of the pass are all installed; the caller records digest() now.
     bool settle( size_t outstanding, uint64_t baseGen, uint64_t epoch )
     {
@@ -1208,11 +1319,15 @@ public:
             m_active = false;
             return false;
         }
-        if( outstanding != 0 ) return false;
+        if( outstanding != 0 || lost( baseGen, epoch ) ) return false;
         m_active = false;
         return true;
     }
-    void drop( void ) { m_active = false; }
+    void drop( void )
+    {
+        m_active = false;
+        m_lost = false;
+    }
     bool active( void ) const { return m_active; }
     uint64_t digest( void ) const { return m_digest; }
 
@@ -1221,6 +1336,9 @@ private:
     uint64_t m_digest = 0;
     uint64_t m_baseGen = 0;
     uint64_t m_epoch = 0;
+    bool m_lost = false;
+    uint64_t m_lostBaseGen = 0;
+    uint64_t m_lostEpoch = 0;
 };
 
 } // namespace dynamic_prewarm
