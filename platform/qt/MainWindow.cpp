@@ -3676,11 +3676,15 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     if( m_frameChanged )
     {
         m_countTimeDown = 3; //3 secs
-        // CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the recon-side count (the playback count unless the recon knob is set).
-        const int cores = ui->actionPlay->isChecked()
-            ? mlvappPlaybackReconWorkerThreadCount()
-            : mlvappEffectiveWorkerThreadCount();
-        setMlvCpuCores( m_pMlvObject, cores );
+        // Avoid racing async SingleFrameExportDialog reads of video->cpu_cores while an export holds the clip.
+        if( !m_exportInProgress )
+        {
+            // CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the recon-side count (the playback count unless the recon knob is set).
+            const int cores = ui->actionPlay->isChecked()
+                ? mlvappPlaybackReconWorkerThreadCount()
+                : mlvappEffectiveWorkerThreadCount();
+            setMlvCpuCores( m_pMlvObject, cores );
+        }
     }
 
     //Trigger Drawing
@@ -3855,7 +3859,8 @@ void MainWindow::timerEvent(QTimerEvent *t)
         }
 
         // The analysis worker reads the clip's core count: it changes after the analysis lands.
-        if( m_fileLoaded && !m_lookAssistPump.sessionOpen() )
+        // Skip while m_exportInProgress so async single-frame export never races writes to video->cpu_cores.
+        if( m_fileLoaded && !m_lookAssistPump.sessionOpen() && !m_exportInProgress )
         {
             //get all cores again
             if( m_countTimeDown == 0 )

@@ -11,12 +11,13 @@
 #include <QMetaObject>
 #include <QObject>
 #include <QString>
-#include <QThread>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 struct SingleFrameExportResult
@@ -52,46 +53,69 @@ public:
         if (m_running || !work) {
             return false;
         }
-        SharedWorker &worker = sharedWorker();
-        auto job = std::make_shared<JobState>();
-        m_activeJob = job;
-        m_running = true;
-        if (!worker.enqueue([this, work = std::move(work), job]() mutable {
-                SingleFrameExportResult res = work();
-                {
-                    std::lock_guard<std::mutex> lock(job->mutex);
-                    job->result = std::move(res);
-                }
-                // Post completion BEFORE setting job->done: ~SingleFrameExportRunner()
-                // blocks in wait() until job->done is true, so `this` stays alive for
-                // invokeMethod; if destroyed right after wait() returns, ~QObject()
-                // drops any unconsumed queued event cleanly.
-                QMetaObject::invokeMethod(
-                    this,
-                    [this, job]() {
-                        if (m_activeJob == job) {
-                            m_activeJob.reset();
-                            m_running = false;
-                        }
-                        SingleFrameExportResult out;
-                        {
-                            std::lock_guard<std::mutex> lock(job->mutex);
-                            out = job->result;
-                        }
-                        emit finished(out);
-                    },
-                    Qt::QueuedConnection);
-                {
-                    std::lock_guard<std::mutex> lock(job->mutex);
-                    job->done = true;
-                }
-                job->cv.notify_all();
-            })) {
+        try {
+            SharedWorker &worker = sharedWorker();
+            auto job = std::make_shared<JobState>();
+            m_activeJob = job;
+            m_running = true;
+            if (!worker.enqueue([this, work = std::move(work), job]() mutable {
+                    SingleFrameExportResult res;
+                    try {
+                        res = work();
+                    } catch (const std::exception &e) {
+                        res.ok = false;
+                        res.isWarning = false;
+                        res.title = QCoreApplication::translate("SingleFrameExportRunner", "MLV App - Export error");
+                        res.message = QCoreApplication::translate("SingleFrameExportRunner", "Export failed: %1")
+                                          .arg(QString::fromLocal8Bit(e.what()));
+                    } catch (...) {
+                        res.ok = false;
+                        res.isWarning = false;
+                        res.title = QCoreApplication::translate("SingleFrameExportRunner", "MLV App - Export error");
+                        res.message = QCoreApplication::translate("SingleFrameExportRunner", "Export failed due to an unexpected error.");
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(job->mutex);
+                        job->result = std::move(res);
+                    }
+                    // Post completion BEFORE setting job->done: ~SingleFrameExportRunner()
+                    // blocks in wait() until job->done is true, so `this` stays alive for
+                    // invokeMethod; if destroyed right after wait() returns, ~QObject()
+                    // drops any unconsumed queued event cleanly.
+                    try {
+                        QMetaObject::invokeMethod(
+                            this,
+                            [this, job]() {
+                                if (m_activeJob == job) {
+                                    m_activeJob.reset();
+                                    m_running = false;
+                                }
+                                SingleFrameExportResult out;
+                                {
+                                    std::lock_guard<std::mutex> lock(job->mutex);
+                                    out = job->result;
+                                }
+                                emit finished(out);
+                            },
+                            Qt::QueuedConnection);
+                    } catch (...) {
+                    }
+                    {
+                        std::lock_guard<std::mutex> lock(job->mutex);
+                        job->done = true;
+                    }
+                    job->cv.notify_all();
+                })) {
+                m_activeJob.reset();
+                m_running = false;
+                return false;
+            }
+            return true;
+        } catch (...) {
             m_activeJob.reset();
             m_running = false;
             return false;
         }
-        return true;
     }
 
     void wait()
@@ -116,15 +140,17 @@ private:
         SingleFrameExportResult result;
     };
 
-    // Single persistent worker QThread shared across all SingleFrameExportRunner
+    // Single persistent worker std::thread shared across all SingleFrameExportRunner
     // instances so per-thread decoder TLS scratch buffers (e.g. direct8 buffers in
     // src/mlv/video_mlv.c) are reused across exports rather than stranded per dialog.
+    // Using std::thread avoids Qt's Windows CREATE_SUSPENDED + unchecked ResumeThread path:
+    // either the OS spawns a runnable thread or construction throws cleanly.
     struct SharedWorker
     {
         std::mutex mutex;
         std::condition_variable cv;
         std::deque<std::function<void()>> queue;
-        QThread *thread = nullptr;
+        std::thread thread;
         QMetaObject::Connection quitConn;
         bool stopping = false;
         bool destroyed = false;
@@ -146,27 +172,32 @@ private:
             if (destroyed || stopping) {
                 return false;
             }
-            if (!thread) {
-                QThread *created = QThread::create([this]() { runLoop(); });
-                created->start();
-                if (!created->isRunning()) {
-                    delete created;
-                    return false;
-                }
-                thread = created;
-                if (QCoreApplication *app = QCoreApplication::instance()) {
-                    if (!postRoutineRegistered) {
-                        qAddPostRoutine(&SharedWorker::onPostRoutine);
-                        postRoutineRegistered = true;
+            try {
+                if (!thread.joinable()) {
+                    if (QCoreApplication *app = QCoreApplication::instance()) {
+                        if (!postRoutineRegistered) {
+                            qAddPostRoutine(&SharedWorker::onPostRoutine);
+                            postRoutineRegistered = true;
+                        }
+                        if (!quitConn) {
+                            quitConn = QObject::connect(app, &QCoreApplication::aboutToQuit, [this]() {
+                                stop(false, false);
+                            });
+                        }
                     }
-                    if (!quitConn) {
-                        quitConn = QObject::connect(app, &QCoreApplication::aboutToQuit, [this]() {
-                            stop(false, false);
-                        });
+                    queue.push_back(std::move(task));
+                    try {
+                        thread = std::thread([this]() { runLoop(); });
+                    } catch (...) {
+                        queue.pop_back();
+                        return false;
                     }
+                } else {
+                    queue.push_back(std::move(task));
                 }
+            } catch (...) {
+                return false;
             }
-            queue.push_back(std::move(task));
             cv.notify_one();
             return true;
         }
@@ -195,7 +226,7 @@ private:
 
         void stop(bool permanent, bool fromPostRoutine)
         {
-            QThread *toJoin = nullptr;
+            std::thread toJoin;
             QMetaObject::Connection connToDisconnect;
             bool unregisterPostRoutine = false;
             {
@@ -215,8 +246,9 @@ private:
                 stopping = true;
                 connToDisconnect = quitConn;
                 quitConn = QMetaObject::Connection();
-                toJoin = thread;
-                thread = nullptr;
+                if (thread.joinable()) {
+                    toJoin = std::move(thread);
+                }
                 cv.notify_all();
             }
             if (unregisterPostRoutine) {
@@ -225,9 +257,8 @@ private:
             if (connToDisconnect) {
                 QObject::disconnect(connToDisconnect);
             }
-            if (toJoin) {
-                toJoin->wait();
-                delete toJoin;
+            if (toJoin.joinable()) {
+                toJoin.join();
             }
             std::lock_guard<std::mutex> lock(mutex);
             if (!permanent && fromPostRoutine) {

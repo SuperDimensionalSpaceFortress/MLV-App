@@ -21,6 +21,7 @@
 #include <QLockFile>
 #include <QStandardPaths>
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include "avir/avirthreadpool.h"
 #include "batch/BatchRunner.h"
@@ -172,39 +173,35 @@ void SingleFrameExportDialog::exportViaQt()
             * (size_t)getMlvWidth(pMlvObject)
             * (size_t)getMlvHeight(pMlvObject)
             * sizeof(uint8_t);
-        uint8_t *pRawImage = (uint8_t*)malloc(rawImageBytes);
+        using MallocPtr = std::unique_ptr<uint8_t, decltype(&std::free)>;
+        MallocPtr pRawImage( static_cast<uint8_t*>( std::malloc( rawImageBytes ) ), &std::free );
         if( !pRawImage ) return res;
-        getMlvProcessedFrame8( pMlvObject, frameNr, pRawImage, 1 );
+        getMlvProcessedFrame8( pMlvObject, frameNr, pRawImage.get(), 1 );
 
-        uint8_t * imgBufferScaled8;
-        imgBufferScaled8 = ( uint8_t* )malloc( getMlvWidth(pMlvObject) * stretchX * getMlvHeight(pMlvObject) * stretchY * 3 * sizeof( uint8_t ) );
-        if( !imgBufferScaled8 )
-        {
-            free( pRawImage );
-            return res;
-        }
+        MallocPtr imgBufferScaled8(
+            static_cast<uint8_t*>( std::malloc( getMlvWidth(pMlvObject) * stretchX * getMlvHeight(pMlvObject) * stretchY * 3 * sizeof( uint8_t ) ) ),
+            &std::free );
+        if( !imgBufferScaled8 ) return res;
 
         avir_scale_thread_pool scaling_pool;
         avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
         avir::CImageResizerParamsUltra roptions;
         avir::CImageResizer<> image_resizer( 8, 0, roptions );
-        image_resizer.resizeImage( pRawImage,
+        image_resizer.resizeImage( pRawImage.get(),
                                     getMlvWidth(pMlvObject),
                                     getMlvHeight(pMlvObject), 0,
-                                    imgBufferScaled8,
+                                    imgBufferScaled8.get(),
                                     getMlvWidth(pMlvObject) * stretchX,
                                     getMlvHeight(pMlvObject) * stretchY,
                                     3, 0, &vars );
 
         if( codecIdx == 2 )
-            QImage( ( unsigned char *) imgBufferScaled8, getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
+            QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
                     .save( fileName, "png", -1 );
         else
-            QImage( ( unsigned char *) imgBufferScaled8, getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
+            QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
                     .save( fileName, "jpg", -1 );
 
-        free( imgBufferScaled8 );
-        free( pRawImage );
         res.ok = true;
         return res;
     } );
@@ -307,7 +304,8 @@ void SingleFrameExportDialog::exportDng()
         SingleFrameExportResult res;
         int32_t localPicAR[4] = { picARCopy[0], picARCopy[1], picARCopy[2], picARCopy[3] };
         //Init DNG data struct
-        dngObject_t * cinemaDng = initDngObject( pMlvObject, codecIdx, 1, localPicAR ); // 2nd param: 0 = uncompresed, 1 = lossless
+        using DngPtr = std::unique_ptr<dngObject_t, decltype(&freeDngObject)>;
+        DngPtr cinemaDng( initDngObject( pMlvObject, codecIdx, 1, localPicAR ), &freeDngObject ); // 2nd param: 0 = uncompresed, 1 = lossless
         if( !cinemaDng )
         {
             res.title = errAllocTitle;
@@ -329,7 +327,6 @@ void SingleFrameExportDialog::exportDng()
         if( !folderLock->tryLock( 0 ) )
         {
             folderLock.reset();
-            freeDngObject( cinemaDng );
             res.isWarning = true;
             res.title = warnBusyTitle;
             res.message = QObject::tr( "Another export holds %1." ).arg( clipFolder );
@@ -341,7 +338,6 @@ void SingleFrameExportDialog::exportDng()
         if( !withdrawRecord( canonicalRecord ) || ( aliasRecord != canonicalRecord && !withdrawRecord( aliasRecord ) ) )
         {
             folderLock.reset();
-            freeDngObject( cinemaDng );
             res.isWarning = true;
             res.title = warnRawTitle;
             res.message = warnRawMsg;
@@ -351,11 +347,11 @@ void SingleFrameExportDialog::exportDng()
 #ifdef Q_OS_UNIX
         QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
         properties_fn.append("/mlv-dng-params.txt");
-        const bool saveFailed = saveDngFrame( pMlvObject, cinemaDng, frameNr, exportFileName.toUtf8().data(), properties_fn.toUtf8().data() );
+        const bool saveFailed = saveDngFrame( pMlvObject, cinemaDng.get(), frameNr, exportFileName.toUtf8().data(), properties_fn.toUtf8().data() );
 #else
         QString properties_fn = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
         properties_fn.append("/mlv-dng-params.txt");
-        const bool saveFailed = saveDngFrame( pMlvObject, cinemaDng, frameNr, exportFileName.toLatin1().data(), properties_fn.toLatin1().data() );
+        const bool saveFailed = saveDngFrame( pMlvObject, cinemaDng.get(), frameNr, exportFileName.toLatin1().data(), properties_fn.toLatin1().data() );
 #endif
         folderLock.reset();
         if( saveFailed )
@@ -368,8 +364,6 @@ void SingleFrameExportDialog::exportDng()
             res.ok = true;
         }
 
-        //Free DNG data struct
-        freeDngObject( cinemaDng );
         return res;
     } );
     if( !started )

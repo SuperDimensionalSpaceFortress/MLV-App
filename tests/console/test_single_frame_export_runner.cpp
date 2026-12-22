@@ -5,6 +5,7 @@
 #include <QThread>
 #include <QTimer>
 #include <atomic>
+#include <stdexcept>
 
 namespace {
 
@@ -176,5 +177,42 @@ TEST(SingleFrameExportRunner, WaitBlocksWithoutStoppingSharedWorker)
         return res;
     }));
     ASSERT_TRUE(pumpUntilDone(3000, [&]() { return done2; }));
+    ASSERT_EQ(worker2, worker1);
+}
+
+TEST(SingleFrameExportRunner, ConvertsThrownExceptionToErrorResultAndReusesWorker)
+{
+    SingleFrameExportRunner runner;
+    QThread *worker1 = nullptr;
+    QThread *worker2 = nullptr;
+    bool finishedFired = false;
+    SingleFrameExportResult got;
+
+    QObject::connect(&runner, &SingleFrameExportRunner::finished, &runner,
+                     [&](const SingleFrameExportResult &res) {
+                         finishedFired = true;
+                         got = res;
+                     });
+
+    ASSERT_TRUE(runner.start([&]() -> SingleFrameExportResult {
+        worker1 = QThread::currentThread();
+        throw std::runtime_error("simulated AVIR thread failure");
+    }));
+    ASSERT_TRUE(pumpUntilDone(3000, [&]() { return finishedFired; }));
+    ASSERT_FALSE(runner.isRunning());
+    ASSERT_FALSE(got.ok);
+    ASSERT_FALSE(got.isWarning);
+    ASSERT_TRUE(got.message.contains(QStringLiteral("simulated AVIR thread failure")));
+
+    finishedFired = false;
+    got = SingleFrameExportResult{};
+    ASSERT_TRUE(runner.start([&]() -> SingleFrameExportResult {
+        worker2 = QThread::currentThread();
+        SingleFrameExportResult res;
+        res.ok = true;
+        return res;
+    }));
+    ASSERT_TRUE(pumpUntilDone(3000, [&]() { return finishedFired; }));
+    ASSERT_TRUE(got.ok);
     ASSERT_EQ(worker2, worker1);
 }
