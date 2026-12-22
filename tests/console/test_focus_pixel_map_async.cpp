@@ -1888,4 +1888,154 @@ TEST(FpmAsync, R15ExportPreparationPolicyRefusesEveryInterruptedOrOpenCase)
     ASSERT_FALSE(fpm_export_preparation::refuseWholeExport(false, false, false));
 }
 
+/* CLEANUP-2 r1 fix iteration 1 (adversary e78bf75c A1): in All Maps a map of the set whose request times out is that map's
+ * failure only: the set goes on, so the clip's own map is still requested. Swept over the set's order (sibling first or
+ * target first) x the sibling's outcome (saved, failed, timed out) x the target's outcome (saved, timed out). The request
+ * timer is driven through its slot (the manager is built with no timer), so the sweep needs no real time. Every map of the
+ * set is requested exactly once, and the result is true iff the target was saved. */
+TEST(FpmAsync, R15AAllMapsSiblingTimeoutStillRequestsTheClipsOwnMap)
+{
+    int points = 0;
+    for (int targetFirst = 0; targetFirst < 2; ++targetFirst) {
+        for (int siblingOutcome = 0; siblingOutcome < 3; ++siblingOutcome) {     // 0 saved, 1 failed, 2 timed out
+            for (int targetOutcome = 0; targetOutcome < 2; ++targetOutcome) {    // 0 saved, 1 timed out
+                QTemporaryDir dir;
+                ASSERT_TRUE(dir.isValid());
+                ScopedFpmCurrentDir cwd(dir.path());
+                mlvObject_t mlv = makeFakeMlv(0x80000331u, 1920, 1080);
+                const QString target = QString::fromLatin1(
+                    R"({"name":"80000331_1920x1080.fpm","sha":"0000","download_url":"https://example.invalid/80000331_1920x1080.fpm"})");
+                const QString sibling = QString::fromLatin1(
+                    R"({"name":"80000331_1808x1007.fpm","sha":"0000","download_url":"https://example.invalid/80000331_1808x1007.fpm"})");
+                const QByteArray catalog = (QStringLiteral("[") + (targetFirst ? target + "," + sibling : sibling + "," + target)
+                                            + QStringLiteral("]")).toUtf8();
+                FpmFakeNetworkManager nam;
+                FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 0);
+                R15Download d;
+                r15Watch(fpm, d);
+                fpm.downloadAllMapsAsync(&mlv);
+                nam.replies[0]->finishNow(true, catalog);
+                int handled = 1;
+                while (!d.done && handled < nam.replies.size() && handled < 8) {
+                    FpmFakeReply *reply = nam.replies[handled++];
+                    const bool isTarget = reply->url().toString().endsWith(QStringLiteral("80000331_1920x1080.fpm"));
+                    const int outcome = isTarget ? (targetOutcome == 0 ? 0 : 2) : siblingOutcome;
+                    if (outcome == 0) reply->finishNow(true, QByteArray("104 100\n"));
+                    else if (outcome == 1) reply->finishNow(false, QByteArray());
+                    else ASSERT_TRUE(QMetaObject::invokeMethod(&fpm, "onRequestTimeout", Qt::DirectConnection));
+                }
+                const bool expectOk = targetOutcome == 0;
+                if (!d.done || d.ok != expectOk || nam.replies.size() != 3)
+                    std::fprintf(stderr, "R15A sweep targetFirst=%d sibling=%d target=%d requested=%d done=%d ok=%d\n", targetFirst,
+                                 siblingOutcome, targetOutcome, static_cast<int>(nam.replies.size()), d.done ? 1 : 0, d.ok ? 1 : 0);
+                ASSERT_TRUE(d.done);
+                ASSERT_EQ(3, static_cast<int>(nam.replies.size()));
+                ASSERT_EQ(expectOk, d.ok);
+                ASSERT_FALSE(fpm.isOperationInProgress());
+                ++points;
+            }
+        }
+    }
+    ASSERT_EQ(12, points);
+}
+
+/* CLEANUP-2 r1 fix iteration 1 (adversary e78bf75c A2): a later reply of the set that saves over an entry already credited
+ * (its final URL names that entry's map) leaves that file holding another entry's bytes, so the earlier credit is void.
+ * All Maps: the clip's own map is saved, then the sibling's reply lands under the clip's map name: not a success. Install
+ * Updates: the same overwrite leaves neither entry installed. */
+TEST(FpmAsync, R15AAnOverwriteOfACreditedMapVoidsItsCredit)
+{
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        mlvObject_t mlv = makeFakeMlv(0x80000331u, 1920, 1080);
+        const QByteArray catalog =
+            R"([{"name":"80000331_1920x1080.fpm","sha":"0000","download_url":"https://example.invalid/80000331_1920x1080.fpm"},)"
+            R"({"name":"80000331_1808x1007.fpm","sha":"0000","download_url":"https://example.invalid/80000331_1808x1007.fpm"}])";
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        R15Download d;
+        r15Watch(fpm, d);
+        fpm.downloadAllMapsAsync(&mlv);
+        nam.replies[0]->finishNow(true, catalog);
+        ASSERT_EQ(2, static_cast<int>(nam.replies.size()));
+        nam.replies[1]->finishNow(true, QByteArray("104 100\n"));
+        ASSERT_EQ(3, static_cast<int>(nam.replies.size()));
+        nam.replies[2]->r15SetReplyUrl(QUrl(QStringLiteral("https://example.invalid/80000331_1920x1080.fpm")));
+        nam.replies[2]->finishNow(true, QByteArray("800 500\n"));
+        ASSERT_TRUE(d.done);
+        ASSERT_FALSE(d.ok);
+    }
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        for (const char *name : { "80000331_1920x1080.fpm", "80000331_1808x1007.fpm" }) {
+            QFile f(dir.filePath(QString::fromLatin1(name)));
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.write("old-map\n");
+        }
+        const QByteArray catalog = QString(
+            R"([{"name":"80000331_1920x1080.fpm","sha":"%1","download_url":"https://example.invalid/80000331_1920x1080.fpm"},)"
+            R"({"name":"80000331_1808x1007.fpm","sha":"%1","download_url":"https://example.invalid/80000331_1808x1007.fpm"}])")
+            .arg(QString::fromLatin1(gitBlobSha1(QByteArray("new-map\n")))).toUtf8();
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        int installed = -1;
+        int expected = -1;
+        bool installOk = true;
+        QObject::connect(&fpm, &FocusPixelMapManager::updatesInstalled, &fpm, [&](int inst, int exp, bool success) {
+            installed = inst;
+            expected = exp;
+            installOk = success;
+        });
+        fpm.installUpdatesAsync();
+        nam.replies[0]->finishNow(true, catalog);
+        ASSERT_EQ(2, static_cast<int>(nam.replies.size()));
+        nam.replies[1]->finishNow(true, QByteArray("new-map\n"));
+        ASSERT_EQ(3, static_cast<int>(nam.replies.size()));
+        nam.replies[2]->r15SetReplyUrl(QUrl(QStringLiteral("https://example.invalid/80000331_1920x1080.fpm")));
+        nam.replies[2]->finishNow(true, QByteArray("other\n"));
+        ASSERT_EQ(0, installed);
+        ASSERT_EQ(2, expected);
+        ASSERT_FALSE(installOk);
+    }
+}
+
+/* CLEANUP-2 r1 fix iteration 1 (adversary e78bf75c A8): only a focus pixel map is credited as installed. A catalog row named
+ * after a metadata cache (releases, whose link names releases) is saved as that cache, not as a map. Control: a map row. */
+TEST(FpmAsync, R15AAMetadataSaveIsNotAnInstalledMap)
+{
+    for (const bool mapRow : { false, true }) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedFpmCurrentDir cwd(dir.path());
+        const QString name = mapRow ? QStringLiteral("80000331_1920x1080.fpm") : QStringLiteral("releases");
+        {
+            QFile f(dir.filePath(name));
+            ASSERT_TRUE(f.open(QIODevice::WriteOnly));
+            f.write("[]");
+        }
+        const QByteArray catalog = QString(R"([{"name":"%1","sha":"0000","download_url":"https://example.invalid/%1"}])")
+            .arg(name).toUtf8();
+        FpmFakeNetworkManager nam;
+        FocusPixelMapManager fpm(nullptr, &nam, dir.path(), 5000);
+        int installed = -1;
+        int expected = -1;
+        bool installOk = !mapRow;
+        QObject::connect(&fpm, &FocusPixelMapManager::updatesInstalled, &fpm, [&](int inst, int exp, bool success) {
+            installed = inst;
+            expected = exp;
+            installOk = success;
+        });
+        fpm.installUpdatesAsync();
+        nam.replies[0]->finishNow(true, catalog);
+        if (nam.replies.size() == 2) nam.replies[1]->finishNow(true, QByteArray("[]"));
+        ASSERT_EQ(1, expected);
+        ASSERT_EQ((mapRow ? 1 : 0), installed);
+        ASSERT_EQ(mapRow, installOk);
+    }
+}
+
 #include "test_focus_pixel_map_async.moc"
