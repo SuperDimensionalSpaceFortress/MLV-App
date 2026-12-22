@@ -31,7 +31,7 @@ def live_lines(text: str) -> list[str]:
         elif not in_comment and (opener := re.match(r" {0,3}(`{3,}(?=[^`]*$)|~{3,})", line)):
             fence, hidden = opener.group(1), True
         else:
-            for marker in re.findall(r"<!--|-->", line):
+            for marker in re.findall(r"<!--|--!?>", line):
                 in_comment = marker == "<!--"
                 hidden = True
         live.append("" if hidden else line)
@@ -62,17 +62,20 @@ def test_each_index_links_to_the_section_once(index: str) -> None:
     assert has_one_index_row(read(index))
 
 
-@pytest.mark.parametrize("old, new", [
-    (f"## {HEADING}", f"<!--\n## {HEADING}\n-->"),
-    (f"## {HEADING}", f"~~~md\n## {HEADING}\n~~~"),
-    (f"## {HEADING}", f"````md\n```\n## {HEADING}\n````"),
-    (f"## {HEADING}", f"## {HEADING}\n\n## {HEADING} ##"),
-    (f"## {HEADING}", f"## {HEADING}\n\n{HEADING}\n---"),
-], ids=["comment", "tilde-fence", "nested-fence", "second-closing-hashes", "second-setext"])
-def test_an_inert_or_second_heading_fails(old: str, new: str) -> None:
+@pytest.mark.parametrize("old, new, passes", [
+    (f"## {HEADING}", f"<!--\n## {HEADING}\n-->", False),
+    (f"## {HEADING}", f"~~~md\n## {HEADING}\n~~~", False),
+    (f"## {HEADING}", f"````md\n```\n## {HEADING}\n````", False),
+    (f"## {HEADING}", f"## {HEADING}\n\n## {HEADING} ##", False),
+    (f"## {HEADING}", f"## {HEADING}\n\n{HEADING}\n---", False),
+    (f"## {HEADING}", f"<!-- note --!>\n## {HEADING}", True),
+    (f"## {HEADING}", f"<!--\n## {HEADING}\n--!>", False),
+], ids=["comment", "tilde-fence", "nested-fence", "second-closing-hashes", "second-setext",
+        "after-bang-closed-comment", "bang-closed-comment"])
+def test_only_a_single_live_heading_passes(old: str, new: str, passes: bool) -> None:
     text = read("agents/testing-and-notes.md")
     assert old in text
-    assert not has_one_section(text.replace(old, new))
+    assert has_one_section(text.replace(old, new)) is passes
 
 
 @pytest.mark.parametrize("index", INDEXES)
