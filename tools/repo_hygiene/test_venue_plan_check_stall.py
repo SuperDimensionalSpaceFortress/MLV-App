@@ -1720,6 +1720,84 @@ class PlanCheckStallTests(unittest.TestCase):
                     bad.append(("lateness grows with the backlog", w, c, round(late[("n50", w, c)], 3), round(late[("n200", w, c)], 3)))
         self.assertEqual(bad, [], rows)
 
+    # ---- r24 (sol r23 B2 on d99b3c73) ----
+
+    # A stand-in for the module's line pump (same name, loaded first, so the module's own compile skips it) that hands the waiter its records INTERMITTENTLY: one record in
+    # Every is not completed yet at the waiter's look right after it asked for it, and is completed at the next look (the next drain's). That is sol's schedule without a race:
+    # with Every = 1 each drain takes exactly one record. The pump makes the records itself (READY, the ZIP's FILE, Reads timely READs, all stamped and received at the
+    # launch) and holds the waiter until the tick ResumeAt (the waiter builds its pump on its own thread, right before its loop), so neither the child's start nor the host's
+    # load moves the schedule. LateStart: the launch itself ran past ResumeAt, so the point was not that schedule. Takes: the tick at which each record was taken (the waiter
+    # asks for the next one right after taking one). Looks: the not-yet looks.
+    R24_PUMP = r"""
+using System;
+public sealed class R24LookTask : System.Threading.Tasks.Task<object[]> {
+    int left;
+    public R24LookTask(object[] got, int notYet) : base(() => got) { left = notYet; RunSynchronously(); }
+    public new bool IsCompleted { get { if (left > 0) { left--; MlvVenueLinePump.Looks++; return false; } return true; } }
+}
+public sealed class MlvVenueLinePump {
+    public static int Every = 1; public static int Reads = 0; public static long ResumeAt = 0; public static int Looks = 0; public static bool LateStart = false;
+    public static System.Collections.Generic.List<long> Takes = new System.Collections.Generic.List<long>();
+    int asked = 0; readonly long at;
+    public MlvVenueLinePump(System.IO.TextReader reader) {
+        at = System.Diagnostics.Stopwatch.GetTimestamp(); Looks = 0; Takes.Clear(); LateStart = at >= ResumeAt;
+        while (System.Diagnostics.Stopwatch.GetTimestamp() < ResumeAt) { System.Threading.Thread.Sleep(1); }
+    }
+    public System.Threading.Tasks.Task<object[]> NextAsync() {
+        if (asked > 0) { Takes.Add(System.Diagnostics.Stopwatch.GetTimestamp()); }
+        int k = asked++;
+        if (k >= Reads + 2) { return new System.Threading.Tasks.TaskCompletionSource<object[]>().Task; }
+        string text = at + (k == 0 ? " READY" : (k == 1 ? " FILE packageZip z.zip" : " READ 1048576"));
+        return new R24LookTask(new object[] { text, at }, (k > 0 && k % Every == 0) ? 1 : 0);
+    }
+}
+"""
+
+    def test_r24_b2_timing_sweep_the_post_end_grant_is_never_renewed_by_progress(self) -> None:
+        # TIMING_SWEEP (sol r23 B2): n timely READs (after READY and the ZIP's FILE), stall 30 s, end E = 2.0 s, handed over K per drain (K = 1: exactly one, sol's trace;
+        # K = 3: a drain that also reads the counter between records). The waiter resumes at E + W, W swept across the end from -200 to 400 ms, and spends C ms per record;
+        # n = 50, 100, 200. The grant after the end is opened ONCE, by the first read that finds the end passed (at most one record after max(E, resume)), so at every
+        # point, whatever n is:
+        # - at most floor(50 / C) + 2 records are taken after the end (each costs C ms of the one 50 ms grant: a count, so a slow host cannot fail it);
+        # - termination is requested within that grant and two records (plus 0.25 s of host slack) of max(E, resume).
+        # RED on d99b3c73: every drain that moved skipped the expiry check and the next one opened a new grant (about resume + n * C: 1, 2 and 4 s late at W = 100, C = 20).
+        points = [(n, w, c, 1) for n in (50, 100, 200) for w, c in ((-200, 20), (100, 20), (100, 5))]
+        points += [(100, w, 20, 1) for w in (-50, 0, 50, 400)] + [(n, 100, 5, 3) for n in (50, 200)] + [(200, -50, 5, 3)]
+        body = (
+            "Add-Type -ErrorAction Stop -TypeDefinition @'" + self.R24_PUMP + "'@\n" + self.PUMP_WAIT
+            + "$items = @(@{ label = 'packageZip'; name = 'z.zip'; path = 'unused'; sha = 'unused' }); $f = [double][Diagnostics.Stopwatch]::Frequency\n"
+            f"& (Get-Module VenueChain) {{ $script:VenueTestArtifactHashChildPath = {q(self.fake('[Threading.Thread]::Sleep(60000)'))}; $script:VenueTestKillLogOn = $true }}\n"
+            "foreach ($p in @(" + ", ".join(f"@({n}, {w}, {c}, {k})" for n, w, c, k in points) + ")) {\n"
+            # a launch that took longer than the resume tick is not the point's schedule: it is run again, at most 5 times (LATESTART when every try was)
+            "  for ($try = 1; $try -le 5; $try++) {\n"
+            "    & (Get-Module VenueChain) { param($c) $script:VenueTestPerRecordDelayMs = $c; $script:VenueTestKillLog = $null } $p[2]\n"
+            "    [MlvVenueLinePump]::Reads = $p[0]; [MlvVenueLinePump]::Every = $p[3]; [MlvVenueLinePump]::LateStart = $true\n"
+            "    $clock = [Diagnostics.Stopwatch]::StartNew(); [MlvVenueLinePump]::ResumeAt = [Diagnostics.Stopwatch]::GetTimestamp() + [long]((2.0 + $p[1] / 1000.0) * $f)\n"
+            "    $r = & (Get-Module VenueChain) { param($cl, $i) Invoke-VenueArtifactHashChild -Items $i -Clock $cl -EndSec 2.0 -StallSec 30 -TimeoutSec 30 } $clock $items\n"
+            "    if (-not [MlvVenueLinePump]::LateStart) { break }\n"
+            "  }\n"
+            "  $kl = & (Get-Module VenueChain) { $script:VenueTestKillLog }; $takes = [MlvVenueLinePump]::Takes; $from = [Math]::Max([long]$kl[4], [MlvVenueLinePump]::ResumeAt)\n"
+            "  'R24SWEEP ' + ($p -join ' ') + ' LATE=' + (([double]$kl[0] - [double]$from) / $f).ToString('0.000', " + SEC + ") + ' AFTER=' + @($takes | Where-Object { $_ -gt $kl[4] }).Count"
+            " + ' LOOKS=' + [MlvVenueLinePump]::Looks + ' ' + $(if ([MlvVenueLinePump]::LateStart) { 'LATESTART' } else { 'ONTIME' })"
+            " + ' PUMPED=' + (& (Get-Module VenueChain) { [bool]$script:VenueTestLastReadPumped }) + ' STALLED=' + [bool]$r.stalled + ' ANSWERED=' + [bool]$r.answered + ' ERR=' + $r.error\n"
+            "}")
+        out = self.run_ps(body)
+        rows = re.findall(r"^R24SWEEP (\d+) (-?\d+) (\d+) (\d+) LATE=(-?[0-9.]+) AFTER=(\d+) LOOKS=(\d+) (\w+) PUMPED=(\w+) STALLED=(\w+) ANSWERED=(\w+) ERR=(.*)$", out, re.M)
+        self.assertEqual(len(rows), len(points), out)
+        # one line per point in the run's own output: (n, W, C, K), lateness s, records taken after the end
+        print("R24POINTS " + "; ".join(f"({r[0]}, {r[1]}, {r[2]}, {r[3]}) late={r[4]} after={r[5]}" for r in rows))
+        bad = []
+        for n, w, c, k, late, after, looks, start, pumped, stalled, answered, err in rows:
+            key = (int(n), int(w), int(c), int(k))
+            # the row is sol's input only when the records really came one drain at a time, through this pump, from an on-time start; and it is the end's refusal
+            if int(looks) < 1 or (start, pumped, stalled, answered) != ("ONTIME", "True", "False", "False") or not err.startswith("no answer in "):
+                bad.append(("not the intermittent row, or not the end's refusal", key, looks, start, pumped, stalled, answered, err))
+            if int(after) > 50 // int(c) + 2:
+                bad.append(("more records taken after the end than one grant holds", key, int(after)))
+            if float(late) > 0.05 + 2 * int(c) / 1000.0 + 0.25:
+                bad.append(("termination past max(end, resume) by more than one grant and two records", key, float(late)))
+        self.assertEqual(bad, [])
+
     def test_a_missing_artifact_is_still_refused_missing(self) -> None:
         share = self.stage("missing")
         (share / "cache" / NAMES["dll"]).unlink()
