@@ -734,10 +734,11 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
             "finish\\([^;]*\\);\\s*if\\( claimInstallPost\\(\\) \\) postInstall\\(\\);\\s*\\}"))));
     }
     // r9 (sol r8 on 25abdc4e): the post is one queued call to the existing drain. It does nothing while playing, without a clip or on
-    // a stale cache, and requests no redraw; the install arms it before its drain.
+    // a stale cache, and requests no redraw; the install arms it before its drain. r11: a Look Assist analysis holds it until it lands.
     ASSERT_TRUE(submitBody.contains(QRegularExpression(QStringLiteral(
         "const auto postInstall = \\[this\\]\\(\\) \\{\\s*"
-        "QMetaObject::invokeMethod\\( this, \\[this\\]\\(\\) \\{ installPostedDynamicGpuConfigBuilds\\(\\); \\}, Qt::QueuedConnection \\);\\s*\\};"))));
+        "QMetaObject::invokeMethod\\( this, \\[this\\]\\(\\) \\{ m_lookAssistPump\\.runOrHold\\( \\[this\\]\\(\\) \\{ "
+        "installPostedDynamicGpuConfigBuilds\\(\\); \\} \\); \\},\\s*Qt::QueuedConnection \\);\\s*\\};"))));
     {
         const QString posted = prewarmWiringBody(source,
             QStringLiteral("void MainWindow::installPostedDynamicGpuConfigBuilds( void )"),

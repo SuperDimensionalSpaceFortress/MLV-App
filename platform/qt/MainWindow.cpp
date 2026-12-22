@@ -26831,9 +26831,12 @@ bool MainWindow::submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &j
     {
         auto *queue = &m_dynamicGpuConfigBuildQueue;
         // r9 (sol r8 on 25abdc4e): asked by the worker after a finish while not playing, at most one outstanding (runWorker). A queued
-        // call to a window already destroyed is never delivered.
+        // call to a window already destroyed is never delivered. r11: a Look Assist analysis pumps the event loop while its worker
+        // changes the live processing object, which the install reads, so the call waits for the landing (the census of queued
+        // deliveries in test_look_assist_analysis_pump.cpp).
         const auto postInstall = [this]() {
-            QMetaObject::invokeMethod( this, [this]() { installPostedDynamicGpuConfigBuilds(); }, Qt::QueuedConnection );
+            QMetaObject::invokeMethod( this, [this]() { m_lookAssistPump.runOrHold( [this]() { installPostedDynamicGpuConfigBuilds(); } ); },
+                                       Qt::QueuedConnection );
         };
         m_dynamicGpuConfigBuildThread = std::thread( [queue, postInstall]() {
             // The build of dynamicOverrideCacheEntry's synchronous tail, from the job's snapshot: clone, exposure, white balance,
