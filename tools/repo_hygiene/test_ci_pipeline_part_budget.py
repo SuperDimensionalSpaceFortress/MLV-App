@@ -200,7 +200,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$process = [Diagnostics.Process]::new()",
     "$process.StartInfo = $psi",
     # r4 it1 (adversary r4 pass 1 A2): the budget clock starts before the native launch, never after it.
-    "$clock = [Diagnostics.Stopwatch]::StartNew(); $launched = [DateTime]::UtcNow",
+    "$launched = [DateTime]::UtcNow; $clock = [Diagnostics.Stopwatch]::StartNew()",
     "if (-not $process.Start()) { throw \"failed to start pipeline child $($Name[$n])\" }",
     "$own = $sinks[(2 * $n), (2 * $n + 1)]; $n++",
     "[pscustomobject]@{ Name = $Name[$n - 1]; Process = $process; Clock = $clock; Launched = $launched; OutputPath = $path; Sinks = $own; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($own[0]), $process.StandardError.BaseStream.CopyToAsync($own[1])) }",
@@ -223,7 +223,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$kids = @($Child)",
     # r5 (adversary r4 pass 2 A6): an exit wait that throws is a wait that did not see the exit in time (killed, exit 124), and a
     # post-kill wait that throws reads exitedAfterKill=False; neither ends the call before every child has its result.
-    "$late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ([DateTime]::UtcNow - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })",
+    "$late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $now = [DateTime]::UtcNow; $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ($now - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })",
     "$i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }; $kill = \"BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill\"; Write-Host $kill }; $kill })",
     "for ($i = 0; $i -lt $kids.Count; $i++) {",
     "$Child = $kids[$i]; $process = $Child.Process; $timedOut = $late[$i]; $note = ''",
@@ -1250,7 +1250,7 @@ PWSH = shutil.which("pwsh")
 # on a line of its own (adversary r5 pass 1 A1); text only.
 # r13: re-pinned for the parity copy's r13 shape (spools opened before the launch, an exit seen after the deadline judged by its
 # own exit time; sol r12 blockers 3 and 4). Same filter, same 900 s bound, one child, no added wait: the seeds are not re-measured.
-PART_JOB_SHA256 = "8d3b97cba9bb185a1a8c15de2f08bf70f48fa3baaafb8e7f0140ba9b79209775"
+PART_JOB_SHA256 = "5557d302188c78d3526fbf5a43c9ecd97a6172b2a143c9762f90db8264566bb4"
 
 
 def _part_job_fingerprint(part_job: str) -> str:

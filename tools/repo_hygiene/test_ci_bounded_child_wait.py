@@ -595,7 +595,7 @@ def unbounded_waits(body: str) -> list[str]:
 # OrdinalIgnoreCase, any dash). A name assembled at run time ('Wait' + 'ForExit') is outside it, like a native command or
 # Start-Sleep, which can already hold any step; the job's timeout-minutes bounds those.
 # The dedented runner_block text. A change to the runner is a change to this pin, made with the behaviour tests below.
-RUNNER_SHA256 = "8c017dae4a63a80978fca6cebaa404ecc32d99965151bcf9ad9331df961212da"
+RUNNER_SHA256 = "5aaf334c4b6e01057f96a46fad058a9429b528cfb273fedfa7a3d0f45df66f5a"
 BLOCKING_NAMES = (
     # Waits on a process, task, handle, thread, runspace or job.
     "WaitForExit", "WaitForExitAsync", "WaitOne", "WaitAll", "WaitAny", "Wait", "WaitAsync", "SignalAndWait", "SpinUntil",
@@ -1230,8 +1230,10 @@ class BoundedWaitGuardTests(unittest.TestCase):
         block = runner_block(_pipeline_step(_part_job()))
         readers = [line.strip() for line in block.splitlines() if wall_clock.search(line)]
         self.assertEqual(len(readers), 2, readers)
-        self.assertEqual(readers[0], "$clock = [Diagnostics.Stopwatch]::StartNew(); $launched = [DateTime]::UtcNow")
+        self.assertEqual(readers[0], "$launched = [DateTime]::UtcNow; $clock = [Diagnostics.Stopwatch]::StartNew()")
         self.assertTrue(readers[1].startswith("$late = @("))
+        # A1 of adversary 78b1a14a: in each pair the wall clock is read first (swept in test_a_pause_between_two_clock_reads_...).
+        self.assertIn("$now = [DateTime]::UtcNow; $at = $c.Clock.Elapsed.TotalMilliseconds; ", readers[1])
         self.assertIn("if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max(", readers[1])
         self.assertNotIn("StartTime", block)
         r3_shape = "$timedOut = -not $process.WaitForExit(1) -or ($process.ExitTime -and ($process.ExitTime - $process.StartTime).TotalMilliseconds -gt 5)"
@@ -3580,7 +3582,7 @@ public class BcKid {
 }
 '@
 """
-_EXIT_TIME_SEAM = {"[DateTime]::UtcNow - $x": "$c.Clock.WallNow - $x"}
+_EXIT_TIME_SEAM = {"$now = [DateTime]::UtcNow": "$now = $c.Clock.WallNow"}
 _EXIT_TIME_SWEEP = _EXIT_TIME_FAKE + r"""
 $violations = [System.Collections.Generic.List[string]]::new()
 $points = 0; $rescued = 0
@@ -3715,19 +3717,21 @@ _STRESS_FAKE = r"""
 Add-Type -TypeDefinition @'
 using System; using System.Collections.Generic; using System.IO;
 public static class BcSim {
-    public static double Now; public static int Made, StallAt, Hang, FailAt; public static double StallMs;
+    public static double Now; public static int Made, StallAt, Hang, FailAt; public static double StallMs, Gap, StepMs, StepAt = 1e18;
     public static List<BcProc> Procs = new List<BcProc>(); public static List<int> MadeAtLaunch = new List<int>(); public static List<BcSink> Sinks = new List<BcSink>();
-    public static void Reset(int stallAt, double stallMs, int hang, int failAt) { Now = 0; Made = 0; StallAt = stallAt; StallMs = stallMs; Hang = hang; FailAt = failAt; Procs.Clear(); MadeAtLaunch.Clear(); Sinks.Clear(); }
-    public static DateTime Wall { get { return new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddTicks((long)(Now * 10000)); } }
+    public static void Reset(int stallAt, double stallMs, int hang, int failAt) { Now = 0; Gap = 0; StepMs = 0; StepAt = 1e18; Made = 0; StallAt = stallAt; StallMs = stallMs; Hang = hang; FailAt = failAt; Procs.Clear(); MadeAtLaunch.Clear(); Sinks.Clear(); }
+    public static DateTime At(double t) { return new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddTicks((long)((t + (t >= StepAt ? StepMs : 0)) * 10000)); }
+    public static DateTime Wall { get { DateTime read = At(Now); Now += Gap; return read; } }
 }
 public class BcSink : FileStream {
     public BcSink(string p, FileMode m, FileAccess a, FileShare s, int b) : base(p, m, a, s, b) { if (BcSim.Made++ == BcSim.StallAt) BcSim.Now += BcSim.StallMs; BcSim.Sinks.Add(this); }
 }
 public class BcWatch {
-    readonly double start = BcSim.Now;
-    public static BcWatch StartNew() { return new BcWatch(); }
-    public long ElapsedMilliseconds { get { return (long)(BcSim.Now - start); } }
-    public TimeSpan Elapsed { get { return TimeSpan.FromTicks((long)((BcSim.Now - start) * 10000)); } }
+    public readonly double Began = BcSim.Now;
+    public static BcWatch StartNew() { BcWatch watch = new BcWatch(); BcSim.Now += BcSim.Gap; return watch; }
+    double Read() { double read = BcSim.Now - Began; BcSim.Now += BcSim.Gap; return read; }
+    public long ElapsedMilliseconds { get { return (long)Read(); } }
+    public TimeSpan Elapsed { get { return TimeSpan.FromTicks((long)(Read() * 10000)); } }
 }
 public class BcProc {
     public System.Diagnostics.ProcessStartInfo StartInfo; public double LaunchedAt, ExitAt, FirstWaitAt = -1, KilledAt = -1; public int Number;
@@ -3743,12 +3747,12 @@ public class BcProc {
     }
     public void Kill(bool tree) { KilledAt = BcSim.Now; ExitAt = Math.Min(ExitAt, BcSim.Now); }
     public int ExitCode { get { return 0; } }
-    public DateTime ExitTime { get { return BcSim.Wall.AddTicks((long)((ExitAt - BcSim.Now) * 10000)); } }
+    public DateTime ExitTime { get { return BcSim.At(ExitAt); } }
 }
 '@
 $env:RUNNER_TEMP = $env:BC_TMP
 $suiteOutput = Join-Path $env:BC_TMP 'suite.txt'
-$stressLeg = [scriptblock]::Create($stressText)
+if ($stressText) { $stressLeg = [scriptblock]::Create($stressText) }
 """
 _STRESS_SEAMS = {
     "[IO.FileStream]::new(": "[BcSink]::new(", "[Diagnostics.Process]::new()": "[BcProc]::new()",
@@ -3756,13 +3760,17 @@ _STRESS_SEAMS = {
 }
 
 
-def _run_stress(body: str) -> dict:
+def _stress_seams() -> dict[str, str]:
     # A seam whose text an older runner does not hold (the wall-clock read) is left out, so the same probe runs on it.
     block = runner_block(_pipeline_step(_part_job()))
+    return {old: new for old, new in _STRESS_SEAMS.items() if old in block}
+
+
+def _run_stress(body: str) -> dict:
     leg = _step_lines("$stressFilter = ", "& tools").rstrip()
     assert leg.endswith("\n}"), "the part-2 leg ends with the bracket that closes `if ($part -eq 2) {`"
     text = "$stressText = @'\n" + textwrap.dedent(leg[: leg.rindex("\n}")]) + "\n'@\n"
-    return run_ps(text + _STRESS_FAKE + body, {old: new for old, new in _STRESS_SEAMS.items() if old in block}, _suite_log_writer())
+    return run_ps(text + _STRESS_FAKE + body, _stress_seams(), _suite_log_writer())
 
 
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
@@ -3850,6 +3858,40 @@ foreach ($stallAt in 0, 1, 2, 3, 11) {
 """)
         self.assertEqual(out["points"], 5 * 4 * 2)
         self.assertEqual(out["count"], 0, out["violations"])
+
+    def test_a_pause_between_two_clock_reads_never_passes_a_late_exit(self) -> None:
+        # r13 (adversary 78b1a14a A1, blocker): the launch and the late verdict each read two clocks. With the Clock read first, a
+        # pause between them made the run look shorter: a child that exited 500 ms late returned its own exit code. Swept: a pause
+        # after EVERY clock read (0, 50, 1000 ms), the exit around the deadline (measured from the start of the child's Clock),
+        # when the collection begins, and a 60 s wall-clock step back or forward during the run or after the exit. At every point
+        # a late exit is killed and 124; an in-time exit keeps its code unless the pause itself reaches past the deadline.
+        out = run_ps(_STRESS_FAKE + r"""
+$violations = [System.Collections.Generic.List[string]]::new(); $points = 0; $rescued = 0; $wait = 240000
+foreach ($gap in 0, 50, 1000) {
+  foreach ($run in 5, ($wait - 1000), ($wait - 50), ($wait - 0.25), $wait, ($wait + 0.25), ($wait + 50), ($wait + 500), ($wait + 1999), 1e12) {
+    foreach ($begin in 0, $wait, ($wait + 2000)) {
+      foreach ($step in @(0, ''), @(-60000, 'run'), @(60000, 'run'), @(-60000, 'exit'), @(60000, 'exit')) {
+        $points++; $id = "gap=$gap run=$run begin=$begin step=$($step -join '@')"
+        [BcSim]::Reset(-1, 0, -1, -1); [BcSim]::Gap = $gap
+        $kid = Start-BoundedPipelineChild -Name "gap-$points" -Arguments @() -OutputPath (Join-Path $env:BC_TMP "gap-$points.txt")
+        $exitAt = $kid.Process.ExitAt = [Math]::Max($kid.Process.LaunchedAt, $kid.Clock.Began + $run)
+        if ($step[0] -ne 0) { [BcSim]::StepMs = $step[0]; [BcSim]::StepAt = $(if ($step[1] -eq 'run') { [Math]::Min([BcSim]::Now + 1, $exitAt) } else { $exitAt + 0.125 }) }
+        [BcSim]::Now = [Math]::Max([BcSim]::Now, $kid.Clock.Began + $begin)
+        $r = Wait-BoundedPipelineChild -Child $kid -WaitMilliseconds $wait
+        $took = $exitAt - $kid.Clock.Began
+        if ($r.TimedOut -ne ($r.ExitCode -eq 124) -or $r.TimedOut -ne ($kid.Process.KilledAt -ge 0)) { $violations.Add("$id exit=$($r.ExitCode) timedOut=$($r.TimedOut) killedAt=$($kid.Process.KilledAt)") }
+        if ($took -gt $wait -and -not $r.TimedOut) { $violations.Add("$id a late exit passed") }
+        if ($step[0] -eq 0 -and $took + $gap -le $wait -and $r.TimedOut) { $violations.Add("$id an exit inside the budget was a timeout") }
+        if ($took -le $wait -and $begin -gt $wait -and -not $r.TimedOut) { $rescued++ }
+      }
+    }
+  }
+}
+[pscustomobject]@{ points = $points; rescued = $rescued; violations = @($violations | Select-Object -First 20); count = $violations.Count } | ConvertTo-Json -Compress
+""", _stress_seams())
+        self.assertEqual(out["points"], 3 * 10 * 3 * 5)
+        self.assertEqual(out["count"], 0, out["violations"])
+        self.assertGreater(out["rescued"], 10)
 
     def test_a_batch_runs_24_attempts_and_a_failed_launch_keeps_the_children_already_started(self) -> None:
         # The leg still launches four batches of six under the same names and filter; a launch that throws ends that batch's

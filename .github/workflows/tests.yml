@@ -837,8 +837,9 @@ jobs:
       # its read), so spools are released whichever of caller, reader and pumps finishes last, and never under a live pump.
       #
       # r13 (sol r12 blockers 1-4):
-      # - Test names are case-sensitive, so discovery (Distinct), the sort and the coverage set compare them ordinally: two names
-      #   that differ only by case are two tests, and both are planned.
+      # - Test names are case-sensitive, so discovery (Distinct) and the coverage set compare them ordinally and the sort is
+      #   case-sensitive: two names that differ only by case are two tests, and both are planned. (The sort order is the host
+      #   culture's, as before; it only decides which shard a name is in, and ci_pipeline_part_plan.py mirrors it.)
       # - Write-SuiteLog prints to the job log first, then appends to the suite log; an append that fails ends the step, because
       #   check-expected-failures.ps1 judges an exit 1 by the [FAIL] lines in that file.
       # - Start-BoundedPipelineChild takes a whole batch: it opens every spool before it launches the first child, so a slow file
@@ -846,8 +847,10 @@ jobs:
       #   process create). It emits each child as it starts, so a later launch that throws leaves the earlier ones to be judged.
       # - A child seen exited only after its deadline (a paused waiter, or a batch where an earlier child hung) is judged by its own
       #   exit time. Two readings must both be inside the budget: the launch Clock now minus the exit's age, and ExitTime minus the
-      #   wall time at the launch. A clock step falsifies only one of them, and only towards a timeout. A child still running when
-      #   its wait ends is killed and returns 124; an exit time that cannot be read is a timeout.
+      #   wall time at the launch. A clock step falsifies only one of them, and only towards a timeout. The wall clock is read
+      #   BEFORE the launch Clock starts and BEFORE the Clock is read after the wait, so a pause between the two reads of a pair
+      #   can only lengthen the measured run: it can cost an exit close to the deadline its verdict, never pass a late one. A child
+      #   still running when its wait ends is killed and returns 124; an exit time that cannot be read is a timeout.
       # - The spool read is judged by the reader's own completion stamp ($box.Done), so a caller that is paused before or in
       #   WaitOne changes how long it waits, not the verdict.
       #
@@ -971,7 +974,7 @@ jobs:
               foreach ($path in $OutputPath) {
                 $process = [Diagnostics.Process]::new()
                 $process.StartInfo = $psi
-                $clock = [Diagnostics.Stopwatch]::StartNew(); $launched = [DateTime]::UtcNow
+                $launched = [DateTime]::UtcNow; $clock = [Diagnostics.Stopwatch]::StartNew()
                 if (-not $process.Start()) { throw "failed to start pipeline child $($Name[$n])" }
                 $own = $sinks[(2 * $n), (2 * $n + 1)]; $n++
                 [pscustomobject]@{ Name = $Name[$n - 1]; Process = $process; Clock = $clock; Launched = $launched; OutputPath = $path; Sinks = $own; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($own[0]), $process.StandardError.BaseStream.CopyToAsync($own[1])) }
@@ -983,7 +986,7 @@ jobs:
               [int]$WaitMilliseconds = 240000
             )
             $kids = @($Child)
-            $late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ([DateTime]::UtcNow - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })
+            $late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $now = [DateTime]::UtcNow; $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ($now - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })
             $i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; $kill = "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill"; Write-Host $kill }; $kill })
             for ($i = 0; $i -lt $kids.Count; $i++) {
               $Child = $kids[$i]; $process = $Child.Process; $timedOut = $late[$i]; $note = ''
@@ -1146,7 +1149,7 @@ jobs:
               foreach ($path in $OutputPath) {
                 $process = [Diagnostics.Process]::new()
                 $process.StartInfo = $psi
-                $clock = [Diagnostics.Stopwatch]::StartNew(); $launched = [DateTime]::UtcNow
+                $launched = [DateTime]::UtcNow; $clock = [Diagnostics.Stopwatch]::StartNew()
                 if (-not $process.Start()) { throw "failed to start pipeline child $($Name[$n])" }
                 $own = $sinks[(2 * $n), (2 * $n + 1)]; $n++
                 [pscustomobject]@{ Name = $Name[$n - 1]; Process = $process; Clock = $clock; Launched = $launched; OutputPath = $path; Sinks = $own; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($own[0]), $process.StandardError.BaseStream.CopyToAsync($own[1])) }
@@ -1158,7 +1161,7 @@ jobs:
               [int]$WaitMilliseconds = 240000
             )
             $kids = @($Child)
-            $late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ([DateTime]::UtcNow - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })
+            $late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $now = [DateTime]::UtcNow; $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ($now - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })
             $i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = "kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))" }; $kill = "BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill"; Write-Host $kill }; $kill })
             for ($i = 0; $i -lt $kids.Count; $i++) {
               $Child = $kids[$i]; $process = $Child.Process; $timedOut = $late[$i]; $note = ''
