@@ -100,3 +100,81 @@ TEST(SingleFrameExportRunner, PropagatesErrorAndWarningPayloads)
     ASSERT_EQ(got.title.toStdString(), std::string("Busy"));
     ASSERT_EQ(got.message.toStdString(), std::string("Another export holds folder."));
 }
+
+TEST(SingleFrameExportRunner, ReusesSingleWorkerThreadAcrossRunnerInstances)
+{
+    QThread *guiThread = QThread::currentThread();
+    QThread *firstWorker = nullptr;
+    QThread *lastWorker = nullptr;
+    std::atomic<int> tlsInitCount{0};
+
+    for (int i = 0; i < 5; ++i) {
+        SingleFrameExportRunner runner;
+        bool finishedFired = false;
+        QThread *seen = nullptr;
+        QObject::connect(&runner, &SingleFrameExportRunner::finished, &runner,
+                         [&](const SingleFrameExportResult &res) {
+                             ASSERT_TRUE(res.ok);
+                             finishedFired = true;
+                         });
+        ASSERT_TRUE(runner.start([&]() -> SingleFrameExportResult {
+            thread_local bool tlsInitialized = false;
+            if (!tlsInitialized) {
+                tlsInitialized = true;
+                tlsInitCount.fetch_add(1);
+            }
+            seen = QThread::currentThread();
+            SingleFrameExportResult res;
+            res.ok = true;
+            return res;
+        }));
+        ASSERT_TRUE(pumpUntilDone(3000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(seen != nullptr);
+        ASSERT_TRUE(seen != guiThread);
+        if (!firstWorker) {
+            firstWorker = seen;
+        } else {
+            ASSERT_EQ(seen, firstWorker);
+        }
+        lastWorker = seen;
+    }
+
+    ASSERT_EQ(lastWorker, firstWorker);
+    ASSERT_EQ(tlsInitCount.load(), 1);
+}
+
+TEST(SingleFrameExportRunner, WaitBlocksWithoutStoppingSharedWorker)
+{
+    QThread *worker1 = nullptr;
+    QThread *worker2 = nullptr;
+    std::atomic<bool> ran1{false};
+    {
+        SingleFrameExportRunner runner;
+        ASSERT_TRUE(runner.start([&]() -> SingleFrameExportResult {
+            worker1 = QThread::currentThread();
+            QThread::msleep(40);
+            ran1.store(true);
+            SingleFrameExportResult res;
+            res.ok = true;
+            return res;
+        }));
+        // Destroy runner while work is in flight; destructor waits without killing shared worker.
+    }
+    ASSERT_TRUE(ran1.load());
+
+    SingleFrameExportRunner next;
+    bool done2 = false;
+    QObject::connect(&next, &SingleFrameExportRunner::finished, &next,
+                     [&](const SingleFrameExportResult &res) {
+                         ASSERT_TRUE(res.ok);
+                         done2 = true;
+                     });
+    ASSERT_TRUE(next.start([&]() -> SingleFrameExportResult {
+        worker2 = QThread::currentThread();
+        SingleFrameExportResult res;
+        res.ok = true;
+        return res;
+    }));
+    ASSERT_TRUE(pumpUntilDone(3000, [&]() { return done2; }));
+    ASSERT_EQ(worker2, worker1);
+}
