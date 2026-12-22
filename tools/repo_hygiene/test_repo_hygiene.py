@@ -10,6 +10,7 @@ import textwrap
 import time
 import unittest
 from collections import Counter
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from .autonomous_golden_authority import (
     validate_signer_receipt_semantics,
 )
 
+from . import core as hygiene_core
 from .closeout import (
     approve_transaction,
     evaluate_closeout_triggers,
@@ -4103,14 +4105,14 @@ class RepoHygieneTests(unittest.TestCase):
         candidate = next(
             c for c in scan["plan"]["candidates"] if c["kind"] == "generated-report" and c.get("path") == str(old_run.resolve())
         )
-        with self.assertRaises(HygieneError):
+        with self.assertRaisesRegex(HygieneError, "expected-evidence-hash is required"):
             run_apply(
                 repo,
                 candidate_id=candidate["id"],
                 action_id="repo_hygiene_prune_old_runs",
             )
         (old_run / "extra.txt").write_text("changed\n", encoding="utf-8")
-        with self.assertRaises(HygieneError):
+        with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
             run_apply(
                 repo,
                 candidate_id=candidate["id"],
@@ -4129,6 +4131,145 @@ class RepoHygieneTests(unittest.TestCase):
         )
         self.assertEqual(result["result"]["status"], "applied")
         self.assertFalse(old_run.exists())
+
+    def prunable_run(self, repo: Path) -> Path:
+        """A generated-report candidate (retention 0) with a nested file, every time an hour in the past."""
+        config_path = repo / "tools" / "repo-hygiene" / "hygiene.config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["thresholds"]["generated_run_retention_days"] = 0
+        config["thresholds"]["generated_run_keep_latest"] = 0
+        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        old_run = repo / ".claude-state" / "repo-hygiene" / "runs" / "old-run"
+        (old_run / "sub").mkdir(parents=True)
+        (old_run / "summary.md").write_text("old\n", encoding="utf-8")
+        (old_run / "sub" / "facts.json").write_text("{}\n", encoding="utf-8")
+        past = time.time() - 3600
+        for path in [old_run / "summary.md", old_run / "sub" / "facts.json", old_run / "sub", old_run]:
+            os.utime(path, (past, past))
+        return old_run
+
+    def generated_candidate(self, repo: Path, old_run: Path) -> dict:
+        found = hygiene_core.build_generated_report_candidates(repo, load_config(repo), "probe")
+        return next(c for c in found if c["path"] == str(old_run.resolve()))
+
+    def test_generated_report_apply_accepts_unchanged_evidence_as_the_clock_moves(self) -> None:
+        # REPO-HYGIENE-APPLY-EVIDENCE-HASH-FLAKE-1: the hash held round(age_days, 3), which flips 43.2 s after the last
+        # change and every 86.4 s after that, so a slow host was refused with nothing changed.
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        changed_at = old_run.stat().st_mtime
+        with patch.object(hygiene_core.time, "time", return_value=changed_at + 43.0):
+            scanned = run_scan(repo)
+        candidate = next(c for c in scanned["plan"]["candidates"] if c.get("path") == str(old_run.resolve()))
+        with patch.object(hygiene_core.time, "time", return_value=changed_at + 43.4):
+            result = run_apply(
+                repo,
+                candidate_id=candidate["id"],
+                action_id="repo_hygiene_prune_old_runs",
+                expected_evidence_hash=candidate["evidence_hash"],
+            )
+        self.assertEqual(result["result"]["status"], "applied")
+        self.assertFalse(old_run.exists())
+
+    def test_generated_report_apply_refuses_every_change_to_the_candidate(self) -> None:
+        def same_size_rewrite(run: Path) -> None:
+            (run / "summary.md").write_text("new\n", encoding="utf-8")
+
+        def nested_same_size_rewrite(run: Path) -> None:
+            (run / "sub" / "facts.json").write_text("[]\n", encoding="utf-8")
+
+        def changed_size(run: Path) -> None:
+            path = run / "summary.md"
+            before = path.stat().st_mtime_ns
+            path.write_text("old and longer\n", encoding="utf-8")
+            os.utime(path, ns=(before, before))
+
+        def nested_directory(run: Path) -> None:
+            (run / "sub" / "empty").mkdir()
+
+        rows = {
+            "changed file, same size": same_size_rewrite,
+            "changed nested file, same size": nested_same_size_rewrite,
+            "changed size": changed_size,
+            "added file": lambda run: (run / "extra.txt").write_text("", encoding="utf-8"),
+            "added nested directory": nested_directory,
+            "removed file": lambda run: (run / "summary.md").unlink(),
+            "renamed file": lambda run: (run / "summary.md").rename(run / "summary2.md"),
+            "changed file mtime": lambda run: os.utime(run / "summary.md", (1_700_000_000, 1_700_000_000)),
+            "changed directory mtime": None,
+        }
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        facts = run_scan(repo)["facts"]
+        now = time.time()
+        for label, change in rows.items():
+            with self.subTest(change=label):
+                shutil.rmtree(old_run, ignore_errors=True)  # already gone if the row before was wrongly accepted
+                self.prunable_run(repo)
+                stamp = old_run.stat().st_mtime_ns
+                # The clock is held still, and the directory time is put back, so only the named change can refuse.
+                with patch.object(hygiene_core.time, "time", return_value=now), patch.object(
+                    hygiene_core, "build_facts", return_value=facts
+                ):
+                    candidate = self.generated_candidate(repo, old_run)
+                    self.assertEqual(candidate["evidence_hash"], self.generated_candidate(repo, old_run)["evidence_hash"])
+                    if change is None:
+                        os.utime(old_run, ns=(stamp, stamp - 1_000_000_000))
+                    else:
+                        change(old_run)
+                        os.utime(old_run, ns=(stamp, stamp))
+                    with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
+                        run_apply(
+                            repo,
+                            candidate_id=candidate["id"],
+                            action_id="repo_hygiene_prune_old_runs",
+                            expected_evidence_hash=candidate["evidence_hash"],
+                        )
+                self.assertTrue(old_run.exists())
+
+    def test_no_candidate_kind_hashes_the_clock_the_cwd_or_a_stash_position(self) -> None:
+        repo = self.init_repo()
+        self.prunable_run(repo)
+        orphan = repo / ".claude" / "worktrees" / "orphan"
+        orphan.mkdir(parents=True)
+        (orphan / "data.bin").write_text("x\n", encoding="utf-8")
+        linked = self.tempdir / "linked"
+        git(repo, "worktree", "add", str(linked), "-b", "linked")
+        (repo / "README.md").write_text("stashed\n", encoding="utf-8")
+        git(repo, "stash", "push", "-m", "first", "--", "README.md")
+        stash_sha = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+
+        def hashes(ahead_seconds: float, cwd: Path) -> dict:
+            class ShiftedDatetime(hygiene_core.datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return super().now(tz) + timedelta(seconds=ahead_seconds)
+
+            real_time = time.time
+            with patch.object(hygiene_core.time, "time", side_effect=lambda: real_time() + ahead_seconds), patch.object(
+                hygiene_core, "datetime", ShiftedDatetime
+            ), patch.object(hygiene_core.Path, "cwd", return_value=cwd):
+                plan = hygiene_core.build_plan(repo, repo, load_config(repo))["plan"]
+            return {c["id"]: (c["kind"], c["evidence_hash"], c["allowed_actions"]) for c in plan["candidates"]}
+
+        before = hashes(0, repo)
+        self.assertEqual({kind for kind, _, _ in before.values()}, set(IMPLEMENTED_CANDIDATE_KINDS))
+        (repo / "README.md").write_text("stashed again\n", encoding="utf-8")
+        git(repo, "stash", "push", "-m", "second", "--", "README.md")
+        self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_sha)
+        after = hashes(40 * 86400, self.tempdir)
+        moved = sorted(kind for key, (kind, _, _) in before.items() if after.get(key) != before[key])
+        self.assertEqual(moved, [], "these kinds hash something that is not a fact about the candidate")
+
+        # The cwd still counts where it is a fact about the candidate: at or below the worktree, removal is off the list.
+        worktree_id = next(key for key, (kind, _, _) in before.items() if kind == "worktree")
+        self.assertIn("worktree_remove", before[worktree_id][2])
+        (linked / "deep").mkdir()
+        for inside in (linked, linked / "deep"):
+            with self.subTest(cwd=inside.name):
+                held = hashes(0, inside)[worktree_id]
+                self.assertNotEqual(held[1], before[worktree_id][1])
+                self.assertNotIn("worktree_remove", held[2])
 
     def test_apply_mutex_blocks_concurrent_mutation(self) -> None:
         repo = self.init_repo()

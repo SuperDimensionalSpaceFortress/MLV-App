@@ -372,6 +372,8 @@ def stable_id(kind: str, key: Any) -> str:
 
 
 def evidence_hash(evidence: Dict[str, Any]) -> str:
+    """run_apply refuses when this moves, so evidence holds only facts about the candidate itself: never an age or
+    other clock reading, the caller's cwd, or a position in a list that other work can shift."""
     return sha256_text(canonical_json(evidence), 32)
 
 
@@ -556,10 +558,12 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
     source_like: List[str] = []
     contains_git = False
     sample: List[str] = []
+    entries: List[str] = []
     stopped = False
     source_suffixes = {".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".ps1", ".pro", ".json", ".md"}
     for root, dirs, files in os.walk(path):
         root_path = Path(root)
+        entries.extend(canonical_json([normalize_rel(str((root_path / name).relative_to(path))), "dir"]) for name in dirs)
         dirs[:] = [name for name in dirs if not is_reparse_point(root_path / name)]
         if ".git" in dirs:
             contains_git = True
@@ -575,9 +579,11 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
             if file_path.suffix.lower() in source_suffixes and len(source_like) < 20:
                 source_like.append(rel)
             try:
-                total_bytes += file_path.stat().st_size
+                info = file_path.stat()
+                total_bytes += info.st_size
+                entries.append(canonical_json([rel, info.st_size, info.st_mtime_ns]))
             except OSError:
-                pass
+                entries.append(canonical_json([rel, "unreadable"]))
             if file_count >= max_files:
                 stopped = True
                 break
@@ -590,6 +596,8 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
         "contains_git": contains_git,
         "source_like_sample": source_like,
         "sample": sample,
+        # Name, size and mtime of every entry walked: a same-size rewrite moves neither `bytes` nor the root's mtime.
+        "entries_digest": sha256_text("\n".join(sorted(entries)), 32),
         "truncated": stopped,
     }
 
@@ -831,7 +839,7 @@ def stash_entries(repo_root: Path) -> List[Dict[str, Any]]:
         name, sha, date, message = parts
         if not name:
             continue
-        files = run_git(repo_root, ["-c", "core.quotepath=false", "stash", "show", "--name-only", "--format=", name])
+        files = run_git(repo_root, ["-c", "core.quotepath=false", "stash", "show", "--name-only", "--format=", sha])
         parents = run_git(repo_root, ["rev-list", "--parents", "-n", "1", sha])
         entries.append(
             {
@@ -1015,7 +1023,6 @@ def build_generated_report_candidates(repo_root: Path, config: Dict[str, Any], r
         evidence = {
             "relative_path": relpath(repo_root, path),
             "mtime": path.stat().st_mtime,
-            "age_days": round(days, 3),
             "inventory": inv,
         }
         candidates.append(
@@ -1116,26 +1123,27 @@ def build_worktree_candidates(
     base: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
-    current_cwd = str(Path.cwd().resolve())
+    current_cwd = Path.cwd().resolve()
     for wt in worktrees:
         path = Path(str(wt["path"]))
         if path.resolve() == repo_root.resolve():
             continue
         status = parse_status(repo_root, path)
+        cwd_inside = real_under(current_cwd, path)
         evidence = {
             "worktree": wt,
             "relative_path": relpath(repo_root, path),
             "status_clean": status["clean"],
             "status_entries": status["entries"][:20],
             "integration_base": base,
-            "current_cwd": current_cwd,
+            "cwd_inside_worktree": cwd_inside,
         }
         load_bearing = under_load_bearing_root(repo_root, config, path)
         eligible = (
             status["clean"]
             and not wt.get("locked")
             and not load_bearing
-            and os.path.normcase(str(path.resolve())) != os.path.normcase(current_cwd)
+            and not cwd_inside
             and base.get("status") == "ok"
         )
         candidates.append(
@@ -1239,7 +1247,11 @@ def build_orphan_candidates(repo_root: Path, config: Dict[str, Any], worktrees: 
 def build_stash_candidates(repo_root: Path, config: Dict[str, Any], stashes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
     for stash in stashes:
-        evidence = {"stash": stash, "file_count": len(stash.get("files") or [])}
+        # `name` is stash@{n}: any other push or drop renumbers it, and the shared stack belongs to every worktree.
+        evidence = {
+            "stash": {key: value for key, value in stash.items() if key != "name"},
+            "file_count": len(stash.get("files") or []),
+        }
         code_bearing = any(path_matches(path, config.get("dirty_triage", {}).get("source_patterns", [])) for path in stash.get("files") or [])
         candidates.append(
             make_candidate(
@@ -1678,7 +1690,7 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
             raise HygieneError(added.stderr.strip() or added.stdout.strip())
     return {
         "changed": True,
-        "message": f"promoted stash {stash['name']} to {branch}",
+        "message": f"promoted stash {sha[:12]} to {branch}",
         "branch": branch,
         "worktree": str(wt_path),
         "recovery": f"Inspect {wt_path}; original stash was not dropped.",
