@@ -26,9 +26,17 @@ The scanner is a detector: a Grok header ask is one more UNANSWERED / ANSWERED r
 | 9118 | bus | adversary A3: a heading indented three spaces carries its stamp | UNANSWERED ask_src=section |
 | 9119 | bus | adversary A3: an indented Grok heading ends the stamped Notes section | ANSWERED ask_src=header |
 | 9120 | comment | adversary A4: `## Grok CoS ask-response templates` is no ask | NOASK |
+| 9121 | comment | adversary 3db707c6:A1: lone CRs: the heading sits inside a `~~~` fence | NOASK |
+| 9122 | comment | adversary 3db707c6:A1: lone CRs: a real heading after a paragraph line | UNANSWERED ask_src=comment |
+| 9123 | comment | adversary 3db707c6:A2: `ask&#45;response` renders as a compound word | NOASK |
+| 9124 | comment | adversary 3db707c6:A2: `## Grok **CoS** ask` renders as "Grok CoS ask" | UNANSWERED ask_src=comment |
+| 9125 | bus | adversary 3db707c6:A4: a stamp only in a link destination never dates the ask | ANSWERED ask_src=header |
+| 9126 | bus | adversary 3db707c6:A5: a stamp with no representable +24 h deadline is no ask time | UNANSWERED ask_src=header |
+| 9127 | comment | adversary 3db707c6:A5: an ask time with no representable +24 h prints `deadline=UNKNOWN` | UNANSWERED deadline=UNKNOWN |
 
-Headings are read by ONE CommonMark parse (Markdig, shipped with PowerShell 7): only a top-level ATX `##` / `###`
-heading counts, and the same headings delimit the stamped sections.
+Headings are read by ONE CommonMark parse (Markdig, shipped with PowerShell 7), inside `HasAskText` (which
+`Post-CosReply.ps1` loads alone): only a top-level ATX `##` / `###` heading whose rendered text is "Grok CoS ask(s)"
+counts, and the same headings (`HasAskText -HeadingsOnly`) delimit and date the stamped sections.
 
 Known limit (not pinned here): this scanner closes asks by time, not by item id, so a reply posted AFTER two asks
 that cites only the first reads as ANSWERED for both. R17.1 wants the second to stay OPEN; that needs per-id closing.

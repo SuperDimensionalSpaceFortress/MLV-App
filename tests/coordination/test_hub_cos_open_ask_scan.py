@@ -400,6 +400,59 @@ class TestGrokAskHeader(ScanCase):
     def test_k19_a4_compound_heading_word_is_no_ask(self):
         self.assert_one(9120, r'^NOASK pr=9120 verdict=merge-when-ci-green$')
 
+    # r1c: adversary A1, A2, A4, A5 on 3db707c6, each fed the finding's own input (adversary-3db707c6.json); A3 is test_k27 below
+    def test_k20_lone_cr_fence_is_code(self):
+        self.assert_one(9121, r'^NOASK pr=9121 verdict=merge-when-ci-green$')
+
+    def test_k21_lone_cr_breaks_a_line_before_a_real_heading(self):
+        self.assert_one(9122, r'^UNANSWERED pr=9122 .* ask_src=comment$')
+
+    def test_k22_rendered_entity_hyphen_is_a_compound(self):
+        self.assert_one(9123, r'^NOASK pr=9123 verdict=merge-when-ci-green$')
+
+    def test_k23_rendered_emphasis_still_reads_grok_cos_ask(self):
+        self.assert_one(9124, r'^UNANSWERED pr=9124 .* ask_src=comment$')
+
+    def test_k24_link_destination_stamp_never_dates_the_ask(self):
+        self.assert_one(9125, r'^ANSWERED pr=9125 by=912501 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k25_unrepresentable_stamp_is_no_ask_time(self):
+        self.assert_one(9126, r'^UNANSWERED pr=9126 .* ask_utc=2026-12-18T15:00:00Z deadline=2026-12-19T15:00:00Z .* ask_src=header$')
+
+    def test_k26_unrepresentable_deadline_is_typed_unknown(self):
+        self.assert_one(9127, r'^UNANSWERED pr=9127 .* ask_utc=9999-12-31T12:00:00Z deadline=UNKNOWN verdict=')
+
+    def test_k27_has_ask_text_works_when_loaded_alone(self):
+        # adversary 3db707c6:A3: Post-CosReply.ps1 extracts HasAskText from the scanner's AST and dot-sources it ALONE, so the Grok rule may call
+        # nothing else in the scanner. Same loader shape, under StrictMode; each body is passed by file so no quoting is involved.
+        bodies = {
+            'grok': '## Grok CoS ask (same standing as Dot)\n\nReply with a plan.\n',
+            'reply': 'ACK: fixed\nVerification complete.\n.\n',
+            'fenced': '```\n## Grok CoS ask\n```\n',
+            'legacy': 'Please reply. ACK required.\n',
+        }
+        paths = {}
+        for k, v in bodies.items():
+            paths[k] = self.tmp / f'body-{k}.txt'
+            paths[k].write_text(v, encoding='utf-8', newline='\n')
+        loader = self.tmp / 'load-alone.ps1'
+        loader.write_text(
+            'param([string]$ScanPath, [string]$BodyList)\n'
+            '$Bodies = @($BodyList.Split([char]0x7C))\n'
+            'Set-StrictMode -Version Latest\n'
+            '$ErrorActionPreference = "Stop"\n'
+            '$tok = $null; $perr = $null\n'
+            '$ast = [Management.Automation.Language.Parser]::ParseFile($ScanPath, [ref]$tok, [ref]$perr)\n'
+            '$fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "HasAskText" }, $true)\n'
+            '. ([scriptblock]::Create($fn.Extent.Text))\n'
+            'foreach ($b in $Bodies) { "RESULT " + (HasAskText ([IO.File]::ReadAllText($b))) }\n',
+            encoding='utf-8')
+        r = subprocess.run([*PWSH, '-File', str(loader), '-ScanPath', str(self.script), '-BodyList',
+                            '|'.join(str(paths[k]) for k in ('grok', 'reply', 'fenced', 'legacy'))],
+                           text=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT, cwd=str(self.tmp))
+        got = [ln for ln in r.stdout.splitlines() if ln.startswith('RESULT ')]
+        self.assertEqual(got, ['RESULT True', 'RESULT False', 'RESULT False', 'RESULT True'], r.stdout + r.stderr)
+
     def test_k11_rows_equal_the_expected_classifications(self):
         # the R17.1 fixture's expected classifications, every row in order, and the scan exit: 10 (at least one UNANSWERED), the existing code
         code, lines, raw = self.rows()
