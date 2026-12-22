@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.repo_hygiene import test_dual_venue_evidence as dve
 from tools.repo_hygiene.test_dual_venue_evidence import GENERATOR, OWNER_CLIP, lf, requires_windows_pwsh, run_pwsh
@@ -74,15 +77,21 @@ STUB_EXE = "PresentMon-stub.cmd"
 # RELEASES it (a release file the script writes the moment Start-PresentMonCapture returns), with a bounded upper wait so a broken test can never hang CI.
 # r3: that upper wait is read off a REAL CLOCK, not counted: every poll of `if exist` re-reads %time% (centiseconds, midnight-safe) and the stub leaves once STUB_BUDGET_SECONDS have passed, so
 # the lifetime is the budget plus one poll whatever the host's speed or load (a poll COUNT is a different number of seconds on every machine and moves with load: a count was 14 s, then 100-300 s).
+# r4: the time is added up poll by poll and one poll counts at most STUB_POLL_STEP_CAP_CS, so a clock step (DST, a resync) cannot end the stub early; an inherited TIME variable is cleared, because
+# it hides the live %time%; the flag path is read with delayed expansion off, so a `!name!` in TEMP is kept even where the registry turns delayed expansion on.
 # The stub text holds no path (the release flag is beside the stub, `%~dp0`), so a TEMP with a non-ASCII, `&` or delay-word component cannot break the write, the launch or the delay scan;
 # every stub is written through write_stub(), which refuses a delay command in the ASSEMBLED text; and every live test asserts the probe RAN (probe_calls).
 STUB_RELEASE_NAME = "stub-release.flag"
 STUB_BUDGET_SECONDS = 120
 STUB_LOOP_CAP = 20000000  # a safety cap on the iteration count only (below 2**31, where cmd's 32-bit counter wraps); the clock is what bounds the lifetime.
 # The poll is a `goto` loop, not `for /l`: an `exit /b` inside a FOR /L does NOT stop the loop (cmd still counts out the remaining iterations, about 0.5 us each: 10M of them kept a released stub alive 5 s).
-# a delay program, a way to launch one, or a name that hides one. A stub is a few `echo` / `exit` / `if exist` lines and a `for /l` poll.
+# a delay program, a way to launch one, or a name that hides one. A stub is a few `echo` / `exit` / `if exist` lines and a `goto` poll.
 STUB_DELAY_COMMAND = re.compile(r"(?i)\b(ping|timeout|sleep|waitfor|choice|pathping|call|start|powershell|pwsh|cscript|wscript|cmd|rundll32|mshta)\b")
 STUB_ENV_EXPANSION = re.compile(r"%(?!%|~dp0)[^%\s]*%")  # %name% can spell any command; %%i (the loop variable) and %~dp0 (the stub's own folder) are the only expansions a stub needs
+# !name! can spell any command too: only the poll's own variables are allowed, whole or as the clock's two forms (`:~a,b` and `: =0`); any other `!...!` pair is refused
+STUB_ALLOWED_DELAYED = re.compile(r"(?i)!(?:flag|time|t|now|last|el|n|d|k)(?::~\d+,\d+|: =0)?!")
+STUB_DELAYED_EXPANSION = re.compile(r"![^!]*!")
+STUB_POLL_STEP_CAP_CS = 1000  # the most one poll adds to the stub's lifetime (10 s): a larger difference between two reads is a clock step or a long stall
 _CLOCK_CS = '(1!t:~0,2!-100)*360000+(1!t:~3,2!-100)*6000+(1!t:~6,2!-100)*100+(1!t:~9,2!-100)'  # centiseconds since midnight from the %time% text (leading blank -> 0; 1xx-100 avoids octal 08/09)
 
 
@@ -95,15 +104,21 @@ def live_stub_body(budget_seconds: float = STUB_BUDGET_SECONDS) -> str:
     """A stub that exits the moment the release flag beside it exists, or when budget_seconds of wall clock have passed. No path and no delay command in the text."""
     limit_cs = max(1, round(budget_seconds * 100))
     return ("@echo off\r\n"
+            "setlocal DisableDelayedExpansion\r\n"
             f'set "flag=%~dp0{STUB_RELEASE_NAME}"\r\n'
             "setlocal EnableDelayedExpansion\r\n"
-            + clock_cs_lines("t0")
-            + 'set /a "n=0"\r\n'
+            'set "time="\r\n'
+            + clock_cs_lines("last")
+            + 'set /a "el=0"\r\n'
+            'set /a "n=0"\r\n'
             ":poll\r\n"
             'if exist "!flag!" exit /b 0\r\n'
             + clock_cs_lines("now")
-            + 'set /a "el=now-t0"\r\n'
-            'if !el! lss 0 set /a "el+=8640000"\r\n'
+            + 'set /a "d=now-last"\r\n'
+            'set /a "last=now"\r\n'
+            'if !d! lss 0 set /a "d+=8640000"\r\n'
+            f'if !d! gtr {STUB_POLL_STEP_CAP_CS} set /a "d={STUB_POLL_STEP_CAP_CS}"\r\n'
+            'set /a "el+=d"\r\n'
             f"if !el! geq {limit_cs} exit /b 0\r\n"
             'set /a "n+=1"\r\n'
             f"if !n! lss {STUB_LOOP_CAP} goto poll\r\n"
@@ -111,15 +126,23 @@ def live_stub_body(budget_seconds: float = STUB_BUDGET_SECONDS) -> str:
 
 
 def stub_delay_lines(body: str) -> list[str]:
-    """The lines of a .cmd stub that run a delay (or hide one): carets are stripped (`pi^ng` is ping), comment lines (`rem`, `::`) are not code, `%name%` expansions are refused."""
+    """The lines of a .cmd stub that run a delay (or hide one): a line that ends in a caret is joined to the next and carets are stripped (`pi^ng` is ping), comment lines (`rem`, `::`)
+    are not code, `%name%` expansions and any `!...!` that is not one of the poll's own are refused."""
     bad: list[str] = []
-    for raw in body.splitlines():
-        line = raw.replace("^", "")
+    pending = ""
+    for raw in [*body.splitlines(), ""]:
+        joined = pending + raw
+        line = joined.replace("^", "")
         code = line.lstrip().lstrip("@(").lstrip().lower()
-        if code.startswith("rem ") or code == "rem" or code.startswith("::"):
+        comment = code.startswith("rem ") or code == "rem" or code.startswith("::")
+        if not comment and raw and (len(joined) - len(joined.rstrip("^"))) % 2:
+            pending = joined[:-1]
             continue
-        if STUB_DELAY_COMMAND.search(line) or STUB_ENV_EXPANSION.search(line):
-            bad.append(raw)
+        pending = ""
+        if comment:
+            continue
+        if STUB_DELAY_COMMAND.search(line) or STUB_ENV_EXPANSION.search(line) or STUB_DELAYED_EXPANSION.search(STUB_ALLOWED_DELAYED.sub("", line)):
+            bad.append(joined)
     return bad
 
 
@@ -464,12 +487,6 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
             lines.append(f'set "fake={text}"')
             lines.append(clock_cs_lines("now", "fake").replace("\r\n", "\n").rstrip("\n"))
             lines.append("echo !now!")
-        for t0, now, expected in ((8639900, 100, 200), (100, 700, 600), (8640000 - 1, 0, 1)):
-            lines.append(f"set /a \"t0={t0}\"")
-            lines.append(f"set /a \"now={now}\"")
-            lines.append('set /a "el=now-t0"')
-            lines.append('if !el! lss 0 set /a "el+=8640000"')
-            lines.append("echo !el!")
         with tempfile.TemporaryDirectory(prefix="dve-pm-clk-") as tmp:
             script = Path(tmp) / "clock.cmd"
             script.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
@@ -477,19 +494,15 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         values = [int(v) for v in done.stdout.split()]
         self.assertEqual(len(cases), 24 * 7 * 2)
-        self.assertEqual(values[:len(cases)], [expected for _text, expected in cases])
-        self.assertEqual(values[len(cases):], [200, 600, 1])
+        self.assertEqual(values, [expected for _text, expected in cases])
 
     def test_the_real_stub_leaves_when_its_wall_clock_budget_has_passed(self) -> None:
-        # TIMING_SWEEP + scaling ratio over the real cmd.exe loop: budgets of 1, 2 and 4 s with no release flag. The stub leaves no earlier than the budget (to the clock's centisecond) and, however
-        # the host is loaded, within a bounded margin after it (the clock is re-read every poll); the elapsed time is linear in the budget.
-        t1, t2, t4 = (run_stub_unreleased(budget) for budget in (1, 2, 4))
-        for budget, took in ((1, t1), (2, t2), (4, t4)):
+        # The real clock: budgets of 1, 2 and 4 s with no release flag. Each run leaves no earlier than its budget (to the clock's centisecond) and within a wide margin after it. No ratio of the
+        # three: each measured time includes a cmd.exe launch whose cost moves with load. That the lifetime follows the budget exactly is swept on a fake clock (LiveStubClockTests).
+        for budget in (1, 2, 4):
+            took = run_stub_unreleased(budget)
             self.assertGreaterEqual(took, budget - 0.05, (budget, took))
             self.assertLess(took, budget + 10, (budget, took))
-        self.assertGreater(t4 / t1, 1.8, (t1, t2, t4))
-        self.assertLess(t4 / t1, 6.0, (t1, t2, t4))
-        self.assertGreater(t2 / t1, 1.2, (t1, t2, t4))
 
     def test_the_real_stub_exits_at_once_when_released(self) -> None:
         with tempfile.TemporaryDirectory(prefix="dve-pm-rel-") as tmp:
@@ -540,6 +553,96 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
     def test_the_job_places_the_stream_files_under_its_own_diagnostic_dir(self) -> None:
         self.assertIn("$presentMonStdoutPath = Join-Path $legOut 'presentmon-stdout.txt'", TEMPLATE)
         self.assertIn("$presentMonStderrPath = Join-Path $legOut 'presentmon-stderr.txt'", TEMPLATE)
+
+
+def fake_clock(start_cs: int, step_cs: int, jump_cs: int = 0, jump_at: int = 0):
+    """A stand-in for clock_cs_lines: read k gives start + k*step (mod one day), plus jump from read jump_at on (a clock step). Every read prints one `read` line."""
+    def lines(variable: str, source: str = "time") -> str:
+        return ('echo read\r\n'
+                'set /a "k+=0"\r\n'
+                f'set /a "{variable}={start_cs}+k*{step_cs}"\r\n'
+                f'if !k! geq {jump_at} set /a "{variable}+={jump_cs}"\r\n'
+                f'set /a "{variable}=({variable}+8640000) %% 8640000"\r\n'
+                'set /a "k+=1"\r\n')
+    return lines
+
+
+def write_fake_clock_stub(path: Path, clock, limit_cs: int) -> None:
+    """Writes the REAL live stub body, with `clock` in the place of clock_cs_lines, to path."""
+    with mock.patch.object(sys.modules[__name__], "clock_cs_lines", clock):
+        body = live_stub_body(limit_cs / 100)
+    write_stub(path, body)
+
+
+@requires_windows_pwsh
+class LiveStubClockTests(unittest.TestCase):
+    """r4 (opus r3 A1-A5): the live stand-in's time limit is driven through a fake clock, and its real-clock test is proven independent of what a cmd.exe launch costs."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="dve-pm-fake-")
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+
+    def test_the_budget_test_passes_whatever_each_cmd_launch_costs(self) -> None:
+        # A3: the budget test is given what a stub that keeps its budget exactly would measure, plus a launch cost (no process, no sleep): uneven, equal-slow and one-slow launches must all pass
+        for costs in ((0.80, 0.05, 0.05), (3.0, 3.0, 3.0), (0.1, 0.1, 4.0)):
+            with self.subTest(costs=costs):
+                launch = dict(zip((1, 2, 4), costs))
+                measured = mock.Mock(side_effect=lambda budget: budget + launch[budget])
+                result = unittest.TestResult()
+                with mock.patch.object(sys.modules[__name__], "run_stub_unreleased", measured):
+                    PresentMonStreamsAreCapturedAtLaunchTests("test_the_real_stub_leaves_when_its_wall_clock_budget_has_passed").run(result)
+                self.assertEqual(measured.call_count, 3, "the seam must see all three runs")
+                self.assertEqual([text for _case, text in result.failures + result.errors], [])
+
+    def test_sweep_the_stub_loop_against_a_fake_clock(self) -> None:
+        # TIMING_SWEEP (the real loop in cmd.exe, no sleep): budget x time per poll (fastest to past the per-poll cap) x start (midnight wrap), then clock steps both ways. Oracle: exact polls
+        def polls(limit: int, step: int, jump: int = 0, at: int = 0) -> int:
+            each = min(step, 1000)
+            plain = -(-limit // each)
+            if not jump or at > plain:
+                return plain
+            spent = (at - 1) * each + min((step + jump) % 8640000, 1000)
+            return at if spent >= limit else at + -(-(limit - spent) // each)
+
+        # (12000 is the real budget; the rows that would poll more than 500 times are left out, the smaller budgets cover those steps)
+        rows = [(limit, step, start, 0, 0) for limit in (1, 99, 100, 101, 400, 12000) for step in (1, 7, 100, 999, 1000, 1001, 5000) for start in (0, 8639900) if limit // step <= 500]
+        rows += [(limit, 100, start, jump, at) for limit in (400, 12000) for start in (100, 8639900) for jump in (-360000, -1, 360000) for at in (1, 3)]
+        # one cmd.exe runs every row's stub in turn (a driver that `call`s them), so the sweep costs one launch, not one per row
+        for index, (limit, step, start, jump, at) in enumerate(rows):
+            write_fake_clock_stub(self.tmp / f"row{index}.cmd", fake_clock(start, step, jump, at), limit)
+        driver = self.tmp / "driver.cmd"
+        driver.write_text("@echo off\r\n" + "".join(f"echo row\r\ncall .\\row{index}.cmd\r\n" for index in range(len(rows))), encoding="ascii")
+        done = subprocess.run(["cmd", "/d", "/c", ".\\driver.cmd"], cwd=self.tmp, check=True, capture_output=True, text=True, timeout=600)
+        reads = [chunk.split().count("read") for chunk in done.stdout.split("row")[1:]]
+        self.assertEqual(len(reads), len(rows))
+        for (limit, step, start, jump, at), got in zip(rows, reads):
+            with self.subTest(limit=limit, step=step, start=start, jump=jump, at=at):
+                self.assertEqual(got, 1 + polls(limit, step, jump, at))
+
+    def test_an_inherited_time_variable_does_not_stop_the_time_limit(self) -> None:
+        # A1: a TIME variable in the environment hides cmd's live %time%
+        write_stub(self.tmp / "env.cmd", live_stub_body(1))
+        subprocess.run(["cmd", "/d", "/c", ".\\env.cmd"], cwd=self.tmp, check=True, capture_output=True, timeout=30,
+                       env={**os.environ, "TIME": "00:00:00.00"})
+
+    def test_the_flag_is_found_when_delayed_expansion_is_on_and_the_folder_looks_like_a_variable(self) -> None:
+        # A5: /v:on stands for the registry default; the folder name must not be expanded
+        folder = self.tmp / "Build!DVE_INFIX!2026"
+        folder.mkdir()
+        (folder / STUB_RELEASE_NAME).write_text("1", encoding="ascii")
+        write_fake_clock_stub(folder / "rel.cmd", fake_clock(0, 100), 300)
+        done = subprocess.run(["cmd", "/d", "/v:on", "/c", ".\\rel.cmd"], cwd=folder, check=True, capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "DVE_INFIX": "Other"})
+        self.assertEqual(done.stdout.split().count("read"), 1, "the stub must leave by the flag, before it reads the clock a second time")
+
+    def test_a_delay_split_by_a_caret_or_spelled_by_delayed_expansion_is_refused(self) -> None:
+        # A4
+        for label, body in {"continuation": "pi^\r\nng -n 4 127.0.0.1 >nul\r\n",
+                            "two variables": 'set "a=pi"\r\nset "b=ng"\r\n!a!!b! -n 4 127.0.0.1 >nul\r\n',
+                            "substitution": 'set "el=x"\r\n!el:x=ping! -n 4 127.0.0.1 >nul\r\n'}.items():
+            with self.subTest(label):
+                self.assertNotEqual(stub_delay_lines(body), [])
 
 
 class _StopHarness(SliceHarness):
