@@ -1207,7 +1207,7 @@ def test_r30_sol_and_fable_invariants():
     agy_write_idx = src.index("if ($agyCleanSuccess) {")
     agy_stamp_idx = src.index("$agyDeadlineExpired = $timedOut")
     agy_section = src[agy_write_idx:agy_stamp_idx + len("$agyDeadlineExpired = $timedOut")]
-    assert agy_section.index("Write-Utf8NoBom $lastPath $final") < agy_section.index("$agyDeadlineExpired = $timedOut")
+    assert agy_section.index("Write-Utf8NoBomAtomic $lastPath $final") < agy_section.index("$agyDeadlineExpired = $timedOut")
     assert "if ($cfg.engine -eq 'agy' -and -not $timedOut -and $agyDeadlineExpired)" in src
     assert "if ($cfg.engine -eq 'agy' -and -not $workCompleted -and $null -eq $providerRefusal -and $exitCode -eq 0)" in src
 
@@ -1539,15 +1539,16 @@ def test_r35_sol_r34_pre_stamp_verdict_validation(tmp_path: Path):
     # Inject deterministic deadline remaining = 40 ms right before AGY pre-stamp validation,
     # and make Get-LaneWorkEvidence sleep 120 ms so validation finishes after the deadline.
     patched = invoke_copy.read_text(encoding="utf-8")
-    write_needle = "    if (-not $timedOut) {\n        try {\n            Write-Utf8NoBom $lastPath $final\n            $stdout = $final\n        } catch {\n            $final = ''\n            $stdout = ''\n            $ResolvedModel = 'unknown'\n            throw\n        }\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
+    write_needle = "    if (-not $timedOut) {\n        try {\n            Write-Utf8NoBomAtomic $lastPath $final\n            $stdout = $final\n        } catch {\n            $lastPath = Clear-FailedLastPath $lastPath\n            $final = ''\n            $stdout = ''\n            $ResolvedModel = 'unknown'\n            throw\n        }\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
     assert write_needle in patched
     patched = patched.replace(
         write_needle,
         "    if (-not $timedOut) {\n"
         "        try {\n"
-        "            Write-Utf8NoBom $lastPath $final\n"
+        "            Write-Utf8NoBomAtomic $lastPath $final\n"
         "            $stdout = $final\n"
         "        } catch {\n"
+        "            $lastPath = Clear-FailedLastPath $lastPath\n"
         "            $final = ''\n"
         "            $stdout = ''\n"
         "            $ResolvedModel = 'unknown'\n"
@@ -1664,16 +1665,17 @@ def test_r36_sol_r35_skip_verdict_work_after_deadline(tmp_path: Path):
     board_dir.mkdir()
     invoke_copy = _prepare_invoke_lane(tmp_path, fake)
     patched = invoke_copy.read_text(encoding="utf-8")
-    write_needle = "    if (-not $timedOut) {\n        try {\n            Write-Utf8NoBom $lastPath $final\n            $stdout = $final\n        } catch {\n            $final = ''\n            $stdout = ''\n            $ResolvedModel = 'unknown'\n            throw\n        }\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
+    write_needle = "    if (-not $timedOut) {\n        try {\n            Write-Utf8NoBomAtomic $lastPath $final\n            $stdout = $final\n        } catch {\n            $lastPath = Clear-FailedLastPath $lastPath\n            $final = ''\n            $stdout = ''\n            $ResolvedModel = 'unknown'\n            throw\n        }\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
     assert write_needle in patched
     sentinel_ps = str(sentinel).replace("'", "''")
     patched = patched.replace(
         write_needle,
         "    if (-not $timedOut) {\n"
         "        try {\n"
-        "            Write-Utf8NoBom $lastPath $final\n"
+        "            Write-Utf8NoBomAtomic $lastPath $final\n"
         "            $stdout = $final\n"
         "        } catch {\n"
+        "            $lastPath = Clear-FailedLastPath $lastPath\n"
         "            $final = ''\n"
         "            $stdout = ''\n"
         "            $ResolvedModel = 'unknown'\n"
@@ -2094,8 +2096,8 @@ def test_r39_sol_r38_marker_read_failure_and_unbound_marker_preserve_exit_127(tm
 
 
 def test_r41_sol_r40_last_write_failure_clears_output_metadata(tmp_path: Path):
-    """sol r40 #1: if saving .last.txt throws while the receipt path remains writable,
-    receipt metadata must report 0 bytes and empty-string sha256 rather than unsaved answer bytes."""
+    """sol r40 #1 + luna r95 A1: if saving .last.txt throws (even after writing partial bytes),
+    partial .last.txt is removed and receipt metadata reports 0 bytes and empty-string sha256."""
     import hashlib
 
     fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK")
@@ -2104,12 +2106,15 @@ def test_r41_sol_r40_last_write_failure_clears_output_metadata(tmp_path: Path):
     board_dir.mkdir()
     inv = _prepare_invoke_lane(tmp_path, fake)
     src = inv.read_text(encoding="utf-8")
-    needle = "    # PR1145 r41 (sol r40 #1):"
+    needle = "    # PR1145 r40 (sol r39 #1):"
     assert needle in src
     stub = (
-        "    function Write-Utf8NoBom([string]$Path, [string]$Content) {\n"
-        "        if ($Path -eq $lastPath) { throw [System.IO.IOException]::new('simulated last-file write denial') }\n"
-        "        [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))\n"
+        "    function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {\n"
+        "        if ($Path -eq $lastPath) {\n"
+        "            [System.IO.File]::WriteAllText($Path, 'partial', [System.Text.UTF8Encoding]::new($false))\n"
+        "            throw [System.IO.IOException]::new('simulated last-file write denial')\n"
+        "        }\n"
+        "        Write-Utf8NoBom $Path $Content\n"
         "    }\n"
     )
     inv.write_text(src.replace(needle, stub + needle, 1), encoding="utf-8")

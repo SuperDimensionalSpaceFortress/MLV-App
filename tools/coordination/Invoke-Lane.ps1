@@ -905,6 +905,30 @@ function Write-Utf8NoBom([string]$Path, [string]$Content) {
     [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
+function Write-Utf8NoBomAtomic([string]$Path, [string]$Content) {
+    $tmp = $Path + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        Write-Utf8NoBom $tmp $Content
+        [System.IO.File]::Move($tmp, $Path, $true)
+    } catch {
+        try { if (Test-Path -LiteralPath $tmp) { [System.IO.File]::Delete($tmp) } } catch {}
+        throw
+    }
+}
+
+function Clear-FailedLastPath([string]$Path) {
+    if ([string]::IsNullOrEmpty($Path)) { return $null }
+    try {
+        if (Test-Path -LiteralPath $Path) {
+            [System.IO.File]::Delete($Path)
+        }
+        if (Test-Path -LiteralPath $Path) { return $null }
+        return $Path
+    } catch {
+        return $null
+    }
+}
+
 if (-not ('MlvLedgerIo' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -4357,8 +4381,9 @@ if ($cfg.engine -eq 'claude') {
     } catch { $final = '' }
     if (-not $final) { $final = $stdout }
     try {
-        Write-Utf8NoBom $lastPath $final
+        Write-Utf8NoBomAtomic $lastPath $final
     } catch {
+        $lastPath = Clear-FailedLastPath $lastPath
         $final = ''
         $ResolvedModel = 'unknown'
         throw
@@ -4431,12 +4456,13 @@ if ($cfg.engine -eq 'claude') {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
     }
     # PR1145 r40 (sol r39 #1): never start the final-answer write once timeout has been stamped.
-    # PR1145 r41 (sol r40 #1): clear $final/$stdout/$ResolvedModel if final-answer write throws so receipt metadata matches absent file.
+    # PR1145 r41 (sol r40 #1) + r42 (luna r95 A1): atomic write + delete/null $lastPath on throw so receipt metadata never disagrees with disk.
     if (-not $timedOut) {
         try {
-            Write-Utf8NoBom $lastPath $final
+            Write-Utf8NoBomAtomic $lastPath $final
             $stdout = $final
         } catch {
+            $lastPath = Clear-FailedLastPath $lastPath
             $final = ''
             $stdout = ''
             $ResolvedModel = 'unknown'
@@ -4497,8 +4523,9 @@ if ($cfg.engine -eq 'claude') {
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
     if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) {
         try {
-            Write-Utf8NoBom $lastPath $final
+            Write-Utf8NoBomAtomic $lastPath $final
         } catch {
+            $lastPath = Clear-FailedLastPath $lastPath
             $final = ''
             $ResolvedModel = 'unknown'
             throw
@@ -4508,8 +4535,9 @@ if ($cfg.engine -eq 'claude') {
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
         try {
-            Write-Utf8NoBom $lastPath $codexAnswerEvidence
+            Write-Utf8NoBomAtomic $lastPath $codexAnswerEvidence
         } catch {
+            $lastPath = Clear-FailedLastPath $lastPath
             $final = ''
             $ResolvedModel = 'unknown'
             throw
