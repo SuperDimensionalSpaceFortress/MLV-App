@@ -1170,11 +1170,14 @@ TEST(CorruptFramePlayback, R4_ZA1p6_AWorkerHoldingTheCacheLockIsNeitherChargedNo
     // visit descheduled for 40 ms past any fixed hold time cannot read as a release; a visit that waits for the lock, charged
     // or hidden, returns only at the cap and reads as released. r4policy::visitWhileHeld is pinned by
     // R4_ZA1p8_AHeldLockWitnessDoesNotDependOnTheVisitsDuration.
+    // r6: with the cache workers running, so a wait the shortcut path takes only while the cache is active is seen too.
+    enableCache( ops.video, 2 );
     double timed = 0.0;
     const bool returnedInsideTheHold = r4policy::visitWhileHeld(
         [&] { pthread_mutex_lock( &ops.video->g_mutexFind ); },
         [&] { pthread_mutex_unlock( &ops.video->g_mutexFind ); },
         [&] { timed = ops.visit( 4 ); }, 3000 );
+    disableMlvCaching( ops.video );
     std::fprintf( stderr, "R4 A1p6 live: timed %.1f ms, returned inside the hold %d, shortcut %d\n", timed,
                   returnedInsideTheHold ? 1 : 0, ops.lastVisitTookShortcut() ? 1 : 0 );
     ASSERT_TRUE( ops.lastVisitTookShortcut() );
@@ -2021,6 +2024,7 @@ TEST(CorruptFramePlayback, R4_ZB2_AStallVerdictNeedsTheReadersOwnCall)
     int mismatches = 0;
     std::vector<double> pauses;
     for( int step = 0; step <= 40; ++step ) pauses.push_back( 25.0 * step );
+    for( double d : { 0.01, 1.01, 4.9, 5.1 } ) pauses.push_back( d );
     for( double ref : { 100.0, 242.4, 356.6 } )
         for( int where = 0; where < 5; ++where )   // 0: the entry first visit; 1..4: damaged span frames 4..7
         {
@@ -2056,7 +2060,8 @@ TEST(CorruptFramePlayback, R4_ZB2_AStallVerdictNeedsTheReadersOwnCall)
                         r4policy::SpanSample s;
                         got = r4policy::runSpanTrial( ops, 4, 7, 12, &r, &s );
                     }
-                    const Outcome want = call > cap ? Outcome::BadFrameStalled
+                    // at most 5 ms of the excess (the probe's own work) counts toward the immediate refusal
+                    const Outcome want = call + std::min( pause, 5.0 ) > cap ? Outcome::BadFrameStalled
                                          : ms <= cap ? Outcome::Held
                                                      : Outcome::OutOfBounds;
                     ++points;
@@ -2087,16 +2092,22 @@ TEST(CorruptFramePlayback, R4_ZB3_ADrawPastTwoCleanDrawsFailsTheRow)
             return cleanOk;
         }
         double resolve = 0.0;   // the first resolve of the requested frame
+        double gap = 0.0;       // caller time between steps, outside every step timer
+        double clock = 0.0;
         int walks = 0, checks = 0;
+        double now() const { return clock; }
         void startWalk( double *ms )
         {
             next = 0;
             ++walks;
             *ms = resolve;
+            clock += resolve;
         }
         bool draw( double *ms )
         {
+            clock += gap;
             *ms = draws[next++];
+            clock += *ms;
             return next < draws.size();
         }
         void checkWalk( int ) { ++checks; }
@@ -2168,6 +2179,57 @@ TEST(CorruptFramePlayback, R4_ZB3_ADrawPastTwoCleanDrawsFailsTheRow)
         ASSERT_TRUE( std::abs( s.totalMs - ( 1500.0 + resolve ) ) < 1e-6 );
         ASSERT_EQ( 1, slow.checks );
     }
+
+    // Adversary r6 pass 2 A4 on cc79ef57: the time to the first frame is one continuous interval, gaps included.
+    for( double gap : { 0.0, 0.5, 2000.0 } )
+    {
+        FakeDrawOps spaced;
+        spaced.clean = 100.0;
+        spaced.draws.assign( 15, 100.0 );
+        spaced.gap = gap;
+        r4policy::Reference r;
+        ASSERT_TRUE( r4policy::runDrawTrial( spaced, &r, &s ) == Outcome::Held );
+        ASSERT_TRUE( std::abs( s.totalMs - 15.0 * ( 100.0 + gap ) ) < 1e-6 );
+    }
+}
+
+// Adversary r6 pass 2 A1 and A2 on cc79ef57. A1 (its input): 1.01 ms of probe work in front of a worker's hold leaves a
+// 240.99 ms call inside the 241.7 ms cap while the visit reads 242 ms: refused at once, never measured again. A2: the
+// second visit's slow reading is retried only when it took the known-bad shortcut; a reader that goes another way on a
+// known-bad frame is refused, however fast.
+TEST(CorruptFramePlayback, R4_ZB9_ProbeWorkDoesNotExcuseAStallAndTheSecondVisitTakesTheShortcut)
+{
+    using r4policy::Outcome;
+    FakeR4Ops span;
+    span.clean = 100.0;
+    span.damaged = { 4, 5, 6, 7 };
+    span.markedBeforeTimer = { 4, 5 };
+    span.visits = { 100.0, 3.0, 3.0, 3.0, 242.0, 100.0 };
+    span.calls = { 100.0, 3.0, 3.0, 3.0, 240.99, 100.0 };
+    r4policy::Reference spanReference;
+    r4policy::SpanSample s;
+    ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &s ) == Outcome::BadFrameStalled );
+    FakeR4Ops entry;
+    entry.clean = 100.0;
+    entry.damaged = { 4 };
+    entry.visits = { 142.0, 3.0, 100.0 };
+    entry.calls = { 140.99, 3.0, 100.0 };
+    r4policy::Reference reference;
+    r4policy::EntrySample e;
+    ASSERT_TRUE( r4policy::runEntryTrial( entry, 4, &reference, &e ) == Outcome::BadFrameStalled );
+
+    for( double second : { 3.0, 43.0 } )
+    {
+        FakeR4Ops other;
+        other.clean = 100.0;
+        other.damaged = { 4 };
+        other.shortcutBroken = true;
+        other.visits = { 3.0, second, 100.0 };
+        r4policy::Reference r;
+        const Outcome got = r4policy::runEntryTrial( other, 4, &r, &e );
+        ASSERT_TRUE( got == Outcome::SecondVisitNotShortcut );
+        ASSERT_TRUE( !r4policy::trialMayContinue( got ) );
+    }
 }
 
 // Adversary r6 A8 and A9 on fe4c4780: a call reading that is not finite refuses the trial like any other time (-inf is
@@ -2227,7 +2289,7 @@ TEST(CorruptFramePlayback, R4_ZB4_NoSleepStartsPastTheIdleDeadline)
                 [&] { return clock; },
                 [&]
                 {
-                    lateStart = lateStart || clock > 50.0;
+                    lateStart = lateStart || clock >= 50.0;   // a sleep that starts at the deadline is wasted
                     clock += 2.0;
                 },
                 50.0 );
@@ -2709,20 +2771,20 @@ struct LiveDrawOps
     {
     }
     static constexpr int64_t kRequested = 14;
-    // getMlvProcessedFrame8Scaled reports no status: the output is blanked before a render (outside its timer), and a
-    // render that produced a picture leaves it non-uniform (the region a half-scale render writes).
+    // getMlvProcessedFrame8Scaled( .., 2 threads, scale 1 ) reports no status: the output is blanked before a render
+    // (outside its timer), and a render that produced a picture leaves it non-uniform.
     bool pictured() const
     {
-        const size_t written = (size_t)( getMlvWidth( video ) / 2 ) * (size_t)( getMlvHeight( video ) / 2 ) * 3u;
-        for( size_t i = 1; i < written && i < out.size(); ++i )
+        for( size_t i = 1; i < out.size(); ++i )
             if( out[i] != out[0] ) return true;
         return false;
     }
+    double now() const { return msSince( origin ); }
     bool cleanDraw( double *ms )
     {
         std::fill( out.begin(), out.end(), (uint8_t)0 );
         const auto start = std::chrono::steady_clock::now();
-        getMlvProcessedFrame8Scaled( video, 15, out.data(), 2, 1 );   // a clean full render, for scale
+        getMlvProcessedFrame8Scaled( video, 15, out.data(), 2, 1 );   // a clean full render (scale 1), for reference
         *ms = msSince( start );
         return mlvFrameIsKnownBad( video, 15 ) == 0 && pictured();
     }
@@ -2767,6 +2829,7 @@ struct LiveDrawOps
     std::vector<uint8_t> out;
     int healthInit = -1;
     int64_t rendered = -1, redraws = 0;
+    const std::chrono::steady_clock::time_point origin = std::chrono::steady_clock::now();
 };
 
 TEST(CorruptFramePlayback, R4_G7_DrawPathRedrawAcrossADamagedSpanMeasured)

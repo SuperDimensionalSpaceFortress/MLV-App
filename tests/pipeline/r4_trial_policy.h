@@ -21,6 +21,18 @@ namespace r4policy
 
 const double kSlackMs = 41.7;
 
+// The most of a reading's excess over its call that still counts toward an immediate stall refusal: the probe's own work
+// (64 canary words, and one scan of a zero-filled frame, about 1 ms per 6.2M words) can stand in front of a worker's hold
+// and shorten the call it precedes, so it is not excused (adversary r6 pass 2 A1: call 240.99 ms, reading 242 ms against
+// 241.7). Anything past it is a pause, not the probe: not a pass, measured again (sol r5 A3).
+const double kProbeAllowanceMs = 5.0;
+
+inline double stallReadingMs( double readingMs, double callMs )
+{
+    const double excess = readingMs - callMs;
+    return callMs + ( excess < kProbeAllowanceMs ? excess : kProbeAllowanceMs );
+}
+
 // R4 on one bad frame: the first visit costs at most one clean render (the failed decode), the second visit is no
 // decode and no cache wait, and a good frame behind it is a cache hit or one wait on a worker that may be mid-frame.
 inline bool entryBoundsHold( double refMs, double badFirstMs, double badSecondMs, double worstGoodMs )
@@ -95,10 +107,10 @@ struct VisitChain
 //   *callMs            the reader's call alone, two stamps around it, none of the probe's work inside (a scheduler pause
 //                      between the call's return and the second stamp is still in it, as in any wall-clock timing of a
 //                      call). It is the clean reference
-//                      (probe time in the reference widened the bound: a 754.921 ms call passed a 754.900 ms cap) and
-//                      the only reading that can refuse a row as a stall (a scheduler pause inside plant or read-back
-//                      failed a healthy 3 ms visit at once). A visit whose returned time is past its bound while its
-//                      call is inside it is OutOfBounds: not a pass, measured again in a fresh open.
+//                      (probe time in the reference widened the bound: a 754.921 ms call passed a 754.900 ms cap).
+// A row is refused at once as a stall on the call plus at most kProbeAllowanceMs of the excess (stallReadingMs): a
+// scheduler pause inside plant or read-back used to fail a healthy 3 ms visit at once. A visit whose returned time is
+// past its bound while that stall reading is inside it is OutOfBounds: not a pass, measured again in a fresh open.
 // Adversary pass-5 A1 on 6f72c6e5: the clock starts BEFORE plant(), so whatever plant() costs is on the clock; with the
 // clock after plant() a wait there was absorbed untimed and a worker could mark the frame BAD during it, leaving only
 // the 3 ms known-bad shortcut on the clock. Pass-6 A1/A2 on 601fdca9: LiveR4Ops' plant() and read() take no lock (plain
@@ -285,7 +297,7 @@ bool waitUntilIdle( Idle idle, Now nowMs, Sleep sleep, double timeoutMs )
     {
         if( nowMs() - start > timeoutMs ) return false;
         if( idle() ) return true;
-        if( nowMs() - start > timeoutMs ) return false;   // sol r5: a busy poll that crossed the deadline starts no sleep
+        if( nowMs() - start >= timeoutMs ) return false;   // sol r5: a busy poll that reached the deadline starts no sleep
         sleep();
     }
 }
@@ -308,7 +320,8 @@ enum class Outcome
     CleanRenderFailed,     // the clean render failed (not counted; never enters the reference)
     TimingNotFinite,       // a recorded visit time is NaN or infinite
     GoodFrameNoPicture,    // a visit the row expects good returned no picture: a damaged frame, never retried (pass-7 A2)
-    InvalidFrames          // the frames asked for are outside the clip, or the row has no good frame to time
+    InvalidFrames,         // the frames asked for are outside the clip, or the row has no good frame to time
+    SecondVisitNotShortcut // the second visit to the known-bad frame did not take the known-bad shortcut
 };
 
 // The live rows' predicate: whether the row may run another trial after this verdict. A verdict that is not counted
@@ -349,6 +362,8 @@ inline const char *outcomeName( Outcome o )
     case Outcome::TimingNotFinite: return "REFUSED: a visit time is not finite";
     case Outcome::GoodFrameNoPicture: return "REFUSED: a frame expected good returned no picture (damaged)";
     case Outcome::InvalidFrames: return "REFUSED: frames outside the clip";
+    case Outcome::SecondVisitNotShortcut:
+        return "REFUSED: the second visit to the bad frame did not take the known-bad shortcut";
     }
     return "?";
 }
@@ -411,15 +426,17 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     if( !finite( s.badFirstMs ) || !finite( badFirstCallMs ) ) return Outcome::TimingNotFinite;
     // Pass-3 A2: a first visit past one clean render is the stall R4 exists to catch. It is refused, never retried: a
     // retry could find the frame marked before its timer started and take the known-bad shortcut.
-    // r6 (sol r5 A3): refused at once on the CALL alone; a reading past the bound with its call inside it falls through to
-    // entryBoundsHold below, as OutOfBounds.
-    if( !( badFirstCallMs <= s.refMs + kSlackMs ) ) return Outcome::BadFrameStalled;
+    // r6 (sol r5 A3): refused at once on the stall reading; a returned time past the bound with its stall reading inside it
+    // falls through to entryBoundsHold below, as OutOfBounds.
+    if( !( stallReadingMs( s.badFirstMs, badFirstCallMs ) <= s.refMs + kSlackMs ) ) return Outcome::BadFrameStalled;
     // A3: the second visit measures the known-bad path (no decode, no cache wait) only if the first visit marked it.
     if( !ops.knownBad( k ) ) return Outcome::BadFrameNotKnownBad;
     s.badSecondMs = ops.visit( k );
     s.badSecondRan = true;
     *out = s;
-    if( !finite( s.badSecondMs ) ) return Outcome::TimingNotFinite;
+    if( !finite( s.badSecondMs ) || !finite( ops.lastVisitCallMs() ) ) return Outcome::TimingNotFinite;
+    // Adversary r6 pass 2 A2: the retry below excuses a slow visit of the known-bad path, so the visit must have taken it.
+    if( !ops.lastVisitTookShortcut() ) return Outcome::SecondVisitNotShortcut;
     // Pass-8 A1 on f39771c6: the known-bad visit costs about 3 ms against a 41.7 ms budget, so one 40 ms scheduler pause
     // reads as a stall. It is a counted verdict (OutOfBounds, from the bounds check below), retried in a fresh open: a wait
     // in the known-bad path is a code path and recurs in every trial, so a stall still fails the row (after kR4Trials
@@ -430,7 +447,7 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
         const double ms = ops.visit( i );
         const bool picture = ops.lastVisitHadPicture();
         if( ops.lastVisitServedByCache() ) ++s.cachedGood;
-        if( !finite( ms ) )   // A7: a NaN never drops out of the maximum
+        if( !finite( ms ) || !finite( ops.lastVisitCallMs() ) )   // A7: a NaN never drops out of the maximum
         {
             *out = s;
             return Outcome::TimingNotFinite;
@@ -506,9 +523,9 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
         if( ms > s.worstDamagedMs ) s.worstDamagedMs = ms;
         s.damagedRan = true;
         // Pass-3 A3 / pass-4 A3: a damaged-frame visit past two clean renders is a stall, refused at once (no later
-        // visit, no seek), never retried. r6: on the CALL alone (sol r5 A3); a reading past the bound with its call inside
-        // it stays in worstSpanMs and ends the trial as OutOfBounds.
-        if( !( callMs <= 2.0 * s.refMs + kSlackMs ) )
+        // visit, no seek), never retried. r6: on the stall reading (sol r5 A3); a returned time past the bound with its
+        // stall reading inside it stays in worstSpanMs and ends the trial as OutOfBounds.
+        if( !( stallReadingMs( ms, callMs ) <= 2.0 * s.refMs + kSlackMs ) )
         {
             *out = s;
             return Outcome::BadFrameStalled;
@@ -521,7 +538,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     const bool seekPicture = ops.lastVisitHadPicture();
     if( ops.lastVisitServedByCache() ) ++s.cachedGood;
     *out = s;
-    if( !finite( s.seekMs ) ) return Outcome::TimingNotFinite;
+    if( !finite( s.seekMs ) || !finite( ops.lastVisitCallMs() ) ) return Outcome::TimingNotFinite;
     if( !seekPicture ) return Outcome::GoodFrameNoPicture;   // pass-7 A2 sibling: a damaged seek target
     for( uint64_t i = spanFirst; i <= spanLast; ++i )
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
@@ -543,8 +560,9 @@ struct DrawSample
 // Ops: bool cleanDraw(double *ms) (one intact frame's full render; false: it failed); void startWalk(double *ms) (forget
 // every bad mark, then resolve the requested frame, timing the resolve); bool draw(double *ms) (one step, timed whole:
 // render the current frame and apply the redraw rule; true when it asks for another, which is then current); void
-// checkWalk(int draws) (the walk's counts and its final picture; called only after a walk that ran). The step times add up
-// to the time to the first intact frame.
+// checkWalk(int draws) (the walk's counts and its final picture; called only after a walk that ran); double now() (a clock
+// in ms: totalMs, the time to the first intact frame, is one continuous interval over the walk, gaps between steps
+// included).
 template <typename Ops>
 Outcome runDrawTrial( Ops &ops, Reference *ref, DrawSample *out )
 {
@@ -555,6 +573,7 @@ Outcome runDrawTrial( Ops &ops, Reference *ref, DrawSample *out )
     if( !admissibleClean( cleanOk, s.cleanMs ) ) return Outcome::CleanRenderFailed;
     s.refMs = ref->admit( s.cleanMs );
     double resolveMs = 0.0;
+    const double walkStart = ops.now();
     ops.startWalk( &resolveMs );   // part of the first step
     bool more = true;
     while( more )
@@ -570,9 +589,10 @@ Outcome runDrawTrial( Ops &ops, Reference *ref, DrawSample *out )
             return Outcome::TimingNotFinite;
         }
         if( ms > s.worstDrawMs ) s.worstDrawMs = ms;
-        s.totalMs += ms;
         *out = s;
     }
+    s.totalMs = ops.now() - walkStart;
+    *out = s;
     ops.checkWalk( s.draws );
     return s.worstDrawMs <= 2.0 * s.refMs + kSlackMs ? Outcome::Held : Outcome::OutOfBounds;
 }
@@ -616,7 +636,8 @@ struct FakeOps
             if( m == frame ) return true;
         return false;
     }
-    bool lastVisitTookShortcut() { return lastShortcut; }
+    bool shortcutBroken = false;   // a reader that takes another path on a known-bad frame
+    bool lastVisitTookShortcut() { return lastShortcut && !shortcutBroken; }
     bool lastPicture = true;   // a damaged frame never returns a picture (pass-7 A2)
     bool lastVisitHadPicture() { return lastPicture; }
     bool cleanRender( double *ms )
