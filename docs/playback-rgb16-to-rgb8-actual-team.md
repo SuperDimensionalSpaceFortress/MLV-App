@@ -8,9 +8,9 @@ Card CPU-CONVERT-ACTUAL-TEAM-COVERAGE-1060-1.
 sample, whatever team the OpenMP runtime gives its region. The converter still REQUESTS
 `mlvappPlaybackPrepWorkerThreadCount()` threads. The AVX2 path still runs parallel only from 65536 samples; the scalar fallback
 is a plain `omp parallel for` with no such threshold. The runtime may give fewer
-threads: the AVX2 region is serialized under the threshold, `OMP_THREAD_LIMIT` caps it, a nested region under
-`OMP_MAX_ACTIVE_LEVELS=1` runs on one thread. The chunk size is therefore computed inside the region from
-`omp_get_num_threads()`, never from the request before it. Computed from the request, a smaller team left the suffix
+threads: the AVX2 region is serialized under the threshold, `OMP_THREAD_LIMIT` caps it, and a region nested in an *active*
+outer team (more than one thread) under `OMP_MAX_ACTIVE_LEVELS=1` runs on one thread. The chunk size is therefore computed inside
+the region from `omp_get_num_threads()`, never from the request before it. Computed from the request, a smaller team left the suffix
 unwritten (65535 samples with a request of 4 wrote only the first 16384).
 
 ## Test
@@ -41,58 +41,54 @@ unchanged; this is a placement change only, with no behaviour or performance cha
 
 ### Structural test
 
-`tools/repo_hygiene/test_playback_rgb16_include_scope.py` pins the placement. It requires, together: exactly one include of the
-header (any path prefix, quote or angle form, any letter case) outside comments; brace depth 0, so not inside a namespace,
-`extern "C"`, function or class; a position before the first namespace BODY (`namespace [name] {`; `using namespace x;` and
-`namespace a = b;` do not count); and a position inside the LEADING include block. The before-first-namespace clause is stricter
-than "not inside a namespace": an include placed after an earlier namespace has been opened and closed is file scope but is
-rejected as late. The leading block ends at the first token that is not part of a directive or a comment, so an ordinary
-declaration, `static_assert`, `using`, `extern "C" {` or `namespace` before the include is rejected even when no namespace has
-been opened yet. No line number is pinned.
+`tools/repo_hygiene/test_playback_rgb16_include_scope.py` pins the placement. It is not a C++ parser. Rounds r3 to r6 lexed the
+whole file, and each gap in that model (raw strings, literals in directives, GNU splices) could hide a second include: the r5
+adversary showed four. r7 replaces it with two checks that both fail closed. No line number is pinned.
 
-### Supported lexical semantics
+### Guard model: prefix plus mention count
 
-It is a structural checker, not a C++ parser, but it follows translation phases 1 to 3 for the cases below. Each was a false
-pass in r4 (all five found by the r4 adversary, each reproduced in r5 before the fix):
+1. **Prefix.** A small lexer reads the start of the file. It accepts only whitespace, `//` and `/* */` comments, one U+FEFF at
+   offset 0, and directives. Exactly one include of the header must be inside this prefix (any path prefix, quote or angle form,
+   any letter case, comments allowed between the tokens). Nothing but directives and comments comes before it, so it cannot be
+   inside a namespace, `extern "C"`, function or class, or come after one. The prefix ends at the first of:
+   - a code token, or anything else outside this grammar;
+   - a backslash, optional blanks, then a line end; `??/`; or a CR that is not part of CRLF. Splices are not modelled;
+   - an unterminated block comment;
+   - a directive other than `#include` that holds `"`, `'` or `\` outside a comment;
+   - an `#include` that is not one header-name closed on its line and followed only by blanks or comments.
+2. **Mentions.** `PlaybackRgb16ToRgb8.h` (any letter case, optional trailing dots or spaces) followed by `"` or `>` must occur
+   exactly once in the whole file, in each of three views: the raw text; the text with backslash-newline deleted; and the text
+   with `??/` read as a backslash and GNU-style splices (blanks allowed before a CR, LF or CRLF) deleted. The first check
+   already accounts for one mention, so a second include that spells the name in any view is rejected without knowing whether the
+   text around it is a raw string, a comment or code.
 
-1. A1, a multi-line block comment inside a directive. `#include /* x` newline `y */ "PlaybackRgb16ToRgb8.h"` is one logical
-   directive. The old scan cut the directive at the first newline and never saw the include, so a duplicate nested include
-   passed. A directive now runs to the newline that is not inside a comment, and a header-name is read as a header-name, not as
-   text that may hold `//` or `/*`.
-2. A2, a backslash-newline inside the directive keyword. `#inclu\` newline `de "..."` is `#include`: splices are deleted before
-   anything else (the old scan replaced them with a space, giving `inclu de`). The same phase makes a `//` comment that ends in a
-   backslash swallow the next line. Physical line numbers are kept through a splice map, so reported lines are file lines.
-3. A3, a digit separator. In `1'000`, `0x1'FF`, `1'000'000ull` the apostrophe belongs to a number (a preprocessing number is
-   read as one token), so it never opens a character literal. The old scan opened one, consumed the rest of the line including
-   the newline, and the next line's directive stopped being at a line start. An unterminated literal now stops at the end of its
-   line and no longer consumes the newline. Real character literals (`'{'`, `u8'}'`, `L'{'`, `'\''`) still hide what they contain.
-4. A4, the leading block. See above: any non-directive token before the include ends the block.
-5. A5, header-name case. `is_converter_header` compares the last path component with `/` and `\` both understood and letter case
-   folded, because the supported Windows filesystem reads both spellings as one file. Not handled: 8.3 short names, trailing
-   dots or spaces, hard links and symlinks.
+This is stricter than the contract, on purpose. A quoted or bracketed mention in a comment or string, a spliced include in the
+prefix, and a string, character literal or digit separator in a directive before the include are all rejected even when they are
+harmless. A mention with no closing delimiter, like the comment further down `MainWindow.cpp`, passes.
 
-Also fixed in the same scanner (r4 advisory A6): an identifier is read with Unicode letters allowed, so `static int π = 0;`
-no longer crashes the scan. Raw strings are recognised only after an encoding prefix (`R`, `LR`, `uR`, `UR`, `u8R`).
+Known limits:
 
-Known limits, all unchanged in kind:
+- a header name built by macros (`#include MACRO`, stringizing) is not seen;
+- 8.3 short names, hard links and symlinks are not resolved. Nor are other Windows path spellings of the same file: on this host
+  `PlaybackRgb16ToRgb8.h/.`, `PlaybackRgb16ToRgb8.h/x/..` and `PlaybackRgb16ToRgb8.h::$DATA` all open the header, and a
+  duplicate spelled that way passes the guard (whether the compiler accepts them was not tested);
+- a name split by a backslash, a character outside space, tab, FF and VT (for example NUL), and a newline is not joined;
+- an include under `#if 0`, or in either branch of an `#if`, in the prefix still counts;
+- only `MainWindow.cpp` is read: a header it includes could include the converter header itself;
+- no compiler-semantics claim: rejection is a conservative union of views. The Windows letter-case rule is an assumption about
+  the supported filesystem.
 
-- no preprocessor-condition evaluation: an include under `#if 0` or in either branch of an `#if` still counts as one include;
-- no macro expansion and no digraph or trigraph handling: a brace written through a macro or as `<%` is not seen, and
-  `#include MACRO_NAME` is not an include of the header;
-- directive state follows translation phase 3: a comment is one space, so a multi-line block comment neither starts nor ends a
-  line. A directive counts only when nothing but whitespace and comments precede it on its logical line. Code before the
-  comment on the opening line makes a `#include` on the closing line plain text (the compiler reports a stray `#`), and the scan
-  does not count it. A fixture pins this;
-- splices are deleted everywhere, including inside raw strings, where a compiler reverts them. That can only end a raw string
-  early (a possible false reject), never hide an include;
-- the Windows case rule is an assumption about the supported filesystem, not something the test measures.
-
-Test layout: `ScannerFalsePassTests` holds one test per case above (each runs a minimal fixture and the real `MainWindow.cpp`
-with the offending line injected in memory), positive controls for the legitimate shapes, and a differential test that checks
-600 seeded random programs against an oracle written during generation, which records each include's line, depth and
-namespace nesting, the first namespace body and the first code token without running the scanner.
+Test layout: `ScannerFalsePassTests` holds the shapes that must be rejected, each as a minimal fixture and injected in memory
+into the real `MainWindow.cpp`. `IncludeScopeFixtureTests` holds the shapes that must pass, checks which clause a rejection
+names, and compares 600 seeded random programs with an oracle that never runs the scanner: while a program is generated it records
+whether the include was placed in an open prefix and whether another delimited mention was emitted.
 
 ## Evidence
+
+r7 changed only the guard and this page; `MainWindow.cpp` (`9f8eff0c`), `PlaybackRgb16ToRgb8.h` (`f0c9d7e3`) and the console tests
+are unchanged. With the r5/r6 scanner, the r7 tests fail for every A1 to A4 variant, both minimal and in the real file, and 238 of
+the 600 generated programs disagree with the oracle (`red-1.txt`, exit 1). With the r7 guard all 26 tests pass (`green-1.txt`, exit
+0). Both files are in the r7 run directory. The rest of this section is the r5 record; it describes the scanner that r7 removed.
 
 Measured in r5 on source pinned by SHA-256 (`MainWindow.cpp` `9f8eff0c`, `PlaybackRgb16ToRgb8.h` `f0c9d7e3`, test
 `5c4fd80d`), each step run through the bounded `Save-RunOutput.ps1` helper into the r5 run directory (`r5-*.txt`, one file per
@@ -120,7 +116,9 @@ and no independent adversary, review or CI on this head. Those remain owed. Noth
   (`MLV_PLAYBACK_RGB16_TO_RGB8_AVX2_PATH`), the same one the test uses. Other architectures take the scalar loop, which writes
   the same bytes. Native ARM execution of that fallback is unverified: no ARM build or run was made.
 - Inherited, unchanged: `pixelCount * 3` is signed `int` arithmetic, so counts above `INT_MAX / 3` are not representable.
-  Real playback frames are far below it. Widening the count type is a separate API change, out of scope here.
+  The AVX2 chunk arithmetic (rounding up to 32 samples, start plus chunk) also overflows near `INT_MAX` for counts that do fit:
+  715827873 pixels are 2147483619 samples, and adding 31 passes `INT_MAX`. Real playback frames are far below it. Widening the
+  types is a separate change, out of scope here.
 - Nothing here measures performance or changes a playback default.
 
 Run: `tools/testing/run-windows-test.ps1 -Suite console -ExePath <console_tests.exe> -TestArgs '--gtest_filter=PlaybackRgb16ToRgb8*'`.
