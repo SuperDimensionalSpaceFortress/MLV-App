@@ -210,13 +210,50 @@ if (-not (Test-Path $ScriptPath)) { throw "Script not found: $ScriptPath" }
 # drop goes ahead exactly as before.
 $sideFileList = @($SideFile | ForEach-Object { $_ -split ';' } | Where-Object { $_ })
 if ($SideFileKeepNewest -gt 0 -and $sideFileList.Count -gt 0) {
-    try {
-        Import-Module (Join-Path $PSScriptRoot 'UmRunSideFileRetention.psm1') -Force -DisableNameChecking
-        $retention = Invoke-UmRunSideFileRetention -AgentShare $AgentShare -KeepNewest $SideFileKeepNewest `
-            -ProtectName @($sideFileList | ForEach-Object { [IO.Path]::GetFileName($_) }) -ProtectJobId $JobId
-        if ($retention.state -ne 'NOTHING') { Write-Host (Format-UmRunSideFileRetentionLine -Result $retention) }
-    } catch {
-        Write-Host "UMRUN_SIDEFILE_RETENTION state=FAIL_CLOSED reason=$($_.Exception.Message)"
+    # Only a submission the drop's own fast pre-checks will accept runs it (adversary e3b86d3e A6): a JobId whose result, job
+    # or claim already exists, or a side file that is missing, is refused by the drop and must leave the inbox as it was.
+    $retentionSkip = ''
+    if ($JobId -and (Test-Path -LiteralPath (Join-Path $outbox "$JobId.result.json"))) { $retentionSkip = "outbox already holds $JobId.result.json" }
+    elseif ($JobId -and (Test-Path -LiteralPath (Join-Path $inbox "$JobId.job.ps1"))) { $retentionSkip = "inbox already holds $JobId.job.ps1" }
+    elseif ($JobId -and (Test-Path -LiteralPath (Join-Path $inbox "$JobId.meta.json"))) { $retentionSkip = "inbox already holds $JobId.meta.json" }
+    else { foreach ($s in $sideFileList) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { $retentionSkip = "side file missing: $s"; break } } }
+    if ($retentionSkip) {
+        Write-Host "UMRUN_SIDEFILE_RETENTION state=SKIPPED reason=$retentionSkip"
+    } else {
+        try {
+            Import-Module (Join-Path $PSScriptRoot 'UmRunSideFileRetention.psm1') -Force -DisableNameChecking
+            # A2: the job this call drops, and its text side files, may name an archive already in the inbox.
+            $protectText = @([string](Get-Content -LiteralPath $ScriptPath -Raw -ErrorAction Stop))
+            foreach ($s in $sideFileList) {
+                $si = Get-Item -LiteralPath $s -Force
+                if (@('.json', '.txt', '.csv', '.ps1') -contains $si.Extension.ToLowerInvariant()) {
+                    if ($si.Length -gt 64MB) { throw "side file $s is too large to rule out" }
+                    $protectText += [string](Get-Content -LiteralPath $s -Raw -ErrorAction Stop)
+                }
+            }
+            # A8: the pass runs on its own runspace under a wall deadline; past it the pass is told to stop (it restores what it
+            # retired and renames or deletes nothing more) and this call goes on to its drop without waiting.
+            $retentionCancel = [hashtable]::Synchronized(@{ cancel = $false })
+            $retentionPs = [powershell]::Create()
+            [void]$retentionPs.AddScript({
+                    param($ModulePath, $Share, $Keep, $Incoming, $Job, $Text, $Cancel)
+                    Import-Module $ModulePath -Force -DisableNameChecking
+                    Invoke-UmRunSideFileRetention -AgentShare $Share -KeepNewest $Keep -IncomingName $Incoming -ProtectJobId $Job -ProtectText $Text -MaxSeconds 30 -Cancel $Cancel
+                }.ToString()).AddArgument((Join-Path $PSScriptRoot 'UmRunSideFileRetention.psm1')).AddArgument($AgentShare).AddArgument($SideFileKeepNewest).AddArgument(
+                @($sideFileList | ForEach-Object { [IO.Path]::GetFileName($_) })).AddArgument($JobId).AddArgument($protectText).AddArgument($retentionCancel)
+            $retentionAr = $retentionPs.BeginInvoke()
+            if ($retentionAr.AsyncWaitHandle.WaitOne(40000)) {
+                $retention = @($retentionPs.EndInvoke($retentionAr) | Where-Object { $null -ne $_ -and $null -ne $_.PSObject.Properties['state'] }) | Select-Object -Last 1
+                if ($null -eq $retention) { Write-Host "UMRUN_SIDEFILE_RETENTION state=FAIL_CLOSED reason=the pass returned no result" }
+                elseif ($retention.state -ne 'NOTHING') { Write-Host (Format-UmRunSideFileRetentionLine -Result $retention) }
+                $retentionPs.Dispose()
+            } else {
+                $retentionCancel['cancel'] = $true
+                Write-Host "UMRUN_SIDEFILE_RETENTION state=TIMEOUT reason=the pass did not finish within 40 s; it was told to stop and this drop goes ahead"
+            }
+        } catch {
+            Write-Host "UMRUN_SIDEFILE_RETENTION state=FAIL_CLOSED reason=$($_.Exception.Message)"
+        }
     }
 }
 

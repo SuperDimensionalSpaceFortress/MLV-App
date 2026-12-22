@@ -276,5 +276,124 @@ class UmRunEndToEndTests(_Share):
         self.assertNotIn(zips[1].name, left, proc.stdout + proc.stderr)
 
 
+class AdversaryE3b86d3eTests(_Share):
+    """One RED test per finding of adversary pass e3b86d3e (A1-A9, A11), each fed the finding's own input shape."""
+
+    def run_um(self, job_body: str, side_name: str, job_id: str, *extra: str) -> subprocess.CompletedProcess:
+        local = self.tmp / "local"
+        local.mkdir(exist_ok=True)
+        job = local / f"{job_id}.job.ps1"
+        job.write_text(job_body, encoding="utf-8")
+        side = local / side_name
+        side.write_bytes(os.urandom(2048))
+        return subprocess.run(
+            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(UM_RUN),
+             "-ScriptPath", str(job), "-AgentShare", str(self.share), "-SideFile", str(side), "-JobId", job_id,
+             "-TimeoutSec", "1", "-PollSeconds", "1", "-MaxQueueWaitSec", "1", *extra],
+            capture_output=True, text=True, timeout=240)
+
+    def test_A1_an_incoming_zip_of_the_same_subject_counts_against_the_budget(self) -> None:
+        zips = self.dll_zips(3)
+        stem = f"{DLL}-{_sha(4)}"
+        proc = self.run_um("Write-Output 1\n", f"{stem}-source.zip", stem)
+        left = sorted(n for n in self.names() if n.endswith("-source.zip"))
+        self.assertEqual(left, sorted([zips[1].name, zips[2].name, f"{stem}-source.zip"]), proc.stdout + proc.stderr)
+
+    def test_A2_the_job_this_call_drops_protects_the_archive_it_names(self) -> None:
+        zips = [self.zip(f"build-0000000{i}-source.zip", age_hours=10 * (5 - i)) for i in range(1, 5)]
+        body = f"Get-Item -LiteralPath '{self.inbox / zips[0].name}' -ErrorAction Stop\n"
+        proc = self.run_um(body, "manifest.json", "inspect")
+        self.assertIn(zips[0].name, self.names(), proc.stdout + proc.stderr)
+
+    def test_A3_an_in_flight_job_temp_protects_the_archive_it_names(self) -> None:
+        zips = [self.zip(f"build-0000000{i}-source.zip", age_hours=10 * (5 - i)) for i in range(1, 5)]
+        nonce = "0123456789abcdef0123456789abcdef"
+        (self.inbox / "inspect.meta.json").write_text('{"jobId":"inspect","nonce":"%s"}' % nonce, encoding="ascii")
+        (self.inbox / f"inspect.{nonce}.job.tmp").write_text(
+            f"Get-Item -LiteralPath '{self.inbox / zips[0].name}' -ErrorAction Stop\n", encoding="ascii")
+        self.retain()
+        self.assertIn(zips[0].name, self.names())
+
+    def test_A4_a_drop_that_claims_a_victim_after_the_scan_gets_it_back(self) -> None:
+        zips = [self.zip(f"build-0000000{i}-source.zip", age_hours=10 * (5 - i)) for i in range(1, 5)]
+        claim = self.inbox / "build-00000001.meta.json"
+        r = self.retain("-TestHookAfterRetire { Set-Content -LiteralPath " + _q(claim) +
+                        " -Value '{\"jobId\":\"build-00000001\",\"nonce\":\"n\"}' -Encoding ascii }")
+        self.assertIn(zips[0].name, self.names(), r)
+        self.assertEqual(r["deleted"], [])
+        self.assertFalse(any(n.endswith(".retire") for n in self.names()), self.names())
+
+    def test_A5_a_linked_inbox_deletes_nothing(self) -> None:
+        target = self.tmp / "old-inbox"
+        target.mkdir()
+        zips = [self.zip(f"build-0000000{i}-source.zip", age_hours=10 * (5 - i), folder=target) for i in range(1, 5)]
+        self.inbox.rmdir()
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(self.inbox), str(target)], capture_output=True, text=True)
+        self.assertEqual(mk.returncode, 0, mk.stdout + mk.stderr)
+        r = self.retain()
+        self.assertEqual(r["state"], "FAIL_CLOSED", r)
+        self.assertTrue(all(p.exists() for p in zips))
+
+    def test_A5_a_linked_running_folder_deletes_nothing(self) -> None:
+        zips = self.dll_zips(5)
+        target = self.tmp / "elsewhere"
+        target.mkdir()
+        self.running.rmdir()
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(self.running), str(target)], capture_output=True, text=True)
+        self.assertEqual(mk.returncode, 0, mk.stdout + mk.stderr)
+        r = self.retain()
+        self.assertEqual(r["state"], "FAIL_CLOSED", r)
+        self.assertTrue(all(p.exists() for p in zips))
+
+    def test_A6_a_drop_refused_at_its_pre_checks_leaves_the_inbox_alone(self) -> None:
+        zips = [self.zip(f"build-0000000{i}-source.zip", age_hours=10 * (5 - i)) for i in range(1, 5)]
+        (self.share / "outbox" / "already-done.result.json").write_text("{}", encoding="ascii")
+        proc = self.run_um("Write-Output 1\n", "manifest.json", "already-done")
+        self.assertTrue(all(p.exists() for p in zips), proc.stdout + proc.stderr)
+        self.assertIn("UMRUN_SIDEFILE_RETENTION state=SKIPPED", proc.stdout + proc.stderr)
+
+    def test_A7_an_upper_case_suffix_is_a_candidate(self) -> None:
+        zips = [self.zip(f"build-0000000{i}-SOURCE.ZIP", age_hours=10 * (5 - i)) for i in range(1, 5)]
+        r = self.retain()
+        self.assertEqual([d["name"] for d in r["deleted"]], [zips[0].name])
+        self.assertNotIn(zips[0].name, self.names())
+
+    def test_A8_the_pass_is_bounded_and_deletes_nothing_past_its_bound(self) -> None:
+        zips = self.dll_zips(5)
+        r = self.retain("-MaxSeconds 1 -TestHookBeforeProtectionRead { Start-Sleep -Seconds 2 }")
+        self.assertEqual(r["state"], "TIMEOUT", r)
+        self.assertTrue(all(p.exists() for p in zips))
+
+    def test_A8_a_cancelled_pass_restores_what_it_retired(self) -> None:
+        zips = self.dll_zips(5)
+        r = self.retain("-Cancel $c -TestHookAfterRetire { $c['cancel'] = $true }",
+                        prelude="$c = [hashtable]::Synchronized(@{ cancel = $false })\n")
+        self.assertEqual(r["state"], "TIMEOUT", r)
+        self.assertEqual(r["deleted"], [])
+        self.assertTrue(all(p.exists() for p in zips))
+        self.assertFalse(any(n.endswith(".retire") for n in self.names()))
+
+    def test_A9_a_non_terminating_remover_error_is_a_failure_and_hook_output_does_not_leak(self) -> None:
+        zips = self.dll_zips(5)
+        r = self.retain("-Remover { param($Path) Write-Error 'locked' -ErrorAction Continue } "
+                        "-TestHookBeforeProtectionRead { 'hook output' }")
+        self.assertEqual(r["bytesFreed"], 0, r)
+        self.assertEqual(r["deleted"], [])
+        self.assertEqual(len(r["failed"]), 2)
+
+    def test_A11_a_trailing_newline_is_not_a_source_zip_name(self) -> None:
+        proc = self.pwsh("Write-Output ('S=' + [string](Get-UmRunSideFileSubject -Name \"build-00000001-source.zip`n\"))\n")
+        self.assertIn("S=", proc.stdout)
+        self.assertEqual([l for l in proc.stdout.splitlines() if l.startswith("S=")], ["S="])
+
+    def test_a_retired_file_left_by_a_dead_pass_gets_its_name_back(self) -> None:
+        name = f"{DLL}-{_sha(7)}-source.zip"
+        stale = self.inbox / f"{name}.20200101000000.{'a' * 32}.retire"
+        stale.write_bytes(b"z")
+        self.retain()
+        self.assertIn(name, self.names())
+        self.assertFalse(stale.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
