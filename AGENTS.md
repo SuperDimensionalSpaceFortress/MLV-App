@@ -21,6 +21,7 @@ Section headings are stable IDs. Demoted sections and where they went:
 | Implemented Test Scaffold | [agents/testing-and-notes.md](agents/testing-and-notes.md) |
 | Active Investigation Notes | [agents/testing-and-notes.md](agents/testing-and-notes.md) |
 | Runtime helper | [agents/testing-and-notes.md](agents/testing-and-notes.md) |
+| Data retention and purge checks | [agents/testing-and-notes.md](agents/testing-and-notes.md) |
 
 ### Pinned contract tokens
 

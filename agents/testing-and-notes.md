@@ -35,16 +35,17 @@ Demoted verbatim from [`CLAUDE.md`](../CLAUDE.md) under [docs/22-doc-fragmentati
 
 ## Data retention and purge checks
 
-Before writing persistent data, document the producer, exact owned directory,
-expected growth, space limit, retention period or count, automatic cleanup trigger
-and verification. Include source bundles, failed transfers, retries, logs, test
-outputs and archive copies. For permanent records, document the preservation
-requirement and who can authorize disposal. Give temporary backup copies their
-own expiry and recovery checks.
+Before writing any data, temporary or persistent, document the producer, exact
+owned directory, expected growth, space limit, retention period or count,
+automatic cleanup trigger and verification. Include source bundles, failed
+transfers, retries, logs, test outputs and archive copies. For permanent records,
+document the preservation requirement and who can authorize disposal instead.
+Give temporary backup copies their own expiry and recovery checks.
 
 For each producer, recurring or one-off, implement the cleanup path alongside
-the writer. Use the same admission rules as the writer, except the free-space
-floor: low space defers new writes, never cleanup. Preview exact paths and sizes.
+the writer. Gate cleanup on the checks below, not on the writer's admission
+rules: low space or a finished job stops new writes, never cleanup. Preview
+exact paths and sizes.
 Require a confirmed terminal result for job inputs. Preserve newest required
 generations, current inputs, active jobs and leases, open files, user data,
 footage, release builds, rollback copies and required evidence. Skip links,
