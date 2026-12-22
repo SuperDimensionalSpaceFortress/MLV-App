@@ -1413,7 +1413,7 @@ def run_validator(checkout: Path) -> subprocess.CompletedProcess:
 
 def test_vendored_validator_is_byte_identical_to_the_bus_blobs():
     assert git(REPO_ROOT, "hash-object", str(FIXTURE_DIR / "validate-cards.mjs")) == "14c50e976cab9eb8faa9ca7e65a9f9d7bbee0fd3"
-    assert git(REPO_ROOT, "hash-object", str(FIXTURE_DIR / "fleet-membership.mjs")) == "e325e616d2b0ddcb16da42a7fe2d1d1c6a9b8cf0"
+    assert git(REPO_ROOT, "hash-object", str(FIXTURE_DIR / "fleet-membership.mjs")) == "0696c3c50eb3633023dba1797ec3226911910163"
 
 
 def test_r14_cards_target_is_the_projects_own_cards_file_and_takes_only_a_card():

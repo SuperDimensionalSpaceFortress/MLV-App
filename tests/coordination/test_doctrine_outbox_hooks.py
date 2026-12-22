@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import time
+import typing
 from pathlib import Path
 
 import pytest
@@ -1832,7 +1833,9 @@ def bus_card_keys(cards_md: str, ws: str) -> tuple[dict[str, list[str]], set[str
     for current, row in _bus_card_rows(cards_md, ws):
         if current is not None:
             cards.setdefault(current, [])
-            cards[current] += [k for k in _BUS_KEY_RE.findall(row) if k not in cards[current]]
+            for key in _BUS_KEY_RE.findall(row):   # one at a time: a row may hold a key twice (adversary 68123c08 A7)
+                if key not in cards[current]:
+                    cards[current].append(key)
     return cards, set(_BUS_KEY_RE.findall(cards_md))
 
 
@@ -2002,6 +2005,27 @@ def bus_first_added(log_text: str, ws: str) -> dict[str, str]:
     return first
 
 
+class _BusCards(dict):
+    """The cards the bus holds now ({card id: {"keys", "first_in"}}), and in `.first_added` the commit that first added each card its
+    history ever held, one the tip has since removed included: a `published_as` claim is about that history, never about the
+    tip (adversary 52f1ffb5 A6)."""
+
+    def __init__(self, cards: dict[str, dict], first_added: dict[str, str]):
+        super().__init__(cards)
+        self.first_added = first_added
+
+
+def _bus_spec_files(clone: str, tip: str, run_git=_bus_git) -> list[str]:
+    """The files directly under specs/ at the bus tip: what the tip's validator lists for its roster (busMembers) in the drain's
+    checkout of that tip (adversary 52f1ffb5 A3). Whether a link there is a file is the checkout's to say, so one is refused."""
+    listing = run_git(clone, "ls-tree", "-z", tip, "--", "specs/")
+    assert listing, f"FACTORY_BUS_CLONE={clone!r}: specs/ at the tip {tip[:12]} does not read; unread is not an empty roster"
+    entries = [(head.split(" ")[0], path) for head, _tab, path in (record.partition("\t") for record in listing.split("\0") if record)]
+    links = [path for mode, path in entries if mode == "120000"]
+    assert not links, f"FACTORY_BUS_CLONE={clone!r}: {links} at the tip {tip[:12]} are links, so the bus roster is unknown"
+    return [path for mode, path in entries if mode in ("100644", "100755")]
+
+
 def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None,
                          run_git=_bus_git) -> tuple[dict[str, dict], set[str], str, int | None]:
     """({card id: {"keys", "first_in"}}, every key on the bus, the bus tip read or "", the snapshot time or None) from the fixture.
@@ -2088,11 +2112,13 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
         f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} holds no {mod.CARD_VALIDATOR_REL}; the drain refuses every card there "
         f"(CARD_VALIDATOR_ABSENT), so no card can be judged")
     # every verdict on a block is the vendored validator's, and the drain runs the tip's own: they are one answer only while the
-    # two files are the same, and a tip whose rules moved could hide a duplicate behind the old ones (adversary 52f1ffb5 A1)
-    tip_validator = run_git(clone, "show", f"{tip}:{mod.CARD_VALIDATOR_REL}")
-    assert tip_validator is not None and _lf_bytes(tip_validator) == VALIDATE_CARDS_MJS.read_bytes().replace(b"\r\n", b"\n"), (
-        f"FACTORY_BUS_CLONE={clone!r}: {mod.CARD_VALIDATOR_REL} at the tip {tip[:12]} is not the vendored {VALIDATE_CARDS_MJS.name}; "
-        f"refresh {VALIDATE_CARDS_MJS.parent.name}/ from the bus, so blocks are judged as the drain judges them")
+    # two files are the same, and a tip whose rules moved could hide a duplicate behind the old ones (adversary 52f1ffb5 A1). The
+    # same holds for the one file the validator imports, which decides the roster (52f1ffb5 A3)
+    for rel, vendored in ((mod.CARD_VALIDATOR_REL, VALIDATE_CARDS_MJS), (FLEET_MEMBERSHIP_REL, FLEET_MEMBERSHIP_MJS)):
+        at_tip = run_git(clone, "show", f"{tip}:{rel}")
+        assert at_tip is not None and _lf_bytes(at_tip) == vendored.read_bytes().replace(b"\r\n", b"\n"), (
+            f"FACTORY_BUS_CLONE={clone!r}: {rel} at the tip {tip[:12]} is not the vendored {vendored.name}; "
+            f"refresh {vendored.parent.name}/ from the bus, so blocks are judged as the drain judges them")
     # the drain appends only to a regular file (mode 100644 blob), so the tip's entry must be one: an executable blob, a symlink or
     # a directory is refused, never read as text (adversary dace482c A8)
     entry = run_git(clone, "ls-tree", tip, "--", meta["path"])
@@ -2113,7 +2139,7 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     newer_cards, newer_keys = bus_card_keys(newer, mod._JS_WS_CHARS)
     tip_cards = {card_id: {"keys": keys, "first_in": cards[card_id]["first_in"] if card_id in cards else derived.get(card_id)}
                  for card_id, keys in newer_cards.items()}
-    return tip_cards, newer_keys, tip, None
+    return _BusCards(tip_cards, derived), newer_keys, tip, None
 
 
 class _ConfigBytes:
@@ -2231,45 +2257,65 @@ def _bus_validator_refuses(blocks: list[tuple[str, str]], stripped: frozenset[st
     return [own or dup for own, dup in _bus_validator_verdicts(blocks, stripped)]
 
 
-def _bus_validator_against_tip(tip_text: str, project: str, blocks: list[str],
-                               stripped: frozenset[str]) -> tuple[bool, list[tuple[bool, bool]]]:
-    """(whether the bus validator already refuses the tip's cards file, and for each rendered cards block (refused against the
-    tip for a reason the guard does not name itself, a duplicate of a card id the tip holds)). Each block is appended
-    (append_block_to_file's separator rule) to the tip ALONE and the vendored validator reads that whole file; an error on one
-    of the block's own rows is the block's (8214b669 A3: a `no-card:` id the tip already holds). The drain's invalid_cards also
-    appends the blocks it kept before, but which ones it keeps depends on the bus roster, unknown here, and replaying it with
-    a guessed roster loses blocks the drain appends (adversary 68123c08 A1). Against the tip alone the verdict is sure: rows
-    added before a block only add errors to it, so a block refused here is refused by the drain whatever it kept. An `applies`
-    entry the roster lacks is left out of both answers (unknown). A tip the validator refuses gets every card refused
-    CARD_INVALID_UNATTRIBUTED (68123c08 A2), but only once the file with every block appended is refused too: the drain
-    validates that file first, and appending can complete a tip that ends in a lone CR (52f1ffb5 A4). With no node nothing is refused (fail closed). Pinned against the drain's own
-    composition by test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_would_append."""
+class _TipVerdict(typing.NamedTuple):
+    """What the bus validator says about one rendered cards block at the bus tip (_bus_validator_against_tip)."""
+    other: bool      # refused against the tip alone, for a reason the guard does not name itself and that is not the roster's
+    dup_tip: bool    # it repeats a card id the tip holds
+    kept: bool       # the drain's sequential run appends it: no error against the tip plus the blocks kept before it
+    # (no-card id, index of the kept block before it that holds the id) for each clash of a block the tip alone would take
+    no_card: tuple[tuple[str, int], ...]
+
+
+def _bus_validator_against_tip(tip_text: str, project: str, blocks: list[str], spec_files: list[str],
+                               stripped: frozenset[str]) -> tuple[bool, list[_TipVerdict]]:
+    """(whether the drain finds the tip's cards file already refused, a _TipVerdict for each rendered cards block, in the drain's
+    order). Blocks are appended by append_block_to_file's separator rule, and the vendored validator reads each whole file with
+    the tip's own roster (fleetMembers over `spec_files`, the files under specs/ at the tip: 52f1ffb5 A3); an error on one of the
+    block's own rows is the block's (8214b669 A3: a `no-card:` id the tip already holds). `other` and `dup_tip` are read against
+    the tip ALONE: rows added before a block only add errors to it, so a block refused there is refused whatever the drain kept
+    (68123c08 A1). `kept` and `no_card` replay the drain's invalid_cards: each block against the tip plus the blocks kept before
+    it (52f1ffb5 A2). A tip the validator refuses gets every card refused CARD_INVALID_UNATTRIBUTED (68123c08 A2), but only once
+    the file with every block appended is refused too: the drain validates that file first, and appending can complete a tip that
+    ends in a lone CR (52f1ffb5 A4). With no node nothing is refused and every block is kept (fail closed). Pinned against the
+    drain's own composition by test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_would_append."""
     import tempfile
     node = shutil.which("node")
     if node is None:
-        return False, [(False, False)] * len(blocks)
+        return False, [_TipVerdict(False, False, True, ())] * len(blocks)
     script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
-              "const [tip, project, blocks] = JSON.parse(readFileSync(0, 'utf8'));\n"
-              "const errorsOf = (text) => parseCardsFile(text, project, [project]).errors.filter((e) => !e.reason.startsWith('applies names '));\n"
+              f"import {{ fleetMembers }} from '{FLEET_MEMBERSHIP_MJS.as_uri()}';\n"
+              "const [tip, project, blocks, specFiles] = JSON.parse(readFileSync(0, 'utf8'));\n"
+              "const roster = fleetMembers(specFiles);\n"
+              "const errorsOf = (text) => parseCardsFile(text, project, roster).errors;\n"
               "const dup = (e) => e.reason.startsWith('duplicate card id');\n"
               "const spaced = (text) => text + (text === '' || text.endsWith('\\n\\n') ? '' : text.endsWith('\\n') ? '\\n' : '\\n\\n');\n"
-              "const start = spaced(tip).split('\\n').length;\n"
+              "const startAfter = (text) => spaced(text).split('\\n').length;\n"
               "const firstAt = (e) => Number(/\\(first at line (\\d+)\\)$/.exec(e.reason)[1]);\n"
               "const refused = (text) => errorsOf(text).length > 0;\n"
               "const tipRefused = refused(tip) && refused(blocks.reduce((text, block) => spaced(text) + block, tip));\n"
-              "process.stdout.write(JSON.stringify([tipRefused, blocks.map((block) => {\n"
+              "const start = startAfter(tip);\n"
+              "let file = tip;\n"
+              "const kept = [];\n"   # [block index, its first row in `file`]
+              "process.stdout.write(JSON.stringify([tipRefused, blocks.map((block, index) => {\n"
               "  const own = errorsOf(spaced(tip) + block).filter((e) => e.line >= start);\n"
-              "  return [own.some((e) => !dup(e)), own.some((e) => dup(e) && firstAt(e) < start)];\n"
+              "  const here = startAfter(file);\n"
+              "  const run = errorsOf(spaced(file) + block).filter((e) => e.line >= here);\n"
+              "  const noCard = own.length ? [] : run.filter((e) => e.reason.startsWith('duplicate no-card ') && firstAt(e) < here)\n"
+              "    .map((e) => [e.reason.split(' ')[2], kept.filter(([, row]) => row <= firstAt(e)).pop()[0]]);\n"
+              "  if (run.length === 0) { kept.push([index, here]); file = spaced(file) + block; }\n"
+              "  return [own.some((e) => !dup(e) && !e.reason.startsWith('applies names ')), own.some((e) => dup(e) && firstAt(e) < start),\n"
+              "          run.length === 0, noCard];\n"
               "})]));\n")
     env = {k: v for k, v in os.environ.items() if k.upper() not in stripped}
     with tempfile.TemporaryDirectory(prefix="outbox-guard-node-cwd-") as child_cwd:
-        result = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps([tip_text, project, blocks]),
+        result = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps([tip_text, project, blocks, spec_files]),
                                 capture_output=True, text=True, encoding="utf-8", timeout=180, env=env, cwd=child_cwd)
     assert result.returncode == 0, f"the vendored bus validator did not run: {result.stderr[:400]}"
     tip_refused, verdicts = json.loads(result.stdout)
     assert type(tip_refused) is bool and len(verdicts) == len(blocks) and all(
-        len(v) == 2 and all(type(b) is bool for b in v) for v in verdicts), result.stdout[:400]
-    return tip_refused, [(other, dup_tip) for other, dup_tip in verdicts]
+        len(v) == 4 and all(type(b) is bool for b in v[:3]) and isinstance(v[3], list) for v in verdicts), result.stdout[:400]
+    return tip_refused, [_TipVerdict(other, dup_tip, kept, tuple((i, holder) for i, holder in no_card))
+                         for other, dup_tip, kept, no_card in verdicts]
 
 
 def _drain_admits(module, it: dict) -> bool:
@@ -2343,18 +2389,30 @@ def _tool_may_run_at(module, repo: Path, commit_sha: str) -> bool:
     `/` and lists a tool the drain's read does not find, and a leading `/` fails the listing outright (8214b669 A2). When that
     read fails, it is absence only if every tree of the commit reads (a recursive listing, which raises GitError when one does
     not) and the name resolves to no entry (`rev-parse --verify`, which walks the same trees without reading the blob); a name
-    that resolves to a blob that does not read is a read failure and raises: a failed read is never absence (6a3d07fb A7). A
-    tool_pin is judged by a pins-file blob, so a pinned config always may run here (fail closed). Pinned against the drain's
-    preflight by test_r7_a2_the_tool_check_answers_as_the_drains_preflight_on_generated_spellings."""
-    if module.TOOL_PIN:
-        return True
-    spec = f"{commit_sha}:{module.TOOL_REL}"
-    if module.git_try(repo, "cat-file", "-e", spec)[0] == 0:
-        return True
-    module.git(repo, "ls-tree", "-r", "-t", "-z", "--name-only", commit_sha)
-    if module.git_try(repo, "rev-parse", "--verify", "--quiet", spec)[0] == 0:
-        raise module.GitError(f"git cat-file -e {spec} (in {repo}): the tree names {module.TOOL_REL} but its object does not read")
-    return False
+    that resolves to a blob that does not read is a read failure and raises: a failed read is never absence (6a3d07fb A7). Under
+    a tool_pin the tool is the pin runner plus a pins file naming the pin, so both are read that way and the drain's own check
+    (_require_pin_at_ref) judges the pins file once both are known to read (52f1ffb5 A5). Pinned against the drain's preflight by
+    test_r7_a2_the_tool_check_answers_as_the_drains_preflight_on_generated_spellings and
+    test_r9_a5_the_pin_check_answers_as_the_drains_preflight_on_every_pins_file."""
+    def reads(rel: str) -> bool:
+        spec = f"{commit_sha}:{rel}"
+        if module.git_try(repo, "cat-file", "-e", spec)[0] == 0:
+            return True
+        module.git(repo, "ls-tree", "-r", "-t", "-z", "--name-only", commit_sha)
+        if module.git_try(repo, "rev-parse", "--verify", "--quiet", spec)[0] == 0:
+            raise module.GitError(f"git cat-file -e {spec} (in {repo}): the tree names {rel} but its object does not read")
+        return False
+
+    if not module.TOOL_PIN:
+        return reads(module.TOOL_REL)
+    if not (reads(module.PIN_RUNNER_REL) and reads(module.PINS_REL)):
+        return False
+    module.git(repo, "show", f"{commit_sha}:{module.PINS_REL}")   # its bytes read too, or GitError: never "names no such pin"
+    try:
+        module._require_pin_at_ref(repo, commit_sha)
+    except module.Unknown:
+        return False
+    return True
 
 
 def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since: int) -> dict[str, str]:
@@ -2410,18 +2468,20 @@ def _ids_rekeyed_since(mod, repo: Path, sha: str, pending: dict[str, str], since
 
 def tracked_card_id_problems(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str], *,
                              retired: dict[str, tuple[str, tuple[str, ...]]], snapshot_ct: int | None,
-                             clone: str = "", tip: str = "", tip_text: str | None = None) -> list[str]:
+                             clone: str = "", tip: str = "", tip_text: str | None = None,
+                             spec_files: list[str] | None = None) -> list[str]:
     """_tracked_card_id_problems_in_env with every git the tool runs for it (project reads and verify_published_as's clone reads)
     under the guard's git environment (_guard_git_environ), whoever calls it: a refs/replace object cannot swap the tree it
     judges (adversary df8c3bdc A10) and a configured trace2 target gets no trace (A11)."""
     with _guard_git_environ():
         return _tracked_card_id_problems_in_env(mod, repo, ref, on_bus, bus_keys, retired=retired, snapshot_ct=snapshot_ct,
-                                                clone=clone, tip=tip, tip_text=tip_text)
+                                                clone=clone, tip=tip, tip_text=tip_text, spec_files=spec_files)
 
 
 def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str, dict], bus_keys: set[str], *,
                                      retired: dict[str, tuple[str, tuple[str, ...]]], snapshot_ct: int | None,
-                                     clone: str = "", tip: str = "", tip_text: str | None = None) -> list[str]:
+                                     clone: str = "", tip: str = "", tip_text: str | None = None,
+                                     spec_files: list[str] | None = None) -> list[str]:
     """Each committed cards item on `ref` the drain would refuse as a duplicate card id, named: an id two cards share (in two
     items or one), or an item with no `published_as` whose key is not on the bus while one of its ids is (the drain would append
     it again). A `published_as` is admitted only on an item `retired` lists with that exact claim and id list (B1), and must name
@@ -2431,12 +2491,17 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
     that version since. What offline CANNOT see: a card written onto the bus by hand after the snapshot under an id a tracked,
     never-re-keyed item also carries, whenever that item was committed; FACTORY_BUS_CLONE sees it, and the drain's own validator
     refuses it before any push (pinned by test_a_card_hand_published_after_the_snapshot_is_the_clone_route_s_and_the_offline_limit_is_pinned).
-    `ref` is resolved once, so every read is of one commit (A10). On the clone route `tip_text` is the cards file at the bus tip:
-    a block the bus validator refuses against it for another reason (a `no-card:` id the tip holds) never appends, so it shares
-    no id (adversary 8214b669 A3, _bus_validator_against_tip), and a tip the validator already refuses raises (68123c08 A2);
-    offline (None) the tip's rows are unknown and such a block still counts (fail closed). Unparseable items are other tests'
-    business."""
+    `ref` is resolved once, so every read is of one commit (A10). On the clone route `tip_text` is the cards file at the bus tip
+    and `spec_files` the files under its specs/ (the roster): a block the bus validator refuses against the tip for another reason
+    (a `no-card:` id the tip holds) never appends, so it shares no id (adversary 8214b669 A3, _bus_validator_against_tip), and a
+    tip the validator already refuses raises (68123c08 A2); offline (None) the tip's rows are unknown and such a block still
+    counts (fail closed). A block the drain drops supplies no id to a later one (52f1ffb5 A2). Where one is dropped for a
+    `no-card:` id an earlier item holds and a later item shares a card id with it, that no-card id is what is named
+    (DUPLICATE_NO_CARD_IN_OUTBOX): were the earlier item already sent (the sent ledger is machine-local), the drain would keep the
+    dropped block and refuse the later one, so the set never passes. Unparseable items are other tests' business."""
+    assert tip_text is None or spec_files, "the tip's cards file is judged with the tip's roster: spec_files is the listing of its specs/"
     seen: dict[str, str] = {}
+    beside: dict[str, str] = {}   # {card id: the problem} for each id of a block dropped for a no-card id an earlier item holds
     problems: list[str] = []
     sha = mod.git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
     # the answer is for the committed revision, so the config the tool was loaded from must be that revision's config: a
@@ -2472,19 +2537,20 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
                                             mod.CARD_VALIDATOR_STRIPPED_ENV))
     # on the clone route, the candidates the drain validates against the tip (an offered block whose key the bus does not hold):
     # one the validator refuses against the tip alone appends nothing either (adversary 8214b669 A3, 68123c08 A1)
-    candidates = [rendered[1] for _it, rendered in entries if rendered is not None and rendered[0] not in bus_keys]
-    tip_refused, on_tip = (_bus_validator_against_tip(tip_text, mod.PROJECT, candidates, mod.CARD_VALIDATOR_STRIPPED_ENV)
-                           if tip_text is not None and candidates else (False, [(False, False)] * len(candidates)))
+    offered = [(it["path"], rendered[1]) for it, rendered in entries if rendered is not None and rendered[0] not in bus_keys]
+    tip_refused, on_tip = (_bus_validator_against_tip(tip_text, mod.PROJECT, [block for _path, block in offered], spec_files,
+                                                      mod.CARD_VALIDATOR_STRIPPED_ENV)
+                           if tip_text is not None and offered else (False, [_TipVerdict(False, False, True, ())] * len(offered)))
     # the drain then refuses every card CARD_INVALID_UNATTRIBUTED, so none can be judged a duplicate (68123c08 A2)
     assert not tip_refused, (f"the bus validator already refuses the tip's cards file ({tip[:12] or 'tip'}): the drain would publish "
                              f"no card into it, so no card can be judged; repair the bus file first")
     against_tip = iter(on_tip)
     for it, rendered in entries:
         refused_alone, own_duplicate = next(verdicts) if rendered is not None else (False, False)
-        dup_tip = False
+        on_this_tip = _TipVerdict(False, False, True, ())
         if rendered is not None and rendered[0] not in bus_keys:
-            other, dup_tip = next(against_tip)
-            refused_alone = refused_alone or other
+            on_this_tip = next(against_tip)
+            refused_alone = refused_alone or on_this_tip.other
         item = it["item"]
         claim = item["meta"].get("published_as")
         # the cards file as the bus checkout's filesystem names it (adversary 258f9418 A2, applied here as in the version walk)
@@ -2503,19 +2569,33 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
         appends = rendered is not None and not refused_alone and rendered[0] not in bus_keys
         # a block the validator refuses for an id the guard names itself (one the bus holds, or one the block holds twice) is
         # never appended, so its other ids share nothing with a later item: it is checked against itself only (68123c08 A8)
-        named_itself = own_duplicate or dup_tip or any(card_id in on_bus for card_id in ids)
-        holders = {} if named_itself else seen
+        named_itself = own_duplicate or on_this_tip.dup_tip or any(card_id in on_bus for card_id in ids)
+        holders = {} if named_itself else dict(seen)
         for card_id in ids if appends else ():
             if card_id in holders:
                 problems.append(f"DUPLICATE_CARD_ID_IN_OUTBOX [{card_id}] {holders[card_id]} and {it['path']}")
+                named_itself = True
+            elif card_id in beside and not named_itself and beside[card_id] not in problems:
+                problems.append(beside[card_id])
             holders.setdefault(card_id, it["path"])
+        # only a block the drain keeps supplies its ids to a later one: not one just named, nor one its sequential run drops for
+        # the roster or a no-card id (52f1ffb5 A2, A3)
+        if appends and not named_itself and on_this_tip.kept:
+            seen = holders
+        elif appends and not named_itself and on_this_tip.no_card:
+            no_card, holder = on_this_tip.no_card[0]
+            for card_id in ids:
+                beside.setdefault(card_id, f"DUPLICATE_NO_CARD_IN_OUTBOX [{no_card}] {offered[holder][0]} and {it['path']}: the drain drops the "
+                                           f"second, whose [{card_id}] a later item also carries")
         if claim:
             if retired.get(it["path"]) != (claim, tuple(ids)):
                 problems.append(f"PUBLISHED_AS_NOT_A_LISTED_RETIREMENT {it['path']} claims {claim} for {ids}: published_as is admitted "
                                 f"only on an item RETIRED_CARDS lists with that claim and those ids")
+            # a claim is about the bus history: a card the tip has since removed keeps its first addition (52f1ffb5 A6)
+            first_added = getattr(on_bus, "first_added", {})
             for card_id in ids:
-                first_in = on_bus.get(card_id, {}).get("first_in")
-                if card_id not in on_bus:
+                first_in = on_bus[card_id].get("first_in") if card_id in on_bus else first_added.get(card_id)
+                if card_id not in on_bus and card_id not in first_added:
                     problems.append(f"PUBLISHED_AS_ID_NOT_ON_BUS [{card_id}] {it['path']} (refresh {BUS_CARD_IDS_FIXTURE.name} if it is newer)")
                 elif first_in is None:
                     problems.append(f"PUBLISHED_AS_FIRST_ADDITION_UNKNOWN [{card_id}] {it['path']}: no commit on the bus history adds it")
@@ -2575,7 +2655,8 @@ def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds(monkeypatch):
     tip_text = _bus_git(clone, "show", f"{tip}:{load_bus_card_ids_fixture()['path']}") if tip else None
     assert tip_text is not None or not tip, f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} cards file does not read"
     problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, retired=RETIRED_CARDS,
-                                        snapshot_ct=snapshot_ct, clone=clone, tip=tip, tip_text=tip_text)
+                                        snapshot_ct=snapshot_ct, clone=clone, tip=tip, tip_text=tip_text,
+                                        spec_files=_bus_spec_files(clone, tip) if tip else None)
     assert not problems, "\n".join(problems)
 
 
@@ -2621,7 +2702,8 @@ class _FakeBus:
         if args[0] == "ls-tree":   # the tip's entry for the cards file (tip_entry: mode and type)
             return f"{getattr(self, 'tip_entry', '100644 blob')} {'0' * 40}\t{args[-1]}\n" if self.tip_text is not None else None
         # the tip holds the vendored card validator unless a test sets tip_validator: None for no validator, or another text
-        validator = {f"{self.tip}:tools/validate-cards.mjs": getattr(self, "tip_validator", VALIDATE_CARDS_MJS.read_text(encoding="utf-8"))}
+        validator = {f"{self.tip}:tools/validate-cards.mjs": getattr(self, "tip_validator", VALIDATE_CARDS_MJS.read_text(encoding="utf-8")),
+                     f"{self.tip}:{FLEET_MEMBERSHIP_REL}": getattr(self, "tip_membership", FLEET_MEMBERSHIP_MJS.read_text(encoding="utf-8"))}
         if args[:2] == ("cat-file", "-e"):   # the drain's own existence read
             return "" if validator.get(args[2]) is not None else None
         if args[0] == "show" and args[1] in validator:
@@ -3115,6 +3197,8 @@ def test_r5_outbox_versions_since_reads_every_carried_version_once_on_generated_
 
 R5_CUTOFF = R4_SNAPSHOT - BUS_SNAPSHOT_SKEW_SEC
 VALIDATE_CARDS_MJS = Path(__file__).resolve().parent / "fixtures" / "bus-validate-cards" / "validate-cards.mjs"
+FLEET_MEMBERSHIP_MJS = VALIDATE_CARDS_MJS.with_name("fleet-membership.mjs")   # the one file validate-cards.mjs imports
+FLEET_MEMBERSHIP_REL = "tools/fleet-membership.mjs"
 
 
 def _at(ct: int) -> dict[str, str]:
@@ -4038,9 +4122,9 @@ def test_r6c_a6_the_tip_is_read_from_the_one_exact_ref_read():
 
 
 def test_r6c_a7_the_tool_check_lists_the_tree_and_a_failed_listing_is_never_absence(tmp_path):
-    """6a3d07fb A7: the per-commit tool check reads the tree only. A listing that fails raises GitError (never 'absent'); a
-    pinned config always may run (its pins file is a blob read, so it is never judged absent here); a tree without tool_rel
-    is the one 'absent' answer."""
+    """6a3d07fb A7: the per-commit tool check. A listing that fails raises GitError (never 'absent'); a tree without tool_rel is
+    absent, and so is a tree without the pin files under a tool_pin, as the drain's preflight answers (52f1ffb5 A5 corrects the
+    old 'a pinned config always may run'; test_r9_a5_the_pin_check_answers_as_the_drains_preflight_on_every_pins_file)."""
     project, cfg, mod = _r4_project(tmp_path, "r6c7")
     head = git(project, "rev-parse", "HEAD")
     assert _tool_may_run_at(mod, project, head)
@@ -4051,7 +4135,7 @@ def test_r6c_a7_the_tool_check_lists_the_tree_and_a_failed_listing_is_never_abse
     assert not _tool_may_run_at(mod, project, gone)
     pinned = load_tool(project / "doctrine-outbox.config.json")
     pinned.TOOL_PIN = "doctrine-outbox"
-    assert _tool_may_run_at(pinned, project, gone)
+    assert not _tool_may_run_at(pinned, project, gone)
 
 
 # ---------- adversary pass 8214b669 (A1-A4, A6): the literal inputs, RED on 8214b669 ----------
@@ -4152,7 +4236,7 @@ def test_r7_a3_on_the_clone_route_a_block_the_tip_refuses_is_no_outbox_duplicate
 
     def codes(tip_text: str | None) -> list[str]:
         return [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", {}, set(), retired={}, snapshot_ct=None,
-                                                                  tip_text=tip_text)]
+                                                                  tip_text=tip_text, spec_files=["specs/mlv-app.md"])]
 
     assert codes(mod.CARDS_TITLE + "\nno-card: T101 Already explained.\n") == ([] if shutil.which("node") else ["DUPLICATE_CARD_ID_IN_OUTBOX"])
     assert codes(mod.CARDS_TITLE) == ["DUPLICATE_CARD_ID_IN_OUTBOX"]
@@ -4163,12 +4247,13 @@ def test_r7_a3_on_the_clone_route_a_block_the_tip_refuses_is_no_outbox_duplicate
 def test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_would_append(tmp_path):
     """8214b669 A3 and 68123c08 A1, differential: 120 generated cases, each a valid tip (the title, then valid cards and no-card
     rows) and one to four blocks the drain rendered (valid cards from a small id pool, a no-card row from a small pool, a bad
-    field, a foreign heading, an `applies` naming a peer the guard's roster lacks). Exact: _bus_validator_against_tip gives,
+    field, a foreign heading, an `applies` naming a peer on the roster or a retired one off it). Exact: _bus_validator_against_tip gives,
     per block, what the vendored validator says about the block's own rows when the drain's append_block_to_file appends it
     to the tip alone (refused for a reason other than a duplicate card id or the roster; a duplicate of a card id the tip
     holds). Sound: a block it marks either way is refused by the drain's own sequential run (invalid_cards: each block against
-    the tip plus the blocks kept before it) under a roster that does hold the peer, so the guard never drops a block the drain
-    would append. A tip the validator already refuses is reported as such (68123c08 A2)."""
+    the tip plus the blocks kept before it) under the tip's roster, so the guard never drops a block the drain would append, and
+    `kept` is that run's own answer, block by block (52f1ffb5 A2, A3). A tip the validator already refuses is reported as such
+    (68123c08 A2)."""
     import random
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
     rng = random.Random(20261218)
@@ -4184,7 +4269,9 @@ def test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_w
             rows = [f"## {mod.PROJECT}/s{rng.randint(0, 2)}", "rule: s."] + fields
             rows += rng.sample([f"no-card: T{rng.randint(100, 103)}{n}0 block reason.", "unknown: x", f"## other-app/s{n}",
                                 f"## {mod.PROJECT}/t0-{n}-0\nrule: t.\n" + "\n".join(fields), "evidence: reported",
-                                "applies: peer-app"], k=rng.randint(0, 2))
+                                "applies: peer-app", "applies: retired-app"], k=rng.randint(0, 2))
+            if rng.random() < 0.4:   # a no-card row a valid card closes, so the block stands on its own
+                rows += [f"no-card: T{rng.randint(100, 101)}{n}0 block reason.", f"## {mod.PROJECT}/end-{n}-{_j}", "rule: s."] + fields
             item = {"meta": {"target": mod.CARDS_TARGET}, "body": "\n".join(rows) + "\n"}
             blocks.append(mod.render_block(item, "a" * 40, mod.PROJECT)[1])
         cases.append((tip, blocks))
@@ -4220,10 +4307,11 @@ def test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_w
     want: list[list[tuple[bool, bool]]] = [[] for _ in cases]
     for k, (other, dup_tip, _any) in zip(owner, alone):
         want[k].append((other, dup_tip))
-    got = [_bus_validator_against_tip(tip, mod.PROJECT, blocks, mod.CARD_VALIDATOR_STRIPPED_ENV) for tip, blocks in cases]
-    assert got == [(False, w) for w in want]
-    # sound against the drain's own run: invalid_cards in order, each block appended to the tip plus the blocks kept before it,
-    # with a roster that holds the `applies` peer the guard cannot see; a block the guard suppresses is one the drain refuses
+    specs = [f"specs/{mod.PROJECT}.md", "specs/peer-app.md", "specs/fleet-x.md", "specs/notes.txt"]   # the roster: mlv-app, peer-app
+    got = [_bus_validator_against_tip(tip, mod.PROJECT, blocks, specs, mod.CARD_VALIDATOR_STRIPPED_ENV) for tip, blocks in cases]
+    assert [(refused, [(v.other, v.dup_tip) for v in rows]) for refused, rows in got] == [(False, w) for w in want]
+    # against the drain's own run: invalid_cards in order, each block appended to the tip plus the blocks kept before it, with the
+    # tip's roster; the block it keeps is the one `kept` says, and a block the guard suppresses is one the drain refuses
     kept = [tip for tip, _blocks in cases]
     seq: list[list[bool]] = [[] for _ in cases]
     for step in range(4):
@@ -4238,11 +4326,16 @@ def test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_w
     unsound = [(k, j) for k, (rows, drain) in enumerate(zip(want, seq)) for j, (row, refused) in enumerate(zip(rows, drain))
                if any(row) and not refused]
     assert unsound == [], "the guard would suppress a block the drain appends"
-    flat = [w for row in want for w in row]
+    assert [[not v.kept for v in rows] for _refused, rows in got] == seq, "`kept` is the drain's own sequential answer (52f1ffb5 A2, A3)"
+    # a block dropped for a no-card id alone names the kept block that holds it
+    clashes = [(k, j, no_card, holder) for k, (_refused, rows) in enumerate(got) for j, v in enumerate(rows) for no_card, holder in v.no_card]
+    assert clashes and all(holder < j and got[k][1][holder].kept and f"\nno-card: {no_card} " in cases[k][1][holder]
+                           and f"\nno-card: {no_card} " in cases[k][1][j] for k, j, no_card, holder in clashes)
+    flat =[w for row in want for w in row]
     assert any(o for o, _d in flat) and any(d for _o, d in flat) and not all(o or d for o, d in flat), (
         "control: the generated blocks hold every verdict")
     bad_tip = mod.CARDS_TITLE + "\nno-card: T900 One.\nno-card: T900 Two.\n"
-    assert _bus_validator_against_tip(bad_tip, mod.PROJECT, cases[0][1], mod.CARD_VALIDATOR_STRIPPED_ENV)[0] is True
+    assert _bus_validator_against_tip(bad_tip, mod.PROJECT, cases[0][1], specs, mod.CARD_VALIDATOR_STRIPPED_ENV)[0] is True
 
 
 def test_r7_a4_the_fixtures_own_spelling_of_the_cards_target_reads_the_fixture():
@@ -4280,12 +4373,13 @@ def _refusal_of(call) -> AssertionError | None:
     return None
 
 
-def _r8_clone_codes(mod, project: Path, tip_text: str) -> list[str]:
-    """The guard's codes for `project` on the clone route, against a bus tip whose cards file is `tip_text`."""
+def _r8_clone_codes(mod, project: Path, tip_text: str, members: tuple[str, ...] = ("mlv-app",)) -> list[str]:
+    """The guard's codes for `project` on the clone route, against a bus tip whose cards file is `tip_text` and whose specs/ holds
+    a `<member>.md` for each of `members`."""
     cards, keys = bus_card_keys(tip_text, mod._JS_WS_CHARS)
     on_bus = {card_id: {"keys": found, "first_in": None} for card_id, found in cards.items()}
     return [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, keys, retired={}, snapshot_ct=None,
-                                                              tip_text=tip_text)]
+                                                              tip_text=tip_text, spec_files=[f"specs/{m}.md" for m in members])]
 
 
 def _r8_tip(mod, *ids: str, rows: str = "") -> str:
@@ -4294,10 +4388,10 @@ def _r8_tip(mod, *ids: str, rows: str = "") -> str:
 
 
 def test_r8_a1_a_block_is_judged_against_the_tip_alone_never_against_blocks_the_drain_may_not_keep(tmp_path):
-    """68123c08 A1: the tip holds sol-bus-dup. A has `applies: peer` (a roster member the guard cannot see) and T101; B has T101
+    """68123c08 A1: the tip holds sol-bus-dup. A has `applies: peer` (a member of the tip's roster) and T101; B has T101
     and T102; C is an edited sol-bus-dup with T102; each block ends with a valid card. The drain keeps A, drops B for T101 and
     refuses C for its duplicate card id alone, so C is CARD_ID_ALREADY_ON_BUS. A replay that drops A for the roster keeps B and
-    then loses C to B's T102."""
+    then loses C to B's T102; so C is named against the tip alone, with the peer on the roster or off it (52f1ffb5 A3)."""
     project, cfg, mod = _r4_project(tmp_path, "r8a1")
     box, p = cfg["outbox_dir"], mod.PROJECT
     commit(project, {
@@ -4306,7 +4400,8 @@ def test_r8_a1_a_block_is_judged_against_the_tip_alone_never_against_blocks_the_
                                                   f"## {p}/sol-b-end\nrule: B.\n"),
         f"{box}/20261216-sol-c.md": _r7_item(mod, f"## {p}/sol-bus-dup\nrule: Edited.\nno-card: T102 C explains.\n## {p}/sol-c-end\nrule: C.\n"),
     }, "three\n")
-    assert _r8_clone_codes(mod, project, _r8_tip(mod, "sol-bus-dup")) == ["CARD_ID_ALREADY_ON_BUS"]
+    for members in ((p, "peer"), (p,)):
+        assert (members, _r8_clone_codes(mod, project, _r8_tip(mod, "sol-bus-dup"), members=members)) == (members, ["CARD_ID_ALREADY_ON_BUS"])
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
@@ -4398,7 +4493,7 @@ def test_r8_a8_a_block_refused_for_an_id_it_names_seeds_no_outbox_duplicate(tmp_
     first = {"tip": f"## {p}/sol-existing\nrule: Edited.\n", "own": f"## {p}/sol-twice\nrule: One.\n## {p}/sol-twice\nrule: Two.\n",
              "control": f"## {p}/sol-new\nrule: New.\n"}
     want = {"tip": [f"CARD_ID_ALREADY_ON_BUS [{p}/sol-existing]"],
-            "own": [f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-twice]"] + ([] if shutil.which("node") else [f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-shared]"]),
+            "own": [f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-twice]"],
             "control": [f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-shared]"]}
     for name, body in first.items():
         project, cfg, mod = _r4_project(tmp_path, f"r8a8-{name}")
@@ -4407,5 +4502,169 @@ def test_r8_a8_a_block_refused_for_an_id_it_names_seeds_no_outbox_duplicate(tmp_
                          f"{cfg['outbox_dir']}/20261216-sol-b.md": _r7_item(mod, f"## {p}/sol-shared\nrule: B.\n")}, "both\n")
         tip_text = _r8_tip(mod, "sol-existing")
         on_bus = {f"{p}/sol-existing": {"keys": [], "first_in": None}}
-        problems = tracked_card_id_problems(mod, project, "HEAD", on_bus, set(), retired={}, snapshot_ct=None, tip_text=tip_text)
+        problems = tracked_card_id_problems(mod, project, "HEAD", on_bus, set(), retired={}, snapshot_ct=None, tip_text=tip_text,
+                                            spec_files=["specs/mlv-app.md"])
         assert (name, [" ".join(x.split(" ")[:2]) for x in problems]) == (name, want[name])
+
+
+# ---------- adversary pass 52f1ffb5 (A2, A3, A5, A6) and 68123c08 A7: the literal inputs, RED on 4fc2ec06 ----------
+
+def test_r9_a2_a_block_the_drain_drops_seeds_no_outbox_duplicate(tmp_path):
+    """52f1ffb5 A2: a title-only tip. A carries sol-seed, no-card T101 and sol-a-end; B sol-shared, no-card T101 and sol-b-end; C
+    sol-shared with another rule. The drain keeps A and C and drops B for T101, so B and C are no duplicate pair. What it does
+    refuse is named instead: B's T101, which A holds (where A is already sent, B is kept and C is the duplicate, so the guard
+    never passes this set). Without node the T101 clash is unseen and the pair is named (fail closed). Control: an A without
+    T101 leaves B kept, and C is the duplicate."""
+    node = shutil.which("node") is not None
+    for name, a_row, want in (("literal", "no-card: T101 A explains.\n", ["DUPLICATE_NO_CARD_IN_OUTBOX"] if node else ["DUPLICATE_CARD_ID_IN_OUTBOX"]),
+                              ("control", "no-card: T102 A explains.\n", ["DUPLICATE_CARD_ID_IN_OUTBOX"])):
+        project, cfg, mod = _r4_project(tmp_path, f"r9a2-{name}")
+        box, p = cfg["outbox_dir"], mod.PROJECT
+        commit(project, {
+            f"{box}/20261214-sol-a.md": _r7_item(mod, f"## {p}/sol-seed\nrule: A.\n{a_row}## {p}/sol-a-end\nrule: A.\n"),
+            f"{box}/20261215-sol-b.md": _r7_item(mod, f"## {p}/sol-shared\nrule: B.\nno-card: T101 B explains.\n## {p}/sol-b-end\nrule: B.\n"),
+            f"{box}/20261216-sol-c.md": _r7_item(mod, f"## {p}/sol-shared\nrule: C.\n"),
+        }, "three\n")
+        assert (name, _r8_clone_codes(mod, project, _r8_tip(mod))) == (name, want)
+
+
+def test_r9_a2_a_block_named_as_an_outbox_duplicate_supplies_no_other_id(tmp_path):
+    """52f1ffb5 A2, the same loop: A carries sol-one; B sol-one and sol-two; C sol-two. The drain keeps A, drops B for sol-one and
+    keeps C, so the one duplicate is sol-one (A and B), on the clone route and offline."""
+    project, cfg, mod = _r4_project(tmp_path, "r9a2b")
+    box, p = cfg["outbox_dir"], mod.PROJECT
+    commit(project, {f"{box}/20261214-sol-a.md": _r7_item(mod, f"## {p}/sol-one\nrule: A.\n"),
+                     f"{box}/20261215-sol-b.md": _r7_item(mod, f"## {p}/sol-one\nrule: B.\n## {p}/sol-two\nrule: B.\n"),
+                     f"{box}/20261216-sol-c.md": _r7_item(mod, f"## {p}/sol-two\nrule: C.\n")}, "three\n")
+    assert _r8_clone_codes(mod, project, _r8_tip(mod)) == ["DUPLICATE_CARD_ID_IN_OUTBOX"]
+    [problem] = tracked_card_id_problems(mod, project, "HEAD", {}, set(), retired={}, snapshot_ct=None)
+    assert problem.startswith(f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-one] ")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
+def test_r9_a3_a_tip_invalid_only_for_a_member_its_roster_lacks_judges_no_card(tmp_path):
+    """52f1ffb5 A3: the tip holds sol-existing with `applies: retired-peer` and no specs/retired-peer.md; an edited sol-existing is
+    offered. The drain refuses the invalid tip (CARD_INVALID_UNATTRIBUTED), so the guard raises. Controls: with the peer on the
+    roster the duplicate is named; a tip whose roster lacks the project itself is refused as the drain refuses it."""
+    project, cfg, mod = _r4_project(tmp_path, "r9a3")
+    commit(project, {f"{cfg['outbox_dir']}/20261216-sol-c.md": _r7_item(mod, f"## {mod.PROJECT}/sol-existing\nrule: Edited.\n")}, "C\n")
+    tip = mod.CARDS_TITLE + _r6_valid_cards(f"\n## {mod.PROJECT}/sol-existing\nrule: On the bus.\napplies: retired-peer\n")
+    for members in ((mod.PROJECT,), ("retired-peer",)):
+        refusal = _refusal_of(lambda members=members: _r8_clone_codes(mod, project, tip, members=members))
+        assert (members, type(refusal)) == (members, AssertionError)
+        assert "the bus validator already refuses the tip" in str(refusal)
+    assert _r8_clone_codes(mod, project, tip, members=(mod.PROJECT, "retired-peer")) == ["CARD_ID_ALREADY_ON_BUS"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
+def test_r9_a3_a_block_the_roster_refuses_seeds_no_outbox_duplicate(tmp_path):
+    """52f1ffb5 A3, the other place the roster decides: A carries sol-shared with `applies: retired-peer`, B another sol-shared. The
+    drain refuses A for the roster and appends B: no duplicate. Control: with the peer on the roster A is kept and B is one."""
+    project, cfg, mod = _r4_project(tmp_path, "r9a3b")
+    box, p = cfg["outbox_dir"], mod.PROJECT
+    commit(project, {f"{box}/20261215-sol-a.md": _r7_item(mod, f"## {p}/sol-shared\nrule: A.\napplies: retired-peer\n"),
+                     f"{box}/20261216-sol-b.md": _r7_item(mod, f"## {p}/sol-shared\nrule: B.\n")}, "both\n")
+    assert _r8_clone_codes(mod, project, _r8_tip(mod)) == []
+    assert _r8_clone_codes(mod, project, _r8_tip(mod), members=(p, "retired-peer")) == ["DUPLICATE_CARD_ID_IN_OUTBOX"]
+
+
+def test_r9_a3_the_roster_is_the_files_under_specs_at_the_tip_read_by_the_tips_own_rule(tmp_path):
+    """52f1ffb5 A3: _bus_spec_files lists the files directly under specs/ at the tip (a directory is none, a nested file is none), as
+    the validator's busMembers lists its checkout; a link there, or a tip with no specs/, is refused. The rule that reads
+    members out of that listing is tools/fleet-membership.mjs, so a tip whose copy is absent or not the vendored one is refused by
+    the clone reader, as a changed validator is."""
+    real = _real_bus_with(tmp_path)
+    empty = git(real, "rev-parse", "HEAD")
+    tip = commit(real, {"specs/mlv-app.md": "m\n", "specs/peer.md": "p\n", "specs/mlv-app/cards.md": "# c\n", "specs/deep/x.md": "x\n",
+                        "other/y.md": "y\n"}, "specs\n")
+    assert _bus_spec_files(str(real), tip) == ["specs/mlv-app.md", "specs/peer.md"]
+    blob = git(real, "rev-parse", f"{tip}:specs/peer.md")
+    git(real, "update-index", "--add", "--cacheinfo", f"120000,{blob},specs/linked.md")
+    git(real, "commit", "-q", "-m", "link")
+    for sha, text in ((git(real, "rev-parse", "HEAD"), "are links"), (empty, "does not read")):
+        refusal = _refusal_of(lambda sha=sha: _bus_spec_files(str(real), sha))
+        assert (text, type(refusal)) == (text, AssertionError) and text in str(refusal)
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text = bus.pinned
+    vendored = FLEET_MEMBERSHIP_MJS.read_text(encoding="utf-8")
+    for other in (None, vendored.replace("fleet-", "roster-")):
+        bus.tip_membership = other
+        refusal = _refusal_of(lambda: _bus_cards_on_record(mod, fake_meta, "clone", bus))
+        assert type(refusal) is AssertionError and "is not the vendored fleet-membership.mjs" in str(refusal)
+    bus.tip_membership = vendored
+    assert _bus_cards_on_record(mod, fake_meta, "clone", bus)[2] == bus.tip
+
+
+def test_r9_a5_a_version_whose_pin_files_are_absent_was_never_published(tmp_path):
+    """52f1ffb5 A5: at S+1 the config sets tool_pin doctrine-outbox, the tree holds neither factory-pins file, and the card is filed
+    `Old.`; at S+2 the pin is gone (tool_rel was valid all along) and the rule is New. The drain's preflight answers
+    TOOL_ABSENT_AT_REF at S+1, so that version published nothing: clean. Control: with the pin runner and a pins file naming
+    the tool at S+1 it may have: CARD_FRESHNESS_UNKNOWN."""
+    for name, want in (("absent", []), ("control", ["CARD_FRESHNESS_UNKNOWN"])):
+        project, cfg, mod = _r4_project(tmp_path, f"r9a5-{name}")
+        path = f"{cfg['outbox_dir']}/20261216-sol-probe.md"
+        pins = {mod.PIN_RUNNER_REL: "# runner\n", mod.PINS_REL: json.dumps({"tools": {"doctrine-outbox": {}}})} if name == "control" else {}
+        commit(project, {"doctrine-outbox.config.json": json.dumps({**cfg, "tool_pin": "doctrine-outbox"}), path: _r5b_card(mod, "Old."), **pins},
+               "S+1\n", env=_at(R4_SNAPSHOT + 1))
+        commit(project, {"doctrine-outbox.config.json": json.dumps(cfg), path: _r5b_card(mod, "New.")}, "S+2\n", env=_at(R4_SNAPSHOT + 2))
+        assert (name, _r4_codes(load_tool(project / "doctrine-outbox.config.json"), project)) == (name, want)
+
+
+def test_r9_a5_the_pin_check_answers_as_the_drains_preflight_on_every_pins_file(tmp_path):
+    """52f1ffb5 A5, differential against the drain: the pin runner present or absent, times each shape of pins file (absent, not
+    JSON, not a mapping, no tools, tools not a mapping, another tool, this tool, this tool behind a BOM). _tool_may_run_at
+    answers True exactly when the drain's own preflight gets past the pin. A pins blob the tree names but that does not read is
+    a read failure (GitError), never absence."""
+    project, _cfg, mod = _r4_project(tmp_path, "r9a5d")
+    mod.TOOL_PIN = "doctrine-outbox"
+    named = json.dumps({"tools": {"doctrine-outbox": {}}})
+    shapes = [None, "not json", "[]", "{}", json.dumps({"tools": ["doctrine-outbox"]}), json.dumps({"tools": {"other": {}}}), named, "\ufeff" + named]
+    seen = {True: 0, False: 0}
+    for runner in (False, True):
+        for text in shapes:
+            files = {"notes.txt": f"{runner} {text!r}\n", **({mod.PIN_RUNNER_REL: "# runner\n"} if runner else {}), **({mod.PINS_REL: text} if text is not None else {})}
+            git(project, "rm", "-r", "-q", "--ignore-unmatch", "factory-pins")
+            head = commit(project, files, f"{runner} {text}\n")
+            try:
+                mod.require_tool_at_ref(project, head)
+                drain_runs = True
+            except mod.Unknown:
+                drain_runs = False
+            seen[drain_runs] += 1
+            assert (runner, text, _tool_may_run_at(mod, project, head)) == (runner, text, drain_runs)
+    assert seen == {True: 2, False: 14}, "control: both answers are held"
+    blob = git(project, "rev-parse", f"{head}:{mod.PINS_REL}")
+    obj = project / ".git" / "objects" / blob[:2] / blob[2:]
+    obj.chmod(0o644)
+    obj.unlink()
+    with pytest.raises(mod.GitError):
+        _tool_may_run_at(mod, project, head)
+
+
+def test_r9_a6_a_listed_retirement_whose_card_the_bus_later_removed_stays_valid(tmp_path):
+    """52f1ffb5 A6: the exercise-3 retirement with its shipped claim b9a45a74, and a descendant bus tip that removed the card and
+    its rows. The drain verifies the claim at the claimed commit and appends nothing, and the clone's history still says which
+    commit first added the card, so the guard is clean. Controls: a listed claim naming another commit is still refused, and so
+    is an id the bus history never held."""
+    project, cfg, mod = _r4_project(tmp_path, "r9a6")
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    keys = fake_meta["cards"][EX3]["keys"]
+    bus.tip_text = bus.pinned.replace(f"## {EX3}\n" + "".join(f"- **Outbox:** outbox:{k} mlv-app:0\n" for k in keys), "")
+    on_bus, bus_keys, _tip, snapshot_ct = _bus_cards_on_record(mod, fake_meta, "clone", bus)
+    assert EX3 not in on_bus and snapshot_ct is None
+    path = f"{cfg['outbox_dir']}/20261017-exercise.md"
+    for card_id, claim, want in ((EX3, "b9a45a7421924ae1557e03067abc82c8de217f91", []),
+                                 (EX3, "918e8e40316c84b47b77464e322927f824c12d7e", ["PUBLISHED_AS_NOT_THE_PUBLISHING_COMMIT"]),
+                                 (f"{mod.PROJECT}/sol-never", "b9a45a7421924ae1557e03067abc82c8de217f91", ["PUBLISHED_AS_ID_NOT_ON_BUS"])):
+        item = _r7_item(mod, f"## {card_id}\nrule: Edited.\n").replace("law4: attested\n", f"law4: attested\npublished_as: {claim}\n")
+        commit(project, {path: item}, "claim\n")
+        problems = tracked_card_id_problems(mod, project, "HEAD", on_bus, bus_keys, retired={path: (claim, (card_id,))}, snapshot_ct=None)
+        assert (card_id, claim, [x.split(" ")[0] for x in problems]) == (card_id, claim, want)
+
+
+def test_r9_a7_one_row_holding_a_key_twice_lists_it_once():
+    """68123c08 A7: a card row naming the same outbox key twice is one key, as a second row naming it is."""
+    key = "d210bb12bedccd54"
+    cards, keys = bus_card_keys(f"## mlv-app/a\n- **Outbox:** outbox:{key} and outbox:{key}\n- outbox:{key}\n", " ")
+    assert cards == {"mlv-app/a": [key]} and keys == {key}
