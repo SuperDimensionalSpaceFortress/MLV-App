@@ -142,7 +142,7 @@ log_line_field::RunIdentity sampleIdentity()
     identity.session = 3;
     identity.host = QStringLiteral("bachelor");
     identity.build = QStringLiteral("764a1ff0c53b+dirty");
-    identity.backend = log_line_field::runBackend(2, 1, 300, 200, 100, false);
+    identity.backend = log_line_field::runBackend(2, 1, 300, 0, 300, false);
     identity.nativeFps = 24000.0 / 1001.0;
     identity.lookAssistStart = 0;
     identity.lookAssist = 1;
@@ -185,7 +185,7 @@ int sessionWords(const QString & line)
 TEST(LogLineField, TheRunIdentityRecordIsExact)
 {
     const QString line = log_line_field::runIdentityLine(sampleIdentity());
-    ASSERT_EQ(std::string("playback_smoke.run_identity session=3 host=bachelor build=764a1ff0c53b+dirty backend=cuda backend_frames=600 "
+    ASSERT_EQ(std::string("playback_smoke.run_identity session=3 host=bachelor build=764a1ff0c53b+dirty backend=cuda backend_source=request backend_frames=600 "
                           "backend_other_frames=3 native_fps=23.976 look_assist_start=0 look_assist=1 look_assist_landed=1 "
                           "look_assist_dynamic=0 look_assist_flavor=classic render_size_last=1808x1134 source_size=3616x2268 "
                           "view_size=3840x2160 fullscreen=1"), line.toStdString());
@@ -194,7 +194,7 @@ TEST(LogLineField, TheRunIdentityRecordIsExact)
 
 TEST(LogLineField, AnEmptyRunIdentityNamesEveryUnknown)
 {
-    ASSERT_EQ(std::string("playback_smoke.run_identity session=0 host=unknown build=unknown backend=none backend_frames=0 "
+    ASSERT_EQ(std::string("playback_smoke.run_identity session=0 host=unknown build=unknown backend=none backend_source=counters backend_frames=0 "
                           "backend_other_frames=0 native_fps=0.000 look_assist_start=na look_assist=na look_assist_landed=na "
                           "look_assist_dynamic=na look_assist_flavor=none render_size_last=na source_size=na view_size=na fullscreen=0"),
               log_line_field::runIdentityLine(log_line_field::RunIdentity()).toStdString());
@@ -217,7 +217,7 @@ TEST(LogLineField, AChangedRunIdentityInputMovesOnlyItsOwnKeys)
     ASSERT_EQ(std::string("session"), changed([](RunIdentity & i) { i.session = 4; }));
     ASSERT_EQ(std::string("host"), changed([](RunIdentity & i) { i.host = QStringLiteral("other"); }));
     ASSERT_EQ(std::string("build"), changed([](RunIdentity & i) { i.build = QStringLiteral("0123456789ab"); }));
-    ASSERT_EQ(std::string("backend,backend_frames,backend_other_frames"),
+    ASSERT_EQ(std::string("backend,backend_source,backend_frames,backend_other_frames"),
               changed([](RunIdentity & i) { i.backend = log_line_field::runBackend(9, 0, 1, 0, 0, false); }));
     ASSERT_EQ(std::string("native_fps"), changed([](RunIdentity & i) { i.nativeFps = 59.94; }));
     ASSERT_EQ(std::string("look_assist_start"), changed([](RunIdentity & i) { i.lookAssistStart = 1; }));
@@ -243,8 +243,8 @@ TEST(LogLineField, HostileRunIdentityTextStaysInsideItsField)
             log_line_field::RunIdentity identity = sampleIdentity();
             (field == 0 ? identity.host : field == 1 ? identity.build : identity.lookAssistFlavor) = text;
             const QString line = log_line_field::runIdentityLine(identity);
-            // the record name and the same sixteen fields; only the hostile one moved
-            ASSERT_EQ(17, static_cast<int>(line.split(QLatin1Char(' ')).size()));
+            // the record name and the same seventeen fields; only the hostile one moved
+            ASSERT_EQ(18,static_cast<int>(line.split(QLatin1Char(' ')).size()));
             ASSERT_EQ(std::string(field == 0 ? "host" : field == 1 ? "build" : "look_assist_flavor"),
                       changedKeys(base, line).join(QLatin1Char(',')).toStdString());
             for (const char bad : { '%', '\r', '\n', '(' }) ASSERT_FALSE(line.contains(QLatin1Char(bad)));
@@ -307,21 +307,81 @@ TEST(LogLineField, TheRunBackendIsTheClassWithTheMostFrames)
         ASSERT_TRUE(is(runBackend(600, 0, 0, 0, 0, openGl), "cpu", 600, 0));
         ASSERT_TRUE(is(runBackend(0, 600, 0, 0, 0, openGl), "gpu_preview", 600, 0));
         ASSERT_TRUE(is(runBackend(0, 0, 600, 0, 0, openGl), compute, 600, 0));
-        ASSERT_TRUE(is(runBackend(0, 0, 0, 600, 0, openGl), compute, 600, 0));
         ASSERT_TRUE(is(runBackend(0, 0, 0, 0, 600, openGl), compute, 600, 0));
-        // the three compute counters are one class: each alone is below cpu's 5, together they win
-        ASSERT_TRUE(is(runBackend(5, 1, 2, 3, 4, openGl), compute, 9, 6));
+        // the recon-readback and no-readback counters are one class: each alone is below cpu's 5, together they win
+        ASSERT_TRUE(is(runBackend(5, 1, 4, 0, 4, openGl), compute, 8, 6));
         // a majority names the run and the rest is counted
-        ASSERT_TRUE(is(runBackend(590, 4, 1, 2, 3, openGl), "cpu", 590, 10));
-        ASSERT_TRUE(is(runBackend(4, 590, 1, 2, 3, openGl), "gpu_preview", 590, 10));
+        ASSERT_TRUE(is(runBackend(590, 4, 3, 0, 3, openGl), "cpu", 590, 10));
+        ASSERT_TRUE(is(runBackend(4, 590, 3, 0, 3, openGl), "gpu_preview", 590, 10));
         // a tie for the most names no backend; the tied count is printed and the rest is the rest
         ASSERT_TRUE(is(runBackend(300, 300, 0, 0, 0, openGl), "mixed", 300, 300));
-        ASSERT_TRUE(is(runBackend(300, 2, 100, 100, 100, openGl), "mixed", 300, 302));
+        ASSERT_TRUE(is(runBackend(300, 2, 150, 0, 150, openGl), "mixed", 300, 302));
         ASSERT_TRUE(is(runBackend(2, 300, 300, 0, 0, openGl), "mixed", 300, 302));
         ASSERT_TRUE(is(runBackend(7, 7, 7, 0, 0, openGl), "mixed", 7, 14));
         // a tie below the most is no tie
         ASSERT_TRUE(is(runBackend(9, 3, 3, 0, 0, openGl), "cpu", 9, 6));
     }
+}
+
+// r2 (adversary 601449ce:A2): what the record prints for a set of counters. Read from the line, so the rows compile on a tree without
+// the fix and fail there by assertion.
+namespace
+{
+
+QString backendFieldsOf(int cpu, int preview, int reconReadback, int textureReadback, int textureNoReadback, bool openGl)
+{
+    log_line_field::RunIdentity identity = sampleIdentity();
+    identity.backend = log_line_field::runBackend(cpu, preview, reconReadback, textureReadback, textureNoReadback, openGl);
+    const QString line = log_line_field::runIdentityLine(identity);
+    const int from = line.indexOf(QStringLiteral("backend="));
+    return line.mid(from, line.indexOf(QStringLiteral(" native_fps=")) - from);
+}
+
+} // namespace
+
+TEST(LogLineField, ATextureReadbackFrameNeverNamesAnEngine)
+{
+    // the adversary's input: 600 frames the CPU reconstructed (output validation, no working recon DLL), uploaded through GL
+    ASSERT_EQ(std::string("backend=recon_unverified backend_source=counters backend_frames=600 backend_other_frames=0"),
+              backendFieldsOf(0, 0, 0, 600, 0, false).toStdString());
+    // one such frame is enough, whatever the other counters hold and whichever engine was asked for; no frame is lost from the counts
+    for (bool openGl : { false, true })
+        for (int cpu : { 0, 1, 590 })
+            for (int preview : { 0, 7 })
+                for (int recon : { 0, 300 })
+                    for (int noReadback : { 0, 597 })
+                        for (int readback : { 1, 600 })
+                            ASSERT_EQ(QStringLiteral("backend=recon_unverified backend_source=counters backend_frames=%1 backend_other_frames=%2")
+                                          .arg(readback).arg(cpu + preview + recon + noReadback).toStdString(),
+                                      backendFieldsOf(cpu, preview, recon, readback, noReadback, openGl).toStdString());
+}
+
+TEST(LogLineField, TheOrdinaryCudaPlayKeepsItsEngineName)
+{
+    // Bachelor: CUDA, Look Assist on, no output validation. The GL window presents without readback, so the readback counter stays 0.
+    log_line_field::RunIdentity identity = sampleIdentity();
+    identity.lookAssistStart = identity.lookAssist = identity.lookAssistLanded = 1;
+    identity.backend = log_line_field::runBackend(3, 0, 0, 0, 597, false);
+    const QString line = log_line_field::runIdentityLine(identity);
+    ASSERT_TRUE(line.contains(QStringLiteral(" host=bachelor ")));
+    ASSERT_TRUE(line.contains(QStringLiteral(" backend=cuda ")));
+    ASSERT_TRUE(line.contains(QStringLiteral(" backend_frames=597 backend_other_frames=3 ")));
+    ASSERT_TRUE(line.contains(QStringLiteral(" look_assist_start=1 look_assist=1 look_assist_landed=1 ")));
+}
+
+TEST(LogLineField, TheEngineNameSaysItComesFromTheRequest)
+{
+    ASSERT_EQ(std::string("backend=cuda backend_source=request backend_frames=597 backend_other_frames=3"),
+              backendFieldsOf(3, 0, 0, 0, 597, false).toStdString());
+    ASSERT_EQ(std::string("backend=opengl backend_source=request backend_frames=597 backend_other_frames=3"),
+              backendFieldsOf(3, 0, 0, 0, 597, true).toStdString());
+    // a value that names no engine is read from the per-frame counters
+    ASSERT_EQ(std::string("backend=cpu backend_source=counters backend_frames=600 backend_other_frames=0"),
+              backendFieldsOf(600, 0, 0, 0, 0, false).toStdString());
+    ASSERT_EQ(std::string("backend=gpu_preview backend_source=counters backend_frames=600 backend_other_frames=1"),
+              backendFieldsOf(0, 600, 0, 0, 1, false).toStdString());
+    ASSERT_EQ(std::string("backend=mixed backend_source=counters backend_frames=300 backend_other_frames=300"),
+              backendFieldsOf(300, 0, 0, 0, 300, false).toStdString());
 }
 
 TEST(LogLineField, ALocationPathHoldingAnArgMarkerIsWrittenVerbatim)

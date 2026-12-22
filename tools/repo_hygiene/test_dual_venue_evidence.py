@@ -19611,13 +19611,13 @@ class DueWakeDeliveryEvidenceTests(unittest.TestCase):
         return "\n".join(["playback_smoke.measured_session id=3", *(before or []), *cls.play(3, *wake_lines)]) + "\n"
 
     # PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the record as test_log_line_field.cpp (TheRunIdentityRecordIsExact) pins the builder's text
-    RUN_IDENTITY = ("playback_smoke.run_identity session=3 host=bachelor build=764a1ff0c53b+dirty backend=cuda backend_frames=600 "
+    RUN_IDENTITY = ("playback_smoke.run_identity session=3 host=bachelor build=764a1ff0c53b+dirty backend=cuda backend_source=request backend_frames=600 "
                     "backend_other_frames=3 native_fps=23.976 look_assist_start=0 look_assist=1 look_assist_landed=1 "
                     "look_assist_dynamic=0 look_assist_flavor=classic render_size_last=1808x1134 source_size=3616x2268 "
                     "view_size=3840x2160 fullscreen=1")
 
     def test_the_run_identity_record_changes_no_reader(self) -> None:
-        # this row reads what the app writes: the same sixteen keys, in the builder's order
+        # this row reads what the app writes: the same seventeen keys, in the builder's order
         builder = (ROOT / "platform" / "qt" / "LogLineField.h").read_text(encoding="utf-8").split("inline QString runIdentityLine(", 1)[1]
         self.assertEqual([item.split("=", 1)[0] for item in self.RUN_IDENTITY.split(" ")[1:]], re.findall(r'QStringLiteral\( "(\w+)=" \)', builder))
         summary = ("playback_smoke.summary session=3 reason=reached presented_frames=603 presented_fps=23.900 scale_active_last=1 wrapped=0 "

@@ -154,25 +154,33 @@ struct RunBackend
     const char *name = "none";
     qint64 frames = 0;       // the named class's frames (mixed: the tied count)
     qint64 otherFrames = 0;  // every other presented frame
+    const char *source = "counters";  // "request": the engine name is what the process asked for, not what was measured
 };
 
 // The five counters of playback_smoke.gpu_summary (each presented frame is in exactly one). The recon and texture classes are one
 // compute backend, named by the engine the process asked for at start. The class with the most frames names the run; a tie is "mixed".
+// r2 (adversary 601449ce:A2): a texture-readback frame can hold a Bayer the CPU reconstructed (output validation with no working recon
+// DLL), and the counter does not say which. A session with any such frame is "recon_unverified", never an engine; an ordinary GPU play
+// has none, because it presents without readback.
 inline RunBackend runBackend( int cpuFrames, int previewFrames, int reconReadbackFrames, int textureReadbackFrames,
                               int textureNoReadbackFrames, bool openGlComputeRequested )
 {
+    if( textureReadbackFrames > 0 )
+        return { "recon_unverified", textureReadbackFrames,
+                 static_cast<qint64>( cpuFrames ) + previewFrames + reconReadbackFrames + textureNoReadbackFrames, "counters" };
     const RunBackend classes[] = {
-        { "cpu", cpuFrames, 0 },
-        { "gpu_preview", previewFrames, 0 },
-        { openGlComputeRequested ? "opengl" : "cuda",
-          static_cast<qint64>( reconReadbackFrames ) + textureReadbackFrames + textureNoReadbackFrames, 0 } };
+        { "cpu", cpuFrames, 0, "counters" },
+        { "gpu_preview", previewFrames, 0, "counters" },
+        { openGlComputeRequested ? "opengl" : "cuda", static_cast<qint64>( reconReadbackFrames ) + textureNoReadbackFrames, 0, "request" } };
     RunBackend winner;
     qint64 total = 0;
     for( const RunBackend &candidate : classes )
     {
         total += candidate.frames;
         if( candidate.frames <= 0 || candidate.frames < winner.frames ) continue;
-        winner.name = candidate.frames == winner.frames ? "mixed" : candidate.name;
+        const bool tie = candidate.frames == winner.frames;
+        winner.name = tie ? "mixed" : candidate.name;
+        winner.source = tie ? "counters" : candidate.source;
         winner.frames = candidate.frames;
     }
     winner.otherFrames = total - winner.frames;
@@ -264,6 +272,7 @@ inline QString runIdentityLine( const RunIdentity &identity )
         QStringLiteral( "host=" ) + identityFieldValue( identity.host, "unknown" ),
         QStringLiteral( "build=" ) + identityFieldValue( identity.build, "unknown" ),
         QStringLiteral( "backend=" ) + identityFieldValue( QString::fromLatin1( identity.backend.name ), "unknown" ),
+        QStringLiteral( "backend_source=" ) + identityFieldValue( QString::fromLatin1( identity.backend.source ), "unknown" ),
         QStringLiteral( "backend_frames=" ) + QString::number( identity.backend.frames ),
         QStringLiteral( "backend_other_frames=" ) + QString::number( identity.backend.otherFrames ),
         QStringLiteral( "native_fps=" ) + QString::number( identity.nativeFps, 'f', 3 ),
