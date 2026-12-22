@@ -137,10 +137,15 @@ QString codeOnly(const QString & source)
         const QChar next = i + 1 < n ? code[i + 1] : QChar();
         if (c == QLatin1Char('/') && next == QLatin1Char('/'))
         {
-            while (i < n && code[i] != QLatin1Char('\n')) code[i++] = QLatin1Char(' ');
+            // a backslash right before the newline carries the comment on to the next line
+            for (; i < n && (code[i] != QLatin1Char('\n') || source[i - 1] == QLatin1Char('\\')); ++i)
+                if (code[i] != QLatin1Char('\n')) code[i] = QLatin1Char(' ');
         }
         else if (c == QLatin1Char('/') && next == QLatin1Char('*'))
         {
+            // LOADER-GUARD-TOKENS-1 r2 (fable r1 B1): the opener's own star never closes it, so the search starts after both
+            code[i++] = QLatin1Char(' ');
+            code[i++] = QLatin1Char(' ');
             while (i < n && !(code[i] == QLatin1Char('*') && i + 1 < n && code[i + 1] == QLatin1Char('/')))
             {
                 if (code[i] != QLatin1Char('\n')) code[i] = QLatin1Char(' ');
@@ -1512,8 +1517,9 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     const QString body = functionTextOrEmpty(llrawproc,
         QStringLiteral("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)"));
     if (body.isEmpty()) return {QStringLiteral("loader body not found")};
-    // PLAYBACK-BACKEND-LOADER-GUARD-TOKENS-1 (sol r14 key on #1123): names are matched as whole tokens in code (`code`:
-    // comments and strings blanked, offsets kept), so spacing hides none. The four lines that define and undefine the two
+    // PLAYBACK-BACKEND-LOADER-GUARD-TOKENS-1 (sol r14 key on #1123): names are matched in code (`code`: comments and
+    // strings blanked, offsets kept), so spacing hides none; r2 (fable r1 H3): a longer name that ends in one counts too, as
+    // it did when the guard matched substrings. The four lines that define and undefine the two
     // lookup macros are pinned, each exactly once, and blanked. In the rest, a line splice is refused (it can cut any name in
     // two), and so is a lookup name that is not a direct call (a function pointer calls it later under another name).
     // No other preprocessor line may stand in the loader, so no macro defined there hides a lookup or holds the gate.
@@ -1547,10 +1553,13 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     static const QRegularExpression directive(QStringLiteral("#|%:"));
     if (directive.match(code).hasMatch()) problems << QStringLiteral("a preprocessor line in the loader besides the pinned ones");
     // (adversary 1ef59656:A3) the text ends at the first column-0 brace: unbalanced, that is not the function's own end.
-    const auto balanced = [](const QString & c) { return c.count(QLatin1Char('{')) == c.count(QLatin1Char('}')); };
+    // r2 (fable r1 H1): the brace digraphs count as the braces they are.
+    const auto balanced = [](const QString & c) {
+        return c.count(QLatin1Char('{')) + c.count(QStringLiteral("<%")) == c.count(QLatin1Char('}')) + c.count(QStringLiteral("%>"));
+    };
     if (!balanced(code)) problems << QStringLiteral("the loader's braces do not balance");
     static const QRegularExpression lookupName(QStringLiteral(
-        "\\b(?:LLRAWPROC_GPU_LOOKUP|LLRAWPROC_GPU_RESOLVE_TYPED|llrawproc_gpu_export_lookup|llrawproc_gpu_export_resolve)\\b(\\s*\\()?"));
+        "(?:LLRAWPROC_GPU_LOOKUP|LLRAWPROC_GPU_RESOLVE_TYPED|llrawproc_gpu_export_lookup|llrawproc_gpu_export_resolve)\\b(\\s*\\()?"));
     int lastLookup = -1;
     for (QRegularExpressionMatchIterator it = lookupName.globalMatch(code); it.hasNext();)
     {
@@ -1564,7 +1573,7 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
     // abandons the module once the lookups end.
     // r8 pass 13 (adversary 8c37fd5a:A5): any use of the name in code (comments and strings blanked, length kept), so a
     // parenthesized (GetProcAddress)(...) or a function-pointer use is a raw lookup too.
-    static const QRegularExpression rawLookup(QStringLiteral("\\bGetProcAddress\\b"));
+    static const QRegularExpression rawLookup(QStringLiteral("GetProcAddress\\b"));
     const QRegularExpressionMatch raw = rawLookup.match(code);
     if (raw.hasMatch())
         problems << QStringLiteral("a lookup with no deadline read of its own: %1")
@@ -1747,6 +1756,7 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
     const QString notPinned = QStringLiteral("not the one pinned lookup macro line");
     const QString directive = QStringLiteral("a preprocessor line in the loader besides the pinned ones");
     const QString cutShort = QStringLiteral("braces do not balance");
+    const QString noDeadline = QStringLiteral("a lookup with no deadline read of its own");
     struct Row { const char * name; QString mutant; QString problem; };
     const std::vector<Row> rows = {
         // shape 1 and its siblings: any spacing between the name and its parenthesis
@@ -1785,6 +1795,22 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
         {"resolver cut short", with(resolverLookup, resolverLookup + QStringLiteral("    {\n        (void)0;\n}\n    if(!proc) proc = GetProcAddress(dll, name);\n")), QStringLiteral("the resolver's ") + cutShort},
         // (adversary 1ef59656:A6) the resolver's gated call only in a comment
         {"commented resolver call", with(resolverLookup, QStringLiteral("    /*\n") + resolverLookup + QStringLiteral("    */\n    FARPROC proc = NULL;\n")), QStringLiteral("the resolver does not go through the gated lookup")},
+        // r2 (fable r1 B1) a comment that opens with slash, star, slash is still open: what looks like a line comment in it
+        // hides nothing, and the call after its real end is live
+        {"raw lookup behind /*/", with(lastCallback, lastCallback + QStringLiteral("        /*/ // */ (void)GetProcAddress(g->dll, \"igpu_recon_describe\");\n")), noDeadline},
+        {"typed lookup behind /*/", with(lastCallback, lastCallback + QStringLiteral("        /*/ // */ LLRAWPROC_GPU_RESOLVE_TYPED(describe, llrawproc_gpu_describe_fn, \"igpu_recon_describe\");\n")), afterCallback},
+        {"late typed lookup behind /*/", with(typedUndef, QStringLiteral("    /*/ // */ LLRAWPROC_GPU_RESOLVE_TYPED(describe, llrawproc_gpu_describe_fn, \"igpu_recon_describe\");\n") + typedUndef), afterGate},
+        {"helper call behind /*/", with(lastCallback, lastCallback + QStringLiteral("        /*/ // */ (void)llrawproc_gpu_export_lookup(g->dll, \"igpu_recon_describe\", &lookup_refused);\n")), afterCallback},
+        // (fable r1 H2) and what stands inside such a comment is dead: the gate, the resolver's call; an #if 0 after it is live
+        {"dead gate in /*/", with(gate, QStringLiteral("/*/") + gate + QStringLiteral(" /**/")), afterGate},
+        {"commented resolver call in /*/", with(resolverLookup, QStringLiteral("    /*/ ") + resolverLookup.trimmed() + QStringLiteral("\n    */ FARPROC proc = NULL;\n")), QStringLiteral("the resolver does not go through the gated lookup")},
+        {"#if 0 behind /*/", with(gate, QStringLiteral("/*/ // */ #if 0\n") + gate).replace(typedUndef, QStringLiteral("/*/ // */ #endif\n") + typedUndef), directive},
+        // (fable r1 H1) an inner block opened with the brace digraph and closed in column 0
+        {"loader cut short, digraph", with(loaderEnd, QStringLiteral("    <%\n        (void)0;\n}\n    (void)GetProcAddress(g->dll, \"igpu_recon_describe\");\n") + loaderEnd), QStringLiteral("the loader's ") + cutShort},
+        {"resolver cut short, digraph", with(resolverLookup, resolverLookup + QStringLiteral("    <%\n        (void)0;\n}\n    if(!proc) proc = GetProcAddress(dll, name);\n")), QStringLiteral("the resolver's ") + cutShort},
+        // (fable r1 H3) a wrapper macro defined outside the loader, whose name ends in a lookup's
+        {"prefixed macro", with(lastCallback, lastCallback + QStringLiteral("        (void)MY_LLRAWPROC_GPU_LOOKUP(\"igpu_recon_describe\");\n")), afterCallback},
+        {"prefixed raw lookup", with(lastCallback, lastCallback + QStringLiteral("        (void)MyGetProcAddress(g->dll, \"igpu_recon_describe\");\n")), noDeadline},
         // the same spacing on a callback, which moves the first callback the lookups are compared with
         {"spaced callback", with(firstCallbackIf, QStringLiteral("        if(sequence.typed) (void)sequence.typed ();\n") + firstCallbackIf),
          QStringLiteral("a callback spelled with spacing")},
@@ -1798,6 +1824,55 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
             missed << QStringLiteral("\n  %1: %2").arg(QString::fromLatin1(row.name), got.isEmpty() ? QStringLiteral("ACCEPTED") : QStringLiteral("refused only for: ") + got);
     }
     ASSERT_EQ(std::string(), missed.join(QString()).toStdString());
+}
+
+// PLAYBACK-BACKEND-LOADER-GUARD-TOKENS-1 r2 (fable r1 B1): codeOnly, which every source-text guard here reads through, blanks
+// what C's own comment and literal grammar says is a comment or a literal. The oracle states that grammar as one pattern; the two
+// must agree on every text of up to 6 characters over the 7 that open, close, escape or end one.
+TEST(GpuFieldTelemetry, CodeOnlyMatchesTheCommentGrammarOnEveryShortText)
+{
+    const QRegularExpression token(
+        QStringLiteral("/\\*.*?(?:\\*/|\\z)"                       // a block comment, to the first star-slash after its opener
+                       "|//(?:\\\\\\n|[^\\n])*"                    // a line comment, on past a spliced newline
+                       "|\"((?:\\\\.|\\\\\\z|[^\"\\\\\\n])*)\"?"   // a string, and a char literal, each with its escapes
+                       "|'((?:\\\\.|\\\\\\z|[^'\\\\\\n])*)'?"),
+        QRegularExpression::DotMatchesEverythingOption);
+    ASSERT_TRUE(token.isValid());
+    const auto oracle = [&token](const QString & text) {
+        QString code = text;
+        for (QRegularExpressionMatchIterator it = token.globalMatch(text); it.hasNext();)
+        {
+            const QRegularExpressionMatch m = it.next();
+            const bool comment = m.captured().startsWith(QLatin1Char('/'));
+            const int literal = m.capturedStart(1) >= 0 ? 1 : 2;   // a literal keeps its quotes, a comment its newlines
+            const int from = static_cast<int>(comment ? m.capturedStart() : m.capturedStart(literal));
+            const int to = static_cast<int>(comment ? m.capturedEnd() : m.capturedEnd(literal));
+            for (int i = from; i < to; ++i)
+                if (!comment || text[i] != QLatin1Char('\n')) code[i] = QLatin1Char(' ');
+        }
+        return code;
+    };
+    const QString alphabet = QStringLiteral("/*\"'\\\na");
+    int texts = 0;
+    int wrong = 0;
+    QStringList shown;
+    for (int length = 0, count = 1; length <= 6; ++length, count *= alphabet.size())
+    {
+        for (int k = 0; k < count; ++k)
+        {
+            QString text(length, QLatin1Char(' '));
+            for (int i = 0, rest = k; i < length; ++i, rest /= alphabet.size()) text[i] = alphabet[rest % alphabet.size()];
+            ++texts;
+            const QString got = codeOnly(text);
+            const QString want = oracle(text);
+            if (got == want) continue;
+            if (++wrong <= 8)
+                shown << QStringLiteral("[%1] read as [%2], not [%3]").arg(text, got, want).replace(QLatin1String("\n"), QLatin1String("\\n"));
+        }
+    }
+    ASSERT_EQ(137257, texts);   // 7^0 + ... + 7^6
+    ASSERT_EQ(std::string(), shown.join(QStringLiteral("; ")).toStdString());
+    ASSERT_EQ(0, wrong);
 }
 
 // r8 (adversary b6832e0f:A3): GpuFieldTelemetry::glIdentity, which GpuDeviceLossBreaker::onFault reads at capture on the
