@@ -1569,6 +1569,12 @@ public static class MlvLedgerIo {
                 }
                 cts.CancelAfter(remWriteMs);
                 writeTask = openedStream.WriteAsync(bytes, 0, bytes.Length, token);
+                remWriteMs = RemainingMs(deadlineQpc);
+                if (remWriteMs <= 0) {
+                    cts.Cancel();
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
                 if (!writeTask.Wait(remWriteMs)) {
                     cts.Cancel();
                     res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
@@ -1583,6 +1589,12 @@ public static class MlvLedgerIo {
                 }
                 cts.CancelAfter(remFlushMs);
                 flushTask = openedStream.FlushAsync(token);
+                remFlushMs = RemainingMs(deadlineQpc);
+                if (remFlushMs <= 0) {
+                    cts.Cancel();
+                    res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
+                    return res;
+                }
                 if (!flushTask.Wait(remFlushMs)) {
                     cts.Cancel();
                     res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
@@ -4029,7 +4041,12 @@ if ($cfg.engine -eq 'claude') {
         throw [TimeoutException]::new("agy stdin write budget exhausted before send (${TimeoutSec}s deadline)")
     }
     $writeTask = $proc.StandardInput.WriteLineAsync($frameLine)
-    if (-not $writeTask.Wait([int][math]::Min(2147483647.0, $writeRemMs))) {
+    # PR1145 r38 (sol r37 #2): re-sample remaining time after WriteLineAsync returns before blocking on Wait.
+    $writeWaitMs = [math]::Floor((Get-AgyRemainingMs $deadlineQpc))
+    if ($writeWaitMs -le 0) {
+        throw [TimeoutException]::new("agy stdin write budget exhausted (${TimeoutSec}s deadline)")
+    }
+    if (-not $writeTask.Wait([int][math]::Min(2147483647.0, $writeWaitMs))) {
         throw [TimeoutException]::new("agy stdin write exceeded ${TimeoutSec}s deadline")
     }
     $proc.StandardInput.Close()
@@ -4369,7 +4386,20 @@ if ($cfg.engine -eq 'claude') {
         $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
     } else {
         try {
-            $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy' -Answer $stdout -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+            # PR1145 r38 (sol r37 #1): re-check deadline between prompt char count, verdict detection, and validation.
+            $promptChars = Get-LaneCodePointCount -Text ([string]$Prompt)
+            if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'; $agyDeadlineExpired = $true
+                $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
+            } else {
+                $requireVerdict = Test-PromptDemandsVerdict -Prompt $Prompt
+                if ((Get-AgyRemainingMs $deadlineQpc) -le 0) {
+                    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'; $agyDeadlineExpired = $true
+                    $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = 'timed-out'; subtype = $null; terminalReason = $null; isError = $null }
+                } else {
+                    $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy' -Answer $stdout -ExitCode $exitCode -PromptChars $promptChars -RequireVerdict:$requireVerdict
+                }
+            }
         } catch {
             $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
         }

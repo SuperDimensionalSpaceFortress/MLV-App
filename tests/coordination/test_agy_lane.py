@@ -1745,3 +1745,106 @@ def test_r36_sol_r35_generic_prelaunch_failure_after_deadline(tmp_path: Path):
     assert rcpt["processEnded"] is False, rcpt
     assert rcpt["state"] != "complete", rcpt
     assert rcpt["complete"] is False, rcpt
+
+
+def test_r38_sol_r37_prompt_count_expiry_skips_verdict_and_scan(tmp_path: Path):
+    """sol r37 #1: if Get-LaneCodePointCount consumes remaining budget, Test-PromptDemandsVerdict and
+    Get-LaneWorkEvidence must never start, and the run must exit 124 with timedOut=true."""
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", '{"verdict":"APPROVE"}')
+    sentinel = tmp_path / "post_count_called.txt"
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    invoke_copy = _prepare_invoke_lane(tmp_path, fake)
+    patched = invoke_copy.read_text(encoding="utf-8")
+    sentinel_ps = str(sentinel).replace("'", "''")
+    needle = "$promptChars = Get-LaneCodePointCount -Text ([string]$Prompt)"
+    assert needle in patched
+    patched = patched.replace(
+        needle,
+        "$deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long](0.04 * [System.Diagnostics.Stopwatch]::Frequency); "
+        + needle + "; Start-Sleep -Milliseconds 120",
+        1,
+    )
+    patched = patched.replace(
+        "$requireVerdict = Test-PromptDemandsVerdict -Prompt $Prompt",
+        f"[IO.File]::WriteAllText('{sentinel_ps}', 'scan'); $requireVerdict = Test-PromptDemandsVerdict -Prompt $Prompt",
+        1,
+    )
+    patched = patched.replace(
+        "$preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy'",
+        f"[IO.File]::WriteAllText('{sentinel_ps}', 'ev'); $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy'",
+        1,
+    )
+    invoke_copy.write_text(patched, encoding="utf-8")
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "helium",
+            "-Prompt", 'Return {"verdict":"APPROVE"}',
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+            "-NoWorktreeSweep",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    assert not sentinel.exists(), f"verdict scan/validation ran after char-count expiry: {sentinel.read_text(encoding='utf-8')}"
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True and rcpt["state"] != "complete" and rcpt["complete"] is False, rcpt
+
+
+def test_r38_sol_r37_stdin_write_resamples_deadline_after_send(tmp_path: Path):
+    """sol r37 #2 (plus WriteAsync/FlushAsync class sweep): re-sample remaining time after async send returns
+    before calling Task.Wait so an expired send throws timeout immediately without granting a stale allowance."""
+    src = Path(INVOKE_LANE).read_text(encoding="utf-8")
+    assert "$writeWaitMs = [math]::Floor((Get-AgyRemainingMs $deadlineQpc))" in src
+    assert "writeTask = openedStream.WriteAsync(bytes, 0, bytes.Length, token);\n                remWriteMs = RemainingMs(deadlineQpc);" in src
+    assert "flushTask = openedStream.FlushAsync(token);\n                remFlushMs = RemainingMs(deadlineQpc);" in src
+
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    invoke_copy = _prepare_invoke_lane(tmp_path, fake)
+    patched = invoke_copy.read_text(encoding="utf-8")
+    send_needle = "    $writeTask = $proc.StandardInput.WriteLineAsync($frameLine)\n"
+    assert send_needle in patched
+    patched = patched.replace(
+        send_needle,
+        "    $deadlineQpc = [System.Diagnostics.Stopwatch]::GetTimestamp() + [long](0.08 * [System.Diagnostics.Stopwatch]::Frequency)\n"
+        + send_needle
+        + "    Start-Sleep -Milliseconds 140\n",
+        1,
+    )
+    invoke_copy.write_text(patched, encoding="utf-8")
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(invoke_copy),
+            "-Lane", "helium",
+            "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT),
+            "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1",
+            "-TimeoutSec", "30",
+            "-NoWorktreeSweep",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True and rcpt["state"] != "complete" and rcpt["complete"] is False, rcpt
