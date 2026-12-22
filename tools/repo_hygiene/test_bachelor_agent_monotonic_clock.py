@@ -317,10 +317,11 @@ if ($env:MARKER_HOST) {
     $hostValue = switch ($env:MARKER_HOST) { '<empty>' { '' } '<null>' { $null } default { $env:MARKER_HOST } }
     $marker | Add-Member -NotePropertyName host -NotePropertyValue $hostValue
 }
-if ($env:CHILD_START) {
-    # r7: which start field the launched write recorded; 'none' is an identity read that failed at launch (the identity match is stubbed, as a reused pid would match)
-    $marker.childStartEpochMs = if ($env:CHILD_START -eq 'epoch') { [long]1 } else { $null }
-    $marker.childStartUtc = switch ($env:CHILD_START) { 'utc' { '2026-12-22T00:00:00.0000000Z' } 'blank' { ' ' } default { $null } }
+# r7: the boot this agent runs in, and the boot the marker names (the same one unless MARKER_BOOT says otherwise)
+$script:AgentBootId = if ($env:AGENT_BOOT -eq 'none') { $null } else { [long]32 }
+if ($env:MARKER_BOOT -ne 'absent') {
+    $bootValue = switch ($env:MARKER_BOOT) { 'other' { [long]31 } 'null' { $null } 'text' { '32' } 'array' { , [object[]]@([long]32) } default { [long]32 } }
+    $marker | Add-Member -NotePropertyName bootId -NotePropertyValue $bootValue
 }
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
@@ -884,6 +885,54 @@ foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json
         left = [(c, g) for c, g in zip(cases, got) if 5001 not in g["kills"] or 5001 not in g["reported"]]
         self.assertEqual(left[:4], [], f"{len(left)} of {len(cases)} stops left the tracked descendant running")
 
+    REUSED = r"""
+function Get-ProcessIdentity { param($ProcessId) [pscustomobject]@{ exists = $true; processId = $ProcessId; startUtc = $null; startEpochMs = [long]1797940800000 + $(if ($ProcessId -eq 5001) { $script:Delta } else { 0 }); imagePath = 'x' } }
+function Get-DescendantProcessIdentities { param($ParentProcessId, $OnEach) $script:Tracked }
+function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) $script:Kills.Add($Id) }
+$script:Tracked = [pscustomobject]@{ exists = $true; processId = 5001; startUtc = $null; startEpochMs = [long]1797940800000; imagePath = 'x' }
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($d in @($env:DELTAS -split ',')) {
+    $script:Delta = [long]$d; $script:Kills = [System.Collections.Generic.List[int]]::new(); $reported = @(Stop-VerifiedProcessIdentities -Identities @($script:Tracked)); $a = @($script:Kills)
+    $script:Kills = [System.Collections.Generic.List[int]]::new(); $null = Stop-ProcessTree -RootProcessId 4242 -RootStartEpochMs 1797940800000 -RootImagePath 'x'; $out.Add(@{ tracked = $a; reported = $reported; tree = @($script:Kills) })
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 4))
+"""
+
+    def test_r7_pass10_a3_a_reused_descendant_pid_is_never_stopped(self) -> None:
+        # pass 10 A3's input as a sweep: between the walk that saw descendant 5001 and the cleanup's look, its pid went to another process of the same image,
+        # DELTA ms younger (or older). Both readings come from the same source, so only an equal start is the same process. The 2 s tolerance (a marker's
+        # contract, unchanged for the root) let the cleanup stop a process that started up to 2 s after the descendant it replaced.
+        deltas = [-2001, -2000, -1, 0, 1, 15, 1500, 2000, 2001, 60_000]
+        got = run_ps(["Stop-ProcessTree", "Stop-VerifiedProcessIdentities", "Test-ProcessIdentityMatch", "Test-EpochMillisClose"], self.REUSED,
+                     env_extra={"DELTAS": ",".join(map(str, deltas))})["got"]
+        self.assertEqual([(d, g["tracked"], g["reported"], g["tree"]) for d, g in zip(deltas, got)],
+                         [(d, [5001] if d == 0 else [], [5001] if d == 0 else [], [5001, 4242] if d == 0 else [4242]) for d in deltas])
+
+    # r7 (pass 10 A1): the agent's REAL launch helper and stamp type on a real job process; the helper stalls after the process exists, in its pipe setup.
+    LAUNCH_STALL = "$realStart = ${function:Start-WindowlessRedirectedProcess}.ToString()\n" + REAL[:REAL.index("$script:NewProc = {")] + r"""
+$psExe = (Get-Command pwsh).Source; $job.FullName = Join-Path $Root 'j-mon.job.ps1'
+[IO.File]::WriteAllText($job.FullName, "[Threading.Thread]::Sleep([int](1000 * $($env:CHILD_SEC))); exit 7")
+$pipe = 'OutCopy = $process.StandardOutput.BaseStream.CopyToAsync($outStream)'
+if (-not $realStart.Contains($pipe)) { throw 'the launch helper no longer has the pipe setup this case stalls' }
+${function:Start-WindowlessRedirectedProcess} = [scriptblock]::Create($realStart.Replace($pipe, 'OutCopy = $([Threading.Thread]::Sleep([int](1000 * [double]$env:STALL_SEC)); $process.StandardOutput.BaseStream.CopyToAsync($outStream))'))
+$script:Sw = [Diagnostics.Stopwatch]::StartNew()
+$null = Invoke-QueuedJob -Job $job
+[Console]::Out.WriteLine((@{ exit = $script:Result.exitCode; timedOut = [bool]$script:Result.timedOut; elapsedSec = $script:Sw.Elapsed.TotalSeconds } | ConvertTo-Json -Compress))
+"""
+
+    def test_r7_pass10_a1_an_exit_during_a_stalled_launch_helper_is_judged_by_its_own_stamp(self) -> None:
+        # pass 10 A1's input, scaled: the job exits 7 well inside a 10 s budget while the launch helper is still setting up the pipes; the helper returns at
+        # about 13 s: the real code. The control exits at 5 s or later of a 3 s budget under a helper that returns at 8 s: a timeout. 6be54cde attached the
+        # stamp only after the helper returned, so it published 124 for both.
+        names = CLOCK_NAMES + ["Invoke-QueuedJob", "New-RenewExitStamp", "Initialize-RenewExitStamp", "Start-WindowlessRedirectedProcess", "Stop-ProcessAfterStartFailure"]
+        rows = [("10", "0.2", "13"), ("3", "5", "8")]
+        got = side_by_side(lambda budget, child, stall: run_ps(names, self.LAUNCH_STALL, timeout=90, env_extra={
+            "TIMEOUT_SEC": budget, "CHILD_SEC": child, "STALL_SEC": stall}), rows)
+        for (budget, child, stall), want, r in zip(rows, ((7, False), (124, True)), got):
+            with self.subTest(budget=budget, child=child):
+                self.assertGreater(r["elapsedSec"], float(stall) - 0.1, r)
+                self.assertEqual((r["exit"], r["timedOut"]), want, r)
+
 
 @unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
 class DeadlineReachTests(unittest.TestCase):
@@ -1044,21 +1093,23 @@ $r = Invoke-HeavySlotStatus
                 else:
                     self.assertLess(r["killedAtSec"], 1.0, f"this host's own anchor was not used: {r}")
 
-    def test_r7_an_anchor_counts_only_for_a_child_whose_start_was_recorded(self) -> None:
-        # r6's reboot row, scaled: a launched marker whose identity read failed at launch names a childPid with no start, so any live process with that pid
-        # matches it, after a reboot too, and a tick of another boot can be in range (10 s old here, 3 s budget). With no recorded start the wait is toward the
-        # stored instant (killed at ~3 s). 6be54cde took the tick and killed it at once. A recorded start, in either field, keeps the anchor.
+    def test_r7_an_anchor_from_another_boot_is_refused(self) -> None:
+        # r6's reboot row and pass 10 A4, scaled: a tick means something only in the boot that read it, and after a reboot an old tick can be in range (10 s old
+        # here, 3 s budget) while a child still matches (a marker with no recorded start, or a launching marker whose identity recovery just filled in). A marker
+        # that names another boot, or no readable one, or an agent that cannot read its own, waits toward the stored instant (killed at ~3 s), for startMonoTicks
+        # and for launchingMonoTicks. 6be54cde took the tick and killed the child at once. This boot's own marker keeps its anchor.
         run = WallStepBehaviourTests("run_adopt").run_adopt
-        rows = [("none", "", True), ("none", "1", True), ("blank", "", True), ("utc", "", False), ("epoch", "", False)]
-        got = side_by_side(lambda start, no_start, _: run("3", "0", "1", CHILD_START=start, OLD_START="1", LAUNCHING_OLD="1", NO_START=no_start), rows)
-        for (start, no_start, refused), r in zip(rows, got):
-            with self.subTest(start=start, launching=bool(no_start)):
+        rows = [("other", "", "", True), ("other", "1", "", True), ("absent", "", "", True), ("null", "", "", True), ("text", "", "", True), ("array", "", "", True),
+                ("null", "", "none", True), ("same", "", "none", True), ("same", "", "", False), ("same", "1", "", False)]
+        got = side_by_side(lambda boot, no_start, agent, _: run("3", "0", "1", MARKER_BOOT=boot, AGENT_BOOT=agent, OLD_START="1", LAUNCHING_OLD="1", NO_START=no_start), rows)
+        for (boot, no_start, agent, refused), r in zip(rows, got):
+            with self.subTest(boot=boot, launching=bool(no_start), agent=agent):
                 self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
                 if refused:
-                    self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a tick was taken as an anchor for a child with no recorded start: {r}")
+                    self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a tick from another boot was taken as an anchor: {r}")
                     self.assertLess(r["killedAtSec"], 4.2, r)
                 else:
-                    self.assertLess(r["killedAtSec"], 1.0, f"a recorded child's anchor was not used: {r}")
+                    self.assertLess(r["killedAtSec"], 1.0, f"this boot's own anchor was not used: {r}")
 
     READBACK = VCLOCK + r"""
 $script:OwnMarkerWriteIds = [System.Collections.Generic.HashSet[string]]::new()

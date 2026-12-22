@@ -333,6 +333,14 @@ $script:AgentProcess = [System.Diagnostics.Process]::GetCurrentProcess()
 $script:AgentProcessStartUtc = $script:AgentProcess.StartTime.ToUniversalTime().ToString("o")
 $script:AgentImagePath = $script:AgentProcess.Path
 if ([string]::IsNullOrWhiteSpace($script:AgentImagePath)) { $script:AgentImagePath = $psExe }
+# BACHELOR-LEASE-MONOTONIC-CLOCK-1 r7: which boot this agent runs in: the counter Windows raises once per boot, before any service starts. No clock is in it.
+# $null when it cannot be read; a marker's tick anchor is then never used (Invoke-AdoptStartedJob).
+$script:AgentBootId = $null
+try {
+    $bootCounter = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management\PrefetchParameters' -Name BootId -ErrorAction Stop).BootId
+    if ($bootCounter -is [int] -and $bootCounter -gt 0) { $script:AgentBootId = [long]$bootCounter }
+}
+catch { }
 # r2d (MLV-AGENT-MARKER-CRASH-SAFE-1) recovery state. OwnMarkerWriteIds: every writeId THIS agent stamped (a final
 # marker carrying one is this agent's own). OwnPendingMarkerTmp: marker path -> this agent's newest unpromoted tmp.
 # RecoveryQuarantine: jobId -> why its recovery is unresolved (the inbox loop never admits or launches it).
@@ -636,7 +644,8 @@ function Test-ProcessIdentityMatch {
         [Parameter(Mandatory = $true)][int]$ProcessId,
         [string]$ExpectedStartUtc,
         $ExpectedStartEpochMs,
-        [string]$ExpectedImagePath
+        [string]$ExpectedImagePath,
+        [int]$StartToleranceSeconds = 2
     )
 
     $identity = Get-ProcessIdentity -ProcessId $ProcessId
@@ -646,7 +655,7 @@ function Test-ProcessIdentityMatch {
 
     $startMatches = $true
     if ($null -ne $ExpectedStartEpochMs) {
-        $startMatches = Test-EpochMillisClose -ActualEpochMs $identity.startEpochMs -ExpectedEpochMs $ExpectedStartEpochMs
+        $startMatches = Test-EpochMillisClose -ActualEpochMs $identity.startEpochMs -ExpectedEpochMs $ExpectedStartEpochMs -ToleranceSeconds $StartToleranceSeconds
     }
     elseif (-not [string]::IsNullOrWhiteSpace($ExpectedStartUtc)) {
         # Fallback for legacy markers created before childStartEpochMs existed.
@@ -711,7 +720,8 @@ function Stop-ProcessTree {
     foreach ($expected in $identities) {
         if (-not $expected.exists) { continue }
         try {
-            $match = Test-ProcessIdentityMatch -ProcessId ([int]$expected.processId) -ExpectedStartUtc $expected.startUtc -ExpectedStartEpochMs $expected.startEpochMs -ExpectedImagePath $expected.imagePath
+            # r7 (adversary pass 10 A3): these identities were read by this same reader moments ago, so only an EQUAL start is the same process.
+            $match = Test-ProcessIdentityMatch -ProcessId ([int]$expected.processId) -ExpectedStartUtc $expected.startUtc -ExpectedStartEpochMs $expected.startEpochMs -ExpectedImagePath $expected.imagePath -StartToleranceSeconds 0
             if (-not $match.matches) {
                 Add-AgentLogLine "skipped changed process identity pid=$($expected.processId) reason=$($match.reason)"
                 continue
@@ -732,7 +742,9 @@ function Stop-VerifiedProcessIdentities {
     $killed = [System.Collections.Generic.List[int]]::new()
     foreach ($expected in $Identities) {
         if ($null -eq $expected -or -not $expected.exists) { continue }
-        $match = Test-ProcessIdentityMatch -ProcessId ([int]$expected.processId) -ExpectedStartUtc $expected.startUtc -ExpectedStartEpochMs $expected.startEpochMs -ExpectedImagePath $expected.imagePath
+        # r7 (adversary pass 10 A3): read by this same reader earlier in this job, so only an EQUAL start is the same process (the 2 s tolerance let a process
+        # that took the pid within 2 s of its last occupant's start be stopped in its place).
+        $match = Test-ProcessIdentityMatch -ProcessId ([int]$expected.processId) -ExpectedStartUtc $expected.startUtc -ExpectedStartEpochMs $expected.startEpochMs -ExpectedImagePath $expected.imagePath -StartToleranceSeconds 0
         if (-not $match.matches) { continue }
         try {
             Stop-Process -Id ([int]$expected.processId) -Force -ErrorAction Stop
@@ -774,7 +786,10 @@ function Start-WindowlessRedirectedProcess {
         [Parameter(Mandatory = $true)][string]$ErrFile,
         [string]$WorkingDirectory = $Root,
         # r1c: per-child environment overrides; a $null value removes the variable from the child's environment.
-        [hashtable]$Environment = @{}
+        [hashtable]$Environment = @{},
+        # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r7 (adversary pass 10 A1): the record's ExitStamp (New-RenewExitStamp) is attached as soon as the process exists,
+        # before the pipe setup, so an exit during a slow setup is stamped as it happens, not when this helper returns.
+        [switch]$StampExit
     )
 
     $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
@@ -801,8 +816,11 @@ function Start-WindowlessRedirectedProcess {
         $process.StartInfo = $startInfo
         if (-not $process.Start()) { throw "Process.Start returned false for $FilePath" }
         $started = $true
+        $exitStamp = $null
+        if ($StampExit) { $exitStamp = New-RenewExitStamp -Process $process }
         return [pscustomobject]@{
             Process = $process
+            ExitStamp = $exitStamp
             OutStream = $outStream
             ErrStream = $errStream
             OutCopy = $process.StandardOutput.BaseStream.CopyToAsync($outStream)
@@ -1314,11 +1332,9 @@ function Write-StartedMarkerVerified {
             if ($w.tmp) { Set-OwnPendingMarkerTmp -Path $Path -Tmp $w.tmp }
         }
         # r7 (adversary pass 9 A2): no readback starts at or after the deadline either: $false, CANNOT TELL (a rename that landed is simply not proven here).
-        # What is bounded is when a step STARTS: one synchronous step already in progress (the tmp write, a rename, a readback) runs to its own end.
-        if ($capped -and (& ${function:Get-AgentMonotonicTicks}) -ge [long]$DeadlineTicks) {
-            Add-AgentLogLine "started marker write not verified path=$Path phase=$($Marker.phase): the job's budget was spent during attempt $($i + 1); no readback lastError=[$lastError]"
-            return $false
-        }
+        # What is bounded is when an attempt, a rename, a readback or a retry sleep STARTS: one already in progress runs to its own end, and the caller's log
+        # line follows (the caller logs a first write that did not verify, so nothing is logged here).
+        if ($capped -and (& ${function:Get-AgentMonotonicTicks}) -ge [long]$DeadlineTicks) { return $false }
         $back = Read-JsonFile -Path $Path
         if ($null -ne $back -and $back.writeId -eq $writeId) { Clear-OwnPendingMarkerTmp -Path $Path; return $true }
         if ($capped) {
@@ -1422,6 +1438,7 @@ function New-LaunchingMarker {
         # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r3 (pass 3 A4, A5): the adopt path's monotonic anchor (frequency first; read before the launch).
         monoFrequency          = [long](& ${function:Get-AgentMonotonicFrequency})
         launchingMonoTicks     = [long](& ${function:Get-AgentMonotonicTicks})
+        bootId                 = $script:AgentBootId   # r7: the boot both ticks (this one and the launched write's startMonoTicks) belong to
         launchImagePath        = $psExe
         launchScriptPath       = $Job.FullName
         startedUtc             = $StartedUtc
@@ -1677,8 +1694,8 @@ function Invoke-AdoptStartedJob {
         # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r3 (adversary pass 3 A4, A5): the adopted child's budget is counted on the monotonic clock from the
         # MARKER's own tick anchor, written by the agent that launched it: startMonoTicks (the job's start tick, read immediately before the launch)
         # or, for a launching marker that never got its launched write, launchingMonoTicks (read before the launch, so the bound can only be early).
-        # A Stopwatch tick is the machine's QPC, one clock for every process of a boot, and a child that still matches its recorded identity proves
-        # the boot is the same one. So no wall reading enters this bound at all: a forward step or a transient forward reading never kills the
+        # A Stopwatch tick is the machine's QPC, one clock for every process of a boot, and the marker's bootId (r7, below) proves the boot is the
+        # same one. So no wall reading enters this bound at all: a forward step or a transient forward reading never kills the
         # child early (A4), and a backward step, a DST fall-back or a persistent correction never gives it more than its whole budget counted from
         # its own start (A5; r2 clamped a one-sample remainder to a whole budget counted from the RECOVERY, so a child 50 s into 60 s got 60 more).
         # An anchor is used only when its frequency is this boot's and it is not in the future. A marker without one (written by an agent that
@@ -1703,14 +1720,16 @@ function Invoke-AdoptStartedJob {
         # name is present and is not this host's, no tick of the marker is an anchor and the wait is the base's toward the stored instant.
         $adoptHost = $Marker.PSObject.Properties['host']
         $adoptHostIsThis = ($null -eq $adoptHost -or ($adoptHost.Value -is [string] -and [string]::Equals($adoptHost.Value, [string]$env:COMPUTERNAME, [StringComparison]::OrdinalIgnoreCase)))
-        # r7: and only on the BOOT that read it. What proves the boot is the child matching its recorded START; a launched marker whose identity read failed at
-        # launch recorded none, so any live process with that pid matches it, after a reboot too (Test-ProcessIdentityMatch). It has no anchor.
-        $adoptStartRecorded = ($null -ne $Marker.childStartEpochMs -or -not [string]::IsNullOrWhiteSpace([string]$Marker.childStartUtc))
+        # r7 (r6's reboot row, pass 10 A4): and only in the BOOT that read it. The child's identity does not prove the boot (a marker may hold none, or one that
+        # recovery itself just filled in), so the marker names its boot (bootId, a whole number) and it must be this agent's own. Unreadable on either
+        # side, or absent (a marker from before r7), is no anchor.
+        $adoptBoot = $Marker.PSObject.Properties['bootId']
+        $adoptBootIsThis = ($null -ne $adoptBoot -and $null -ne $script:AgentBootId -and ($adoptBoot.Value -is [long] -or $adoptBoot.Value -is [int]) -and [long]$adoptBoot.Value -eq [long]$script:AgentBootId)
         foreach ($anchorName in @('startMonoTicks', 'launchingMonoTicks')) {
             $anchorProp = $Marker.PSObject.Properties[$anchorName]
             if ($null -eq $anchorProp) { continue }
             $anchorValue = $anchorProp.Value
-            if ($adoptHostIsThis -and $adoptStartRecorded -and ($anchorValue -is [long] -or $anchorValue -is [int]) -and ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int]) -and
+            if ($adoptHostIsThis -and $adoptBootIsThis -and ($anchorValue -is [long] -or $anchorValue -is [int]) -and ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int]) -and
                 [long]$adoptFreqValue -eq $adoptFreq -and [long]$anchorValue -gt 0 -and [long]$anchorValue -le $adoptNowTicks) { $adoptAnchorTicks = [long]$anchorValue }
             break
         }
@@ -5061,9 +5080,11 @@ function Invoke-QueuedJob {
         try {
             $launch = Start-WindowlessRedirectedProcess -FilePath $psExe `
                 -ArgumentList @("-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", $Job.FullName) `
-                -OutFile $outFile -ErrFile $errFile -WorkingDirectory $Root
-            # r6 (key3 r5 B1): the root's exit is stamped on the monotonic clock as it happens (New-RenewExitStamp), attached before anything slow runs.
-            $jobExitStamp = New-RenewExitStamp -Process $launch.Process
+                -OutFile $outFile -ErrFile $errFile -WorkingDirectory $Root -StampExit
+            # r6 (key3 r5 B1): the root's exit is stamped on the monotonic clock as it happens (New-RenewExitStamp). r7 (pass 10 A1): attached inside the
+            # launch helper, right after the process exists; a launch record without one gets it here.
+            $jobExitStamp = $launch.ExitStamp
+            if ($null -eq $jobExitStamp) { $jobExitStamp = New-RenewExitStamp -Process $launch.Process }
         }
         finally {
             # AGENT-LEASE-PENDING-HEAT-TRACE-1 r3 (Dot B2): the lease's coverage of the job timeout, re-read from its until= as the child is created.
