@@ -1139,7 +1139,10 @@ $manifest = @{ deploy = $deploy }
         # Verify HadErrors is not tripped by best-effort Remove-Item and worker catches startup errors.
         self.assertIn("if (-not $compileOut.Count)", lock_src)
         self.assertNotIn("if ($compilePs.HadErrors -or -not $compileOut.Count)", lock_src)
-        self.assertIn("catch {\n                    return [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = -1; err = $_.Exception.Message; asmBytes = $null }", lock_src)
+        self.assertIn("$ResultSlot.value = $res", lock_src)
+        self.assertIn("$ResultSlot.done = $true", lock_src)
+        self.assertIn("if ($compileResult.done)", lock_src)
+        self.assertIn("catch {\n                    $res = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = -1; err = $_.Exception.Message; asmBytes = $null }", lock_src)
         with tempfile.TemporaryDirectory() as tmp:
             # 1. Invalid PwshExe must fail fast, not spin until 600 s deadline.
             bad_exe_src = lock_src.replace("$pwshExe = (Get-Process -Id $PID).Path", "$pwshExe = 'Z:\\nonexistent\\pwsh-missing.exe'", 1)
@@ -1159,7 +1162,9 @@ $manifest = @{ deploy = $deploy }
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("THREW: the package lock helper", proc.stdout, proc.stdout + proc.stderr)
             self.assertLess(time.monotonic() - t0, 15.0)
-            # 2. Held-mutex boundary sweep (199/200/201 ms budgets while mutex is held ~400 ms past compile).
+            # 2. Held-mutex boundary sweep (199/200/201 ms budgets while mutex is held) +
+            #    before-expiry release case (released at ~100 ms inside 1500 ms budget) +
+            #    slow-cleanup non-blocking publish check.
             sweep_script = Path(tmp) / "mutex_sweep.ps1"
             sweep_script.write_text(
                 "$ErrorActionPreference = 'Stop'\n"
@@ -1190,6 +1195,20 @@ $manifest = @{ deploy = $deploy }
                 "    \"BUDGET=$b HELD=$($r.held) MS=$($sw.ElapsedMilliseconds)\"\n"
                 "  }\n"
                 "} finally { $release.Set(); try { [void]$holder.EndInvoke($har) } catch {}; $holder.Dispose(); $ready.Dispose(); $release.Dispose() }\n"
+                "# Before-expiry release case: holder holds ~100 ms inside a 1500 ms budget.\n"
+                "$ready2 = [System.Threading.ManualResetEventSlim]::new($false)\n"
+                "$holder2 = [powershell]::Create()\n"
+                "$null = $holder2.AddScript({ param($Name, $Rdy) $mm = [System.Threading.Mutex]::new($true, $Name); try { $Rdy.Set(); Start-Sleep -Milliseconds 100 } finally { try { $mm.ReleaseMutex() } catch {}; $mm.Dispose() } }).AddArgument($mName).AddArgument($ready2)\n"
+                "$har2 = $holder2.BeginInvoke()\n"
+                "if (-not $ready2.Wait(5000)) { throw 'holder2 did not take mutex' }\n"
+                "$fnMid = $shortFn.Replace('$budgetMs = 600000', '$budgetMs = 1500')\n"
+                ". ([scriptblock]::Create($fnMid))\n"
+                "$swMid = [System.Diagnostics.Stopwatch]::StartNew()\n"
+                "$mid = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "$swMid.Stop()\n"
+                "\"MID HELD=$($mid.held) MS=$($swMid.ElapsedMilliseconds) MUTEX=$([bool]$mid.mutex) STREAM=$([bool]$mid.stream)\"\n"
+                "if ($mid.held) { Exit-BuildPackageLock -LockState $mid }\n"
+                "try { [void]$holder2.EndInvoke($har2) } catch {}; $holder2.Dispose(); $ready2.Dispose()\n"
                 ". ([scriptblock]::Create($shortFn))\n"
                 "$after = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
                 "\"AFTER HELD=$($after.held) MUTEX=$([bool]$after.mutex) STREAM=$([bool]$after.stream) TARGET=$($after.target)\"\n"
@@ -1203,5 +1222,13 @@ $manifest = @{ deploy = $deploy }
             )
             self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
             for b in (199, 200, 201):
-                self.assertIn(f"BUDGET={b} HELD=False", proc2.stdout, proc2.stdout + proc2.stderr)
+                m = re.search(rf"BUDGET={b} HELD=False MS=(\d+)", proc2.stdout)
+                self.assertIsNotNone(m, proc2.stdout + proc2.stderr)
+                ms = int(m.group(1))
+                # Must actually wait into the mutex budget and return promptly without huge overrun.
+                self.assertGreaterEqual(ms, b - 40, f"BUDGET={b} returned too early ({ms}ms): {proc2.stdout}")
+                self.assertLessEqual(ms, b + 500, f"BUDGET={b} overran budget ({ms}ms): {proc2.stdout}")
+            m_mid = re.search(r"MID HELD=True MS=(\d+) MUTEX=True STREAM=True", proc2.stdout)
+            self.assertIsNotNone(m_mid, proc2.stdout + proc2.stderr)
+            self.assertLessEqual(int(m_mid.group(1)), 1500, proc2.stdout)
             self.assertIn("AFTER HELD=True", proc2.stdout, proc2.stdout + proc2.stderr)
