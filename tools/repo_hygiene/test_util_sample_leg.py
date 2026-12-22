@@ -105,6 +105,7 @@ class UtilSampleGeneratorTests(unittest.TestCase):
             root = cls.tmp / name
             for part in ("profiling", "gates"):
                 shutil.copytree(ROOT / "tools" / part, root / "tools" / part, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", root / "tools" / "Resolve-RepoPython.ps1")  # how the generator picks its Python
             out = root / GENERATOR.relative_to(ROOT)
             out.write_bytes(text.encode("utf-8"))
             return out
