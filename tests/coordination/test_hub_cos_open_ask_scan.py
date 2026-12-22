@@ -7,6 +7,7 @@ copy unless HUB_COS_SCAN_SCRIPT names another one (the RED run points it at the 
 """
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -307,6 +308,58 @@ HAS_ASK_TEXT_PATTERNS = [
 ]
 
 
+def spell_word(rng, word):
+    """One word as markdown that renders exactly as `word`: any character may be a numeric entity, and one inner run may be emphasised."""
+    toks = [c if rng.random() < 0.6 else rng.choice((f'&#{ord(c)};', f'&#x{ord(c):x};')) for c in word]
+    plain = [i for i, t in enumerate(toks) if len(t) == 1 and t.isalnum()]   # emphasis marks only next to letters: always a valid opener / closer
+    if plain and rng.random() < 0.5:
+        a, b = sorted((rng.choice(plain), rng.choice(plain)))
+        mark = rng.choice(('*', '**'))
+        toks[a] = mark + toks[a]
+        toks[b] = toks[b] + mark
+    return ''.join(toks)
+
+
+def spell_heading(rng, phrase):
+    """`phrase` as heading markdown; a run of words may be an inline link, or a reference link whose definition ends the document."""
+    words = [spell_word(rng, w) for w in phrase.split(' ')]
+    if rng.random() < 0.6:
+        a, b = sorted((rng.randrange(len(words)), rng.randrange(len(words))))
+        words[a] = '[' + words[a]
+        words[b] += rng.choice(('][g]', '](https://example.invalid/2026-01-01T00:00Z)'))
+    return ' '.join(words)
+
+
+GROK_ASK_PHRASES = ('Grok CoS ask', 'Grok CoS asks', 'grok cos ask')
+OTHER_PHRASES = ('Grok CoS asked', 'Grok CoS ask-response', 'Grok CoSask', 'The Grok CoS ask', 'Notes', 'Review')
+
+
+def generated_document(rng):
+    """(markdown, explicit_only, is_ask, [stamps of the asking sections]): the expectation comes from how the text was built, never from a parser."""
+    explicit = rng.random() < 0.5
+    eol = rng.choice(('\n', '\r\n'))
+    sections, lines = [], []
+    for n in range(rng.randint(1, 5)):
+        level, is_grok = rng.randint(1, 4), rng.random() < 0.4
+        phrase = rng.choice(GROK_ASK_PHRASES if is_grok else OTHER_PHRASES)
+        stamp = f'2026-12-{n + 10}T{rng.randint(10, 23)}:{rng.randint(10, 59)}' if rng.random() < 0.6 else ''
+        body, text_ask = rng.choice((
+            (['Reply with a plan.'], False),
+            (['```', '## Grok CoS ask (2026-12-30T10:00Z)', 'x', '```'], False),
+            (['> ## Grok CoS ask (2026-12-30T10:00Z)'], False),
+            (['ACK required for G1.'], True),
+            (['Answer ACK or DISTINGUISH.'], not explicit)))
+        lines += [' ' * rng.randint(0, 3) + '#' * level + ' ' + spell_heading(rng, phrase) + (f' ({stamp}Z)' if stamp else ''), ''] + body + ['']
+        sections.append((level, stamp, (is_grok and level in (2, 3)) or text_ask))
+    lines += ['[g]: https://example.invalid', '']
+    stamps = []
+    for i, (level, stamp, _) in enumerate(sections):
+        end = next((k for k in range(i + 1, len(sections)) if sections[k][0] <= level), len(sections))
+        if stamp and any(s[2] for s in sections[i:end]):
+            stamps.append(f'{stamp}:00Z')
+    return eol.join(lines), explicit, any(s[2] for s in sections), stamps
+
+
 class TestGrokAskHeader(ScanCase):
     """COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: `## Grok CoS ask` / `### Grok CoS ask` headings are asks (bus f493e27d), with R17.1 fixtures.
 
@@ -452,6 +505,86 @@ class TestGrokAskHeader(ScanCase):
                            text=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT, cwd=str(self.tmp))
         got = [ln for ln in r.stdout.splitlines() if ln.startswith('RESULT ')]
         self.assertEqual(got, ['RESULT True', 'RESULT False', 'RESULT False', 'RESULT True'], r.stdout + r.stderr)
+
+    # r2: adversary A1, A2 on 414aa1cd (adversary-414aa1cd.json) and their class: a heading means what the ONE parse of the whole document renders
+    def test_k28_a1_entity_spelled_grok_is_an_ask(self):
+        self.assert_one(9128, r'^UNANSWERED pr=9128 .* ask_utc=2026-12-18T16:00:00Z .* ask_src=comment$')
+
+    def test_k29_a1_emphasis_inside_grok_is_an_ask(self):
+        self.assert_one(9129, r'^UNANSWERED pr=9129 .* ask_utc=2026-12-18T16:00:00Z .* ask_src=comment$')
+
+    def test_k30_a1_entity_spelling_is_explicit_on_a_merged_pr(self):
+        self.assert_one(9130, r'^UNANSWERED pr=9130 .* state=MERGED ask_src=header$')
+
+    def test_k31_a2_reference_link_heading_keeps_its_stamp(self):
+        # the finding's own input; 414aa1cd passes it by luck (the unresolved "[" vanished from the slice's text), k32 / k34 are the RED rows
+        self.assert_one(9131, r'^UNANSWERED pr=9131 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
+    def test_k32_a2_one_reference_link_word_keeps_the_stamp(self):
+        self.assert_one(9132, r'^UNANSWERED pr=9132 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
+    def test_k33_a2_reference_link_compound_word_never_redates(self):
+        self.assert_one(9133, r'^ANSWERED pr=9133 by=913301 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k34_a2_reference_link_sub_heading_asks_for_its_section(self):
+        self.assert_one(9134, r'^UNANSWERED pr=9134 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
+    def test_k35_bracket_that_opens_no_link_keeps_the_stamp_readable(self):
+        self.assert_one(9135, r'^UNANSWERED pr=9135 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
+    def read_documents(self, docs):
+        """[(is_ask, [stamps])] of HasAskText / Get-StampedAskTimes for each (markdown, explicit_only), with the functions loaded from the scanner's AST."""
+        cases = self.tmp / 'documents.json'
+        cases.write_text(json.dumps([{'text': t, 'explicit': bool(e)} for t, e in docs]), encoding='utf-8')
+        loader = self.tmp / 'read-documents.ps1'
+        loader.write_text(
+            'param([string]$ScanPath, [string]$CasesPath)\n'
+            'Set-StrictMode -Version Latest\n'
+            '$ErrorActionPreference = "Stop"\n'
+            '$inv = [Globalization.CultureInfo]::InvariantCulture\n'
+            '$tok = $null; $perr = $null\n'
+            '$ast = [Management.Automation.Language.Parser]::ParseFile($ScanPath, [ref]$tok, [ref]$perr)\n'
+            'foreach ($name in "ToUtc", "HasAskText", "Get-StampedAskTimes") {\n'
+            '    $fn = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)\n'
+            '    . ([scriptblock]::Create($fn.Extent.Text))\n'
+            '}\n'
+            'foreach ($c in (ConvertFrom-Json ([IO.File]::ReadAllText($CasesPath)) -DateKind String)) {\n'
+            '    $s = Get-StampedAskTimes $c.text $c.explicit\n'
+            '    "RESULT " + (HasAskText $c.text -ExplicitOnly:$c.explicit) + "|" + (@($s | ForEach-Object { $_.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ssZ", $inv) }) -join ",")\n'
+            '}\n', encoding='utf-8')
+        r = subprocess.run([*PWSH, '-File', str(loader), '-ScanPath', str(self.script), '-CasesPath', str(cases)],
+                           text=True, capture_output=True, timeout=SUBPROCESS_TIMEOUT, cwd=str(self.tmp))
+        got = [ln[len('RESULT '):].split('|') for ln in r.stdout.splitlines() if ln.startswith('RESULT ')]
+        self.assertEqual(len(got), len(docs), r.stdout[-1000:] + r.stderr[-2000:])
+        return [(a == 'True', [x for x in s.split(',') if x]) for a, s in got]
+
+    def test_k36_reading_edges(self):
+        stamp = '2026-12-19T10:00:00Z'
+        deep = '>' * 400 + ' x\n\n'   # Markdig refuses this depth, so the raw-line rule reads the document
+        rows = [
+            ('a section keeps its own line ends', '## Review (2026-12-19T10:00Z)\n\nACK\rrequired\n', True, [stamp]),
+            ('a <br> is a space', '## Grok<br>CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('markup beside a stamp leaves no space', '## Review<b>2026-12-19T10:00Z</b>\n\nACK required.\n', True, [stamp]),
+            ('parser refusal, entity', deep + '## Gr&#111;k CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('parser refusal, emphasis and link', deep + '## [**Gr**ok][g] CoS ask (2026-12-19T10:00Z)\n\n[g]: https://example.invalid\n', True, [stamp]),
+            ('parser refusal, other heading', deep + '## Notes (2026-12-19T10:00Z)\n', False, []),
+        ]
+        got = self.read_documents([(t, False) for _, t, _, _ in rows])
+        for (label, text, is_ask, stamps), g in zip(rows, got):
+            with self.subTest(label):
+                self.assertEqual(g, (is_ask, stamps), text[-120:])
+
+    def test_k37_generated_documents_match_how_they_were_built(self):
+        # property test: spellings (entities, emphasis, inline and reference links), levels, indents, nesting, decoys in code and quotes, line ends
+        rng = random.Random(20261222)
+        docs = [generated_document(rng) for _ in range(600)]
+        got = self.read_documents([(d[0], d[1]) for d in docs])
+        bad = [(d, g) for d, g in zip(docs, got) if g != (d[2], d[3])]
+        self.assertEqual(len(bad), 0, f'{len(bad)} of {len(docs)} documents misread; first: {bad[:1]}')
+        # the sample holds both answers for both functions
+        self.assertGreater(sum(1 for d in docs if d[2]), 100)
+        self.assertGreater(sum(1 for d in docs if not d[2]), 100)
+        self.assertGreater(sum(1 for d in docs if d[3]), 100)
 
     def test_k11_rows_equal_the_expected_classifications(self):
         # the R17.1 fixture's expected classifications, every row in order, and the scan exit: 10 (at least one UNANSWERED), the existing code
