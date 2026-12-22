@@ -38,6 +38,7 @@
 #include "ExportReceiptClone.h"
 #include <QHash>
 #include <QSet>
+#include "LogLineField.h"                           // log_line_field::RunSizes member below
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
 #include "ViewerCursorSurfaces.h"                   // PLAYER-CURSOR-AUTOHIDE-1 viewer_idle members below
@@ -1556,6 +1557,10 @@ private:
         int dynamic = -1;
     };
     PlaybackSmokeLookAssistState m_playbackSmokeLookAssistAtBegin;
+    // A clip dropped on the window is loaded before Play stops for it: the played clip's frame rate is taken at Play, and its last
+    // presented sizes are kept when an open clears them.
+    double m_playbackSmokeNativeFpsAtBegin = 0.0;
+    log_line_field::RunSizes m_playbackSmokeSizesKeptAtClipOpen;
     int m_playbackSmokeViewportWidthAtBegin = 0;
     int m_playbackSmokeViewportHeightAtBegin = 0;
     // Mid-session fullscreen-loss latch (CUDA-PLAYBACK-FULLSCREEN-UI-2): the end-of-loop
@@ -2460,6 +2465,7 @@ private:
     void leavePlaybackSmokeFullscreen( void );
     QSize playbackSmokeViewportSize( void ) const;
     PlaybackSmokeLookAssistState playbackSmokeLookAssistState( void ) const;
+    log_line_field::RunSizes playbackSmokeRunSizes( void ) const;
     // UM-DISPLAY-SELECT-AND-LOG-1 (--gui-smoke-playback only): a GUI smoke leg must never
     // silently benchmark whatever screen the window's persisted geometry happened to leave
     // it on -- log every attached QScreen, choose the one with the most physical pixels

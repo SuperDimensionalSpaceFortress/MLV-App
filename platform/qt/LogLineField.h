@@ -188,6 +188,20 @@ inline QSize presentedRenderSize( int renderedWidth, int renderedHeight, bool pr
     return QSize( renderedWidth, renderedHeight );
 }
 
+// The sizes of one session's last presented frame. Opening another clip during Play clears the stored facts before Play stops for it,
+// so the opener keeps them first: `kept` wins over `current`, however often a clip is opened. With no frame presented the stored
+// facts are an earlier session's, so both sizes stay empty.
+struct RunSizes
+{
+    QSize render;
+    QSize source;
+};
+inline RunSizes sessionRunSizes( qint64 presentedFrames, const RunSizes &kept, const RunSizes &current )
+{
+    if( presentedFrames <= 0 ) return RunSizes();
+    return kept.source.isEmpty() ? current : kept;
+}
+
 // What one playback session measured. A Look Assist value is 1, 0, or -1 when it could not be read ("na", never 0).
 struct RunIdentity
 {
@@ -230,8 +244,8 @@ inline QString identityFieldValue( const QString &raw, const char *whenEmpty )
     return value;
 }
 
-// The one record that names what a playback session measured, printed at Stop beside the summary lines (`session=` joins them). Joined
-// from finished `key=value` items, so no value is ever scanned as an arg marker.
+// The one record that names what a playback session measured, printed at Stop beside the summary lines. `session=` joins it to them
+// within one app run, as it joins gpu_summary; it restarts at 1 in the next run. The line is built from finished `key=value` items, so no value is ever scanned as an arg marker.
 inline QString runIdentityLine( const RunIdentity &identity )
 {
     const auto flag = []( int value )

@@ -76,29 +76,68 @@ TEST(PlaybackRunIdentityWiring, TheRecordIsUnconditional)
 {
     // LIGHT and HEAVY runs and every finish reason: the block tests no telemetry flag and no reason, and the call stands at the
     // block's own level (eight spaces), under no if.
+    const auto unconditional = [](const QString & block) {
+        // one comment line, then the block's own brace at the function's level: nothing stands between them, so no if (or else) owns it
+        const int firstLineEnd = block.indexOf(QLatin1Char('\n'));
+        return firstLineEnd > 0
+            && block.mid(firstLineEnd).startsWith(QStringLiteral("\n    {\n        log_line_field::RunIdentity identity;\n"))
+            && !block.contains(QStringLiteral("FrameTelemetry")) && !block.contains(QStringLiteral("reason"))
+            && !block.contains(QStringLiteral("return"))
+            && block.contains(QStringLiteral(";\n        qInfo().noquote() << log_line_field::runIdentityLine( identity );\n    }\n"));
+    };
     const QString block = recordBlock(mainWindowSource());
     ASSERT_FALSE(block.isEmpty());
-    ASSERT_FALSE(block.contains(QStringLiteral("FrameTelemetry")));
-    ASSERT_FALSE(block.contains(QStringLiteral("reason")));
-    ASSERT_FALSE(block.contains(QStringLiteral("return")));
-    ASSERT_TRUE(block.contains(QStringLiteral(";\n        qInfo().noquote() << log_line_field::runIdentityLine( identity );\n    }\n")));
+    ASSERT_TRUE(unconditional(block));
+    // the check can fail: a condition put between the comment and the brace, on its own line or on the brace's, is seen
+    for (const char * condition : { "\n    if( false )\n    {\n", "\n    if( false ) {\n" })
+    {
+        QString gated = block;
+        gated.replace(gated.indexOf(QStringLiteral("\n    {\n")), 7, QString::fromLatin1(condition));
+        ASSERT_FALSE(unconditional(gated));
+    }
 }
 
-TEST(PlaybackRunIdentityWiring, TheSizesAreReadOnlyWhenThisSessionPresentedAFrame)
+TEST(PlaybackRunIdentityWiring, TheFrameRateIsThePlayedClips)
 {
-    const QString block = recordBlock(mainWindowSource());
-    const int gate = block.indexOf(QStringLiteral("        if( m_playbackSmokePresentedFrames > 0 )\n        {\n"));
-    ASSERT_TRUE(gate >= 0);
-    const int gateEnd = block.indexOf(QStringLiteral("\n        }\n"), gate);
-    ASSERT_TRUE(gateEnd > gate);
-    const QString gated = block.mid(gate, gateEnd - gate);
-    for (const char * fact : { "identity.renderSizeLast =", "identity.sourceSize =", "render_thread_rendered_width", "render_thread_rendered_height",
-                               "render_thread_source_width", "render_thread_source_height", "playback_prep_cpu_route_active", "playback_prep_reduced_factor" })
-    {
-        ASSERT_TRUE(gated.contains(QString::fromLatin1(fact)));
-        ASSERT_TRUE(block.count(QString::fromLatin1(fact)) == gated.count(QString::fromLatin1(fact)));
-    }
-    ASSERT_TRUE(gated.contains(QStringLiteral("log_line_field::presentedRenderSize(")));
+    // Play a 24 fps clip and drop a 60 fps one: the new clip is loaded before Play stops, so the frame rate is taken when Play starts.
+    const QString source = mainWindowSource();
+    const QString begin = beginBody(source);
+    const QString set = QStringLiteral("    m_playbackSmokeNativeFpsAtBegin = m_pMlvObject ? static_cast<double>( getMlvFramerate( m_pMlvObject ) ) : 0.0;\n");
+    ASSERT_EQ(1, static_cast<int>(begin.count(set)));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackSmokeNativeFpsAtBegin = "))));
+    ASSERT_TRUE(begin.indexOf(QStringLiteral("finishPlaybackSmokeTelemetry( \"play-restart\" );")) < begin.indexOf(set));
+    const QString block = recordBlock(source);
+    ASSERT_TRUE(block.contains(QStringLiteral("        identity.nativeFps = m_playbackSmokeNativeFpsAtBegin;")));
+    ASSERT_FALSE(block.contains(QStringLiteral("smokeClipFps")));
+    ASSERT_FALSE(block.contains(QStringLiteral("m_pMlvObject")));
+}
+
+TEST(PlaybackRunIdentityWiring, TheSizesAreKeptWhenAClipOpenClearsThem)
+{
+    // A clip dropped during Play is opened (Fast Open off) before Play stops, and the open clears the stored facts the sizes come from.
+    // log_line_field::sessionRunSizes decides (tested by behaviour); here: every clear in a session keeps the sizes first.
+    const QString source = mainWindowSource();
+    const QString clear = QStringLiteral("    m_lastPresentedStageTimingTelemetry = QJsonObject();\n");
+    const QString keep = QStringLiteral("    if( m_playbackSmokeActive ) m_playbackSmokeSizesKeptAtClipOpen = playbackSmokeRunSizes();\n");
+    ASSERT_EQ(1, static_cast<int>(source.count(keep + clear)));
+    ASSERT_EQ(1, static_cast<int>(source.count(clear.trimmed())));
+    ASSERT_FALSE(source.contains(QStringLiteral("m_lastPresentedStageTimingTelemetry = {}")));
+    ASSERT_EQ(1, static_cast<int>(beginBody(source).count(QStringLiteral("    m_playbackSmokeSizesKeptAtClipOpen = log_line_field::RunSizes();\n"))));
+
+    const QString reader = slice(source, QStringLiteral("log_line_field::RunSizes MainWindow::playbackSmokeRunSizes( void ) const\n"), QStringLiteral("\n}\n"));
+    ASSERT_FALSE(reader.isEmpty());
+    for (const char * fact : { "render_thread_rendered_width", "render_thread_rendered_height", "playback_prep_cpu_route_active",
+                               "playback_prep_reduced_factor", "render_thread_source_width", "render_thread_source_height" })
+        ASSERT_EQ(1, static_cast<int>(reader.count(QString::fromLatin1(fact))));
+    ASSERT_TRUE(reader.contains(QStringLiteral("current.render = log_line_field::presentedRenderSize(")));
+    ASSERT_TRUE(reader.contains(QStringLiteral(
+        "return log_line_field::sessionRunSizes( m_playbackSmokePresentedFrames, m_playbackSmokeSizesKeptAtClipOpen, current );")));
+
+    const QString block = recordBlock(source);
+    ASSERT_TRUE(block.contains(QStringLiteral("        const log_line_field::RunSizes sizes = playbackSmokeRunSizes();\n"
+                                              "        identity.renderSizeLast = sizes.render;\n"
+                                              "        identity.sourceSize = sizes.source;\n")));
+    ASSERT_FALSE(block.contains(QStringLiteral("m_lastPresentedStageTimingTelemetry")));
 }
 
 TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
@@ -112,7 +151,7 @@ TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
              "            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuStatusReconReadbackFrames,\n"
              "            m_playbackSmokeGpuStatusTextureReadbackFrames, m_playbackSmokeGpuStatusTextureNoReadbackFrames,\n"
              "            playback_backend::openGlComputeRequested() );",
-             "identity.nativeFps = smokeClipFps;",
+             "identity.nativeFps = m_playbackSmokeNativeFpsAtBegin;",
              "identity.lookAssistStart = m_playbackSmokeLookAssistAtBegin.on;",
              "identity.viewSize = playbackSmokeViewportSize();",
              "identity.fullscreen = isFullScreen();" })
@@ -159,7 +198,10 @@ TEST(PlaybackRunIdentityWiring, TheLookAssistReaderIsGuarded)
     ASSERT_TRUE(firstRead > refuse);
     const QString guard = body.left(refuse);
     for (const char * condition : { "!m_fileLoaded", "m_slidersDetachedFromReceipt", "SESSION_CLIP_COUNT <= 0", "SESSION_ACTIVE_CLIP_ROW < 0",
-                                    "SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT", "!ACTIVE_RECEIPT" })
+                                    "SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT", "!ACTIVE_RECEIPT",
+                                    // an import makes the new row active, pumps events and only then opens it: Space in that pump
+                                    // plays the clip still loaded, whose receipt is not the active one
+                                    "!loadedClipIsRow( SESSION_ACTIVE_CLIP_ROW )" })
         ASSERT_TRUE(guard.contains(QString::fromLatin1(condition)));
     // the row range is settled before the receipt is read by row
     ASSERT_TRUE(guard.indexOf(QStringLiteral("!ACTIVE_RECEIPT")) > guard.indexOf(QStringLiteral("SESSION_ACTIVE_CLIP_ROW >= SESSION_CLIP_COUNT")));
@@ -175,8 +217,8 @@ TEST(PlaybackRunIdentityWiring, ThePlayTimeValueIsSetOutsideTheFrameTelemetryCon
     const QString source = mainWindowSource();
     const QString begin = beginBody(source);
     ASSERT_FALSE(begin.isEmpty());
-    // its own statement, right after the fullscreen one ends: no telemetry flag on it, no if in front of it
-    const QString set = QStringLiteral("        m_playbackSmokeFrameTelemetry && isFullScreen();\n"
+    // its own statement, right after the timeline flag's one ends: no telemetry flag on it, no if in front of it
+    const QString set = QStringLiteral("        && playbackSmokeTimelineTelemetryEnabled();\n"
                                        "    m_playbackSmokeLookAssistAtBegin = playbackSmokeLookAssistState();");
     ASSERT_EQ(1, static_cast<int>(begin.count(set)));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackSmokeLookAssistAtBegin = "))));

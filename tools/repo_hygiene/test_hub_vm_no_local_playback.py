@@ -2671,11 +2671,13 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         block = re.search(r"kVenueLabels\[\]\s*=\s*\{(.*?)\n\};", header_text, re.DOTALL)
         if block is None:
             return ["kVenueLabels[] not found"]
-        table = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', block.group(1))
+        # only what the compiler sees: a row in a comment is no row (no host or label holds a comment opener)
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", " ", block.group(1), flags=re.DOTALL)
+        table = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', body)
         wanted = {(v["expectedHost"], venue_id) for venue_id, v in venues.items()}
         problems = [f"in the app only: {row}" for row in sorted(set(table) - wanted)]
         problems += [f"in venues.json only: {row}" for row in sorted(wanted - set(table))]
-        if len(table) != len(set(table)) or len(table) != block.group(1).count("{"):
+        if len(table) != len(set(table)) or len(table) != body.count("{"):
             problems.append("a kVenueLabels row is repeated or unreadable")
         return problems
 
@@ -2693,6 +2695,11 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         self.assertEqual(["in the app only: ('BACHELOR', 'bachelor')"], self._venue_label_problems(text, removed))
         renamed = dict(venues, bachelor=dict(venues["bachelor"], expectedHost="BACHELOR-2"))
         self.assertEqual(2, len(self._venue_label_problems(text, renamed)))
+        # a row that is only in a comment is not in the app
+        for row in ('    // { "NEW-HOST", "new-venue" },', '    /* { "NEW-HOST", "new-venue" }, */'):
+            commented = text.replace("kVenueLabels[] = {\n", "kVenueLabels[] = {\n" + row + "\n")
+            self.assertNotEqual(text, commented)
+            self.assertEqual(["in venues.json only: ('NEW-HOST', 'new-venue')"], self._venue_label_problems(commented, added), row)
 
     def test_every_launcher_guard_equals_the_file(self):
         cfg = _config()

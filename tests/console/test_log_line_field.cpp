@@ -274,6 +274,26 @@ TEST(LogLineField, ThePresentedRenderSizeFollowsThePrepRoute)
     }
 }
 
+TEST(LogLineField, ASessionKeepsItsOwnSizesWhenAClipOpenClearsThem)
+{
+    using log_line_field::RunSizes;
+    using log_line_field::sessionRunSizes;
+    const auto is = [](const RunSizes & got, const QSize & render, const QSize & source) { return got.render == render && got.source == source; };
+    const RunSizes playing = { QSize(1808, 1134), QSize(3616, 2268) };
+    const RunSizes cleared = { QSize(0, 0), QSize(0, 0) };   // what the reader makes of an emptied fact table
+    const RunSizes next = { QSize(1920, 1080), QSize(1920, 1080) };
+    // no clip opened during the session: the last presented frame's sizes
+    ASSERT_TRUE(is(sessionRunSizes(600, RunSizes(), playing), playing.render, playing.source));
+    // drop a clip during Play: the open keeps the sizes and then clears the facts; a second open must not lose them either
+    RunSizes kept = sessionRunSizes(600, RunSizes(), playing);
+    kept = sessionRunSizes(600, kept, cleared);
+    ASSERT_TRUE(is(sessionRunSizes(600, kept, cleared), playing.render, playing.source));
+    ASSERT_TRUE(is(sessionRunSizes(601, kept, next), playing.render, playing.source));
+    // with no frame presented the facts are an earlier session's
+    const RunSizes none = sessionRunSizes(0, playing, playing);
+    ASSERT_TRUE(none.render.isEmpty() && none.source.isEmpty());
+}
+
 TEST(LogLineField, TheRunBackendIsTheClassWithTheMostFrames)
 {
     const auto is = [](const log_line_field::RunBackend & got, const char * name, qint64 frames, qint64 other) {
