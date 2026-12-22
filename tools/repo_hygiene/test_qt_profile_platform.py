@@ -1128,3 +1128,80 @@ $manifest = @{ deploy = $deploy }
             self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
             self.assertIn("HELD=False", proc2.stdout, proc2.stdout + proc2.stderr)
             self.assertLess(elapsed, 15.0, f"short-budget compile waited too long: {elapsed:.2f}s {proc2.stdout}")
+
+    @unittest.skipUnless(os.name == "nt", "Windows lock helper")
+    def test_r155_mutex_wait_boundary_sweep_and_compile_error_surface(self):
+        """sol r154 TB-01 + opus r154 H1/B2: sweep held named mutex across 199/200/201 ms budgets
+        (expecting held=False once expired and held=True when released inside budget), and confirm
+        an invalid PwshExe fails immediately with a compile error rather than spinning until timeout."""
+        build = (ROOT / "tools/build-release.ps1").read_text(encoding="utf-8").replace("\r\n", "\n")
+        lock_src = build[build.index("function Enter-BuildPackageLock"):build.index("$dest = Join-Path $OutRoot $tag")]
+        # Verify HadErrors is not tripped by best-effort Remove-Item and worker catches startup errors.
+        self.assertIn("if (-not $compileOut.Count)", lock_src)
+        self.assertNotIn("if ($compilePs.HadErrors -or -not $compileOut.Count)", lock_src)
+        self.assertIn("catch {\n                    return [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = -1; err = $_.Exception.Message; asmBytes = $null }", lock_src)
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Invalid PwshExe must fail fast, not spin until 600 s deadline.
+            bad_exe_src = lock_src.replace("$pwshExe = (Get-Process -Id $PID).Path", "$pwshExe = 'Z:\\nonexistent\\pwsh-missing.exe'", 1)
+            bad_script = Path(tmp) / "bad_pwsh.ps1"
+            bad_script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + bad_exe_src + "\n"
+                "try { $null = Enter-BuildPackageLock -DestPath $env:LOCK_DEST; 'NO_THROW' } catch { \"THREW: $($_.Exception.Message)\" }\n",
+                encoding="utf-8",
+            )
+            t0 = time.monotonic()
+            proc = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(bad_script)],
+                capture_output=True, text=True, timeout=25,
+                env=dict(os.environ, LOCK_DEST=str(Path(tmp) / "out_bad" / "pkg")),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("THREW: the package lock helper", proc.stdout, proc.stdout + proc.stderr)
+            self.assertLess(time.monotonic() - t0, 15.0)
+            # 2. Held-mutex boundary sweep (199/200/201 ms budgets while mutex is held ~400 ms past compile).
+            sweep_script = Path(tmp) / "mutex_sweep.ps1"
+            sweep_script.write_text(
+                "$ErrorActionPreference = 'Stop'\n"
+                + lock_src + "\n"
+                "$warm = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "if (-not $warm.held) { throw 'warmup failed' }\n"
+                "$full = [string]$warm.target\n"
+                "Exit-BuildPackageLock -LockState $warm\n"
+                "$hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($full.ToLowerInvariant()))).Replace('-', '').Substring(0, 16)\n"
+                "$mName = \"Global\\MLVAppBuildRelease-$hash\"\n"
+                "$shortFn = @'\n"
+                + "\n".join(ln for ln in lock_src.splitlines()) + "\n"
+                "'@\n"
+                "$ready = [System.Threading.ManualResetEventSlim]::new($false)\n"
+                "$release = [System.Threading.ManualResetEventSlim]::new($false)\n"
+                "$holder = [powershell]::Create()\n"
+                "$null = $holder.AddScript({ param($Name, $Rdy, $Rel) $mm = [System.Threading.Mutex]::new($true, $Name); try { $Rdy.Set(); [void]$Rel.Wait(15000) } finally { try { $mm.ReleaseMutex() } catch {}; $mm.Dispose() } }).AddArgument($mName).AddArgument($ready).AddArgument($release)\n"
+                "$har = $holder.BeginInvoke()\n"
+                "if (-not $ready.Wait(5000)) { throw 'holder did not take mutex' }\n"
+                "try {\n"
+                "  foreach ($b in 199, 200, 201) {\n"
+                "    $fn = $shortFn.Replace('$budgetMs = 600000', ('$budgetMs = ' + $b))\n"
+                "    . ([scriptblock]::Create($fn))\n"
+                "    $sw = [System.Diagnostics.Stopwatch]::StartNew()\n"
+                "    $r = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "    $sw.Stop()\n"
+                "    if ($r.held) { Exit-BuildPackageLock -LockState $r }\n"
+                "    \"BUDGET=$b HELD=$($r.held) MS=$($sw.ElapsedMilliseconds)\"\n"
+                "  }\n"
+                "} finally { $release.Set(); try { [void]$holder.EndInvoke($har) } catch {}; $holder.Dispose(); $ready.Dispose(); $release.Dispose() }\n"
+                ". ([scriptblock]::Create($shortFn))\n"
+                "$after = Enter-BuildPackageLock -DestPath $env:LOCK_DEST\n"
+                "\"AFTER HELD=$($after.held) MUTEX=$([bool]$after.mutex) STREAM=$([bool]$after.stream) TARGET=$($after.target)\"\n"
+                "if ($after.held) { Exit-BuildPackageLock -LockState $after }\n",
+                encoding="utf-8",
+            )
+            proc2 = subprocess.run(
+                ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(sweep_script)],
+                capture_output=True, text=True, timeout=60,
+                env=dict(os.environ, LOCK_DEST=str(Path(tmp) / "out_sweep" / "pkg")),
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            for b in (199, 200, 201):
+                self.assertIn(f"BUDGET={b} HELD=False", proc2.stdout, proc2.stdout + proc2.stderr)
+            self.assertIn("AFTER HELD=True", proc2.stdout, proc2.stdout + proc2.stderr)

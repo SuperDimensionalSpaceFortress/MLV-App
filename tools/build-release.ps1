@@ -478,6 +478,7 @@ public static class MLVBuildReleaseFinalPath {
         try {
             $null = $compilePs.AddScript({
                 param($PwshExe, $CompileDir, $RenamedSource, $CompileScript, $DeadlineTicks, $CancelToken)
+                $ErrorActionPreference = 'Stop'
                 $proc = $null
                 $createdDir = $false
                 try {
@@ -539,10 +540,12 @@ public static class MLVBuildReleaseFinalPath {
                     }
                     $bytes = [IO.File]::ReadAllBytes($dllPath)
                     return [pscustomobject]@{ ok = $true; timedOut = $false; exitCode = 0; err = ''; asmBytes = $bytes }
+                } catch {
+                    return [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = -1; err = $_.Exception.Message; asmBytes = $null }
                 } finally {
                     if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
                     if ($createdDir) {
-                        try { Remove-Item -LiteralPath $CompileDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+                        try { Remove-Item -LiteralPath $CompileDir -Recurse -Force -ErrorAction Stop } catch {}
                     }
                 }
             }).AddArgument($pwshExe).AddArgument($compileDir).AddArgument($renamedSource).AddArgument($compileScript).AddArgument($deadlineTicks).AddArgument($cts.Token)
@@ -563,7 +566,7 @@ public static class MLVBuildReleaseFinalPath {
                 return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
             }
             $compileOut = @($compilePs.EndInvoke($ar))
-            if ($compilePs.HadErrors -or -not $compileOut.Count) {
+            if (-not $compileOut.Count) {
                 $compileError = if ($compilePs.Streams.Error.Count) { $compilePs.Streams.Error[0].ToString() } else { 'helper compile runspace failed' }
                 throw "the package lock helper $lockTypeName failed to compile: $compileError"
             }
