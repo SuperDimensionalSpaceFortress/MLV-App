@@ -6,8 +6,9 @@ Card CPU-CONVERT-ACTUAL-TEAM-COVERAGE-1060-1.
 
 `convert_rgb16_to_rgb8` (`platform/qt/PlaybackRgb16ToRgb8.h`, included by `platform/qt/MainWindow.cpp`) writes every output
 sample, whatever team the OpenMP runtime gives its region. The converter still REQUESTS
-`mlvappPlaybackPrepWorkerThreadCount()` threads and still runs parallel only from 65536 samples. The runtime may give fewer
-threads: the region is serialized under the threshold, `OMP_THREAD_LIMIT` caps it, a nested region under
+`mlvappPlaybackPrepWorkerThreadCount()` threads. The AVX2 path still runs parallel only from 65536 samples; the scalar fallback
+is a plain `omp parallel for` with no such threshold. The runtime may give fewer
+threads: the AVX2 region is serialized under the threshold, `OMP_THREAD_LIMIT` caps it, a nested region under
 `OMP_MAX_ACTIVE_LEVELS=1` runs on one thread. The chunk size is therefore computed inside the region from
 `omp_get_num_threads()`, never from the request before it. Computed from the request, a smaller team left the suffix
 unwritten (65535 samples with a request of 4 wrote only the first 16384).
@@ -41,45 +42,77 @@ unchanged; this is a placement change only, with no behaviour or performance cha
 ### Structural test
 
 `tools/repo_hygiene/test_playback_rgb16_include_scope.py` pins the placement. It requires, together: exactly one include of the
-header (any path prefix, quote or angle form) outside comments; brace depth 0, so not inside a namespace, `extern "C"`, function
-or class; and a position before the first namespace BODY (`namespace [name] {`; `using namespace x;` and `namespace a = b;` do
-not count). The before-first-namespace clause is stricter than "not inside a namespace": an include placed after an earlier
-namespace has been opened and closed is file scope but is rejected as late. No line number is pinned.
+header (any path prefix, quote or angle form, any letter case) outside comments; brace depth 0, so not inside a namespace,
+`extern "C"`, function or class; a position before the first namespace BODY (`namespace [name] {`; `using namespace x;` and
+`namespace a = b;` do not count); and a position inside the LEADING include block. The before-first-namespace clause is stricter
+than "not inside a namespace": an include placed after an earlier namespace has been opened and closed is file scope but is
+rejected as late. The leading block ends at the first token that is not part of a directive or a comment, so an ordinary
+declaration, `static_assert`, `using`, `extern "C" {` or `namespace` before the include is rejected even when no namespace has
+been opened yet. No line number is pinned.
 
-It is a structural checker, not a C++ parser. It strips `//` and `/* */` comments and string, char and raw-string literals, reads
-directives as whole lines and counts braces and `namespace` tokens. Known limits:
+### Supported lexical semantics
+
+It is a structural checker, not a C++ parser, but it follows translation phases 1 to 3 for the cases below. Each was a false
+pass in r4 (all five found by the r4 adversary, each reproduced in r5 before the fix):
+
+1. A1, a multi-line block comment inside a directive. `#include /* x` newline `y */ "PlaybackRgb16ToRgb8.h"` is one logical
+   directive. The old scan cut the directive at the first newline and never saw the include, so a duplicate nested include
+   passed. A directive now runs to the newline that is not inside a comment, and a header-name is read as a header-name, not as
+   text that may hold `//` or `/*`.
+2. A2, a backslash-newline inside the directive keyword. `#inclu\` newline `de "..."` is `#include`: splices are deleted before
+   anything else (the old scan replaced them with a space, giving `inclu de`). The same phase makes a `//` comment that ends in a
+   backslash swallow the next line. Physical line numbers are kept through a splice map, so reported lines are file lines.
+3. A3, a digit separator. In `1'000`, `0x1'FF`, `1'000'000ull` the apostrophe belongs to a number (a preprocessing number is
+   read as one token), so it never opens a character literal. The old scan opened one, consumed the rest of the line including
+   the newline, and the next line's directive stopped being at a line start. An unterminated literal now stops at the end of its
+   line and no longer consumes the newline. Real character literals (`'{'`, `u8'}'`, `L'{'`, `'\''`) still hide what they contain.
+4. A4, the leading block. See above: any non-directive token before the include ends the block.
+5. A5, header-name case. `is_converter_header` compares the last path component with `/` and `\` both understood and letter case
+   folded, because the supported Windows filesystem reads both spellings as one file. Not handled: 8.3 short names, trailing
+   dots or spaces, hard links and symlinks.
+
+Also fixed in the same scanner (r4 advisory A6): an identifier is read with Unicode letters allowed, so `static int π = 0;`
+no longer crashes the scan. Raw strings are recognised only after an encoding prefix (`R`, `LR`, `uR`, `UR`, `u8R`).
+
+Known limits, all unchanged in kind:
 
 - no preprocessor-condition evaluation: an include under `#if 0` or in either branch of an `#if` still counts as one include;
-- no macro expansion and no digraph or trigraph handling: a brace written through a macro or as `<%` is not seen;
+- no macro expansion and no digraph or trigraph handling: a brace written through a macro or as `<%` is not seen, and
+  `#include MACRO_NAME` is not an include of the header;
 - directive state follows translation phase 3: a comment is one space, so a multi-line block comment neither starts nor ends a
   line. A directive counts only when nothing but whitespace and comments precede it on its logical line. Code before the
   comment on the opening line makes a `#include` on the closing line plain text (the compiler reports a stray `#`), and the scan
-  does not count it. A fixture pins this.
+  does not count it. A fixture pins this;
+- splices are deleted everywhere, including inside raw strings, where a compiler reverts them. That can only end a raw string
+  early (a possible false reject), never hide an include;
+- the Windows case rule is an assumption about the supported filesystem, not something the test measures.
+
+Test layout: `ScannerFalsePassTests` holds one test per case above (each runs a minimal fixture and the real `MainWindow.cpp`
+with the offending line injected in memory), positive controls for the legitimate shapes, and a differential test that checks
+600 seeded random programs against an oracle written during generation, which records each include's line, depth and
+namespace nesting, the first namespace body and the first code token without running the scanner.
 
 ## Evidence
 
-Measured in r4 on source pinned by SHA-256 (`MainWindow.cpp` `9f8eff0c`, test `f6939c9c`), each step run through the bounded
-helper in the r4 run directory with a 4 GiB job limit and a `*.validation.json` record carrying actual and expected exit:
+Measured in r5 on source pinned by SHA-256 (`MainWindow.cpp` `9f8eff0c`, `PlaybackRgb16ToRgb8.h` `f0c9d7e3`, test
+`5c4fd80d`), each step run through the bounded `Save-RunOutput.ps1` helper into the r5 run directory (`r5-*.txt`, one file per
+step, exit code in the helper's `SAVED` line). The two product files and the console test sources are byte-identical to r4, so the
+r4 native results (`PlaybackRgb16ToRgb8.*`, `MainWindow.o`) remain prior evidence and were not re-run.
 
-- `scope-edge-red`: a suspected scanner edge (line-start state not restored after a multi-line block comment, hiding a duplicate
-  directive after earlier code) did NOT reproduce. Actual exit 0, expected 1, 16 tests OK. The scanner is correct as written, so
-  it was left unchanged and no RED was forced. One pin test, which fails if a later change makes the scan disagree with the
-  preprocessor, was added.
-- `scope-green` exit 0 (16 tests). `collection` (`test_ci_collects_every_test`) exit 0 (37 tests).
-- `console-focused` exit 0: `PlaybackRgb16ToRgb8.*` including the thread-limit-2 child (observed team 2) and the nested child
-  (observed team 1), `failed=0`. It reused an existing console executable built after the converter header and console test
-  sources were last written; those files are unchanged in git.
-- `mainwindow` exit 0: `obj/MainWindow.o` compiled from the working-tree `MainWindow.cpp` with one requested job.
-- Ad hoc, not saved as a receipt: running the guard on f97's `MainWindow.cpp` reports the include at line 2429, depth 1, in a
-  namespace body (first namespace body at line 125); on the working tree it reports line 55, depth 0, with the first namespace body
-  at line 130 and no violations.
-
-Producer-reported only, from the r3 transcript: a RED of the new include-scope test on f97 and a GREEN after the move. No raw
-output for those two runs was saved, so they are narrative and not independent receipts; the r4 steps above replace them as the
-measured evidence.
+- RED, on the unfixed scanner with the new tests added: `r5-red-a1` exit 1, `a2` exit 1 (two subtests), `a4` exit 1, `a5` exit 1
+  (assertion failures). `r5-red-a3` exit 0 was a fixture error of mine (two apostrophes on the line pair up and do not
+  reproduce; the adversary's input has one); corrected and re-run as `r5-red-a3-v2` exit 1. `r5-red-full-v2`: exit 1, 25 tests,
+  failures=17 errors=1. The error is A6, a crash on a legal identifier. The differential test reported 414 of 600 generated
+  programs disagreeing with the oracle. `r5-red-full` (first run) is kept; its differential test crashed on the same A6 identifier.
+- GREEN: `r5-green-scope` exit 0, 26 tests OK. `r5-green-collection` (`test_ci_collects_every_test`) exit 0, 37 tests OK (the
+  collection table lists test files; it is not a count of executed tests). `r5-compile` (`py_compile`) exit 0. `r5-diffcheck`
+  (`git diff --check`) exit 0.
+- Fixtures changed because the new leading-block rule applies to them, each keeping its purpose: the quoted/commented-mention test
+  and the `using namespace` test now place the real include first, and the no-line-number test pads with directives instead of
+  `int a;`. The `using` test additionally asserts that the include AFTER a using/alias line is rejected as late.
 
 Not done: no full linked build or startup, no playback, no benchmark, no GUI, no ARM build or run, no output or hardware proof,
-and no independent adversary, review or CI on this head. Those remain owed.
+and no independent adversary, review or CI on this head. Those remain owed. Nothing here changes product behavior or performance.
 
 ## Limits
 
