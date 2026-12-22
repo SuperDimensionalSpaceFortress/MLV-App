@@ -1154,3 +1154,32 @@ def test_agy_lane_decodes_raw_4byte_utf8_split_across_4096_byte_chunk_boundary(t
     assert rcpt["exitCode"] == 0
     assert rcpt["failure"] is None
     assert (tmp_path / "run" / "helium-001.last.txt").read_text(encoding="utf-8") == expected
+
+
+def test_r27_sol_b1_b2_b3_invariants():
+    src = (REPO_ROOT / "tools" / "coordination" / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    # B1: final AGY deadline re-check before $workCompleted / receipt assembly
+    b1_idx = src.find("if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0)")
+    wc_idx = src.find("$workCompleted = ($null -eq $failure")
+    assert b1_idx != -1 and wc_idx != -1 and b1_idx < wc_idx
+    b1_block = src[b1_idx:wc_idx]
+    assert "$timedOut = $true" in b1_block
+    assert "$exitCode = -1" in b1_block
+    assert "$ResolvedModel = 'unknown'" in b1_block
+    assert "$workEvidence.workCompleted = $false" in b1_block
+
+    # B2: shared output-truncation branch forces nonzero exit code for codex/claude
+    b2_idx = src.find("if ($cfg.engine -ne 'agy' -and ($stdoutTruncated -or $stderrTruncated))")
+    assert b2_idx != -1
+    b2_block = src[b2_idx:b2_idx + 220]
+    assert "$failure = 'lane-output-truncated'" in b2_block
+    assert "if ($exitCode -eq 0) { $exitCode = 3 }" in b2_block
+
+    # B3: synchronous ledger append sets writeUncertain when Flush($true) throws after Write
+    b3_idx = src.find("$stream.Flush($true)")
+    assert b3_idx != -1
+    b3_block = src[b3_idx - 220:b3_idx + 320]
+    assert "$WriteState['rowWritten'] = $true" in b3_block
+    assert "$WriteState['rowWritten'] = $false" in b3_block
+    assert "$WriteState['writeUncertain'] = $true" in b3_block
+

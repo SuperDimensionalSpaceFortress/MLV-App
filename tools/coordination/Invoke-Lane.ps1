@@ -1577,7 +1577,22 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
             $dir = Split-Path -Parent $Path
             if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
             $stream = [IO.File]::Open($Path, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-            try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+            try {
+                try { $stream.Write($bytes, 0, $bytes.Length) }
+                catch {
+                    if ($null -ne $WriteState) { $WriteState['writeUncertain'] = $true }
+                    throw
+                }
+                if ($null -ne $WriteState) { $WriteState['rowWritten'] = $true }
+                try { $stream.Flush($true) }
+                catch {
+                    if ($null -ne $WriteState) {
+                        $WriteState['rowWritten'] = $false
+                        $WriteState['writeUncertain'] = $true
+                    }
+                    throw
+                }
+            } finally { $stream.Dispose() }
         }
     } finally {
         if (-not $held -or $ioCompleted) {
@@ -4125,7 +4140,7 @@ if ($cfg.engine -eq 'agy' -and -not $timedOut -and -not $stdoutTruncated) {
 $refusalAnswer = if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } elseif ($cfg.engine -eq 'agy') { $agyRefusalAnswer } else { $stdout }
 $providerRefusal = if ($cfg.engine -eq 'agy' -and $timedOut) { $null } else { Get-ProviderRefusal -Text $stderrText -Answer $refusalAnswer -Engine $cfg.engine -Prompt $Prompt }
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
-    $timedOut = $true; $exitCode = -1; $providerRefusal = $null
+    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
 }
 # K4-ANSWER-END
 
@@ -4741,8 +4756,12 @@ if ($cfg.engine -eq 'claude' -and $backgroundInterpreterLaunchSha256) {
         } else { $interpreterTamperDetail }
     }
 }
-if ($cfg.engine -ne 'agy' -and ($stdoutTruncated -or $stderrTruncated) -and -not $failure) {
-    $failure = 'lane-output-truncated'
+if ($cfg.engine -ne 'agy' -and ($stdoutTruncated -or $stderrTruncated)) {
+    if (-not $failure) { $failure = 'lane-output-truncated' }
+    if ($exitCode -eq 0) { $exitCode = 3 }
+}
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+    $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
 }
 if ($cfg.engine -eq 'agy' -and $timedOut -and $null -ne $workEvidence -and $workEvidence.Contains('workCompleted')) {
     $workEvidence.workCompleted = $false
