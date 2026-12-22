@@ -3055,8 +3055,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         (1) the wall-clock end (-NotAfterUtc) moved to o ms after the full-cap bound was taken, then restored to the far deadline before the room check: a wall end before
             the cap cuts the wait short (DEADLINE_NEAR), one after it lets the cap fire first (SPEC_READ_TIMEOUT). Points stay 300 ms clear of the 1 s cap on each side,
             because the monotonic wait also holds the few ms between the Stopwatch start and the native entry.
-        (2) the room left when the full-cap TIMEOUT is judged, r s (r6, sol B1): any room left is SPEC_READ_TIMEOUT (the cap ended the wait: the native end is the deadline itself,
-            not the deadline less the 2 s reserve), no room left (r <= 0) is DEADLINE_NEAR. The room only shrinks between the assignment and the sample, so 0.0 and -0.5 are
+        (2) the room left when the full-cap TIMEOUT is judged, r s (r6, sol B1): room left is SPEC_READ_TIMEOUT (the cap ended the wait: the native end is the deadline itself,
+            not the deadline less the 2 s reserve), no room left (r <= 0) is DEADLINE_NEAR. (r7: the edge at one whole ms is swept with exact values in the b2 rows.) The room only shrinks between the assignment and the sample, so 0.0 and -0.5 are
             never above zero there; the lowest point with room is 0.3 s clear.
         RED on caa40e1f (no monotonic whole-wait test: every wall point is SPEC_READ_TIMEOUT) and on 2f5a5278 (the reserve test: the room points 0.3 to 1.99 s are DEADLINE_NEAR)."""
         timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
@@ -3144,9 +3144,89 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
         self.assertTrue(all("bounded 1 s re-read" in s["detail"] for s in sup), sup)
 
+    # r7 (sol B2): the runner's own `if ($sRead.state -ceq 'TIMEOUT') { ... }` block, lifted by AST with the runner functions it calls, its ONE clock read replaced by a value.
+    # Each point gives the room, the outer wait (both in ticks) and the bound, so sub-millisecond room is exact and no sleep or host load is involved.
+    TIMEOUT_BLOCK_DRIVER = r"""param([string]$Runner, [string]$PointsFile)
+$ErrorActionPreference = 'Stop'
+$errs = $null; $toks = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$toks, [ref]$errs)
+if (@($errs).Count) { throw "the runner does not parse: $($errs[0].Message)" }
+$fns = @($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
+$core = @($fns | Where-Object { $_.Name -ceq 'Invoke-SupplementaryCore' })
+$blocks = @($core[0].FindAll({ $args[0] -is [Management.Automation.Language.IfStatementAst] -and $args[0].Clauses[0].Item1.Extent.Text -ceq '$sRead.state -ceq ''TIMEOUT''' }, $true))
+if ($core.Count -ne 1 -or $blocks.Count -ne 1) { throw "expected one TIMEOUT block, found $($blocks.Count)" }
+$text = $blocks[0].Extent.Text
+$clock = '[DateTime]::UtcNow'
+if (($text.Length - $text.Replace($clock, '').Length) -ne $clock.Length) { throw 'the TIMEOUT block must read the wall clock exactly once' }
+$called = @($blocks[0].FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -and $_ -cne 'Write-SuppSkip' } | Sort-Object -Unique)
+foreach ($f in $fns) { if ($called -ccontains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) } }
+$script:skips = [Collections.Generic.List[string]]::new()
+function Write-SuppSkip($Leg, $Trigger, $Reason, $Detail, $Final) { $script:skips.Add("$Reason final=$([bool]$Final)") }
+$block = [scriptblock]::Create($text.Replace($clock, '$fakeNow'))
+$Leg = $null; $Trigger = 'after-leg'; $suppSpecReadCapSec = 30.0; $sRead = [pscustomobject]@{ state = 'TIMEOUT' }
+$deadline = [DateTime]::new(2026, 12, 22, 12, 0, 0, [DateTimeKind]::Utc)
+foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json)) {
+    $fakeNow = $deadline.AddTicks(-[long]$p[0])
+    $sSw = [pscustomobject]@{ Elapsed = [TimeSpan]::FromTicks([long]$p[1]) }
+    $sBound = [double]$p[2]
+    $script:skips.Clear()
+    & $block
+    $script:skips -join '|'
+}
+"""
+
+    def timeout_block_answers(self, points: list[tuple[int, int, float]]) -> list[str]:
+        """What the committed runner's TIMEOUT block writes for each (room ticks, waited ticks, bound s): '<reason> final=<bool>', '|'-joined when it writes more than one."""
+        driver, data = self.case / "timeout-block.ps1", self.case / "timeout-points.json"
+        driver.write_text(self.TIMEOUT_BLOCK_DRIVER, encoding="utf-8")
+        data.write_text(json.dumps(points), encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(driver), "-Runner", str(RUNNER), "-PointsFile", str(data)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        answers = r.stdout.splitlines()
+        self.assertEqual(len(answers), len(points), r.stdout + r.stderr)
+        return answers
+
+    def test_supp_reread_b2_room_is_judged_in_the_native_waits_whole_milliseconds(self) -> None:
+        """sol B2 on 5fad99a7 (a regression from r5): LeftMs counts the wall room in WHOLE ms, so a wait the wall end stopped at 0.8 ms can return while the caller still samples
+        +0.6 ms; `room > 0` called that a full-cap timeout. A whole wait is SPEC_READ_TIMEOUT only with at least one whole ms left. TIMING sweep with exact values: the room
+        on both sides of 0 and of 1 ms, against whole waits (30000 ms exactly, and sol's 32049.4 ms), waits one tick and 29 s short of the cap, and a deadline-limited bound.
+        RED on 5fad99a7: 0.1, 0.6 and 0.999 ms with either whole wait."""
+        ms = 10_000   # ticks
+        waits = {"whole-30000ms": (30_000 * ms, 30.0, True), "whole-32049.4ms": (320_494_000, 30.0, True), "one-tick-short": (30_000 * ms - 1, 30.0, False),
+                 "early-1000ms": (1_000 * ms, 30.0, False), "deadline-limited-bound": (30_000 * ms, 29.999, False)}
+        rooms = {"-1": -ms, "0": 0, "0.1": 1_000, "0.6": 6_000, "0.999": 9_990, "1.0": ms, "1.001": 10_010, "2": 2 * ms, "300": 300 * ms}
+        cases = [(w, r) for w in waits for r in rooms]
+        answers = self.timeout_block_answers([(rooms[r], waits[w][0], waits[w][1]) for w, r in cases])
+        for (w, r), got in zip(cases, answers):
+            with self.subTest(wait=w, room_ms=r):
+                want = "SPEC_READ_TIMEOUT" if waits[w][2] and rooms[r] >= ms else "DEADLINE_NEAR"
+                self.assertEqual(got, f"{want} final=False")
+
+    def test_supp_reread_b2_no_wall_ended_wait_reads_as_a_full_cap_timeout_property(self) -> None:
+        """sol B2, generated. (1) A whole wait's class equals the exact oracle: the room's quotient in whole ms, truncated toward zero as LeftMs' integer division truncates, is at
+        least 1. (2) The argument the rule rests on: a native sample with a zero quotient (the only one on which the wall end stops the wait), followed by any delay >= 0 before
+        the caller's own sample, is never SPEC_READ_TIMEOUT, however long the outer wait measured."""
+        ms, whole = 10_000, 30_000 * 10_000
+        rng = random.Random(1136)
+        rooms = [k * ms + d for k in range(-3, 4) for d in (-1, 0, 1)] + [rng.randint(-3 * ms, 3 * ms) for _ in range(300)] + [rng.randint(-10**10, 10**10) for _ in range(100)]
+        want = ["SPEC_READ_TIMEOUT" if int(Fraction(t, ms)) >= 1 else "DEADLINE_NEAR" for t in rooms]
+        self.assertEqual(set(want), {"SPEC_READ_TIMEOUT", "DEADLINE_NEAR"})
+        wall = []
+        for native in [0, 1, ms - 1] + [rng.randint(0, ms - 1) for _ in range(97)]:
+            for delay in (0, 1, rng.randint(0, ms), rng.randint(0, 50 * ms)):
+                wall.append((native - delay, whole + rng.randint(0, 25_000 * ms), 30.0))
+        self.assertGreater(sum(1 for room, _, _ in wall if room > 0), 50, "the generator must leave sub-millisecond room, or it never reaches B2")
+        answers = self.timeout_block_answers([(t, whole, 30.0) for t in rooms] + wall)
+        bad = [(t, got, w) for t, got, w in zip(rooms, answers, want) if got != f"{w} final=False"]
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rooms)} rooms (ticks) disagree with the whole-millisecond oracle")
+        bad = [(p, got) for p, got in zip(wall, answers[len(rooms):]) if got != "DEADLINE_NEAR final=False"]
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(wall)} wall-ended waits read as a full-cap timeout")
+
     def test_supp_reread_timeout_is_judged_by_the_room_now_as_the_main_read_is(self) -> None:
         """Pass-7 A8 class sweep (static): every deadline-bounded read in the runner judges a TIMEOUT by the room left NOW as well as by whether it waited its full cap:
-        Read-PlanSpec and the identity census need more than the 2 s reserve (the base's rule), the supplementary re-read any room at all (r6, sol B1)."""
+        Read-PlanSpec and the identity census need more than the 2 s reserve (the base's rule), the supplementary re-read one whole ms, the native wait's unit (r6 sol B1, r7 sol B2)."""
+        self.assertIn("(notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond", (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8"),
+                      "LeftMs no longer counts the wall room in whole ms by integer division: the supplementary re-read's room test must follow it (r7, sol B2)")
         text = RUNNER.read_text(encoding="utf-8")
         self.assertIn("$fullWait = ($capBound -and $planSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($bound * 1000.0))", text)
         self.assertIn("if ($fullWait -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }", text)
@@ -3154,7 +3234,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                       "{ $planDeadlineHit = $true }", text)
         core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
         self.assertTrue("$sFullWait = ($sBound -ge $suppSpecReadCapSec -and $sSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($sBound * 1000.0))" in core
-                        and "if (-not ($sFullWait -and $sRoomNow -gt 0)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
+                        and "if (-not (Test-SuppRereadCapEnded $sFullWait $sRoomNow.Ticks)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
                         "the supplementary re-read judges a TIMEOUT by its bound alone, not by the monotonic wait and the room left now")
 
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected

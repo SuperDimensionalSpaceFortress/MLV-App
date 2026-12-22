@@ -572,6 +572,14 @@ function Write-SuppSkip([object]$Leg, [string]$Trigger, [string]$Reason, [string
     try { L $skipLine } catch { Write-ChainDiag "$skipLine (chain log write failed: $($_.Exception.Message -replace '\s+', ' '))" }
 }
 
+function Test-SuppRereadCapEnded([bool]$FullWait, [long]$RoomTicks) {
+    # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r7 (sol B2): did the cap, not the deadline, end a timed-out re-read? Only when it waited its whole cap and at least one WHOLE millisecond is
+    # left, by the integer division of ticks the native wait itself uses (VenueLegSpecPreflight.psm1 LeftMs). The deadline ends that wait only once its quotient is 0, and without a
+    # clock stepped back the room only shrinks from there to the caller's sample, so a deadline-ended wait never answers $true here.
+    $rem = [long]0
+    $FullWait -and ([Math]::DivRem($RoomTicks, [TimeSpan]::TicksPerMillisecond, [ref]$rem) -ge 1)
+}
+
 function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $st = $suppState[$Leg.name]
     if ($null -eq $st) { $st = @{ done = $false; nextUtc = [DateTime]::MinValue }; $suppState[$Leg.name] = $st }
@@ -612,15 +620,16 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $sSw.Stop()
     # (r1 adversary pass 3 A6: a deadline-limited bound is DEADLINE_NEAR.) VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 (PR #1000 pass-7 A8): a full-cap bound is SPEC_READ_TIMEOUT only
     # when the read waited its whole bound on a MONOTONIC clock (adversary A1: a wall clock that crossed the deadline and stepped back ends the native wait early) and there is still
-    # room before the deadline NOW. r6 (sol B1): ANY room, not the 2 s reserve: the native wait's absolute end is $deadline itself, so a whole wait that returns with room left was
-    # ended by the cap (to the native wait's 1 ms). No room left, or not a whole wait, is the deadline's. Read-PlanSpec and the census keep their own 2 s rule (planning exit codes).
+    # room before the deadline NOW (Test-SuppRereadCapEnded). r6 (sol B1): not the 2 s reserve: the native wait's absolute end is $deadline itself. r7 (sol B2): room is one WHOLE
+    # millisecond or more, the unit the native wait stops on. Anything else is the deadline's, a cap-ended wait whose caller resumes after the deadline included (the same retried
+    # skip). Read-PlanSpec and the census keep their own 2 s rule (planning exit codes).
     # OPEN A1 (pinned row in test_venue_chain_runner.py): a wall cut, a clock stepped back, then a caller that resumes past the cap still reads as SPEC_READ_TIMEOUT here; only the
     # native reader knows which end stopped it (#1107)
     if ($sRead.state -ceq 'TIMEOUT') {
-        $sRoomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
-        $remainSec = [int][Math]::Floor($sRoomNow)
+        $sRoomNow = $deadline - [DateTime]::UtcNow
+        $remainSec = [int][Math]::Floor($sRoomNow.TotalSeconds)
         $sFullWait = ($sBound -ge $suppSpecReadCapSec -and $sSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($sBound * 1000.0))
-        if (-not ($sFullWait -and $sRoomNow -gt 0)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
+        if (-not (Test-SuppRereadCapEnded $sFullWait $sRoomNow.Ticks)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
         Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' "the leg spec did not answer a bounded $suppSpecReadCapSec s re-read" $false; return
     }
     if ($sRead.state -cne 'OK') { Write-SuppSkip $Leg $Trigger 'SPEC_UNREADABLE' "$($sRead.error -replace '\s+', ' ')" $true; return }
