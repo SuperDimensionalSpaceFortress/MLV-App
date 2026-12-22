@@ -100,7 +100,7 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     Out-Line "BASELINE_EXIT code=$code reason=$Reason detail=$Detail"
     if ($script:RunDirResolved -and (Test-Path -LiteralPath $script:RunDirResolved -PathType Container)) {
         $r = [ordered]@{ schema = 'mlv-app/venue-baseline-result/v1'; venue = $Venue; exitCode = $code; reason = $Reason; detail = $Detail; startedUtc = $startedUtc.ToString('o'); finishedUtc = [DateTime]::UtcNow.ToString('o') }
-        try { [IO.File]::WriteAllText((Join-Path $script:RunDirResolved 'baseline-result.json'), ($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
+        try { [IO.File]::WriteAllText([IO.Path]::Combine($script:RunDirResolved, 'baseline-result.json'),($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
     }
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r2 (adversary A2 sibling): a by-name read given up on is a live foreground thread the host would wait for at exit; end now.
     Complete-VenueProcess -ExitCode $code
@@ -198,11 +198,70 @@ $table = try { Read-DvVenueTable $tablePath } catch { Stop-Baseline 'USAGE' $_.E
 $venueEntry = $table.venues.PSObject.Properties[$Venue]
 if ($null -eq $venueEntry) { Stop-Baseline 'USAGE' "venues.json has no venue '$Venue'" }
 # The trend rows name receipt paths of owner-clip runs: they stay under a .claude-state directory, like the receipts themselves.
+# r5 (adversary r4b pass 5 A1): the trend file must name a FILE. The spelling is judged on the RAW argument, before any normalisation: the locality helper trims a trailing separator from the path it
+# returns, so a check on the certificate never sees one (`<state>\ls\` was certified as `<state>\ls` and planned). The identity is judged on the certified target below.
+# r5 fix 1 (adversary r5 pass 6 A1): the raw LAST COMPONENT (split on both separators) must be a file name that survives normalisation: a trailing separator (empty component), a navigation component
+# (`not-yet\.`, `not-yet\child\..`, which normalise to the DIRECTORY `not-yet`) and a name Windows trims (`trend.jsonl.`, a trailing space) all refuse.
+# r6 (adversary r6 pass 7 A1, A2, A3): that judgement is LEXICAL, on the text alone. r5 compared the raw leaf with the leaf of the .NET full-path normaliser, which (A1) keeps a verbatim `\\?\` spelling as
+# given, so `\\?\...\not-yet\.` compared `.` with `.` and planned; (A2) expands an 8.3 alias (a `~` in the text) through GetLongPathNameW, so a UNC path was read on its share BEFORE the locality refusal
+# below; and (A3) resolves a relative value against the PROCESS directory, not the PowerShell location the helper uses, and refused a valid name because an unrelated alias there expanded. The rule is
+# the normaliser's own rule for the last component, applied to the text: refuse when it is empty, `.` or `..`, or ends in a dot or a space. No file system, share or location is read here.
+$rawTrendLeaf = @($TrendFile -split '[\\/]')[-1]
+# r6 fix 1 (adversary r6 pass 8 A1): every comparison is ORDINAL. PowerShell's -ceq is culture-aware and ignores a zero-width character, so the valid name `.` + U+200B (kept by Windows as spelled) was refused as `.`.
+if ([string]::IsNullOrEmpty($rawTrendLeaf) -or [string]::Equals($rawTrendLeaf, '.', [StringComparison]::Ordinal) -or [string]::Equals($rawTrendLeaf, '..', [StringComparison]::Ordinal) -or $rawTrendLeaf.EndsWith('.', [StringComparison]::Ordinal) -or $rawTrendLeaf.EndsWith(' ', [StringComparison]::Ordinal)) {
+    Stop-Baseline 'USAGE' "-TrendFile must name a file: its last component '$rawTrendLeaf' is not a file name that survives normalisation (a trailing separator, '.', '..' or a name Windows trims): $TrendFile"
+}
 $trendCert = Test-DvLocalReceiptRoot -Path $TrendFile
 if (-not $trendCert) { Stop-Baseline 'USAGE' '-TrendFile must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
+# LEASE-BATCH-RECEIPT-ROOT-1-ADV-A1 (adversary r11 A1): the trend file is a FILE-valued output, so the marker must be a DIRECTORY ancestor of it. Test-DvLocalReceiptRoot accepts any exact `.claude-state` segment, the
+# terminal one included, so `<anywhere>\.claude-state` named as the FILE was certified and appended outside every .claude-state directory. The certified path's PARENT is judged by the same whole rule (the leaf name is never the marker);
+# it goes through Test-DvLocalReceiptRoot, not the marker test alone (test_adversary_dot_a2_every_write_root_guard_goes_through_the_locality_helper), and the certificate is idempotent, so a real trend file's parent is always accepted.
+$trendParentCert = Test-DvLocalReceiptRoot -Path ([IO.Path]::GetDirectoryName($trendCert))
+if (-not $trendParentCert) { Stop-Baseline 'USAGE' '-TrendFile must have a .claude-state DIRECTORY above it (the file name itself is never the marker): a row names the receipt of an owner-clip run and stays under .claude-state' }
+$trendLeaf = [IO.Path]::GetFileName($trendCert)
+if ([string]::IsNullOrEmpty($trendLeaf)) { Stop-Baseline 'USAGE' "-TrendFile must name a file (it ends in a separator): $TrendFile" }
 $runDirCert = Test-DvLocalReceiptRoot -Path $RunDir
 if (-not $runDirCert) { Stop-Baseline 'USAGE' '-RunDir must be a LOCAL path (no UNC, device path, venue agentShare or network drive) under a .claude-state directory: a row names the receipt of an owner-clip run and stays local' }
-$TrendFile = $trendCert; $RunDir = $runDirCert   # r4 A2: write to the path that was certified
+# r4 A2: write to the path that was certified. r2 (adversary pass 3 A2): the trend file is retained as the leaf UNDER THE PARENT THAT WAS CERTIFIED AND PROBED above, not as the full path certified earlier, so the directory
+# that was judged is, by construction, the directory the rows are appended in (a directory swapped between the two certificates cannot be kept).
+# r2 (adversary pass 4 A2): the path assembled that way is itself certified as a whole (its leaf was only ever examined under the directory it came from: a file link at the leaf would send the append somewhere
+# nobody probed), and the certificate must still sit in the probed parent, else a link was followed away from it. r2 (adversary pass 4 A1): the join is a STRING join: Join-Path resolves the PowerShell DRIVE of its
+# first argument and throws a raw DriveNotFound for a drive letter with no volume, which the locality helper admits (it rejects only a network drive).
+$trendFinal = Test-DvLocalReceiptRoot -Path ([IO.Path]::Combine($trendParentCert, $trendLeaf))
+# r5 fix 1 (adversary r5 pass 6 A2): the parent comparison is ORDINAL. A case-sensitive NTFS directory holds `P` and `p` as distinct children, so a case-insensitive match accepted a certificate that a link
+# had moved into the sibling. The certificate keeps the spelling it was given when no link is followed, so the ordinal match never refuses a direct path.
+if (-not $trendFinal -or -not [string]::Equals([IO.Path]::GetDirectoryName($trendFinal), $trendParentCert, [StringComparison]::Ordinal)) { Stop-Baseline 'USAGE' '-TrendFile does not stay inside the directory that was judged (a link at the file name leads out of it): the rows are appended only where the .claude-state check ran' }
+# The shape walk runs LAST, over the path that is retained (r5 fix 1, adversary r5 pass 6 A3: run before the final certificate, it left a window in which the parent it had judged a directory was replaced by an
+# ordinary file, and the final read took the missing child for absence). From the retained path upward:
+# - the path itself, when it exists, is not a DIRECTORY (r5, adversary r4b pass 5 A1: `<state>\ls`, `<state>\ls\.`, whatever the spelling: the rows would be appended to a directory);
+# - no ancestor is an ORDINARY FILE (adversary pass 2 A2: the helper's link walk steps through an existing file, so a file named `.claude-state` was certified as the parent of `child\trend.jsonl`).
+# It FAILS CLOSED (r2, adversary pass 3 A1): [IO.File]::Exists answers $false for a path whose attributes cannot be read, so only a not-found answer is absence and an unreadable component refuses.
+# A component replaced after this walk is the certify-then-use window the base already has (r4b A2, introduced=false): no directory identity is held across certification and the append.
+$ancIsLeaf = $true
+# r7 (adversary r6 pass 9 A1): a not-ready answer is absence only when it is the answer of the WHOLE walk. A not-ready leaf followed by a readable parent means the medium turned ready mid-walk, and the leaf
+# that was taken for absent is never re-probed (a DIRECTORY named trend.jsonl would be retained); a not-ready marker under a readable ancestor leaves the marker unjudged (it could be an ordinary file).
+# Any mix of not-ready with another answer (readable, or not-found, which also needs a ready device) means the device changed state during the walk, and refuses.
+$walkNotReady = $false; $walkAnsweredReady = $false
+for ($anc = $trendFinal; $anc; $anc = [IO.Path]::GetDirectoryName($anc)) {
+    $ancAttr = $null
+    $atLeaf = $ancIsLeaf; $ancIsLeaf = $false
+    try { $ancAttr = [IO.File]::GetAttributes($anc) }
+    catch {
+        $ancErr = $_.Exception; if ($ancErr.InnerException) { $ancErr = $ancErr.InnerException }
+        if ($ancErr -is [IO.FileNotFoundException] -or $ancErr -is [IO.DirectoryNotFoundException]) { $walkAnsweredReady = $true; continue }
+        # r6 fix 1 (adversary r6 pass 8 A2): a drive letter whose device is NOT READY (ERROR_NOT_READY 21, HRESULT 0x80070015: an empty card reader, a removable drive with no medium) holds nothing, so
+        # nothing below it exists: absence, as for a drive letter with no volume (the r2/r3 regressions), and the plan is complete. Every other unreadable answer still refuses (fail closed).
+        if ($ancErr -is [IO.IOException] -and $ancErr.HResult -eq -2147024875) { $walkNotReady = $true; continue }
+        Stop-Baseline 'USAGE' "-TrendFile has a component that cannot be judged ('$anc': $($ancErr.GetType().Name)): its attributes cannot be read, so it is not admitted"
+    }
+    $walkAnsweredReady = $true
+    $ancIsDir = ($ancAttr -band [IO.FileAttributes]::Directory) -ne 0
+    if ($atLeaf) {
+        if ($ancIsDir) { Stop-Baseline 'USAGE' "-TrendFile must name a file ('$trendFinal' is an existing directory)" }
+    } elseif (-not $ancIsDir) { Stop-Baseline 'USAGE' "-TrendFile has an ordinary FILE for an ancestor ('$anc'): the .claude-state it needs must be a directory" }
+}
+if ($walkNotReady -and $walkAnsweredReady) { Stop-Baseline 'USAGE' "-TrendFile is on a device that changed state while it was judged ('$trendFinal': some components answered not-ready and others answered as a ready drive), so it is not admitted" }
+$TrendFile = $trendFinal; $RunDir = $runDirCert
 
 $legs = [System.Collections.Generic.List[object]]::new()
 foreach ($rel in $StandardLegs) {
@@ -262,7 +321,7 @@ if ($WhatIf) {
     }
     foreach ($b in $StandardBackends) {
         $manifest = $(if ($BuildManifestSha256) { $BuildManifestSha256 } else { '<sha256 of the staged build.json, read from the venue cache at run time>' })
-        $argv = Get-ChainArgs $b (Join-Path $RunDir "chain-$b") $manifest
+        $argv = Get-ChainArgs $b ([IO.Path]::Combine($RunDir, "chain-$b")) $manifest
         Out-Line ("BASELINE_CMD backend=$b pwsh " + (($argv | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '))
     }
     exit 0
@@ -317,7 +376,7 @@ Out-Line "BASELINE_BUILD sourceCommit=$commit buildManifestSha256=$manifest"
 
 # ------------------------------------------------------------------ 3. the chains (bounded children) --------------------------------------------------------------
 function Invoke-BoundedChain([string]$Backend) {
-    $chainRun = Join-Path $RunDir "chain-$Backend"
+    $chainRun = [IO.Path]::Combine($RunDir, "chain-$Backend")
     New-Item -ItemType Directory -Force -Path $chainRun | Out-Null
     $psi = [Diagnostics.ProcessStartInfo]::new($pwshExe)
     foreach ($a in (Get-ChainArgs $Backend $chainRun $manifest)) { [void]$psi.ArgumentList.Add($a) }
@@ -332,7 +391,7 @@ function Invoke-BoundedChain([string]$Backend) {
     if ($timedOut) { $kill = Stop-ProcessConfirmed $p $startedAt }
     [void]$outTask.Wait(15000); [void]$errTask.Wait(15000)
     $out = $(if ($outTask.IsCompleted) { $outTask.Result } else { '' }); $err = $(if ($errTask.IsCompleted) { $errTask.Result } else { '' })
-    [IO.File]::WriteAllText((Join-Path $RunDir "chain-$Backend.out.txt"), $out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' }))
+    [IO.File]::WriteAllText([IO.Path]::Combine($RunDir, "chain-$Backend.out.txt"),$out + $(if ($err) { "`n--- stderr ---`n$err" } else { '' }))
     $resultLine = @($out -split "`r?`n" | Where-Object { $_ -like 'CHAIN_RESULT=*' }) | Select-Object -Last 1
     $result = $(if ($resultLine) { try { $resultLine.Substring('CHAIN_RESULT='.Length) | ConvertFrom-Json } catch { $null } } else { $null })
     [pscustomobject]@{ backend = $Backend; exit = $(if ($timedOut) { $null } else { $p.ExitCode }); timedOut = $timedOut; result = $result; stderr = $err
@@ -546,7 +605,7 @@ if ($rows.Count -gt 0) {
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes($text + "`n")
     # F: ONE write under a machine-wide named mutex, the file opened shared for read AND write: a second run appending to the same trend file waits its turn (no sharing violation,
     # no row lost, no line interleaved). The rows are first written to the run dir, so a lost mutex or a failed write still leaves them on disk.
-    [IO.File]::WriteAllBytes((Join-Path $RunDir 'baseline-rows.jsonl'), $bytes)
+    [IO.File]::WriteAllBytes([IO.Path]::Combine($RunDir, 'baseline-rows.jsonl'), $bytes)
     $mutexName = 'Global\MLV-VenueBaselineTrend-' + [BitConverter]::ToString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([IO.Path]::GetFullPath($TrendFile).ToLowerInvariant()))).Replace('-', '').Substring(0, 24)
     $trendMutex = [Threading.Mutex]::new($false, $mutexName)
     $held = $false
@@ -574,7 +633,7 @@ $summary = [ordered]@{
     chains = @($chains | ForEach-Object { [ordered]@{ backend = $_.backend; exit = $_.exit; timedOut = $_.timedOut; killAttempted = $_.killAttempted; terminationConfirmed = $_.terminationConfirmed
         stopReason = $_.result.stopReason; ran = $_.result.ran; failed = $_.result.failed; notRun = $_.result.notRun } })
 }
-[IO.File]::WriteAllText((Join-Path $RunDir 'baseline-result.json'), ($summary | ConvertTo-Json -Compress -Depth 8))
+[IO.File]::WriteAllText([IO.Path]::Combine($RunDir, 'baseline-result.json'),($summary | ConvertTo-Json -Compress -Depth 8))
 Out-Line "BASELINE_EXIT code=$code reason=$reason rows=$($rows.Count)$(if ($typed) { " detail=$($typed.detail)" } elseif ($reason -ceq 'NO_MEASUREMENT') { " detail=$noMeasurementDetail" })"
 Out-Line ('BASELINE_RESULT=' + ($summary | ConvertTo-Json -Compress -Depth 8))
 Complete-VenueProcess -ExitCode $code

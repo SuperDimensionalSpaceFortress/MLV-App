@@ -102,6 +102,89 @@ TEST(GpuDeviceLossBreaker, ProfileKeySanitizesEveryPart)
     ASSERT_TRUE(core::profileKey("a\"b\\c", "d", 1, 1, 12, false).find('\\') == std::string::npos);
 }
 
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r19 (sol r18 B1): the startup-probe key is one no profile key can form, and its row
+// keeps the stored form ("utcMs|key", the key whole) an older build parses. Property over generated parts: every byte 0..255 as
+// a one-byte renderer and driver, "startup" spellings, slashes, and every clip shape the key takes; the oracle is the rule itself
+// (a sanitized part holds no '/', and the startup key holds one).
+TEST(GpuDeviceLossBreaker, NoProfileKeyIsTheStartupLossKeyAndItsRowParsesWhole)
+{
+    const std::string startup = core::kStartupLossKey;
+    ASSERT_EQ(std::string("startup/unknown;unknown;unknown"), startup);
+    ASSERT_EQ(std::string("unknown;unknown;unknown"), core::blankProfileKey());
+    std::vector<std::string> parts = {"", "startup", "startup/unknown", "startup/unknown;unknown;unknown", "/", "\\", "a/b",
+                                      "unknown", "unknown;unknown", "NVIDIA GeForce RTX 3060/PCIe/SSE2", "610.74"};
+    // r19 (adversary 70a02243:A4): the NUL byte too, and both clip encodings
+    for (int b = 0; b < 256; ++b) parts.push_back(std::string(1, static_cast<char>(b)));
+    int points = 0;
+    for (const std::string & renderer : parts)
+    for (const std::string & driver : {std::string(), std::string("610.74"), std::string("startup/"), renderer})
+    for (const int w : {0, 1920})
+    for (const bool compressed : {false, true})
+    {
+        const std::string key = core::profileKey(renderer, driver, w, w ? 1080 : 0, 14, compressed);
+        ASSERT_TRUE(key.find('/') == std::string::npos);
+        ASSERT_TRUE(key != startup);
+        const std::string handled = core::handledLossKey(false, renderer, driver, w, w ? 1080 : 0, 14, compressed);
+        ASSERT_TRUE(handled != startup);
+        ASSERT_EQ(key == core::blankProfileKey() ? std::string() : key, handled);
+        ++points;
+    }
+    ASSERT_TRUE(points > 1000);
+    ASSERT_EQ(startup, core::handledLossKey(true, "NVIDIA GeForce RTX 3060", "610.74", 1920, 1080, 14, false));
+    core::Loss parsed;
+    ASSERT_TRUE(core::parse(core::serialize({1760000000000LL, startup}), &parsed));
+    ASSERT_EQ(1760000000000LL, parsed.utcMs);
+    ASSERT_EQ(startup, parsed.key);
+}
+
+// r19 (sol r18 B1) in the core: a row on the blank profile key is never a repeat, whatever the loss's key; it stays stored. A
+// startup-key row is a startup loss's repeat within the window. Differential over generated histories (each of 0..4 rows a blank,
+// a startup or a clip row, at 0, 1 ms, kWindowMs and kWindowMs + 1 before the loss) against a naive count oracle that skips blank
+// rows and the window's far side.
+TEST(GpuDeviceLossBreaker, ABlankKeyRowIsNeverARepeatAcrossGeneratedHistories)
+{
+    const std::string blank = core::blankProfileKey();
+    const std::string startup = core::kStartupLossKey;
+    const std::string clip = "NVIDIA GeForce RTX 3060;610.74;1920x1080x14u";
+    const std::string keys[] = {blank, startup, clip};
+    const long long ages[] = {0, 1, core::kWindowMs, core::kWindowMs + 1};
+    int points = 0;
+    for (int n = 0; n <= 4; ++n)
+    {
+        int combos = 1;
+        for (int i = 0; i < n; ++i) combos *= 12;
+        for (int c = 0; c < combos; ++c)
+        for (const std::string & lossKey : keys)
+        {
+            std::vector<core::Loss> recent;
+            int code = c;
+            for (int i = 0; i < n; ++i, code /= 12) recent.push_back({kT0 - ages[(code % 12) / 3], keys[code % 3]});
+            std::size_t oracle = 1;
+            for (const core::Loss & e : recent)
+                if (e.key == lossKey && lossKey != blank && kT0 - e.utcMs <= core::kWindowMs) ++oracle;
+            const std::size_t storedBlank = std::count_if(recent.begin(), recent.end(), [&](const core::Loss & e) {
+                return e.key == blank && kT0 - e.utcMs <= core::kWindowMs;
+            });
+            const core::RecordResult r = core::recordLoss(recent, {kT0, lossKey}, kT0);
+            const std::string tag = "n=" + std::to_string(n) + " c=" + std::to_string(c) + " key=" + lossKey + " ";
+            ASSERT_EQ(tag + "count=" + std::to_string(oracle), tag + "count=" + std::to_string(r.sameProfileInWindow));
+            ASSERT_EQ(tag + "set=" + std::to_string(oracle >= 2 ? 1 : 0), tag + "set=" + std::to_string(r.setSafeStart ? 1 : 0));
+            const std::size_t keptBlank = std::count_if(recent.begin(), recent.end() - 1, [&](const core::Loss & e) { return e.key == blank; });
+            ASSERT_EQ(tag + "blank rows kept=" + std::to_string(storedBlank), tag + "blank rows kept=" + std::to_string(keptBlank));
+            ++points;
+        }
+    }
+    ASSERT_EQ(3 * (1 + 12 + 144 + 1728 + 20736), points);
+    // sol's input in the core: the legacy ordinary row 60 s before a startup loss counts nothing.
+    std::vector<core::Loss> legacy = {{kT0 - 60000, blank}};
+    const core::RecordResult b1 = core::recordHandledLoss(legacy, {kT0, startup}, kT0);
+    ASSERT_EQ(1, b1.sameProfileInWindow);
+    ASSERT_FALSE(b1.setSafeStart);
+    ASSERT_EQ(2, (int)legacy.size());
+    ASSERT_EQ(kT0 - 60000, legacy.front().utcMs);
+    ASSERT_EQ(blank, legacy.front().key);
+}
+
 TEST(GpuDeviceLossBreaker, OneLossSetsNoFlag)
 {
     std::vector<core::Loss> recent;
@@ -1486,6 +1569,39 @@ TEST(GpuDeviceLossBreaker, MainDeliversAPendingStartupLossRightAfterTheApplicati
     ASSERT_TRUE(breaker.contains(QStringLiteral("    g_sessionLossUnqueued.store(true);\n    queuePendingSessionLoss();\n}")));
 }
 
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r17 (adversary f01eafe4:A2): in handleSessionLoss the first clock reading comes
+// before any profile key is formatted (PLAYBACK-BACKEND-R5-A1-CARRY-1 r3: after the captured GL identity and clip, before the
+// key). f01eafe4 formatted the key for its startup-key check above that reading, so a clock moving during the formatting
+// gave a later first reading and pruned a stored repeat. RED on f01eafe4.
+TEST(GpuDeviceLossBreaker, TheFirstClockReadingInTheHandlerPrecedesEveryProfileKey)
+{
+    const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
+    const int start = breaker.indexOf(QStringLiteral("\nvoid handleSessionLoss()\n{\n"));
+    ASSERT_TRUE(start > 0);
+    const int end = breaker.indexOf(QStringLiteral("\n}\n"), start);
+    ASSERT_TRUE(end > start);
+    const QString body = breaker.mid(start, end - start);
+    // r19 (adversary 70a02243:A1): the live statement, so a comment that names currentUtcMs() is not taken for the reading.
+    const int clock = body.indexOf(QStringLiteral("const long long beforeStore = currentUtcMs();"));
+    // r17 (adversary 07ec20c4:A5): a spaced call (`profileKey (`) is seen too, and so is a key held in a variable formed by one.
+    // r19 (sol r18 B1, adversary ea70fe00:A3, 70a02243:A1): any key-forming call, core::profileKey, core::blankProfileKey or
+    // core::handledLossKey, by its call (a name and an opening bracket), so renaming a variable to one ending in LossKey forms
+    // no key.
+    const QRegularExpressionMatch call =
+        QRegularExpression(QStringLiteral("\\w*(?:[Pp]rofile[Kk]ey|[Ll]oss[Kk]ey)\\s*\\(")).match(body);
+    const int key = call.hasMatch() ? call.capturedStart() : -1;
+    ASSERT_TRUE(clock > 0);
+    ASSERT_TRUE(key > 0);
+    ASSERT_EQ(std::string("first clock reading before the first profile key"),
+              std::string(clock < key ? "first clock reading before the first profile key"
+                                      : "a profile key before the first clock reading"));
+    // The captured identity and clip are read before that clock reading (and are there: a missing spelling is no pass).
+    const int gl = body.indexOf(QStringLiteral("g_lossCapture.gl"));
+    const int clip = body.indexOf(QStringLiteral("unpackClip(g_lossCapture.clip)"));
+    ASSERT_TRUE(gl > 0 && gl < clock);
+    ASSERT_TRUE(clip > 0 && clip < clock);
+}
+
 namespace
 {
 // GPU-LOSS-EMIT-BEFORE-UNLOCK-1: each llrawproc section that captures CUDA codes under the backend mutex and
@@ -1799,8 +1915,9 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
                               "    if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);\n",
                               "    llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);\n",
                               "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
-                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan
-                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan.
+                              // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: 4 events (a probe's older codes, then its own)
+                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 4);\n",
                               // PLAYBACK-BACKEND-SETTING-UI-1 r3: run_backend's refused-availability scan (8 spaces)
                               "        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
                               // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the device-to-GL copy's scan.
