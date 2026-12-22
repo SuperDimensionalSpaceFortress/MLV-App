@@ -286,7 +286,8 @@ if ($env:ANCHOR -ne '0') {
 }
 if ($env:BAD_TICKS) {
     # r4b (pass 5 A4's input): a malformed anchor value that a [long] cast reads as tick zero ('' and $false), a zero tick, or a digit string
-    $badTick = switch ($env:BAD_TICKS) { 'empty' { '' } 'false' { $false } 'digits0' { '0' } 'zero' { [long]0 } 'text' { [string][System.Diagnostics.Stopwatch]::GetTimestamp() } }
+    $badTick = switch ($env:BAD_TICKS) { 'empty' { '' } 'false' { $false } 'digits0' { '0' } 'zero' { [long]0 } 'text' { [string][System.Diagnostics.Stopwatch]::GetTimestamp() }
+        'array' { , [object[]]@([long][System.Diagnostics.Stopwatch]::GetTimestamp()) } 'future' { [long][System.Diagnostics.Stopwatch]::GetTimestamp() + [long](1000 * [System.Diagnostics.Stopwatch]::Frequency) } }
     $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue $badTick -Force
 }
 if ($env:ARRAY_FIELD) {
@@ -297,6 +298,11 @@ if ($env:ARRAY_FIELD) {
     $marker | Add-Member -NotePropertyName startMonoTicks -NotePropertyValue $tickValue -Force
     if ($env:ARRAY_FIELD -eq 'freq') { $marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue ([object[]]@([long][System.Diagnostics.Stopwatch]::Frequency)) -Force }
 }
+if ($env:LAUNCHING_OLD) {
+    # r5 (pass 7 A3's input): the launch-preparation anchor, 10 s older than the stored instant (a launching agent's, read before the launch)
+    $marker | Add-Member -NotePropertyName launchingMonoTicks -NotePropertyValue ([long][System.Diagnostics.Stopwatch]::GetTimestamp() - [long](10 * [System.Diagnostics.Stopwatch]::Frequency)) -Force
+}
+if ($env:NO_START) { $marker.PSObject.Properties.Remove('startMonoTicks') }
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
 catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-deadline' } else { 'threw: ' + $_.Exception.Message } }
@@ -406,6 +412,85 @@ catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-dead
                 self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
                 self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a one-element array {field} was taken as an anchor: {r}")
                 self.assertLess(r["killedAtSec"], 4.2, r)
+
+    def test_r5_pass7_a3_a_present_unusable_start_anchor_never_falls_through_to_the_launching_anchor(self) -> None:
+        # r5 (pass 7 A3's input, scaled): a launched marker, 3 s budget, startMonoTicks present but unusable (a one-element array, '', a zero
+        # tick, a digit string, a tick in the future) and launchingMonoTicks 10 s old. The launching anchor is only for a marker with NO launched
+        # write: here the wait is the base's, toward the stored instant (killed at ~3 s). 9ad4aba1 skipped the bad start tick, took the 10 s old
+        # launching tick and killed the child at once.
+        for bad in ("array", "empty", "zero", "digits0", "future"):
+            with self.subTest(bad=bad):
+                r = self.run_adopt("3", "0", "1", BAD_TICKS=bad, LAUNCHING_OLD="1")
+                self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+                self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a present unusable startMonoTicks ({bad}) fell through to the launching anchor: {r}")
+                self.assertLess(r["killedAtSec"], 4.2, r)
+
+    def test_r5_pass7_a3_controls_the_launching_anchor_still_serves_a_marker_without_a_start_tick(self) -> None:
+        # Controls for the row above. A launching marker with NO startMonoTicks counts from its launching tick (10 s old: killed at once), and a
+        # usable startMonoTicks wins over an older launching tick (killed at its own 3 s bound).
+        r = self.run_adopt("3", "0", "1", LAUNCHING_OLD="1", NO_START="1")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+        self.assertLess(r["killedAtSec"], 1.0, f"a launching marker's own anchor was not used: {r}")
+        r = self.run_adopt("3", "0", "1", LAUNCHING_OLD="1")
+        self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+        self.assertGreaterEqual(r["killedAtSec"], 2.9, f"an older launching tick outranked a usable start tick: {r}")
+        self.assertLess(r["killedAtSec"], 4.2, r)
+
+    # ---------------------------------------------------------------- r5 pass 7 A1: the launched-marker write retries inside the job's budget
+    MARKER_BUDGET = r"""
+$script:OwnMarkerWriteIds = [System.Collections.Generic.HashSet[string]]::new()
+function Read-JsonFile { param($Path) $null }
+function Set-OwnPendingMarkerTmp { param($Path, $Tmp) }
+function Clear-OwnPendingMarkerTmp { param($Path) }
+$capped = (Get-Command Write-StartedMarkerVerified).Parameters.ContainsKey('DeadlineTicks')
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($c in ($env:CASES | ConvertFrom-Json)) {
+    # a virtual clock: every attempt (a write held open, its readback unreadable) costs ATTEMPT ticks; a sleep costs its milliseconds, rounded up
+    $script:VF = [long]$c.f; $script:VT = [long]1000000007; $script:AttemptTicks = [long]$c.attempt
+    $script:Events = [System.Collections.Generic.List[object]]::new()
+    function Get-AgentMonotonicTicks { return [long]$script:VT }
+    function Get-AgentMonotonicFrequency { return [long]$script:VF }
+    function Write-JsonFileAtomic { param($Path, $InputObject) $script:Events.Add(@{ k = 'attempt'; at = [long]$script:VT }); $script:VT += $script:AttemptTicks; [pscustomobject]@{ ok = $false; error = 'held open'; tmp = $null } }
+    function Start-Sleep { param([int]$Milliseconds, [int]$Seconds) $script:Events.Add(@{ k = 'sleep'; at = [long]$script:VT; ms = $Milliseconds }); $script:VT += [long][Math]::Ceiling($Milliseconds * [double]$script:VF / 1000.0) }
+    $deadline = [long]$script:VT + [long]$c.left
+    if ($capped) { $ok = Write-StartedMarkerVerified -Path 'm.json' -Marker ([pscustomobject]@{ phase = 'launched' }) -DeadlineTicks $deadline -Frequency $script:VF }
+    else { $ok = Write-StartedMarkerVerified -Path 'm.json' -Marker ([pscustomobject]@{ phase = 'launched' }) }
+    $out.Add(@{ ok = [bool]$ok; deadline = $deadline; events = @($script:Events) })
+}
+$script:VF = [long]10000000; $script:VT = [long]5; $script:AttemptTicks = [long]0; $script:Events = [System.Collections.Generic.List[object]]::new()
+$null = Write-StartedMarkerVerified -Path 'm.json' -Marker ([pscustomobject]@{ phase = 'launching' })
+[Console]::Out.WriteLine((@{ capped = $capped; cases = @($out); uncapped = @($script:Events) } | ConvertTo-Json -Compress -Depth 6))
+"""
+
+    def test_r5_pass7_a1_the_launched_marker_retries_never_wait_past_the_job_deadline(self) -> None:
+        # r5 (pass 7 A1's input as a sweep): the launched write is held open (no attempt verifies), with LEFT of the job's budget when it starts
+        # (0 to 5 s across every 100 ms retry edge) and each attempt costing 0, 40 or 150 ms, at two frequencies. No retry sleep ends past the
+        # deadline and no attempt starts at or after it; a budget that holds all ten attempts gets all ten. 9ad4aba1 slept 100 ms after each of
+        # ten attempts whatever was left (up to 3 s past the bound before the monitor's first deadline check).
+        cases = []
+        for f in (10_000_000, 3_579_545):
+            for left_ms in (0, 1, 50, 99, 100, 101, 150, 250, 999, 1000, 2999, 3000, 3001, 5000):
+                for attempt_ms in (0, 40, 150):
+                    cases.append({"f": f, "left": left_ms * f // 1000, "attempt": attempt_ms * f // 1000})
+        r = run_ps(["Write-StartedMarkerVerified"], self.MARKER_BUDGET, timeout=120, env_extra={"CASES": json.dumps(cases)})
+        self.assertEqual(len(r["cases"]), len(cases))
+        late = []
+        for c, got in zip(cases, r["cases"]):
+            deadline = got["deadline"]
+            events = got["events"]
+            self.assertFalse(got["ok"])
+            for e in events:
+                if e["k"] == "attempt" and e["at"] >= deadline:
+                    late.append((c, "attempt at/after the deadline", e))
+                if e["k"] == "sleep" and Fraction(e["at"]) + Fraction(e["ms"] * c["f"], 1000) > deadline:
+                    late.append((c, "sleep ends past the deadline", e))
+            attempts = sum(1 for e in events if e["k"] == "attempt")
+            if Fraction(c["left"]) >= 10 * (Fraction(c["attempt"]) + Fraction(100 * c["f"], 1000)):
+                self.assertEqual(attempts, 10, f"a budget that holds every retry lost some: {c} {events}")
+        self.assertEqual(late, [], f"{len(late)} of {len(cases)} cases waited or wrote past the job deadline (capped={r['capped']}); first: {late[:3]}")
+        # no deadline (the recovery writers): the ten attempts and their sleeps are unchanged
+        self.assertEqual(sum(1 for e in r["uncapped"] if e["k"] == "attempt"), 10)
+        self.assertEqual(sum(1 for e in r["uncapped"] if e["k"] == "sleep"), 10)
 
     # ---------------------------------------------------------------- r4b pass 5 A3: a status budget spent before the first wait
     STATUS_SPENT = r"""
@@ -837,6 +922,15 @@ class StaticGuardTests(unittest.TestCase):
         self.assertIn(add, qj)
         self.assertIn("$marker | Add-Member -NotePropertyName monoFrequency -NotePropertyValue ([long]$jobFreq) -Force", qj)
         self.assertLess(qj.index(add), qj.index("$launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker"))
+
+    def test_r5_pass7_a1_both_launched_writes_are_capped_by_the_job_deadline(self) -> None:
+        # r5 (pass 7 A1): the job's deadline is known before the first launched write, and both launched writes (the first and the per-slice
+        # retry) are capped by it, so the write's retries never run the job past its bound before the monitor's first deadline check.
+        qj = self.function("Invoke-QueuedJob")
+        capped = "Write-StartedMarkerVerified -Path $markerPath -Marker $marker -DeadlineTicks $deadlineTicks -Frequency $jobFreq"
+        self.assertEqual(qj.count(capped), 2, "both launched writes carry the job deadline")
+        self.assertEqual(qj.count("Write-StartedMarkerVerified -Path $markerPath -Marker $marker"), 2)
+        self.assertLess(qj.index("$deadlineTicks = $jobStartTicks + $jobBoundTicks"), qj.index(capped))
 
     def test_r4b_pass5_a1_a2_the_job_monitor_keeps_a_seen_exit_and_walks_only_after_one(self) -> None:
         # r4b pass 5 A2: the slice wait's own answer is kept, and an exit it saw is timed by a clock read made straight after it, with nothing

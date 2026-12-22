@@ -1251,9 +1251,19 @@ function Write-StartedMarkerVerified {
     # THREE OUTCOMES: $true = done (the marker on disk is this write); $false = not done OR cannot tell (the
     # write may have landed with its readback failing) -- callers treat $false as "the disk may hold the old
     # marker or this one", never as either for certain.
-    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Marker)
+    # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r5 (adversary pass 7 A1): a write made inside a running job's budget passes that job's deadline tick
+    # (-DeadlineTicks, at -Frequency). It then starts no attempt at or after the deadline, and sleeps its 100 ms between attempts only when the
+    # whole sleep ends inside it (whole milliseconds rounded down); otherwise it stops at once with $false (not done / cannot tell), so the
+    # monitor's own deadline check is reached at the bound. 9ad4aba1 retried ten times whatever was left, up to ~3 s past the bound.
+    # Without a deadline (the recovery writers) the ten attempts are unchanged.
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Marker, $DeadlineTicks = $null, [long]$Frequency = 0)
     $lastError = $null
+    $capped = ($null -ne $DeadlineTicks -and $Frequency -gt 0)
     for ($i = 0; $i -lt 10; $i++) {
+        if ($capped -and (& ${function:Get-AgentMonotonicTicks}) -ge [long]$DeadlineTicks) {
+            Add-AgentLogLine "started marker write not verified path=$Path phase=$($Marker.phase): the job's budget is spent after $i attempts lastError=[$lastError]"
+            return $false
+        }
         $writeId = [guid]::NewGuid().ToString("N")
         $Marker | Add-Member -NotePropertyName writeId -NotePropertyValue $writeId -Force
         [void]$script:OwnMarkerWriteIds.Add($writeId)   # r2d: a marker carrying this id is THIS agent's own
@@ -1271,6 +1281,13 @@ function Write-StartedMarkerVerified {
         }
         $back = Read-JsonFile -Path $Path
         if ($null -ne $back -and $back.writeId -eq $writeId) { Clear-OwnPendingMarkerTmp -Path $Path; return $true }
+        if ($capped) {
+            $writeLeftTicks = [long]$DeadlineTicks - (& ${function:Get-AgentMonotonicTicks})
+            if ($writeLeftTicks -le 0 -or [Math]::Floor($writeLeftTicks * 1000.0 / [double]$Frequency) -lt 100) {
+                Add-AgentLogLine "started marker write not verified path=$Path phase=$($Marker.phase): under 100 ms of the job's budget left after $($i + 1) attempts lastError=[$lastError]"
+                return $false
+            }
+        }
         Start-Sleep -Milliseconds 100
     }
     Add-AgentLogLine "started marker write not verified path=$Path phase=$($Marker.phase) after 10 attempts lastError=[$lastError]"
@@ -1639,12 +1656,16 @@ function Invoke-AdoptStartedJob {
         # r4b (pass 6 A1): assigned, never taken from an if-expression's output, which unrolls a one-element array into the whole number it holds.
         $adoptFreqValue = $null
         if ($null -ne $adoptAnchorFreq) { $adoptFreqValue = $adoptAnchorFreq.Value }
+        # r5 (adversary pass 7 A3): the FIRST anchor PRESENT decides. launchingMonoTicks serves only a marker with no startMonoTicks at all (a
+        # launching marker that never got its launched write); a startMonoTicks that is present but unusable is a refusal, so the wait is the
+        # base's toward the stored instant (9ad4aba1 skipped it and took the older launching tick, killing a healthy child early).
         foreach ($anchorName in @('startMonoTicks', 'launchingMonoTicks')) {
             $anchorProp = $Marker.PSObject.Properties[$anchorName]
             if ($null -eq $anchorProp) { continue }
             $anchorValue = $anchorProp.Value
-            if (-not ($anchorValue -is [long] -or $anchorValue -is [int]) -or -not ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int])) { continue }
-            if ([long]$adoptFreqValue -eq $adoptFreq -and [long]$anchorValue -gt 0 -and [long]$anchorValue -le $adoptNowTicks) { $adoptAnchorTicks = [long]$anchorValue; break }
+            if (($anchorValue -is [long] -or $anchorValue -is [int]) -and ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int]) -and
+                [long]$adoptFreqValue -eq $adoptFreq -and [long]$anchorValue -gt 0 -and [long]$anchorValue -le $adoptNowTicks) { $adoptAnchorTicks = [long]$anchorValue }
+            break
         }
         $adoptDeadlineTicks = $null
         # r3 pass 4 A2: an unrepresentable deadline (the MinValue sentinel above) reads as passed on BOTH clocks: an anchor never revives it.
@@ -4997,10 +5018,12 @@ function Invoke-QueuedJob {
         #                 command line, or orphans -- never re-queues (the out file exists from here on).
         Set-LaunchedMarkerFields -Marker $marker -Identity (Get-ProcessIdentity -ProcessId $jobProcess.Id)
         $marker | Add-Member -NotePropertyName childPid -NotePropertyValue $jobProcess.Id -Force
-        $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker
+        # r5 (adversary pass 7 A1): the deadline is known before the first launched write, and both launched writes are capped by it, so their
+        # retries never run the job past its bound before the monitor's deadline check below.
+        $deadlineTicks = $jobStartTicks + $jobBoundTicks
+        $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker -DeadlineTicks $deadlineTicks -Frequency $jobFreq
         if (-not $launchedPersisted) { Add-AgentLogLine "launched marker job=$jobId pid=$($jobProcess.Id) not verified; the child runs, the marker still reads launching; retrying each slice" }
 
-        $deadlineTicks = $jobStartTicks + $jobBoundTicks
         $waitSliceMs = [Math]::Max(250, [Math]::Min(5000, $PollSeconds * 1000))
         # r2 pass 2 A2, r3 pass 3 A2: an exit first SEEN at or after the bound (say during the launched-marker retries above) is a timeout, never
         # a success: late completion cannot succeed. The exit is looked at FIRST and the clock read AFTER it (r2 read the clock first, so an exit
@@ -5012,7 +5035,7 @@ function Invoke-QueuedJob {
         $exitTimed = $false
         while (-not ($exitSeen = $jobProcess.HasExited) -and -not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks))) {
             if (-not $launchedPersisted) {
-                $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker
+                $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker -DeadlineTicks $deadlineTicks -Frequency $jobFreq
                 if ($launchedPersisted) { Add-AgentLogLine "launched marker job=$jobId pid=$($jobProcess.Id) verified on retry" }
             }
             # BACHELOR-LEASE-RENEW-MARGIN-1 r1: the renew tick also runs inside this walk (before each CIM query), the slow step of
