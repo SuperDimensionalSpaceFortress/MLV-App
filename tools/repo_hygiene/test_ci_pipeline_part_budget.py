@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
@@ -107,14 +108,17 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "New-Item -ItemType Directory -Force $env:MLVAPP_CRASH_FORENSICS_LOG_DIR | Out-Null",
     "$suiteOutput = Join-Path $env:RUNNER_TEMP \"pipeline-tests-output.txt\"",
     "New-Item -ItemType File -Force $suiteOutput | Out-Null",
-    "$testNames = @(",
+    # r13 (sol r12 blocker 2): every append to the suite log goes through this; an append that fails ends the step.
+    "function Write-SuiteLog([string[]]$Text) { Write-Output $Text; try { Add-Content -Path $suiteOutput -Value $Text -ErrorAction Stop } catch { throw \"suite log append failed: $($_.Exception.Message)\" } }",
+    # r13 (sol r12 blocker 1): names are compared by exact case, as the executable compares them.
+    "$testNames = @([Linq.Enumerable]::Distinct([string[]]@(",
     "foreach ($file in Get-ChildItem tests\\pipeline -Filter *.cpp) {",
     "$text = Get-Content -LiteralPath $file.FullName -Raw",
     "foreach ($match in [regex]::Matches($text, 'TEST(?:_[FP])?\\(\\s*([A-Za-z0-9_]+)\\s*,\\s*([A-Za-z0-9_]+)')) {",
     "\"{0}.{1}\" -f $match.Groups[1].Value.Trim(), $match.Groups[2].Value.Trim()",
     "}",
     "}",
-    ") | Sort-Object -Unique",
+    ")) | Sort-Object -CaseSensitive)",
     "if ($testNames.Count -eq 0) { throw \"pipeline test registry discovery returned no tests\" }",
     TESTS_PER_SHARD_PLACEHOLDER,
     SOLO_PLACEHOLDER,
@@ -133,9 +137,8 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "}",
     "}",
     "$shardedNames = @($shards | ForEach-Object { $_.Filter -split ':' })",
-    "if ($shardedNames.Count -ne $testNames.Count -or",
-    "@($shardedNames | Sort-Object -Unique).Count -ne $testNames.Count -or",
-    "@(Compare-Object $testNames ($shardedNames | Sort-Object -Unique)).Count -ne 0) {",
+    "$sharded = [Collections.Generic.HashSet[string]]::new([string[]]$shardedNames)",
+    "if ($shardedNames.Count -ne $testNames.Count -or $sharded.Count -ne $testNames.Count -or -not $sharded.SetEquals([string[]]$testNames)) {",
     "throw \"pipeline shards do not cover each test exactly once (tests=$($testNames.Count) sharded=$($shardedNames.Count))\"",
     "}",
     "Write-Output (\"pipeline shard plan: tests={0} shards={1}\" -f $testNames.Count, $shards.Count)",
@@ -183,22 +186,27 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output (\"PIPELINE-PART-TESTS part={0} {1}\" -f $part, ($myTestNames -join ','))",
     # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2 (sol B2): the bounded child runner; test_ci_bounded_child_wait.py drives it.
     "function Start-BoundedPipelineChild {",
-    "param([string]$Name, [string[]]$Arguments, [string]$OutputPath)",
+    "param([string[]]$Name, [string[]]$Arguments, [string[]]$OutputPath)",
     # r5: the runner's own lines are compacted (one statement per setting no longer) to make room in the step's 21000-character
     # expression for the r5 drain clock (adversary r4 pass 2 A4) and the guarded process waits (A6).
     "$psi = [Diagnostics.ProcessStartInfo]@{ FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path; WorkingDirectory = $env:GITHUB_WORKSPACE; UseShellExecute = $false; RedirectStandardOutput = $true; RedirectStandardError = $true }",
     "foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }",
     # r3 (adversary r2 A4): a launch that throws closes the spools it already opened.
-    "$sinks = @()",
+    # r13 (sol r12 blocker 3): every spool of the batch is opened before its first child is launched.
+    "$sinks = @(); $n = 0",
     "try {",
-    "foreach ($stream in 'stdout', 'stderr') { $sinks += [IO.FileStream]::new(\"$OutputPath.$stream.txt\", 'Create', 'Write', 'Read', 1) }",
+    "foreach ($path in $OutputPath) { foreach ($stream in 'stdout', 'stderr') { $sinks += [IO.FileStream]::new(\"$path.$stream.txt\", 'Create', 'Write', 'Read', 1) } }",
+    "foreach ($path in $OutputPath) {",
     "$process = [Diagnostics.Process]::new()",
     "$process.StartInfo = $psi",
     # r4 it1 (adversary r4 pass 1 A2): the budget clock starts before the native launch, never after it.
-    "$clock = [Diagnostics.Stopwatch]::StartNew()",
-    "if (-not $process.Start()) { throw \"failed to start pipeline child $Name\" }",
-    "} catch { foreach ($sink in $sinks) { $sink.Dispose() }; throw }",
-    "[pscustomobject]@{ Name = $Name; Process = $process; Clock = $clock; OutputPath = $OutputPath; Sinks = $sinks; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($sinks[0]), $process.StandardError.BaseStream.CopyToAsync($sinks[1])) }",
+    "$clock = [Diagnostics.Stopwatch]::StartNew(); $launched = [DateTime]::UtcNow",
+    "if (-not $process.Start()) { throw \"failed to start pipeline child $($Name[$n])\" }",
+    "$own = $sinks[(2 * $n), (2 * $n + 1)]; $n++",
+    "[pscustomobject]@{ Name = $Name[$n - 1]; Process = $process; Clock = $clock; Launched = $launched; OutputPath = $path; Sinks = $own; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($own[0]), $process.StandardError.BaseStream.CopyToAsync($own[1])) }",
+    "}",
+    # Only the spools of children that did not start are closed here; a started child's belong to its pumps and reader.
+    "} catch { foreach ($sink in $sinks | Select-Object -Skip (2 * $n)) { $sink.Dispose() }; throw }",
     "}",
     "function Wait-BoundedPipelineChild {",
     # r5 fix iteration 1 (adversary r5 pass 1 A1): test_repo_hygiene's process-bound guard reads the typed 240-second default
@@ -206,14 +214,16 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)]",
     "[int]$WaitMilliseconds = 240000",
     ")",
-    # r4 (adversary r3 pass 3 A1, A4; r4 pass 1 A1, A4): one call judges a whole batch on the monotonic launch Clock (no
-    # wall-clock ExitTime). A child is in time only when a wait that began by its deadline saw it exit AND the clock read after
-    # that wait is still within the deadline. Every exit wait comes before any kill; the job log has the timeout and the kill
+    # r4 (adversary r3 pass 3 A1, A4; r4 pass 1 A1, A4): one call judges a whole batch. A child whose exit is seen by its
+    # deadline on the monotonic launch Clock is in time. r13 (sol r12 blocker 4): one seen exited only after the deadline is
+    # judged by its own exit time, never by when the waiter woke: the larger of (Clock now - the exit's age) and (ExitTime - the
+    # wall time at the launch), so no single wall-clock step can bring a late exit inside the budget (r4 A1). A child still
+    # running is late. Every exit wait comes before any kill; the job log has the timeout and the kill
     # outcome (r3 pass 2 A6) before any child's grace, drain or read wait.
     "$kids = @($Child)",
     # r5 (adversary r4 pass 2 A6): an exit wait that throws is a wait that did not see the exit in time (killed, exit 124), and a
     # post-kill wait that throws reads exitedAfterKill=False; neither ends the call before every child has its result.
-    "$late = @(foreach ($c in $kids) { try { $e = [long]$c.Clock.ElapsedMilliseconds; -not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit([int]($WaitMilliseconds - $e)) -and $c.Clock.Elapsed.TotalMilliseconds -le $WaitMilliseconds) } catch { $true } })",
+    "$late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ([DateTime]::UtcNow - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })",
     "$i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }; $kill = \"BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill\"; Write-Host $kill }; $kill })",
     "for ($i = 0; $i -lt $kids.Count; $i++) {",
     "$Child = $kids[$i]; $process = $Child.Process; $timedOut = $late[$i]; $note = ''",
@@ -247,12 +257,9 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "}",
     "foreach ($shard in $myShards) {",
     "$shardOutput = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $shard.Name)",
-    "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} =====\" -f $shard.Name, $shard.Filter)",
+    "Write-SuiteLog (\"===== SHARD {0} FILTER {1} =====\" -f $shard.Name, $shard.Filter) | Out-Null",
     "$shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @(\"--gtest_filter=$($shard.Filter)\") -OutputPath $shardOutput)",
-    "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
-    "Add-Content -Path $suiteOutput -Value $shardResult.Output",
-    "Write-Output (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
-    "Write-Output $shardResult.Output",
+    "Write-SuiteLog (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode), $shardResult.Output",
     "$shardExit = $shardResult.ExitCode",
     "if ($shardResult.TimedOut) {",
     "throw \"pipeline_tests shard $($shard.Name) exceeded 240 seconds (exit 124; output retained)\"",
@@ -288,10 +295,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "'--hash-output', $goldenActualOutput,",
     "\"--gtest_filter=$goldenProducerFilter\"",
     ") -OutputPath $goldenOutput)",
-    "Add-Content -Path $suiteOutput -Value (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
-    "Add-Content -Path $suiteOutput -Value $goldenResult.Output",
-    "Write-Output (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
-    "Write-Output $goldenResult.Output",
+    "Write-SuiteLog (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode), $goldenResult.Output",
     "if ($goldenResult.TimedOut) {",
     "throw 'pipeline golden producer job exceeded 240 seconds (exit 124; output retained)'",
     "}",
@@ -311,25 +315,19 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$stressPlannedAttempts = $stressBatchCount * $stressBatchSize",
     "$stressAchievedAttempts = 0",
     "$powerDisclosure = 'STRESS-PREREG targetPower=95% historicalContendedRate=2/72 historicalLoad=24-way derivedN=107 cp95Lower=0.0033819 lowerBoundN=885 ciLoad=6-way ciN=24 pointPower=49.1% lowerBoundPower=7.8% dependence=within-batch-correlated'",
-    "Add-Content -Path $suiteOutput -Value $powerDisclosure",
-    "Write-Output $powerDisclosure",
+    "Write-SuiteLog $powerDisclosure",
     "for ($batch = 1; $batch -le $stressBatchCount; $batch++) {",
     "$stressProcesses = @()",
     "$batchFailures = @()",
-    "for ($run = 1; $run -le $stressBatchSize; $run++) {",
-    "$attempt = (($batch - 1) * $stressBatchSize) + $run",
-    "$name = \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $run, $attempt",
+    "$names = @(1..$stressBatchSize | ForEach-Object { \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $_, (($batch - 1) * $stressBatchSize + $_) })",
+    "$paths = @($names | ForEach-Object { Join-Path $env:RUNNER_TEMP \"pipeline-tests-$_.txt\" })",
     # Adversary r2 pass 2 A2: a launch that fails stops the batch's launches; the children already started are still waited on.
-    "try { $stressProcesses += Start-BoundedPipelineChild -Name $name -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath (Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $name)) } catch { $batchFailures += \"$($name):start-failed($($_.Exception.GetBaseException().Message))\"; Write-Output \"STRESS-START-FAILED $($batchFailures[-1])\"; break }",
-    "}",
+    "try { Start-BoundedPipelineChild -Name $names -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath $paths | ForEach-Object { $stressProcesses += $_ } } catch { $batchFailures += \"$($names[$stressProcesses.Count]):start-failed($($_.Exception.GetBaseException().Message))\"; Write-Output \"STRESS-START-FAILED $($batchFailures[-1])\" }",
     # r4 (A4, A2): the batch is judged in one call, and nothing before it writes a file (STRESS-ABORT carries a launch failure).
     "foreach ($stressResult in Wait-BoundedPipelineChild -Child $stressProcesses) {",
     "$stressOutput = $stressResult.Output",
     "$stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { \"$($stressResult.ExitCode)-undrained\" })",
-    "Add-Content -Path $suiteOutput -Value (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit)",
-    "Add-Content -Path $suiteOutput -Value $stressOutput",
-    "Write-Output (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit)",
-    "Write-Output $stressOutput",
+    "Write-SuiteLog (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit), $stressOutput",
     "$stressAchievedAttempts++",
     "if ($stressExit -ne 0) {",
     "$batchFailures += \"$($stressResult.Name):$stressExit\"",
@@ -337,13 +335,12 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "}",
     "if ($batchFailures.Count -ne 0) {",
     "$abort = \"STRESS-ABORT achieved=$stressAchievedAttempts planned=$stressPlannedAttempts failures=$($batchFailures -join ',')\"",
-    "Add-Content -Path $suiteOutput -Value $abort",
+    "Write-SuiteLog $abort",
     "throw $abort",
     "}",
     "}",
     "$stressComplete = \"STRESS-COMPLETE achieved=$stressAchievedAttempts planned=$stressPlannedAttempts failures=0\"",
-    "Add-Content -Path $suiteOutput -Value $stressComplete",
-    "Write-Output $stressComplete",
+    "Write-SuiteLog $stressComplete",
     "}",
     "& tools\\testing\\check-expected-failures.ps1 -SuiteOutput $suiteOutput",
     "if ($LASTEXITCODE -ne 0) {",
@@ -1251,7 +1248,9 @@ PWSH = shutil.which("pwsh")
 # wait read as a timeout, the runner's own lines compacted; adversary r4 pass 2 A4, A6). Same filter, same 900 s bound, one
 # child, no added wait: the seeds are not re-measured. r5 fix iteration 1: re-pinned again, the typed 240-second default back
 # on a line of its own (adversary r5 pass 1 A1); text only.
-PART_JOB_SHA256 = "44a80dd14ab04afaf66454bd76d595701d1728ad6b50ef9636923b8eece9dfc6"
+# r13: re-pinned for the parity copy's r13 shape (spools opened before the launch, an exit seen after the deadline judged by its
+# own exit time; sol r12 blockers 3 and 4). Same filter, same 900 s bound, one child, no added wait: the seeds are not re-measured.
+PART_JOB_SHA256 = "8d3b97cba9bb185a1a8c15de2f08bf70f48fa3baaafb8e7f0140ba9b79209775"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
@@ -1347,6 +1346,140 @@ class PartDispatchGuardTests(unittest.TestCase):
         self.assertNotIn("[int]'${{ matrix.part }}'", code)
         self.assertIn("-cnotmatch '^[1-9][0-9]*\\z'", code)
         self.assertIn("${{ strategy.job-index }}", code)
+
+
+def _plan_code(part_job: str) -> str:
+    """The pipeline step's run lines from `$testNames = ` to the shard-plan report: discovery, windows and coverage check."""
+    lines = _ps_lines(part_job)
+    _first, run, last = _step_span(lines)
+    body = [line[10:] for line in lines[run + 1 : last + 1] if line.startswith("          ")]
+    start = next(i for i, line in enumerate(body) if line.startswith("$testNames = "))
+    end = next(i for i, line in enumerate(body) if line.startswith('Write-Output ("pipeline shard plan'))
+    return "\n".join(body[start:end])
+
+
+def _coverage_code(part_job: str) -> str:
+    """The coverage check alone: the lines of _plan_code from `$shardedNames = `."""
+    code = _plan_code(part_job)
+    return code[code.index("$shardedNames = ") :]
+
+
+class PipelineDiscoveryCaseTests(unittest.TestCase):
+    """r13 (sol r12 blocker 1): the executable selects a test by exact case, so discovery, de-duplication and the coverage check
+    must keep two names that differ only by case. `Sort-Object -Unique` and `Compare-Object` folded them: one was never run."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.part_job = _workflow_job(_read_workflow(), "windows-product-oracles-part")
+
+    @staticmethod
+    def _run(script: str, files: dict[str, str], arguments: list[str]) -> list[str]:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            for name, content in files.items():
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            (folder / "run.ps1").write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(folder / "run.ps1"), str(folder), *arguments],
+                capture_output=True, text=True, encoding="utf-8", timeout=240,
+            )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines()
+
+    @staticmethod
+    def _registries() -> list[list[str]]:
+        rng = random.Random(20261222)
+        solo = RAW_LEVELS_LOOK_ASSIST_SOLOS[0]
+        rows = [
+            ["CaseProbe.Name", "CaseProbe.name"],  # sol's literal input
+            ["CaseProbe.Name", "caseprobe.Name", "CASEPROBE.NAME"],
+            [solo, solo.lower(), solo.upper()],  # a twin of a solo test is another test, and shared
+            ["Shell.A", "Shell.A", "Shell.a"],  # declared twice: one test, as before
+        ]
+        for _ in range(40):
+            names = []
+            for _ in range(rng.randint(1, 30)):
+                name = "".join(rng.choice("aAbB1_") for _ in range(rng.randint(1, 4))) + "." + "".join(rng.choice("aAbB1_") for _ in range(rng.randint(1, 4)))
+                names.append(name)
+                if rng.random() < 0.5:
+                    names.append("".join(rng.choice((char.lower(), char.upper())) for char in name))
+            rows.append(names)
+        return rows
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's discovery")
+    def test_names_that_differ_only_by_case_are_each_planned_once(self) -> None:
+        # Exact oracle: Python's set of the declared names. The workflow's own lines run over each generated registry, and the
+        # mirror (ci_pipeline_part_plan) must cut the same shards from it.
+        registries = self._registries()
+        files = {"code.txt": _plan_code(self.part_job)}
+        for number, names in enumerate(registries):
+            files[f"row{number:02d}/tests/pipeline/test_row.cpp"] = "".join(f"TEST({name.replace('.', ', ')}) {{}}\n" for name in names)
+        lines = self._run(
+            "param([string]$Root, [int]$Rows)\n"
+            "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
+            "for ($row = 0; $row -lt $Rows; $row++) {\n"
+            "  Set-Location -LiteralPath (Join-Path $Root ('row{0:D2}' -f $row))\n"
+            "  try { 'PLAN ' + (@(& $code | ForEach-Object { $_.Name + '=' + $_.Filter }) -join ' ') } catch { \"REFUSED $($_.Exception.Message)\" }\n"
+            "}\n"
+            "Set-Location -LiteralPath $Root\n",
+            files, [str(len(registries))],
+        )
+        self.assertEqual(len(lines), len(registries))
+        pattern, per_shard = _solo_pattern(self.part_job), _tests_per_shard(self.part_job)
+        for names, line in zip(registries, lines):
+            with self.subTest(names=names[:4]):
+                self.assertTrue(line.startswith("PLAN "), line)
+                shards = [entry.split("=", 1) for entry in line.split(" ")[1:]]
+                planned = [name for _shard, tests in shards for name in tests.split(":")]
+                self.assertEqual(sorted(planned), sorted(set(names)))
+                with tempfile.TemporaryDirectory() as scratch:
+                    (Path(scratch) / "test_row.cpp").write_text("".join(f"TEST({name.replace('.', ', ')}) {{}}\n" for name in names), encoding="utf-8")
+                    mirrored = plan.discover_test_names(Path(scratch))
+                self.assertEqual(sorted(mirrored), sorted(set(names)))
+                if os.name == "nt":  # the step runs on windows-latest; the sort's collation is the host's
+                    self.assertEqual(shards, [[shard.name, shard.filter] for shard in plan.build_shards(mirrored, per_shard, pattern)])
+
+    @unittest.skipUnless(PWSH and os.name == "nt", "the step's sort order is pinned on Windows, where it runs")
+    def test_the_real_registry_is_cut_as_the_mirror_cuts_it(self) -> None:
+        lines = self._run(
+            "param([string]$Root, [string]$Repo)\nSet-Location -LiteralPath $Repo\n"
+            "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
+            "& $code | ForEach-Object { $_.Name + '=' + $_.Filter }\n",
+            {"code.txt": _plan_code(self.part_job)}, [str(plan.REPO_ROOT)],
+        )
+        shards = plan.build_shards(plan.discover_test_names(), _tests_per_shard(self.part_job), _solo_pattern(self.part_job))
+        self.assertEqual(lines, [f"{shard.name}={shard.filter}" for shard in shards])
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's coverage check")
+    def test_the_coverage_check_compares_names_by_exact_case(self) -> None:
+        # Exact oracle: accepted iff the sharded names are the discovered names, each exactly once, compared as Python compares them.
+        rng = random.Random(1126)
+        pool = ["S.Foo", "S.foo", "s.Foo", "S.Bar", "S.BAR", "T.x"]
+        cases = [(["S.Foo", "S.foo"], ["S.Foo", "S.foo"]), (["S.Foo", "S.foo"], ["S.Foo", "S.Foo"]), (["S.Foo"], ["S.foo"])]
+        for _ in range(300):
+            names = rng.sample(pool, rng.randint(1, len(pool)))
+            sharded = rng.sample(names, len(names))
+            if rng.random() < 0.6:
+                sharded[rng.randrange(len(sharded))] = rng.choice(pool)
+            if rng.random() < 0.2:
+                sharded.append(rng.choice(pool))
+            cases.append((names, sharded))
+        lines = self._run(
+            "param([string]$Root)\n"
+            "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')))\n"
+            "foreach ($case in [IO.File]::ReadAllLines((Join-Path $Root 'cases.txt'))) {\n"
+            "  $testNames = @($case.Split('|')[0].Split(':')); $shards = @(@{ Filter = $case.Split('|')[1] })\n"
+            "  try { & $code; 'ACCEPT' } catch { 'REFUSE' }\n"
+            "}\n",
+            {"code.txt": _coverage_code(self.part_job), "cases.txt": "\n".join(":".join(names) + "|" + ":".join(sharded) for names, sharded in cases)}, [],
+        )
+        expected = ["ACCEPT" if sorted(names) == sorted(sharded) else "REFUSE" for names, sharded in cases]
+        wrong = [(case, got) for case, got, want in zip(cases, lines, expected) if got != want]
+        self.assertEqual(len(lines), len(cases))
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(cases)} cases disagree with the oracle")
+        self.assertGreater(min(expected.count("ACCEPT"), expected.count("REFUSE")), 50)
 
 
 class PartJobStructureTests(unittest.TestCase):

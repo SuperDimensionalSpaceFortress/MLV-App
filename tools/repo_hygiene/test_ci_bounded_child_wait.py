@@ -595,7 +595,7 @@ def unbounded_waits(body: str) -> list[str]:
 # OrdinalIgnoreCase, any dash). A name assembled at run time ('Wait' + 'ForExit') is outside it, like a native command or
 # Start-Sleep, which can already hold any step; the job's timeout-minutes bounds those.
 # The dedented runner_block text. A change to the runner is a change to this pin, made with the behaviour tests below.
-RUNNER_SHA256 = "d2dc342f593fbf43579bbb42403c8f1b1a1a10324f4514309250ebac1221abc9"
+RUNNER_SHA256 = "8c017dae4a63a80978fca6cebaa404ecc32d99965151bcf9ad9331df961212da"
 BLOCKING_NAMES = (
     # Waits on a process, task, handle, thread, runspace or job.
     "WaitForExit", "WaitForExitAsync", "WaitOne", "WaitAll", "WaitAny", "Wait", "WaitAsync", "SignalAndWait", "SpinUntil",
@@ -1221,12 +1221,19 @@ class BoundedWaitGuardTests(unittest.TestCase):
                 self.assertEqual(sum(1 for line in code if _KILL.search(line)), 1, "one Kill, inside Wait-BoundedPipelineChild")
                 self.assertIn("Wait-BoundedPipelineChild -Child", "\n".join(code))
 
-    def test_the_runner_reads_no_wall_clock(self) -> None:
-        # r4 (adversary r3 pass 3 A1, blocker): ExitTime - StartTime is wall-clock time, so a clock step during a run moved a
-        # late exit inside the budget (or an in-time exit out of it). Every deadline in the runner is on a monotonic Stopwatch.
+    def test_the_runner_reads_the_wall_clock_only_to_place_an_exit_seen_late(self) -> None:
+        # r4 (adversary r3 pass 3 A1, blocker): ExitTime - StartTime alone is wall-clock time, so a clock step during a run moved a
+        # late exit inside the budget. Every deadline in the runner is on a monotonic Stopwatch. r13 (sol r12 blocker 4): the one
+        # exception is a child seen exited only after its deadline, whose own exit time decides; the launch's wall time is stored
+        # for it, and both readings must be inside the budget (swept in test_a_verdict_comes_from_the_exit_s_own_time).
         wall_clock = re.compile(r"\.(?:ExitTime|StartTime)\b|Get-Date|\[(?:System\.)?DateTime(?:Offset)?\]|\.(?:Utc)?Now\b|TickCount", re.I)
         block = runner_block(_pipeline_step(_part_job()))
-        self.assertEqual([line for line in block.splitlines() if wall_clock.search(line)], [])
+        readers = [line.strip() for line in block.splitlines() if wall_clock.search(line)]
+        self.assertEqual(len(readers), 2, readers)
+        self.assertEqual(readers[0], "$clock = [Diagnostics.Stopwatch]::StartNew(); $launched = [DateTime]::UtcNow")
+        self.assertTrue(readers[1].startswith("$late = @("))
+        self.assertIn("if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max(", readers[1])
+        self.assertNotIn("StartTime", block)
         r3_shape = "$timedOut = -not $process.WaitForExit(1) -or ($process.ExitTime -and ($process.ExitTime - $process.StartTime).TotalMilliseconds -gt 5)"
         self.assertTrue(wall_clock.search(r3_shape))
 
@@ -1240,6 +1247,11 @@ class BoundedWaitGuardTests(unittest.TestCase):
         self.assertNotEqual(clock, -1)
         self.assertLess(clock, launch, "the budget clock must start before the native launch")
         self.assertIn("Clock = $clock;", block)
+        # r13 (sol r12 blocker 3): every spool of the batch is created before the first launch, in a loop of its own.
+        creates = [match.start() for match in re.finditer(r"\[IO\.FileStream\]::new\(", block)]
+        self.assertEqual(len(creates), 1)
+        self.assertLess(creates[0], clock)
+        self.assertRegex(block, r"(?m)^    foreach \(\$path in \$OutputPath\) \{ foreach \(\$stream in 'stdout', 'stderr'\) \{ .* \} \}$")
 
     def test_only_the_caller_writes_the_suite_log(self) -> None:
         # r4 it1 (adversary r4 pass 1 A6, and r4 A3): the reader appended the note to the suite log, so a stalled append held a
@@ -1256,6 +1268,18 @@ class BoundedWaitGuardTests(unittest.TestCase):
                 self.assertTrue(calls)
                 self.assertEqual([line for line in calls if "-LogPath" in line], [])
 
+    def test_every_suite_log_append_goes_through_the_checked_writer(self) -> None:
+        # r13 (sol r12 blocker 2): Add-Content without -ErrorAction Stop reports a failed append and the step runs on, so a
+        # [FAIL] line could be missing from the file the manifest reader judges. The one append is in Write-SuiteLog.
+        code = [line.strip() for line in _pipeline_step(_part_job()) if not budget._is_dropped(line.strip())]
+        named = [line for line in code if "$suiteOutput" in line]
+        self.assertEqual(len(named), 4, named)
+        self.assertTrue(named[0].startswith("$suiteOutput = Join-Path "))
+        self.assertEqual(named[1], "New-Item -ItemType File -Force $suiteOutput | Out-Null")
+        self.assertIn("try { Add-Content -Path $suiteOutput -Value $Text -ErrorAction Stop } catch { throw ", named[2])
+        self.assertEqual(named[3], "& tools\\testing\\check-expected-failures.ps1 -SuiteOutput $suiteOutput")
+        self.assertEqual(sum("Add-Content" in line for line in code), 1)
+
     def test_the_parity_step_repeats_the_runner_verbatim(self) -> None:
         part_job = _part_job()
         self.assertEqual(runner_block(_parity_step(part_job)), runner_block(_pipeline_step(part_job)))
@@ -1265,9 +1289,9 @@ class BoundedWaitGuardTests(unittest.TestCase):
         self.assertEqual(unbounded_waits(block), [])
         mutations = {
             "post-kill wait loses its bound": ("$process.WaitForExit($GraceMilliseconds)", "$process.WaitForExit()"),
-            "first wait loses its bound": ("$c.Process.WaitForExit([int]($WaitMilliseconds - $e))", "$c.Process.WaitForExit()"),
+            "first wait loses its bound": ("$c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds))", "$c.Process.WaitForExit()"),
             # r4 (A1): the exit wait made infinite once its deadline is reached.
-            "first wait made infinite": ("$c.Process.WaitForExit([int]($WaitMilliseconds - $e))", "$c.Process.WaitForExit(-1)"),
+            "first wait made infinite": ("$c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds))", "$c.Process.WaitForExit(-1)"),
             "drain loses its timeout": ("WaitAll($Child.Pumps, $GraceMilliseconds)", "WaitAll($Child.Pumps)"),
             "drain waits on each task": ("$drained = [Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds)", "$drained = foreach ($pump in $Child.Pumps) { $pump.Wait() }"),
             "kill failure swallowed": ("catch { $kill = \"kill=failed(", "catch { } #"),
@@ -1286,7 +1310,7 @@ class BoundedWaitGuardTests(unittest.TestCase):
             "read collected with no wait first": ("if ($pending.AsyncWaitHandle.WaitOne($left)) { try {", "if ($true) { try {"),
             # r7 (adversary r6 A4): each bound the guard now reads, removed in turn.
             "grace range dropped": ("[ValidateRange(0, 3600000)][int]$GraceMilliseconds", "[int]$GraceMilliseconds"),
-            "deadline guard dropped": ("-not ($e -le $WaitMilliseconds -and $c.Process.WaitForExit(", "-not ($c.Process.WaitForExit("),
+            "exit wait floor dropped": ("$c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds))", "$c.Process.WaitForExit([int]($WaitMilliseconds - $c.Clock.ElapsedMilliseconds))"),
             "read deadline floor dropped": ("$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)", "$left = [int]($ReadMilliseconds - $watch.ElapsedMilliseconds)"),
             "read wait made hex -1": ("$pending.AsyncWaitHandle.WaitOne($left)", "$pending.AsyncWaitHandle.WaitOne(-0x1)"),
             "reader grace passed as -1": ("$Child.Sinks, $GraceMilliseconds))", "$Child.Sinks, -1))"),
@@ -1302,21 +1326,24 @@ class BoundedWaitGuardTests(unittest.TestCase):
         # Adversary r2 pass 2 A2: a spool that cannot be created threw out of the launch loop, so the children launched before
         # it were never waited on or killed. The launch is caught, recorded as a batch failure, and ends the launches only.
         code = [line.strip() for line in _pipeline_step(_part_job()) if not budget._is_dropped(line.strip())]
-        launch = [i for i, line in enumerate(code) if "Start-BoundedPipelineChild -Name $name" in line]
+        launch = [i for i, line in enumerate(code) if "Start-BoundedPipelineChild -Name $names" in line]
         self.assertEqual(len(launch), 1)
         # r3 (adversary r2 A3): the start-failed reason reaches the job log AT the catch, before the waits on the children
         # already started. r4 (adversary r3 pass 3 A2): the catch no longer appends to the suite log there: a synchronous file
         # write that blocks would hold back the bounded waits of the children already running. The suite log gets the reason
         # from the STRESS-ABORT line, written once the batch has been judged (every wait in it bounded).
-        self.assertRegex(code[launch[0]], r"^try \{ \$stressProcesses \+= Start-BoundedPipelineChild .* \} catch \{ \$batchFailures \+= \"\$\(\$name\):start-failed\(\$\(\$_\.Exception\.GetBaseException\(\)\.Message\)\)\"; Write-Output \"STRESS-START-FAILED \$\(\$batchFailures\[-1\]\)\"; break \}$")
-        loop = max(i for i in range(launch[0]) if code[i].startswith("for ($run = 1;"))
+        # r13 (sol r12 blocker 3): the whole batch is launched by ONE call, whose children reach $stressProcesses one by one, so a
+        # launch that throws keeps the children already started (run in PipelineStepBehaviourTests).
+        self.assertRegex(code[launch[0]], r"^try \{ Start-BoundedPipelineChild -Name \$names .* -OutputPath \$paths \| ForEach-Object \{ \$stressProcesses \+= \$_ \} \} catch \{ \$batchFailures \+= \"\$\(\$names\[\$stressProcesses\.Count\]\):start-failed\(\$\(\$_\.Exception\.GetBaseException\(\)\.Message\)\)\"; Write-Output \"STRESS-START-FAILED \$\(\$batchFailures\[-1\]\)\" \}$")
+        loop = launch[0] - 2
+        self.assertTrue(code[loop].startswith("$names = @(1..$stressBatchSize"))
         self.assertIn("$batchFailures = @()", code[loop - 2 : loop])
         # r4 (A4): the whole batch is judged in one call, so no child's verdict waits behind another child's grace, drain or read.
         waits = [i for i, line in enumerate(code) if line == "foreach ($stressResult in Wait-BoundedPipelineChild -Child $stressProcesses) {"]
         self.assertEqual(len(waits), 1)
         self.assertNotIn("$batchFailures = @()", code[launch[0] : waits[0]])
         # r4 (A2, and its siblings): nothing between the first launch of a batch and its verdict writes a file synchronously.
-        writes = re.compile(r"Add-Content|Set-Content|Out-File|Tee-Object|\[(?:System\.)?IO\.File\]::|>>?\s*\$", re.I)
+        writes = re.compile(r"Write-SuiteLog|Add-Content|Set-Content|Out-File|Tee-Object|\[(?:System\.)?IO\.File\]::|>>?\s*\$", re.I)
         self.assertEqual([line for line in code[loop : waits[0]] if writes.search(line)], [])
         abort = [line for line in code[waits[0] :] if line.startswith("$abort = \"STRESS-ABORT ")]
         self.assertEqual(len(abort), 1)
@@ -2587,9 +2614,16 @@ $env:GITHUB_WORKSPACE = $env:BC_TMP
 """
 
 
-def run_ps(body: str) -> dict:
+def run_ps(body: str, seams: dict[str, str] | None = None, code: str = "") -> dict:
+    """Runs the runner taken from tests.yml, then `code` (other step lines, verbatim), then `body`; returns the last JSON line.
+
+    `seams`: text of the runner or of `code` replaced by a fake's name; each must occur, so a seam cannot silently miss.
+    """
     assert PWSH, "pwsh is required"
-    block = runner_block(_pipeline_step(_part_job()))
+    block = runner_block(_pipeline_step(_part_job())) + code
+    for old, new in (seams or {}).items():
+        assert old in block, f"the seam text is not in the step: {old!r}"
+        block = block.replace(old, new)
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "probe.ps1"
         script.write_text(_PRELUDE + block + body, encoding="utf-8")
@@ -2851,9 +2885,10 @@ $secondAlive = -not $second.Process.HasExited
     def test_an_exit_observed_after_the_deadline_is_a_timeout_whatever_the_sample_before_the_wait(self) -> None:
         # r4 it1 (adversary r4 pass 1 A1, blocker): the whole-millisecond sample taken BEFORE the wait decided the verdict, so an
         # exit 0.125 ms past the deadline, observed at 240000.25 ms (sampled as 240000), was in time; so was any exit observed
-        # after a pause between the sample and the wait. The clock is read again AFTER the wait: an exit is in time only when it
-        # was observed by the deadline. Fake clock: ElapsedMilliseconds is the truncated pre-wait sample, Elapsed the exact time,
-        # which a pause can move on before the wait.
+        # after a pause between the sample and the wait. The clock is read again AFTER the wait. Fake clock: ElapsedMilliseconds
+        # is the truncated pre-wait sample, Elapsed the exact time, which a pause can move on before the wait. The fakes have no
+        # ExitTime: an exit first seen after the deadline whose own time cannot be read is a timeout (r13; one whose time can be
+        # read is judged by it, test_a_verdict_comes_from_the_exit_s_own_time).
         out = run_ps(r"""
 $done = [System.Threading.Tasks.Task]::CompletedTask
 $cases = @(
@@ -2908,6 +2943,46 @@ $ran = ([long]$Matches[1] - $launchTs) * 1000.0 / [Diagnostics.Stopwatch]::Frequ
         self.assertTrue(out["timedOut"], out)
         self.assertEqual(out["exit"], 124)
         self.assertIn("BOUNDED-CHILD-TIMEOUT name=lateexit waitMs=1000", out["output"])
+
+    def test_a_child_collected_after_its_deadline_is_judged_by_its_own_exit_time(self) -> None:
+        # r13 (sol r12 blocker 4): a real child, collected only after its budget has passed. The budget is set from the child's
+        # own run (seen exited at `ran` ms), so no host speed changes the expected verdict: a budget just over `ran` is an exit
+        # inside it, whenever the caller gets to it; a budget of half the run is an exit after it.
+        out = run_ps(_CHILD + r"""
+$results = @{}
+foreach ($case in 'inside', 'after') {
+  $child = Start-Stub "own-$case" "$talk; exit 0"
+  if (-not $child.Process.WaitForExit(60000)) { throw 'the stub did not exit' }
+  $ran = $child.Clock.Elapsed.TotalMilliseconds
+  $budget = $(if ($case -eq 'inside') { [int][Math]::Ceiling($ran) + 1 } else { [int]($ran / 2) })
+  while ($child.Clock.ElapsedMilliseconds -le $budget + 50) { Start-Sleep -Milliseconds 10 }
+  $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds $budget -GraceMilliseconds 5000
+  $results[$case] = [pscustomobject]@{ exit = $r.ExitCode; timedOut = $r.TimedOut; drained = $r.Drained; output = $r.Output; ran = $ran; budget = $budget }
+}
+[pscustomobject]$results | ConvertTo-Json -Compress -Depth 4
+""")
+        self.assertEqual((out["inside"]["exit"], out["inside"]["timedOut"], out["inside"]["drained"]), (0, False, True), out)
+        self.assertNotIn("BOUNDED-CHILD", out["inside"]["output"])
+        self.assertEqual((out["after"]["exit"], out["after"]["timedOut"]), (124, True), out)
+
+    def test_a_caller_paused_in_the_read_wait_keeps_a_read_that_finished_in_time(self) -> None:
+        # r13 (sol r12 blocker 4, the reader waits): the caller samples what is left of the read deadline, is paused past it, and
+        # only then waits. The verdict is the reader's own completion stamp, so the pause cannot turn an in-time read into an
+        # incomplete one. This held before r13 too; it is pinned here because the wait has the same sample-then-wait shape.
+        left = "$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)\n"
+        pause = (
+            "$script:bcBox = $box; $held = [Diagnostics.Stopwatch]::StartNew(); "
+            "while ($null -eq $box.Done -and $held.ElapsedMilliseconds -lt 30000) { Start-Sleep -Milliseconds 5 }; "
+            "while ($watch.ElapsedMilliseconds -le $ReadMilliseconds + 50) { Start-Sleep -Milliseconds 5 }\n"
+        )
+        out = run_ps(_CHILD + r"""
+$child = Start-Stub 'readpause' "$talk; exit 0"
+if (-not $child.Process.WaitForExit(60000)) { throw 'the stub did not exit' }
+$r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 60000 -GraceMilliseconds 5000 -ReadMilliseconds 1500
+[pscustomobject]@{ drained = $r.Drained; output = $r.Output; done = $script:bcBox.Done } | ConvertTo-Json -Compress
+""", {left: left + pause})
+        self.assertEqual(out["drained"], out["done"] <= 1500, out)
+        self.assertIn("child-started", out["output"])
 
     def test_a_note_that_cannot_be_written_makes_the_result_incomplete(self) -> None:
         # r3 pass 1 A5: Set-Content/Add-Content of the note failed silently under the job shell's Continue preference (a
@@ -3028,7 +3103,15 @@ $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1500 -GraceMillis
     def test_a_kill_that_throws_still_returns_124_bounded_with_the_output_read_so_far(self) -> None:
         # sol B2: WaitForExit(240000) is false, Kill(true) throws and the child stays alive. The failure is recorded, every
         # later wait is bounded, and the output the child wrote before the hang is returned.
-        out = run_ps(_CHILD + r"""
+        # r13 (sol r12 blocker 5): the 1500 ms budget ran from the stub's launch, so a stub that took longer than that to start
+        # failed the test though the runner was right. The budget's clock now starts once the stub is ready and wrapped. The
+        # second case spends the whole budget before the call (what a slow start did): the order of events is the same.
+        for spent in (0, 1600):
+            with self.subTest(spent=spent):
+                self._a_kill_that_throws(spent)
+
+    def _a_kill_that_throws(self, spent: int) -> None:
+        out = run_ps(_CHILD + f"$spent = {spent}\n" + r"""
 $child = Start-Stub 'stuck' "$talk; Start-Sleep -Seconds 120"
 Wait-StubTalked $child
 $real = $child.Process
@@ -3046,6 +3129,8 @@ $wrapper | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value {
 $wrapper | Add-Member -MemberType ScriptMethod -Name Kill -Value { param($Tree) throw [System.ComponentModel.Win32Exception]::new(5, 'Access is denied (stub)') }
 $wrapper | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { $this.Real.ExitCode }
 $child.Process = $wrapper
+$child.Clock = [Diagnostics.Stopwatch]::StartNew()
+while ($child.Clock.ElapsedMilliseconds -lt $spent) { Start-Sleep -Milliseconds 10 }
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds 1500 -GraceMilliseconds 1000
 $ms = $clock.ElapsedMilliseconds
@@ -3064,7 +3149,8 @@ $real.Kill($true); [void]$real.WaitForExit(10000)
         self.assertFalse(out["drained"])
         # r3 pass 1 A3: the first wait is what is left of the 1500 ms budget since the launch; the post-kill wait is the grace.
         self.assertEqual(len(out["waits"]), 2)
-        self.assertLessEqual(out["waits"][0], 1500)
+        self.assertGreaterEqual(out["waits"][0], 0)
+        self.assertLessEqual(out["waits"][0], max(0, 1500 - spent))
         self.assertEqual(out["waits"][1], 1000)
         self.assertIn("kill=failed(Win32Exception", out["note"])
         self.assertIn("child-started", out["output"])
@@ -3239,13 +3325,14 @@ foreach ($wait in 0, 1, 1000, 240000) {
       $fake | Add-Member -MemberType ScriptProperty -Name ExitCode -Value { 0 }
       $path = Join-Path $tmp ("clock-{0}.txt" -f $clockPoints)
       $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$path.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
-      $child = [pscustomobject]@{ Name = "c$clockPoints"; Process = $fake; Clock = [pscustomobject]@{ ElapsedMilliseconds = [long]$pre }; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; Pumps = [System.Threading.Tasks.Task[]]@($done, $done) }
+      $child = [pscustomobject]@{ Name = "c$clockPoints"; Process = $fake; Clock = [pscustomobject]@{ ElapsedMilliseconds = [long]$pre; Elapsed = [TimeSpan]::FromMilliseconds($pre) }; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; Pumps = [System.Threading.Tasks.Task[]]@($done, $done) }
       $r = Wait-BoundedPipelineChild -Child $child -WaitMilliseconds $wait -GraceMilliseconds 5
       $id = "clock wait=$wait pre=$pre step=$step exitAt=$exitAt"
       # r4 (A1): a child first collected after its budget (pre > wait) exited, if at all, at pre + exitAt > wait: a timeout,
-      # whatever WaitForExit(0) or the wall clock say, and no exit wait is spent on it (the only wait is the post-kill grace).
-      if ($pre -le $wait -and $fake.Waits[0] -ne $left) { $violations.Add("$id first wait=$($fake.Waits[0]) expected=$left") }
-      if ($pre -gt $wait -and $fake.Waits.Count -ne 1) { $violations.Add("$id waits=$($fake.Waits -join ',') expected only the grace") }
+      # whatever WaitForExit(0) or the wall clock say. r13: its exit wait is 0 ms (it only asks whether the child has exited);
+      # this child has no launch wall time, so no exit time is read for it and the exit seen late stays a timeout.
+      if ($fake.Waits[0] -ne $left) { $violations.Add("$id first wait=$($fake.Waits[0]) expected=$left") }
+      if ($pre -gt $wait -and $fake.Waits.Count -ne 2) { $violations.Add("$id waits=$($fake.Waits -join ',') expected 0 and the grace") }
       if ($r.TimedOut -ne ($pre -gt $wait -or $exitAt -gt $left)) { $violations.Add("$id timedOut=$($r.TimedOut)") }
     }
     }
@@ -3315,8 +3402,8 @@ foreach ($wait in 0, 1000, 240000) {
         [pscustomobject]@{ Name = "b$points-$i"; Process = $fake; Clock = $clock; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; Pumps = [System.Threading.Tasks.Task[]]@($done, $done); Deadline = $deadline; Late = ($exitAt -gt $deadline) }
       })
       $lastDeadline = ($kids | Measure-Object -Property Deadline -Maximum).Maximum
-      # A child whose deadline passed before the collection began (a budget shorter than the launch spread) cannot be shown to
-      # have exited in time: an exit seen only now happened at an unknown time, so it is a timeout. Every other child's exit
+      # A child whose deadline passed before the collection began (a budget shorter than the launch spread) and whose exit time
+      # cannot be read (these fakes have none) cannot be shown to have exited in time: a timeout. Every other child's exit
       # wait must start by its own deadline.
       $batchStart = $shared.Now
       foreach ($kid in $kids) { if ($kid.Deadline -lt $batchStart) { $kid.Late = $true } }
@@ -3463,6 +3550,76 @@ foreach ($throwAt in 'exit-wait', 'post-kill-wait', 'every-wait') {
 """
 
 
+# r13 (sol r12 blocker 4): one fake is the Process and the Clock of a child. The verdict must follow the child's own exit time
+# whatever the waiter does: `Start` is when the collection begins, `PauseBefore` is a pause between the clock sample and the wait,
+# `PauseAfter` one between the wait's return and the next clock read. The wall clock may step at StepAt (fake ms). UtcNow is read
+# off the same fake (the seam below), so the wall clock moves with the fake clock.
+_EXIT_TIME_FAKE = r"""
+Add-Type -TypeDefinition @'
+public class BcKid {
+    static readonly System.DateTime Base = new System.DateTime(2026, 1, 1, 0, 0, 0, System.DateTimeKind.Utc);
+    public double Now, ExitAt, PauseBefore, PauseAfter, StepMs, StepAt = 1e12; public int Kills, Waits; bool killed;
+    public System.DateTime Wall(double at) { return Base.AddTicks((long)((at + (at >= StepAt ? StepMs : 0)) * 10000)); }
+    public System.DateTime Launched { get { return Wall(0); } }
+    public System.DateTime WallNow { get { return Wall(Now); } }
+    public System.DateTime ExitTime { get { if (ExitAt > Now) throw new System.InvalidOperationException("still running"); return Wall(ExitAt); } }
+    public long ElapsedMilliseconds { get { return (long)Now; } }
+    public System.TimeSpan Elapsed { get { return System.TimeSpan.FromTicks((long)(Now * 10000)); } }
+    public int ExitCode { get { return 7; } }
+    public bool WaitForExit(int ms) {
+        if (ms < 0) throw new System.ArgumentOutOfRangeException("ms");
+        Waits++;
+        if (killed) { return true; }
+        Now += PauseBefore;
+        bool seen = ExitAt <= Now + ms;
+        Now = seen ? System.Math.Max(Now, ExitAt) : Now + ms;
+        if (seen) { Now += PauseAfter; }
+        return seen;
+    }
+    public void Kill(bool tree) { Kills++; killed = true; }
+}
+'@
+"""
+_EXIT_TIME_SEAM = {"[DateTime]::UtcNow - $x": "$c.Clock.WallNow - $x"}
+_EXIT_TIME_SWEEP = _EXIT_TIME_FAKE + r"""
+$violations = [System.Collections.Generic.List[string]]::new()
+$points = 0; $rescued = 0
+$done = [System.Threading.Tasks.Task]::CompletedTask
+$wait = 240000
+foreach ($exitAt in 0, 1000, ($wait - 20), ($wait - 0.25), $wait, ($wait + 0.25), ($wait + 20), ($wait + 2000), 1e11) {
+  # Children of one batch share nothing here (each has its own fake), so one call judges many points.
+  $kids = @(foreach ($begin in 0, ($wait - 50), $wait, ($wait + 100)) {
+    foreach ($pause in @(0, 0), @(50, 0), @(1000, 0), @(0, 50), @(0, 1000)) {
+      foreach ($step in @(0, 0), @(-60000, 500), @(60000, 500), @(-60000, 'seen'), @(60000, 'seen')) {
+        $points++
+        $kid = [BcKid]::new(); $kid.Now = $begin; $kid.ExitAt = $exitAt; $kid.PauseBefore = $pause[0]; $kid.PauseAfter = $pause[1]; $kid.StepMs = $step[0]
+        # A step either early in the run (after the launch, before a late exit) or between the exit and the moment it is seen.
+        if ($step[0] -ne 0) { $kid.StepAt = $(if ($step[1] -eq 'seen') { $exitAt + 0.125 } else { $step[1] }) }
+        $path = Join-Path $env:BC_TMP "own-$points.txt"
+        $sinks = @(foreach ($stream in 'stdout', 'stderr') { [System.IO.FileStream]::new("$path.$stream.txt", 'Create', 'Write', 'ReadWrite', 1) })
+        [pscustomobject]@{ Name = "own-$points"; Process = $kid; Clock = $kid; Launched = $kid.Launched; OutputPath = $path; Sinks = $sinks; Encoding = [System.Text.Encoding]::ASCII; Pumps = [System.Threading.Tasks.Task[]]@($done, $done)
+          Id = "exitAt=$exitAt begin=$begin pause=$($pause -join '/') step=$($step -join '@')"; Stepped = $step[0] -ne 0 }
+      }
+    }
+  })
+  $results = @(Wait-BoundedPipelineChild -Child $kids -WaitMilliseconds $wait -GraceMilliseconds 25)
+  if ($results.Count -ne $kids.Count) { $violations.Add("exitAt=$exitAt results=$($results.Count)"); continue }
+  for ($i = 0; $i -lt $kids.Count; $i++) {
+    $r = $results[$i]; $kid = $kids[$i]
+    $late = $exitAt -gt $wait
+    if ($r.ExitCode -ne $(if ($r.TimedOut) { 124 } else { 7 })) { $violations.Add("$($kid.Id) exit=$($r.ExitCode) timedOut=$($r.TimedOut)") }
+    if ($kid.Process.Kills -ne [int]$r.TimedOut) { $violations.Add("$($kid.Id) kills=$($kid.Process.Kills) timedOut=$($r.TimedOut)") }
+    # An exit after the deadline (or none) is a timeout at every point, steps included.
+    if ($late -and -not $r.TimedOut) { $violations.Add("$($kid.Id) a late exit passed") }
+    # An exit inside the budget is never one, unless the wall clock stepped AND the exit was first seen after the deadline.
+    if (-not $late -and $r.TimedOut -and -not ($kid.Stepped -and $kid.Process.Now -gt $wait)) { $violations.Add("$($kid.Id) an exit inside the budget was a timeout, seen at $($kid.Process.Now)") }
+    if (-not $late -and -not $r.TimedOut -and $kid.Process.Now -gt $wait) { $rescued++ }
+  }
+}
+[pscustomobject]@{ points = $points; rescued = $rescued; violations = @($violations | Select-Object -First 20); count = $violations.Count } | ConvertTo-Json -Compress
+"""
+
+
 @unittest.skipUnless(PWSH, "pwsh not on PATH")
 class BoundedRunnerTimingSweepTests(unittest.TestCase):
     """TIMING-BOUND-SWEEP: every timing input of the wait swept across its bound against a fake clock."""
@@ -3506,6 +3663,20 @@ class BoundedRunnerTimingSweepTests(unittest.TestCase):
         self.assertEqual(out["points"], 3 * 2 * 3 * 2 * 5 * 3)
         self.assertEqual(out["count"], 0, out["violations"])
 
+    def test_a_verdict_comes_from_the_exit_s_own_time(self) -> None:
+        # r13 (sol r12 blocker 4): inputs: the child's exit (at launch; 1000 ms; 20 ms and 0.25 ms before the deadline; at it;
+        # 0.25, 20 and 2000 ms after; never), when its collection begins (0, 50 ms before the deadline, at it, 100 ms after), a
+        # pause of the waiter before or after the wait (0, 50, 1000 ms), and a wall-clock step of 60 s back or forward (early in
+        # the run, or between the exit and the moment it is seen). At every point: an exit after the deadline is killed and 124;
+        # an exit inside it keeps its own exit code however late it is seen, unless a clock step hides when it was (fails closed).
+        # The seam is checked last, so a runner that reads no wall clock fails on what it does and not on its text.
+        block = runner_block(_pipeline_step(_part_job()))
+        out = run_ps(_EXIT_TIME_SWEEP, {old: new for old, new in _EXIT_TIME_SEAM.items() if old in block})
+        self.assertEqual(out["points"], 9 * 4 * 5 * 5)
+        self.assertEqual(out["count"], 0, out["violations"])
+        self.assertTrue(all(old in block for old in _EXIT_TIME_SEAM), "the wall-clock seam is not in the runner")
+        self.assertGreater(out["rescued"], 50, "the sweep must hold exits inside the budget first seen after it")
+
     def test_a_drain_is_complete_only_if_the_clock_after_waitall_is_within_the_grace(self) -> None:
         # r5 (adversary r4 pass 2 A4, blocker): inputs: the drain grace (0, 1, 25, 15000 ms) and the time from the clock read
         # before WaitAll to the moment the last pump completes and WaitAll returns (0, grace - 1, at, + 1, + 1000), for an in-time
@@ -3523,6 +3694,189 @@ class BoundedRunnerTimingSweepTests(unittest.TestCase):
         out = run_ps(_THROWING_WAIT_SWEEP)
         self.assertEqual(out["points"], 3 * 2 * 2)
         self.assertEqual(out["count"], 0, out["violations"])
+
+
+def _step_lines(first: str, stop: str) -> str:
+    """The pipeline step's run lines from the first one that starts with `first` up to the next that starts with `stop`, dedented."""
+    lines = [line for line in _pipeline_step(_part_job()) if not budget._is_dropped(line.strip())]
+    start = next(i for i, line in enumerate(lines) if line.strip().startswith(first))
+    end = next(i for i in range(start + 1, len(lines)) if lines[i].strip().startswith(stop))
+    return textwrap.dedent("\n".join(lines[start:end])) + "\n"
+
+
+def _suite_log_writer() -> str:
+    """The step's Write-SuiteLog line, or nothing on a step that has none."""
+    return "".join(line.strip() + "\n" for line in _pipeline_step(_part_job()) if line.strip().startswith("function Write-SuiteLog"))
+
+
+# r13 (sol r12 blocker 3): the stress leg's own lines and the runner, on one fake clock. Creating spool number `StallAt` takes
+# `StallMs`; the child launched as number `Hang` never exits. Every other child exits 5 ms after its launch.
+_STRESS_FAKE = r"""
+Add-Type -TypeDefinition @'
+using System; using System.Collections.Generic; using System.IO;
+public static class BcSim {
+    public static double Now; public static int Made, StallAt, Hang, FailAt; public static double StallMs;
+    public static List<BcProc> Procs = new List<BcProc>(); public static List<int> MadeAtLaunch = new List<int>(); public static List<BcSink> Sinks = new List<BcSink>();
+    public static void Reset(int stallAt, double stallMs, int hang, int failAt) { Now = 0; Made = 0; StallAt = stallAt; StallMs = stallMs; Hang = hang; FailAt = failAt; Procs.Clear(); MadeAtLaunch.Clear(); Sinks.Clear(); }
+    public static DateTime Wall { get { return new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddTicks((long)(Now * 10000)); } }
+}
+public class BcSink : FileStream {
+    public BcSink(string p, FileMode m, FileAccess a, FileShare s, int b) : base(p, m, a, s, b) { if (BcSim.Made++ == BcSim.StallAt) BcSim.Now += BcSim.StallMs; BcSim.Sinks.Add(this); }
+}
+public class BcWatch {
+    readonly double start = BcSim.Now;
+    public static BcWatch StartNew() { return new BcWatch(); }
+    public long ElapsedMilliseconds { get { return (long)(BcSim.Now - start); } }
+    public TimeSpan Elapsed { get { return TimeSpan.FromTicks((long)((BcSim.Now - start) * 10000)); } }
+}
+public class BcProc {
+    public System.Diagnostics.ProcessStartInfo StartInfo; public double LaunchedAt, ExitAt, FirstWaitAt = -1, KilledAt = -1; public int Number;
+    public StreamReader StandardOutput = new StreamReader(new MemoryStream(new byte[] { 111, 107 })), StandardError = new StreamReader(new MemoryStream());
+    public bool Start() {
+        Number = BcSim.Procs.Count; if (Number == BcSim.FailAt) throw new InvalidOperationException("launch refused (fake)");
+        LaunchedAt = BcSim.Now; ExitAt = Number == BcSim.Hang ? 1e15 : LaunchedAt + 5; BcSim.Procs.Add(this); BcSim.MadeAtLaunch.Add(BcSim.Made); return true;
+    }
+    public bool WaitForExit(int ms) {
+        if (ms < 0) throw new ArgumentOutOfRangeException("ms");
+        if (FirstWaitAt < 0) FirstWaitAt = BcSim.Now;
+        bool seen = ExitAt <= BcSim.Now + ms; BcSim.Now = seen ? Math.Max(BcSim.Now, ExitAt) : BcSim.Now + ms; return seen;
+    }
+    public void Kill(bool tree) { KilledAt = BcSim.Now; ExitAt = Math.Min(ExitAt, BcSim.Now); }
+    public int ExitCode { get { return 0; } }
+    public DateTime ExitTime { get { return BcSim.Wall.AddTicks((long)((ExitAt - BcSim.Now) * 10000)); } }
+}
+'@
+$env:RUNNER_TEMP = $env:BC_TMP
+$suiteOutput = Join-Path $env:BC_TMP 'suite.txt'
+$stressLeg = [scriptblock]::Create($stressText)
+"""
+_STRESS_SEAMS = {
+    "[IO.FileStream]::new(": "[BcSink]::new(", "[Diagnostics.Process]::new()": "[BcProc]::new()",
+    "$clock = [Diagnostics.Stopwatch]::StartNew()": "$clock = [BcWatch]::StartNew()", "[DateTime]::UtcNow": "[BcSim]::Wall",
+}
+
+
+def _run_stress(body: str) -> dict:
+    # A seam whose text an older runner does not hold (the wall-clock read) is left out, so the same probe runs on it.
+    block = runner_block(_pipeline_step(_part_job()))
+    leg = _step_lines("$stressFilter = ", "& tools").rstrip()
+    assert leg.endswith("\n}"), "the part-2 leg ends with the bracket that closes `if ($part -eq 2) {`"
+    text = "$stressText = @'\n" + textwrap.dedent(leg[: leg.rindex("\n}")]) + "\n'@\n"
+    return run_ps(text + _STRESS_FAKE + body, {old: new for old, new in _STRESS_SEAMS.items() if old in block}, _suite_log_writer())
+
+
+@unittest.skipUnless(PWSH, "pwsh not on PATH")
+class PipelineStepBehaviourTests(unittest.TestCase):
+    """The step's own caller lines, taken verbatim from tests.yml and run."""
+
+    def _shard_loop(self, output: str, code: int, setup: str) -> subprocess.CompletedProcess[str]:
+        """The shard loop and the manifest check for one shard whose child exits `code` with `output`, run by the job's shell."""
+        checker = plan.REPO_ROOT / "tools" / "testing" / "check-expected-failures.ps1"
+        lines = [line.strip() for line in _pipeline_step(_part_job()) if line.strip()]
+        tail = lines[next(i for i, line in enumerate(lines) if line.startswith("& tools\\testing\\check-expected-failures.ps1")) :]
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "step.ps1"
+            script.write_text(
+                "$env:RUNNER_TEMP = $PSScriptRoot; $suiteOutput = Join-Path $PSScriptRoot 'suite.txt'; New-Item -ItemType File -Force $suiteOutput | Out-Null\n"
+                "$myShards = @(@{ Name = 'exact-00'; Filter = 'CaseProbe.Name' })\n$held = @{}\n"
+                "function Start-BoundedPipelineChild { param($Name, $Arguments, $OutputPath) }\n"
+                + setup
+                + "function Wait-BoundedPipelineChild { param($Child) Lock-SuiteLog; [pscustomobject]@{ Name = 'exact-00'; ExitCode = " + str(code)
+                + "; Output = '" + output + "'; TimedOut = $false; Drained = $true } }\n"
+                + _suite_log_writer()
+                + _step_lines("foreach ($shard in $myShards) {", "if ($part -eq 2) {")
+                + "\n".join(tail).replace("tools\\testing\\check-expected-failures.ps1", f"'{checker}'") + "\n",
+                encoding="utf-8",
+            )
+            # The job's shell: no ErrorActionPreference is set, so a cmdlet error alone does not end the step.
+            return subprocess.run(
+                [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", f". '{script}'"],
+                capture_output=True, text=True, encoding="utf-8", timeout=240, creationflags=_NO_WINDOW,
+            )
+
+    def test_a_failed_append_of_a_shard_s_output_fails_the_step(self) -> None:
+        # r13 (sol r12 blocker 2): the child exits 1 with an unlisted [FAIL] line and the append that carries it fails. The step
+        # went on, the manifest reader saw no failure, and the part was green.
+        fail = "[FAIL] CaseProbe.Name - regression"
+        open_log = "function Lock-SuiteLog { }\n"
+        refuse = open_log + (
+            "function Add-Content { [CmdletBinding()] param($Path, [object[]]$Value) if (\"$Value\" -match 'FAIL\\]') { Write-Error 'sharing violation (stub)' }"
+            " else { Microsoft.PowerShell.Management\\Add-Content -Path $Path -Value $Value } }\n"
+        )
+        cases = {"refused": refuse}
+        if os.name == "nt":
+            # The real thing: the file is held by another handle, or its bytes are locked so that the open works and the write fails.
+            cases["held"] = "function Lock-SuiteLog { $held.f = [IO.File]::Open($suiteOutput, 'Open', 'Read', 'None') }\n"
+            cases["bytes locked"] = "function Lock-SuiteLog { $held.f = [IO.File]::Open($suiteOutput, 'Open', 'ReadWrite', 'ReadWrite'); $held.f.Lock(0, 1MB) }\n"
+        for label, setup in cases.items():
+            with self.subTest(append=label):
+                result = self._shard_loop(fail, 1, setup)
+                self.assertNotEqual(result.returncode, 0, "the step passed with the [FAIL] line missing from the suite log\n" + result.stdout + result.stderr)
+                self.assertIn("suite log append failed", result.stdout + result.stderr)
+                self.assertIn(fail, result.stdout, "the job log still has the shard's output")
+        # Controls: the append works, and the verdict is the manifest reader's.
+        for label, output, code, passed in (("unlisted failure", fail, 1, False), ("clean", "[PASS] CaseProbe.Name", 0, True)):
+            with self.subTest(control=label):
+                result = self._shard_loop(output, code, open_log)
+                self.assertEqual(result.returncode == 0, passed, result.stdout + result.stderr)
+                self.assertIn(output, result.stdout)
+                self.assertIn(f"===== SHARD exact-00 FILTER CaseProbe.Name EXIT {code} =====", result.stdout)
+
+    def test_a_slow_spool_create_holds_up_no_running_child(self) -> None:
+        # r13 (sol r12 blocker 3): a create that takes 300 s for a later child began after an earlier child was launched, so that
+        # child's 240 s cap was first looked at 60 s late. Swept: which of the batch's 12 creates is slow, how slow (0, around the
+        # budget, 300 s), and which child hangs. At every point: all 12 spools are made before the first launch, every child's
+        # exit wait starts by its own deadline, and the hung child is killed at its own deadline.
+        out = _run_stress(r"""
+$violations = [System.Collections.Generic.List[string]]::new(); $points = 0
+foreach ($stallAt in 0, 1, 2, 3, 11) {
+  foreach ($stallMs in 0, 239999, 240001, 300000) {
+    foreach ($hang in 0, 4) {
+      $points++; $id = "stallAt=$stallAt stallMs=$stallMs hang=$hang"
+      [BcSim]::Reset($stallAt, $stallMs, $hang, -1)
+      $threw = ''; try { $null = & $stressLeg 6>$null } catch { $threw = $_.Exception.Message }
+      if ($threw -notmatch '^STRESS-ABORT achieved=6 planned=24 failures=stress-b01-r0\d-a00\d:124$') { $violations.Add("$id threw=$threw") }
+      if ([BcSim]::Procs.Count -ne 6) { $violations.Add("$id launched=$([BcSim]::Procs.Count)"); continue }
+      if (@([BcSim]::MadeAtLaunch | Where-Object { $_ -ne 12 }).Count) { $violations.Add("$id spools made at each launch: $([BcSim]::MadeAtLaunch -join ',')") }
+      foreach ($p in [BcSim]::Procs) {
+        if ($p.FirstWaitAt -gt $p.LaunchedAt + 240000) { $violations.Add("$id child $($p.Number) first waited on at $($p.FirstWaitAt - $p.LaunchedAt) ms") }
+        if ($p.Number -eq $hang -and $p.KilledAt -ne $p.LaunchedAt + 240000) { $violations.Add("$id the hung child was killed at $($p.KilledAt - $p.LaunchedAt) ms") }
+        if ($p.Number -ne $hang -and $p.KilledAt -ge 0) { $violations.Add("$id child $($p.Number) exited in time and was killed") }
+      }
+    }
+  }
+}
+[pscustomobject]@{ points = $points; violations = @($violations | Select-Object -First 20); count = $violations.Count } | ConvertTo-Json -Compress
+""")
+        self.assertEqual(out["points"], 5 * 4 * 2)
+        self.assertEqual(out["count"], 0, out["violations"])
+
+    def test_a_batch_runs_24_attempts_and_a_failed_launch_keeps_the_children_already_started(self) -> None:
+        # The leg still launches four batches of six under the same names and filter; a launch that throws ends that batch's
+        # launches, the children before it are judged, and the spools of the ones never launched are closed.
+        out = _run_stress(r"""
+[BcSim]::Reset(-1, 0, -1, -1)
+$null = & $stressLeg 6>$null
+$all = [pscustomobject]@{ launched = [BcSim]::Procs.Count; filters = @([BcSim]::Procs | ForEach-Object { $_.StartInfo.ArgumentList -join ' ' } | Sort-Object -Unique)
+  names = @([BcSim]::Sinks | ForEach-Object { Split-Path $_.Name -Leaf }); log = (Get-Content -LiteralPath $suiteOutput -Raw) }
+Remove-Item -LiteralPath $suiteOutput
+[BcSim]::Reset(-1, 0, -1, 2)
+$threw = ''; $said = @(); try { & $stressLeg 6>$null | ForEach-Object { $said += "$_" } } catch { $threw = $_.Exception.Message }
+[pscustomobject]@{ all = $all; launched = [BcSim]::Procs.Count; waited = @([BcSim]::Procs | Where-Object { $_.FirstWaitAt -ge 0 }).Count; threw = $threw; said = $said
+  open = @([BcSim]::Sinks | Where-Object { $_.CanWrite }).Count; log = (Get-Content -LiteralPath $suiteOutput -Raw) } | ConvertTo-Json -Compress -Depth 4
+""")
+        names = [f"stress-b{b:02d}-r{r:02d}-a{(b - 1) * 6 + r:03d}" for b in range(1, 5) for r in range(1, 7)]
+        self.assertEqual(out["all"]["launched"], 24)
+        self.assertEqual(out["all"]["filters"], ["--gtest_filter=ProcessingFilters.AggressiveX*"])
+        self.assertEqual(out["all"]["names"], [f"pipeline-tests-{name}.txt.{stream}.txt" for name in names for stream in ("stdout", "stderr")])
+        self.assertIn("STRESS-COMPLETE achieved=24 planned=24 failures=0", out["all"]["log"])
+        for name in names:
+            self.assertIn(f"===== STRESS {name} FILTER ProcessingFilters.AggressiveX* EXIT 0 =====", out["all"]["log"])
+        self.assertEqual((out["launched"], out["waited"], out["open"]), (2, 2, 0), out)
+        failure = "stress-b01-r03-a003:start-failed(launch refused (fake))"
+        self.assertIn(f"STRESS-START-FAILED {failure}", out["said"])
+        self.assertEqual(out["threw"], f"STRESS-ABORT achieved=2 planned=24 failures={failure}")
+        self.assertIn(out["threw"], out["log"])
 
 
 if __name__ == "__main__":
