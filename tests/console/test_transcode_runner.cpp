@@ -1,7 +1,12 @@
 #include "../common/minitest.h"
 #include "../../platform/qt/TranscodeJobRunner.h"
 
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
+#include <QThread>
 #include <QTimer>
 #include <QVector>
 
@@ -217,4 +222,136 @@ TEST(TranscodeRunner, CancelledRunTimerDoesNotKillReusedSecondRun)
     ASSERT_TRUE(errorsOut.isEmpty());
     ASSERT_EQ(succeededOut.size(), 1);
     ASSERT_TRUE(succeededOut[0] == QStringLiteral("second_long.mlv"));
+}
+
+TEST(TranscodeRunner, MissingBinaryBatchDoesNotRecurseSynchronously)
+{
+    TranscodeJobRunner runner;
+    int depth = 0;
+    int maxDepth = 0;
+    int completedCount = 0;
+    bool finishedFired = false;
+    QStringList errorsOut;
+
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+        ++depth;
+        if (depth > maxDepth) {
+            maxDepth = depth;
+        }
+    });
+    QObject::connect(&runner, &TranscodeJobRunner::taskCompleted, &runner, [&](int, bool, const QString &, const QString &) {
+        ++completedCount;
+        --depth;
+    });
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &, const QStringList &e, bool c) {
+        ASSERT_FALSE(c);
+        errorsOut = e;
+        finishedFired = true;
+    });
+
+    QList<TranscodeTask> tasks;
+    for (int i = 0; i < 40; ++i) {
+        tasks.append({QStringLiteral("mlvapp_nonexistent_raw2mlv_binary_12345"), {}, QStringLiteral("clip_%1.mlv").arg(i)});
+    }
+    ASSERT_TRUE(runner.start(tasks));
+    // First start() must have returned with at most 1 nested taskStarted and at most 1 completion before queued advancement runs.
+    ASSERT_EQ(maxDepth, 1);
+    ASSERT_TRUE(completedCount <= 1);
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+    ASSERT_EQ(maxDepth, 1);
+    ASSERT_EQ(completedCount, 40);
+    ASSERT_EQ(errorsOut.size(), 40);
+}
+
+TEST(TranscodeRunner, CancelInDirectTaskStartedPreventsChildLaunch)
+{
+    // 1. Direct taskStarted -> cancel()
+    {
+        TranscodeJobRunner runner;
+        int finishedCount = 0;
+        bool cancelledOut = false;
+        const QString marker = QDir::temp().filePath(QStringLiteral("mlv_transcode_r3_cancel_%1.tmp").arg(QCoreApplication::applicationPid()));
+        QFile::remove(marker);
+
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&]() {
+            runner.cancel();
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &, const QStringList &, bool c) {
+            ++finishedCount;
+            cancelledOut = c;
+        });
+
+#ifdef Q_OS_WIN
+        const QStringList mkArgs = {QStringLiteral("/c"), QStringLiteral("echo x>\"%1\"").arg(QDir::toNativeSeparators(marker))};
+#else
+        const QStringList mkArgs = {QStringLiteral("-c"), QStringLiteral("touch \"$1\""), QStringLiteral("--"), marker};
+#endif
+        ASSERT_TRUE(runner.start({{shellExe(), mkArgs, QStringLiteral("never_run.mlv")}}));
+        ASSERT_TRUE(pumpUntilDone(3000, [&]() { return finishedCount > 0; }));
+        QThread::msleep(100);
+        ASSERT_EQ(finishedCount, 1);
+        ASSERT_TRUE(cancelledOut);
+        ASSERT_FALSE(runner.isRunning());
+        ASSERT_FALSE(QFile::exists(marker));
+    }
+
+    // 2. Direct taskStarted -> cancelAndWait(2000)
+    {
+        TranscodeJobRunner runner;
+        int finishedCount = 0;
+        const QString marker = QDir::temp().filePath(QStringLiteral("mlv_transcode_r3_caw_%1.tmp").arg(QCoreApplication::applicationPid()));
+        QFile::remove(marker);
+
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&]() {
+            runner.cancelAndWait(2000);
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &, const QStringList &, bool) {
+            ++finishedCount;
+        });
+
+#ifdef Q_OS_WIN
+        const QStringList mkArgs = {QStringLiteral("/c"), QStringLiteral("echo x>\"%1\"").arg(QDir::toNativeSeparators(marker))};
+#else
+        const QStringList mkArgs = {QStringLiteral("-c"), QStringLiteral("touch \"$1\""), QStringLiteral("--"), marker};
+#endif
+        ASSERT_TRUE(runner.start({{shellExe(), mkArgs, QStringLiteral("never_run2.mlv")}}));
+        QThread::msleep(100);
+        ASSERT_EQ(finishedCount, 0);
+        ASSERT_FALSE(runner.isRunning());
+        ASSERT_FALSE(QFile::exists(marker));
+    }
+}
+
+TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadline)
+{
+    TranscodeJobRunner runner;
+    ASSERT_EQ(static_cast<int>(runner.killTimerType()), static_cast<int>(Qt::PreciseTimer));
+
+    bool finishedFired = false;
+    bool cancelledOut = false;
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &, const QStringList &, bool c) {
+        finishedFired = true;
+        cancelledOut = c;
+    });
+
+#ifdef Q_OS_WIN
+    const QStringList longArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 6 127.0.0.1 >nul")};
+#else
+    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("sleep 6")};
+#endif
+    ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("long_cancel.mlv")}}));
+    QElapsedTimer timer;
+    timer.start();
+    runner.cancel();
+    QTimer repeat;
+    repeat.setSingleShot(true);
+    QObject::connect(&repeat, &QTimer::timeout, &runner, [&]() { runner.cancel(); });
+    repeat.start(600);
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+    const qint64 elapsed = timer.elapsed();
+    ASSERT_TRUE(cancelledOut);
+    // Repeated cancel at 600 ms must not push the 1500 ms kill deadline to 2100+ ms,
+    // and PreciseTimer avoids CoarseTimer rounding the kill earlier than 1500 ms.
+    ASSERT_TRUE(elapsed >= 1450);
+    ASSERT_TRUE(elapsed <= 2000);
 }

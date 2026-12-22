@@ -3,6 +3,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
 #include <QString>
 #include <QStringList>
@@ -23,6 +24,7 @@ public:
         : QObject(parent)
     {
         m_killTimer.setSingleShot(true);
+        m_killTimer.setTimerType(Qt::PreciseTimer);
         connect(&m_killTimer, &QTimer::timeout, this, [this]() {
             if (m_killGeneration == m_generation
                 && m_cancelled
@@ -41,6 +43,7 @@ public:
 
     bool isRunning() const { return m_slotBusy; }
     bool isCancelled() const { return m_cancelled; }
+    Qt::TimerType killTimerType() const { return m_killTimer.timerType(); }
     QStringList succeededOutputs() const { return m_succeededOutputs; }
     QStringList errors() const { return m_errors; }
 
@@ -159,7 +162,7 @@ private:
                         emit finished(m_succeededOutputs, m_errors, m_cancelled);
                         return;
                     }
-                    launchNext();
+                    scheduleNext();
                 });
 
         connect(m_process,
@@ -190,8 +193,19 @@ private:
                         emit finished(m_succeededOutputs, m_errors, m_cancelled);
                         return;
                     }
-                    launchNext();
+                    scheduleNext();
                 });
+    }
+
+    void scheduleNext()
+    {
+        const quint64 gen = m_generation;
+        QTimer::singleShot(0, Qt::PreciseTimer, this, [this, gen]() {
+            if (gen != m_generation || !m_slotBusy) {
+                return;
+            }
+            launchNext();
+        });
     }
 
     void launchNext()
@@ -207,7 +221,20 @@ private:
         m_activeIndex = m_nextIndex++;
         const TranscodeTask &task = m_tasks.at(m_activeIndex);
         m_hasActiveProcess = true;
+        const quint64 launchGen = m_generation;
+        QPointer<TranscodeJobRunner> self(this);
         emit taskStarted(m_activeIndex, m_tasks.size(), task.outputPath);
+        if (!self) {
+            return;
+        }
+        if (m_cancelled || !m_slotBusy || m_generation != launchGen) {
+            m_hasActiveProcess = false;
+            if (m_slotBusy) {
+                m_slotBusy = false;
+                emit finished(m_succeededOutputs, m_errors, m_cancelled);
+            }
+            return;
+        }
         m_process->start(task.command, task.args);
     }
 
