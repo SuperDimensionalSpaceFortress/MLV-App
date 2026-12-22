@@ -8,15 +8,18 @@
 #define SINGLEFRAMEEXPORTRUNNER_H
 
 #include <QCoreApplication>
-#include <QMetaObject>
 #include <QObject>
 #include <QString>
+#include <QTimer>
+#include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <utility>
 
@@ -36,13 +39,17 @@ class SingleFrameExportRunner : public QObject
 
 public:
     explicit SingleFrameExportRunner(QObject *parent = nullptr)
-        : QObject(parent)
+        : QObject(parent),
+          m_pollTimer(this)
     {
         qRegisterMetaType<SingleFrameExportResult>("SingleFrameExportResult");
+        m_pollTimer.setInterval(10);
+        connect(&m_pollTimer, &QTimer::timeout, this, &SingleFrameExportRunner::pollCompletion);
     }
 
     ~SingleFrameExportRunner() override
     {
+        m_pollTimer.stop();
         wait();
     }
 
@@ -58,60 +65,42 @@ public:
             auto job = std::make_shared<JobState>();
             m_activeJob = job;
             m_running = true;
-            if (!worker.enqueue([this, work = std::move(work), job]() mutable {
-                    SingleFrameExportResult res;
+            // Poll completion on the GUI thread via a pre-existing QTimer so the worker
+            // never has to heap-allocate a Qt QCallableObject on completion (avoiding
+            // stranded busy controls when memory is tight).
+            m_pollTimer.start();
+            if (!worker.enqueue([work = std::move(work), job]() mutable {
                     try {
-                        res = work();
-                    } catch (const std::exception &e) {
-                        res.ok = false;
-                        res.isWarning = false;
-                        res.title = QCoreApplication::translate("SingleFrameExportRunner", "MLV App - Export error");
-                        res.message = QCoreApplication::translate("SingleFrameExportRunner", "Export failed: %1")
-                                          .arg(QString::fromLocal8Bit(e.what()));
-                    } catch (...) {
-                        res.ok = false;
-                        res.isWarning = false;
-                        res.title = QCoreApplication::translate("SingleFrameExportRunner", "MLV App - Export error");
-                        res.message = QCoreApplication::translate("SingleFrameExportRunner", "Export failed due to an unexpected error.");
-                    }
-                    {
+                        SingleFrameExportResult res = work();
                         std::lock_guard<std::mutex> lock(job->mutex);
                         job->result = std::move(res);
-                    }
-                    // Post completion BEFORE setting job->done: ~SingleFrameExportRunner()
-                    // blocks in wait() until job->done is true, so `this` stays alive for
-                    // invokeMethod; if destroyed right after wait() returns, ~QObject()
-                    // drops any unconsumed queued event cleanly.
-                    try {
-                        QMetaObject::invokeMethod(
-                            this,
-                            [this, job]() {
-                                if (m_activeJob == job) {
-                                    m_activeJob.reset();
-                                    m_running = false;
-                                }
-                                SingleFrameExportResult out;
-                                {
-                                    std::lock_guard<std::mutex> lock(job->mutex);
-                                    out = job->result;
-                                }
-                                emit finished(out);
-                            },
-                            Qt::QueuedConnection);
+                    } catch (const std::bad_alloc &) {
+                        job->failureKind.store(JobState::FailureKind::BadAlloc, std::memory_order_relaxed);
+                    } catch (const std::exception &e) {
+                        job->failureKind.store(JobState::FailureKind::StdException, std::memory_order_relaxed);
+                        const char *msg = e.what();
+                        if (msg) {
+                            std::lock_guard<std::mutex> lock(job->mutex);
+                            std::strncpy(job->errorText, msg, sizeof(job->errorText) - 1);
+                            job->errorText[sizeof(job->errorText) - 1] = '\0';
+                        }
                     } catch (...) {
+                        job->failureKind.store(JobState::FailureKind::Unknown, std::memory_order_relaxed);
                     }
                     {
                         std::lock_guard<std::mutex> lock(job->mutex);
-                        job->done = true;
+                        job->done.store(true, std::memory_order_release);
                     }
                     job->cv.notify_all();
                 })) {
+                m_pollTimer.stop();
                 m_activeJob.reset();
                 m_running = false;
                 return false;
             }
             return true;
         } catch (...) {
+            m_pollTimer.stop();
             m_activeJob.reset();
             m_running = false;
             return false;
@@ -125,7 +114,7 @@ public:
             return;
         }
         std::unique_lock<std::mutex> lock(job->mutex);
-        job->cv.wait(lock, [&]() { return job->done; });
+        job->cv.wait(lock, [&]() { return job->done.load(std::memory_order_acquire); });
     }
 
 signals:
@@ -134,11 +123,58 @@ signals:
 private:
     struct JobState
     {
+        enum class FailureKind : int
+        {
+            None = 0,
+            BadAlloc = 1,
+            StdException = 2,
+            Unknown = 3,
+        };
+
         std::mutex mutex;
         std::condition_variable cv;
-        bool done = false;
+        std::atomic<bool> done{false};
+        std::atomic<FailureKind> failureKind{FailureKind::None};
+        char errorText[256] = {};
         SingleFrameExportResult result;
     };
+
+    void pollCompletion()
+    {
+        if (!m_activeJob || !m_activeJob->done.load(std::memory_order_acquire)) {
+            return;
+        }
+        m_pollTimer.stop();
+        auto job = std::move(m_activeJob);
+        m_running = false;
+        SingleFrameExportResult out;
+        try {
+            std::lock_guard<std::mutex> lock(job->mutex);
+            out = std::move(job->result);
+            const auto kind = job->failureKind.load(std::memory_order_relaxed);
+            if (kind == JobState::FailureKind::BadAlloc) {
+                out.ok = false;
+                out.isWarning = false;
+                out.title = QCoreApplication::translate("SingleFrameExportRunner", "MLV App - Export error");
+                out.message = QCoreApplication::translate("SingleFrameExportRunner", "Export failed: out of memory.");
+            } else if (kind == JobState::FailureKind::StdException) {
+                out.ok = false;
+                out.isWarning = false;
+                out.title = QCoreApplication::translate("SingleFrameExportRunner", "MLV App - Export error");
+                out.message = QCoreApplication::translate("SingleFrameExportRunner", "Export failed: %1")
+                                  .arg(QString::fromLocal8Bit(job->errorText));
+            } else if (kind == JobState::FailureKind::Unknown) {
+                out.ok = false;
+                out.isWarning = false;
+                out.title = QCoreApplication::translate("SingleFrameExportRunner", "MLV App - Export error");
+                out.message = QCoreApplication::translate("SingleFrameExportRunner", "Export failed due to an unexpected error.");
+            }
+        } catch (...) {
+            out.ok = false;
+            out.isWarning = false;
+        }
+        emit finished(out);
+    }
 
     // Single persistent worker std::thread shared across all SingleFrameExportRunner
     // instances so per-thread decoder TLS scratch buffers (e.g. direct8 buffers in
@@ -275,6 +311,7 @@ private:
         return worker;
     }
 
+    QTimer m_pollTimer;
     bool m_running = false;
     std::shared_ptr<JobState> m_activeJob;
 };

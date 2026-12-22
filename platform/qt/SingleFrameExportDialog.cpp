@@ -23,7 +23,7 @@
 #include <array>
 #include <cstdlib>
 #include <memory>
-#include "avir/avirthreadpool.h"
+#include "avir/avir.h"
 #include "batch/BatchRunner.h"
 
 //Constructor
@@ -165,8 +165,12 @@ void SingleFrameExportDialog::exportViaQt()
     mlvObject_t *pMlvObject = m_pMlvObject;
     const int frameNr = m_frameNr;
     const int codecIdx = ui->comboBoxCodec->currentIndex();
-    setExportBusy( true );
-    const bool started = m_runner.start( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx]() -> SingleFrameExportResult {
+    const QString errSaveTitle = tr( "MLV App - Export file error" );
+    const QString errSaveMsg = tr( "Could not save: %1\n" ).arg( fileName );
+    bool started = false;
+    try
+    {
+        started = m_runner.start( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx, errSaveTitle, errSaveMsg]() -> SingleFrameExportResult {
         SingleFrameExportResult res;
         //Get frame from library
         const size_t rawImageBytes = (size_t)3
@@ -183,8 +187,9 @@ void SingleFrameExportDialog::exportViaQt()
             &std::free );
         if( !imgBufferScaled8 ) return res;
 
-        avir_scale_thread_pool scaling_pool;
-        avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
+        // Run AVIR synchronously on this single-frame worker thread (ThreadPool = nullptr)
+        // so partial pool submission can never leave queued work referencing unwound locals.
+        avir::CImageResizerVars vars; vars.ThreadPool = nullptr;
         avir::CImageResizerParamsUltra roptions;
         avir::CImageResizer<> image_resizer( 8, 0, roptions );
         image_resizer.resizeImage( pRawImage.get(),
@@ -195,17 +200,33 @@ void SingleFrameExportDialog::exportViaQt()
                                     getMlvHeight(pMlvObject) * stretchY,
                                     3, 0, &vars );
 
+        bool saved = false;
         if( codecIdx == 2 )
-            QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
+            saved = QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
                     .save( fileName, "png", -1 );
         else
-            QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
+            saved = QImage( ( unsigned char *) imgBufferScaled8.get(), getMlvWidth(pMlvObject) * stretchX, getMlvHeight(pMlvObject) * stretchY, QImage::Format_RGB888 )
                     .save( fileName, "jpg", -1 );
 
+        if( !saved )
+        {
+            res.title = errSaveTitle;
+            res.message = errSaveMsg;
+            return res;
+        }
         res.ok = true;
         return res;
-    } );
-    if( !started )
+        } );
+    }
+    catch( ... )
+    {
+        started = false;
+    }
+    if( started )
+    {
+        setExportBusy( true );
+    }
+    else
     {
         setExportBusy( false );
         QMessageBox::critical( this, tr( "MLV App - Export error" ), tr( "Could not start the background export worker." ) );
@@ -298,9 +319,11 @@ void SingleFrameExportDialog::exportDng()
     const QString warnRawTitle = tr( "MLV App - Stale RAW levels record" );
     const QString warnRawMsg = tr( "Could not clear stale RAW levels record before export." );
     const std::array<int32_t, 4> picARCopy = { picAR[0], picAR[1], picAR[2], picAR[3] };
-    setExportBusy( true );
-    const bool started = m_runner.start( [pMlvObject, codecIdx, frameNr, fileName, picARCopy,
-                     errAllocTitle, errAllocMsg, warnBusyTitle, warnRawTitle, warnRawMsg]() -> SingleFrameExportResult {
+    bool started = false;
+    try
+    {
+        started = m_runner.start( [pMlvObject, codecIdx, frameNr, fileName, picARCopy,
+                         errAllocTitle, errAllocMsg, warnBusyTitle, warnRawTitle, warnRawMsg]() -> SingleFrameExportResult {
         SingleFrameExportResult res;
         int32_t localPicAR[4] = { picARCopy[0], picARCopy[1], picARCopy[2], picARCopy[3] };
         //Init DNG data struct
@@ -365,8 +388,17 @@ void SingleFrameExportDialog::exportDng()
         }
 
         return res;
-    } );
-    if( !started )
+        } );
+    }
+    catch( ... )
+    {
+        started = false;
+    }
+    if( started )
+    {
+        setExportBusy( true );
+    }
+    else
     {
         setExportBusy( false );
         QMessageBox::critical( this, tr( "MLV App - Export error" ), tr( "Could not start the background export worker." ) );

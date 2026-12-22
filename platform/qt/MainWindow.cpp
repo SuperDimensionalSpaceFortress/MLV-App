@@ -3715,7 +3715,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
             refreshPlaybackInfoOnInputChange( infoStatus, m_playbackInfoInputs.scopeCaveat );
         }
     }
-    if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess )
+    if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess && !m_exportInProgress )
     {
         m_frameChanged = false; //first do this, if there are changes between rendering
         m_playbackRedrawAfterResize = false;
@@ -3962,7 +3962,7 @@ void MainWindow::resizeEvent(QResizeEvent *event)
         break;
     }
 
-    if( m_fileLoaded )
+    if( m_fileLoaded && !m_exportInProgress )
     {
         if( m_pRenderThread )
         {
@@ -28883,8 +28883,15 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
     // FileOpen may free it meanwhile.
     const bool exportWasInProgress = m_exportInProgress;
     m_exportInProgress = true;
+    // Ensure any in-flight preview render completes before the modal dialog runs async decode.
+    if( m_pRenderThread )
+    {
+        m_pRenderThread->lock();
+        m_pRenderThread->unlock();
+    }
     exportDialog->exec();
     m_exportInProgress = exportWasInProgress;
+    if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true;
     delete exportDialog;
 }
 

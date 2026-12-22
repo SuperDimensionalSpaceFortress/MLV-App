@@ -216,3 +216,51 @@ TEST(SingleFrameExportRunner, ConvertsThrownExceptionToErrorResultAndReusesWorke
     ASSERT_TRUE(got.ok);
     ASSERT_EQ(worker2, worker1);
 }
+
+TEST(SingleFrameExportRunner, HandlesBadAllocAndUnknownThrowWithoutStrandingWorker)
+{
+    SingleFrameExportRunner runner;
+    QThread *worker1 = nullptr;
+    QThread *worker2 = nullptr;
+    bool finishedFired = false;
+    SingleFrameExportResult got;
+
+    QObject::connect(&runner, &SingleFrameExportRunner::finished, &runner,
+                     [&](const SingleFrameExportResult &res) {
+                         finishedFired = true;
+                         got = res;
+                     });
+
+    ASSERT_TRUE(runner.start([&]() -> SingleFrameExportResult {
+        worker1 = QThread::currentThread();
+        throw std::bad_alloc();
+    }));
+    ASSERT_TRUE(pumpUntilDone(3000, [&]() { return finishedFired; }));
+    ASSERT_FALSE(runner.isRunning());
+    ASSERT_FALSE(got.ok);
+    ASSERT_FALSE(got.isWarning);
+    ASSERT_TRUE(got.message.contains(QStringLiteral("out of memory")));
+
+    finishedFired = false;
+    got = SingleFrameExportResult{};
+    ASSERT_TRUE(runner.start([&]() -> SingleFrameExportResult {
+        throw 7;
+    }));
+    ASSERT_TRUE(pumpUntilDone(3000, [&]() { return finishedFired; }));
+    ASSERT_FALSE(runner.isRunning());
+    ASSERT_FALSE(got.ok);
+    ASSERT_FALSE(got.isWarning);
+    ASSERT_TRUE(got.message.contains(QStringLiteral("unexpected error")));
+
+    finishedFired = false;
+    got = SingleFrameExportResult{};
+    ASSERT_TRUE(runner.start([&]() -> SingleFrameExportResult {
+        worker2 = QThread::currentThread();
+        SingleFrameExportResult res;
+        res.ok = true;
+        return res;
+    }));
+    ASSERT_TRUE(pumpUntilDone(3000, [&]() { return finishedFired; }));
+    ASSERT_TRUE(got.ok);
+    ASSERT_EQ(worker2, worker1);
+}
