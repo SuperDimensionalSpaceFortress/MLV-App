@@ -9075,6 +9075,28 @@ function Get-AttrCudaSourceFramesVerdict {
             $failures += 'RECEIPT_NOT_THIS_RUN: the summary line''s run_nonce is not the nonce the smoke runner generated for this run; an earlier run wrote it.'
         }
     }
+    # COUNTER-EXACT-READ-1 >>>
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the counters below are read by the gate's ONE exact reader before any cast sees them. A cast rounded
+    # source_advanced=479.5 up to 480 and threw an untyped error past Int64, which lost this verdict. The emitted job embeds the reader; everywhere
+    # else it is loaded from the sibling file. A readable counter goes on as its exact value; an unreadable one is a refusal that names it.
+    if (-not (Get-Command Get-GuiSmokeExactCounter -CommandType Function -ErrorAction SilentlyContinue)) {
+        . (Join-Path $PSScriptRoot '..\gui-smoke-length-gate.ps1')
+    }
+    $unreadableCounters = @()
+    foreach ($counterName in @('source_advanced', 'required_source_frames', 'fps_override', 'wrapped', 'wrap_count')) {
+        if (-not $fields.ContainsKey($counterName)) { continue }
+        $counterMin = [int64]::MinValue
+        $counterMax = [int64]::MaxValue
+        if ($counterName -eq 'fps_override' -or $counterName -eq 'wrapped') { $counterMin = [int64][int]::MinValue; $counterMax = [int64][int]::MaxValue }
+        $counterRead = Get-GuiSmokeExactCounter -Value $fields[$counterName] -Min $counterMin -Max $counterMax
+        if ($counterRead.ok) { $fields[$counterName] = [string]$counterRead.value }
+        else { $unreadableCounters += "$counterName=$($fields[$counterName]) ($($counterRead.reason))" }
+    }
+    if ($unreadableCounters.Count -gt 0) {
+        $failures += "INVALID_SOURCE_FRAMES: $($unreadableCounters -join ' / ') is not an exact integer in range; the footage played cannot be proven."
+        return [pscustomobject]@{ invalid = $true; failures = $failures; wrapped = $false; sourceAdvanced = $null; requiredSourceFrames = $null }
+    }
+    # COUNTER-EXACT-READ-1 <<<
     $advanced = $null
     $required = $null
     if ($fields.ContainsKey('source_advanced')) { $advanced = [int64]$fields['source_advanced'] }

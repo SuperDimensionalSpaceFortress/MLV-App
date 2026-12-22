@@ -645,6 +645,11 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
     PRELOAD_RECORD_OPEN = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
     PRELOAD_RECORD_CLOSE = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<"
     PRELOAD_RECORD_REGIONS = 3
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the source-frame oracle reads its counters through the gate's exact reader. Two regions in every job (cuda and cpu), both
+    # INSERT-ONLY: the reader's splice, and the oracle's read of its counters before the first cast. Absent from the baseline.
+    COUNTER_EXACT_READ_OPEN = "COUNTER-EXACT-READ-1 >>>"
+    COUNTER_EXACT_READ_CLOSE = "COUNTER-EXACT-READ-1 <<<"
+    COUNTER_EXACT_READ_REGIONS = 2
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r5 (CI run 43580040634): the ONE claim-shape predicate (Get-AttrCudaBuildManifestClaimSha256). Two regions in every job: its
     # splice, and $manifestChecks reading each digest through it. The second REPLACES the baseline's member-access block (test_playback_attr_3_cuda_behaviour
     # test_every_claim_reader_calls_the_one_predicate forbids keeping it), so that exact baseline block is pinned below and taken out of the baseline, once, before the
@@ -699,7 +704,8 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                     "session-anchor": (cls.SESSION_ANCHOR_OPEN, cls.SESSION_ANCHOR_CLOSE),
                     "blind-override": (cls.BLIND_OVERRIDE_OPEN, cls.BLIND_OVERRIDE_CLOSE),
                     "claim-shape": (cls.CLAIM_SHAPE_OPEN, cls.CLAIM_SHAPE_CLOSE),
-                    "preload-record": (cls.PRELOAD_RECORD_OPEN, cls.PRELOAD_RECORD_CLOSE)}
+                    "preload-record": (cls.PRELOAD_RECORD_OPEN, cls.PRELOAD_RECORD_CLOSE),
+                    "counter-exact-read": (cls.COUNTER_EXACT_READ_OPEN, cls.COUNTER_EXACT_READ_CLOSE)}
         kept: list[str] = []
         inside: str | None = None
         counts = {name: 0 for name in families}
@@ -758,6 +764,7 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertEqual((new_counts["session-anchor"], old_counts["session-anchor"]), (self.SESSION_ANCHOR_REGIONS, 0), "the default job carries exactly the pinned number of bracketed SESSION-ANCHOR-1 regions; the baseline predates them")
         self.assertEqual((new_counts["blind-override"], old_counts["blind-override"]), (self.BLIND_OVERRIDE_REGIONS, 0), "the default job carries exactly the pinned number of bracketed ATTR3-PRESENTMON-BLIND-OVERRIDE-2 regions; the baseline predates them")
         self.assertEqual((new_counts["preload-record"], old_counts["preload-record"]), (self.PRELOAD_RECORD_REGIONS, 0), "the default job carries exactly the pinned number of bracketed BACHELOR-QUIET-PRELOAD-UNKNOWN-1 regions; the baseline predates them")
+        self.assertEqual((new_counts["counter-exact-read"], old_counts["counter-exact-read"]), (self.COUNTER_EXACT_READ_REGIONS, 0), "the default job carries exactly the pinned number of bracketed COUNTER-EXACT-READ-1 regions; the baseline predates them")
         self.assertEqual(stripped, old_stripped,
                          "the DEFAULT (bachelor/cuda) emitted job changed outside the bracketed regions -- it must stay byte-identical to the pinned baseline")
 
@@ -10640,6 +10647,9 @@ class LookReceiptGeneratorTests(unittest.TestCase):
                 # BACHELOR-QUIET-PRELOAD-UNKNOWN-1: the pre-load record's regions, in every new job (cuda and cpu: the cpu edits leave all three regions' text in place); the base predates them.
                 self.assertEqual((new_counts.pop("preload-record"), old_counts.pop("preload-record")),
                                  (GeneratorByteIdentityAndVariantTests.PRELOAD_RECORD_REGIONS, 0), name)
+                # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the exact counter reader's splice and its use in the source-frame oracle, in every new job; the base predates them.
+                self.assertEqual((new_counts.pop("counter-exact-read"), old_counts.pop("counter-exact-read")),
+                                 (GeneratorByteIdentityAndVariantTests.COUNTER_EXACT_READ_REGIONS, 0), name)
                 self.assertEqual(new_counts, old_counts, f"{name}: the job without -LookReceiptPath carries the base generator's bracketed regions")
                 self.assertEqual(kept, old_kept, f"{name}: the job without -LookReceiptPath must be the base generator's bytes")
                 self.assertNotIn(b"LookReceipt", new)

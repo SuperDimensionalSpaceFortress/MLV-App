@@ -77,6 +77,10 @@ if ($PlaybackRenderLookaheadFrames -lt 0 -or $PlaybackRenderLookaheadFrames -gt 
     throw "-PlaybackRenderLookaheadFrames must be between 0 and 3. Use 0 for renderer default."
 }
 
+# GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the one exact counter reader (Get-GuiSmokeExactCounter). This script's own
+# Convert-PlaybackLogLineToObject, defined below, replaces the gate's.
+. (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')
+
 function Resolve-RepoPath {
     param(
         [Parameter(Mandatory = $true)][string]$Root,
@@ -162,7 +166,12 @@ function Convert-PlaybackLogLineToObject {
             [System.Globalization.NumberStyles]::Float,
             [System.Globalization.CultureInfo]::InvariantCulture,
             [ref]$doubleValue)) {
-            $result[$key] = $doubleValue
+            # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: an integer too large for Int64, or a fraction the double parser rounded to a whole
+            # number, stays TEXT: the double has lost its digits, and Get-GuiSmokeExactCounter can only refuse what it can still see.
+            if ([regex]::IsMatch($rawValue, '^[+-]?[0-9]+\z') -or
+                ([Math]::Floor($doubleValue) -eq $doubleValue -and [Math]::Abs($doubleValue) -lt 9007199254740992.0 -and
+                 -not (Test-GuiSmokeIntegerLiteral -Text $rawValue))) { $result[$key] = $rawValue }
+            else { $result[$key] = $doubleValue }
         }
         else {
             $result[$key] = $rawValue
@@ -177,6 +186,51 @@ function Add-Failure {
         [string]$Message
     )
     [void]$Failures.Add($Message)
+}
+
+function Read-ExactCounter {
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: one receipt or log counter, read by the gate's exact reader. A plain [int] cast rounded 1.5 to 2
+    # and threw an untyped error on text or past Int32, which lost the clip row or the import result. A value that is not an exact integer adds a
+    # failure that names it and reads $null. A missing field reads 0, as the cast did, unless -Required: there 0 would pass, so it is a failure.
+    param(
+        [AllowNull()][object]$Value,
+        [string]$Name,
+        [string]$Label,
+        [System.Collections.Generic.List[string]]$Failures,
+        [switch]$Required
+    )
+    $read = Get-GuiSmokeExactCounter -Value $Value
+    if (-not $read.present) {
+        if (-not $Required) { return [int64]0 }
+        Add-Failure $Failures "$Label $Name is missing; a missing counter is never read as 0."
+        return $null
+    }
+    if (-not $read.ok) {
+        Add-Failure $Failures "$Label $Name=$Value is not an exact integer ($($read.reason))."
+        return $null
+    }
+    return $read.value
+}
+
+function Test-FrameFlagSet {
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: is one 0/1 field of a gpu_frame record exactly 1? A present value that is not an exact integer (or,
+    # with -Required, an absent field) is recorded in -Refusals once per field and does not count; an absent field is otherwise not set, as before.
+    param(
+        [object]$Frame,
+        [string]$Name,
+        [System.Collections.Specialized.OrderedDictionary]$Refusals,
+        [switch]$Required
+    )
+    $value = $Frame.$Name
+    $read = Get-GuiSmokeExactCounter -Value $value
+    if (-not $read.ok -or ($Required -and -not $read.present)) {
+        if (-not $Refusals.Contains($Name)) {
+            $Refusals[$Name] = if ($read.present) { "playback_smoke.gpu_frame $Name=$value is not an exact integer ($($read.reason))." }
+                else { "playback_smoke.gpu_frame $Name is missing; a missing flag is never read as 0." }
+        }
+        return $false
+    }
+    return ($read.present -and $read.value -eq 1)
 }
 
 function Get-AdapterCheckVerdict {
@@ -507,13 +561,13 @@ function New-EvidencePacket {
             dryRun = [bool]$Summary.dryRun
             releaseSha256 = $Summary.release.sha256
             clipCount = @($Summary.clipResults).Count
-            totalGpuTextureNoReadbackFrames = (@($Summary.clipResults | ForEach-Object { [int]$_.gpuTextureNoReadbackFrames }) | Measure-Object -Sum).Sum
+            totalGpuTextureNoReadbackFrames = (@($Summary.clipResults | ForEach-Object { [int64]$_.gpuTextureNoReadbackFrames }) | Measure-Object -Sum).Sum
             totalBorrowedNoReadbackInputFrames = (@($Summary.clipResults | ForEach-Object { [int]$_.borrowedNoReadbackInputFrameCount }) | Measure-Object -Sum).Sum
             totalOwnedNoReadbackInputFrames = (@($Summary.clipResults | ForEach-Object { [int]$_.ownedNoReadbackInputFrameCount }) | Measure-Object -Sum).Sum
             totalEarlyReleasedNoReadbackInputFrames = (@($Summary.clipResults | ForEach-Object { [int]$_.earlyReleasedNoReadbackInputFrameCount }) | Measure-Object -Sum).Sum
             totalFallbackFrames = (@($Summary.clipResults | ForEach-Object { [int]$_.fallbackFrameCount }) | Measure-Object -Sum).Sum
             correctnessValidated = [bool]$Summary.proof.correctnessValidated
-            totalGlProbeActiveFrames = (@($Summary.clipResults | ForEach-Object { [int]$_.glProbeActiveCount }) | Measure-Object -Sum).Sum
+            totalGlProbeActiveFrames = (@($Summary.clipResults | ForEach-Object { [int64]$_.glProbeActiveCount }) | Measure-Object -Sum).Sum
             totalGlParityMismatches = (@($Summary.clipResults | ForEach-Object { [long]$_.glMismatchTotal }) | Measure-Object -Sum).Sum
             clips = $clipProof
         }
@@ -652,7 +706,7 @@ function Import-EvidencePacket {
                 continue
             }
             $artifact = Get-Item -LiteralPath $artifactPath
-            if ($artifact.Length -ne [int64]$file.length) {
+            if ($artifact.Length -ne (Read-ExactCounter -Value $file.length -Name 'length' -Label "Artifact $($file.relativePath)" -Failures $importFailures -Required)) {
                 Add-Failure $importFailures "Artifact length mismatch for $($file.relativePath): expected $($file.length), got $($artifact.Length)."
             }
             $actualHash = Get-FileSha256 -Path $artifact.FullName
@@ -687,21 +741,21 @@ function Import-EvidencePacket {
             if (-not [bool]$clip.validationOk) {
                 Add-Failure $importFailures "$clipName validationOk was not true."
             }
-            if ([int]$clip.gpuTextureNoReadbackFrames -le 0) {
+            if ((Read-ExactCounter -Value $clip.gpuTextureNoReadbackFrames -Name 'gpuTextureNoReadbackFrames' -Label $clipName -Failures $importFailures) -le 0) {
                 Add-Failure $importFailures "$clipName had gpuTextureNoReadbackFrames=$($clip.gpuTextureNoReadbackFrames); expected > 0."
             }
-            if ([int]$clip.activeNoReadbackFrameCount -le 0) {
+            if ((Read-ExactCounter -Value $clip.activeNoReadbackFrameCount -Name 'activeNoReadbackFrameCount' -Label $clipName -Failures $importFailures) -le 0) {
                 Add-Failure $importFailures "$clipName had activeNoReadbackFrameCount=$($clip.activeNoReadbackFrameCount); expected > 0."
             }
             $acceptedAmazeSourceFrames = if ($null -ne $clip.cudaAmazeAcceptedTextureSourceFrameCount) {
-                [int]$clip.cudaAmazeAcceptedTextureSourceFrameCount
+                (Read-ExactCounter -Value $clip.cudaAmazeAcceptedTextureSourceFrameCount -Name 'cudaAmazeAcceptedTextureSourceFrameCount' -Label $clipName -Failures $importFailures)
             } else {
-                [int]$clip.cudaAmazeTextureSourceFrameCount
+                (Read-ExactCounter -Value $clip.cudaAmazeTextureSourceFrameCount -Name 'cudaAmazeTextureSourceFrameCount' -Label $clipName -Failures $importFailures)
             }
             if ($acceptedAmazeSourceFrames -le 0) {
                 Add-Failure $importFailures "$clipName had accepted AMaZE texture source frames=$acceptedAmazeSourceFrames; expected > 0."
             }
-            if ([int]$clip.fallbackFrameCount -ne 0) {
+            if ((Read-ExactCounter -Value $clip.fallbackFrameCount -Name 'fallbackFrameCount' -Label $clipName -Failures $importFailures -Required) -ne 0) {
                 Add-Failure $importFailures "$clipName had fallbackFrameCount=$($clip.fallbackFrameCount); expected 0."
             }
             if ($isSpeedProof) {
@@ -750,22 +804,23 @@ function Import-EvidencePacket {
                 }
             }
             else {
-                if ([int]$clip.glProbeActiveCount -le 0) {
+                $clipGlProbes = Read-ExactCounter -Value $clip.glProbeActiveCount -Name 'glProbeActiveCount' -Label $clipName -Failures $importFailures
+                if ($clipGlProbes -le 0) {
                     Add-Failure $importFailures "$clipName had glProbeActiveCount=$($clip.glProbeActiveCount); expected > 0."
                 }
-                if ([int]$clip.glTextureReadbackOkCount -ne [int]$clip.glProbeActiveCount) {
+                if ((Read-ExactCounter -Value $clip.glTextureReadbackOkCount -Name 'glTextureReadbackOkCount' -Label $clipName -Failures $importFailures) -ne $clipGlProbes) {
                     Add-Failure $importFailures "$clipName had glTextureReadbackOkCount=$($clip.glTextureReadbackOkCount) for glProbeActiveCount=$($clip.glProbeActiveCount)."
                 }
-                if ([int]$clip.glParityCheckedCount -ne [int]$clip.glProbeActiveCount) {
+                if ((Read-ExactCounter -Value $clip.glParityCheckedCount -Name 'glParityCheckedCount' -Label $clipName -Failures $importFailures) -ne $clipGlProbes) {
                     Add-Failure $importFailures "$clipName had glParityCheckedCount=$($clip.glParityCheckedCount) for glProbeActiveCount=$($clip.glProbeActiveCount)."
                 }
-                if ([int]$clip.glParityMatchCount -ne [int]$clip.glProbeActiveCount) {
+                if ((Read-ExactCounter -Value $clip.glParityMatchCount -Name 'glParityMatchCount' -Label $clipName -Failures $importFailures) -ne $clipGlProbes) {
                     Add-Failure $importFailures "$clipName had glParityMatchCount=$($clip.glParityMatchCount) for glProbeActiveCount=$($clip.glProbeActiveCount)."
                 }
-                if ([long]$clip.glMismatchTotal -ne 0) {
+                if ((Read-ExactCounter -Value $clip.glMismatchTotal -Name 'glMismatchTotal' -Label $clipName -Failures $importFailures -Required) -ne 0) {
                     Add-Failure $importFailures "$clipName had glMismatchTotal=$($clip.glMismatchTotal); expected 0."
                 }
-                if ([int]$clip.glDistinctTextureHashes -le 1) {
+                if ((Read-ExactCounter -Value $clip.glDistinctTextureHashes -Name 'glDistinctTextureHashes' -Label $clipName -Failures $importFailures) -le 1) {
                     Add-Failure $importFailures "$clipName had glDistinctTextureHashes=$($clip.glDistinctTextureHashes); expected > 1."
                 }
                 if ([string]$clip.glScreenshotMethod -ne "app_internal_gl_viewport_grab") {
@@ -1171,6 +1226,7 @@ exit `$LASTEXITCODE
         $ownedNoReadbackInputFrameCount = 0
         $earlyReleasedNoReadbackInputFrameCount = 0
         $noReadbackFallbackReasons = [ordered]@{}
+        $frameFlagRefusals = [ordered]@{}
         $logPath = $null
         $glOutputProof = $null
         $glProbeActiveCount = 0
@@ -1221,12 +1277,13 @@ exit `$LASTEXITCODE
             $logPath = $result.log.path
             $glOutputProof = $result.visualQuality.glOutputProof
             if ($glOutputProof) {
-                $glProbeActiveCount = [int]$glOutputProof.activeProbeCount
-                $glTextureReadbackOkCount = [int]$glOutputProof.textureReadbackOkCount
-                $glParityCheckedCount = [int]$glOutputProof.parityCheckedCount
-                $glParityMatchCount = [int]$glOutputProof.parityMatchCount
-                $glMismatchTotal = [long]$glOutputProof.mismatchCountTotal
-                $glDistinctTextureHashes = [int]$glOutputProof.distinctTextureHashes
+                # with raw fixes off no active probe is the pass, so there a missing count is a failure
+                $glProbeActiveCount = Read-ExactCounter -Value $glOutputProof.activeProbeCount -Name 'activeProbeCount' -Label 'glOutputProof' -Failures $clipFailures -Required:(-not $receiptRawFixesEnabled)
+                $glTextureReadbackOkCount = Read-ExactCounter -Value $glOutputProof.textureReadbackOkCount -Name 'textureReadbackOkCount' -Label 'glOutputProof' -Failures $clipFailures
+                $glParityCheckedCount = Read-ExactCounter -Value $glOutputProof.parityCheckedCount -Name 'parityCheckedCount' -Label 'glOutputProof' -Failures $clipFailures
+                $glParityMatchCount = Read-ExactCounter -Value $glOutputProof.parityMatchCount -Name 'parityMatchCount' -Label 'glOutputProof' -Failures $clipFailures
+                $glMismatchTotal = Read-ExactCounter -Value $glOutputProof.mismatchCountTotal -Name 'mismatchCountTotal' -Label 'glOutputProof' -Failures $clipFailures -Required:($receiptRawFixesEnabled -and -not $SpeedLeg)
+                $glDistinctTextureHashes = Read-ExactCounter -Value $glOutputProof.distinctTextureHashes -Name 'distinctTextureHashes' -Label 'glOutputProof' -Failures $clipFailures
                 $glRendererDescriptions = @($glOutputProof.rendererDescriptions | ForEach-Object { [string]$_ })
                 $glScreenshotMethod = [string]$glOutputProof.screenshotMethod
                 foreach ($backendPath in @($glOutputProof.backendResolvedPaths | ForEach-Object { [string]$_ })) {
@@ -1251,13 +1308,13 @@ exit `$LASTEXITCODE
             $gpuFrameLines = Select-String -LiteralPath $logPath -Pattern "playback_smoke\.gpu_frame"
             foreach ($line in $gpuFrameLines) {
                 $frame = Convert-PlaybackLogLineToObject -Line $line.Line
-                if ([int]$frame.texture_no_readback_candidate -eq 1) {
+                if (Test-FrameFlagSet -Frame $frame -Name 'texture_no_readback_candidate' -Refusals $frameFlagRefusals -Required:(-not $receiptRawFixesEnabled)) {
                     $noReadbackCandidateFrameCount++
                 }
-                if ([int]$frame.texture_readback_candidate -eq 1) {
+                if (Test-FrameFlagSet -Frame $frame -Name 'texture_readback_candidate' -Refusals $frameFlagRefusals) {
                     $readbackCandidateFrameCount++
                 }
-                if ([int]$frame.texture_no_readback_active -eq 1) {
+                if (Test-FrameFlagSet -Frame $frame -Name 'texture_no_readback_active' -Refusals $frameFlagRefusals -Required:(-not $receiptRawFixesEnabled)) {
                     $activeNoReadbackFrameCount++
                 }
                 if ([string]$frame.texture_source -eq "cuda_gl_r16_texture") {
@@ -1277,13 +1334,13 @@ exit `$LASTEXITCODE
                     [string]$frame.texture_source -eq "cuda_retained_device_bayer16_rgba16_amaze_texture") {
                     $cudaAmazeAcceptedTextureSourceFrameCount++
                 }
-                if ([int]$frame.r16_amaze_skip_input_borrowed -eq 1) {
+                if (Test-FrameFlagSet -Frame $frame -Name 'r16_amaze_skip_input_borrowed' -Refusals $frameFlagRefusals) {
                     $borrowedNoReadbackInputFrameCount++
                 }
-                if ([int]$frame.gpu_tex_nr_owned_input -eq 1) {
+                if (Test-FrameFlagSet -Frame $frame -Name 'gpu_tex_nr_owned_input' -Refusals $frameFlagRefusals) {
                     $ownedNoReadbackInputFrameCount++
                 }
-                if ([int]$frame.gpu_tex_nr_release_before_present -eq 1) {
+                if (Test-FrameFlagSet -Frame $frame -Name 'gpu_tex_nr_release_before_present' -Refusals $frameFlagRefusals) {
                     $earlyReleasedNoReadbackInputFrameCount++
                 }
                 Add-NullableDouble $textureUploadMsValues $frame.texture_upload_ms
@@ -1311,12 +1368,16 @@ exit `$LASTEXITCODE
             $summaryLine = Select-String -LiteralPath $logPath -Pattern "playback_smoke\.gpu_summary" | Select-Object -Last 1
             if ($summaryLine) {
                 $gpuSummary = Convert-PlaybackLogLineToObject -Line $summaryLine.Line
-                $noReadbackFrames = [int]$gpuSummary.gpu_texture_no_readback_frames
-                $textureReadbackFrames = [int]$gpuSummary.gpu_texture_readback_frames
+                # with raw fixes off a count of 0 is the pass, so there a missing count is a failure
+                $noReadbackFrames = Read-ExactCounter -Value $gpuSummary.gpu_texture_no_readback_frames -Name 'gpu_texture_no_readback_frames' `
+                    -Label 'playback_smoke.gpu_summary' -Failures $clipFailures -Required:(-not $receiptRawFixesEnabled)
+                $textureReadbackFrames = Read-ExactCounter -Value $gpuSummary.gpu_texture_readback_frames -Name 'gpu_texture_readback_frames' `
+                    -Label 'playback_smoke.gpu_summary' -Failures $clipFailures
             }
             else {
                 Add-Failure $clipFailures "Missing playback_smoke.gpu_summary line."
             }
+            foreach ($refusal in $frameFlagRefusals.Values) { Add-Failure $clipFailures $refusal }
         }
         elseif ($logPath) {
             Add-Failure $clipFailures "Smoke log path does not exist: $logPath"
@@ -1556,12 +1617,12 @@ $correctnessValidated =
     (@($clipResults).Count -gt 0) -and
     (@($clipResults | Where-Object {
         $_.status -ne "success" -or
-        [int]$_.glProbeActiveCount -le 0 -or
-        [int]$_.glTextureReadbackOkCount -ne [int]$_.glProbeActiveCount -or
-        [int]$_.glParityCheckedCount -ne [int]$_.glProbeActiveCount -or
-        [int]$_.glParityMatchCount -ne [int]$_.glProbeActiveCount -or
+        [int64]$_.glProbeActiveCount -le 0 -or
+        [int64]$_.glTextureReadbackOkCount -ne [int64]$_.glProbeActiveCount -or
+        [int64]$_.glParityCheckedCount -ne [int64]$_.glProbeActiveCount -or
+        [int64]$_.glParityMatchCount -ne [int64]$_.glProbeActiveCount -or
         [long]$_.glMismatchTotal -ne 0 -or
-        [int]$_.glDistinctTextureHashes -le 1 -or
+        [int64]$_.glDistinctTextureHashes -le 1 -or
         [string]$_.glScreenshotMethod -ne "app_internal_gl_viewport_grab"
     }).Count -eq 0)
 
@@ -1579,7 +1640,7 @@ $speedValidated =
         }
         $_.status -ne "success" -or
         [double]$_.presentedFps -lt $MinPresentedFps -or
-        [int]$_.gpuTextureNoReadbackFrames -le 0 -or
+        [int64]$_.gpuTextureNoReadbackFrames -le 0 -or
         [int]$_.fallbackFrameCount -ne 0 -or
         $acceptedAmazeFrameCount -ne [int]$_.activeNoReadbackFrameCount -or
         # PLAYBACK-MEASURE-HOST-LOAD-GATE-1: speedValidated is exactly the "acceptance signal"
