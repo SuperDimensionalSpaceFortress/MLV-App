@@ -2717,6 +2717,20 @@ def _psq(path):
     return s
 
 
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r10 (sol r9): an unbounded wait on a stalled pwsh child held the hosted check until the 45 minute job
+# limit. The three glued-fence harnesses share this bound. Slowest child measured on the lane host: 1.8 s; 180 s leaves room for a loaded one.
+_PWSH_HARNESS_TIMEOUT_S = 180
+
+
+def _run_pwsh_harness(harness, args, **kwargs):
+    bound = _PWSH_HARNESS_TIMEOUT_S
+    try:
+        return subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", *args], capture_output=True, timeout=bound, **kwargs)
+    except subprocess.TimeoutExpired:
+        # subprocess.run has already killed and reaped the child
+        pytest.fail(f"{harness}: the pwsh child did not exit within {bound} s and was killed", pytrace=False)
+
+
 def _glued_fence_eval(tmp_path, answer):
     """(workCompleted, reason, final verdict or None) for a codex key answer, written as exact UTF-8 bytes (no newline translation)."""
     asrc = tmp_path / "gf-answer.txt"
@@ -2729,7 +2743,7 @@ def _glued_fence_eval(tmp_path, answer):
         "$v = if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $o['verdict'] } else { $null }; "
         "[ordered]@{ workCompleted = $w.workCompleted; reason = $w.reason; verdict = $v; text = $a } | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii"
     )
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    out = _run_pwsh_harness("_glued_fence_eval", ["-Command", cmd], text=True)
     assert out.returncode == 0, out.stderr
     r = json.loads(out.stdout.strip().splitlines()[-1])
     # the harness judges the EXACT text it was given: a leading U+FEFF is text here, not a BOM to strip (adversary 5562bd44 A4)
@@ -2797,7 +2811,9 @@ def _glued_fence_scan_texts(tmp_path, texts, name="gf-table"):
     cmd = (
         f". '{_psq(REFUSAL_HELPER)}'; "
         f"foreach ($f in (Get-ChildItem -LiteralPath '{_psq(d)}' -Filter '*.txt' | Sort-Object Name)) {{ "
-        "$a = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($f.FullName)); "
+        # a failed read ends the batch here: PowerShell would otherwise go on and judge this row on the previous row's $a
+        "try { $a = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes($f.FullName)) } "
+        "catch { [Console]::Error.WriteLine('glued-fence batch: cannot read ' + $f.Name + ': ' + $_.Exception.Message); exit 3 }; "
         "$s = Get-LaneGluedFenceScan -Answer $a; $sv = $null; "
         "if ($s.state -eq 'accept') { $o = ConvertFrom-LaneJsonObject -Text $s.body; if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $sv = $o['verdict'] } }; "
         "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
@@ -2805,7 +2821,7 @@ def _glued_fence_scan_texts(tmp_path, texts, name="gf-table"):
         "$fv = if ($null -ne $fo -and $fo.ContainsKey('verdict') -and $fo['verdict'] -is [string]) { $fo['verdict'] } else { $null }; "
         "[Console]::Out.WriteLine($f.BaseName + [char]9 + (@($s.state, $s.reason, $sv, $fv, $w.workCompleted, $w.reason, $a) | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii)) }"
     )
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True, encoding="utf-8")
+    out = _run_pwsh_harness("_glued_fence_scan_texts", ["-Command", cmd], text=True, encoding="utf-8")
     assert out.returncode == 0, out.stderr
     got = {}
     for ln in out.stdout.splitlines():
@@ -2916,7 +2932,7 @@ def _codex_bom_answer_rows(tmp_path, cases):
         "}\n"
     )
     (tmp_path / "a3.ps1").write_text(script, encoding="utf-8")
-    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(tmp_path / "a3.ps1")], capture_output=True)
+    out = _run_pwsh_harness("_codex_bom_answer_rows", ["-File", str(tmp_path / "a3.ps1")])
     assert out.returncode == 0, out.stderr.decode("utf-8", "replace")
     got = {}
     for ln in (x.rstrip("\r") for x in out.stdout.decode("utf-8").split("\n")):
@@ -2945,6 +2961,82 @@ def test_codex_receipt_keeps_a_bom_led_substantive_key_answer_on_timeout_and_nev
         after = bytes.fromhex(r["after"])
         assert b"diagnostic" not in after, (name, "the key file is never replaced by the stderr diagnostics", after)
         assert after.decode("utf-16" if after[:2] == b"\xff\xfe" else "utf-8-sig") == want, (name, after)
+
+
+# KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r10 (sol r9): the harness bound and the batch read, as tests.
+def _glued_fence_harness_calls():
+    return (
+        ("_glued_fence_eval", lambda d: _glued_fence_eval(d, "x")),
+        ("_glued_fence_scan_texts", lambda d: _glued_fence_scan_texts(d, ["x"])),
+        ("_codex_bom_answer_rows", lambda d: _codex_bom_answer_rows(d, {"one": {"key": b"x", "timedOut": False, "stderr": ""}})),
+    )
+
+
+def test_glued_fence_harness_bound_holds_for_every_child_duration_on_both_sides(tmp_path, monkeypatch):
+    # a fake child clock, no process and no sleep: a child that needs `duration` seconds either finishes under the wait it was given or times out
+    class Finished(Exception):
+        pass
+
+    def fake_run(args, *, timeout=None, **kwargs):
+        if timeout is None or duration <= timeout:
+            raise Finished
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    bound = globals().get("_PWSH_HARNESS_TIMEOUT_S", 180)
+    assert 120 <= bound <= 540, "room for a loaded host, and five stalled tests still end inside the 45 minute job limit"
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    durations = (0, 1.8, 119, bound - 0.001, bound, bound + 0.001, bound + 1, 45 * 60, float("inf"))
+    for i, duration in enumerate(durations):
+        for name, call in _glued_fence_harness_calls():
+            d = tmp_path / f"{i}-{name}"
+            d.mkdir()
+            if duration <= bound:
+                with pytest.raises(Finished):
+                    call(d)
+            else:
+                with pytest.raises(pytest.fail.Exception, match=f"{name}: .* within {bound} s"):
+                    call(d)
+
+
+def test_glued_fence_harnesses_kill_a_stalled_pwsh_child_and_fail_by_name(tmp_path, monkeypatch):
+    # real children: every harness dot-sources REFUSAL_HELPER, so a helper that sleeps far past a short bound is a stalled child
+    stall = tmp_path / "stall.ps1"
+    stall.write_text("Start-Sleep -Seconds 40\n", encoding="utf-8")
+    started = []
+
+    class Recorded(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            started.append(self)
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(module, "REFUSAL_HELPER", stall)
+    monkeypatch.setattr(module, "_PWSH_HARNESS_TIMEOUT_S", 5, raising=False)
+    monkeypatch.setattr(subprocess, "Popen", Recorded)
+    for name, call in _glued_fence_harness_calls():
+        d = tmp_path / name
+        d.mkdir()
+        with pytest.raises(pytest.fail.Exception, match=f"{name}: .* within 5 s"):
+            call(d)
+    assert len(started) == 3 and all(p.poll() is not None for p in started), [p.poll() for p in started]
+
+
+def test_glued_fence_batch_harness_ends_at_once_when_a_fixture_read_fails(tmp_path, monkeypatch):
+    # the second fixture is removed after the listing and before its read. The two rows are identical, so judging the second row on the first
+    # row's text would pass every check the callers make.
+    text = "```json\n" + json.dumps({"verdict": "APPROVE", "notes": "n" * 130}) + "```"
+    victim = tmp_path / "gf-table" / "001.txt"
+    wrapper = tmp_path / "remove-next.ps1"
+    wrapper.write_text(
+        f". '{_psq(REFUSAL_HELPER)}'\n"
+        "$script:realScan = ${function:Get-LaneGluedFenceScan}\n"
+        "function Get-LaneGluedFenceScan { param([string]$Answer) "
+        f"[IO.File]::Delete('{_psq(victim)}'); & $script:realScan -Answer $Answer }}\n",
+        encoding="utf-8-sig",
+    )
+    monkeypatch.setattr(sys.modules[__name__], "REFUSAL_HELPER", wrapper)
+    with pytest.raises(AssertionError, match="glued-fence batch: cannot read 001.txt"):
+        _glued_fence_scan_texts(tmp_path, [text, text])
 
 
 def test_invoke_lane_wiring_unrelated_recovered_stderr_never_overturns_an_error_framed_answer(tmp_path):
