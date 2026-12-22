@@ -1527,7 +1527,7 @@ class GeneratorTests(_GeneratorCase):
                  ("dot-sourced", [*prefix, "-Command",
                                   "$index = 7; $token = 'preserve'; $before = @{}; foreach ($v in Get-Variable) { $before[$v.Name] = $v.Value }; "
                                   f"$lines = @(. {generator} {typed(outs['dot-sourced'])}); {report}$own = @((Get-Command {generator}).Parameters.Keys) + @('before', 'lines', 'line', 'v', "
-                                  "'own', 'LASTEXITCODE', '?', '^', '$', '_', 'Error', 'StackTrace', 'MyInvocation', 'PSBoundParameters', 'PSCmdlet', 'PSCommandPath', 'PSScriptRoot'); "
+                                  "'own', 'foreach', 'LASTEXITCODE', '?', '^', '$', '_', 'Error', 'StackTrace', 'MyInvocation', 'PSBoundParameters', 'PSCmdlet', 'PSCommandPath', 'PSScriptRoot'); "
                                   "foreach ($v in Get-Variable) { if ($v.Name -notlike 'referenceFrame*' -and $own -notcontains $v.Name -and "
                                   "-not [object]::Equals($before[$v.Name], $v.Value)) { [Console]::Out.WriteLine('CHANGED=' + $v.Name) } }; "
                                   "[Console]::Out.WriteLine(\"INDEX=$index TOKEN=$token\")"], True),
