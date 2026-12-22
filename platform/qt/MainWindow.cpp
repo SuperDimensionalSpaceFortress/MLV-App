@@ -26877,6 +26877,7 @@ void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen, const std::fun
         return elapsedMs < dynamic_prewarm::kSliceBudgetMs;
     };
     const uint64_t epoch = m_dynamicGpuConfigCacheEpoch;
+    const uint64_t passBase = m_dynamicGpuConfigPrewarmStart.passBase(); // r11 (A2): the builds above it are the last keyed pass's
     const bool playing = ui->actionPlay->isChecked();
     m_dynamicGpuConfigBuildQueue.armInstallPost( !playing ); // r9: before the drain, so a finish is either drained here or posts
     const auto install =
@@ -26885,9 +26886,9 @@ void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen, const std::fun
             {
                 // The clone failed: nothing is cached, as on the synchronous path, and the pass that visited it, still walking
                 // or already waiting, does not certify a tuple it never got (adversary pass on f5075fe1, A3; r8, pass on
-                // 2e2afb24, A1); the next start, or Stop, walks again. r9 (sol r8 on 25abdc4e): a build only a render asked for is
-                // no tuple of the walk, so its failure leaves the pass alone.
-                if( job.walk ) m_dynamicGpuConfigInstallWait.lose( job.baseGen, job.epoch );
+                // 2e2afb24, A1); the next start, or Stop, walks again. r9 (sol r8 on 25abdc4e), r11 (pass on 4208d8ba, A2): a build
+                // only a render or an earlier walk asked for is no tuple of the pass, so its failure leaves the pass alone.
+                if( job.walk > m_dynamicGpuConfigPrewarmStart.passBase() ) m_dynamicGpuConfigInstallWait.lose( job.baseGen, job.epoch );
                 return;
             }
             DynamicGpuConfigCacheEntry entry;
@@ -26925,7 +26926,7 @@ void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen, const std::fun
     // re-walks it instead of finding no pass to continue. The grant is read before the abandon resets the cursor, and set after
     // it (an abandon clears any grant).
     if( !playing
-     && ( m_dynamicGpuConfigBuildQueue.cancelQueued( baseGen, epoch ) > 0
+     && ( m_dynamicGpuConfigBuildQueue.cancelQueued( baseGen, epoch, passBase ) > 0
        || m_dynamicGpuConfigInstallWait.lost( baseGen, epoch ) ) )
     {
         // The pass in progress (its cursor), else a start a playing call deferred, else the completed walk waiting for installs.
@@ -26946,8 +26947,8 @@ void MainWindow::installDynamicGpuConfigBuilds( uint64_t baseGen, const std::fun
     // playing there may be no next call after the posted one, so the count takes the mutex, as the drain and cancelQueued above did.
     size_t left = 0;
     bool counted = true;
-    if( playing ) counted = m_dynamicGpuConfigBuildQueue.tryOutstanding( baseGen, epoch, left, true );
-    else left = m_dynamicGpuConfigBuildQueue.outstanding( baseGen, epoch, true );
+    if( playing ) counted = m_dynamicGpuConfigBuildQueue.tryOutstanding( baseGen, epoch, left, passBase );
+    else left = m_dynamicGpuConfigBuildQueue.outstanding( baseGen, epoch, passBase );
     if( counted && m_dynamicGpuConfigInstallWait.settle( left, baseGen, epoch ) )
     {
         m_dynamicGpuConfigCachePrewarmedDigest = m_dynamicGpuConfigInstallWait.digest();
@@ -26999,6 +27000,15 @@ void MainWindow::logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedP
     flushDynamicGpuConfigPrewarmRecords();
 }
 
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A5): the pass_id and first_pass_id of a prewarm line. No log line
+// carries a process identity of its own, so the token does (dynamic_prewarm::passToken).
+static QString prewarmPassToken( uint64_t passId )
+{
+    static const uint64_t processStamp = static_cast<uint64_t>( QDateTime::currentMSecsSinceEpoch() );
+    return QString::fromStdString( dynamic_prewarm::passToken( static_cast<uint64_t>( QCoreApplication::applicationPid() ),
+                                                               processStamp, passId ) );
+}
+
 // The records are written through m_dynamicGpuConfigPrewarmWriter, whose spare list is made once: no flush makes or frees a
 // list (adversary r8 pass on d9bc76b5, A1). The write itself (formatting and the sink's synchronous append) runs only while Play
 // is unchecked, never inside a playing slice. The base wrote no prewarm record; its sampler completion wrote
@@ -27012,8 +27022,9 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
 {
     const dynamic_prewarm::FlushResult result = m_dynamicGpuConfigPrewarmWriter.flush( m_dynamicGpuConfigPrewarmDeferred,
         [this]( dynamic_prewarm::PassStats &pass ) {
-            // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2, trailing fields only: worker (1: the pass played, so its misses went to the
-            // worker and built counts the misses the worker took; 0: a not-playing pass built them here), gui_ms (the pass's GUI
+            // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2, trailing fields only: worker (1: a slice of the pass played; built counts its
+            // misses handed to the worker, one Stop cancelled before the worker started it included, and the misses built here.
+            // r11, pass on 4208d8ba, A4: gui_built says how many were built here, while not playing), gui_ms (the pass's GUI
             // time, = total_ms), and since the previous delivered record the worker's build time (worker_ms) and the render
             // misses served the held entry (held). Both are captured in the record at its first append and consumed only when
             // the line is delivered (A8; r8, pass on 2e2afb24, A3: a retried record reports the same figures, whatever the
@@ -27021,14 +27032,15 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
             // r8 (A5): excludes names what total_ms, max_slice_ms and gui_ms leave out: the count and digest store or wait of
             // the completing call, after the slice's last clock sample, and the write of the record itself.
             // r9 (sol r8 on 25abdc4e): delivery is at least once. pass_id is the same on every retry of a line and new for the next
-            // pass, so a reader keeps one line per pass_id (the last: a retried overflow or dropped count may have grown).
+            // pass, of this or any other process, so a reader keeps one line per pass_id (the last: a retried overflow or dropped
+            // count may have grown).
             if( !pass.figuresCaptured ) pass.captureFigures( m_dynamicGpuConfigBuildQueue.peekWorkerMs(), m_dynamicGpuConfigHeldServed );
             CrashForensics::resetLastLogAppendStatus();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.prewarm"),
                 QStringLiteral("site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8"
                                " worker=%9 gui_ms=%10 worker_ms=%11 held=%12 excludes=completion_bookkeeping,record_write"
-                               " pass_id=%13")
+                               " pass_id=%13 gui_built=%14")
                     .arg( QString::fromLatin1( dynamic_prewarm::siteName( pass.site ) ) )
                     .arg( bool01( pass.playing ) )
                     .arg( pass.tuples )
@@ -27041,7 +27053,8 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
                     .arg( pass.totalMs, 0, 'f', 3 )
                     .arg( pass.workerMs, 0, 'f', 3 )
                     .arg( pass.held )
-                    .arg( static_cast<qulonglong>( pass.passId ) ) );
+                    .arg( prewarmPassToken( pass.passId ) )
+                    .arg( pass.guiBuilt ) );
             const bool delivered = CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
             if( delivered )
             {
@@ -27056,7 +27069,7 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.prewarm_overflow"),
                 QStringLiteral("count=%1 done=%2 playing=%3 tuples=%4 built=%5 slices=%6 total_ms=%7 max_slice_ms=%8"
-                               " excludes=completion_bookkeeping,record_write first_pass_id=%9")
+                               " excludes=completion_bookkeeping,record_write first_pass_id=%9 gui_built=%10")
                     .arg( waiting.overflowCount )
                     .arg( waiting.overflowDone )
                     .arg( bool01( folded.playing ) )
@@ -27065,7 +27078,8 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
                     .arg( folded.slices )
                     .arg( folded.totalMs, 0, 'f', 3 )
                     .arg( folded.maxSliceMs, 0, 'f', 3 )
-                    .arg( static_cast<qulonglong>( folded.passId ) ) );
+                    .arg( prewarmPassToken( folded.passId ) )
+                    .arg( folded.guiBuilt ) );
             return CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
         } );
     m_dynamicGpuConfigPrewarmWriter.reportDropped( result,
@@ -27074,7 +27088,7 @@ dynamic_prewarm::FlushResult MainWindow::flushDynamicGpuConfigPrewarmRecords( vo
             logInteractionEvent( QStringLiteral("look_assist.dynamic.prewarm_dropped"),
                                  QStringLiteral("count=%1 first_pass_id=%2")
                                      .arg( static_cast<qulonglong>( dropped ) )
-                                     .arg( static_cast<qulonglong>( m_dynamicGpuConfigPrewarmWriter.droppedPassId ) ) );
+                                     .arg( prewarmPassToken( m_dynamicGpuConfigPrewarmWriter.droppedPassId ) ) );
             return CrashForensics::lastLogAppendStatus() != CrashForensics::LogAppendStatus::Failed;
         } );
     return result;
@@ -27248,7 +27262,8 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     // step result holds its records in place (dynamic_prewarm::EndedPasses), so destroying it at return frees nothing
     // (adversary r7 pass on fb2ba9ed, A1).
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: a walk that handed builds to the worker records its digest only once they are all
-    // installed (installDynamicGpuConfigBuilds settles the wait). r9: its own builds; one only a render asked for is not counted.
+    // installed (installDynamicGpuConfigBuilds settles the wait). r9, r11 (pass on 4208d8ba, A2): its own builds; one only a render
+    // or an earlier walk asked for is not counted.
     // r4 (adversary pass 4 on dc4fae50, A2): this count runs after the slice's last clock sample, so while playing it only tries
     // the queue mutex (the worker's own critical sections are O(1)); a busy mutex counts as builds outstanding and the pass waits
     // for its installs (the next install call settles it).
@@ -27258,13 +27273,14 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Si
     if( step.passComplete )
     {
         size_t left = 1;
+        const uint64_t passBase = m_dynamicGpuConfigPrewarmStart.passBase();
         if( playing )
         {
-            if( !m_dynamicGpuConfigBuildQueue.tryOutstanding( baseGen, m_dynamicGpuConfigCacheEpoch, left, true ) ) left = 1;
+            if( !m_dynamicGpuConfigBuildQueue.tryOutstanding( baseGen, m_dynamicGpuConfigCacheEpoch, left, passBase ) ) left = 1;
         }
         else
         {
-            left = m_dynamicGpuConfigBuildQueue.outstanding( baseGen, m_dynamicGpuConfigCacheEpoch, true );
+            left = m_dynamicGpuConfigBuildQueue.outstanding( baseGen, m_dynamicGpuConfigCacheEpoch, passBase );
         }
         if( left == 0 && !m_dynamicGpuConfigInstallWait.lost( baseGen, m_dynamicGpuConfigCacheEpoch ) )
         {

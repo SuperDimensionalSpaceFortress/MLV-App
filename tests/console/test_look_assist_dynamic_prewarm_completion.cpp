@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -2177,15 +2178,39 @@ bool lostBuild( const Wait &, uint64_t, uint64_t, long )
     return false;
 }
 
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A2): the same pairs for the pass's stamp base; the fallback is what
+// 4208d8ba did (any walk's build, whichever pass asked).
+template <typename Queue>
+auto cancelQueuedOf( Queue &queue, uint64_t baseGen, uint64_t epoch, uint64_t passBase, int )
+    -> decltype( queue.cancelQueued( baseGen, epoch, passBase ) )
+{
+    return queue.cancelQueued( baseGen, epoch, passBase );
+}
+template <typename Queue>
+auto cancelQueuedOf( Queue &queue, uint64_t baseGen, uint64_t epoch, uint64_t, long ) -> decltype( queue.cancelQueued( baseGen, epoch ) )
+{
+    return queue.cancelQueued( baseGen, epoch );
+}
+template <typename Start>
+auto passBaseOf( const Start &start, int ) -> decltype( start.passBase() )
+{
+    return start.passBase();
+}
+template <typename Start>
+uint64_t passBaseOf( const Start &start, long )
+{
+    return start.stamps();
+}
+
 // The paused install's cancel: true when the pass must be re-walked.
 template <typename Queue, typename Wait>
-auto pausedCancel( Queue &queue, Wait &wait, uint64_t baseGen, uint64_t epoch, int )
-    -> decltype( queue.cancelQueued( baseGen, epoch ) > 0 )
+auto pausedCancel( Queue &queue, Wait &wait, uint64_t baseGen, uint64_t epoch, uint64_t passBase, int )
+    -> decltype( cancelQueuedOf( queue, baseGen, epoch, passBase, 0 ) > 0 )
 {
-    return queue.cancelQueued( baseGen, epoch ) > 0 || lostBuild( wait, baseGen, epoch, 0 );
+    return cancelQueuedOf( queue, baseGen, epoch, passBase, 0 ) > 0 || lostBuild( wait, baseGen, epoch, 0 );
 }
 template <typename Queue, typename Wait>
-bool pausedCancel( Queue &queue, Wait &wait, uint64_t baseGen, uint64_t epoch, long )
+bool pausedCancel( Queue &queue, Wait &wait, uint64_t baseGen, uint64_t epoch, uint64_t, long )
 {
     const bool handedBuilds = wait.active() || queue.outstanding( baseGen, epoch ) > 0;
     queue.cancel();
@@ -2252,23 +2277,33 @@ void workerLoop( Queue &queue, const Build &build, const Post &, long )
         queue.finish( std::move( payload ), 1.0 );
     }
 }
-template <typename Job>
-auto askedByWalk( const Job &job, int ) -> decltype( bool( job.walk ) )
+inline bool walkAbove( bool walk, uint64_t )
 {
-    return job.walk;
+    return walk;
+}
+inline bool walkAbove( uint64_t walk, uint64_t passBase )
+{
+    return walk > passBase;
 }
 template <typename Job>
-bool askedByWalk( const Job &, long )
+auto askedByWalk( const Job &job, uint64_t passBase, int ) -> decltype( bool( job.walk ) )
+{
+    return walkAbove( job.walk, passBase );
+}
+template <typename Job>
+bool askedByWalk( const Job &, uint64_t, long )
 {
     return true;
 }
+// (4208d8ba took a flag here: a base is never 0 in the model, so it reads as true there.)
 template <typename Queue>
-auto passOutstanding( const Queue &queue, uint64_t baseGen, uint64_t epoch, int ) -> decltype( queue.outstanding( baseGen, epoch, true ) )
+auto passOutstanding( const Queue &queue, uint64_t baseGen, uint64_t epoch, uint64_t passBase, int )
+    -> decltype( queue.outstanding( baseGen, epoch, passBase ) )
 {
-    return queue.outstanding( baseGen, epoch, true );
+    return queue.outstanding( baseGen, epoch, passBase );
 }
 template <typename Queue>
-size_t passOutstanding( const Queue &queue, uint64_t baseGen, uint64_t epoch, long )
+size_t passOutstanding( const Queue &queue, uint64_t baseGen, uint64_t epoch, uint64_t, long )
 {
     return queue.outstanding( baseGen, epoch );
 }
@@ -2299,6 +2334,7 @@ struct PrewarmWindowModel
     static constexpr size_t maxPrewarm = 248;
 
     std::vector<Tuple> frames;
+    uint64_t curve = digest; // the pass identity of the curve in frames
     bool playing = true;
     double now = 0.0;
     double submitCost = 0.0;       // GUI cost of one submit, on the fake clock
@@ -2370,7 +2406,7 @@ struct PrewarmWindowModel
         queue.drain( baseGen, epoch, [this]( const dynamic_prewarm::BuildJob &job, int &&payload ) {
             if( payload == 0 )
             {
-                if( askedByWalk( job, 0 ) ) loseBuild( wait, job.baseGen, job.epoch, 0 );
+                if( askedByWalk( job, passBaseOf( start, 0 ), 0 ) ) loseBuild( wait, job.baseGen, job.epoch, 0 );
                 return;
             }
             put( job.tuple, job.walkStamp );
@@ -2381,7 +2417,7 @@ struct PrewarmWindowModel
             const bool waited = wait.active();
             const uint64_t endedPass = cursorKnown ? ( slicer.active() ? slicer.digest() : slicer.deferredDigest() )
                                      : waited ? wait.digest() : 0;
-            const bool rewalk = pausedCancel( queue, wait, baseGen, epoch, 0 );
+            const bool rewalk = pausedCancel( queue, wait, baseGen, epoch, passBaseOf( start, 0 ), 0 );
             if( afterCancel )
             {
                 const std::function<void()> hook = std::move( afterCancel );
@@ -2397,7 +2433,8 @@ struct PrewarmWindowModel
                 return;
             }
         }
-        if( wait.settle( passOutstanding( queue, baseGen, epoch, 0 ), baseGen, epoch ) ) prewarmedDigest = wait.digest();
+        const size_t left = passOutstanding( queue, baseGen, epoch, passBaseOf( start, 0 ), 0 );
+        if( wait.settle( left, baseGen, epoch ) ) prewarmedDigest = wait.digest();
     }
     bool lookup( const Tuple &t )
     {
@@ -2434,30 +2471,31 @@ struct PrewarmWindowModel
         if( !mayStart && !slicer.active() && !slicer.deferred() && ( playing || ( !wait.active() && rewalkDigest == 0 ) ) ) return false;
         now = 0.0;
         install();
-        const bool granted = rewalkDigest == digest;
-        if( !mayStart && !granted && !slicer.continues( digest, epoch ) )
+        const bool granted = rewalkDigest == curve;
+        if( !mayStart && !granted && !slicer.continues( curve, epoch ) )
         {
             abandon();
             return false;
         }
         rewalkDigest = 0;
-        if( ( prewarmedDigest == digest && !cache.empty() ) || wait.waiting( digest ) )
+        if( ( prewarmedDigest == curve && !cache.empty() ) || wait.waiting( curve ) )
         {
             abandon();
             return false;
         }
-        if( !slicer.continues( digest, epoch ) )
+        if( !slicer.continues( curve, epoch ) )
         {
-            start.begin( digest, useCounter, maxPrewarm );
+            start.begin( curve, useCounter, maxPrewarm );
             if( lostBuild( wait, baseGen, epoch, 0 ) || wait.active() ) wait.drop();
         }
-        const StepResult s = slicer.stepFrom( 0.0, digest, epoch, Site::Draw, playing, static_cast<int>( frames.size() ), maxPrewarm,
+        const StepResult s = slicer.stepFrom( 0.0, curve, epoch, Site::Draw, playing, static_cast<int>( frames.size() ), maxPrewarm,
                                               kCompletionBudgetMs, [this]( int f ) { return frames[static_cast<size_t>( f )]; },
                                               [this]( const Tuple &t ) { return lookup( t ); }, [this]() { return now; } );
         if( s.passComplete )
         {
-            if( passOutstanding( queue, baseGen, epoch, 0 ) == 0 && !lostBuild( wait, baseGen, epoch, 0 ) ) prewarmedDigest = digest;
-            else wait.begin( digest, baseGen, epoch );
+            const size_t left = passOutstanding( queue, baseGen, epoch, passBaseOf( start, 0 ), 0 );
+            if( left == 0 && !lostBuild( wait, baseGen, epoch, 0 ) ) prewarmedDigest = curve;
+            else wait.begin( curve, baseGen, epoch );
         }
         return true;
     }
@@ -3580,4 +3618,185 @@ TEST(LookAssistDynamic, PrewarmMovedGradientMaskReachesEveryLaterBuild)
     for( int cam = 0; cam < 3; ++cam ) keys.push_back( dynamic_prewarm::unhashedInputsKey( false, 0, static_cast<uint8_t>( cam ) ) );
     std::sort( keys.begin(), keys.end() );
     ASSERT_TRUE( std::adjacent_find( keys.begin(), keys.end() ) == keys.end() );
+}
+
+TEST(LookAssistDynamic, PrewarmAnEarlierWalksBuildsNeverHoldBackTheNextPass)
+{
+    // A2. Curve A is walked while playing and its builds are with the worker: queued, in flight or finished. Then the curve becomes B
+    // under the same base generation and epoch. B's own tuples are cached; with shared=1 it also has A's first tuple, which the worker
+    // still has. B certifies on its own builds only: with none left it is certified at once and stays so when A's builds fail or Stop
+    // cancels them (nothing is walked again); the shared tuple does hold it back, and its failure or its cancel is B's loss. A start
+    // reserved ahead for a third curve in between (defer) moves no pass's base. At every step B is certified only when it is covered.
+    const uint64_t curveB = 0xB0B0u;
+    int cases = 0;
+    for( int nA = 1; nA <= 4; ++nA )
+    {
+        for( int nB = 1; nB <= 3; ++nB )
+        {
+            for( int bits = 0; bits < 16; ++bits )
+            {
+                for( int state = 0; state < 3; ++state )
+                {
+                    const bool shared = ( bits & 1 ) != 0;
+                    const int payload = ( bits & 2 ) ? 1 : 0; // 0: the clone of A's first tuple fails
+                    const bool stop = ( bits & 4 ) != 0;
+                    const bool defer = ( bits & 8 ) != 0;
+                    PrewarmWindowModel m;
+                    const auto certified = [&m, curveB]() { return m.prewarmedDigest == curveB; };
+                    for( int i = 0; i < nA; ++i ) m.frames.push_back( distinctTuple( 100 + i ) );
+                    ASSERT_TRUE( m.prewarm( true ) );
+                    dynamic_prewarm::BuildJob job;
+                    if( state >= 1 ) ASSERT_TRUE( m.workerTakes( job ) );
+                    if( state == 2 ) m.finish( payload );
+
+                    m.curve = curveB;
+                    m.frames.clear();
+                    for( int i = 0; i < nB; ++i )
+                    {
+                        m.frames.push_back( distinctTuple( i ) );
+                        m.put( distinctTuple( i ), 0 );
+                    }
+                    if( shared ) m.frames.push_back( distinctTuple( 100 ) );
+                    ASSERT_TRUE( m.prewarm( true ) );
+                    const bool installedFirst = state == 2 && payload == 1;
+                    ASSERT_EQ( !shared || installedFirst, certified() );
+                    if( defer ) m.start.reserveAhead( 0xC0C0u, m.useCounter, PrewarmWindowModel::maxPrewarm );
+                    m.install();
+                    ASSERT_EQ( m.covered(), certified() );
+                    if( stop )
+                    {
+                        m.playing = false;
+                        m.install();
+                    }
+                    if( state == 1 ) m.finish( payload );
+                    m.install();
+                    ASSERT_EQ( m.covered(), certified() );
+                    if( !shared )
+                    {
+                        ASSERT_TRUE( certified() );
+                        ASSERT_EQ( static_cast<uint64_t>( 0 ), m.rewalkDigest );
+                        ASSERT_FALSE( m.prewarm( true ) ); // it does not walk again
+                        ASSERT_TRUE( m.guiBuilds.empty() );
+                    }
+                    // Whatever was lost is walked again, and B ends certified and covered.
+                    for( int round = 0; round < 3; ++round )
+                    {
+                        m.prewarm( true );
+                        while( m.workerTakes( job ) ) m.finish( 1 );
+                        m.install();
+                    }
+                    ASSERT_TRUE( certified() && m.covered() );
+                    ++cases;
+                }
+            }
+        }
+    }
+    ASSERT_EQ( 4 * 3 * 16 * 3, cases );
+}
+
+namespace
+{
+
+template <typename Pass>
+auto guiBuiltOf( const Pass &pass, int ) -> decltype( int( pass.guiBuilt ) )
+{
+    return pass.guiBuilt;
+}
+template <typename Pass>
+int guiBuiltOf( const Pass &, long )
+{
+    return 0;
+}
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmRecordSaysHowManyBuildsTheGuiThreadMade)
+{
+    // A4. A pass of n misses builds k of them in playing slices and the rest in one call after Stop. Its record has playing=1 and
+    // built=n, and says that n-k were built by the call that was not playing; so does the overflow aggregate, for the sum of its
+    // passes, folded one by one or absorbed.
+    dynamic_prewarm::DeferredRecords pending;
+    dynamic_prewarm::DeferredRecords joined;
+    int foldedGui = 0;
+    int foldedBuilt = 0;
+    for( int n = 1; n <= 12; ++n )
+    {
+        for( int k = 0; k <= n; ++k )
+        {
+            Slicer slicer;
+            double now = 0.0;
+            dynamic_prewarm::EndedPasses ended;
+            const auto call = [&]( bool playing ) {
+                now = 0.0;
+                ended = slicer.stepFrom( 0.0, 1, 1, Site::Draw, playing, n, 248, kCompletionBudgetMs,
+                                         []( int f ) { return distinctTuple( f ); },
+                                         [&now]( const Tuple & ) {
+                                             now += 7.0;
+                                             return true;
+                                         },
+                                         [&now]() { return now; } ).endedPasses;
+            };
+            for( int i = 0; i < k; ++i )
+            {
+                call( true ); // past its budget after one build
+                ASSERT_TRUE( ended.empty() );
+            }
+            call( false );
+            ASSERT_EQ( static_cast<size_t>( 1 ), ended.size() );
+            const PassStats &pass = ended.back();
+            ASSERT_EQ( k > 0, pass.playing );
+            ASSERT_EQ( n, pass.built );
+            ASSERT_EQ( n - k, guiBuiltOf( pass, 0 ) );
+            if( pending.passes() >= dynamic_prewarm::DeferredRecords::kMaxRecords )
+            {
+                foldedGui += n - k;
+                foldedBuilt += n;
+            }
+            pending.add( pass );
+        }
+    }
+    ASSERT_TRUE( pending.overflowCount > 0 && foldedGui > 0 );
+    ASSERT_EQ( foldedBuilt, pending.overflow.built );
+    ASSERT_EQ( foldedGui, guiBuiltOf( pending.overflow, 0 ) );
+    joined.absorb( pending );
+    ASSERT_EQ( foldedGui, guiBuiltOf( joined.overflow, 0 ) );
+}
+
+// A5. passToken is new; against the 4208d8ba header the call finds only this overload, which prints what the line printed there.
+namespace dynamic_prewarm
+{
+template <typename PassId>
+std::string passToken( uint64_t, uint64_t, PassId passId )
+{
+    return std::to_string( passId );
+}
+} // namespace dynamic_prewarm
+
+TEST(LookAssistDynamic, PrewarmPassTokenIsUniqueAcrossProcessesThatShareALog)
+{
+    // A5. Several processes append their passes to one daily file, each counting from 1; one of them reuses the process id of another
+    // at a later time. Every line is stored twice (a retried append). A reader that keeps one line per token is left with every pass
+    // of every process once.
+    const uint64_t starts[][2] = { { 4120, 1798000000000 }, { 4120, 1798000000001 }, { 9, 1798000000000 }, { 412, 1798000000000 } };
+    std::vector<std::string> lines;
+    size_t passes = 0;
+    for( const auto &process : starts )
+    {
+        Slicer slicer;
+        for( int i = 0; i < 25; ++i )
+        {
+            const dynamic_prewarm::EndedPasses ended =
+                slicer.stepFrom( 0.0, 1, 1, Site::Draw, false, 3, 248, kCompletionBudgetMs, []( int f ) { return distinctTuple( f ); },
+                                 []( const Tuple & ) { return true; }, []() { return 0.0; } ).endedPasses;
+            ASSERT_EQ( static_cast<size_t>( 1 ), ended.size() );
+            const uint64_t passId = passIdOf( ended.back(), 0 );
+            for( int attempt = 0; attempt < 2; ++attempt ) lines.push_back( dynamic_prewarm::passToken( process[0], process[1], passId ) );
+            ASSERT_TRUE( lines[lines.size() - 1] == lines[lines.size() - 2] );
+            ASSERT_TRUE( lines.back().find( ' ' ) == std::string::npos ); // one field of the line
+            ++passes;
+        }
+    }
+    std::sort( lines.begin(), lines.end() );
+    lines.erase( std::unique( lines.begin(), lines.end() ), lines.end() );
+    ASSERT_EQ( passes, lines.size() );
 }

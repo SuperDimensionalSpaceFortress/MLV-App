@@ -29,6 +29,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -85,14 +86,16 @@ struct PassStats
     Site site = Site::Draw;    // the call that started the pass
     bool playing = false;      // any slice of the pass ran under the budget
     int tuples = 0;            // distinct tuples visited
-    int built = 0;             // entries actually built (cache misses)
+    int built = 0;             // misses handed to the worker (playing) or built by the call (not playing)
+    int guiBuilt = 0;          // r11: those of built made while not playing, on the GUI thread
     int slices = 0;            // calls that did work for this pass
     double totalMs = 0.0;
     double maxSliceMs = 0.0;
     bool done = false;         // true: completed; false: abandoned
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r9 (sol r8 on 25abdc4e): a record is delivered at least once (an append that stored the line
     // and then reported a failure is retried). passId is the same on every retry of a record and different for the next pass of
-    // this process, so a reader drops the duplicate. An overflow aggregate has the id of the first pass folded into it.
+    // this process, so a reader drops the duplicate. An overflow aggregate has the id of the first pass folded into it. The lines
+    // print it as passToken, unique across the processes that append to one log.
     uint64_t passId = 0;
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A3): the worker_ms and held figures of this record's line,
     // captured at its first append and kept for every retry, so a retried append logs the same figures.
@@ -108,6 +111,14 @@ struct PassStats
         held = heldNow;
     }
 };
+
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A5): passId restarts at 1 in every process and the daily log is
+// shared, so a line names its pass by one token: the process id, a stamp taken once per process (a process id is reused) and
+// passId. The same on every retry.
+inline std::string passToken( uint64_t processId, uint64_t processStamp, uint64_t passId )
+{
+    return std::to_string( processId ) + '-' + std::to_string( processStamp ) + '-' + std::to_string( passId );
+}
 
 // The passes one call ends (Slicer::stepFrom, reset, deferStart), in order. A call ends at most an abandoned pass or an ended
 // deferred start (a pass in progress and a deferred start never coexist: deferStart abandons the one, keying ends the other),
@@ -178,6 +189,7 @@ struct DeferredRecords
         overflow.playing = overflow.playing || pass.playing;
         overflow.tuples += pass.tuples;
         overflow.built += pass.built;
+        overflow.guiBuilt += pass.guiBuilt;
         overflow.slices += pass.slices;
         overflow.totalMs += pass.totalMs;
         overflow.maxSliceMs = std::max( overflow.maxSliceMs, pass.maxSliceMs );
@@ -200,6 +212,7 @@ struct DeferredRecords
         overflow.playing = overflow.playing || other.overflow.playing;
         overflow.tuples += other.overflow.tuples;
         overflow.built += other.overflow.built;
+        overflow.guiBuilt += other.overflow.guiBuilt;
         overflow.slices += other.overflow.slices;
         overflow.totalMs += other.overflow.totalMs;
         overflow.maxSliceMs = std::max( overflow.maxSliceMs, other.overflow.maxSliceMs );
@@ -368,16 +381,21 @@ public:
     {
         if( !( m_pending && m_pendingDigest == digest ) ) m_stamps = reserveWalkStamps( useCounter, maxTuples );
         m_pending = false;
+        m_passBase = m_stamps;
     }
     void drop( void ) { m_pending = false; }
     bool pending( void ) const { return m_pending; }
     // Base of the stamps of the pass in progress (walkStamp( stamps(), walkIndex1 )).
     uint64_t stamps( void ) const { return m_stamps; }
+    // r11 (adversary pass on 4208d8ba, A2): the same for the pass keyed last; reserveAhead does not move it. The stamps come from one
+    // growing counter, so every stamp of an earlier walk is at or below it and every stamp of this pass is above it.
+    uint64_t passBase( void ) const { return m_passBase; }
 
 private:
     bool m_pending = false;
     uint64_t m_pendingDigest = 0;
     uint64_t m_stamps = 0;
+    uint64_t m_passBase = 0;
 };
 
 // What a start-capable call does with a cache that holds entries of another base (staleBase) before it keys a pass.
@@ -520,7 +538,7 @@ public:
             {
                 m_hasPending = false;
                 ++unitsThisSlice;
-                if( build( m_pending ) ) ++m_stats.built;
+                countBuild( build( m_pending ), playing );
             }
         }
         while( !stoppedByBudget && m_nextFrame < totalFrames && m_seen.size() < maxTuples )
@@ -548,7 +566,7 @@ public:
                 break;
             }
             ++unitsThisSlice;
-            if( build( t ) ) ++m_stats.built;
+            countBuild( build( t ), playing );
         }
         m_stats.tuples = static_cast<int>( m_seen.size() );
         // Completing the pass is a unit too (adversary r7 pass on 675a9352, A2): it resets the visited set and hands the record
@@ -648,6 +666,12 @@ public:
     uint64_t digest( void ) const { return m_digest; }
 
 private:
+    void countBuild( bool built, bool playing )
+    {
+        if( !built ) return;
+        ++m_stats.built;
+        if( !playing ) ++m_stats.guiBuilt;
+    }
     void abandonInto( EndedPasses &ended )
     {
         m_stats.done = false;
@@ -696,7 +720,9 @@ struct BuildJob
     uint64_t baseGen = 0;
     uint64_t epoch = 0;
     uint64_t walkStamp = 0; // != 0: a prewarm walk build, ranked by its walk stamp; 0: a render miss (next counter value)
-    bool walk = false;      // r9: a walk asked for it (set by the queue; it stays set when a render miss claims the rank)
+    // r9: the walk that asked for it: r11, its largest walk stamp (0: only a render asked). Set by the queue; it stays when a render
+    // miss claims the rank. A pass counts, waits for and is failed by the builds above its own WalkStampReservation::passBase().
+    uint64_t walk = 0;
 };
 
 inline bool sameBuild( const BuildJob &a, const BuildJob &b )
@@ -710,7 +736,7 @@ inline bool sameBuild( const BuildJob &a, const BuildJob &b )
 // tuple both a walk and a render asked for counts for the walk.
 inline void mergeDemand( BuildJob &held, const BuildJob &job )
 {
-    held.walk = held.walk || job.walk || job.walkStamp != 0;
+    held.walk = std::max( held.walk, std::max( job.walk, job.walkStamp ) );
     if( job.walkStamp == 0 ) held.walkStamp = 0;
     else if( held.walkStamp != 0 ) held.walkStamp = std::max( held.walkStamp, job.walkStamp );
 }
@@ -760,7 +786,7 @@ public:
         QueuedList node;
         node.emplace_back();
         node.back().job = job;
-        node.back().job.walk = job.walk || job.walkStamp != 0;
+        node.back().job.walk = std::max( job.walk, job.walkStamp );
         node.back().source = source;
         node.back().front = front;
         std::lock_guard<std::mutex> staged( m_stagedMutex );
@@ -977,22 +1003,23 @@ public:
     }
 
     // Builds of (baseGen, epoch) not installed yet: staged, queued, in flight, or finished and waiting for drain.
-    // r9 (sol r8 on 25abdc4e): walkOnly counts only the builds a walk asked for. That is what a pass waits for: a build only a
-    // render asked for is not one of its tuples.
-    size_t outstanding( uint64_t baseGen, uint64_t epoch, bool walkOnly = false ) const
+    // r9 (sol r8 on 25abdc4e), r11 (adversary pass on 4208d8ba, A2): with passBase, only the builds a walk asked for with a stamp
+    // above it. That is what a pass waits for: a build only a render, or only an earlier walk, asked for is not one of its tuples.
+    static constexpr uint64_t kEveryBuild = UINT64_MAX;
+    size_t outstanding( uint64_t baseGen, uint64_t epoch, uint64_t passBase = kEveryBuild ) const
     {
         std::lock_guard<std::mutex> staged( m_stagedMutex );
         std::lock_guard<std::mutex> lock( m_mutex );
-        return stagedLocked( baseGen, epoch, walkOnly ) + outstandingLocked( baseGen, epoch, walkOnly );
+        return stagedLocked( baseGen, epoch, passBase ) + outstandingLocked( baseGen, epoch, passBase );
     }
     // The same count without waiting (adversary pass 4 on dc4fae50, A2): false when the worker holds the mutex right now, and the
     // caller then treats the builds as still outstanding (a playing call never waits on the worker).
-    bool tryOutstanding( uint64_t baseGen, uint64_t epoch, size_t &n, bool walkOnly = false ) const
+    bool tryOutstanding( uint64_t baseGen, uint64_t epoch, size_t &n, uint64_t passBase = kEveryBuild ) const
     {
         std::lock_guard<std::mutex> staged( m_stagedMutex );
         std::unique_lock<std::mutex> lock( m_mutex, std::try_to_lock );
         if( !lock.owns_lock() ) return false;
-        n = stagedLocked( baseGen, epoch, walkOnly ) + outstandingLocked( baseGen, epoch, walkOnly );
+        n = stagedLocked( baseGen, epoch, passBase ) + outstandingLocked( baseGen, epoch, passBase );
         return true;
     }
 
@@ -1028,9 +1055,9 @@ public:
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A2): Stop and pause. Drops every job the worker has not
     // started; the build in flight and the finished results stay, so the next drain installs them and nobody builds them again
     // (cancel dropped a result that finished after the paused drain, and the re-walk built it a second time). Never waits for a
-    // build. Returns how many of the dropped jobs were walk builds of (baseGen, epoch): those tuples of a pass now have no builder
-    // (r9: a dropped build only a render asked for is no loss to the walk).
-    size_t cancelQueued( uint64_t baseGen, uint64_t epoch )
+    // build. Returns how many of the dropped jobs were builds of (baseGen, epoch) the pass above passBase asked for: those tuples of
+    // it now have no builder (r9, r11: a dropped build only a render or an earlier walk asked for is no loss to it).
+    size_t cancelQueued( uint64_t baseGen, uint64_t epoch, uint64_t passBase )
     {
         QueuedList dropped; // declared before the locks: the snapshots are freed after the unlock
         std::lock_guard<std::mutex> staged( m_stagedMutex );
@@ -1042,7 +1069,7 @@ public:
         size_t n = 0;
         for( const Queued &q : dropped )
         {
-            if( counts( q.job, baseGen, epoch, true ) ) ++n;
+            if( counts( q.job, baseGen, epoch, passBase ) ) ++n;
         }
         return n;
     }
@@ -1252,16 +1279,16 @@ private:
             if( !queueNodeLocked( m_staged, last ) ) m_droppedQueued.splice( m_droppedQueued.end(), m_staged, last );
         }
     }
-    static bool counts( const BuildJob &job, uint64_t baseGen, uint64_t epoch, bool walkOnly )
+    static bool counts( const BuildJob &job, uint64_t baseGen, uint64_t epoch, uint64_t passBase )
     {
-        return job.baseGen == baseGen && job.epoch == epoch && ( job.walk || !walkOnly );
+        return job.baseGen == baseGen && job.epoch == epoch && ( passBase == kEveryBuild || job.walk > passBase );
     }
-    size_t stagedLocked( uint64_t baseGen, uint64_t epoch, bool walkOnly ) const
+    size_t stagedLocked( uint64_t baseGen, uint64_t epoch, uint64_t passBase ) const
     {
         size_t n = 0;
         for( const Queued &s : m_staged )
         {
-            if( counts( s.job, baseGen, epoch, walkOnly ) ) ++n;
+            if( counts( s.job, baseGen, epoch, passBase ) ) ++n;
         }
         return n;
     }
@@ -1277,18 +1304,18 @@ private:
         m_accepted.clear(); // r8 (A4): the caller drops the queued and finished builds next
     }
 
-    size_t outstandingLocked( uint64_t baseGen, uint64_t epoch, bool walkOnly ) const
+    size_t outstandingLocked( uint64_t baseGen, uint64_t epoch, uint64_t passBase ) const
     {
         size_t n = 0;
-        if( m_inFlight && counts( m_current, baseGen, epoch, walkOnly ) ) ++n;
+        if( m_inFlight && counts( m_current, baseGen, epoch, passBase ) ) ++n;
         if( m_cancelPending.load( std::memory_order_acquire ) ) return n; // r5: the queued and finished work goes with it
         for( const Queued &q : m_queue )
         {
-            if( counts( q.job, baseGen, epoch, walkOnly ) ) ++n;
+            if( counts( q.job, baseGen, epoch, passBase ) ) ++n;
         }
         for( const Done &d : m_done )
         {
-            if( counts( d.job, baseGen, epoch, walkOnly ) ) ++n;
+            if( counts( d.job, baseGen, epoch, passBase ) ) ++n;
         }
         return n;
     }

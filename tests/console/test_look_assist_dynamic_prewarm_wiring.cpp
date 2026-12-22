@@ -384,8 +384,10 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     // the queue mutex (tryOutstanding); a busy mutex counts as builds outstanding. Not playing it may wait (outstanding).
     ASSERT_TRUE(prewarm.contains(QRegularExpression(QStringLiteral(
         "if\\( step\\.passComplete \\)\\s*\\{\\s*size_t left = 1;\\s*"
-        "if\\( playing \\)\\s*\\{\\s*if\\( !m_dynamicGpuConfigBuildQueue\\.tryOutstanding\\( baseGen, m_dynamicGpuConfigCacheEpoch, left, true \\) \\) left = 1;\\s*\\}\\s*"
-        "else\\s*\\{\\s*left = m_dynamicGpuConfigBuildQueue\\.outstanding\\( baseGen, m_dynamicGpuConfigCacheEpoch, true \\);\\s*\\}\\s*"
+        // r11 (adversary pass on 4208d8ba, A2): only the builds above the stamp base of the pass keyed last are the pass's own.
+        "const uint64_t passBase = m_dynamicGpuConfigPrewarmStart\\.passBase\\(\\);\\s*"
+        "if\\( playing \\)\\s*\\{\\s*if\\( !m_dynamicGpuConfigBuildQueue\\.tryOutstanding\\( baseGen, m_dynamicGpuConfigCacheEpoch, left, passBase \\) \\) left = 1;\\s*\\}\\s*"
+        "else\\s*\\{\\s*left = m_dynamicGpuConfigBuildQueue\\.outstanding\\( baseGen, m_dynamicGpuConfigCacheEpoch, passBase \\);\\s*\\}\\s*"
         // r8 (adversary pass on 2e2afb24, A1): nor when a build of the pass was lost (its clone failed).
         "if\\( left == 0 && !m_dynamicGpuConfigInstallWait\\.lost\\( baseGen, m_dynamicGpuConfigCacheEpoch \\) \\)\\s*\\{\\s*"
         "m_dynamicGpuConfigCachePrewarmedDigest = [^;]*;\\s*\\}\\s*"
@@ -798,7 +800,7 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     // r4 (adversary pass 4 on dc4fae50, A1): the identity of the ended pass is read before the abandon resets the cursor and
     // granted a re-walk after it (an abandon clears any grant).
     ASSERT_TRUE(installBody.contains(QRegularExpression(QStringLiteral(
-        "if\\( !playing\\s*&& \\( m_dynamicGpuConfigBuildQueue\\.cancelQueued\\( baseGen, epoch \\) > 0\\s*"
+        "if\\( !playing\\s*&& \\( m_dynamicGpuConfigBuildQueue\\.cancelQueued\\( baseGen, epoch, passBase \\) > 0\\s*"
         "\\|\\| m_dynamicGpuConfigInstallWait\\.lost\\( baseGen, epoch \\) \\) \\)\\s*\\{\\s*"
         "const uint64_t cursorPass = m_dynamicGpuConfigPrewarmSlicer\\.active\\(\\) \\? m_dynamicGpuConfigPrewarmSlicer\\.digest\\(\\)\\s*"
         ": m_dynamicGpuConfigPrewarmSlicer\\.deferred\\(\\) \\? m_dynamicGpuConfigPrewarmSlicer\\.deferredDigest\\(\\)\\s*:\\s*0;\\s*"
@@ -831,8 +833,8 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     // f5075fe1 A3: no digest for a tuple never built. r8 (adversary pass on 2e2afb24, A1): every clone that fails is remembered
     // as a lost build, the worker's, the snapshot's (no job was queued) and a not-playing walk's own.
     ASSERT_TRUE(installBody.contains(QRegularExpression(QStringLiteral(
-        // r9 (sol r8 on 25abdc4e): a build only a render asked for is no loss to the walk.
-        "if\\( !payload\\.processingClone \\)\\s*\\{\\s*if\\( job\\.walk \\) m_dynamicGpuConfigInstallWait\\.lose\\( job\\.baseGen, job\\.epoch \\);\\s*return;\\s*\\}"))));
+        // r9 (sol r8 on 25abdc4e), r11 (pass on 4208d8ba, A2): a build only a render or an earlier walk asked for is no loss to the pass.
+        "if\\( !payload\\.processingClone \\)\\s*\\{\\s*if\\( job\\.walk > m_dynamicGpuConfigPrewarmStart\\.passBase\\(\\) \\) m_dynamicGpuConfigInstallWait\\.lose\\( job\\.baseGen, job\\.epoch \\);\\s*return;\\s*\\}"))));
     ASSERT_TRUE(submitBody.contains(QRegularExpression(QStringLiteral(
         "if\\( !clone \\)\\s*\\{\\s*if\\( job\\.walkStamp != 0 \\) m_dynamicGpuConfigInstallWait\\.lose\\( job\\.baseGen, job\\.epoch \\);\\s*return false;\\s*\\}"))));
     ASSERT_TRUE(cacheBody.contains(QRegularExpression(QStringLiteral(
@@ -847,10 +849,11 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
     ASSERT_TRUE(installBody.contains(QStringLiteral("return elapsedMs < dynamic_prewarm::kSliceBudgetMs;")));
     ASSERT_TRUE(installBody.contains(QRegularExpression(QStringLiteral(
         "size_t left = 0;\\s*bool counted = true;\\s*"
-        "if\\( playing \\) counted = m_dynamicGpuConfigBuildQueue\\.tryOutstanding\\( baseGen, epoch, left, true \\);\\s*"
+        "if\\( playing \\) counted = m_dynamicGpuConfigBuildQueue\\.tryOutstanding\\( baseGen, epoch, left, passBase \\);\\s*"
         // r9 (sol r8 on 25abdc4e): not playing, no later call may come after the posted one, so its count is not skipped.
-        "else left = m_dynamicGpuConfigBuildQueue\\.outstanding\\( baseGen, epoch, true \\);\\s*"
+        "else left = m_dynamicGpuConfigBuildQueue\\.outstanding\\( baseGen, epoch, passBase \\);\\s*"
         "if\\( counted && m_dynamicGpuConfigInstallWait\\.settle\\( left, baseGen, epoch \\) \\)"))));
+    ASSERT_TRUE(installBody.contains(QStringLiteral("const uint64_t passBase = m_dynamicGpuConfigPrewarmStart.passBase();")));
     ASSERT_EQ(2, static_cast<int>(installBody.count(QStringLiteral("m_dynamicGpuConfigBuildQueue.drain("))));
     ASSERT_TRUE(installBody.indexOf(QStringLiteral("m_dynamicGpuConfigBuildQueue.cancelQueued("))
                 < installBody.indexOf(QStringLiteral("m_dynamicGpuConfigInstallWait.settle(")));
@@ -899,13 +902,21 @@ TEST(LookAssistDynamic, PrewarmCallSitesUseTheOneTimeSlicedCursor)
         "|| m_dynamicGpuConfigInstallWait.waiting( curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL ) )")));
     ASSERT_TRUE(literalSource.contains(QRegularExpression(QStringLiteral(
         "\"site=%1 playing=%2 tuples=%3 built=%4 slices=%5 total_ms=%6 max_slice_ms=%7 done=%8\"\\s*"
-        "\" worker=%9 gui_ms=%10 worker_ms=%11 held=%12 excludes=completion_bookkeeping,record_write\"\\s*\" pass_id=%13\"\\)"))));
+        "\" worker=%9 gui_ms=%10 worker_ms=%11 held=%12 excludes=completion_bookkeeping,record_write\"\\s*\" pass_id=%13 gui_built=%14\"\\)"))));
     // r9 (sol r8 on 25abdc4e): every line the retrying writer sends names its pass, or its first one.
-    ASSERT_TRUE(flushBody.contains(QStringLiteral("excludes=completion_bookkeeping,record_write first_pass_id=%9\"")));
+    ASSERT_TRUE(flushBody.contains(QStringLiteral("excludes=completion_bookkeeping,record_write first_pass_id=%9 gui_built=%10\"")));
     ASSERT_TRUE(flushBody.contains(QStringLiteral("\"count=%1 first_pass_id=%2\"")));
-    ASSERT_TRUE(flushCode.contains(QStringLiteral(".arg( static_cast<qulonglong>( pass.passId ) ) );")));
-    ASSERT_TRUE(flushCode.contains(QStringLiteral(".arg( static_cast<qulonglong>( folded.passId ) ) );")));
-    ASSERT_TRUE(flushCode.contains(QStringLiteral(".arg( static_cast<qulonglong>( m_dynamicGpuConfigPrewarmWriter.droppedPassId ) ) );")));
+    // r11 (adversary pass on 4208d8ba): A5, as a token no other process's line has; A4, with the builds the GUI thread made.
+    ASSERT_TRUE(flushCode.contains(QRegularExpression(QStringLiteral(
+        "\\.arg\\( prewarmPassToken\\( pass\\.passId \\) \\)\\s*\\.arg\\( pass\\.guiBuilt \\) \\);"))));
+    ASSERT_TRUE(flushCode.contains(QRegularExpression(QStringLiteral(
+        "\\.arg\\( prewarmPassToken\\( folded\\.passId \\) \\)\\s*\\.arg\\( folded\\.guiBuilt \\) \\);"))));
+    ASSERT_TRUE(flushCode.contains(QStringLiteral(".arg( prewarmPassToken( m_dynamicGpuConfigPrewarmWriter.droppedPassId ) ) );")));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "static QString prewarmPassToken\\( uint64_t passId \\)\\s*\\{\\s*"
+        "static const uint64_t processStamp = static_cast<uint64_t>\\( QDateTime::currentMSecsSinceEpoch\\(\\) \\);\\s*"
+        "return QString::fromStdString\\( dynamic_prewarm::passToken\\( static_cast<uint64_t>\\( QCoreApplication::applicationPid\\(\\) \\),\\s*"
+        "processStamp, passId \\) \\);\\s*\\}"))));
     // A8: the worker and held figures are read before the append and consumed only when it was delivered. r8 (adversary pass on
     // 2e2afb24, A3): they are captured in the record once, and the line and the consumption both use the record's copy.
     ASSERT_EQ(1, static_cast<int>(flushCode.count(QStringLiteral("peekWorkerMs()"))));
@@ -962,7 +973,7 @@ TEST(LookAssistDynamic, PrewarmDrainOnlySplicesBetweenItsAdmissionAndTheUnlock)
     // the unit out and sets the unit flag.
     const QString header = readPrewarmWiringFile(QStringLiteral("platform/qt/DynamicGpuConfigPrewarmSlicer.h"));
     const QString drain = prewarmWiringBody(header, QStringLiteral("size_t drain( uint64_t baseGen, uint64_t epoch, const Install &install"),
-        QStringLiteral("size_t outstanding( uint64_t baseGen, uint64_t epoch, bool walkOnly = false ) const"));
+        QStringLiteral("size_t outstanding( uint64_t baseGen, uint64_t epoch, "));
     ASSERT_FALSE(drain.isEmpty());
     const int unlocked = drain.indexOf(QStringLiteral("if( freeUnit ) continue;"));
     ASSERT_TRUE(unlocked > 0);
