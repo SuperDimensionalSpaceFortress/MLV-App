@@ -1077,6 +1077,13 @@ public static class MlvAgyParser {
         return false;
     }
 
+    private static int HexVal(byte b) {
+        if (b >= (byte)'0' && b <= (byte)'9') return b - (byte)'0';
+        if (b >= (byte)'a' && b <= (byte)'f') return 10 + (b - (byte)'a');
+        if (b >= (byte)'A' && b <= (byte)'F') return 10 + (b - (byte)'A');
+        return -1;
+    }
+
     private static bool ScanJsonString(byte[] utf8, ref int pos, int len, long deadlineQpc, out int strStart, out int strLen, out bool hasEscapes, out bool timedOut) {
         strStart = 0; strLen = 0; hasEscapes = false; timedOut = false;
         if (pos >= len || utf8[pos] != (byte)'"') return false;
@@ -1099,8 +1106,26 @@ public static class MlvAgyParser {
                 byte esc = utf8[pos++];
                 if (esc == (byte)'u') {
                     if (pos + 4 > len) return false;
+                    int code = 0;
                     for (int k = 0; k < 4; k++) {
-                        if (!IsHexByte(utf8[pos++])) return false;
+                        int hv = HexVal(utf8[pos++]);
+                        if (hv < 0) return false;
+                        code = (code << 4) | hv;
+                    }
+                    // PR1145 r34 (luna r87 A1): reject unpaired UTF-16 surrogates in ALL JSON strings,
+                    // including unknown fields skipped by DecodeUtf8SliceBounded.
+                    if (code >= 0xD800 && code <= 0xDBFF) {
+                        if (pos + 6 > len || utf8[pos] != (byte)'\\' || utf8[pos + 1] != (byte)'u') return false;
+                        pos += 2;
+                        int low = 0;
+                        for (int k = 0; k < 4; k++) {
+                            int hv = HexVal(utf8[pos++]);
+                            if (hv < 0) return false;
+                            low = (low << 4) | hv;
+                        }
+                        if (low < 0xDC00 || low > 0xDFFF) return false;
+                    } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                        return false;
                     }
                 } else if (esc != (byte)'"' && esc != (byte)'\\' && esc != (byte)'/' && esc != (byte)'b' && esc != (byte)'f' && esc != (byte)'n' && esc != (byte)'r' && esc != (byte)'t') {
                     return false;

@@ -1256,12 +1256,14 @@ def test_r33_sol_r32_unpaired_surrogates_and_deadline_catch(tmp_path):
         "$hi = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"\\uD800\"\"}}\"\n"
         "$lo = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"\\uDC00\"\"}}\"\n"
         "$ok = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"\\uD83D\\uDE00\"\"}}\"\n"
-        "\"HI_MAL=$($hi.MalformedJson) LO_MAL=$($lo.MalformedJson) OK_MAL=$($ok.MalformedJson) OK_LEN=$($ok.Response.Length)\"\n",
+        "$exHi = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"OK\"\",\"\"extra\"\":\"\"\\uD800\"\"}}\"\n"
+        "$exLo = Test-Json \"{\"\"event\"\":\"\"init\"\",\"\"model\"\":\"\"gemini-helium-high\"\"}`n{\"\"event\"\":\"\"result\"\",\"\"result\"\":{\"\"status\"\":\"\"SUCCESS\"\",\"\"response\"\":\"\"OK\"\",\"\"extra\"\":\"\"\\uDC00\"\"}}\"\n"
+        "\"HI_MAL=$($hi.MalformedJson) LO_MAL=$($lo.MalformedJson) OK_MAL=$($ok.MalformedJson) OK_LEN=$($ok.Response.Length) EX_HI=$($exHi.MalformedJson) EX_LO=$($exLo.MalformedJson)\"\n",
         encoding="utf-8",
     )
     proc = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-File", str(probe_ps)], capture_output=True, text=True, timeout=30)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "HI_MAL=True LO_MAL=True OK_MAL=False OK_LEN=2" in proc.stdout, proc.stdout + proc.stderr
+    assert "HI_MAL=True LO_MAL=True OK_MAL=False OK_LEN=2 EX_HI=True EX_LO=True" in proc.stdout, proc.stdout + proc.stderr
     # 3. Verify verdict-demanding AGY result without verdict fails closed via Get-LaneWorkEvidence.
     refusal_ps1 = Path(INVOKE_LANE).parent / "lane-provider-refusal.ps1"
     v_probe = (
