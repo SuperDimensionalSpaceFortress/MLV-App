@@ -1539,13 +1539,20 @@ def test_r35_sol_r34_pre_stamp_verdict_validation(tmp_path: Path):
     # Inject deterministic deadline remaining = 40 ms right before AGY pre-stamp validation,
     # and make Get-LaneWorkEvidence sleep 120 ms so validation finishes after the deadline.
     patched = invoke_copy.read_text(encoding="utf-8")
-    write_needle = "    if (-not $timedOut) {\n        Write-Utf8NoBom $lastPath $final\n        $stdout = $final\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
+    write_needle = "    if (-not $timedOut) {\n        try {\n            Write-Utf8NoBom $lastPath $final\n            $stdout = $final\n        } catch {\n            $final = ''\n            $stdout = ''\n            $ResolvedModel = 'unknown'\n            throw\n        }\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
     assert write_needle in patched
     patched = patched.replace(
         write_needle,
         "    if (-not $timedOut) {\n"
-        "        Write-Utf8NoBom $lastPath $final\n"
-        "        $stdout = $final\n"
+        "        try {\n"
+        "            Write-Utf8NoBom $lastPath $final\n"
+        "            $stdout = $final\n"
+        "        } catch {\n"
+        "            $final = ''\n"
+        "            $stdout = ''\n"
+        "            $ResolvedModel = 'unknown'\n"
+        "            throw\n"
+        "        }\n"
         "    } else {\n"
         "        $final = ''\n"
         "    }\n"
@@ -1657,14 +1664,21 @@ def test_r36_sol_r35_skip_verdict_work_after_deadline(tmp_path: Path):
     board_dir.mkdir()
     invoke_copy = _prepare_invoke_lane(tmp_path, fake)
     patched = invoke_copy.read_text(encoding="utf-8")
-    write_needle = "    if (-not $timedOut) {\n        Write-Utf8NoBom $lastPath $final\n        $stdout = $final\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
+    write_needle = "    if (-not $timedOut) {\n        try {\n            Write-Utf8NoBom $lastPath $final\n            $stdout = $final\n        } catch {\n            $final = ''\n            $stdout = ''\n            $ResolvedModel = 'unknown'\n            throw\n        }\n    } else {\n        $final = ''\n    }\n    # PR1145 r36 (sol r35 #2):"
     assert write_needle in patched
     sentinel_ps = str(sentinel).replace("'", "''")
     patched = patched.replace(
         write_needle,
         "    if (-not $timedOut) {\n"
-        "        Write-Utf8NoBom $lastPath $final\n"
-        "        $stdout = $final\n"
+        "        try {\n"
+        "            Write-Utf8NoBom $lastPath $final\n"
+        "            $stdout = $final\n"
+        "        } catch {\n"
+        "            $final = ''\n"
+        "            $stdout = ''\n"
+        "            $ResolvedModel = 'unknown'\n"
+        "            throw\n"
+        "        }\n"
         "    } else {\n"
         "        $final = ''\n"
         "    }\n"
@@ -2077,3 +2091,45 @@ def test_r39_sol_r38_marker_read_failure_and_unbound_marker_preserve_exit_127(tm
     assert proc_f.returncode == 127, proc_f.stdout + proc_f.stderr
     assert rcpt_f["exitCode"] == 127 and rcpt_f["processEnded"] is True, rcpt_f
     assert "agy-host-failure-unbound:" in str(rcpt_f.get("failure", "")), rcpt_f
+
+
+def test_r41_sol_r40_last_write_failure_clears_output_metadata(tmp_path: Path):
+    """sol r40 #1: if saving .last.txt throws while the receipt path remains writable,
+    receipt metadata must report 0 bytes and empty-string sha256 rather than unsaved answer bytes."""
+    import hashlib
+
+    fake = _make_fake_agy(tmp_path, "gemini-helium-high", "SUCCESS", "OK")
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    inv = _prepare_invoke_lane(tmp_path, fake)
+    src = inv.read_text(encoding="utf-8")
+    needle = "    # PR1145 r41 (sol r40 #1):"
+    assert needle in src
+    stub = (
+        "    function Write-Utf8NoBom([string]$Path, [string]$Content) {\n"
+        "        if ($Path -eq $lastPath) { throw [System.IO.IOException]::new('simulated last-file write denial') }\n"
+        "        [System.IO.File]::WriteAllText($Path, $Content, [System.Text.UTF8Encoding]::new($false))\n"
+        "    }\n"
+    )
+    inv.write_text(src.replace(needle, stub + needle, 1), encoding="utf-8")
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(inv),
+            "-Lane", "helium", "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+        ],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode != 0, proc.stdout + proc.stderr
+    assert not (run_dir / "helium-001.last.txt").exists()
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["state"] == "failed" and rcpt["complete"] is False, rcpt
+    assert rcpt["resolvedModel"] == "unknown", rcpt
+    assert rcpt["outputBytes"] == 0, rcpt
+    assert rcpt["outputSha256"].lower() == hashlib.sha256(b"").hexdigest(), rcpt
+    assert "simulated last-file write denial" in str(rcpt.get("failure", "")), rcpt

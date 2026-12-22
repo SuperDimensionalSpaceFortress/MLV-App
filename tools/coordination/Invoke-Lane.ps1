@@ -4356,7 +4356,13 @@ if ($cfg.engine -eq 'claude') {
         }
     } catch { $final = '' }
     if (-not $final) { $final = $stdout }
-    Write-Utf8NoBom $lastPath $final
+    try {
+        Write-Utf8NoBom $lastPath $final
+    } catch {
+        $final = ''
+        $ResolvedModel = 'unknown'
+        throw
+    }
 } elseif ($cfg.engine -eq 'agy') {
     $agyInitModel = if ($null -ne $agyParsed) { $agyParsed.InitModel } else { $null }
     $agyStatus = if ($null -ne $agyParsed) { [string]$agyParsed.Status } else { '' }
@@ -4425,9 +4431,17 @@ if ($cfg.engine -eq 'claude') {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
     }
     # PR1145 r40 (sol r39 #1): never start the final-answer write once timeout has been stamped.
+    # PR1145 r41 (sol r40 #1): clear $final/$stdout/$ResolvedModel if final-answer write throws so receipt metadata matches absent file.
     if (-not $timedOut) {
-        Write-Utf8NoBom $lastPath $final
-        $stdout = $final
+        try {
+            Write-Utf8NoBom $lastPath $final
+            $stdout = $final
+        } catch {
+            $final = ''
+            $stdout = ''
+            $ResolvedModel = 'unknown'
+            throw
+        }
     } else {
         $final = ''
     }
@@ -4481,11 +4495,25 @@ if ($cfg.engine -eq 'claude') {
     if ($null -eq $final) { $final = '' }
     # K4 r4 pass 2 (adversary A4): when the answer has no substance (a ZWSP-only last-message file) $final fell back to
     # stderr above, and outputSha256 / outputBytes below describe $final, so the receipt output file must hold it too.
-    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }
+    if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) {
+        try {
+            Write-Utf8NoBom $lastPath $final
+        } catch {
+            $final = ''
+            $ResolvedModel = 'unknown'
+            throw
+        }
+    }
     # K4 r2 (adversary A4): when the selected answer came from stdout because the last-message file had no
     # substance, the receipt's outputPath file must hold the answer the outputSha256 below describes.
     if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) -and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {
-        Write-Utf8NoBom $lastPath $codexAnswerEvidence
+        try {
+            Write-Utf8NoBom $lastPath $codexAnswerEvidence
+        } catch {
+            $final = ''
+            $ResolvedModel = 'unknown'
+            throw
+        }
     }
     # LANE-MODEL-CURRENCY-1 round 2 (sol blocker 2): resolvedModel is proof, not intent. codex
     # exec emits no modelUsage-style attestation the way claude's own JSON does, so the bar here
