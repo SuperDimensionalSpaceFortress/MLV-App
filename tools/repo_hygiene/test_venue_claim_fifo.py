@@ -3114,6 +3114,37 @@ $out | ConvertTo-Json -Compress -Depth 4 -EscapeHandling EscapeNonAscii
     # CRLF log (A4's record, in UTF-8) is timed in one process (best of three after a warm-up read), and 4n may take at most 8 times n (linear is 4; A4's quadratic is 16).
     # adversary-98d446fb.json A7: for BOTH record classes, one job id repeated (every line after the first is a duplicate) and a distinct job id per line (every line becomes a
     # record: the per-record work is timed too, so a loop over the earlier records added there is quadratic and fails). RED on 42ec2264: LF-only and CR-only exceed it.
+    # r14: the three line breaks do the same work on n records, so each 4n time is judged against the SLOWEST of the three n times of its record class. Judged against its own
+    # n time alone, a linear reader failed hosted CI on 07870585 because one n time came out unusually fast (HOSTED_07870585_MS). The time stays the signal: a statement or
+    # allocation count would not see a scan inside one native call (A4's IndexOf).
+    LINE_BREAKS = ("lf", "cr", "crlf")
+
+    def linear_limit_ms(self, times: dict[str, float], ids: str) -> float:
+        return 8 * max(1.0, *(times[f"{ids}-{name}-1"] for name in self.LINE_BREAKS))
+
+    HOSTED_07870585_MS = {"same-lf-1": 32.4193, "same-lf-4": 148.6803, "same-cr-1": 29.1527, "same-cr-4": 129.6149, "same-crlf-1": 28.5502, "same-crlf-4": 117.1326,
+                          "distinct-lf-1": 251.078, "distinct-lf-4": 829.7698, "distinct-cr-1": 78.1746, "distinct-cr-4": 774.6517,
+                          "distinct-crlf-1": 207.1983, "distinct-crlf-4": 799.225}
+
+    # r14: the rule itself, on fixed numbers. The hosted times pass it, with any one n time made faster still. A reader that is quadratic for one line break only (its own
+    # linear time, plus a scan costing q at n and 16q at 4n) fails it for that break, from q = the slowest linear n time of its class up to 100 times that.
+    def test_encoding_preserve_1_r14_the_linearity_rule_takes_one_fast_sample_and_still_catches_a_quadratic_reader(self) -> None:
+        hosted = self.HOSTED_07870585_MS
+        self.assertGreater(hosted["distinct-cr-4"], 8 * hosted["distinct-cr-1"], "the r9 rule (its own n time alone) failed on the hosted times")
+        for ids in ("same", "distinct"):
+            slowest = max(hosted[f"{ids}-{name}-1"] for name in self.LINE_BREAKS)
+            for one in self.LINE_BREAKS:
+                for percent in (100, 75, 50, 25, 10, 1, 0):
+                    times = {**hosted, f"{ids}-{one}-1": hosted[f"{ids}-{one}-1"] * percent / 100}
+                    for name in self.LINE_BREAKS:
+                        with self.subTest(ids=ids, fast=one, percent=percent, breaks=name):
+                            self.assertLessEqual(times[f"{ids}-{name}-4"], self.linear_limit_ms(times, ids))
+                for factor in (1, 2, 5, 10, 100):
+                    q = factor * slowest
+                    times = {**hosted, f"{ids}-{one}-1": hosted[f"{ids}-{one}-1"] + q, f"{ids}-{one}-4": hosted[f"{ids}-{one}-4"] + 16 * q}
+                    with self.subTest(ids=ids, quadratic=one, factor=factor):
+                        self.assertGreater(times[f"{ids}-{one}-4"], self.linear_limit_ms(times, ids))
+
     def test_encoding_preserve_1_r9_the_history_reader_is_linear_for_every_line_break(self) -> None:
         d = self.case / "r9-scale"
         d.mkdir()
@@ -3142,12 +3173,14 @@ $out | ConvertTo-Json -Compress -Depth 4 -EscapeHandling EscapeNonAscii
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f)], capture_output=True, text=True, timeout=540)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
+        times = {k: v[0] for k, v in got.items()}
         for ids in ("same", "distinct"):
-            for name in ("lf", "cr", "crlf"):
+            limit = self.linear_limit_ms(times, ids)
+            for name in self.LINE_BREAKS:
                 with self.subTest(ids=ids, breaks=name):
                     (t1, c1), (t4, c4) = got[f"{ids}-{name}-1"], got[f"{ids}-{name}-4"]
                     self.assertEqual((c1, c4), (1, 1) if ids == "same" else (n, 4 * n), "every job id counted once")
-                    self.assertLessEqual(t4, 8 * max(t1, 1.0), f"{ids} {name}: n={n} took {t1:.0f} ms, 4n took {t4:.0f} ms: {got}")
+                    self.assertLessEqual(t4, limit, f"{ids} {name}: n={n} took {t1:.0f} ms, 4n took {t4:.0f} ms, limit {limit:.0f} ms (8 x the slowest n): {got}")
 
     # r8 (opus key3 r7 H1, adversary-4ab2eff8.json A7): the caller census's pattern sees every spelling PowerShell binds to the two hard-cutoff parameters (the full names, a
     # splat key, a default-value entry, an unambiguous prefix), and still ignores the unrelated names around it
