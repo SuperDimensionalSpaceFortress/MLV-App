@@ -9,6 +9,7 @@ import math
 import os
 import platform
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -1098,7 +1099,12 @@ def _pin_directory(directory, root=None, immutable=False):
 def _pin_readonly_files(paths, root=None):
     """Hold non-share-write/delete handles for bound executables/DLLs while running."""
     if os.name != 'nt':
-        file_flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, 'O_NOFOLLOW', 0)
+            | getattr(os, 'O_CLOEXEC', 0)
+            | getattr(os, 'O_NONBLOCK', 0)
+        )
         dir_fds = []
         dir_opened = {}
         file_fds = []
@@ -1108,7 +1114,15 @@ def _pin_readonly_files(paths, root=None):
                 abs_parent = path_obj.parent if path_obj.parent.is_absolute() else type(path_obj.parent)(os.path.abspath(str(path_obj.parent)))
                 parent_fd, _ = open_dir_chain_posix(abs_parent, opened=dir_opened, fds=dir_fds)
                 fd = os.open(path_obj.name, file_flags, dir_fd=parent_fd)
-                st = os.fstat(fd)
+                try:
+                    st = os.fstat(fd)
+                    require(stat.S_ISREG(st.st_mode), f'non-regular file: {path_obj}')
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
                 file_fds.append((p, fd, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)))
             yield {p: fd for p, fd, _ in file_fds}
             for dir_path, dfd, dsnap in dir_fds:

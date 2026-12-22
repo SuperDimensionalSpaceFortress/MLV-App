@@ -6,6 +6,7 @@ import io
 import math
 import os
 import re
+import stat
 import struct
 from pathlib import Path
 from statistics import median
@@ -147,11 +148,13 @@ def read_no_reparse(path, label='path', max_bytes=DEFAULT_MAX_NO_REPARSE_BYTES):
     try:
         if os.name != 'nt':
             parent_fd, dir_fds = open_dir_chain_posix(abs_p.parent)
-            fd = os.open(abs_p.name, flags, dir_fd=parent_fd)
+            fd = os.open(abs_p.name, flags | getattr(os, 'O_NONBLOCK', 0), dir_fd=parent_fd)
         else:
             fd = os.open(abs_p, flags)
             _verify_nt_handle_path(fd, abs_p, label, expected=preopen_expected)
         st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            raise ValueError(f'non-regular file under {label}: {abs_p}')
         st_lstat = os.lstat(abs_p)
         if (getattr(st_lstat, 'st_file_attributes', 0) or 0) & 0x400:
             raise ValueError(f'reparse point under {label}: {abs_p}')

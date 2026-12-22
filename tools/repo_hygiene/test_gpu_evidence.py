@@ -2576,8 +2576,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 'fdopen': staticmethod(fake_fdopen_111),
                 'unlink': staticmethod(lambda *a, **kw: None),
                 'replace': staticmethod(lambda *a, **kw: None),
-                'fstat': staticmethod(lambda fd: snap_orig),
-                'lstat': staticmethod(lambda p: snap_orig),
+                'fstat': staticmethod(lambda fd: os.lstat(fd_paths[fd]) if (fd in fd_paths and fd_paths[fd].is_file()) else snap_orig),
+                'lstat': staticmethod(lambda p: os.lstat(p) if Path(p).is_file() else snap_orig),
                 'close': staticmethod(closed.append),
                 'path': fake_path,
                 '__getattr__': lambda self, item: getattr(os, item),
@@ -2801,6 +2801,56 @@ Add-Content "$PSScriptRoot/calls" $Id
             harness_opens = [o for o in opens if o[0] == 'MLVApp.exe']
             self.assertEqual(len(harness_opens), 1)
             self.assertIsNotNone(harness_opens[0][1])
+
+    def test_r148_luna_a1_posix_rejects_fifo_and_uses_onoblock(self):
+        """adversary 48dde41b A1: POSIX read_no_reparse and _pin_readonly_files pass O_NONBLOCK and reject non-regular files."""
+        import stat
+        import tools.factory.gpu_export_check as export_check
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'result.json'
+            target.write_bytes(b'{}')
+            dir_snap = os.lstat(root)
+            fifo_snap = os.stat_result((stat.S_IFIFO | 0o600, 999, 1, 1, 0, 0, 0, 0, 0, 0))
+            seen_flags = []
+            fd_map = {}
+            next_fd = {'n': 500}
+            closed = []
+            def fake_open(path, flags, *a, **kw):
+                next_fd['n'] += 1
+                fd = next_fd['n']
+                seen_flags.append((str(path), flags, kw.get('dir_fd')))
+                dfd = kw.get('dir_fd')
+                fd_map[fd] = (fd_map[dfd] / path) if dfd is not None else Path(path)
+                return fd
+            def fake_fstat(fd):
+                p = fd_map[fd]
+                return fifo_snap if p.name == 'result.json' else dir_snap
+            fake_os = type('FakeOsFifo', (), {
+                'name': 'posix',
+                'O_NONBLOCK': 0x800,
+                'open': staticmethod(fake_open),
+                'fstat': staticmethod(fake_fstat),
+                'lstat': staticmethod(lambda p: fifo_snap if Path(p).name == 'result.json' else dir_snap),
+                'close': staticmethod(closed.append),
+                '__getattr__': lambda self, item: getattr(os, item),
+            })()
+            with mock.patch.object(export_check, 'os', fake_os), \
+                 mock.patch.object(gate, 'os', fake_os):
+                with self.assertRaisesRegex(ValueError, 'non-regular file'):
+                    export_check.read_no_reparse(target, label='state')
+                file_opens = [x for x in seen_flags if x[0] == 'result.json']
+                self.assertTrue(file_opens)
+                self.assertTrue(file_opens[-1][1] & 0x800)
+                seen_flags.clear()
+                closed.clear()
+                with self.assertRaisesRegex(ValueError, 'non-regular file'):
+                    with gate._pin_readonly_files([target]):
+                        pass
+                pin_opens = [x for x in seen_flags if x[0] == 'result.json']
+                self.assertTrue(pin_opens)
+                self.assertTrue(pin_opens[-1][1] & 0x800)
+                self.assertIn(next_fd['n'], closed)
 
     def test_r114_luna_a1_measured_false_build_manifest_sha_reconciles(self):
         with tempfile.TemporaryDirectory() as tmp:
