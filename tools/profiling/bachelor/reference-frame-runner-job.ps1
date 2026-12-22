@@ -116,10 +116,13 @@
 # Usage:
 #   pwsh -NoProfile -File "<repo>\tools\profiling\bachelor\reference-frame-runner-job.ps1" `
 #       -SourceCommit <40-hex> -BuildManifestSha256 <64-hex> -ClipId M16-1243 -OutFile <path>\<jobId>.job.ps1
+# This is the only form it runs in (OWN PROCESS, below; -NoLogo, -NonInteractive and -ExecutionPolicy <value> may stand before -File). Run any other way it
+# refuses, typed (REFERENCE_FRAME_GENERATOR_IN_SESSION), before it does anything.
 # then submit the emitted job through um-run.ps1 like every other venue job (NA-7: um-run is the only writer to a venue share).
 #
 # Exit codes: 0 emitted; 21 refused (RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=<token>, nothing written; a receipt profile is
-# CODE=REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED).
+# CODE=REFERENCE_FRAME_RECEIPT_PROFILE_UNSUPPORTED, a run that is not a process of its own is CODE=REFERENCE_FRAME_GENERATOR_IN_SESSION);
+# any other non-zero code is an untyped failure (a job file that could not be written, for one), and no EMITTED line is printed.
 # The EMITTED job: 0 a candidate; a failed capture exits the capture's own code (all below 100: 43 its receipt check, 70 no exit code;
 # one outside 1-199 is folded to 199); a failed step exits its own 2xx code, which no capture code reaches (204 bundleDecode,
 # 206 artifactNameSafety, 208 buildVerify, 209 deploy, 218 footageVerify, 219 bundleReverify, 220 bundleWrite, 222 admissionMode,
@@ -162,539 +165,30 @@ param(
     [string]$VenueTablePath = ''
 )
 
-# --- ISOLATION (begin) ---
-# EVERY RUN IS A PROCESS OF ITS OWN (r7: adversary pass-16 A1-A5 on e538cbe1 and pass-15 A2 on 5a263262, one class found one input per pass since pass 13). Run
-# with & in a caller's session, the generator shared that process with the caller's code: its functions, aliases and $PSDefaultParameterValues ran or bound
-# inside the run (a default -Verbose on Import-Module, a Test-Path that re-entered the generator), its other runspaces read the scrubbed git environment or wrote
-# GIT_DIR into it mid-run, a git the run started wrote its diagnostics to its console, and the py launcher re-read its selection (PY_PYTHON3) at every Python
-# step. A per-process lock could only order those runs. So the generator's body never runs in a caller's process: this block starts THIS script again in a
-# child pwsh of its own, -NoProfile -NonInteractive (no profile, so none of the caller's functions, aliases or defaults; one runspace; an environment that is a
-# snapshot taken at its start, which nothing in the caller's process can change afterwards), reads ALL of the child's stdout and stderr (so nothing the child
-# or a process it starts writes reaches the caller or its console), waits for it to exit, and only then emits: the child's typed RESULT line, and for an
-# emitted job its result object, rebuilt from the base64 JSON record the child prints. The child is recognised by BOTH its marker variable and its exact
-# command line (pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <this script>): a process started that way exists only to run this script,
-# so it is isolated by construction whoever set the marker. An untyped failure of the child (no RESULT line, a throw) is rethrown here, path-free, with the
-# first REFERENCE_FRAME_* token of its error text (REFERENCE_FRAME_GENERATOR_FAILED when it has none). This block runs in the caller's session, so it is
-# language and .NET calls ONLY, no command lookup at all (test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command): no function, alias
-# or default of the caller's session can reach it, and it never writes the caller's environment (the child's marker is set in its ProcessStartInfo alone).
-# r7 adversary pass-17 on 5cdbc92f, the isolation's own contract:
-#  - A5: the child runs whatever file is at this path when it starts, which can differ from the text this session loaded. The marker's value is therefore the
-#    sha256 of the LOADED text ($MyInvocation's script block, never a re-read of the file), a process is the child only when its own loaded text has that hash,
-#    and the session accepts only an emitted record that names it: anything else after a clean exit is REFERENCE_FRAME_GENERATOR_CHANGED (typed, exit 21).
-#  - A1: a process recognised as the child still prints the public RESULT line, so a direct CLI run with the marker set keeps the public contract.
-#  - A2: the child starts in the caller's current FILESYSTEM location (the session's, not the process's working directory), so a relative -RepoRoot, -OutFile,
-#    -ConsentPath or -VenueTablePath resolves where the caller's own Resolve-Path would resolve it.
-#  - A3: PowerShell binds the caller's $PSDefaultParameterValues into $PSBoundParameters, indistinguishable from a value the caller typed, so a default for one
-#    of this script's own parameters would be forwarded as if typed (an 'on' job with a 3600 s timeout from a '*:GpuPlaybackRecon' default). A run whose
-#    session holds such a default (its command part matches this script's name or path, its parameter part one of the parameters below, wildcards as
-#    PowerShell matches them; not when the dictionary is Disabled) is refused, typed, REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS, before the child starts.
-$referenceFrameChildMarker = 'MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD'
-$referenceFrameChildPrefix = @('-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File')
-$referenceFrameParameters = @('SourceCommit', 'ToolsCommit', 'BuildManifestSha256', 'ClipId', 'OutFile', 'Venue', 'GateProfile', 'Seconds', 'PresentedFrames', 'GpuPlaybackRecon',
-                              'AgentRoot', 'RepoRoot', 'OfflineTestMode', 'ConsentPath', 'VenueTablePath')
-# THE FREE-TEXT PARAMETERS REACH THE CHILD ON ITS STANDARD INPUT, NEVER ON ITS COMMAND LINE (adversary pass-21 A3 on 004bde6a, pass-22 A1 on 76f90f51): as
-# `-Name:value` tokens, -AgentRoot (' ' * 32760), which the base read as blank, made the command line too long to start, and -RepoRoot '$false' reached the
-# child's pwsh -File binder as the boolean ('False'). These five carry any text, so the session writes them, by name, as ONE line of name:base64(UTF-8 value)
-# pairs to the child's standard input (and sets the second marker below, so only a child the session started reads it); every other parameter is a
-# switch, an integer, or a string its own ValidatePattern/ValidateSet confines to characters no binder re-reads, and stays on the command line.
-$referenceFrameStdinParameters = @('GpuPlaybackRecon', 'AgentRoot', 'RepoRoot', 'ConsentPath', 'VenueTablePath')
-$referenceFrameChildStdinMarker = 'MLVAPP_REFERENCE_FRAME_GENERATOR_CHILD_STDIN'
-$referenceFrameSelfSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.UTF8Encoding]::new($false).GetBytes([string]$MyInvocation.MyCommand.ScriptBlock.Ast.Extent.Text))).ToLowerInvariant()
-$referenceFrameIsChild = $false
-# THE MARKER ALSO CARRIES A NONCE OF THIS INVOCATION (adversary pass-21 A2 on 004bde6a: a child that only repeated an earlier run's genuine success record,
-# with another -Seconds, was accepted, since nothing bound the record to this invocation). The value is '<sha256 of the loaded text>:<32 hex>'; the session
-# mints the hex fresh for each run, the child copies it into its record, and the session accepts only a record that carries its own.
-$referenceFrameMarkerValue = [Environment]::GetEnvironmentVariable($referenceFrameChildMarker)
-$referenceFrameChildNonce = ''
-if ($referenceFrameMarkerValue -is [string] -and $referenceFrameMarkerValue.Length -eq $referenceFrameSelfSha256.Length + 33 -and
-    $referenceFrameMarkerValue.StartsWith($referenceFrameSelfSha256 + ':', [StringComparison]::Ordinal) -and
-    $referenceFrameMarkerValue.Substring($referenceFrameSelfSha256.Length + 1) -cmatch '^[0-9a-f]{32}\z') {
-    $referenceFrameChildNonce = $referenceFrameMarkerValue.Substring($referenceFrameSelfSha256.Length + 1)
+# --- OWN PROCESS (begin) ---
+# This script sets its process's git environment, so it runs only as a process of its own: pwsh -NoProfile -File <this script>, optionally with -NoLogo,
+# -NonInteractive and -ExecutionPolicy <value> before -File. Any other way in (&, dot-sourcing, a runspace, -Command, a wrapper script, no -NoProfile) is
+# refused, typed, before any command runs and before the environment or a file is written. Language and .NET calls only up to the end marker.
+$referenceFrameOwnProcess = $false
+try {
     $referenceFrameCommandLine = [Environment]::GetCommandLineArgs()
-    if ($referenceFrameCommandLine.Length -gt $referenceFrameChildPrefix.Length + 1) {
-        $referenceFrameIsChild = $true
-        for ($index = 0; $index -lt $referenceFrameChildPrefix.Length; $index++) {
-            if (-not [string]::Equals($referenceFrameCommandLine[$index + 1], $referenceFrameChildPrefix[$index], [StringComparison]::Ordinal)) { $referenceFrameIsChild = $false }
+    $referenceFrameNoProfile = $false
+    for ($index = 1; $index -lt $referenceFrameCommandLine.Length; $index++) {
+        $token = $referenceFrameCommandLine[$index]
+        if ([string]::Equals($token, '-NoProfile', [StringComparison]::OrdinalIgnoreCase)) { $referenceFrameNoProfile = $true; continue }
+        if ([string]::Equals($token, '-NoLogo', [StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($token, '-NonInteractive', [StringComparison]::OrdinalIgnoreCase)) { continue }
+        if ([string]::Equals($token, '-ExecutionPolicy', [StringComparison]::OrdinalIgnoreCase)) { $index++; continue }
+        if ($referenceFrameNoProfile -and [string]::Equals($token, '-File', [StringComparison]::OrdinalIgnoreCase) -and $index + 1 -lt $referenceFrameCommandLine.Length) {
+            $referenceFrameOwnProcess = [string]::Equals([IO.Path]::GetFullPath($referenceFrameCommandLine[$index + 1]), [IO.Path]::GetFullPath($PSCommandPath), [StringComparison]::OrdinalIgnoreCase)
         }
-        if ($referenceFrameIsChild) {
-            try {
-                $referenceFrameIsChild = [string]::Equals([IO.Path]::GetFullPath($referenceFrameCommandLine[$referenceFrameChildPrefix.Length + 1]), [IO.Path]::GetFullPath($PSCommandPath), [StringComparison]::OrdinalIgnoreCase)
-            } catch { $referenceFrameIsChild = $false }
-        }
+        break
     }
+} catch { $referenceFrameOwnProcess = $false }
+if (-not $referenceFrameOwnProcess) {
+    'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_IN_SESSION'
+    exit 21
 }
-if (-not $referenceFrameIsChild) {
-    $callerDefaults = $PSDefaultParameterValues
-    # read as the binder reads it (adversary pass-18 on 64279fce): A3, any TRUE Disabled value (1, 'x', $true) turns every default off, so none is refused then;
-    # A2, a key may name the command by the name it was invoked with (an alias of this script), so that name is matched too
-    if ($callerDefaults -is [System.Collections.IDictionary] -and -not [System.Management.Automation.LanguagePrimitives]::IsTrue($callerDefaults['Disabled'])) {
-        $scriptNames = @([IO.Path]::GetFileName($PSCommandPath), $PSCommandPath, [string]$MyInvocation.InvocationName)
-        foreach ($defaultKey in @($callerDefaults.Keys)) {
-            $defaultText = [string]$defaultKey
-            $defaultColon = $defaultText.LastIndexOf(':')
-            if ($defaultColon -le 0) { continue }
-            $commandPattern = [System.Management.Automation.WildcardPattern]::new($defaultText.Substring(0, $defaultColon).Trim(), [System.Management.Automation.WildcardOptions]::IgnoreCase)
-            $parameterPattern = [System.Management.Automation.WildcardPattern]::new($defaultText.Substring($defaultColon + 1).Trim(), [System.Management.Automation.WildcardOptions]::IgnoreCase)
-            $commandMatches = $false
-            foreach ($scriptName in $scriptNames) { if ($commandPattern.IsMatch($scriptName)) { $commandMatches = $true } }
-            $parameterMatches = $false
-            foreach ($parameterName in $referenceFrameParameters) { if ($parameterPattern.IsMatch($parameterName)) { $parameterMatches = $true } }
-            if ($commandMatches -and $parameterMatches) {
-                'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS'
-                exit 21
-            }
-        }
-    }
-    # WHAT THE BINDER BOUND, NOT WHAT THE DICTIONARY HOLDS NOW (adversary pass-19 A1 on 5c25bcdb): a default whose value is a script block runs DURING binding,
-    # before any statement of this script, and can change the dictionary there (set Disabled, remove its own key, replace the variable), so the scan above
-    # reads a dictionary that no longer shows the default it bound ('*:Seconds' = { $PSDefaultParameterValues['Disabled'] = 1; 3600 } bound Seconds=3600 and
-    # was read as disabled). The binder records every parameter it bound from a default (CmdletParameterBinderController.BoundDefaultParameters, which this
-    # run's own command processor holds): a parameter of this script in that record is refused, the same typed code. A binder record this session cannot
-    # read (another PowerShell's internals) proves nothing, so it is refused too, never assumed empty. .NET reflection only, no command (ISOLATION above).
-    $boundDefaultsRead = $false
-    $boundDefaultNames = @()
-    try {
-        $memberFlags = [Reflection.BindingFlags]'NonPublic,Public,Instance'
-        $runtime = $PSCmdlet.CommandRuntime
-        $pipeline = $runtime.GetType().GetProperty('PipelineProcessor', $memberFlags).GetValue($runtime)
-        foreach ($processor in @($pipeline.GetType().GetProperty('Commands', $memberFlags).GetValue($pipeline))) {
-            if (-not [object]::ReferenceEquals($processor.GetType().GetProperty('Command', $memberFlags).GetValue($processor), $PSCmdlet)) { continue }
-            $binder = $processor.GetType().GetProperty('CmdletParameterBinderController', $memberFlags).GetValue($processor)
-            $boundDefaults = $binder.GetType().GetProperty('BoundDefaultParameters', $memberFlags).GetValue($binder)
-            if ($boundDefaults -is [System.Collections.IEnumerable]) {
-                $boundDefaultNames = @(foreach ($boundDefault in $boundDefaults) { [string]$boundDefault })
-                $boundDefaultsRead = $true
-            }
-        }
-    } catch { $boundDefaultsRead = $false }
-    $boundDefaultRefused = -not $boundDefaultsRead
-    foreach ($boundDefaultName in $boundDefaultNames) {
-        foreach ($parameterName in $referenceFrameParameters) { if ([string]::Equals($boundDefaultName, $parameterName, [StringComparison]::OrdinalIgnoreCase)) { $boundDefaultRefused = $true } }
-    }
-    if ($boundDefaultRefused) {
-        'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_CALLER_PARAMETER_DEFAULTS'
-        exit 21
-    }
-    $childExit = -1
-    $childStarted = $false
-    $childStdout = ''
-    $childStderr = ''
-    try {
-        $childPwsh = if ([OperatingSystem]::IsWindows()) { 'pwsh.exe' } else { 'pwsh' }
-        $childStart = [System.Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME, $childPwsh))
-        foreach ($argument in $referenceFrameChildPrefix) { $childStart.ArgumentList.Add($argument) }
-        $childStart.ArgumentList.Add($PSCommandPath)
-        # every other parameter the caller bound, by name, as `-Name:value` (one token: pwsh -File binds a value that starts with '-' or holds spaces or quotes
-        # exactly); an empty value is `-Name` then an empty token, since `-Name:` alone binds nothing; a switch is passed only when it is on. The five free-text
-        # parameters go on the child's standard input instead ($referenceFrameStdinParameters, above).
-        # THE CHILD WRITES NO FILE OF THE CALLER'S; THE SESSION WRITES THE VERIFIED BYTES (adversary pass-18 A1 on 64279fce: a child running other code, A5
-        # below, wrote the requested job before the session refused it). The child's -OutFile is the NULL DEVICE, so whatever code it runs writes nothing a
-        # caller can see; the child's record carries the job's exact bytes and their sha256, and only a verified record is written to -OutFile, by the session,
-        # as the base wrote it (the file created or overwritten in place, its directory created when missing; the open and the write are separate steps, below).
-        # r8, adversary pass-20 on cd967270: r7/r8 had the child write a staging file the session renamed onto -OutFile. Every finding was a property of that file:
-        # A1, the deletes that cleaned it up were pathname deletes outside the owner-footage census; A2, the rename replaced a previous job before its bytes were
-        # verified; A3, a refused run deleted, by the public name, a concurrent run's verified job; A4, a reader holding the staging file kept the rename and
-        # the delete out, so it stayed behind; A6, a folder whose ACL allows overwriting the existing job but not adding a file refused the new staging leaf the
-        # base never needed. With no staging file and no delete, none of them has a file to act on, and pass-19 A2, A4 and A5 (the staging file rewritten
-        # before the rename, a staging leaf past 255 characters, a staging file a held destination left behind) have none either.
-        # The child names the path it wrote (the null device) in its RESULT line and result object, and the session puts the caller's -OutFile in its place
-        # (adversary pass-19 A3 on 5c25bcdb: a public path handed over in an environment variable was printed by a direct child-form run that wrote elsewhere).
-        $callerLocation = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-        $finalOutFile = [IO.Path]::GetFullPath([string]$OutFile, $callerLocation)
-        $childOutFile = if ([OperatingSystem]::IsWindows()) { '\\.\NUL' } else { '/dev/null' }
-        $childInputPairs = [System.Collections.Generic.List[string]]::new()
-        foreach ($name in $referenceFrameParameters) {
-            if (-not $PSBoundParameters.ContainsKey($name)) { continue }
-            $value = $PSBoundParameters[$name]
-            if ($value -is [System.Management.Automation.SwitchParameter]) {
-                if ($value.IsPresent) { $childStart.ArgumentList.Add("-$name") }
-                continue
-            }
-            if ($referenceFrameStdinParameters -ccontains $name) {
-                $childInputPairs.Add($name + ':' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$value)))
-                continue
-            }
-            $valueText = if ($value -is [int]) { $value.ToString([Globalization.CultureInfo]::InvariantCulture) } else { [string]$value }
-            if ([string]::Equals($name, 'OutFile', [StringComparison]::Ordinal)) { $valueText = $childOutFile }
-            if ($valueText.Length -eq 0) { $childStart.ArgumentList.Add("-$name"); $childStart.ArgumentList.Add('') } else { $childStart.ArgumentList.Add("-${name}:$valueText") }
-        }
-        $childNonce = [Guid]::NewGuid().ToString('N')
-        $childStart.Environment[$referenceFrameChildMarker] = $referenceFrameSelfSha256 + ':' + $childNonce
-        $childStart.Environment[$referenceFrameChildStdinMarker] = '1'
-        $childStart.StandardInputEncoding = [Text.UTF8Encoding]::new($false)
-        $childStart.WorkingDirectory = $callerLocation
-        $childStart.UseShellExecute = $false
-        $childStart.CreateNoWindow = $true
-        $childStart.RedirectStandardInput = $true
-        $childStart.RedirectStandardOutput = $true
-        $childStart.RedirectStandardError = $true
-        $childStart.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
-        $childStart.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
-        $childProcess = [System.Diagnostics.Process]::Start($childStart)
-        $childStarted = $true
-        try {
-            # both output streams are drained BEFORE the input is written (adversary r10 pass A5 on d3253915: a line longer than a pipe holds, -AgentRoot of
-            # 32760 spaces, written first, and a child that wrote more than a pipe holds before reading it, blocked both sides)
-            $childStderrRead = $childProcess.StandardError.ReadToEndAsync()
-            $childStdoutRead = $childProcess.StandardOutput.ReadToEndAsync()
-            # the one parameter line (ASCII), then end of input; the child reads it before it prints anything, and a child that exits without reading it (other
-            # code, a binding error) breaks the pipe, which changes nothing here: its exit and output decide, below
-            try {
-                $childProcess.StandardInput.Write([string]::Join(',', $childInputPairs) + "`n")
-                $childProcess.StandardInput.Flush()
-            } catch { $null = $_ }
-            try { $childProcess.StandardInput.Close() } catch { $null = $_ }
-            $childStdout = $childStdoutRead.Result
-            $childStderr = $childStderrRead.Result
-            $childProcess.WaitForExit()
-            $childExit = $childProcess.ExitCode
-        } finally { $childProcess.Dispose() }
-    } catch { $childExit = -1 }
-    # a child that could not be started (adversary pass-18 A5 on 64279fce: the caller's location removed just before the start; any failure before it, such as an
-    # -OutFile that is no path) is a typed refusal, and nothing was written
-    if (-not $childStarted) {
-        'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHILD_UNSTARTABLE'
-        exit 21
-    }
-    $childRefused = $null
-    $childRefusedRecord = $null
-    $childEmitted = $null
-    foreach ($childLine in $childStdout.Split("`n")) {
-        $childLine = $childLine.TrimEnd("`r")
-        # the first refusal line, whatever follows CODE= (adversary pass-19 A6 on 5c25bcdb: Stop-Refused prints an admission reason as the venue table holds it,
-        # and a reason with a leading space missed a `CODE=\S` pattern, so the refusal was rethrown untyped)
-        if ($null -eq $childRefused -and $childLine.StartsWith('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=', [StringComparison]::Ordinal)) { $childRefused = $childLine }
-        # the LAST record line of each kind (adversary pass-20 A5 on cd967270: a reason holding a line break and the record prefix printed a record-looking line
-        # BEFORE the real one; Stop-Refused and the emitter each print their record as their last line before they exit, so the last one is theirs)
-        if ($childLine.StartsWith('REFERENCE_FRAME_CHILD_REFUSED=', [StringComparison]::Ordinal)) { $childRefusedRecord = $childLine.Substring('REFERENCE_FRAME_CHILD_REFUSED='.Length) }
-        if ($childLine.StartsWith('REFERENCE_FRAME_CHILD_EMITTED=', [StringComparison]::Ordinal)) { $childEmitted = $childLine.Substring('REFERENCE_FRAME_CHILD_EMITTED='.Length) }
-    }
-    # Stop-Refused also prints its line as base64 of UTF-8 (A6, the class: a reason holding a line break or a carriage return reached the caller cut at it);
-    # that record, when it decodes to a refusal line, is the refusal exactly as an in-process run printed it
-    if ($null -ne $childRefusedRecord) {
-        try {
-            $childRefusedText = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($childRefusedRecord))
-            if ($childRefusedText.StartsWith('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=', [StringComparison]::Ordinal)) { $childRefused = $childRefusedText }
-        } catch { $null = $_ }
-    }
-    # ONE OUTCOME, THEN ONE EXIT: the session writes -OutFile only for a verified record, and deletes nothing in any outcome
-    $sessionOutput = [System.Collections.Generic.List[object]]::new()
-    $sessionExit = 21
-    $sessionThrow = $null
-    if ($childExit -eq 21 -and $null -ne $childRefused) {
-        $sessionOutput.Add($childRefused)
-    } elseif ($childExit -eq 0 -and $null -ne $childEmitted) {
-        # the record is { generator: <sha256 of the child's loaded text>, jobSha256: <sha256 of the job bytes>, jobBytes: <the job bytes, base64>, line: <the
-        # RESULT line>, object: <the result object> }: strings, integers and one array of { name, sha256 } (files); a record whose generator is not this
-        # session's loaded text came from other code (A5) and is not accepted, nor is one whose bytes do not hash to its jobSha256, nor one whose line and
-        # jobFile do not name the null device this session handed the child as -OutFile (A3 above)
-        $childLineOut = $null
-        $childObjectOut = $null
-        $childJobBytes = $null
-        $childSuffix = ' JOB=' + $childOutFile
-        try {
-            $childDocument = [System.Text.Json.JsonDocument]::Parse([Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($childEmitted)))
-            try {
-                $kind = [System.Text.Json.JsonValueKind]
-                if (-not [string]::Equals($childDocument.RootElement.GetProperty('generator').GetString(), $referenceFrameSelfSha256, [StringComparison]::Ordinal)) { throw 'generator' }
-                if (-not [string]::Equals($childDocument.RootElement.GetProperty('nonce').GetString(), $childNonce, [StringComparison]::Ordinal)) { throw 'nonce' }
-                $childJobSha256 = $childDocument.RootElement.GetProperty('jobSha256').GetString()
-                $childJobBytes = [Convert]::FromBase64String($childDocument.RootElement.GetProperty('jobBytes').GetString())
-                if (-not [string]::Equals([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($childJobBytes)).ToLowerInvariant(), $childJobSha256, [StringComparison]::Ordinal)) { throw 'jobBytes' }
-                $childLineOut = $childDocument.RootElement.GetProperty('line').GetString()
-                if (-not $childLineOut.EndsWith($childSuffix, [StringComparison]::Ordinal)) { throw 'line' }
-                $childLineOut = $childLineOut.Substring(0, $childLineOut.Length - $childSuffix.Length) + ' JOB=' + [string]$OutFile
-                # THE RESULT OBJECT HAS THE GENERATOR'S OWN SHAPE (adversary pass-22 A3 on 76f90f51, its shape variant: object.files as the string 'wrong-shape'
-                # was returned as a scalar files field with exit 0): exactly the emitter's fields in its order, each a string or an integer, except files, an
-                # array of rows that are each exactly { name, sha256 }, both strings. Anything else is not this generator's record.
-                $childShape = 'jobFile,jobId,jobIdentitySha256,sourceCommit,toolsCommit,clipId,venue,gateProfile,startFrame,gpuPlaybackRecon,bundleDigest,files,agentRoot'
-                $childFields = [ordered]@{}
-                foreach ($childProperty in $childDocument.RootElement.GetProperty('object').EnumerateObject()) {
-                    $childValue = $childProperty.Value
-                    if ($childFields.Contains($childProperty.Name)) { throw 'object' }
-                    if ([string]::Equals($childProperty.Name, 'files', [StringComparison]::Ordinal)) {
-                        if ($childValue.ValueKind -ne $kind::Array) { throw 'files' }
-                        $childItems = [System.Collections.Generic.List[object]]::new()
-                        foreach ($childItem in $childValue.EnumerateArray()) {
-                            if ($childItem.ValueKind -ne $kind::Object) { throw 'files' }
-                            $childItemFields = [ordered]@{}
-                            foreach ($childItemProperty in $childItem.EnumerateObject()) {
-                                if ($childItemProperty.Value.ValueKind -ne $kind::String -or $childItemFields.Contains($childItemProperty.Name)) { throw 'files' }
-                                $childItemFields[$childItemProperty.Name] = $childItemProperty.Value.GetString()
-                            }
-                            if (-not [string]::Equals([string]::Join(',', [string[]]@($childItemFields.Keys)), 'name,sha256', [StringComparison]::Ordinal)) { throw 'files' }
-                            # an ordered dictionary, as an in-process run returned each row (adversary pass-21 A4 on 004bde6a: a pscustomobject row has no Contains)
-                            $childItems.Add($childItemFields)
-                        }
-                        $childFields[$childProperty.Name] = $childItems.ToArray()
-                    }
-                    # startFrame is the one integer, every other field a string (adversary r10 pass A3 on d3253915: startFrame "120" was accepted)
-                    elseif ([string]::Equals($childProperty.Name, 'startFrame', [StringComparison]::Ordinal)) {
-                        if ($childValue.ValueKind -ne $kind::Number) { throw 'object' }
-                        $childFields[$childProperty.Name] = $childValue.GetInt32()
-                    }
-                    elseif ($childValue.ValueKind -eq $kind::String) { $childFields[$childProperty.Name] = $childValue.GetString() }
-                    else { throw 'object' }
-                }
-                if (-not [string]::Equals([string]::Join(',', [string[]]@($childFields.Keys)), $childShape, [StringComparison]::Ordinal)) { throw 'object' }
-                if (-not [string]::Equals([string]$childFields['jobFile'], $childOutFile, [StringComparison]::Ordinal)) { throw 'jobFile' }
-                # THE RECORD IS THE RECORD OF THIS REQUEST (adversary pass-22 A3 on 76f90f51, its replay variant: a replaced child printed the genuine record of
-                # an earlier same-head -Seconds 60 run with only its nonce changed to this run's, and a -Seconds 30 request published the 60-second job). Every
-                # value of this request the record states is the requested value, in all three places the record states it: the RESULT line, rebuilt from this
-                # request and the object and compared whole; the result object's source, clip, venue, gate profile and recon (its tools commit and agent root
-                # too when the caller gave them); and the job's own bytes, which assign each of these, its seconds, presented frames, build manifest and admission
-                # mode, and the object's job id, identity, tools commit and agent root, on exactly one line each (a column-0 assignment). A value the child
-                # derives (the default tools commit and agent root, the gate profile's start frame, what it read from the repository) is bound to the bytes the
-                # session writes, never re-derived here: this block runs no command. The start frame is the spec's, not the request's, and the job's code may
-                # pass another (the token-map mutation of test_a_change_to_the_job_s_own_code_changes_its_identity), so the job's line is not compared with it.
-                $childStartFrame = [Convert]::ToString($childFields['startFrame'], [Globalization.CultureInfo]::InvariantCulture)
-                $childAdmission = if ($OfflineTestMode) { 'offline-test' } else { 'production' }
-                $childReconNote = if ([string]::Equals($GpuPlaybackRecon, 'on', [StringComparison]::Ordinal)) { ' GPU_PLAYBACK_RECON=on' } else { '' }
-                $childRequested = [ordered]@{ sourceCommit = $SourceCommit; clipId = $ClipId; venue = $Venue; gateProfile = $GateProfile; gpuPlaybackRecon = $GpuPlaybackRecon }
-                if (-not [string]::IsNullOrEmpty($ToolsCommit)) { $childRequested['toolsCommit'] = $ToolsCommit }
-                if (-not [string]::IsNullOrWhiteSpace($AgentRoot)) { $childRequested['agentRoot'] = $AgentRoot }
-                foreach ($childName in $childRequested.Keys) {
-                    if (-not ($childFields[$childName] -is [string]) -or -not [string]::Equals($childFields[$childName], [string]$childRequested[$childName], [StringComparison]::Ordinal)) { throw 'request' }
-                }
-                $childExpectedLine = 'RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=' + $SourceCommit + ' TOOLS=' + [string]$childFields['toolsCommit'] + ' CLIP=' + $ClipId +
-                    ' VENUE=' + $Venue + ' GATE_PROFILE=' + $GateProfile + ' START_FRAME=' + $childStartFrame + ' ADMISSION=' + $childAdmission +
-                    ' BUNDLE_DIGEST=' + [string]$childFields['bundleDigest'] + $childReconNote + ' JOB=' + [string]$OutFile
-                if (-not [string]::Equals($childLineOut, $childExpectedLine, [StringComparison]::Ordinal)) { throw 'request' }
-                $childAssignments = [ordered]@{
-                    '$JobId = ' = "'" + [string]$childFields['jobId'] + "'"
-                    '$JobIdentitySha256 = ' = "'" + [string]$childFields['jobIdentitySha256'] + "'"
-                    '$AgentRoot = ' = "'" + [string]$childFields['agentRoot'] + "'"
-                    '$SourceCommit = ' = "'" + $SourceCommit + "'"
-                    '$ToolsCommit = ' = "'" + [string]$childFields['toolsCommit'] + "'"
-                    '$BuildManifestSha256 = ' = "'" + $BuildManifestSha256 + "'"
-                    '$ClipId = ' = "'" + $ClipId + "'"
-                    '$Venue = ' = "'" + $Venue + "'"
-                    '$AdmissionMode = ' = "'" + $childAdmission + "'"
-                    '$GateProfileId = ' = "'" + $GateProfile + "'"
-                    # r13, adversary r11 pass-2 A5 on 15fb5be1: the genuine 'off' record with object.gpuPlaybackRecon and the RESULT line edited to 'on'
-                    # passed both checks above, so an 'on' request published the 'off' job; the job's own recon assignment is bound here too
-                    '$GpuPlaybackRecon = ' = "'" + $GpuPlaybackRecon + "'"
-                    '$Seconds = ' = $Seconds.ToString([Globalization.CultureInfo]::InvariantCulture)
-                    '$PresentedFrames = ' = $PresentedFrames.ToString([Globalization.CultureInfo]::InvariantCulture)
-                }
-                $childSeen = [System.Collections.Generic.Dictionary[string, int]]::new([StringComparer]::Ordinal)
-                foreach ($childJobLine in [Text.UTF8Encoding]::new($false, $true).GetString($childJobBytes).Split("`n")) {
-                    $childJobLine = $childJobLine.TrimEnd("`r")
-                    foreach ($childPrefix in $childAssignments.Keys) {
-                        if (-not $childJobLine.StartsWith($childPrefix, [StringComparison]::Ordinal)) { continue }
-                        if (-not [string]::Equals($childJobLine, $childPrefix + $childAssignments[$childPrefix], [StringComparison]::Ordinal)) { throw 'request' }
-                        $childSeen[$childPrefix] = 1 + $(if ($childSeen.ContainsKey($childPrefix)) { $childSeen[$childPrefix] } else { 0 })
-                    }
-                }
-                foreach ($childPrefix in $childAssignments.Keys) {
-                    if (-not $childSeen.ContainsKey($childPrefix) -or $childSeen[$childPrefix] -ne 1) { throw 'request' }
-                }
-                # EVERY WRITE OF A BOUND NAME, AS POWERSHELL READS THE JOB (r16, adversary r16 pass A2 on 49b39df0: ' $Seconds = 60' after the column-0 line was
-                # no prefix match, so it was never counted, and the job then passed 60 under the 30-second identity). The job bytes are parsed, never run, and
-                # every assignment (any operator, letter case, scope prefix or type constraint, alone or in a multiple assignment), ++ / -- and foreach
-                # variable that targets one of the names above is counted: exactly one each, and it is the column-0 line already compared. Boundary: a write
-                # by a command (Set-Variable and the like) or a changed call is other code, the replaced-child class this record check does not close.
-                $childTokens = $null
-                $childParseErrors = $null
-                $childAst = [System.Management.Automation.Language.Parser]::ParseInput([Text.UTF8Encoding]::new($false, $true).GetString($childJobBytes), [ref]$childTokens, [ref]$childParseErrors)
-                if (@($childParseErrors).Count -ne 0) { throw 'request' }
-                $childWrites = [System.Collections.Generic.List[object]]::new()
-                $childDotSourced = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-                foreach ($childCall in @($childAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.CommandAst] -and
-                        $node.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Dot }, $true))) {
-                    $childCalled = $childCall.GetCommandName()
-                    if (-not [string]::IsNullOrEmpty($childCalled)) { [void]$childDotSourced.Add([regex]::Replace($childCalled, '^(?i:global|local|script|private):', '')) }
-                }
-                foreach ($childNode in @($childAst.FindAll({ param($node) $node -is [System.Management.Automation.Language.AssignmentStatementAst] -or
-                        $node -is [System.Management.Automation.Language.UnaryExpressionAst] -or $node -is [System.Management.Automation.Language.ForEachStatementAst] }, $true))) {
-                    $childTargets = if ($childNode -is [System.Management.Automation.Language.AssignmentStatementAst]) { @($childNode.Left) }
-                                    elseif ($childNode -is [System.Management.Automation.Language.ForEachStatementAst]) { @($childNode.Variable) }
-                                    elseif (@('PlusPlus', 'MinusMinus', 'PostfixPlusPlus', 'PostfixMinusMinus') -ccontains [string]$childNode.TokenKind) { @($childNode.Child) }
-                                    else { @() }
-                    # a node with no target yields nothing at all (not an empty array), so the queue is filled one item at a time
-                    $childQueue = [System.Collections.Generic.Queue[object]]::new()
-                    foreach ($childPart in @($childTargets)) { if ($null -ne $childPart) { $childQueue.Enqueue($childPart) } }
-                    $childTargets = $childQueue
-                    while ($childTargets.Count -gt 0) {
-                        $childTarget = $childTargets.Dequeue()
-                        $childInner = if ($childTarget -is [System.Management.Automation.Language.ArrayLiteralAst]) { @($childTarget.Elements) }
-                                      elseif ($childTarget -is [System.Management.Automation.Language.ParenExpressionAst]) { @($childTarget.Pipeline) }
-                                      elseif ($childTarget -is [System.Management.Automation.Language.PipelineAst]) { @($childTarget.PipelineElements) }
-                                      elseif ($childTarget -is [System.Management.Automation.Language.CommandExpressionAst]) { @($childTarget.Expression) }
-                                      elseif ($childTarget -is [System.Management.Automation.Language.AttributedExpressionAst]) { @($childTarget.Child) }
-                                      else { $null }
-                        if ($null -ne $childInner) { foreach ($childPart in $childInner) { $childTargets.Enqueue($childPart) }; continue }
-                        if ($childTarget -is [System.Management.Automation.Language.VariableExpressionAst]) {
-                            # only a write that reaches the job's own scope: one with a script: or global: prefix, or one whose nearest enclosing script block
-                            # is the job's top level, a script block literal (it can be dot-sourced) or a function the job dot-sources. A function's own local
-                            # (the genuine job's `$seconds = [math]::Max(...)` inside a helper) is not the job's $Seconds.
-                            # r16 (adversary r16 pass A2 on 6d097faf: `$seconds = & { $seconds = ...; $seconds }` in a helper was counted, so that genuine
-                            # tooling was refused): every enclosing script block is walked out to the job's top level, and the write is local, so not
-                            # counted, as soon as one of them runs in a scope of its own: a function body the job never dot-sources, or a `& { }` literal.
-                            # Any other literal (dot-sourced, ForEach-Object's, one stored or passed on) runs in its caller's scope or may, so it counts.
-                            $childReaches = $childTarget.VariablePath.IsScript -or $childTarget.VariablePath.IsGlobal
-                            if (-not $childReaches) {
-                                $childReaches = $true
-                                $childScope = $childNode.Parent
-                                while ($null -ne $childScope -and -not [object]::ReferenceEquals($childScope, $childAst)) {
-                                    if ($childScope -is [System.Management.Automation.Language.ScriptBlockAst]) {
-                                        $childOwner = $childScope.Parent
-                                        if ($childOwner -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                                            -not $childDotSourced.Contains([regex]::Replace([string]$childOwner.Name, '^(?i:global|local|script|private):', ''))) { $childReaches = $false; break }
-                                        if ($childOwner -is [System.Management.Automation.Language.ScriptBlockExpressionAst] -and $childOwner.Parent -is [System.Management.Automation.Language.CommandAst] -and
-                                            $childOwner.Parent.InvocationOperator -eq [System.Management.Automation.Language.TokenKind]::Ampersand -and
-                                            [object]::ReferenceEquals($childOwner.Parent.CommandElements[0], $childOwner)) { $childReaches = $false; break }
-                                    }
-                                    $childScope = $childScope.Parent
-                                }
-                            }
-                            if ($childReaches) {
-                                $childWrites.Add([pscustomobject]@{ name = [regex]::Replace([string]$childTarget.VariablePath.UserPath, '^(?i:global|local|script|private|variable):', ''); node = $childNode })
-                            }
-                        }
-                    }
-                }
-                foreach ($childPrefix in $childAssignments.Keys) {
-                    $childBoundName = $childPrefix.Substring(1, $childPrefix.Length - 4)
-                    $childHits = @(foreach ($childWrite in $childWrites) { if ([string]::Equals($childWrite.name, $childBoundName, [StringComparison]::OrdinalIgnoreCase)) { $childWrite } })
-                    if ($childHits.Count -ne 1 -or $childHits[0].node -isnot [System.Management.Automation.Language.AssignmentStatementAst] -or $childHits[0].node.Extent.StartColumnNumber -ne 1 -or
-                        -not [string]::Equals($childHits[0].node.Extent.Text, $childPrefix + $childAssignments[$childPrefix], [StringComparison]::Ordinal)) { throw 'request' }
-                }
-                # THE OBJECT'S FILES ARE THE JOB'S BUNDLE (adversary r10 pass A3 on d3253915: files [], a repeated row and a row whose sha256 was any string were
-                # accepted, so the returned object could contradict the job it names): each bundle entry line of the job bytes, in order, is one files row with
-                # the same name and sha256 (64 lower-case hex), and there is at least one.
-                $childBundle = [regex]::Matches([Text.UTF8Encoding]::new($false, $true).GetString($childJobBytes),
-                    "(?m)^    \[pscustomobject\]@\{ name = '((?:[^']|'')*)'; sha256 = '([0-9a-f]{64})'; base64 = '")
-                $childFiles = @($childFields['files'])
-                if ($childBundle.Count -lt 1 -or $childFiles.Count -ne $childBundle.Count) { throw 'files' }
-                for ($childIndex = 0; $childIndex -lt $childFiles.Count; $childIndex++) {
-                    if (-not [string]::Equals([string]$childFiles[$childIndex]['name'], ($childBundle[$childIndex].Groups[1].Value -creplace "''", "'"), [StringComparison]::Ordinal) -or
-                        -not [string]::Equals([string]$childFiles[$childIndex]['sha256'], $childBundle[$childIndex].Groups[2].Value, [StringComparison]::Ordinal)) { throw 'files' }
-                }
-                # THE OBJECT'S BUNDLE DIGEST IS THE DIGEST OF THOSE ROWS, AND ITS START FRAME ONE A GATE SPEC ADMITS (r11, adversary r10 pass-2 A2 on d5df4dd2,
-                # its metadata-only siblings: object.bundleDigest 'not-a-digest', or object.startFrame -1, each with the RESULT line rewritten to match and the
-                # job bytes genuine, was accepted). The digest is recomputed here from the verified rows exactly as Get-AttrCudaClosureDigestHex derives it (sha256
-                # of the ordinally sorted '<sha256>  <name>' lines, LF-joined with a trailing LF, lower-case hex), in-process and with no command; the gate spec
-                # refuses a start frame below 0 (REFERENCE_FRAME_GATE_START_FRAME_INVALID), so no genuine record carries one.
-                $childDigestLines = [string[]]@(foreach ($childFile in $childFiles) { [string]$childFile['sha256'] + '  ' + [string]$childFile['name'] })
-                [Array]::Sort($childDigestLines, [StringComparer]::Ordinal)
-                $childDigest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($childDigestLines -join "`n") + "`n"))).ToLowerInvariant()
-                if (-not [string]::Equals([string]$childFields['bundleDigest'], $childDigest, [StringComparison]::Ordinal)) { throw 'bundleDigest' }
-                if ([int]$childFields['startFrame'] -lt 0) { throw 'startFrame' }
-                $childFields['jobFile'] = [string]$OutFile
-                $childObjectOut = [pscustomobject]$childFields
-            } finally { $childDocument.Dispose() }
-        } catch { $childLineOut = $null }
-        if ($childLineOut -is [string] -and $childLineOut.StartsWith('RESULT=REFERENCE_FRAME_JOB_EMITTED ', [StringComparison]::Ordinal)) {
-            # THE WRITTEN BYTES ARE THE VERIFIED BYTES (adversary pass-19 A2 on 5c25bcdb; pass-20 A2/A3 on cd967270): they come from the verified record, held in
-            # this session's memory, and nothing on disk stands between the record and -OutFile. The write is the base's own: the directory created when missing,
-            # then the file created or overwritten in place (a folder that allows overwriting the existing job and not adding a file still takes it, pass-20 A6).
-            # A TYPED REFUSAL ONLY WHILE NOTHING IS WRITTEN (adversary pass-21 A1 on 004bde6a, pass-22 A2 on 76f90f51): WriteAllBytes opened the job (which
-            # truncates it) and then wrote, so a write that failed after the open (a full disk, a quota, a byte-range lock) lost the previous job, and a folder
-            # created for the job stayed, under the typed "nothing written" refusal. The open is now its own step: an open that fails while no folder was created
-            # has changed nothing and is the typed refusal REFERENCE_FRAME_JOB_PUBLISH_FAILED; a failure after the open, or after this session created the job's
-            # folder, throws untyped (REFERENCE_FRAME_JOB_WRITE_FAILED), as the base threw on every failed write. The session deletes nothing.
-            $childPublished = $false
-            $childWriteFailed = $false
-            $childStream = $null
-            # A FOLDER COUNTS AS CREATED ONLY IF ONE NOW EXISTS THAT DID NOT (adversary r10 pass A4 on d3253915: the flag was set before CreateDirectory ran, so a
-            # creation that failed having created nothing, under a parent that is a file or denies adding a folder, threw untyped).
-            # AND ONLY IF THIS RUN'S OWN CALL CREATED IT (r17, adversary r16 pass A3 on cf62b0fa: "exists afterwards" is not "created by
-            # this run": a second run that created the missing folder between this run's look and its CreateDirectory, which returns the existing folder, made
-            # this run claim the folder, and an open that then failed on that run's handle threw untyped). Each missing level, outermost first, is created by the
-            # Windows call that FAILS when the folder already exists (CreateDirectoryW, reached through the runtime's own binding Interop.Kernel32.CreateDirectory:
-            # [IO.Directory]::CreateDirectory hands back an existing folder as if it had made it, and the session may neither run a command nor rename or delete
-            # a path). A level counts as this run's only when that call succeeded; a level whose call failed while the folder exists was made by another run and
-            # is used as it is. On a runtime without that binding the base's CreateDirectory runs, and a level that exists afterwards counts as this run's (the
-            # r10 rule, which fails toward the untyped throw).
-            $childFolderCreated = $false
-            try {
-                $finalDirectory = [IO.Path]::GetDirectoryName($finalOutFile)
-                $childLevels = [System.Collections.Generic.List[string]]::new()
-                $childProbe = $finalDirectory
-                while (-not [string]::IsNullOrEmpty($childProbe) -and -not [IO.Directory]::Exists($childProbe)) { $childLevels.Insert(0, $childProbe); $childProbe = [IO.Path]::GetDirectoryName($childProbe) }
-                $createDirectoryExclusive = $null
-                if ($childLevels.Count -gt 0) {
-                    try { $createDirectoryExclusive = [object].Assembly.GetType('Interop+Kernel32').GetMethod('CreateDirectory', [Reflection.BindingFlags]'NonPublic, Static') } catch { $createDirectoryExclusive = $null }
-                    if ($null -ne $createDirectoryExclusive -and (@($createDirectoryExclusive.GetParameters()).Count -ne 2 -or $createDirectoryExclusive.ReturnType -ne [bool])) { $createDirectoryExclusive = $null }
-                }
-                foreach ($childLevel in $childLevels) {
-                    if ($null -ne $createDirectoryExclusive) {
-                        $createArguments = [object[]]::new(2)
-                        $createArguments[0] = [string]$childLevel
-                        if ([bool]$createDirectoryExclusive.Invoke($null, $createArguments)) { $childFolderCreated = $true; continue }
-                        $createError = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                        if ([IO.Directory]::Exists($childLevel)) { continue }
-                        throw [ComponentModel.Win32Exception]::new($createError)
-                    }
-                    try { [void][IO.Directory]::CreateDirectory($childLevel) } finally { if ([IO.Directory]::Exists($childLevel)) { $childFolderCreated = $true } }
-                }
-                $childStream = [IO.FileStream]::new($finalOutFile, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::Read)
-            } catch { $childWriteFailed = $childFolderCreated }
-            if ($null -ne $childStream) {
-                try {
-                    $childStream.Write($childJobBytes, 0, $childJobBytes.Length)
-                    $childStream.Dispose()
-                    $childPublished = $true
-                } catch {
-                    $childWriteFailed = $true
-                    try { $childStream.Dispose() } catch { $null = $_ }
-                }
-            }
-            if ($childPublished) {
-                $sessionOutput.Add($childLineOut)
-                $sessionOutput.Add($childObjectOut)
-                $sessionExit = 0
-            } elseif ($childWriteFailed) {
-                $sessionThrow = 'REFERENCE_FRAME_JOB_WRITE_FAILED the job could not be written after its destination was opened or its folder created'
-            } else {
-                $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_JOB_PUBLISH_FAILED')
-            }
-        } else {
-            $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED')
-        }
-    } elseif ($childExit -eq 0) {
-        # a clean exit with no record of THIS generator: the child ran other code (the file changed after this session loaded it), whatever it wrote
-        $sessionOutput.Add('RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHANGED')
-    } else {
-        $childToken = [regex]::Match($childStderr, 'REFERENCE_FRAME_[A-Z0-9_]+').Value
-        if ($childToken.Length -eq 0) { $childToken = 'REFERENCE_FRAME_GENERATOR_FAILED' }
-        $sessionThrow = "$childToken the generator's isolated run failed untyped (exit $childExit)"
-    }
-    if ($null -ne $sessionThrow) { throw $sessionThrow }
-    foreach ($sessionItem in $sessionOutput) { $sessionItem }
-    exit $sessionExit
-}
-# the child: the marker is not passed on to anything it starts. -OutFile is the path it writes (the session's null device, or the requested job for a direct
-# run), and its RESULT line and result object name exactly that path (adversary pass-19 A3 on 5c25bcdb)
-[Environment]::SetEnvironmentVariable($referenceFrameChildMarker, [NullString]::Value)
-# A CHILD THE SESSION STARTED (the second marker is '1') reads its free-text parameters from the one line on its standard input (adversary pass-21 A3 on
-# 004bde6a, pass-22 A1 on 76f90f51; header of the parameter list above), each a parameter of that list the command line did not bind, as its exact UTF-8
-# text; anything else on that line is the typed refusal REFERENCE_FRAME_GENERATOR_CHILD_PARAMETERS. Only such a child prints the internal records (the
-# emitted job's bytes, which carry the owner parts' source paths, and the base64 refusal): a direct child-form run prints its public RESULT line alone
-# (adversary pass-21 A5 on 004bde6a).
-$referenceFrameSessionChild = [string]::Equals([Environment]::GetEnvironmentVariable($referenceFrameChildStdinMarker), '1', [StringComparison]::Ordinal)
-[Environment]::SetEnvironmentVariable($referenceFrameChildStdinMarker, [NullString]::Value)
-if ($referenceFrameSessionChild) {
-    $referenceFrameInputLine = [Console]::In.ReadLine()
-    if ($null -eq $referenceFrameInputLine) { $referenceFrameInputLine = '' }
-    foreach ($referenceFrameInputPair in $referenceFrameInputLine.TrimEnd("`r").Split(',', [StringSplitOptions]::RemoveEmptyEntries)) {
-        $referenceFrameInputColon = $referenceFrameInputPair.IndexOf(':')
-        $referenceFrameInputName = if ($referenceFrameInputColon -gt 0) { $referenceFrameInputPair.Substring(0, $referenceFrameInputColon) } else { '' }
-        $referenceFrameInputValue = $null
-        if ($referenceFrameStdinParameters -ccontains $referenceFrameInputName -and -not $PSBoundParameters.ContainsKey($referenceFrameInputName)) {
-            try { $referenceFrameInputValue = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($referenceFrameInputPair.Substring($referenceFrameInputColon + 1))) } catch { $referenceFrameInputValue = $null }
-        }
-        if ($null -eq $referenceFrameInputValue) {
-            'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GENERATOR_CHILD_PARAMETERS'
-            exit 21
-        }
-        # language and .NET only, like the rest of this block (test_the_part_of_the_generator_that_runs_in_the_callers_session_runs_no_command)
-        $PSBoundParameters[$referenceFrameInputName] = $referenceFrameInputValue
-        $ExecutionContext.SessionState.PSVariable.Set($referenceFrameInputName, $referenceFrameInputValue)
-    }
-}
-# --- ISOLATION (end) ---
+# --- OWN PROCESS (end) ---
 
 $ErrorActionPreference = 'Stop'
 # Every native call here (git, the Python validator and resolver) reads $LASTEXITCODE itself and turns a failure into a typed refusal. A caller's
@@ -702,25 +196,24 @@ $ErrorActionPreference = 'Stop'
 # on cc0944cb). Pinned off for this script's own scope.
 $PSNativeCommandUseErrorActionPreference = $false
 # NO RECORD OF ANY OTHER STREAM (adversary pass-15 A1 on 5a263262): the module imports' verbose records reached a caller that merged its streams. The run's
-# only output is its RESULT line (and the emitted record), so every other stream stays off in the child as well, whatever the session it runs in (ISOLATION).
+# only output is its RESULT line (and the result object of an emitted job), so every other stream stays off.
 $VerbosePreference = 'SilentlyContinue'
 $DebugPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 $ProgressPreference = 'SilentlyContinue'
 # GIT IS AN APPLICATION (adversary pass-15 A1 on 5a263262): every `& git` of this generator, and of the modules it imports, would resolve a `git` function or
-# alias before git.exe. The child has no profile and none of the caller's functions (ISOLATION), so this holds there by construction; it is still checked, typed,
-# before any git runs, and Resolve-ReferenceFramePython looks up only applications for the same reason.
+# alias before git.exe. This process has no profile (OWN PROCESS), so this holds by construction; it is still checked, typed, before any git runs, and
+# Resolve-ReferenceFramePython looks up only applications for the same reason.
 $gitCommandFound = $null
 try { $gitCommandFound = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1 } catch { $gitCommandFound = $null }
 if ($null -eq $gitCommandFound -or $gitCommandFound.CommandType -ne [System.Management.Automation.CommandTypes]::Application) {
     Write-Output 'RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=REFERENCE_FRAME_GIT_NOT_AN_APPLICATION'
     exit 21
 }
-# THE CALLER'S SESSION KEEPS ITS GIT ENVIRONMENT (adversary pass-12 A4 on 5f2bb0c2; pass-13 A1, pass-14 A1, pass-16 A2/A3): the block below sets the git
-# environment of the process it runs in, which every git the run starts inherits. That process is the child (ISOLATION above), never a caller's: r4-r6 recorded
-# the caller's GIT_* variables, scrubbed them under a per-process lock and put them back, and every pass found another way for the caller's process to observe
-# or change them while the lock was held. The child's environment is its own and ends with it, so nothing is recorded, locked or put back.
+# THE GIT ENVIRONMENT BELONGS TO THIS PROCESS (adversary pass-12 A4 on 5f2bb0c2; pass-13 A1, pass-14 A1, pass-16 A2/A3): the block below sets the git
+# environment of the process it runs in, which every git the run starts inherits. That process is the generator's own (OWN PROCESS above refuses any other) and
+# its environment ends with it, so nothing is recorded, locked or put back.
 # --- GIT ENVIRONMENT (begin; a test runs this block as it stands, so it stays self-contained) ---
 # THE AMBIENT GIT ENVIRONMENT NEVER STEERS WHAT IS READ (adversary A4 on dfa94523; A8, the same class). Every git this generator starts -- directly, through
 # AttrCudaArtifacts.psm1 and DualVenueRunner.psm1, and through the Python clip resolver -- inherits this process's environment. Replace objects are turned off
@@ -750,7 +243,7 @@ if ($null -eq $gitCommandFound -or $gitCommandFound.CommandType -ne [System.Mana
 # (set to /dev/null, an empty file to git on every platform, as command-level configuration, which outranks every config file). With no attribute, git's
 # line-ending normalisation is core.autocrlf's alone: an LF checkout (what the committed `text eol=lf` rows produce) hashes to its LF blob, and a checkout git
 # cannot match is refused as dirty (fail closed). Boundary: $GIT_DIR/info/attributes and the repository's own config are the repository itself, read as they are.
-# This sets the environment of the generator's own child process (ISOLATION), never a caller's.
+# This sets the environment of the generator's own process (OWN PROCESS), never a caller's.
 foreach ($gitVariable in @([Environment]::GetEnvironmentVariables().Keys | ForEach-Object { [string]$_ })) {
     # [NullString]::Value, never $null: PowerShell hands $null to a .NET string parameter as '', which SETS the variable empty (an empty GIT_DIR is
     # "not a git repository") instead of removing it
@@ -776,14 +269,10 @@ foreach ($seam in 'ConsentPath', 'VenueTablePath') {
 }
 
 # A refusal is typed, path-free, and happens before anything is generated: nothing below this function has written a file.
-# The line is printed as it is, then once more as base64 of UTF-8 for the session (ISOLATION; adversary pass-19 A6 on 5c25bcdb): a code is printed as the
-# venue table or consent reader gave it, and the session passes on exactly this text whatever characters it holds.
+# The code is printed as the venue table or consent reader gave it, whatever characters it holds.
 function Stop-Refused([string]$Code) {
     if ([string]::IsNullOrWhiteSpace($Code)) { $Code = 'REFERENCE_FRAME_REFUSAL_UNTYPED' }
-    $refusedLine = "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=$Code"
-    Write-Output $refusedLine
-    # the internal record only to the session that started this child (ISOLATION end; adversary pass-21 A5 on 004bde6a, its sibling at this function)
-    if ($referenceFrameSessionChild) { Write-Output ('REFERENCE_FRAME_CHILD_REFUSED=' + [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($refusedLine))) }
+    Write-Output "RESULT=REFERENCE_FRAME_JOB_REFUSED CODE=$Code"
     exit 21
 }
 
@@ -2374,31 +1863,20 @@ $jobIdentitySha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::Hash
 $jobId = "reference-frame-$($SourceCommit.Substring(0,12))-$ClipId-$($jobIdentitySha256.Substring(0,12))"
 [void](Assert-AttrCudaSafeArtifactName -Name $jobId)
 
-# the job's directory is created when missing; the null device the session hands the child (ISOLATION) has none, so nothing is created for it
+# the job's directory is created when missing
 $jobDir = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutFile))
 if (-not [string]::IsNullOrEmpty($jobDir) -and -not (Test-Path -LiteralPath $jobDir)) { [void](New-Item -ItemType Directory -Path $jobDir -Force) }
 # the same tokens, now with the job's identity: the emitted job is the hashed text with exactly its two identity placeholders filled
 $jobTokens['JOB_ID'] = $jobId
 $jobTokens['JOB_IDENTITY_SHA256'] = $jobIdentitySha256
 $text = Expand-AttrCudaTemplate -Template $template -Tokens $jobTokens
-# the exact bytes written (UTF-8, no BOM, as WriteAllText wrote them), and in the record those bytes and their sha256: the session writes exactly them to the
-# caller's -OutFile (ISOLATION; adversary pass-19 A2 on 5c25bcdb, pass-20 A2/A3/A6 on cd967270)
+# the exact bytes written (UTF-8, no BOM, as WriteAllText wrote them); a write that fails throws, untyped, before any EMITTED line
 $jobBytes = [Text.UTF8Encoding]::new($false).GetBytes($text)
 [IO.File]::WriteAllBytes($OutFile, $jobBytes)
-$jobBytesSha256 = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($jobBytes)).ToLowerInvariant()
 
 $reconEmitNote = if ($GpuPlaybackRecon -ceq 'on') { ' GPU_PLAYBACK_RECON=on' } else { '' }
-# the child's one emitted record (ISOLATION): its RESULT line and its result object, as base64 of UTF-8 JSON on ONE line, so the console encoding of the child's
-# redirected stdout cannot change a character of either (the job path is in both); the caller's session emits the line and the object rebuilt from it
-$emittedRecord = [ordered]@{
-    generator = $referenceFrameSelfSha256
-    nonce = $referenceFrameChildNonce
-    jobSha256 = $jobBytesSha256
-    jobBytes = [Convert]::ToBase64String($jobBytes)
-    line = "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
-    object = $null
-}
-$emittedRecord.object = [ordered]@{
+Write-Output "RESULT=REFERENCE_FRAME_JOB_EMITTED SOURCE=$SourceCommit TOOLS=$ToolsCommit CLIP=$ClipId VENUE=$Venue GATE_PROFILE=$GateProfile START_FRAME=$gateStartFrame ADMISSION=$admissionMode BUNDLE_DIGEST=$bundleDigest$reconEmitNote JOB=$OutFile"
+[pscustomobject]@{
     jobFile = $OutFile
     jobId = $jobId
     jobIdentitySha256 = $jobIdentitySha256
@@ -2413,8 +1891,4 @@ $emittedRecord.object = [ordered]@{
     files = @($closure | ForEach-Object { [ordered]@{ name = [string]$_.name; sha256 = [string]$_.sha256 } })
     agentRoot = $AgentRoot
 }
-# the public RESULT line first (adversary pass-17 A1: a direct CLI run recognised as the child keeps the public contract; the caller's session ignores it)
-Write-Output $emittedRecord.line
-# the internal record only to the session that started this child (ISOLATION end; adversary pass-21 A5 on 004bde6a)
-if ($referenceFrameSessionChild) { Write-Output ('REFERENCE_FRAME_CHILD_EMITTED=' +[Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes((ConvertTo-Json -InputObject $emittedRecord -Compress -Depth 5)))) }
 exit 0
