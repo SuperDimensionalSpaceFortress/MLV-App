@@ -660,8 +660,10 @@ function Import-EvidencePacket {
         $summaryDuplicate = try { Find-VenueJsonDuplicateMember -Text $summaryText -All } catch { '<unparsable>' }
         if ($summaryDuplicate) { Add-Failure $importFailures "summary.json repeats the member $summaryDuplicate; a repeated member is never read as evidence." }
         $summary = $null
-        try { $summary = $summaryText | ConvertFrom-Json; Restore-GuiSmokeJsonNumberText -Object $summary -Text $summaryText }
-        catch { $summary = $null; Add-Failure $importFailures ("summary.json could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
+        try { $summary = $summaryText | ConvertFrom-Json }
+        catch { Add-Failure $importFailures ("summary.json could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
+        try { Restore-GuiSmokeJsonNumberText -Object $summary -Text $summaryText }
+        catch { $summary = $null; Add-Failure $importFailures ("summary.json could not be read exactly: " + ($_.Exception.Message -replace '\s+', ' ')) }
 
         if ($manifest.schema -ne "mlvapp-ultramagnus-p3-evidence-packet.v1") {
             Add-Failure $importFailures "Unexpected evidence manifest schema: $($manifest.schema)"
@@ -1272,8 +1274,11 @@ exit `$LASTEXITCODE
             # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A9): a text the object parser refuses (hostLoad beside HostLoad,
             # malformed JSON) is a recorded clip failure, never a throw: the object reads null and the text reader's refusal still reaches the row.
             $result = $null
-            try { $result = ConvertFrom-Json -InputObject $resultText -NoEnumerate; Restore-GuiSmokeJsonNumberText -Object $result -Text $resultText }
-            catch { $result = $null; Add-Failure $clipFailures ("The smoke result JSON could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
+            try { $result = ConvertFrom-Json -InputObject $resultText -NoEnumerate }
+            catch { Add-Failure $clipFailures ("The smoke result JSON could not be parsed: " + ($_.Exception.Message -replace '\s+', ' ')) }
+            # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 (adversary 69828b64 A2): a fraction the parser rounded to a whole number reads as its own text
+            try { Restore-GuiSmokeJsonNumberText -Object $result -Text $resultText }
+            catch { $result = $null; Add-Failure $clipFailures ("The smoke result JSON could not be read exactly: " + ($_.Exception.Message -replace '\s+', ' ')) }
             if ($result -is [System.Collections.IList]) { Add-Failure $clipFailures "The smoke result JSON is not one object."; $result = $null }
             if (-not $result.validation.ok) {
                 Add-Failure $clipFailures ("Wrapper validation failed: " + (($result.validation.failures | ForEach-Object { [string]$_ }) -join "; "))
