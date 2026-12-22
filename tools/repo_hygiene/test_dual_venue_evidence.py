@@ -645,8 +645,8 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
     PRELOAD_RECORD_OPEN = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 >>>"
     PRELOAD_RECORD_CLOSE = "BACHELOR-QUIET-PRELOAD-UNKNOWN-1 <<<"
     PRELOAD_RECORD_REGIONS = 3
-    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the source-frame oracle reads its counters through the gate's exact reader. Two regions in every job (cuda and cpu), both
-    # INSERT-ONLY: the reader's splice, and the oracle's read of its counters before the first cast. Absent from the baseline.
+    # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1: the source-frame oracle reads its counters through the gate's exact reader. Three regions in every job (cuda and cpu), all
+    # INSERT-ONLY: the reader's splice, the oracle's read of its counters before the first cast, and its report of the readable counts. Absent from the baseline.
     COUNTER_EXACT_READ_OPEN = "COUNTER-EXACT-READ-1 >>>"
     COUNTER_EXACT_READ_CLOSE = "COUNTER-EXACT-READ-1 <<<"
     COUNTER_EXACT_READ_REGIONS = 3

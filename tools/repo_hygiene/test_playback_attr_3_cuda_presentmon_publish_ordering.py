@@ -498,17 +498,10 @@ class EmbeddedFunctionCoverageTests(unittest.TestCase):
         # new bracketed splice (r5 moved Get-AttrCudaBuildManifestClaimSha256 into VENUE-STAGE-CLAIM-SHAPE-1) went unmodelled and its helper read as undefined. Every bracketed
         # statement is now taken out of the generator by shape and run VERBATIM, and every other $embeddedFunctions append in the generator must be one this probe models, so a
         # splice of a new shape fails here by count instead of slipping past the probe.
-        splice_re = re.compile(
-            r'^\$embeddedFunctions = \$embeddedFunctions \+ "`r`n# ([A-Z0-9-]+) >>>`r`n" \+ \(Get-AttrCudaEmbeddedFunctionSource -Name @\(\n'
-            r"(?:    '[A-Za-z]+-[A-Za-z0-9]+',?\n)+"
-            r'\)\) \+"`r`n# \1 <<<"$',
-            re.M,
-        )
-        splices = list(splice_re.finditer(text))
-        cls.bracketed_splice_tags = [m.group(1) for m in splices]
-        cls.bracketed_splice_statements = [m.group(0) for m in splices]
-        # The appends this probe models: the OwnerFootage one inside embedding_snippet, the display-identity one (re-issued below from the working tree), and the bracketed ones.
-        cls.append_count = len(re.findall(r"(?m)^\s*\$embeddedFunctions = \$embeddedFunctions \+ ", text))
+        cls.generator_text = text
+        # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 r2: $PSScriptRoot is this probe's own temp folder, so the one splice that names a sibling file is pointed at the real one.
+        cls.bracketed_splice_statements = [
+            m.group(0).replace("$PSScriptRoot", "$bachelorRoot") for m in cls.BRACKETED_SPLICE_RE.finditer(text)]
 
         # The body ONLY -- unlike this file's other classes, which keep the "$template = @'"
         # prefix (harmless there, since they only ever substring-search it) -- because this class
@@ -519,6 +512,42 @@ class EmbeddedFunctionCoverageTests(unittest.TestCase):
         template_end = text.index("\n'@", template_start)
         cls.template = text[template_start:template_end]
 
+    # A bracketed splice takes its functions from AttrCudaArtifacts.psm1 (no -ModulePath) or, GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 r2, from the length gate, spelled exactly like
+    # this: the exact counter reader is defined there once, and Get-AttrCudaEmbeddedFunctionSource without -ModulePath reads no other file. Any other file is a new shape.
+    BRACKETED_SPLICE_RE = re.compile(
+        r'^\$embeddedFunctions = \$embeddedFunctions \+ "`r`n# ([A-Z0-9-]+) >>>`r`n" \+ \(Get-AttrCudaEmbeddedFunctionSource'
+        r"(?: -ModulePath \(Join-Path \$PSScriptRoot '\.\.\\gui-smoke-length-gate\.ps1'\))? -Name @\(\n"
+        r"(?:    '[A-Za-z]+-[A-Za-z0-9]+',?\n)+"
+        r'\)\) \+"`r`n# \1 <<<"$',
+        re.M,
+    )
+
+    def assert_every_append_is_modelled(self, generator_text: str) -> None:
+        tags = [m.group(1) for m in self.BRACKETED_SPLICE_RE.finditer(generator_text)]
+        # The appends this probe models: the OwnerFootage one inside embedding_snippet, the display-identity one (re-issued from the working tree), and the bracketed ones.
+        self.assertEqual(
+            len(re.findall(r"(?m)^\s*\$embeddedFunctions = \$embeddedFunctions \+ ", generator_text)), 2 + len(tags),
+            "an $embeddedFunctions append in the generator is neither the OwnerFootage nor the display-identity one nor a bracketed splice of the modelled shape",
+        )
+        for tag in ("UM-PRESENTMON-ORPHAN-SWEEP-1", "VENUE-SESSION-LOCKED-REFUSAL-1", "HFR-CONFORM-AWARE-RECEIPT-ORACLES-1",
+                    "PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1", "VENUE-STAGE-CLAIM-SHAPE-1", "COUNTER-EXACT-READ-1"):
+            self.assertIn(tag, tags, f"the {tag} splice is not a bracketed statement of the modelled shape")
+
+    def test_a_splice_outside_the_modelled_shape_still_fails(self) -> None:
+        # GUI-SMOKE-COUNTER-EXACT-READ-SIBLINGS-1 r2: the shape gained one exact -ModulePath; each mutated copy of the generator below must still be refused by the append count.
+        self.assert_every_append_is_modelled(self.generator_text)
+        gate = "(Join-Path $PSScriptRoot '..\\gui-smoke-length-gate.ps1')"
+        for name, old, new in (
+            ("another file", f"-ModulePath {gate} -Name @(", "-ModulePath (Join-Path $PSScriptRoot '..\\gui-smoke-display-identity.ps1') -Name @("),
+            ("a path held in a variable", f"-ModulePath {gate} -Name @(", "-ModulePath $gatePath -Name @("),
+            ("no opening bracket", '"`r`n# COUNTER-EXACT-READ-1 >>>`r`n"', '"`r`n`r`n"'),
+            ("another card's closing bracket", '+"`r`n# COUNTER-EXACT-READ-1 <<<"', '+"`r`n# COUNTER-EXACT-READ-2 <<<"'),
+        ):
+            with self.subTest(mutation=name):
+                self.assertEqual(self.generator_text.count(old), 1, "the mutation must hit exactly one splice")
+                with self.assertRaisesRegex(AssertionError, "nor a bracketed splice of the modelled shape"):
+                    self.assert_every_append_is_modelled(self.generator_text.replace(old, new))
+
     def test_every_called_attrcuda_command_is_defined_in_the_real_embedded_text(self) -> None:
         # Both halves use PowerShell's own AST parser, exactly like
         # test_every_module_helper_call_names_all_mandatory_parameters in
@@ -528,13 +557,7 @@ class EmbeddedFunctionCoverageTests(unittest.TestCase):
         # FunctionDefinitionAst.Name for what the real embedding actually defines. __TOKEN__
         # placeholders are substituted with a dummy variable reference first, the same way that
         # sibling test parses the generator's own placeholder-bearing source.
-        for tag in ("UM-PRESENTMON-ORPHAN-SWEEP-1", "VENUE-SESSION-LOCKED-REFUSAL-1", "HFR-CONFORM-AWARE-RECEIPT-ORACLES-1",
-                    "PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1", "VENUE-STAGE-CLAIM-SHAPE-1"):
-            self.assertIn(tag, self.bracketed_splice_tags, f"the {tag} splice is not a bracketed statement of the modelled shape")
-        self.assertEqual(
-            self.append_count, 2 + len(self.bracketed_splice_statements),
-            "an $embeddedFunctions append in the generator is neither the OwnerFootage nor the display-identity one nor a bracketed splice of the modelled shape",
-        )
+        self.assert_every_append_is_modelled(self.generator_text)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             template_path = tmp_path / "template.txt"
