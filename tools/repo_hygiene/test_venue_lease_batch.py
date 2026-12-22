@@ -4716,8 +4716,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     def test_r6_adv_a3_a_result_line_that_cannot_be_appended_to_the_log_is_still_said_on_stderr(self) -> None:
         # adversary r6 A3: the final LEASE_BATCH_RESULT append failed inside an empty catch, so no BATCH_LOG_FAILED diagnostic was ever emitted for it. The run still ends
         # 0 with the result on stdout; the failure is injected into a copy of the runner (the real cause is a batch.log another process holds at that instant).
-        anchor = "try { Add-Content -LiteralPath $batchLog -Value $resultLine }"
-        runner = self._patched_runner(anchor, "try { throw 'simulated result-line append failure'; Add-Content -LiteralPath $batchLog -Value $resultLine }")
+        anchor = "try { Add-Content -LiteralPath $batchLog -Value $resultLine -ErrorAction Stop }"
+        runner = self._patched_runner(anchor, "try { throw 'simulated result-line append failure'; Add-Content -LiteralPath $batchLog -Value $resultLine -ErrorAction Stop }")
         args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "Interleave")
         args[args.index("-File") + 1] = str(runner)
         r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
@@ -4755,8 +4755,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     def test_r7_sol_a_final_result_append_that_fails_is_counted_in_the_logwritefailures_the_result_line_reports(self) -> None:
         # sol r6b blocker: logWriteFailures was serialized into the result line BEFORE the final append was attempted, so an IOException on that append left the live
         # counter at 1 and the stdout summary at 0 (exit 0, ran 4). The count the summary reports includes the append that just failed.
-        anchor = "try { Add-Content -LiteralPath $batchLog -Value $resultLine }"
-        runner = self._patched_runner(anchor, "try { throw [IO.IOException]::new('locked'); Add-Content -LiteralPath $batchLog -Value $resultLine }")
+        anchor = "try { Add-Content -LiteralPath $batchLog -Value $resultLine -ErrorAction Stop }"
+        runner = self._patched_runner(anchor, "try { throw [IO.IOException]::new('locked'); Add-Content -LiteralPath $batchLog -Value $resultLine -ErrorAction Stop }")
         args, e = self.plan_cmd(self.ab_block_plan(), "-PlanOrder", "Interleave")
         args[args.index("-File") + 1] = str(runner)
         r = subprocess.run(args, capture_output=True, text=True, timeout=120, env=e)
@@ -5782,7 +5782,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         "probe work folder (a name inside it)": ("    $qArgs = @('-NoProfile', '-NonInteractive', '-File', $QuietScript,",
                                                  "$null = New-Item -ItemType Directory -Force -Path (Join-Path $RunDir 'quiet'); New-Item -ItemType HardLink -Path (Join-Path $RunDir 'quiet\\venue-quiet-probe-r7.job.ps1') -Value '{b}' | Out-Null"),
         # adversary r7 pass 2 A1: the open's own job folder holds a hard link to the spec when the open is submitted
-        "open job folder": ("            $op = Submit-AgentJob $b.openJobId ",
+        "open job folder": ("            try { $op = Submit-AgentJob $b.openJobId ",
                             "New-Item -ItemType HardLink -Path (Join-Path $RunDir 'batch-jobs\\keep.json') -Value '{b}' | Out-Null"),
     }
 
@@ -5810,7 +5810,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
 
     # r8 (Dot residual B2 on 9bbfaf75): a write refused before the open, by whichever writer, means no open is sent. The open's dispatch asks one predicate (Get-OpenDispatchRefusal) right
     # before um-run is called, so a refusal found AFTER the pre-open check (a log line on the way to the open, the open's own job folder) ends the batch the same way.
-    _R8_OPEN_ANCHOR = "            $op = Submit-AgentJob $b.openJobId "
+    _R8_OPEN_ANCHOR = "            try { $op = Submit-AgentJob $b.openJobId "
 
     def _r8_run(self, anchor: str, make: str, *extra: str, legs: int = 1) -> tuple[subprocess.CompletedProcess, Path, Path]:
         """One plan run with `make` (PowerShell; {b} = the last spec) run once just before `anchor`; (the run, the last spec, its snapshot taken right after `make`)."""
