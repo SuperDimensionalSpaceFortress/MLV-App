@@ -177,7 +177,8 @@ function ParseFeedback([string]$Text, $FallbackWhen = $null) {
 #   = the text rules alone, for a section of a document (a section is never parsed on its own: its headings may use links defined elsewhere). A refused document has no known headings:
 #   the scanner reports it UNKNOWN, and this function alone answers $true (no ask cannot be shown).
 #   History: r1 tracked fences line by line (adversary 6cc2fac5:A1-A4); r1b matched raw heading lines and turned lone CRs into spaces (adversary 3db707c6:A1-A4); r1c looked for the raw
-#   word Grok before parsing and parsed each section on its own (adversary 414aa1cd:A1-A2); r2 accepted literal prefixes and read a refused document line by line (adversary 0799ec51:A1-A5).
+#   word Grok before parsing and parsed each section on its own (adversary 414aa1cd:A1-A2); r2 accepted literal prefixes and read a refused document line by line (adversary 0799ec51:A1-A5);
+#   r2c never parsed a document with no '#' (adversary b83666c0:A3).
 function HasAskText([string]$Text, [switch]$ExplicitOnly, [switch]$HeadingsOnly, $Headings = $null) {
     if (-not $HeadingsOnly) {
         foreach ($line in ($Text -split "\r?\n")) {
@@ -188,36 +189,35 @@ function HasAskText([string]$Text, [switch]$ExplicitOnly, [switch]$HeadingsOnly,
     }
     if ($null -eq $Headings) {
         $Headings = [Collections.Generic.List[object]]::new()
-        if ($Text.Contains('#')) {   # no ATX heading without a raw '#'; the heading's WORDS may be spelled with entities or emphasis, so they are never tested raw
-            try {
-                foreach ($b in [Markdig.Markdown]::Parse(($Text -replace '\r\n|\r', "`n"))) {
-                    if ($b -isnot [Markdig.Syntax.HeadingBlock] -or $b.IsSetext) { continue }
-                    $sb = [Text.StringBuilder]::new()
-                    if ($null -ne $b.Inline) {
-                        $todo = [Collections.Generic.Stack[object]]::new(); $todo.Push($b.Inline)
-                        while ($todo.Count -gt 0) {   # document order, each container before its children; an image shows no text (its children are the alt text)
-                            $x = $todo.Pop()
-                            if ($x -is [Markdig.Syntax.Inlines.LiteralInline]) { [void]$sb.Append($x.Content.ToString()) }
-                            elseif ($x -is [Markdig.Syntax.Inlines.CodeInline]) { [void]$sb.Append([string]$x.Content) }
-                            elseif ($x -is [Markdig.Syntax.Inlines.HtmlEntityInline]) { [void]$sb.Append($x.Transcoded.ToString()) }
-                            elseif ($x -is [Markdig.Syntax.Inlines.AutolinkInline]) { [void]$sb.Append([string]$x.Url) }
-                            elseif ($x -is [Markdig.Syntax.Inlines.LineBreakInline]) { [void]$sb.Append(' ') }
-                            elseif ($x -is [Markdig.Syntax.Inlines.HtmlInline]) { if ([string]$x.Tag -match '^<br(?=[\s/>])') { [void]$sb.Append(' ') } }
-                            elseif ($x -is [Markdig.Syntax.Inlines.DelimiterInline]) { [void]$sb.Append($x.ToLiteral()) }   # a '[' that opens no link renders as '['
-                            if ($x -is [Markdig.Syntax.Inlines.ContainerInline] -and -not ($x -is [Markdig.Syntax.Inlines.LinkInline] -and $x.IsImage)) {
-                                for ($kid = $x.LastChild; $null -ne $kid; $kid = $kid.PreviousSibling) { $todo.Push($kid) }
-                            }
+        # every document goes through the parser, one with no '#' too: only the parser can say that it refuses it (adversary b83666c0:A3)
+        try {
+            foreach ($b in [Markdig.Markdown]::Parse(($Text -replace '\r\n|\r', "`n"))) {
+                if ($b -isnot [Markdig.Syntax.HeadingBlock] -or $b.IsSetext) { continue }
+                $sb = [Text.StringBuilder]::new()
+                if ($null -ne $b.Inline) {
+                    $todo = [Collections.Generic.Stack[object]]::new(); $todo.Push($b.Inline)
+                    while ($todo.Count -gt 0) {   # document order, each container before its children; an image shows no text (its children are the alt text)
+                        $x = $todo.Pop()
+                        if ($x -is [Markdig.Syntax.Inlines.LiteralInline]) { [void]$sb.Append($x.Content.ToString()) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.CodeInline]) { [void]$sb.Append([string]$x.Content) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.HtmlEntityInline]) { [void]$sb.Append($x.Transcoded.ToString()) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.AutolinkInline]) { [void]$sb.Append([string]$x.Url) }
+                        elseif ($x -is [Markdig.Syntax.Inlines.LineBreakInline]) { [void]$sb.Append(' ') }
+                        elseif ($x -is [Markdig.Syntax.Inlines.HtmlInline]) { if ([string]$x.Tag -match '^<br(?=[\s/>])') { [void]$sb.Append(' ') } }
+                        elseif ($x -is [Markdig.Syntax.Inlines.DelimiterInline]) { [void]$sb.Append($x.ToLiteral()) }   # a '[' that opens no link renders as '['
+                        if ($x -is [Markdig.Syntax.Inlines.ContainerInline] -and -not ($x -is [Markdig.Syntax.Inlines.LinkInline] -and $x.IsImage)) {
+                            for ($kid = $x.LastChild; $null -ne $kid; $kid = $kid.PreviousSibling) { $todo.Push($kid) }
                         }
                     }
-                    # .NET regexes see a character beyond U+FFFF as two non-word halves: a letter, mark or digit there is written 'xx', so it stays part of its word (an emoji stays as it is)
-                    # Characters that show nothing (soft hyphen, zero-width space) are dropped first.
-                    $t = [regex]::Replace(($sb.ToString() -replace '\p{Cf}', '').Trim(), '[\uD800-\uDBFF][\uDC00-\uDFFF]', { param($pair) if ([int][Globalization.CharUnicodeInfo]::GetUnicodeCategory([char]::ConvertToUtf32($pair.Value, 0)) -le 8) { 'xx' } else { $pair.Value } })
-                    # whole words: not followed by a word character, a mark or a hyphen (ASCII, U+2010, U+2011, small and full-width forms)
-                    $grok = ($b.Level -in 2, 3 -and $t -match '^Grok\s+CoS\s+asks?(?![\w\p{M}\-\u2010\u2011\uFE63\uFF0D])')
-                    $Headings.Add([pscustomobject]@{ line = [int]$b.Line; level = [int]$b.Level; text = $t; grok = $grok })
                 }
-            } catch { if ($HeadingsOnly) { return $null } else { return $true } }
-        }
+                # .NET regexes see a character beyond U+FFFF as two non-word halves: a letter, mark or digit there is written 'xx', so it stays part of its word (an emoji stays as it is)
+                # Characters that show nothing (soft hyphen, zero-width space) are dropped first.
+                $t = [regex]::Replace(($sb.ToString() -replace '\p{Cf}', '').Trim(), '[\uD800-\uDBFF][\uDC00-\uDFFF]', { param($pair) if ([int][Globalization.CharUnicodeInfo]::GetUnicodeCategory([char]::ConvertToUtf32($pair.Value, 0)) -le 8) { 'xx' } else { $pair.Value } })
+                # whole words: not followed by a word character, a mark or a hyphen (ASCII, U+2010, U+2011, small and full-width forms)
+                $grok = ($b.Level -in 2, 3 -and $t -match '^Grok\s+CoS\s+asks?(?![\w\p{M}\-\u2010\u2011\uFE63\uFF0D])')
+                $Headings.Add([pscustomobject]@{ line = [int]$b.Line; level = [int]$b.Level; text = $t; grok = $grok })
+            }
+        } catch { if ($HeadingsOnly) { return $null } else { return $true } }
     }
     if ($HeadingsOnly) { return , $Headings }
     foreach ($hd in $Headings) { if ($hd.grok) { return $true } }
@@ -227,6 +227,7 @@ function HasAskText([string]$Text, [switch]$ExplicitOnly, [switch]$HeadingsOnly,
 # An owner comment / review body: $true = an ask, $false = none, $null = no text rule applies and the parser refuses the body, so its headings are unknown.
 function Test-OwnerAsk([string]$Body, [bool]$ExplicitOnly) {
     if (HasAskText $Body -ExplicitOnly:$ExplicitOnly -Headings @()) { return $true }
+    if (-not $Body.Contains('#')) { return $false }   # no ATX heading without a raw '#', so a refusal would hide none (its WORDS may be spelled with entities: never tested raw)
     $hd = HasAskText $Body -HeadingsOnly
     if ($null -eq $hd) { return $null }
     return (@($hd | Where-Object { $_.grok }).Count -gt 0)
@@ -281,7 +282,7 @@ function Get-StampedAskTimes([string]$Text, [bool]$ExplicitOnly, $Headings = $nu
     for ($h = 0; $h -lt $heads.Count; $h++) {
         $i = $heads[$h].line
         $when = $null   # the heading's first USABLE stamp: one that is no date, or has no +24 h, never hides the next one (adversary 465a382d:A3)
-        foreach ($sm in [regex]::Matches([string]$heads[$h].text, '\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z\b')) {
+        foreach ($sm in [regex]::Matches([string]$heads[$h].text, '(?<![\w\p{M}])(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z(?![\w\p{M}])')) {   # not \b: it does not see a spacing or enclosing mark (adversary b83666c0:A2)
             $when = ToUtc ($sm.Groups[1].Value + 'Z')
             if ($null -ne $when) { try { $null = $when.AddHours(24); break } catch { $when = $null } }
         }
@@ -589,10 +590,10 @@ foreach ($e in ($files | Sort-Object { $_.pr })) {
     $ownComments = @($comments | Where-Object { $null -ne $_.created -and ([string]$_.author).Trim() -ieq $OwnerLogin } | Sort-Object { $_.created })
     $refused = [Collections.Generic.List[object]]::new()   # times of the owner comments / reviews the parser refuses: each may hold a heading ask
     foreach ($c in $ownComments) {
-        # a comment that itself starts with ACK: / DISTINGUISH: is an answer, never an ask, even when it quotes 'ACK required'
+        # a comment that itself starts with ACK: / DISTINGUISH: (case-sensitive, as in the answer rule below) is an answer, never an ask, even when it quotes 'ACK required'
         # SG-13: with no ask in the bus file ($askCand false) the green header time is no floor, so the first owner ask found counts at its own time.
         $cFloorOff = (-not $askCand -and $askSrc -notin @('comment', 'review'))
-        if (($cFloorOff -or $c.updated -gt $askUtc) -and $c.body -notmatch '^\s*(ACK|DISTINGUISH):') {
+        if (($cFloorOff -or $c.updated -gt $askUtc) -and $c.body -cnotmatch '^\s*(ACK|DISTINGUISH):') {
             $isAsk = Test-OwnerAsk $c.body $explicitOnly
             if ($null -eq $isAsk) { $refused.Add($c.updated) } elseif ($isAsk) { $askUtc = $c.updated; $askSrc = 'comment' }   # SG-10: dated by the newest edit (was created)
         }
@@ -617,7 +618,7 @@ foreach ($e in ($files | Sort-Object { $_.pr })) {
     # A refused comment / review newer than the newest known ask (or any, when no ask is known) may be the ask: UNKNOWN. An older one cannot change the row. Decided here, against the final
     # ask time, so the order the rows arrive in never matters (adversary 465a382d:A4). An owner ACK: / DISTINGUISH: strictly newer than the refused one answers it, ask or not.
     $noAskKnown = (-not $askCand -and $askSrc -notin @('comment', 'review'))
-    $lastReply = @($ownComments | Where-Object { $_.body -match '^\s*(ACK|DISTINGUISH):' } | ForEach-Object { $_.created })[-1]   # $ownComments is sorted by created
+    $lastReply = @($ownComments | Where-Object { $_.body -cmatch '^\s*(ACK|DISTINGUISH):' } | ForEach-Object { $_.created })[-1]   # $ownComments is sorted by created
     if (@($refused | Where-Object { ($noAskKnown -or $_ -gt $askUtc) -and -not ($null -ne $lastReply -and $lastReply -gt $_) }).Count -gt 0) { $out.Add("UNKNOWN pr=$n reason=markdown-unparsable$hp"); $counts.unknown++; continue }
     # green header, no ask text: the row stays NOASK unless an owner comment turned out to be the ask
     if (-not $askCand -and $askSrc -notin @('comment', 'review')) { $out.Add("NOASK pr=$n verdict=$verdict$stateField"); continue }   # SG-11: a review ask counts too; SG-16: state= kept on a CLOSED / MERGED PR

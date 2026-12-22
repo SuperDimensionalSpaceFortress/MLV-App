@@ -50,12 +50,16 @@ The scanner is a detector: a Grok header ask is one more UNANSWERED / ANSWERED r
 | 9142 | comment | adversary 465a382d:A2: a letter beyond U+FFFF makes a longer word | NOASK |
 | 9143 | bus | adversary 465a382d:A2: the same letter after the time: no UTC stamp | ANSWERED ask_src=header |
 | 9144 | bus | adversary 465a382d:A3: an unusable first stamp does not hide the second | UNANSWERED ask_src=section |
+| 9145 | bus | adversary b83666c0:A2: a spacing mark (U+093E) after the time: no UTC stamp | ANSWERED ask_src=header |
+| 9146 | bus | adversary b83666c0:A2: an enclosing mark (U+20DD) after the time: no UTC stamp | ANSWERED ask_src=header |
+| 9147 | comment | adversary b83666c0:A1: a lowercase `ack:` first line is no reply, so the heading below it is an ask | UNANSWERED ask_src=comment |
 
 Headings are read by one CommonMark parse per document (Markdig, shipped with PowerShell 7), inside `HasAskText` (which
 `Post-CosReply.ps1` loads alone): only a top-level ATX `##` / `###` heading whose rendered text is "Grok CoS ask(s)"
 counts, and the same headings (`HasAskText -HeadingsOnly`) delimit and date the stamped sections. The whole file is
 parsed, never a section on its own: a link reference used in a heading may be defined anywhere in the file. A document the parser refuses (nested deeper than 128) has no known
 headings, so its PR reads `UNKNOWN reason=markdown-unparsable` (test k38; not in this folder, where every row is readable).
+A refused bus file reads so even when it holds no `#`; a refused owner comment or review with no `#` holds no heading and reads as no ask.
 
 Known limit (not pinned here): this scanner closes asks by time, not by item id, so a reply posted AFTER two asks
 that cites only the first reads as ANSWERED for both. R17.1 wants the second to stay OPEN; that needs per-id closing.

@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 
@@ -589,6 +590,66 @@ class TestGrokAskHeader(ScanCase):
     def test_k48_an_unusable_first_stamp_does_not_hide_the_second(self):
         self.assert_one(9144, r'^UNANSWERED pr=9144 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
 
+    # r3: adversary A1, A2 on b83666c0 (adversary-b83666c0.json); A1 is also in k49, A3 is in k38; k53 and k54 are their property rows
+    def test_k50_a_spacing_mark_after_the_time_is_no_stamp(self):
+        self.assert_one(9145, r'^ANSWERED pr=9145 by=914501 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k51_an_enclosing_mark_after_the_time_is_no_stamp(self):
+        self.assert_one(9146, r'^ANSWERED pr=9146 by=914601 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k52_a_lowercase_ack_first_line_hides_no_heading_ask(self):
+        self.assert_one(9147, r'^UNANSWERED pr=9147 .* ask_utc=2026-12-18T16:00:00Z .* ask_src=comment$')
+
+    def test_k53_only_the_exact_reply_prefix_is_a_reply(self):
+        # property row: every spelling is a reply exactly when Python's case-sensitive startswith says so, for both questions the scanner asks of it
+        words = [''.join(c.upper() if mask >> i & 1 else c for i, c in enumerate('ack')) for mask in range(8)]
+        words += ['AC\u212A', 'DISTINGUISH', 'distinguish', 'Distinguish', 'DISTINGUISh', 'D\u0130STINGUISH', 'ACKS', 'NACK']
+        prefixes = [lead + w + ':' for w in words for lead in ('', ' \n\t')] + ['ACK :', '**ACK:**']
+        d = self.tmp / 'prefix'
+        d.mkdir()
+        want = {}
+        for k, p in enumerate(prefixes):
+            is_reply = p.lstrip().startswith(('ACK:', 'DISTINGUISH:'))
+            refused = ('2026-12-18T16:00:00Z', '>' * 400 + ' x\n\n## Grok CoS ask\n')
+            for pr, rows, pattern in (
+                    (100 + k, [refused, ('2026-12-18T19:00:00Z', p + ' noted\n')], r'^NOASK ' if is_reply else r'^UNKNOWN .* reason=markdown-unparsable'),
+                    (200 + k, [('2026-12-18T17:00:00Z', p + ' see below\n\n## Grok CoS ask\n')], r'^NOASK ' if is_reply else r'^UNANSWERED .* ask_src=comment$')):
+                (d / f'pr-{pr}.md').write_text(GREEN_FIXTURE.format(pr=pr), encoding='utf-8', newline='\n')
+                (d / f'{pr}.comments.json').write_text(json.dumps(
+                    [{'id': i, 'user': {'login': 'layibabalola'}, 'created_at': at, 'updated_at': at, 'body': b} for i, (at, b) in enumerate(rows, 1)]), encoding='utf-8')
+                (d / f'{pr}.state.txt').write_text('OPEN', encoding='utf-8')
+                want[pr] = (p, pattern)
+        _, out, err = self.scan(*self.explicit_args(d))
+        got = {int(m.group(1)): m.group(0) for m in re.finditer(r'(?m)^[A-Z]+ pr=(\d+)\b.*$', out)}
+        self.assertEqual(sorted(got), sorted(want), out[-3000:] + err)
+        for pr, (p, pattern) in want.items():
+            with self.subTest(pr=pr, prefix=ascii(p)):
+                self.assertRegex(got[pr], pattern)
+
+    def test_k54_a_stamp_stands_alone_among_every_kind_of_character(self):
+        # property row: a letter, mark, decimal digit or connector touching either end makes a longer token; anything else leaves the stamp alone.
+        # The oracle is Python's unicodedata category; the sample holds long-assigned characters of every kind that markdown gives no meaning.
+        sample = ('A\u00e9\u01c5\u02b0\u05d0\u0915'      # Lu Ll Lt Lm Lo
+                  '\u0301\u093e\u0903\u20dd\u0488'         # Mn Mc Me
+                  '5\u0663\u2160\u00b2\u00bd'                # Nd Nl No
+                  '\u203f\u2040-\u2014(\u00ab)\u00bb,;/'    # Pc Pd Ps Pi Pe Pf Po
+                  '+\u20ac\u00a9\u00a0\u200b\u00ad'          # Sm Sc So Zs Cf
+                  '\U00010400\U0001D165\U0001D7CE\U0001F6A8')   # Lu Mc Nd So beyond U+FFFF
+        docs, want = [], []
+        for c in sample:
+            cat = unicodedata.category(c)
+            alone = not (cat[0] in 'LM' or cat in ('Nd', 'Pc'))
+            for raw in (c, f'&#x{ord(c):x};'):
+                for text in (f'## Review (2026-12-19T10:00Z{raw} x)\n\nACK required.\n', f'## Review (x \u0915{raw}2026-12-19T10:00Z)\n\nACK required.\n'):
+                    # an invisible character (Cf) is dropped, so before the stamp it leaves the letter touching it
+                    ok = alone and not (cat == 'Cf' and '\u0915' in text)
+                    docs.append((text, True))
+                    want.append((True, ['2026-12-19T10:00:00Z'] if ok else []))
+        self.assertGreaterEqual(len({unicodedata.category(c) for c in sample}), 23)
+        for (text, _), g, w in zip(docs, self.read_documents(docs), want):
+            with self.subTest(ascii(text)):
+                self.assertEqual(g, w)
+
     def test_k49_a_refused_document_counts_by_its_time_never_by_its_order(self):
         # a refused owner comment / review matters only when it is newer than the newest known ask; every arrival order gives the same row
         def row(cid, hour, body, created=None):
@@ -609,7 +670,10 @@ class TestGrokAskHeader(ScanCase):
         # an owner reply newer than the refused document answers it, whether or not it was an ask; an older reply does not
         ack17, ack19 = row(5, 17, 'ACK: fixed\n'), row(6, 19, 'ACK: fixed\n')
         answered = r'^ANSWERED pr=\d+ by=6 2026-12-18T19:00:00Z .* ask_src=comment$'
-        for pr, rows, pattern in ((301, [old, ack19], r'^NOASK pr=301 '), (302, [mid, new, ack19], answered), (303, [new, ack17], unknown)):
+        # adversary b83666c0:A1: the reply prefix is case-sensitive, so `ack:` clears no refused document
+        ask16, low19 = row(7, 16, ask), row(8, 19, 'ack: noted\n')
+        for pr, rows, pattern in ((301, [old, ack19], r'^NOASK pr=301 '), (302, [mid, new, ack19], answered), (303, [new, ack17], unknown),
+                                  (304, [ask16, ack17, new, low19], unknown), (305, [new, low19], unknown)):
             (d / f'pr-{pr}.md').write_text(GREEN_FIXTURE.format(pr=pr), encoding='utf-8', newline='\n')
             (d / f'{pr}.comments.json').write_text(json.dumps(rows), encoding='utf-8')
             (d / f'{pr}.state.txt').write_text('OPEN', encoding='utf-8')
@@ -665,11 +729,16 @@ class TestGrokAskHeader(ScanCase):
             rows = [] if comment is None else [{'id': pr, 'user': {'login': 'layibabalola'}, 'created_at': utc, 'updated_at': utc, 'body': comment}]
             (d / f'{pr}.comments.json').write_text(json.dumps(rows), encoding='utf-8')
             (d / f'{pr}.state.txt').write_text('OPEN', encoding='utf-8')
+        # adversary b83666c0:A3: a refused bus file is UNKNOWN even when it holds no '#' at all
+        (d / 'pr-86.md').write_text(GREEN_FIXTURE.format(pr=86).split('\n## Notes')[0] + '\n' + '>' * 400 + ' x\n', encoding='utf-8', newline='\n')
+        (d / '86.comments.json').write_text('[]', encoding='utf-8')
+        (d / '86.state.txt').write_text('OPEN', encoding='utf-8')
         code, out, err = self.scan(*self.explicit_args(d))
         got = [ln for ln in out.splitlines() if re.match(r'^[A-Z]+ pr=', ln)]
-        self.assertEqual(len(got), 5, out + err)
+        self.assertEqual(len(got), 6, out + err)
         for ln, want in zip(got, (r'^UNKNOWN pr=81 reason=markdown-unparsable header_pr=81$', r'^UNKNOWN pr=82 reason=markdown-unparsable header_pr=82$',
-                                  r'^UNKNOWN pr=83 reason=markdown-unparsable header_pr=83$', r'^UNANSWERED pr=84 .* ask_src=comment$', r'^NOASK pr=85 ')):
+                                  r'^UNKNOWN pr=83 reason=markdown-unparsable header_pr=83$', r'^UNANSWERED pr=84 .* ask_src=comment$', r'^NOASK pr=85 ',
+                                  r'^UNKNOWN pr=86 reason=markdown-unparsable header_pr=86$')):
             with self.subTest(want):
                 self.assertRegex(ln, want)
         self.assertEqual(code, 20, out + err)
