@@ -4580,6 +4580,13 @@ UNRESOLVED_EXECUTED_SITES = {
          "VENUE-PROBE-HEAT-GPU-TELEMETRY-1: Invoke-TelBounded runs one telemetry read on its worker runspace; its four callers pass "
          "$TelTailScript (twice), $TelGpuStateScript or $TelSmiScript, each a { } literal's .ToString() (:530-563) that the AST scans as code"),
     ],
+    "tools/profiling/um-run.ps1": [
+        ("[void]$retentionPs.AddScript({ param($ModulePath, $Share, $Keep, $Incoming, $Job, $Text, $Cancel) Import-Module $ModulePath",
+         "ULTRA-MAGNUS-G-SOURCE-ZIP-RETENTION-1: the side-file retention pass runs on a worker runspace of this process, which um-run gives up on after 40 s. The script "
+         "is the .ToString() of the { } literal written in the call itself (a scriptblock cannot cross runspaces), which the AST scans as code: it imports "
+         "UmRunSideFileRetention.psm1 beside this file (a literal Join-Path under $PSScriptRoot, scanned in its own file) and calls Invoke-UmRunSideFileRetention with "
+         "values passed as arguments, never as script text. The pass lists, reads, renames and deletes files in an agent's inbox\\ and launches nothing"),
+    ],
     "tools/profiling/ultramagnus/playback-attr-3-cuda-dll-job.ps1": [
         ("-Command $reconCommand",
          "$reconCommand is `& <recon script> -Dir <backend> -CudaArchitectures <list>` (:347): a synchronous venue-side build step"),
