@@ -2086,12 +2086,20 @@ TEST(CorruptFramePlayback, R4_ZB3_ADrawPastTwoCleanDrawsFailsTheRow)
             *ms = clean;
             return cleanOk;
         }
-        void startWalk() { next = 0; }
+        double resolve = 0.0;   // the first resolve of the requested frame
+        int walks = 0, checks = 0;
+        void startWalk( double *ms )
+        {
+            next = 0;
+            ++walks;
+            *ms = resolve;
+        }
         bool draw( double *ms )
         {
             *ms = draws[next++];
             return next < draws.size();
         }
+        void checkWalk( int ) { ++checks; }
     };
     int points = 0;
     int mismatches = 0;
@@ -2139,7 +2147,61 @@ TEST(CorruptFramePlayback, R4_ZB3_ADrawPastTwoCleanDrawsFailsTheRow)
     once.draws[3] = std::numeric_limits<double>::quiet_NaN();
     ASSERT_TRUE( r4policy::runDrawTrial( once, &reference, &s ) == Outcome::TimingNotFinite );
     once.cleanOk = false;
+    once.walks = once.checks = 0;
     ASSERT_TRUE( r4policy::runDrawTrial( once, &reference, &s ) == Outcome::CleanRenderFailed );
+    // Adversary r6 A3 on fe4c4780: a failed clean draw runs no walk, so the walk's counts are not checked and the row
+    // can measure again (the live row asserted them after every trial and failed on the walk it never ran).
+    ASSERT_EQ( 0, once.walks );
+    ASSERT_EQ( 0, once.checks );
+
+    // Adversary r6 A1 on fe4c4780: the time to the first frame includes deciding what to draw. The first resolve is part
+    // of the first step, swept across the cap with the render behind it.
+    for( double resolve : { 0.0, 1.0, 141.6, 141.8, 2000.0 } )
+    {
+        FakeDrawOps slow;
+        slow.clean = 100.0;
+        slow.draws.assign( 15, 100.0 );
+        slow.resolve = resolve;
+        r4policy::Reference r;
+        const Outcome got = r4policy::runDrawTrial( slow, &r, &s );
+        ASSERT_TRUE( got == ( 100.0 + resolve <= 241.7 ? Outcome::Held : Outcome::OutOfBounds ) );
+        ASSERT_TRUE( std::abs( s.totalMs - ( 1500.0 + resolve ) ) < 1e-6 );
+        ASSERT_EQ( 1, slow.checks );
+    }
+}
+
+// Adversary r6 A8 and A9 on fe4c4780: a call reading that is not finite refuses the trial like any other time (-inf is
+// under every stall bound), and a good visit that ran and returned no picture is reported as run.
+TEST(CorruptFramePlayback, R4_ZB8_ACallReadingIsCheckedAndARanVisitIsReported)
+{
+    const double inf = std::numeric_limits<double>::infinity();
+    for( double bad : { -inf, inf, std::numeric_limits<double>::quiet_NaN() } )
+    {
+        FakeR4Ops entry;
+        entry.clean = 100.0;
+        entry.damaged = { 4 };
+        entry.visits = { 3.0, 3.0, 100.0 };
+        entry.calls = { bad, 3.0, 100.0 };
+        r4policy::Reference reference;
+        r4policy::EntrySample e;
+        ASSERT_TRUE( r4policy::runEntryTrial( entry, 4, &reference, &e ) == r4policy::Outcome::TimingNotFinite );
+        FakeR4Ops span;
+        span.clean = 100.0;
+        span.damaged = { 4, 5, 6, 7 };
+        span.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 100.0 };
+        span.calls = { 100.0, bad, 3.0, 3.0, 3.0, 100.0 };
+        r4policy::Reference spanReference;
+        r4policy::SpanSample s;
+        ASSERT_TRUE( r4policy::runSpanTrial( span, 4, 7, 12, &spanReference, &s ) == r4policy::Outcome::TimingNotFinite );
+    }
+    FakeR4Ops damagedGood;
+    damagedGood.clean = 100.0;
+    damagedGood.damaged = { 4, 5 };
+    damagedGood.visits = { 3.0, 3.0, 150.0 };
+    r4policy::Reference reference;
+    r4policy::EntrySample e;
+    ASSERT_TRUE( r4policy::runEntryTrial( damagedGood, 4, &reference, &e ) == r4policy::Outcome::GoodFrameNoPicture );
+    ASSERT_TRUE( r4policy::visitText( e.goodRan, e.worstGoodMs ) == "150.0 ms" );
 }
 
 // Sol r5 hardening on ec4b721d (fake clock): a busy poll that started inside the deadline and returned past it still
@@ -2647,38 +2709,59 @@ struct LiveDrawOps
     {
     }
     static constexpr int64_t kRequested = 14;
-    double timedDraw( uint64_t frame )
+    // getMlvProcessedFrame8Scaled reports no status: the output is blanked before a render (outside its timer), and a
+    // render that produced a picture leaves it non-uniform (the region a half-scale render writes).
+    bool pictured() const
     {
-        const auto start = std::chrono::steady_clock::now();
-        getMlvProcessedFrame8Scaled( video, frame, out.data(), 2, 1 );
-        return msSince( start );
+        const size_t written = (size_t)( getMlvWidth( video ) / 2 ) * (size_t)( getMlvHeight( video ) / 2 ) * 3u;
+        for( size_t i = 1; i < written && i < out.size(); ++i )
+            if( out[i] != out[0] ) return true;
+        return false;
     }
     bool cleanDraw( double *ms )
     {
-        *ms = timedDraw( 15 );   // a clean full render, for scale
-        return mlvFrameIsKnownBad( video, 15 ) == 0;
+        std::fill( out.begin(), out.end(), (uint8_t)0 );
+        const auto start = std::chrono::steady_clock::now();
+        getMlvProcessedFrame8Scaled( video, 15, out.data(), 2, 1 );   // a clean full render, for scale
+        *ms = msSince( start );
+        return mlvFrameIsKnownBad( video, 15 ) == 0 && pictured();
     }
     int64_t resolve() const
     {
         return BadFramePlaybackPolicy::sourceFrameFor( kRequested, mlvResolveDisplayFrame( video, (uint64_t)kRequested ) );
     }
-    void startWalk()
+    void startWalk( double *ms )
     {
         healthInit = mlvFrameHealthInit( video );
         redraws = 0;
+        const auto start = std::chrono::steady_clock::now();
         rendered = resolve();
+        *ms = msSince( start );
     }
     bool draw( double *ms )
     {
-        *ms = timedDraw( (uint64_t)rendered );
+        std::fill( out.begin(), out.end(), (uint8_t)0 );
         int64_t next = -1;
         const auto isKnownBad = [this]( int64_t f ) -> bool { return mlvFrameIsKnownBad( video, (uint64_t)f ) != 0; };
         const auto again = [this]() -> int64_t { return resolve(); };
-        if( !BadFramePlaybackPolicy::nextBadFrameRedraw( &redraws, getMlvFrames( video ), rendered, isKnownBad, again,
-                                                         &next ) )
-            return false;
-        rendered = next;
-        return true;
+        const auto start = std::chrono::steady_clock::now();
+        getMlvProcessedFrame8Scaled( video, (uint64_t)rendered, out.data(), 2, 1 );
+        const bool more = BadFramePlaybackPolicy::nextBadFrameRedraw( &redraws, getMlvFrames( video ), rendered,
+                                                                      isKnownBad, again, &next );
+        *ms = msSince( start );
+        if( more ) rendered = next;
+        return more;
+    }
+    // The counts hold on every walk: they are not timing, and are never retried.
+    void checkWalk( int draws )
+    {
+        ASSERT_EQ( 0, healthInit );
+        ASSERT_EQ( 15, draws );
+        ASSERT_EQ( (int64_t)14, redraws );
+        ASSERT_EQ( (int64_t)0, rendered );
+        ASSERT_EQ( (int64_t)14, mlvBadFrameCount( video ) );
+        ASSERT_EQ( 0, mlvFrameIsKnownBad( video, 0 ) );
+        ASSERT_TRUE( pictured() );   // the walk ended on a rendered picture
     }
     mlvObject_t *video;
     std::vector<uint8_t> out;
@@ -2711,13 +2794,6 @@ TEST(CorruptFramePlayback, R4_G7_DrawPathRedrawAcrossADamagedSpanMeasured)
                               "most %d: %s)\n",
                       s.draws, (long long)ops.redraws, (long long)ops.rendered, s.totalMs, perStepMs, s.worstDrawMs,
                       s.cleanMs, 300.0 * perStepMs, s.refMs, trial + 1, kR4Trials, r4policy::outcomeName( outcome ) );
-        // The counts hold on every trial: they are not timing, and are never retried.
-        ASSERT_EQ( 0, ops.healthInit );
-        ASSERT_EQ( 15, s.draws );
-        ASSERT_EQ( (int64_t)14, ops.redraws );
-        ASSERT_EQ( (int64_t)0, ops.rendered );
-        ASSERT_EQ( (int64_t)14, mlvBadFrameCount( ops.video ) );
-        ASSERT_EQ( 0, mlvFrameIsKnownBad( ops.video, 0 ) );
         return outcome;
     } );
     ASSERT_TRUE( passingTrial >= 0 );

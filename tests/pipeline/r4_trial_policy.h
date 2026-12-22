@@ -92,7 +92,9 @@ struct VisitChain
 // reader's state back and classifies the output; now() is a clock in ms (steady_clock live, a fake one in the sweep).
 // A visit has TWO readings (r6, sol r5 A2/A3 on ec4b721d), and each is used only on the side it bounds:
 //   the returned time  plant + call + the previous read-back: never below the reader's call. A trial is Held only on this.
-//   *callMs            the reader's call alone: never above what the reader took to return. It is the clean reference
+//   *callMs            the reader's call alone, two stamps around it, none of the probe's work inside (a scheduler pause
+//                      between the call's return and the second stamp is still in it, as in any wall-clock timing of a
+//                      call). It is the clean reference
 //                      (probe time in the reference widened the bound: a 754.921 ms call passed a 754.900 ms cap) and
 //                      the only reading that can refuse a row as a stall (a scheduler pause inside plant or read-back
 //                      failed a healthy 3 ms visit at once). A visit whose returned time is past its bound while its
@@ -406,7 +408,7 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     // Pass-4 A2: the key is the path the timed visit took, recorded by the first trial that gets here.
     const bool comparable = ref->comparable( s.badFirstShortcut ? 1 : 0 );
     *out = s;
-    if( !finite( s.badFirstMs ) ) return Outcome::TimingNotFinite;
+    if( !finite( s.badFirstMs ) || !finite( badFirstCallMs ) ) return Outcome::TimingNotFinite;
     // Pass-3 A2: a first visit past one clean render is the stall R4 exists to catch. It is refused, never retried: a
     // retry could find the frame marked before its timer started and take the known-bad shortcut.
     // r6 (sol r5 A3): refused at once on the CALL alone; a reading past the bound with its call inside it falls through to
@@ -433,6 +435,8 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
             *out = s;
             return Outcome::TimingNotFinite;
         }
+        if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
+        s.goodRan = true;   // the visit ran, whatever it returned
         // Pass-7 A2: classified by what the visit returned, not by its position: a damaged frame here is never a
         // retryable good-frame overrun.
         if( !picture )
@@ -440,8 +444,6 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
             *out = s;
             return Outcome::GoodFrameNoPicture;
         }
-        if( ms > s.worstGoodMs ) s.worstGoodMs = ms;
-        s.goodRan = true;
     }
     *out = s;
     // A2 (pass 1) / A1 (pass 2) / A4 (pass 3): at least one TIMED good visit was served by a cache worker; a frame the
@@ -479,7 +481,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
         const bool served = ops.lastVisitServedByCache();
         const bool shortcut = ops.lastVisitTookShortcut();
         const bool picture = ops.lastVisitHadPicture();
-        if( !finite( ms ) )
+        if( !finite( ms ) || !finite( callMs ) )
         {
             *out = s;
             return Outcome::TimingNotFinite;
@@ -538,9 +540,11 @@ struct DrawSample
     int draws = 0;
 };
 
-// Ops: bool cleanDraw(double *ms) (one intact frame's full render; false: it failed); void startWalk() (forget every bad
-// mark, resolve the requested frame); bool draw(double *ms) (render the current frame, timing the render alone; true when
-// the redraw rule asks for another, which is then current).
+// Ops: bool cleanDraw(double *ms) (one intact frame's full render; false: it failed); void startWalk(double *ms) (forget
+// every bad mark, then resolve the requested frame, timing the resolve); bool draw(double *ms) (one step, timed whole:
+// render the current frame and apply the redraw rule; true when it asks for another, which is then current); void
+// checkWalk(int draws) (the walk's counts and its final picture; called only after a walk that ran). The step times add up
+// to the time to the first intact frame.
 template <typename Ops>
 Outcome runDrawTrial( Ops &ops, Reference *ref, DrawSample *out )
 {
@@ -550,12 +554,15 @@ Outcome runDrawTrial( Ops &ops, Reference *ref, DrawSample *out )
     *out = s;
     if( !admissibleClean( cleanOk, s.cleanMs ) ) return Outcome::CleanRenderFailed;
     s.refMs = ref->admit( s.cleanMs );
-    ops.startWalk();
+    double resolveMs = 0.0;
+    ops.startWalk( &resolveMs );   // part of the first step
     bool more = true;
     while( more )
     {
         double ms = 0.0;
         more = ops.draw( &ms );
+        ms += resolveMs;
+        resolveMs = 0.0;
         ++s.draws;
         if( !finite( ms ) )
         {
@@ -566,6 +573,7 @@ Outcome runDrawTrial( Ops &ops, Reference *ref, DrawSample *out )
         s.totalMs += ms;
         *out = s;
     }
+    ops.checkWalk( s.draws );
     return s.worstDrawMs <= 2.0 * s.refMs + kSlackMs ? Outcome::Held : Outcome::OutOfBounds;
 }
 
