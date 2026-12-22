@@ -1191,3 +1191,18 @@ def test_r27_sol_b1_b2_b3_invariants():
     assert "res.RowWritten = false;" in r81_block
     assert "res.WriteUncertain = true;" in r81_block
 
+
+def test_r30_sol_and_fable_invariants():
+    """sol r29 B1-B3 + fable-p1 B1: absolute QPC deadline in AppendBounded, captureFault on
+    non-RanToCompletion drain tasks, nonzero exit when AGY review lacks required verdict, and
+    AGY deadline stamped before exit housekeeping (never re-read after slow worktreeSweep)."""
+    src = Path(INVOKE_LANE).read_text(encoding="utf-8")
+    assert "public static MlvLedgerAppendResult AppendBounded(string path, byte[] bytes, long deadlineQpc)" in src
+    assert "[MlvLedgerIo]::AppendBounded($Path, $bytes, $DeadlineQpc)" in src
+    assert "$outFaulted = (-not $outOpen) -and ($OutTask.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion)" in src
+    assert "$errFaulted = (-not $errOpen) -and ($ErrTask.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion)" in src
+    assert "captureFault = $captureFault" in src
+    assert "elseif ($captureFault) { $failure = 'agy-output-capture-fault'; $providerRefusal = $null }" in src
+    assert "$agyDeadlineExpired = $timedOut" in src
+    assert "if ($cfg.engine -eq 'agy' -and -not $timedOut -and $agyDeadlineExpired)" in src
+    assert "if ($cfg.engine -eq 'agy' -and -not $workCompleted -and $null -eq $providerRefusal -and $exitCode -eq 0)" in src

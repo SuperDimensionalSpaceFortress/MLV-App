@@ -886,13 +886,18 @@ function Complete-BoundedOutputDrain {
             try { [void][System.Threading.Tasks.Task]::WaitAll($both, $cancelWait) } catch { }
         }
     }
+    # PR1145 r30 (sol r29 B3): a completed CopyToAsync task whose status is not RanToCompletion
+    # (Faulted/Canceled) must be reported as a capture fault, never a clean EOF.
+    $outFaulted = (-not $outOpen) -and ($OutTask.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion)
+    $errFaulted = (-not $errOpen) -and ($ErrTask.Status -ne [System.Threading.Tasks.TaskStatus]::RanToCompletion)
+    $captureFault = ($outFaulted -or $errFaulted)
     $enc = [System.Text.UTF8Encoding]::new($false)
     $outBytes = $OutBuf.ToArray()
     $outText = try { $enc.GetString($outBytes) } catch { '' }
     $errText = try { $enc.GetString($ErrBuf.ToArray()) } catch { '' }
     $outTrunc = [bool]($OutBuf.PSObject.Properties['Truncated'] -and $OutBuf.Truncated)
     $errTrunc = [bool]($ErrBuf.PSObject.Properties['Truncated'] -and $ErrBuf.Truncated)
-    return [ordered]@{ stdout = $outText; stdoutBytes = $outBytes; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; stdoutTruncated = $outTrunc; stderrTruncated = $errTrunc }
+    return [ordered]@{ stdout = $outText; stdoutBytes = $outBytes; stderr = $errText; timedOut = ($outOpen -or $errOpen); stdoutOpen = $outOpen; stderrOpen = $errOpen; stdoutTruncated = $outTrunc; stderrTruncated = $errTrunc; stdoutFaulted = $outFaulted; stderrFaulted = $errFaulted; captureFault = $captureFault }
 }
 
 function Write-Utf8NoBom([string]$Path, [string]$Content) {
@@ -1439,20 +1444,28 @@ public static class MlvLedgerIo {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
 
-    public static MlvLedgerAppendResult AppendBounded(string path, byte[] bytes, int timeoutMs) {
+    private static int RemainingMs(long deadlineQpc) {
+        long remTicks = deadlineQpc - System.Diagnostics.Stopwatch.GetTimestamp();
+        if (remTicks <= 0) return 0;
+        double ms = Math.Floor(remTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+        if (ms <= 0) return 0;
+        return ms >= int.MaxValue ? int.MaxValue : (int)ms;
+    }
+
+    public static MlvLedgerAppendResult AppendBounded(string path, byte[] bytes, long deadlineQpc) {
         var res = new MlvLedgerAppendResult { RowWritten = false, IoCompleted = true, Error = null };
-        if (timeoutMs <= 0) {
+        int remOpenMs = RemainingMs(deadlineQpc);
+        if (remOpenMs <= 0) {
             res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
             return res;
         }
-        var sw = System.Diagnostics.Stopwatch.StartNew();
         int openGate = 0; // 0 = opening, 1 = handed off to caller, 2 = caller timed out
         object handleLock = new object();
         IntPtr workerHandle = IntPtr.Zero;
         FileStream openedStream = null;
         Task writeTask = null;
         Task flushTask = null;
-        using (var cts = new CancellationTokenSource(timeoutMs)) {
+        using (var cts = new CancellationTokenSource(remOpenMs)) {
             var token = cts.Token;
             var openTask = Task.Run(() => {
                 IntPtr hDup = IntPtr.Zero;
@@ -1462,9 +1475,11 @@ public static class MlvLedgerIo {
                 FileStream fs = null;
                 try {
                     token.ThrowIfCancellationRequested();
+                    if (RemainingMs(deadlineQpc) <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
                     var dir = Path.GetDirectoryName(path);
                     if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                     token.ThrowIfCancellationRequested();
+                    if (RemainingMs(deadlineQpc) <= 0) throw new TimeoutException("dispatch-ledger-budget-exhausted");
                     fs = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, 1, true);
                     if (Interlocked.CompareExchange(ref openGate, 1, 0) != 0) {
                         fs.Dispose();
@@ -1484,7 +1499,7 @@ public static class MlvLedgerIo {
                 }
             });
             try {
-                if (!openTask.Wait(timeoutMs)) {
+                if (!openTask.Wait(RemainingMs(deadlineQpc))) {
                     cts.Cancel();
                     if (Interlocked.CompareExchange(ref openGate, 2, 0) != 0) {
                         openTask.ContinueWith(t => {
@@ -1501,7 +1516,7 @@ public static class MlvLedgerIo {
                     return res;
                 }
                 openedStream = openTask.GetAwaiter().GetResult();
-                int remWriteMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
+                int remWriteMs = RemainingMs(deadlineQpc);
                 if (remWriteMs <= 0) {
                     res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
                     return res;
@@ -1515,7 +1530,7 @@ public static class MlvLedgerIo {
                 }
                 writeTask.GetAwaiter().GetResult();
                 res.RowWritten = true;
-                int remFlushMs = timeoutMs - (int)Math.Min((long)timeoutMs, sw.ElapsedMilliseconds);
+                int remFlushMs = RemainingMs(deadlineQpc);
                 if (remFlushMs <= 0) {
                     res.Error = new TimeoutException("dispatch-ledger-budget-exhausted");
                     return res;
@@ -1568,9 +1583,8 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
         try { $held = $mutex.WaitOne($effectiveWaitMs) } catch [Threading.AbandonedMutexException] { $held = $true }
         if (-not $held) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
         if ($UseDeadline) {
-            $remIoMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
-            if ($remIoMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
-            $appendRes = [MlvLedgerIo]::AppendBounded($Path, $bytes, $remIoMs)
+            if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+            $appendRes = [MlvLedgerIo]::AppendBounded($Path, $bytes, $DeadlineQpc)
             $ioCompleted = $appendRes.IoCompleted
             if ($appendRes.RowWritten -and $null -ne $WriteState) { $WriteState['rowWritten'] = $true }
             elseif ($appendRes.WriteUncertain -and $null -ne $WriteState) { $WriteState['writeUncertain'] = $true }
@@ -3116,6 +3130,8 @@ $dispatchLedgerReservationId = $null
 $stdout = ''
 $stdoutTruncated = $false
 $stderrTruncated = $false
+$captureFault = $false
+$agyDeadlineExpired = $false
 # Codex answer (last-message file, else stdout) set at harvest; '' on every path that never harvested one.
 $codexAnswerEvidence = ''
 $authority  =[ordered]@{ permissionMode = 'unset'; allowedTools = 'unset'; sandbox = 'unset'; writableRoot = $null }
@@ -4060,6 +4076,7 @@ $stdout = [string]$drain.stdout
 $stderrText = [string]$drain.stderr
 $stdoutTruncated = [bool]$drain.stdoutTruncated
 $stderrTruncated = [bool]$drain.stderrTruncated
+$captureFault = [bool]$drain.captureFault
 if ($cfg.engine -eq 'agy' -and -not $timedOut -and ($drain.timedOut -or (Get-AgyRemainingMs $deadlineQpc) -le 0)) {
     $timedOut = $true
     $exitCode = -1
@@ -4244,11 +4261,12 @@ if ($cfg.engine -eq 'claude') {
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null
     }
+    $agyDeadlineExpired = $timedOut
     if ($timedOut) { $providerRefusal = $null }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = (-not (Test-LaneAnswerHasSubstance -Answer $agyResponse))
     $agyReasonNorm = Get-LaneBlankTrimmed -Text $agyReason
-    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $stderrTruncated -and -not $agyMalformedJson -and $exitCode -eq 0 -and
+    $agyCleanSuccess = (-not $timedOut -and -not $stdoutTruncated -and -not $stderrTruncated -and -not $captureFault -and -not $agyMalformedJson -and $exitCode -eq 0 -and
                         [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and
                         -not $agyReasonInvalid -and
                         -not ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase) -or [string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) -and
@@ -4263,6 +4281,7 @@ if ($cfg.engine -eq 'claude') {
         if ($exitCode -eq 0) { $exitCode = 3 }
         if (-not $failure -and -not $timedOut) {
             if ($stdoutTruncated -or $stderrTruncated) { $failure = 'agy-output-truncated'; $providerRefusal = $null }
+            elseif ($captureFault) { $failure = 'agy-output-capture-fault'; $providerRefusal = $null }
             elseif ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
             elseif ($null -eq $providerRefusal) {
                 if (-not $agyOrderValid) { $failure = 'agy-event-order' }
@@ -4762,13 +4781,16 @@ if ($cfg.engine -ne 'agy' -and ($stdoutTruncated -or $stderrTruncated)) {
     if (-not $failure) { $failure = 'lane-output-truncated' }
     if ($exitCode -eq 0) { $exitCode = 3 }
 }
-if ($cfg.engine -eq 'agy' -and -not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+if ($cfg.engine -eq 'agy' -and -not $timedOut -and $agyDeadlineExpired) {
     $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
 }
 if ($cfg.engine -eq 'agy' -and $timedOut -and $null -ne $workEvidence -and $workEvidence.Contains('workCompleted')) {
     $workEvidence.workCompleted = $false
 }
 $workCompleted = ($null -eq $failure -and $null -eq $providerRefusal -and $processEnded -and $workEvidence.workCompleted -eq $true)
+if ($cfg.engine -eq 'agy' -and -not $workCompleted -and $null -eq $providerRefusal -and $exitCode -eq 0) {
+    $exitCode = 3
+}
 $receipt = [ordered]@{
     schema       = 'mlv-app/fleet-lane-receipt/v1'
     # SAME KEY AT EVERY STAGE. A reader checks `state` once - reserved, complete or
