@@ -33,4 +33,8 @@ UNANSWERED pr=9132 head=9132dcba ask_utc=2026-12-19T10:00:00Z deadline=2026-12-2
 ANSWERED pr=9133 by=913301 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header
 UNANSWERED pr=9134 head=9134dcba ask_utc=2026-12-19T10:00:00Z deadline=2026-12-20T10:00:00Z verdict=merge-when-ci-green ask_src=section
 UNANSWERED pr=9135 head=9135dcba ask_utc=2026-12-19T10:00:00Z deadline=2026-12-20T10:00:00Z verdict=merge-when-ci-green ask_src=section
-COS_OPEN_ASKS unanswered=22 answered=7 skipped=0 unknown=0
+NOASK pr=9136 verdict=merge-when-ci-green
+NOASK pr=9137 verdict=merge-when-ci-green
+ANSWERED pr=9138 by=913801 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header
+NOASK pr=9139 verdict=merge-when-ci-green
+COS_OPEN_ASKS unanswered=22 answered=8 skipped=0 unknown=0

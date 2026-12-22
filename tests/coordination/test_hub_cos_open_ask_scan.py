@@ -323,7 +323,7 @@ def spell_word(rng, word):
 def spell_heading(rng, phrase):
     """`phrase` as heading markdown; a run of words may be an inline link, or a reference link whose definition ends the document."""
     words = [spell_word(rng, w) for w in phrase.split(' ')]
-    if rng.random() < 0.6:
+    if '[' not in phrase and rng.random() < 0.6:   # a bracketed phrase stays bare: its own brackets would pair with the link marks
         a, b = sorted((rng.randrange(len(words)), rng.randrange(len(words))))
         words[a] = '[' + words[a]
         words[b] += rng.choice(('][g]', '](https://example.invalid/2026-01-01T00:00Z)'))
@@ -331,7 +331,7 @@ def spell_heading(rng, phrase):
 
 
 GROK_ASK_PHRASES = ('Grok CoS ask', 'Grok CoS asks', 'grok cos ask')
-OTHER_PHRASES = ('Grok CoS asked', 'Grok CoS ask-response', 'Grok CoSask', 'The Grok CoS ask', 'Notes', 'Review')
+OTHER_PHRASES = ('Grok CoS asked', 'Grok CoS ask-response', 'Grok CoS ask\u2011response', '[Grok CoS ask] examples', 'Grok CoSask', 'The Grok CoS ask', 'Notes', 'Review')
 
 
 def generated_document(rng):
@@ -517,7 +517,7 @@ class TestGrokAskHeader(ScanCase):
         self.assert_one(9130, r'^UNANSWERED pr=9130 .* state=MERGED ask_src=header$')
 
     def test_k31_a2_reference_link_heading_keeps_its_stamp(self):
-        # the finding's own input; 414aa1cd passes it by luck (the unresolved "[" vanished from the slice's text), k32 / k34 are the RED rows
+        # the finding's own input; 414aa1cd passes it only because the unresolved "[" vanished from the slice's text; k32 and k34 are the RED rows
         self.assert_one(9131, r'^UNANSWERED pr=9131 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
 
     def test_k32_a2_one_reference_link_word_keeps_the_stamp(self):
@@ -558,21 +558,69 @@ class TestGrokAskHeader(ScanCase):
         self.assertEqual(len(got), len(docs), r.stdout[-1000:] + r.stderr[-2000:])
         return [(a == 'True', [x for x in s.split(',') if x]) for a, s in got]
 
+    # r2b: adversary A1-A5 on 0799ec51 (adversary-0799ec51.json); the parser-refusal rows are k38, the one-parse rule is k39
+    def test_k40_literal_bracket_before_the_words_is_no_ask(self):
+        self.assert_one(9136, r'^NOASK pr=9136 verdict=merge-when-ci-green$')
+
+    def test_k41_unicode_hyphen_makes_a_compound_word(self):
+        self.assert_one(9137, r'^NOASK pr=9137 verdict=merge-when-ci-green$')
+
+    def test_k42_a_longer_word_after_the_time_is_no_stamp(self):
+        self.assert_one(9138, r'^ANSWERED pr=9138 by=913801 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k43_a_tag_that_only_starts_like_br_is_no_space(self):
+        self.assert_one(9139, r'^NOASK pr=9139 verdict=merge-when-ci-green$')
+
     def test_k36_reading_edges(self):
         stamp = '2026-12-19T10:00:00Z'
-        deep = '>' * 400 + ' x\n\n'   # Markdig refuses this depth, so the raw-line rule reads the document
         rows = [
             ('a section keeps its own line ends', '## Review (2026-12-19T10:00Z)\n\nACK\rrequired\n', True, [stamp]),
-            ('a <br> is a space', '## Grok<br>CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
-            ('markup beside a stamp leaves no space', '## Review<b>2026-12-19T10:00Z</b>\n\nACK required.\n', True, [stamp]),
-            ('parser refusal, entity', deep + '## Gr&#111;k CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
-            ('parser refusal, emphasis and link', deep + '## [**Gr**ok][g] CoS ask (2026-12-19T10:00Z)\n\n[g]: https://example.invalid\n', True, [stamp]),
-            ('parser refusal, other heading', deep + '## Notes (2026-12-19T10:00Z)\n', False, []),
+            ('<br>', '## Grok<br>CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('<BR />', '## Grok<BR />CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('escaped asterisks', '## \\*\\*Grok CoS ask (2026-12-19T10:00Z)\n', False, []),
+            ('escaped bracket', '## \\[Grok CoS ask] (2026-12-19T10:00Z)\n', False, []),
+            ('undefined reference', '## [Grok CoS ask][nope] (2026-12-19T10:00Z)\n', False, []),
+            ('many open brackets', '## ' + '[' * 100 + 'Grok CoS ask (2026-12-19T10:00Z)\n', False, []),
+            ('em dash', '## Grok CoS ask\u2014G7 (2026-12-19T10:00Z)\n', True, [stamp]),
         ]
         got = self.read_documents([(t, False) for _, t, _, _ in rows])
         for (label, text, is_ask, stamps), g in zip(rows, got):
             with self.subTest(label):
                 self.assertEqual(g, (is_ask, stamps), text[-120:])
+
+    def test_k38_a_document_the_parser_refuses_is_unknown_never_a_guess(self):
+        # Markdig refuses nesting deeper than 128, so such a document's headings are unknown: a decoy in a fence must not become an ask or a stamp,
+        # and a real ask must not be lost. A text rule needs no headings, so it still decides a comment.
+        deep = '>' * 400 + ' x\n\n'
+        decoy = deep + '~~~\n## Grok CoS ask (2026-12-19T10:00Z)\n~~~\n'
+        real = deep + '## Gr&#111;k CoS ask\n'
+        utc = '2026-12-18T16:00:00Z'
+        d = self.tmp / 'refused'
+        d.mkdir()
+        cases = {81: (decoy, None), 82: ('', decoy), 83: ('', real), 84: ('', deep + 'ACK required.\n'), 85: ('', deep + 'No heading here.\n')}
+        for pr, (bus, comment) in cases.items():
+            (d / f'pr-{pr}.md').write_text(GREEN_FIXTURE.format(pr=pr) + '\n' + bus, encoding='utf-8', newline='\n')
+            rows = [] if comment is None else [{'id': pr, 'user': {'login': 'layibabalola'}, 'created_at': utc, 'updated_at': utc, 'body': comment}]
+            (d / f'{pr}.comments.json').write_text(json.dumps(rows), encoding='utf-8')
+            (d / f'{pr}.state.txt').write_text('OPEN', encoding='utf-8')
+        code, out, err = self.scan(*self.explicit_args(d))
+        got = [ln for ln in out.splitlines() if re.match(r'^[A-Z]+ pr=', ln)]
+        self.assertEqual(len(got), 5, out + err)
+        for ln, want in zip(got, (r'^UNKNOWN pr=81 reason=markdown-unparsable header_pr=81$', r'^UNKNOWN pr=82 reason=markdown-unparsable header_pr=82$',
+                                  r'^UNKNOWN pr=83 reason=markdown-unparsable header_pr=83$', r'^UNANSWERED pr=84 .* ask_src=comment$', r'^NOASK pr=85 ')):
+            with self.subTest(want):
+                self.assertRegex(ln, want)
+        self.assertEqual(code, 20, out + err)
+
+    def test_k39_each_document_is_parsed_once(self):
+        # one parser call in the script, and every question about the bus file after the first is asked with the headings already read
+        code_lines = [ln for ln in self.script.read_text(encoding='utf-8').splitlines() if not ln.lstrip().startswith('#')]
+        self.assertEqual(sum('[Markdig.Markdown]::Parse(' in ln for ln in code_lines), 1)
+        bus = [ln.strip() for ln in code_lines if re.search(r'(HasAskText|Get-StampedAskTimes) \$e\.text', ln)]
+        self.assertEqual(bus[0], '$busHeads = HasAskText $e.text -HeadingsOnly')
+        self.assertEqual(len(bus), 5, bus)
+        for ln in bus[1:]:
+            self.assertIn('$busHeads', ln)
 
     def test_k37_generated_documents_match_how_they_were_built(self):
         # property test: spellings (entities, emphasis, inline and reference links), levels, indents, nesting, decoys in code and quotes, line ends

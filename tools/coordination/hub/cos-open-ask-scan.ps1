@@ -168,63 +168,61 @@ function ParseFeedback([string]$Text, $FallbackWhen = $null) {
 #   "Grok CoS ask" or "Grok CoS asks" as a whole word is an explicit ask (it counts under -ExplicitOnly too). A DETECTOR rule only: a header-only ask is one more UNANSWERED / ANSWERED row
 #   on the existing path (no new row kind, exit code, gh call or gate). The three rules above it are unchanged, and the rule uses no '(?i)...' literal, so the gate's pinned copy of
 #   those patterns (merge-gate-tip-legs.ps1 Test-MergeGateAskText, row W9) does not move.
-#   Headings come from ONE CommonMark parse (Markdig, which PowerShell 7 ships for ConvertFrom-Markdown): a heading in a fenced or indented code block, an HTML block, a `>` quote or a
-#   list item is not one; a 1-3 space indent is; a lone CR breaks a line. The text is the rendered inline text (emphasis and entities resolved, a link's destination dropped).
-#   Self-contained on purpose: Post-CosReply.ps1 loads this function ALONE (AST extract). -HeadingsOnly returns the text's top-level ATX headings instead, @{ line (0-based, lines split
-#   on CR LF / CR / LF); level; text; grok (the heading is a Grok ask) }, which Get-StampedAskTimes reads, so the Grok rule and the stamped sections share this one reader.
-#   -TextOnly runs the three text rules and no heading rule: it is for a PIECE of a document, whose headings only the whole document can decide (a link reference may be defined
-#   anywhere in it). Parser unusable (Markdig refuses input nested deeper than 128): a raw-line rule, wider because it does not see code blocks.
-#   History: r1 tracked fences line by line (adversary 6cc2fac5:A1-A4); r1b matched raw heading lines and turned lone CRs into spaces (adversary 3db707c6:A1-A4); r1c looked for the
-#   raw word Grok before parsing and parsed each section again on its own (adversary 414aa1cd:A1-A2).
-function HasAskText([string]$Text, [switch]$ExplicitOnly, [switch]$HeadingsOnly, [switch]$TextOnly) {
+#   Headings come from a CommonMark parse of the WHOLE document (Markdig, which PowerShell 7 ships for ConvertFrom-Markdown): a heading in a fenced or indented code block, an HTML
+#   block, a `>` quote or a list item is not one; a 1-3 space indent is; a lone CR breaks a line. The text is the rendered inline text (emphasis, entities and links resolved, a link's
+#   destination dropped, a literal '[' or '*' kept), and it must START with the words: `## [Grok CoS ask] examples` with no such link is no ask.
+#   Self-contained on purpose: Post-CosReply.ps1 loads this function ALONE (AST extract).
+#   -HeadingsOnly returns the document's top-level ATX headings instead, a list of @{ line (0-based, lines split on CR LF / CR / LF); level; text; grok (a Grok ask) }, or $null when the
+#   parser refuses the document (Markdig: nested deeper than 128). The scanner reads that list once per document and hands it back with -Headings, so nothing is parsed twice; `-Headings @()`
+#   = the text rules alone, for a section of a document (a section is never parsed on its own: its headings may use links defined elsewhere). A refused document has no known headings:
+#   the scanner reports it UNKNOWN, and this function alone answers $true (no ask cannot be shown).
+#   History: r1 tracked fences line by line (adversary 6cc2fac5:A1-A4); r1b matched raw heading lines and turned lone CRs into spaces (adversary 3db707c6:A1-A4); r1c looked for the raw
+#   word Grok before parsing and parsed each section on its own (adversary 414aa1cd:A1-A2); r2 accepted literal prefixes and read a refused document line by line (adversary 0799ec51:A1-A5).
+function HasAskText([string]$Text, [switch]$ExplicitOnly, [switch]$HeadingsOnly, $Headings = $null) {
     if (-not $HeadingsOnly) {
         foreach ($line in ($Text -split "\r?\n")) {
             if ($line -match '(?i)\bACK\s+(required|requested|request)\b') { return $true }
             if ($line -match '(?i)\bACK\s*:\s*(<\s*[A-Za-z]|plan)' -or $line -match '(?i)starting\s+with\s+\W{0,4}ACK\b') { return $true }   # 'ACK: <plan or ETA>' and any other 'ACK: <placeholder>' (pr-409: 'Reply ACK: <owner-decision link ...>')
             if (-not $ExplicitOnly -and $line -match '(?i)\bACK\b' -and $line -match '(?i)\bDISTINGUISH\b') { return $true }
         }
-        # every level 2 / 3 ATX heading holds a raw '##' (markup cannot spell it another way); the heading's WORDS can be spelled with entities or emphasis, so they are never tested raw
-        if ($TextOnly -or -not $Text.Contains('##')) { return $false }
     }
-    $mdLines = @($Text -split '\r\n|\r|\n')
-    $heads = [Collections.Generic.List[object]]::new()
-    $doc = $null
-    try { $doc = [Markdig.Markdown]::Parse(($mdLines -join "`n")) } catch { $doc = $null }
-    if ($null -ne $doc) {
-        $plain = {
-            param($Container)
-            $sb = [Text.StringBuilder]::new()
-            if ($null -ne $Container) {
-                foreach ($x in $Container) {
-                    if ($x -is [Markdig.Syntax.Inlines.LiteralInline]) { [void]$sb.Append($x.Content.ToString()) }
-                    elseif ($x -is [Markdig.Syntax.Inlines.CodeInline]) { [void]$sb.Append([string]$x.Content) }
-                    elseif ($x -is [Markdig.Syntax.Inlines.HtmlEntityInline]) { [void]$sb.Append($x.Transcoded.ToString()) }
-                    elseif ($x -is [Markdig.Syntax.Inlines.AutolinkInline]) { [void]$sb.Append([string]$x.Url) }
-                    elseif ($x -is [Markdig.Syntax.Inlines.LineBreakInline]) { [void]$sb.Append(' ') }
-                    elseif ($x -is [Markdig.Syntax.Inlines.HtmlInline]) { if ([string]$x.Tag -match '^<br\b') { [void]$sb.Append(' ') } }
-                    elseif ($x -is [Markdig.Syntax.Inlines.DelimiterInline]) { [void]$sb.Append($x.ToLiteral()).Append([string](& $plain $x)) }   # a '[' that opens no link renders as '['
-                    elseif ($x -is [Markdig.Syntax.Inlines.ContainerInline]) { [void]$sb.Append([string](& $plain $x)) }
+    if ($null -eq $Headings) {
+        $Headings = [Collections.Generic.List[object]]::new()
+        if ($Text.Contains('#')) {   # no ATX heading without a raw '#'; the heading's WORDS may be spelled with entities or emphasis, so they are never tested raw
+            try {
+                foreach ($b in [Markdig.Markdown]::Parse(($Text -replace '\r\n|\r', "`n"))) {
+                    if ($b -isnot [Markdig.Syntax.HeadingBlock] -or $b.IsSetext) { continue }
+                    $sb = [Text.StringBuilder]::new()
+                    if ($null -ne $b.Inline) {
+                        foreach ($x in [Markdig.Syntax.MarkdownObjectExtensions]::Descendants($b.Inline)) {   # document order, each container before its children
+                            if ($x -is [Markdig.Syntax.Inlines.LiteralInline]) { [void]$sb.Append($x.Content.ToString()) }
+                            elseif ($x -is [Markdig.Syntax.Inlines.CodeInline]) { [void]$sb.Append([string]$x.Content) }
+                            elseif ($x -is [Markdig.Syntax.Inlines.HtmlEntityInline]) { [void]$sb.Append($x.Transcoded.ToString()) }
+                            elseif ($x -is [Markdig.Syntax.Inlines.AutolinkInline]) { [void]$sb.Append([string]$x.Url) }
+                            elseif ($x -is [Markdig.Syntax.Inlines.LineBreakInline]) { [void]$sb.Append(' ') }
+                            elseif ($x -is [Markdig.Syntax.Inlines.HtmlInline]) { if ([string]$x.Tag -match '^<br(?=[\s/>])') { [void]$sb.Append(' ') } }
+                            elseif ($x -is [Markdig.Syntax.Inlines.DelimiterInline]) { [void]$sb.Append($x.ToLiteral()) }   # a '[' that opens no link renders as '['
+                        }
+                    }
+                    $t = $sb.ToString().Trim()
+                    # whole words: not followed by a word character or a hyphen (ASCII, U+2010, U+2011, small and full-width forms)
+                    $grok = ($b.Level -in 2, 3 -and $t -match '^Grok\s+CoS\s+asks?(?![\w\-\u2010\u2011\uFE63\uFF0D])')
+                    $Headings.Add([pscustomobject]@{ line = [int]$b.Line; level = [int]$b.Level; text = $t; grok = $grok })
                 }
-            }
-            return $sb.ToString()
-        }
-        foreach ($b in $doc) {
-            if ($b -is [Markdig.Syntax.HeadingBlock] -and -not $b.IsSetext -and $b.Line -ge 0 -and $b.Line -lt $mdLines.Count) {
-                $heads.Add([pscustomobject]@{ line = [int]$b.Line; level = [int]$b.Level; text = ([string](& $plain $b.Inline)).Trim(); grok = $false })
-            }
-        }
-    } else {
-        for ($k = 0; $k -lt $mdLines.Count; $k++) {
-            $m = [regex]::Match($mdLines[$k], '^ {0,3}(#{1,6})(?:[ \t]+(.*))?$')
-            if (-not $m.Success) { continue }
-            $t = $m.Groups[2].Value -replace '\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])', '$1' -replace '<br\b[^>]*>', ' ' -replace '</?[A-Za-z][^>]*>|[*`]', ''
-            $heads.Add([pscustomobject]@{ line = $k; level = $m.Groups[1].Value.Length; text = [Net.WebUtility]::HtmlDecode($t).Trim(); grok = $false })
+            } catch { if ($HeadingsOnly) { return $null } else { return $true } }
         }
     }
-    foreach ($hd in $heads) { $hd.grok = ($hd.level -in 2, 3 -and $hd.text -match '^(?:\*\*|__|\[)?Grok\s+CoS\s+asks?(?![\w-])') }
-    if ($HeadingsOnly) { return , $heads }
-    foreach ($hd in $heads) { if ($hd.grok) { return $true } }
+    if ($HeadingsOnly) { return , $Headings }
+    foreach ($hd in $Headings) { if ($hd.grok) { return $true } }
     return $false
+}
+
+# An owner comment / review body: $true = an ask, $false = none, $null = no text rule applies and the parser refuses the body, so its headings are unknown.
+function Test-OwnerAsk([string]$Body, [bool]$ExplicitOnly) {
+    if (HasAskText $Body -ExplicitOnly:$ExplicitOnly -Headings @()) { return $true }
+    $hd = HasAskText $Body -HeadingsOnly
+    if ($null -eq $hd) { return $null }
+    return (@($hd | Where-Object { $_.grok }).Count -gt 0)
 }
 
 # MERGE-GATE-TIP-LEGS-1 r2: when a bus file has no reviewed_utc, its bus commit time stands in as the ask time. $null = unknown (the row stays UNKNOWN).
@@ -260,20 +258,22 @@ function Get-FeedbackLatestCommitTime($Entry) {
 
 # COS-SCAN-LATEST-ASK-1 r1: a later ask inside the same bus file. A heading carrying a UTC stamp (`## Iverson single-model verification (2026-10-16T15:49Z, ...)`) opens a section that runs to the next
 # heading of the same or a higher level (sub-headings belong to it); when that section's text holds an ACK request (HasAskText, same -ExplicitOnly rule as the file) the stamp is an ask time.
-# $Text is the WHOLE document (for a bus file, header block included), so its headings are the ones HasAskText reads for the file.
-function Get-StampedAskTimes([string]$Text, [bool]$ExplicitOnly) {
+# $Text is the WHOLE document (for a bus file, header block included); $Headings is HasAskText -HeadingsOnly of that same text (read here when not passed).
+function Get-StampedAskTimes([string]$Text, [bool]$ExplicitOnly, $Headings = $null) {
     $times = [Collections.Generic.List[object]]::new()
     # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1 (adversary 6cc2fac5:A1, A3; 3db707c6:A1, A4, A5): the section headings are the text's top-level ATX headings from HasAskText -HeadingsOnly (the
     # reader the Grok rule uses), so a heading inside a fence (or a quote, list item or HTML block) neither opens nor ends a section, a heading indented one to three spaces does both, and
-    # the stamp is read from the heading's RENDERED text (a link destination never dates an ask; markup beside the stamp leaves no space, so a letter may touch it). A stamp too late to carry a 24 h deadline is no ask time. Was: every line matching
+    # the stamp is read from the heading's RENDERED text (a link destination never dates an ask). A stamp too late to carry a 24 h deadline is no ask time. Was: every line matching
     # '^(#{1,6})\s+(.*)$' opened a section (stamp from the raw text) and every '^(#{1,6})\s' line ended one, fenced or not; a 1-3 space indent did neither.
-    # The whole document is parsed ONCE. A section asks when one of its own headings is a Grok ask in THAT parse, or when its raw text (line ends kept as they are) meets a text rule
-    # (-TextOnly). A section is never parsed again on its own: it would lose the link references defined outside it (adversary 414aa1cd:A2).
+    # A section asks when one of its own headings is a Grok ask in the whole document's list, or when its raw text (line ends kept as they are) meets a text rule. It is never parsed on
+    # its own: it would lose the link references defined outside it (adversary 414aa1cd:A2).
     $parts = [regex]::Split($Text, '(\r\n|\r|\n)')   # line, line end, line, line end, ..., line: line n is $parts[2n]
-    $heads = HasAskText $Text -HeadingsOnly   # a List (returned whole, never unrolled; @() here would wrap it in a one-element array)
+    $heads = $Headings
+    if ($null -eq $heads) { $heads = HasAskText $Text -HeadingsOnly }   # a List (returned whole, never unrolled; @() here would wrap it in a one-element array)
+    if ($null -eq $heads) { return , $times }   # the parser refuses the document: no known section
     for ($h = 0; $h -lt $heads.Count; $h++) {
         $i = $heads[$h].line
-        $sm = [regex]::Match([string]$heads[$h].text, '(?<!\d)(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z')
+        $sm = [regex]::Match([string]$heads[$h].text, '\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z\b')
         if (-not $sm.Success) { continue }
         $when = ToUtc ($sm.Groups[1].Value + 'Z')
         if ($null -eq $when) { continue }
@@ -284,7 +284,7 @@ function Get-StampedAskTimes([string]$Text, [bool]$ExplicitOnly) {
             if ($heads[$q].level -le $level) { $last = 2 * $heads[$q].line - 1; break }
             if ($heads[$q].grok) { $asks = $true }
         }
-        if ($asks -or (HasAskText ($parts[(2 * $i)..$last] -join '') -ExplicitOnly:$ExplicitOnly -TextOnly)) { $times.Add($when) }
+        if ($asks -or (HasAskText ($parts[(2 * $i)..$last] -join '') -ExplicitOnly:$ExplicitOnly -Headings @())) { $times.Add($when) }
     }
     return , $times
 }
@@ -455,8 +455,11 @@ foreach ($e in ($files | Sort-Object { $_.pr })) {
     }
     $verdict = $h['verdict'].Trim().ToLowerInvariant()
     # r1: an ask is (a) a non-green header verdict, (b) an ACK request in the bus text, or (c) below, an ACK request in a newer owner-account PR comment (seen only on an OPEN PR when (a) and (b) are absent).
-    $askCand = ($verdict -ne 'merge-when-ci-green') -or (HasAskText $e.text)
-    $explicit = HasAskText $e.text -ExplicitOnly
+    # The file is parsed once, here; every later question about its headings uses $busHeads. A file the parser refuses has no known headings or sections: UNKNOWN, never a guess.
+    $busHeads = HasAskText $e.text -HeadingsOnly
+    if ($null -eq $busHeads) { $out.Add("UNKNOWN pr=$n reason=markdown-unparsable$hp"); $counts.unknown++; continue }
+    $askCand = ($verdict -ne 'merge-when-ci-green') -or (HasAskText $e.text -Headings $busHeads)
+    $explicit = HasAskText $e.text -ExplicitOnly -Headings $busHeads
 
     $headFull = if ($h.ContainsKey('head')) { $h['head'] } else { '' }
     $head8 = if ($headFull.Length -ge 8) { $headFull.Substring(0, 8) } elseif ($headFull) { $headFull } else { 'unknown' }
@@ -573,25 +576,33 @@ foreach ($e in ($files | Sort-Object { $_.pr })) {
     # section of the bus file that holds an ACK request (section), an owner-account PR comment newer than that which holds one (comment). On a CLOSED / MERGED PR only explicit requests count in all three.
     $explicitOnly = ($state -ne 'OPEN')
     $askUtc = $p.when; $askSrc = if ($p.src -eq 'bus-commit') { 'bus-commit' } else { 'header' }
-    $stamps = Get-StampedAskTimes $e.text $explicitOnly
+    $stamps = Get-StampedAskTimes $e.text $explicitOnly $busHeads
     foreach ($st in $stamps) { if ($st -gt $askUtc) { $askUtc = $st; $askSrc = 'section' } }
     $ownComments = @($comments | Where-Object { $null -ne $_.created -and ([string]$_.author).Trim() -ieq $OwnerLogin } | Sort-Object { $_.created })
+    $unreadable = $false   # an owner comment / review the parser refuses may hold a heading ask: the row is UNKNOWN
     foreach ($c in $ownComments) {
         # a comment that itself starts with ACK: / DISTINGUISH: is an answer, never an ask, even when it quotes 'ACK required'
         # SG-13: with no ask in the bus file ($askCand false) the green header time is no floor, so the first owner ask found counts at its own time.
         $cFloorOff = (-not $askCand -and $askSrc -notin @('comment', 'review'))
-        if (($cFloorOff -or $c.updated -gt $askUtc) -and $c.body -notmatch '^\s*(ACK|DISTINGUISH):' -and (HasAskText $c.body -ExplicitOnly:$explicitOnly)) { $askUtc = $c.updated; $askSrc = 'comment' }   # SG-10: dated by the newest edit (was created)
+        if (($cFloorOff -or $c.updated -gt $askUtc) -and $c.body -notmatch '^\s*(ACK|DISTINGUISH):') {
+            $isAsk = Test-OwnerAsk $c.body $explicitOnly
+            if ($null -eq $isAsk) { $unreadable = $true } elseif ($isAsk) { $askUtc = $c.updated; $askSrc = 'comment' }   # SG-10: dated by the newest edit (was created)
+        }
     }
     # COS-SCAN-REVIEW-SURFACE-ASK-1 (sol SG-11): an owner review body / inline review comment / thread reply holding an ACK request is an
     # ask dated by its newest edit. Reviews never answer (answers are issue comments only, strict), so `ACK:` in a review is not an answer.
     foreach ($rv in @($reviews | Where-Object { $null -ne $_.created -and ([string]$_.author).Trim() -ieq $OwnerLogin })) {
         $rFloorOff = (-not $askCand -and $askSrc -notin @('comment', 'review'))   # SG-13: the green header time is no floor
-        if (($rFloorOff -or $rv.updated -gt $askUtc) -and (HasAskText $rv.body -ExplicitOnly:$explicitOnly)) { $askUtc = $rv.updated; $askSrc = 'review' }
+        if ($rFloorOff -or $rv.updated -gt $askUtc) {
+            $isAsk = Test-OwnerAsk $rv.body $explicitOnly
+            if ($null -eq $isAsk) { $unreadable = $true } elseif ($isAsk) { $askUtc = $rv.updated; $askSrc = 'review' }
+        }
     }
+    if ($unreadable) { $out.Add("UNKNOWN pr=$n reason=markdown-unparsable$hp"); $counts.unknown++; continue }
     # COS-SCAN-UNDATED-ASK-1 r1b (sol SG-08): one more candidate, the newest bus commit that changed this file, for a follow-up ask under an UNSTAMPED heading. Only a file whose text holds an ACK request is read
     # (a header-time commit of the same file has no ask to date), only when the header did not already fall back to the commit time, and not when a stamped ask section already dates the file at or after that commit.
     # A commit time that cannot be read is UNKNOWN: an unread file never reads as ANSWERED.
-    if ($p.src -ne 'bus-commit' -and (HasAskText $e.text -ExplicitOnly:$explicitOnly)) {
+    if ($p.src -ne 'bus-commit' -and (HasAskText $e.text -ExplicitOnly:$explicitOnly -Headings $busHeads)) {
         $lc = Get-FeedbackLatestCommitTime $e
         if ($lc.state -eq 'unreadable') { $out.Add("UNKNOWN pr=$n reason=latest-commit-time-unreadable$hp"); $counts.unknown++; continue }
         if ($lc.state -eq 'ok' -and $lc.when -gt $askUtc -and @($stamps | Where-Object { $_ -ge $lc.when }).Count -eq 0) { $askUtc = $lc.when; $askSrc = 'bus-commit-latest' }
