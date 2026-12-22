@@ -2726,7 +2726,7 @@ def _glued_fence_eval(tmp_path, answer):
         f"$a = [Text.UTF8Encoding]::new($false).GetString([IO.File]::ReadAllBytes('{_psq(asrc)}')); "
         "$w = Get-LaneWorkEvidence -Engine 'codex' -Answer $a -ExitCode 0 -PromptChars 600 -RequireVerdict; "
         "$o = Get-LaneFinalJsonObject -Answer $a; "
-        "$v = if ($null -eq $o -or -not $o.ContainsKey('verdict')) { $null } else { [string]$o['verdict'] }; "
+        "$v = if ($null -ne $o -and $o.ContainsKey('verdict') -and $o['verdict'] -is [string]) { $o['verdict'] } else { $null }; "
         "[ordered]@{ workCompleted = $w.workCompleted; reason = $w.reason; verdict = $v; text = $a } | ConvertTo-Json -Compress -EscapeHandling EscapeNonAscii"
     )
     out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
@@ -2859,6 +2859,21 @@ def test_glued_fence_harnesses_judge_the_exact_text_a_leading_u_feff_included(tm
     # a text that begins U+FEFF and then a fence opener is refused fence-indent, whatever follows
     feff_fence = [g for t, g in zip(texts, got) if t.startswith("﻿```")]
     assert feff_fence and all(g[:2] == ["refuse", "fence-indent"] for g in feff_fence if g[0] != "not_glued"), feff_fence[:2]
+
+
+def test_glued_fence_single_answer_harness_keeps_the_json_kind_of_the_verdict(tmp_path):
+    # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r8 (sol r7): _glued_fence_eval cast the verdict with [string], so {"verdict":true} read back as
+    # "True" while the receipt refuses the Boolean. Oracle over every JSON kind: only a JSON string is a verdict, every other kind reads None.
+    kinds = {type(None): None, bool: "Boolean", int: "Number", float: "Number", list: "Array", dict: "Object"}
+    for value in ("APPROVE", True, False, None, 0, 7, 1.5, [], ["APPROVE"], {}, {"verdict": "APPROVE"}):
+        answer = "```json\n" + json.dumps({"verdict": value, "notes": "n" * 130}) + "```"
+        if isinstance(value, str):
+            want = (True, None, value)
+        elif value is None:
+            want = (False, "codex-no-verdict", None)
+        else:
+            want = (False, "codex-verdict-wrong-kind-" + kinds[type(value)], None)
+        assert _glued_fence_eval(tmp_path, answer) == want, value
 
 
 # KEY-PUBLISH-GLUED-FENCE-TRACKED-PR-1 r7 (adversary 527e0d56 A3, introduced major): r2-r6 read the codex key file by rule R0 (UTF-8 only, one
