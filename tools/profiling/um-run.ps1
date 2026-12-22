@@ -83,6 +83,10 @@ param(
     # instead, measured from the claim, not from submission.
     [int]$MaxQueueWaitSec = 86400,
     [string[]]$SideFile = @(),
+    # ULTRA-MAGNUS-G-SOURCE-ZIP-RETENTION-1: before a submission that carries side files, keep only the newest this-many
+    # <stem>-source.zip per subject in inbox\ (UmRunSideFileRetention.psm1: never a file this call, a live job or a lease
+    # names; deletes nothing when a job or lease read fails). 0 turns retention off.
+    [ValidateRange(0, 1000)][int]$SideFileKeepNewest = 3,
     # Keep a generator's own job id (so outbox\<JobId>.result.json and its artifacts line up).
     [string]$JobId = '',
     # ATTR3-FOOTAGE-STAGE-SUBMIT-RETRY-1 round 10: once past claimedAt + -TimeoutSec, this client
@@ -199,6 +203,22 @@ if ($PSCmdlet.ParameterSetName -eq 'Command') {
     $ScriptPath = $tmpSrc
 }
 if (-not (Test-Path $ScriptPath)) { throw "Script not found: $ScriptPath" }
+
+# ULTRA-MAGNUS-G-SOURCE-ZIP-RETENTION-1: the agents never remove a side file, so each DLL-pair submission left its ~0.31 GB
+# source zip in inbox\ for good (Ultra-Magnus G: full, 2026-12-22). Retention runs here, before this call places its own
+# side files, so the space is back before the copy. It never fails the submission: a failed pass prints its line and the
+# drop goes ahead exactly as before.
+$sideFileList = @($SideFile | ForEach-Object { $_ -split ';' } | Where-Object { $_ })
+if ($SideFileKeepNewest -gt 0 -and $sideFileList.Count -gt 0) {
+    try {
+        Import-Module (Join-Path $PSScriptRoot 'UmRunSideFileRetention.psm1') -Force -DisableNameChecking
+        $retention = Invoke-UmRunSideFileRetention -AgentShare $AgentShare -KeepNewest $SideFileKeepNewest `
+            -ProtectName @($sideFileList | ForEach-Object { [IO.Path]::GetFileName($_) }) -ProtectJobId $JobId
+        if ($retention.state -ne 'NOTHING') { Write-Host (Format-UmRunSideFileRetentionLine -Result $retention) }
+    } catch {
+        Write-Host "UMRUN_SIDEFILE_RETENTION state=FAIL_CLOSED reason=$($_.Exception.Message)"
+    }
+}
 
 # (r5: the fallback wait anchor for the drop-relative form; the drop's own sampledUtc is never earlier than this)
 $preDropAt = [DateTimeOffset]::Now
