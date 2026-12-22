@@ -2204,6 +2204,75 @@ bool leftToWorker( Queue &, const dynamic_prewarm::BuildJob &, long )
     return false;
 }
 
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r9 (sol r8 on 25abdc4e): the same pairs for this round's API; the fallback is what 25abdc4e did.
+template <typename Queue>
+auto armPost( Queue &queue, bool on, int ) -> decltype( queue.armInstallPost( on ), void() )
+{
+    queue.armInstallPost( on );
+}
+template <typename Queue>
+void armPost( Queue &, bool, long )
+{
+}
+template <typename Queue>
+auto claimPost( Queue &queue, int ) -> decltype( queue.claimInstallPost() )
+{
+    return queue.claimInstallPost();
+}
+template <typename Queue>
+bool claimPost( Queue &, long )
+{
+    return false;
+}
+template <typename Queue>
+auto takePost( Queue &queue, int ) -> decltype( queue.takeInstallPost() )
+{
+    return queue.takeInstallPost();
+}
+template <typename Queue>
+bool takePost( Queue &, long )
+{
+    return false;
+}
+// The production worker loop; at 25abdc4e it was MainWindow's own, which posted nothing.
+template <typename Queue, typename Build, typename Post>
+auto workerLoop( Queue &queue, const Build &build, const Post &post, int ) -> decltype( queue.runWorker( build, post ), void() )
+{
+    queue.runWorker( build, post );
+}
+template <typename Queue, typename Build, typename Post>
+void workerLoop( Queue &queue, const Build &build, const Post &, long )
+{
+    dynamic_prewarm::BuildJob job;
+    typename Queue::SourcePtr source;
+    while( queue.waitTake( job, source ) )
+    {
+        auto payload = build( job, *source );
+        source.reset();
+        queue.finish( std::move( payload ), 1.0 );
+    }
+}
+template <typename Job>
+auto askedByWalk( const Job &job, int ) -> decltype( bool( job.walk ) )
+{
+    return job.walk;
+}
+template <typename Job>
+bool askedByWalk( const Job &, long )
+{
+    return true;
+}
+template <typename Queue>
+auto passOutstanding( const Queue &queue, uint64_t baseGen, uint64_t epoch, int ) -> decltype( queue.outstanding( baseGen, epoch, true ) )
+{
+    return queue.outstanding( baseGen, epoch, true );
+}
+template <typename Queue>
+size_t passOutstanding( const Queue &queue, uint64_t baseGen, uint64_t epoch, long )
+{
+    return queue.outstanding( baseGen, epoch );
+}
+
 // The figures of one append of a record's line.
 template <typename Pass>
 auto lineFigures( Pass &pass, double workerNow, int heldNow, int )
@@ -2246,6 +2315,31 @@ struct PrewarmWindowModel
     Slicer slicer;
     dynamic_prewarm::WalkStampReservation start;
     dynamic_prewarm::InstallWait wait;
+    int posts = 0; // queued GUI calls not delivered yet
+
+    // The worker finishes its build, and posts when the queue says so (runWorker).
+    void finish( int payload )
+    {
+        queue.finish( std::move( payload ), 1.0 );
+        if( claimPost( queue, 0 ) ) ++posts;
+    }
+    // The event loop delivers every queued call (installPostedDynamicGpuConfigBuilds); no draw runs.
+    void deliverPosts( void )
+    {
+        for( ; posts > 0; --posts )
+        {
+            if( takePost( queue, 0 ) && !playing ) install();
+        }
+    }
+    // A render lookup that misses while playing.
+    bool renderMiss( const Tuple &t )
+    {
+        dynamic_prewarm::BuildJob job;
+        job.tuple = t;
+        job.baseGen = baseGen;
+        job.epoch = epoch;
+        return queue.submit( job, source, true, AsyncFakeQueue::LockMode::Try );
+    }
 
     AsyncFakeEntry *find( const Tuple &t )
     {
@@ -2272,10 +2366,11 @@ struct PrewarmWindowModel
     }
     void install( void )
     {
+        armPost( queue, !playing, 0 );
         queue.drain( baseGen, epoch, [this]( const dynamic_prewarm::BuildJob &job, int &&payload ) {
             if( payload == 0 )
             {
-                loseBuild( wait, job.baseGen, job.epoch, 0 );
+                if( askedByWalk( job, 0 ) ) loseBuild( wait, job.baseGen, job.epoch, 0 );
                 return;
             }
             put( job.tuple, job.walkStamp );
@@ -2302,8 +2397,7 @@ struct PrewarmWindowModel
                 return;
             }
         }
-        size_t left = 0;
-        if( queue.tryOutstanding( baseGen, epoch, left ) && wait.settle( left, baseGen, epoch ) ) prewarmedDigest = wait.digest();
+        if( wait.settle( passOutstanding( queue, baseGen, epoch, 0 ), baseGen, epoch ) ) prewarmedDigest = wait.digest();
     }
     bool lookup( const Tuple &t )
     {
@@ -2362,7 +2456,7 @@ struct PrewarmWindowModel
                                               [this]( const Tuple &t ) { return lookup( t ); }, [this]() { return now; } );
         if( s.passComplete )
         {
-            if( queue.outstanding( baseGen, epoch ) == 0 && !lostBuild( wait, baseGen, epoch, 0 ) ) prewarmedDigest = digest;
+            if( passOutstanding( queue, baseGen, epoch, 0 ) == 0 && !lostBuild( wait, baseGen, epoch, 0 ) ) prewarmedDigest = digest;
             else wait.begin( digest, baseGen, epoch );
         }
         return true;
@@ -2696,4 +2790,631 @@ TEST(LookAssistDynamic, PrewarmWorkerCallCountScalesLinearlyWithTheTupleCount)
         ASSERT_TRUE( r4 > 3.4 && r4 < 4.6 );
         ASSERT_TRUE( a.maxGuiCallMs < 10.0 && b.maxGuiCallMs < 10.0 && c.maxGuiCallMs < 10.0 );
     }
+}
+
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r9: the fix round for the sol r8 key on 25abdc4e. Each test below is RED there.
+
+TEST(LookAssistDynamic, PrewarmResubmittedBuildTakesTheLargerWalkStamp)
+{
+    // Blocker 1. P has walk stamp 1002 and is queued, in flight, finished or staged; a restarted pass asks for it with 1506 while
+    // the cache is full of entries stamped 1249..1504. It kept 1002 and the cache refused it with nothing left outstanding. The
+    // build takes the larger stamp in every state; a render demand (0) stays 0, whatever asks before or after it.
+    const uint64_t kinds[] = { 0, 800, 1002, 1506 };
+    int cases = 0;
+    for( int state = 0; state < 4; ++state ) // 0 queued, 1 in flight, 2 finished, 3 staged
+    {
+        for( const uint64_t firstStamp : kinds )
+        {
+            for( const uint64_t secondStamp : kinds )
+            {
+                resetParking();
+                AsyncFakeQueue queue;
+                const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+                dynamic_prewarm::BuildJob job;
+                job.tuple = distinctTuple( 700 );
+                job.baseGen = 7;
+                job.epoch = 3;
+                dynamic_prewarm::BuildJob taken;
+                AsyncFakeQueue::SourcePtr src;
+                std::thread holder;
+                if( state == 3 )
+                {
+                    dynamic_prewarm::BuildJob other = job; // the worker takes it and parks inside the queue mutex
+                    other.tuple = distinctTuple( 701 );
+                    other.walkStamp = 5;
+                    ASSERT_TRUE( queue.submit( other, source, false ) );
+                    holder = std::thread( [&queue]() {
+                        dynamic_prewarm::BuildJob t;
+                        AsyncFakeQueue::SourcePtr held( new AsyncFakeSource(), []( const AsyncFakeSource *s ) {
+                            parkHere();
+                            delete s;
+                        } );
+                        queue.take( t, held );
+                    } );
+                    waitFor( g_parked, 5000 );
+                }
+                const AsyncFakeQueue::LockMode mode = state == 3 ? AsyncFakeQueue::LockMode::Try : AsyncFakeQueue::LockMode::Wait;
+                job.walkStamp = firstStamp;
+                const bool first = queue.submit( job, source, firstStamp == 0, mode );
+                const bool took = state == 0 || state == 3 || queue.take( taken, src );
+                if( state == 2 ) queue.finish( 1, 1.0 );
+                job.walkStamp = secondStamp;
+                const bool second = queue.submit( job, source, secondStamp == 0, mode );
+                if( state == 3 )
+                {
+                    g_release = true;
+                    holder.join();
+                    queue.finish( 1, 1.0 );
+                }
+                resetParking();
+                ASSERT_TRUE( first && took && !second );
+
+                std::vector<AsyncFakeEntry> cache;
+                for( int i = 0; i < 256; ++i )
+                {
+                    AsyncFakeEntry e;
+                    e.baseConfigGen = 7;
+                    e.exposure = distinctTuple( i ).exposure;
+                    e.temperature = 5000;
+                    e.lastUse = 1249 + static_cast<uint64_t>( i );
+                    cache.push_back( e );
+                }
+                uint64_t useCounter = 2000;
+                const auto install = [&]( const dynamic_prewarm::BuildJob &j, int && ) {
+                    AsyncFakeEntry e;
+                    e.baseConfigGen = j.baseGen;
+                    e.exposure = j.tuple.exposure;
+                    e.temperature = j.tuple.temperature;
+                    e.tint = j.tuple.tint;
+                    dynamic_prewarm::installEntry( cache, 256, std::move( e ), j.walkStamp, useCounter );
+                };
+                queue.drain( 7, 3, install );
+                while( queue.take( taken, src ) ) queue.finish( 1, 1.0 );
+                if( state == 1 ) queue.finish( 1, 1.0 );
+                queue.drain( 7, 3, install );
+                ASSERT_EQ( static_cast<size_t>( 0 ), queue.outstanding( 7, 3 ) );
+                uint64_t resident = 0;
+                for( const AsyncFakeEntry &e : cache )
+                {
+                    if( e.exposure == job.tuple.exposure ) resident = e.lastUse;
+                }
+                const bool render = firstStamp == 0 || secondStamp == 0;
+                const uint64_t larger = std::max( firstStamp, secondStamp );
+                if( render ) ASSERT_TRUE( resident > 2000 );
+                else ASSERT_EQ( larger > 1249 ? larger : static_cast<uint64_t>( 0 ), resident );
+                ++cases;
+            }
+        }
+    }
+    ASSERT_EQ( 4 * 4 * 4, cases );
+}
+
+TEST(LookAssistDynamic, PrewarmBuildOnlyARenderAskedForNeverHoldsBackTheWalk)
+{
+    // Blocker 4. A render miss outside the walk's tuples is with the worker. The walk that covered all its own tuples certifies
+    // with it queued, in flight or finished, and stays certified (nothing to re-walk, Stop included) when its clone fails. The same
+    // miss for a tuple the walk asks for too, before or after the render, still counts: not certified until it is installed, and
+    // lost when its clone fails.
+    int cases = 0;
+    for( int n = 1; n <= 5; ++n )
+    {
+        for( int inWalk = 0; inWalk < 2; ++inWalk )
+        {
+            for( int renderFirst = 0; renderFirst < 2; ++renderFirst )
+            {
+                for( int state = 0; state < 3; ++state ) // when the walk completes: 0 queued, 1 in flight, 2 finished
+                {
+                    for( int payload = 0; payload < 2; ++payload ) // 0: its clone fails
+                    {
+                        for( int stop = 0; stop < 2; ++stop )
+                        {
+                            PrewarmWindowModel m;
+                            for( int i = 0; i < n; ++i ) m.frames.push_back( distinctTuple( i ) );
+                            const Tuple r = inWalk ? distinctTuple( 0 ) : distinctTuple( 900 );
+                            for( int i = inWalk; i < n; ++i ) m.put( distinctTuple( i ), 0 );
+                            dynamic_prewarm::BuildJob job;
+                            if( renderFirst ) ASSERT_TRUE( m.renderMiss( r ) );
+                            if( renderFirst && state > 0 ) ASSERT_TRUE( m.workerTakes( job ) );
+                            if( renderFirst && state == 2 ) m.queue.finish( std::move( payload ), 1.0 );
+                            if( renderFirst && state == 2 && inWalk ) continue; // the walk's own call drains it first
+                            const int late = payload;
+                            ASSERT_TRUE( m.prewarm( true ) );
+                            if( !renderFirst )
+                            {
+                                m.renderMiss( r );
+                                if( state > 0 ) ASSERT_TRUE( m.workerTakes( job ) );
+                                if( state == 2 ) m.queue.finish( int( late ), 1.0 );
+                            }
+                            if( !inWalk )
+                            {
+                                ASSERT_EQ( PrewarmWindowModel::digest, m.prewarmedDigest );
+                            }
+                            else
+                            {
+                                ASSERT_TRUE( m.prewarmedDigest != PrewarmWindowModel::digest );
+                            }
+                            if( stop )
+                            {
+                                m.playing = false;
+                                m.install();
+                            }
+                            if( state == 0 && !stop ) ASSERT_TRUE( m.workerTakes( job ) );
+                            if( ( state == 0 && !stop ) || state == 1 ) m.queue.finish( int( late ), 1.0 );
+                            m.install();
+                            if( !inWalk )
+                            {
+                                ASSERT_EQ( PrewarmWindowModel::digest, m.prewarmedDigest );
+                                ASSERT_EQ( static_cast<uint64_t>( 0 ), m.rewalkDigest );
+                                ASSERT_FALSE( m.prewarm( true ) ); // it does not walk again
+                                ASSERT_TRUE( m.guiBuilds.empty() );
+                            }
+                            else if( late == 1 && !( state == 0 && stop ) )
+                            {
+                                ASSERT_EQ( PrewarmWindowModel::digest, m.prewarmedDigest );
+                            }
+                            else
+                            {
+                                ASSERT_TRUE( m.prewarmedDigest != PrewarmWindowModel::digest );
+                            }
+                            ++cases;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ASSERT_EQ( 5 * ( 2 * 2 * 3 * 2 * 2 - 4 ), cases );
+}
+
+TEST(LookAssistDynamic, PrewarmFinishAfterTheLastPausedDrawPostsOneInstall)
+{
+    // Blocker 3. Stop with P in flight; the paused draw runs once and no other draw follows. When P finishes, the event loop
+    // delivers one queued call, which installs P and records the digest. Timing sweep: P finishes before the paused drain, between
+    // its cancel and its walk, or after the last draw. While playing no finish posts. A post delivered after Play was checked
+    // again, or after a lifecycle drop, installs nothing.
+    int cases = 0;
+    for( int n = 1; n <= 6; ++n )
+    {
+        for( int finishAt = 0; finishAt < 3; ++finishAt )
+        {
+            for( int then = 0; then < 4; ++then ) // before delivery: 0 nothing, 1 Play again, 2 New Session, 3 clip free
+            {
+                PrewarmWindowModel m;
+                for( int i = 0; i < n; ++i ) m.frames.push_back( distinctTuple( i ) );
+                m.prewarm( true );
+                dynamic_prewarm::BuildJob job;
+                ASSERT_TRUE( m.workerTakes( job ) );
+                if( n > 1 )
+                {
+                    m.finish( 1 ); // while playing: no post
+                    ASSERT_EQ( 0, m.posts );
+                    ASSERT_TRUE( m.workerTakes( job ) );
+                }
+                m.playing = false;
+                if( finishAt == 0 ) m.finish( 1 );
+                if( finishAt == 1 ) m.afterCancel = [&m]() { m.finish( 1 ); };
+                m.prewarm( false ); // the last paused draw
+                if( finishAt == 2 ) m.finish( 1 );
+                ASSERT_EQ( finishAt == 0 ? 0 : 1, m.posts );
+                if( finishAt != 0 ) ASSERT_FALSE( m.covered() );
+                if( then == 1 ) m.playing = true;
+                if( then == 2 ) m.queue.cancel();
+                if( then == 3 ) m.queue.cancelAndWaitIdle();
+                m.deliverPosts();
+                const bool installed = finishAt == 0 || then == 0;
+                ASSERT_EQ( installed, m.covered() );
+                ASSERT_EQ( installed, m.prewarmedDigest == PrewarmWindowModel::digest );
+                ASSERT_EQ( 0, m.posts ); // the delivery posted nothing: no loop
+                ++cases;
+            }
+        }
+    }
+    ASSERT_EQ( 6 * 3 * 4, cases );
+
+    // At most one post is outstanding however many builds finish; the next finish after its delivery posts again.
+    for( int k = 1; k <= 8; ++k )
+    {
+        PrewarmWindowModel m;
+        m.playing = false;
+        m.install();
+        for( int round = 0; round < 3; ++round )
+        {
+            for( int i = 0; i < k; ++i )
+            {
+                dynamic_prewarm::BuildJob job;
+                ASSERT_TRUE( m.renderMiss( distinctTuple( 100 * round + i ) ) );
+                ASSERT_TRUE( m.workerTakes( job ) );
+                m.finish( 1 );
+                ASSERT_EQ( 1, m.posts );
+            }
+            m.deliverPosts();
+            ASSERT_EQ( static_cast<size_t>( k * ( round + 1 ) ), m.cache.size() );
+        }
+    }
+}
+
+TEST(LookAssistDynamic, PrewarmWorkerLoopPostsUntilEveryPausedResultIsInstalled)
+{
+    // Blocker 3, the production worker loop (runWorker) on a real thread. The GUI side drains ONLY in a delivered post, so a
+    // missing post, or one lost between a finish and a drain, leaves a build uninstalled. Never more than one post outstanding.
+    AsyncFakeQueue queue;
+    const AsyncFakeQueue::SourcePtr source = std::make_shared<const AsyncFakeSource>();
+    armPost( queue, true, 0 );
+    std::atomic<int> posts( 0 );
+    std::atomic<int> mostPosts( 0 );
+    std::thread worker( [&]() {
+        workerLoop( queue, []( const dynamic_prewarm::BuildJob &job, const AsyncFakeSource & ) { return job.tuple.exposure; },
+                    [&]() {
+                        const int now = ++posts;
+                        if( now > mostPosts.load() ) mostPosts = now;
+                    },
+                    0 );
+    } );
+    const int n = 400;
+    dynamic_prewarm::BuildJob job;
+    job.baseGen = 4;
+    job.epoch = 4;
+    std::vector<int> installed;
+    int submitted = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds( 10 );
+    while( static_cast<int>( installed.size() ) < n && std::chrono::steady_clock::now() < deadline )
+    {
+        if( submitted < n )
+        {
+            job.tuple = distinctTuple( submitted++ );
+            queue.submit( job, source, false );
+        }
+        if( posts.load() > 0 )
+        {
+            --posts;
+            if( takePost( queue, 0 ) )
+            {
+                queue.drain( 4, 4, [&installed]( const dynamic_prewarm::BuildJob &, int &&p ) { installed.push_back( p ); } );
+            }
+        }
+        else if( posts.load() == 0 && submitted == n && queue.outstanding( 4, 4 ) == static_cast<size_t>( n ) && queue.idle() )
+        {
+            break; // everything finished long ago and nothing was ever posted
+        }
+        std::this_thread::yield();
+    }
+    queue.stop();
+    worker.join();
+    ASSERT_EQ( n, static_cast<int>( installed.size() ) );
+    for( int i = 0; i < n; ++i ) ASSERT_EQ( distinctTuple( i ).exposure, installed[static_cast<size_t>( i )] );
+    ASSERT_EQ( 1, mostPosts.load() );
+}
+
+// Blocker 5, second half. HeldEntry is new; against the 25abdc4e header it stays an incomplete type and the fallback below does
+// what MainWindow did there (it held the tuple and searched the cache for it).
+namespace dynamic_prewarm
+{
+template <typename Entry>
+class HeldEntry;
+}
+namespace
+{
+
+struct HeldFakeEntry
+{
+    uint64_t baseConfigGen = 0;
+    int exposure = 0;
+    int temperature = 0;
+    int tint = 0;
+    uint64_t lastUse = 0;
+    std::shared_ptr<int> clone;
+};
+
+template <typename Entry, typename = void>
+struct HeldState
+{
+    Tuple tuple;
+    uint64_t gen = 0;
+    bool valid = false;
+    void hold( const Entry &e, uint64_t )
+    {
+        tuple.exposure = e.exposure;
+        tuple.temperature = e.temperature;
+        tuple.tint = e.tint;
+        gen = e.baseConfigGen;
+        valid = true;
+    }
+    const Entry *serve( const std::vector<Entry> &cache, uint64_t baseGen, uint64_t ) const
+    {
+        if( !valid || gen != baseGen ) return nullptr;
+        for( const Entry &e : cache )
+        {
+            if( e.exposure == tuple.exposure && e.temperature == tuple.temperature && e.tint == tuple.tint ) return &e;
+        }
+        return nullptr;
+    }
+    bool stale( uint64_t, uint64_t ) const { return false; }
+    Entry release( void ) { return Entry(); }
+};
+template <typename Entry>
+struct HeldState<Entry, decltype( void( sizeof( dynamic_prewarm::HeldEntry<Entry> ) ) )>
+{
+    dynamic_prewarm::HeldEntry<Entry> held;
+    void hold( const Entry &e, uint64_t epoch ) { held.hold( e, epoch ); }
+    const Entry *serve( const std::vector<Entry> &, uint64_t baseGen, uint64_t epoch ) const { return held.serve( baseGen, epoch ); }
+    bool stale( uint64_t baseGen, uint64_t epoch ) const { return held.stale( baseGen, epoch ); }
+    Entry release( void ) { return held.release(); }
+};
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmHeldEntryOutlivesItsEviction)
+{
+    // Blocker 5b. A render lookup applied P; worker results then evict P from a full cache. The next playing miss is still served
+    // P's own clone. A base-generation or epoch change ends the hold, and the entry is freed only where the owner lets the released
+    // one go: not by the drain that runs in between, and not before that drain's first admit().
+    for( size_t capacity = 1; capacity <= 4; ++capacity )
+    {
+        for( int change = 0; change < 2; ++change ) // 0: the base generation moves, 1: the epoch
+        {
+            int clonesFreed = 0;
+            std::vector<HeldFakeEntry> cache;
+            HeldState<HeldFakeEntry> held;
+            uint64_t useCounter = 10;
+            const auto entry = [&clonesFreed]( int i ) {
+                HeldFakeEntry e;
+                e.baseConfigGen = 7;
+                e.exposure = i;
+                e.clone = std::shared_ptr<int>( new int( i ), [&clonesFreed]( int *p ) {
+                    ++clonesFreed;
+                    delete p;
+                } );
+                return e;
+            };
+            held.hold( *dynamic_prewarm::installEntry( cache, capacity, entry( 1 ), 0, useCounter ), 3 );
+            for( int i = 2; i < 2 + static_cast<int>( capacity ); ++i )
+            {
+                dynamic_prewarm::installEntry( cache, capacity, entry( i ), 0, useCounter );
+            }
+            for( const HeldFakeEntry &e : cache ) ASSERT_TRUE( e.exposure != 1 ); // evicted
+            const HeldFakeEntry *served = held.serve( cache, 7, 3 );
+            ASSERT_TRUE( served != nullptr );
+            ASSERT_EQ( 1, served->exposure );
+            ASSERT_EQ( 1, *served->clone );
+            ASSERT_EQ( 0, clonesFreed );
+
+            const uint64_t gen = change == 0 ? 8 : 7;
+            const uint64_t epoch = change == 1 ? 4 : 3;
+            ASSERT_TRUE( held.serve( cache, gen, epoch ) == nullptr );
+            ASSERT_TRUE( held.stale( gen, epoch ) );
+            AsyncFakeQueue queue;
+            dynamic_prewarm::BuildJob job;
+            job.baseGen = gen;
+            job.epoch = epoch;
+            ASSERT_TRUE( queue.submit( job, std::make_shared<const AsyncFakeSource>(), false ) );
+            dynamic_prewarm::BuildJob taken;
+            AsyncFakeQueue::SourcePtr src;
+            ASSERT_TRUE( queue.take( taken, src ) );
+            queue.finish( 1, 1.0 );
+            int freedAtAdmit = -1;
+            int freedAfterDrain = -1;
+            {
+                const HeldFakeEntry released = held.release();
+                queue.drain( gen, epoch, []( const dynamic_prewarm::BuildJob &, int && ) {}, [&]() {
+                    freedAtAdmit = clonesFreed;
+                    return true;
+                } );
+                freedAfterDrain = clonesFreed;
+            }
+            ASSERT_EQ( 0, freedAtAdmit );
+            ASSERT_EQ( 0, freedAfterDrain );
+            ASSERT_EQ( 1, clonesFreed );
+            ASSERT_FALSE( held.stale( gen, epoch ) );
+        }
+    }
+}
+
+// Blocker 6. The fake config lives in dynamic_prewarm, so the unqualified call below finds refreshDualIsoPeaks when the header has
+// it; without it the entry's config is served as it was built, as at 25abdc4e.
+namespace dynamic_prewarm
+{
+struct FakePeakConfig
+{
+    bool applyHighlightReconstruction = true;
+    bool highlightReconDualIso = true;
+    bool applyGradient = false;
+    int highestGreenDiso = 0;
+    int gradientHighestGreenDiso = 0;
+    uint64_t signature = 0x1234;
+    uint64_t lutGroupDigests[3] = { 11, 22, 33 };
+};
+} // namespace dynamic_prewarm
+namespace
+{
+
+template <typename Config>
+auto servePeaks( Config &config, int peak, int gradientPeak, int ) -> decltype( refreshDualIsoPeaks( config, peak, gradientPeak, 1 ) )
+{
+    refreshDualIsoPeaks( config, peak, gradientPeak, 1 );
+}
+template <typename Config>
+void servePeaks( Config &, int, int, long )
+{
+}
+
+// The dual-ISO reconstruction test of the preview (GpuPreviewProcessing.cpp, raw_processing.c) in exact integers: 10 * p1 < 11 * p0
+// is p1 < 1.1 * p0.
+bool reconstructs( int peak, int tmp1, int p0, int p1, int p2 )
+{
+    const int lo = std::max( 0, peak - 5000 );
+    const int hi = std::min( 65535, peak + 5000 );
+    return tmp1 >= lo && tmp1 <= hi && 10 * p1 < 11 * p0 && p1 < p2;
+}
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmServedEntryTakesTheLiveDualIsoPeaks)
+{
+    // Blocker 6. An entry built at peak 45000 is served after the frame's peak moved to 51200: the pixel of the finding is
+    // reconstructed at the live peak only. Sweep every built x live pair of a peak grid (the engine's (i-1)<<8 values and 65535),
+    // with and without a gradient, against the oracle "a build made now": its peaks, the same signature and digests exactly when
+    // the peaks did not move, and a different signature for every other peak. A config that does not read the peaks is untouched.
+    dynamic_prewarm::FakePeakConfig built;
+    built.highestGreenDiso = 45000;
+    ASSERT_FALSE( reconstructs( built.highestGreenDiso, 51200, 50000, 49000, 53000 ) );
+    dynamic_prewarm::FakePeakConfig served = built;
+    servePeaks( served, 51200, 0, 0 );
+    ASSERT_TRUE( reconstructs( served.highestGreenDiso, 51200, 50000, 49000, 53000 ) );
+    ASSERT_EQ( 45000, built.highestGreenDiso ); // the entry keeps what it was built with
+
+    std::vector<int> peaks;
+    for( int i = 0; i < 256; i += 15 ) peaks.push_back( i << 8 );
+    peaks.push_back( 65535 );
+    for( int gradientOn = 0; gradientOn < 2; ++gradientOn )
+    {
+        for( const int from : peaks )
+        {
+            std::vector<uint64_t> signatures;
+            for( const int to : peaks )
+            {
+                dynamic_prewarm::FakePeakConfig c;
+                c.applyGradient = gradientOn != 0;
+                c.highestGreenDiso = from;
+                c.gradientHighestGreenDiso = gradientOn ? from : 0;
+                const dynamic_prewarm::FakePeakConfig before = c;
+                servePeaks( c, to, to, 0 );
+                ASSERT_EQ( to, c.highestGreenDiso );
+                ASSERT_EQ( gradientOn ? to : 0, c.gradientHighestGreenDiso );
+                ASSERT_EQ( from == to, c.signature == before.signature );
+                ASSERT_EQ( from == to, c.lutGroupDigests[1] == before.lutGroupDigests[1] );
+                ASSERT_EQ( before.lutGroupDigests[0], c.lutGroupDigests[0] );
+                ASSERT_EQ( before.lutGroupDigests[2], c.lutGroupDigests[2] );
+                signatures.push_back( c.signature );
+                for( int off = 0; off < 2; ++off )
+                {
+                    dynamic_prewarm::FakePeakConfig idle = before;
+                    ( off ? idle.applyHighlightReconstruction : idle.highlightReconDualIso ) = false;
+                    servePeaks( idle, to, to, 0 );
+                    ASSERT_EQ( from, idle.highestGreenDiso );
+                    ASSERT_EQ( before.signature, idle.signature );
+                }
+            }
+            std::sort( signatures.begin(), signatures.end() );
+            ASSERT_TRUE( std::adjacent_find( signatures.begin(), signatures.end() ) == signatures.end() );
+        }
+    }
+}
+
+namespace
+{
+
+template <typename Pass>
+auto passIdOf( const Pass &pass, int ) -> decltype( uint64_t( pass.passId ) )
+{
+    return pass.passId;
+}
+template <typename Pass>
+uint64_t passIdOf( const Pass &, long )
+{
+    return 0;
+}
+template <typename Writer>
+auto droppedIdOf( const Writer &writer, int ) -> decltype( uint64_t( writer.droppedPassId ) )
+{
+    return writer.droppedPassId;
+}
+template <typename Writer>
+uint64_t droppedIdOf( const Writer &, long )
+{
+    return 0;
+}
+
+} // namespace
+
+TEST(LookAssistDynamic, PrewarmRecordPassIdNamesARetriedDuplicate)
+{
+    // Blocker 2. The sink stores a whole line and reports a failure, so the retry stores it again. Every delivered or duplicated
+    // line of one pass carries one pass id, and every pass another one: completed, abandoned and deferred passes, two alike in
+    // every figure included. A reader that keeps one line per id is left with each pass once, in order.
+    Slicer slicer;
+    dynamic_prewarm::DeferredRecords pending;
+    std::vector<uint64_t> ids;
+    const auto take = [&]( const dynamic_prewarm::EndedPasses &ended ) {
+        for( const PassStats &p : ended )
+        {
+            pending.add( p );
+            ids.push_back( passIdOf( p, 0 ) );
+        }
+    };
+    double now = 0.0;
+    const auto walk = [&]( uint64_t digest, int frames, double cost ) {
+        now = 0.0;
+        take( slicer.stepFrom( 0.0, digest, 1, Site::Draw, true, frames, 248, kCompletionBudgetMs, []( int f ) { return distinctTuple( f ); },
+                               [&now, cost]( const Tuple & ) {
+                                   now += cost;
+                                   return true;
+                               },
+                               [&now]() { return now; } ).endedPasses );
+    };
+    walk( 1, 3, 0.0 );  // completes
+    walk( 1, 3, 0.0 );  // the same pass again, alike in every figure
+    walk( 2, 9, 20.0 ); // runs out of budget
+    walk( 3, 3, 0.0 );  // ends it (done=0), completes its own
+    take( slicer.deferStart( 4, Site::Draw, true ) );
+    slicer.chargeDeferredCall( 1.0 );
+    walk( 4, 3, 0.0 );  // keyed from the deferred start
+    take( slicer.deferStart( 5, Site::Draw, true ) );
+    slicer.chargeDeferredCall( 1.0 );
+    take( slicer.reset() ); // a deferred start that never keyed
+    ASSERT_EQ( static_cast<size_t>( 6 ), ids.size() );
+    for( size_t i = 1; i < ids.size(); ++i ) ASSERT_TRUE( ids[i] > ids[i - 1] );
+
+    for( size_t tornAt = 0; tornAt < ids.size(); ++tornAt )
+    {
+        for( int failures = 1; failures <= 2; ++failures )
+        {
+            dynamic_prewarm::DeferredRecords batch = pending;
+            dynamic_prewarm::DeferredRecordWriter writer;
+            std::vector<uint64_t> lines; // the ids in the log file, in file order
+            int toFail = failures;
+            const auto writeRecord = [&]( PassStats &p ) {
+                lines.push_back( passIdOf( p, 0 ) ); // the body is stored either way
+                return !( passIdOf( p, 0 ) == ids[tornAt] && toFail-- > 0 );
+            };
+            const auto writeOverflow = []( const dynamic_prewarm::DeferredRecords & ) { return true; };
+            for( int attempt = 0; attempt <= failures; ++attempt ) writer.flush( batch, writeRecord, writeOverflow );
+            ASSERT_TRUE( batch.empty() );
+            ASSERT_EQ( ids.size() + static_cast<size_t>( failures ), lines.size() );
+            lines.erase( std::unique( lines.begin(), lines.end() ), lines.end() );
+            ASSERT_TRUE( lines == ids );
+        }
+    }
+
+    // The overflow aggregate and the dropped count: the id of their first pass, kept while a retry makes them grow.
+    dynamic_prewarm::DeferredRecords many;
+    dynamic_prewarm::DeferredRecordWriter writer;
+    std::vector<uint64_t> aggregateIds;
+    uint64_t firstFolded = 0;
+    const auto addPass = [&]() {
+        slicer.deferStart( 9, Site::Draw, true );
+        const dynamic_prewarm::EndedPasses ended = slicer.reset();
+        if( many.records.size() == dynamic_prewarm::DeferredRecords::kMaxRecords && many.overflowCount == 0 )
+        {
+            firstFolded = passIdOf( ended.back(), 0 );
+        }
+        many.add( ended.back() );
+    };
+    for( size_t i = 0; i < dynamic_prewarm::DeferredRecords::kMaxRecords + 3; ++i ) addPass();
+    const uint64_t firstRecord = passIdOf( many.records.front(), 0 );
+    for( int attempt = 0; attempt < 2; ++attempt )
+    {
+        writer.flush( many, []( PassStats & ) { return true; }, [&]( const dynamic_prewarm::DeferredRecords &w ) {
+            aggregateIds.push_back( passIdOf( w.overflow, 0 ) );
+            return false;
+        } );
+        addPass(); // folds into the kept aggregate
+    }
+    ASSERT_TRUE( firstFolded != 0 );
+    ASSERT_EQ( static_cast<size_t>( 2 ), aggregateIds.size() );
+    ASSERT_EQ( firstFolded, aggregateIds[0] );
+    ASSERT_EQ( firstFolded, aggregateIds[1] );
+    writer.flush( many, []( PassStats & ) { return true; }, []( const dynamic_prewarm::DeferredRecords & ) { return false; } );
+    ASSERT_TRUE( writer.droppedRecords > 0 );
+    ASSERT_EQ( firstFolded, droppedIdOf( writer, 0 ) );
+    ASSERT_TRUE( firstRecord < firstFolded );
 }

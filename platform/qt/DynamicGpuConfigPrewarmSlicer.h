@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -81,6 +82,10 @@ struct PassStats
     double totalMs = 0.0;
     double maxSliceMs = 0.0;
     bool done = false;         // true: completed; false: abandoned
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r9 (sol r8 on 25abdc4e): a record is delivered at least once (an append that stored the line
+    // and then reported a failure is retried). passId is the same on every retry of a record and different for the next pass of
+    // this process, so a reader drops the duplicate. An overflow aggregate has the id of the first pass folded into it.
+    uint64_t passId = 0;
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A3): the worker_ms and held figures of this record's line,
     // captured at its first append and kept for every retry, so a retried append logs the same figures.
     bool figuresCaptured = false;
@@ -155,7 +160,11 @@ struct DeferredRecords
             records.push_back( pass );
             return;
         }
-        if( overflowCount == 0 ) overflow = PassStats();
+        if( overflowCount == 0 )
+        {
+            overflow = PassStats();
+            overflow.passId = pass.passId;
+        }
         ++overflowCount;
         if( pass.done ) ++overflowDone;
         overflow.playing = overflow.playing || pass.playing;
@@ -173,7 +182,11 @@ struct DeferredRecords
     {
         for( const PassStats &pass : other.records ) add( pass );
         if( other.overflowCount <= 0 ) return;
-        if( overflowCount == 0 ) overflow = PassStats();
+        if( overflowCount == 0 )
+        {
+            overflow = PassStats();
+            overflow.passId = other.overflow.passId;
+        }
         overflowCount += other.overflowCount;
         overflowDone += other.overflowDone;
         overflow.playing = overflow.playing || other.overflow.playing;
@@ -220,6 +233,7 @@ struct DeferredRecordWriter
     bool writing = false;
     int failedAttempts = 0;    // consecutive failed flushes of the batch now waiting
     size_t droppedRecords = 0; // passes dropped at the bound and not yet reported (reportDropped)
+    uint64_t droppedPassId = 0; // r9: the first of them, the same on every retry of that report
 
     template <typename WriteRecord, typename WriteOverflow>
     FlushResult flush( DeferredRecords &pending, const WriteRecord &writeRecord, const WriteOverflow &writeOverflow )
@@ -255,6 +269,10 @@ struct DeferredRecordWriter
         if( failedAttempts >= kMaxFlushAttempts )
         {
             result.dropped = spare.passes();
+            if( droppedRecords == 0 )
+            {
+                droppedPassId = spare.records.empty() ? spare.overflow.passId : spare.records.front().passId;
+            }
             droppedRecords += result.dropped;
             spare.clear();
             failedAttempts = 0;
@@ -448,6 +466,7 @@ public:
             m_hasPending = false;
             m_completionPending = false;
             m_stats = PassStats();
+            m_stats.passId = ++m_lastPassId;
             m_stats.site = site;
             if( m_deferred && m_deferredDigest == digest )
             {
@@ -590,6 +609,7 @@ public:
             m_deferred = true;
             m_deferredDigest = digest;
             m_deferredStats = PassStats();
+            m_deferredStats.passId = ++m_lastPassId; // the pass it becomes keeps it
             m_deferredStats.site = site;
         }
         if( playing ) m_deferredStats.playing = true;
@@ -650,6 +670,7 @@ private:
     int m_nextFrame = 0;
     std::vector<uint64_t> m_seen; // the keys the pass in progress visited, in walk order (storage kept across passes)
     PassStats m_stats;
+    uint64_t m_lastPassId = 0; // r9: PassStats::passId
 };
 
 // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: the entry build runs off the GUI thread while Play is checked.
@@ -667,11 +688,23 @@ struct BuildJob
     uint64_t baseGen = 0;
     uint64_t epoch = 0;
     uint64_t walkStamp = 0; // != 0: a prewarm walk build, ranked by its walk stamp; 0: a render miss (next counter value)
+    bool walk = false;      // r9: a walk asked for it (set by the queue; it stays set when a render miss claims the rank)
 };
 
 inline bool sameBuild( const BuildJob &a, const BuildJob &b )
 {
     return a.tuple == b.tuple && a.baseGen == b.baseGen && a.epoch == b.epoch;
+}
+
+// The same build asked for again while the worker (or the staged list) has it. A render miss makes it a render build (stamp 0,
+// which stays 0). CPU-S1-FS-PLAY-FREEZE-940MS-2 r9 (sol r8 on 25abdc4e): a walk that asks again gives it the larger walk stamp,
+// the rank its own build would have (it kept the stamp of the earlier walk, and a full cache of newer entries refused it), and a
+// tuple both a walk and a render asked for counts for the walk.
+inline void mergeDemand( BuildJob &held, const BuildJob &job )
+{
+    held.walk = held.walk || job.walk || job.walkStamp != 0;
+    if( job.walkStamp == 0 ) held.walkStamp = 0;
+    else if( held.walkStamp != 0 ) held.walkStamp = std::max( held.walkStamp, job.walkStamp );
 }
 
 template <typename Source, typename Payload>
@@ -719,6 +752,7 @@ public:
         QueuedList node;
         node.emplace_back();
         node.back().job = job;
+        node.back().job.walk = job.walk || job.walkStamp != 0;
         node.back().source = source;
         node.back().front = front;
         std::lock_guard<std::mutex> staged( m_stagedMutex );
@@ -778,6 +812,39 @@ public:
         if( m_stopped ) return;
         node.back().job = m_current;
         m_done.splice( m_done.end(), node );
+    }
+
+    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r9 (sol r8 on 25abdc4e): the worker thread's loop. Each job is built with neither queue mutex
+    // held, its snapshot reference is dropped, the result is finished, and then, only while a GUI call that was not playing has
+    // armed it, postInstall() is asked for ONE queued call to the drain on the GUI thread: nothing else would install a result that
+    // finished after the last paused draw. Returns once stop() was called.
+    template <typename Build, typename PostInstall>
+    void runWorker( const Build &build, const PostInstall &postInstall )
+    {
+        BuildJob job;
+        SourcePtr source;
+        while( waitTake( job, source ) )
+        {
+            const auto begun = std::chrono::steady_clock::now();
+            Payload payload = build( job, *source );
+            source.reset();
+            finish( std::move( payload ),
+                    std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begun ).count() );
+            if( claimInstallPost() ) postInstall();
+        }
+    }
+    // GUI thread, before the drain of the same call: whether a finish posts (not playing) or not (playing: every draw drains). A
+    // result finished before that drain takes the mutex is drained by it; one finished later sees the arming. The three lifecycle
+    // drops disarm, so a post that outlives the clip does nothing.
+    void armInstallPost( bool on ) { m_installPostArmed.store( on ); }
+    // Worker, after a finish: true when it must post. Never while a post is outstanding.
+    bool claimInstallPost( void ) { return m_installPostArmed.load() && !m_installPosted.exchange( true ); }
+    // GUI thread, first thing in the posted call: the post is no longer outstanding (a finish from here on posts again, and one
+    // before it is seen by this call's drain). Returns whether the call may still drain.
+    bool takeInstallPost( void )
+    {
+        m_installPosted.store( false );
+        return m_installPostArmed.load();
     }
 
     // GUI thread. Drops the queued jobs of another identity than (baseGen, epoch) unbuilt, then hands each finished result of
@@ -902,20 +969,22 @@ public:
     }
 
     // Builds of (baseGen, epoch) not installed yet: staged, queued, in flight, or finished and waiting for drain.
-    size_t outstanding( uint64_t baseGen, uint64_t epoch ) const
+    // r9 (sol r8 on 25abdc4e): walkOnly counts only the builds a walk asked for. That is what a pass waits for: a build only a
+    // render asked for is not one of its tuples.
+    size_t outstanding( uint64_t baseGen, uint64_t epoch, bool walkOnly = false ) const
     {
         std::lock_guard<std::mutex> staged( m_stagedMutex );
         std::lock_guard<std::mutex> lock( m_mutex );
-        return stagedLocked( baseGen, epoch ) + outstandingLocked( baseGen, epoch );
+        return stagedLocked( baseGen, epoch, walkOnly ) + outstandingLocked( baseGen, epoch, walkOnly );
     }
     // The same count without waiting (adversary pass 4 on dc4fae50, A2): false when the worker holds the mutex right now, and the
     // caller then treats the builds as still outstanding (a playing call never waits on the worker).
-    bool tryOutstanding( uint64_t baseGen, uint64_t epoch, size_t &n ) const
+    bool tryOutstanding( uint64_t baseGen, uint64_t epoch, size_t &n, bool walkOnly = false ) const
     {
         std::lock_guard<std::mutex> staged( m_stagedMutex );
         std::unique_lock<std::mutex> lock( m_mutex, std::try_to_lock );
         if( !lock.owns_lock() ) return false;
-        n = stagedLocked( baseGen, epoch ) + outstandingLocked( baseGen, epoch );
+        n = stagedLocked( baseGen, epoch, walkOnly ) + outstandingLocked( baseGen, epoch, walkOnly );
         return true;
     }
 
@@ -930,6 +999,7 @@ public:
     // after the unlock.
     void cancel( void )
     {
+        armInstallPost( false );
         dropStaged();
         std::list<Queued> droppedQueue;
         std::list<Queued> droppedSources;
@@ -950,7 +1020,8 @@ public:
     // CPU-S1-FS-PLAY-FREEZE-940MS-2 r8 (adversary pass on 2e2afb24, A2): Stop and pause. Drops every job the worker has not
     // started; the build in flight and the finished results stay, so the next drain installs them and nobody builds them again
     // (cancel dropped a result that finished after the paused drain, and the re-walk built it a second time). Never waits for a
-    // build. Returns how many of the dropped jobs were of (baseGen, epoch): those tuples now have no builder.
+    // build. Returns how many of the dropped jobs were walk builds of (baseGen, epoch): those tuples of a pass now have no builder
+    // (r9: a dropped build only a render asked for is no loss to the walk).
     size_t cancelQueued( uint64_t baseGen, uint64_t epoch )
     {
         QueuedList dropped; // declared before the locks: the snapshots are freed after the unlock
@@ -963,7 +1034,7 @@ public:
         size_t n = 0;
         for( const Queued &q : dropped )
         {
-            if( q.job.baseGen == baseGen && q.job.epoch == epoch ) ++n;
+            if( counts( q.job, baseGen, epoch, true ) ) ++n;
         }
         return n;
     }
@@ -982,7 +1053,7 @@ public:
             if( sameBuild( d.job, job ) ) held = &d.job;
         }
         if( !held ) return false;
-        if( held->walkStamp != 0 ) held->walkStamp = job.walkStamp;
+        mergeDemand( *held, job );
         return true;
     }
 
@@ -993,6 +1064,7 @@ public:
     // the worker's finish never waits behind a snapshot or payload free.
     void cancelAndWaitIdle( void )
     {
+        armInstallPost( false );
         dropStaged();
         std::list<Queued> droppedQueue;
         std::list<Queued> droppedSources;
@@ -1019,6 +1091,7 @@ public:
     // r6 (Grok CoS G1 on 312a41f8): what it drops is freed after the unlock (locals declared before the lock).
     void stop( void )
     {
+        armInstallPost( false );
         dropStaged();
         std::list<Queued> droppedQueue;
         std::list<Queued> droppedSources;
@@ -1074,19 +1147,19 @@ private:
         if( m_stopped ) return false;
         if( m_inFlight && sameBuild( m_current, job ) )
         {
-            if( job.walkStamp == 0 ) m_current.walkStamp = 0;
+            mergeDemand( m_current, job );
             return false;
         }
         for( Done &d : m_done )
         {
             if( !sameBuild( d.job, job ) ) continue;
-            if( job.walkStamp == 0 ) d.job.walkStamp = 0;
+            mergeDemand( d.job, job );
             return false;
         }
         for( auto it = m_queue.begin(); it != m_queue.end(); ++it )
         {
             if( !sameBuild( it->job, job ) ) continue;
-            if( job.walkStamp == 0 ) it->job.walkStamp = 0;
+            mergeDemand( it->job, job );
             if( front && it != m_queue.begin() ) m_queue.splice( m_queue.begin(), m_queue, it ); // r6: a list, O(1)
             return false;
         }
@@ -1140,7 +1213,7 @@ private:
         for( auto it = m_staged.begin(); it != m_staged.end(); ++it )
         {
             if( !sameBuild( it->job, q.job ) ) continue;
-            if( q.job.walkStamp == 0 ) it->job.walkStamp = 0;
+            mergeDemand( it->job, q.job );
             if( q.front )
             {
                 it->front = true;
@@ -1171,12 +1244,16 @@ private:
             if( !queueNodeLocked( m_staged, last ) ) m_droppedQueued.splice( m_droppedQueued.end(), m_staged, last );
         }
     }
-    size_t stagedLocked( uint64_t baseGen, uint64_t epoch ) const
+    static bool counts( const BuildJob &job, uint64_t baseGen, uint64_t epoch, bool walkOnly )
+    {
+        return job.baseGen == baseGen && job.epoch == epoch && ( job.walk || !walkOnly );
+    }
+    size_t stagedLocked( uint64_t baseGen, uint64_t epoch, bool walkOnly ) const
     {
         size_t n = 0;
         for( const Queued &s : m_staged )
         {
-            if( s.job.baseGen == baseGen && s.job.epoch == epoch ) ++n;
+            if( counts( s.job, baseGen, epoch, walkOnly ) ) ++n;
         }
         return n;
     }
@@ -1192,18 +1269,18 @@ private:
         m_accepted.clear(); // r8 (A4): the caller drops the queued and finished builds next
     }
 
-    size_t outstandingLocked( uint64_t baseGen, uint64_t epoch ) const
+    size_t outstandingLocked( uint64_t baseGen, uint64_t epoch, bool walkOnly ) const
     {
         size_t n = 0;
-        if( m_inFlight && m_current.baseGen == baseGen && m_current.epoch == epoch ) ++n;
+        if( m_inFlight && counts( m_current, baseGen, epoch, walkOnly ) ) ++n;
         if( m_cancelPending.load( std::memory_order_acquire ) ) return n; // r5: the queued and finished work goes with it
         for( const Queued &q : m_queue )
         {
-            if( q.job.baseGen == baseGen && q.job.epoch == epoch ) ++n;
+            if( counts( q.job, baseGen, epoch, walkOnly ) ) ++n;
         }
         for( const Done &d : m_done )
         {
-            if( d.job.baseGen == baseGen && d.job.epoch == epoch ) ++n;
+            if( counts( d.job, baseGen, epoch, walkOnly ) ) ++n;
         }
         return n;
     }
@@ -1255,6 +1332,8 @@ private:
     bool m_stopped = false;
     // r5: set by a cancel before it tries the mutex; cleared (and applied) only under m_mutex.
     std::atomic<bool> m_cancelPending{ false };
+    std::atomic<bool> m_installPostArmed{ false }; // r9: a finish posts an install call (armInstallPost)
+    std::atomic<bool> m_installPosted{ false };    // r9: one is outstanding
     double m_workerMs = 0.0;
 };
 
@@ -1289,6 +1368,60 @@ Entry *installEntry( std::vector<Entry> &cache, size_t capacity, Entry &&entry, 
     }
     *smallest = std::move( entry );
     return &( *smallest );
+}
+
+// The entry the last render lookup applied: what a playing render miss of the same base generation and cache epoch is served.
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r9 (sol r8 on 25abdc4e): it holds the entry itself, its clone by shared ownership, not only its
+// tuple, so an eviction of the cache's copy cannot drop the applied look back to the base grade. release() hands the entry out, so
+// the owner decides where a last reference is freed (never under a queue mutex, never before a playing drain's first admit()).
+template <typename Entry>
+class HeldEntry
+{
+public:
+    void hold( const Entry &entry, uint64_t epoch )
+    {
+        m_entry = entry;
+        m_epoch = epoch;
+        m_valid = true;
+    }
+    const Entry *serve( uint64_t baseGen, uint64_t epoch ) const
+    {
+        return m_valid && m_entry.baseConfigGen == baseGen && m_epoch == epoch ? &m_entry : nullptr;
+    }
+    // Held for another base generation or epoch: it is never served again.
+    bool stale( uint64_t baseGen, uint64_t epoch ) const { return m_valid && !serve( baseGen, epoch ); }
+    Entry release( void )
+    {
+        m_valid = false;
+        return std::exchange( m_entry, Entry() );
+    }
+
+private:
+    Entry m_entry;
+    uint64_t m_epoch = 0;
+    bool m_valid = false;
+};
+
+// CPU-S1-FS-PLAY-FREEZE-940MS-2 r9 (sol r8 on 25abdc4e): a dual-ISO peak moves from frame to frame (analyse_frame_highest_green
+// runs on every processed frame, raw_processing.c), so it is not part of the cache identity (every frame would miss); the served
+// COPY of an entry's config takes the live peaks here. Nothing changes when they are equal, or when the config does not read them
+// (no reconstruction, or not dual ISO). The moved peaks are folded into the signature and their digest group, both cache keys, in
+// O(1): no table is hashed again. gradientPeak counts only with a gradient, as in gpuPreviewProcessingBuildConfig.
+template <typename Config>
+void refreshDualIsoPeaks( Config &config, int peak, int gradientPeak, int digestGroup )
+{
+    if( !config.applyHighlightReconstruction || !config.highlightReconDualIso ) return;
+    const int gradient = config.applyGradient ? gradientPeak : config.gradientHighestGreenDiso;
+    if( config.highestGreenDiso == peak && config.gradientHighestGreenDiso == gradient ) return;
+    config.highestGreenDiso = peak;
+    config.gradientHighestGreenDiso = gradient;
+    const uint64_t peaks = ( static_cast<uint64_t>( static_cast<uint32_t>( peak ) ) << 32 ) | static_cast<uint32_t>( gradient );
+    const auto fold = [peaks]( uint64_t hash ) {
+        hash = ( hash ^ ( peaks + 1 ) ) * 0x9E3779B97F4A7C15ULL;
+        return hash ^ ( hash >> 32 );
+    };
+    config.signature = fold( config.signature );
+    config.lutGroupDigests[digestGroup] = fold( config.lutGroupDigests[digestGroup] );
 }
 
 // A pass that completed while some of its builds were still on the worker records its prewarmed digest only once every one of

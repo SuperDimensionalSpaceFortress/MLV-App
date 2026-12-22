@@ -1368,6 +1368,7 @@ private:
         ++m_dynamicGpuConfigCacheEpoch;
         m_dynamicGpuConfigBuildQueue.cancel(); // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: no worker build outlives the receipt's curve
         abandonDynamicGpuConfigPrewarmPass();
+        m_dynamicGpuConfigHeld.release();
         m_dynamicGpuConfigCachePrewarmedDigest = 0;
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
@@ -2336,12 +2337,14 @@ private:
     // worker (0: none). The next prewarm call of that identity walks it, a continue-only Stop redraw included; cleared when used
     // and by every abandon.
     uint64_t m_dynamicGpuConfigRewalkDigest = 0;
-    dynamic_prewarm::Tuple m_dynamicGpuConfigHeldTuple;
-    uint64_t m_dynamicGpuConfigHeldGen = 0;
-    bool m_dynamicGpuConfigHeldValid = false;
+    // r9 (sol r8 on 25abdc4e): the held entry itself, its clone shared, so evicting the cache's copy keeps the applied look. Released
+    // on a base-generation change, at every epoch bump and at the clip free.
+    dynamic_prewarm::HeldEntry<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigHeld;
     int m_dynamicGpuConfigHeldServed = 0; // render misses served the held entry since the last prewarm record (telemetry)
     bool submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front );
     void installDynamicGpuConfigBuilds( uint64_t baseGen, const std::function<double()> &callElapsedMs );
+    // r9 (sol r8 on 25abdc4e): the one queued call a build finished while not playing posts to the GUI thread.
+    void installPostedDynamicGpuConfigBuilds( void );
     void stopDynamicGpuConfigBuildWorker( void );
     // installFinished: the first lookup of a frame request (dynamicLookOverrideForFrame) installs the worker's finished entries;
     // the request's later lookups (its preview config) do not, so one request never mixes two grades (adversary pass on
