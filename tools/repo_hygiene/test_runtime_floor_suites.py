@@ -544,6 +544,12 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
         self.assertEqual(["python3.99", "py"], probed)
 
+    def test_a_unc_profile_is_never_probed_for_a_runtime(self):
+        with (mock.patch.object(rfs, "_probe", return_value=None), mock.patch.object(rfs.shutil, "which", return_value=None),
+              mock.patch.object(rfs.Path, "is_file", side_effect=AssertionError("network read")),
+              mock.patch.dict(os.environ, {"LOCALAPPDATA": r"\\server\profiles\u\AppData\Local"})):
+            self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+
     def test_absent_runtime_prints_skip_absent_and_is_not_a_pass(self):
         data = manifest_of(row("r", ["tools/a.py"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_a.py"}]))
         repo = FixtureRepo(self, data, {"tools/a.py": "x = 1\n", "tools/test_a.py": "def test_a():\n    assert True\n"},

@@ -63,13 +63,13 @@ SCRIPT_PATTERNS = [re.compile(p, re.I | re.M) for p in (
     # the launcher as a quoted program name: & 'py', Get-Command "py.exe", $exe = 'py'
     rf"(?<![\w$])(['\"])(?:[^'\"\n]*[\\/])?{AT}\1",
     # the launcher in command position: `py -3 x`, `& py $x`, `(py -3 ...)`, `= py -3`
-    rf"(?:^|[;&|({{=]|\b(?:call|start|then|do|else|exec|env)[ \t])[ \t]*@?{AT}[ \t]+[-$@\"'%\w./\\`^]",
+    rf"(?:^|[;&|({{=]|\b(?:call|start|then|do|else|exec|env|command|nohup)[ \t])[ \t]*@?{AT}[ \t]+[-$@\"'%\w./\\`^]",
     # the same with no argument; after a bracket or a bar only with .exe, because `ps1|py)` in a regex is a file type
-    rf"(?:^|&|[;|({{=](?=[ \t]*py\.exe))[ \t]*@?{AT}[ \t]*(?:$|[|;)}}])",
+    rf"(?:^|[&;]|[|({{=](?=[ \t]*py\.exe))[ \t]*@?{AT}(?=[ \t]*(?:$|[|;)}}]))",
     # `start "title" /min py -3 x`
     rf"^[ \t]*@?start[ \t][^\n]*[ \t]{AT}[ \t]",
     # the launcher as an unquoted parameter value
-    rf"(?:Start-Process|Get-Command|\bgcm|\bsaps|-FilePath|-FileName|-Name|-Exe)[ \t]+{AT}(?![\w.])",
+    rf"(?:(?:Start-Process|Get-Command|\bgcm|\bsaps)[ \t]+|-(?:FilePath|FileName|Name|Exe)(?:[ \t]+|:[ \t]*)){AT}(?![\w.])",
     # a full path to it
     r"[\\/](?P<at>py\.exe)\b",
 )]
@@ -206,7 +206,7 @@ class DetectorTests(unittest.TestCase):
         for sample in ("& {p} -3 x", "{p} -3 x", "$x = {p} -3.13", "$x = (& {p} -3 -c 'x')", "& '{p}' x", "Get-Command {p}.exe -EA 0",
                        "Get-Command -Name '{p}'", "Start-Process {p} -Arg x", "Start-Process -FilePath {p}.exe", "[string]$Python = '{p}',",
                        "@{p} -3 %*", "call {p}.exe x", 'start "" /min {p} -3 x', "if ($a) {{ {p} $s }}", "& C:\\Windows\\{p}.exe x", "& {P} -3 x",
-                       "& {p}.exe `\n  -3 x", "{p}.exe", "& {p}", "{p}.exe | more", "$x = ({p}.exe)"):
+                       "& {p}.exe `\n  -3 x", "{p}.exe", "& {p}", "{p}.exe | more", "$x = ({p}.exe)", "Start-Process -FilePath:{p}.exe -ArgumentList '-3'", "command {p} -3 x"):
             code = sample.format(p=self.P, P=self.P.upper())
             with self.subTest(code=code):
                 self.assertEqual(launch_lines("x.ps1", ("\n" + code).encode("utf-8")), [2])
@@ -223,6 +223,7 @@ class DetectorTests(unittest.TestCase):
         one = f"$launcher = Get-Command -Name '{self.P}.exe' -CommandType Application"
         self.assertEqual(launch_lines("x.ps1", one.encode()), [1])
         self.assertEqual(launch_lines("x.ps1", f"{self.P} -3 -c 'print(1)' | Out-Null; {one}".encode()), [1, 1])
+        self.assertEqual(launch_lines("x.ps1", f"{self.P}; {self.P};".encode()), [1, 1])
         two = f'run(["{self.P}", "a"]); run(["{self.P}", "b"])'
         self.assertEqual(launch_lines("x." + self.P, two.encode()), [1, 1])
 
@@ -232,6 +233,9 @@ class DetectorTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt" and PWSH, "needs Windows and pwsh")
 class ResolverTests(unittest.TestCase):
+    FAKE_VERSION = ("function Get-RepoPythonMinor([string]$Exe) { if ([IO.File]::Exists($Exe) -and [IO.FileInfo]::new($Exe).Length) "
+                    "{ return [int][regex]::Match($Exe, 'core-3\\.(\\d+)').Groups[1].Value }; return -1 }; ")
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="repo python ")
         self.addCleanup(tmp.cleanup)
@@ -241,9 +245,10 @@ class ResolverTests(unittest.TestCase):
         return subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True,
                               timeout=120, env={**os.environ, **env}, creationflags=no_window_flags())
 
-    def resolve(self, local_app_data: str, prelude: str = "") -> dict:
+    def resolve(self, local_app_data: str, prelude: str = "", fake: bool = True) -> dict:
         # LOCALAPPDATA is set inside the shell, so its own startup sees the real one
-        done = self.pwsh(f"{prelude}. '{HELPER}'; $env:LOCALAPPDATA = $env:RP_LAD; Resolve-RepoPython | ConvertTo-Json -Compress", RP_LAD=local_app_data)
+        done = self.pwsh(f"{prelude}. '{HELPER}'; {self.FAKE_VERSION if fake else ''}$env:LOCALAPPDATA = $env:RP_LAD; Resolve-RepoPython | ConvertTo-Json -Compress",
+                         RP_LAD=local_app_data)
         self.assertEqual(done.returncode, 0, done.stderr)
         return json.loads(done.stdout)
 
@@ -280,14 +285,33 @@ class ResolverTests(unittest.TestCase):
 
     def test_a_network_drive_is_never_listed(self) -> None:
         self.fake_runtime(14)
-        done = self.pwsh(f". '{HELPER}'; $env:LOCALAPPDATA = $env:RP_LAD; Get-RepoPythonDriveType $env:RP_LAD; "
+        done = self.pwsh(f". '{HELPER}'; {self.FAKE_VERSION}$env:LOCALAPPDATA = $env:RP_LAD; Get-RepoPythonDriveType $env:RP_LAD; "
                          "function Get-RepoPythonDriveType { 'Network' }; (Resolve-RepoPython).Fallback", RP_LAD=str(self.tmp))
         self.assertEqual(done.stdout.split(), ["Fixed", "True"], done.stderr)
+
+    def test_a_linked_directory_is_never_read(self) -> None:
+        import _winapi
+        self.fake_runtime(14)
+        python = self.tmp / "Python"
+        for label, link, target in (("the root", self.tmp / "a" / "Python", python),
+                                    ("a runtime", self.tmp / "b" / "Python" / "pythoncore-3.14-64", python / "pythoncore-3.14-64")):
+            with self.subTest(label):
+                link.parent.mkdir(parents=True)
+                _winapi.CreateJunction(str(target), str(link))
+                self.assertTrue(self.resolve(str(self.tmp / ("a" if label == "the root" else "b")))["Fallback"])
+        self.assertFalse(self.resolve(str(self.tmp))["Fallback"])
+
+    def test_a_file_that_is_not_that_python_is_not_a_runtime(self) -> None:
+        self.fake_runtime(14)  # two bytes, as a cut-off install leaves
+        self.assertTrue(self.resolve(str(self.tmp), fake=False)["Fallback"])
+        done = self.pwsh(f". '{HELPER}'; Get-RepoPythonMinor $env:RP_EXE", RP_EXE=sys.executable)
+        self.assertEqual(done.stdout.strip(), str(sys.version_info[1]), done.stderr)
 
     def test_startup_output_is_not_taken_for_the_interpreter_path(self) -> None:
         banner = self.tmp / "banner"
         banner.mkdir()
-        (banner / "sitecustomize.py").write_text("print('Python startup complete', end='')\n", encoding="ascii")
+        (banner / "sitecustomize.py").write_text(
+            "import atexit, sys\nprint(sys.prefix + '\\\\LICENSE.txt')\nprint('Python startup complete', end='')\natexit.register(print, __file__)\n", encoding="ascii")
         relay = self.tmp / "relay.py"
         relay.write_text("import subprocess, sys\nsys.exit(subprocess.run([sys.executable, *sys.argv[2:]]).returncode)\n", encoding="ascii")
         shim = self.tmp / "shim.cmd"
@@ -360,6 +384,17 @@ class ChangedLauncherTests(unittest.TestCase):
         self.put("tools/coordination/coordination_watchdog.py", ECHO + "sys.exit(7)\n")
         argv = self.launch("& ./tools/coordination/coordination-heartbeat.ps1 -Once -RepoRoot $odd[1]")
         self.assertEqual(argv, ["--repo-root", self.ODD[1]])
+
+    def test_the_heartbeat_loop_resolves_python_for_every_run(self) -> None:
+        self.put("tools/coordination/coordination-heartbeat.ps1")
+        self.put("tools/coordination/coordination_watchdog.py", "import sys\nprint('OPT=%d' % sys.flags.optimize)\n")
+        self.put("tools/Resolve-RepoPython.ps1", "function Resolve-RepoPython { $n = [int]$env:HB_N; $env:HB_N = $n + 1\n"
+                 f"  return [pscustomobject]@{{ Exe = '{sys.executable}'; Path = '{sys.executable}'; Fallback = $false; Lead = @('-O') * $n }} }}\n")
+        runner = self.put("runner.ps1", "$script:naps = 0\nfunction Start-Sleep { if (++$script:naps -ge 2) { exit 7 } }\n"
+                          "& ./tools/coordination/coordination-heartbeat.ps1 -RepoRoot .\nexit $LASTEXITCODE\n")
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner)], capture_output=True, text=True, timeout=120,
+                              cwd=self.repo, creationflags=no_window_flags())
+        self.assertEqual((done.returncode, done.stdout.split()), (7, ["OPT=0", "OPT=1"]), done.stderr)
 
     def test_closeout_cli(self) -> None:
         self.put("tools/closeout/Invoke-CloseoutCli.ps1")

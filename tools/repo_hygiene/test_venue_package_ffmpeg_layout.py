@@ -475,7 +475,10 @@ class ScriptsInstallUnconditionallyTests(unittest.TestCase):
                         self._assert_one_unconditional_install(mutant, variable)
 
 
-@_requires(os.name == "nt" and bool(PWSH) and bool(shutil.which("py")), "needs Windows, pwsh and py.exe")
+_PYTHON = shutil.which("py") or any((Path(os.environ.get("LOCALAPPDATA") or ".") / "Python").glob("pythoncore-3.1?-64/python.exe"))
+
+
+@_requires(os.name == "nt" and bool(PWSH) and bool(_PYTHON), "needs Windows, pwsh and an installed runtime or py.exe")
 class HelperBehaviourTests(unittest.TestCase):
     """The real helper on the real in-repo archive."""
 

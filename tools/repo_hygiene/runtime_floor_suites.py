@@ -315,8 +315,9 @@ def detect_runtime(runtime_id: str) -> dict:
     if sys.version_info[:2] == (major, minor):
         candidates.append([sys.executable])
     # The runtime itself first: a launch through the WindowsApps py alias leaks in AppXSvc (tools/Resolve-RepoPython.ps1).
-    core = Path(os.environ.get("LOCALAPPDATA") or "") / "Python" / f"pythoncore-{major}.{minor}-64" / "python.exe"
-    if core.is_absolute() and core.is_file():
+    local = os.environ.get("LOCALAPPDATA") or ""
+    core = Path(local) / "Python" / f"pythoncore-{major}.{minor}-64" / "python.exe"
+    if re.match(r"[A-Za-z]:[\\/]", local) and core.is_file():  # a drive path: a UNC profile is not probed
         candidates.append([str(core)])
     if shutil.which(f"python{major}.{minor}"):
         candidates.append([f"python{major}.{minor}"])

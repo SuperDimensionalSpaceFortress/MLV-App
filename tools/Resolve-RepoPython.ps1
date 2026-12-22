@@ -7,9 +7,10 @@
 #   $rp = Resolve-RepoPython
 #   & $rp.Exe @($rp.Lead) script.py <args>
 # The rule: the HIGHEST %LOCALAPPDATA%\Python\pythoncore-3.<N>-64\python.exe, which is the runtime `py -3` picks. Not counted: a runtime
-# below 3.10 (the floor of these tools; a caller's own chain may still find a newer python), an empty python.exe, a LOCALAPPDATA that is
-# not rooted or is on a network drive (a listing there can outlast a caller's deadline), and Python\bin\python3.exe, a shim that sometimes
-# hands the interpreter an invalid stdin handle. With no such runtime (hosted CI, other hosts) the answer is `py -3`, as before.
+# below 3.10 (the floor of these tools; a caller's own chain may still find a newer python), a python.exe whose own version resource is not
+# that 3.<N> (an empty, cut-off or foreign file), anything behind a link or on a network drive (a read there can outlast a caller's
+# deadline), and Python\bin\python3.exe, a shim that sometimes hands the interpreter an invalid stdin handle. Packages are not looked at.
+# With no such runtime (hosted CI, other hosts) the answer is `py -3`, as before.
 # Properties:
 #   Exe       the program to launch: the runtime's full path, or 'py'
 #   Lead      the arguments that go before the caller's own: none, or '-3'
@@ -19,19 +20,31 @@
 
 function Get-RepoPythonDriveType([string]$Path) { return [string][IO.DriveInfo]::new($Path.Substring(0, 1)).DriveType }
 
+function Test-RepoPythonLink([string]$Dir) { return [bool]([IO.File]::GetAttributes($Dir) -band [IO.FileAttributes]::ReparsePoint) }
+
+# <N> of a 3.<N> interpreter, read from the file without starting it; -1 for anything else.
+function Get-RepoPythonMinor([string]$Exe) {
+    if (-not [IO.File]::Exists($Exe)) { return -1 }
+    $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
+    if ($v.FileMajorPart -eq 3) { return $v.FileMinorPart }
+    return -1
+}
+
 function Resolve-RepoPython {
     $localAppData = [string]$env:LOCALAPPDATA
     if ($localAppData -match '^[A-Za-z]:[\\/]' -and (Get-RepoPythonDriveType $localAppData) -ne 'Network') {
         $best = $null
         $bestMinor = 9
         $runtimeDirs = @()
-        try { $runtimeDirs = @([IO.Directory]::GetDirectories([IO.Path]::Combine($localAppData, 'Python'))) } catch { $runtimeDirs = @() }
+        $root = [IO.Path]::Combine($localAppData, 'Python')
+        try { if (-not (Test-RepoPythonLink $root)) { $runtimeDirs = @([IO.Directory]::GetDirectories($root)) } } catch { $runtimeDirs = @() }
         foreach ($dir in $runtimeDirs) {
             $m = [regex]::Match([IO.Path]::GetFileName($dir), '^pythoncore-3\.([0-9]{1,4})-64$')
             if (-not $m.Success) { continue }
             $minor = [int]$m.Groups[1].Value
-            $candidate = [IO.FileInfo]::new([IO.Path]::Combine($dir, 'python.exe'))
-            if ($minor -gt $bestMinor -and $candidate.Exists -and $candidate.Length -gt 0) { $best = $candidate.FullName; $bestMinor = $minor }
+            if ($minor -le $bestMinor -or (Test-RepoPythonLink $dir)) { continue }
+            $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, 'python.exe'))
+            if ((Get-RepoPythonMinor $candidate) -eq $minor) { $best = $candidate; $bestMinor = $minor }
         }
         if ($null -ne $best) {
             return [pscustomobject]@{ Exe = $best; Lead = @(); Fallback = $false; Path = $best }
@@ -42,13 +55,17 @@ function Resolve-RepoPython {
     return [pscustomobject]@{ Exe = 'py'; Lead = @('-3'); Fallback = $true; Path = $launcherPath }
 }
 
-# The interpreter's own path, for a caller that needs python.exe itself. The fallback asks the launcher once; the answer is the last line
-# that names a file, because a sitecustomize may print first. '' when there is no Python 3.
+# The interpreter's own path, for a caller that needs python.exe itself. The fallback asks the launcher once and takes only the
+# marked line, because startup and exit hooks may print too. '' when there is no Python 3.
 function Get-RepoPythonPath {
     $rp = Resolve-RepoPython
     if (-not $rp.Fallback) { return $rp.Path }
     if (-not $rp.Path) { return '' }
     $lead = @($rp.Lead)
-    try { $lines = @(& $rp.Path @lead -c 'import sys; print(chr(10) + sys.executable)' 2>$null) } catch { return '' }
-    return [string]($lines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and [IO.File]::Exists($_) } | Select-Object -Last 1)
+    try { $lines = @(& $rp.Path @lead -c 'import sys; print(chr(10) + sys.argv[1] + sys.executable)' 'REPO_PYTHON=' 2>$null) } catch { return '' }
+    foreach ($line in $lines) {
+        $m = [regex]::Match([string]$line, '^REPO_PYTHON=(.+?)\s*$')
+        if ($m.Success -and [IO.File]::Exists($m.Groups[1].Value)) { return $m.Groups[1].Value }
+    }
+    return ''
 }
