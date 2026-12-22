@@ -387,7 +387,11 @@ $transcriptKindScript = {
     }
     # r10 (adversary pass 17 A1): the completion marker is published only after a FINAL clock sample: a last lookup that started before -DeadlineUtc and returned after it
     # is the deadline's cut (a caller whose clock stepped back would otherwise accept the late answer as OK)
-    if (-not $cut) { if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { if ($null -ne $G) { $G.cut = 'deadline' }; '#KIND_READ_CUT_DEADLINE' } else { '#KIND_READ_COMPLETE' } }
+    # r12 (adversary pass 19 A3): and a last lookup that returned past the MONOTONIC grant, or after the caller gave up, publishes no marker (an unanswered read)
+    if (-not $cut) {
+        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { if ($null -ne $G) { $G.cut = 'deadline' }; '#KIND_READ_CUT_DEADLINE' }
+        elseif ($null -eq $G -or -not ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound)) { '#KIND_READ_COMPLETE' }
+    }
 }
 function Get-TranscriptAbandonedState([string]$WorkerCut, [string]$State) {
     # r11 (adversary pass 18 A3): the state of a worker given up on before its async completion. A worker that saw the deadline wrote 'deadline' into its synchronized

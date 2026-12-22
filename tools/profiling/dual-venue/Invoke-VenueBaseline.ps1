@@ -109,8 +109,10 @@ function Stop-Baseline([string]$Reason, [string]$Detail) {
     # baseline-result.json cannot be written (a directory at that name, a RunDir not made yet) still hands its caller the typed result. (r2 pass 5 A6: printed BEFORE the file
     # is written, so storage that stalls the file write never delays the typed result on stdout.)
     Out-Line ('BASELINE_RESULT=' + ($r | ConvertTo-Json -Compress -Depth 6))
-    if ($script:RunDirResolved -and (Test-Path -LiteralPath $script:RunDirResolved -PathType Container)) {
-        try { [IO.File]::WriteAllText([IO.Path]::Combine($script:RunDirResolved, 'baseline-result.json'),($r | ConvertTo-Json -Compress -Depth 6)) } catch { }
+    # r12 (adversary pass 19 A6): the folder probe and the file write run on the bounded worker (-ProbeTimeoutSec, 30 s cap), so storage that stalls under -RunDir (what the
+    # transcript refusals below report) never holds this refusal's exit; a write that fails or stalls costs only the file, stdout already carries the result
+    if ($script:RunDirResolved) {
+        [void](Invoke-Bounded { param([string]$Dir, [string]$Text) if ([IO.Directory]::Exists($Dir)) { [IO.File]::WriteAllText([IO.Path]::Combine($Dir, 'baseline-result.json'),$Text) } } @([string]$script:RunDirResolved, [string]($r | ConvertTo-Json -Compress -Depth 6)) ([int][Math]::Min(30.0, [double]$ProbeTimeoutSec)))
     }
     # VENUE-STAGE-SAME-SHA-RESTAGE-GUARD-1 r2 (adversary A2 sibling): a by-name read given up on is a live foreground thread the host would wait for at exit; end now.
     Complete-VenueProcess -ExitCode $code
@@ -400,7 +402,9 @@ $tkRead = Invoke-Bounded {
         $ta = try { [IO.File]::GetAttributes($tp) } catch [IO.FileNotFoundException] { $null } catch [IO.DirectoryNotFoundException] { $null } catch { 'unreadable' }
         $tk = $(if ($null -eq $ta) { '' } elseif ($ta -is [string]) { $ta } elseif ($ta -band [IO.FileAttributes]::Directory) { 'directory' } elseif ($ta -band [IO.FileAttributes]::ReparsePoint) { 'link' } elseif ($ta -band [IO.FileAttributes]::Device) { 'device' } else { '' })
         if ($tk) { "path=$tp kind=$tk" }
-    }; if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $G.cut = 'deadline'; '#DEADLINE' }) -join "`n"
+        # (r12, adversary pass 19 A3: so is its end on the MONOTONIC grant and the caller's stop: a last lookup that returned past them is '#GRANT', never an all-clear)
+    }; if ([DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { $G.cut = 'deadline'; '#DEADLINE' }
+    elseif ([string]$G.cut -ceq '' -and ($G.stop -or (([Diagnostics.Stopwatch]::GetTimestamp() - [long]$G.t0) / [double][Diagnostics.Stopwatch]::Frequency) -ge [double]$G.bound)) { $G.cut = 'grant'; '#GRANT' }) -join "`n"
 } @($RunDir, [string[]]$StandardBackends, [long]$deadline.Ticks, $tkGrant) $tkSec $deadline $tkGrant
 # r9 (the chain's pass 14 A1 siblings :308/:315/:318): a deadline cut SEEN by the worker ('#DEADLINE') or by the wait (deadlineCut) is the cap's stop, whatever the wall
 # clock reads now (one stepped back made it USAGE: a TRANSCRIPT_PATH_REFUSED path=<deadline>). pass 12 A5: a grant shorter than the 30 s cap was the room left before the

@@ -344,11 +344,12 @@ class VenueBaselineTests(unittest.TestCase):
     def test_r7_p11_a5_sibling_a_trend_folder_that_cannot_be_made_never_costs_the_typed_result(self) -> None:
         """r7 (pass 11 A5 sibling sweep, same sink class): a FILE where the trend folder should be. Checked RED-first and it was already green on 79783990 (red-a5-2.txt: the
         folder step does not throw past the typed result), so no code changed for it; this test pins that the run still ends with the typed cause (the cuda LEG_FAILED, exit 25,
-        with the cpu chain's transcript refusal in its detail), BASELINE_EXIT on stdout and the run-dir rows copy kept, whatever the trend folder is."""
-        (self.state / "blocked").parent.mkdir(parents=True, exist_ok=True)
-        (self.state / "blocked").write_text("a file where the trend folder should be", encoding="utf-8")
+        with the cpu chain's transcript refusal in its detail), BASELINE_EXIT on stdout and the run-dir rows copy kept, whatever the trend folder is.
+        r12 (pass 19 A1): master refuses a -TrendFile with a file for an ancestor at admission, so the file is made while the cuda chain runs."""
         self.trend = self.state / "blocked" / "baseline-trend.jsonl"
+        self._chain_that_first(f"if (-not [IO.File]::Exists('{self.state / 'blocked'}')) {{ [IO.File]::WriteAllText('{self.state / 'blocked'}', 'a file where the trend folder should be') }}")
         p = self.run_baseline(mode="legfailtranscript")
+        self.assertTrue((self.state / "blocked").is_file(), "the fixture did not block the trend folder")
         self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
         res = self.result(p.stdout)
         self.assertEqual((res["exitCode"], res["reason"]), (25, "LEG_FAILED"), res)
@@ -356,10 +357,17 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertRegex(p.stdout, r"BASELINE_EXIT code=25 reason=LEG_FAILED ")
         self.assertTrue((self.run_dir / "baseline-rows.jsonl").is_file(), "the run-dir rows copy was not kept")
 
+    def _chain_that_first(self, ps: str) -> None:
+        # the fake chain behind a wrapper that runs `ps` first: a path that goes bad AFTER the baseline admitted it, while a chain runs
+        wrap = self.case / "wrapped-chain.ps1"
+        wrap.write_text(f"{ps}\n& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.chain}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        self.chain = wrap
+
     def test_r8_p12_a4_rows_appended_counts_only_rows_the_trend_file_kept(self) -> None:
         """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A4): with a LEG_FAILED already typed, a failed trend append was dropped silently and rowsAppended still said
         rows.Count, so a run whose rows reached neither sink (the run-dir copy and the trend file both directories) published rowsAppended=1. rowsAppended now counts the rows
-        the trend file took, and the typed detail names the failed append and whether the run-dir copy holds the rows. The first cause still decides the exit (LEG_FAILED, 25)."""
+        the trend file took, and the typed detail names the failed append and whether the run-dir copy holds the rows. The first cause still decides the exit (LEG_FAILED, 25).
+        r12 (pass 19 A1): master refuses a -TrendFile that is a directory at admission, so the directory is made while the cuda chain runs."""
         cases = (
             # (rows copy blocked, trend blocked, rowsAppended is the produced count, text the detail must carry)
             (True, True, False, "no copy of the rows is on disk"),
@@ -372,7 +380,7 @@ class VenueBaselineTests(unittest.TestCase):
                 if rows_blocked:
                     (self.run_dir / "baseline-rows.jsonl").mkdir(parents=True)
                 if trend_blocked:
-                    self.trend.mkdir(parents=True)
+                    self._chain_that_first(f"[void][IO.Directory]::CreateDirectory('{self.trend}')")
                 p = self.run_baseline(mode="legfailtranscript")
                 self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
                 res = self.result(p.stdout)

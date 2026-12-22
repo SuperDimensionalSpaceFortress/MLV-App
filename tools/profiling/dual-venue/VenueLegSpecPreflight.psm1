@@ -237,7 +237,7 @@ public static class VenueLegSpecNative {
         // the way checked is the way the open takes. The checks after the open stay, as a second line.
         SafeFileHandle hold;
         string way;
-        int hw = HoldWay(path, out hold, out way);
+        int hw = HoldWayBy(path, notAfterQpc, notAfterUtcTicks, out hold, out way);
         if (hw != 0) { error = way; return hw; }
         SafeFileHandle h;
         try {
@@ -263,11 +263,15 @@ public static class VenueLegSpecNative {
             // r13 (adversary r13 pass A1): the spelling comparison below ignores case, so in a CASE-SENSITIVE folder a junction 'Run' to its sibling 'run' compared equal.
             // Every folder on the way is therefore checked by its own attributes first (a reparse point at any of them is a link, whatever its letter case); the final-path
             // comparison stays for what has no reparse point of its own (a substituted or mapped drive letter).
-            string link = LinkOnTheWay(path);
+            // r12 (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1, adversary pass 19 A4): each lookup below starts only inside the grant, and a pin whose last lookup ended past it is 4
+            string link = LinkOnTheWayBy(path, notAfterQpc, notAfterUtcTicks, out late);
+            if (late != null) { error = "the grant ended while the pinned name was checked" + late; h.Dispose(); return 4; }
             if (link != null) { error = "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; h.Dispose(); return 1; }
             string fin = FinalPath(h, path);
             string lex = LongPath(path);
             if (!string.Equals(fin, lex, StringComparison.OrdinalIgnoreCase)) { error = "'" + path + "' is reached through a link (a junction or symbolic link on its way: final path '" + fin + "'), which a later write by name could follow elsewhere"; h.Dispose(); return 1; }
+            late = LateWhy(notAfterQpc, notAfterUtcTicks);
+            if (late != null) { error = "the pin was checked after its grant ended" + late; h.Dispose(); return 4; }
             pin = h;
             return 0;
         } catch (Exception e) { h.Dispose(); error = e.Message; return 3; }
@@ -285,13 +289,20 @@ public static class VenueLegSpecNative {
     // letter, or a link replaced by a plain folder after the open followed it). 0 = held (the caller disposes hold after its open), 1 = refused (error names it; nothing held),
     // 3 = FAILED (error; nothing held). An unreadable folder fails closed.
     public static int HoldWay(string path, out SafeFileHandle hold, out string error) {
+        return HoldWayBy(path, long.MaxValue, long.MaxValue, out hold, out error);
+    }
+    // r12 (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1, adversary pass 19 A4): HoldWay with a grant (as PinCheckedBy): no lookup after the folder's open starts past it: 4, nothing held
+    public static int HoldWayBy(string path, long notAfterQpc, long notAfterUtcTicks, out SafeFileHandle hold, out string error) {
         hold = null; error = null;
         string dir = Path.GetDirectoryName(path);
         if (string.IsNullOrEmpty(dir)) { error = "'" + path + "' is not a file in a folder"; return 3; }
         SafeFileHandle d = CreateFileW(dir, 0x1u, 3u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
         if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); error = new Win32Exception(code, "cannot hold the folder of '" + path + "'").Message; return 3; }
         try {
-            string link = LinkOnTheWay(path);
+            string late;
+            string link = LinkOnTheWayBy(path, notAfterQpc, notAfterUtcTicks, out late);
+            if (late == null) { late = LateWhy(notAfterQpc, notAfterUtcTicks); }
+            if (late != null) { d.Dispose(); error = "the grant ended while the way was checked" + late; return 4; }
             if (link != null) { d.Dispose(); error = "'" + path + "' is reached through a link ('" + link + "' is a junction or symbolic link), which a later write by name could follow elsewhere"; return 1; }
             string fin = FinalPath(d, dir);
             string lex = LongPath(dir);
@@ -322,6 +333,8 @@ public static class VenueLegSpecNative {
         // FILE_READ_ATTRIBUTES, share all, OPEN_EXISTING, BACKUP_SEMANTICS (a folder opens), links on the way FOLLOWED: the folder the name really lands in
         SafeFileHandle d = CreateFileW(dir, 0x80u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);
         if (d.IsInvalid) { int code = Marshal.GetLastWin32Error(); d.Dispose(); error = new Win32Exception(code, "cannot open the folder of '" + path + "'").Message; return 3; }
+        late0 = LateWhy(notAfterQpc, notAfterUtcTicks);   // r12 (adversary pass 19 A4): a slow folder open starts no further lookup
+        if (late0 != null) { d.Dispose(); error = "the grant ended during the folder lookup" + late0; return 4; }
         try { finalDir = FinalPath(d, dir); } catch (Exception e) { error = e.Message; return 3; } finally { d.Dispose(); }
         string target = Path.Combine(finalDir, leaf);
         int rc = PinCheckedBy(target, specKeys, notAfterQpc, notAfterUtcTicks, out pin, out error);
@@ -375,7 +388,10 @@ public static class VenueLegSpecNative {
     static extern uint GetFileAttributesW(string name);
     // r13 (adversary r13 pass A1): the first folder on the way to `full` (below its root, above its leaf) that is a reparse point (a junction or symbolic link), or null.
     // GetFileAttributesW does not follow the LAST component of what it is given, so each prefix reports its own attributes. An unreadable folder throws (fail closed).
-    public static string LinkOnTheWay(string full) {
+    public static string LinkOnTheWay(string full) { string late; return LinkOnTheWayBy(full, long.MaxValue, long.MaxValue, out late); }
+    // r12 (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1, adversary pass 19 A4): the same walk under a grant, checked before every folder's lookup; late (LateWhy) is set when it ended
+    public static string LinkOnTheWayBy(string full, long notAfterQpc, long notAfterUtcTicks, out string late) {
+        late = null;
         string root = Path.GetPathRoot(full) ?? "";
         int i = root.Length;
         while (true) {
@@ -383,6 +399,8 @@ public static class VenueLegSpecNative {
             if (j < 0) { return null; }
             if (j > i) {
                 string prefix = full.Substring(0, j);
+                late = LateWhy(notAfterQpc, notAfterUtcTicks);
+                if (late != null) { return null; }
                 uint a = GetFileAttributesW(prefix);
                 if (a == 0xFFFFFFFFu) { throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read the attributes of '" + prefix + "'"); }
                 if ((a & 0x400u) != 0) { return prefix; }

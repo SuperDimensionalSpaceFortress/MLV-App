@@ -1983,7 +1983,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertEqual(got[3], "REFUSED")
         self.assertIn("is a junction or symbolic link", got[4])
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        self.assertLess(text.index("string link = LinkOnTheWay(path);"), text.index("string fin = FinalPath(h, path);"), "the walk runs before the case-blind comparison")
+        self.assertLess(text.index("string link = LinkOnTheWayBy(path, "), text.index("string fin = FinalPath(h, path);"), "the walk runs before the case-blind comparison")
 
     def test_tdr4_a_pin_refused_for_a_link_on_the_way_creates_no_file_behind_the_link(self) -> None:
         """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r4 (r3 OPEN, probe_junction_pin.py): PinChecked opened the name with OPEN_ALWAYS and only THEN checked the way to it, so a
@@ -2048,7 +2048,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("reached through a link", got[6])
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         pin = text[text.index("public static int PinCheckedBy("):]
-        self.assertLess(pin.index("HoldWay(path, out hold, out way)"), pin.index("h = CreateFileW(path, 0x81u"), "the way is held before the create")
+        self.assertLess(pin.index("HoldWayBy(path, notAfterQpc, notAfterUtcTicks, out hold, out way)"), pin.index("h = CreateFileW(path, 0x81u"), "the way is held before the create")
         self.assertLess(pin.index("h = CreateFileW(path, 0x81u"), pin.index("finally { hold.Dispose(); }"), "the hold is released only after the create")
 
     def test_tdr4_p6_a2_a_native_pin_past_its_grant_creates_nothing(self) -> None:

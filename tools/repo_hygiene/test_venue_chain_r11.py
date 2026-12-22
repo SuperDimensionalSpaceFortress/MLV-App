@@ -128,6 +128,68 @@ class R11Pass18Tests(unittest.TestCase):
             "\"points=$pts bad=$bad\"")
         self.assertIn("points=80 bad=0", out, "old: no monotonic grant check, a worker past its grant looked up both backends\n" + out)
 
+    def test_r12_p19_a3_timing_sweep_the_last_lookups_end_is_judged_by_the_grant(self) -> None:
+        # r12 (adversary pass 19 A3) TIMING-BOUND SWEEP: the instant the LAST lookup returns (0..10000 ms in 250 ms steps against a 5 s grant, the point AT the bound skipped) x the
+        # caller's stop flag, for the chain's and the baseline's kind worker (80 points each). The grant's start is moved while the last lookup is in flight, so no real sleep is
+        # taken. A read is complete iff that lookup returned inside the grant with its caller still waiting; otherwise it says so ('#GRANT', or no completion marker).
+        chain_seam, base_seam = "$a = [IO.File]::GetAttributes($p)", "[IO.File]::GetAttributes($tp)"
+        self.assertEqual(RUNNER.read_text(encoding="utf-8").count(chain_seam), 1, "mutation anchor changed")
+        self.assertEqual(BASELINE.read_text(encoding="utf-8").count(base_seam), 1, "mutation anchor changed")
+        late = "$G.t0 = [Diagnostics.Stopwatch]::GetTimestamp() - [long]($global:ms / 1000.0 * [Diagnostics.Stopwatch]::Frequency); $G.stop = $global:stop; "
+        sweep = (
+            "$bad = 0; $pts = 0; foreach ($global:stop in @($false, $true)) {{ for ($global:ms = 0; $global:ms -le 10000; $global:ms += 250) {{ if ($global:ms -eq 5000) {{ continue }}; "
+            "$g = [hashtable]::Synchronized(@{{ t0 = [Diagnostics.Stopwatch]::GetTimestamp(); bound = 5.0; stop = $false; cut = '' }}); $far = [DateTime]::UtcNow.AddHours(1).Ticks; "
+            "$v = @({call}) -join '|'; $pts++; $want = ($global:ms -lt 5000 -and -not $global:stop); $got = {got}; "
+            "if ($got -ne $want) {{ $bad++; \"BAD {name} ms=$($global:ms) stop=$($global:stop) v=[$v]\" }} }} }}; \"{name} points=$pts bad=$bad\"; ")
+        out = pwsh(
+            AST.format(RUNNER)
+            + "$x = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$transcriptKindScript' }, $true); "
+            "$b = $x.Right.Extent.Text.Trim(); $b = $b.Substring(1, $b.Length - 2); "
+            f"$w = [scriptblock]::Create($b.Replace('{chain_seam}', '{late}{chain_seam}')); "
+            + sweep.format(name="chain", call=f"& $w ([string[]]@('{self.d / 'a.txt'}')) $far $g", got="$v -ceq '#KIND_READ_COMPLETE'")
+            + AST.format(BASELINE)
+            + "$x = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -eq '$tkRead' }, $true).Find("
+            "{ param($x) $x -is [System.Management.Automation.Language.ScriptBlockExpressionAst] }, $true); "
+            "$b = $x.Extent.Text.Trim(); $b = $b.Substring(1, $b.Length - 2); "
+            f"$w = [scriptblock]::Create($b.Replace('{base_seam}', '{late}{base_seam}')); "
+            + sweep.format(name="baseline", call=f"& $w '{self.d}' ([string[]]@('cpu')) $far $g", got="$v -ceq ''"))
+        self.assertIn("chain points=80 bad=0", out, "old: a last lookup that returned past the grant was published complete\n" + out)
+        self.assertIn("baseline points=80 bad=0", out, "old: a last lookup that returned past the grant read as an all-clear\n" + out)
+
+    @unittest.skipIf(sys.platform != "win32", "the native pin is Windows-only")
+    def test_r12_p19_a4_no_native_lookup_of_the_pin_route_starts_past_its_grant(self) -> None:
+        # r12 (adversary pass 19 A4): the steps after a slow open (the folder's final path, each folder on the way, the opened name's own checks) started with no grant check.
+        # The two walkers are driven with an ended grant (both ends); the order inside PinFinalBy and PinCheckedBy is read from the source.
+        name = self.d / "x.txt"
+        out = pwsh(
+            f"Import-Module '{PREFLIGHT}' -Force -DisableNameChecking; $t = [VenueLegSpecNative]; $far = [long]::MaxValue; "
+            "$hw = $t.GetMethod('HoldWayBy'); $lw = $t.GetMethod('LinkOnTheWayBy'); if (-not $hw -or -not $lw) { 'NO-GRANT-ON-THE-WAY'; return }; "
+            "foreach ($c in @(@(0L, $far, 'qpc'), @($far, 0L, 'utc'), @($far, $far, 'open'))) { "
+            f"  $h = $null; $e = $null; $rc = $t::HoldWayBy('{name}', $c[0], $c[1], [ref]$h, [ref]$e); $l = $null; $k = $t::LinkOnTheWayBy('{name}', $c[0], $c[1], [ref]$l); "
+            "  \"$($c[2]) rc=$rc held=$($null -ne $h) deadline=$(([string]$e).EndsWith(' (deadline)')) walk=$($null -ne $l)\"; if ($h) { $h.Dispose() } }")
+        self.assertIn("qpc rc=4 held=False deadline=False walk=True", out, "old: the way was walked past the grant\n" + out)
+        self.assertIn("utc rc=4 held=False deadline=True walk=True", out, out)
+        self.assertIn("open rc=0 held=True deadline=False walk=False", out, out)
+        src = PREFLIGHT.read_text(encoding="utf-8")
+        final = src[src.index("public static int PinFinalBy("):]
+        opened, resolved = final.index("CreateFileW(dir"), final.index("FinalPath(d, dir)")
+        self.assertIn("LateWhy(", final[opened:resolved], "old: the folder's final path was resolved with no check after its open")
+        checked = src[src.index("public static int PinCheckedBy("):src.index("static string LateWhy(")]
+        self.assertIn("LateWhy(", checked[checked.index("FinalPath(h, path)"):checked.index("pin = h;")], "old: a pin whose last lookup ended past the grant was handed over")
+
+    def test_r12_p19_a6_a_refusal_whose_result_file_stalls_still_ends(self) -> None:
+        # r12 (adversary pass 19 A6): Stop-Baseline probed the run folder and wrote baseline-result.json on the script's own thread, so storage that stalled there held the typed
+        # refusal's exit for as long as it stalled. The write is bounded; the stall is a 15 s sleep before it, the bound 2 s, and the refusal still ends the process.
+        self.assertEqual(BASELINE.read_text(encoding="utf-8").count("[IO.File]::WriteAllText([IO.Path]::Combine("), 2, "mutation anchor changed")
+        out = pwsh(
+            f"Import-Module '{CHAIN_MOD}' -Force -DisableNameChecking; " + AST.format(BASELINE) + define("Out-Line", "Invoke-Bounded")
+            + f"$fn = {FN.format('Stop-Baseline')}; "
+            "$n = $fn.Replace('[IO.File]::WriteAllText(', 'Start-Sleep -Seconds 15; [IO.File]::WriteAllText('); if ($n -ceq $fn) { 'ANCHOR-MISSING' }; . ([scriptblock]::Create($n)); "
+            "$sw = [Diagnostics.Stopwatch]::StartNew(); function Complete-VenueProcess { param([int]$ExitCode) \"ended code=$ExitCode under10=$($sw.Elapsed.TotalSeconds -lt 10)\" }; "
+            f"$ExitCodes = @{{ USAGE = 2 }}; $Venue = 'v'; $startedUtc = [DateTime]::UtcNow; $ProbeTimeoutSec = 2; $script:RunDirResolved = '{self.d}'; Stop-Baseline 'USAGE' 'x'")
+        self.assertNotIn("ANCHOR-MISSING", out)
+        self.assertIn("ended code=2 under10=True", out, "old: under10=False (the refusal waited for the stalled write)\n" + out)
+
     @unittest.skipIf(sys.platform != "win32", "the native pin is Windows-only")
     def test_a4_a_pin_past_its_grant_opens_no_folder_and_the_copy_reads_no_attributes(self) -> None:
         text = BASELINE.read_text(encoding="utf-8")
