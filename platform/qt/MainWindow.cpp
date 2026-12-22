@@ -3715,8 +3715,14 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
             refreshPlaybackInfoOnInputChange( infoStatus, m_playbackInfoInputs.scopeCaveat );
         }
     }
-    if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess && !m_exportInProgress )
+    if( m_frameChanged && !m_dontDraw && !m_inOpeningProcess )
     {
+        if( m_exportInProgress )
+        {
+            resetFpsMeterIfIdle( nowTime );
+            lastTime = nowTime;
+            return;
+        }
         m_frameChanged = false; //first do this, if there are changes between rendering
         m_playbackRedrawAfterResize = false;
         if( ui->actionPlay->isChecked() )
