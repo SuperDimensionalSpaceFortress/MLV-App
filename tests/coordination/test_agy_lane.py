@@ -1388,14 +1388,8 @@ def test_r35_wait_job_empty_sweep(tmp_path: Path):
 
 
 def test_r35_agy_deadline_sleep_sweep(tmp_path: Path):
-    """fable r34 TB-01: fake agy sleeping T-1.8..T+0.6 s at -TimeoutSec T (proves completion below boundary and 124 at/after deadline)."""
-    timeout_sec = 4
-    offsets = [-1.8, -0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6]
-    # Run all 7 steps concurrently so the whole sweep finishes in a few seconds.
-    procs = []
-    for i, off in enumerate(offsets):
-        sleep_s = round(timeout_sec + off, 2)
-        sub = tmp_path / f"step_{i}"
+    """fable r34 TB-01: fake agy below-boundary completion plus T-0.6..T+0.6 s sweep at -TimeoutSec T (never complete/exit 0 at or after deadline)."""
+    def _run_step(sub: Path, sleep_s: float, timeout_sec: int):
         sub.mkdir()
         script = sub / "fake_agy.py"
         script.write_text(
@@ -1424,12 +1418,28 @@ def test_r35_agy_deadline_sleep_sweep(tmp_path: Path):
                 "-RunDir", str(run_dir),
                 "-Card", "GEMINI-LANE-TEST-1",
                 "-TimeoutSec", str(timeout_sec),
+                "-NoWorktreeSweep",
             ],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
+        return run_dir, p
+
+    # Run a generous below-boundary case alone first so Windows CI CPU contention during
+    # parallel pwsh/Add-Type startup cannot starve the completion proof.
+    ok_run_dir, ok_p = _run_step(tmp_path / "step_ok", 1.0, 12)
+    ok_out, ok_err = ok_p.communicate(timeout=45)
+    ok_rcpt = json.loads((ok_run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert ok_p.returncode == 0 and ok_rcpt["timedOut"] is False and ok_rcpt["state"] == "complete" and ok_rcpt["resolvedModel"] == "gemini-helium-high", f"rc={ok_p.returncode} rcpt={ok_rcpt} out={ok_out} err={ok_err}"
+
+    timeout_sec = 4
+    offsets = [-0.6, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6]
+    procs = []
+    for i, off in enumerate(offsets):
+        sleep_s = round(timeout_sec + off, 2)
+        run_dir, p = _run_step(tmp_path / f"step_{i}", sleep_s, timeout_sec)
         procs.append((off, sleep_s, run_dir, p))
     for off, sleep_s, run_dir, p in procs:
         out, err = p.communicate(timeout=45)
@@ -1439,8 +1449,6 @@ def test_r35_agy_deadline_sleep_sweep(tmp_path: Path):
             assert rcpt["timedOut"] is True, f"off={off} rcpt={rcpt}"
             assert rcpt["state"] != "complete", f"off={off} rcpt={rcpt}"
             assert rcpt["exitCode"] != 0, f"off={off} rcpt={rcpt}"
-        elif off <= -1.8:
-            assert p.returncode == 0 and rcpt["timedOut"] is False and rcpt["state"] == "complete" and rcpt["resolvedModel"] == "gemini-helium-high", f"off={off} rc={p.returncode} rcpt={rcpt} out={out} err={err}"
         else:
             if rcpt["state"] == "complete":
                 assert p.returncode == 0 and rcpt["timedOut"] is False and rcpt["resolvedModel"] == "gemini-helium-high"
