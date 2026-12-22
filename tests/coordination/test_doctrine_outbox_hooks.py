@@ -2014,11 +2014,13 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     assert isinstance(meta, dict), f"fixture manifest is a {type(meta).__name__}, not a mapping"
     # every width check is a fullmatch: `$` admits a trailing LF (adversary df8c3bdc A14)
     assert isinstance(meta.get("bus_sha"), str) and _HEX40_RE.fullmatch(meta["bus_sha"]) and meta["bus_sha"][:8] in BUS_CARD_IDS_FIXTURE.name, "fixture bus_sha"
-    # the fixture's file is the cards file the drain writes when the two names are one file on the bus checkout's volume
-    # (specs/mlv-app/CARDS.md is cards.md: adversary 8214b669 A4); a name only an unknown alias could match (an 8.3 short
-    # name, a stream) is refused, since a fixture read for another file would under-report
-    assert isinstance(meta.get("path"), str) and _surely_same_bus_file(meta["path"], mod.CARDS_TARGET), (
-        f"fixture path {meta.get('path')!r} is not {mod.CARDS_TARGET}")
+    # the fixture answers for the one path it names. An alias of it (specs/mlv-app/CARDS.md, 8214b669 A4) is the same file on a
+    # case-insensitive bus checkout and another file on a case-sensitive one, and in git's tree always, so it is refused by
+    # name: read as the fixture's file it would pass a card the drain refuses (adversary 68123c08 A3)
+    assert isinstance(meta.get("path"), str) and (meta["path"] == mod.CARDS_TARGET or not _folds_to_same_bus_file(meta["path"], mod.CARDS_TARGET)), (
+        f"cards_target {mod.CARDS_TARGET!r} differs from the fixture's only as an alias (fixture path {meta.get('path')!r}): whether both "
+        f"name one file is the bus volume's to say; spell cards_target as the fixture does, or refresh {BUS_CARD_IDS_FIXTURE.name}")
+    assert meta["path"] == mod.CARDS_TARGET, f"fixture path {meta['path']!r} is not {mod.CARDS_TARGET}"
     assert isinstance(meta.get("sha256_lf"), str) and re.fullmatch(r"[0-9a-f]{64}", meta["sha256_lf"]), "fixture sha256_lf"
     assert type(meta.get("bus_committed_at")) is int and 0 < meta["bus_committed_at"] < 2 ** 32, "fixture bus_committed_at"
     key_ok = re.compile(r"[0-9a-f]{16}").fullmatch
@@ -2080,6 +2082,11 @@ def _bus_cards_on_record(mod, meta: dict | None = None, clone: str | None = None
     # the tip replaces the snapshot only when it is at least as new (A6)
     assert run_git(clone, "merge-base", "--is-ancestor", meta["bus_sha"], tip) is not None, (
         f"FACTORY_BUS_CLONE={clone!r}: its tip {tip[:12]} does not contain the fixture's {meta['bus_sha'][:12]}; fetch the clone")
+    # the drain's r14_gate refuses every card at a tip without the card validator (card_validator_on_bus: this same read), so no
+    # card can be judged there: the vendored validator never stands in for one the bus lacks (adversary 68123c08 A4)
+    assert run_git(clone, "cat-file", "-e", f"{tip}:{mod.CARD_VALIDATOR_REL}") is not None, (
+        f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} holds no {mod.CARD_VALIDATOR_REL}; the drain refuses every card there "
+        f"(CARD_VALIDATOR_ABSENT), so no card can be judged")
     # the drain appends only to a regular file (mode 100644 blob), so the tip's entry must be one: an executable blob, a symlink or
     # a directory is refused, never read as text (adversary dace482c A8)
     entry = run_git(clone, "ls-tree", tip, "--", meta["path"])
@@ -2154,9 +2161,10 @@ def _same_bus_file(path: str, other: str) -> bool:
     return path == other or _bus_alias_unknown(path, other) or _bus_alias(path) == _bus_alias(other)
 
 
-def _surely_same_bus_file(path: str, other: str) -> bool:
-    """_same_bus_file without its fail-closed branch: the two names are one file on any volume the bus checkout may sit on, by
-    the case, separator, trailing dot/space and NFC folding alone (an 8.3 short name or a `:` stream is never sure)."""
+def _folds_to_same_bus_file(path: str, other: str) -> bool:
+    """_same_bus_file without its fail-closed branch: the two names are one file on a volume that folds case, separators,
+    trailing dots and spaces and NFC (an 8.3 short name or a `:` stream is never decided). On a case-sensitive volume they may
+    be two files, so this only names an alias, and never accepts one (adversary 68123c08 A3)."""
     return path == other or (not _bus_alias_unknown(path, other) and _bus_alias(path) == _bus_alias(other))
 
 
@@ -2217,38 +2225,42 @@ def _bus_validator_refuses(blocks: list[tuple[str, str]], stripped: frozenset[st
     return [own or dup for own, dup in _bus_validator_verdicts(blocks, stripped)]
 
 
-def _bus_validator_in_context(tip_text: str, project: str, blocks: list[str], stripped: frozenset[str]) -> list[bool]:
-    """For each rendered cards block, in the drain's order, whether the drain's invalid_cards refuses it against the bus tip
-    for a reason the guard does not name itself (adversary 8214b669 A3: a `no-card:` id the tip already holds). As
-    invalid_cards does, each block is appended (append_block_to_file's separator rule) to the tip plus the blocks kept before
-    it, and the vendored validator reads that whole file; an error on one of the block's own rows refuses it, and the file
-    kept grows only by a block with no error on its rows. A duplicate card id is left out of the verdict (CARD_ID_ALREADY_ON_BUS
-    and DUPLICATE_CARD_ID_IN_OUTBOX are the guard's own findings, and such a block is not kept), and so is an `applies` entry
-    the roster lacks (the roster is the bus's, unknown here). With no node nothing is refused (fail closed). Pinned against the
-    drain's own composition by test_r7_a3_the_in_context_verdict_matches_the_drains_sequential_validation_on_generated_tips."""
+def _bus_validator_against_tip(tip_text: str, project: str, blocks: list[str],
+                               stripped: frozenset[str]) -> tuple[bool, list[tuple[bool, bool]]]:
+    """(whether the bus validator already refuses the tip's cards file, and for each rendered cards block (refused against the
+    tip for a reason the guard does not name itself, a duplicate of a card id the tip holds)). Each block is appended
+    (append_block_to_file's separator rule) to the tip ALONE and the vendored validator reads that whole file; an error on one
+    of the block's own rows is the block's (8214b669 A3: a `no-card:` id the tip already holds). The drain's invalid_cards also
+    appends the blocks it kept before, but which ones it keeps depends on the bus roster, unknown here, and replaying it with
+    a guessed roster loses blocks the drain appends (adversary 68123c08 A1). Against the tip alone the verdict is sure: rows
+    added before a block only add errors to it, so a block refused here is refused by the drain whatever it kept. An `applies`
+    entry the roster lacks is left out of both answers (unknown). A tip the validator refuses gets every card refused
+    CARD_INVALID_UNATTRIBUTED (68123c08 A2). With no node nothing is refused (fail closed). Pinned against the drain's own
+    composition by test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_would_append."""
     import tempfile
     node = shutil.which("node")
-    if not blocks or node is None:
-        return [False] * len(blocks)
+    if node is None:
+        return False, [(False, False)] * len(blocks)
     script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
               "const [tip, project, blocks] = JSON.parse(readFileSync(0, 'utf8'));\n"
-              "let kept = tip;\n"
-              "process.stdout.write(JSON.stringify(blocks.map((block) => {\n"
-              "  const sep = kept === '' || kept.endsWith('\\n\\n') ? '' : kept.endsWith('\\n') ? '\\n' : '\\n\\n';\n"
-              "  const text = kept + sep + block;\n"
-              "  const start = (kept + sep).split('\\n').length;\n"
-              "  const own = parseCardsFile(text, project, [project]).errors.filter((e) => e.line >= start);\n"
-              "  if (own.length === 0) kept = text;\n"
-              "  return own.some((e) => !e.reason.startsWith('duplicate card id') && !e.reason.startsWith('applies names '));\n"
-              "})));\n")
+              "const errorsOf = (text) => parseCardsFile(text, project, [project]).errors.filter((e) => !e.reason.startsWith('applies names '));\n"
+              "const dup = (e) => e.reason.startsWith('duplicate card id');\n"
+              "const sep = tip === '' || tip.endsWith('\\n\\n') ? '' : tip.endsWith('\\n') ? '\\n' : '\\n\\n';\n"
+              "const start = (tip + sep).split('\\n').length;\n"
+              "const firstAt = (e) => Number(/\\(first at line (\\d+)\\)$/.exec(e.reason)[1]);\n"
+              "process.stdout.write(JSON.stringify([errorsOf(tip).length > 0, blocks.map((block) => {\n"
+              "  const own = errorsOf(tip + sep + block).filter((e) => e.line >= start);\n"
+              "  return [own.some((e) => !dup(e)), own.some((e) => dup(e) && firstAt(e) < start)];\n"
+              "})]));\n")
     env = {k: v for k, v in os.environ.items() if k.upper() not in stripped}
     with tempfile.TemporaryDirectory(prefix="outbox-guard-node-cwd-") as child_cwd:
         result = subprocess.run([node, "--input-type=module", "-e", script], input=json.dumps([tip_text, project, blocks]),
                                 capture_output=True, text=True, encoding="utf-8", timeout=180, env=env, cwd=child_cwd)
     assert result.returncode == 0, f"the vendored bus validator did not run: {result.stderr[:400]}"
-    verdicts = json.loads(result.stdout)
-    assert isinstance(verdicts, list) and len(verdicts) == len(blocks) and all(type(v) is bool for v in verdicts), result.stdout[:400]
-    return verdicts
+    tip_refused, verdicts = json.loads(result.stdout)
+    assert type(tip_refused) is bool and len(verdicts) == len(blocks) and all(
+        len(v) == 2 and all(type(b) is bool for b in v) for v in verdicts), result.stdout[:400]
+    return tip_refused, [(other, dup_tip) for other, dup_tip in verdicts]
 
 
 def _drain_admits(module, it: dict) -> bool:
@@ -2411,9 +2423,10 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
     never-re-keyed item also carries, whenever that item was committed; FACTORY_BUS_CLONE sees it, and the drain's own validator
     refuses it before any push (pinned by test_a_card_hand_published_after_the_snapshot_is_the_clone_route_s_and_the_offline_limit_is_pinned).
     `ref` is resolved once, so every read is of one commit (A10). On the clone route `tip_text` is the cards file at the bus tip:
-    a block the drain's invalid_cards would refuse against it for another reason (a `no-card:` id the tip holds) never appends,
-    so it shares no id (adversary 8214b669 A3, _bus_validator_in_context); offline (None) the tip's rows are unknown and such a
-    block still counts (fail closed). Unparseable items are other tests' business."""
+    a block the bus validator refuses against it for another reason (a `no-card:` id the tip holds) never appends, so it shares
+    no id (adversary 8214b669 A3, _bus_validator_against_tip), and a tip the validator already refuses raises (68123c08 A2);
+    offline (None) the tip's rows are unknown and such a block still counts (fail closed). Unparseable items are other tests'
+    business."""
     seen: dict[str, str] = {}
     problems: list[str] = []
     sha = mod.git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
@@ -2448,15 +2461,21 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
     # the drain's validator refuses a block on its own rows before any append, whatever it is appended to (b8f7e762 A1)
     verdicts = iter(_bus_validator_verdicts([(mod.PROJECT, rendered[1]) for _it, rendered in entries if rendered is not None],
                                             mod.CARD_VALIDATOR_STRIPPED_ENV))
-    # on the clone route, the candidates the drain validates against the tip (an offered block whose key the bus does not hold),
-    # in its order: one invalid_cards refuses there appends nothing either (adversary 8214b669 A3)
+    # on the clone route, the candidates the drain validates against the tip (an offered block whose key the bus does not hold):
+    # one the validator refuses against the tip alone appends nothing either (adversary 8214b669 A3, 68123c08 A1)
     candidates = [rendered[1] for _it, rendered in entries if rendered is not None and rendered[0] not in bus_keys]
-    in_context = iter(_bus_validator_in_context(tip_text, mod.PROJECT, candidates, mod.CARD_VALIDATOR_STRIPPED_ENV)
-                      if tip_text is not None else [False] * len(candidates))
+    tip_refused, on_tip = (_bus_validator_against_tip(tip_text, mod.PROJECT, candidates, mod.CARD_VALIDATOR_STRIPPED_ENV)
+                           if tip_text is not None and candidates else (False, [(False, False)] * len(candidates)))
+    # the drain then refuses every card CARD_INVALID_UNATTRIBUTED, so none can be judged a duplicate (68123c08 A2)
+    assert not tip_refused, (f"the bus validator already refuses the tip's cards file ({tip[:12] or 'tip'}): the drain would publish "
+                             f"no card into it, so no card can be judged; repair the bus file first")
+    against_tip = iter(on_tip)
     for it, rendered in entries:
-        refused_alone = next(verdicts)[0] if rendered is not None else False
+        refused_alone, own_duplicate = next(verdicts) if rendered is not None else (False, False)
+        dup_tip = False
         if rendered is not None and rendered[0] not in bus_keys:
-            refused_alone = next(in_context) or refused_alone
+            other, dup_tip = next(against_tip)
+            refused_alone = refused_alone or other
         item = it["item"]
         claim = item["meta"].get("published_as")
         # the cards file as the bus checkout's filesystem names it (adversary 258f9418 A2, applied here as in the version walk)
@@ -2473,10 +2492,14 @@ def _tracked_card_id_problems_in_env(mod, repo: Path, ref: str, on_bus: dict[str
         # key the bus already holds (already sent: b8f7e762 A2) append nothing. Two cards of one appended item sharing an id
         # are still named (the validator refuses that block, and refused_alone leaves that flag out on purpose).
         appends = rendered is not None and not refused_alone and rendered[0] not in bus_keys
+        # a block the validator refuses for an id the guard names itself (one the bus holds, or one the block holds twice) is
+        # never appended, so its other ids share nothing with a later item: it is checked against itself only (68123c08 A8)
+        named_itself = own_duplicate or dup_tip or any(card_id in on_bus for card_id in ids)
+        holders = {} if named_itself else seen
         for card_id in ids if appends else ():
-            if card_id in seen:
-                problems.append(f"DUPLICATE_CARD_ID_IN_OUTBOX [{card_id}] {seen[card_id]} and {it['path']}")
-            seen.setdefault(card_id, it["path"])
+            if card_id in holders:
+                problems.append(f"DUPLICATE_CARD_ID_IN_OUTBOX [{card_id}] {holders[card_id]} and {it['path']}")
+            holders.setdefault(card_id, it["path"])
         if claim:
             if retired.get(it["path"]) != (claim, tuple(ids)):
                 problems.append(f"PUBLISHED_AS_NOT_A_LISTED_RETIREMENT {it['path']} claims {claim} for {ids}: published_as is admitted "
@@ -2538,8 +2561,8 @@ def test_no_tracked_card_reappends_a_card_id_the_bus_already_holds(monkeypatch):
             f"{REPO_ROOT} is a partial clone (or its config does not read) and git {version} may lazy-fetch into it")
     clone = os.environ.get("FACTORY_BUS_CLONE", "")
     on_bus, bus_keys, tip, snapshot_ct = _bus_cards_on_record(mod, clone=clone)
-    # on the clone route, the tip's cards file (the reader proved it a regular file at the fixture's path) judges each block in
-    # context, as the drain's invalid_cards does (adversary 8214b669 A3)
+    # on the clone route, each block is judged against the tip's cards file (the reader proved it a regular file at the
+    # fixture's path, which is the cards_target), as far as the drain's invalid_cards is sure to (8214b669 A3, 68123c08 A1)
     tip_text = _bus_git(clone, "show", f"{tip}:{load_bus_card_ids_fixture()['path']}") if tip else None
     assert tip_text is not None or not tip, f"FACTORY_BUS_CLONE={clone!r}: the tip {tip[:12]} cards file does not read"
     problems = tracked_card_id_problems(mod, REPO_ROOT, "HEAD", on_bus, bus_keys, retired=RETIRED_CARDS,
@@ -2588,6 +2611,8 @@ class _FakeBus:
             return None   # no symbolic origin/master: the fake's refs are plain refs
         if args[0] == "ls-tree":   # the tip's entry for the cards file (tip_entry: mode and type)
             return f"{getattr(self, 'tip_entry', '100644 blob')} {'0' * 40}\t{args[-1]}\n" if self.tip_text is not None else None
+        if args[:2] == ("cat-file", "-e"):   # the drain's own existence read; the tip holds the card validator unless told not to
+            return "" if getattr(self, "tip_validator", True) and args[2] == f"{self.tip}:tools/validate-cards.mjs" else None
         if "--git-path" in args:
             return None   # a fake has no files backend to look in
         if args[0] == "for-each-ref":
@@ -4122,13 +4147,15 @@ def test_r7_a3_on_the_clone_route_a_block_the_tip_refuses_is_no_outbox_duplicate
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
-def test_r7_a3_the_in_context_verdict_matches_the_drains_sequential_validation_on_generated_tips(tmp_path):
-    """8214b669 A3, differential: 120 generated cases, each a valid tip (the title, then valid cards and no-card rows) and one to
-    four blocks the drain rendered (valid cards from a small id pool, a no-card row from a small pool, a bad field, a foreign
-    heading). Oracle, the drain's own composition: in order, each block is appended to the file kept so far with the tool's
-    append_block_to_file, and the vendored validator reads the whole file. A block is refused in context when an error falls on
-    its own rows for a reason other than a duplicate card id or the roster; the file kept grows only by a block with no error
-    on its rows (invalid_cards keeps a card only when the file passes). _bus_validator_in_context must give the same list."""
+def test_r7_a3_the_tip_verdict_is_exact_and_never_suppresses_a_block_the_drain_would_append(tmp_path):
+    """8214b669 A3 and 68123c08 A1, differential: 120 generated cases, each a valid tip (the title, then valid cards and no-card
+    rows) and one to four blocks the drain rendered (valid cards from a small id pool, a no-card row from a small pool, a bad
+    field, a foreign heading, an `applies` naming a peer the guard's roster lacks). Exact: _bus_validator_against_tip gives,
+    per block, what the vendored validator says about the block's own rows when the drain's append_block_to_file appends it
+    to the tip alone (refused for a reason other than a duplicate card id or the roster; a duplicate of a card id the tip
+    holds). Sound: a block it marks either way is refused by the drain's own sequential run (invalid_cards: each block against
+    the tip plus the blocks kept before it) under a roster that does hold the peer, so the guard never drops a block the drain
+    would append. A tip the validator already refuses is reported as such (68123c08 A2)."""
     import random
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
     rng = random.Random(20261218)
@@ -4143,54 +4170,79 @@ def test_r7_a3_the_in_context_verdict_matches_the_drains_sequential_validation_o
         for _j in range(rng.randint(1, 4)):
             rows = [f"## {mod.PROJECT}/s{rng.randint(0, 2)}", "rule: s."] + fields
             rows += rng.sample([f"no-card: T{rng.randint(100, 103)}{n}0 block reason.", "unknown: x", f"## other-app/s{n}",
-                                f"## {mod.PROJECT}/t0-{n}-0\nrule: t.\n" + "\n".join(fields), "evidence: reported"], k=rng.randint(0, 1))
+                                f"## {mod.PROJECT}/t0-{n}-0\nrule: t.\n" + "\n".join(fields), "evidence: reported",
+                                "applies: peer-app"], k=rng.randint(0, 2))
             item = {"meta": {"target": mod.CARDS_TARGET}, "body": "\n".join(rows) + "\n"}
             blocks.append(mod.render_block(item, "a" * 40, mod.PROJECT)[1])
         cases.append((tip, blocks))
     stripped = {k: v for k, v in os.environ.items() if k.upper() not in mod.CARD_VALIDATOR_STRIPPED_ENV}
+    # per case: [refused for another reason, a duplicate of a card id the tip holds, any error on the block's rows]
     script = (f"import {{ readFileSync }} from 'node:fs'; import {{ parseCardsFile }} from '{VALIDATE_CARDS_MJS.as_uri()}';\n"
               "const cases = JSON.parse(readFileSync(0, 'utf8'));\n"
-              "process.stdout.write(JSON.stringify(cases.map(([text, start, project]) => {\n"
-              "  const own = parseCardsFile(text, project, [project]).errors.filter((e) => e.line >= start);\n"
-              "  return [own.some((e) => !e.reason.startsWith('duplicate card id') && !e.reason.startsWith('applies names ')), own.length === 0];\n"
+              "process.stdout.write(JSON.stringify(cases.map(([text, start, project, roster]) => {\n"
+              "  const own = parseCardsFile(text, project, roster).errors.filter((e) => e.line >= start);\n"
+              "  const dup = (e) => e.reason.startsWith('duplicate card id');\n"
+              "  const first = (e) => Number((/first at line (\\d+)/.exec(e.reason) || [0, 0])[1]);\n"
+              "  return [own.some((e) => !dup(e) && !e.reason.startsWith('applies names ')), own.some((e) => dup(e) && first(e) < start),\n"
+              "          own.length > 0];\n"
               "})));\n")
-    kept = [tip for tip, _blocks in cases]
-    want: list[list[bool]] = [[] for _ in cases]
     trial = tmp_path / "trial.md"
+
+    def compose(before: str, block: str) -> tuple[str, int]:
+        """`block` appended to `before` by the drain's own append_block_to_file, and the block's first row (1-based)."""
+        trial.write_bytes(before.encode("utf-8"))
+        mod.append_block_to_file(trial, block)
+        text = trial.read_bytes().decode("utf-8")
+        return text, text[:len(text) - len(block)].count("\n") + 1
+
+    def oracle(rows: list[list]) -> list[list[bool]]:
+        run = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script], input=json.dumps(rows),
+                             capture_output=True, text=True, encoding="utf-8", timeout=180, env=stripped)
+        assert run.returncode == 0, run.stderr
+        return json.loads(run.stdout)
+
+    # the exact answer: each block against the tip alone, with the roster the guard knows ([project])
+    owner = [k for k, (_tip, blocks) in enumerate(cases) for _block in blocks]
+    alone = oracle([[*compose(tip, block), mod.PROJECT, [mod.PROJECT]] for tip, blocks in cases for block in blocks])
+    want: list[list[tuple[bool, bool]]] = [[] for _ in cases]
+    for k, (other, dup_tip, _any) in zip(owner, alone):
+        want[k].append((other, dup_tip))
+    got = [_bus_validator_against_tip(tip, mod.PROJECT, blocks, mod.CARD_VALIDATOR_STRIPPED_ENV) for tip, blocks in cases]
+    assert got == [(False, w) for w in want]
+    # sound against the drain's own run: invalid_cards in order, each block appended to the tip plus the blocks kept before it,
+    # with a roster that holds the `applies` peer the guard cannot see; a block the guard suppresses is one the drain refuses
+    kept = [tip for tip, _blocks in cases]
+    seq: list[list[bool]] = [[] for _ in cases]
     for step in range(4):
         live = [k for k, (_tip, blocks) in enumerate(cases) if step < len(blocks)]
         if not live:
             break
-        files, starts = [], []
-        for k in live:
-            trial.write_bytes(kept[k].encode("utf-8"))
-            mod.append_block_to_file(trial, cases[k][1][step])
-            text = trial.read_bytes().decode("utf-8")
-            files.append(text)
-            starts.append(text[:len(text) - len(cases[k][1][step])].count("\n") + 1)
-        oracle = subprocess.run([shutil.which("node"), "--input-type=module", "-e", script],
-                                input=json.dumps([[f, s, mod.PROJECT] for f, s in zip(files, starts)]),
-                                capture_output=True, text=True, encoding="utf-8", timeout=180, env=stripped)
-        assert oracle.returncode == 0, oracle.stderr
-        for k, text, (refused, clean) in zip(live, files, json.loads(oracle.stdout)):
-            want[k].append(refused)
-            kept[k] = text if clean else kept[k]
-    got = [_bus_validator_in_context(tip, mod.PROJECT, blocks, mod.CARD_VALIDATOR_STRIPPED_ENV) for tip, blocks in cases]
-    assert got == want
-    flat = [v for row in want for v in row]
-    assert any(flat) and not all(flat), "control: the generated blocks hold both verdicts"
+        composed = [compose(kept[k], cases[k][1][step]) for k in live]
+        verdicts = oracle([[text, start, mod.PROJECT, [mod.PROJECT, "peer-app"]] for text, start in composed])
+        for k, (text, _start), (_other, _dup, refused) in zip(live, composed, verdicts):
+            seq[k].append(refused)
+            kept[k] = kept[k] if refused else text
+    unsound = [(k, j) for k, (rows, drain) in enumerate(zip(want, seq)) for j, (row, refused) in enumerate(zip(rows, drain))
+               if any(row) and not refused]
+    assert unsound == [], "the guard would suppress a block the drain appends"
+    flat = [w for row in want for w in row]
+    assert any(o for o, _d in flat) and any(d for _o, d in flat) and not all(o or d for o, d in flat), (
+        "control: the generated blocks hold every verdict")
+    bad_tip = mod.CARDS_TITLE + "\nno-card: T900 One.\nno-card: T900 Two.\n"
+    assert _bus_validator_against_tip(bad_tip, mod.PROJECT, cases[0][1], mod.CARD_VALIDATOR_STRIPPED_ENV)[0] is True
 
 
-def test_r7_a4_a_case_aliased_cards_target_reads_the_fixture_of_the_cards_file():
-    """8214b669 A4: the live cards_target is specs/mlv-app/CARDS.md and the pinned fixture names specs/mlv-app/cards.md. On a
-    case-insensitive bus checkout both name one file, so the fixture is read (offline and on the clone route) instead of
-    raising a path mismatch. A name only an unknown alias could match (an 8.3 short name, a stream) or another file is still
-    refused by name. A6 (advisory): a manifest that is not a mapping is a fixture error, not an AttributeError."""
+def test_r7_a4_the_fixtures_own_spelling_of_the_cards_target_reads_the_fixture():
+    """8214b669 A4 as 68123c08 A3 corrects it: the fixture is read (offline and on the clone route) for the one spelling that
+    is its own file on every volume, the path it names; a case alias is refused by name
+    (test_r8_a3_an_aliased_cards_target_is_refused_by_name). A name only an unknown alias could match (an 8.3 short name, a
+    stream) or another file is refused as a path mismatch. A6 (advisory): a manifest that is not a mapping is a fixture
+    error, not an AttributeError."""
     mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
     meta = load_bus_card_ids_fixture()
     upper = meta["path"].replace("cards.md", "CARDS.md")
     assert upper != meta["path"]
-    mod.CARDS_TARGET = upper
+    mod.CARDS_TARGET = meta["path"]
     assert _bus_cards_on_record(mod, meta, "")[3] == meta["bus_committed_at"]
     fake_meta, bus = _fake_bus(meta)
     bus.tip_text = bus.pinned
@@ -4202,3 +4254,114 @@ def test_r7_a4_a_case_aliased_cards_target_reads_the_fixture_of_the_cards_file()
     for bad in ([], "manifest", 7):
         with pytest.raises(AssertionError, match="fixture manifest"):
             _bus_cards_on_record(mod, bad, "")
+
+
+# ---------- adversary pass 68123c08 (A1-A4, A8): the literal inputs, RED on 68123c08 ----------
+
+def _refusal_of(call) -> AssertionError | None:
+    """The AssertionError `call` raises, or None when it answers: the guard's refusal, to be asserted on by type and text."""
+    try:
+        call()
+    except AssertionError as e:
+        return e
+    return None
+
+
+def _r8_clone_codes(mod, project: Path, tip_text: str) -> list[str]:
+    """The guard's codes for `project` on the clone route, against a bus tip whose cards file is `tip_text`."""
+    cards, keys = bus_card_keys(tip_text, mod._JS_WS_CHARS)
+    on_bus = {card_id: {"keys": found, "first_in": None} for card_id, found in cards.items()}
+    return [p.split(" ")[0] for p in tracked_card_id_problems(mod, project, "HEAD", on_bus, keys, retired={}, snapshot_ct=None,
+                                                              tip_text=tip_text)]
+
+
+def _r8_tip(mod, *ids: str, rows: str = "") -> str:
+    """A cards file the bus validator accepts: the title, a valid card for each id, then `rows`."""
+    return mod.CARDS_TITLE + "".join(_r6_valid_cards(f"\n## {mod.PROJECT}/{i}\nrule: On the bus.\n") for i in ids) + rows
+
+
+def test_r8_a1_a_block_is_judged_against_the_tip_alone_never_against_blocks_the_drain_may_not_keep(tmp_path):
+    """68123c08 A1: the tip holds sol-bus-dup. A has `applies: peer` (a roster member the guard cannot see) and T101; B has T101
+    and T102; C is an edited sol-bus-dup with T102; each block ends with a valid card. The drain keeps A, drops B for T101 and
+    refuses C for its duplicate card id alone, so C is CARD_ID_ALREADY_ON_BUS. A replay that drops A for the roster keeps B and
+    then loses C to B's T102."""
+    project, cfg, mod = _r4_project(tmp_path, "r8a1")
+    box, p = cfg["outbox_dir"], mod.PROJECT
+    commit(project, {
+        f"{box}/20261214-sol-a.md": _r7_item(mod, f"## {p}/sol-a\nrule: A.\napplies: peer\nno-card: T101 A explains.\n## {p}/sol-a-end\nrule: A.\n"),
+        f"{box}/20261215-sol-b.md": _r7_item(mod, f"## {p}/sol-b\nrule: B.\nno-card: T101 B explains.\nno-card: T102 B explains.\n"
+                                                  f"## {p}/sol-b-end\nrule: B.\n"),
+        f"{box}/20261216-sol-c.md": _r7_item(mod, f"## {p}/sol-bus-dup\nrule: Edited.\nno-card: T102 C explains.\n## {p}/sol-c-end\nrule: C.\n"),
+    }, "three\n")
+    assert _r8_clone_codes(mod, project, _r8_tip(mod, "sol-bus-dup")) == ["CARD_ID_ALREADY_ON_BUS"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not on PATH")
+def test_r8_a2_a_tip_the_bus_validator_already_refuses_judges_no_card(tmp_path):
+    """68123c08 A2: the tip holds sol-bus-dup and two `no-card: T900` rows, and an edited sol-bus-dup is offered. The drain's
+    invalid_cards refuses the whole set CARD_INVALID_UNATTRIBUTED before it judges a card, so the guard raises instead of
+    naming a duplicate. Controls: with one T900 row it is named; with nothing to append the drain never validates the tip."""
+    project, cfg, mod = _r4_project(tmp_path, "r8a2")
+    path = f"{cfg['outbox_dir']}/20261216-sol-c.md"
+    commit(project, {path: _r7_item(mod, f"## {mod.PROJECT}/sol-bus-dup\nrule: Edited.\n")}, "C\n")
+    bad_tip = _r8_tip(mod, "sol-bus-dup", rows="\nno-card: T900 One.\nno-card: T900 Two.\n")
+    refusal = _refusal_of(lambda: _r8_clone_codes(mod, project, bad_tip))
+    assert type(refusal) is AssertionError and "the bus validator already refuses the tip" in str(refusal)
+    assert _r8_clone_codes(mod, project, _r8_tip(mod, "sol-bus-dup", rows="\nno-card: T900 One.\n")) == ["CARD_ID_ALREADY_ON_BUS"]
+    [it] = [i for i in mod.load_outbox_items(project, "HEAD") if i["path"] == path]
+    key, _block = mod.render_block(it["item"], it["source_commit"], mod.PROJECT)
+    assert _r8_clone_codes(mod, project, bad_tip + f"\nno-card: T901 outbox:{key}\n") == []
+
+
+def test_r8_a3_an_aliased_cards_target_is_refused_by_name():
+    """68123c08 A3: a case-sensitive bus holds cards.md and CARDS.md as two files, and only CARDS.md has sol-case; the live
+    cards_target is specs/mlv-app/CARDS.md. The fixture answers for cards.md, so reading it would pass a card the drain
+    refuses. Whether an alias is the fixture's file is the volume's to say, so each one (case, separator, trailing dot) is a
+    named refusal, offline and on the clone route, never an acceptance."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    meta = load_bus_card_ids_fixture()
+    fake_meta, bus = _fake_bus(meta)
+    bus.tip_text = bus.pinned
+    for alias in (meta["path"].replace("cards.md", "CARDS.md"), meta["path"].replace("/", "\\"), meta["path"] + ".", "./" + meta["path"]):
+        mod.CARDS_TARGET = alias
+        for route in (lambda: _bus_cards_on_record(mod, meta, ""), lambda: _bus_cards_on_record(mod, fake_meta, "clone", bus)):
+            refusal = _refusal_of(route)
+            assert (alias, type(refusal)) == (alias, AssertionError)
+            assert "differs from the fixture's only as an alias" in str(refusal) and repr(alias) in str(refusal)
+
+
+def test_r8_a4_a_tip_without_the_card_validator_judges_no_card():
+    """68123c08 A4: a full clone whose tip contains the snapshot but holds no tools/validate-cards.mjs. The drain's r14_gate
+    refuses every card there (CARD_VALIDATOR_ABSENT) before any append, so the clone reader raises instead of answering for
+    the vendored validator. Control: the same tip with the validator reads. The read is the drain's own
+    (card_validator_on_bus: `cat-file -e <tip>:tools/validate-cards.mjs`)."""
+    mod = load_tool(REPO_ROOT / "doctrine-outbox.config.json")
+    fake_meta, bus = _fake_bus(load_bus_card_ids_fixture())
+    bus.tip_text = bus.pinned
+    assert _bus_cards_on_record(mod, fake_meta, "clone", bus)[2] == bus.tip
+    bus.tip_validator = False
+    refusal = _refusal_of(lambda: _bus_cards_on_record(mod, fake_meta, "clone", bus))
+    assert type(refusal) is AssertionError
+    assert "CARD_VALIDATOR_ABSENT" in str(refusal) and mod.CARD_VALIDATOR_REL in str(refusal)
+
+
+def test_r8_a8_a_block_refused_for_an_id_it_names_seeds_no_outbox_duplicate(tmp_path):
+    """68123c08 A8: the tip holds sol-existing. A offers an edited sol-existing plus sol-shared; B offers another sol-shared. The
+    drain drops A for the tip duplicate and appends B, so A is CARD_ID_ALREADY_ON_BUS and B is no duplicate. Sibling: A holding
+    sol-twice twice plus sol-shared is refused on its own rows, so it is named for sol-twice alone. Control: an A with neither
+    makes the sol-shared pair the duplicate."""
+    p = "mlv-app"
+    first = {"tip": f"## {p}/sol-existing\nrule: Edited.\n", "own": f"## {p}/sol-twice\nrule: One.\n## {p}/sol-twice\nrule: Two.\n",
+             "control": f"## {p}/sol-new\nrule: New.\n"}
+    want = {"tip": [f"CARD_ID_ALREADY_ON_BUS [{p}/sol-existing]"],
+            "own": [f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-twice]"] + ([] if shutil.which("node") else [f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-shared]"]),
+            "control": [f"DUPLICATE_CARD_ID_IN_OUTBOX [{p}/sol-shared]"]}
+    for name, body in first.items():
+        project, cfg, mod = _r4_project(tmp_path, f"r8a8-{name}")
+        assert mod.PROJECT == p
+        commit(project, {f"{cfg['outbox_dir']}/20261215-sol-a.md": _r7_item(mod, f"{body}## {p}/sol-shared\nrule: A.\n"),
+                         f"{cfg['outbox_dir']}/20261216-sol-b.md": _r7_item(mod, f"## {p}/sol-shared\nrule: B.\n")}, "both\n")
+        tip_text = _r8_tip(mod, "sol-existing")
+        on_bus = {f"{p}/sol-existing": {"keys": [], "first_in": None}}
+        problems = tracked_card_id_problems(mod, project, "HEAD", on_bus, set(), retired={}, snapshot_ct=None, tip_text=tip_text)
+        assert (name, [" ".join(x.split(" ")[:2]) for x in problems]) == (name, want[name])
