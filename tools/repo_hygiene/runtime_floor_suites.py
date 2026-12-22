@@ -318,10 +318,10 @@ def detect_runtime(runtime_id: str) -> dict:
     core = Path(os.environ.get("LOCALAPPDATA") or "") / "Python" / f"pythoncore-{major}.{minor}-64" / "python.exe"
     if core.is_absolute() and core.is_file():
         candidates.append([str(core)])
-    if shutil.which("py"):
-        candidates.append(["py", f"-{major}.{minor}"])
     if shutil.which(f"python{major}.{minor}"):
         candidates.append([f"python{major}.{minor}"])
+    if shutil.which("py"):
+        candidates.append(["py", f"-{major}.{minor}"])
     for argv in candidates:
         version = _probe(argv + ["-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"])
         if version and _version_tuple(version)[:2] == (major, minor):

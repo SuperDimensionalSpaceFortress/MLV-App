@@ -536,6 +536,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(2, code, buffer.getvalue())
         self.assertIn("UNKNOWN", buffer.getvalue())
 
+    def test_the_py_launcher_is_the_last_route_to_an_exact_minor(self):
+        probed = []
+        with (mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv[0])),
+              mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name),
+              mock.patch.dict(os.environ, {"LOCALAPPDATA": ""})):
+            self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+        self.assertEqual(["python3.99", "py"], probed)
+
     def test_absent_runtime_prints_skip_absent_and_is_not_a_pass(self):
         data = manifest_of(row("r", ["tools/a.py"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_a.py"}]))
         repo = FixtureRepo(self, data, {"tools/a.py": "x = 1\n", "tools/test_a.py": "def test_a():\n    assert True\n"},
