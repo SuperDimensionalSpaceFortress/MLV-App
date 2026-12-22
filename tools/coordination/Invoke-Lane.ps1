@@ -1620,14 +1620,25 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     # as each stream's private offset, so two unserialized writers can overwrite each other's row.
     # Invoke-Workstream.ps1's Write-DispatchReservation takes the SAME mutex name; keep them equal.
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($Row | ConvertTo-Json -Compress -Depth 4) + "`n")
-    $effectiveWaitMs = if ($UseDeadline) { [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc))) } else { $WaitTimeoutMs }
-    if ($effectiveWaitMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
+    if ($WaitTimeoutMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
+    if ($UseDeadline -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+    $lockClock = [System.Diagnostics.Stopwatch]::StartNew()
     $mutex = [Threading.Mutex]::new($false, 'Global\MLV-App-DispatchLedger')
     $held = $false
     $ioCompleted = $true
     try {
-        try { $held = $mutex.WaitOne($effectiveWaitMs) } catch [Threading.AbandonedMutexException] { $held = $true }
-        if (-not $held) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
+        while (-not $held) {
+            $capLeftMs = [double]$WaitTimeoutMs - $lockClock.Elapsed.TotalMilliseconds
+            if ($capLeftMs -le 0) { throw [System.TimeoutException]::new('dispatch ledger lock timeout') }
+            $remWaitMs = $capLeftMs
+            if ($UseDeadline) {
+                $dlLeftMs = Get-AgyRemainingMs $DeadlineQpc
+                if ($dlLeftMs -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
+                $remWaitMs = [math]::Min($remWaitMs, $dlLeftMs)
+            }
+            $sliceMs = [int][math]::Min(200.0, [math]::Max(0.0, [math]::Floor($remWaitMs)))
+            try { $held = $mutex.WaitOne($sliceMs) } catch [Threading.AbandonedMutexException] { $held = $true }
+        }
         if ($UseDeadline) {
             if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) { throw [System.TimeoutException]::new('dispatch-ledger-budget-exhausted') }
             $appendRes = [MlvLedgerIo]::AppendBounded($Path, $bytes, $DeadlineQpc)
@@ -3178,6 +3189,7 @@ $stdoutTruncated = $false
 $stderrTruncated = $false
 $captureFault = $false
 $agyDeadlineExpired = $false
+$preAgyWorkEvidence = $null
 # Codex answer (last-message file, else stdout) set at harvest; '' on every path that never harvested one.
 $codexAnswerEvidence = ''
 $authority  =[ordered]@{ permissionMode = 'unset'; allowedTools = 'unset'; sandbox = 'unset'; writableRoot = $null }
@@ -3306,7 +3318,7 @@ try {
         $dispatchLedgerState = 'uncertain'
         $dispatchLedgerReservationId = $pendingLedgerReservationId
     }
-    if ($cfg.engine -eq 'agy') { throw }
+    if ($cfg.engine -eq 'agy' -and (Get-AgyRemainingMs $deadlineQpc) -le 0) { throw }
     throw "dispatch-ledger-write-failed: $($_.Exception.Message)"
 } catch {
     if ($ledgerWriteState['rowWritten']) {
@@ -4342,11 +4354,20 @@ if ($cfg.engine -eq 'claude') {
     }
     Write-Utf8NoBom $lastPath $final
     $stdout = $final
-    # PR1145 r32 (luna r85 A1): stamp deadline expiry after .last.txt write completes, before exit housekeeping.
+    # PR1145 r35 (sol r34 #2): validate AGY work evidence (incl. required verdict) inside the deadline budget, before stamping expiry.
+    try {
+        $preAgyWorkEvidence = Get-LaneWorkEvidence -Engine 'agy' -Answer $stdout -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+    } catch {
+        $preAgyWorkEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
+    }
+    # PR1145 r32 (luna r85 A1): stamp deadline expiry after .last.txt write and work-evidence validation complete, before exit housekeeping.
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
     }
     $agyDeadlineExpired = $timedOut
+    if ($agyDeadlineExpired -and $null -ne $preAgyWorkEvidence -and $preAgyWorkEvidence.Contains('workCompleted')) {
+        $preAgyWorkEvidence.workCompleted = $false
+    }
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
     # file, else stdout -- not stderr (the fallback below).
@@ -4688,7 +4709,11 @@ if (-not $NoWorktreeSweep) {
 $processEnded = ($exitCode -ne -999 -and -not $agyNoChildTimeout -and -not ([string]$codexDirectChildStop -like 'uncertain:*'))
 # K4-EVIDENCE-BEGIN
 try {
-    $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+    if ($cfg.engine -eq 'agy' -and $null -ne $preAgyWorkEvidence) {
+        $workEvidence = $preAgyWorkEvidence
+    } else {
+        $workEvidence = Get-LaneWorkEvidence -Engine $cfg.engine -Answer $(if ($cfg.engine -eq 'codex') { $codexAnswerEvidence } else { $stdout }) -ExitCode $exitCode -PromptChars (Get-LaneCodePointCount -Text ([string]$Prompt)) -RequireVerdict:(Test-PromptDemandsVerdict -Prompt $Prompt)
+    }
 } catch {
     $workEvidence = [ordered]@{ workCompleted = $false; reason = "cannot-determine: $($_.Exception.Message)"; subtype = $null; terminalReason = $null; isError = $null }
 }
