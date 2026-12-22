@@ -40,8 +40,10 @@ Write-OutputBudgetReportAtomic -Path $evaluationReport -Report ([ordered]@{
 })
 $preflightReport = Join-Path $resolvedOutput 'preflight.json'
 $python = Join-Path $PSScriptRoot 'output_budget.py'
-$pythonCommand = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-$pythonPrefix = @('-3')
+. (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+$rp = Resolve-RepoPython
+$pythonCommand = if ($rp.Path) { [pscustomobject]@{ Source = $rp.Path } } else { $null }
+$pythonPrefix = @($rp.Lead)
 if ($null -eq $pythonCommand) {
     $pythonCommand = Get-Command python3 -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $pythonPrefix = @()

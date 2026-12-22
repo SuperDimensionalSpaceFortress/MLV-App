@@ -198,12 +198,15 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 function Resolve-Attr3StagePython {
     <#
     .SYNOPSIS
-    Prefer `python.exe` only after proving it is Python 3; else fall back to the `py` launcher
+    The runtime of tools/Resolve-RepoPython.ps1; without one, `python.exe` proven to be Python 3, else the `py` launcher
     pinned to -3. Mirrors attr3-footage-presence-job.ps1's own copy of this probe (and
     tools/coordination/board-health-sweep.ps1's) -- this machine still carries a Python 2
     `python.exe` on some hosts, so simply assuming `py -3` (or that `python.exe` is 3.x) is not a
     valid availability check.
     #>
+    . (Join-Path $PSScriptRoot '..\..\Resolve-RepoPython.ps1')
+    $rp = Resolve-RepoPython
+    if (-not $rp.Fallback) { return [pscustomobject]@{ Exe = $rp.Path; PrefixArgs = @() } }
     $python = Get-Command python.exe -ErrorAction SilentlyContinue
     if ($null -ne $python) {
         $major = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null)
@@ -211,10 +214,7 @@ function Resolve-Attr3StagePython {
             return [pscustomobject]@{ Exe = $python.Source; PrefixArgs = @() }
         }
     }
-    $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
-    if ($null -ne $pyLauncher) {
-        return [pscustomobject]@{ Exe = $pyLauncher.Source; PrefixArgs = @('-3') }
-    }
+    if ($rp.Path) { return [pscustomobject]@{ Exe = $rp.Path; PrefixArgs = @($rp.Lead) } }
     throw 'ATTR3_FOOTAGE_STAGE_NO_PYTHON no Python 3 interpreter is available to run the resolver'
 }
 

@@ -3,7 +3,7 @@
 # NOTHING and writes nothing to the bus: it returns one verdict object (and, with -OutputPath, writes the same JSON), and the
 # caller turns DueFold into a card-queue row.
 #   1. Reads the acked bus commit from the last-seen.json at -LastSeenPath (key lastSeen, time lastSeenAt).
-#   2. Runs `py -3 tools/doctrine/doctrine_recall.py --fold-debt --since <sha>` under a hard deadline (-DeadlineSec, default 60;
+#   2. Runs tools/doctrine/doctrine_recall.py --fold-debt --since <sha> (Python from Resolve-RepoPython.ps1) under a hard deadline (-DeadlineSec, default 60;
 #      the child tree is killed at the deadline). The debt scope (TRAPS / RECEIPTS / RULINGS and other projects' cards) is the
 #      recall tool's; this script binds it and does not rescan the bus.
 #   3. Decides with Get-FoldCadenceDecision (pure, callable by dot-sourcing this file):
@@ -43,7 +43,7 @@ param(
     [string]$LastFoldUtc,
     [string]$Bus,
     [string]$RecallScript,
-    [string]$PythonCommand = 'py',
+    [string]$PythonCommand,   # default: Resolve-RepoPython; a named launcher is started with -3
     [string]$NowUtc,
     [string]$StatePath,
     [string]$LogPath,
@@ -151,7 +151,14 @@ function Invoke-RecallAttempt {
     # A launcher that cannot start throws (the caller types that as 'error').
     param([string]$PythonCommand, [string]$Script, [string]$Sha, [string]$Bus, [int]$DeadlineSec, [double]$GitSec, [double]$FetchSec)
     $inv = [Globalization.CultureInfo]::InvariantCulture
-    $argList = @('-3', "`"$Script`"", '--fold-debt', '--since', $Sha, '--git-timeout', [string]::Format($inv, '{0}', $GitSec), '--fetch-timeout', [string]::Format($inv, '{0}', $FetchSec))
+    $lead = @('-3')
+    if (-not $PythonCommand) {
+        . (Join-Path $PSScriptRoot '..\..\Resolve-RepoPython.ps1')
+        $rp = Resolve-RepoPython
+        $PythonCommand = $rp.Exe
+        $lead = @($rp.Lead)
+    }
+    $argList = $lead + @("`"$Script`"", '--fold-debt', '--since', $Sha, '--git-timeout', [string]::Format($inv, '{0}', $GitSec), '--fetch-timeout', [string]::Format($inv, '{0}', $FetchSec))
     if ($Bus) { $argList += @('--bus', "`"$Bus`"") }
     $stem = Join-Path ([IO.Path]::GetTempPath()) ('fold-cadence-' + [guid]::NewGuid().ToString('N'))
     $tmpOut = "$stem.out"; $tmpErr = "$stem.err"

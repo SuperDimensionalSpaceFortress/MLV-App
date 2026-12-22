@@ -98,12 +98,15 @@ $legId = [string]$cuda.legId
 $sheet = Join-Path $OutDir "sheet-$legId-$venue-cuda-vs-cpu-$flavor.png"
 $stats = Join-Path $OutDir "sheet-$legId-$venue-cuda-vs-cpu-$flavor.stats.json"
 $composer = Join-Path $PSScriptRoot '..\make-contact-sheet.py'
-$pyArgs = @('-3', $composer, '--frames-dir', $stageDirs['cuda'], '--pair-dir', $stageDirs['cpu'],
+$pyArgs = @($composer, '--frames-dir', $stageDirs['cuda'], '--pair-dir', $stageDirs['cpu'],
     '--left-listed', $stageListings['cuda'], '--right-listed', $stageListings['cpu'],
     '--sheet-out', $sheet, '--stats-out', $stats, '--clip-id', [string]$cuda.subject.clipId,
     '--host', $venue, '--build-sha', ([string]$cuda.subject.buildManifestSha256).Substring(0, 12),
     '--left-label', 'cuda', '--right-label', 'cpu', '--cols', '1')
-& py @pyArgs
+. (Join-Path $PSScriptRoot '..\..\Resolve-RepoPython.ps1')
+$rp = Resolve-RepoPython
+$pyLead = @($rp.Lead)
+& $rp.Exe @pyLead @pyArgs
 if ($LASTEXITCODE -ne 0) { throw "PAIR_COMPOSE_FAILED make-contact-sheet.py exited $LASTEXITCODE" }
 
 # True only when both legs' own receipts say the app applied the requested flavor; false when either says it did not; 'unknown'

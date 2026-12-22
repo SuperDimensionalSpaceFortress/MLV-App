@@ -5770,6 +5770,7 @@ def ratio_full_dispatch_board(tmp_path, guard_payload, use_real_guard=False):
     for dependency in ("landing-probe.ps1", "compose-lane-prompt-core.ps1", "repo-slug.ps1", "Retire-LaneWorktree.ps1", "lane-fsmonitor.ps1",
                        "Get-DoctrineBrief.ps1", "get_doctrine_brief.py"):
         shutil.copy2(RATIO_WORKSTREAM.parent / dependency, tool_dir / dependency)
+    shutil.copy2(ROOT / "tools" / "Resolve-RepoPython.ps1", tool_dir.parent / "Resolve-RepoPython.ps1")
     # get_doctrine_brief.py honours a fixture only inside the fixtures/ beside itself, so the
     # copied getter needs its own copy of the offline tree (the env is pointed at it below).
     shutil.copytree(RATIO_WORKSTREAM.parent / "fixtures" / "doctrine-offline",

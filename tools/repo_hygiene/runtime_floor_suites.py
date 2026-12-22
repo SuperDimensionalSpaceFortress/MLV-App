@@ -314,6 +314,10 @@ def detect_runtime(runtime_id: str) -> dict:
     candidates: list[list[str]] = []
     if sys.version_info[:2] == (major, minor):
         candidates.append([sys.executable])
+    # The runtime itself first: a launch through the WindowsApps py alias leaks in AppXSvc (tools/Resolve-RepoPython.ps1).
+    core = Path(os.environ.get("LOCALAPPDATA") or "") / "Python" / f"pythoncore-{major}.{minor}-64" / "python.exe"
+    if core.is_absolute() and core.is_file():
+        candidates.append([str(core)])
     if shutil.which("py"):
         candidates.append(["py", f"-{major}.{minor}"])
     if shutil.which(f"python{major}.{minor}"):

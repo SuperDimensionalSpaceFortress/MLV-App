@@ -341,14 +341,20 @@ if ($Model) {
     $probeTiersByModel[$Model] = @('(explicit -Model)')
 } else {
     $resolver = Join-Path $PSScriptRoot 'resolve-codex-tier.py'
+    . (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+    $rp = Resolve-RepoPython
     $py = $null
-    foreach ($n in @('python.exe', 'python3.exe', 'py.exe')) {
-        $c = Get-Command -Name $n -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($c) { $py = $c.Source; break }
+    $pyArgs = @()
+    if (-not $rp.Fallback) {
+        $py = $rp.Path
+    } else {
+        foreach ($n in @('python.exe', 'python3.exe')) {
+            $c = Get-Command -Name $n -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($c) { $py = $c.Source; break }
+        }
+        if (-not $py -and $rp.Path) { $py = $rp.Path; $pyArgs = @($rp.Lead) }
     }
     if (-not $py) { Add-Step 'model' 'FAILED: no python'; Stop-Promotion 18 'no python interpreter to resolve the codex tiers (pass -Model)' }
-    $pyArgs = @()
-    if ((Split-Path -Leaf $py) -ieq 'py.exe') { $pyArgs += '-3' }
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
     $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }

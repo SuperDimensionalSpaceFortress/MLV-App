@@ -280,7 +280,7 @@ foreach ($label in $sides.Keys) {
 }
 
 $composer = Join-Path $PSScriptRoot '..\look-flavor-diff.py'
-$pyArgs = @('-3', $composer,
+$pyArgs = @($composer,
     '--classic-frames', $stageDirs['classic'], '--classic-listed', $stageListings['classic'], '--classic-sliders', $sliderFiles['classic'],
     '--classic-flavor-reported', $reported['classic'], '--classic-receipt-id', [string]$classic.receiptId,
     '--cinematic-frames', $stageDirs['cinematic'], '--cinematic-listed', $stageListings['cinematic'], '--cinematic-sliders', $sliderFiles['cinematic'],
@@ -296,7 +296,10 @@ if ($trio) {
     $pyArgs += '--keep-marker'
     if ($RecoverIncomplete) { $pyArgs += '--recover-incomplete' }
 }
-& py @pyArgs
+. (Join-Path $PSScriptRoot '..\..\Resolve-RepoPython.ps1')
+$rp = Resolve-RepoPython
+$pyLead = @($rp.Lead)
+& $rp.Exe @pyLead @pyArgs
 $code = $LASTEXITCODE
 # The staging directory is never deleted here: it stays beside OutDir after every outcome (10 names its slider files in the message). Refusals 11-17 are
 # raised by the composer before it writes anything into OutDir; an exit it does not define (a crash) also keeps whatever marker the composer left.

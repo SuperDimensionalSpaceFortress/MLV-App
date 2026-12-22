@@ -38,7 +38,9 @@ if (-not (Test-Path -LiteralPath $resolverPath -PathType Leaf)) {
     throw "ATTR3_READRATE_RESOLVER_MISSING resolver not found at $resolverPath"
 }
 
-$python = Get-Command python.exe -ErrorAction SilentlyContinue
+. (Join-Path $PSScriptRoot '..\..\Resolve-RepoPython.ps1')
+$rp = Resolve-RepoPython
+$python = if ($rp.Fallback) { Get-Command python.exe -ErrorAction SilentlyContinue } else { $null }
 $py = $null
 if ($null -ne $python) {
     $major = @(& $python.Source -c 'import sys; print(sys.version_info[0])' 2>$null)
@@ -47,9 +49,8 @@ if ($null -ne $python) {
     }
 }
 if ($null -eq $py) {
-    $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
-    if ($null -eq $launcher) { throw 'ATTR3_READRATE_NO_PYTHON no Python 3 interpreter is available to run the resolver' }
-    $py = [pscustomobject]@{ Exe = $launcher.Source; PrefixArgs = @('-3') }
+    if (-not $rp.Path) { throw 'ATTR3_READRATE_NO_PYTHON no Python 3 interpreter is available to run the resolver' }
+    $py = [pscustomobject]@{ Exe = $rp.Path; PrefixArgs = @($rp.Lead) }
 }
 
 $emitPath = Join-Path ([IO.Path]::GetTempPath()) ("attr3-footage-read-rate-resolve-$([guid]::NewGuid().ToString('N')).json")

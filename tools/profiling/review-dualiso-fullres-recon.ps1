@@ -296,7 +296,10 @@ try {
     Write-Host "WARN: could not write de-squeezed eyeball companions: $($_.Exception.Message)" -ForegroundColor Yellow
 }
 
-$metricsJson = & py -3 $metricPy $grabs["scale2"] $grabs["scale1"]
+. (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
+$rp = Resolve-RepoPython
+$pyLead = @($rp.Lead)
+$metricsJson = & $rp.Exe @pyLead $metricPy $grabs["scale2"] $grabs["scale1"]
 $metrics = $metricsJson | ConvertFrom-Json
 $m2 = $metrics[0]; $m1 = $metrics[1]
 if ($m2.error -or $m1.error) {

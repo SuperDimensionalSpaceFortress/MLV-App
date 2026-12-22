@@ -2957,6 +2957,7 @@ class ProductionRepo:
         table["ownerFootage"]["cleanupClassGone"] = cleanup_gone
         (self.dv / "venues.json").write_text(json.dumps(table, indent=2) + "\n", encoding="utf-8", newline="\n")
         self.write_consent(*records, blankets=blankets)
+        shutil.copyfile(ROOT / "tools" / "Resolve-RepoPython.ps1", self.root / "tools" / "Resolve-RepoPython.ps1")   # how the pair script picks its Python
         shutil.copyfile(COMPOSER, self.root / "tools" / "profiling" / "make-contact-sheet.py")   # the pair script's composer (a sibling of dual-venue/)
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1", self.root / "tools" / "profiling" / "gui-smoke-display-identity.ps1")   # the module's display-placement parser
         self.git("init", "-q")
