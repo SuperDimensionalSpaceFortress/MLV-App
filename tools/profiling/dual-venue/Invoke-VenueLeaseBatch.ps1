@@ -409,12 +409,12 @@ function L([string]$Message) {
     $line = "$([DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')) $Message"
     # r13 (adversary r13 pass 2 A1): once an accepted input was found to BE a runner output after the open, nothing more is written into -RunDir (batch.log may be that input); stderr carries the line
     if ($script:RunOutputAliased) { [Console]::Error.WriteLine($line); return }
-    # r7 (key3 opus r6, sol r6 B1/B2, Dot 16:48Z): every writer into -RunDir asks Test-RunDirWrite right before it writes; a refusal turns the suppression on and the line goes to stderr
-    if (-not (Test-RunDirWrite $batchLog)) { [Console]::Error.WriteLine($line); return }
     # r7 (adversary A1): every append failure is counted and said, whichever call site wrote the line. LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: and never rethrown: a log line
     # (a transition, QUIET or progress line) is best effort, so a batch.log append failure never turns a healthy transition into BATCH_ERROR; receipts stay fail-closed
     # r3 (adversary-2584b479.json A9): -ErrorAction Stop is passed here, not left to the script's preference: a caller's $PSDefaultParameterValues['Add-Content:ErrorAction']
     # outranks the preference, and made a failed append a non-terminating error that never reached this catch (uncounted, unsaid). Every content write below does the same.
+    # r7 (key3 opus r6, sol r6 B1/B2, Dot 16:48Z): every writer into -RunDir asks Test-RunDirWrite right before it writes; a refusal turns the suppression on and the line goes to stderr
+    if (-not (Test-RunDirWrite $batchLog)) { [Console]::Error.WriteLine($line); return }
     try { Add-Content -LiteralPath $batchLog -Value $line -ErrorAction Stop } catch { Register-LogFailure $_.Exception.Message }
     Write-Output $line
 }
