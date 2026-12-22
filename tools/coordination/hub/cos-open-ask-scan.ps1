@@ -170,7 +170,7 @@ function ParseFeedback([string]$Text, $FallbackWhen = $null) {
 #   those patterns (merge-gate-tip-legs.ps1 Test-MergeGateAskText, row W9) does not move.
 #   Headings come from a CommonMark parse of the WHOLE document (Markdig, which PowerShell 7 ships for ConvertFrom-Markdown): a heading in a fenced or indented code block, an HTML
 #   block, a `>` quote or a list item is not one; a 1-3 space indent is; a lone CR breaks a line. The text is the rendered inline text (emphasis, entities and links resolved, a link's
-#   destination and an image's alt text dropped, a literal '[' or '*' kept), and it must START with the words: `## [Grok CoS ask] examples` with no such link is no ask.
+#   destination and an image's alt text dropped, a literal '[' or '*' kept, the text between inline HTML tags kept: GitHub shows it, for <template> and `hidden` too), and it must START with the words: `## [Grok CoS ask] examples` with no such link is no ask.
 #   Self-contained on purpose: Post-CosReply.ps1 loads this function ALONE (AST extract).
 #   -HeadingsOnly returns the document's top-level ATX headings instead, a list of @{ line (0-based, lines split on CR LF / CR / LF); level; text; grok (a Grok ask) }, or $null when the
 #   parser refuses the document (Markdig: nested deeper than 128). The scanner reads that list once per document and hands it back with -Headings, so nothing is parsed twice; `-Headings @()`
@@ -211,8 +211,14 @@ function HasAskText([string]$Text, [switch]$ExplicitOnly, [switch]$HeadingsOnly,
                     }
                 }
                 # .NET regexes see a character beyond U+FFFF as two non-word halves: a letter, mark or digit there is written 'xx', so it stays part of its word (an emoji stays as it is)
-                # Characters that show nothing (soft hyphen, zero-width space) are dropped first.
-                $t = [regex]::Replace(($sb.ToString() -replace '\p{Cf}', '').Trim(), '[\uD800-\uDBFF][\uDC00-\uDFFF]', { param($pair) if ([int][Globalization.CharUnicodeInfo]::GetUnicodeCategory([char]::ConvertToUtf32($pair.Value, 0)) -le 8) { 'xx' } else { $pair.Value } })
+                # Format characters (Cf: soft hyphen, zero-width space) show nothing and are dropped, on either side of U+FFFF, except the ones that do show: Unicode's
+                # Prepended_Concatenation_Mark characters, for example U+06DD (adversary 56a75683:A2).
+                $t = $sb.ToString() -replace '[\p{Cf}-[\u0600-\u0605\u06DD\u070F\u0890\u0891\u08E2]]', ''
+                $t = [regex]::Replace($t, '[\uD800-\uDBFF][\uDC00-\uDFFF]', {
+                        param($pair)
+                        $cp = [char]::ConvertToUtf32($pair.Value, 0); $cat = [Globalization.CharUnicodeInfo]::GetUnicodeCategory($cp)
+                        if ([int]$cat -le 8) { 'xx' } elseif ($cat -eq 'Format' -and $cp -notin 0x110BD, 0x110CD) { '' } else { $pair.Value }
+                    }).Trim()
                 # whole words: not followed by a word character, a mark or a hyphen (ASCII, U+2010, U+2011, small and full-width forms)
                 $grok = ($b.Level -in 2, 3 -and $t -match '^Grok\s+CoS\s+asks?(?![\w\p{M}\-\u2010\u2011\uFE63\uFF0D])')
                 $Headings.Add([pscustomobject]@{ line = [int]$b.Line; level = [int]$b.Level; text = $t; grok = $grok })

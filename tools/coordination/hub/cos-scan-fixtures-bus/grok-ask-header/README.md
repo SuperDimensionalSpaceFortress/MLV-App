@@ -53,6 +53,7 @@ The scanner is a detector: a Grok header ask is one more UNANSWERED / ANSWERED r
 | 9145 | bus | adversary b83666c0:A2: a spacing mark (U+093E) after the time: no UTC stamp | ANSWERED ask_src=header |
 | 9146 | bus | adversary b83666c0:A2: an enclosing mark (U+20DD) after the time: no UTC stamp | ANSWERED ask_src=header |
 | 9147 | comment | adversary b83666c0:A1: a lowercase `ack:` first line is no reply, so the heading below it is an ask | UNANSWERED ask_src=comment |
+| 9148 | bus | adversary 56a75683:A2: U+06DD is a format character that shows, so it separates the stamp from the letter before it | UNANSWERED ask_src=section |
 
 Headings are read by one CommonMark parse per document (Markdig, shipped with PowerShell 7), inside `HasAskText` (which
 `Post-CosReply.ps1` loads alone): only a top-level ATX `##` / `###` heading whose rendered text is "Grok CoS ask(s)"

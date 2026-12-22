@@ -600,6 +600,10 @@ class TestGrokAskHeader(ScanCase):
     def test_k52_a_lowercase_ack_first_line_hides_no_heading_ask(self):
         self.assert_one(9147, r'^UNANSWERED pr=9147 .* ask_utc=2026-12-18T16:00:00Z .* ask_src=comment$')
 
+    def test_k55_a_visible_format_character_separates_the_stamp(self):
+        # adversary 56a75683:A2 (adversary-56a75683.json), the finding's own input
+        self.assert_one(9148, r'^UNANSWERED pr=9148 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
     def test_k53_only_the_exact_reply_prefix_is_a_reply(self):
         # property row: every spelling is a reply exactly when Python's case-sensitive startswith says so, for both questions the scanner asks of it
         words = [''.join(c.upper() if mask >> i & 1 else c for i, c in enumerate('ack')) for mask in range(8)]
@@ -634,10 +638,12 @@ class TestGrokAskHeader(ScanCase):
                   '5\u0663\u2160\u00b2\u00bd'                # Nd Nl No
                   '\u203f\u2040-\u2014(\u00ab)\u00bb,;/'    # Pc Pd Ps Pi Pe Pf Po
                   '+\u20ac\u00a9\u00a0\u200b\u00ad'          # Sm Sc So Zs Cf
-                  '\U00010400\U0001D165\U0001D7CE\U0001F6A8')   # Lu Mc Nd So beyond U+FFFF
+                  '\U00010400\U0001D165\U0001D7CE\U0001F6A8\U0001D173\U000E0061')   # Lu Mc Nd So Cf Cf beyond U+FFFF
+        # the format characters that show (Unicode Prepended_Concatenation_Mark); every other Cf shows nothing
+        shown = '\u0600\u0601\u0602\u0603\u0604\u0605\u06dd\u070f\u0890\u0891\u08e2\U000110BD\U000110CD'
         docs, want = [], []
-        for c in sample:
-            cat = unicodedata.category(c)
+        for c in sample + shown:
+            cat = 'So' if c in shown else unicodedata.category(c)
             alone = not (cat[0] in 'LM' or cat in ('Nd', 'Pc'))
             for raw in (c, f'&#x{ord(c):x};'):
                 for text in (f'## Review (2026-12-19T10:00Z{raw} x)\n\nACK required.\n', f'## Review (x \u0915{raw}2026-12-19T10:00Z)\n\nACK required.\n'):
@@ -708,6 +714,13 @@ class TestGrokAskHeader(ScanCase):
             ('image before the words', '## ![logo](https://example.invalid/x.png) Grok CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
             ('no date, then a stamp', '## Grok CoS ask (2026-13-45T10:00Z, 2026-12-19T10:00Z)\n', True, [stamp]),
             ('em dash', '## Grok CoS ask\u2014G7 (2026-12-19T10:00Z)\n', True, [stamp]),
+            # adversary 56a75683:A2: most format characters show nothing and are dropped, on either side of U+FFFF; U+06DD shows, so it stays a separator
+            ('visible format character ends the words', '## Grok CoS ask&#x06DD;ed (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('invisible format character beyond U+FFFF', '## Gr&#xE0061;ok CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            ('invisible format character beyond U+FFFF, first', '## &#xE0001; Grok CoS ask (2026-12-19T10:00Z)\n', True, [stamp]),
+            # guards for 56a75683:A1 (not a defect): GitHub, where these headings are read, drops these tags and attributes and SHOWS their text
+            ('text in a template tag', '## <template>Grok CoS ask</template> <template>2026-12-19T10&#58;00Z</template>\n', True, [stamp]),
+            ('text in a hidden span', '## <span hidden>Grok CoS ask</span> (2026-12-19T10:00Z)\n', True, [stamp]),
         ]
         got = self.read_documents([(t, False) for _, t, _, _ in rows])
         for (label, text, is_ask, stamps), g in zip(rows, got):
