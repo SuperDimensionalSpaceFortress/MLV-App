@@ -167,10 +167,11 @@ void SingleFrameExportDialog::exportViaQt()
     const int codecIdx = ui->comboBoxCodec->currentIndex();
     const QString errSaveTitle = tr( "MLV App - Export file error" );
     const QString errSaveMsg = tr( "Could not save: %1\n" ).arg( fileName );
+    const QString errAllocMsg = tr( "Could not allocate the export buffers for: %1\n" ).arg( fileName );
     bool started = false;
     try
     {
-        started = m_runner.start( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx, errSaveTitle, errSaveMsg]() -> SingleFrameExportResult {
+        started = m_runner.start( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx, errSaveTitle, errSaveMsg, errAllocMsg]() -> SingleFrameExportResult {
         SingleFrameExportResult res;
         //Get frame from library
         const size_t rawImageBytes = (size_t)3
@@ -179,13 +180,23 @@ void SingleFrameExportDialog::exportViaQt()
             * sizeof(uint8_t);
         using MallocPtr = std::unique_ptr<uint8_t, decltype(&std::free)>;
         MallocPtr pRawImage( static_cast<uint8_t*>( std::malloc( rawImageBytes ) ), &std::free );
-        if( !pRawImage ) return res;
+        if( !pRawImage )
+        {
+            res.title = errSaveTitle;
+            res.message = errAllocMsg;
+            return res;
+        }
         getMlvProcessedFrame8( pMlvObject, frameNr, pRawImage.get(), 1 );
 
         MallocPtr imgBufferScaled8(
             static_cast<uint8_t*>( std::malloc( getMlvWidth(pMlvObject) * stretchX * getMlvHeight(pMlvObject) * stretchY * 3 * sizeof( uint8_t ) ) ),
             &std::free );
-        if( !imgBufferScaled8 ) return res;
+        if( !imgBufferScaled8 )
+        {
+            res.title = errSaveTitle;
+            res.message = errAllocMsg;
+            return res;
+        }
 
         // Run AVIR synchronously on this single-frame worker thread (ThreadPool = nullptr)
         // so partial pool submission can never leave queued work referencing unwound locals.
