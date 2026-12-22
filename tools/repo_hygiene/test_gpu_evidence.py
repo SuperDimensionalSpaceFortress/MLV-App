@@ -464,6 +464,24 @@ function Get-Process {
                 (root / name).write_bytes(original + b' ')
                 self.assertEqual(gate.decision(mesh_plan, root)[0], 'repair')
                 (root / name).write_bytes(original)
+            # GPU-EVIDENCE-PREVIEW-HOLD-WITHOUT-REFERENCE-1 (a): a request planned while no approved reference
+            # existed holds only the preview case, typed, and only after its mesh and oracle evidence checks out.
+            held_plan = dict(plan, cases=['mesh', 'preview'], preview_hold='PREVIEW_REFERENCE_ABSENT')
+            for status in ('partial', 'measured'):
+                gate.publish(root / 'result.json', dict(run, cases=held_plan['cases'], status=status))
+                self.assertEqual(gate.decision(held_plan, root), ('held', 'PREVIEW_REFERENCE_ABSENT'))
+            for name in ('mesh.log', 'oracles.log'):
+                original = (root / name).read_bytes()
+                (root / name).write_bytes(original + b' ')
+                self.assertEqual(gate.decision(held_plan, root)[0], 'repair', name)
+                (root / name).write_bytes(original)
+            gate.publish(root / 'result.json', dict(run, cases=held_plan['cases'], status='failed'))
+            self.assertEqual(gate.decision(held_plan, root)[0], 'repair')
+            for bad in (dict(held_plan, preview_hold='PREVIEW_REFERENCE_MISSING'), dict(held_plan, preview_hold=True),
+                        dict(held_plan, reference_sha256=HEX), dict(held_plan, cases=['mesh'])):
+                with self.subTest(bad=bad):
+                    gate.publish(root / 'result.json', dict(run, cases=bad['cases'], status='measured'))
+                    self.assertEqual(gate.decision(bad, root)[0], 'repair')
             export_plan = dict(plan, cases=['export'])
             gate.publish(root / 'result.json', dict(run, cases=['export']))
             names = ['amaze-lossless-' + k for k in ('saved', 'off', 'sampled', 'resume', 'invalid', 'fresh')]
@@ -516,6 +534,144 @@ function Get-Process {
             gate.publish(one / 'result.json', dict(plan, status='busy', running=False))
             gate.work(state)
             self.assertEqual(gate.digest(one.parent / '2' / ref.name), plan['reference_sha256'])
+
+    # GPU-EVIDENCE-PREVIEW-HOLD-WITHOUT-REFERENCE-1: this path selects only the preview case.
+    PREVIEW_ONLY = 'tools/profiling/dual-venue/legs/preview-leg.json'
+
+    def _revisions(self, root, count):
+        def git(*args):
+            return subprocess.check_output(['git', '-c', 'user.name=Test', '-c', 'user.email=test@invalid',
+                                            *args], cwd=root, timeout=15).decode().strip()
+        git('init', '-q')
+        git('commit', '--allow-empty', '-qm', 'base')
+        heads = [git('rev-parse', 'HEAD')]
+        leg = root / self.PREVIEW_ONLY
+        leg.parent.mkdir(parents=True, exist_ok=True)
+        for n in range(count):
+            leg.write_text(str(n))
+            git('add', self.PREVIEW_ONLY)
+            git('commit', '-qm', 'revision %d' % n)
+            heads.append(git('rev-parse', 'HEAD'))
+        self.assertEqual(gate.affected([self.PREVIEW_ONLY]), ['preview'])
+        return heads
+
+    def _partial_preview_evidence(self, folder, plan):
+        """What a worker records when the request carries no preview pin: partial, after its other checks."""
+        gate.publish(folder / 'binding.json', dict(source=plan['source'], host=plan['host'], exe=HEX, dll=HEX, archive=HEX))
+        gate.publish(folder / 'venue-stage-manifest.json', dict(sourceCommit=plan['source']))
+        gate.publish(folder / 'result.json', dict(plan, status='partial', running=False, exe=HEX, dll=HEX,
+                                                  buildManifestSha256=gate.digest(folder / 'venue-stage-manifest.json')))
+
+    def test_absent_reference_holds_preview_without_a_repair_card_per_revision(self):
+        # GPU-EVIDENCE-PREVIEW-HOLD-WITHOUT-REFERENCE-1 (a) and (b): two successive revisions planned while no
+        # approved/<host>/preview-reference.json exists open zero REPAIR cards. Each revision is still planned
+        # and dispatched as a BENCH, and each host keeps one standing held row naming every held revision.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            state = root / 'state'
+            heads = self._revisions(root, 2)
+            for before, head in zip(heads, heads[1:]):
+                gate.scan(state, root, before, head)
+            jobs = gate.work(state)
+            self.assertEqual(sorted((j['role'], j['plan']['source'], j['plan']['host']) for j in jobs),
+                             sorted(('BENCH', h, host) for h in heads[1:] for host in gate.HOSTS))
+            for job in jobs:
+                folder = Path(job['folder'])
+                (folder / (job['card'] + '.sent')).touch()
+                self._partial_preview_evidence(folder, job['plan'])
+            with mock.patch.object(gate, 'build_identity', return_value=dict(exe=HEX, dll=HEX)):
+                first = gate.work(state)
+                again = gate.work(state)
+            self.assertEqual([j['card'] for j in first], [])
+            self.assertEqual([j['card'] for j in again], [])
+            for head in heads[1:]:
+                for host in gate.HOSTS:
+                    folder = state / head / host / '1'
+                    plan = json.loads((folder / 'request.json').read_text())
+                    self.assertEqual(plan, dict(gate.plan_for(head, [self.PREVIEW_ONLY], host),
+                                                preview_hold='PREVIEW_REFERENCE_ABSENT'))
+                    self.assertEqual(json.loads((folder / 'assessment.json').read_text()),
+                                     dict(status='held', reason='PREVIEW_REFERENCE_ABSENT'))
+            rows = sorted(p.relative_to(state).as_posix() for p in (state / 'held').rglob('*') if p.is_file())
+            self.assertEqual(rows, sorted('held/%s/preview-reference-absent.json' % host for host in gate.HOSTS))
+            for host in gate.HOSTS:
+                self.assertEqual(json.loads((state / 'held' / host / 'preview-reference-absent.json').read_text()),
+                                 dict(status='held', reason='PREVIEW_REFERENCE_ABSENT', host=host,
+                                      sources=sorted(heads[1:])))
+
+    def test_present_reference_plans_byte_identically(self):
+        # GPU-EVIDENCE-PREVIEW-HOLD-WITHOUT-REFERENCE-1 (c): an approved reference keeps today's plan bytes.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            state = root / 'state'
+            heads = self._revisions(root, 1)
+            refs = {}
+            for host in gate.HOSTS:
+                refs[host] = state / 'approved' / host / 'preview-reference.json'
+                gate.publish(refs[host], {'fixture': host})
+            gate.scan(state, root, heads[0], heads[1])
+            for host in gate.HOSTS:
+                folder = state / heads[1] / host / '1'
+                expected = dict(gate.plan_for(heads[1], [self.PREVIEW_ONLY], host),
+                                reference_sha256=hashlib.sha256(refs[host].read_bytes()).hexdigest())
+                self.assertEqual((folder / 'request.json').read_bytes(),
+                                 (json.dumps(expected, indent=2) + '\n').encode('utf-8'))
+                self.assertEqual((folder / 'preview-reference.json').read_bytes(), refs[host].read_bytes())
+            self.assertFalse((state / 'held').exists())
+            self.assertEqual([j['role'] for j in gate.work(state)], ['BENCH', 'BENCH'])
+            self.assertFalse((state / 'held').exists())
+
+    def test_unreadable_or_malformed_reference_is_not_absent(self):
+        # GPU-EVIDENCE-PREVIEW-HOLD-WITHOUT-REFERENCE-1 (d): only a reference that is provably not there is held.
+        # Anything present keeps today's fail-closed route: a file is pinned as it is and a bad one routes to
+        # REPAIR at assessment, a non-file plans without a pin and routes to REPAIR, and a read error stops
+        # the scan before that host's request is written.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            heads = self._revisions(root, 1)
+            head = heads[1]
+            for shape in ('malformed', 'directory', 'parent-is-file', 'unreadable'):
+                with self.subTest(shape=shape):
+                    state = root / ('state-' + shape)
+                    ref = state / 'approved' / 'bachelor' / 'preview-reference.json'
+                    if shape == 'malformed':
+                        ref.parent.mkdir(parents=True)
+                        ref.write_bytes(b'{"fixture": ')
+                    elif shape == 'directory':
+                        ref.mkdir(parents=True)
+                    elif shape == 'parent-is-file':
+                        ref.parent.parent.mkdir(parents=True)
+                        ref.parent.write_bytes(b'not a directory')
+                    else:
+                        gate.publish(ref, {'fixture': 'bachelor'})
+                    folder = state / head / 'bachelor' / '1'
+                    if shape == 'unreadable':
+                        real = gate._read_safe_bytes
+
+                        def refuse(root_, target, *args, **kwargs):
+                            if target == ref:
+                                raise PermissionError(13, 'denied', str(target))
+                            return real(root_, target, *args, **kwargs)
+                        with mock.patch.object(gate, '_read_safe_bytes', side_effect=refuse):
+                            with self.assertRaises(PermissionError):
+                                gate.scan(state, root, heads[0], head)
+                        self.assertFalse((folder / 'request.json').exists())
+                        continue
+                    gate.scan(state, root, heads[0], head)
+                    plan = json.loads((folder / 'request.json').read_text())
+                    expected = gate.plan_for(head, [self.PREVIEW_ONLY], 'bachelor')
+                    if shape == 'malformed':
+                        expected['reference_sha256'] = hashlib.sha256(ref.read_bytes()).hexdigest()
+                    self.assertEqual(plan, expected)
+                    self._partial_preview_evidence(folder, plan)
+                    with mock.patch.object(gate, 'build_identity', return_value=dict(exe=HEX, dll=HEX)):
+                        status, reason = gate.decision(plan, folder)
+                        roles = {j['plan']['host']: j['role'] for j in gate.work(state)}
+                    self.assertEqual(status, 'repair')
+                    if shape != 'malformed':
+                        self.assertIn('missing approved preview reference', reason)
+                    self.assertEqual(roles['bachelor'], 'REPAIR')
+                    self.assertFalse((state / 'held' / 'bachelor').exists())
 
     @unittest.skipUnless(shutil.which('pwsh') and shutil.which('py'), 'Windows hub')
     def test_slot_rechecks_raw_predecessor_before_bench_launch(self):

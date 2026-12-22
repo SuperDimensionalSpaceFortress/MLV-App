@@ -141,6 +141,14 @@ inspection use -Base and -Head with full commit hashes, -Preview and a disposabl
    binary hashes and a missing-reference reason. The verifier checks the
    available evidence and routes missing coverage to repair. A partial result
    cannot pass. A later approved baseline needs a new request.
+   When the scanner proves no entry exists at approved/HOST/preview-reference.json
+   at planning time, the request also carries preview_hold PREVIEW_REFERENCE_ABSENT.
+   The worker still runs and records mesh, oracles and export. Once those check,
+   assessment.json reads held with reason PREVIEW_REFERENCE_ABSENT. No REPAIR card
+   opens. held/HOST/preview-reference-absent.json is one standing row per host. It
+   lists every held revision. Anything else at that path is never absent: a file,
+   a directory, a reparse point or a read error. Such a request keeps the pin or
+   repair route above.
 
 ## Terminal receipts
 

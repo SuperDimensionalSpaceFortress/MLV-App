@@ -29,6 +29,8 @@ HOSTS = ('ultra-magnus', 'bachelor')
 ORACLES = ('GreenBalanceReadsOneStabilizedPlaneAcrossThreads',
            'PreviewHistogramKeepsBlackAndRecoversClippedRampFromLowRows')
 HEX = re.compile('[0-9a-f]{64}')
+# The typed reason a preview case is held when no approved reference existed at planning time.
+PREVIEW_REFERENCE_ABSENT = 'PREVIEW_REFERENCE_ABSENT'
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 
 
@@ -963,9 +965,16 @@ def assess(plan, folder, read_only=False):
             timings = verify_export(_read_safe_text(folder, folder / 'long.log'), pins)
             if not read_only:
                 publish(folder / 'timings.json', timings)
+    if 'preview_hold' in plan:
+        require(plan['preview_hold'] == PREVIEW_REFERENCE_ABSENT and 'preview' in plan['cases']
+                and not plan.get('reference_sha256'), 'invalid preview hold')
     if 'preview' in plan['cases']:
         ref = folder / 'preview-reference.json'
         if not plan.get('reference_sha256'):
+            # The scan found no approved reference, so this request can never verify preview. Its other
+            # cases were checked above; hold the preview case instead of opening a REPAIR per revision.
+            if plan.get('preview_hold') == PREVIEW_REFERENCE_ABSENT:
+                return 'held', PREVIEW_REFERENCE_ABSENT
             return 'repair', 'missing approved preview reference after checking ' + ','.join(
                 case for case in plan['cases'] if case != 'preview')
         state_root = folder.parents[2] if len(folder.parents) >= 3 else None
@@ -1234,6 +1243,28 @@ def publish(path, value, root=None):
             os.replace(tmp, path)
 
 
+def _preview_reference_absent(state, ref):
+    """True only when ref provably does not exist: each component that exists is a real directory.
+
+    Anything else (a file, even a malformed one, a directory or other non-file at ref, a parent that
+    is not a directory, a reparse point, or an error) is not absent and keeps the existing route."""
+    try:
+        reject_reparse_ancestors(state, label='state')
+        current = state
+        for part in ref.relative_to(state).parts:
+            current = current / part
+            try:
+                st = os.lstat(current)
+            except FileNotFoundError:
+                return True
+            if (stat.S_ISLNK(st.st_mode) or getattr(st, 'st_file_attributes', 0) & 0x400
+                    or not stat.S_ISDIR(st.st_mode)):
+                return False
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def scan(state, repo, before, head):
     # An inherited Git trace target can write even during a read-only comparison.
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
@@ -1280,6 +1311,8 @@ def scan(state, repo, before, head):
                     else:
                         _write_xb_pinned(copy, ref_bytes, root=state)
                     plan['reference_sha256'] = hashlib.sha256(ref_bytes).hexdigest()
+                elif 'preview' in plan['cases'] and _preview_reference_absent(state, ref):
+                    plan['preview_hold'] = PREVIEW_REFERENCE_ABSENT
                 publish(path, plan, root=state)
     return affected(paths)
 
@@ -1355,6 +1388,7 @@ def prepare_retry(folder, plan, state=None):
 def work(state):
     cards = []
     eligible_retries = set()
+    held = {}
     for path in sorted(state.glob('*/*/*/request.json')):
         folder = path.parent
         try:
@@ -1374,6 +1408,9 @@ def work(state):
             status, reason = decision(plan, folder)
             publish(folder / 'assessment.json', dict(status=status, reason=reason), root=state)
             if status == 'verified':
+                continue
+            if status == 'held':
+                held.setdefault(host, set()).add(sha)
                 continue
             if status == 'retry':
                 try:
@@ -1398,6 +1435,15 @@ def work(state):
             except (OSError, ValueError):
                 pass
             continue
+    # One standing row per host names every revision whose preview case is held, instead of a card each.
+    for host in HOSTS:
+        row = state / 'held' / host / 'preview-reference-absent.json'
+        try:
+            if held.get(host) or row.exists() or row.is_symlink():
+                publish(row, dict(status='held', reason=PREVIEW_REFERENCE_ABSENT, host=host,
+                                  sources=sorted(held.get(host, ()))), root=state)
+        except (OSError, ValueError):
+            pass
     return cards
 
 
