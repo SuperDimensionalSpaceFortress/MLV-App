@@ -1079,6 +1079,12 @@ $manifest = @{ deploy = $deploy }
         self.assertIn("$ar.AsyncWaitHandle.WaitOne([Math]::Min(200, $remMs))", lock_src)
         self.assertIn("$proc.Kill($true)", lock_src)
         self.assertNotIn("WaitForExit(1000)", lock_src)
+        # luna r151 A1: all cold-compile filesystem I/O (dir create, writes, dll read) must live inside AddScript.
+        before_rs = "\n".join(ln for ln in lock_src[lock_src.index("if (-not $lockType) {"):lock_src.index("$compilePs.AddScript({")].splitlines() if not ln.lstrip().startswith("#"))
+        after_rs = "\n".join(ln for ln in lock_src[lock_src.index("$ar = $compilePs.BeginInvoke()"):lock_src.index("if (-not $lockType) { throw")].splitlines() if not ln.lstrip().startswith("#"))
+        for fs_call in ("New-Item", "WriteAllText", "ReadAllBytes", "Remove-Item"):
+            self.assertNotIn(fs_call, before_rs, f"caller-thread {fs_call} before BeginInvoke")
+            self.assertNotIn(fs_call, after_rs, f"caller-thread {fs_call} after BeginInvoke")
         self.assertIn("$sliceMs = [Math]::Min(200, $remMs)", lock_src)
         self.assertIn("if ($mutex.WaitOne($sliceMs))", lock_src)
         self.assertNotIn("WaitOne([TimeSpan]::FromMilliseconds($remMs))", lock_src)

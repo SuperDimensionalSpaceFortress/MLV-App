@@ -457,21 +457,15 @@ public static class MLVBuildReleaseFinalPath {
     $lockTypeName = "MLVBuildReleaseFinalPath_$lockTypeHash"
     $lockType = $lockTypeName -as [type]
     if (-not $lockType) {
-        # PR 1098 r150-r151 (sol r149 B-01/DC-02/TB-01, luna r150 A1): run cold child pwsh Add-Type
-        # inside a detached runspace waited in <=200ms deadline slices so even a stalled Process.Start
-        # or child exit wait cannot block the caller past $deadlineTicks.
+        # PR 1098 r150-r152 (sol r149 B-01/DC-02/TB-01, luna r150 A1, luna r151 A1): ALL cold-compile
+        # filesystem I/O (dir create, source/script writes, child pwsh compile, dll ReadAllBytes) runs
+        # inside the detached runspace waited in <=200ms slices; caller performs only in-memory Load.
         if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
             return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
         }
         $compileDir = Join-Path ([IO.Path]::GetTempPath()) ("mlvlock-" + $lockTypeHash + "-" + [guid]::NewGuid().ToString('N'))
-        $null = New-Item -ItemType Directory -Path $compileDir -Force
-        $csPath = Join-Path $compileDir 'helper.cs'
-        $dllPath = Join-Path $compileDir 'helper.dll'
-        $psPath = Join-Path $compileDir 'compile.ps1'
         $renamedSource = $lockTypeSource.Replace('public static class MLVBuildReleaseFinalPath {', "public static class $lockTypeName {")
-        [IO.File]::WriteAllText($csPath, $renamedSource, [Text.UTF8Encoding]::new($false))
         $compileScript = "param([string]`$CsPath, [string]`$DllPath)`n`$ErrorActionPreference = 'Stop'`nAdd-Type -TypeDefinition ([IO.File]::ReadAllText(`$CsPath, [Text.UTF8Encoding]::new(`$false))) -OutputAssembly `$DllPath`n"
-        [IO.File]::WriteAllText($psPath, $compileScript, [Text.UTF8Encoding]::new($false))
         $pwshExe = (Get-Process -Id $PID).Path
         if (-not $pwshExe) { $pwshExe = 'pwsh' }
         $cts = [System.Threading.CancellationTokenSource]::new()
@@ -480,11 +474,28 @@ public static class MLVBuildReleaseFinalPath {
         $compileError = $null
         try {
             $null = $compilePs.AddScript({
-                param($PwshExe, $PsPath, $CsPath, $DllPath, $CompileDir, $DeadlineTicks, $CancelToken)
+                param($PwshExe, $CompileDir, $RenamedSource, $CompileScript, $DeadlineTicks, $CancelToken)
                 $proc = $null
+                $createdDir = $false
                 try {
                     if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
-                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = '' }
+                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
+                    }
+                    $null = New-Item -ItemType Directory -Path $CompileDir -Force
+                    $createdDir = $true
+                    $csPath = Join-Path $CompileDir 'helper.cs'
+                    $dllPath = Join-Path $CompileDir 'helper.dll'
+                    $psPath = Join-Path $CompileDir 'compile.ps1'
+                    if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
+                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
+                    }
+                    [IO.File]::WriteAllText($csPath, $RenamedSource, [Text.UTF8Encoding]::new($false))
+                    if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
+                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
+                    }
+                    [IO.File]::WriteAllText($psPath, $CompileScript, [Text.UTF8Encoding]::new($false))
+                    if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
+                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
                     }
                     $psi = [System.Diagnostics.ProcessStartInfo]::new($PwshExe)
                     $psi.UseShellExecute = $false
@@ -494,13 +505,13 @@ public static class MLVBuildReleaseFinalPath {
                     [void]$psi.ArgumentList.Add('-NoProfile')
                     [void]$psi.ArgumentList.Add('-NonInteractive')
                     [void]$psi.ArgumentList.Add('-File')
-                    [void]$psi.ArgumentList.Add($PsPath)
-                    [void]$psi.ArgumentList.Add($CsPath)
-                    [void]$psi.ArgumentList.Add($DllPath)
+                    [void]$psi.ArgumentList.Add($psPath)
+                    [void]$psi.ArgumentList.Add($csPath)
+                    [void]$psi.ArgumentList.Add($dllPath)
                     $proc = [System.Diagnostics.Process]::Start($psi)
                     if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
                         try { $proc.Kill($true) } catch {}
-                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = '' }
+                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
                     }
                     $errTask = $proc.StandardError.ReadToEndAsync()
                     $null = $proc.StandardOutput.ReadToEndAsync()
@@ -508,26 +519,30 @@ public static class MLVBuildReleaseFinalPath {
                         $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
                         if ($CancelToken.IsCancellationRequested -or $remMs -le 0) {
                             try { $proc.Kill($true) } catch {}
-                            return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = '' }
+                            return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
                         }
                         if ($proc.WaitForExit([Math]::Min(200, $remMs))) { break }
                     }
                     if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
-                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = '' }
+                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
                     }
                     if ($proc.ExitCode -ne 0) {
                         $errRem = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
                         $errText = if ($errRem -gt 0) { try { if ($errTask.Wait([Math]::Min(200, $errRem))) { $errTask.Result } else { '' } } catch { '' } } else { '' }
-                        return [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = $proc.ExitCode; err = $errText }
+                        return [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = $proc.ExitCode; err = $errText; asmBytes = $null }
                     }
-                    return [pscustomobject]@{ ok = $true; timedOut = $false; exitCode = 0; err = '' }
+                    if ($CancelToken.IsCancellationRequested -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $DeadlineTicks) {
+                        return [pscustomobject]@{ ok = $false; timedOut = $true; exitCode = -1; err = ''; asmBytes = $null }
+                    }
+                    $bytes = [IO.File]::ReadAllBytes($dllPath)
+                    return [pscustomobject]@{ ok = $true; timedOut = $false; exitCode = 0; err = ''; asmBytes = $bytes }
                 } finally {
                     if ($null -ne $proc) { try { $proc.Dispose() } catch {} }
-                    if ($CancelToken.IsCancellationRequested) {
+                    if ($createdDir) {
                         try { Remove-Item -LiteralPath $CompileDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
                     }
                 }
-            }).AddArgument($pwshExe).AddArgument($psPath).AddArgument($csPath).AddArgument($dllPath).AddArgument($compileDir).AddArgument($deadlineTicks).AddArgument($cts.Token)
+            }).AddArgument($pwshExe).AddArgument($compileDir).AddArgument($renamedSource).AddArgument($compileScript).AddArgument($deadlineTicks).AddArgument($cts.Token)
             $ar = $compilePs.BeginInvoke()
             while ($true) {
                 $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))
@@ -556,17 +571,12 @@ public static class MLVBuildReleaseFinalPath {
             if (-not $cr.ok) {
                 throw "the package lock helper $lockTypeName failed to compile (exit $($cr.exitCode)): $($cr.err)"
             }
-            $asmBytes = [IO.File]::ReadAllBytes($dllPath)
-            if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $deadlineTicks) {
-                return [pscustomobject]@{ mutex = $null; stream = $null; held = $false }
-            }
-            $asm = [System.Reflection.Assembly]::Load($asmBytes)
+            $asm = [System.Reflection.Assembly]::Load([byte[]]$cr.asmBytes)
             $lockType = $asm.GetType($lockTypeName)
         } finally {
             if ($compileCompleted) {
                 try { $compilePs.Dispose() } catch {}
                 try { $cts.Dispose() } catch {}
-                try { Remove-Item -LiteralPath $compileDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
             } else {
                 try { $cts.Cancel() } catch {}
             }
