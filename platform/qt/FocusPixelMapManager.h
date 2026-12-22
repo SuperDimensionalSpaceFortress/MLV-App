@@ -93,6 +93,11 @@ private:
     QString m_targetExactName;
     QString m_targetCameraPrefix;
     QList<QUrl> m_pendingUrls;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-2 r1 (F1): the catalog entry name of each pending URL (same order), the entry
+    // whose download is in flight, and whether the current clip's own map (m_targetExactName) was saved in this operation
+    QStringList m_pendingNames;
+    QString m_currentName;
+    bool m_targetCredited = false;
     // InstallUpdates only (one per URL, same order): the installed map each pending URL replaces, its catalog blob id and
     // whether it was outdated at listing (already in m_expectedCount)
     QStringList m_pendingLocalPaths;
@@ -100,8 +105,6 @@ private:
     QList<bool> m_pendingCounted;
     int m_expectedCount = 0;
     int m_installedCount = 0;
-    int m_skippedCount = 0;   // r14 (adversary 475c6a5b A1): DownloadAll entries of the camera whose link names another map
-    unsigned long long m_mapsSavedBefore = 0;   // r11 (adversary d79713ec A5): the manager's map count at a download's start
 };
 
 #endif // FOCUSPIXELMAPMANAGER_H

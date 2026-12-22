@@ -6,7 +6,6 @@
  */
 
 #include "FocusPixelMapManager.h"
-#include "FpmInstaller.h"   // r7: fpmMapStateChanged
 #include "FpmNameValidator.h"   // r13: allowedDownloadBasenameForUrl
 #include <QByteArray>
 #include <QCoreApplication>
@@ -70,7 +69,6 @@ void FocusPixelMapManager::cancel()
     ++m_generation;
     m_timeoutTimer.stop();
     const bool wasActive = m_operationInProgress;
-    // r10 (adversary 17fcbe38 A6): an abandoned write changes the state only through the bytes it left (the fingerprint)
     resetOperation();
     if( wasActive && manager )
     {
@@ -86,12 +84,14 @@ void FocusPixelMapManager::resetOperation()
     m_targetExactName.clear();
     m_targetCameraPrefix.clear();
     m_pendingUrls.clear();
+    m_pendingNames.clear();
+    m_currentName.clear();
+    m_targetCredited = false;
     m_pendingLocalPaths.clear();
     m_pendingShas.clear();
     m_pendingCounted.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
-    m_skippedCount = 0;
 }
 
 void FocusPixelMapManager::checkMapAvailabilityAsync(mlvObject_t *pMlvObject)
@@ -127,6 +127,8 @@ void FocusPixelMapManager::downloadAllMapsAsync(mlvObject_t *pMlvObject)
         return;
     }
     m_targetCameraPrefix = QString( "%1" ).arg( pMlvObject->IDNT.cameraModel, 0, 16 );
+    // CLEANUP-2 r1 (F1): the set succeeds iff the current clip's own map is saved
+    m_targetExactName = getMapName( pMlvObject );
     startCatalogStep( Mode::DownloadAll );
 }
 
@@ -149,24 +151,26 @@ void FocusPixelMapManager::startCatalogStep( Mode mode )
     m_mode = mode;
     m_step = Step::FetchingCatalog;
     m_pendingUrls.clear();
+    m_pendingNames.clear();
+    m_currentName.clear();
+    m_targetCredited = false;
     m_pendingLocalPaths.clear();
     m_pendingShas.clear();
     m_pendingCounted.clear();
     m_expectedCount = 0;
     m_installedCount = 0;
-    m_skippedCount = 0;
     ++m_generation;
     startDownloadUrl( QUrl( QString::fromLatin1( kFocusPixelCatalogUrl ) ) );
 }
 
 void FocusPixelMapManager::startDownloadUrl( const QUrl &url )
 {
-    // r10 (adversary 17fcbe38 A6): a download that is only about to start changes no map; a written one is counted when it ends
     if( m_downloadTimeoutMs > 0 )
     {
         m_timeoutTimer.start( m_downloadTimeoutMs );
     }
-    m_mapsSavedBefore = manager->mapsSaved();
+    // CLEANUP-2 r1 (F1): only a name this download saves is read when it ends
+    manager->takeSavedFileNames();
     manager->doDownload( url );
 }
 
@@ -179,6 +183,7 @@ void FocusPixelMapManager::onRequestTimeout()
     const Mode mode = m_mode;
     const int installed = m_installedCount;
     const int expected = m_expectedCount;
+    const bool targetCredited = m_targetCredited;
     ++m_generation;
     resetOperation();
     if( manager )
@@ -192,7 +197,7 @@ void FocusPixelMapManager::onRequestTimeout()
         break;
     case Mode::DownloadSingle:
     case Mode::DownloadAll:
-        emit downloadFinished( false );
+        emit downloadFinished( targetCredited );   // CLEANUP-2 r1 (F1): a sibling's timeout does not undo the clip's map
         break;
     case Mode::CheckUpdates:
         emit updateCheckFinished( 0, false );
@@ -210,6 +215,7 @@ void FocusPixelMapManager::finishWithFailure()
     const Mode mode = m_mode;
     const int installed = m_installedCount;
     const int expected = m_expectedCount;
+    const bool targetCredited = m_targetCredited;
     resetOperation();
     switch( mode )
     {
@@ -218,7 +224,7 @@ void FocusPixelMapManager::finishWithFailure()
         break;
     case Mode::DownloadSingle:
     case Mode::DownloadAll:
-        emit downloadFinished( false );
+        emit downloadFinished( targetCredited );   // CLEANUP-2 r1 (F1)
         break;
     case Mode::CheckUpdates:
         emit updateCheckFinished( 0, false );
@@ -238,10 +244,17 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         return;
     }
     m_timeoutTimer.stop();
-    // r11 (adversary d79713ec A5): a written map moved the map state once already, under the lock, in the download's save
 
     if( !success )
     {
+        // CLEANUP-2 r1 (F1): in All Maps a map of the set that fails to download is not the clip's own map's failure, so
+        // the set goes on with the next map; the result is whether the clip's own map was saved
+        if( m_step == Step::DownloadingFile && m_mode == Mode::DownloadAll )
+        {
+            manager->takeSavedFileNames();
+            advanceDownloadQueue();
+            return;
+        }
         finishWithFailure();
         return;
     }
@@ -289,6 +302,7 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
                 return;
             }
             m_pendingUrls.append( foundUrl );
+            m_pendingNames.append( m_targetExactName );
             m_expectedCount = 1;
             m_step = Step::DownloadingFile;
             advanceDownloadQueue();
@@ -299,13 +313,14 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
         {
             for( const QJsonValue &entry : files )
             {
-                // r13 (adversary 1e3caeb0 A3): an entry whose link names another map is skipped. r14 (adversary 475c6a5b
-                // A1): and counted, so the set is not reported as installed (success tells the caller the camera's maps,
-                // the current clip's among them, are in place)
-                if( !entry.toObject().value( "name" ).toString().startsWith( m_targetCameraPrefix ) ) continue;
+                // r13 (adversary 1e3caeb0 A3): an entry whose link names another map is skipped. CLEANUP-2 r1 (F1): a
+                // skipped or failed map of the set does not decide the result; the clip's own map saved does
+                const QString name = entry.toObject().value( "name" ).toString();
+                if( !name.startsWith( m_targetCameraPrefix ) ) continue;
                 const QUrl url = entryMapUrl( entry.toObject() );
-                if( url.isValid() ) m_pendingUrls.append( url );
-                else ++m_skippedCount;
+                if( !url.isValid() ) continue;
+                m_pendingUrls.append( url );
+                m_pendingNames.append( name );
             }
             if( m_pendingUrls.isEmpty() )
             {
@@ -343,8 +358,14 @@ void FocusPixelMapManager::onDownloadsFinished( bool success )
 
     if( m_step == Step::DownloadingFile )
     {
-        // r11 (adversary d79713ec A5): only a map written counts as installed (a reply saved as a catalog is not one)
-        if( manager->mapsSaved() > m_mapsSavedBefore ) ++m_installedCount;
+        // CLEANUP-2 r1 (F1): a download is credited to its catalog entry only when it saved that entry's own name (a reply
+        // whose URL names another map, or a catalog, is not this entry's install)
+        const QStringList saved = manager->takeSavedFileNames();
+        if( !m_currentName.isEmpty() && saved.contains( m_currentName ) )
+        {
+            ++m_installedCount;
+            if( m_currentName == m_targetExactName ) m_targetCredited = true;
+        }
         advanceDownloadQueue();
     }
 }
@@ -354,6 +375,7 @@ void FocusPixelMapManager::advanceDownloadQueue()
     while( !m_pendingUrls.isEmpty() )
     {
         const QUrl nextUrl = m_pendingUrls.takeFirst();
+        const QString nextName = m_pendingNames.isEmpty() ? QString() : m_pendingNames.takeFirst();
         const QString localPath = m_pendingLocalPaths.isEmpty() ? QString() : m_pendingLocalPaths.takeFirst();
         const QByteArray catalogSha = m_pendingShas.isEmpty() ? QByteArray() : m_pendingShas.takeFirst();
         const bool counted = m_pendingCounted.isEmpty() ? true : m_pendingCounted.takeFirst();
@@ -369,6 +391,7 @@ void FocusPixelMapManager::advanceDownloadQueue()
             // installed from that link: it is not requested, so the update reports it as not installed
             if( !nextUrl.isValid() ) continue;
         }
+        m_currentName = nextName;
         startDownloadUrl( nextUrl );
         return;
     }
@@ -376,7 +399,7 @@ void FocusPixelMapManager::advanceDownloadQueue()
     const Mode mode = m_mode;
     const int installed = m_installedCount;
     const int expected = m_expectedCount;
-    const int skipped = m_skippedCount;
+    const bool targetCredited = m_targetCredited;
     resetOperation();
     if( mode == Mode::InstallUpdates )
     {
@@ -384,7 +407,8 @@ void FocusPixelMapManager::advanceDownloadQueue()
     }
     else
     {
-        emit downloadFinished( installed > 0 && skipped == 0 );   // r14 (adversary 475c6a5b A1)
+        // CLEANUP-2 r1 (F1): Single Map and All Maps succeed iff the current clip's own map was saved in this operation
+        emit downloadFinished( targetCredited );
     }
 }
 
@@ -396,11 +420,7 @@ bool FocusPixelMapManager::installedMapOutdated( const QString &path, const QByt
     QCryptographicHash hash( QCryptographicHash::Sha1 );
     const QByteArray header = QString( "blob %1" ).arg( f.size() ).toUtf8();
     hash.addData( header.data(), header.size() + 1 );
-    // r14 (adversary 475c6a5b A2): a map whose read fails is not compared as an empty map (which every catalog blob id
-    // differs from): like one that cannot be opened, it is not outdated
-    QByteArray bytes;
-    if( !fpmReadAllChecked( f, &bytes ) ) return false;
-    hash.addData( bytes );
+    hash.addData( f.readAll() );
     return hash.result().toHex() != catalogSha;
 }
 
@@ -425,6 +445,7 @@ QList<QUrl> FocusPixelMapManager::collectOutdatedMapUrls( const QJsonArray &file
 int FocusPixelMapManager::queueInstalledMapUpdates( const QJsonArray &files )
 {
     m_pendingUrls.clear();
+    m_pendingNames.clear();
     m_pendingLocalPaths.clear();
     m_pendingShas.clear();
     m_pendingCounted.clear();
@@ -437,6 +458,7 @@ int FocusPixelMapManager::queueInstalledMapUpdates( const QJsonArray &files )
         const bool outdated = installedMapOutdated( path, shaJson );
         if( outdated ) ++outdatedNow;
         m_pendingUrls.append( entryMapUrl( obj ) );   // r13 (adversary 1e3caeb0 A3): empty when it names another map
+        m_pendingNames.append( obj.value( "name" ).toString() );   // CLEANUP-2 r1 (F1): credited only under this name
         m_pendingLocalPaths.append( path );
         m_pendingShas.append( shaJson );
         m_pendingCounted.append( outdated );

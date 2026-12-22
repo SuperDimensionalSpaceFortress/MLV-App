@@ -84,19 +84,6 @@ public:
     void clearFinished();
 
     bool queueRunning() const { return m_queueRunning; }
-
-    /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): while the hold answers true (a focus pixel map
-     * decision is open in the window) no queued job is dispatched and no GPU verification renders; the owner calls
-     * resumeHeldDispatch() once it ends. r6 (adversary ce7a9123 A1/A3/A5, 9c383c74 A2/A3): the hold names no clip, so no
-     * path, spelling or file identity has to match the window's clip, and no file is resolved while the queue schedules.
-     * No hold set: every queued job is eligible, as before. */
-    void setDispatchHold( std::function<bool()> hold ) { m_dispatchHold = std::move( hold ); }
-    /* r7 (adversary c918ce8b A3): the focus pixel map state the clips render with (fpmMapStateGeneration, which every map
-     * writer changes). A GPU verification records it at its start; a change at its CPU launch, its GPU launch or before
-     * its comparison cancels it (nothing recorded, the previous proof kept). No generation set: never changes. */
-    void setMapStateGeneration( std::function<unsigned long long()> generation ) { m_mapStateGeneration = std::move( generation ); }
-    void resumeHeldDispatch() { schedule(); }
-    bool dispatchHeld() const;
     QString lastLogLine( const QString &id ) const { return m_lastLog.value( id ); }
 
     /* Pure classifiers for local vs network filesystems (public for deterministic unit tests). */
@@ -207,8 +194,6 @@ private:
         bool cleaned = false;
         bool createdScratchParent = false;
         bool confirmedReceiptFailure = false;
-        bool revocationLeftProofOnDisk = false;   /* r11 (d79713ec A7, c551d834 A4): a revocation of this run could not remove it */
-        bool receiptCancelled = false;   /* r11 (adversary d79713ec A3): a receipt ended the run as a cancellation */
         QString base;
         QString root;
         QString cpuJobFile;
@@ -230,12 +215,8 @@ private:
     void onProofStageFinished( const QString &id, int exitCode, bool stopped );
     void compareProof();
     void finishProof( bool record, bool confirmedFailure = false );
-    bool verifyProofHeld( bool decisionHolds = true );
-    bool proofMapsChanged() const;
     void finalizeProofCleanupDone();
     void invalidateGpuProofOnFailure( const QString &reason );
-    void reflectPersistedRevocation( const QString &reason );   /* r10 (adversary c2d337df A1) */
-    void invalidateProofOnPersistedFailure( const QString &reason );   /* r10 fix iteration 1 (adversary 3f01d227 A4) */
     ProofProbeConfig currentProbeConfig() const;
     static GpuExportIdentity probeGpuIdentityOffThread( const ProofProbeConfig &cfg, QString *errorOut = nullptr );
     static QString chooseGpuProofScratchParent( const QString &scratchParentForTest,
@@ -288,9 +269,6 @@ private:
     QString m_testGpuUuid;
     QString m_scratchParentForTest;
     std::function<void()> m_setupDoneHookForTest;
-    std::function<bool()> m_dispatchHold;
-    std::function<unsigned long long()> m_mapStateGeneration;
-    unsigned long long m_proofMapStateGeneration = 0;   /* r7: the map state at the verification's start */
     std::shared_ptr<std::atomic<bool>> m_verifyCancelled = std::make_shared<std::atomic<bool>>( false );
     QString m_lastVerifyError;
     bool m_lastVerifySaveFailed = false;

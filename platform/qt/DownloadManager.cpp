@@ -42,7 +42,6 @@
 #include "DownloadManager.h"
 #include "AtomicFileReplace.h"
 #include "FpmNameValidator.h"
-#include "FpmInstaller.h"   // r10 fix iteration 1: FpmMapStateLock, the install sequence
 
 DownloadManager::DownloadManager(QNetworkAccessManager *externalManager, QObject *parent)
     : QObject(parent)
@@ -115,28 +114,13 @@ QString DownloadManager::saveFileName(const QUrl &url)
 
 bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
 {
-    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r10 fix iteration 1 (adversary 3f01d227 A1): a downloaded map is an install like
-    // a manual one: it is written under the map state lock, after the install sequence moved, so no verification's look
-    // and write straddle it and another process sees it even when it is undone before its next look
-    const bool isMap = filename.endsWith(QStringLiteral(".fpm"), Qt::CaseInsensitive);
-    const QByteArray bytes = data->readAll();
-    // r10 fix iteration 2 (adversary 8dd66fc2 A3): no wait on the event loop. r13 (adversary 0616f786 A6): only a map save
-    // takes the lock; a metadata cache save (pixel_maps, releases) changes no map, so another instance's map save that
-    // lands during it still finds the lock free
-    std::unique_ptr<FpmMapStateLock> hold;
-    if (isMap) hold.reset(new FpmMapStateLock(0));
-    QByteArray sequenceBefore;
-    if (isMap && (!hold->held() || !fpmInstallSequenceAdvance(&sequenceBefore))) {
-        fprintf(stderr, "Could not take the focus pixel map lock to save %s\n", qPrintable(filename));
-        return false;
-    }
-    const bool written = writeAtomically(filename, bytes);
-    if (isMap) fpmInstallSequenceSettle(written, sequenceBefore);
-    if (!written) {
+    if (!writeAtomically(filename, data->readAll())) {
         fprintf(stderr, "Could not atomically save %s\n", qPrintable(filename));
         return false;
     }
-    if (isMap) ++m_mapsSaved;   // r11 (adversary d79713ec A5): counted once, here, with the change settled above
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-2 r1 (F1): the basename this save wrote, so a caller credits a download to a
+    // catalog entry only when the entry's own name was written
+    m_savedFileNames.append(QFileInfo(filename).fileName());
 
     return true;
 }

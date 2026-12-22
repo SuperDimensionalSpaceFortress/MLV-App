@@ -2,7 +2,6 @@
 
 #include "AtomicFileReplace.h"
 #include "AutomationSettings.h"
-#include "FpmInstaller.h"   /* r10: FpmMapStateLock */
 #include "../../src/batch/BatchJob.h"
 #include "../../src/batch/BatchRenderedVideoPlan.h"
 
@@ -1095,18 +1094,9 @@ void BatchManager::clearFinished()
     for( const QString &id : ids ) removeJob( id );
 }
 
-/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3 (adversary d0f0204d A2): a focus pixel map decision is open in the window.
- * r6 (adversary ce7a9123 A1/A3/A5): it holds every job, so no clip has to be matched to the window's. */
-bool BatchManager::dispatchHeld() const
-{
-    return m_dispatchHold && m_dispatchHold();
-}
-
 void BatchManager::schedule()
 {
     if( !m_queueRunning || m_proofRun.active ) return;
-    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r3/r6: an FPM decision is open; resumeHeldDispatch() schedules again
-    if( dispatchHeld() ) return;
     while( m_pool.hasFreeSlot() )
     {
         /* IN-APP-BATCH-GPU-EXPORT-GATE-1: at most one GPU export job runs at a time, and ZERO
@@ -1275,33 +1265,6 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
         const bool hadReceiptError = !m_proofRun.proof.comparisonError.isEmpty();
         if( id == QLatin1String( kProofCpuId ) ) m_proofRun.proof.addCpuEvent( event );
         else m_proofRun.proof.addGpuEvent( event );
-        /* r9 fix iteration 1 (adversary 17fcbe38 A1): every event of a run that holds a receipt failure looks at the maps,
-         * not only the event that brought the first failure (a later clip's receipt, after the maps changed) */
-        /* r10 (adversary c2d337df A3 sibling): the look at the maps and the revocation below are one step for an install */
-        std::unique_ptr<FpmMapStateLock> mapsHeld;
-        if( !m_proofRun.proof.comparisonError.isEmpty()
-         && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
-        {
-            mapsHeld.reset( new FpmMapStateLock );
-            if( !mapsHeld->held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): an install may be under way; nothing is revoked */
-            {
-                emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps could not be locked" ) );
-                m_proofRun.receiptCancelled = true;   // r11 (adversary d79713ec A3): no later exit records this run
-                cancelGpuVerification();
-                return;
-            }
-            if( proofMapsChanged() )   /* r9 (adversary a4af68d1 A4): a run under changed maps revokes nothing; it ends now, as a cancellation */
-            {
-                /* The renders ran under other maps than the start's, so the receipt's failure proves nothing about the
-                 * GPU path and the run can only end as a cancellation; ending it now frees the GPU instead of waiting
-                 * for a child whose outcome would be discarded (finishProof). r10 (adversary c2d337df A1): a revocation
-                 * an earlier receipt of this run persisted stands; finishProof shows it in the cached gate. */
-                emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
-                m_proofRun.receiptCancelled = true;   // r11 (adversary d79713ec A3)
-                cancelGpuVerification();
-                return;
-            }
-        }
         if( !hadReceiptError && !m_proofRun.proof.comparisonError.isEmpty()
          && !( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
         {
@@ -1310,20 +1273,10 @@ void BatchManager::onJobEvent( const QString &id, const QJsonObject &event )
              * cannot leave an older passing proof intact. */
             m_proofRun.confirmedReceiptFailure = true;
             const QString proofPath = gpuProofPath();
-            // r11 (adversary d79713ec A7): a passing proof the revocation could not remove is remembered, so a run that
-            // then ends without recording keeps the gate locked (invalidateGpuProofOnFailure's latch) instead of letting
-            // a fresh load of that proof unlock it
-            if( QFileInfo::exists( proofPath )
-             && ( gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) || !QFile::remove( proofPath ) ) )
-                m_proofRun.revocationLeftProofOnDisk = true;
+            if( !gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) ) QFile::remove( proofPath );
             QString revokeErr;
             if( !gpu_export_proof::writeRevocationMarker( proofPath, m_proofRun.proof.comparisonError, &revokeErr ) )
-            {
-                // r12 (adversary 0616f786 A7): a revocation that persisted nothing latches too: a proof the store hid
-                // (out of reach, so not visible above) can come back and must not unlock the gate
-                m_proofRun.revocationLeftProofOnDisk = true;
                 qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
-            }
         }
         if( BatchJobStore::applyEvent( run, event ) )
             emit gpuProofStatus( tr( "Verifying GPU export: %1 run, %2/%3 frames" )
@@ -1700,45 +1653,13 @@ void BatchManager::invalidateGpuProofOnFailure( const QString &reason )
     }
     QString revokeErr;
     if( !gpu_export_proof::writeRevocationMarker( proofPath, reason, &revokeErr ) )
-    {
-        staleProofRemains = true;   // r12 (adversary 0616f786 A7 sibling): nothing persisted; a hidden proof can come back
         qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
-    }
     m_lastVerifySaveFailed = staleProofRemains;
     m_lastVerifyError = tr( "GPU export NOT verified: %1" ).arg( reason );
     m_gpuLaunchRefreshGen = 0;
     updateGateSnapshotFromState( m_identityKnown ? m_identity : GpuExportIdentity(), false, GpuExportProof() );
     m_gateSnapshot.reason = m_lastVerifyError;
     emit gpuProofStatus( m_lastVerifyError );
-}
-
-/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r10 (adversary c2d337df A1): a receipt of this run revoked the proof on disk under the
- * start's maps, and the run then ended without recording (it was cancelled, or the maps changed after that receipt). The
- * revocation stands, so the cached gate the Batch Queue reads shows it; nothing on disk is touched again. */
-void BatchManager::reflectPersistedRevocation( const QString &reason )
-{
-    // r11 (adversary d79713ec A7; fix iteration 1, c551d834 A4: a setup or GPU-probe revocation as well as a receipt's)
-    if( m_proofRun.revocationLeftProofOnDisk ) m_lastVerifySaveFailed = true;
-    m_lastVerifyError = tr( "GPU export NOT verified: %1" )
-                            .arg( reason.isEmpty() ? tr( "a worker receipt of the verification failed" ) : reason );
-    m_gpuLaunchRefreshGen = 0;
-    updateGateSnapshotFromState( m_identityKnown ? m_identity : GpuExportIdentity(), false, GpuExportProof() );
-    m_gateSnapshot.reason = m_lastVerifyError;
-}
-
-/* r10 fix iteration 1 (adversary 3f01d227 A4): a worker persisted this failure's revocation under the map state lock with
- * the start's maps. Its completion removes and revokes again (a proof the worker could not remove) only under the lock with
- * the maps still the start's; otherwise the worker's revocation stands and only the cached gate shows it. */
-void BatchManager::invalidateProofOnPersistedFailure( const QString &reason )
-{
-    const FpmMapStateLock mapsHeld;
-    if( !mapsHeld.held() || proofMapsChanged() )
-    {
-        reflectPersistedRevocation( reason );
-        emit gpuProofStatus( m_lastVerifyError );
-        return;
-    }
-    invalidateGpuProofOnFailure( reason );
 }
 
 void BatchManager::refreshGpuGateAsync( bool forLaunch )
@@ -1865,13 +1786,6 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         if( error ) *error = tr( "Pause the queue and wait for running jobs to stop before verifying." );
         return false;
     }
-    /* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A2, 9c383c74 A6): the proof renders the job's clips, so it
-     * waits for an open focus pixel map decision as the queue does; its two launches check again (verifyProofHeld). */
-    if( dispatchHeld() )
-    {
-        if( error ) *error = tr( "A focus pixel map decision is open in the window. Verify once it is answered." );
-        return false;
-    }
     const QueuedJob *q = m_store.find( jobId );
     if( !q || isRenderedFormat( q->job.exportFormat ) )
     {
@@ -1897,18 +1811,6 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         if( error ) *error = tr( "Select a CinemaDNG job with at least one clip to verify with." );
         return false;
     }
-    // the start's look holds the map state lock as every later look does, so it never reads an install's provisional
-    // sequence; with the lock not held (an install in flight) nothing starts
-    unsigned long long lookedMapState = 0;
-    {
-        const FpmMapStateLock look;   // r11 (adversary d79713ec A4)
-        if( !look.held() )
-        {
-            if( error ) *error = tr( "Focus pixel maps are being installed. Verify once the install is done." );
-            return false;
-        }
-        lookedMapState = m_mapStateGeneration ? m_mapStateGeneration() : 0;
-    }
 
     /* Mark active immediately so cancellation and queue exclusion cover the entire async setup stage.
      * Identity probing (nvidia-smi + binary hashing), scratch creation, and job-doc writes all run
@@ -1917,8 +1819,6 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     m_proofRun = ProofRun();
     m_proofRun.active = true;
     m_proofRun.settingUp = true;
-    /* r7 (adversary c918ce8b A3): both renders and the comparison must see this map state (verifyProofHeld) */
-    m_proofMapStateGeneration = lookedMapState;
 
     const BatchJob sourceJob = q->job;
     const qint64 framesTotal = q->estimateTotal > 0 ? q->estimateTotal : q->framesTotal;
@@ -1933,8 +1833,6 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         bool cancelled = false;
         bool claimed = false;
         bool hasProbedIdentity = false;
-        bool mapsChanged = false;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
-        bool leftProofOnDisk = false;   /* r11 fix iteration 1 (adversary c551d834 A4): the revocation could not remove it */
         GpuExportIdentity identity;
         QString error;
         QString base;
@@ -1961,36 +1859,15 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
     std::function<void()> setupDoneHook = m_setupDoneHookForTest;
     const QString proofPath = gpuProofPath();
 
-    const std::function<unsigned long long()> mapState = m_mapStateGeneration;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
-    const unsigned long long startMapState = m_proofMapStateGeneration;
-
-    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, proofPath, cancelFlag, setupDoneHook, mapState, startMapState]() {
+    QThread *thread = QThread::create( [res, sourceJob, framesTotal, probeCfg, scratchParentForTest, storeDir, proofPath, cancelFlag, setupDoneHook]() {
         auto persistSetupRevocation = [&]( const QString &errMsg ) {
-            /* r10 (adversary c2d337df A3): no install lands between the look and the removal and revocation */
-            const FpmMapStateLock mapsHeld;
-            if( !mapsHeld.held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): as changed maps */
-            {
-                res->mapsChanged = true;
-                return;
-            }
-            /* r9 fix iteration 1 (adversary 17fcbe38 A4): a setup that fails after the maps changed is a cancellation:
-             * the previous proof is neither removed nor revoked */
-            if( mapState && mapState() != startMapState )
-            {
-                res->mapsChanged = true;
-                return;
-            }
             /* Persist failure revocation on the worker BEFORE cleanup/exit so closing the window
              * mid-cleanup can never let a previous passing proof survive restart. */
-            if( QFileInfo::exists( proofPath )
-             && ( gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) || !QFile::remove( proofPath ) ) )
-                res->leftProofOnDisk = true;   // r11 fix iteration 1 (adversary c551d834 A4)
+            if( QFileInfo::exists( proofPath ) && !gpu_export_proof::hasLinkedAncestorOrSelf( proofPath ) )
+                QFile::remove( proofPath );
             QString revokeErr;
             if( !gpu_export_proof::writeRevocationMarker( proofPath, errMsg, &revokeErr ) )
-            {
-                res->leftProofOnDisk = true;   // r12 (adversary 0616f786 A7 sibling): nothing persisted
                 qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
-            }
         };
         auto failSetup = [&]( const QString &errMsg ) {
             res->error = errMsg;
@@ -2242,19 +2119,11 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
             m_identityKnown = true;
         }
 
-        if( !res->ok && !res->cancelled && res->mapsChanged )   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
-        {
-            m_proofRun.cleanupRefused = res->cleanupRefused;
-            emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
-            finalizeProofCleanupDone();
-            return;
-        }
         if( !res->ok && !res->cancelled )
         {
             /* Confirmed setup failure strictly beats a late cancellation arriving while setup exited. */
             m_proofRun.cleanupRefused = res->cleanupRefused;
-            if( res->leftProofOnDisk ) m_proofRun.revocationLeftProofOnDisk = true;   // r11 fix iteration 1 (c551d834 A4)
-            invalidateProofOnPersistedFailure( res->error );   /* r10 fix iteration 1 (adversary 3f01d227 A4) */
+            invalidateGpuProofOnFailure( res->error );
             finalizeProofCleanupDone();
             return;
         }
@@ -2292,22 +2161,9 @@ bool BatchManager::verifyGpuExport( const QString &jobId, QString *error )
         m_proofRun.proof.createdUtc = res->createdUtc;
         m_proofRun.proof.jobName = res->jobName;
 
-        /* an install by another process lands before the look (which cancels this launch) or after the launch (a later
-         * checkpoint cancels it), never between them; verifyProofHeld's own lock nests in this one */
-        const FpmMapStateLock launchHeld;   /* r13 (adversary 0616f786 A4): from the look through the launch */
-        if( verifyProofHeld() ) return;   /* r6 (adversary ce7a9123 A2): a decision opened during the setup */
         QString startError;
         if( !m_pool.start( QLatin1String( kProofCpuId ), m_proofRun.cpuJobFile, false, QString(), QString(), &startError ) )
         {
-            /* r10 (adversary c2d337df A4): the maps may have changed since verifyProofHeld looked; a start failure under
-             * changed maps is a cancellation, like every other failure of such a run */
-            const FpmMapStateLock mapsHeld;
-            if( !mapsHeld.held() || proofMapsChanged() )   /* r10 fix iteration 1 (3f01d227 A2): a lock not held, as changed maps */
-            {
-                emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
-                finishProof( false );
-                return;
-            }
             invalidateGpuProofOnFailure( startError );
             finishProof( false );
             return;
@@ -2332,44 +2188,8 @@ void BatchManager::cancelGpuVerification()
     emit gpuProofChanged();
 }
 
-/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r6 (adversary ce7a9123 A2, 9c383c74 A6): a focus pixel map decision opened in the
- * window while the verification was set up or ran its CPU reference. Its next render could run before the decision, or
- * with another map state than the run it is compared with, so the verification ends as a cancellation: nothing is
- * recorded and no earlier proof is revoked. r7 (adversary c918ce8b A3): a decision that opened and closed inside one leg,
- * a manual install or an update changed the maps without a hold at either launch; the map state recorded at the start is
- * compared at both launches and, with decisionHolds false, before the comparison (an open decision there changed
- * nothing the renders used). */
-bool BatchManager::verifyProofHeld( bool decisionHolds )
-{
-    // the look holds the map state lock: an install's provisional sequence (moved before its maps change, put back
-    // when none did) is never seen, and a lock not held is changed maps
-    const FpmMapStateLock look;   // r11 (adversary d79713ec A4)
-    const bool mapsChanged = !look.held() || proofMapsChanged();
-    if( !mapsChanged && !( decisionHolds && dispatchHeld() ) ) return false;
-    emit gpuProofStatus( mapsChanged ? tr( "GPU verification cancelled: the focus pixel maps changed while it ran" )
-                                     : tr( "GPU verification cancelled: a focus pixel map decision is open in the window" ) );
-    finishProof( false );
-    return true;
-}
-
-/* r7 fix iteration 1 (adversary a4af68d1 A2, A4): the focus pixel maps changed since the verification started (a map
- * installed after the last checkpoint, by this process or another). No outcome of such a run is recorded or revoked:
- * finishProof, the receipt revocation and the comparison worker's persisted failure all treat it as a cancellation. */
-bool BatchManager::proofMapsChanged() const
-{
-    return m_mapStateGeneration && m_mapStateGeneration() != m_proofMapStateGeneration;
-}
-
 void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool stopped )
 {
-    // r11 (adversary d79713ec A3): a receipt ended this run as a cancellation (the maps changed, or the lock was not
-    // held); the child's own exit, delivered before the stop it was sent, does not turn it into a recorded failure
-    if( m_proofRun.receiptCancelled )
-    {
-        emit gpuProofStatus( tr( "GPU verification cancelled" ) );
-        finishProof( false );
-        return;
-    }
     const bool childFailedOnOwn = !stopped && exitCode != 0;
     if( m_proofRun.confirmedReceiptFailure || childFailedOnOwn )
     {
@@ -2417,8 +2237,6 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             bool cleaned = false;
             bool claimed = false;
             bool hasProbedIdentity = false;
-            bool mapsChanged = false;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
-            bool leftProofOnDisk = false;   /* r11 fix iteration 1 (adversary c551d834 A4): a revocation that keeps the file */
             QString base;
             QString root;
             bool createdScratchParent = false;
@@ -2441,38 +2259,21 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
         res->createdScratchParent = createdParent;
         res->runDirPin = std::move( m_proofRun.runDirPin );
 
-        const std::function<unsigned long long()> mapState = m_mapStateGeneration;   /* r9 fix iteration 1 (adversary 17fcbe38 A4) */
-        const unsigned long long startMapState = m_proofMapStateGeneration;
         QThread *thread = QThread::create(
-            [res, probeCfg, expectedId, base, root, gpuOutputPath, gpuJobFile, proofPath, createdParent, cancelFlag, mapState, startMapState]() {
+            [res, probeCfg, expectedId, base, root, gpuOutputPath, gpuJobFile, proofPath, createdParent, cancelFlag]() {
             auto cleanAndFail = [&]( const QString &errMsg, bool wasCancelled ) {
-                {
-                /* r10 (adversary c2d337df A3 sibling): the look and the revocation are one step for an install */
-                const FpmMapStateLock mapsHeld;
-                /* r9 fix iteration 1 (adversary 17fcbe38 A4): a failure found after the maps changed is a cancellation
-                 * (r10 fix iteration 1, adversary 3f01d227 A2: so is one found while the lock is not held) */
-                if( !wasCancelled && ( !mapsHeld.held() || ( mapState && mapState() != startMapState ) ) )
-                {
-                    res->mapsChanged = true;
-                    wasCancelled = true;
-                }
                 if( !wasCancelled )
                 {
                     /* Confirmed failure strictly beats any late cancel: persist revocation BEFORE cleanup! */
                     res->confirmedFailure = true;
                     res->error = errMsg;
-                    res->leftProofOnDisk = QFileInfo::exists( proofPath );   // r11 fix iteration 1 (c551d834 A4): not removed here
                     QString revokeErr;
                     if( !gpu_export_proof::writeRevocationMarker( proofPath, errMsg, &revokeErr ) )
-                    {
-                        res->leftProofOnDisk = true;   // r12 (adversary 0616f786 A7 sibling): nothing persisted
                         qWarning().noquote() << "BatchManager: failed to persist GPU proof revocation:" << revokeErr;
-                    }
                 }
                 else
                 {
                     res->cancelled = true;
-                }
                 }
                 cleanupExclusiveProofRunDir( base, root, std::move( res->runDirPin ), createdParent, &res->cleanupRefused );
                 res->cleaned = true;
@@ -2547,35 +2348,23 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
             {
                 /* Confirmed pre-GPU failure strictly beats any late cancel arriving during cleanup! */
                 m_proofRun.proof.comparisonError = res->error;
-                if( res->leftProofOnDisk ) m_proofRun.revocationLeftProofOnDisk = true;   // r11 fix iteration 1 (c551d834 A4)
-                invalidateProofOnPersistedFailure( res->error );   /* r10 fix iteration 1 (adversary 3f01d227 A4 sibling) */
+                invalidateGpuProofOnFailure( res->error );
                 finalizeProofCleanupDone();
                 return;
             }
             if( res->cancelled || ( m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire ) ) )
             {
-                emit gpuProofStatus( res->mapsChanged ? tr( "GPU verification cancelled: the focus pixel maps changed while it ran" )
-                                                      : tr( "GPU verification cancelled" ) );   /* r9 fix iteration 1 (17fcbe38 A4) */
+                emit gpuProofStatus( tr( "GPU verification cancelled" ) );
                 finishProof( false );
                 return;
             }
             if( !res->ok )
             {
-                /* r10 (adversary c2d337df A4 sibling): no revocation without a fresh look at the maps */
-                const FpmMapStateLock mapsHeld;
-                if( !mapsHeld.held() || proofMapsChanged() )   /* r10 fix iteration 1 (3f01d227 A2) */
-                {
-                    emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
-                    finishProof( false );
-                    return;
-                }
                 m_proofRun.proof.comparisonError = res->error;
                 invalidateGpuProofOnFailure( res->error );
                 finalizeProofCleanupDone();
                 return;
             }
-            const FpmMapStateLock launchHeld;   /* r13 (adversary 0616f786 A4): from the look through the launch */
-            if( verifyProofHeld() ) return;   /* r6 (adversary ce7a9123 A2): the GPU run renders with the CPU run's map state */
             QString error;
             if( !m_pool.start( QLatin1String( kProofGpuId ), m_proofRun.gpuJobFile, true,
                                m_proofRun.proof.identity.reconDllPath,
@@ -2597,7 +2386,6 @@ void BatchManager::onProofStageFinished( const QString &id, int exitCode, bool s
         finishProof( true );
         return;
     }
-    if( verifyProofHeld( false ) ) return;   /* r7 (adversary c918ce8b A3): the maps changed during the GPU run */
     compareProof();
 }
 
@@ -2641,15 +2429,12 @@ void BatchManager::compareProof()
         bool definitiveFailureSaveFailed = false;
         QString definitiveFailureMessage;
         QString cleanupRefused;
-        bool mapsChanged = false;   /* r7 fix iteration 1 (adversary a4af68d1 A2) */
     };
     auto state = std::make_shared<CompareState>();
     state->work = m_proofRun.proof;
     state->runDirPin = std::move( m_proofRun.runDirPin );
-    const std::function<unsigned long long()> mapState = m_mapStateGeneration;
-    const unsigned long long startMapState = m_proofMapStateGeneration;
 
-    QThread *thread = QThread::create( [state, base, root, cpuRoot, gpuRoot, proofPath, createdParent, probeCfg, cancelFlag, mapState, startMapState]() {
+    QThread *thread = QThread::create( [state, base, root, cpuRoot, gpuRoot, proofPath, createdParent, probeCfg, cancelFlag]() {
         QString failWhy;
         auto isCancelledNow = [&]() {
             return cancelFlag && cancelFlag->load( std::memory_order_acquire );
@@ -2709,21 +2494,6 @@ void BatchManager::compareProof()
                 }
             }
         }
-        {
-        /* r10 (adversary 17fcbe38 A3): no install lands between this look and the save or revocation below */
-        const FpmMapStateLock mapsHeld;
-        /* r7 fix iteration 1 (adversary a4af68d1 A2): the two renders ran under other maps than the start's, so a
-         * mismatch proves nothing about the GPU path; it is neither saved nor allowed to revoke the previous proof. */
-        if( mapsHeld.held() && mapState && mapState() != startMapState )   /* r13 (adversary 1e3caeb0 A7): only a held look */
-        {
-            state->mapsChanged = true;
-            state->definitiveFailurePersisted = false;
-        }
-        if( !mapsHeld.held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): as changed maps */
-        {
-            state->mapsChanged = true;
-            state->definitiveFailurePersisted = false;
-        }
         /* Persist any confirmed verification failure IMMEDIATELY BEFORE scratch cleanup begins,
          * ignoring any later cancelFlag so a confirmed mismatch can never be discarded. */
         if( state->definitiveFailurePersisted )
@@ -2749,7 +2519,6 @@ void BatchManager::compareProof()
                 state->definitiveFailureMessage = QStringLiteral("GPU export NOT verified: %1").arg( failWhy );
             }
         }
-        }
         cleanupExclusiveProofRunDir( base, root, std::move( state->runDirPin ), createdParent, &state->cleanupRefused );
     } );
     m_proofRun.workerThread = thread;
@@ -2765,12 +2534,6 @@ void BatchManager::compareProof()
         m_proofRun.cleanupRefused = state->cleanupRefused;
         thread->deleteLater();
         m_proofRun.comparing = false;
-        if( state->mapsChanged )
-        {
-            emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
-            finishProof( false );
-            return;
-        }
         if( state->definitiveFailurePersisted )
         {
             /* Failure was already persisted before cleanup; never let a late cancel during cleanup
@@ -2797,22 +2560,6 @@ void BatchManager::compareProof()
 
 void BatchManager::finishProof( bool record, bool confirmedFailure )
 {
-    /* r10 (adversary 17fcbe38 A3 sibling): the look at the maps and the save or revocation below are one step for an install */
-    std::unique_ptr<FpmMapStateLock> mapsHeld;
-    if( record ) mapsHeld.reset( new FpmMapStateLock );
-    if( record && mapsHeld->held() && proofMapsChanged() )   /* r7 fix iteration 1 (adversary a4af68d1 A2, A4): a cancellation; r13 (adversary 1e3caeb0 A7): only a held look */
-    {
-        emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps changed while it ran" ) );
-        record = false;
-    }
-    if( record && !mapsHeld->held() )   /* r10 fix iteration 1 (adversary 3f01d227 A2): an install may be under way */
-    {
-        emit gpuProofStatus( tr( "GPU verification cancelled: the focus pixel maps could not be locked" ) );
-        record = false;
-    }
-    /* r10 (adversary c2d337df A1): a receipt of this run already revoked the proof on disk (under the start's maps); a
-     * run that ends without recording leaves that revocation in place, and the cached gate shows it */
-    if( !record && m_proofRun.confirmedReceiptFailure ) reflectPersistedRevocation( m_proofRun.proof.comparisonError );
     const bool isCancelled = m_verifyCancelled && m_verifyCancelled->load( std::memory_order_acquire );
     if( record && ( confirmedFailure || !isCancelled ) )
     {
@@ -2857,7 +2604,6 @@ void BatchManager::finishProof( bool record, bool confirmedFailure )
             }
         }
     }
-    mapsHeld.reset();
 
     if( !m_proofRun.cleaned && !m_proofRun.root.isEmpty() && !m_proofRun.cleaning && m_proofRun.runDirPin )
     {
