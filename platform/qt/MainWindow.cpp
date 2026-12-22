@@ -46054,12 +46054,7 @@ void MainWindow::on_actionShowInFinder_triggered( void )
 #ifdef _WIN32    //Code for Windows
     QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(path)});
 #elif defined(__APPLE__)    //Code for Mac
-    QProcess::startDetached("/usr/bin/osascript",
-                            {"-e", "on run argv",
-                             "-e", "tell application \"Finder\" to reveal POSIX file (item 1 of argv)",
-                             "-e", "tell application \"Finder\" to activate",
-                             "-e", "end run",
-                             path});
+    QProcess::startDetached("/usr/bin/open", {"-R", "--", path});
 #elif defined( Q_OS_LINUX )
     QProcess::startDetached("xdg-open", {QFileInfo(path).absolutePath()});
 #endif
