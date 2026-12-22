@@ -1313,6 +1313,12 @@ function Write-StartedMarkerVerified {
             $lastError = $w.error
             if ($w.tmp) { Set-OwnPendingMarkerTmp -Path $Path -Tmp $w.tmp }
         }
+        # r7 (adversary pass 9 A2): no readback starts at or after the deadline either: $false, CANNOT TELL (a rename that landed is simply not proven here).
+        # What is bounded is when a step STARTS: one synchronous step already in progress (the tmp write, a rename, a readback) runs to its own end.
+        if ($capped -and (& ${function:Get-AgentMonotonicTicks}) -ge [long]$DeadlineTicks) {
+            Add-AgentLogLine "started marker write not verified path=$Path phase=$($Marker.phase): the job's budget was spent during attempt $($i + 1); no readback lastError=[$lastError]"
+            return $false
+        }
         $back = Read-JsonFile -Path $Path
         if ($null -ne $back -and $back.writeId -eq $writeId) { Clear-OwnPendingMarkerTmp -Path $Path; return $true }
         if ($capped) {
@@ -1697,11 +1703,14 @@ function Invoke-AdoptStartedJob {
         # name is present and is not this host's, no tick of the marker is an anchor and the wait is the base's toward the stored instant.
         $adoptHost = $Marker.PSObject.Properties['host']
         $adoptHostIsThis = ($null -eq $adoptHost -or ($adoptHost.Value -is [string] -and [string]::Equals($adoptHost.Value, [string]$env:COMPUTERNAME, [StringComparison]::OrdinalIgnoreCase)))
+        # r7: and only on the BOOT that read it. What proves the boot is the child matching its recorded START; a launched marker whose identity read failed at
+        # launch recorded none, so any live process with that pid matches it, after a reboot too (Test-ProcessIdentityMatch). It has no anchor.
+        $adoptStartRecorded = ($null -ne $Marker.childStartEpochMs -or -not [string]::IsNullOrWhiteSpace([string]$Marker.childStartUtc))
         foreach ($anchorName in @('startMonoTicks', 'launchingMonoTicks')) {
             $anchorProp = $Marker.PSObject.Properties[$anchorName]
             if ($null -eq $anchorProp) { continue }
             $anchorValue = $anchorProp.Value
-            if ($adoptHostIsThis -and ($anchorValue -is [long] -or $anchorValue -is [int]) -and ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int]) -and
+            if ($adoptHostIsThis -and $adoptStartRecorded -and ($anchorValue -is [long] -or $anchorValue -is [int]) -and ($adoptFreqValue -is [long] -or $adoptFreqValue -is [int]) -and
                 [long]$adoptFreqValue -eq $adoptFreq -and [long]$anchorValue -gt 0 -and [long]$anchorValue -le $adoptNowTicks) { $adoptAnchorTicks = [long]$anchorValue }
             break
         }
@@ -5152,15 +5161,20 @@ function Invoke-QueuedJob {
             if ($jobExitStamp.Stamped -and [long]$jobExitStamp.ExitMonoTicks -lt $deadlineTicks) { $exitSeen = $true; $deadlineHit = $false }
         }
 
+        # r7 (adversary pass 9 A4): each of the three stops below (cancel, lease stop, timeout) runs Stop-ProcessTree, which stops nothing when the root is
+        # already gone at its own identity look, and then stops the descendants this monitor TRACKED while the root was live, by verified identity, as the
+        # exited path does. 6be54cde left them running when the root exited between the verdict and that look. A pid both steps stopped is reported once.
         if ($cancelled) {
             $exit = 130
             $killedProcessIds = @(Stop-ProcessTree -RootProcessId $jobProcess.Id -RootStartUtc $marker.childStartUtc -RootStartEpochMs $marker.childStartEpochMs -RootImagePath $marker.childImagePath)
+            $killedProcessIds = @(@($killedProcessIds) + @(Stop-VerifiedProcessIdentities -Identities @($trackedDescendants.Values)) | Select-Object -Unique)
             "cancelled by mailbox request; killed process tree pids=$($killedProcessIds -join ',')" |
                 Add-Content -Encoding ASCII $errFile
         }
         elseif ($null -ne $leaseStop) {
             $exit = 124
             $killedProcessIds = @(Stop-ProcessTree -RootProcessId $jobProcess.Id -RootStartUtc $marker.childStartUtc -RootStartEpochMs $marker.childStartEpochMs -RootImagePath $marker.childImagePath)
+            $killedProcessIds = @(@($killedProcessIds) + @(Stop-VerifiedProcessIdentities -Identities @($trackedDescendants.Values)) | Select-Object -Unique)
             $script:Admission | Add-Member -NotePropertyName slotContinuity -NotePropertyValue "lost" -Force
             $script:Admission | Add-Member -NotePropertyName leaseStop -NotePropertyValue ([pscustomobject]@{ reason = $leaseStop.reason; why = $leaseStop.why; stoppedUtc = (Get-Date).ToUniversalTime().ToString("o"); guardSec = $script:LeaseBatchJobGuardSec }) -Force
             "stopped at its batch lease's bound ($($leaseStop.reason): $($leaseStop.why)); killed process tree pids=$($killedProcessIds -join ',')" |
@@ -5182,15 +5196,16 @@ function Invoke-QueuedJob {
             $killedProcessIds = @(Stop-ProcessTree -RootProcessId $jobProcess.Id -RootStartUtc $marker.childStartUtc -RootStartEpochMs $marker.childStartEpochMs -RootImagePath $marker.childImagePath)
             # r2 pass 2 A2: a child first seen exited at or after its bound is a timeout too; its root is gone, so the descendants this monitor
             # tracked (and any still found under it) are stopped by verified identity, as the exited path stops them.
-            # r4b (adversary pass 5 A1): only after an exit the MONITOR saw (the case the base sent down its exited path). A root still live at
-            # the verdict that exits during Stop-ProcessTree's identity query gets the base's timeout cleanup alone: re-reading HasExited here
-            # walked the exited pid by bare ParentProcessId and could stop a stale process an earlier occupant of that pid left behind.
+            # r4b (adversary pass 5 A1): the WALK of the exited pid only after an exit the MONITOR saw (the case the base sent down its exited path).
+            # A root still live at the verdict that exits during Stop-ProcessTree's identity query is not walked: re-reading HasExited here walked
+            # the exited pid by bare ParentProcessId and could stop a stale process an earlier occupant of that pid left behind. r7: the
+            # descendants already tracked are stopped either way.
             if ($exitSeen) {
                 foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id)) {
                     if ($descendant.exists) { $trackedDescendants["$($descendant.processId):$($descendant.startEpochMs)"] = $descendant }
                 }
-                $killedProcessIds = @($killedProcessIds) + @(Stop-VerifiedProcessIdentities -Identities @($trackedDescendants.Values))
             }
+            $killedProcessIds = @(@($killedProcessIds) + @(Stop-VerifiedProcessIdentities -Identities @($trackedDescendants.Values)) | Select-Object -Unique)
             "timed out after ${effectiveTimeoutSec}s; killed process tree pids=$($killedProcessIds -join ',')" |
                 Add-Content -Encoding ASCII $errFile
             if ($null -ne $script:Admission.stageCeiling -and $script:Admission.stageCeiling.clamped) {

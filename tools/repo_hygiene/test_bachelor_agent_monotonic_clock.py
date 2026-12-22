@@ -317,6 +317,11 @@ if ($env:MARKER_HOST) {
     $hostValue = switch ($env:MARKER_HOST) { '<empty>' { '' } '<null>' { $null } default { $env:MARKER_HOST } }
     $marker | Add-Member -NotePropertyName host -NotePropertyValue $hostValue
 }
+if ($env:CHILD_START) {
+    # r7: which start field the launched write recorded; 'none' is an identity read that failed at launch (the identity match is stubbed, as a reused pid would match)
+    $marker.childStartEpochMs = if ($env:CHILD_START -eq 'epoch') { [long]1 } else { $null }
+    $marker.childStartUtc = switch ($env:CHILD_START) { 'utc' { '2026-12-22T00:00:00.0000000Z' } 'blank' { ' ' } default { $null } }
+}
 $outcome = 'adopted'
 try { Invoke-AdoptStartedJob -Marker $marker -MarkerPath (Join-Path $fx 'm.json') -Match ([pscustomobject]@{ matches = $true }) }
 catch { $outcome = if ($_.Exception.Message -like 'SENTINEL*') { 'held-past-deadline' } else { 'threw: ' + $_.Exception.Message } }
@@ -828,6 +833,57 @@ $null = Invoke-QueuedJob -Job $job
             with self.subTest(budget=budget, child=child):
                 self.assertEqual((r["exit"], r["timedOut"]), want, r)
 
+    # r7 (pass 9 A4): the agent's REAL Stop-ProcessTree, Stop-VerifiedProcessIdentities and identity match over a small virtual process table. The root is
+    # pid 4242, its descendant 5001 outlives it, and 6001 is a stranger that only a walk of the EXITED root's bare pid finds.
+    CLEANUP = "$realStopVerified = ${function:Stop-VerifiedProcessIdentities}; $realStopTree = ${function:Stop-ProcessTree}\n" + SWEEP[:SWEEP.index("$out = ")] + r"""
+${function:Stop-VerifiedProcessIdentities} = $realStopVerified; ${function:Stop-ProcessTree} = $realStopTree
+function Get-Row([int]$ProcessId) { [pscustomobject]@{ exists = $true; processId = $ProcessId; startUtc = $null; startEpochMs = $(if ($ProcessId -eq 4242) { 1 } else { 1000000 + $ProcessId }); imagePath = 'x' } }
+# one identity look of the cleanup costs LOOK ticks (the launch's own look is free); a stopped process stays visible for 1 ms
+function Get-ProcessIdentity { param($ProcessId)
+    if ($script:VT -ge $script:StopAt) { $script:VT += $script:LookCost }
+    $gone = if ($script:Stopped.ContainsKey([int]$ProcessId)) { $script:VT -ge ($script:Stopped[[int]$ProcessId] + $script:VF / 1000) } elseif ($ProcessId -eq 4242) { $script:VT -ge $script:ExitAt } else { $false }
+    if ($gone) { [pscustomobject]@{ exists = $false; processId = $ProcessId; startUtc = $null; startEpochMs = $null; imagePath = $null } } else { Get-Row $ProcessId } }
+function Get-DescendantProcessIdentities { param($ParentProcessId, $OnEach) if ($script:VT -ge $script:ExitAt) { Get-Row 6001 } else { Get-Row 5001 } }
+function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) $script:Kills.Add($Id); if (-not $script:Stopped.ContainsKey($Id)) { $script:Stopped[$Id] = $script:VT }; if ($Id -eq 4242) { $script:ExitAt = [Math]::Min($script:ExitAt, $script:VT) } }
+# a cancel or a lease stop is decided at the first look at or after StopAt; the root exits OFF after that look
+function Test-StopNow([string]$Mode) { if ($script:Mode -ne $Mode -or $script:VT -lt $script:StopAt) { return $false }; $script:ExitAt = $script:VT + $script:Off; return $true }
+function Get-LeaseBatchJobStop { param($Admission, $Lease) if (Test-StopNow 'lease') { [pscustomobject]@{ reason = 'unit'; why = 'unit' } } }
+function Close-LeaseBatch { param($Reason, $Why) }
+$realTestPath = Get-Command Microsoft.PowerShell.Management\Test-Path
+function Test-Path { param($LiteralPath, $PathType, [Parameter(Position = 0)]$Path) if ("$LiteralPath" -like '*.cancel') { return (Test-StopNow 'cancel') }; if ($LiteralPath) { & $realTestPath -LiteralPath $LiteralPath } else { & $realTestPath $Path } }
+$script:TimeoutSec = 3; $script:Kind = 'none'; $script:Work = [long]0; $script:StampMode = 'exact'; $script:Lag = [long]0
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json)) {
+    $script:VF = [long]$c.f; $script:VT = [long]1000000007; $script:Mode = [string]$c.mode; $script:LookCost = [long]$c.look; $script:Writes = 0; $script:Result = $null
+    $script:Stopped = @{}; $script:Kills = [System.Collections.Generic.List[int]]::new()
+    $script:StopAt = $script:VT + [long]$c.stop; $script:Off = [long]$c.off; $script:ExitAt = if ($script:Mode -eq 'bound') { $script:StopAt + $script:Off } else { [long]::MaxValue }
+    $null = Invoke-QueuedJob -Job $job
+    $out.Add(@{ exit = $script:Result.exitCode; timedOut = [bool]$script:Result.timedOut; kills = @($script:Kills); reported = @($script:Result.killedProcessIds) })
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 4))
+"""
+
+    def test_r7_pass9_a4_tracked_descendants_are_stopped_even_when_the_root_exits_during_the_cleanup(self) -> None:
+        # pass 9 A4's input as a sweep: the monitor decides to stop a job whose root is live (its bound, a cancel, or its batch lease's stop), and the root
+        # exits OFF after that decision (1 tick to never), before or after the cleanup's own identity look (each costs LOOK). The descendant the monitor
+        # tracked is always stopped, each pid is reported once, and a stranger found only under the exited root's bare pid is never touched.
+        # 6be54cde stopped nothing when the root was gone at that look.
+        cases = [{"f": f, "mode": mode, "stop": (3 if mode == "bound" else 1) * f, "off": off, "look": look * f // 1000}
+                 for f in (10_000_000, 3_579_545) for mode in ("bound", "cancel", "lease")
+                 for off in (1, f // 10_000, f // 1000, f // 100, f // 20, 60 * f) for look in (0, 1, 9, 100)]
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cases.json"
+            cf.write_text(json.dumps(cases), encoding="utf-8")
+            got = run_ps(["Invoke-QueuedJob", "Stop-ProcessTree", "Stop-VerifiedProcessIdentities", "Test-ProcessIdentityMatch", "Test-EpochMillisClose"], self.CLEANUP,
+                         timeout=300, env_extra={"CASES_FILE": str(cf)})["got"]
+        self.assertEqual(len(got), len(cases))
+        for c, g in zip(cases, got):
+            self.assertEqual((g["exit"], g["timedOut"]), {"bound": (124, True), "cancel": (130, False), "lease": (124, False)}[c["mode"]], (c, g))
+            self.assertNotIn(6001, g["kills"], (c, g))
+            self.assertEqual(len(g["reported"]), len(set(g["reported"])), (c, g))
+        left = [(c, g) for c, g in zip(cases, got) if 5001 not in g["kills"] or 5001 not in g["reported"]]
+        self.assertEqual(left[:4], [], f"{len(left)} of {len(cases)} stops left the tracked descendant running")
+
 
 @unittest.skipUnless(PWSH and sys.platform == "win32", "needs Windows pwsh")
 class DeadlineReachTests(unittest.TestCase):
@@ -987,6 +1043,60 @@ $r = Invoke-HeavySlotStatus
                     self.assertLess(r["killedAtSec"], 4.2, r)
                 else:
                     self.assertLess(r["killedAtSec"], 1.0, f"this host's own anchor was not used: {r}")
+
+    def test_r7_an_anchor_counts_only_for_a_child_whose_start_was_recorded(self) -> None:
+        # r6's reboot row, scaled: a launched marker whose identity read failed at launch names a childPid with no start, so any live process with that pid
+        # matches it, after a reboot too, and a tick of another boot can be in range (10 s old here, 3 s budget). With no recorded start the wait is toward the
+        # stored instant (killed at ~3 s). 6be54cde took the tick and killed it at once. A recorded start, in either field, keeps the anchor.
+        run = WallStepBehaviourTests("run_adopt").run_adopt
+        rows = [("none", "", True), ("none", "1", True), ("blank", "", True), ("utc", "", False), ("epoch", "", False)]
+        got = side_by_side(lambda start, no_start, _: run("3", "0", "1", CHILD_START=start, OLD_START="1", LAUNCHING_OLD="1", NO_START=no_start), rows)
+        for (start, no_start, refused), r in zip(rows, got):
+            with self.subTest(start=start, launching=bool(no_start)):
+                self.assertEqual((r["outcome"], r["killed"]), ("adopted", True), r)
+                if refused:
+                    self.assertGreaterEqual(r["killedAtSec"], 2.9, f"a tick was taken as an anchor for a child with no recorded start: {r}")
+                    self.assertLess(r["killedAtSec"], 4.2, r)
+                else:
+                    self.assertLess(r["killedAtSec"], 1.0, f"a recorded child's anchor was not used: {r}")
+
+    READBACK = VCLOCK + r"""
+$script:OwnMarkerWriteIds = [System.Collections.Generic.HashSet[string]]::new()
+function Set-OwnPendingMarkerTmp { param($Path, $Tmp) }
+function Clear-OwnPendingMarkerTmp { param($Path) }
+function Start-Sleep { param([int]$Milliseconds, [int]$Seconds) $script:VT += [long][Math]::Ceiling($Milliseconds * [double]$script:VF / 1000.0) }
+# the write costs WRITE ticks and lands (or is refused); the readback costs READ ticks and sees what landed
+function Write-JsonFileAtomic { param($Path, $InputObject, $DeadlineTicks, $Frequency) $script:VT += $script:Write; if ($script:Lands) { $script:Disk = [string]$InputObject.writeId }; [pscustomobject]@{ ok = $script:Lands; error = 'refused'; tmp = $null } }
+function Read-JsonFile { param($Path) $script:Reads.Add([long]$script:VT); $script:VT += $script:Read; [pscustomobject]@{ writeId = $script:Disk } }
+$out = [System.Collections.Generic.List[object]]::new()
+foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json)) {
+    $script:VF = [long]$c.f; $script:VT = [long]1000000007; $script:Write = [long]$c.write; $script:Read = [long]$c.read; $script:Lands = [bool]$c.lands; $script:Disk = 'old'
+    $script:Reads = [System.Collections.Generic.List[long]]::new(); $deadline = $script:VT + [long]$c.left; $marker = [pscustomobject]@{ phase = 'launched' }
+    $ok = if ($c.capped) { Write-StartedMarkerVerified -Path 'm.json' -Marker $marker -DeadlineTicks $deadline -Frequency $script:VF } else { Write-StartedMarkerVerified -Path 'm.json' -Marker $marker }
+    $out.Add(@{ ok = [bool]$ok; deadline = $deadline; reads = @($script:Reads) })
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 4))
+"""
+
+    def test_r7_pass9_a2_no_readback_starts_at_or_after_the_job_deadline(self) -> None:
+        # pass 9 A2's input (50 ms left, a 200 ms write, a 300 ms readback) as a sweep: the budget left and the write's cost each cross the other, the write
+        # lands or is refused. No readback starts at or after the deadline, and a landed write with budget left is still verified. 6be54cde started one at
+        # deadline + 150 ms. One synchronous step already in progress still runs to its end; no caller can cut it short.
+        cases = [{"capped": True, "f": f, "left": left * f // 1000 + tick, "write": write * f // 1000, "read": read * f // 1000, "lands": lands}
+                 for f in (10_000_000, 3_579_545) for left in (1, 50, 100, 200, 300, 1000) for tick in (-1, 0, 1) for write in (0, 50, 200, 1000)
+                 for read in (0, 300) for lands in (True, False)]
+        cases += [{"capped": False, "f": 10_000_000, "left": 0, "write": 2_000_000, "read": 3_000_000, "lands": lands} for lands in (True, False)]
+        with tempfile.TemporaryDirectory() as d:
+            cf = Path(d) / "cases.json"
+            cf.write_text(json.dumps(cases), encoding="utf-8")
+            got = run_ps(["Write-StartedMarkerVerified"], self.READBACK, timeout=120, env_extra={"CASES_FILE": str(cf)})["got"]
+        self.assertEqual(len(got), len(cases))
+        late = [(c, g) for c, g in zip(cases, got) if c["capped"] and any(at >= g["deadline"] for at in g["reads"])]
+        self.assertEqual(late[:4], [], f"{len(late)} of {len(cases)} capped writes started a readback at or after the deadline")
+        for c, g in zip(cases, got):
+            if c["capped"]:
+                self.assertEqual(g["ok"], c["lands"] and c["write"] < c["left"], (c, g))
+        self.assertEqual([(g["ok"], len(g["reads"])) for g in got[-2:]], [(True, 1), (False, 10)], "a caller with no deadline keeps its readbacks")
 
 
 # Every Get-Date of the agent that is NOT a pure log stamp ((Get-Date).ToString(..) / (Get-Date).ToUniversalTime().ToString(..)), by the
