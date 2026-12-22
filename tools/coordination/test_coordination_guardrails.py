@@ -3362,8 +3362,14 @@ def test_r4_adv2_a4_a_stderr_fallback_answer_is_written_to_the_output_file_the_r
     # adversary r4 pass 2 A4: with a ZWSP-only last-message file the selected answer is empty, $final falls back to
     # stderr and outputSha256 hashes the narration while outputPath still holds the ZWSP. The file must be rewritten.
     body = LANE_RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
-    needle = "if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) { Write-Utf8NoBom $lastPath $final }"
-    assert needle in body, "the stderr fallback must be written to the receipt output file"
+    needle = (
+        "if ($timedOut -or ($final -ceq $stderrText -and -not (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence))) {\n"
+        "        try {\n"
+        "            Write-Utf8NoBomAtomic $lastPath $final\n"
+        "        } catch {\n"
+        "            $lastPath = Clear-FailedLastPath $lastPath"
+    )
+    assert needle in body, "the stderr fallback must be written atomically to the receipt output file"
     assert body.index(needle) < body.index("outputSha256 = Get-Sha256 $final")
 
 
@@ -3480,9 +3486,15 @@ def test_r3c_a4_an_array_typed_result_line_is_not_the_envelope_and_hides_no_refu
 def test_invoke_lane_writes_the_selected_answer_to_the_output_file_when_the_last_message_has_no_substance():
     # adversary A4 (2nd pass): outputSha256 hashes $final while outputPath is the last-message file.
     body = LANE_RUNNER.read_text(encoding="utf-8")
-    needle = ("if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
-              "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n        Write-Utf8NoBom $lastPath $codexAnswerEvidence")
-    assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written to the receipt output file"
+    needle = (
+        "if (-not $timedOut -and (Test-LaneAnswerHasSubstance -Answer $codexAnswerEvidence) "
+        "-and -not (Test-LaneAnswerHasSubstance -Answer $lastMessage)) {\n"
+        "        try {\n"
+        "            Write-Utf8NoBomAtomic $lastPath $codexAnswerEvidence\n"
+        "        } catch {\n"
+        "            $lastPath = Clear-FailedLastPath $lastPath"
+    )
+    assert needle.replace("\n", "\r\n") in body or needle in body, "selected answer must be written atomically to the receipt output file"
     assert body.index(needle.split("\n")[0]) < body.index("outputSha256 = Get-Sha256 $final")
 
 
