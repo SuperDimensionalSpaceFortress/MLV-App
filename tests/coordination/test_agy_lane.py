@@ -1204,6 +1204,7 @@ def test_r30_sol_and_fable_invariants():
     assert "captureFault = $captureFault" in src
     assert "elseif ($captureFault) { $failure = 'agy-output-capture-fault'; $providerRefusal = $null }" in src
     assert "$agyDeadlineExpired = $timedOut" in src
+    assert src.index("Write-Utf8NoBom $lastPath $final") < src.index("$agyDeadlineExpired = $timedOut")
     assert "if ($cfg.engine -eq 'agy' -and -not $timedOut -and $agyDeadlineExpired)" in src
     assert "if ($cfg.engine -eq 'agy' -and -not $workCompleted -and $null -eq $providerRefusal -and $exitCode -eq 0)" in src
 

@@ -4261,7 +4261,6 @@ if ($cfg.engine -eq 'claude') {
     if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
         $timedOut = $true; $exitCode = -1; $providerRefusal = $null
     }
-    $agyDeadlineExpired = $timedOut
     if ($timedOut) { $providerRefusal = $null }
     $agyModelMatches = ($agyOrderValid -and -not $agyDuplicateKey -and $null -ne $agyInitModel -and [string]::Equals($agyInitModel, $SelectedModel, [System.StringComparison]::Ordinal))
     $agyResponseBlank = (-not (Test-LaneAnswerHasSubstance -Answer $agyResponse))
@@ -4297,6 +4296,11 @@ if ($cfg.engine -eq 'claude') {
     }
     Write-Utf8NoBom $lastPath $final
     $stdout = $final
+    # PR1145 r32 (luna r85 A1): stamp deadline expiry after .last.txt write completes, before exit housekeeping.
+    if (-not $timedOut -and (Get-AgyRemainingMs $deadlineQpc) -le 0) {
+        $timedOut = $true; $exitCode = -1; $providerRefusal = $null; $ResolvedModel = 'unknown'
+    }
+    $agyDeadlineExpired = $timedOut
 } else {
     # K4: the codex answer for completion evidence (selected above, before the refusal call) is the last-message
     # file, else stdout -- not stderr (the fallback below).
