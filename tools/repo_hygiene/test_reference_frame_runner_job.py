@@ -5501,7 +5501,28 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
                     ("constants-as-the-committed-script-writes-them", "$script:GateFloor = 20.0\n$script:GateLowest = $script:GateFloor\n$script:GateFraction = 1.0 / 30.0\n"
                      "$script:GateExtension = '.' + 'MLV'\n$script:GateNames = @('A', 'B')\n$script:GatePolicy = @{\n    'h' = 'allow'; 'help' = 'allow'\n}\n" + guard),
                     ("committed", (ROOT / "tools" / "profiling" / "gui-smoke-length-gate.ps1").read_bytes().decode("utf-8"))]
-        payloads = [{"b64": base64.b64encode(text.encode("utf-8")).decode("ascii")} for _, text in scripts]
+        # r20 (hosted CI on the merge of e3d55d8b with master): master's gate builds constants as [regex]::new('<pattern>', <RegexOptions member>), which the
+        # check refused although PowerShell loads it. Generated: every (type spelling, pattern, options) below, plus the calls that only look like it.
+        option_type = "[System.Text.RegularExpressions.RegexOptions]::"
+        patterns = {"plain": "'^[0-9]+(?:\\.[0-9])? fps$'", "look-ahead": "'x=[01](?= |$)'", "quoted-quote": "'it''s \"(a)\"'", "empty": "''", "unclosed-group": "'(a'",
+                    "unclosed-class": "'[a'", "bare-quantifier": "'*a'", "reversed-range": "'[z-a]'", "missing-group-reference": "'\\k<none>'"}
+        options = {"none-given": "", "culture-invariant": ", " + option_type + "CultureInvariant", "another-case": ", " + option_type + "cultureinvariant",
+                   "ecmascript": ", " + option_type + "ECMAScript", "ignore-pattern-whitespace": ", " + option_type + "IgnorePatternWhitespace",
+                   "no-such-member": ", " + option_type + "NoSuchOption", "number": ", 512", "huge-number": ", 2147483647", "null": ", $null",
+                   "no-such-type": ", [NoSuchOptions]::CultureInvariant", "third-argument": ", " + option_type + "None, 5"}
+        scripts += [(f"regex {spelling} {p} {o}", f"$script:GatePattern = [{spelling}]::new({pattern}{option})\n" + guard)
+                    for spelling in ("regex", "System.Text.RegularExpressions.Regex") for p, pattern in patterns.items() for o, option in options.items()]
+        scripts += [("regex no-argument", "$script:GatePattern = [regex]::new()\n" + guard),
+                    ("regex undefined-pattern-variable", "$script:GatePattern = [regex]::new($script:NoSuchGatePattern)\n" + guard),
+                    ("regex expandable-pattern", "$script:GatePattern = [regex]::new(\"($env:NO_SUCH_GATE_PATTERN\")\n" + guard),
+                    ("regex generic-new", "$script:GatePattern = [regex]::new[int]('a')\n" + guard),
+                    ("regex no-such-static", "$script:GatePattern = [regex]::NoSuchMethod('a')\n" + guard),
+                    ("regex method-of-a-new-regex", "$script:GatePattern = [regex]::new('a').NoSuchMethod('a')\n" + guard),
+                    ("regex other-type-new", "$script:GatePattern = [NoSuchTypeAnywhere]::new('a')\n" + guard),
+                    ("regex other-static-call", "$script:GatePattern = [int]::Parse('a')\n" + guard),
+                    ("regex in-an-array", "$script:GatePatterns = @([regex]::new('a'), [regex]::new('b', " + option_type + "Multiline))\n" + guard),
+                    ("regex bad-pattern-in-an-array", "$script:GatePatterns = @([regex]::new('a'), [regex]::new('(b'))\n" + guard)]
+        payloads =[{"b64": base64.b64encode(text.encode("utf-8")).decode("ascii")} for _, text in scripts]
         # r17 (adversary r16 pass A1 on cf62b0fa): the value rule of a top-level assignment is its own named function, Test-ReferenceFrameGateLoadValue
         functions = ("Get-ReferenceFrameConstantValue,Get-ReferenceFrameNamedType,Test-ReferenceFrameCaptureParameters,Test-ReferenceFrameGateLoadValue,"
                      "Test-ReferenceFrameParentEnvironmentGuard")
@@ -5514,7 +5535,9 @@ class CaptureScriptParameterCheckTests(unittest.TestCase):
         # not vacuous: the oracle loads the ordinary forms and the check admits them, and the oracle refuses some generated scripts
         verdicts = {label: (c["ok"], b["bound"]) for (label, _), c, b in zip(scripts, checked, loaded)}
         for label in ("param-block environment", "param-block environment = $null", "param-block environment = @{}", "function-form environment = $null",
-                      "plain-comment", "committed", "constants-as-the-committed-script-writes-them"):
+                      "plain-comment", "committed", "constants-as-the-committed-script-writes-them", "regex in-an-array",
+                      *(f"regex {spelling} {p} {o}" for spelling in ("regex", "System.Text.RegularExpressions.Regex") for p in ("plain", "look-ahead", "quoted-quote", "empty")
+                        for o in ("none-given", "culture-invariant", "another-case"))):
             with self.subTest(control=label):
                 self.assertEqual(verdicts[label], (True, True), f"{label}: a gate script the job loads and calls was refused (or the oracle could not load it)")
         self.assertGreater(sum(1 for b in loaded if not b["bound"]), 10, "the oracle refused almost nothing: it cannot tell the check's mistakes")

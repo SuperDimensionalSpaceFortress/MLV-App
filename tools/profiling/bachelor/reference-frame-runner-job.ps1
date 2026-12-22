@@ -1360,8 +1360,8 @@ function Test-ReferenceFrameCaptureParameters([string]$Text, [int]$StartFrame, [
 # not); every other parameter is optional with a constant default and no attribute but a well-formed ValidateSet / ValidateRange.
 # A VALUE A TOP-LEVEL ASSIGNMENT OF THE GATE SCRIPT MAY HOLD (Test-ReferenceFrameParentEnvironmentGuard, below): built only from constants (a string, an int,
 # a long or a double), $true / $false / $null, variables an earlier such statement assigned ($AssignedNames), arrays and hashtables of these (constant keys),
-# a minus on a number, and + - * / of two constants of one kind (two strings: + only; two numbers: / only by a nonzero constant). Read by the parser, never
-# run. A named function, so its recursion is an ordinary command call: r17, adversary r16 pass A1 on cf62b0fa, the r16 form was an in-memory script block
+# a minus on a number, + - * / of two constants of one kind (two strings: + only; two numbers: / only by a nonzero constant), and a regex built from a
+# constant pattern (r20, below). Read by the parser, never run. A named function, so its recursion is an ordinary command call: r17, adversary r16 pass A1 on cf62b0fa, the r16 form was an in-memory script block
 # called with `&`, which the generator's process census (every `&` is a native launch and sits inside a try with a catch) counted as ten unguarded launches.
 function Test-ReferenceFrameGateLoadValue($Node, [System.Collections.Generic.HashSet[string]]$AssignedNames) {
     $language = 'System.Management.Automation.Language.'
@@ -1378,6 +1378,33 @@ function Test-ReferenceFrameGateLoadValue($Node, [System.Collections.Generic.Has
     if ($Node -is [type]"${language}UnaryExpressionAst") {
         return ($Node.TokenKind -eq [System.Management.Automation.Language.TokenKind]::Minus -and $Node.Child -is [type]"${language}ConstantExpressionAst" -and
                 ($Node.Child.Value -is [int] -or $Node.Child.Value -is [long] -or $Node.Child.Value -is [double]))
+    }
+    # r20 (hosted CI on the merge of e3d55d8b with master): master's gate script (ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1) builds three constants at load as
+    # [regex]::new('<pattern>', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant), and was refused although it loads. Exactly that form is
+    # admitted: the Regex type by a spelling every pwsh resolves alike, `new`, a constant string pattern, and no option or one option read by name from the
+    # enum (names every .NET pwsh 7 runs on has). The pattern is a constant, so it is CONSTRUCTED here: one .NET refuses would throw at load, and is refused.
+    # Any other static or instance call, a computed pattern, a number or a -bor for the options stays refused.
+    if ($Node -is [type]"${language}InvokeMemberExpressionAst") {
+        $bareWord = [System.Management.Automation.Language.StringConstantType]::BareWord
+        $callArguments = @($Node.Arguments)
+        if (-not $Node.Static -or $Node.Expression -isnot [type]"${language}TypeExpressionAst" -or
+            @('regex', 'System.Text.RegularExpressions.Regex') -notcontains [string]$Node.Expression.TypeName.FullName -or
+            $Node.Member -isnot [type]"${language}StringConstantExpressionAst" -or $Node.Member.StringConstantType -ne $bareWord -or
+            -not [string]::Equals([string]$Node.Member.Value, 'new', [StringComparison]::OrdinalIgnoreCase) -or
+            ($null -ne $Node.PSObject.Properties['GenericTypeArguments'] -and $null -ne $Node.GenericTypeArguments) -or
+            $callArguments.Count -gt 2 -or $callArguments[0] -isnot [type]"${language}StringConstantExpressionAst") { return $false }
+        $regexOption = 'None'
+        if ($callArguments.Count -eq 2) {
+            $option = $callArguments[1]
+            if ($option -isnot [type]"${language}MemberExpressionAst" -or $option -is [type]"${language}InvokeMemberExpressionAst" -or -not $option.Static -or
+                $option.Expression -isnot [type]"${language}TypeExpressionAst" -or
+                -not [string]::Equals([string]$option.Expression.TypeName.FullName, 'System.Text.RegularExpressions.RegexOptions', [StringComparison]::OrdinalIgnoreCase) -or
+                $option.Member -isnot [type]"${language}StringConstantExpressionAst" -or $option.Member.StringConstantType -ne $bareWord -or
+                @('None', 'IgnoreCase', 'Multiline', 'ExplicitCapture', 'Compiled', 'Singleline', 'IgnorePatternWhitespace', 'RightToLeft', 'ECMAScript', 'CultureInvariant') -notcontains [string]$option.Member.Value) { return $false }
+            $regexOption = [string]$option.Member.Value
+        }
+        try { [void][System.Text.RegularExpressions.Regex]::new([string]$callArguments[0].Value, [System.Text.RegularExpressions.RegexOptions]$regexOption) } catch { return $false }
+        return $true
     }
     if ($Node -is [type]"${language}ParenExpressionAst") { return (Test-ReferenceFrameGateLoadValue -Node $Node.Pipeline -AssignedNames $AssignedNames) }
     if ($Node -is [type]"${language}ArrayLiteralAst") {
@@ -1423,8 +1450,8 @@ function Test-ReferenceFrameParentEnvironmentGuard([string]$Text, [string[]]$Cap
     # `return` ended the dot-source before the guard was defined, and the job's call failed, 227). The job runs the script's top level, so each statement
     # is read here, never run: a function definition (defining one runs no code), or `$X = <value>` / `$script:X = <value>` where X is a plain name a fresh
     # runspace does not know and <value> is built only from constants (a number, an unexpanded string, $true / $false / $null), variables an earlier such
-    # statement assigned, arrays and hashtables of these (constant keys), a minus on a number, and + - * / of two constants of one kind (two strings: +
-    # only; two numbers: / only by a nonzero constant). No trap and no begin / process block. Boundary: what the guard's body does once called is the
+    # statement assigned, arrays and hashtables of these (constant keys), a minus on a number, + - * / of two constants of one kind (two strings: +
+    # only; two numbers: / only by a nonzero constant), and [regex]::new of a constant pattern that constructs (r20). No trap and no begin / process block. Boundary: what the guard's body does once called is the
     # tooling's own code, which the capture runs from the same bytes.
     # (r17, adversary r17 pass A2 on d03cff86, and r16 advisory A5 on cf62b0fa: a clean block runs after the end block, so it removed the guard the end block
     # defined, or recorded an error, after this check had read only the end block; a runtime whose parser has no clean block has none to read)
