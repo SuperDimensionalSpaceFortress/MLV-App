@@ -3719,8 +3719,6 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     {
         if( m_exportInProgress )
         {
-            resetFpsMeterIfIdle( nowTime );
-            lastTime = nowTime;
             return;
         }
         m_frameChanged = false; //first do this, if there are changes between rendering
