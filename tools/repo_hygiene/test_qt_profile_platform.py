@@ -1284,17 +1284,24 @@ $manifest = @{ deploy = $deploy }
         start = text.index("function Enter-BuildPackageLock")
         end = text.index("\nfunction Exit-BuildPackageLock", start)
         fn = text[start:end]
-        fn = fn.replace("$budgetMs = 600000", "$budgetMs = 200", 1)
+        fn = fn.replace("$budgetMs = 600000", "$budgetMs = 60000", 1)
         fn = fn.replace(
             "$ResultSlot.value = $res",
-            "Start-Sleep -Milliseconds 600; $ResultSlot.value = $res",
+            "Start-Sleep -Milliseconds 1500; $ResultSlot.value = $res",
+            1,
+        )
+        caller_rem = "                $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))"
+        self.assertIn(caller_rem, fn)
+        fn = fn.replace(
+            caller_rem,
+            "                $deadlineTicks = [System.Diagnostics.Stopwatch]::GetTimestamp() - 1L; $remMs = 0",
             1,
         )
         needle = "$cts.Cancel()\n                    [System.Threading.Monitor]::Enter($compileResult.sync)"
         self.assertIn(needle, fn)
         fn = fn.replace(
             needle,
-            "$cts.Cancel(); "
+            "$cts.Cancel(); [Console]::WriteLine('INJECTED=1'); "
             "$compileResult.value = [pscustomobject]@{ ok = $false; timedOut = $false; exitCode = 7; err = 'boom-sub-ms'; asmBytes = $null }; "
             "$compileResult.publishedTicks = $deadlineTicks - 10L; "
             "$compileResult.done = $true\n                    [System.Threading.Monitor]::Enter($compileResult.sync)",
@@ -1316,6 +1323,7 @@ $manifest = @{ deploy = $deploy }
                 env=dict(os.environ, LOCK_DEST=str(dest)),
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("INJECTED=1", proc.stdout, proc.stdout + proc.stderr)
             self.assertIn("boom-sub-ms", proc.stdout, proc.stdout + proc.stderr)
             self.assertNotIn("RETURNED HELD=False", proc.stdout, proc.stdout + proc.stderr)
 
@@ -1337,7 +1345,7 @@ $manifest = @{ deploy = $deploy }
 
         # 1) Worker sub-ms behavioral check: simulate remMs=0 while now < DeadlineTicks; worker must NOT kill early
         # and must return the child exit-7 error published inside the final millisecond.
-        worker_fn = base_fn.replace("$budgetMs = 600000", "$budgetMs = 3000", 1)
+        worker_fn = base_fn.replace("$budgetMs = 600000", "$budgetMs = 15000", 1)
         old_worker_rem = (
             "$remMs = [int][Math]::Floor([Math]::Max(0, ([long]($DeadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))\n"
             "                                            if ($remMs -le 0) {"
@@ -1374,15 +1382,22 @@ $manifest = @{ deploy = $deploy }
             self.assertNotIn("RETURNED HELD=False", proc.stdout, proc.stdout + proc.stderr)
 
         # 2) Caller post-cancel deadline sweep: D-10000 and D-1 throw; D and D+1 return HELD=False.
+        caller_rem = "                $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))"
+        self.assertIn(caller_rem, base_fn)
         needle = "$cts.Cancel()\n                    [System.Threading.Monitor]::Enter($compileResult.sync)"
         self.assertIn(needle, base_fn)
         cases = [(-10000, True), (-1, True), (0, False), (1, False)]
         with tempfile.TemporaryDirectory() as tmp:
             for idx, (delta, should_throw) in enumerate(cases):
-                fn = base_fn.replace("$budgetMs = 600000", "$budgetMs = 500", 1)
+                fn = base_fn.replace("$budgetMs = 600000", "$budgetMs = 60000", 1)
                 fn = fn.replace(
                     "$ResultSlot.value = $res",
-                    "Start-Sleep -Milliseconds 1200; $ResultSlot.value = $res",
+                    "Start-Sleep -Milliseconds 1500; $ResultSlot.value = $res",
+                    1,
+                )
+                fn = fn.replace(
+                    caller_rem,
+                    "                $deadlineTicks = [System.Diagnostics.Stopwatch]::GetTimestamp() - 1L; $remMs = 0",
                     1,
                 )
                 fn = fn.replace(
