@@ -2381,7 +2381,9 @@ function Get-DvWindowToggleCriteriaGap {
         foreach ($role in $set.PSObject.Properties) {
             $rows = @($role.Value)
             foreach ($need in $required) {
-                $bound = @($rows | Where-Object { $null -ne $_ -and [string](Get-DvProp $_ 'metric') -ceq $need[0] -and [string](Get-DvProp $_ 'op') -ceq 'eq' -and $(if ($need[1] -ceq 'ok') { (Get-DvProp $_ 'value') -is [string] } else { (Get-DvProp $_ 'value') -is [int] -or (Get-DvProp $_ 'value') -is [long] -or (Get-DvProp $_ 'value') -is [double] }) -and [string](Get-DvProp $_ 'value') -ceq $need[1] })
+                # LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r22 (adversary pass on 4ea46ea7, A1): ORDINAL, as Test-DvCriteria reads them. -ceq is a culture comparison that
+                # ignores a soft hyphen, so "o<U+00AD>k" bound here and then failed healthy telemetry
+                $bound = @($rows | Where-Object { $null -ne $_ -and [string]::Equals([string](Get-DvProp $_ 'metric'), $need[0], [StringComparison]::Ordinal) -and [string]::Equals([string](Get-DvProp $_ 'op'), 'eq', [StringComparison]::Ordinal) -and $(if ($need[1] -ceq 'ok') { (Get-DvProp $_ 'value') -is [string] } else { (Get-DvProp $_ 'value') -is [int] -or (Get-DvProp $_ 'value') -is [long] -or (Get-DvProp $_ 'value') -is [double] }) -and [string]::Equals([string](Get-DvProp $_ 'value'), $need[1], [StringComparison]::Ordinal) })
                 if ($bound.Count -lt 1) { return "criteria.$setName.$($role.Name) does not bind $($need[0]) eq $($need[1])" }
             }
         }

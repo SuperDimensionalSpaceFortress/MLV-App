@@ -19375,6 +19375,45 @@ class WindowToggleEvidenceTests(unittest.TestCase):
                 else:
                     self.assertEqual(got["passes"], [True, True], got)
 
+    def test_corpus_r22_a1_the_toggle_binding_is_ordinal_so_a_spec_the_preflight_admits_is_met_by_healthy_metrics(self) -> None:
+        """LOOK-ASSIST-GRADE-REFERENCE-CORPUS-1 r22 (adversary pass on 4ea46ea7, A1; its input: windowToggleEvidenceReason's value "ok" -> "o<U+00AD>k" in both sets):
+        Get-DvWindowToggleCriteriaGap compared with -ceq, a culture comparison that ignores a soft hyphen, so preflight admitted the leg and Test-DvCriteria, which
+        compares ordinally since r21, then FAILED healthy telemetry. Generated: every ignorable code point at every position of the metric name, the op and the
+        reason value. The exact oracle is Python's ordinal ==; an admitted spec must also pass the evaluator."""
+        full = self.fstoggle_spec()
+        names = ("windowTogglesRequested", "windowTogglesDriven", "windowTogglesKeptPlaying", "windowTogglesAdvanced", "windowToggleEvidenceReason")
+        cases = [("control: the committed spec", full, True)]
+        for metric in names:
+            for member in ("metric", "op", "value") if metric == "windowToggleEvidenceReason" else ("metric", "op"):
+                exact = {"metric": metric, "op": "eq", "value": "ok"}[member]
+                for ignorable in ("\u00ad", "\u200b", "\u200d", "\ufeff", "\u0000"):
+                    for at in {0, 1, len(exact)}:
+                        spelled = exact[:at] + ignorable + exact[at:]
+                        spec = json.loads(json.dumps(full))
+                        for set_name in ("acceptance", "supplementary"):
+                            for row in spec["criteria"][set_name]["cuda"]:
+                                if row["metric"] == metric:
+                                    row[member] = spelled
+                        cases.append((f"{metric}.{member} = {spelled!a}", spec, spelled == exact))
+        with tempfile.TemporaryDirectory(prefix="wt-corpus-r22-") as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"spec": spec} for _, spec, _ in cases]), encoding="utf-8")
+            proc, out = run_pwsh_json(
+                "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                "$m = [pscustomobject]@{ windowTogglesRequested = 4; windowTogglesDriven = 4; windowTogglesKeptPlaying = 4; windowTogglesAdvanced = 4; windowToggleEvidenceReason = 'ok'; lookAssistForced = $true; gpuFramesTotal = 599; lookFlavorReported = 'cinematic' }\n"
+                "@($cases | ForEach-Object {\n"
+                "  $a = Test-DvCriteria -Criteria $_.spec.criteria.acceptance.cuda -Metrics $m\n"
+                "  $s = Test-DvCriteria -Criteria $_.spec.criteria.supplementary.cuda -Metrics $m\n"
+                "  [ordered]@{ r = [string](Get-DvLegSpecShapeRefusal -Spec $_.spec); passes = @([bool]$a.pass, [bool]$s.pass) }\n"
+                "}) | ConvertTo-Json -Compress -Depth 5 -AsArray", DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (name, _, admitted), got in zip(cases, out, strict=True):
+            with self.subTest(case=name):
+                if admitted:
+                    self.assertEqual((got["r"], got["passes"]), ("", [True, True]), got)
+                else:
+                    self.assertIn("WINDOW_TOGGLES_CRITERIA_UNBOUND", got["r"], got)
+
     def test_r12_fable_note_the_preflight_refuses_an_unbound_criteria_set_with_the_reconcilers_typed_reason(self) -> None:
         """r12 (fable r11 hardening note on d3b176e3: the preflight shape refusal did not catch an empty criteria.supplementary that the reconciler later reads as
         WINDOW_TOGGLES_CRITERIA_UNBOUND): Get-DvLegSpecShapeRefusal, the leg's and every batch preflight's live check, refuses a requested leg whose criteria do not
