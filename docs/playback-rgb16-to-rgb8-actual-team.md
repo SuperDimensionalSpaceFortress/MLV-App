@@ -43,14 +43,17 @@ unchanged; this is a placement change only, with no behaviour or performance cha
 
 `tools/repo_hygiene/test_playback_rgb16_include_scope.py` pins the placement. It is not a C++ parser. Rounds r3 to r6 lexed the
 whole file, and each gap in that model (raw strings, literals in directives, GNU splices) could hide a second include: the r5
-adversary showed four. r7 replaces it with two checks that both fail closed. No line number is pinned.
+adversary showed four. r7 replaces it with the two checks below; they have known limits. No line number is pinned.
 
 ### Guard model: prefix plus mention count
 
 1. **Prefix.** A small lexer reads the start of the file. It accepts only whitespace, `//` and `/* */` comments, one U+FEFF at
    offset 0, and directives. Exactly one include of the header must be inside this prefix (any path prefix, quote or angle form,
-   any letter case, comments allowed between the tokens). Nothing but directives and comments comes before it, so it cannot be
-   inside a namespace, `extern "C"`, function or class, or come after one. The prefix ends at the first of:
+   any letter case, comments allowed between the tokens). This proves only that, in `MainWindow.cpp`'s own text as this lexer
+   reads it, nothing but whitespace, comments, that U+FEFF and directives comes before the include. It does not prove what scope
+   the include is compiled in: nothing is preprocessed and no earlier included file is read. Known hole: a file that includes
+   itself through a conditional that opens a scope is not detected (A1, card INCLUDE-SCOPE-COMPILER-BACKED-1). The prefix ends
+   at the first of:
    - a code token, or anything else outside this grammar;
    - a backslash, optional blanks, then a line end; `??/`; or a CR that is not part of CRLF. Splices are not modelled;
    - an unterminated block comment;
@@ -62,9 +65,9 @@ adversary showed four. r7 replaces it with two checks that both fail closed. No 
    already accounts for one mention, so a second include that spells the name in any view is rejected without knowing whether the
    text around it is a raw string, a comment or code.
 
-This is stricter than the contract, on purpose. A quoted or bracketed mention in a comment or string, a spliced include in the
-prefix, and a string, character literal or digit separator in a directive before the include are all rejected even when they are
-harmless. A mention with no closing delimiter, like the comment further down `MainWindow.cpp`, passes.
+In the following respects this is stricter than the contract, on purpose. A quoted or bracketed mention in a comment or
+string, a spliced include in the prefix, and a string, character literal or digit separator in a directive before the include
+are all rejected even when they are harmless. A mention with no closing delimiter, like the comment further down `MainWindow.cpp`, passes.
 
 Known limits:
 

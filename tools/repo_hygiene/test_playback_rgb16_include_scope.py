@@ -5,13 +5,15 @@ functions and its own header says "include it at file scope, never inside an ano
 inside an anonymous namespace; it compiled only because earlier includes had already pulled in everything the header needs.
 
 This is not a C++ parser. r3 to r6 lexed the whole file, and every gap in that model (raw strings, literals in directives, GNU
-splices) could hide a second include. The guard now makes two independent checks, and both fail closed:
+splices) could hide a second include. The guard now makes two independent checks, each with known limits:
 
 1. PREFIX. A small lexer reads the start of the file and accepts only whitespace, comments, one U+FEFF at offset 0 and
    directives. Anything else ends the prefix: the first code token, a backslash-newline (also with blanks between the two),
    ``??/``, a lone CR, an unterminated comment, a quote or backslash in a directive other than ``#include``, or an ``#include``
-   that is not one header-name closed on its line. Exactly one include of the header must sit inside the prefix. Nothing but
-   directives and comments comes before it, so it cannot be inside a namespace, ``extern "C" { }``, function or class.
+   that is not one header-name closed on its line. Exactly one include of the header must sit inside the prefix. That proves only
+   that, in this file's own text as the lexer reads it, nothing but whitespace, comments, that U+FEFF and directives comes before
+   the include, not what scope it is compiled in: nothing is preprocessed and no earlier included file is read. Known hole: a file
+   that includes itself through a conditional that opens a scope is not detected (A1, card INCLUDE-SCOPE-COMPILER-BACKED-1).
 2. MENTIONS. The header's file name followed by a closing ``"`` or ``>`` must occur exactly once in the WHOLE file, in each of
    three views: the raw text, the text with standard splices deleted, and the text with GNU-style splices deleted and ``??/``
    read as a backslash. Comments and strings are not excluded: a delimited mention there is rejected too.
@@ -143,7 +145,7 @@ def scan_source(src: str) -> Scan:
 
 
 def violations(src: str) -> List[str]:
-    """Empty list = the contract holds. Each entry names one broken clause."""
+    """Empty list = both checks passed (known limits apply). Each entry names one broken clause."""
     scan = scan_source(src)
     out: List[str] = []
     if len(scan.prefix_includes) != 1:
