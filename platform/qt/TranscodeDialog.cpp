@@ -71,6 +71,11 @@ TranscodeDialog::~TranscodeDialog()
 void TranscodeDialog::reject()
 {
     m_runner.cancelAndWait();
+    const QStringList completed = m_runner.succeededOutputs();
+    if( !completed.isEmpty() )
+    {
+        m_importList = completed;
+    }
     QDialog::reject();
 }
 

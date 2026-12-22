@@ -57,6 +57,7 @@ public:
         m_succeededOutputs.clear();
         m_errors.clear();
         m_killTimer.stop();
+        ++m_batchGeneration;
         ++m_generation;
         m_cancelled = false;
         m_hasActiveProcess = false;
@@ -155,7 +156,12 @@ private:
                     } else if (!m_cancelled) {
                         m_errors.append(err);
                     }
+                    const quint64 batchGen = m_batchGeneration;
+                    QPointer<TranscodeJobRunner> self(this);
                     emit taskCompleted(idx, ok, task.outputPath, err);
+                    if (!self || m_batchGeneration != batchGen) {
+                        return;
+                    }
 
                     if (m_cancelled || m_nextIndex >= m_tasks.size()) {
                         m_slotBusy = false;
@@ -186,7 +192,12 @@ private:
                     if (!m_cancelled) {
                         m_errors.append(err);
                     }
+                    const quint64 batchGen = m_batchGeneration;
+                    QPointer<TranscodeJobRunner> self(this);
                     emit taskCompleted(idx, false, task.outputPath, err);
+                    if (!self || m_batchGeneration != batchGen) {
+                        return;
+                    }
 
                     if (m_cancelled || m_nextIndex >= m_tasks.size()) {
                         m_slotBusy = false;
@@ -199,9 +210,10 @@ private:
 
     void scheduleNext()
     {
+        const quint64 batchGen = m_batchGeneration;
         const quint64 gen = m_generation;
-        QTimer::singleShot(0, Qt::PreciseTimer, this, [this, gen]() {
-            if (gen != m_generation || !m_slotBusy) {
+        QTimer::singleShot(0, Qt::PreciseTimer, this, [this, batchGen, gen]() {
+            if (batchGen != m_batchGeneration || gen != m_generation || !m_slotBusy) {
                 return;
             }
             launchNext();
@@ -221,10 +233,11 @@ private:
         m_activeIndex = m_nextIndex++;
         const TranscodeTask &task = m_tasks.at(m_activeIndex);
         m_hasActiveProcess = true;
+        const quint64 batchGen = m_batchGeneration;
         const quint64 launchGen = m_generation;
         QPointer<TranscodeJobRunner> self(this);
         emit taskStarted(m_activeIndex, m_tasks.size(), task.outputPath);
-        if (!self) {
+        if (!self || m_batchGeneration != batchGen) {
             return;
         }
         if (m_cancelled || !m_slotBusy || m_generation != launchGen) {
@@ -240,6 +253,7 @@ private:
 
     QProcess *m_process = nullptr;
     QTimer m_killTimer;
+    quint64 m_batchGeneration = 0;
     quint64 m_generation = 0;
     quint64 m_killGeneration = 0;
     QList<TranscodeTask> m_tasks;

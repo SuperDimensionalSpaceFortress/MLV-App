@@ -350,8 +350,108 @@ TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadlin
     ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
     const qint64 elapsed = timer.elapsed();
     ASSERT_TRUE(cancelledOut);
-    // Repeated cancel at 600 ms must not push the 1500 ms kill deadline to 2100+ ms,
-    // and PreciseTimer avoids CoarseTimer rounding the kill earlier than 1500 ms.
+    // Repeated cancel at 600 ms must not push the 1500 ms kill deadline to 2100+ ms.
+    // Windows cmd.exe ignores graceful WM_CLOSE so force-kill timing exercises the 1500 ms floor;
+    // Unix /bin/sh may exit immediately on SIGTERM, so the floor applies only on Windows.
+#ifdef Q_OS_WIN
     ASSERT_TRUE(elapsed >= 1450);
+#endif
     ASSERT_TRUE(elapsed <= 2000);
+}
+
+TEST(TranscodeRunner, StaleCallbacksDoNotReleaseReplacementBatch)
+{
+    // 1. Direct taskStarted(A) -> cancelAndWait(2000) -> start([B1, B2])
+    {
+        TranscodeJobRunner runner;
+        bool swapped = false;
+        int finishedCount = 0;
+        QStringList succeededOut;
+        QStringList errorsOut;
+        bool cancelledOut = true;
+
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &out) {
+            if (!swapped && out == QStringLiteral("a.mlv")) {
+                swapped = true;
+                runner.cancelAndWait(2000);
+                ASSERT_TRUE(runner.start({
+                    {shellExe(), exitArgs(0), QStringLiteral("b1.mlv")},
+                    {shellExe(), exitArgs(0), QStringLiteral("b2.mlv")},
+                }));
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &e, bool c) {
+            ++finishedCount;
+            succeededOut = s;
+            errorsOut = e;
+            cancelledOut = c;
+        });
+
+        ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), QStringLiteral("a.mlv")}}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedCount > 0; }));
+        ASSERT_EQ(finishedCount, 1);
+        ASSERT_FALSE(cancelledOut);
+        ASSERT_TRUE(errorsOut.isEmpty());
+        ASSERT_EQ(succeededOut.size(), 2);
+        ASSERT_TRUE(succeededOut[0] == QStringLiteral("b1.mlv"));
+        ASSERT_TRUE(succeededOut[1] == QStringLiteral("b2.mlv"));
+    }
+
+    // 2. Direct taskCompleted(A exit 0) -> cancelAndWait(2000) -> start([B1])
+    {
+        TranscodeJobRunner runner;
+        bool swapped = false;
+        int finishedCount = 0;
+        QStringList succeededOut;
+        bool cancelledOut = true;
+
+        QObject::connect(&runner, &TranscodeJobRunner::taskCompleted, &runner, [&](int, bool, const QString &out, const QString &) {
+            if (!swapped && out == QStringLiteral("a_ok.mlv")) {
+                swapped = true;
+                runner.cancelAndWait(2000);
+                ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), QStringLiteral("b_single.mlv")}}));
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+            ++finishedCount;
+            succeededOut = s;
+            cancelledOut = c;
+        });
+
+        ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), QStringLiteral("a_ok.mlv")}}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedCount > 0; }));
+        ASSERT_EQ(finishedCount, 1);
+        ASSERT_FALSE(cancelledOut);
+        ASSERT_EQ(succeededOut.size(), 1);
+        ASSERT_TRUE(succeededOut[0] == QStringLiteral("b_single.mlv"));
+    }
+
+    // 3. Direct taskCompleted(A FailedToStart) -> cancelAndWait(2000) -> start([B1])
+    {
+        TranscodeJobRunner runner;
+        bool swapped = false;
+        int finishedCount = 0;
+        QStringList succeededOut;
+        bool cancelledOut = true;
+
+        QObject::connect(&runner, &TranscodeJobRunner::taskCompleted, &runner, [&](int, bool, const QString &out, const QString &) {
+            if (!swapped && out == QStringLiteral("a_fail.mlv")) {
+                swapped = true;
+                runner.cancelAndWait(2000);
+                ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), QStringLiteral("b_after_fail.mlv")}}));
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+            ++finishedCount;
+            succeededOut = s;
+            cancelledOut = c;
+        });
+
+        ASSERT_TRUE(runner.start({{QStringLiteral("mlvapp_nonexistent_raw2mlv_binary_12345"), {}, QStringLiteral("a_fail.mlv")}}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedCount > 0; }));
+        ASSERT_EQ(finishedCount, 1);
+        ASSERT_FALSE(cancelledOut);
+        ASSERT_EQ(succeededOut.size(), 1);
+        ASSERT_TRUE(succeededOut[0] == QStringLiteral("b_after_fail.mlv"));
+    }
 }
