@@ -1,5 +1,5 @@
-import hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading, time
-from datetime import datetime
+import hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading, time, warnings
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -43,19 +43,15 @@ def run_lane(cmd, env, timeout=None, **kwargs):
 
 # LANE-MODEL-CURRENCY-SOL-6-2-1 r11 (r10 verdict, sol): fixture cleanup must end only the process the fixture started. A bare
 # `taskkill /F /PID <number read from a file>` kills whatever Windows has since given that number to, when the fixture child exited and
-# the pid was reused before the finally block ran. A fixture process writes its (or its child's) pid file AFTER it was created, so the
-# process the file names was created at or before the file's last write; a process created after that is a reuse and is left alone.
-# A process that cannot be read (gone, or no access) is never killed blind.
-# r16 (sol r15 verdict, INV-6): the old 100 ms of slack accepted a replacement process created 50 ms after the file was written, so a rapid
-# pid reuse inside it was ended. The slack exists only for the clock: a process creation time is read from the precise system clock while a
-# file's last-write time comes from the COARSE one, which lags it by up to one tick (15.625 ms). One tick covers that lag and nothing more
-# (r17, adversary A7: two ticks still took a replacement created 25 ms after the write for the fixture's own process).
+# the pid was reused before the finally block ran. A process that cannot be read (gone, or no access) is never killed blind.
+# r19 (sol r18): the process is identified by its recorded creation time, compared exactly (stop_exact), never by a file's write time.
+# The write-time predicate below ends no process any more. It stays only for its own r17 row, whose removal the assertion-count hook (NA-6) refused in
+# r19; the hub decides about that row, and the two go together.
 _PID_REUSE_SLACK_NS = 15_625_000
 
 
 def _pid_file_names_process(created_ns, written_ns):
-    """True when a process created at `created_ns` can be the one whose pid file was last written at `written_ns` (both Unix ns): it
-    existed at or before the write, within the clock's two-tick lag. Pure, so the boundary is tested directly."""
+    """True when `created_ns` is at or before `written_ns`, within one clock tick (both Unix ns). Not used by any fixture cleanup."""
     return created_ns <= written_ns + _PID_REUSE_SLACK_NS
 
 
@@ -119,16 +115,16 @@ def _created_ns_from_utc_text(text):
 
 
 def _kill_fixture_pid(pid_file, tree=False):
-    """End the process a fixture's pid file names, only if it is that fixture's own process. True when a kill was sent."""
-    pid_file = Path(pid_file)
-    if not pid_file.exists():
-        return False
+    """stop_exact on the {pid, createdUtc} record a fixture process wrote when it started. True when a kill was sent."""
     try:
-        pid = int(pid_file.read_text(encoding="utf-8-sig").strip())
+        text = Path(pid_file).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return False   # that fixture process never started
+    try:
+        item = json.loads(text)
     except ValueError:
-        return False
-    written = pid_file.stat().st_mtime_ns
-    return _end_pinned_process(pid, lambda created: _pid_file_names_process(created, written), tree=tree)
+        item = None
+    return stop_exact(item if isinstance(item, dict) else {"pid": text.strip(), "createdUtc": None}, tree=tree)
 
 
 # PR #105 round 4: Invoke-Lane.ps1 classifies containment.ownerAbsentReason into a
@@ -219,12 +215,15 @@ def wait_absent(item, seconds=10):
     raise AssertionError(f"still alive: {item}")
 
 
-def stop_exact(item):
+def stop_exact(item, tree=False):
     # r12 (F8-siblings): the identity read and the kill share one pinned handle (_end_pinned_process); an unreadable createdUtc kills nothing.
+    if item.get("pid") is None:
+        return False
     expected = _created_ns_from_utc_text(item.get("createdUtc"))
-    if expected is None or item.get("pid") is None:
-        return
-    _end_pinned_process(item["pid"], lambda created: created == expected)
+    if expected is None:
+        warnings.warn(f"fixture process {item['pid']!r} NOT TERMINATED: no recorded creation time ({item.get('createdUtc')!r})")
+        return False
+    return _end_pinned_process(item["pid"], lambda created: created == expected, tree=tree)
 
 
 @pytest.fixture
@@ -245,7 +244,7 @@ if($args.Count -ge 2 -and $args[0] -eq 'mcp' -and $args[1] -eq 'list'){
   # descendant that inherited the redirected stdout/stderr alive for that long AFTER this process exits.
   if($env:MLV_FIXTURE_MCP_LIST_HOLD_PIPE_SECONDS){
     $hp=[System.Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath); $hp.UseShellExecute=$false
-    foreach($x in @('-NoProfile','-NonInteractive','-Command',"Set-Content -LiteralPath '$env:MLV_FIXTURE_MCP_HOLD_PID' -Value `$PID; Start-Sleep -Seconds $env:MLV_FIXTURE_MCP_LIST_HOLD_PIPE_SECONDS")){[void]$hp.ArgumentList.Add($x)}
+    foreach($x in @('-NoProfile','-NonInteractive','-Command',"@{pid=`$PID;createdUtc=(Get-Process -Id `$PID).StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json|Set-Content -LiteralPath '$env:MLV_FIXTURE_MCP_HOLD_PID.tmp'; Move-Item -LiteralPath '$env:MLV_FIXTURE_MCP_HOLD_PID.tmp' -Destination '$env:MLV_FIXTURE_MCP_HOLD_PID'; Start-Sleep -Seconds $env:MLV_FIXTURE_MCP_LIST_HOLD_PIPE_SECONDS")){[void]$hp.ArgumentList.Add($x)}
     [void][System.Diagnostics.Process]::Start($hp)
     $end=(Get-Date).AddSeconds(30); while(-not (Test-Path -LiteralPath $env:MLV_FIXTURE_MCP_HOLD_PID) -and (Get-Date) -lt $end){Start-Sleep -Milliseconds 100}
   }
@@ -344,7 +343,7 @@ if($env:MLV_FIXTURE_MODE -ne 'normal'){Start-Sleep -Seconds 60}
 # descendant that inherited this child's redirected stdout/stderr alive for that long AFTER this process exits.
 if($env:MLV_FIXTURE_HOLD_PIPE_SECONDS){
   $hp=[System.Diagnostics.ProcessStartInfo]::new([Environment]::ProcessPath); $hp.UseShellExecute=$false
-  foreach($x in @('-NoProfile','-NonInteractive','-Command',"Set-Content -LiteralPath '$env:MLV_FIXTURE_HOLD_PID' -Value `$PID; Start-Sleep -Seconds $env:MLV_FIXTURE_HOLD_PIPE_SECONDS")){[void]$hp.ArgumentList.Add($x)}
+  foreach($x in @('-NoProfile','-NonInteractive','-Command',"@{pid=`$PID;createdUtc=(Get-Process -Id `$PID).StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json|Set-Content -LiteralPath '$env:MLV_FIXTURE_HOLD_PID.tmp'; Move-Item -LiteralPath '$env:MLV_FIXTURE_HOLD_PID.tmp' -Destination '$env:MLV_FIXTURE_HOLD_PID'; Start-Sleep -Seconds $env:MLV_FIXTURE_HOLD_PIPE_SECONDS")){[void]$hp.ArgumentList.Add($x)}
   [void][System.Diagnostics.Process]::Start($hp)
   $end=(Get-Date).AddSeconds(30); while(-not (Test-Path -LiteralPath $env:MLV_FIXTURE_HOLD_PID) -and (Get-Date) -lt $end){Start-Sleep -Milliseconds 100}
 }
@@ -2604,14 +2603,14 @@ def _chain(*mutations):
 def _reader_env(fixture_tree, env):
     # A descendant handed the snapshot path: it tries to open the snapshot exclusively, standing for any change to it, until it can; only an open hold prevents that.
     root=fixture_tree["root"]; script=root/"reader.ps1"
-    script.write_text("param($Snap)\n$t=$env:MLV_FIXTURE_READER_PID+'.tmp'; Set-Content -LiteralPath $t -Value $PID; Move-Item -LiteralPath $t -Destination $env:MLV_FIXTURE_READER_PID\n"
+    script.write_text("param($Snap)\n$t=$env:MLV_FIXTURE_READER_PID+'.tmp'; @{pid=$PID;createdUtc=(Get-Process -Id $PID).StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json|Set-Content -LiteralPath $t; Move-Item -LiteralPath $t -Destination $env:MLV_FIXTURE_READER_PID\n"
                       "$end=(Get-Date).AddSeconds(90); while((Get-Date) -lt $end){ try { $h=[IO.File]::Open($Snap,'Open','Read','None'); $h.Dispose(); Set-Content -LiteralPath $env:MLV_FIXTURE_READER_WROTE -Value 'wrote'; break } catch { Start-Sleep -Milliseconds 100 } }\nStart-Sleep -Seconds 90\n",encoding="ascii")
     env=dict(env); env["MLV_FIXTURE_READER_SCRIPT"]=str(script); env["MLV_FIXTURE_READER_PID"]=str(root/"reader.pid"); env["MLV_FIXTURE_READER_WROTE"]=str(root/"reader.wrote")
     return env
 
 
 def _reader_pid(root):
-    return int((root/"reader.pid").read_text(encoding="utf-8-sig").strip())
+    return json.loads((root/"reader.pid").read_text(encoding="utf-8-sig"))["pid"]
 
 
 def _pid_alive(pid):
@@ -2963,7 +2962,7 @@ def test_r14_b3_b_an_exited_child_with_a_live_descendant_is_explicit_uncertainty
     cmd,env,receipt=prepare(fixture_tree,"normal",lane="sol",mutation=_throw_after_the_child_exits)
     env=dict(env); env["MLV_FIXTURE_HOLD_PIPE_SECONDS"]="60"; env["MLV_FIXTURE_HOLD_PID"]=str(hold)
     r=_run_lane_to_files(cmd,env,root)
-    pid=int(hold.read_text(encoding="utf-8-sig").strip())
+    pid=json.loads(hold.read_text(encoding="utf-8-sig"))["pid"]
     try:
         assert _pid_alive(pid), "this test needs a descendant alive after the lane ended"
         q=json.loads(receipt.read_text(encoding="utf-8"))
@@ -5281,7 +5280,7 @@ if($a[0] -eq 'sandbox'){
       # a grandchild that inherits the stdout/stderr pipes and outlives this process, so the
       # promoter's Kill(true) of the shim's tree cannot reach it
       $psi=[System.Diagnostics.ProcessStartInfo]::new('pwsh.exe'); $psi.UseShellExecute=$false
-      foreach($x in @('-NoProfile','-NonInteractive','-Command',"Set-Content -LiteralPath '$env:MLV_FAKE_CODEX_ORPHAN_PID' -Value `$PID; Start-Sleep -Seconds 120")){[void]$psi.ArgumentList.Add($x)}
+      foreach($x in @('-NoProfile','-NonInteractive','-Command',"@{pid=`$PID;createdUtc=(Get-Process -Id `$PID).StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json|Set-Content -LiteralPath '$env:MLV_FAKE_CODEX_ORPHAN_PID.tmp'; Move-Item -LiteralPath '$env:MLV_FAKE_CODEX_ORPHAN_PID.tmp' -Destination '$env:MLV_FAKE_CODEX_ORPHAN_PID'; Start-Sleep -Seconds 120")){[void]$psi.ArgumentList.Add($x)}
       [void][System.Diagnostics.Process]::Start($psi)
       $end=(Get-Date).AddSeconds(30); while(-not (Test-Path -LiteralPath $env:MLV_FAKE_CODEX_ORPHAN_PID) -and (Get-Date) -lt $end){Start-Sleep -Milliseconds 100}
       exit 77
@@ -5297,7 +5296,7 @@ if($a[0] -eq 'mcp'){
   # so the cap is crossed after the exit, which is the moment the old wait ignored it.
   if($env:MLV_FAKE_CODEX_MCP_FLOOD -eq 'exit-holding-pipes'){
     $psi=[System.Diagnostics.ProcessStartInfo]::new('pwsh.exe'); $psi.UseShellExecute=$false
-    foreach($x in @('-NoProfile','-NonInteractive','-Command',"Set-Content -LiteralPath '$env:MLV_FAKE_CODEX_ORPHAN_PID' -Value `$PID; Start-Sleep -Seconds 1; [Console]::Out.Write(('x' * 1048577)); [Console]::Out.Flush(); Start-Sleep -Seconds 120")){[void]$psi.ArgumentList.Add($x)}
+    foreach($x in @('-NoProfile','-NonInteractive','-Command',"@{pid=`$PID;createdUtc=(Get-Process -Id `$PID).StartTime.ToUniversalTime().ToString('o')}|ConvertTo-Json|Set-Content -LiteralPath '$env:MLV_FAKE_CODEX_ORPHAN_PID.tmp'; Move-Item -LiteralPath '$env:MLV_FAKE_CODEX_ORPHAN_PID.tmp' -Destination '$env:MLV_FAKE_CODEX_ORPHAN_PID'; Start-Sleep -Seconds 1;[Console]::Out.Write(('x' * 1048577)); [Console]::Out.Flush(); Start-Sleep -Seconds 120")){[void]$psi.ArgumentList.Add($x)}
     [void][System.Diagnostics.Process]::Start($psi)
     exit 0
   }
@@ -6295,16 +6294,20 @@ def test_r10_a4_a_descendant_the_resolver_starts_at_once_is_inside_the_job_howev
     cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
     pid_file = fixture_tree["root"] / "early-descendant.pid"
     (fixture_tree["root"] / "resolve-codex-tier.py").write_text(
-        "import subprocess, sys, time\n"
+        "import ctypes, datetime, json, subprocess, sys, time\n"
         "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], stdin=subprocess.DEVNULL,\n"
         "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)\n"
-        "open(%r, 'w').write(str(g.pid))\n"
+        "t = (ctypes.c_uint64 * 4)()\n"
+        "ctypes.windll.kernel32.GetProcessTimes(ctypes.c_void_p(int(g._handle)), *[ctypes.byref(t, 8 * i) for i in range(4)])\n"
+        "us, tick = divmod(t[0], 10)\n"
+        "made = datetime.datetime(1601, 1, 1) + datetime.timedelta(microseconds=us)\n"
+        "json.dump({'pid': g.pid, 'createdUtc': made.isoformat(timespec='microseconds') + str(tick) + 'Z'}, open(%r, 'w'))\n"
         "time.sleep(60)\n" % str(pid_file), encoding="utf-8")
     try:
         r = run_lane(cmd, env, timeout=140)
         q = json.loads(receipt.read_text(encoding="utf-8"))
         assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or "") and "timed out" in q["failure"], (q.get("failure"), r.stdout[-1500:])
-        pid = pid_file.read_text(encoding="ascii").strip()
+        pid = str(json.loads(pid_file.read_text(encoding="ascii"))["pid"])
         listed = subprocess.run(["tasklist", "/FI", "PID eq " + pid, "/NH"], capture_output=True, text=True).stdout
         assert (" " + pid + " ") not in listed, "a descendant the resolver started before its job assignment outlived the job kill: " + listed
     finally:
@@ -7804,24 +7807,23 @@ def test_r11_f3_a_child_still_suspended_at_its_deadline_is_terminated_and_never_
 
 def test_r11_f8_fixture_cleanup_kills_only_its_own_process_never_a_reused_pid(tmp_path):
     # r10 verdict INV-8, its input: the pid file names a process that exited and whose number Windows then gave to an unrelated process. The
-    # old cleanup sent taskkill /F to that number unconditionally. A pid file is written after the process it names was created, so a
-    # process created AFTER the file's last write is a reuse and is left alone; a process created before it is the fixture's own.
+    # old cleanup sent taskkill /F to that number unconditionally. r19: the record carries the creation time of the process it names.
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        reused = tmp_path / "reused.pid"; reused.write_text(str(child.pid), encoding="ascii")
-        long_ago = time.time() - 3600
-        os.utime(reused, (long_ago, long_ago))   # the file was "written" an hour BEFORE this process was created: the number was reused
+        reused = tmp_path / "reused.pid"   # it names a process created long before this one: the number was reused
+        reused.write_text(json.dumps({"pid": child.pid, "createdUtc": "2026-01-01T00:00:00.0000000Z"}), encoding="ascii")
         assert _kill_fixture_pid(reused) is False
         time.sleep(0.5)
         assert child.poll() is None, "an unrelated process (a reused pid) was killed"
-        own = tmp_path / "own.pid"; own.write_text(str(child.pid), encoding="ascii")   # written after the process exists: its own
+        own = tmp_path / "own.pid"; own.write_text(json.dumps({"pid": child.pid, "createdUtc": identity(child.pid)}), encoding="ascii")
         assert _kill_fixture_pid(own) is True
         assert child.wait(timeout=20) is not None
         # a pid that no longer exists, a missing file and an unreadable value are never killed blind
         assert _kill_fixture_pid(own) is False
         assert _kill_fixture_pid(tmp_path / "absent.pid") is False
         junk = tmp_path / "junk.pid"; junk.write_text("not a pid", encoding="ascii")
-        assert _kill_fixture_pid(junk) is False
+        with pytest.warns(UserWarning, match="NOT TERMINATED: no recorded creation time"):
+            assert _kill_fixture_pid(junk) is False
     finally:
         if child.poll() is None:
             child.kill()
@@ -7865,8 +7867,10 @@ def test_r12_f8_siblings_every_fixture_kill_reads_identity_and_kills_on_one_pinn
         assert created and created.endswith("Z"), created
         last = int(created[-2])
         one_tick_off = created[:-2] + str((last + 1) % 10) + "Z"
-        for wrong in (one_tick_off, None, "", "not a time", created.replace("Z", "+05:00")):
-            stop_exact({"pid": child.pid, "createdUtc": wrong})
+        assert stop_exact({"pid": child.pid, "createdUtc": one_tick_off}) is False
+        for unrecorded in (None, "", "not a time", created.replace("Z", "+05:00")):
+            with pytest.warns(UserWarning, match="NOT TERMINATED: no recorded creation time"):
+                assert stop_exact({"pid": child.pid, "createdUtc": unrecorded}) is False
         time.sleep(0.5)
         assert child.poll() is None, "a process whose creation time does not match (or cannot be read) was killed"
         # the accept test runs on the creation time read through the pinned handle; a refusal ends nothing
@@ -8968,24 +8972,78 @@ def test_r18_p17_a3_a_stream_read_that_faults_is_never_a_successful_prefix(tmp_p
         assert row["ok"] is (row["fault"] == "none") and row["text"] == ("[]" * row["good"] if row["ok"] else None), row
 
 
-_R18_PROBE_HARNESS = r"""
-param([string]$Launcher)
+_R19_PROBE_HARNESS = r"""
+param([string]$Launcher, [string]$Cases, [string]$Out)
 $ErrorActionPreference = 'Stop'; Set-StrictMode -Version Latest
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$null)
-$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-CodexCliVersion' }, $true)
-. ([scriptblock]::Create($fn.Extent.Text))
-$script:CodexShimDeadline = $null; $script:looked = 0
+foreach ($wanted in @('Get-CodexCliVersion', 'Get-VersionProbeBudgetMs', 'Get-CodexShimDeadline')) {
+    $wantedName = $wanted
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $wantedName }, $true)
+    . ([scriptblock]::Create($fn.Extent.Text))
+}
+# The fake lane clock, in stopwatch ticks. The lookup is counted and answers "no such file", so a probe that is allowed to start ends right there.
+$freq = [double][System.Diagnostics.Stopwatch]::Frequency
+$script:now = [int64]0; $script:looked = 0
+function Get-LaneTimestamp { return $script:now }
 function Test-Path { $script:looked++; return $false }
-foreach ($ms in @(0, 1)) { $script:looked = 0; $v = Get-CodexCliVersion -CodexExe 'C:\stalled\codex.cmd' -TimeoutMs $ms; "ms=$ms looked=$($script:looked) version=[$v]" }
+$rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) {
+    $script:CodexShimDeadline = [int64]([double]$case.laneMs * $freq / 1000.0); $script:looked = 0
+    $script:now = [int64]([double]$case.sampleMs * $freq / 1000.0)
+    $budget = if ($case.sampled) { Get-VersionProbeBudgetMs -CapMs 15000 } else { 15000 }
+    $script:now += [int64]([double]$case.gapMs * $freq / 1000.0)
+    [void](Get-CodexCliVersion -CodexExe 'C:\stalled\codex.cmd' -TimeoutMs $budget)
+    $script:looked
+})
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
 """
 
 
-def test_r18_p17_a5_a_version_probe_with_no_budget_left_touches_no_file(tmp_path):
-    # Adversary pass 17 A5, its input: the pinned probe spent the lane's budget, then the global fallback was asked for with 0 ms and still ran its file
-    # lookup (5 s on a stalled mapped location). 0 ms does nothing; 1 ms still looks (the control).
-    harness = tmp_path / "probe.ps1"; harness.write_text(_R18_PROBE_HARNESS, encoding="ascii")
-    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE)], capture_output=True, text=True, timeout=60)
-    assert r.returncode == 0 and r.stdout.split("\n")[:2] == ["ms=0 looked=0 version=[]", "ms=1 looked=1 version=[]"], (r.stdout, r.stderr)
+def test_r19_b2_a_version_probe_whose_budget_expired_before_it_was_entered_starts_no_file_lookup(tmp_path):
+    # Sol r18 blocker 2, its input: a 1000 ms lane samples 1 ms left at 999 ms, is descheduled, and enters the version helper at 1001 ms: the lookup was
+    # started on the stale sample and can stall past the deadline. The real budget sample, deadline and helper run on a fake clock.
+    # TIMING_SWEEP: inputs = lane budget {1000, 2000} ms x sample instant -30..+5 ms around it x deschedule 0..40 ms, 1 ms steps, for a sampled budget and for
+    # a caller that passes the default cap. Property: the lookup starts exactly when the lane's budget is unspent at the helper's entry. A 0 ms budget
+    # (adversary pass 17 A5, whose row this replaces) is the sample instants at or past the deadline.
+    cases = [{"laneMs": lane, "sampleMs": lane + at, "gapMs": gap, "sampled": sampled}
+             for lane in (1000, 2000) for at in range(-30, 6) for gap in range(0, 41) for sampled in (True, False)]
+    harness = tmp_path / "probe.ps1"; harness.write_text(_R19_PROBE_HARNESS, encoding="ascii")
+    cases_file = tmp_path / "probe-cases.json"; cases_file.write_text(json.dumps(cases), encoding="utf-8"); out = tmp_path / "probe-rows.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE), "-Cases", str(cases_file), "-Out", str(out)],
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    rows = json.loads(out.read_text(encoding="utf-8")); assert len(rows) == len(cases) == 5904
+    assert {"laneMs": 1000, "sampleMs": 999, "gapMs": 2, "sampled": True} in cases and set(rows) == {0, 1}
+    bad = [(c, looked) for c, looked in zip(cases, rows) if looked != (1 if c["sampleMs"] + c["gapMs"] < c["laneMs"] else 0)]
+    assert not bad, (len(bad), bad[:5])
+
+
+# r19 (sol r18 blocker 1): a TextReader whose reads throw stands in for one stream of one named step, on whichever read route that step takes.
+_R19_FAULT_READER = r"""
+Add-Type -TypeDefinition @'
+using System.IO;
+public sealed class MlvFaultingReader : TextReader { public override int Read(char[] b, int i, int n) { throw new IOException("injected-read-fault"); } }
+'@
+"""
+
+
+@pytest.mark.parametrize("step_name,stream", [("mcp-list", "stderr"), ("mcp-list", "stdout"), ("sandbox-probe-elevated", "stderr"),
+                                              ("write-probe", "stdout"), ("write-probe-control", "stderr"), ("exec-probe:fake-model", "stdout")])
+def test_r19_b1_a_stream_read_that_faults_refuses_the_promotion_and_names_the_stream(tmp_path, step_name, stream):
+    # Sol r18 blocker 1, its input: `codex mcp list` answers [] on stdout, its stderr read throws IOException, the CLI exits 0. The fault counted as a
+    # completed read, the step was OK with an empty stderr and the promotion went on. The other rows are the same conversion on the uncapped route.
+    text = PROMOTER.read_text(encoding="utf-8"); anchor = "$CLEANUP_BUDGET_SEC = 10\n"
+    source = {"stdout": "$p.StandardOutput", "stderr": "$p.StandardError"}[stream]
+    old = [f"[MlvCappedStream]::new({source}, ", f"{source}.ReadToEndAsync()"]
+    assert text.count(anchor) == 1 and all(text.count(o) == 1 for o in old), "the promoter's stream reads moved; update this seam"
+    faulty = f"$(if ($Step -ceq '{step_name}') {{ [MlvFaultingReader]::new() }} else {{ {source} }})"
+    for o in old:
+        text = text.replace(o, o.replace(source, faulty))
+    copy_dir = tmp_path / "promoter-copy"; copy_dir.mkdir()
+    (copy_dir / PROMOTER.name).write_text(text.replace(anchor, anchor + _R19_FAULT_READER), encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy_dir / PROMOTER.name)
+    assert code == 17 and f"REFUSED exit 17 -- {step_name}: stream-read-faulted: {stream} (" in log and "injected-read-fault" in log, log
+    assert step[step_name]["outcome"].startswith(f"FAILED: stream-read-faulted: {stream} (") and ev["exitCode"] == 17, step[step_name]
+    assert not pin.exists() and (step_name.startswith("exec-probe") or not [n for n in step if n.startswith("exec-probe")]), "no pin, and no exec probe after the fault"
 
 
 @pytest.mark.parametrize("argument", ["-EvidenceDir", "-PinRoot", "-PinFile"])
@@ -9041,18 +9099,30 @@ def _r17_created_ns(pid):
     return seen[0]
 
 
-def test_r17_b7_a_live_process_created_after_its_pid_file_is_left_alone_and_one_created_before_it_is_ended(tmp_path):
+@pytest.mark.filterwarnings("ignore:fixture process")
+def test_r19_b3_only_the_recorded_creation_time_names_the_fixtures_process_never_the_files_write_time(tmp_path):
+    # Sol r18 blocker 3, its input: the process alive under the number was created 1 ms AFTER the pid file's last write, so it is a replacement. The one
+    # clock tick (15.625 ms) of tolerance took it for the fixture's own and ended it. Replaces the live r17 B7 row, which pinned that tolerance. Swept:
+    # the write time from an hour before the creation to an hour after it, for a file with no creation time and for one that names another process.
     child = _r17_sleeper()
     try:
         created = _r17_created_ns(child.pid)
-        pid_file = tmp_path / "child.pid"; pid_file.write_text(str(child.pid), encoding="ascii")
-        # the file was written 50 ms BEFORE this process existed: the number now names a replacement
-        os.utime(pid_file, ns=(created - 50_000_000, created - 50_000_000))
-        assert _kill_fixture_pid(pid_file) is False
+        def text(ns):
+            return datetime.fromtimestamp(ns // 1_000_000_000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{ns % 1_000_000_000 // 100:07d}Z"
+        assert _created_ns_from_utc_text(text(created)) == created
+        pid_file = tmp_path / "child.pid"
+        def cleanup(record, written):
+            pid_file.write_text(record if isinstance(record, str) else json.dumps(record), encoding="ascii"); os.utime(pid_file, ns=(written, written))
+            return _kill_fixture_pid(pid_file)
+        ms = 1_000_000
+        for offset in (-1 * ms, -3_600_000 * ms, -50 * ms, -16 * ms, -15 * ms, 0, 1 * ms, 50 * ms, 3_600_000 * ms):
+            assert cleanup(str(child.pid), created + offset) is False, ("a number with no creation time beside it", offset)
+            for off_by in (-1 * ms, -100, 100, 1 * ms):
+                assert cleanup({"pid": child.pid, "createdUtc": text(created + off_by)}, created + offset) is False, (offset, off_by)
         assert child.poll() is None, "a replacement process must survive the cleanup"
-        # the file was written 50 ms AFTER the process was created: it is the fixture's own
-        os.utime(pid_file, ns=(created + 50_000_000, created + 50_000_000))
-        assert _kill_fixture_pid(pid_file) is True
+        with pytest.warns(UserWarning, match="NOT TERMINATED: no recorded creation time"):
+            cleanup(str(child.pid), created)
+        assert cleanup({"pid": child.pid, "createdUtc": text(created)}, created - 3_600_000 * ms) is True, "the recorded process is ended, whenever the file was written"
         child.wait(timeout=30)
     finally:
         if child.poll() is None:

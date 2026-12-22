@@ -781,18 +781,21 @@ function Get-CodexCliVersion {
         [Parameter(Mandatory = $true)][string]$CodexExe,
         [int]$TimeoutMs = 15000
     )
-    if ($TimeoutMs -le 0) { return $null }   # r18 (adversary pass 17 A5): no budget left, so not even the file lookup below is started
     $outerShimDeadline = $script:CodexShimDeadline
     try {
+        # LANE-MODEL-CURRENCY-SOL-6-2-1 r10 (r9 pass 4 A1 siblings :733/:739): ONE absolute deadline, a point on the lane's stopwatch
+        # that is the earlier of this probe's own $TimeoutMs and the lane's deadline (Get-CodexShimDeadline keeps the
+        # earlier), so a version probe asked for late in a lane never starts, or answers, past the lane deadline.
+        # r19 (sol r18): taken here, and the clock read against it immediately before the first file lookup, for every caller. The caller's $TimeoutMs
+        # is a sample that goes stale when the launcher is descheduled before this line. Accepted residual: a stall INSIDE the synchronous Test-Path
+        # below (or the ones in Resolve-CodexExe) cannot be bounded without a child process; the next clock read refuses what follows it.
+        $vDeadline = Get-CodexShimDeadline -Ms $TimeoutMs
+        if ((Get-LaneTimestamp) -ge $vDeadline) { return $null }
         if (-not (Test-Path -LiteralPath $CodexExe -PathType Leaf)) { return $null }
         $vPsi = [System.Diagnostics.ProcessStartInfo]::new()
         # r12 (ADVISORY A3 on c4f381a7): the probe runs the RESOLVED launch, so an unsupported shim is never run (it answers $null here and
         # the lane refuses it, typed, at its own resolution); the shim is re-hashed immediately before this Process.Start.
         # r12 fix iteration 1 (adversary A2 on 2d55c467): the shim reads count against the same $TimeoutMs as the process wait.
-        # LANE-MODEL-CURRENCY-SOL-6-2-1 r10 (r9 pass 4 A1 siblings :733/:739): ONE absolute deadline, a point on the lane's stopwatch
-        # that is the earlier of this probe's own $TimeoutMs and the lane's deadline (Get-CodexShimDeadline keeps the
-        # earlier), so a version probe asked for late in a lane never starts, or answers, past the lane deadline.
-        $vDeadline = Get-CodexShimDeadline -Ms $TimeoutMs
         $script:CodexShimDeadline = $vDeadline
         $vLaunch = Resolve-CodexShimLaunch -Exe $CodexExe
         $vPsi.UseShellExecute = $false

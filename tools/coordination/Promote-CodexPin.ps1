@@ -54,7 +54,8 @@ Exit codes:
   15  a probe reported an auth/login failure -- stopped; this script never runs auth commands
   16  pin or evidence write failed (promotion.json is written before the pin is published, so a
       failed evidence write leaves no pin)
-  17  `codex mcp list --json` unreadable, so MCP could not be disabled for the exec probe
+  17  `codex mcp list --json` unreadable, so MCP could not be disabled for the exec probe; or, in any
+      step, reading a child's stdout or stderr faulted (stream-read-faulted, naming the stream)
   18  model resolution failed for the exec probe: some tier in -Tiers did not resolve (stale or
       missing models cache, no listed model) (pass -Model to skip it)
   19  write probe UNPROVEN: refused, but not provably by the sandbox (see step 4)
@@ -318,6 +319,19 @@ function Invoke-Bounded {
         err = if ($e.IsCompletedSuccessfully) { $e.Result } else { '' }
         seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1); argv = @($ArgList)
         killError = $killError; cleanupFailure = $failure
+    }
+    # r19 (sol r18): a stdout or stderr read that FAULTED has ended, but it is not a completed read, so what the child said is unknown. The three WaitAll
+    # catches above only mean "ended". Both read routes and every caller are refused here, as the launcher refuses a faulted inventory read; a cap or a
+    # deadline that came first keeps its own refusal, and so does an unfinished drain (exit 20 below).
+    if (-not $failure -and -not $timedOut -and -not $capExceeded) {
+        $faults = @(foreach ($read in @(@('stdout', $o), @('stderr', $e))) {
+            if (-not $read[1].IsCompletedSuccessfully) { '{0} ({1})' -f $read[0], $(if ($read[1].Exception) { $read[1].Exception.GetBaseException().Message } else { 'canceled' }) }
+        })
+        if ($faults.Count -gt 0) {
+            $why = "stream-read-faulted: $($faults -join ', ')"
+            Add-Step $Step "FAILED: $why" $run
+            Stop-Promotion 17 "${Step}: ${why}; the output of this child is not usable"
+        }
     }
     if ($failure) {
         $after = if ($timedOut) { "a ${TimeoutSec}s timeout" } else { 'exit' }
