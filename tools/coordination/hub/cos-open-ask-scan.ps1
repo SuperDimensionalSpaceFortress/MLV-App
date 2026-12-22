@@ -20,7 +20,7 @@
 #         A header block of `key: value` lines (schema, project, repo, pr, head, reviewed_utc, event, verdict), then markdown.
 # ASK   : verdict is not merge-when-ci-green, OR any text carries an ACK request: `ACK required` (bold or not), `ACK: <plan` /
 #         `starting with ACK:`, or any line holding both ACK and DISTINGUISH (case-insensitive, whole words).
-#         COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a `## Grok CoS ask` / `### Grok CoS ask` heading is an ask too (explicit; not inside a fenced code block, a quote or indented code).
+#         COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a top-level `## Grok CoS ask` / `### Grok CoS ask` heading is an ask too (explicit; never inside a code block, quote, list item or HTML block).
 #         Known false-positive direction (deliberate): a line such as "no ACK required" counts as an ask; a spurious ACK is cheap, a missed ask is not.
 #         MERGE-GATE-TIP-LEGS-1 r2: on a CLOSED / MERGED PR the verdict alone is NOT an ask and the loose 'ACK and DISTINGUISH on one line' rule does not apply; only an explicit ACK
 #         request counts (HasAskText -ExplicitOnly), else the row is `NOASK pr=<N> verdict=<v> state=<CLOSED|MERGED>`. A header with no reviewed_utc takes the file's bus commit time
@@ -163,37 +163,52 @@ function ParseFeedback([string]$Text, $FallbackWhen = $null) {
 # The ask test. Default = the three patterns below (deliberately wide: a spurious ACK is cheap, a missed ask is not).
 # -ExplicitOnly = the first two only (an explicit ACK request); used for CLOSED / MERGED PRs, where a line that merely mentions ACK and DISTINGUISH together is prose about the duty, not an ask.
 # merge-gate-tip-legs.ps1 carries a copy of this function (Test-MergeGateAskText); Test-MergeGateTipLegs.ps1 row W9 fails if the two drift apart.
-function HasAskText([string]$Text, [switch]$ExplicitOnly, [string]$OpenFence = '') {
-    $fence = $OpenFence   # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: the fenced code block (if any) the text starts inside; only the Grok header rule reads it
+function HasAskText([string]$Text, [switch]$ExplicitOnly) {
     foreach ($line in ($Text -split "\r?\n")) {
         if ($line -match '(?i)\bACK\s+(required|requested|request)\b') { return $true }
         if ($line -match '(?i)\bACK\s*:\s*(<\s*[A-Za-z]|plan)' -or $line -match '(?i)starting\s+with\s+\W{0,4}ACK\b') { return $true }   # 'ACK: <plan or ETA>' and any other 'ACK: <placeholder>' (pr-409: 'Reply ACK: <owner-decision link ...>')
         if (-not $ExplicitOnly -and $line -match '(?i)\bACK\b' -and $line -match '(?i)\bDISTINGUISH\b') { return $true }
-        # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a `## Grok CoS ask` / `### Grok CoS ask` heading is an explicit ask (it counts under -ExplicitOnly too), unless it sits in a fenced code block.
-        # A quoted (`> ## ...`) or indented-code copy is no heading, so Test-GrokAskHeader never matches it. The three rules above are unchanged and still read every line, fenced or not.
-        $fence = Step-MarkdownFence $line $fence
-        if (-not $fence -and (Test-GrokAskHeader $line)) { return $true }
     }
+    # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: a top-level `## Grok CoS ask` / `### Grok CoS ask` heading is an explicit ask (it counts under -ExplicitOnly too). The three rules above are unchanged.
+    if (Test-GrokAskHeading $Text) { return $true }
     return $false
 }
 
 # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1 (Grok CoS bus f493e27d, cos-feedback/_bus/grok-cos-open-ask-gate-directive-t156u.md: "non-blocking scanner matcher updates (`## Grok CoS ask` /
 # `### Grok CoS ask`) with R17 fixtures"). Grok CoS posts its asks as PR comments whose first line is `## Grok CoS ask (...)`. A DETECTOR rule only: it feeds HasAskText, so a header-only
 # ask is one more UNANSWERED / ANSWERED row on the existing path (no new row kind, exit code, gh call or gate). Kept out of HasAskText's own body so the gate's pinned copy of HasAskText's
-# patterns (merge-gate-tip-legs.ps1 Test-MergeGateAskText, row W9) is unchanged. A heading is an ATX `##` or `###` with at most three leading spaces (four is indented code; `>` is a quote).
-$script:GrokAskHeaderRx = [regex]::new('^ {0,3}#{2,3}[ \t]+(?:\*\*|__)?Grok[ \t]+CoS[ \t]+asks?\b', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-function Test-GrokAskHeader([string]$Line) { return $script:GrokAskHeaderRx.IsMatch($Line) }
-# The fence a line leaves open: '' outside a fenced code block, else its opening run (``` or ~~~, three or more). A run closes on a line of the same character, at least as long, with nothing after it.
-function Step-MarkdownFence([string]$Line, [string]$Open) {
-    $m = [regex]::Match($Line, '^ {0,3}(`{3,}|~{3,})(.*)$')
-    if (-not $m.Success) { return $Open }
-    $run = $m.Groups[1].Value
-    if (-not $Open) {
-        if ($run[0] -eq '`' -and $m.Groups[2].Value.Contains('`')) { return $Open }   # a backtick info string holding a backtick is no fence (CommonMark)
-        return $run
+# patterns (merge-gate-tip-legs.ps1 Test-MergeGateAskText, row W9) is unchanged.
+# r1b (adversary A1-A4 on 6cc2fac5): r1 tracked fences line by line, which missed fences inside list items and fenced lines that cut stamped sections. The headings now come from ONE
+# CommonMark parse (Markdig, which PowerShell 7 ships for ConvertFrom-Markdown), and the same headings drive Get-StampedAskTimes. Only a TOP-LEVEL ATX heading counts: a heading in a
+# fenced or indented code block, an HTML block, a `>` quote or a list item is not one. The heading text must be "Grok CoS ask" or "Grok CoS asks" as a whole word (not `ask-response`).
+$script:GrokAskHeadingRx = [regex]::new('^ {0,3}#{2,3}[ \t]+(?:\*\*|__)?Grok[ \t]+CoS[ \t]+asks?(?![\w-])', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+function Test-GrokAskHeading([string]$Text) {
+    if ($Text.IndexOf('Grok', [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+    $lines = Split-MarkdownLines $Text
+    foreach ($hd in (Get-TopLevelAtxHeadings $Text)) { if ($hd.level -in 2, 3 -and $script:GrokAskHeadingRx.IsMatch($lines[$hd.line])) { return $true } }
+    return $false
+}
+# The text's lines as the parser counts them: a lone CR (no LF after it) is a line break in CommonMark but not in "\r?\n", so it becomes a space first and the two line counts agree.
+function Split-MarkdownLines([string]$Text) { return , (($Text -replace '\r(?!\n)', ' ') -split "\r?\n") }
+# The document's top-level ATX headings, in order: @{ line (0-based, Split-MarkdownLines); level }. Setext headings are not read (the scanner never read them).
+# Fallback when the parser cannot be used: every line that opens like an ATX heading (wider, so a missed ask is less likely than a spurious one).
+function Get-TopLevelAtxHeadings([string]$Text) {
+    $out = [Collections.Generic.List[object]]::new()
+    $src = $Text -replace '\r(?!\n)', ' '
+    $lines = Split-MarkdownLines $Text
+    $doc = $null
+    try { $doc = [Markdig.Markdown]::Parse($src) } catch { $doc = $null }
+    if ($null -ne $doc) {
+        foreach ($b in $doc) {
+            if ($b -is [Markdig.Syntax.HeadingBlock] -and -not $b.IsSetext -and $b.Line -ge 0 -and $b.Line -lt $lines.Count) { $out.Add([pscustomobject]@{ line = [int]$b.Line; level = [int]$b.Level }) }
+        }
+        return , $out
     }
-    if ($run[0] -eq $Open[0] -and $run.Length -ge $Open.Length -and $m.Groups[2].Value.Trim() -eq '') { return '' }
-    return $Open
+    for ($k = 0; $k -lt $lines.Count; $k++) {
+        $m = [regex]::Match($lines[$k], '^ {0,3}(#{1,6})(?:[ \t]|$)')
+        if ($m.Success) { $out.Add([pscustomobject]@{ line = $k; level = $m.Groups[1].Value.Length }) }
+    }
+    return , $out
 }
 
 # MERGE-GATE-TIP-LEGS-1 r2: when a bus file has no reviewed_utc, its bus commit time stands in as the ask time. $null = unknown (the row stays UNKNOWN).
@@ -231,25 +246,22 @@ function Get-FeedbackLatestCommitTime($Entry) {
 # heading of the same or a higher level (sub-headings belong to it); when that section's text holds an ACK request (HasAskText, same -ExplicitOnly rule as the file) the stamp is an ask time.
 function Get-StampedAskTimes([string]$Body, [bool]$ExplicitOnly) {
     $times = [Collections.Generic.List[object]]::new()
-    $lines = $Body -split "\r?\n"
-    # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1: the fence each line starts inside, so a section that begins inside a fenced code block reads a `## Grok CoS ask` heading there as code, not as an ask.
-    $fenceAt = [string[]]::new($lines.Count); $fz = ''
-    for ($k = 0; $k -lt $lines.Count; $k++) { $fenceAt[$k] = $fz; $fz = Step-MarkdownFence $lines[$k] $fz }
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $hm = [regex]::Match($lines[$i], '^(#{1,6})\s+(.*)$')
-        if (-not $hm.Success) { continue }
-        $sm = [regex]::Match($hm.Groups[2].Value, '\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z\b')
+    # COS-SCAN-GROK-ASK-HEADER-R17-FIXTURES-1 r1b (adversary A1, A3): the section headings are the document's top-level ATX headings (Get-TopLevelAtxHeadings, the same ones the Grok rule reads),
+    # so a heading inside a fence (or a quote, list item or HTML block) neither opens nor ends a section, and a heading indented one to three spaces does both. Was: every line matching
+    # '^(#{1,6})\s+(.*)$' opened a section and every '^(#{1,6})\s' line ended one, fenced or not; a 1-3 space indent did neither. A slice from one top-level heading to the next holds whole blocks.
+    $lines = Split-MarkdownLines $Body
+    $heads = Get-TopLevelAtxHeadings $Body   # a List (returned whole, never unrolled; @() here would wrap it in a one-element array)
+    for ($h = 0; $h -lt $heads.Count; $h++) {
+        $i = $heads[$h].line
+        $hm = [regex]::Match($lines[$i], '^ {0,3}#{1,6}(.*)$')
+        $sm = [regex]::Match($hm.Groups[1].Value, '\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?)Z\b')
         if (-not $sm.Success) { continue }
         $when = ToUtc ($sm.Groups[1].Value + 'Z')
         if ($null -eq $when) { continue }
-        $level = $hm.Groups[1].Value.Length
-        $j = $i + 1
-        while ($j -lt $lines.Count) {
-            $nm = [regex]::Match($lines[$j], '^(#{1,6})\s')
-            if ($nm.Success -and $nm.Groups[1].Value.Length -le $level) { break }
-            $j++
-        }
-        if (HasAskText (($lines[$i..($j - 1)]) -join "`n") -ExplicitOnly:$ExplicitOnly -OpenFence $fenceAt[$i]) { $times.Add($when) }
+        $level = $heads[$h].level
+        $j = $lines.Count
+        for ($q = $h + 1; $q -lt $heads.Count; $q++) { if ($heads[$q].level -le $level) { $j = $heads[$q].line; break } }
+        if (HasAskText (($lines[$i..($j - 1)]) -join "`n") -ExplicitOnly:$ExplicitOnly) { $times.Add($when) }
     }
     return , $times
 }

@@ -378,6 +378,28 @@ class TestGrokAskHeader(ScanCase):
         # R17.1 closing: two asks, the reply (between them) cites only G11; the later G12 ask stays OPEN
         self.assert_one(9110, r'^UNANSWERED pr=9110 .* ask_utc=2026-12-18T16:20:00Z .* ask_src=comment$')
 
+    # r1b: adversary A1-A4 on 6cc2fac5, each fed the finding's own input (adversary-6cc2fac5.json)
+    def test_k13_a1_fenced_stamped_heading_never_borrows_the_ask_below_the_fence(self):
+        self.assert_one(9114, r'^ANSWERED pr=9114 by=911401 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k14_a1_fenced_heading_does_not_end_a_stamped_section(self):
+        self.assert_one(9115, r'^UNANSWERED pr=9115 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
+    def test_k15_a2_heading_in_a_fence_inside_a_list_item_is_code(self):
+        self.assert_one(9116, r'^NOASK pr=9116 verdict=merge-when-ci-green$')
+
+    def test_k16_a2_list_item_fence_ends_at_an_unindented_heading(self):
+        self.assert_one(9117, r'^UNANSWERED pr=9117 .* ask_utc=2026-12-18T15:00:00Z .* ask_src=header$')
+
+    def test_k17_a3_indented_heading_carries_its_stamp(self):
+        self.assert_one(9118, r'^UNANSWERED pr=9118 .* ask_utc=2026-12-19T10:00:00Z .* ask_src=section$')
+
+    def test_k18_a3_indented_heading_ends_a_stamped_section(self):
+        self.assert_one(9119, r'^ANSWERED pr=9119 by=911901 2026-12-18T16:00:00Z author=layibabalola kind=ACK ask_src=header$')
+
+    def test_k19_a4_compound_heading_word_is_no_ask(self):
+        self.assert_one(9120, r'^NOASK pr=9120 verdict=merge-when-ci-green$')
+
     def test_k11_rows_equal_the_expected_classifications(self):
         # the R17.1 fixture's expected classifications, every row in order, and the scan exit: 10 (at least one UNANSWERED), the existing code
         code, lines, raw = self.rows()

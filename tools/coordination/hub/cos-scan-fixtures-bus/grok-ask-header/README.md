@@ -19,6 +19,16 @@ The scanner is a detector: a Grok header ask is one more UNANSWERED / ANSWERED r
 | 9111 | comment | (d) a non-ACK owner comment that only quotes the heading | NOASK |
 | 9112 | bus | (d) a STAMPED heading inside a fence never re-dates the ask | ANSWERED ask_src=header |
 | 9113 | comment | (c) heading AND `ACK REQUIRED` in one comment | ONE UNANSWERED row |
+| 9114 | bus | adversary A1: a fenced stamped heading never borrows the visible `###` ask below the fence | ANSWERED ask_src=header |
+| 9115 | bus | adversary A1: a fenced `## Example` does not end the stamped `## Review` section | UNANSWERED ask_src=section |
+| 9116 | bus | adversary A2: a heading in a fence inside a list item is code | NOASK |
+| 9117 | bus | adversary A2: the list item and its fence end at the unindented heading | UNANSWERED ask_src=header |
+| 9118 | bus | adversary A3: a heading indented three spaces carries its stamp | UNANSWERED ask_src=section |
+| 9119 | bus | adversary A3: an indented Grok heading ends the stamped Notes section | ANSWERED ask_src=header |
+| 9120 | comment | adversary A4: `## Grok CoS ask-response templates` is no ask | NOASK |
+
+Headings are read by ONE CommonMark parse (Markdig, shipped with PowerShell 7): only a top-level ATX `##` / `###`
+heading counts, and the same headings delimit the stamped sections.
 
 Known limit (not pinned here): this scanner closes asks by time, not by item id, so a reply posted AFTER two asks
 that cites only the first reads as ANSWERED for both. R17.1 wants the second to stay OPEN; that needs per-id closing.
