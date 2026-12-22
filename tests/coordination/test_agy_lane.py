@@ -1206,3 +1206,23 @@ def test_r30_sol_and_fable_invariants():
     assert "$agyDeadlineExpired = $timedOut" in src
     assert "if ($cfg.engine -eq 'agy' -and -not $timedOut -and $agyDeadlineExpired)" in src
     assert "if ($cfg.engine -eq 'agy' -and -not $workCompleted -and $null -eq $providerRefusal -and $exitCode -eq 0)" in src
+
+
+def test_r31_luna_r84_a1_nul_only_response_has_no_substance(tmp_path):
+    """luna r84 A1: U+0000 NUL (and Cc control chars) must not count as answer substance."""
+    refusal_ps1 = Path(INVOKE_LANE).parent / "lane-provider-refusal.ps1"
+    probe = (
+        f". '{refusal_ps1}'; "
+        "$nul = [string][char]0; "
+        "$bel = [string][char]7; "
+        "if (Test-LaneAnswerHasSubstance -Answer $nul) { throw 'NUL counted as substance' }; "
+        "if (Test-LaneAnswerHasSubstance -Answer ($nul + ' ' + $bel)) { throw 'Cc+ws counted as substance' }; "
+        "if (-not (Test-LaneAnswerHasSubstance -Answer 'OK')) { throw 'OK rejected' }; "
+        "'SUBSTANCE_OK'"
+    )
+    proc = subprocess.run(
+        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", probe],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "SUBSTANCE_OK" in proc.stdout
