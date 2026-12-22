@@ -461,9 +461,6 @@ if (-not $Version) {
 if ($Version -cnotmatch $CODEX_PIN_VERSION_PATTERN) {   # r4 pass A6: case-sensitive (U+212A is not [A-Za-z])
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- version '$Version' is not plain semver"; exit 2
 }
-$prefix = [System.IO.Path]::Combine($PinRoot, $Version)
-$exe = [System.IO.Path]::Combine($prefix, $CODEX_PIN_EXE_RELATIVE)
-$evidence.version = $Version; $evidence.prefix = $prefix; $evidence.exe = $exe
 if (-not $EvidenceDir) {
     $EvidenceDir = [System.IO.Path]::Combine($PinRoot, ('{0}-promotion-{1}' -f $Version, [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ')))
 }
@@ -481,7 +478,12 @@ foreach ($pathArg in @(@('-PinFile', $PinFile), @('-PinRoot', $PinRoot), @('-Evi
     try { $resolvedPathArg[$pathArg[0]] = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pathArg[1])) }
     catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- $($pathArg[0]) '$($pathArg[1])' cannot be resolved: $($_.Exception.Message)"; exit 2 }
 }
-$PinFile = $resolvedPathArg['-PinFile']
+# r18 (adversary pass 16 A3): from here on every path is the saved FILE-SYSTEM path. -EvidenceDir and -PinRoot kept their original spelling, so a
+# session PSDrive (P:\evidence) passed the checks, was created, and only then failed in System.IO, which cannot see a session drive.
+$PinFile = $resolvedPathArg['-PinFile']; $PinRoot = $resolvedPathArg['-PinRoot']; $EvidenceDir = $resolvedPathArg['-EvidenceDir']
+$prefix = [System.IO.Path]::Combine($PinRoot, $Version)
+$exe = [System.IO.Path]::Combine($prefix, $CODEX_PIN_EXE_RELATIVE)
+$evidence.version = $Version; $evidence.prefix = $prefix; $evidence.exe = $exe
 # r11 (r10 verdict, sol): the pin is a FILE. A -PinFile that names an existing directory (a junction to the evidence dir, or any
 # other directory) made the final Move-Item put the staged pin INSIDE it and report success while -PinFile was still a directory.
 if (Test-Path -LiteralPath $PinFile -PathType Container) {
@@ -676,9 +678,6 @@ New-Item -ItemType Directory -Force -Path $EvidenceDir | Out-Null
 if (Test-PinBecameDirectory) {
     Write-Host "[promote-codex-pin] REFUSED exit 2 -- creating -EvidenceDir '$EvidenceDir' made -PinFile '$PinFile' a directory (the file system reads the pin as an ancestor of the evidence dir under another spelling); no pin written"; exit 2
 }
-# r17 (sol r15 INV-5, sibling): this lookup is a provider call too, so it is inside the same typed refusal and not a raw throw.
-try { $EvidenceDir = (Resolve-Path -LiteralPath $EvidenceDir -ErrorAction Stop).Path }
-catch { Write-Host "[promote-codex-pin] REFUSED exit 2 -- -EvidenceDir '$EvidenceDir' cannot be resolved after it was created: $($_.Exception.Message); no pin written"; exit 2 }
 # r4 pass A2: the string check above misses another SPELLING of the same directory (a junction, symlink or
 # 8.3 alias). Containment is checked physically: a uniquely named marker created in the evidence dir must not
 # be visible from the pin's directory or from any of its ancestors. The marker is removed at once.
@@ -1191,7 +1190,9 @@ function Assert-PinOutsideEvidence([string]$Stage) {
 Assert-PinOutsideEvidence 'after the publication'
 # r17 (adversary A4): the durable receipt says PROMOTED / exit 0 only AFTER the last readback and containment re-check have passed. It used to be
 # written first, so a later refusal whose rewrite failed (a reader holding promotion.json) left PROMOTED / 0 beside exit 16. Until then it says
-# PUBLISHED with no exit code. The one write after that is checked by one more readback, so a pin replaced during it is still refused.
+# PUBLISHED with no exit code.
+# r18 (adversary pass 16 A2): the PROMOTED write is the LAST durable act, and nothing after it can refuse. r17 read the pin back once more after it, so
+# that refusal, with a reader holding promotion.json, left PROMOTED / 0 beside exit 16. If the write itself fails, the receipt still says PUBLISHED.
 $publishedPending = "PUBLISHED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile (final checks pending)"
 $evidence.result = $publishedPending; $evidence.exitCode = $null
 if (-not (Write-Evidence)) {
@@ -1205,6 +1206,5 @@ if (-not (Write-Evidence)) {
     Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHED, final checks pending); the pin IS published at $PinFile"
     exit 16
 }
-Assert-PinPublished 'after the PROMOTED evidence write'
 Write-Host "[promote-codex-pin] PROMOTED codex $Version ($chosen sandbox); models $(@($probeModels) -join ', '); pin $PinFile; evidence $evidencePath"
 exit 0

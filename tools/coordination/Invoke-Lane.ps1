@@ -788,7 +788,7 @@ function Get-CodexCliVersion {
         # r12 (ADVISORY A3 on c4f381a7): the probe runs the RESOLVED launch, so an unsupported shim is never run (it answers $null here and
         # the lane refuses it, typed, at its own resolution); the shim is re-hashed immediately before this Process.Start.
         # r12 fix iteration 1 (adversary A2 on 2d55c467): the shim reads count against the same $TimeoutMs as the process wait.
-        # LANE-MODEL-CURRENCY-SOL-6-2-1 r10 (r9 pass 4 A1 siblings :733/:739): ONE absolute deadline, a monotonic timestamp
+        # LANE-MODEL-CURRENCY-SOL-6-2-1 r10 (r9 pass 4 A1 siblings :733/:739): ONE absolute deadline, a point on the lane's stopwatch
         # that is the earlier of this probe's own $TimeoutMs and the lane's deadline (Get-CodexShimDeadline keeps the
         # earlier), so a version probe asked for late in a lane never starts, or answers, past the lane deadline.
         $vDeadline = Get-CodexShimDeadline -Ms $TimeoutMs
@@ -800,31 +800,31 @@ function Get-CodexCliVersion {
         $vPsi.RedirectStandardOutput = $true
         $vPsi.RedirectStandardError = $true
         Set-CodexLaunchStartInfo -Psi $vPsi -Launch $vLaunch -Argv @('--version')
-        $vLeftMs = [int][math]::Max(0.0, [math]::Floor(($vDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency))
+        $vLeftMs = [int][math]::Max(0.0, [math]::Floor(($vDeadline - (Get-LaneTimestamp)) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency))
         if ($vLeftMs -le 0) { return $null }
         $vProc = [System.Diagnostics.Process]::Start($vPsi)
         $vProc.StandardInput.Close()
         $vOut = $vProc.StandardOutput.ReadToEndAsync()
         $vErr = $vProc.StandardError.ReadToEndAsync()
         # r10 pass 5 A2: the wait gets what is left AFTER the start (a slow start spends the deadline too).
-        $vLeftMs = [int][math]::Max(0.0, [math]::Floor(($vDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency))
+        $vLeftMs = [int][math]::Max(0.0, [math]::Floor(($vDeadline - (Get-LaneTimestamp)) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency))
         if (-not ($vLeftMs -gt 0 -and $vProc.WaitForExit($vLeftMs))) {
             try { $vProc.Kill($true) } catch { }
             return $null
         }
         # r5 (r4 pass A1 siblings :670/:676): no unbounded WaitForExit() or .Result after the exit. The output
         # drain gets only what is left of $TimeoutMs, and an answer that completes after it is no answer.
-        $vDrainMs = [int][math]::Max(0.0, [math]::Floor(($vDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency))
+        $vDrainMs = [int][math]::Max(0.0, [math]::Floor(($vDeadline - (Get-LaneTimestamp)) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency))
         $vDrained = $false
         try { $vDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($vOut, $vErr), $vDrainMs) } catch { $vDrained = $false }
         # r5 (r4 pass A5): full precision and refused AT the deadline, so a 0.4 ms overrun is not truncated onto it.
-        if (-not $vDrained -or [System.Diagnostics.Stopwatch]::GetTimestamp() -ge $vDeadline) { return $null }
+        if (-not $vDrained -or (Get-LaneTimestamp) -ge $vDeadline) { return $null }
         if ($vProc.ExitCode -ne 0) { return $null }
         $vVersion = $null
         if ($vOut.Result -match '(?m)^codex-cli\s+(\S+)\s*$') { $vVersion = $Matches[1] }
         # r11 (r10 verdict, sol): decoding the banner is work past the last deadline check; the clock is read once more as the last step,
         # and a version answered at or after the deadline is no answer.
-        if ([System.Diagnostics.Stopwatch]::GetTimestamp() -ge $vDeadline) { return $null }
+        if ((Get-LaneTimestamp) -ge $vDeadline) { return $null }
         return $vVersion
     } catch {
         return $null
@@ -835,8 +835,9 @@ function Get-CodexCliVersion {
     }
 }
 
-# r16 (sol r15 INV-1): the monotonic clock the version-probe budget reads, behind a name so a harness can drive it with a fake clock.
-function Get-LaneTimestamp { return [System.Diagnostics.Stopwatch]::GetTimestamp() }
+# r16 (sol r15 INV-1): the clock every shim read and version probe is bounded by, behind a name so a harness can drive it with a fake clock.
+# r18 (adversary pass 16 A1): it is the lane's own stopwatch $sw, in stopwatch ticks since the lane started, never a second clock.
+function Get-LaneTimestamp { return $script:sw.ElapsedTicks }
 # r16 (sol r15 INV-1): the whole milliseconds ONE version probe may take: its own cap, and never more than what is left of the lane's shim
 # deadline ($script:CodexShimDeadline, set when the lane starts). 0 means no budget: the probe is not started. Pure apart from the clock read.
 function Get-VersionProbeBudgetMs {
@@ -1577,6 +1578,8 @@ public sealed class MlvSuspendedChild : IDisposable {
         if (child.StandardOutput != null) try { child.StandardOutput.Dispose(); } catch { }
         if (child.StandardError != null) try { child.StandardError.Dispose(); } catch { }
       }
+      // r18 (adversary pass 16 A4, distinguished): this wait is CLEANUP, not lane work, and is not charged to the deadline. The child was terminated before
+      // it ever ran; the wait ends when that takes effect and is capped at 5000 ms, so a terminated child is not left unreaped.
       if (!done && started) { TerminateProcess(pi.hProcess, 1); WaitForSingleObject(pi.hProcess, 5000); Close(pi.hProcess); }
       if (started) Close(pi.hThread);
       foreach (IntPtr h in new[] { inR, inW, outR, outW, errR, errW }) if (h != IntPtr.Zero) Close(h);
@@ -2257,12 +2260,12 @@ public static class MlvBoundedRead {
 }
 '@
 }
-# r13 fix iteration 2 (adversary A1 on afdc228b): a read gets what is left of its caller's budget, not a fresh 5000 ms. The deadline is a monotonic timestamp: the lane
-# sets it when its stopwatch starts, and a probe narrows it for its own duration. A read cut short by that budget is a timeout of the caller, not an unreadable shim.
+# r13 fix iteration 2 (adversary A1 on afdc228b): a read gets what is left of its caller's budget, not a fresh 5000 ms. The deadline is a tick count on the lane's stopwatch: the lane
+# sets it when that stopwatch starts, and a probe narrows it for its own duration. A read cut short by that budget is a timeout of the caller, not an unreadable shim.
 $script:CodexShimDeadline = $null
 function Get-CodexShimDeadline {
     param([Parameter(Mandatory = $true)][double]$Ms)
-    $d = [System.Diagnostics.Stopwatch]::GetTimestamp() + [int64]($Ms * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)
+    $d = (Get-LaneTimestamp) + [int64]($Ms * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)
     if ($null -ne $script:CodexShimDeadline -and $script:CodexShimDeadline -lt $d) { return $script:CodexShimDeadline }
     return $d
 }
@@ -2271,7 +2274,7 @@ function Read-CodexShimBytes {
     param([Parameter(Mandatory = $true)][string]$Path)
     $limitMs = $CODEX_SHIM_READ_TIMEOUT_MS; $budgetBinds = $false
     if ($null -ne $script:CodexShimDeadline) {
-        $leftMs = [math]::Floor(($script:CodexShimDeadline - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
+        $leftMs = [math]::Floor(($script:CodexShimDeadline - (Get-LaneTimestamp)) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
         if ($leftMs -le $limitMs) { $limitMs = [int][math]::Max(0.0, $leftMs); $budgetBinds = $true }
     }
     if ($budgetBinds -and $limitMs -eq 0) { throw [TimeoutException]::new('launch-budget-exhausted') }
@@ -2719,12 +2722,12 @@ $CODEX_EXE_GLOBAL = $null
 # probes ran BEFORE the lane's stopwatch existed, each on its own fresh -TimeoutSec, and the lane clock then started from zero, so the receipt
 # covered about half of the elapsed time and the lane ran past its budget. The lane's origin, stopwatch and shim deadline start HERE, before the
 # first probe, and every probe below takes what is left of that one deadline (Get-VersionProbeBudgetMs).
-# r17 (adversary A1): ONE origin. The timestamp is read first, and the stopwatch starts after it, so the deadline (that timestamp plus the budget, with no
-# clock read of its own) can never sit later than the stopwatch's own expiry, however long the launcher is descheduled between these lines.
-$laneOriginTimestamp = [System.Diagnostics.Stopwatch]::GetTimestamp()
-$startedUtc = (Get-Date).ToUniversalTime()
+# r18 (adversary pass 16 A1): ONE clock. r17 read a timestamp and then started the stopwatch, so a launcher descheduled between the two lines had two
+# expiries. $sw is now the only origin: the shim deadline is a tick count ON $sw (Get-LaneTimestamp reads it), as every other budget read and the
+# receipt's durationSec are. $startedUtc is the receipt's wall-clock stamp and bounds nothing.
 $sw         = [System.Diagnostics.Stopwatch]::StartNew()
-$script:CodexShimDeadline = $laneOriginTimestamp + [int64]($TimeoutSec * 1000.0 * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)
+$script:CodexShimDeadline = [int64]($TimeoutSec * [double][System.Diagnostics.Stopwatch]::Frequency)
+$startedUtc = (Get-Date).ToUniversalTime()
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
         -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot `

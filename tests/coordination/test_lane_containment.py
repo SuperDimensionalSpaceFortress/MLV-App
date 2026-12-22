@@ -8622,7 +8622,7 @@ def test_r17_b1_the_lane_origin_and_deadline_start_before_the_codex_exe_is_resol
     # and its shim deadline are taken BEFORE the first probe, and both probes take their budget from that one deadline.
     text = CANDIDATE.read_text(encoding="utf-8")
     origin = ["$startedUtc = (Get-Date).ToUniversalTime()", "$sw         = [System.Diagnostics.Stopwatch]::StartNew()",
-              "$script:CodexShimDeadline = $laneOriginTimestamp + [int64]($TimeoutSec * 1000.0 * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)"]
+              "$script:CodexShimDeadline = [int64]($TimeoutSec * [double][System.Diagnostics.Stopwatch]::Frequency)"]
     resolve = text.index("$CodexExeStamp = Resolve-CodexExe")
     for line in origin:
         assert text.count(line) == 1, line
@@ -8660,20 +8660,16 @@ def _r17_promoter_copy_replacing(tmp_path, old, new):
     return copy_dir / PROMOTER.name
 
 
-_R17_PROMOTED_ANCHOR = "$evidence.result = $promotedText; $evidence.exitCode = 0"
-
-
-@pytest.mark.parametrize("site", ["after-the-move", "after-the-pending-evidence-write", "after-the-promoted-evidence-write"])
+@pytest.mark.parametrize("site", ["after-the-move", "after-the-pending-evidence-write"])
 def test_r17_b3_a_pin_that_cannot_be_read_back_is_reported_as_published_not_retargeted(tmp_path, site):
     # Sol r15 INV-3's input: File.Move succeeded, then the readback throws a sharing violation. The pin WAS published at -PinFile; the refusal
     # used to say "a link on it was retargeted". It now names the read failure and the publication state. A second reader holds the pin open
-    # with FileShare.None (right after the move, then before each later readback).
+    # with FileShare.None (right after the move, then before the later readback). r18: there is no readback after the PROMOTED write any more
+    # (test_r18_a2_*), so that third site is gone.
     if site == "after-the-move":
         promoter = _r17_promoter_copy_replacing(tmp_path, _PIN_MOVE, _PIN_MOVE + "; " + _R17_HOLD_PIN)
-    elif site == "after-the-pending-evidence-write":
-        promoter = _r17_promoter_copy_replacing(tmp_path, "Assert-PinPublished 'after the final evidence write'", _R17_HOLD_PIN + "; Assert-PinPublished 'after the final evidence write'")
     else:
-        promoter = _r17_promoter_copy_replacing(tmp_path, _R17_PROMOTED_ANCHOR, _R17_PROMOTED_ANCHOR + "; " + _R17_HOLD_PIN)
+        promoter = _r17_promoter_copy_replacing(tmp_path, "Assert-PinPublished 'after the final evidence write'", _R17_HOLD_PIN + "; Assert-PinPublished 'after the final evidence write'")
     code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
     assert code == 16, log
     assert "retargeted" not in log, log
@@ -8820,20 +8816,125 @@ def test_r17_a6_a_drive_root_argument_keeps_its_separator_before_the_final_path_
     assert "Join-UnderDirectory $finalTarget[1] ''" in block or "-match '^[A-Za-z]:$'" in block, block
 
 
-def test_r17_a1_the_shim_deadline_is_counted_from_the_same_instant_as_the_lane_stopwatch():
-    # Adversary A1 on c56df76e, its input: -TimeoutSec 1 and a launcher descheduled for 1100 ms between the stopwatch start and the deadline's own clock
-    # read. The deadline was sampled AFTER the stopwatch started (Get-CodexShimDeadline reads the clock itself), so it sat 1.1 s later than the lane's
-    # expiry and the version probe started after the lane had expired. The origin timestamp is now read BEFORE the stopwatch starts, and the deadline
-    # is that timestamp plus the budget, with no later clock read.
-    text = CANDIDATE.read_text(encoding="utf-8")
-    origin = "$laneOriginTimestamp = [System.Diagnostics.Stopwatch]::GetTimestamp()"
-    assert text.count(origin) == 1, "one origin timestamp"
-    sw = "$sw         = [System.Diagnostics.Stopwatch]::StartNew()"
-    started = "$startedUtc = (Get-Date).ToUniversalTime()"
-    deadline_line = "$script:CodexShimDeadline = $laneOriginTimestamp + [int64]($TimeoutSec * 1000.0 * [System.Diagnostics.Stopwatch]::Frequency / 1000.0)"
-    assert text.count(deadline_line) == 1, "the deadline is the origin plus the budget"
-    assert text.index(origin) < text.index(started) < text.index(sw) < text.index(deadline_line) < text.index("$CodexExeStamp = Resolve-CodexExe")
-    assert "$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec" not in text, "no deadline sampled from a later clock read"
+# r18 (adversary pass 16 on 9bcc51a6): the narrow round. A1 (which replaces the structural r17 A1 row), A2, A3.
+_R18_ORIGIN_HARNESS = r"""
+param([string]$Launcher, [string]$Cases, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$null)
+# The fake clock: both ways the launcher can read or start a clock are pointed at $script:now (whole stopwatch ticks).
+$freq = [double][System.Diagnostics.Stopwatch]::Frequency
+$script:now = [int64]0
+function Get-FakeTimestamp { return $script:now }
+function New-FakeStopwatch {
+    $w = [pscustomobject]@{ Origin = $script:now }
+    $w | Add-Member ScriptProperty ElapsedTicks { $script:now - $this.Origin }
+    $w | Add-Member ScriptProperty Elapsed { [timespan]::FromTicks([int64](($script:now - $this.Origin) * 1e7 / $freq)) }
+    return $w
+}
+function ConvertTo-Faked([string]$Text) {
+    return $Text.Replace('[System.Diagnostics.Stopwatch]::GetTimestamp()', '(Get-FakeTimestamp)').Replace('[System.Diagnostics.Stopwatch]::StartNew()', '(New-FakeStopwatch)')
+}
+foreach ($wanted in @('Get-LaneTimestamp', 'Get-VersionProbeBudgetMs', 'Get-CodexShimDeadline')) {
+    $wantedName = $wanted
+    $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $wantedName }, $true)
+    if ($null -eq $fn) { throw "missing $wanted" }
+    . ([scriptblock]::Create((ConvertTo-Faked $fn.Extent.Text)))
+}
+# The launcher's own lane-start statements: every top-level assignment to the names below, in file order, up to the first codex exe resolution.
+$start = @(); $seenStopwatch = $false
+foreach ($st in $ast.EndBlock.Statements) {
+    if ($st.Extent.Text.Contains('Resolve-CodexExe -ConfiguredExe')) { if ($seenStopwatch) { break } }
+    if ($st -isnot [System.Management.Automation.Language.AssignmentStatementAst]) { continue }
+    if ($st.Left.Extent.Text -in @('$laneOriginTimestamp', '$startedUtc', '$sw', '$script:CodexShimDeadline')) {
+        if ($st.Right.Extent.Text -ceq '$null') { continue }
+        $start += (ConvertTo-Faked $st.Extent.Text); if ($st.Left.Extent.Text -ceq '$sw') { $seenStopwatch = $true }
+    }
+}
+if (-not $seenStopwatch -or $start.Count -lt 3) { throw "the lane-start statements were not found ($($start.Count))" }
+$blocks = @($start | ForEach-Object { [scriptblock]::Create($_) })
+# The deadline the tier resolver, the MCP listing and the launch are held to: what is left of -TimeoutSec on $sw.
+$rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) {
+    $TimeoutSec = [int]$case.timeoutSec; $script:now = [int64](7 * $freq); $script:CodexShimDeadline = $null
+    $t0 = $script:now
+    foreach ($b in $blocks) { . $b; $script:now += [int64]([double]$case.gapMs * $freq / 1000.0) }
+    $script:now = [math]::Max($script:now, $t0 + [int64]([double]$case.atMs * $freq / 1000.0))
+    $laneLeft = [math]::Max(0.0, [math]::Floor($TimeoutSec * 1000.0 - $sw.Elapsed.TotalMilliseconds))
+    [pscustomobject]@{ laneLeftMs = $laneLeft; probeLeftMs = (Get-VersionProbeBudgetMs -CapMs 2000000)
+        readLeftMs = [math]::Max(0.0, [math]::Floor(((Get-CodexShimDeadline -Ms 2000000000) - (Get-LaneTimestamp)) * 1000.0 / $freq)) }
+})
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
+"""
+
+
+def test_r18_a1_the_shim_budget_and_the_lane_budget_expire_together_across_a_deschedule_sweep(tmp_path):
+    # Adversary pass 16 A1, its input: -TimeoutSec 1, the launcher descheduled 350 ms between the origin timestamp and the stopwatch start. The shim
+    # deadline then expired 350 ms before the lane's own. The launcher's own lane-start statements run against a fake clock that moves `gap` ms
+    # after EACH of them. Property: at every instant the version-probe budget, the shim-read deadline and the lane's remaining budget are equal.
+    # TIMING_SWEEP: inputs = -TimeoutSec {1,2,5} x gap 0..1000 ms in 25 ms steps x read instant {0, half, budget -1, 0, +1, +1500} ms.
+    cases = [{"timeoutSec": t, "gapMs": gap, "atMs": at} for t in (1, 2, 5) for gap in range(0, 1001, 25)
+             for at in (0, t * 500, t * 1000 - 1, t * 1000, t * 1000 + 1, t * 1000 + 1500)]
+    harness = tmp_path / "origin.ps1"; harness.write_text(_R18_ORIGIN_HARNESS, encoding="ascii")
+    cases_file = tmp_path / "origin-cases.json"; cases_file.write_text(json.dumps(cases), encoding="utf-8")
+    out = tmp_path / "origin-rows.json"
+    done = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE),
+                           "-Cases", str(cases_file), "-Out", str(out)], capture_output=True, text=True, timeout=300)
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    rows = json.loads(out.read_text(encoding="utf-8"))
+    assert len(rows) == len(cases) == 738
+    assert any(r["laneLeftMs"] > 0 for r in rows) and any(r["laneLeftMs"] == 0 for r in rows), "both sides of the bound are swept"
+    bad = [(c, r) for c, r in zip(cases, rows) if not (r["laneLeftMs"] == r["probeLeftMs"] == r["readLeftMs"])]
+    assert not bad, (len(bad), bad[:5])
+
+
+def test_r18_a1_the_launcher_reads_no_clock_beside_the_lane_stopwatch_for_the_shim_budget():
+    code = [l for l in CANDIDATE.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+    assert not [l for l in code if "Stopwatch]::GetTimestamp()" in l], "every shim and probe budget reads $sw through Get-LaneTimestamp"
+    assert sum(1 for l in code if l.startswith("$sw ") and "StartNew()" in l) == 1, "one lane origin"
+
+
+def test_r18_a2_a_refusal_can_never_stand_beside_a_durable_promoted_receipt(tmp_path):
+    # Adversary pass 16 A2, its input: right after the PROMOTED receipt landed, one reader holds promotion.json (FileShare.Read) and another holds
+    # the pin (FileShare.None). The readback after that write refused with exit 16, its rewrite failed, and PROMOTED / 0 stood beside exit 16.
+    move = "        [System.IO.File]::Move($evidenceTemp, $evidenceFile, $true)\n"
+    promoter = _r17_promoter_copy_replacing(
+        tmp_path, move, move + "        if ($evidence.exitCode -eq 0) { " + _HOLD_EVIDENCE + "; " + _R17_HOLD_PIN + " }\n")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=promoter)
+    assert ev["result"].startswith("PROMOTED") and ev["exitCode"] == 0, (ev["result"], ev["exitCode"])
+    assert code == ev["exitCode"], (code, log)
+
+
+def test_r18_a2_nothing_after_the_promoted_receipt_can_refuse():
+    text = PROMOTER_SOURCE.read_text(encoding="utf-8")
+    tail = text[text.index("$evidence.result = $promotedText; $evidence.exitCode = 0"):]
+    lines = [l for l in tail.splitlines()[1:] if l.strip() and not l.lstrip().startswith("#")]
+    assert lines[0] == "if (-not (Write-Evidence)) {" and lines[3] == "}", lines
+    assert len(lines) == 6 and lines[4].startswith("Write-Host ") and lines[5] == "exit 0", lines[4:]
+
+
+@pytest.mark.parametrize("argument", ["-EvidenceDir", "-PinRoot", "-PinFile"])
+def test_r18_a3_a_path_on_a_session_only_drive_is_used_by_its_saved_filesystem_path(tmp_path, argument):
+    # Adversary pass 16 A3, its input: a FileSystem PSDrive that exists only in the calling PowerShell session. The guarded lookup resolves it, but the
+    # evidence dir was created and resolved again through the original spelling, which System.IO cannot open: exit 2 with <root>\evidence
+    # already created. Each argument in turn is spelled through the session drive; the run has to reach PROMOTED on the real directory.
+    letter = _free_drive_letter()
+    if letter is None:
+        pytest.skip("no free drive letter on this host")
+    scratch = tmp_path / "scratch"; work = tmp_path / "work"; work.mkdir()
+    bin_dir = scratch / "install" / PIN_VERSION / "node_modules" / ".bin"; bin_dir.mkdir(parents=True)
+    _install_fake_codex(tmp_path, bin_dir)
+    leaves = {"-EvidenceDir": "evidence", "-PinRoot": "install", "-PinFile": "codex-pin.json"}
+    paths = {name: (f"{letter}:\\{leaf}" if name == argument else str(scratch / leaf)) for name, leaf in leaves.items()}
+    q = lambda s: "'" + str(s).replace("'", "''") + "'"
+    command = (f"$null = New-PSDrive -Name {letter} -PSProvider FileSystem -Root {q(scratch)}; & {q(PROMOTER)} -Version {PIN_VERSION} "
+               f"-WorkDir {q(work)} -WindowsSandbox elevated -Model fake-model " + " ".join(f"{k} {q(v)}" for k, v in paths.items())
+               + "; exit $LASTEXITCODE")
+    env = dict(os.environ, MLV_FAKE_CODEX_VERSION=PIN_VERSION, MLV_FAKE_CODEX_WRITE="deny", MLV_FAKE_CODEX_ORPHAN_PID=str(tmp_path / "orphan.pid"))
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-Command", command], env=env, capture_output=True, text=True, timeout=180)
+    assert r.returncode == 0 and "PROMOTED codex" in r.stdout, (r.returncode, r.stdout, r.stderr)
+    receipt = json.loads((scratch / "evidence" / "promotion.json").read_text(encoding="utf-8"))
+    pin = json.loads((scratch / "codex-pin.json").read_text(encoding="utf-8"))
+    assert receipt["exitCode"] == 0 and Path(pin["promotionEvidence"]) == scratch / "evidence" / "promotion.json", pin["promotionEvidence"]
+    assert Path(receipt["exe"]) == bin_dir / "codex.cmd", receipt["exe"]
 
 
 # B7 (INV-6) and the hardening item: the fixture-cleanup helpers.
