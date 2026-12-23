@@ -25,6 +25,7 @@
 #include "../../src/mlv_include.h"
 
 #include <QAbstractEventDispatcher>
+#include <QStringList>
 #include <QOpenGLExtraFunctions>
 #include <QOpenGLPixelTransferOptions>
 #include <QGraphicsView>
@@ -349,6 +350,32 @@ GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()
     snapshot.windowActive = true;
     snapshot.summary = GpuWindowSwapTelemetryPolicy::summarize(
         win->m_swapTelemetryCounters, g_swapTelemetrySessionBeginQpcMs, gateQpcMs, &win->m_presentFateSlot );
+    // Light diagnostics reuse the existing ring after the stop gate. Never
+    // emit the surviving suffix as a complete session after a wrap.
+    if ( snapshot.telemetryEnabled && !swapTelemetryPerEventLogEnabled()
+         && windowEnvFlagEnabled( qgetenv( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) ) )
+    {
+        const quint64 seen = snapshot.summary.swapCount;
+        const int rows = seen <= kSwapTelemetryRingCapacity ? static_cast<int>( seen ) : 0;
+        const auto session = static_cast<qulonglong>( snapshot.sessionId );
+        QStringList lines;
+        lines << QStringLiteral( "playback_smoke.swap_ring session=%1 seen=%2 rows=%3 cols=serial,qpc_ms,presented_serial,valid" )
+                     .arg( session ).arg( static_cast<qulonglong>( seen ) ).arg( rows );
+        for ( int first = 0; first < rows; first += 8 )
+        {
+            QStringList data;
+            for ( int i = first; i < rows && i < first + 8; ++i )
+            {
+                const auto &r = win->m_swapTelemetryRing[ static_cast<std::size_t>( i ) ];
+                data << QStringLiteral( "%1,%2,%3,%4" )
+                            .arg( static_cast<qulonglong>( r.swapSerial ) ).arg( r.qpcMs, 0, 'f', 3 )
+                            .arg( static_cast<qulonglong>( r.presentedSerial ) ).arg( r.presentedSerialValid ? 1 : 0 );
+            }
+            lines << QStringLiteral( "playback_smoke.swap_batch session=%1 first=%2 data=%3" )
+                         .arg( session ).arg( first ).arg( data.join( QLatin1Char( ';' ) ) );
+        }
+        for ( const auto &line : lines ) qInfo().noquote() << line;
+    }
     return snapshot;
 }
 

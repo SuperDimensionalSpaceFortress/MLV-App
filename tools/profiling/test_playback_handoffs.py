@@ -14,10 +14,15 @@ def log(n=9, pipeline=TEXTURE):
     tags = [
         "start session=1 start_serial=14 frame_telemetry=1 scale_request=1 cut_in=1 cut_out=937",
         f'summary session=1 reason=play-stop run_nonce={NONCE} presented_frames={n} '
+        f'elapsed_ms={13+41*(n-1)}.000 first_present_ms=13.000 timeline_delta_abs={n} '
+        'native_fps=23.976 pace_fps=23.976 fps_override=0 '
         'gui_fps_status_text="Playback: 23 fps" start_serial=14 wrapped=0 wrap_count=0 '
         'jump_to_first_count=0 restart_count=0 total_frames=937 first_presented_frame=0 '
         f'last_presented_frame={n-1} scale_request_start=1 scale_request_last=1 '
         'scale_active_last=1 gpu_texture_route_scale_clamp_active=0',
+        f"pace_summary session=1 first_present_ms=13.000 paced_elapsed_ms={41*(n-1)}.000 "
+        "timeline_fps_after_first_present=24.390 presented_fps_after_first_present=24.390 "
+        "pace_fps=23.976 first_present_catchup_frames=1",
         "gpu_summary session=1 " + " ".join(f"{k}_frames={n if k == pipeline else 0}" for k in PIPELINES),
         f"handoffs session=1 seen={n} rows={n} cols={COLUMNS}",
     ]
@@ -45,12 +50,57 @@ def verbose(base):
     totals = (prefix + "playback_smoke.gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
               "swaps=4 max_gap_ms=30.000 max_gap_before_serial=2 max_gap_after_serial=3 "
               "frames_presented=2 swaps_minus_frames_presented=2 tail_gap_ms=60.000 "
+              "swap_fps=53.571 new_frame_swap_fps=17.241 new_frame_p95_gap_ms=66.000 "
               "superseded_before_paint=0 new_frame_swaps=2 new_frame_max_gap_ms=66.000\r\n")
     first, rest = base.split("\r\n", 1)
     return first + "\r\n" + swaps + rest + totals
 
 
+def compact(n, count=None):
+    base = log(n)
+    count = n if count is None else count
+    prefix = base.split("start session=", 1)[0]
+    rows = [f"{i+1},{100+i}.000,{14+min(i, n-1)},1" for i in range(count)]
+    tags = [f"swap_ring session=1 seen={count} rows={count} cols=serial,qpc_ms,presented_serial,valid"]
+    for first in range(0, count, 8):
+        tags.append(f"swap_batch session=1 first={first} data=" + ";".join(rows[first:first+8]))
+    tags.append("gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
+                f"swaps={count} max_gap_ms=1.000 max_gap_before_serial=1 max_gap_after_serial=2 "
+                f"frames_presented={n} swaps_minus_frames_presented={count-n} tail_gap_ms=1.000 "
+                f"swap_fps=1000.000 new_frame_swap_fps={n*1000/count:.3f} "
+                f"new_frame_p95_gap_ms={count-n+1 if n < 20 else 1}.000 "
+                f"superseded_before_paint=0 new_frame_swaps={n} new_frame_max_gap_ms={count-n+1}.000")
+    return base + "".join(prefix + tag + "\r\n" for tag in tags)
+
+
 class PlaybackHandoffTests(unittest.TestCase):
+    def test_post_stop_swap_ring_has_a_hard_capacity_and_counts_repaints(self):
+        for n, count in [(2, 2), (8, 8), (9, 10), (937, 937), (937, 2048)]:
+            with self.subTest(n=n, count=count):
+                result = inspect(compact(n, count), require_swap_trace=True)
+                self.assertEqual(result["trace_source"], "post_stop_ring")
+                self.assertEqual(result["window_swap_trace"]["repaints"], count - n)
+                self.assertEqual(result["window_swap_trace"]["max_including_stop_ms"], count - n + 1)
+                self.assertEqual(result["kernel_execution"], "unverified")
+        sample = compact(9)
+        for old, new in [
+            ("seen=9 rows=9 cols=serial,qpc", "seen=2049 rows=0 cols=serial,qpc"),
+            ("seen=9 rows=9 cols=serial,qpc", "seen=10 rows=9 cols=serial,qpc"),
+            ("serial,valid", "serial,utc"), ("swap_ring session=1", "swap_ring session=2"),
+            ("swap_batch session=1 first=8", "swap_batch session=1 first=0"),
+            ("9,108.000,22,1", "9,108.000,22,0"), ("9,108.000,22,1", "9,108.000,22"),
+            ("9,108.000,22,1", "9,108.000,22,1;"), ("9,108.000", "8,108.000"),
+            ("9,108.000", "9,109.000"), ("9,108.000", "9,nan"),
+        ]:
+            self.assertIn(old, sample)
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                inspect(sample.replace(old, new), require_swap_trace=True)
+        mixed = verbose(log(2)).splitlines(keepends=True)[1]
+        for bad in [compact(937, 2049), sample.replace("\r\n", "\r\n" + mixed, 1),
+                    sample.replace("swap_batch", "absent")]:
+            with self.assertRaises(ValueError):
+                inspect(bad, require_swap_trace=True)
+
     def test_window_swap_trace_counts_repaints_and_distinguishes_stop_tail(self):
         sample = verbose(log(2))
         self.assertNotIn("window_swap_trace", inspect(sample))
@@ -58,14 +108,36 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertFalse(info["timing_ids_checked"])
         self.assertEqual(info["window_swap_trace"], dict(
             swaps=4, repaints=2, max_swap_gap_ms=30, max_between_frames_ms=50,
+            swap_fps=53.571, new_frame_fps_including_stop=17.241, between_frames_fps=20,
+            p95_including_stop_ms=66, p95_between_frames_ms=50,
+            last_new_frame_to_gate_ms=66, worst_interval_fps_equivalent=20,
             before_request=14, after_request=15, max_including_stop_ms=66, before_source=0, after_source=1))
         self.assertEqual(info["kernel_execution"], "unverified")
         self.assertEqual(info["display_swaps"], "unverified")
         changed = inspect(sample.replace("15,1,1,1,", "15,1,1,0,"), require_swap_trace=True)
         self.assertEqual(changed["window_swap_trace"]["after_source"], 0)
         self.assertEqual(changed["issue_counts"], {"substituted": 1})
-        interior = sample.replace("60.000", "1.000").replace("66.000", "50.001")
-        self.assertEqual(inspect(interior, require_swap_trace=True)["window_swap_trace"]["swaps"], 4)
+        interior = sample.replace("60.000", "1.000").replace("66.000", "50.001").replace("17.241", "35.088")
+        result = inspect(interior, require_swap_trace=True)["window_swap_trace"]
+        self.assertEqual(result["swaps"], 4)
+        self.assertEqual(result["last_new_frame_to_gate_ms"], 7)
+        self.assertEqual(result["worst_interval_fps_equivalent"], 20)
+
+    def test_stop_tail_percentile_rank_and_independent_rates(self):
+        for n, expected in [(19, 11), (20, 1), (21, 1)]:
+            trace = inspect(compact(n, n + 10), require_swap_trace=True)["window_swap_trace"]
+            self.assertEqual(trace["p95_including_stop_ms"], expected)
+            self.assertEqual(trace["p95_between_frames_ms"], 1)
+            self.assertEqual(trace["between_frames_fps"], 1000)
+            self.assertEqual(trace["new_frame_fps_including_stop"], round(n * 1000 / (n + 10), 3))
+        sample = verbose(log(2))
+        for field, wrong in [("swap_fps=53.571", "53.580"), ("new_frame_swap_fps=17.241", "20.000"),
+                             ("new_frame_p95_gap_ms=66.000", "50.000")]:
+            self.assertIn(field, sample)
+            for replacement in ["", "nan", "0.000", wrong]:
+                changed = field.split("=")[0] + "=" + replacement if replacement else ""
+                with self.subTest(field=field, changed=changed), self.assertRaises(ValueError):
+                    inspect(sample.replace(field, changed).replace("  ", " "), require_swap_trace=True)
 
     def test_swap_evidence_must_be_complete_and_consistent(self):
         sample = verbose(log(2))
@@ -158,6 +230,24 @@ class PlaybackHandoffTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             inspect(log(), presenter="none")
 
+    def test_startup_and_slider_travel_are_separate_from_presentation_rate(self):
+        sample = log(9).replace("timeline_delta_abs=9", "timeline_delta_abs=10").replace(
+            "timeline_fps_after_first_present=24.390", "timeline_fps_after_first_present=27.439")
+        result = inspect(sample)["presentation_window"]
+        self.assertEqual(result["play_to_first_present_ms"], 13)
+        self.assertEqual(result["first_present_to_stop_ms"], 328)
+        self.assertEqual(result["native_fps"], 23.976)
+        self.assertEqual(result["presented_fps_after_first_present"], 24.390)
+        self.assertEqual(result["timeline_fps_after_first_present"], 27.439)
+        stationary = sample.replace("timeline_delta_abs=10", "timeline_delta_abs=1").replace("27.439", "0.000")
+        self.assertEqual(inspect(stationary)["presentation_window"]["timeline_fps_after_first_present"], 0)
+        for old, new in [("pace_summary", "absent"), ("341.000", "342.000"), ("13.000", "13.001"),
+                         ("23.976 fps_override", "25.000 fps_override"), ("24.390", "27.439"),
+                         ("27.439", "24.390"), ("328.000", "0.000"), ("catchup_frames=1", "catchup_frames=0")]:
+            self.assertIn(old, sample)
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                inspect(sample.replace(old, new, 1))
+
     def test_unpaced_needs_its_own_nonce_pacing_and_matching_timing_rows(self):
         base = log(2)
         prefix = base.split("start session=", 1)[0]
@@ -165,7 +255,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         cols = ("i,frame,pos,t,iv,ready,uil,draw,render,queue,grab,credit,prev_end,ticks,"
                 "busy,pred,max_tick_gap,adv,adv_frames,last_adv,last_tick_diff,audio_syncs")
         sample = base.replace("frame_telemetry=1", "frame_telemetry=1 drop_frame=0")
-        sample = sample.replace("gpu_summary", pace + "\r\n" + prefix + "gpu_summary")
+        sample = sample.replace("pace_summary", pace + "\r\n" + prefix + "pace_summary")
         sample += prefix + "present_trace_header session=1 rows=2 cols=" + cols + "\r\n"
         for i in range(2):
             sample += prefix + f"present_trace session=1 row={i},{i},2" + ",0"*19 + "\r\n"
@@ -190,6 +280,15 @@ class PlaybackHandoffTests(unittest.TestCase):
         main = (root / "MainWindow.cpp").read_text(encoding="utf-8")
         self.assertIn("gpu_window.swap session=%1 serial=%2 qpc_ms=%3 utc=%4", window)
         self.assertIn("presented_serial=%5 presented_serial_valid=%6", window)
+        stop = window.split("GpuDisplayWindow::swapTelemetrySnapshot()", 1)[1].split(
+            "void GpuDisplayWindow::noteRealSwap()", 1)[0]
+        self.assertLess(stop.index("g_swapTelemetrySessionActive = false;"), stop.index("::summarize("))
+        self.assertLess(stop.index("::summarize("), stop.index("!swapTelemetryPerEventLogEnabled()"))
+        self.assertIn('windowEnvFlagEnabled( qgetenv( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) )', stop)
+        self.assertIn("seen <= kSwapTelemetryRingCapacity ? static_cast<int>( seen ) : 0", stop)
+        self.assertIn("playback_smoke.swap_ring session=%1 seen=%2 rows=%3 cols=serial,qpc_ms,presented_serial,valid", stop)
+        self.assertIn("playback_smoke.swap_batch session=%1 first=%2 data=%3", stop)
+        self.assertIn("kSwapTelemetryRingCapacity = 2048", (root / "GpuDisplayWindow.h").read_text("utf-8"))
         self.assertIn("task.requestSerial = readyFrame.requestSerial;", main)
         self.assertIn("task.gpuPresentationOptions.presentationSerial = task.requestSerial;", main)
         self.assertIn("playback_smoke.gpu_window_swaps session=%1", main)

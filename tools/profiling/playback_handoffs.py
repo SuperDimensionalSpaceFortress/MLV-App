@@ -7,8 +7,10 @@ Frame telemetry plus present trace or MLVAPP_PLAYBACK_FRAME_HANDOFFS=1
 is required. Never start playback to repair missing evidence. This diagnostic
 reads a bounded local file and writes only a summary to stdout. It does not
 award benchmark credit, identify an executed kernel or certify scanout.
---require-swap-trace joins existing verbose GPU window events to submissions.
-Counters-only logs cannot establish this mapping. Never change the timing
+--require-swap-trace joins verbose GPU window events or a complete post-stop
+swap ring to submissions. A wrapped ring or counters alone cannot establish
+this mapping. Stop-gate time includes end-of-session logging. Only interior
+intervals identify a pair of frame sources. Never change the timing
 arm's logging settings for this check, as synchronous logging affects cadence.
 """
 import argparse
@@ -25,10 +27,11 @@ PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute
 EXPECTED = {"none": {0}, "cuda_amaze": {1, 2, 3}, "gl_amaze": {4}, "bilinear": {5}}
 PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
              "gpu_texture_no_readback")
-TAGS = ("start", "summary", "pace_unpaced", "gpu_summary", "handoffs", "handoff_batch",
+TAGS = ("start", "summary", "pace_unpaced", "pace_summary", "gpu_summary", "handoffs", "handoff_batch",
         "present_trace_header", "present_trace")
 MARKER = re.compile(r"playback_smoke\.(" + "|".join(TAGS) + r")\b")
-VERBOSE = re.compile(r"playback_smoke\.(" + "|".join(TAGS) + r"|gpu_window_swaps)\b|(gpu_window\.swap)\b")
+VERBOSE = re.compile(r"playback_smoke\.(" + "|".join(TAGS) +
+                     r"|swap_ring|swap_batch|gpu_window_swaps)\b|(gpu_window\.swap)\b")
 PREFIX = re.compile(r"^\[[0-9T:.Z-]+\] \[INFO\] \[[^]\r\n]+\] $")
 FIELD = re.compile(r' ([a-zA-Z0-9_]+)=("[^"\r\n]*"|[^\s"]*)(?= |$)')
 LIMIT = 8 * 1024 * 1024
@@ -67,12 +70,73 @@ def records(raw, marker=MARKER):
         yield tag, fields
 
 
-def micros(value):
-    require(re.fullmatch(r"(?:0|[1-9][0-9]{0,19})\.[0-9]{3}", value), "invalid millisecond field")
+def thousandths(value):
+    require(re.fullmatch(r"(?:0|[1-9][0-9]{0,19})\.[0-9]{3}", value), "invalid fixed-point field")
     return int(value.replace(".", ""))
 
 
-def swap_trace(events, totals, serials, sources):
+def checked_fps(value, intervals, span_us, rounding_us):
+    # Cross-multiply to keep the producer's half milli-fps rounding separate
+    # from the error in the independently rounded clocks and tail gap.
+    rate = thousandths(value)
+    require(rate > 0 and span_us > rounding_us
+            and abs(rate * span_us - intervals * 1_000_000_000)
+            <= rate * rounding_us + (span_us + rounding_us + 1) // 2,
+            "inconsistent reported rate")
+    return rate / 1000
+
+
+def presentation_window(summary, timing, n):
+    """Audit the application's first-present-to-stop clock separately from GPU swaps."""
+    elapsed = thousandths(summary.get("elapsed_ms", ""))
+    first = thousandths(timing.get("first_present_ms", ""))
+    span = thousandths(timing.get("paced_elapsed_ms", ""))
+    require(summary.get("first_present_ms") == timing["first_present_ms"]
+            and span > 1 and abs(elapsed - first - span) <= 1, "inconsistent presentation window")
+    native = thousandths(summary.get("native_fps", ""))
+    target = thousandths(timing.get("pace_fps", ""))
+    require(native > 0 and target > 0 and summary.get("pace_fps") == timing["pace_fps"]
+            and summary.get("fps_override") in ("0", "1"), "inconsistent pace settings")
+    presented = checked_fps(timing.get("presented_fps_after_first_present", ""), n - 1, span, 1)
+    catchup = number(timing.get("first_present_catchup_frames", ""))
+    travel = max(0, number(summary.get("timeline_delta_abs", "")) - catchup)
+    rate = timing.get("timeline_fps_after_first_present", "")
+    if travel:
+        timeline = checked_fps(rate, travel, span, 1)
+    else:
+        require(rate == "0.000", "unexpected timeline movement")
+        timeline = 0.0
+    return dict(play_to_first_present_ms=first / 1000, first_present_to_stop_ms=span / 1000,
+                presented_fps_after_first_present=presented, timeline_fps_after_first_present=timeline,
+                first_present_catchup_frames=catchup, native_fps=native / 1000,
+                configured_pace_fps=target / 1000, fps_override=summary["fps_override"] == "1")
+
+
+def p95(samples):
+    return sorted(samples)[(95 * len(samples) - 1) // 100]
+
+
+def ring_events(header, take):
+    n = number(header.get("rows", ""), 2048)
+    require(n > 0 and header.get("seen") == str(n)
+            and header.get("cols") == "serial,qpc_ms,presented_serial,valid"
+            and set(header) == {"session", "seen", "rows", "cols"}, "incomplete swap ring")
+    events = []
+    for first in range(0, n, 8):
+        fields = take("swap_batch")
+        require(fields.get("first") == str(first) and set(fields) == {"session", "first", "data"},
+                "bad swap batch offset")
+        rows = fields["data"].split(";")
+        require(len(rows) == min(8, n - first), "wrong swap batch length")
+        for row in rows:
+            parts = row.split(",")
+            require(len(parts) == 4, "bad swap row")
+            events.append(dict(session=fields["session"], serial=parts[0], qpc_ms=parts[1],
+                               presented_serial=parts[2], presented_serial_valid=parts[3]))
+    return events
+
+
+def swap_trace(events, totals, serials, sources, compact):
     require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
             "inactive swap telemetry")
     count = len(events)
@@ -84,9 +148,9 @@ def swap_trace(events, totals, serials, sources):
     for i, event in enumerate(events, 1):
         require(event.get("serial") == str(i) and event.get("presented_serial_valid") == "1",
                 "missing or invalid swap")
-        require(set(event) == {"session", "serial", "qpc_ms", "utc", "presented_serial",
-                               "presented_serial_valid"}, "unexpected swap fields")
-        now = micros(event.get("qpc_ms", ""))
+        keys = {"session", "serial", "qpc_ms", "presented_serial", "presented_serial_valid"}
+        require(set(event) == (keys if compact else keys | {"utc"}), "unexpected swap fields")
+        now = thousandths(event.get("qpc_ms", ""))
         if times:
             require(now >= times[-1], "swap clock regressed")
             gaps.append(now - times[-1])
@@ -97,7 +161,7 @@ def swap_trace(events, totals, serials, sources):
     require([s for s, _ in frames] == serials and serials[0] > 0
             and all(a < b for a, b in zip(serials, serials[1:])), "swap and request serials disagree")
     # The producer rounds both QPC timestamps and the independently computed gap to 0.001 ms.
-    maximum = micros(totals.get("max_gap_ms", ""))
+    maximum = thousandths(totals.get("max_gap_ms", ""))
     before = number(totals.get("max_gap_before_serial", ""))
     require(0 < before < count and totals.get("max_gap_after_serial") == str(before + 1)
             and abs(gaps[before - 1] - maximum) <= 1 and abs(max(gaps) - maximum) <= 1,
@@ -106,10 +170,24 @@ def swap_trace(events, totals, serials, sources):
     intervals = [b[1] - a[1] for a, b in zip(frames, frames[1:])]
     worst = max(intervals)
     idx = intervals.index(worst)
-    tail = micros(totals.get("tail_gap_ms", "")) + times[-1] - frames[-1][1]
-    gated = micros(totals.get("new_frame_max_gap_ms", ""))
+    last_to_gate = thousandths(totals.get("tail_gap_ms", ""))
+    tail = last_to_gate + times[-1] - frames[-1][1]
+    gated = thousandths(totals.get("new_frame_max_gap_ms", ""))
     require(abs(max(worst, tail) - gated) <= 2, "inconsistent new frame gap")
+    gated_p95 = thousandths(totals.get("new_frame_p95_gap_ms", ""))
+    require(abs(p95(intervals + [tail]) - gated_p95) <= 2, "inconsistent new frame p95")
+    span = times[-1] - times[0]
+    swap_rate = checked_fps(totals.get("swap_fps", ""), count - 1, span, 1)
+    gated_rate = checked_fps(totals.get("new_frame_swap_fps", ""), len(frames),
+                             span + last_to_gate, 2)
+    interior = frames[-1][1] - frames[0][1]
+    require(interior > 1, "indeterminate new frame span")
     return dict(swaps=count, repaints=count - len(frames), max_swap_gap_ms=maximum / 1000,
+                swap_fps=swap_rate, new_frame_fps_including_stop=gated_rate,
+                p95_including_stop_ms=gated_p95 / 1000, p95_between_frames_ms=p95(intervals) / 1000,
+                between_frames_fps=round(len(intervals) * 1_000_000 / interior, 3),
+                last_new_frame_to_gate_ms=tail / 1000,
+                worst_interval_fps_equivalent=round(1_000_000 / worst, 3) if worst else None,
                 max_between_frames_ms=worst / 1000, before_request=serials[idx],
                 after_request=serials[idx + 1], max_including_stop_ms=gated / 1000,
                 before_source=sources[idx], after_source=sources[idx + 1])
@@ -143,6 +221,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         unpaced = take("pace_unpaced")
         require(unpaced.get("active") == "1" and unpaced.get("drop_frame") == start.get("drop_frame") == "0"
                 and unpaced.get("run_nonce", "").lower() == nonce.lower(), "unpaced binding")
+    timing_summary = take("pace_summary")
     gpu = take("gpu_summary")
     header = take("handoffs")
     require(summary.get("reason") == "play-stop", "abnormal stop")
@@ -236,10 +315,16 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             require(len(tokens) == len(columns) and tokens[:2] == [str(i), str(display)],
                     "timing trace and handoffs disagree")
         tag, trace = next(stream, (None, None))
-    extra = {}
+    extra = {"presentation_window": presentation_window(summary, timing_summary, n)}
     if require_swap_trace:
+        compact = tag == "swap_ring"
+        if compact:
+            require(not events, "mixed swap sources")
+            events = ring_events(trace, take)
+            tag, trace = next(stream, (None, None))
+        extra["trace_source"] = "post_stop_ring" if compact else "verbose"
         require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
-        extra["window_swap_trace"] = swap_trace(events, trace, serials, sources)
+        extra["window_swap_trace"] = swap_trace(events, trace, serials, sources, compact)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     for label in PIPELINES:
