@@ -17,7 +17,9 @@ from pathlib import Path
 
 
 COLUMNS = ("serial,display,request,render_input,image_w,image_h,"
-           "recon_texture_w,recon_texture_h,scale,pipeline,engine_mode")
+           "recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter")
+PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown")
+EXPECTED = {"none": {0}, "cuda_amaze": {1, 2, 3}, "gl_amaze": {4}, "bilinear": {5}}
 PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
              "gpu_texture_no_readback")
 TAGS = ("start", "summary", "pace_unpaced", "gpu_summary", "handoffs", "handoff_batch",
@@ -61,12 +63,14 @@ def records(raw):
         yield tag, fields
 
 
-def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace):
+def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter):
     require(0 < len(raw) <= LIMIT and b"\0" not in raw, "empty, oversized or binary log")
     require(hashlib.sha256(raw).hexdigest() == sha256.lower(), "log digest mismatch")
     require(re.fullmatch("[0-9a-fA-F]{32}", nonce), "invalid launcher nonce")
     require(pipeline in ("cpu", "gpu_texture_no_readback") and min(width, height) > 0
             and engine_mode >= 0, "invalid comparison settings")
+    require(presenter in EXPECTED and (pipeline == "cpu") == (presenter == "none"),
+            "incompatible presenter and pipeline")
     stream = records(raw)
 
     def take(tag):
@@ -101,6 +105,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace):
     require(header.get("cols") == COLUMNS, "unknown columns")
     require(set(header) == {"session", "rows", "seen", "cols"}, "unexpected header")
     counts = collections.Counter()
+    presenters = collections.Counter()
     issues = collections.Counter()
     first = {}
     last_serial = 0
@@ -116,13 +121,15 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace):
         require(len(rows) == min(8, n - index), "missing or extra rows")
         for row in rows:
             parts = row.split(",")
-            require(len(parts) == 11, "row shape")
+            require(len(parts) == 12, "row shape")
             # Only the selected input and engine setting can use -1 for unknown.
-            serial, display, request, source, w, h, tw, th, scale, route, mode = (
+            serial, display, request, source, w, h, tw, th, scale, route, mode, selected = (
                 -1 if i in (3, 10) and token == "-1" else number(token)
                 for i, token in enumerate(parts))
             require(route < len(PIPELINES), "unknown pipeline")
+            require(selected < len(PRESENTERS), "invalid presenter")
             counts[PIPELINES[route]] += 1
+            presenters[PRESENTERS[selected]] += 1
             displays.append(display)
             if index == 0:
                 require(str(display) == summary.get("first_presented_frame"), "first display mismatch")
@@ -139,6 +146,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace):
                 "scale": scale != 1,
                 "pipeline": PIPELINES[route] != pipeline,
                 "engine_setting": mode != engine_mode,
+                "presenter": selected not in EXPECTED[presenter] or (route == 4) != (selected != 0),
             }
             for name, bad in checks.items():
                 if bad:
@@ -168,7 +176,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace):
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     return dict(rows=n, pace=pace, timing_ids_checked=tag is not None, pipeline_counts=dict(counts), issue_counts=dict(issues),
-                first_issue_index=first, skipped_input_indices=jumps,
+                presenter_counts=dict(presenters), first_issue_index=first, skipped_input_indices=jumps,
                 repeated_inputs=repeats, backwards_inputs=backwards,
                 kernel_execution="unverified", display_swaps="unverified")
 
@@ -181,6 +189,7 @@ def main():
     for key in ("width", "height", "engine-mode"):
         parser.add_argument("--" + key, type=int, required=True)
     parser.add_argument("--pace", choices=("paced", "unpaced"), required=True)
+    parser.add_argument("--presenter", choices=tuple(EXPECTED), required=True)
     parser.add_argument("--pipeline", choices=("cpu", "gpu_texture_no_readback"), required=True)
     args = vars(parser.parse_args())
     path = args.pop("log")

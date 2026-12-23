@@ -12,12 +12,30 @@
 // The runner owns the existing smoke log and its retention. Up to 4096
 // numeric rows per session, under 1 MiB of additional log text. No sidecar.
 // Reset on the next session. Release storage with the window.
+#include <QString>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace playback_frame_handoff
 {
+// A texture without readback can be produced by several presenters. Use
+// the completed handoff and the success flags from this submission only.
+enum class Presenter { None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown };
+
+inline Presenter presenter( bool active, bool noReadback, bool amaze, bool bilinear, const QString &mode )
+{
+    if( !noReadback ) return Presenter::None;
+    if( !active || amaze == bilinear ) return Presenter::Unknown;
+    if( bilinear )
+        return mode == QStringLiteral("gl_r16_bilinear_shader") ? Presenter::Bilinear : Presenter::Unknown;
+    if( mode == QStringLiteral("direct_device_bayer16") ) return Presenter::CudaDirect;
+    if( mode == QStringLiteral("retained_device_bayer16") ) return Presenter::CudaRetained;
+    if( mode == QStringLiteral("gl_r16_bridge") ) return Presenter::CudaBridge;
+    if( mode == QStringLiteral("gl_compute_r16_zero_readback") ) return Presenter::GlCompute;
+    return Presenter::Unknown;
+}
+
 // One GUI submission. Render input is the final index selected by drawFrame,
 // including any held-frame redraw. Neither that index nor the pipeline status
 // certifies pixel identity, the kernel executed on a cache miss, or a swap.
@@ -32,6 +50,7 @@ struct Row
     int scale;
     int pipeline;
     int engineMode;
+    Presenter texturePresenter;
 };
 
 // Only record numeric fields. The smoke runner formats bounded batches after
@@ -64,7 +83,7 @@ public:
     // sequence of batch offsets and independently matched run/session binding.
     static const char *columns()
     {
-        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode";
+        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter";
     }
 
     std::string batch( std::size_t first ) const
@@ -79,7 +98,8 @@ public:
                   + ',' + std::to_string( r.imageWidth ) + ',' + std::to_string( r.imageHeight )
                   + ',' + std::to_string( r.reconTextureWidth ) + ',' + std::to_string( r.reconTextureHeight )
                   + ',' + std::to_string( r.scale ) + ',' + std::to_string( r.pipeline )
-                  + ',' + std::to_string( r.engineMode );
+                  + ',' + std::to_string( r.engineMode )
+                  + ',' + std::to_string( static_cast<int>( r.texturePresenter ) );
         }
         return data;
     }

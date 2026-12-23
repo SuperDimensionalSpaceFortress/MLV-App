@@ -22,7 +22,7 @@ def log(n=9, pipeline=TEXTURE):
         f"handoffs session=1 seen={n} rows={n} cols={COLUMNS}",
     ]
     size = "1808,2268" if pipeline == TEXTURE else "0,0"
-    rows = [f"{i+14},{i},{i},{i},1808,2268,{size},1,{PIPELINES.index(pipeline)},1" for i in range(n)]
+    rows = [f"{i+14},{i},{i},{i},1808,2268,{size},1,{PIPELINES.index(pipeline)},1,{int(pipeline == TEXTURE)}" for i in range(n)]
     for first in range(0, n, 8):
         data = ";".join(rows[first:first+8])
         tags.append(f"handoff_batch session=1 first={first} data={data}")
@@ -32,7 +32,7 @@ def log(n=9, pipeline=TEXTURE):
 def inspect(text, **kwargs):
     raw = text.encode("utf-8")
     options = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808,
-                   height=2268, pipeline=TEXTURE, engine_mode=1, pace="paced")
+                   height=2268, pipeline=TEXTURE, engine_mode=1, pace="paced", presenter="cuda_amaze")
     return audit(raw, **{**options, **kwargs})
 
 
@@ -41,7 +41,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         for path in ("cpu", TEXTURE):
             for n in (2, 8, 9, 16, 937):
                 with self.subTest(path=path, n=n):
-                    info = inspect(log(n, path), pipeline=path)
+                    info = inspect(log(n, path), pipeline=path, presenter="none" if path == "cpu" else "cuda_amaze")
                     self.assertEqual(info["rows"], n)
                     self.assertEqual(info["issue_counts"], {})
                     self.assertEqual(info["pipeline_counts"], {path: n})
@@ -70,11 +70,12 @@ class PlaybackHandoffTests(unittest.TestCase):
                 inspect(text)
 
     def test_each_submission_is_checked_including_middle_frames(self):
-        good = "17,3,3,3,1808,2268,1808,2268,1,4,1"
+        good = "17,3,3,3,1808,2268,1808,2268,1,4,1,1"
         for index, value, issue in (
             (0, 16, "stale_serial"), (1, 5, "display_request"), (2, 940, "outside_cut"),
             (3, -1, "missing_source"), (3, 2, "substituted"), (4, 904, "image_size"),
             (5, 1134, "image_size"), (6, 0, "texture_size"), (7, 1134, "texture_size"),
+            (11, 4, "presenter"), (11, 5, "presenter"), (11, 6, "presenter"),
             (8, 2, "scale"), (10, -1, "engine_setting"),
         ):
             fields = good.split(",")
@@ -91,10 +92,20 @@ class PlaybackHandoffTests(unittest.TestCase):
 
     def test_mixed_pipeline_has_no_implicit_route_credit(self):
         mixed = log().replace("cpu_frames=0", "cpu_frames=1").replace(TEXTURE+"_frames=9", TEXTURE+"_frames=8")
-        mixed = mixed.replace(",1,4,1;", ",1,0,1;", 1)
+        mixed = mixed.replace(",1,4,1,1;", ",1,0,1,0;", 1)
         result = inspect(mixed)
-        self.assertEqual(result["issue_counts"], {"pipeline": 1})
+        self.assertEqual(result["issue_counts"], {"pipeline": 1, "presenter": 1})
         self.assertEqual(result["first_issue_index"]["pipeline"], 0)
+
+    def test_presenter_must_match_the_intended_device_path(self):
+        for code, expected in ((1, "cuda_amaze"), (2, "cuda_amaze"), (3, "cuda_amaze"),
+                               (4, "gl_amaze"), (5, "bilinear")):
+            raw = log().replace(",2268,1,4,1,1", f",2268,1,4,1,{code}")
+            self.assertEqual(inspect(raw, presenter=expected)["issue_counts"], {})
+            if code > 3:
+                self.assertEqual(inspect(raw)["issue_counts"], {"presenter": 9})
+        with self.assertRaises(ValueError):
+            inspect(log(), presenter="none")
 
     def test_unpaced_needs_its_own_nonce_pacing_and_matching_timing_rows(self):
         base = log(2)
@@ -125,6 +136,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2] / "platform" / "qt"
         header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
         self.assertIn('return "' + COLUMNS + '";', header)
+        self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown", header)
         self.assertIn("batchSize = 8;", header)
         self.assertIn("limit = 4096;", header)
         policy = (root / "MainWindowGpuPreviewPolicy.h").read_text(encoding="utf-8")

@@ -5,9 +5,10 @@
 #include <QFile>
 
 namespace {
+using playback_frame_handoff::Presenter;
 using playback_frame_handoff::Row;
 using playback_frame_handoff::Recorder;
-constexpr Row held { 17, 51, 51, 48, 1808, 2268, 904, 1134, 2, 4, -1 };
+constexpr Row held { 17, 51, 51, 48, 1808, 2268, 904, 1134, 2, 4, -1, Presenter::CudaDirect };
 }
 
 TEST(PlaybackFrameHandoff, RetainsRequestedAndSelectedInputsAndBothSizes)
@@ -15,9 +16,9 @@ TEST(PlaybackFrameHandoff, RetainsRequestedAndSelectedInputsAndBothSizes)
     Recorder trace;
     trace.begin( true );
     trace.note( held );
-    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1 } );
+    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None } );
     ASSERT_EQ( 2u, trace.seen() );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1;18,52,53,-1,0,0,0,0,0,0,-1"), trace.batch( 0 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1;18,52,53,-1,0,0,0,0,0,0,-1,0"), trace.batch( 0 ) );
     ASSERT_TRUE( trace.batch( 2 ).empty() );
 }
 
@@ -51,8 +52,27 @@ TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
     const auto first = trace.batch( 0 );
     ASSERT_TRUE( first.find( "18446744073709551615," ) == 0 );
     ASSERT_EQ( 7, std::count( first.begin(), first.end(), ';' ) );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1"), trace.batch( Recorder::limit - 1 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1"), trace.batch( Recorder::limit - 1 ) );
     ASSERT_TRUE( trace.batch( Recorder::limit ).empty() );
+}
+
+TEST(PlaybackFrameHandoff, AFailedAttemptDoesNotIdentifyThePresenter)
+{
+    using playback_frame_handoff::presenter;
+    const auto direct = QStringLiteral("direct_device_bayer16");
+    const auto fallback = QStringLiteral("gl_r16_bilinear_shader");
+    ASSERT_TRUE(presenter(true, true, true, false, direct) == Presenter::CudaDirect);
+    ASSERT_TRUE(presenter(true, true, true, false, QStringLiteral("retained_device_bayer16")) == Presenter::CudaRetained);
+    ASSERT_TRUE(presenter(true, true, true, false, QStringLiteral("gl_r16_bridge")) == Presenter::CudaBridge);
+    ASSERT_TRUE(presenter(true, true, true, false, QStringLiteral("gl_compute_r16_zero_readback")) == Presenter::GlCompute);
+    ASSERT_TRUE(presenter(true, true, false, true, fallback) == Presenter::Bilinear);
+    ASSERT_TRUE(presenter(true, false, true, false, direct) == Presenter::None);
+    ASSERT_TRUE(presenter(false, true, true, false, direct) == Presenter::Unknown);
+    ASSERT_TRUE(presenter(true, true, true, true, direct) == Presenter::Unknown);
+    ASSERT_TRUE(presenter(true, true, true, false, fallback) == Presenter::Unknown);
+    ASSERT_TRUE(presenter(true, true, false, true, direct) == Presenter::Unknown);
+    ASSERT_TRUE(presenter(true, true, false, false, direct) == Presenter::Unknown);
+    ASSERT_TRUE(presenter(true, true, true, false, QString()) == Presenter::Unknown);
 }
 
 TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
