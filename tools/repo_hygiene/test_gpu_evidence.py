@@ -739,6 +739,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(status='completed'),
                 dict(status='running', pid=None, fired=None, out=None),
                 dict(status='done', pid=None, fired=None, out=None),
+                dict(status='done', pid=4312, fired='', out=r'C:\synthetic\dispatch.log'),
+                dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=''),
                 dict(status='fired', pid=None, fired=None, out=None),
                 dict(status='fired', pid=0, fired='no', out='not-launched'),
             ):
@@ -752,6 +754,27 @@ Add-Content "$PSScriptRoot/calls" $Id
                 refused = subprocess.run(command, capture_output=True, timeout=30)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertFalse(list(req.parent.glob('*.sent')))
+            # Crash recovery: a hub row already transitioned to proven terminal 'done'
+            # with pid/fired/out intact reconciles once without scheduling a duplicate.
+            done_row = dict(
+                orig_rows[0],
+                status='done',
+                pid=4312,
+                fired='2026-12-23T23:20:00Z',
+                out=r'C:\synthetic\dispatch.log',
+            )
+            gate.publish(pending, [done_row])
+            recovered = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(recovered.returncode, 0, recovered.stderr)
+            self.assertEqual(recovered.stdout.count(b'QUEUED GPU-'), 1)
+            self.assertEqual(len(list(req.parent.glob('*.sent'))), 1)
+            rows_after = json.loads(pending.read_text(encoding='utf-8-sig'))
+            self.assertEqual(len(rows_after), 1)
+            self.assertEqual(rows_after[0]['status'], 'done')
+            again = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            self.assertEqual(again.stdout.count(b'QUEUED GPU-'), 0)
+            next(req.parent.glob('*.sent')).unlink()
             gate.publish(pending, orig_rows)
             queue_path = hub / 'card-queue.json'
             orig_queue = json.loads(queue_path.read_text(encoding='utf-8-sig'))
