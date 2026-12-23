@@ -458,6 +458,19 @@ TEST(LookAssistScene, ModelChangesCannotReplaySafetyFallback)
     ASSERT_EQ( 4000, result.temperature );
 }
 
+TEST(LookAssistScene, OptionalProcessingAllocationCanFailBeforeDefaultSetters)
+{
+    const auto source = readRepoFile( QStringLiteral("src/processing/raw_processing.c") );
+    const int allocation = source.indexOf( QStringLiteral("processing = calloc( 1, sizeof(processingObject_t) )") );
+    const int check = source.indexOf( QStringLiteral("if (!processing) return NULL;"), allocation );
+    ASSERT_TRUE( allocation > 0 && check > allocation
+                 && check < source.indexOf( QStringLiteral("processing->filter ="), allocation ) );
+    const int init = source.indexOf( QStringLiteral("processing = alloc_processing_object_buffers();") );
+    const int guard = source.indexOf( QStringLiteral("if (!processing) return NULL;"), init );
+    ASSERT_TRUE( init > check && guard > init
+                 && guard < source.indexOf( QStringLiteral("processing->exr_mode ="), init ) );
+}
+
 TEST(LookAssistScene, RecoveryInstallsExportExrMode)
 {
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );

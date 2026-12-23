@@ -155,7 +155,7 @@ def train(db, outputs, excluded, aliases=None):
         registered.add(project)
         shoot = aliases.get(project, project)
         prefix = project + "__"
-        if not key.startswith(prefix) or len(key) == len(prefix):
+        if not valid_id(key) or not key.startswith(prefix) or not valid_id(key[len(prefix):]):
             raise ValueError("clip key must begin with its project ID and contain a clip ID")
         clip = key[len(prefix):].casefold()
         prior = canonical.get((shoot, clip))

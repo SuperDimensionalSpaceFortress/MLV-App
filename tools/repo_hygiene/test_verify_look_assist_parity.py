@@ -349,6 +349,22 @@ class LookAssistParityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check_export(gui, cap.replace("originalCutOut=150", "originalCutOut=151")+log, [report])
 
+    def test_raw_flag_domains_apply_to_every_frame(self):
+        prefix, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
+        export = json.loads(end)
+        for old, new in (("fix=1", "fix=2147483647"), ("fix=1", "fix=-1"),
+                         ("iso=1", "iso=3"), ("mean23=0", "mean23=2"),
+                         ("disableAlias=0", "disableAlias=-1"), ("avg=0", "avg=1"),
+                         ("debayer=1", "debayer=9"), ("valid=2", "valid=-2"),
+                         ("black=2047", "black=6000")):
+            bad = self.raw.replace(old, new)
+            export["raw_frames"][1] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.check_export(self.gui, prefix + "\n[BATCH] LOOK_ASSIST render " + json.dumps(export), [self.report])
+            report = dict(self.report, guiRaw=bad, headlessRaw=bad)
+            with self.subTest(sampled=bad), self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(self.raw, bad), [report])
+
     def test_unsampled_raw_must_be_a_native_record(self):
         prefix, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
         export = json.loads(end)

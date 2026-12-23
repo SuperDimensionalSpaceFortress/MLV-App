@@ -647,3 +647,28 @@ Verification checks every native RAW record and recognizes the multiline
 external dark-frame warning. A readable published output with changed
 length reports a mismatch. Native tests passed 402 cases and Python
 passed 250. Both partitions accounted for 10,216 tests in 934 classes.
+
+### Private meter setup and allocation failure
+
+When Look Assist is enabled, shared receipt application installs EXR
+before metering. This covers the private GUI, thumbnail and headless
+routes. Final grade installation still applies the receipt setting.
+
+The processing buffer allocator checks the root, filter, LUT, matrices
+and blur buffers before use. On failure it releases partial ownership.
+An isolated MinGW probe linked the release objects except main and
+wrapped malloc and calloc. It failed each of the first 47 allocations
+in turn. All returned a null processing object and a subsequent normal
+initialization and free succeeded. This test covers the allocation
+phase before the default setters. It does not simulate general memory
+exhaustion across the decoder or expression evaluator.
+
+RAW verification now enforces native flag, mode and level constraints,
+including the matching interpolation fields. Blank clip IDs cannot count
+towards training. A private replay reproduced the model hash. Native
+tests passed 404 cases and Python passed 252. Both platform partitions
+accounted for 10,218 tests in 934 classes.
+
+A separate pre-existing resume limitation remains. A DNG with readable
+level tags and a truncated payload can pass the existing level check.
+The grade record proves settings and cannot establish payload integrity.

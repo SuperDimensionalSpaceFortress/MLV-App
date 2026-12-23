@@ -168,6 +168,14 @@ class TrainingTest(unittest.TestCase):
         self.assertTrue(model["useRidge"])
         self.assertLess(audit["ridgeMAE"], audit["medianMAE"])
 
+    def test_blank_stored_clip_cannot_qualify_a_shoot(self):
+        row = self.db["clips"]["three__clip0"]
+        for suffix in (" ", "\t", "\n", "\u2003"):
+            self.db["clips"] = {k: v for k, v in self.db["clips"].items() if v["projectId"] in ("one", "two")}
+            self.db["clips"]["three__" + suffix] = row
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                train(self.db, [], set())
+
     def test_only_measured_shoots_count_for_full_and_held_out_fits(self):
         targets = [["jpg", "a", 2.4]]
         model, audit = train(self.db, targets, {"four"})

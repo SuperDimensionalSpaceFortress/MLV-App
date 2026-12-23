@@ -610,6 +610,11 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
     clampToGuiRanges( receipt );
 
+    // Private GUI, thumbnail and batch meters run before the final grade.
+    // Start them in the same gamut mode as the live receipt.
+    if( receipt->lookAssistEnabled() && processingObject )
+        applyReceiptExrMode( receipt->exrMode(), processingObject );
+
     /* ---- Raw fixes enable/disable ---- */
     llrpSetFixRawMode( mlvObject, (int)receipt->rawFixesEnabled() );
 

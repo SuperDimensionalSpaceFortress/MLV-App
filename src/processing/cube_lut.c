@@ -70,6 +70,7 @@ inline float triLerp(float x, float y, float z, float q000, float q001, float q0
 lut_t * init_lut( void )
 {
     lut_t *lut = calloc( 1, sizeof( lut_t ) );
+    if (!lut) return NULL;
     lut->intensity = 100;
     return lut;
 }

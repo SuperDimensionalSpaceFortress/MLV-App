@@ -79,6 +79,24 @@ static void destroy_runtime_objects(mlvObject_t * video)
     video->cached_frames = nullptr;
 }
 
+TEST(ReceiptApplier, PrivateAnalysisStartsWithTheReceiptExrMode)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_runtime_objects(video.get(), raw.get(), processing.get());
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled(true);
+    receipt.setExrMode(false);
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    const int unchecked = processing->exr_mode;
+    receipt.setExrMode(true);
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    destroy_runtime_objects(video.get());
+    ASSERT_EQ(1, unchecked);
+    ASSERT_EQ(0, processing->exr_mode);
+}
+
 TEST(ReceiptApplier, FastProxyReceiptMapsToRuntimeState)
 {
     ReceiptSettings receipt;

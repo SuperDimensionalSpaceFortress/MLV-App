@@ -101,6 +101,7 @@ def valid_calibration(state):
     fields = state.split(" ")
     if len(fields) != len(RAW_FIELDS):
         return False
+    values = {}
     for key, field in zip(RAW_FIELDS, fields):
         name, _, token = field.partition("=")
         if key != name:
@@ -112,7 +113,17 @@ def valid_calibration(state):
         elif (not re.fullmatch(r"(?:0|-?[1-9][0-9]{0,9})", token)
               or not -(2**31) <= int(token) < 2**31):
             return False
-    return True
+        else:
+            values[key] = int(token)
+    # The two labels read the same interpolation member. Flags and modes
+    # are constrained by the Qt controls and the native RAW setters.
+    flags = ("fix", "interp", "mean23", "alias", "blend", "avg", "disableAlias")
+    return (all(values[k] in (0, 1) for k in flags)
+            and values["interp"] == values["avg"]
+            and values["iso"] in (0, 1, 2) and values["valid"] in (0, 1, 2)
+            and -4 <= values["pattern"] <= 4 and -2 <= values["correction"] <= 2
+            and 0 <= values["chroma"] <= 3 and 0 <= values["debayer"] <= 8
+            and 0 <= values["black"] < values["white"] <= 65535)
 
 
 def batch_records(log, stem, source_name, dark_frame):
