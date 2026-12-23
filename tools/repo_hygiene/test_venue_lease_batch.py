@@ -6753,9 +6753,10 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             j = text.index(end, i)
             self.assertLess(j - i, 6000, "the block grew past the loop it should end at: " + start)
             return text[i:j + len(end)]
-        byname = cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $jrPoll").replace("[DateTime]::UtcNow", "$script:now")
+        byname = cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $jrPoll }").replace("[DateTime]::UtcNow", "$script:now")
         # (r7, sol key r6 B1 and B3: both loops cut their next poll to the time left, and the reconcile window has one clock start, read through a fake Stopwatch here)
-        recon = cut("$cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()", "Start-Sleep -Seconds $crPoll\n            }").replace("[Diagnostics.Stopwatch]::StartNew()", "$fakeClock")
+        # (r9, adversary-bcb881aa.json A4: both loops poll to their end, so the shortest read here takes 1 ms: a read that costs nothing never moves the fake clock there)
+        recon = cut("$cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()", "Start-Sleep -Seconds $crPoll }\n            }").replace("[Diagnostics.Stopwatch]::StartNew()", "$fakeClock")
         ps = ["$ErrorActionPreference = 'Stop'",
               "$fakeClock = [pscustomobject]@{}; $fakeClock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalSeconds = $script:sec } }",
               "function Start-Sleep { param([double]$Seconds) $script:now = $script:now.AddSeconds($Seconds); $script:sec += $Seconds }",
@@ -6768,15 +6769,15 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
               "$t0 = [DateTime]::new(2026, 12, 19, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $found = 0",
               "$AgentShare = 'x'; $b = @{ openJobId = 'lease-batch-open-x' }",
               "$script:site = 'byname'",
-              "foreach ($ClaimPollSec in 1, 5) { foreach ($dlSec in 0.2, 0.5, 1, 1.5, 3, 10, 30) { for ($lat = 0.0; $lat -le 40; $lat += 0.5) {",
-              "  $script:now = $t0; $script:sec = 0.0; $script:lat = $lat; $deadline = $t0.AddSeconds($dlSec); $op = $null; $openResultTs = $null",
+              "foreach ($ClaimPollSec in 1, 5) { foreach ($dlSec in 0.2, 0.5, 1, 1.5, 3, 10, 30) { for ($step = 0; $step -le 80; $step++) {",
+              "  $script:now = $t0; $script:sec = 0.0; $script:lat = [Math]::Max(0.001, $step * 0.5); $deadline = $t0.AddSeconds($dlSec); $op = $null; $openResultTs = $null",
               "  while ($true) {\n" + byname + "\n  }",
               "  $points++",
               "  if ($null -ne $op) { $found++; if ($script:now -ge $deadline) { $bad.Add(\"byname dl=$dlSec lat=$lat poll=${ClaimPollSec}: an answer at $(($script:now - $deadline).TotalSeconds) s past the deadline was taken as the receipt\") } }",
               "} } }",
               "$script:site = 'cleanup'",
-              "foreach ($ClaimPollSec in 1, 5, 30) { foreach ($CancelReconcileSec in 1, 2, 5, 30, 120) { for ($lat = 0.0; $lat -le 45; $lat += 0.5) {",
-              "  $script:now = $t0; $script:sec = 0.0; $script:lat = $lat; $deadline = $t0",
+              "foreach ($ClaimPollSec in 1, 5, 30) { foreach ($CancelReconcileSec in 1, 2, 5, 30, 120) { for ($step = 0; $step -le 90; $step++) {",
+              "  $script:now = $t0; $script:sec = 0.0; $script:lat = [Math]::Max(0.001, $step * 0.5); $deadline = $t0",
               "  " + recon,
               "  $points++",
               "  if ($script:sec -gt $CancelReconcileSec + 1) { $bad.Add(\"cleanup window=$CancelReconcileSec lat=$lat poll=${ClaimPollSec}: the reconcile took $($script:sec) s\") }",
