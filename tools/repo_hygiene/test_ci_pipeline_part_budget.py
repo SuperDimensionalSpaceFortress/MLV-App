@@ -761,6 +761,18 @@ class PipelinePartBudgetTests(unittest.TestCase):
                 self.assertEqual(tuple(owners[0].tests), (name,))
                 self.assertIn("-solo", owners[0].name)
 
+    def test_the_two_longest_amaze_export_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r17: the merge queue of PR 1090 killed exact-28 at 240 s (exit 124). Its 12
+        # DualIsoGpuAmazeExport and DualIsoGpuConfigureCache tests take about 176 s on an ordinary hosted runner; these two are
+        # the longest (45 and 37 s locally). Only they are solo: the class's other tests stay in shared shards.
+        solos = {
+            "DualIsoGpuAmazeExport.PlaybackWithExportEnvNeverRunsAmazeOnTheGpu",
+            "DualIsoGpuAmazeExport.GpuExportAmazeKillSwitchFallsBackToCpu",
+        }
+        self.assertLessEqual(solos, set(self.test_names))
+        alone = {shard.tests[0] for shard in self.shards if "-solo" in shard.name}
+        self.assertEqual({name for name in alone if name.startswith("DualIsoGpuAmazeExport.")}, solos)
+
     def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
         # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
