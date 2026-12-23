@@ -875,6 +875,12 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
                    "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );",
                    "if( alreadyPlaying && verdict.ok ) {",
                    "if( !m_programmaticPlayLedger.admit( verdict ) )")
+        # Pin the continuous path from entry through the second check. Finding
+        # each line separately also matches a dead branch around either check.
+        entry = ("{ QScopedValueRollback<QElapsedTimer> playBudget( m_automatedLookWaitTimer ); "
+                 + ordered[0] + " bool lookReady = true; " + ordered[1] + " " + ordered[2])
+        if not normalised.startswith(entry):
+            problems.append("programmaticPlay must contain the live initial and post-wait window checks at entry")
         last = -1
         for needed in ordered:
             at = normalised.find(needed)

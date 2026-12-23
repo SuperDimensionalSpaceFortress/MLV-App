@@ -3593,7 +3593,9 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
 
     def test_missing_or_unconditional_post_look_window_check_is_caught(self) -> None:
         after = "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );"
-        for replacement in ("", "verdict = checkPlayableWindow( site, requestedSeconds );"):
+        for replacement in ("", "verdict = checkPlayableWindow( site, requestedSeconds );",
+                            "if( false ) { " + after + " }", "if( false ) " + after,
+                            "return false; " + after):
             with self.subTest(replacement=replacement):
                 self._assert_caught(self._mutated(after, replacement), "programmaticPlay must contain")
 
@@ -4392,8 +4394,15 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
 
     def test_b2_the_play_window_is_timed_from_the_moment_play_has_started(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
-        after_play = code[code.index('"gui-smoke-measured",'):]
-        self.assertIn("playbackClock.restart();", after_play[:2500])
+        # The paused window check uses this same site before grade preparation.
+        # Only the successful Play path can start the measurement clock.
+        trigger = 'if( !programmaticPlay( "gui-smoke-measured",'
+        self.assertEqual(code.count(trigger), 1)
+        after_play = code[code.index(trigger):][:2500]
+        checked = after_play.index("if( !ui->actionPlay->isChecked() )")
+        failure_end = after_play.index("}", checked)
+        self.assertIn("return 7;", after_play[checked:failure_end])
+        self.assertGreater(after_play.index("playbackClock.restart();"), failure_end)
 
     def test_b3_the_gate_measures_the_range_the_engine_plays(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])

@@ -180,12 +180,22 @@
     },
     {
       "path": "platform/qt/LookAssistLifecyclePolicy.h",
-      "anchor": "return sameTarget && busy && remainingMs ( ) > 0 ;",
+      "anchor": "return sameTarget && busy && ! failed && remainingMs ( ) > 0 ;",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "Defers a busy worker only while the same clip has budget left. The final callback checks the current target and actual grade readiness independently and refuses late delivery.",
+      "justification": "A failed grade immediately reaches refusal even while a worker exits. A busy worker can defer only for the same clip within the original budget. The final callback checks actual grade readiness.",
       "lines": [
-        97
+        116
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( ms > 0 ) sleepGuiThreadForSmokeRunner ( ms ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Only sleep for whole milliseconds left in the preparation budget. The presentation, grade and admission checks independently determine whether Play can proceed.",
+      "lines": [
+        11955
       ]
     },
     {

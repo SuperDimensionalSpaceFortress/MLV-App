@@ -65,6 +65,15 @@ inline bool applicableDynamicCurve( const Curve &curve, qint64 frameCount )
     return true;
 }
 
+// A cut wholly before or after the curve clamps every frame to one endpoint.
+// Interior cuts can interpolate between keys even if neither key is inside.
+template<class Curve>
+inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint64 last )
+{
+    return first >= 0 && first < last && last < frames && applicableDynamicCurve( curve, frames )
+        && curve.keyframes.front().frameIndex < last && curve.keyframes.back().frameIndex > first;
+}
+
 // A return to the same session row can reuse the receipt address. The clip
 // generation and the effective Look Assist mode belong to the request too.
 struct LookTarget
@@ -100,9 +109,11 @@ public:
 
     bool pending() const { return m_pending; }
     bool refused() const { return m_refused; }
-    bool deferWhileBusy( bool sameTarget, bool busy ) const
+    bool deferWhileBusy( bool sameTarget, bool busy, bool failed ) const
     {
-        return sameTarget && busy && remainingMs() > 0;
+        // The safety timer deliberately stops polling after a failure. Its
+        // last callback must still complete even during the worker tail.
+        return sameTarget && busy && !failed && remainingMs() > 0;
     }
     bool reject( quint64 id )
     {

@@ -23,6 +23,7 @@
 #include <QPointer>
 #include <QString>
 #include <QThread>
+#include <chrono>
 
 #include <algorithm>
 #include <atomic>
@@ -49,6 +50,7 @@ public:
         lookassist::LookAssistWhiteBalanceBounds wbBounds;
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     };
 
     struct Result
@@ -258,6 +260,7 @@ private:
         auto isCancelled = [this, &task]() -> bool
         {
             return m_stopped->load( std::memory_order_acquire )
+                || std::chrono::steady_clock::now() >= task.job.deadline
                 || m_generation->load( std::memory_order_acquire ) != task.job.generation
                 || ( task.rawReceiver && task.receiverAlive
                      && !task.receiverAlive->load( std::memory_order_acquire ) );
@@ -266,10 +269,18 @@ private:
         Result result;
         result.generation = task.job.generation;
         result.receiptIdentity = task.job.receiptIdentity;
+        // Expiry is a terminal delivery for the current visit. Ordinary
+        // generation cancellation, teardown and receiver loss remain silent.
+        const auto reportExpiry = [&]() {
+            if( std::chrono::steady_clock::now() < task.job.deadline ) return;
+            result.success = false;
+            result.cancelled = true;
+            deliver( task, std::move( result ) );
+        };
 
         if( isCancelled() )
         {
-            result.cancelled = true;
+            reportExpiry();
             return;
         }
 
@@ -280,6 +291,12 @@ private:
             return;
         }
 
+        if( isCancelled() )
+        {
+            freeMlvObject( privateMlv );
+            reportExpiry();
+            return;
+        }
         processingObject_t *privateProc = initProcessingObject();
         if( !privateProc )
         {
@@ -335,7 +352,7 @@ private:
                     extraMlvObjects.push_back( extra );
                 }
             }
-            const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+            const bool ok = !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateProc,
                 task.job.cutIn0,
@@ -377,6 +394,7 @@ private:
         {
             deliver( task, std::move( result ) );
         }
+        else reportExpiry();
     }
 
     void deliver( const PendingTask &task, Result result )

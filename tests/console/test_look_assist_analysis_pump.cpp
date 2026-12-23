@@ -249,6 +249,23 @@ TEST(LookAssistAnalysisPump, AHeldResultThatComesBackDuringAnotherSessionIsHeldA
     ASSERT_EQ( 1, ran );
 }
 
+TEST(LookAssistAnalysisPump, ExpiredWorkDoesNotRunOnEitherRoute)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    int ran = 0;
+    using Clock = std::chrono::steady_clock;
+    const auto expired = Clock::now();
+    ASSERT_FALSE( pump.call( expired, [&]() { ++ran; } ) );
+    ASSERT_EQ( 0, ran );
+    pump.beginSession( &worker );
+    ASSERT_FALSE( pump.call( expired, [&]() { ++ran; } ) );
+    ASSERT_EQ( 0, ran );
+    ASSERT_TRUE( pump.call( Clock::time_point::max(), [&]() { ++ran; } ) );
+    ASSERT_EQ( 1, ran );
+    pump.endSession();
+}
+
 TEST(LookAssistAnalysisPump, TheRenderDrainPresentsAndIsBounded)
 {
     AnalysisWorker worker;
@@ -576,7 +593,7 @@ TEST(LookAssistAnalysisPumpWiring, EverySiteAPumpTurnCanReachHoldsItself)
 TEST(LookAssistAnalysisPumpWiring, TheAsyncResultIsDeliveredThroughTheHold)
 {
     const QString source = mainWindowSource();
-    ASSERT_TRUE( source.contains( QStringLiteral( "std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot]() mutable" ) ) );
+    ASSERT_TRUE( source.contains( QStringLiteral( "std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot, workDeadline]() mutable" ) ) );
     ASSERT_TRUE( source.contains( QStringLiteral( "QMetaObject::invokeMethod( this, [this, landAsyncResult]() { m_lookAssistPump.runOrHold( landAsyncResult ); }, Qt::QueuedConnection );" ) ) );
 }
 
@@ -596,8 +613,19 @@ TEST(LookAssistAnalysisPumpWiring, ATogglePutsAPendingResultOutOfDate)
 TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTheCensus)
 {
     const QString source = mainWindowSource();
-    // The async result and the display-meter progress callback.
-    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
+    // The worker's deadline cleanup is a third delivery. It must be held too,
+    // and must never clear a different generation or receipt after the hold.
+    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
+    const int expiry = source.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]()" ) );
+    ASSERT_TRUE( expiry >= 0 );
+    const int end = source.indexOf( QStringLiteral( "}, Qt::QueuedConnection );" ), expiry );
+    ASSERT_TRUE( end > expiry );
+    const auto cleanup = source.mid( expiry, end - expiry );
+    const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) );
+    const int generation = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() != dispatchGeneration" ) );
+    const int target = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget != receipt ) return;" ) );
+    const int clear = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
+    ASSERT_TRUE( hold >= 0 && generation > hold && target > generation && clear > target );
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
@@ -605,7 +633,7 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     // seedR16AmazeTextureAdmissionIfNeeded -> R16 probe completion (harmless to analysis: updates
     // m_r16AdmissionSeedState, reaps m_r16SeedThread, and refreshes the non-modal quality indicator
     // without mutating MLV/processing state or dispatching frames).
-    ASSERT_EQ( 5, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    ASSERT_EQ( 6, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
     const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
     ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );

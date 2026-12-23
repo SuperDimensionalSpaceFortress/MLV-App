@@ -6126,12 +6126,13 @@ TEST(LookAssistScene, AutoNextDefersWorkerTailAndBlocksSessionRetry)
     Admission admission( [&]() { return now; } );
     const auto first = admission.begin();
     ASSERT_TRUE( admission.pending() && !admission.refused() );
-    ASSERT_TRUE( admission.deferWhileBusy( true, true ) );
+    ASSERT_TRUE( admission.deferWhileBusy( true, true, false ) );
+    ASSERT_FALSE( admission.deferWhileBusy( true, true, true ) );
     ASSERT_TRUE( admission.current( first ) );
-    ASSERT_FALSE( admission.deferWhileBusy( false, true ) );
-    ASSERT_FALSE( admission.deferWhileBusy( true, false ) );
+    ASSERT_FALSE( admission.deferWhileBusy( false, true, false ) );
+    ASSERT_FALSE( admission.deferWhileBusy( true, false, false ) );
     now += std::chrono::milliseconds( 180000 );
-    ASSERT_FALSE( admission.deferWhileBusy( true, true ) );
+    ASSERT_FALSE( admission.deferWhileBusy( true, true, false ) );
     ASSERT_TRUE( admission.reject( first ) );
     ASSERT_FALSE( admission.pending() );
     ASSERT_TRUE( admission.refused() );
@@ -6154,6 +6155,22 @@ TEST(LookAssistScene, AutomatedLookChargesSetupAndRemeasuresAfterEachPump)
     ASSERT_TRUE( ready.refusal( true, 179999, false ) == nullptr );
     ASSERT_TRUE( ready.refusal( true, 180000, false ) != nullptr );
     ASSERT_TRUE( ready.refusal( true, 209998, false ) != nullptr );
+}
+
+TEST(LookAssistScene, KeyframesMustInterpolateInTheEffectiveCut)
+{
+    using look_assist_lifecycle::curveSpansCut;
+    lookassist::LookAssistKeyframeCurve curve;
+    curve.keyframes.push_back( {700, 0, 5600, 0} );
+    curve.keyframes.push_back( {900, 100, 6500, 10} );
+    ASSERT_FALSE( curveSpansCut( curve, 1200, 0, 599 ) );
+    ASSERT_FALSE( curveSpansCut( curve, 1200, 0, 700 ) );
+    ASSERT_FALSE( curveSpansCut( curve, 1200, 900, 1199 ) );
+    ASSERT_FALSE( curveSpansCut( curve, 1200, 750, 750 ) );
+    ASSERT_FALSE( curveSpansCut( curve, 1200, -1, 799 ) );
+    ASSERT_FALSE( curveSpansCut( curve, 1200, 700, 1200 ) );
+    ASSERT_TRUE( curveSpansCut( curve, 1200, 750, 850 ) );
+    ASSERT_TRUE( curveSpansCut( curve, 1200, 700, 900 ) );
 }
 
 TEST(LookAssistScene, AutomatedLookRequiresOrderedKeysInsideTheLoadedClip)
@@ -6288,11 +6305,33 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_TRUE( refused > 0 && trigger > refused );
     ASSERT_TRUE( source.contains( QStringLiteral("m_nextClipTarget.matches( automatedLookTarget() ) && automatedLookState().ready()") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("look.curveApplied = m_activeDynamicLookReceipt == receipt") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("applicableDynamicCurve( m_activeDynamicLookCurve, getMlvFrames( m_pMlvObject ) )") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("curveMatchesPlaybackCut( m_activeDynamicLookCurve )") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0 )") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("first != sampledFirst || last != sampledLast") ) );
     const int verify = source.indexOf( QStringLiteral("if( !smokeTarget.matches( automatedLookTarget() )"), settle );
     ASSERT_TRUE( settle < verify && verify < play );
     ASSERT_TRUE( source.contains( QStringLiteral("m_dynamicLookAssistSampler.isSamplingInFlight()") ) );
     ASSERT_FALSE( source.contains( QStringLiteral("warmup_during_measured_pass=1") ) );
+}
+
+TEST(LookAssistScene, SmokeChargesSetupAndFallbackToTheSameDeadline)
+{
+    QFile file( repo_file_path( QStringLiteral("platform/qt/MainWindow.cpp") ) );
+    ASSERT_TRUE( file.open( QIODevice::ReadOnly | QIODevice::Text ) );
+    const QString src = QString::fromUtf8( file.readAll() );
+    const int entry = src.indexOf( QStringLiteral("int MainWindow::runGuiPlaybackSmoke(") );
+    const int timer = src.indexOf( QStringLiteral("m_automatedLookWaitTimer.start();"), entry );
+    const int open = src.indexOf( QStringLiteral("openMlvSet("), entry );
+    const int receipt = src.indexOf( QStringLiteral("ReceiptLoader::loadFromFile("), entry );
+    const int settle = src.indexOf( QStringLiteral("while( fallbackSettleClock.elapsed()"), entry );
+    const int pump = src.indexOf( QStringLiteral("qApp->processEvents("), settle );
+    const int check = src.indexOf( QStringLiteral("if( smokeExpired() ) return 14;"), pump );
+    const int retry = src.indexOf( QStringLiteral("requestFrameRefresh("), pump );
+    const int sleep = src.indexOf( QStringLiteral("settleSleep( 10 );"), retry );
+    ASSERT_TRUE( entry > 0 && entry < timer && timer < open && open < receipt && receipt < settle );
+    ASSERT_TRUE( settle < pump && pump < check && check < retry && retry < sleep );
+    ASSERT_TRUE( src.contains( QStringLiteral("job.deadline = automatedLookWorkDeadline();") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("!ok && std::chrono::steady_clock::now() < probeDeadline") ) );
 }
 
 TEST(LookAssistScene, SamplingAndPlayShareTheOriginalDeadline)
@@ -6322,7 +6361,10 @@ TEST(LookAssistScene, AutomatedPreparationChecksTheLastPointBeforeEachLaunch)
     const int guard = src.indexOf( QStringLiteral("if( verdict.ok )"), window );
     const int wait = src.indexOf( QStringLiteral("waitForAutomatedLookAssist( site )"), gate );
     const int grade = src.indexOf( QStringLiteral("m_preparedSmokeGrade != automatedGradeSnapshot()"), gate );
-    const int log = src.indexOf( QStringLiteral("play_gate.admitted"), gate );
+    const int log = src.indexOf( QStringLiteral("play_gate.reserved"), gate );
+    ASSERT_FALSE( src.contains( QStringLiteral("play_gate.admitted") ) );
+    ASSERT_FALSE( src.contains( QStringLiteral("automation.look_assist_ready") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("automation.look_assist_precheck") ) );
     const int last = src.indexOf( QStringLiteral("if( !automatedLookBudgetAvailable() )"), log );
     const int play = src.indexOf( QStringLiteral("ui->actionPlay->trigger()"), gate );
     ASSERT_TRUE( gate > 0 && gate < window && window < guard && guard < wait && wait < grade );

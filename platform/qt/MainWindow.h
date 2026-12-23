@@ -1324,6 +1324,8 @@ private:
     bool m_waitingForAutomatedLook = false;
     QElapsedTimer m_automatedLookWaitTimer;
     look_assist_lifecycle::AutomatedLook automatedLookState();
+    bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
+                                  int sampledFirst = -1, int sampledLast = -1 ) const;
     bool waitForAutomatedLookAssist( const char *site, int *waitMs = nullptr, bool refreshDiagnostics = false );
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
@@ -2726,6 +2728,7 @@ private:
     QByteArray m_preparedSmokeGrade;
     QByteArray automatedGradeSnapshot();
     bool automatedLookBudgetAvailable( int requiredMs = 1 ) const;
+    std::chrono::steady_clock::time_point automatedLookWorkDeadline() const;
     void programmaticStop( const char *site );
     void forceLoopOffForAutomation( const char *site );
     void uncheckLoopForAutoPlayNext();

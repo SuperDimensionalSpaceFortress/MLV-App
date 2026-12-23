@@ -11472,6 +11472,21 @@ look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget()
              receipt->lookAssistDynamic() };
 }
 
+bool MainWindow::curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
+                                          int sampledFirst, int sampledLast ) const
+{
+    if( !m_pMlvObject ) return false;
+    const int frames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+    if( frames < 2 ) return false;
+    const auto range = playback_frame_range::engineCutRangeForPlay(
+        ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
+        !f3CutRangeRepairDisabledByEnvironment() );
+    const int first = range.cutIn - 1;
+    const int last = range.cutOut - 1;
+    if( sampledFirst >= 0 && ( first != sampledFirst || last != sampledLast ) ) return false;
+    return look_assist_lifecycle::curveSpansCut( curve, frames, first, last );
+}
+
 look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
 {
     look_assist_lifecycle::AutomatedLook look;
@@ -11494,7 +11509,7 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1;
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
     look.curveApplied = m_activeDynamicLookReceipt == receipt
-        && look_assist_lifecycle::applicableDynamicCurve( m_activeDynamicLookCurve, getMlvFrames( m_pMlvObject ) )
+        && curveMatchesPlaybackCut( m_activeDynamicLookCurve )
         && m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() );
     look.failed = look.needsCurve && !look.safetyFallback && m_failedAutomatedLookGeneration != 0
         && m_failedAutomatedLookGeneration == m_dynamicLookAssistSampler.generation();
@@ -11509,6 +11524,21 @@ bool MainWindow::automatedLookBudgetAvailable( int requiredMs ) const
         ? look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) : requiredMs;
     const int transition = m_nextClipAdmission.pending() ? m_nextClipAdmission.remainingMs() : requiredMs;
     return look_assist_lifecycle::mayStartLookWork( play, transition, requiredMs );
+}
+
+// Snapshot on the GUI thread. Workers only read a monotonic time point,
+// even if the GUI has since unwound its timer or moved to the next clip.
+std::chrono::steady_clock::time_point MainWindow::automatedLookWorkDeadline() const
+{
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    auto until = Clock::time_point::max();
+    if( m_automatedLookWaitTimer.isValid() )
+        until = now + std::chrono::milliseconds(
+            look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) );
+    if( m_nextClipAdmission.pending() )
+        until = qMin( until, now + std::chrono::milliseconds( m_nextClipAdmission.remainingMs() ) );
+    return until;
 }
 
 QByteArray MainWindow::automatedGradeSnapshot()
@@ -11559,7 +11589,8 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
     const auto *clip = m_pMlvObject;
     const int position = ui->horizontalSliderPosition->value();
     bool requested = false;
-    if( refreshDiagnostics && !initial.failed && !m_lastLookAssistDiagnosticsValid && !initial.busy )
+    if( refreshDiagnostics && !initial.failed && !m_lastLookAssistDiagnosticsValid && !initial.busy
+        && automatedLookBudgetAvailable() )
     {
         // Setup and any synchronous delivery count against this same deadline.
         on_checkBoxLookAssistEnable_clicked( true );
@@ -11593,10 +11624,12 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
     }
     const int elapsed = static_cast<int>( timer.elapsed() );
     if( waitMs ) *waitMs = elapsed;
-    logInteractionEvent( QStringLiteral("automation.look_assist_ready"),
-        QStringLiteral("site=%1 ready=%2 wait_ms=%3 reason=%4")
+    // This sink can itself exhaust the remaining budget. Only a later
+    // playback start can confirm that the request survived the final checks.
+    logInteractionEvent( QStringLiteral("automation.look_assist_precheck"),
+        QStringLiteral("site=%1 eligible=%2 wait_ms=%3 reason=%4")
             .arg( QString::fromLatin1( site ) ).arg( bool01( !reason ) ).arg( elapsed )
-            .arg( QString::fromLatin1( reason ? reason : "complete" ) ) );
+            .arg( QString::fromLatin1( reason ? reason : "candidate" ) ) );
     if( !reason && !automatedLookBudgetAvailable() ) reason = "LOOK_ASSIST_TIMEOUT";
     if( reason ) m_lastPlayGateRefusalMessage = QString::fromLatin1( reason );
     return !reason;
@@ -11606,6 +11639,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
 {
     QTextStream out(stdout);
     QTextStream err(stderr);
+    // Charge clip open, receipt loading and the paused seek to the same
+    // preparation clock. The effective mode is known after applying the receipt.
+    QScopedValueRollback<QElapsedTimer> smokeBudget( m_automatedLookWaitTimer );
+    if( !options.disableLookAssist && !export_receipt::isLookAssistDisabledByEnv() )
+        m_automatedLookWaitTimer.start();
     m_lookAssistAutoWarmupDeferralCount = 0;
     // PLAYBACK-SOURCE-FRAME-IDENTITY-1 r8 pass 1 A1: a visual-capture run holds every clip it opens from the open (see recordClipOpenSourceStamp)
     m_holdClipSourceFromOpen = !options.visualCaptureDir.isEmpty();
@@ -11901,9 +11939,21 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         qApp->processEvents( QEventLoop::AllEvents );
     }
 
-    QScopedValueRollback<QElapsedTimer> smokeBudget( m_automatedLookWaitTimer );
     const auto smokeTarget = automatedLookTarget();
     const bool lookAssistEnabledForSmoke = smokeTarget.enabled;
+    if( !lookAssistEnabledForSmoke ) m_automatedLookWaitTimer.invalidate();
+    const auto smokeExpired = [this, &err, lookAssistEnabledForSmoke]() {
+        if( !lookAssistEnabledForSmoke || automatedLookBudgetAvailable() ) return false;
+        recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+        err << "[GUI-SMOKE] ERROR: " << m_lastPlayGateRefusalMessage << "\n";
+        return true;
+    };
+    const auto settleSleep = [this]( int maximum ) {
+        const int ms = m_automatedLookWaitTimer.isValid()
+            ? qMin( maximum, look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) )
+            : maximum;
+        if( ms > 0 ) sleepGuiThreadForSmokeRunner( ms );
+    };
     int lookAssistWaitMs = 0;
     if( lookAssistEnabledForSmoke )
     {
@@ -11920,6 +11970,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             err << "[GUI-SMOKE] ERROR: " << m_lastPlayGateRefusalMessage << "\n";
             return 14;
         }
+        if( smokeExpired() ) return 14;
         const bool prepared = waitForAutomatedLookAssist( "gui-smoke", &lookAssistWaitMs, true );
         if( !prepared || !smokeTarget.matches( automatedLookTarget() ) || !m_lastLookAssistDiagnosticsValid )
         {
@@ -11954,11 +12005,14 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         fallbackSettleClock.start();
         qint64 nextRetryMs = 50;
 
+        if( smokeExpired() ) return 14;
         requestFrameRefresh( true, "gui-smoke-look-assist-safety-fallback-settle" );
         while( fallbackSettleClock.elapsed() < 8000
             && !isFrameSettledForAnalysis( fallbackFrame, fallbackRequestFloor ) )
         {
+            if( smokeExpired() ) return 14;
             qApp->processEvents( QEventLoop::AllEvents );
+            if( smokeExpired() ) return 14;
             if( m_pRenderThread
              && m_pRenderThread->isIdle()
              && fallbackSettleClock.elapsed() >= nextRetryMs
@@ -11969,9 +12023,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                     "gui-smoke-look-assist-safety-fallback-settle-retry" );
                 nextRetryMs = fallbackSettleClock.elapsed() + 50;
             }
-            sleepGuiThreadForSmokeRunner( 10 );
+            settleSleep( 10 );
         }
+        if( smokeExpired() ) return 14;
         qApp->processEvents( QEventLoop::AllEvents );
+        if( smokeExpired() ) return 14;
 
         const bool fallbackSettled =
             isFrameSettledForAnalysis( fallbackFrame, fallbackRequestFloor );
@@ -11991,6 +12047,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                 .arg( bool01( m_pRenderThread && m_pRenderThread->isIdle() ) )
                 .arg( bool01( m_frameChanged ) )
                 .arg( bool01( m_frameStillDrawing ) ) );
+        if( smokeExpired() ) return 14;
         if( !fallbackSettled )
         {
             err << "[GUI-SMOKE] ERROR: Look Assist safety fallback frame did not settle; "
@@ -12118,16 +12175,10 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
           && cpuStableMs < settleCpuStableMs
           && settleClock.elapsed() < settleCpuMaxMs ) )
     {
-        if( !automatedLookBudgetAvailable() )
-        {
-            recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
-            err << "[GUI-SMOKE] ERROR: " << m_lastPlayGateRefusalMessage << "\n";
-            return 14;
-        }
+        if( smokeExpired() ) return 14;
         qApp->processEvents( QEventLoop::AllEvents );
-        const int sleepMs = m_automatedLookWaitTimer.isValid()
-            ? qMin( 25, look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) ) : 25;
-        if( sleepMs ) sleepGuiThreadForSmokeRunner( sleepMs );
+        settleSleep( 25 );
+        if( smokeExpired() ) return 14;
 
         if( options.settleCpuPercent >= 0.0
          && lastCpuSeconds >= 0.0
@@ -12171,9 +12222,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             .arg( settleCpuMaxMs ) );
     for( int attempt = 0; attempt < 400 && m_pRenderThread && !m_pRenderThread->isIdle(); ++attempt )
     {
+        if( smokeExpired() ) return 14;
         qApp->processEvents( QEventLoop::AllEvents );
-        sleepGuiThreadForSmokeRunner( 5 );
+        settleSleep( 5 );
     }
+    if( smokeExpired() ) return 14;
 
     // CUDA-PLAYBACK-FULLSCREEN-UI-1 round 2: measures the foreground+fullscreen preamble
     // below so it can be reported (preamble_ms on the DONE line) without being charged
@@ -12334,6 +12387,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             << "\n";
         return 13;
     };
+    if( smokeExpired() ) return 14;
     if( !fullscreenVerified )
     {
         return logFullscreenSmokeFailure(
@@ -12358,7 +12412,8 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
                && lookLabelClock.elapsed() < 1000 )
         {
             qApp->processEvents( QEventLoop::AllEvents );
-            sleepGuiThreadForSmokeRunner( 5 );   // master: every runner sleep is accounted apart from GUI busy
+            if( smokeExpired() ) return 14;
+            settleSleep( 5 );
             lookLabelShown = lookLabelShownText( &lookLabelSurface );
         }
         // shown= and expected= stay the LOOK LINE only; the info lines are appended after wait_ms= (the runner's regex).
@@ -12468,6 +12523,7 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old
     // code requested the LARGER of the two and let a short timeout hide behind a long target).
+    if( smokeExpired() ) return 14;
     if( !smokeTarget.matches( automatedLookTarget() )
         || ( lookAssistEnabledForSmoke && ( smokeGrade.isEmpty() || smokeGrade != automatedGradeSnapshot() ) ) )
     {
@@ -21290,7 +21346,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     {
         LookAssistKeyframeCurve cachedCurve;
         if( LookAssistKeyframeCurve::parse( cached.keyframesSerialized, &cachedCurve )
-            && look_assist_lifecycle::applicableDynamicCurve( cachedCurve, getMlvFrames( m_pMlvObject ) ) )
+            && curveMatchesPlaybackCut( cachedCurve ) )
         {
             receipt->setLookAssistKeyframes( cached.keyframesSerialized );
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -21772,13 +21828,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     {
         const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
         if( !automatedLookBudgetAvailable() ) return;
-        m_lookAssistPump.call( [&]()
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
         {
             get_area_average_downscale_raw_thumnail( m_pMlvObject,
                                                      analysisFrame,
                                                      downscaleFactor,
                                                      reinterpret_cast<unsigned char *>( thumbnail.data() ) );
-        } );
+        } ) ) return;
     }
 
     LookAssistStats stats = analyzeLookAssistThumbnail(
@@ -21808,13 +21864,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             {
                 const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
                 if( !automatedLookBudgetAvailable() ) return;
-                m_lookAssistPump.call( [&]()
+                if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
                 {
                     get_fast_subsampled_raw_thumbnail( m_pMlvObject,
                                                        candFrame,
                                                        downscaleFactor,
                                                        reinterpret_cast<unsigned char *>( probeThumb.data() ) );
-                } );
+                } ) ) return;
             }
             const LookAssistStats candStats = analyzeLookAssistThumbnail(
                 reinterpret_cast<const unsigned char *>( probeThumb.constData() ),
@@ -21836,13 +21892,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             {
                 const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.rawThumbMs );
                 if( !automatedLookBudgetAvailable() ) return;
-                m_lookAssistPump.call( [&]()
+                if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
                 {
                     get_area_average_downscale_raw_thumnail( m_pMlvObject,
                                                              chosenFrame,
                                                              downscaleFactor,
                                                              reinterpret_cast<unsigned char *>( thumbnail.data() ) );
-                } );
+                } ) ) return;
             }
             const LookAssistStats chosenStats = analyzeLookAssistThumbnail(
                 reinterpret_cast<const unsigned char *>( thumbnail.constData() ),
@@ -21902,7 +21958,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         processedThumbnail.resize( colorWidth * colorHeight * 3 );
         bool renderedAtExposure = false;
         if( !automatedLookBudgetAvailable() ) return false;
-        m_lookAssistPump.call( [&]()
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
         {
             renderedAtExposure = ReceiptApplier::processedThumbnailAtExposure(
                 m_pMlvObject,
@@ -21911,7 +21967,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                 exposureStops,
                 reinterpret_cast<unsigned char *>( processedThumbnail.data() ) );
-        } );
+        } ) ) return false;
         if( !renderedAtExposure )
             return false;
         *out = analyzeLookAssistThumbnail(
@@ -21978,7 +22034,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             const double presetExposureStops =
                 presetForLookAssistScene( scene, stats, nullptr, nullptr, flavor ).exposure / 100.0;
             if( !automatedLookBudgetAvailable() ) return;
-            m_lookAssistPump.call( [&]()
+            if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
             {
                 renderedAtPresetExposure = ReceiptApplier::processedThumbnailAtExposure(
                     m_pMlvObject,
@@ -21987,20 +22043,20 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                     presetExposureStops,
                     reinterpret_cast<unsigned char *>( processedThumbnail.data() ) );
-            } );
+            } ) ) return;
         }
         bool processedRendered = renderedAtPresetExposure;
         if( !renderedAtPresetExposure )
         {
             if( !automatedLookBudgetAvailable() ) return;
-            m_lookAssistPump.call( [&]()
+            if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
             {
                 processedRendered = get_area_average_downscale_thumnail( m_pMlvObject,
                                                      analysisFrame,
                                                      colorDownscaleFactor,
                                                      qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                                                      reinterpret_cast<unsigned char *>( processedThumbnail.data() ) ) != 0;
-            } );
+            } ) ) return;
         }
         processedColorStats = analyzeLookAssistThumbnail(
                     reinterpret_cast<const unsigned char *>( processedThumbnail.constData() ),
@@ -22021,7 +22077,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 const double liftedStops = m_pMlvObject->processing->exposure_stops + liftStops;
                 bool liftedRendered = false;
                 if( !automatedLookBudgetAvailable() ) return;
-                m_lookAssistPump.call( [&]()
+                if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
                 {
                     liftedRendered = ReceiptApplier::processedThumbnailAtExposure(
                         m_pMlvObject,
@@ -22030,7 +22086,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                         liftedStops,
                         reinterpret_cast<unsigned char *>( liftedThumbnail.data() ) );
-                } );
+                } ) ) return;
                 if( liftedRendered )
                 {
                     const LookAssistStats liftedStats = analyzeLookAssistThumbnail(
@@ -22068,7 +22124,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         const look_assist_pump::SegmentClock segment( &m_lookAssistApplyTiming.meterMs );
         const auto meterActive = std::make_shared<std::atomic<bool>>( true );
         if( !automatedLookBudgetAvailable() ) return;
-        m_lookAssistPump.call( [&]()
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
         {
             displayStatsValidUi = ReceiptApplier::lookAssistDisplayMeter(
                 m_pMlvObject,
@@ -22089,7 +22145,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         updateLookAssistProgress( percent, message );
                     }, Qt::QueuedConnection );
                 } );
-        } );
+        } ) ) { meterActive->store( false, std::memory_order_release ); return; }
         meterActive->store( false, std::memory_order_release );
     }
     updateLookAssistProgress( 65, tr( "Solving white balance..." ) );
@@ -22259,6 +22315,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lookAssistWorkersInFlight.fetch_add( 1, std::memory_order_acq_rel );
 
         std::thread([this,
+                     workDeadline = automatedLookWorkDeadline(),
                      mlvObj,
                      thumbCopy,
                      processedThumbCopy,
@@ -22313,15 +22370,32 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             struct WorkerScopeGuard
             {
                 std::atomic<int> *counter;
-                ~WorkerScopeGuard() { counter->fetch_sub( 1, std::memory_order_acq_rel ); }
-            } worker_scope_guard{ &m_lookAssistWorkersInFlight };
+                std::function<void()> finish;
+                ~WorkerScopeGuard()
+                {
+                    finish();
+                    counter->fetch_sub( 1, std::memory_order_acq_rel );
+                }
+            } worker_scope_guard{ &m_lookAssistWorkersInFlight, [this, workDeadline, dispatchGeneration, receipt]() {
+                if( std::chrono::steady_clock::now() < workDeadline ) return;
+                QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]() {
+                    m_lookAssistPump.runOrHold( [this, dispatchGeneration, receipt]() {
+                        if( m_lookAssistAsyncGeneration.load() != dispatchGeneration
+                            || m_lookAssistAsyncTarget != receipt ) return;
+                        m_lookAssistAsyncTarget = nullptr;
+                        m_lookAssistApplied.clearIf( receipt );
+                        clearLookAssistProgress();
+                    } );
+                }, Qt::QueuedConnection );
+            } };
 
             /* Cheap early-out BEFORE expensive renders/solves: a clip switch or live edit
              * bumps m_lookAssistAsyncGeneration before waiting in drainLookAssistWorkers,
              * so checking this before each probe/render keeps drain waits short. */
-            auto isCancelled = [this, dispatchGeneration]() -> bool
+            auto isCancelled = [this, dispatchGeneration, workDeadline]() -> bool
             {
-                return m_lookAssistAsyncGeneration.load( std::memory_order_acquire ) != dispatchGeneration;
+                return std::chrono::steady_clock::now() >= workDeadline
+                    || m_lookAssistAsyncGeneration.load( std::memory_order_acquire ) != dispatchGeneration;
             };
             if( isCancelled() )
             {
@@ -22966,7 +23040,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             }
             // Marshal results back to the UI thread. An analysis may be pumping when this is delivered: the result waits for
             // its landing, then the generation check below decides, as it would have with no pump.
-            std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot]() mutable
+            std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot, workDeadline]() mutable
             {
                 // Re-check: clip must not have changed since dispatch.
                 if( m_lookAssistAsyncGeneration.load() != dispatchGeneration )
@@ -22989,6 +23063,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     return;
                 if( m_lookAssistAsyncTarget == receipt )
                     m_lookAssistAsyncTarget = nullptr;
+                if( std::chrono::steady_clock::now() >= workDeadline )
+                {
+                    m_lookAssistApplied.clearIf( receipt );
+                    clearLookAssistProgress();
+                    return;
+                }
                 look_assist_lifecycle::ProgrammaticSliderScope asyncLandSliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
 
                 // Apply diagnostics state
@@ -23418,7 +23498,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 {
                     LookAssistKeyframeCurve savedCurve;
                     if( LookAssistKeyframeCurve::parse( activeReceipt->lookAssistKeyframes(), &savedCurve )
-                        && look_assist_lifecycle::applicableDynamicCurve( savedCurve, getMlvFrames( m_pMlvObject ) ) )
+                        && curveMatchesPlaybackCut( savedCurve ) )
                     {
                         refreshActiveDynamicLookCurveFromReceipt( activeReceipt );
                     }
@@ -23515,7 +23595,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         {
             bool rendered = false;
             if( !automatedLookBudgetAvailable() ) return false;
-            m_lookAssistPump.call( [&]() { rendered = render( exposureStops, renderTemperature, renderTint, picture ); } );
+            if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]() { rendered = render( exposureStops, renderTemperature, renderTint, picture ); } ) ) return false;
             return rendered;
         };
     };
@@ -23543,11 +23623,11 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             // analysis (clip) levels so a render's level sync cannot move it.
             int solved = 0;
             if( !automatedLookBudgetAvailable() ) { if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp; return; }
-            m_lookAssistPump.call( [&]()
+            if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
             {
                 solved = findMlvWhiteBalanceAtAnalysisLevels( m_pMlvObject, analysisFrame, rawX, rawY,
                                                               solvedTemperature, solvedTint, 0 );
-            } );
+            } ) ) { if( solvedTemperature ) *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp; return; }
             if( !solved && solvedTemperature )
             {
                 *solvedTemperature = kLookAssistWhiteBalanceRejectedTemp;
@@ -23776,7 +23856,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         postProcessedThumbnail.resize( colorWidth * colorHeight * 3 );
         int postRendered = 0;
         if( !automatedLookBudgetAvailable() ) return false;
-        m_lookAssistPump.call( [&]()
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
         {
             processingObject_t *postClone = processingCloneForAnalysis( m_pProcessingObject );
             if( postClone )
@@ -23794,7 +23874,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     reinterpret_cast<unsigned char *>( postProcessedThumbnail.data() ) );
                 processingFreeClone( postClone );
             }
-        } );
+        } ) ) return false;
         lastPostRendered = ( postRendered != 0 );
         // r3 adversary pass 5 A1: an unrendered buffer (allocation failure) holds stale bytes, never a measurement.
         if( !postRendered )
@@ -24182,14 +24262,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         dumpThumbnail.resize( colorWidth * colorHeight * 3 );
         int dumpRendered = 0;
         if( !automatedLookBudgetAvailable() ) return QString();
-        m_lookAssistPump.call( [&]()
+        if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
         {
             dumpRendered = get_area_average_downscale_thumnail( m_pMlvObject,
                                                  analysisFrame,
                                                  colorDownscaleFactor,
                                                  qMax( 1, mlvappEffectiveWorkerThreadCount() ),
                                                  reinterpret_cast<unsigned char *>( dumpThumbnail.data() ) );
-        } );
+        } ) ) return QString();
         if( !dumpRendered ) return QString();   // r3 adversary pass 5 A1: an unrendered buffer is never encoded or bound
         const QImage dumpImage( reinterpret_cast<const uchar *>( dumpThumbnail.constData() ),
                                 colorWidth, colorHeight, colorWidth * 3, QImage::Format_RGB888 );
@@ -24241,13 +24321,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             stateThumbnail.resize( colorWidth * colorHeight * 3 );
             int stateRendered = 0;
             if( !automatedLookBudgetAvailable() ) { processingFreeClone( dumpClone ); break; }
-            m_lookAssistPump.call( [&]()
+            if( !m_lookAssistPump.call( automatedLookWorkDeadline(), [&]()
             {
                 stateRendered = get_area_average_downscale_thumnail_with_processing(
                     m_pMlvObject, analysisFrame, colorDownscaleFactor,
                     qMax( 1, mlvappEffectiveWorkerThreadCount() ), dumpClone, &dumpSettings,
                     reinterpret_cast<unsigned char *>( stateThumbnail.data() ) );
-            } );
+            } ) ) { processingFreeClone( dumpClone ); break; }
             processingFreeClone( dumpClone );
             if( !stateRendered ) continue;
             const QImage stateImage( reinterpret_cast<const uchar *>( stateThumbnail.constData() ),
@@ -24692,7 +24772,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         LookAssistKeyframeCurve existingCurve;
         const bool hasValidSavedCurve =
             LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
-            && ( m_exportInProgress ? !existingCurve.isEmpty() : look_assist_lifecycle::applicableDynamicCurve( existingCurve, getMlvFrames( m_pMlvObject ) ) );
+            && ( m_exportInProgress ? !existingCurve.isEmpty() : curveMatchesPlaybackCut( existingCurve ) );
         if( hasValidSavedCurve )
         {
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -26988,10 +27068,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         clearLookAssistProgress();
         return;
     }
+    job.deadline = automatedLookWorkDeadline();
+    const auto sampledDeadline = job.deadline;
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint]( const DynamicLookAssistSampler::Result &result )
+        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline]( const DynamicLookAssistSampler::Result &result )
         {
             const auto resumeIfWaiting = [this]( const void *identity )
             {
@@ -26999,11 +27081,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 maybeResumeAutoPlayNextAfterLookAssist( static_cast<const ReceiptSettings *>( identity ) );
             };
             if( result.cancelled || !result.success
-                || ( m_pMlvObject && getMlvFrames( m_pMlvObject ) > 1 && !look_assist_lifecycle::applicableDynamicCurve( result.curve, getMlvFrames( m_pMlvObject ) ) ) )
+                || std::chrono::steady_clock::now() >= sampledDeadline
+                || !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0 ) )
             {
                 if( result.generation == m_dynamicLookAssistSampler.generation() )
                 {
                     m_failedAutomatedLookGeneration = result.generation;
+                    clearDynamicPendingTrim();
                     resumeIfWaiting( result.receiptIdentity );
                 }
                 return;
@@ -32050,6 +32134,7 @@ void MainWindow::on_actionSaveAsSession_triggered()
 
 bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *receipt, int failedFrame )
 {
+    if( !automatedLookBudgetAvailable() ) return false;
     if( !receipt || !m_fileLoaded || !m_pMlvObject || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 )
         return false;
     if( receipt != ACTIVE_RECEIPT || !receipt->lookAssistEnabled() )
@@ -32086,6 +32171,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
 
         for( int i = 0; i < 15; ++i )
         {
+            if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return false; }
             updateLookAssistProgress( 5 + ( ( i + 1 ) * 80 ) / 15,
                                       tr( "Finding cleaner lit section (%1/15)..." ).arg( i + 1 ) );
             int candFrame = qBound( 0, static_cast<int>( qRound( samplePcts[i] * ( totalFrames - 1 ) ) ), totalFrames - 1 );
@@ -32093,15 +32179,17 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
             if( src >= 0 ) candFrame = static_cast<int>( src );
             if( candFrame == failedFrame ) continue;
             bool ok = false;
-            m_lookAssistPump.call( [&]()
+            const auto probeDeadline = automatedLookWorkDeadline();
+            if( !m_lookAssistPump.call( probeDeadline, [&]()
             {
+                if( std::chrono::steady_clock::now() >= probeDeadline ) return;
                 ok = ReceiptApplier::processedThumbnailAtExposure( m_pMlvObject,
                                                                    candFrame,
                                                                    probeDownscale,
                                                                    threads,
                                                                    2.0,
                                                                    reinterpret_cast<unsigned char *>( probeThumb.data() ) );
-                if( !ok )
+                if( !ok && std::chrono::steady_clock::now() < probeDeadline )
                 {
                     ok = get_area_average_downscale_thumnail( m_pMlvObject,
                                                               candFrame,
@@ -32109,7 +32197,8 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
                                                               threads,
                                                               reinterpret_cast<unsigned char *>( probeThumb.data() ) ) != 0;
                 }
-            } );
+            } ) ) { clearLookAssistProgress(); return false; }
+            if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return false; }
             if( !ok ) continue;
             const LookAssistStats s = analyzeLookAssistThumbnail(
                 reinterpret_cast<const unsigned char *>( probeThumb.constData() ),
@@ -32125,6 +32214,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
         }
     }
 
+    if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return false; }
     auto queueIt = m_lookAssistFallbackRetryQueues.find( receipt );
     if( queueIt == m_lookAssistFallbackRetryQueues.end() || queueIt->isEmpty() )
     {
@@ -32158,6 +32248,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
             .arg( failedFrame )
             .arg( bestFrame )
             .arg( m_lookAssistFallbackRetryQueues.value( receipt ).size() ) );
+    if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return false; }
     m_lookAssistApplied.markApplied( receipt );
     auto runFallbackRetry = [this, receipt, bestFrame]()
     {
@@ -32172,6 +32263,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
             return;
         }
         const bool prevRetryFlag = m_lookAssistFallbackRetryInProgress;
+        if( !automatedLookBudgetAvailable() ) { clearLookAssistProgress(); return; }
         m_lookAssistFallbackRetryInProgress = true;
         applyLookAssistFromFrameReady( receipt, bestFrame );
         m_lookAssistFallbackRetryInProgress = prevRetryFlag;
@@ -32183,7 +32275,7 @@ bool MainWindow::tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *re
         m_lookAssistApplied.markApplied( receipt );
         syncLookAssistDerivedUiToReceipt( receipt );
         setReceipt( receipt );
-        requestFrameRefresh( true, "look-assist-fallback-retry" );
+        if( automatedLookBudgetAvailable() ) requestFrameRefresh( true, "look-assist-fallback-retry" );
     };
     runFallbackRetry();
     return true;
@@ -32297,8 +32389,9 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
         return;
     // A queued GUI landing can beat the worker's final in-flight decrement.
     // Keep the existing timer and ticket until the worker has really left.
+    const auto state = automatedLookState();
     if( m_nextClipAdmission.deferWhileBusy( m_nextClipTarget.matches( automatedLookTarget() ),
-                                             automatedLookState().busy ) ) return;
+                                             state.busy, state.failed ) ) return;
     m_nextClipAdmission.complete( m_lookAssistPump, m_nextClipAdmission.ticket(),
         [this, receipt]()
         {
@@ -40916,7 +41009,7 @@ bool MainWindow::programmaticPlay( const char *site, double requestedSeconds )
     }
 
     logInteractionEvent(
-        QStringLiteral("play_gate.admitted"),
+        QStringLiteral("play_gate.reserved"),
         QStringLiteral("site=%1 clip_seconds=%2 playable_seconds=%3 required_seconds=%4 position=%5 cut_in=%6 cut_out=%7 required_source_frames=%8 playable_frames=%9 pace_fps=%10 pace_mode=%11")
             .arg( QString::fromLatin1( site ) )
             .arg( verdict.clipSeconds, 0, 'f', 3 )

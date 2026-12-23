@@ -268,10 +268,19 @@ public:
     // Runs the call on the worker and pumps until it returns; inline when no session is open.
     void call( const std::function<void()> &heavy )
     {
+        call( std::chrono::steady_clock::time_point::max(), heavy );
+    }
+
+    // The job can wait in the worker queue. Check its original budget at
+    // execution too, and always join a started call before releasing its inputs.
+    bool call( std::chrono::steady_clock::time_point until, const std::function<void()> &heavy )
+    {
+        using Clock = std::chrono::steady_clock;
+        if( Clock::now() >= until ) return false;
         if( !m_worker )
         {
             heavy();
-            return;
+            return Clock::now() < until;
         }
 #ifdef _OPENMP
         // omp_set_num_threads and omp_set_dynamic bind to the calling thread, so a new thread does not inherit them.
@@ -287,7 +296,7 @@ public:
         };
         // Shared: the worker may still be leaving the mutex when the caller wakes and returns.
         const auto completion = std::make_shared<Completion>();
-        m_worker->post( [&heavy, completion
+        m_worker->post( [&heavy, completion, until
 #ifdef _OPENMP
                          , callerMaxThreads, callerDynamic
 #endif
@@ -297,7 +306,7 @@ public:
             if( omp_get_dynamic() != callerDynamic ) omp_set_dynamic( callerDynamic );
             if( omp_get_max_threads() != callerMaxThreads ) omp_set_num_threads( callerMaxThreads );
 #endif
-            heavy();
+            if( Clock::now() < until ) heavy();
             std::lock_guard<std::mutex> lock( completion->mutex );
             completion->finished = true;
             completion->done.notify_all();
@@ -308,6 +317,7 @@ public:
             return completion->done.wait_for( lock, std::chrono::milliseconds( waitMs ),
                                               [&completion]() { return completion->finished; } );
         } );
+        return Clock::now() < until;
     }
 
     // Pumps until the render is idle or the bound passes. Returns whether it went idle.
@@ -320,7 +330,9 @@ public:
         while( !wentIdle && clock.elapsed() < boundMs )
         {
             pumpTurn();
-            std::this_thread::sleep_for( std::chrono::milliseconds( kTurnWaitMs ) );
+            const qint64 remaining = boundMs - clock.elapsed();
+            if( remaining <= 0 ) break;
+            std::this_thread::sleep_for( std::chrono::milliseconds( qMin<qint64>( kTurnWaitMs, remaining ) ) );
             wentIdle = idle();
         }
         m_drainingRender = false;

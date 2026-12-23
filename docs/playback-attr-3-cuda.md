@@ -9,8 +9,10 @@ Resample a saved single key before starting a Keyframed run. A deliberate
 static safety fallback is reported separately and must not be counted as a
 Keyframed comparison.
 
-Check that `automation.look_assist_ready site=gui-smoke ready=1` precedes
-`playback_smoke.start`. For a newly sampled curve,
+Check that `automation.look_assist_precheck site=gui-smoke eligible=1` and
+`play_gate.reserved` precede `playback_smoke.start` for the same request.
+Both checks are provisional. Writing either record can use the remaining
+time. A refusal cancels the reservation. For a newly sampled curve,
 `look_assist.dynamic.sample_complete` must also precede Play. Use
 `gui_smoke.look_assist_settle wait_ms` for preparation and the measured
 session for sustained cadence. The player rechecks readiness before admission.
@@ -20,6 +22,10 @@ while sampling or repeat a one-shot comparison after an uncertain launch.
 The deadline includes setup, GUI settling and logging through the Play
 trigger. Keep the receipt, live trims, curve, cut and paused position
 unchanged after preparation. Keys must be ordered and inside the clip.
+The interval between the first and last keys must overlap the effective cut
+by at least one frame interval. Ignore a late delivery sampled for a different cut.
+The clock starts before opening the clip. Queued probes check the original
+deadline before starting. A worker that has started must finish safely.
 The Play gate checks the window before waiting and again after the event
 pump, so a short clip retains its original refusal. A running Qt callback must return safely
 before the refusal can be logged. Keep the runner's independent process
