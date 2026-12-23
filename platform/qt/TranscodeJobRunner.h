@@ -123,6 +123,11 @@ public:
                         proc->waitForFinished(halfWait);
                     }
                 }
+            } else {
+                // Non-blocking cancel: arm the async kill timer so an unresponsive child is still killed
+                // without calling waitForFinished(0) (which can block in Qt's Windows pipe cleanup).
+                m_killGeneration = m_generation;
+                m_killTimer.start(1500);
             }
         }
         if (m_batchGeneration == batchGen && (!proc || proc->state() == QProcess::NotRunning)) {
