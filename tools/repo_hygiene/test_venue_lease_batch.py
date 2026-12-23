@@ -1855,7 +1855,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertIn("endReason = 'LEASE_IDLE_ENDED'", body)
         self.assertIn("ConvertTo-AgentUtc $Ie.endedUtc", body)
         self.assertIn('LogBest "LEASE_IDLE_ENDED batch=', body)
-        self.assertEqual(text.count("Set-BatchLeaseIdleEnded $b "), 4, "the probe read, the room-short end, and the RETRY and RAN off-lease ends")
+        self.assertEqual(text.count("Set-BatchLeaseIdleEnded $b "), 5, "the probe read, the read before a leg's launch (LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r7), the room-short end, and the RETRY and RAN off-lease ends")
 
     # ---------------------------------------------------------------- r4 (Grok G6 on #817): the run's own in-lease waits vs the agent's idle bound, refused before any lease
     def test_lease_batch_idle_end_r4_grok_g6_a_cooldown_or_margin_past_the_idle_bound_is_refused_before_any_lease(self) -> None:
@@ -2558,7 +2558,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             return json.loads(out.stdout)
         r = offenders(RUNNER)
-        self.assertEqual(r["calls"], 4, r)
+        self.assertEqual(r["calls"], 5, r)   # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r7 added the read before a leg's launch
         self.assertIn("AppendDetail", r["declared"])
         self.assertEqual(r["bad"], [], "a Set-BatchLeaseIdleEnded call abbreviates (or misspells) a parameter")
         src = RUNNER.read_text(encoding="utf-8")
