@@ -3164,7 +3164,11 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QString date = set.value( "lastUpdateCheck", QString( "" ) ).toString();
     if( ui->actionAutoCheckForUpdates->isChecked() && date != QDate::currentDate().toString() )
     {
-        QTimer::singleShot( 1000, this, SLOT( updateCheck() ) );
+        const quint64 gen = m_updateCheckGeneration;
+        QTimer::singleShot( 1000, this, [this, gen]() {
+            if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
+            updateCheck();
+        } );
     }
 
     //Temp invisible

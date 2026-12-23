@@ -284,6 +284,44 @@ TEST(UpdaterAsync, MalformedJsonResponse)
     ASSERT_FALSE(res.lastAvailable);
 }
 
+TEST(UpdaterAsync, NonObjectReleaseListEntriesFail)
+{
+    const QList<QByteArray> payloads = {
+        QByteArray("[null]"),
+        QByteArray("[{\"tag_name\":\"2.1.0\",\"html_url\":\"https://example.invalid/r\"},\"oops\"]")
+    };
+
+    for (const QByteArray &payload : payloads)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        ScopedUpdaterCurrentDir cwd(dir.path());
+        const QString releasesPath = dir.filePath(QStringLiteral("releases"));
+
+        UpdaterFakeNetworkManager nam;
+        Updater updater(nullptr,
+                        QUrl(QStringLiteral("https://example.invalid/releases")),
+                        QStringLiteral("2.0.0"),
+                        &nam,
+                        releasesPath);
+
+        UpdaterSignalResult res;
+        QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool available, bool success) {
+            ++res.count;
+            res.lastAvailable = available;
+            res.lastSuccess = success;
+        });
+
+        updater.checkForUpdatesAsync();
+        ASSERT_EQ(nam.replies.size(), 1);
+        nam.replies.first()->finishNow(true, payload);
+
+        ASSERT_EQ(res.count, 1);
+        ASSERT_FALSE(res.lastSuccess);
+        ASSERT_FALSE(res.lastAvailable);
+    }
+}
+
 TEST(UpdaterAsync, RepeatedRequestsCancelPrior)
 {
     QTemporaryDir dir;
