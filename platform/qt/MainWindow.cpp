@@ -22772,8 +22772,22 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             }
             // Marshal results back to the UI thread. An analysis may be pumping when this is delivered: the result waits for
             // its landing, then the generation check below decides, as it would have with no pump.
-            std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot]() mutable
+            std::shared_ptr<std::function<void()>> landAsyncResultRef = std::make_shared<std::function<void()>>();
+            std::weak_ptr<std::function<void()>> landAsyncResultWeak = landAsyncResultRef;
+            *landAsyncResultRef = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot, landAsyncResultWeak]() mutable
             {
+                // r9 (sol r8 B2): hold Look Assist grade mutation while modal single-frame export reads the live gamma table.
+                if( m_exportInProgress )
+                {
+                    if( auto self = landAsyncResultWeak.lock() )
+                    {
+                        m_deferredDuringExport.push_back( [this, self]()
+                        {
+                            m_lookAssistPump.runOrHold( *self );
+                        } );
+                    }
+                    return;
+                }
                 // Re-check: clip must not have changed since dispatch.
                 if( m_lookAssistAsyncGeneration.load() != dispatchGeneration )
                 {
@@ -23244,7 +23258,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 }
                 requestFrameRefresh( true, "look-assist-async-applied" );
             };
-            QMetaObject::invokeMethod( this, [this, landAsyncResult]() { m_lookAssistPump.runOrHold( landAsyncResult ); }, Qt::QueuedConnection );
+            QMetaObject::invokeMethod( this, [this, landAsyncResultRef]() { m_lookAssistPump.runOrHold( *landAsyncResultRef ); }, Qt::QueuedConnection );
         }).detach();
 
         return; // UI thread released; apply arrives via queued invocation above.
@@ -28891,12 +28905,22 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
     if( m_pRenderThread )
     {
         m_pRenderThread->lock();
+        m_pRenderThread->dropQueuedPlaybackReconWarms();
         m_pRenderThread->unlock();
     }
     exportDialog->exec();
     m_exportInProgress = exportWasInProgress;
     if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true;
     delete exportDialog;
+    if( !m_exportInProgress && !m_deferredDuringExport.empty() )
+    {
+        std::vector<std::function<void()>> deferred;
+        deferred.swap( m_deferredDuringExport );
+        for( auto &fn : deferred )
+        {
+            if( fn ) fn();
+        }
+    }
 }
 
 //Enable / Disable the highlight reconstruction
@@ -37800,6 +37824,8 @@ void MainWindow::runPlaybackRoutePrewarm( quint64 clipGeneration )
 void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
 {
     m_playbackReconWarmRepostArmed = false;
+    // r9 (sol r8 B1): do not start a paused recon warm while modal single-frame export owns the clip.
+    if( m_exportInProgress ) return;
     // The warm renders this clip: it waits for the analysis, without spending a post.
     if( m_lookAssistPump.pumping() )
     {
@@ -37842,6 +37868,7 @@ void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
 // (Play, another clip or the post budget ends it).
 void MainWindow::schedulePlaybackReconWarmRepost( playback_recon_warm_run::Reason reason, quint64 clipGeneration )
 {
+    if( m_exportInProgress ) return;
     if( m_playbackReconWarmRepostArmed
      || !playback_recon_warm_run::repostAfterSkip( reason, m_playbackReconWarmPosts ) ) return;
     m_playbackReconWarmRepostArmed = true;

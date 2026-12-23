@@ -432,6 +432,9 @@ public:
      * barrier and before it frees the clip. Drops every queued warm (not pipeline work, so the barrier did not wait for
      * it), waits out a warm the worker took meanwhile, and clears the clip pointer until the next init(). */
     void detachClipBeforeFree( void );
+    /* ASYNC-SINGLEFRAME-1141-1 r9 (sol r8 B1): drop any queued paused recon warm runs while holding the barrier
+     * so a queued warm cannot start during modal single-frame DNG export and race on shared DNG levels. */
+    void dropQueuedPlaybackReconWarms( void );
     bool isFrameReady( void );
     bool isIdle( void );
     /* PLAYBACK-DECODE-RENDER-OVERLAP-1: isIdle() for the playback advance. Speculative
