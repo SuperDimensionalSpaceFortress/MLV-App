@@ -20,6 +20,7 @@
 #include "ExportReceiptClone.h"
 #include "LookAssistLifecyclePolicy.h"
 #include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/LookAssistRecoveryModel.h"
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
@@ -21823,7 +21824,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         const rawlevels::Policy policy = rawLevelsImportPolicy( false );
         const auto key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
         updateLookAssistProgress( 20, tr("Analyzing Look Assist...") );
-        m_lookAssistPump.call( [&]()
+        m_lookAssistPump.call( guardedLookAssistSolve( solved, [&]()
         {
             std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(
                 initProcessingObject(), freeProcessingObject );
@@ -21839,7 +21840,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
             solved = ReceiptApplier::applyHeadlessLookAssist(
                 &grade, video.get(), processing.get(), analysisFrame, false, &decision );
-        } );
+        } ) );
         if( solved && lookAssistOpenIdentity( m_pMlvObject ) == sourceIdentity )
         {
             LookAssistAnalysisCacheEntry entry;
@@ -24638,12 +24639,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         {
             ReceiptSettings restored = *receipt;
             const QString warning = m_lastLookAssistColorCastWarning;
-            m_lookAssistPump.call( [&]() {
+            m_lookAssistPump.call( guardedLookAssistSolve( recoveredFloor, [&]() {
                 recoveredFloor = ReceiptApplier::recoverLookAssistFloor(
                     restored, m_pMlvObject, m_pProcessingObject, analysisFrame,
                     colorDownscaleFactor, colorWidth, colorHeight, stats, displayStatsUi,
                     floorSafety, warning, mixedLight );
-            } );
+            } ) );
             if( recoveredFloor )
             {
                 look_assist_lifecycle::ProgrammaticSliderScope recoveryScope( m_lookAssistProgrammaticSliderUpdateDepth );

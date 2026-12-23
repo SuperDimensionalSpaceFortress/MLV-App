@@ -58,6 +58,25 @@ class TrainingTest(unittest.TestCase):
             with self.subTest(k=k), self.assertRaises(ValueError):
                 train(self.db, [], set())
 
+    def test_duplicate_clip_measurements_must_agree(self):
+        before = train(self.db, [], set())
+        source = self.db["clips"]["one__clip0"]
+        self.db["clips"]["one__CLIP0"] = dict(source)
+        self.assertEqual(before, train(self.db, [], set()))
+        for changed in (dict(look={"Temperature": 2500}), dict(outputTarget={"rbRatio": 7}),
+                        dict(env="Outdoor"), dict(gw_b=2)):
+            self.db["clips"]["one__clip0"] = dict(source, **changed)
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                train(self.db, [], set())
+
+    def test_conflicting_mirrors_without_original_are_ambiguous(self):
+        for name, temp in (("a", 4000), ("b", 6000)):
+            self.db["projects"][name] = {}
+            self.db["clips"][name + "__clip"] = dict(self.db["clips"]["one__clip0"],
+                                                      projectId=name, look={"Temperature": temp})
+        with self.assertRaises(ValueError):
+            train(self.db, [], set(), {"a": "one", "b": "one"})
+
     def test_mirrors_cannot_change_fit_or_holdout_weight(self):
         for row in self.db["clips"].values():
             row["look"]["Temperature"] = 6000 if row["projectId"] == "one" else 4000

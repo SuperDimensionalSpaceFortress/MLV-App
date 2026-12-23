@@ -568,3 +568,22 @@ for external dark frames and their split files.
 
 392 native and 241 Python tests passed. Each platform's test partition
 accounted for 10,207 tests in 934 classes.
+
+### Worker failures, curve round trips and measurement checks
+
+Both optional GUI solves catch exceptions inside the worker callback.
+The pump can signal completion and discard the unsuccessful private
+grade. The curve widget draws identity for zero or one point without
+calling the spline. It saves an explicit empty final channel. Receipt
+loading also handles the older widget spelling with a trailing separator.
+
+The comparison requires a successful FFprobe or FFmpeg stream probe.
+The decoded byte count alone cannot distinguish transposed dimensions.
+The trainer rejects contradictory observations from equal-priority records
+of the same clip. A canonical original remains authoritative over mirrors.
+The private replay reproduced the existing model digest.
+
+An isolated Qt widget probe round-tripped each of the four channels
+with zero and one point. It used a stub for the processing setter.
+The focused suites passed 395 native and 244 Python tests. Windows
+and Ubuntu partitions each accounted for 10,210 tests in 934 classes.

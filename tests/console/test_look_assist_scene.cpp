@@ -312,6 +312,38 @@ TEST(LookAssistScene, LegacyGradationCanEndAtChannelBoundary)
     ASSERT_TRUE( !ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
 }
 
+TEST(LookAssistScene, EmptyBlueChannelSurvivesWidgetRoundTrip)
+{
+    std::unique_ptr<processingObject_t> processing( new processingObject_t{} );
+    ReceiptSettings receipt;
+    const QString legacy = QStringLiteral("0;0;1;1;?0;0;1;1;?0;0;1;1;?");
+    receipt.setGradationCurve( legacy );
+    ASSERT_TRUE( receipt.gradationCurve() == legacy + QStringLiteral("?") );
+    ASSERT_TRUE( ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
+    receipt.setGradationCurve( receipt.gradationCurve() );
+    ASSERT_TRUE( receipt.gradationCurve() == legacy + QStringLiteral("?") );
+    receipt.setGradationCurve( legacy.chopped( 1 ) );
+    ASSERT_TRUE( !ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
+}
+
+TEST(LookAssistScene, OptionalSolveExceptionsLeaveFallbackAvailable)
+{
+    bool solved = true;
+    guardedLookAssistSolve( solved, []() { throw std::bad_alloc(); } )();
+    ASSERT_FALSE( solved );
+    guardedLookAssistSolve( solved, [&]() { solved = true; throw 1; } )();
+    ASSERT_FALSE( solved );
+    guardedLookAssistSolve( solved, [&]() { solved = true; } )();
+    ASSERT_TRUE( solved );
+}
+
+TEST(LookAssistScene, OptionalSolvesGuardBothWorkerCallbacks)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("m_lookAssistPump.call( guardedLookAssistSolve( solved,") ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("m_lookAssistPump.call( guardedLookAssistSolve( recoveredFloor,") ) );
+}
+
 TEST(LookAssistScene, LegacyGradationCanResetOneChannel)
 {
     std::unique_ptr<processingObject_t> processing( new processingObject_t{} );

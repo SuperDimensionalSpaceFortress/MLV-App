@@ -226,6 +226,7 @@ QString Curves::configuration()
     {
         config.append( QString( "%1;%2;" ).arg( m_blueLine.at(i).x() ).arg( m_blueLine.at(i).y() ) );
     }
+    if( m_blueLine.isEmpty() ) config.append( QLatin1Char('?') );
     //qDebug() << "Save gradation curve:" << config;
     return config;
 }
@@ -234,6 +235,7 @@ QString Curves::configuration()
 void Curves::mousePressEvent(QMouseEvent *mouse)
 {
     QVector<QPointF> *line = getActiveLinePointer();
+    if( line->size() < 2 ) initLine( line );
 
     if( ( mouse->localPos().x() ) < line->at(0).x() / 2 * (float)SIZEW+10
      && ( mouse->localPos().x() ) > line->at(0).x() / 2 * (float)SIZEW-10
@@ -347,7 +349,14 @@ void Curves::paintLine(QVector<QPointF> line, QPainter *pPainter, QColor color, 
     }
 
     //Get the interpolated line
-    int ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
+    // The processing engine resets zero- and one-point channels to
+    // identity. A spline needs at least two points, even for display.
+    int ret = 0;
+    if( numIn < 2 )
+    {
+        for( int i = 0; i < numOut; ++i ) pYout[i] = pXout[i];
+    }
+    else ret = spline1dc( pXin , pYin , &numIn, pXout, pYout, &numOut );
     //qDebug() << ret;
 
     //Draw the line

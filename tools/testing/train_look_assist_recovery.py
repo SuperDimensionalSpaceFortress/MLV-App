@@ -121,11 +121,19 @@ def train(db, outputs, excluded, aliases=None):
         if type(ratio) in (int, float) and 0.2 < ratio < 8:
             groups[aliases.get(project, project)][clip] = ratio
 
-    # Mirrors go first so the original project wins independent of store order.
+    # Originals go first so only a missing clip can be supplied by mirrors.
     def source_order(item):
         key, row = item
         project = row["projectId"]
-        return (aliases.get(project, project) == project, key)
+        return (aliases.get(project, project) != project, key)
+
+    def measurements(row):
+        # Compare the fields used for selection and fitting. Keep booleans
+        # distinct from numbers, as in features() and target().
+        values = (row["env"], row["look"].get("Temperature"),
+                  (row.get("outputTarget") or {}).get("rbRatio"),
+                  *(row.get(k) for k in ("gw_r", "gw_b", "wp_r", "wp_b")))
+        return tuple((isinstance(v, bool), v) for v in values)
 
     # Resolve ownership before filtering. A rejected original must not
     # silently re-enable an older mirror's indoor label or target.
@@ -140,6 +148,13 @@ def train(db, outputs, excluded, aliases=None):
         if not key.startswith(prefix) or len(key) == len(prefix):
             raise ValueError("clip key must begin with its project ID and contain a clip ID")
         clip = key[len(prefix):].casefold()
+        prior = canonical.get((shoot, clip))
+        if prior is not None:
+            if prior["projectId"] == shoot and project != shoot:
+                continue
+            if measurements(prior) != measurements(row):
+                raise ValueError("conflicting training measurements for a canonical clip")
+            continue
         canonical[shoot, clip] = row
     for (shoot, clip), row in sorted(canonical.items()):
         project = row["projectId"]

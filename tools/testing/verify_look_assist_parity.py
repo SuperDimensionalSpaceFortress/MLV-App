@@ -57,7 +57,11 @@ def gradation_channels(value):
     if not isinstance(value, str):
         raise ValueError("Missing gradation")
     channels = []
-    for channel in value.removesuffix("?").split("?"):
+    # An older widget left an empty blue channel after the third
+    # separator. Four separators include the optional final terminator.
+    if value.count("?") == 4:
+        value = value.removesuffix("?")
+    for channel in value.split("?"):
         if not channel:
             channels.append(())
             continue
@@ -279,12 +283,9 @@ def verify(metadata, log, reports, rendered_file):
             or tuple(map(int, interval.groups()[8:11])) != (last-first+1, first+1, last+1)):
         raise ValueError("Render start disagrees with verified source frame range")
     # Mirror BatchRunner's probe rules. FFprobe lists aliases for the
-    # same container. An unavailable probe has a distinct, all-unchecked form.
+    # same container. A byte count alone cannot confirm the axis order.
     probe, source_kind, codec, formats, sar, dar = match.groups()[6:]
-    if source_kind == "none":
-        if probe != "unavailable" or (codec, formats, sar, dar) != ("unchecked",) * 4:
-            raise ValueError("Inconsistent unavailable probe")
-    elif (source_kind not in ("ffprobe-json", "ffmpeg-dump")
+    if (source_kind not in ("ffprobe-json", "ffmpeg-dump")
           or probe == "unavailable" or dar == "unchecked"
           or "unchecked" in formats.split(",")
           or codec != interval[1] or interval[2] not in formats.split(",")

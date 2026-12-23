@@ -458,7 +458,17 @@ class LookAssistParityTest(unittest.TestCase):
         log = self.log.replace("C:/video tools/ffprobe.exe probe_source=ffprobe-json codec=h264 "
                                "container=mp4 sar=unset dar=unset", "unavailable probe_source=none "
                                "codec=unchecked container=unchecked sar=unchecked dar=unchecked")
-        self.check_export(self.gui, log, [self.report])
+        # Equal RGB24 byte counts cannot distinguish transposed dimensions.
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, log, [self.report])
+
+    def test_empty_last_channel_survives_widget_serialization(self):
+        from tools.testing.verify_look_assist_parity import gradation_channels
+        three = "0;0;1;1;?" * 3
+        self.assertEqual(gradation_channels(three), gradation_channels(three + "?"))
+        self.assertEqual(gradation_channels(three)[3], ())
+        with self.assertRaises(ValueError):
+            gradation_channels(three[:-1])
 
     def test_multiline_posix_names(self):
         controls, start, verified, export = self.log.split("\n")

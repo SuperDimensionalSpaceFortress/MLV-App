@@ -12,6 +12,18 @@
 
 namespace lookassist {
 
+// Keep the exception inside the pump callback. The pump can then signal
+// completion and the caller can discard its private, partially solved copy.
+template<class Solve>
+inline auto guardedLookAssistSolve( bool &solved, Solve solve )
+{
+    return [&solved, solve]() noexcept {
+        solved = false;
+        try { solve(); }
+        catch( ... ) { solved = false; }
+    };
+}
+
 template<class Probe>
 inline void tryRecoveryBalance( Probe probe )
 {

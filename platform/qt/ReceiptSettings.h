@@ -33,7 +33,15 @@ public:
     void setLightening( int value ) {m_lightening = value;}
     void setShadows( int value )    {m_shadows = value;}
     void setHighlights( int value ) {m_highlights = value;}
-    void setGradationCurve( QString curve ){m_gradationCurve = curve;}
+    void setGradationCurve( QString curve )
+    {
+        // Older widgets separated the four channels with three question
+        // marks. An empty last channel needs its own explicit terminator
+        // for the native readers to distinguish it from a truncated curve.
+        if( curve.endsWith( QLatin1Char('?') ) && curve.count( QLatin1Char('?') ) == 3 )
+            curve.append( QLatin1Char('?') );
+        m_gradationCurve = curve;
+    }
     void setHueVsHue( QString curve ){m_hueVsHue = curve;}
     void setHueVsSaturation( QString curve ){m_hueVsSat = curve;}
     void setHueVsLuminance( QString curve ){m_hueVsLuma = curve;}
