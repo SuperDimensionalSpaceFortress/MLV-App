@@ -719,10 +719,14 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(Path(orig_rows[0]['run']).name, 'Invoke-GpuBenchDispatch.ps1')
             self.assertIn(gate.digest(req), orig_rows[0]['runArgs'])
             for mut in (
-                dict(whenSlotFree=None, notBeforeUtc='2099-01-01T00:00:00Z'),
+                dict(whenSlotFree=None),
+                dict(notBeforeUtc='2099-01-01T00:00:00Z'),
+                dict(notBeforeUtc=False),
+                dict(notBeforeUtc=0),
                 dict(whenPrMerged=9999),
                 dict(whenLaneDone=r'C:\runs\OTHER-CARD'),
                 dict(whenFileMatch=r'C:\runs\unrelated.done'),
+                dict(whenFileMatch=0),
                 dict(runArgs=orig_rows[0]['runArgs'].replace(gate.digest(req), '0' * 64)),
                 dict(run=str(Path(orig_rows[0]['run']).with_name('dispatch-perf-lane.ps1'))),
                 dict(id=[orig_rows[0]['id'], 'OTHER-CARD']),
@@ -730,6 +734,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(run=[orig_rows[0]['run'], '']),
                 dict(runArgs=[orig_rows[0]['runArgs'], '']),
                 dict(status='completed'),
+                dict(status='fired', pid=None, fired=None, out=None),
             ):
                 rows = [dict(orig_rows[0])]
                 for k, v in mut.items():
@@ -738,6 +743,26 @@ Add-Content "$PSScriptRoot/calls" $Id
                     else:
                         rows[0][k] = v
                 gate.publish(pending, rows)
+                refused = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertFalse(list(req.parent.glob('*.sent')))
+            gate.publish(pending, orig_rows)
+            queue_path = hub / 'card-queue.json'
+            orig_queue = json.loads(queue_path.read_text(encoding='utf-8-sig'))
+            for qmut in (
+                dict(schema='mlv-app/card-queue/v0'),
+                dict(schema=['mlv-app/card-queue/v1']),
+                dict(card=[orig_queue['rows'][0]['card'], 'OTHER-CARD']),
+                dict(card=[[orig_queue['rows'][0]['card']]]),
+                dict(notes=r'See C:\other\request.json'),
+            ):
+                qdata = dict(orig_queue, rows=[dict(orig_queue['rows'][0])])
+                for k, v in qmut.items():
+                    if k == 'schema':
+                        qdata['schema'] = v
+                    else:
+                        qdata['rows'][0][k] = v
+                gate.publish(queue_path, qdata)
                 refused = subprocess.run(command, capture_output=True, timeout=30)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertFalse(list(req.parent.glob('*.sent')))

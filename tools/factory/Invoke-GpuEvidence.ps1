@@ -81,10 +81,11 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         $existing[0].id -isnot [string] -or $existing[0].id -ne $id -or
         $existing[0].run -isnot [string] -or $existing[0].run -ne $dispatcher -or
         $existing[0].whenSlotFree -isnot [bool] -or !$existing[0].whenSlotFree -or
-        $existing[0].notBeforeUtc -or $existing[0].whenPrMerged -or
-        $existing[0].whenLaneDone -or $existing[0].whenFileMatch -or
+        $null -ne $existing[0].notBeforeUtc -or $null -ne $existing[0].whenPrMerged -or
+        $null -ne $existing[0].whenLaneDone -or $null -ne $existing[0].whenFileMatch -or
         $existing[0].runArgs -isnot [string] -or $existing[0].runArgs -cne $argsText -or
-        $existing[0].status -isnot [string] -or $existing[0].status -notin 'pending','fired','running','done') {
+        $existing[0].status -isnot [string] -or $existing[0].status -notin 'pending','fired','running','done' -or
+        ($existing[0].status -eq 'fired' -and -not ($existing[0].pid -gt 0 -or $existing[0].fired -or $existing[0].out))) {
         throw "Cannot reconcile worker $id"
     }
 }
@@ -146,8 +147,12 @@ try {
         $queue = Join-Path $hub 'card-queue.json'
         function Get-RequestedCard {
             $data = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($queue))
-            if ($data.schema -ne 'mlv-app/card-queue/v1') { throw 'Unexpected hub schema' }
-            @($data.rows | Where-Object { $_.card -ceq $card })
+            if ($data.schema -isnot [string] -or $data.schema -cne 'mlv-app/card-queue/v1') { throw 'Unexpected hub schema' }
+            $allRows = @($data.rows)
+            if (@($allRows | Where-Object { $null -ne $_.card -and $_.card -isnot [string] }).Count -gt 0) {
+                throw "Unconfirmed queue receipt for $card"
+            }
+            @($allRows | Where-Object { $_.card -is [string] -and $_.card -ceq $card })
         }
         $row = @(Get-RequestedCard)
         # A crash between a successful enqueue and marker creation must not reset an active row.
@@ -156,7 +161,7 @@ try {
             if ($LASTEXITCODE) { throw "Queue returned $LASTEXITCODE for $card" }
             $row = @(Get-RequestedCard)
         }
-        if ($row.Count -ne 1 -or !$row[0].notes.Contains($request)) { throw "Unconfirmed queue receipt for $card" }
+        if ($row.Count -ne 1 -or $row[0].notes -isnot [string] -or !$row[0].notes.Contains($request)) { throw "Unconfirmed queue receipt for $card" }
         if (!$Dispatch) {
             Write-Output "QUEUED ONLY $card (awaiting dispatch)"
             continue
