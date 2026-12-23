@@ -22772,22 +22772,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             }
             // Marshal results back to the UI thread. An analysis may be pumping when this is delivered: the result waits for
             // its landing, then the generation check below decides, as it would have with no pump.
-            std::shared_ptr<std::function<void()>> landAsyncResultRef = std::make_shared<std::function<void()>>();
-            std::weak_ptr<std::function<void()>> landAsyncResultWeak = landAsyncResultRef;
-            *landAsyncResultRef = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot, landAsyncResultWeak]() mutable
+            std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot]() mutable
             {
-                // r9 (sol r8 B2): hold Look Assist grade mutation while modal single-frame export reads the live gamma table.
-                if( m_exportInProgress )
-                {
-                    if( auto self = landAsyncResultWeak.lock() )
-                    {
-                        m_deferredDuringExport.push_back( [this, self]()
-                        {
-                            m_lookAssistPump.runOrHold( *self );
-                        } );
-                    }
-                    return;
-                }
                 // Re-check: clip must not have changed since dispatch.
                 if( m_lookAssistAsyncGeneration.load() != dispatchGeneration )
                 {
@@ -23258,7 +23244,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 }
                 requestFrameRefresh( true, "look-assist-async-applied" );
             };
-            QMetaObject::invokeMethod( this, [this, landAsyncResultRef]() { m_lookAssistPump.runOrHold( *landAsyncResultRef ); }, Qt::QueuedConnection );
+            QMetaObject::invokeMethod( this, [this, landAsyncResult]() { m_lookAssistPump.runOrHold( landAsyncResult ); }, Qt::QueuedConnection );
         }).detach();
 
         return; // UI thread released; apply arrives via queued invocation above.
@@ -28908,15 +28894,15 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
         m_pRenderThread->dropQueuedPlaybackReconWarms();
         m_pRenderThread->unlock();
     }
+    m_lookAssistPump.setExternalHold( true );
     exportDialog->exec();
     m_exportInProgress = exportWasInProgress;
     if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true;
     delete exportDialog;
-    if( !m_exportInProgress && !m_deferredDuringExport.empty() )
+    if( !m_exportInProgress )
     {
-        std::vector<std::function<void()>> deferred;
-        deferred.swap( m_deferredDuringExport );
-        for( auto &fn : deferred )
+        const auto held = m_lookAssistPump.releaseExternalHold();
+        for( const auto &fn : held )
         {
             if( fn ) fn();
         }

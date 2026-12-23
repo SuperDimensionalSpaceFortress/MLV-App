@@ -1114,9 +1114,6 @@ private:
     look_label::LabelGrade m_lookLabelDerivedGrade;
     unsigned long long m_receiptWriteSkipLoggedGeneration = ~0ull;
     bool m_exportInProgress = false;
-    // r9 (sol r8 B2): async Look Assist results that arrive while modal single-frame export is running are held
-    // until exportDialog->exec() returns so the live gamma table is never rewritten mid-decode.
-    std::vector<std::function<void()>> m_deferredDuringExport;
     // r4 (adversary A3): bumped at each export batch start; a retry timer of an earlier batch is a no-op.
     unsigned long long m_exportBatchGeneration = 0;
     // r4: set while a deferred reopen runs, so a refusal inside it is not retried again.

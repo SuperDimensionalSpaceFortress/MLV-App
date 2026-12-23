@@ -244,11 +244,21 @@ public:
 
     void hold( std::function<void()> work ) { m_held.push_back( std::move( work ) ); }
 
+    void setExternalHold( bool held ) { m_externalHold = held; }
+    QVector<std::function<void()>> releaseExternalHold()
+    {
+        m_externalHold = false;
+        if( sessionOpen() ) return {};
+        QVector<std::function<void()>> held;
+        held.swap( m_held );
+        return held;
+    }
+
     // Work that arrives by itself and must not run inside an analysis, such as a queued result. Held work comes back on a
     // later turn, and another analysis may have opened by then, so it asks again.
     void runOrHold( std::function<void()> work )
     {
-        if( !sessionOpen() )
+        if( !sessionOpen() && !m_externalHold )
         {
             work();
             return;
@@ -391,6 +401,7 @@ private:
     unsigned long long m_ticks = 0;
     int m_pumpDepth = 0;
     bool m_drainingRender = false;
+    bool m_externalHold = false;
     QVector<std::function<void()>> m_held;
     InputHold m_inputHold{ this };
 };
