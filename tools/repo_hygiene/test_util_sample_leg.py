@@ -512,10 +512,11 @@ $r['r4A2Late'] = Invoke-ScheduleProbe 'a2late' 'Invoke-UtilSampleCpuLoop' 0 {
     [DateTime]::UtcNow.Ticks }
 # the oracle is red on the defect: copies of the loop with the re-basing line gone (b544cdb8: overdue boundaries run back to back), or re-based to at once
 $a2src = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Invoke-UtilSampleCpuLoop' }, $true).Extent.Text
-$a2line = 'if ($next -le $nowMs) { $next = $nowMs + $IntervalMs }'
-$r['r4A2Mutants'] = @{ sites = ($a2src.Split($a2line).Count - 1) }
-foreach ($m2 in @(@('burst', ''), @('atOnce', 'if ($next -le $nowMs) { $next = $nowMs + 1 }'))) {
-    . ([scriptblock]::Create($a2src.Replace('function Invoke-UtilSampleCpuLoop(', "function Invoke-A2Mutant$($m2[0])(").Replace($a2line, $m2[1])))
+# (matched by shape, so a change of when or from which read the loop re-bases does not make this case stale)
+$a2line = [regex]'(if \(\$next [^{\r\n]*\{ \$next = \$\w+ \+ )\$IntervalMs \}'
+$r['r4A2Mutants'] = @{ sites = $a2line.Matches($a2src).Count }
+foreach ($m2 in @(@('burst', ''), @('atOnce', '${1}1 }'))) {
+    . ([scriptblock]::Create($a2line.Replace($a2src.Replace('function Invoke-UtilSampleCpuLoop(', "function Invoke-A2Mutant$($m2[0])("), $m2[1])))
     $r['r4A2Mutants'][$m2[0]] = Invoke-ScheduleProbe "a2$($m2[0])" "Invoke-A2Mutant$($m2[0])" 500
 }
 # r4 key hardening: an empty SystemRoot no longer ends the search before PATH is walked
