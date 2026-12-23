@@ -116,8 +116,13 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "\"{0}.{1}\" -f $match.Groups[1].Value.Trim(), $match.Groups[2].Value.Trim()",
     "}",
     "}",
-    ")) | Sort-Object -CaseSensitive)",
+    # r19 (sol r18 blockers 1 and 2): the sort names its culture, and names that differ only by case are refused.
+    ")) | Sort-Object -CaseSensitive -Culture en-US)",
     "if ($testNames.Count -eq 0) { throw \"pipeline test registry discovery returned no tests\" }",
+    "$seenNames = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)",
+    "foreach ($testName in $testNames) {",
+    "if (-not $seenNames.TryAdd($testName, $testName)) { throw \"pipeline test names differ only by letter case: $($seenNames[$testName]) and $testName\" }",
+    "}",
     TESTS_PER_SHARD_PLACEHOLDER,
     SOLO_PLACEHOLDER,
     "$shards = @()",
@@ -439,6 +444,7 @@ def _solo_pattern(part_job: str) -> str:
     """The regex the mirror uses: read from the one line the body pin lets through by shape."""
     found = [m.group(1) for m in map(_SOLO_SHAPE.fullmatch, _step_code_lines(part_job)) if m]
     assert len(found) == 1, "the pipeline step must set $soloPattern exactly once, from the allowed characters"
+    _solo_spellings(found[0])  # r19 (sol r18 hardening): too deep a pattern is refused with its reason, before re.compile overflows
     return found[0]
 
 
@@ -878,6 +884,8 @@ class PipelinePartBudgetTests(unittest.TestCase):
         # reason. 50 nested groups are still read (r10 pass 58314be1 A3), and 51 are refused.
         deep = solo_pattern + "|" + "(" * 600 + "^OtherClass\\." + ")" * 600
         self.assertEqual(_solo_alternatives_beyond_the_six(deep), ["the solo pattern nests groups deeper than 50"])
+        with self.assertRaisesRegex(ValueError, "nests groups deeper than 50"):
+            _solo_pattern(self.part_job.replace(solo_pattern, deep, 1))
         for groups, expected in ((1, []), (50, []), (51, ["the solo pattern nests groups deeper than 50"])):
             with self.subTest(groups=groups):
                 nested = solo_pattern + "|" + "(" * groups + "^OtherClass\\." + ")" * groups
@@ -1369,12 +1377,61 @@ def _coverage_code(part_job: str) -> str:
 
 
 class PipelineDiscoveryCaseTests(unittest.TestCase):
-    """r13 (sol r12 blocker 1): the executable selects a test by exact case, so discovery, de-duplication and the coverage check
-    must keep two names that differ only by case. `Sort-Object -Unique` and `Compare-Object` folded them: one was never run."""
+    """r13 (sol r12 blocker 1): the executable selects a test by exact case. `Sort-Object -Unique` and `Compare-Object` folded two
+    names that differ only by case: one was never run. r19 (sol r18): such a pair is refused, by both names, because one of the
+    two can be a comment; and every part cuts the same plan, whatever the culture of its runner."""
+
+    # The runner's culture, and cultures that order I and i, aa, or ch and h differently from en-US.
+    CULTURES = ("en-US", "tr-TR", "da-DK", "cs-CZ")
+    # Runs the step's own planning lines over every row folder under every culture: one `culture|row|result` line each.
+    PLAN_SCRIPT = (
+        "param([string]$Root, [int]$Rows, [string]$Cultures)\n"
+        "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
+        "foreach ($culture in $Cultures.Split(',')) {\n"
+        "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+        "  for ($row = 0; $row -lt $Rows; $row++) {\n"
+        "    Set-Location -LiteralPath (Join-Path $Root ('row{0:D2}' -f $row))\n"
+        "    $result = try { 'PLAN ' + (@(& $code | ForEach-Object { $_.Name + '=' + $_.Filter }) -join ' ') } catch { \"REFUSED $($_.Exception.Message)\" }\n"
+        "    \"$([Globalization.CultureInfo]::CurrentCulture.Name)|$row|$result\"\n"
+        "  }\n"
+        "}\n"
+        "Set-Location -LiteralPath $Root\n"
+    )
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.part_job = _workflow_job(_read_workflow(), "windows-product-oracles-part")
+
+    def _results(self, sources: list[str]) -> list[str]:
+        """What the step makes of each source text (`PLAN ...` or `REFUSED ...`), after checking that no culture changes it."""
+        files = {"code.txt": _plan_code(self.part_job)}
+        files.update({f"row{number:02d}/tests/pipeline/test_row.cpp": source for number, source in enumerate(sources)})
+        lines = self._run(self.PLAN_SCRIPT, files, [str(len(sources)), ",".join(self.CULTURES)])
+        self.assertEqual(len(lines), len(sources) * len(self.CULTURES))
+        by_culture = {culture: [] for culture in self.CULTURES}
+        for line in lines:
+            culture, _row, result = line.split("|", 2)
+            by_culture[culture].append(result)
+        for culture, results in by_culture.items():
+            for number, (result, reference) in enumerate(zip(results, by_culture["en-US"], strict=True)):
+                with self.subTest(culture=culture, source=sources[number][:120]):
+                    self.assertEqual(result, reference)
+        return by_culture["en-US"]
+
+    def _mirrored(self, source: str) -> str:
+        """The same for the mirror, in the same words."""
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "test_row.cpp").write_text(source, encoding="utf-8")
+            try:
+                names = plan.discover_test_names(Path(scratch))
+            except ValueError as error:
+                return f"REFUSED {error}"
+        shards = plan.build_shards(names, _tests_per_shard(self.part_job), _solo_pattern(self.part_job))
+        return "PLAN " + " ".join(f"{shard.name}={shard.filter}" for shard in shards)
+
+    @staticmethod
+    def _declared(names: list[str]) -> str:
+        return "".join(f"TEST({name.replace('.', ', ')}) {{}}\n" for name in names)
 
     @staticmethod
     def _run(script: str, files: dict[str, str], arguments: list[str]) -> list[str]:
@@ -1396,65 +1453,79 @@ class PipelineDiscoveryCaseTests(unittest.TestCase):
     def _registries() -> list[list[str]]:
         rng = random.Random(20261222)
         solo = RAW_LEVELS_LOOK_ASSIST_SOLOS[0]
+        fill = [f"CaseProbe.A{number:02d}" for number in range(11)]
         rows = [
-            ["CaseProbe.Name", "CaseProbe.name"],  # sol's literal input
+            ["CaseProbe.Name", "CaseProbe.name"],  # sol's literal input (r12)
+            [*fill[:6], "CaseProbe.I", "CaseProbe.i"],  # sol's literal input (r18)
             ["CaseProbe.Name", "caseprobe.Name", "CASEPROBE.NAME"],
-            [solo, solo.lower(), solo.upper()],  # a twin of a solo test is another test, and shared
-            ["Shell.A", "Shell.A", "Shell.a"],  # declared twice: one test, as before
+            [solo, solo.lower(), solo.upper()],
+            ["Shell.A", "Shell.A", "Shell.a"],
+            ["Shell.A", "Shell.A"],  # declared twice: one test, as before
+            [*fill, "CaseProbe.IB", "CaseProbe.ia"],  # no twins: tr-TR alone puts IB first, in the window of the 11
         ]
-        for _ in range(40):
-            names = []
+        # Half of the generated rows leave out the twins, so that both outcomes are common.
+        for number in range(60):
+            names: list[str] = []
             for _ in range(rng.randint(1, 30)):
-                name = "".join(rng.choice("aAbB1_") for _ in range(rng.randint(1, 4))) + "." + "".join(rng.choice("aAbB1_") for _ in range(rng.randint(1, 4)))
+                name = ".".join("".join(rng.choice("aAbBcChHiI19_") for _ in range(rng.randint(1, 4))) for _ in range(2))
+                if number % 2 == 0 and name not in names and name.lower() in {other.lower() for other in names}:
+                    continue
                 names.append(name)
-                if rng.random() < 0.5:
+                if number % 2 == 1 and rng.random() < 0.3:
                     names.append("".join(rng.choice((char.lower(), char.upper())) for char in name))
             rows.append(names)
         return rows
 
+    def _check(self, sources: list[str], found: list[list[str]]) -> tuple[int, int]:
+        """Exact oracle, `found` being the names each source holds: a registry with case twins is refused by two of their names,
+        and any other is planned with every name once. The mirror says the same. Returns the counts of both outcomes."""
+        planned = refused = 0
+        for source, names, result in zip(sources, found, self._results(sources), strict=True):
+            with self.subTest(source=source[:120]):
+                if len({name.lower() for name in names}) < len(set(names)):
+                    refused += 1
+                    match = re.fullmatch(r"REFUSED pipeline test names differ only by letter case: (\S+) and (\S+)", result)
+                    self.assertIsNotNone(match, result)
+                    pair = set(match.groups())
+                    self.assertEqual((len(pair), len({name.lower() for name in pair})), (2, 1), result)
+                    self.assertLessEqual(pair, set(names))
+                else:
+                    planned += 1
+                    self.assertTrue(result.startswith("PLAN "), result)
+                    self.assertEqual(sorted(name for entry in result.split(" ")[1:] for name in entry.split("=", 1)[1].split(":")), sorted(set(names)))
+                mirrored = self._mirrored(source)
+                self.assertEqual(mirrored.split(" ", 1)[0], result.split(" ", 1)[0])
+                if os.name == "nt":  # the step runs on windows-latest; the collation data is the host's
+                    self.assertEqual(mirrored, result)
+        return planned, refused
+
     @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's discovery")
-    def test_names_that_differ_only_by_case_are_each_planned_once(self) -> None:
-        # Exact oracle: Python's set of the declared names. The workflow's own lines run over each generated registry, and the
-        # mirror (ci_pipeline_part_plan) must cut the same shards from it.
+    def test_case_twins_are_refused_and_every_other_registry_has_one_plan_in_every_culture(self) -> None:
         registries = self._registries()
-        files = {"code.txt": _plan_code(self.part_job)}
-        for number, names in enumerate(registries):
-            files[f"row{number:02d}/tests/pipeline/test_row.cpp"] = "".join(f"TEST({name.replace('.', ', ')}) {{}}\n" for name in names)
-        lines = self._run(
-            "param([string]$Root, [int]$Rows)\n"
-            "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
-            "for ($row = 0; $row -lt $Rows; $row++) {\n"
-            "  Set-Location -LiteralPath (Join-Path $Root ('row{0:D2}' -f $row))\n"
-            "  try { 'PLAN ' + (@(& $code | ForEach-Object { $_.Name + '=' + $_.Filter }) -join ' ') } catch { \"REFUSED $($_.Exception.Message)\" }\n"
-            "}\n"
-            "Set-Location -LiteralPath $Root\n",
-            files, [str(len(registries))],
-        )
-        self.assertEqual(len(lines), len(registries))
-        pattern, per_shard = _solo_pattern(self.part_job), _tests_per_shard(self.part_job)
-        for names, line in zip(registries, lines):
-            with self.subTest(names=names[:4]):
-                self.assertTrue(line.startswith("PLAN "), line)
-                shards = [entry.split("=", 1) for entry in line.split(" ")[1:]]
-                planned = [name for _shard, tests in shards for name in tests.split(":")]
-                self.assertEqual(sorted(planned), sorted(set(names)))
-                with tempfile.TemporaryDirectory() as scratch:
-                    (Path(scratch) / "test_row.cpp").write_text("".join(f"TEST({name.replace('.', ', ')}) {{}}\n" for name in names), encoding="utf-8")
-                    mirrored = plan.discover_test_names(Path(scratch))
-                self.assertEqual(sorted(mirrored), sorted(set(names)))
-                if os.name == "nt":  # the step runs on windows-latest; the sort's collation is the host's
-                    self.assertEqual(shards, [[shard.name, shard.filter] for shard in plan.build_shards(mirrored, per_shard, pattern)])
+        planned, refused = self._check([self._declared(names) for names in registries], registries)
+        self.assertGreater(min(planned, refused), 20)
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's discovery")
+    def test_a_comment_that_misspells_a_test_name_by_case_is_refused(self) -> None:
+        # sol r18 blocker 2: discovery reads comments too, so the comment's name was planned as a test that does not exist.
+        found = ["CaseProbe.Name", "CaseProbe.name"]
+        test = "TEST(CaseProbe, Name) {}\n"
+        sources = [test + "// TEST(CaseProbe, name)\n", "// TEST(CaseProbe, name)\n" + test, test + "/* TEST_F(CaseProbe, name) */\n"]
+        self.assertEqual(self._check(sources, [found] * len(sources)), (0, len(sources)))
 
     @unittest.skipUnless(PWSH and os.name == "nt", "the step's sort order is pinned on Windows, where it runs")
     def test_the_real_registry_is_cut_as_the_mirror_cuts_it(self) -> None:
-        lines = self._run(
-            "param([string]$Root, [string]$Repo)\nSet-Location -LiteralPath $Repo\n"
-            "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
-            "& $code | ForEach-Object { $_.Name + '=' + $_.Filter }\n",
-            {"code.txt": _plan_code(self.part_job)}, [str(plan.REPO_ROOT)],
-        )
         shards = plan.build_shards(plan.discover_test_names(), _tests_per_shard(self.part_job), _solo_pattern(self.part_job))
-        self.assertEqual(lines, [f"{shard.name}={shard.filter}" for shard in shards])
+        for culture in ("en-US", "tr-TR"):
+            with self.subTest(culture=culture):
+                lines = self._run(
+                    "param([string]$Root, [string]$Repo, [string]$Culture)\nSet-Location -LiteralPath $Repo\n"
+                    "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Culture)\n"
+                    "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
+                    "& $code | ForEach-Object { $_.Name + '=' + $_.Filter }\n",
+                    {"code.txt": _plan_code(self.part_job)}, [str(plan.REPO_ROOT), culture],
+                )
+                self.assertEqual(lines, [f"{shard.name}={shard.filter}" for shard in shards])
 
     @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's coverage check")
     def test_the_coverage_check_compares_names_by_exact_case(self) -> None:

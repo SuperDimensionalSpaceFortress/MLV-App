@@ -812,9 +812,11 @@ jobs:
       # alone via $soloPattern, by exact name (a prefix would send a later light test that shares it to its own shard), so the
       # window's budget no longer depends on how many of them sort into it. The six that only set levels stay shared.
       #
-      # Test names are case-sensitive, so discovery (Distinct) and the coverage set compare them ordinally and the sort is
-      # case-sensitive: two names that differ only by case are two tests, and both are planned. (The sort order is the host
-      # culture's, as before; it only decides which shard a name is in, and ci_pipeline_part_plan.py mirrors it.)
+      # Test names are case-sensitive, so discovery (Distinct) and the coverage set compare them ordinally. Two names that differ
+      # only by case (a test and a comment that misspells it, say) stop the step before it plans anything; that check ignores case
+      # but no culture. The sort names its culture, because every part builds this plan on its own runner: with the runner's
+      # culture, two parts could cut two plans and a test could run in none. en-US is the order the runners already used, and
+      # ci_pipeline_part_plan.py mirrors it.
       - name: Run pipeline_tests --check-golden (bounded shards)
         if: needs.protected-check-route.outputs.product == 'true'
         run: |
@@ -835,8 +837,12 @@ jobs:
                 "{0}.{1}" -f $match.Groups[1].Value.Trim(), $match.Groups[2].Value.Trim()
               }
             }
-          )) | Sort-Object -CaseSensitive)
+          )) | Sort-Object -CaseSensitive -Culture en-US)
           if ($testNames.Count -eq 0) { throw "pipeline test registry discovery returned no tests" }
+          $seenNames = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)
+          foreach ($testName in $testNames) {
+            if (-not $seenNames.TryAdd($testName, $testName)) { throw "pipeline test names differ only by letter case: $($seenNames[$testName]) and $testName" }
+          }
           $testsPerShard = 12
           # EXACT08-SHARD-BUDGET-1: two single tests dominate their windows. Measured on the same
           # build, one process per test, so only the ratios carry: GpuExportParityMatrixMissingDllFallback
