@@ -97,6 +97,10 @@ def verify(metadata, log, reports, rendered_file):
     if (type(first) is not int or type(last) is not int or first < 0
             or last - first + 1 != export["decoded_frames"]):
         raise ValueError("Invalid source frame range")
+    raw_frames = export.get("raw_frames")
+    if (not isinstance(raw_frames, list) or len(raw_frames) != export["decoded_frames"]
+            or any(not isinstance(state, str) or not state.strip() for state in raw_frames)):
+        raise ValueError("Missing per-frame RAW calibration")
     source = metadata.get("look_assist_source_sha256")
     gradation = export.get("gradation_sha256")
     if (not isinstance(source, str) or not re.fullmatch("[0-9a-f]{64}", source)
@@ -162,7 +166,9 @@ def verify(metadata, log, reports, rendered_file):
     frames = []
     for report in reports:
         frame = report["frame"]
-        if report.get("guiGrade") != export.get("grade") or report.get("guiRaw") != export.get("raw"):
+        if type(frame) is not int or not first <= frame <= last or frame in frames:
+            raise ValueError("Invalid or repeated frame index")
+        if report.get("guiGrade") != export.get("grade") or report.get("guiRaw") != raw_frames[frame - first]:
             raise ValueError("Verified export used different grade or RAW settings")
         if (report.get("sourceSha256") != source or report.get("headlessSourceSha256") != source
                 or report.get("guiGradationSha256") != gradation
@@ -172,12 +178,11 @@ def verify(metadata, log, reports, rendered_file):
             raise ValueError("Frame report is for a different receipt")
         if report["clip"].replace("\\", "/") != clip_text:
             raise ValueError("Wrong clip in frame report")
-        if (type(frame) is not int or not first <= frame <= last or frame in frames
-                or report.get("schema") != "mlvapp.receipt-parity/1"
+        if (report.get("schema") != "mlvapp.receipt-parity/1"
                 or report.get("headlessUnsupported") != ""
                 or report.get("guiDecoded") is not True or report.get("headlessDecoded") is not True
                 or any(not isinstance(report.get("gui"+key), str) or not report["gui"+key].strip()
-                       or report["gui"+key] != report.get("headless"+key) for key in ("Grade", "Raw"))
+                       or report["gui"+key] != report.get("headless"+key) for key in ("Grade", "RawBefore", "Raw"))
                 or report["pass"] is not True or report["gradeFingerprintsMatch"] is not True
                 or any(type(report[k]) is not int or report[k] != 0
                        for k in ("mismatchedSamples", "maxAbsDiff"))

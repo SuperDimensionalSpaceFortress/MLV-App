@@ -9699,9 +9699,10 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     resetMlvCachedFrame( m_pMlvObject );
     const int cores = std::max( 1, QThread::idealThreadCount() );
     std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
-    const QString guiRaw = ReceiptApplier::rawFingerprint( m_pMlvObject );
+    const QString guiRawBefore = ReceiptApplier::rawFingerprint( m_pMlvObject );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
     const bool guiDecoded = !mlvLastRenderDecodeFailed();
+    const QString guiRaw = ReceiptApplier::rawFingerprint( m_pMlvObject );
     const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
     const bool evidenceMode = mlvLookAssistEvidenceEnabled();
     const QString guiSource = evidenceMode ? ReceiptApplier::sourceDigest( m_pMlvObject ) : QString();
@@ -9730,9 +9731,10 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     ReceiptGradeApplier::applyDebayer( &headlessReceipt, video );
     std::vector<uint16_t> headlessFrame( (size_t)width * (size_t)height * 3u );
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
-    const QString headlessRaw = ReceiptApplier::rawFingerprint( video );
+    const QString headlessRawBefore = ReceiptApplier::rawFingerprint( video );
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
     const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed();
+    const QString headlessRaw = ReceiptApplier::rawFingerprint( video );
     const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
     const QString headlessSource = evidenceMode ? ReceiptApplier::sourceDigest( video ) : QString();
     const QString headlessGradation = ReceiptApplier::gradationDigest( processing );
@@ -9786,6 +9788,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("headlessDecoded"), headlessDecoded );
     report.insert( QStringLiteral("mismatchedSamples"), (double)mismatched );
     report.insert( QStringLiteral("maxAbsDiff"), maxAbsDiff );
+    report.insert( QStringLiteral("guiRawBefore"), guiRawBefore );
+    report.insert( QStringLiteral("headlessRawBefore"), headlessRawBefore );
     report.insert( QStringLiteral("guiRaw"), guiRaw );
     report.insert( QStringLiteral("headlessRaw"), headlessRaw );
     report.insert( QStringLiteral("guiGrade"), guiGrade );

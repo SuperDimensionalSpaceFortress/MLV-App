@@ -58,10 +58,11 @@ class LookAssistParityTest(unittest.TestCase):
                     + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=120 run_id="+"a"*32
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
-                        source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw="raw",
+                        source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw_frames=["raw"]*120,
                         sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
         self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": "grade", "headlessGrade": "grade",
+                       "guiRawBefore": "auto", "headlessRawBefore": "auto",
                        "guiRaw": "raw", "headlessRaw": "raw", "headlessUnsupported": "",
                        "guiDecoded": True, "headlessDecoded": True, "hasSignal": True, "sameGeometry": True, "width": 2, "height": 2,
                        "sourceSha256": "b"*64, "headlessSourceSha256": "b"*64,
@@ -217,6 +218,23 @@ class LookAssistParityTest(unittest.TestCase):
         cap = "[BATCH] MAX_FRAMES "+name+" max=120 cutIn=1 cutOut=120 originalCutOut=150\n"
         gui = dict(self.gui, input_clip=prefix)
         self.check_export(gui, cap+self.log.replace("sample", name), [dict(self.report, clip=prefix)])
+
+    def test_calibration_is_compared_after_the_corresponding_decode(self):
+        prefix, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
+        export = json.loads(end)
+
+        def with_raw(states):
+            return prefix + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(export, raw_frames=states))
+
+        states = ["raw"] * 119 + ["changed"]
+        frame = dict(self.report, frame=119)
+        for rows in (states, states[:-1], None, [""] * 120):
+            with self.subTest(rows=type(rows)), self.assertRaises(ValueError):
+                self.check_export(self.gui, with_raw(rows), [frame])
+        self.check_export(self.gui, with_raw(states),
+                          [self.report, dict(frame, guiRaw="changed", headlessRaw="changed")])
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, self.log, [dict(self.report, guiRawBefore="manual")])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(self.check_export(self.gui, self.log, [self.report])["samples"], 12)

@@ -359,3 +359,19 @@ XML, unique field names, the exact RAW settings and debayer, and the base
 grade fingerprint for the export. The start and decode lines carry the same
 per-export ID as the structured records. A cancellation that arrives during
 verification is checked again before publication.
+
+### Comparing Dual ISO calibration on the same frame
+
+The first attempt to compare export RAW settings rejected all three
+fixtures. The GUI had a newly opened receipt with automatic values.
+Batch analysis had decoded a preview, which publishes the detected
+pattern, EV correction and black delta. The same difference occurs in
+one GUI solve between the beginning and end of the first decode.
+
+Keep the before-decode comparison between the two fresh receipt paths.
+For each reported frame compare their post-decode RAW settings with
+the corresponding batch frame, indexing from the start of the cut.
+The verifier rejects a missing, truncated or shifted calibration record
+when it cannot establish that match. The opt-in evidence log adds one
+RAW fingerprint per decoded frame. Keep the private check bounded to
+the 120-frame fixture interval. This change leaves the grade untouched.
