@@ -4442,7 +4442,7 @@ if ($cfg.engine -eq 'claude') {
             if ($stdoutTruncated -or $stderrTruncated) { $failure = 'agy-output-truncated'; $providerRefusal = $null }
             elseif ($captureFault) { $failure = 'agy-output-capture-fault'; $providerRefusal = $null }
             elseif ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
-            elseif ($agyOrderValid -and $agyModelMatches -and -not $agyReasonInvalid -and [string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout'; $providerRefusal = $null }
+            elseif (-not $agyMalformedJson -and $agyOrderValid -and $agyModelMatches -and -not $agyReasonInvalid -and [string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout'; $providerRefusal = $null }
             elseif ($null -eq $providerRefusal) {
                 if (-not $agyOrderValid) { $failure = 'agy-event-order' }
                 elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
