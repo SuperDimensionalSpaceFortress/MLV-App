@@ -26,6 +26,9 @@ public:
      * applyToMlv and ReceiptGradeApplier::applyGrade; idempotent. */
     static void clampToGuiRanges(ReceiptSettings *receipt);
 
+    // Shared only by the opt-in, single-export parity diagnostic.
+    static QString profileRunId();
+
     /* rawLevels (RAW-LEVELS-AUTO-DETECT-1): when given, the RAW levels are validated and fixed into the receipt by
      * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
      * "[BATCH] RAW_LEVELS ..."; nullptr = no validation. */

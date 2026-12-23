@@ -1693,6 +1693,23 @@ int BatchRunner::exportRenderedVideoFile(
                 : QStringLiteral("unchecked"),
              facts.parsed ? facts.source : QStringLiteral("none")));
 
+    if( qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
+    {
+        // Bind the independently decoded export to its decision in this process.
+        QFile file( finalPath );
+        QCryptographicHash digest( QCryptographicHash::Sha256 );
+        const bool hashed = file.open( QIODevice::ReadOnly ) && digest.addData( &file );
+        const QJsonObject evidence{
+            { "run_id", ReceiptApplier::profileRunId() },
+            { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
+            { "output", QFileInfo( finalPath ).absoluteFilePath() },
+            { "sha256", hashed ? QString::fromLatin1( digest.result().toHex() ) : QString() },
+            { "decoded_frames", static_cast<qint64>( decoded.frameCount ) }
+        };
+        BatchLogger::out( QStringLiteral("[BATCH] LOOK_ASSIST render ")
+            + QString::fromUtf8( QJsonDocument( evidence ).toJson( QJsonDocument::Compact ) ) + QLatin1Char('\n') );
+    }
+
     BatchLogger::out(QStringLiteral("[BATCH] DONE %1 exported=%2 skipped=0 elapsed=%3\n")
         .arg(baseName, QString::number(framesWritten),
              QString::number(clipTimer.elapsed() / 1000.0, 'f', 1)));

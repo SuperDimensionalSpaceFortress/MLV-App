@@ -279,3 +279,18 @@ The trainer counts each canonical project and clip once for indoor
 fitting and held-out validation. It ignores boolean measurements and
 checks model bounds against the application before creating an output.
 Retraining on the original private corpus produced an identical file.
+
+The held-out evaluation applies the same 4000–6000 K interval and rounding
+as the recovery probe starting at 6000 K. Across 400 usable examples in
+19 project folds, mean absolute error was 1333.59 K for the median and
+1163.19 K for the ridge estimate. This measures proposed temperatures
+before rendering and the final safety checks.
+
+For a single-file batch run the opt-in log pairs controls with a decoded
+export by run ID and full source path. The export record includes its
+destination and file digest. Pass the rendered file to the verifier so
+it can check the actual bytes, including after a copy.
+
+```text
+python tools/testing/verify_look_assist_parity.py gui.json batch.log frame0.json frame59.json frame119.json --rendered clip.mp4
+```

@@ -3,6 +3,7 @@
 Set MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT=1 for the GUI settle exercise and
 the batch render. Supply the profile JSON, batch stdout and one or more
 --receipt-parity reports for the profile's look_assist_receipt_xml.
+Use --rendered to supply the exported file.
 """
 import argparse
 import hashlib
@@ -17,7 +18,7 @@ SLIDERS = ("exposure", "contrast", "pivot", "temperature", "tint", "vibrance",
 FIELDS = SLIDERS + ("analysis_frame", "scene", "curve", "fallback")
 
 
-def verify(metadata, log, reports):
+def verify(metadata, log, reports, rendered_file=None):
     for flag in ("enabled", "diagnostics_valid", "settle_smoke_ran", "settle_smoke_stable"):
         if metadata["look_assist_" + flag] is not True:
             raise ValueError(f"Invalid GUI probe ({flag})")
@@ -35,6 +36,24 @@ def verify(metadata, log, reports):
     batch = rows[0]
     if Path(batch.get("input_clip", "").replace("\\", "/")) != clip:
         raise ValueError("Wrong clip in batch controls")
+    prefix = "[BATCH] LOOK_ASSIST render "
+    exports = [json.loads(line[len(prefix):]) for line in log.splitlines() if line.startswith(prefix)]
+    if len(exports) != 1:
+        raise ValueError("Expected a single export record")
+    export = exports[0]
+    if (not re.fullmatch("[0-9a-f]{32}", batch.get("run_id", ""))
+            or export.get("run_id") != batch["run_id"]
+            or export.get("input_clip") != batch["input_clip"]
+            or type(export.get("decoded_frames")) is not int or export["decoded_frames"] != int(match[1])
+            or not export.get("output") or not re.fullmatch("[0-9a-f]{64}", export.get("sha256", ""))):
+        raise ValueError("Wrong run, clip or output in export record")
+    if rendered_file is not None:
+        digest = hashlib.sha256()
+        with rendered_file.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024*1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != export["sha256"]:
+            raise ValueError("Rendered file differs from the verified export")
     receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
     for name in FIELDS:
         gui = metadata["look_assist_" + name]
@@ -66,15 +85,16 @@ def verify(metadata, log, reports):
                 or report["samples"] != report["width"] * report["height"] * 3):
             raise ValueError(f"Failed or repeated comparison for frame {frame}")
         frames.append(frame)
-    return {"controls": batch, "frames": frames, "samples": sum(r["samples"] for r in reports)}
+    return {"controls": batch, "export": export, "frames": frames, "samples": sum(r["samples"] for r in reports)}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", type=Path)
     parser.add_argument("batch_log", type=Path)
+    parser.add_argument("--rendered", type=Path, required=True, help="Rendered file to check by SHA-256")
     parser.add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args()
     print(json.dumps(verify(json.loads(args.profile.read_bytes())["metadata"],
                             args.batch_log.read_text(encoding="utf-8", errors="replace"),
-                            [json.loads(p.read_bytes()) for p in args.reports])))
+                            [json.loads(p.read_bytes()) for p in args.reports], args.rendered)))

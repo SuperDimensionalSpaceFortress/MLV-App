@@ -17,6 +17,7 @@
 #include <QJsonObject>
 #include "LookAssistRecoveryModel.h"
 #include <QFileInfo>
+#include <QUuid>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -378,6 +379,12 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
     /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
      * (the dual-ISO step above reset them from the header's). */
     llrpResetDngBWLevels( mlvObject );
+}
+
+QString ReceiptApplier::profileRunId()
+{
+    static const QString id = QUuid::createUuid().toString( QUuid::Id128 );
+    return id;
 }
 
 void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
@@ -2119,6 +2126,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 #endif
         const QJsonObject controls{
             { "input_clip", QFileInfo( input ).absoluteFilePath() },
+            { "run_id", profileRunId() },
             { "exposure", receipt->exposure() }, { "contrast", receipt->contrast() },
             { "pivot", receipt->pivot() }, { "temperature", receipt->temperature() },
             { "tint", receipt->tint() }, { "vibrance", receipt->vibrance() },

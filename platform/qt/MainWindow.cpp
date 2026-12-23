@@ -21716,10 +21716,10 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         updateLookAssistProgress( 20, tr("Analyzing Look Assist...") );
         m_lookAssistPump.call( [&]()
         {
-            std::unique_ptr<processingObject_t, decltype(&freeProcessingObject)> processing(
+            std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(
                 initProcessingObject(), freeProcessingObject );
             if( !processing ) return;
-            std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(
+            std::unique_ptr<mlvObject_t, void (*)(mlvObject_t *)> video(
                 SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() ),
                 freeMlvObject );
             if( !video ) return;

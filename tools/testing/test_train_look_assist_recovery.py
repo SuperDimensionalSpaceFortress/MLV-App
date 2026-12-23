@@ -1,5 +1,5 @@
 import unittest
-from train_look_assist_recovery import features, train
+from train_look_assist_recovery import features, recovery_kelvin, train
 
 
 class TrainingTest(unittest.TestCase):
@@ -13,6 +13,20 @@ class TrainingTest(unittest.TestCase):
                     "look": {"Temperature": 6000 - 90*i},
                     "gw_r": 1 + i/100, "gw_b": 1, "wp_r": 1 + i/90, "wp_b": 1,
                     "outputTarget": {"rbRatio": 1.3 + i/50}}
+
+    def test_validation_uses_runtime_clamp_and_rounding(self):
+        self.assertEqual(recovery_kelvin(5000.5), 5001)
+        self.assertEqual(recovery_kelvin(5000.49), 5000)
+        for row in self.db["clips"].values():
+            row["look"]["Temperature"] = 6500
+        _, audit = train(self.db, [], set())
+        self.assertEqual(audit["medianMAE"], 500)
+        self.assertEqual(audit["ridgeMAE"], 500)
+        for row in self.db["clips"].values():
+            row["look"]["Temperature"] = 3400
+        _, audit = train(self.db, [], set())
+        self.assertEqual(audit["medianMAE"], 600)
+        self.assertEqual(audit["ridgeMAE"], 600)
 
     def test_reject_model_outside_runtime_limits(self):
         for k in (2200, 8000):

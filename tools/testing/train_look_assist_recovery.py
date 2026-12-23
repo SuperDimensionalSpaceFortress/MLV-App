@@ -39,13 +39,17 @@ def fit(rows):
                 indoorK=stats.median(t for _, _, t in rows), illuminants=len(samples))
 
 
+def recovery_kelvin(value):
+    # The mixed-light probe starts at 6000 K. Match qRound and the 2000 K cap.
+    return max(4000, min(6000, math.floor(value + 0.5)))
+
+
 def predict(model, x):
-    if x is None:
-        return model["indoorK"]
-    z = [(x[i] - model["mean"][i]) / model["scale"][i] for i in range(2)]
-    if max(map(abs, z)) > 3:
-        return model["indoorK"]
-    return max(3200, min(6500, model["intercept"] + sum(a*b for a, b in zip(z, model["slope"]))))
+    if x is not None:
+        a, b = [(x[i] - model["mean"][i]) / model["scale"][i] for i in range(2)]
+        if max(abs(a), abs(b)) <= 3:
+            return recovery_kelvin(model["intercept"] + model["slope"][0]*a + model["slope"][1]*b)
+    return recovery_kelvin(model["indoorK"])
 
 
 def train(db, outputs, excluded, aliases=None):
@@ -106,7 +110,7 @@ def train(db, outputs, excluded, aliases=None):
         fold = fit([row for row in indoor if row[0] != project])
         for group, x, t in indoor:
             if group == project and x:
-                errors.append((abs(fold["indoorK"] - t), abs(predict(fold, x) - t)))
+                errors.append((abs(recovery_kelvin(fold["indoorK"]) - t), abs(predict(fold, x) - t)))
     baseline, ridge = [stats.mean(v) for v in zip(*errors)]
     model.update(schema=1, warmLimit=ceiling, useRidge=ridge < baseline,
                  projects=len(groups), targets=sum(map(len, groups.values())), indoor=len(indoor))
