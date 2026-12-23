@@ -1709,14 +1709,48 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     }
 }
 
+if (-not ('MlvBoundedFileWrite' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Text;
+using System.Threading;
+public static class MlvBoundedFileWrite {
+    public static void WriteUtf8NoBom(string path, string content, int timeoutMs) {
+        if (timeoutMs <= 0) throw new TimeoutException("agy final-answer write budget exhausted before temp write");
+        Exception failure = null;
+        var done = new ManualResetEventSlim(false);
+        var worker = new Thread(() => {
+            try { File.WriteAllText(path, content, new UTF8Encoding(false)); }
+            catch (Exception ex) { failure = ex; }
+            finally { done.Set(); }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+        if (!done.Wait(timeoutMs)) throw new TimeoutException("agy final-answer temp write exceeded deadline");
+        if (failure != null) throw failure;
+    }
+}
+'@
+}
+
 function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQpc = 0) {
     # PR1145 r43 (luna r96 A1): remove shadowed duplicate above and honor optional DeadlineQpc inside Move retry loop.
+    # PR1145 r46 (luna r99 A1): bound the temp-file WriteAllText call with MlvBoundedFileWrite when DeadlineQpc > 0,
+    # and skip the finally cleanup if the temp write itself timed out (avoid blocking on a stalled share).
     if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
         throw [TimeoutException]::new('agy final-answer write budget exhausted before temp write')
     }
     $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    $tempWriteTimedOut = $false
     try {
-        [IO.File]::WriteAllText($tmp, $Content, [Text.UTF8Encoding]::new($false))
+        if ($DeadlineQpc -gt 0) {
+            $writeRemMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
+            try { [MlvBoundedFileWrite]::WriteUtf8NoBom($tmp, $Content, $writeRemMs) }
+            catch [TimeoutException] { $tempWriteTimedOut = $true; throw }
+        } else {
+            [IO.File]::WriteAllText($tmp, $Content, [Text.UTF8Encoding]::new($false))
+        }
         # CI-FLAKE-LANE-CONTAINMENT-OWNER-LOSS-MOVE-1: replacing a file that another process holds open
         # without FILE_SHARE_DELETE (a polling reader such as Python's open(), an AV scan, the indexer)
         # throws "Access to the path is denied" for as long as that handle lives. The lock is transient, and
@@ -1740,7 +1774,9 @@ function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQ
             }
         }
     } finally {
-        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
+        if (-not $tempWriteTimedOut) {
+            try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
+        }
     }
 }
 
