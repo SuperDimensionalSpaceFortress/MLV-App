@@ -1756,6 +1756,29 @@ public static class MlvBoundedFileWrite {
         }
         if (failure != null) throw failure;
     }
+
+    public static void MoveReplace(string sourcePath, string destPath, int timeoutMs) {
+        if (timeoutMs <= 0) throw new TimeoutException("agy final-answer write budget exhausted before move");
+        Exception failure = null;
+        int state = 0; // 0 = running, 1 = timed out, 2 = finished in time
+        var done = new ManualResetEventSlim(false);
+        var worker = new Thread(() => {
+            try { File.Move(sourcePath, destPath, true); }
+            catch (Exception ex) { failure = ex; }
+            finally {
+                Interlocked.CompareExchange(ref state, 2, 0);
+                done.Set();
+            }
+        });
+        worker.IsBackground = true;
+        worker.Start();
+        if (!done.Wait(timeoutMs)) {
+            if (Interlocked.CompareExchange(ref state, 1, 0) != 2) {
+                throw new TimeoutException("agy final-answer move exceeded deadline");
+            }
+        }
+        if (failure != null) throw failure;
+    }
 }
 '@
 }
@@ -1787,7 +1810,19 @@ function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQ
             if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
                 throw [TimeoutException]::new('agy final-answer write budget exhausted before move')
             }
-            try { [IO.File]::Move($tmp, $Path, $true); break }
+            try {
+                if ($DeadlineQpc -gt 0) {
+                    $moveRemMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
+                    try { [MlvBoundedFileWrite]::MoveReplace($tmp, $Path, $moveRemMs) }
+                    catch [TimeoutException] { $tempWriteTimedOut = $true; throw }
+                    if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) {
+                        throw [TimeoutException]::new('agy final-answer write budget exhausted after move')
+                    }
+                } else {
+                    [IO.File]::Move($tmp, $Path, $true)
+                }
+                break
+            }
             catch [UnauthorizedAccessException], [IO.IOException] {
                 if ($retry.ElapsedMilliseconds -ge 2000) { throw }
                 $sleepMs = $delayMs
