@@ -158,17 +158,14 @@ function Get-GateLogs {
 
 function Get-RateTable {
     $logs = Get-GateLogs
-    # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r9 (sol r7 B1): the logs whose mark is not UTF-8 are counted (foreignEncoding=<n> on the source line): UTF-8 lines a hard-cutoff probe
-    # appended to such a log are not read, so the history says how many logs may hold records it could not see (a number, so the line stays bounded)
-    $foreign = [System.Collections.Generic.List[object]]::new()
-    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue -ForeignEncodingLog $foreign
-    [pscustomobject]@{ logs = $logs; table = (Get-VenueQuietRateTable -Records $records); foreign = $foreign.Count }
+    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue
+    [pscustomobject]@{ logs = $logs; table = (Get-VenueQuietRateTable -Records $records) }
 }
 
 if ($PSCmdlet.ParameterSetName -eq 'Table') {
     $now = $(if ($NowUtc) { [DateTimeOffset]::Parse($NowUtc, [Globalization.CultureInfo]::InvariantCulture).UtcDateTime } else { [DateTime]::UtcNow })
     $rt = Get-RateTable
-    Write-Output "QUIET_RATE_SOURCES logs=$($rt.logs.Count) foreignEncoding=$($rt.foreign)"
+    Write-Output "QUIET_RATE_SOURCES logs=$($rt.logs.Count)"
     Format-VenueQuietRateTable -Table $rt.table -Venue $Venue
     $w = Select-VenueQuietWindow -Table $rt.table -NowUtc $now -PreferRatePercent $PreferRatePercent -HorizonHours $WindowHorizonHours -MinProbes $MinWindowProbes
     Write-Output ('WINDOW_CHOICE=' + ($w | ConvertTo-Json -Compress))
@@ -699,7 +696,7 @@ $rateTable = $null
 if ($PreferQuietWindows) {
     $rt = Get-RateTable
     $rateTable = $rt.table
-    L "QUIET_RATE_TABLE logs=$($rt.logs.Count) foreignEncoding=$($rt.foreign) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
+    L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
 }
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 

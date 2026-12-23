@@ -272,33 +272,34 @@ function Write-Gate([string]$Line) {
 # could block (a network log) and hold the caller past -HardCutoffUtc/-HardCutoffTs before any cutoff ask ran. So with one the append runs on its own runspace (the
 # $script:GateLogAppender literal, this file its only writer) and is waited for on the MONOTONIC clock only until the cutoff, as the um-run call is (Invoke-UmRunByHardCutoff). An
 # append still running then is asked to stop and not waited for, and the log is given up for the rest of the run (no later line waits on a sink that already stalled). An append
-# that fails (a sharing violation) loses that line only. Neither changes stdout or any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
-# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r4: with a hard cutoff the gate log is appended in UTF-8 ([IO.File]::AppendAllText), whatever the file holds; Add-Content, without one, keeps
-# an existing file's encoding. That is a contract on the caller, not an encoding check: the only caller that passes -HardCutoffUtc/-HardCutoffTs is Invoke-VenueLeaseBatch.ps1,
-# and the -GateLog it passes is its own run output <RunDir>\gate.log (its output census, its name pin, created empty when absent), which only this script writes, Add-Content and
-# this appender alike, so it is UTF-8 from its first byte. r1-r3 read the file's mark to keep a UTF-16 log's encoding here; every form of that read (per line, once at startup,
-# waited for or queued behind) added I/O, latency or a stale decision to this bounded path, so none is kept. A new hard-cutoff caller hands it a log it owns, or no log. A run dir
-# reused with a gate.log another tool wrote in UTF-16 still gets UTF-8 lines under a hard cutoff, as on the base (adversary-02232594.json A2, pre-existing). No read of the
-# file is added here or in the caller (the r8 first pass's caller-side mark read added a stale decision, an unbounded prefix read and a refusal: adversary-4ab2eff8). r9 (sol
-# r7 B1): the quiet-rate history (VenueChain.psm1 ConvertFrom-VenueGateLog) reads each log by its own mark, as on the base, and the chain COUNTS the logs whose mark is not
-# UTF-8 (foreignEncoding=<n>), so those UTF-8 lines are a typed gap in the history, never a silent one; it does not guess at them (r8's byte scan: adversary-42ec2264 A1-A5).
-$script:GateLogAppender = { param($path, $text) [IO.File]::AppendAllText($path, $text) }
+# that fails (a sharing violation) loses that line only, with its reason on stdout. Neither changes any exit code. Without a hard cutoff Write-Gate appends in-process exactly as before.
+# VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r16 (sol r15 B1): the append keeps the encoding the file already has, as Add-Content does without a hard cutoff. ONE handle, opened with
+# AppendAllText's sharing (no other writer), reads the first four bytes and writes at the end, so the mark is always that of the file written and cannot go stale. The marks are
+# .NET's own (UTF-16 and UTF-32 in both byte orders; UTF-8, with or without its mark, otherwise), which is how ConvertFrom-VenueGateLog reads the log back. A line it cannot write
+# that way is REFUSED before any byte changes, never written in UTF-8 instead: OPEN_FAILED, ENCODING_UNREADABLE (the first bytes could not be read), ENCODING_UNKNOWN (a NUL and no
+# mark, or a length that is no whole number of the mark's code units). $args[0] is the hard cutoff on the Stopwatch counter, asked before the open, the read and the write
+# (HARD_CUTOFF). WRITE_FAILED is a write that began and failed. The reason goes to stdout (GATE_LOG_LINE_LOST), said once per run of lines lost for it, after the line itself; no
+# exit code changes.
+$script:GateLogAppender = { param($path, $text) $cutoffTs = [long]$args[0]; $fs = $null; $why = 'OPEN_FAILED'; try { if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $cutoffTs) { return 'HARD_CUTOFF' }; $fs = [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read, 1); $why = 'ENCODING_UNREADABLE'; $len = $fs.Length; $m = ''; if ($len -gt 0) { if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $cutoffTs) { return 'HARD_CUTOFF' }; $b = [byte[]]::new(4); $n = $fs.Read($b, 0, 4); if ($n -ne [Math]::Min(4L, $len)) { return $why }; $m = [BitConverter]::ToString($b, 0, $n) }; $cp, $unit = $(if ($m -clike 'FE-FF*') { 1201, 2 } elseif ($m -ceq 'FF-FE-00-00') { 12000, 4 } elseif ($m -clike 'FF-FE*') { 1200, 2 } elseif ($m -ceq '00-00-FE-FF') { 12001, 4 } elseif ($m -clike '*00*') { 0, 1 } else { 65001, 1 }); if ($cp -eq 0 -or $len % $unit -ne 0) { return 'ENCODING_UNKNOWN' }; $out = [Text.Encoding]::GetEncoding($cp).GetBytes($text); [void]$fs.Seek(0, [IO.SeekOrigin]::End); if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $cutoffTs) { return 'HARD_CUTOFF' }; $why = 'WRITE_FAILED'; $fs.Write($out, 0, $out.Length) } catch { $why } finally { if ($null -ne $fs) { $fs.Dispose() } } }
 $script:GateLogPs = $null
 $script:GateLogGivenUp = $false
+$script:GateLogLostWhy = ''
 function Add-GateLogLineByHardCutoff([string]$Line) {
     if ($script:GateLogGivenUp) { return }
     try {
         if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }
         $ps = $script:GateLogPs
         $ps.Commands.Clear(); $ps.Streams.Error.Clear()
-        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine)
+        # (the counter is read before the clock, so a pause between the two only makes the cutoff earlier)
+        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine).AddArgument([long]([Diagnostics.Stopwatch]::GetTimestamp() + ($hardCutoff - (Get-WaitNowUtc)).TotalSeconds * [double][Diagnostics.Stopwatch]::Frequency))
         # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked AFTER the runspace is prepared and immediately before it is launched, so a cutoff that passed while it was prepared (or while the
         # caller was held after an earlier call) starts no append: the line is dropped and the log is given up, as for an append still running at the cutoff
         if (Test-HardCutoffPassed) { $script:GateLogGivenUp = $true; return }
         $h = $ps.BeginInvoke()
         $leftMs = [Math]::Max(0.0, [Math]::Min(2147483646.0, ($hardCutoff - (Get-WaitNowUtc)).TotalMilliseconds))
         if (-not $h.AsyncWaitHandle.WaitOne([int][Math]::Ceiling($leftMs))) { $script:GateLogGivenUp = $true; try { [void]$ps.BeginStop($null, $null) } catch { }; return }
-        try { [void]$ps.EndInvoke($h) } catch { }
+        $why = ''; try { $why = [string](@($ps.EndInvoke($h)) -join ' ') } catch { }
+        if ($why -cne [string]$script:GateLogLostWhy) { $script:GateLogLostWhy = $why; if ($why) { Write-Output "GATE_LOG_LINE_LOST reason=$why log=$GateLog" } }
     } catch { try { [Console]::Error.WriteLine("gate log line not written: $($_.Exception.Message)") } catch { } }
 }
 # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): the ONE writer of a refusal line (GATE_BUSY, every GATE_CUTOFF phase), each followed by exit 3 (the code every
