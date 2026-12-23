@@ -246,6 +246,21 @@ TEST(LookAssistScene, ParityRefusesCachedMapBeforeClipProbe)
                  && refuse < gui.indexOf( QStringLiteral("initMlvObjectWithClip("), start ) );
 }
 
+TEST(LookAssistScene, ParityScanIsScopedToTheImportingWindow)
+{
+    const auto header = readRepoFile( QStringLiteral("platform/qt/MainWindow.h") );
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( header.contains( QStringLiteral("\n    bool m_receiptParityScan = false;") ) );
+    const int start = gui.indexOf( QStringLiteral("int MainWindow::runReceiptParity(") );
+    const int scan = gui.indexOf( QStringLiteral("QScopedValueRollback<bool> scan( m_receiptParityScan, true )"), start );
+    const int open = gui.indexOf( QStringLiteral("importNewMlv( clipPath );"), start );
+    const int restore = gui.indexOf( QStringLiteral("ui->actionCreateMappFiles->setChecked( createMap );"), start );
+    ASSERT_TRUE( start >= 0 && scan > start && open > scan && restore > open );
+    ASSERT_TRUE( gui.indexOf( QLatin1Char('}'), scan ) > open
+                 && gui.indexOf( QLatin1Char('}'), scan ) < restore );
+    ASSERT_TRUE( gui.contains( QStringLiteral("if( m_receiptParityScan ) mlvOpenMode = MLV_OPEN_SCAN;") ) );
+}
+
 TEST(LookAssistScene, EvidenceRequiresDirectMetadataAndSuccessfulDecode)
 {
     const auto core = readRepoFile( QStringLiteral("src/mlv/video_mlv.c") );
@@ -253,7 +268,6 @@ TEST(LookAssistScene, EvidenceRequiresDirectMetadataAndSuccessfulDecode)
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     ASSERT_TRUE( core.contains( QStringLiteral("open_mode != MLV_OPEN_SCAN") ) );
-    ASSERT_TRUE( gui.contains( QStringLiteral("QScopedValueRollback<bool> scan( parityScan, true )") ) );
     ASSERT_TRUE( gui.contains( QStringLiteral("guiDecoded && headlessDecoded") ) );
     ASSERT_TRUE( batch.contains( QStringLiteral("if( mlvLastRenderDecodeFailed() )") ) );
     ASSERT_TRUE( core.contains( QStringLiteral("if (g_mlv_render_decode_depth && g_mlv_render_failed)") ) );

@@ -2241,6 +2241,8 @@ private:
     bool m_gpuPlaybackReconPolicyLibraryReady = false;
     bool m_headlessPlaybackProfileUsePlaybackPolicy = false;
     bool m_headlessPlaybackProfileActive = false;
+    // Only this window's receipt verification import bypasses cached metadata.
+    bool m_receiptParityScan = false;
     /* INAPP-BATCH-SPLIT-C-GUI-1 r6 (adversary b5b3d699 A1): set while an automation run opens a clip or applies a receipt.
      * reportUnattended then writes the message to stderr instead of a dialog (true = handled), keeping each error here. */
     QStringList *m_unattendedProblems = nullptr;

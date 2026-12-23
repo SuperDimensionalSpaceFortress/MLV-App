@@ -9551,8 +9551,6 @@ bool MainWindow::reportUnattended( const QString &text, bool isError )
     return true;
 }
 
-static thread_local bool parityScan = false;
-
 int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
 {
     QTextStream err( stderr );
@@ -9597,7 +9595,6 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
         return 3;
     }
 
-    QScopedValueRollback<bool> scan( parityScan, true );
     /* r5 A2 (adversary f8b017a7 A2): the GUI open below shows a modal error for a clip it cannot read, and nobody
      * dismisses it in an automation run. The clip is first opened the way the headless path below opens it, so a missing
      * or unreadable clip ends with exit 3 before importNewMlv (and any dialog) is reached. */
@@ -9627,7 +9624,10 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
         const bool createMap = ui->actionCreateMappFiles->isChecked();
         ui->actionFastOpen->setChecked( false );
         ui->actionCreateMappFiles->setChecked( false );
-        importNewMlv( clipPath );
+        {
+            QScopedValueRollback<bool> scan( m_receiptParityScan, true );
+            importNewMlv( clipPath );
+        }
         ui->actionCreateMappFiles->setChecked( createMap );
         ui->actionFastOpen->setChecked( fastOpen );
     }
@@ -14474,7 +14474,7 @@ int MainWindow::openMlv( QString fileName )
 {
     //Select open mode
     int mlvOpenMode;
-    if( parityScan ) mlvOpenMode = MLV_OPEN_SCAN;
+    if( m_receiptParityScan ) mlvOpenMode = MLV_OPEN_SCAN;
     else if( ui->actionCreateMappFiles->isChecked() ) mlvOpenMode = MLV_OPEN_MAPP;
     else mlvOpenMode = MLV_OPEN_FULL;
 
