@@ -64,6 +64,18 @@ class TrainingTest(unittest.TestCase):
                 self.assertEqual(expected, model)
                 self.assertEqual(report["validationN"], audit["validationN"])
 
+    def test_double_underscore_in_project_does_not_duplicate_clips(self):
+        self.db["projects"]["one__camera"] = self.db["projects"].pop("one")
+        self.db["projects"]["mirror"] = {}
+        for i in range(20):
+            key = "__clip" + str(i)
+            row = self.db["clips"].pop("one" + key)
+            self.db["clips"]["one__camera" + key] = dict(row, projectId="one__camera")
+            self.db["clips"]["mirror" + key] = dict(row, projectId="mirror")
+        model, audit = train(self.db, [], set(), {"mirror": "one__camera"})
+        self.assertEqual(model["targets"], 80)
+        self.assertEqual(audit["validationN"], 80)
+
     def test_chained_alias_cannot_leak_holdout(self):
         model, report = train(self.db, [["mirror", "clip", 2]], {"one"},
                               {"mirror": "mid", "mid": "one"})

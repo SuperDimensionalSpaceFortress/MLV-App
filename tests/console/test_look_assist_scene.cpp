@@ -263,6 +263,42 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
                  < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
 }
 
+TEST(LookAssistScene, RecoveryCannotCertifyAnUnrepresentedLutOrFilter)
+{
+    const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const int floor = applier.indexOf( QStringLiteral("bool ReceiptApplier::recoverLookAssistFloor(") );
+    const int guard = applier.indexOf( QStringLiteral("if( grade.lutEnabled() || grade.filterEnabled() ) return false;"), floor );
+    ASSERT_TRUE( floor > 0 && guard > floor && guard < applier.indexOf( QStringLiteral("auto render ="), floor ) );
+}
+
+TEST(LookAssistScene, EvidenceChecksTheSameFileBeforeAndAfterDecode)
+{
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    const int before = batch.indexOf( QStringLiteral("const QString beforeDecodeDigest =") );
+    const int decode = batch.indexOf( QStringLiteral("const DecodeProbeFacts decoded = decodeProbe("), before );
+    const int after = batch.indexOf( QStringLiteral("exportDigest != beforeDecodeDigest"), decode );
+    const int publish = batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )") );
+    ASSERT_TRUE( before > 0 && decode > before && after > decode && publish > after );
+}
+
+TEST(LookAssistScene, ReopenedSolverChecksEverySourceHandleBeforeApplying)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int open = gui.indexOf( QStringLiteral("SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() )") );
+    const int guard = gui.indexOf( QStringLiteral("lookAssistOpenIdentity( video.get() ) != sourceIdentity"), open );
+    const int solve = gui.indexOf( QStringLiteral("solved = ReceiptApplier::applyHeadlessLookAssist("), open );
+    ASSERT_TRUE( open > 0 && guard > open && solve > guard );
+}
+
+TEST(LookAssistScene, CancelAfterDecodeStillPreventsPublication)
+{
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    const int hash = batch.indexOf( QStringLiteral("exportDigest != beforeDecodeDigest") );
+    const int cancel = batch.indexOf( QStringLiteral("if( BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();"), hash );
+    const int publish = batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )") );
+    ASSERT_TRUE( hash > 0 && cancel > hash && publish > cancel );
+}
+
 TEST(LookAssistScene, ParityRefusesCachedMapBeforeClipProbe)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );

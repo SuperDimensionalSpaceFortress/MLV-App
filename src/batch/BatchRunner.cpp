@@ -1231,6 +1231,9 @@ int BatchRunner::exportRenderedVideoFile(
 
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
     BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
+    const QString evidenceGrade = evidenceMode ? ReceiptGradeApplier::gradeFingerprint( processingObject ).trimmed() : QString();
+    const QString evidenceRaw = evidenceMode ? ReceiptApplier::rawFingerprint( mlvObject ) : QString();
+    const QString evidenceTag = evidenceMode ? QStringLiteral(" run_id=") + evidenceId : QString();
     const QString gradationDigest = evidenceMode ? ReceiptApplier::gradationDigest( processingObject ) : QString();
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
@@ -1330,8 +1333,8 @@ int BatchRunner::exportRenderedVideoFile(
              QString::number(outWidth), QString::number(outHeight),
              scaled ? QStringLiteral("true") : QStringLiteral("false"),
              plan.ffmpegFramePlan.frameRateArgument,
-             QString::number(framesToExport), QString::number(cutIn), QString::number(cutOut),
-             finalPath));
+             QString::number(framesToExport), QString::number(cutIn), QString::number(cutOut) + evidenceTag,
+             evidenceMode ? QFileInfo( finalPath ).absoluteFilePath() : finalPath));
     if( BatchContext::isVerbose() )
     {
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_COMMAND %1 %2\n")
@@ -1500,14 +1503,14 @@ int BatchRunner::exportRenderedVideoFile(
     freeMlvObject( mlvObject );
     freeProcessingObject( processingObject );
 
-    if( cancelled )
-    {
+    auto cancelAfterEncode = [&]() {
         const QString partialRemoved = removeRenderedPartial( partialPath );
         BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
             .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                  partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
         return 4;
-    }
+    };
+    if( cancelled || BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
 
     if( writeFailed || !encoded )
     {
@@ -1548,6 +1551,16 @@ int BatchRunner::exportRenderedVideoFile(
     const qint64 outputBytes = QFileInfo( partialPath ).size();
     if( outputBytes < static_cast<qint64>( plan.outputVerificationPlan.nonEmptyMinimumBytes ) )
         failures << QStringLiteral("output-bytes=%1").arg(outputBytes);
+
+    auto verifiedDigest = [&]() -> QString {
+        QFile file( partialPath );
+        QCryptographicHash digest( QCryptographicHash::Sha256 );
+        if( !file.open( QIODevice::ReadOnly ) || file.size() != outputBytes
+            || !digest.addData( &file ) || file.error() != QFileDevice::NoError
+            || file.pos() != outputBytes || file.size() != outputBytes ) return {};
+        return QString::fromLatin1( digest.result().toHex() );
+    };
+    const QString beforeDecodeDigest = evidenceMode && failures.isEmpty() ? verifiedDigest() : QString();
 
     /* (a) Playability, frame count and duration, read back by decoding the file. */
     const DecodeProbeFacts decoded = decodeProbe( ffmpegExecutable, partialPath );
@@ -1670,20 +1683,14 @@ int BatchRunner::exportRenderedVideoFile(
                 .arg(facts.sampleAspectRatio);
         }
     }
-    // Hash the same private file that was decoded, before another export
-    // can replace the public destination. Close the handle before rename.
-    QString exportDigest;
+    // A replacement of the same length after the last probe is still a
+    // different output. Match the digest from before decoding as well.
+    const QString exportDigest = evidenceMode && failures.isEmpty() ? verifiedDigest() : QString();
     if( evidenceMode && failures.isEmpty() )
     {
-        QFile file( partialPath );
-        QCryptographicHash digest( QCryptographicHash::Sha256 );
-        if( file.open( QIODevice::ReadOnly ) && file.size() == outputBytes
-            && digest.addData( &file ) && file.error() == QFileDevice::NoError
-            && file.pos() == outputBytes && file.size() == outputBytes )
-            exportDigest = QString::fromLatin1( digest.result().toHex() );
-        file.close();
-        if( exportDigest.isEmpty() || sourceDigest.isEmpty() || gradationDigest.isEmpty() )
-            failures << QStringLiteral("verification evidence digest unavailable");
+        if( exportDigest.isEmpty() || exportDigest != beforeDecodeDigest
+            || sourceDigest.isEmpty() || gradationDigest.isEmpty() )
+            failures << QStringLiteral("verification evidence missing or output changed during decode");
     }
 
     stageTiming.note( MLV_STAGE_EXPORT_VERIFY, cutOut - 1, verifyStart );
@@ -1700,6 +1707,8 @@ int BatchRunner::exportRenderedVideoFile(
         return 4;
     }
 
+    /* A cancel can arrive during the source digest, decode or container probe. */
+    if( BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
@@ -1712,7 +1721,7 @@ int BatchRunner::exportRenderedVideoFile(
     knowProgressStrings( QStringList() << probeExecutable << finalPath ); /* F5: container_probe */
     BatchLogger::out(QStringLiteral("[BATCH] RENDER_VERIFIED %1 decoded_frames=%2 decoded_duration=%3 decoded_frame_bytes=%4 dimensions=%5x%6 bytes=%7 container_probe=%8 probe_source=%13 codec=%9 container=%10 sar=%11 dar=%12\n")
         .arg(baseName,
-             QString::number(decoded.frameCount),
+             QString::number(decoded.frameCount) + evidenceTag,
              QString::number(decoded.durationSeconds, 'f', 3),
              QString::number(decodedFrameBytes),
              QString::number(outWidth), QString::number(outHeight),
@@ -1733,6 +1742,8 @@ int BatchRunner::exportRenderedVideoFile(
         const QJsonObject evidence{
             { "source_sha256", sourceDigest },
             { "gradation_sha256", gradationDigest },
+            { "grade", evidenceGrade }, { "raw", evidenceRaw },
+            { "dynamic_active", renderedDynamicActive },
             { "run_id", evidenceId },
             { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
             { "output", QFileInfo( finalPath ).absoluteFilePath() },

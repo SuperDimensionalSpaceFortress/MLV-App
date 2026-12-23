@@ -19,6 +19,17 @@ SLIDERS = ("exposure", "contrast", "pivot", "temperature", "tint", "vibrance",
 FIELDS = SLIDERS + ("analysis_frame", "scene", "curve", "fallback")
 
 
+def load_record(text):
+    def unique(pairs):
+        record = {}
+        for name, value in pairs:
+            if name in record:
+                raise ValueError(f"Repeated evidence field {name}")
+            record[name] = value
+        return record
+    return json.loads(text, object_pairs_hook=unique)
+
+
 def gradation_channels(value):
     # Qt pads the exponent in the XML (1e-05) while the batch default uses
     # 1e-5. Preserve channel and point order and compare exact decimal values.
@@ -47,26 +58,28 @@ def verify(metadata, log, reports, rendered_file):
     # Path equality on Windows folds case even for a case-sensitive folder.
     clip_text = metadata["input_clip"].replace("\\", "/")
     clip = Path(clip_text)
-    rendered = [line for line in log.splitlines() if line.startswith("[BATCH] RENDER_VERIFIED ")]
+    # U+0085 and U+2028 can occur inside filenames. Only LF and CRLF delimit log records.
+    lines = log.replace("\r\n", "\n").split("\n")
+    rendered = [line for line in lines if line.startswith("[BATCH] RENDER_VERIFIED ")]
     match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
-                      + r" decoded_frames=([1-9][0-9]*)(?:\s|$)", rendered[0])
+                      + r" decoded_frames=([1-9][0-9]*) run_id=([0-9a-f]{32})(?:\s|$)", rendered[0])
              if len(rendered) == 1 else None)
     if not match:
         raise ValueError(f"No verified batch export for {clip.name}")
     marker = "[BATCH] LOOK_ASSIST controls "
-    rows = [json.loads(line.split(marker, 1)[1]) for line in log.splitlines() if line.startswith(marker)]
+    rows = [load_record(line.split(marker, 1)[1]) for line in lines if line.startswith(marker)]
     if len(rows) != 1:
         raise ValueError(f"Expected one batch decision, got {len(rows)}")
     batch = rows[0]
     if batch.get("input_clip", "").replace("\\", "/") != clip_text:
         raise ValueError("Wrong clip in batch controls")
     prefix = "[BATCH] LOOK_ASSIST render "
-    exports = [json.loads(line[len(prefix):]) for line in log.splitlines() if line.startswith(prefix)]
+    exports = [load_record(line[len(prefix):]) for line in lines if line.startswith(prefix)]
     if len(exports) != 1:
         raise ValueError("Expected a single export record")
     export = exports[0]
     if (not re.fullmatch("[0-9a-f]{32}", batch.get("run_id", ""))
-            or export.get("run_id") != batch["run_id"]
+            or export.get("run_id") != batch["run_id"] or match[2] != batch["run_id"]
             or export.get("input_clip") != batch["input_clip"]
             or type(export.get("decoded_frames")) is not int or export["decoded_frames"] != int(match[1])
             or not isinstance(export.get("output"), str) or not export["output"].strip()
@@ -90,21 +103,27 @@ def verify(metadata, log, reports, rendered_file):
             or source != batch.get("source_sha256") or source != export.get("source_sha256")
             or not isinstance(gradation, str) or not re.fullmatch("[0-9a-f]{64}", gradation)):
         raise ValueError("Missing or inconsistent source or gradation digest")
-    starts = [line for line in log.splitlines() if line.startswith("[BATCH] RENDER_START ")]
+    starts = [line for line in lines if line.startswith("[BATCH] RENDER_START ")]
     interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
-                         + r" codec=\S+ (?:\S+ )*?frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=",
+                         + r" codec=\S+ (?:\S+ )*?frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) run_id=([0-9a-f]{32}) out=(.+)$",
                          starts[0]) if len(starts) == 1 else None)
-    if not interval or tuple(map(int, interval.groups())) != (last-first+1, first+1, last+1):
+    if (not interval or interval[4] != batch["run_id"] or interval[5] != export["output"]
+            or tuple(map(int, interval.groups()[:3])) != (last-first+1, first+1, last+1)):
         raise ValueError("Render start disagrees with verified source frame range")
-    for line in log.splitlines():
-        if line.startswith("[BATCH] MAX_FRAMES "):
-            bounds = re.search(r" cutIn=([0-9]+) cutOut=([0-9]+) ", line)
-            if not bounds or (int(bounds[1]), int(bounds[2])) != (first+1, last+1):
-                raise ValueError("Contradictory source frame range")
+    caps = [line for line in lines if line.startswith("[BATCH] MAX_FRAMES ")]
+    if caps:
+        bounds = (re.fullmatch(r"\[BATCH\] MAX_FRAMES " + re.escape(clip.stem)
+                               + r" max=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) originalCutOut=([0-9]+)",
+                               caps[0]) if len(caps) == 1 else None)
+        if (not bounds or tuple(map(int, bounds.groups()[:3])) != (last-first+1, first+1, last+1)
+                or int(bounds[4]) <= last+1):
+            raise ValueError("Contradictory source frame range")
     receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
     # The native reader matches local names. Accept only the flat, unqualified
     # XML written by this profile so another element cannot shadow a slider.
-    if receipt.tag != "receipt" or any("}" in node.tag or len(node) for node in receipt):
+    if (receipt.tag != "receipt" or receipt.attrib != {"version": "4"}
+            or len({node.tag for node in receipt}) != len(receipt)
+            or any("}" in node.tag or node.attrib or len(node) for node in receipt)):
         raise ValueError("Expected a flat receipt without namespaces")
 
     def scalar(tag):
@@ -117,8 +136,11 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Receipt gradation differs from batch")
     # The GUI omits an empty keyframe list even in dynamic mode.
     curve = scalar("lookAssistKeyframes") if receipt.findall("lookAssistKeyframes") else ""
-    if (curve != batch["curve"]
-            or (batch["curve"] and scalar("lookAssistDynamic") != "1")):
+    dynamic = scalar("lookAssistDynamic")
+    if (curve != batch["curve"] or dynamic not in ("0", "1")
+            or batch.get("dynamic_enabled") is not (dynamic == "1")
+            or (curve and dynamic != "1")
+            or export.get("dynamic_active") is not (len(curve.split(";")) >= 2)):
         raise ValueError("Receipt keyframes disagree with batch")
     if (type(batch["analysis_frame"]) is not int or batch["analysis_frame"] != first
             or type(batch["fallback"]) is not bool or not isinstance(batch["scene"], str)
@@ -140,6 +162,8 @@ def verify(metadata, log, reports, rendered_file):
     frames = []
     for report in reports:
         frame = report["frame"]
+        if report.get("guiGrade") != export.get("grade") or report.get("guiRaw") != export.get("raw"):
+            raise ValueError("Verified export used different grade or RAW settings")
         if (report.get("sourceSha256") != source or report.get("headlessSourceSha256") != source
                 or report.get("guiGradationSha256") != gradation
                 or report.get("headlessGradationSha256") != gradation):
@@ -173,6 +197,6 @@ if __name__ == "__main__":
     parser.add_argument("--rendered", type=Path, required=True, help="Rendered file to check by SHA-256")
     parser.add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args()
-    print(json.dumps(verify(json.loads(args.profile.read_bytes())["metadata"],
+    print(json.dumps(verify(load_record(args.profile.read_bytes())["metadata"],
                             args.batch_log.read_text(encoding="utf-8", errors="replace"),
-                            [json.loads(p.read_bytes()) for p in args.reports], args.rendered)))
+                            [load_record(p.read_bytes()) for p in args.reports], args.rendered)))

@@ -338,3 +338,24 @@ the same clip in one process. Use the complete log for just that export.
 The comparison expects the flat, unqualified receipt written by the GUI.
 It preserves path case and requires the rendered file in both the command
 line and Python interfaces.
+
+The batch export records whether it enabled dynamic grading and actually
+used the keyframes. Verification compares those states with the receipt,
+matches the output and source interval against the human-readable start
+and frame-cap records, and checks the output digest before and after the
+decode probes. File names can contain Unicode line separators.
+
+If the user enabled a LUT or filter, the recovery preview cannot establish
+how that effect will change highlight clipping. In that case recovery leaves
+the original grade in place. This safeguard does not disable the effect or
+change the available profiles.
+
+Training removes the full project ID from each stored key before grouping
+clips. The project ID itself can contain a double underscore.
+
+The GUI checks that the private solver and displayed clip have the same
+open files, including split chunks. The verifier requires version 4 receipt
+XML, unique field names, the exact RAW settings and debayer, and the base
+grade fingerprint for the export. The start and decode lines carry the same
+per-export ID as the structured records. A cancellation that arrives during
+verification is checked again before publication.

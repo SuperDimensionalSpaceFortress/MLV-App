@@ -413,6 +413,17 @@ QString ReceiptApplier::sourceDigest(mlvObject_t *video)
     return QString::fromLatin1( source.result().toHex() );
 }
 
+QString ReceiptApplier::rawFingerprint( mlvObject_t *clip )
+{
+    const auto *raw = clip->llrawproc;
+    return QStringLiteral("fix=%1 iso=%2 valid=%3 pattern=%4 correction=%5 ev=%6 delta=%7 interp=%8 chroma=%9 black=%10 white=%11 mean23=%12 debayer=%13")
+        .arg( llrpGetFixRawMode( clip ) ).arg( llrpGetDualIsoMode( clip ) ).arg( llrpGetDualIsoValidity( clip ) )
+        .arg( raw->diso_pattern ).arg( raw->diso_auto_correction ).arg( raw->diso_ev_correction )
+        .arg( raw->diso_black_delta ).arg( llrpGetDualIsoInterpolationMethod( clip ) )
+        .arg( llrpGetChromaSmoothMode( clip ) ).arg( getMlvBlackLevel( clip ) ).arg( getMlvWhiteLevel( clip ) )
+        .arg( llrpGetDualIsoPlaybackForceMean23( clip ) ).arg( clip->use_amaze );
+}
+
 QString ReceiptApplier::gradationDigest(const processingObject_t *p)
 {
     if( !p ) return {};
@@ -851,6 +862,9 @@ bool ReceiptApplier::recoverLookAssistFloor(
     if( !video || !processing || scale <= 0 || width <= 0 || height <= 0
      || width != getMlvWidth( video ) / scale || height != getMlvHeight( video ) / scale
      || qint64( width ) * height > INT_MAX / 3 ) return false;
+    // The export installs these authored stages after the probe. Never
+    // promote an exposure on evidence that cannot include their clipping.
+    if( grade.lutEnabled() || grade.filterEnabled() ) return false;
     const int minSamples = qMax( 32, width * height / 100 );
     const int originalK = grade.temperature() == -1 ? input.baseTemperature : grade.temperature();
     auto render = [&]( ReceiptSettings candidate, LookAssistStats *shown ) {
@@ -2171,6 +2185,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             { "run_id", evidenceId },
             { "source_sha256", sourceDigest( mlvObject ) },
             { "gradation", receipt->gradationCurve() },
+            { "dynamic_enabled", receipt->lookAssistDynamic() },
             { "exposure", receipt->exposure() }, { "contrast", receipt->contrast() },
             { "pivot", receipt->pivot() }, { "temperature", receipt->temperature() },
             { "tint", receipt->tint() }, { "vibrance", receipt->vibrance() },

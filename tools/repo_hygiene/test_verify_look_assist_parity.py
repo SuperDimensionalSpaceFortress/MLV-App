@@ -41,12 +41,12 @@ class LookAssistParityTest(unittest.TestCase):
         controls = dict(exposure=292, temperature=5970, tint=16, pivot=46, contrast=14,
                         shadows=32, highlights=-34, vibrance=3, raw_black=20470,
                         raw_white=5525, chroma_smooth=1, analysis_frame=0, scene="shade",
-                        fallback=False, source_sha256="b"*64, gradation="0;0;1;1;?"*4, curve="0:293:5840:8;60:294:5680:6")
+                        fallback=False, dynamic_enabled=True, source_sha256="b"*64, gradation="0;0;1;1;?"*4, curve="0:293:5840:8;60:294:5680:6")
         self.gui = {"look_assist_" + k: v for k, v in controls.items()}
         self.gui.update(input_clip="C:/Day/sample.MLV", look_assist_enabled=True,
                         look_assist_diagnostics_valid=True, look_assist_settle_smoke_ran=True,
                         look_assist_settle_smoke_stable=True, look_assist_receipt_xml=(
-                            "<receipt><exposure>292</exposure><temperature>5970</temperature>"
+                            '<receipt version="4">'+"<exposure>292</exposure><temperature>5970</temperature>"
                             "<tint>16</tint><contrast>14</contrast><pivot>46</pivot>"
                             "<shadows>32</shadows><highlights>-34</highlights><vibrance>3</vibrance>"
                             "<rawBlack>20470</rawBlack><rawWhite>5525</rawWhite>"
@@ -54,11 +54,11 @@ class LookAssistParityTest(unittest.TestCase):
                             "<gradationCurve>" + controls["gradation"] + "</gradationCurve>"
                             "<lookAssistKeyframes>" + controls["curve"] + "</lookAssistKeyframes></receipt>"))
         self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"], run_id="a"*32))
-                    + "\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=sample.mp4"
-                    + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=120"
+                    + "\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 run_id="+"a"*32+" out=C:/out/sample.mp4"
+                    + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=120 run_id="+"a"*32
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
-                        source_sha256="b"*64, gradation_sha256="c"*64,
+                        source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw="raw",
                         sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
         self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": "grade", "headlessGrade": "grade",
@@ -133,7 +133,7 @@ class LookAssistParityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check_export(gui, self.log, [report])
         gui["look_assist_curve"] = ""
-        log = self.log.replace(curve, "")
+        log = self.log.replace(curve, "").replace('"dynamic_active": true', '"dynamic_active": false')
         self.assertEqual(self.check_export(gui, log, [report])["samples"], 12)
         for invalid in ("<lookAssistKeyframes>0:0:6000:0</lookAssistKeyframes>",
                         "<lookAssistKeyframes/><lookAssistKeyframes/>"):
@@ -171,6 +171,52 @@ class LookAssistParityTest(unittest.TestCase):
         for changed in ("1e-4", "NaN", "Infinity", "", "1.1e-5"):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 self.check_export(gui, log.replace("1e-5", changed, 1), [report])
+
+    def test_curve_must_be_enabled_and_active(self):
+        for field in ("dynamic_enabled", "dynamic_active"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace('"'+field+'": true', '"'+field+'": false'), [self.report])
+
+    def test_output_and_cap_must_describe_this_render(self):
+        for bad in (self.log.replace("out=C:/out/sample.mp4", "out=C:/out/other.mp4"),
+                    self.log.replace("out=C:/out/sample.mp4", "out="),
+                    "[BATCH] MAX_FRAMES other max=120 cutIn=1 cutOut=120 originalCutOut=150\n"+self.log):
+            with self.subTest(log=bad), self.assertRaises(ValueError):
+                self.check_export(self.gui, bad, [self.report])
+
+    def test_unicode_separators_inside_a_clip_name_are_not_records(self):
+        for name in ("sample\u2028take", "sample\u0085take"):
+            prefix = "C:/Day/"+name+".MLV"
+            log = self.log.replace("sample", name)
+            with self.subTest(name=name):
+                self.assertEqual(self.check_export(dict(self.gui, input_clip=prefix), log,
+                    [dict(self.report, clip=prefix)])["samples"], 12)
+
+    def test_other_run_or_grade_cannot_certify_frames(self):
+        for field in ("Grade", "Raw"):
+            report = dict(self.report, **{"gui"+field: "other", "headless"+field: "other"})
+            with self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log, [report])
+        for change in ("cutOut=120", "decoded_frames=120"):
+            with self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(change+" run_id=a", change+" run_id=b"), [self.report])
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, self.log.replace('"decoded_frames": 120', '"decoded_frames":119,"decoded_frames":120'), [self.report])
+
+    def test_receipt_version_and_unique_fields_are_required(self):
+        original = self.gui["look_assist_receipt_xml"]
+        for xml in (original.replace('version="4"', 'other="0" version="4"'),
+                    original.replace("</receipt>", "<saturation>0</saturation><saturation>1</saturation></receipt>")):
+            report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+            with self.assertRaises(ValueError):
+                self.check_export(dict(self.gui, look_assist_receipt_xml=xml), self.log, [report])
+
+    def test_cap_fields_inside_a_filename(self):
+        name = "sample cutIn=2 cutOut=3 take"
+        prefix = "C:/Day/"+name+".MLV"
+        cap = "[BATCH] MAX_FRAMES "+name+" max=120 cutIn=1 cutOut=120 originalCutOut=150\n"
+        gui = dict(self.gui, input_clip=prefix)
+        self.check_export(gui, cap+self.log.replace("sample", name), [dict(self.report, clip=prefix)])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(self.check_export(self.gui, self.log, [self.report])["samples"], 12)

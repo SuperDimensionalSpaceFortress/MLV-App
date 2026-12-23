@@ -1939,6 +1939,7 @@ using PlaybackAvirResizer = avir::CImageResizer<>;
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #include <shobjidl.h>
 #endif
 #include "OutputDirIdentity.h"
@@ -9543,6 +9544,32 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
     }
 }
 
+// The private analysis opens by name. Match every retained file handle,
+// including split chunks, before allowing that analysis to affect the GUI.
+static QString lookAssistOpenIdentity( mlvObject_t *clip )
+{
+    if( !clip || !clip->file || clip->filenum <= 0 ) return {};
+    QString identity;
+    for( int i = 0; i < clip->filenum; ++i )
+    {
+        FILE *file = clip->file[i];
+        if( !file ) return {};
+#ifdef Q_OS_WIN
+        const intptr_t handle = _get_osfhandle( _fileno( file ) );
+        BY_HANDLE_FILE_INFORMATION info{};
+        if( handle == -1 || !GetFileInformationByHandle( reinterpret_cast<HANDLE>(handle), &info ) )
+            return {};
+        identity += QStringLiteral("%1:%2:%3;").arg( info.dwVolumeSerialNumber )
+                .arg( info.nFileIndexHigh ).arg( info.nFileIndexLow );
+#else
+        struct stat info{};
+        if( fstat( fileno( file ), &info ) != 0 ) return {};
+        identity += QStringLiteral("%1:%2;").arg( qulonglong(info.st_dev) ).arg( qulonglong(info.st_ino) );
+#endif
+    }
+    return identity;
+}
+
 bool MainWindow::reportUnattended( const QString &text, bool isError )
 {
     if( !m_unattendedProblems ) return false;
@@ -9672,17 +9699,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     resetMlvCachedFrame( m_pMlvObject );
     const int cores = std::max( 1, QThread::idealThreadCount() );
     std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
-    auto rawFingerprint = []( mlvObject_t *clip )
-    {
-        const auto *raw = clip->llrawproc;
-        return QStringLiteral("fix=%1 iso=%2 valid=%3 pattern=%4 correction=%5 ev=%6 delta=%7 interp=%8 chroma=%9 black=%10 white=%11 mean23=%12")
-            .arg( llrpGetFixRawMode( clip ) ).arg( llrpGetDualIsoMode( clip ) ).arg( llrpGetDualIsoValidity( clip ) )
-            .arg( raw->diso_pattern ).arg( raw->diso_auto_correction ).arg( raw->diso_ev_correction )
-            .arg( raw->diso_black_delta ).arg( llrpGetDualIsoInterpolationMethod( clip ) )
-            .arg( llrpGetChromaSmoothMode( clip ) ).arg( getMlvBlackLevel( clip ) ).arg( getMlvWhiteLevel( clip ) )
-            .arg( llrpGetDualIsoPlaybackForceMean23( clip ) );
-    };
-    const QString guiRaw = rawFingerprint( m_pMlvObject );
+    const QString guiRaw = ReceiptApplier::rawFingerprint( m_pMlvObject );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
     const bool guiDecoded = !mlvLastRenderDecodeFailed();
     const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
@@ -9713,7 +9730,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     ReceiptGradeApplier::applyDebayer( &headlessReceipt, video );
     std::vector<uint16_t> headlessFrame( (size_t)width * (size_t)height * 3u );
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
-    const QString headlessRaw = rawFingerprint( video );
+    const QString headlessRaw = ReceiptApplier::rawFingerprint( video );
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
     const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed();
     const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
@@ -21729,6 +21746,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
 #else
         const QString path = QString::fromLatin1( m_pMlvObject->path );
 #endif
+        const QString sourceIdentity = lookAssistOpenIdentity( m_pMlvObject );
         ReceiptSettings grade = *receipt;
         // The widget may be newer than the persisted receipt after an edit.
         if( ui->labelCurves ) grade.setGradationCurve( ui->labelCurves->configuration() );
@@ -21746,13 +21764,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             std::unique_ptr<mlvObject_t, void (*)(mlvObject_t *)> video(
                 SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() ),
                 freeMlvObject );
-            if( !video ) return;
+            if( !video || sourceIdentity.isEmpty() || lookAssistOpenIdentity( video.get() ) != sourceIdentity ) return;
             setMlvProcessing( video.get(), processing.get() );
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
             solved = ReceiptApplier::applyHeadlessLookAssist(
                 &grade, video.get(), processing.get(), analysisFrame, false, &decision );
         } );
-        if( solved )
+        if( solved && lookAssistOpenIdentity( m_pMlvObject ) == sourceIdentity )
         {
             LookAssistAnalysisCacheEntry entry;
             entry.key = key;

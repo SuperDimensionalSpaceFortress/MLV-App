@@ -98,7 +98,10 @@ def train(db, outputs, excluded, aliases=None):
             continue
         registered.add(project)
         shoot = aliases.get(project, project)
-        clip = key.partition("__")[2].casefold()
+        prefix = project + "__"
+        if not key.startswith(prefix) or len(key) == len(prefix):
+            raise ValueError("clip key must begin with its project ID and contain a clip ID")
+        clip = key[len(prefix):].casefold()
         canonical[shoot, clip] = row
     for (shoot, clip), row in sorted(canonical.items()):
         project = row["projectId"]
