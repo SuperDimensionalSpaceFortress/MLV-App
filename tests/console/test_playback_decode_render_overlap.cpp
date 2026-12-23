@@ -717,11 +717,11 @@ TEST(PlaybackPrepOverlapMeter, EarlierPlaysTakeNoRoomInTheLog)
             stageEnd( meter, stage, to );
         };
         addSpan( 1.0, 2.0 );
-        for( int play = 1; play <= 5; ++play )
+        for( int n = 1; n <= 5; ++n )
         {
-            play( meter, 10.0 * play );
-            addSpan( 10.0 * play + 1.0, 10.0 * play + 2.0 );
-            const OverlapSnapshot s = stop( meter, 10.0 * play + 3.0 );
+            play( meter, 10.0 * n );
+            addSpan( 10.0 * n + 1.0, 10.0 * n + 2.0 );
+            const OverlapSnapshot s = stop( meter, 10.0 * n + 3.0 );
             ASSERT_TRUE( s.prepMeasured );
             ASSERT_NEAR( filled == 0 ? 1.0 : 0.0, s.prepBusyMs, 1e-9 );
         }
