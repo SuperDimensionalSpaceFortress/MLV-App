@@ -26460,7 +26460,7 @@ $spec = [Text.Encoding]::UTF8.GetBytes("{`n}`n")
 $look1 = Join-Path $Work 'look-1.marxml'; $look2 = Join-Path $Work 'look-2.marxml'; [IO.File]::WriteAllText($look1, 'look'); [IO.File]::WriteAllText($look2, 'look')
 $gen = Join-Path $Runner '..\bachelor\playback-attr-3-cuda-job.ps1'
 function New-Base {
-    @{ RepoRoot = $Repo; RunnerDir = $Runner; GeneratorScript = $gen; SpecBytes = $spec; Venue = 'bachelor'; Backend = 'cpu'; SourceCommit = 'c' * 40; BuildManifestSha256 = 'd' * 64
+    @{ RepoRoot = $Repo; RunnerScript = (Join-Path $Runner 'Invoke-VenueLeg.ps1'); GeneratorScript = $gen; PlaybackGenerator = $gen; SpecBytes = $spec; Venue = 'bachelor'; Backend = 'cpu'; SourceCommit = 'c' * 40; BuildManifestSha256 = 'd' * 64
        Sources = [pscustomobject]@{ headCommit = 'a' * 40; consentBlobSha = 'b' * 40; venueTableBlobSha = 'e' * 40; consentText = 'x'; tableText = 'y' }
        GeneratorArgs = @{ OutFile = 'C:\one\a.job.ps1'; RepoRoot = 'C:\r'; VenueTablePath = 'C:\v'; ClipId = 'M16'; PlaySeconds = 25; Threshold = [double]20; LookReceiptPath = $look1; Frames = [int[]](1, 2); Unpaced = $true } }
 }

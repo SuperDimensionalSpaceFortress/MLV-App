@@ -747,7 +747,7 @@ try {
     # VENUE-LEG-LAUNCH-IDLE-GAP-1: the job prepared before this lease, when a bundle was given and everything it was generated from is what this run just read for itself. The checks
     # below and every check under the lease are the same for both.
     $prepared = $null
-    $bindArgs = @{ RepoRoot = $RepoRoot; RunnerDir = $here; GeneratorScript = $GeneratorScript; Sources = $sources; SpecBytes = $specBytes; Venue = $Venue; Backend = $Backend
+    $bindArgs = @{ RepoRoot = $RepoRoot; RunnerScript = $PSCommandPath; GeneratorScript = $GeneratorScript; PlaybackGenerator = (Join-Path $here '..\bachelor\playback-attr-3-cuda-job.ps1'); Sources = $sources; SpecBytes = $specBytes; Venue = $Venue; Backend = $Backend
         SourceCommit = $SourceCommit; BuildManifestSha256 = $BuildManifestSha256; GeneratorArgs = $gen }
     if ($PrepareOnly) { $boundBefore = Get-DvPreparedLegBinding @bindArgs }
     if (-not [string]::IsNullOrWhiteSpace($PreparedBundle)) {

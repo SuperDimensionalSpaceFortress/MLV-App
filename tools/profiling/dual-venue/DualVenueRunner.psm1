@@ -9891,11 +9891,12 @@ function Get-DvPreparedLegFiles {
     label -> sha256 (or 'absent') of every working-tree file that takes part in generating a leg's job: this runner and its module, the generator (an export job is assembled from
     the playback generator's text too), the modules and the length gate it embeds, and the clip resolver with the two files it loads. Throws when one is there but cannot be read.
     #>
-    param([Parameter(Mandatory)][string]$RunnerDir, [Parameter(Mandatory)][string]$GeneratorScript)
+    param([Parameter(Mandatory)][string]$RunnerScript, [Parameter(Mandatory)][string]$GeneratorScript, [Parameter(Mandatory)][string]$PlaybackGenerator)
+    $RunnerDir = Split-Path -Parent $RunnerScript
     $paths = [ordered]@{
-        leg = Join-Path $RunnerDir 'Invoke-VenueLeg.ps1'; runnerModule = Join-Path $RunnerDir 'DualVenueRunner.psm1'; venueTable = Join-Path $RunnerDir 'venues.json'
+        leg = $RunnerScript; runnerModule = Join-Path $RunnerDir 'DualVenueRunner.psm1'; venueTable = Join-Path $RunnerDir 'venues.json'
         generator = $GeneratorScript
-        playbackGenerator = Join-Path $RunnerDir '..\bachelor\playback-attr-3-cuda-job.ps1'
+        playbackGenerator = $PlaybackGenerator
         artifactsModule = Join-Path $RunnerDir '..\bachelor\AttrCudaArtifacts.psm1'; ownerFootageModule = Join-Path $RunnerDir '..\bachelor\AttrCudaOwnerFootage.psm1'
         lengthGate = Join-Path $RunnerDir '..\gui-smoke-length-gate.ps1'; displayIdentity = Join-Path $RunnerDir '..\gui-smoke-display-identity.ps1'
         clipResolver = Join-Path $RunnerDir '..\..\gates\resolve_consented_clip.py'; footageVerifier = Join-Path $RunnerDir '..\..\gates\verify_consented_footage.py'
@@ -9913,8 +9914,8 @@ function Get-DvPreparedLegBinding {
     the bundle recomputes it from its own spec bytes, admission sources and working tree. A generator argument that is a local path is left out (OutFile, RepoRoot, VenueTablePath: the
     table's text is bound by its own hash) or recorded as the sha256 of the file's bytes (a look or export receipt, which each run writes into its own work directory).
     #>
-    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string]$RunnerDir, [Parameter(Mandatory)][string]$GeneratorScript, [Parameter(Mandatory)]$Sources,
-          [Parameter(Mandatory)][byte[]]$SpecBytes, [Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Backend, [Parameter(Mandatory)][string]$SourceCommit,
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string]$RunnerScript, [Parameter(Mandatory)][string]$GeneratorScript,
+          [Parameter(Mandatory)][string]$PlaybackGenerator, [Parameter(Mandatory)]$Sources, [Parameter(Mandatory)][byte[]]$SpecBytes, [Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Backend, [Parameter(Mandatory)][string]$SourceCommit,
           [Parameter(Mandatory)][string]$BuildManifestSha256, [Parameter(Mandatory)][System.Collections.IDictionary]$GeneratorArgs)
     # Offline test mode reads its sources from files, so they have no blob ids: HEAD is asked for, and the texts are named by their own hash.
     $head = [string]$Sources.headCommit
@@ -9938,7 +9939,7 @@ function Get-DvPreparedLegBinding {
         if ($name -cin @('LookReceiptPath', 'ReceiptPath')) { $genArgs[$name] = 'file-sha256:' + (Get-DvSha256OfFile ([string]$value)); continue }
         $genArgs[$name] = $(if ($null -eq $value) { 'null' } else { $value.GetType().Name }) + ':' + (ConvertTo-DvCanonicalJson $value)
     }
-    [ordered]@{ inputs = $inputs; args = $genArgs; files = (Get-DvPreparedLegFiles -RunnerDir $RunnerDir -GeneratorScript $GeneratorScript) }
+    [ordered]@{ inputs = $inputs; args = $genArgs; files = (Get-DvPreparedLegFiles -RunnerScript $RunnerScript -GeneratorScript $GeneratorScript -PlaybackGenerator $PlaybackGenerator) }
 }
 
 function New-DvPreparedLegBundle {
