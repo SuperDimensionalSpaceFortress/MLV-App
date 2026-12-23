@@ -23,7 +23,8 @@
 #      (PLAY_WINDOW_TOO_SHORT); the reviewed cleanup switch must be on
 #      (OWNER_CLIP_REFUSED_PENDING_CROSS_VOLUME_2). All BEFORE anything is generated or submitted;
 #   3. generate the job (tools/profiling/bachelor/playback-attr-3-cuda-job.ps1 -ClipId -PlaySeconds -Venue -Backend ...):
-#      the generator resolves the clip by id and refuses what master's clip-length gate refuses;
+#      the generator resolves the clip by id and refuses what master's clip-length gate refuses. VENUE-LEG-LAUNCH-IDLE-GAP-1: with -PrepareOnly the run ends here with a bundle (no
+#      share, no job, no receipt); a leg given that bundle uses its job only when every recorded input is its own, so a lease does not idle through the generation;
 #   4. bounded health probe on the venue (P5) -> VENUE_UNHEALTHY, the leg is NOT submitted;
 #   5. P6: the declared -Venue must agree with Get-AttrCudaMeasurementVenue on the host the probe ran
 #      on, and the host must be the venue table's expectedHost -> VENUE_HOST_MISMATCH;
@@ -74,6 +75,13 @@ param(
     # VENUE-LEG-LAUNCH-IDLE-GAP-1: the id of that batch's lease (valid only with -LeaseBatch). When given, the leg reads the agent's own receipt for the lease after its health job
     # returned, and stops before its leg job when the agent has already ended it (DVE_LEASE_BATCH_GONE).
     [Parameter(ParameterSetName = 'Leg')][string]$LeaseBatchLeaseId = '',
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: -PrepareOnly runs this leg's own path up to the generated job and stops: it writes a bundle beside the job in its local work directory, prints
+    # `DVE_PREPARED sha256=<64 hex> path=<file>` and exits 0. It submits nothing, touches no share and writes no receipt; any refusal or error is one line, DVE_PREPARE_REFUSED, exit 3.
+    [Parameter(ParameterSetName = 'Leg')][switch]$PrepareOnly,
+    # That bundle, and the sha256 the preparation printed (both or neither). The leg reads its own spec, commit, consent and venue table as always and uses the prepared job only when
+    # every recorded input, argument and file is equal to its own (DVE_PREPARED_USED); otherwise it says which is not (DVE_PREPARED_REJECTED reason=<field>) and generates afresh.
+    [Parameter(ParameterSetName = 'Leg')][string]$PreparedBundle = '',
+    [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$PreparedBundleSha256 = '',
     # EXPORT-VENUE-LEG-1 r19 (sol r18 B1): the sha256 of the RAW spec bytes the lease batch's export-budget preflight judged. When given, the bytes this leg reads must be those bytes,
     # or the leg refuses DVE_LEG_SPEC_CHANGED before anything is generated or submitted: a lease is never spent on a spec the budget did not judge. Empty (every other caller): no check.
     [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectSpecSha256 = '',
@@ -97,6 +105,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
+trap {
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: a preparation that throws anywhere ends in its one typed line (ASCII, one line: ConvertTo-DvOneLineText's rule, inline because the module may be what
+    # failed). Every other run: `break` rethrows the same error unchanged.
+    if (-not $PrepareOnly) { break }
+    Write-Output "DVE_PREPARE_REFUSED detail=$([regex]::Replace([string]$_.Exception.Message, '[^\x20-\x7E]', { param($m) '\u{0:X4}' -f [int][char]$m.Value }))"
+    exit 3
+}
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------
@@ -115,6 +130,12 @@ if ($OfflineTestMode) {
 }
 if ($PSBoundParameters.ContainsKey('LeaseBatchLeaseId') -and (-not $LeaseBatch -or [string]::IsNullOrWhiteSpace($LeaseBatchLeaseId))) {
     throw 'DVE_LEASE_ID_WITHOUT_BATCH -LeaseBatchLeaseId names the lease of -LeaseBatch: it needs that token and a non-empty lease id'
+}
+if ($PrepareOnly -and ($HealthOnly -or $LeaseBatch -or $PreparedBundle -or $PreparedBundleSha256)) {
+    throw 'DVE_PREPARE_ONLY_ALONE -PrepareOnly prepares a job outside any lease: it takes no -HealthOnly, no -LeaseBatch and no prepared bundle'
+}
+if ([string]::IsNullOrWhiteSpace($PreparedBundle) -ne [string]::IsNullOrWhiteSpace($PreparedBundleSha256)) {
+    throw 'DVE_PREPARED_BUNDLE_INCOMPLETE -PreparedBundle and -PreparedBundleSha256 are given together or not at all'
 }
 # r4 A2: the helper RETURNS the normalised full path it certified and the value used from here on is THAT one (a relative value is resolved once, against the PowerShell location)
 if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
@@ -723,8 +744,24 @@ try {
         $exportGenArgs = Get-DvProp $spec 'generatorArgs'
         if ($null -ne (Get-DvProp $exportGenArgs 'cpuQuiescenceThresholdPercent')) { $gen['CpuQuiescenceThresholdPercent'] = [double]$exportGenArgs.cpuQuiescenceThresholdPercent }
     }
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: the job prepared before this lease, when a bundle was given and everything it was generated from is what this run just read for itself. The checks
+    # below and every check under the lease are the same for both.
+    $prepared = $null
+    $bindArgs = @{ RepoRoot = $RepoRoot; RunnerDir = $here; GeneratorScript = $GeneratorScript; Sources = $sources; SpecBytes = $specBytes; Venue = $Venue; Backend = $Backend
+        SourceCommit = $SourceCommit; BuildManifestSha256 = $BuildManifestSha256; GeneratorArgs = $gen }
+    if ($PrepareOnly) { $boundBefore = Get-DvPreparedLegBinding @bindArgs }
+    if (-not [string]::IsNullOrWhiteSpace($PreparedBundle)) {
+        $prepared = $(try { Read-DvPreparedLegBundle -BundlePath $PreparedBundle -BundleSha256 $PreparedBundleSha256 -Binding (Get-DvPreparedLegBinding @bindArgs) } catch { [pscustomobject]@{ ok = $false; reason = 'binding.unreadable' } })
+        if ($prepared.ok) {
+            [IO.File]::WriteAllBytes($jobFile, $prepared.jobBytes)   # the bytes that were checked, never a second read of the prepared file
+            Write-Output 'DVE_PREPARED_USED'
+        } else {
+            Write-Output "DVE_PREPARED_REJECTED reason=$($prepared.reason)"
+            $prepared = $null
+        }
+    }
     try {
-        $genOut = @(& $GeneratorScript @gen)
+        if ($null -ne $prepared) { $genOut = @($prepared.generated) } else { $genOut = @(& $GeneratorScript @gen) }
     } catch {
         # A typed generator refusal (owner id unknown / not consented / clip too short / bad argument) is a refusal
         # receipt, recorded as its TOKEN only (a message may echo a value). Anything untyped is a runner error.
@@ -739,7 +776,14 @@ try {
     $contentSha = [string]$generated.clipContentSha256
     if ($contentSha -cnotmatch '^[0-9a-f]{64}$') { Stop-Refused 'CLIP_CONTENT_UNBOUND' }
     $receipt.subject.clipContentSha256 = $contentSha
-    Write-LegStep 'generated' 'source=fresh'
+    Write-LegStep 'generated' "source=$(if ($null -ne $prepared) { 'prepared' } else { 'fresh' })"
+    if ($PrepareOnly) {
+        # the inputs are read again: one that changed while the generator ran leaves a job nobody can say the inputs of, so no bundle is written
+        if ((ConvertTo-DvCanonicalJson $boundBefore) -cne (ConvertTo-DvCanonicalJson (Get-DvPreparedLegBinding @bindArgs))) { throw 'DVE_PREPARE_INPUT_CHANGED an input of the generation changed while it ran' }
+        $bundle = New-DvPreparedLegBundle -BundlePath (Join-Path $workDirResolved "$jobStem.prepared.json") -JobPath $jobFile -Generated $generated -Binding $boundBefore
+        Write-Output "DVE_PREPARED sha256=$($bundle.sha256) path=$($bundle.path)"
+        exit 0
+    }
 
     # --- 4. health probe (P5), bounded -------------------------------------------------------------
     $probeJob = Join-Path $workDirResolved "$jobStem-health.job.ps1"
@@ -853,6 +897,7 @@ try {
         $terminal = [pscustomobject]@{ outcome = 'UNRESOLVED'; detail = "RUNNER_ERROR: $message" }
     }
 }
+if ($null -ne $terminal -and $PrepareOnly) { throw "$($terminal.outcome) $($terminal.detail)" }   # the trap above prints it: a preparation writes no receipt (the leg itself will)
 if ($null -ne $terminal) { Complete-Receipt $terminal.outcome $terminal.detail }
 
 # --- 7. read the evidence and write the receipt ---------------------------------------------------------

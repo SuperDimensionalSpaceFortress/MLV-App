@@ -325,6 +325,8 @@ $now = [DateTimeOffset]::UtcNow
 $token = $JobId.Substring($JobId.Length - 12)
 function Pick([string]$List, [int]$I, [string]$Default) { $v = @(([string]$List) -split ',' | Where-Object { $_ }); if ($v.Count -eq 0) { return $Default }; $v[[Math]::Min($I, $v.Count - 1)] }
 if ($JobId -like 'lease-batch-open-*') {
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: the open is a job, so the agent's idle time counts from it on the virtual clock
+    if ($env:FAKE_VCLOCK) { Set-Content -LiteralPath "$($env:FAKE_VCLOCK).last" -Value $(if (Test-Path -LiteralPath $env:FAKE_VCLOCK) { [int](Get-Content -LiteralPath $env:FAKE_VCLOCK) } else { 0 }) }
     $n = [int]$st.opens
     $mode = Pick $env:FAKE_OPEN_MODES $n 'batch'
     $remain = [int](Pick $env:FAKE_LEASE_REMAIN $n '2700')
@@ -427,8 +429,34 @@ throw "fake um-run: unexpected job $JobId"
 # share's outbox (admission.leaseBatch on the current lease, or another one when the call index is in FAKE_LEG_LOSE), a receipt and its summary.json
 # (pre-load FAKE_LEG_PRELOADS), and DVE_OUTCOME from FAKE_LEG_OUTCOMES. Each call is logged with UTC ticks and its -LeaseBatch.
 FAKE_LEG = r"""
-param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$LeaseBatch = '', [string]$ReceiptRoot = '', [string]$ExpectSpecSha256 = '')
+param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$LeaseBatch = '', [string]$ReceiptRoot = '', [string]$ExpectSpecSha256 = '', [switch]$PrepareOnly, [string]$PreparedBundle = '', [string]$PreparedBundleSha256 = '')
 $share = $env:FAKE_SHARE
+# VENUE-LEG-LAUNCH-IDLE-GAP-1: generating a job costs FAKE_GEN_SEC on a VIRTUAL clock (the file FAKE_VCLOCK), never real time, wherever it happens: in a -PrepareOnly call, or in a leg given no bundle
+function Get-VClock { if (Test-Path -LiteralPath $env:FAKE_VCLOCK) { [int](Get-Content -LiteralPath $env:FAKE_VCLOCK) } else { 0 } }
+if ($env:FAKE_VCLOCK -and -not $PreparedBundle) { Set-Content -LiteralPath $env:FAKE_VCLOCK -Value ((Get-VClock) + [int]$env:FAKE_GEN_SEC) }
+if ($PrepareOnly) {
+    # FAKE_PREPARE_MODES per call: ok | refuse (the leg's typed refusal, exit 3) | crash (exit 9, no line) | stderr (the line on stderr, and a look-alike on stdout) | hang
+    $pc = Join-Path $env:FAKE_LEG_ROOT 'fake-prepare-count.txt'
+    $pk = $(if (Test-Path -LiteralPath $pc) { [int](Get-Content -LiteralPath $pc) } else { 0 }); Set-Content -LiteralPath $pc -Value ($pk + 1)
+    $pl = [IO.Path]::GetFileNameWithoutExtension($LegSpec)
+    Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} PREPARE {1} leaseBatch={2} claimHeld={3}" -f [DateTime]::UtcNow.Ticks, $pl, $(if ($LeaseBatch) { $LeaseBatch } else { '-' }), (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH))
+    $pm = @(([string]$env:FAKE_PREPARE_MODES) -split ',' | Where-Object { $_ }); $pm = $(if ($pm.Count) { $pm[[Math]::Min($pk, $pm.Count - 1)] } else { 'ok' })
+    $pb = Join-Path $env:FAKE_LEG_ROOT "prep $pk.json"; Set-Content -LiteralPath $pb -Value "{`"leg`":`"$pl`"}"
+    $line = "DVE_PREPARED sha256=$((Get-FileHash -LiteralPath $pb -Algorithm SHA256).Hash.ToLowerInvariant()) path=$pb"
+    switch ($pm) {
+        'refuse' { 'DVE_PREPARE_REFUSED detail=DEVICE_UNAVAILABLE FAKE_REFUSAL'; exit 3 }
+        'crash' { exit 9 }
+        'stderr' { [Console]::Error.WriteLine($line); "note: $line"; exit 0 }
+        'hang' { Start-Sleep -Seconds 90 }
+    }
+    $line; exit 0
+}
+Add-Content -LiteralPath (Join-Path $env:FAKE_LEG_ROOT 'leg-bundles.log') -Value ("{0}|{1}|{2}" -f [IO.Path]::GetFileNameWithoutExtension($LegSpec), $PreparedBundle, $PreparedBundleSha256)
+# the agent on that clock: over its 300 s idle bound since the last job it releases the lease before this leg's job, which then runs on another one
+if ($env:FAKE_VCLOCK) {
+    if ((Get-VClock) - [int](Get-Content -LiteralPath "$($env:FAKE_VCLOCK).last") -gt 300) { $env:FAKE_LEG_IDLE_END = '1'; $env:FAKE_LEG_LOSE = (1..99) -join ',' }
+    Set-Content -LiteralPath "$($env:FAKE_VCLOCK).last" -Value (Get-VClock)
+}
 # r19 (sol r18 B1): FAKE_LEG_SPEC_SHA records the -ExpectSpecSha256 each call was given beside the sha256 of the spec bytes it would run
 if ($env:FAKE_LEG_SPEC_SHA) { Add-Content -LiteralPath $env:FAKE_LEG_SPEC_SHA -Value ("expect={0} read={1}" -f $ExpectSpecSha256, (Get-FileHash -LiteralPath $LegSpec -Algorithm SHA256).Hash.ToLowerInvariant()) }
 # LEASE-BATCH-RECEIPT-ROOT-1: one line per call saying whether -ReceiptRoot was passed at all (absent and empty are different: the batch must forward NOTHING when it has none)
@@ -990,6 +1018,12 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # (in extra) or drop one (OMIT_DEFAULTS=-LeaseCooldownSec), which is how a case reads the caps the runner takes from the live probe.
         defaults = {"-LegBudgetSec": "60", "-LeaseMarginSec": "0", "-ClaimPollSec": "1", "-RecheckSec": "1",
                     "-DeadlineUtc": utc_iso(datetime.now(timezone.utc) + timedelta(seconds=240)), "-LeaseCooldownSec": "0"}
+        # VENUE-LEG-LAUNCH-IDLE-GAP-1: a case that is not about preparing legs prepares none (one more pwsh per leg under a 240 s deadline). A runner without the parameter is given none.
+        if "$PrepareTimeoutSec" in Path(self.runner).read_text(encoding="utf-8"):
+            defaults["-PrepareTimeoutSec"] = "0"
+        elif "-PrepareTimeoutSec" in extra:
+            at = extra.index("-PrepareTimeoutSec")
+            extra = extra[:at] + extra[at + 2:]
         for k in omit:
             defaults.pop(k)
         args = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(self.runner), "-LegSpec", ",".join(str(s) for s in (specs or self.specs[:2])),
@@ -1029,8 +1063,8 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             if kind == "UMRUN":
                 job = rest.split()[0]
                 rows.append((int(ticks), "OPEN:" + job[-12:] if job.startswith("lease-batch-open-") else "CLOSE:" + job[-12:]))
-            elif kind == "QUIET":
-                rows.append((int(ticks), "QUIET:" + rest.split()[0]))
+            elif kind in ("QUIET", "PREPARE"):
+                rows.append((int(ticks), f"{kind}:" + rest.split()[0]))
             elif kind == "LEG":
                 leaf, lb, _held = rest.split()
                 rows.append((int(ticks), f"LEG:{leaf}:{lb.split('=', 1)[1]}"))
@@ -1140,6 +1174,82 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
                 r, bs, res, opens, legs = self._gone(f"{mode},ok")
                 self.assertEqual((len(opens), len(legs), res["counted"]), (1, 1, 0), r.stdout + r.stderr)
                 self.assertNotIn("LEASE_GONE_BEFORE_LEG", r.stdout + (self.run_dir / "batch.log").read_text(encoding="utf-8"))
+
+    # ---------------------------------------------------------------- VENUE-LEG-LAUNCH-IDLE-GAP-1: legs prepared before their lease opens
+    def _log(self) -> str:
+        return (self.run_dir / "batch.log").read_text(encoding="utf-8")
+
+    def _leg_bundles(self) -> list[tuple[str, str, str]]:
+        return [tuple(l.split("|")) for l in (self.case / "leg-bundles.log").read_text(encoding="utf-8").splitlines()]
+
+    def test_idle_gap_a_slow_generation_happens_before_the_lease_and_every_leg_counts(self) -> None:
+        # row 1. A generation takes 600 s on the virtual clock and the agent ends a lease 300 s after its last job on that clock; no real time or host load is involved.
+        # RED on dad546d7c: the first leg generates under the lease, the batch ends LEASE_IDLE_ENDED and the leg is consumed uncounted.
+        r = self.run_batch(self.specs[:2], "-PrepareTimeoutSec", "60", FAKE_VCLOCK=str(self.case / "vclock.txt"), FAKE_GEN_SEC="600")
+        bs = self.batches()
+        self.assertEqual([(b["endReason"], b["legsRan"], b["legsCounted"]) for b in bs], [("ALL_LEGS_DONE", 2, 2)], r.stdout + r.stderr)
+        self.assertEqual((r.returncode, batch_result(r.stdout)["counted"]), (0, 2))
+        t = bs[0]["token"]
+        self.assertEqual(self.kinds(), ["PREPARE:fx-a", "PREPARE:fx-b", f"OPEN:{t}", "QUIET:QUIET", f"LEG:fx-a:{t}", "QUIET:QUIET", f"LEG:fx-b:{t}", f"CLOSE:{t}"])
+        self.assertTrue(all(l.endswith("leaseBatch=- claimHeld=False") for l in self.events_raw() if " PREPARE " in l), "no claim is held and no batch is named while a leg is prepared")
+        self.assertEqual(len(re.findall(r" LEG_PREPARED batch=1 leg=0\d-fx-[ab]-spec sec=\d+ bundleSha256=[0-9a-f]{64} path=", self._log())), 2, self._log())
+
+    def test_idle_gap_a_bundle_stays_with_its_leg_across_a_stop_and_a_retry(self) -> None:
+        # the gone leg of batch 1 and its later launch use the one bundle that was made for it; nothing is prepared twice
+        r = self.run_batch(self.specs[:2], "-PrepareTimeoutSec", "60", FAKE_LEG_MODES="gone,ok")
+        self.assertEqual((r.returncode, batch_result(r.stdout)["counted"]), (0, 2), r.stdout + r.stderr)
+        self.assertEqual([k for k in self.kinds() if k.startswith("PREPARE:")], ["PREPARE:fx-a", "PREPARE:fx-b"])
+        a1, a2, b1 = self._leg_bundles()
+        self.assertEqual((a1[0], a2[0], b1[0]), ("fx-a", "fx-a", "fx-b"))
+        self.assertEqual(a1, a2)
+        self.assertNotEqual(a1[2], b1[2])
+        for _leaf, path, sha in (a1, b1):
+            self.assertEqual(hashlib.sha256(Path(path).read_bytes()).hexdigest(), sha)
+
+    def test_idle_gap_a_preparation_that_fails_never_consumes_its_leg(self) -> None:
+        # refused, crashed, and a DVE_PREPARED that is not a whole line of stdout: each is one LEG_PREPARE_FAILED line, and the leg runs without a bundle and counts
+        r = self.run_batch(self.specs, "-PrepareTimeoutSec", "60", FAKE_PREPARE_MODES="refuse,crash,stderr")
+        self.assertEqual((r.returncode, batch_result(r.stdout)["counted"]), (0, 3), r.stdout + r.stderr)
+        self.assertEqual([m for m in re.findall(r"LEG_PREPARE_FAILED batch=1 leg=(\S+) sec=\d+ reason=(.*) \(the leg", self._log())],
+                         [("01-fx-a-spec", "DEVICE_UNAVAILABLE FAKE_REFUSAL"), ("02-fx-b-spec", "exit 9 with no DVE_PREPARE_REFUSED line"), ("03-fx-c-spec", "no DVE_PREPARED line")])
+        self.assertEqual([b[1:] for b in self._leg_bundles()], [("", "")] * 3)
+        self.assertNotIn(" LEG_PREPARED ", self._log())
+
+    def test_idle_gap_a_preparation_is_bounded_and_never_passes_the_deadline(self) -> None:
+        # its own bound; then the deadline's, which is nearer (the child is killed at least 16 s before it, the time a kill may take)
+        for label, bound, seconds in (("timeout", "6", 240), ("deadline", "1200", 45)):
+            with self.subTest(label):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                end = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+                r = self.run_batch(self.specs[:1], "-PrepareTimeoutSec", bound, "-DeadlineUtc", utc_iso(end), FAKE_PREPARE_MODES="hang")
+                found = re.findall(r"^(\S+) LEG_PREPARE_FAILED batch=1 leg=01-fx-a-spec sec=(\d+) reason=timeout after (\d+) s", self._log(), re.M)
+                self.assertEqual(len(found), 1, r.stdout + r.stderr)
+                stamp, _sec, after = found[0]
+                self.assertLessEqual(int(after), 6 if label == "timeout" else seconds - 16)
+                self.assertLess(datetime.fromisoformat(stamp.replace("Z", "+00:00")), end)
+                if label == "timeout":
+                    self.assertEqual((r.returncode, batch_result(r.stdout)["counted"]), (0, 1), r.stdout + r.stderr)
+
+    def test_idle_gap_at_most_one_leases_worth_of_legs_is_prepared_at_a_time_and_none_when_off(self) -> None:
+        for label, extra, want in (("two-fit", ("-PrepareTimeoutSec", "60", "-LeaseCapSec", "120"), ["PREPARE:fx-a", "PREPARE:fx-b"]), ("off", ("-PrepareTimeoutSec", "0"), [])):
+            with self.subTest(label):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                r = self.run_batch(self.specs, *extra)
+                k = self.kinds()
+                self.assertEqual(k[:next(i for i, x in enumerate(k) if x.startswith("OPEN:"))], want, r.stdout + r.stderr)
+
+    def test_idle_gap_a_bundle_is_never_handed_to_another_entry_or_another_build(self) -> None:
+        text = RUNNER.read_text(encoding="utf-8")
+        fn = text[text.index("function Get-LegBundle("):text.index("function Invoke-LegPreparation(")]
+        script = self.case / "bundle.ps1"
+        script.write_text(fn + r"""
+$one = @{ name = 'leg'; planIndex = 0; specSha256 = 'aa'; sourceCommit = 'bb'; buildManifestSha256 = 'cc'; backend = 'cpu' }
+$legBundles = @{ 0 = [pscustomobject]@{ path = 'p'; sha256 = 's'; specSha256 = 'aa'; sourceCommit = 'bb'; buildManifestSha256 = 'cc'; backend = 'cpu' } }
+"same=$((Get-LegBundle ([pscustomobject]$one)).path)"
+foreach ($k in 'planIndex', 'specSha256', 'sourceCommit', 'buildManifestSha256', 'backend') { $o = $one.Clone(); $o[$k] = $(if ($k -eq 'planIndex') { 1 } else { [string]$o[$k] + [char]0xAD }); "$k=$((Get-LegBundle ([pscustomobject]$o)).path)" }
+""", encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(script)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.stdout.split(), ["same=p", "planIndex=", "specSha256=", "sourceCommit=", "buildManifestSha256=", "backend="], r.stdout + r.stderr)
 
     # ---------------------------------------------------------------- VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1
     def test_a_leg_whose_smoke_host_load_is_unknown_is_recorded_but_never_counted(self) -> None:
@@ -2625,7 +2735,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
             return json.loads(out.stdout)
         r = offenders(RUNNER)
-        self.assertEqual(r["calls"], 4, r)
+        self.assertEqual(r["calls"], 5, r)
         self.assertIn("AppendDetail", r["declared"])
         self.assertEqual(r["bad"], [], "a Set-BatchLeaseIdleEnded call abbreviates (or misspells) a parameter")
         src = RUNNER.read_text(encoding="utf-8")
