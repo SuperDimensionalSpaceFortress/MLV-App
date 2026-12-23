@@ -2146,7 +2146,7 @@ def test_r45_timeout_during_final_write_clears_provider_refusal(tmp_path: Path):
     fake = tmp_path / "fake_agy_refusal_timeout.cmd"
     fake.write_text(
         "@echo off\r\n"
-        "echo Error: rate limit exceeded 1>&2\r\n"
+        "echo ERROR: HTTP 429 1>&2\r\n"
         "exit /b 1\r\n",
         encoding="utf-8",
     )
@@ -2184,4 +2184,40 @@ def test_r45_timeout_during_final_write_clears_provider_refusal(tmp_path: Path):
     assert rcpt.get("providerRefusal") is None, rcpt
     assert rcpt["resolvedModel"] == "unknown", rcpt
     assert rcpt["state"] != "refused", rcpt
+
+
+def test_r53_agy_timeout_reason_overrides_prior_stderr_rate_limit(tmp_path: Path):
+    """sol r52 B1: a valid AGY result with finished_reason=timeout must classify as agy-timeout
+    (exit 3, providerRefusal=null) even when stderr contains an earlier ERROR: upstream returned 429; retrying."""
+    fake = tmp_path / "fake_agy_timeout_after_429.cmd"
+    fake.write_text(
+        "@echo off\r\n"
+        'echo {"event":"init","init":{"model":"gemini-helium-high"}}\r\n'
+        'echo {"event":"result","result":{"status":"SUCCESS","response":"partial","finished_reason":"timeout","num_turns":1,"usage":{"output_tokens":42,"cache_read_tokens":0}}}\r\n'
+        "echo ERROR: upstream returned 429; retrying 1>&2\r\n"
+        "exit /b 0\r\n",
+        encoding="utf-8",
+    )
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    inv = _prepare_invoke_lane(tmp_path, fake)
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(inv),
+            "-Lane", "helium", "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+        ],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 3, proc.stdout + proc.stderr
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["state"] == "failed", rcpt
+    assert rcpt.get("failure") == "agy-timeout", rcpt
+    assert rcpt.get("providerRefusal") is None, rcpt
+    assert rcpt["resolvedModel"] == "unknown", rcpt
 
