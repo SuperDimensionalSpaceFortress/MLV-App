@@ -1763,10 +1763,15 @@ public static class MlvBoundedFileWrite {
         int state = 0; // 0 = running, 1 = timed out, 2 = finished in time
         var done = new ManualResetEventSlim(false);
         var worker = new Thread(() => {
-            try { File.Move(sourcePath, destPath, true); }
+            try {
+                if (Volatile.Read(ref state) == 1) return;
+                File.Move(sourcePath, destPath, true);
+            }
             catch (Exception ex) { failure = ex; }
             finally {
-                Interlocked.CompareExchange(ref state, 2, 0);
+                if (Interlocked.CompareExchange(ref state, 2, 0) == 1) {
+                    try { if (File.Exists(sourcePath)) File.Delete(sourcePath); } catch {}
+                }
                 done.Set();
             }
         });
