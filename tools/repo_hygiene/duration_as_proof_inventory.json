@@ -4622,16 +4622,6 @@
       "lines": [
         1265
       ]
-    },
-    {
-      "path": "platform/qt/TranscodeJobRunner.h",
-      "anchor": "if ( boundedMs > 0 ) {",
-      "class": "value_fallback_select",
-      "clock": "other",
-      "justification": "ASYNC-TRANSCODE-1139-1 r11/r15: caller-supplied cancel wait budget (ms, 0 = non-blocking close/teardown); selects whether to call waitForFinished() or skip it entirely to avoid Qt 6.10.2 QWindowsPipeReader::waitForNotification(INFINITE) on Windows. Not a measured duration and never a run-proof.",
-      "lines": [
-        119
-      ]
     }
   ]
 }
