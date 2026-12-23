@@ -75,7 +75,7 @@ def gradation_channels(value):
     return channels
 
 
-def batch_records(log, stem, source_name):
+def batch_records(log, stem, source_name, dark_frame):
     # FILE, progress and DONE repeat the input path or basename verbatim.
     # A physical LF in one of them can introduce a false record marker.
     # JSON strings never contain literal LFs. NUL cannot be a filename byte.
@@ -92,6 +92,11 @@ def batch_records(log, stem, source_name):
         # itself can be a single LF, which would erase every log delimiter.
         if "\n" in source_name:
             path = source_name.rsplit(".", 1)[0] + "."
+            text = text.replace(path, path.replace("\n", "\0"))
+        # load_all_chunks prints to stdout directly, bypassing BatchLogger.
+        # Only protect the native File diagnostic, including split .M00 etc.
+        if "\n" in dark_frame and dark_frame.lower().endswith(".mlv"):
+            path = "File " + dark_frame[:-2]
             text = text.replace(path, path.replace("\n", "\0"))
         if "\n" in stem:
             masked = stem.replace("\n", "\0")
@@ -164,6 +169,37 @@ def batch_records(log, stem, source_name):
     return [line.replace("\0", "\n") for line in lines], export
 
 
+def verify_geometry(export, gui_x, gui_y, source, output, codec, scaled):
+    # The settled GUI receipt stores the actual combo factors, not the
+    # preview's equivalent 3x horizontal stretch for a 1/3 vertical squeeze.
+    x, y = export.get("stretch_x"), export.get("stretch_y")
+    if (type(x) not in (int, float) or type(y) not in (int, float)
+            or x not in (1, 1.25, 1.3333, 1.5, 1.6667, 1.75, 1.8, 2)
+            or y not in (1, 1.6667, 3, 0.3333)
+            or gui_x != format(x, "g") or gui_y != format(y, "g")):
+        raise ValueError("GUI and export stretch factors disagree")
+    width, height = export.get("resize_width"), export.get("resize_height")
+    if (any(type(v) is not int or not 0 <= v <= 0x7fffffff for v in (width, height))
+            or (not width and height)):
+        raise ValueError("Invalid resize request")
+    # Match BatchRenderedVideoPlan before codec alignment. Width zero
+    # means no resize. A supplied width with height zero locks the aspect.
+    resized = bool(width)
+    if not resized:
+        width = int(source[0] * (x * 3 if y == 0.3333 else x))
+        height = int(source[1] * (1 if y == 0.3333 else y))
+    elif not height:
+        height = int(width / source[0] / x * y * source[1] + 0.5)
+    if width <= 0 or height <= 0:
+        raise ValueError("Invalid stretched dimensions")
+    align = codec in ("h264", "hevc") and (width % 2 or height % 2)
+    if align:
+        width += width % 2
+        height += height % 2
+    if output != (width, height) or scaled != bool(resized or x != 1 or y != 1 or align):
+        raise ValueError("Output does not match GUI stretch and batch resize")
+
+
 def verify(metadata, log, reports, rendered_file):
     for flag in ("enabled", "diagnostics_valid", "settle_smoke_ran", "settle_smoke_stable"):
         if metadata["look_assist_" + flag] is not True:
@@ -179,9 +215,12 @@ def verify(metadata, log, reports, rendered_file):
     clip = PurePosixPath(clip_text) if posix else PureWindowsPath(clip_text)
     if not clip.is_absolute():
         raise ValueError("Expected an absolute source path")
-    lines, export = batch_records(log, clip.stem, source_name)
+    # QFileInfo::completeBaseName removes even a leading extension dot.
+    stem = clip.name.rsplit(".", 1)[0]
+    receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
+    lines, export = batch_records(log, stem, source_name, receipt.findtext("darkFrameFileName") or "")
     rendered = [line for line in lines if line.startswith("[BATCH] RENDER_VERIFIED ")]
-    match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
+    match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(stem)
                       + r" decoded_frames=([1-9][0-9]*) decoded_duration=([0-9]+(?:\.[0-9]+)?) decoded_frame_bytes=([1-9][0-9]*)"
                       + r" dimensions=([1-9][0-9]*)x([1-9][0-9]*) bytes=([1-9][0-9]*) container_probe=(.+)"
                       + r" probe_source=(\S+) codec=(\S+) container=(\S+) sar=(\S+) dar=(\S+)\Z",
@@ -232,7 +271,7 @@ def verify(metadata, log, reports, rendered_file):
             or not isinstance(gradation, str) or not re.fullmatch("[0-9a-f]{64}", gradation)):
         raise ValueError("Missing or inconsistent source or gradation digest")
     starts = [line for line in lines if line.startswith("[BATCH] RENDER_START ")]
-    interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
+    interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(stem)
                          + r" codec=(h264|hevc|prores) container=(mp4|mov|matroska) source=([1-9][0-9]*)x([1-9][0-9]*) output=([1-9][0-9]*)x([1-9][0-9]*)"
                          + r" scaled=(true|false) fps=([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?) frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)\Z",
                          starts[0], re.DOTALL) if len(starts) == 1 else None)
@@ -260,6 +299,7 @@ def verify(metadata, log, reports, rendered_file):
         if not ratio or int(ratio[1]) * output_dims[1] != int(ratio[2]) * output_dims[0]:
             raise ValueError("Display aspect disagrees with square-pixel output")
     if ((int(match[4]), int(match[5])) != output_dims
+            or int(match[3]) > 0x7fffffffffffffff
             or int(match[3]) != output_dims[0] * output_dims[1] * 3
             or (interval[7] == "false" and source_dims != output_dims)
             or Decimal(interval[8]) <= 0 or Decimal(match[2]) <= 0):
@@ -273,7 +313,7 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Decoded duration disagrees with frame count and rate")
     caps = [line for line in lines if line.startswith("[BATCH] MAX_FRAMES ")]
     if caps:
-        bounds = (re.fullmatch(r"\[BATCH\] MAX_FRAMES " + re.escape(clip.stem)
+        bounds = (re.fullmatch(r"\[BATCH\] MAX_FRAMES " + re.escape(stem)
                                + r" max=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) originalCutOut=([0-9]+)",
                                caps[0]) if len(caps) == 1 else None)
         if (not bounds or tuple(map(int, bounds.groups()[:3])) != (last-first+1, first+1, last+1)
@@ -319,9 +359,9 @@ def verify(metadata, log, reports, rendered_file):
 
     if not matches_invocation(job_line("START")):
         raise ValueError("Batch invocation disagrees with the single-file export")
-    file_record = re.fullmatch(r"\[BATCH\] FILE " + re.escape(clip.stem) + r" frames=([1-9][0-9]*)",
+    file_record = re.fullmatch(r"\[BATCH\] FILE " + re.escape(stem) + r" frames=([1-9][0-9]*)",
                                job_line("FILE"))
-    done = re.fullmatch(r"\[BATCH\] DONE " + re.escape(clip.stem)
+    done = re.fullmatch(r"\[BATCH\] DONE " + re.escape(stem)
                         + r" exported=([1-9][0-9]*) skipped=0 elapsed=[0-9]+[.][0-9]", job_line("DONE"))
     complete = re.fullmatch(r"\[BATCH\] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=[0-9]+[.][0-9]",
                             job_line("COMPLETE"))
@@ -329,7 +369,6 @@ def verify(metadata, log, reports, rendered_file):
     if (not file_record or not original_end <= int(file_record[1]) <= 0xffffffff
             or not done or int(done[1]) != export["decoded_frames"] or not complete):
         raise ValueError("Missing or contradictory batch completion")
-    receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
     # The native reader matches local names. Accept only the flat, unqualified
     # XML written by this profile so another element cannot shadow a slider.
     if (receipt.tag != "receipt" or receipt.attrib != {"version": "4"}
@@ -342,6 +381,9 @@ def verify(metadata, log, reports, rendered_file):
         if len(nodes) != 1 or len(nodes[0]):
             raise ValueError(f"Missing, repeated or nested receipt field {tag}")
         return nodes[0].text or ""
+
+    verify_geometry(export, scalar("stretchFactorX"), scalar("stretchFactorY"),
+                    source_dims, output_dims, interval[1], interval[7] == "true")
 
     # A max-frames export truncates the tail only. Match the original GUI cut
     # against the uncapped interval, not just the individual sampled frames.

@@ -1760,6 +1760,10 @@ int BatchRunner::exportRenderedVideoFile(
         // grammar consumed by venue scripts and JSON progress readers.
         const QJsonObject evidence{
             { "ffmpeg_executable", preflightPlan.ffmpegBinaryPlan.resolvedExecutable },
+            { "stretch_x", metadata.stretchFactorX }, { "stretch_y", metadata.stretchFactorY },
+            { "resize_width", renderSettings.resizeEnabled ? renderSettings.resizeWidth : 0 },
+            { "resize_height", renderSettings.resizeEnabled && !renderSettings.resizeHeightLocked
+                               ? renderSettings.resizeHeight : 0 },
             { "start_record", startRecord.chopped( 1 ) },
             { "verified_record", verifiedRecord.chopped( 1 ) },
             { "source_sha256", sourceDigest },

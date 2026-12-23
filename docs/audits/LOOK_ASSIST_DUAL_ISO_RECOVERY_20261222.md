@@ -548,3 +548,23 @@ messages. Old plain text cannot always distinguish a path from a record.
 A native logger probe checked both ordinary output and opt-in framing.
 The focused runs passed 392 native and 236 Python tests. The Windows
 and Ubuntu partitions each accounted for 10,202 tests in 934 classes.
+
+### Verifying de-squeeze and decoded dimensions
+
+Use a fresh batch capture with the corresponding GUI profile. The verifier
+requires the effective stretch factors used by the native plan and the
+requested resize dimensions. It checks them against the settled GUI XML
+and the decoded output. A zero resize width means native stretch only.
+A positive width with zero height means aspect-locked height. An explicit
+width and height can intentionally change the aspect and are checked as
+requested. Use locked height for the three-clip comparison.
+
+For these 1808 by 2268 sources the saved factors are 1 and 0.3333.
+At width 1920 the rounded height is 803. H.264 aligns it to 804.
+Without resizing, the native renderer applies the equivalent horizontal
+factor of three instead. The verifier also checks the signed byte limit,
+follows Qt basename rules, and handles the C decoder's file diagnostics
+for external dark frames and their split files.
+
+392 native and 241 Python tests passed. Each platform's test partition
+accounted for 10,207 tests in 934 classes.

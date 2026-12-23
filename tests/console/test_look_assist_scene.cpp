@@ -292,6 +292,8 @@ TEST(LookAssistScene, ExportRecordsTheResolvedExecutableForFraming)
 {
     const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
     ASSERT_TRUE( batch.contains( QStringLiteral("{ \"ffmpeg_executable\", preflightPlan.ffmpegBinaryPlan.resolvedExecutable }") ) );
+    ASSERT_TRUE( batch.contains( QStringLiteral("{ \"stretch_x\", metadata.stretchFactorX }") ) );
+    ASSERT_TRUE( batch.contains( QStringLiteral("{ \"stretch_y\", metadata.stretchFactorY }") ) );
 }
 
 TEST(LookAssistScene, LegacyGradationCanEndAtChannelBoundary)

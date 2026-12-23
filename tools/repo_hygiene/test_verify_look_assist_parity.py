@@ -91,7 +91,7 @@ class LookAssistParityTest(unittest.TestCase):
         self.gui.update(input_clip="C:/Day/sample.MLV", look_assist_enabled=True,
                         look_assist_diagnostics_valid=True, look_assist_settle_smoke_ran=True,
                         look_assist_settle_smoke_stable=True, look_assist_receipt_xml=(
-                            '<receipt version="4"><lookAssistEnabled>1</lookAssistEnabled><cutIn>1</cutIn><cutOut>120</cutOut>'+"<exposure>292</exposure><temperature>5970</temperature>"
+                            '<receipt version="4"><stretchFactorX>1</stretchFactorX><stretchFactorY>1</stretchFactorY><lookAssistEnabled>1</lookAssistEnabled><cutIn>1</cutIn><cutOut>120</cutOut>'+"<exposure>292</exposure><temperature>5970</temperature>"
                             "<tint>16</tint><contrast>14</contrast><pivot>46</pivot>"
                             "<shadows>32</shadows><highlights>-34</highlights><vibrance>3</vibrance>"
                             "<rawBlack>20470</rawBlack><rawWhite>5525</rawWhite>"
@@ -105,6 +105,7 @@ class LookAssistParityTest(unittest.TestCase):
         self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"], run_id="a"*32))
                     + "\n" + start + "\n" + verified
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
+                        stretch_x=1, stretch_y=1, resize_width=0, resize_height=0,
                         start_record=start, verified_record=verified,
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
                         source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw_frames=["raw"]*120,
@@ -499,7 +500,60 @@ class LookAssistParityTest(unittest.TestCase):
             self.check_export(self.gui, log, [self.report])
 
     def test_equal_size_explicit_resize_is_valid(self):
-        self.check_export(self.gui, self.log.replace("scaled=false", "scaled=true"), [self.report])
+        log = self.log.replace("scaled=false", "scaled=true").replace('"resize_width": 0', '"resize_width": 2')
+        self.check_export(self.gui, log, [self.report])
+
+    def test_gui_stretch_and_planned_geometry_must_agree(self):
+        xml = self.gui["look_assist_receipt_xml"].replace("<stretchFactorX>1", "<stretchFactorX>2")
+        gui = dict(self.gui, look_assist_receipt_xml=xml)
+        report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        stretched = self.log.replace('"stretch_x": 1', '"stretch_x": 2')
+        for log in (self.log, stretched, stretched.replace("scaled=false", "scaled=true")):
+            with self.assertRaises(ValueError):
+                self.check_export(gui, log, [report])
+        log = stretched.replace("output=2x2 scaled=false", "output=4x2 scaled=true")
+        log = log.replace("frame_bytes=12 dimensions=2x2", "frame_bytes=24 dimensions=4x2")
+        self.check_export(gui, log, [report])
+
+    def test_rawc_stretch_and_width_locked_resize(self):
+        xml = self.gui["look_assist_receipt_xml"].replace("<stretchFactorY>1", "<stretchFactorY>0.3333")
+        gui = dict(self.gui, look_assist_receipt_xml=xml)
+        report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest(),
+                      width=1808, height=2268, samples=1808*2268*3)
+        log = self.log.replace("source=2x2 output=2x2 scaled=false", "source=1808x2268 output=1920x804 scaled=true")
+        log = log.replace('"stretch_y": 1', '"stretch_y": 0.3333').replace('"resize_width": 0', '"resize_width": 1920')
+        log = log.replace("frame_bytes=12 dimensions=2x2", f"frame_bytes={1920*804*3} dimensions=1920x804")
+        self.check_export(gui, log, [report])
+        with self.assertRaises(ValueError):
+            self.check_export(gui, log.replace("1920x804", "1920x802")
+                              .replace(str(1920*804*3), str(1920*802*3)), [report])
+
+    def test_dot_only_stem_with_explicit_output(self):
+        source, dest = "/private/.MLV", "/private/render.mp4"
+        gui = dict(self.gui, input_clip=source)
+        log = self.log.replace("C:/Day/sample.MLV", source).replace("C:/out/sample.mp4", dest)
+        log = log.replace(" sample ", "  ")
+        self.check_export(gui, self.capture(gui, log, dest), [dict(self.report, clip=source)], complete=True)
+
+    def test_external_dark_frame_diagnostics_are_not_batch_events(self):
+        path = "/private/cal\n[BATCH] FAIL dark.MLV"
+        xml = self.gui["look_assist_receipt_xml"].replace("</receipt>",
+            f"<darkFrameFileName>{path}</darkFrameFileName><darkFrameEnabled>1</darkFrameEnabled></receipt>")
+        gui = dict(self.gui, look_assist_receipt_xml=xml)
+        report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        log = f"File {path} opened\nFile {path[:-2]}00 not existing\n" + self.log
+        self.check_export(gui, log, [report])
+        with self.assertRaises(ValueError):
+            self.check_export(gui, log + "\n[BATCH] FAIL dark.MLV", [report])
+
+    def test_decoded_byte_count_must_fit_signed_64_bits(self):
+        size = 2147483646
+        dims = f"{size}x{size}"
+        log = self.log.replace("output=2x2 scaled=false", f"output={dims} scaled=true")
+        log = log.replace("frame_bytes=12 dimensions=2x2", f"frame_bytes={size*size*3} dimensions={dims}")
+        log = log.replace('"resize_width": 0', f'"resize_width": {size}')
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, log, [self.report])
 
     def test_gui_cut_must_include_rendered_interval(self):
         for start, end in ((1, 1), (2, 120), (0, 120), (10, 5)):
