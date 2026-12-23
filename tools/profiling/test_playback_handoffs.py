@@ -36,7 +36,58 @@ def inspect(text, **kwargs):
     return audit(raw, **{**options, **kwargs})
 
 
+def verbose(base):
+    prefix = base.split("playback_smoke.", 1)[0]
+    swaps = "".join(
+        prefix + f"gpu_window.swap session=1 serial={i} qpc_ms={t}.000 utc=2026-12-23T00:44:57.705Z "
+        f"presented_serial={s} presented_serial_valid=1\r\n"
+        for i, (t, s) in enumerate([(100, 14), (120, 14), (150, 15), (156, 15)], 1))
+    totals = (prefix + "playback_smoke.gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
+              "swaps=4 max_gap_ms=30.000 max_gap_before_serial=2 max_gap_after_serial=3 "
+              "frames_presented=2 swaps_minus_frames_presented=2 tail_gap_ms=60.000 "
+              "superseded_before_paint=0 new_frame_swaps=2 new_frame_max_gap_ms=66.000\r\n")
+    first, rest = base.split("\r\n", 1)
+    return first + "\r\n" + swaps + rest + totals
+
+
 class PlaybackHandoffTests(unittest.TestCase):
+    def test_window_swap_trace_counts_repaints_and_distinguishes_stop_tail(self):
+        sample = verbose(log(2))
+        self.assertNotIn("window_swap_trace", inspect(sample))
+        info = inspect(sample, require_swap_trace=True)
+        self.assertFalse(info["timing_ids_checked"])
+        self.assertEqual(info["window_swap_trace"], dict(
+            swaps=4, repaints=2, max_swap_gap_ms=30, max_between_frames_ms=50,
+            before_request=14, after_request=15, max_including_stop_ms=66, before_source=0, after_source=1))
+        self.assertEqual(info["kernel_execution"], "unverified")
+        self.assertEqual(info["display_swaps"], "unverified")
+        changed = inspect(sample.replace("15,1,1,1,", "15,1,1,0,"), require_swap_trace=True)
+        self.assertEqual(changed["window_swap_trace"]["after_source"], 0)
+        self.assertEqual(changed["issue_counts"], {"substituted": 1})
+        interior = sample.replace("60.000", "1.000").replace("66.000", "50.001")
+        self.assertEqual(inspect(interior, require_swap_trace=True)["window_swap_trace"]["swaps"], 4)
+
+    def test_swap_evidence_must_be_complete_and_consistent(self):
+        sample = verbose(log(2))
+        for a, b in [
+            ("serial=2 qpc", "serial=3 qpc"), ("serial=2 qpc", "serial=2 serial=2 qpc"),
+            ("serial_valid=1", "serial_valid=0"), ("presented_serial=14", "presented_serial=15"),
+            ("presented_serial=15", "presented_serial=21"), ("120.000", "99.000"),
+            ("120.000", "nan"), ("156.000", "156"), ("swaps=4", "swaps=5"),
+            ("new_frame_swaps=2", "new_frame_swaps=3"), ("frames_presented=2", "frames_presented=1"),
+            ("window_active=1", "window_active=0"), ("telemetry_enabled=1", "telemetry_enabled=0"),
+            ("before_paint=0", "before_paint=1"), ("before_serial=2", "before_serial=3"),
+            ("after_serial=3", "after_serial=4"), ("30.000", "30.002"), ("66.000", "65.990"),
+            ("swap session=1", "swap session=2"), ("gpu_window_swaps", "absent"),
+        ]:
+            with self.subTest(a=a, b=b), self.assertRaises(ValueError):
+                inspect(sample.replace(a, b, 1), require_swap_trace=True)
+        rows = sample.splitlines(keepends=True)
+        for bad in [log(2), "".join(rows[:1] + rows[5:]), sample + rows[-1],
+                    sample + rows[1], "".join(rows[1:2] + rows[:1] + rows[2:])]:
+            with self.assertRaises(ValueError):
+                inspect(bad, require_swap_trace=True)
+
     def test_synthetic_cpu_and_texture_do_not_award_execution(self):
         for path in ("cpu", TEXTURE):
             for n in (2, 8, 9, 16, 937):
@@ -119,6 +170,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         for i in range(2):
             sample += prefix + f"present_trace session=1 row={i},{i},2" + ",0"*19 + "\r\n"
         self.assertTrue(inspect(sample, pace="unpaced")["timing_ids_checked"])
+        self.assertTrue(inspect(verbose(sample), pace="unpaced", require_swap_trace=True)["timing_ids_checked"])
         with self.assertRaises(ValueError):
             inspect(sample, pace="paced")
         with self.assertRaises(ValueError):
@@ -134,6 +186,13 @@ class PlaybackHandoffTests(unittest.TestCase):
 
     def test_format_tracks_producer(self):
         root = Path(__file__).resolve().parents[2] / "platform" / "qt"
+        window = (root / "GpuDisplayWindow.cpp").read_text(encoding="utf-8")
+        main = (root / "MainWindow.cpp").read_text(encoding="utf-8")
+        self.assertIn("gpu_window.swap session=%1 serial=%2 qpc_ms=%3 utc=%4", window)
+        self.assertIn("presented_serial=%5 presented_serial_valid=%6", window)
+        self.assertIn("task.requestSerial = readyFrame.requestSerial;", main)
+        self.assertIn("task.gpuPresentationOptions.presentationSerial = task.requestSerial;", main)
+        self.assertIn("playback_smoke.gpu_window_swaps session=%1", main)
         header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
         self.assertIn('return "' + COLUMNS + '";', header)
         self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown", header)
