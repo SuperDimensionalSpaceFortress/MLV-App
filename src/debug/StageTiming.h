@@ -98,6 +98,12 @@ static inline int mlv_stage_timing_enabled(void)
     return enabled;
 }
 
+/* Test seam: runs on the calling thread after it found no stream open and before it opens one. Nothing unless a
+ * translation unit defines it before it includes this header (tests/pipeline/test_dual_iso_applied_stage_log.cpp). */
+#ifndef MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST
+#define MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST() ((void)0)
+#endif
+
 static inline FILE * mlv_stage_timing_stream(void)
 {
     static int initialized = 0;
@@ -105,6 +111,7 @@ static inline FILE * mlv_stage_timing_stream(void)
 
     if (!initialized)
     {
+        MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
         const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
         if (path && path[0] != '\0')
         {
