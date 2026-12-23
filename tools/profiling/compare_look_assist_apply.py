@@ -54,6 +54,7 @@ EXCLUDED_FIELDS = frozenset(("last_serial", "next_serial"))
 ANALYSIS_START_EVENTS = ("look_assist.toggle.frame_ready_apply", "look_assist.setSliders.frame_ready_apply")
 REQUIRED_RESULT_FIELDS = ("analysis", "scene", "final_temp", "final_tint")
 
+_STAMP_RX = re.compile(r"^\[([^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]")
 _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
@@ -68,27 +69,32 @@ _INPUT_CHOICES = {
     "chroma_smooth": range(4), "dual_iso_mode": range(3), "dual_iso_interp": (0, 1),
     "dual_iso_alias_map": (0, 1), "dual_iso_fullres": (0, 1), "receipt_supplied": (0, 1),
     "scale_request": (1, 2, 4, 8), "quality_mode": range(5),
+    # RAW sliders cover at most 16 bits. The black slider stores tenths.
+    "raw_black": range(655351), "raw_white": range(65536),
 }
 _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
                    "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
-                   "frame_refresh.request", "play.toggled.begin")
+                   "frame_refresh.request", "play.toggled.begin", "play.triggered.end")
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 
 
 def parse_log(text, *, strict_inputs=False):
-    """Returns [(line number, stamp, event, {field: value})] for every interaction_trace line."""
+    """Keep trace fields and clock-only rows from the same timestamped log."""
     rows = []
     for number, line in enumerate(text.splitlines(), 1):
         match = _LINE_RX.match(line)
         if not match:
+            stamp = _STAMP_RX.match(line)
+            if stamp:
+                rows.append((number, stamp.group(1), "", {}))
             continue
         fields = {}
         for key, value in _FIELD_RX.findall(match.group("body")):
             # A duplicate cannot establish which RAW setting was applied.
             if strict_inputs and key in fields:
-                if match.group("event") == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS:
-                    value = None
-                elif match.group("event") in _DYNAMIC_EVENTS:
+                event = match.group("event")
+                if (event in _DYNAMIC_EVENTS or event in COMPARED_EVENTS
+                        or (event == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS + LOOK_STATE_FIELDS)):
                     value = None
             fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
@@ -235,13 +241,15 @@ def dynamic_replay(rows, arm):
     A refresh request is not evidence of presented pixels. Check the captured output separately.
     """
     events = []
-    refresh_position = None
+    refresh_position = play_position = None
+    binding = generation = None
     cut_in = cut_out = None
     launch = {}
     state = "idle"
     for number, _stamp, event, fields in rows:
         # Reject ambiguous selectors BEFORE filtering for Play or a ready refresh.
-        if "event" in fields or (event in _DYNAMIC_EVENTS and None in fields.values()):
+        if "event" in fields or (event in _DYNAMIC_EVENTS + COMPARED_EVENTS + (VISUAL_STATE_EVENT,)
+                                 and None in fields.values()):
             return events, f"{arm}: ambiguous {event} at line {number}"
         if event in ("play.toggled.begin", "look_assist.dynamic.toggle",
                      "look_assist.toggle.begin", "look_assist.toggle.end"):
@@ -254,7 +262,7 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: invalid refresh reason at line {number}"
             if fields["reason"] == "look-assist-dynamic-off":
                 state = "idle"
-        if event in ANALYSIS_START_EVENTS:
+        if event in ANALYSIS_START_EVENTS or event in ("look_assist.setSliders.begin", "look_assist.setSliders.end"):
             state = "idle"
             continue
         if event == VISUAL_STATE_EVENT:
@@ -271,7 +279,11 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: invalid sample schedule at line {number}"
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
-            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256")
+            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256", "binding_sha256")
+            binding = fields.get("binding_sha256")
+            generation = fields.get("open_generation")
+            if fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or ""):
+                return events, f"{arm}: incomplete sampling or missing clip generation at line {number}"
             count = _int_or_none(fields.get("keyframes"))
             # GUI jobs use the default LookAssistDynamicConfig cap of 48.
             if (state != "sampling" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
@@ -300,11 +312,22 @@ def dynamic_replay(rows, arm):
             # completed refresh is evidence that playback began on that frame.
             if state == "refreshed" and position != refresh_position:
                 return events, f"{arm}: Play at line {number} started at {position}, refreshed {refresh_position}"
+            play_position = position
+            state = "starting"
+        elif event == "play.triggered.end":
+            if fields.get("checked") == "0" and state != "starting":
+                continue
+            # The triggered handler can wrap to the first frame after the toggle.
+            keys = ("position",)
+            if (state != "starting" or fields.get("checked") != "1" or fields.get("action_checked") != "1"
+                    or fields.get("binding_sha256") != binding or fields.get("open_generation") != generation
+                    or _int_or_none(fields.get("position")) != play_position):
+                return events, f"{arm}: missing or changed Play start at line {number}"
             state = "played"
         else:
             continue
         for key in keys:
-            if key in ("inputs_sha256", "curve_sha256"):
+            if key in ("inputs_sha256", "curve_sha256", "binding_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
                     return events, f"{arm}: missing or invalid {event}.{key} at line {number}"
             elif (not re.fullmatch(r"0|-?[1-9][0-9]{0,9}", fields.get(key) or "")

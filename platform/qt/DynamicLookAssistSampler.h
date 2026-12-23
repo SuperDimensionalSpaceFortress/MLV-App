@@ -61,6 +61,7 @@ public:
         lookassist::LookAssistKeyframeCurve curve;
         int workersStarted = 0;
         int workersSampled = 0;
+        bool allSamplesMeasured = false;
     };
 
     using CompletionCallback = std::function<void( const Result & )>;
@@ -367,7 +368,8 @@ private:
                 forwardProgress,
                 extraMlvObjects,
                 &result.workersStarted,
-                &result.workersSampled );
+                &result.workersSampled,
+                &result.allSamplesMeasured );
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );

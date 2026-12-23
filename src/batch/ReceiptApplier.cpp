@@ -2006,8 +2006,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const std::function<void(int completed, int total)> &progressCallback,
                                                   const std::vector<mlvObject_t *> &parallelMlvObjects,
                                                   int *workersStarted,
-                                                  int *workersSampled)
+                                                  int *workersSampled,
+                                                  bool *allSamplesMeasured)
 {
+    if( allSamplesMeasured ) *allSamplesMeasured = false;
     if( workersStarted ) *workersStarted = 0;
     if( workersSampled ) *workersSampled = 0;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
@@ -2071,6 +2073,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             anchorTargetMedian = anchorStats.median;
     }
 
+    // Never compare a partially rendered anchor or reuse it as serial worker scratch.
+    const unsigned char *const anchorRgb = anchorStats.balanceFromWholeImage
+        || !lookAssistHasNeutralBalanceSamples( anchorStats ) ? nullptr : thumb.data();
     const bool broadAnchor = lookAssistPreferDynamicNeutralBalance( anchorStats, width * height );
     const int totalSamples = static_cast<int>( sampleFrames.size() );
     std::vector<LookAssistDynamicSample> orderedSamples( sampleFrames.size() );
@@ -2128,7 +2133,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         // The isolated patch solve decodes and reconstructs this frame again.
         // Only skip the patch when both frames have broad neutral midtones.
         // A rejected patch still needs the graded reference for the residual.
-        const bool skipPatch = broadAnchor && lookAssistPreferDynamicNeutralBalance( sStats, width * height );
+        const auto pair = lookAssistDynamicNeutralPair(
+            anchorRgb, workerThumb.data(), width * height, anchorStats.median, sStats.median );
+        const bool skipPatch = broadAnchor && lookAssistPreferDynamicNeutralBalance( sStats, width * height )
+            && lookAssistPreferDynamicNeutralBalance( pair.anchor, width * height )
+            && lookAssistPreferDynamicNeutralBalance( pair.sample, width * height );
         LookAssistAutoWhiteBalancePatch patch;
         if( !skipPatch )
             patch = findLookAssistAutoWhiteBalancePatch( workerThumb.data(), width, height, ds, rawW, rawH );
@@ -2149,7 +2158,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                            0 ) != 0 );
         }
         lookAssistResolveDynamicSampleWhiteBalance(
-            sStats,
+            pair.sample,
             patch,
             hasPatchSolve,
             solvedTemp,
@@ -2158,7 +2167,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             wbBounds,
             &sample.temperature,
             &sample.tint,
-            anchorStats );
+            pair.anchor );
 
         sample.valid = true;
         return sample;
@@ -2177,6 +2186,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     if( workerMlvs.size() <= 1 )
     {
+        std::vector<unsigned char> serialThumb( thumb.size() );
         if( workersStarted ) *workersStarted = 1;
         for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
         {
@@ -2189,7 +2199,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             {
                 progressCallback( static_cast<int>( idx + 1 ), totalSamples );
             }
-            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
+            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, serialThumb, cores, sampleFrames[idx] );
             if( workersSampled && sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid )
                 *workersSampled = 1;
         }
@@ -2274,6 +2284,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         if( s.valid ) samples.push_back( s );
     }
 
+    // Keep the existing best-effort curve for interactive use. Strict replay
+    // must distinguish a complete stable pass from a copied anchor or dropout.
+    if( allSamplesMeasured )
+        *allSamplesMeasured = anchorStats.median > 0.0 && samples.size() == sampleFrames.size();
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
     return !outCurve->isEmpty();
 }

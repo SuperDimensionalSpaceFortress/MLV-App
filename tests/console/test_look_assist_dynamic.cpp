@@ -13,6 +13,7 @@
 #include <QTemporaryDir>
 #include <QXmlStreamWriter>
 
+#include <algorithm>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -72,6 +73,87 @@ TEST(LookAssistDynamic, BrightnessAlonePreservesNeutralChromaticity)
             ASSERT_EQ(anchor.tint, tint);
         }
     }
+}
+
+TEST(LookAssistDynamic, BrightnessCannotSwitchTheReferenceSurface)
+{
+    auto scene = [](int gain) {
+        std::vector<unsigned char> rgb;
+        for (int i = 0; i < 512; ++i)
+        {
+            rgb.push_back((i < 320 ? 125 : 76) * gain);
+            rgb.push_back((i < 320 ? 121 : 80) * gain);
+            rgb.push_back((i < 320 ? 109 : 84) * gain);
+        }
+        return rgb;
+    };
+    const auto low = scene(1), high = scene(2);
+    const auto dim = analyzeLookAssistThumbnail(low.data(), 32, 16);
+    const auto bright = analyzeLookAssistThumbnail(high.data(), 32, 16);
+    const auto pair = lookAssistDynamicNeutralPair(low.data(), high.data(), 512, dim.median, bright.median);
+    ASSERT_EQ(192, pair.anchor.balanceSamples);
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.anchor, 512));
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    for (bool rising : {true, false})
+    {
+        int temperature = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(rising ? bright : dim, {}, false, 0, 0,
+            anchor, {}, &temperature, &tint, rising ? dim : bright);
+        ASSERT_EQ(anchor.temperature, temperature);
+        ASSERT_EQ(anchor.tint, tint);
+        lookAssistResolveDynamicSampleWhiteBalance(rising ? pair.sample : pair.anchor, {}, false, 0, 0,
+            anchor, {}, &temperature, &tint, rising ? pair.anchor : pair.sample);
+        ASSERT_EQ(anchor.temperature, temperature);
+        ASSERT_EQ(anchor.tint, tint);
+    }
+}
+
+TEST(LookAssistDynamic, SharedMidtonesRetainRealColorChangesAndRejectDisjointSupport)
+{
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    std::vector<unsigned char> ref, sample;
+    for (int i = 0; i < 512; ++i)
+    {
+        if (i < 320) ref.insert(ref.end(), {125, 121, 109});
+        else ref.insert(ref.end(), {0, 0, 0});
+        if (i < 128) sample.insert(sample.end(), {250, 242, 218});
+        else sample.insert(sample.end(), {125, 121, 109});
+    }
+    for (bool changeCast : {false, true})
+    {
+        if (changeCast)
+            for (int i = 128; i < 320; ++i) std::swap(sample[3*i], sample[3*i+2]);
+        const auto pair = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 120, 120);
+        ASSERT_EQ(192, pair.anchor.balanceSamples);
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.anchor, 512));
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+        int temperature = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+            anchor, {}, &temperature, &tint, pair.anchor);
+        if (changeCast) ASSERT_TRUE(temperature > anchor.temperature);
+        else ASSERT_EQ(anchor.temperature, temperature);
+        ASSERT_EQ(anchor.tint, tint);
+    }
+    std::fill(sample.begin(), sample.begin() + 320 * 3, 0);
+    const auto disjoint = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 120, 120);
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(disjoint.sample, 512));
+    ASSERT_EQ(0, disjoint.anchor.balanceSamples);
+}
+
+TEST(LookAssistDynamic, ShadowNeutralsDoNotCountAsBroadMidtones)
+{
+    std::vector<unsigned char> rgb;
+    for (int i = 0; i < 512; ++i)
+    {
+        rgb.push_back(i < 128 ? 23 : i < 192 ? 120 : 210);
+        rgb.push_back(i < 128 ? 23 : i < 192 ? 120 : 80);
+        rgb.push_back(i < 128 ? 23 : i < 192 ? 120 : 20);
+    }
+    const auto scene = analyzeLookAssistThumbnail(rgb.data(), 32, 16);
+    ASSERT_TRUE(scene.median >= 64);
+    ASSERT_EQ(64, scene.neutralMidtoneSamples);
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(scene, 512));
 }
 
 TEST(LookAssistDynamic, VeryLargeSampleSpacingPreservesOnlyEndpoints)
@@ -798,7 +880,7 @@ TEST(LookAssistDynamic, WarmGradeSurvivesPatchFallbackAtMidtoneBoundary)
     const LookAssistKeyframe anchor{0, 0, 5600, 3};
     const LookAssistWhiteBalanceBounds bounds{2000, 10000, -100, 100};
     LookAssistStats reference;
-    reference.balanceSamples = 30000;
+    reference.neutralMidtoneSamples = reference.balanceSamples = 30000;
     reference.balanceR = 128.5;
     reference.balanceG = 123.3;
     reference.balanceB = 116.3;
@@ -833,7 +915,7 @@ TEST(LookAssistDynamic, ConstantWarmGradeKeepsAnchorButActualLightingChangeMoves
     const LookAssistWhiteBalanceBounds bounds{2000, 10000, -100, 100};
     LookAssistStats reference;
     reference.median = 122;
-    reference.balanceSamples = 30000;
+    reference.neutralMidtoneSamples = reference.balanceSamples = 30000;
     reference.balanceR = 128.5;
     reference.balanceG = 123.3;
     reference.balanceB = 116.3;
@@ -893,7 +975,7 @@ TEST(LookAssistDynamic, BroadMidtoneNeutralsResistChangingPatchColors)
         // The same lighting, with changing foreground patches in the frame.
         LookAssistStats stats;
         stats.median = 119;
-        stats.balanceSamples = 30000;
+        stats.neutralMidtoneSamples = stats.balanceSamples = 30000;
         stats.balanceR = 113;
         stats.balanceG = 129;
         stats.balanceB = 123;
@@ -923,7 +1005,7 @@ TEST(LookAssistDynamic, BroadMidtoneNeutralsResistChangingPatchColors)
 TEST(LookAssistDynamic, LowConfidenceAndStrongCastsKeepThePatchSolve)
 {
     LookAssistStats stats;
-    stats.balanceSamples = 250;
+    stats.neutralMidtoneSamples = stats.balanceSamples = 250;
     stats.median = 128;
     stats.balanceR = stats.balanceG = stats.balanceB = 128;
     ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(stats, 1000));
@@ -953,7 +1035,7 @@ TEST(LookAssistDynamic, LowConfidenceAndStrongCastsKeepThePatchSolve)
 TEST(LookAssistDynamic, RejectedPatchSolveFallsBackToNeutralBalanceWhiteBalance)
 {
     LookAssistStats stats;
-    stats.balanceSamples = 250;
+    stats.neutralMidtoneSamples = stats.balanceSamples = 250;
     stats.balanceR = 148.0;
     stats.balanceG = 132.0;
     stats.balanceB = 112.0; // warm cast: B - R = -36

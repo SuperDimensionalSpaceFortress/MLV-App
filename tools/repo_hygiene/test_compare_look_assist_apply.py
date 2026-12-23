@@ -279,13 +279,43 @@ class DynamicCompletionTests(unittest.TestCase):
     start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
                  "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0 raw_fixes_enabled=1 inputs_sha256=" + "a" * 64)
     done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
-                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64)
+                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64
+                + " measured=1 binding_sha256=" + "c" * 64 + " open_generation=3")
     refresh = line("10.951", "0x1", "frame_refresh.request",
                    "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 position=0")
-    play = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
+    toggle = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
+    triggered = line("11.001", "0x1", "play.triggered.end", "checked=1 reason=no_audio action_checked=1 position=0"
+                     + " binding_sha256=" + "c" * 64 + " open_generation=3")
+    play = toggle + "\n" + triggered
 
     def trace(self, *events):
         return "\n".join((arm().rsplit("\n", 2)[0],) + events)
+
+    def test_play_must_finish_on_the_refreshed_position(self):
+        for play in (self.toggle, self.triggered, self.play.replace("action_checked=1", "action_checked=0"),
+                     self.play + " checked=1", self.play.replace("reason=no_audio", "reason=no_audio position=0"),
+                     self.toggle + "\n" + self.triggered.replace("position=0", "position=1")):
+            with self.subTest(play=play):
+                trace = self.trace(self.start, self.done, self.refresh, play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        wrapped = self.trace(self.start, self.done, self.refresh.replace("position=0", "position=90"),
+                             self.toggle.replace("position=0", "position=90"), self.triggered)
+        self.assertTrue(compare.run(wrapped, wrapped, require_dynamic=True)["failures"])
+
+    def test_receipt_reload_cancels_a_previous_refresh(self):
+        for event in ("look_assist.setSliders.begin", "look_assist.setSliders.end"):
+            change = line("10.952", "0x1", event, "enabled=0 baseline_valid=0 frame=0")
+            trace = self.trace(self.start, self.done, self.refresh, change, self.play)
+            self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_other_log_lines_invalidate_only_affected_clock_intervals(self):
+        for stamp, expected in (("07.500", None), ("09.500", 1850)):
+            other = f"[2026-11-05T10:39:{stamp}Z] [INFO] [0x1] other-message"
+            trace = self.trace(self.start, other, self.done, self.refresh, self.play)
+            report = compare.run(trace, trace, require_dynamic=True)
+            self.assertEqual("identical", report["verdict"])
+            self.assertEqual(expected, report["control"]["dynamic_ms"])
+            self.assertIsNotNone(report["control"]["result_gap_ms"])
 
     def test_dynamic_off_invalidates_the_refresh_until_a_new_curve_lands(self):
         off = line("10.952", "0x1", "look_assist.dynamic.toggle", "checked=0 look_assist_enabled=1 frame=0")
@@ -435,6 +465,29 @@ class DynamicCompletionTests(unittest.TestCase):
                     self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
         gpu = good.replace("gpu16_preview_active=1", "gpu16_preview_active=0")
         self.assertEqual("identical", compare.run(good, gpu, require_dynamic=True)["verdict"])
+
+    def test_partial_pass_or_changed_play_binding_is_not_a_completed_replay(self):
+        for done in (self.done, self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")):
+            for before, after in (("measured=1", ""), ("measured=1", "measured=0"),
+                                  ("binding_sha256=" + "c"*64, "binding_sha256=" + "d"*64),
+                                  ("open_generation=3", "open_generation=4"), ("open_generation=3", "")):
+                with self.subTest(before=before, after=after, done=done):
+                    trace = self.trace(self.start, done.replace(before, after), self.refresh, self.play)
+                    self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        reopened = good.replace("open_generation=3", "open_generation=7")
+        self.assertEqual("identical", compare.run(good, reopened, require_dynamic=True)["verdict"])
+        edited = good.replace("binding_sha256=" + "c"*64, "binding_sha256=" + "d"*64)
+        self.assertEqual("differs", compare.run(good, edited, require_dynamic=True)["verdict"])
+
+    def test_strict_rejects_impossible_raw_levels_and_overwritten_look_fields(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for before, after in (("raw_white=16200", "raw_white=-2147483648"), ("raw_black=20470", "raw_black=655351"),
+                              ("final_temp=5808", "final_temp=4700 final_temp=5808"),
+                              ("contrast=34", "contrast=99 contrast=34")):
+            with self.subTest(after=after):
+                trace = good.replace(before, after)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
 
     def test_stable_clip_can_finish_with_one_keyframe(self):
         done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")

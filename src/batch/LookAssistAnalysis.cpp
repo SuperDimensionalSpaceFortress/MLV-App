@@ -46,6 +46,11 @@ static double lookAssistPercentile( const int *histogram, int totalSamples, doub
     return 255.0;
 }
 
+static bool neutralMidtone( int luma, int spread )
+{
+    return luma >= 40 && luma <= 215 && spread <= qMax( 14, luma / 5 );
+}
+
 LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height )
 {
     LookAssistStats stats;
@@ -122,9 +127,11 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
             balanceHistogramG[g]++;
             balanceHistogramB[b]++;
             stats.balanceSamples++;
+            if( neutralMidtone( luma, saturationProxy ) ) ++stats.neutralMidtoneSamples;
         }
     }
 
+    stats.independentNeutralSubset = stats.balanceSamples != totalSamples;
     stats.midtoneFraction = (double)midtoneSamples / (double)totalSamples;
     stats.median = lookAssistPercentile( histogram, totalSamples, 0.50 );
     stats.p05 = lookAssistPercentile( histogram, totalSamples, 0.05 );
@@ -6570,14 +6577,53 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     return curve;
 }
 
+LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
+    const unsigned char *anchorRgb, const unsigned char *sampleRgb, int pixels,
+    double anchorMedian, double sampleMedian )
+{
+    LookAssistDynamicNeutralPair pair;
+    if( !anchorRgb || !sampleRgb || pixels <= 0 || pixels > INT_MAX / 3 ) return pair;
+    auto usable = []( const unsigned char *p ) {
+        const int luma = ( 54 * p[0] + 183 * p[1] + 19 * p[2] ) >> 8;
+        const int high = qMax( p[0], qMax( p[1], p[2] ) );
+        const int low = qMin( p[0], qMin( p[1], p[2] ) );
+        return neutralMidtone( luma, high - low );
+    };
+    // A brightness change can move one surface out of the neutral band.
+    // Count both sides together, even if the two original counts were equal.
+    int anchor[3][256] = {}, sample[3][256] = {};
+    int count = 0;
+    for( int i = 0; i < pixels; ++i, anchorRgb += 3, sampleRgb += 3 )
+    {
+        if( !usable( anchorRgb ) || !usable( sampleRgb ) ) continue;
+        ++count;
+        for( int channel = 0; channel < 3; ++channel )
+        {
+            ++anchor[channel][anchorRgb[channel]];
+            ++sample[channel][sampleRgb[channel]];
+        }
+    }
+    if( count < qMax( 32, pixels / 100 ) ) return pair;
+    auto measure = [count]( LookAssistStats &stats, const int hist[3][256], double median ) {
+        stats.median = median;
+        stats.neutralMidtoneSamples = stats.balanceSamples = count;
+        stats.balanceR = lookAssistPercentile( hist[0], count, 0.50 );
+        stats.balanceG = lookAssistPercentile( hist[1], count, 0.50 );
+        stats.balanceB = lookAssistPercentile( hist[2], count, 0.50 );
+    };
+    measure( pair.anchor, anchor, anchorMedian );
+    measure( pair.sample, sample, sampleMedian );
+    return pair;
+}
+
 bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount )
 {
     // A moving foreground can change the chosen patch every sample. Prefer the
     // existing median residual if at least a quarter of the image supports it.
     // Keep the full RAW solve for dim scenes, sparse neutrals or strong casts.
     return pixelCount > 0 && stats.median >= 64.0 && !stats.balanceFromWholeImage
-        && stats.balanceSamples >= 128 && stats.balanceSamples <= pixelCount
-        && int64_t( stats.balanceSamples ) * 4 >= pixelCount
+        && stats.neutralMidtoneSamples >= 128 && stats.neutralMidtoneSamples <= stats.balanceSamples
+        && stats.balanceSamples <= pixelCount && int64_t( stats.neutralMidtoneSamples ) * 4 >= pixelCount
         && lookAssistHasNeutralBalanceSamples( stats )
         && std::abs( stats.balanceB - stats.balanceR ) <= 16.0
         && std::abs( stats.balanceG - ( stats.balanceR + stats.balanceB ) * 0.5 ) <= 16.0;
@@ -6615,6 +6661,8 @@ void lookAssistResolveDynamicSampleWhiteBalance(
         }
     }
     if( !wbSolved && !sampleStats.balanceFromWholeImage && !neutralReference.balanceFromWholeImage
+        && !sampleStats.independentNeutralSubset && !neutralReference.independentNeutralSubset
+        && sampleStats.balanceSamples == neutralReference.balanceSamples
         && lookAssistHasNeutralBalanceSamples( sampleStats )
         && lookAssistHasNeutralBalanceSamples( neutralReference ) )
     {

@@ -26763,6 +26763,34 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
     m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
 }
 
+// Snapshot at curve delivery and after Play has normalized the cut. A receipt
+// reload, a different clip, or an uncommitted slider edit invalidates the replay.
+QString MainWindow::dynamicReplayBinding()
+{
+    if( !m_activeDynamicLookReceipt || !receiptOwnedByLoadedClip( "dynamic-replay" )
+        || m_activeDynamicLookReceipt != ACTIVE_RECEIPT || !ACTIVE_RECEIPT->lookAssistEnabled()
+        || !ACTIVE_RECEIPT->lookAssistDynamic() || m_activeDynamicLookCurve.isEmpty()
+        || m_activeDynamicLookCurve.serialize() != ACTIVE_RECEIPT->lookAssistKeyframes() )
+        return QStringLiteral("invalid");
+
+    QByteArray bytes;
+    QXmlStreamWriter writer( &bytes );
+    writer.writeStartElement( QStringLiteral("play") );
+    writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
+    writer.writeAttribute( QStringLiteral("row"), QString::number( SESSION_ACTIVE_CLIP_ROW ) );
+    for( int value : { ui->horizontalSliderExposure->value(), ui->horizontalSliderContrast->value(),
+                       ui->horizontalSliderPivot->value(), ui->horizontalSliderShadows->value(),
+                       ui->horizontalSliderHighlights->value(), ui->horizontalSliderVibrance->value(),
+                       ui->horizontalSliderTemperature->value(), ui->horizontalSliderTint->value(),
+                       ui->horizontalSliderRawBlack->value(), ui->horizontalSliderRawWhite->value(),
+                       ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value() } )
+        writer.writeTextElement( QStringLiteral("value"), QString::number( value ) );
+    writeXmlElementsToFile( &writer, ACTIVE_RECEIPT );
+    writer.writeEndElement();
+    return writer.hasError() ? QStringLiteral("invalid")
+        : QString::fromLatin1( QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 ).toHex() );
+}
+
 void MainWindow::startDynamicLookAssistSamplingForReceipt(
     ReceiptSettings *receipt,
     int anchorFrame,
@@ -26904,14 +26932,17 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
-                QStringLiteral("keyframes=%1 dynamic=%2 trim_exp=%3 trim_temp=%4 trim_tint=%5 curve_sha256=%6")
+                QStringLiteral("keyframes=%1 dynamic=%2 trim_exp=%3 trim_temp=%4 trim_tint=%5 curve_sha256=%6 measured=%7 binding_sha256=%8 open_generation=%9")
                     .arg( static_cast<int>( landedCurve.keyframes.size() ) )
                     .arg( bool01( landedCurve.isDynamic() ) )
                     .arg( dExp )
                     .arg( dTemp )
                     .arg( dTint )
                     .arg( QString::fromLatin1( QCryptographicHash::hash(
-                        ACTIVE_RECEIPT->lookAssistKeyframes().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) ) );
+                        ACTIVE_RECEIPT->lookAssistKeyframes().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) )
+                    .arg( bool01( result.allSamplesMeasured && result.workersSampled > 0 ) )
+                    .arg( dynamicReplayBinding() )
+                    .arg( m_clipOpenGeneration ) );
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
@@ -33949,6 +33980,11 @@ void MainWindow::on_actionPlay_triggered(bool checked)
     // 22 A1 on 5ae42410): BEFORE the no-audio return, so a Play of a clip with no audio reports none (never the previous Play's)
     if( checked && m_pAudioPlayback ) m_pAudioPlayback->clearStartReport();
 
+    const auto replayEvidence = [this, checked]() -> QString {
+        if( !checked || !m_activeDynamicLookReceipt ) return {};
+        return QStringLiteral(" binding_sha256=%1 open_generation=%2")
+            .arg( dynamicReplayBinding() ).arg( m_clipOpenGeneration );
+    };
     //If no audio, we have nothing to do here
     if( !doesMlvHaveAudio( m_pMlvObject ) )
     {
@@ -33957,7 +33993,7 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             QStringLiteral("checked=%1 reason=no_audio action_checked=%2 position=%3")
                 .arg( bool01( checked ) )
                 .arg( bool01( ui->actionPlay->isChecked() ) )
-                .arg( ui->horizontalSliderPosition->value() ) );
+                .arg( ui->horizontalSliderPosition->value() ) + replayEvidence() );
         return;
     }
 
@@ -33993,7 +34029,7 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             .arg( bool01( checked ) )
             .arg( bool01( ui->actionPlay->isChecked() ) )
             .arg( ui->horizontalSliderPosition->value() )
-            .arg( bool01( m_tryToSyncAudio ) ) );
+            .arg( bool01( m_tryToSyncAudio ) ) + replayEvidence() );
 }
 
 void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )

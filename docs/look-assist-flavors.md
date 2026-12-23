@@ -503,6 +503,20 @@ An unknown value is **Classic**, never a fall through to a lower layer, and is l
 rule `lookAssistSelectorValueForReceipt()` / `lookAssistSelectFlavor()`; an unknown receipt value shows Classic in
 the selector and is corrected on the receipt).
 
+## Dynamic white balance
+
+For each sampled frame, the sampler compares the same pixel positions in the graded anchor
+and sample. Only low-chroma midtones (luma 40–215) in both thumbnails contribute. At least
+128 shared pixels covering a quarter of the image and a mild cast in both frames are required
+to bypass the isolated RAW solve. A rejected solve with too little common evidence preserves
+the anchor white balance. Exposure continues to use the whole image.
+
+Strict dynamic replay requires a measured anchor, every scheduled sample, and at least one
+measured non-anchor frame. A stable curve may have one key. An interrupted or partial pass
+cannot certify stability. Completion and the end of the Play action must agree on the loaded
+clip generation, active receipt, curve, grade, cut and refreshed position. Reopening the clip
+or replacing the receipt requires fresh evidence. A replay check does not prove presentation.
+
 ## Reporting
 
 When an automatic white balance shift triggers a green cast or a floor-lifted AWB risk, Look Assist

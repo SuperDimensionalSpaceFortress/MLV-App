@@ -96,6 +96,9 @@ struct LookAssistStats
     // The thumbnail used whole-image medians because the neutral histogram
     // had too little support. Keep those medians for scene analysis only.
     bool balanceFromWholeImage = false;
+    int neutralMidtoneSamples = 0;
+    // An independently filtered subset cannot be compared to another frame.
+    bool independentNeutralSubset = false;
 };
 
 struct LookAssistPreset
@@ -1513,6 +1516,17 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     const LookAssistKeyframe &anchorKeyframe,
     const LookAssistWhiteBalanceBounds &wbBounds,
     const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
+
+// Two neutral histograms measured over the same thumbnail coordinates.
+// Only median and balance fields are populated. The caller owns both RGB buffers.
+struct LookAssistDynamicNeutralPair
+{
+    LookAssistStats anchor;
+    LookAssistStats sample;
+};
+LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
+    const unsigned char *anchorRgb, const unsigned char *sampleRgb, int pixels,
+    double anchorMedian, double sampleMedian );
 
 // A broad field of low-chroma midtones can guide WB without another full RAW decode.
 bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount );

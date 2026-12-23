@@ -20,6 +20,29 @@ def frame(mean=50, dark=0.1, bright=0.02, aspect=2.4, rgb=(180, 185, 177)):
 
 
 class LookAssistFrames(unittest.TestCase):
+    def test_luma_and_aspect_limits_are_inclusive(self):
+        ref = frame(mean=25.5, aspect=1)
+        for mean, aspect in ((30.6, 1.01), (20.4, 0.99)):
+            self.assertEqual([], failures(ref, frame(mean=mean, aspect=aspect)))
+        for mean, aspect in ((30.61, 1.0101), (20.39, 0.9899)):
+            self.assertEqual(["content aspect mismatch", "mean luma drift"],
+                             failures(ref, frame(mean=mean, aspect=aspect)))
+
+    @unittest.skipIf(Image is None, "install Pillow for the PNG integration check")
+    def test_integer_pixel_sums_at_luma_and_aspect_limits(self):
+        def gray(width, height, total):
+            base, extra = divmod(total, width * height)
+            img = Image.new("RGB", (width, height))
+            img.putdata([(base + (i < extra),) * 3 for i in range(width * height)])
+            img.format = "PNG"
+            return measure(img)
+
+        ref = gray(10, 10, 2550)
+        self.assertEqual([], failures(ref, gray(10, 10, 3060)))
+        self.assertEqual(["mean luma drift"], failures(ref, gray(10, 10, 3061)))
+        self.assertEqual([], failures(ref, gray(101, 100, 10100 * 26)))
+        self.assertEqual(["content aspect mismatch"], failures(ref, gray(102, 100, 10200 * 26)))
+
     def test_equal_loss_limits_pass_and_an_extra_pixel_fails(self):
         ref = frame(dark=0.15, bright=0.06)
         self.assertEqual([], failures(ref, frame(dark=0.20, bright=0.07)))

@@ -33,9 +33,11 @@ def measure(image, content=None, neutral=None):
     hist = y.histogram()
     pixels = sum(hist)
     dark, bright = sum(hist[:10]), sum(hist[246:])
-    values = dict(aspect=frame.width / frame.height, mean=ImageStat.Stat(y).mean[0],
+    luma_sum = sum(code * count for code, count in enumerate(hist))
+    values = dict(aspect=frame.width / frame.height, mean=luma_sum / pixels,
                   dark=dark / pixels, bright=bright / pixels,
-                  counts=dict(dark=dark, bright=bright, pixels=pixels))
+                  counts=dict(dark=dark, bright=bright, pixels=pixels, mean=luma_sum,
+                              width=frame.width, height=frame.height))
     if neutral is not None:
         left, top = (content or (0, 0))[:2]
         patch = region(frame, (neutral[0] - left, neutral[1] - top,
@@ -46,8 +48,10 @@ def measure(image, content=None, neutral=None):
 
 def _fraction(stats, key):
     # Compare the integer counts even when the two crops have different sizes.
-    if "counts" in stats:
-        counts = stats["counts"]
+    counts = stats.get("counts", {})
+    if key == "aspect" and "width" in counts:
+        return Fraction(counts["width"], counts["height"])
+    if key in counts:
         return Fraction(counts[key], counts["pixels"])
     return Fraction(str(stats[key]))
 
@@ -55,11 +59,12 @@ def _fraction(stats, key):
 def failures(reference, candidate):
     """Tripwires for a stable backlit shot, not a universal color target."""
     errors = []
-    if abs(candidate["aspect"] / reference["aspect"] - 1) > 0.01:
+    if abs(_fraction(candidate, "aspect") / _fraction(reference, "aspect") - 1) > Fraction(1, 100):
         errors.append("content aspect mismatch")
     if reference["mean"] < 10 or reference["mean"] > 245:
         errors.append("reference too dark or bright to judge")
-    if abs(candidate["mean"] - reference["mean"]) > 0.20 * reference["mean"]:
+    mean = _fraction(reference, "mean")
+    if abs(_fraction(candidate, "mean") - mean) > mean / 5:
         errors.append("mean luma drift")
     if _fraction(candidate, "dark") - _fraction(reference, "dark") > Fraction(5, 100):
         errors.append("shadow loss")
