@@ -726,8 +726,12 @@ function Find-DvCommittedLegSpec {
     The leg spec a receipt names, FOUND IN THE COMMITTED TREE: the blob under tools/profiling/dual-venue/legs/ at $Commit whose
     bytes hash (sha256, line endings normalised: Get-DvLegSpecSha256) to $LegSpecSha256. A spec nobody committed (a hand-written criteria list that always passes) is never found.
     Returns [pscustomobject]@{ ok; relativePath; blobSha; text }.
+    -SpecBytes (VENUE-LEG-LAUNCH-IDLE-GAP-1): the caller's own copy of the spec. It is an ORDER HINT and nothing else: the git blob id of those
+    bytes says which row to read first, so the runner, which does this lookup while a venue lease is held, starts 4 git processes instead of 2 + 2 per
+    committed spec. That blob is still read and still has to hash to $LegSpecSha256, and a wrong or absent hint only costs the scan of every row.
     #>
-    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][AllowEmptyString()][string]$Commit, [Parameter(Mandatory)][AllowEmptyString()][string]$LegSpecSha256)
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][AllowEmptyString()][string]$Commit, [Parameter(Mandatory)][AllowEmptyString()][string]$LegSpecSha256,
+          [AllowNull()][AllowEmptyCollection()][byte[]]$SpecBytes = $null)
     $none = [pscustomobject]@{ ok = $false; relativePath = $null; blobSha = $null; text = $null }
     if ($Commit -cnotmatch '^[0-9a-f]{40}$' -or $LegSpecSha256 -cnotmatch '^[0-9a-f]{64}$') { return $none }
     if ((Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-t', $Commit)).exitCode -ne 0) { return $none }
@@ -735,6 +739,19 @@ function Find-DvCommittedLegSpec {
     # `-z` ends each record with NUL and leaves the path unquoted: without it core.quotepath (default true) prints a non-ASCII name as "caf\303\251.json", which fails the EndsWith('.json') test below.
     $tree = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('ls-tree', '-r', '-z', $Commit, '--', $script:LegsRelativeDir)
     if ($tree.exitCode -ne 0) { return $none }
+    $hintId = $null
+    if ($null -ne $SpecBytes) {
+        # git's own blob id: SHA-1 of 'blob <length>' NUL <bytes>, over the LF form because that is what an autocrlf checkout commits
+        $lf = ConvertTo-DvLfBytes $SpecBytes
+        $sha1 = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA1)
+        try {
+            $sha1.AppendData([Text.Encoding]::ASCII.GetBytes('blob ' + $lf.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + [char]0))
+            $sha1.AppendData($lf)
+            $hintId = [Convert]::ToHexString($sha1.GetHashAndReset()).ToLowerInvariant()
+        } finally { $sha1.Dispose() }
+    }
+    # three groups, tree order kept inside each: the hinted row, the rows this process has already read (they cost no git call), every other row
+    $hinted = [System.Collections.Generic.List[object]]::new(); $cached = [System.Collections.Generic.List[object]]::new(); $others = [System.Collections.Generic.List[object]]::new()
     foreach ($row in ([Text.Encoding]::UTF8.GetString($tree.bytes) -split "`0" | Where-Object { $_.Trim() -ne '' })) {
         # <mode> SP <type> SP <object> TAB <path>
         if ($row -cnotmatch '^[0-7]{6} blob (?<id>[0-9a-f]{40})\t(?<path>.+)$') { continue }
@@ -746,13 +763,21 @@ function Find-DvCommittedLegSpec {
         # that one process looks at (as the tests do). r1 keyed by $id alone.
         # HARDENING-2 (3): the root is normalised, so 'C:\r', 'C:\r\' and 'C:\x\..\r' are one repo and one entry per blob.
         $cacheKey = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RepoRoot)) + [char]0 + $id
-        $blob = $script:LegBlobCache[$cacheKey]
-        if ($null -eq $blob) {
-            $blob = Get-DvBlobById -RepoRoot $RepoRoot -BlobSha $id
-            if ($blob.ok) { $script:LegBlobCache[$cacheKey] = $blob }
-        }
-        if ($blob.ok -and (Get-DvLegSpecSha256 $blob.bytes) -ceq $LegSpecSha256) {
-            return [pscustomobject]@{ ok = $true; relativePath = $path; blobSha = $id; text = $blob.text }
+        $candidate = [pscustomobject]@{ id = $id; path = $path; cacheKey = $cacheKey }
+        if ($null -ne $hintId -and $id -ceq $hintId) { $hinted.Add($candidate) }
+        elseif ($script:LegBlobCache.ContainsKey($cacheKey)) { $cached.Add($candidate) }
+        else { $others.Add($candidate) }
+    }
+    foreach ($group in $hinted, $cached, $others) {
+        foreach ($candidate in $group) {
+            $blob = $script:LegBlobCache[$candidate.cacheKey]
+            if ($null -eq $blob) {
+                $blob = Get-DvBlobById -RepoRoot $RepoRoot -BlobSha $candidate.id
+                if ($blob.ok) { $script:LegBlobCache[$candidate.cacheKey] = $blob }
+            }
+            if ($blob.ok -and (Get-DvLegSpecSha256 $blob.bytes) -ceq $LegSpecSha256) {
+                return [pscustomobject]@{ ok = $true; relativePath = $candidate.path; blobSha = $candidate.id; text = $blob.text }
+            }
         }
     }
     $none

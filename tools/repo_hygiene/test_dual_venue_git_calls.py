@@ -118,6 +118,85 @@ class LegLookupCostTests(unittest.TestCase):
         self.assertLessEqual(len(spawns), 6 * LEG_COUNT,
                              f"{len(spawns)} git spawns to find {LEG_COUNT} legs: every lookup re-reads every blob (quadratic in the leg count)")
 
+    def spec_lookup(self, body: str) -> str:
+        """Run ``body`` in the module scope with every git call traced; ``Get-Calls`` in the body reads how many ran so far. Returns stdout."""
+        trace = Path(tempfile.mkdtemp(prefix="dve-trace-")) / "git-trace.txt"
+        self.addCleanup(shutil.rmtree, trace.parent, True)
+        out = _in_module(
+            self,
+            f"$script:DvGitTraceFile = '{trace}'\n"
+            # the parameter is absent on the base: the base then runs the lookup it has, so its cost is measured and not a binding error
+            "function script:Get-Hint([byte[]]$Bytes) { $h = @{}; if ((Get-Command Find-DvCommittedLegSpec).Parameters.ContainsKey('SpecBytes')) { $h['SpecBytes'] = $Bytes }; $h }\n"
+            f"function script:Get-Calls {{ if (-not [IO.File]::Exists('{trace}')) {{ return 0 }}; @([IO.File]::ReadAllLines('{trace}') | Where-Object {{ $_.Contains('trace: built-in:') }}).Count }}\n"
+            + body)
+        self.assertTrue(trace.exists(), "the trace seam named no file: the spawn count below would be vacuous")
+        return out
+
+    def test_a_lookup_given_the_spec_bytes_reads_the_right_blob_first(self) -> None:
+        # VENUE-LEG-LAUNCH-IDLE-GAP-1 row 6: the runner looks its spec up while the venue lease is held, and it holds the bytes. Without the hint the
+        # LAST spec of a 16-spec directory costs 2 + 2 * 16 = 34 git processes; with it, 4 (commit check, listing, the one blob's type and bytes).
+        repo, head = self.make_repo()
+        path = f"{LEGS_REL}/leg-{LEG_COUNT - 1:02d}.json"
+        out = self.spec_lookup(
+            f"$b = [IO.File]::ReadAllBytes((Join-Path '{repo}' '{path}')); $sha = Get-DvLegSpecSha256 $b; $h = Get-Hint $b\n"
+            f"$r = Find-DvCommittedLegSpec -RepoRoot '{repo}' -Commit '{head}' -LegSpecSha256 $sha @h\n"
+            "$first = Get-Calls; Write-Output ('FIRST ok=' + $r.ok + ' path=' + $r.relativePath + ' calls=' + $first)\n"
+            f"$r = Find-DvCommittedLegSpec -RepoRoot '{repo}' -Commit '{head}' -LegSpecSha256 $sha\n"
+            "Write-Output ('SECOND ok=' + $r.ok + ' path=' + $r.relativePath + ' calls=' + ((Get-Calls) - $first) + ' cached=' + $script:LegBlobCache.Count)\n")
+        first = re.search(r"^FIRST ok=True path=(\S+) calls=(\d+)", out, re.M)
+        second = re.search(r"^SECOND ok=True path=(\S+) calls=(\d+) cached=(\d+)", out, re.M)
+        self.assertIsNotNone(first, out)
+        self.assertIsNotNone(second, out)
+        self.assertEqual((first.group(1), second.group(1)), (path, path))
+        self.assertLessEqual(int(first.group(2)), 4, f"{first.group(2)} git processes to find the last of {LEG_COUNT} specs whose bytes were given")
+        # The receipt validator looks the same spec up again without bytes, after the leg and with the lease still held: the commit check and the listing only.
+        self.assertEqual(int(second.group(2)), 2, "the second lookup of one process read a blob again")
+        self.assertEqual(int(second.group(3)), 1, "a blob nobody asked for was read")
+
+    def test_a_cached_row_is_compared_before_an_unread_one(self) -> None:
+        # The validator has no bytes. Its spec is the LAST row, and only that blob is cached: tree order alone reads the 15 rows before it.
+        repo, head = self.make_repo()
+        path = f"{LEGS_REL}/leg-{LEG_COUNT - 1:02d}.json"
+        blob = _git(repo, "rev-parse", f"HEAD:{path}")
+        out = self.spec_lookup(
+            f"$b = Get-DvBlobById -RepoRoot '{repo}' -BlobSha '{blob}'\n"
+            f"$script:LegBlobCache[[IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath('{repo}')) + [char]0 + '{blob}'] = $b\n"
+            "$before = Get-Calls\n"
+            f"$r = Find-DvCommittedLegSpec -RepoRoot '{repo}' -Commit '{head}' -LegSpecSha256 (Get-DvLegSpecSha256 $b.bytes)\n"
+            "Write-Output ('LOOKUP ok=' + $r.ok + ' path=' + $r.relativePath + ' calls=' + ((Get-Calls) - $before))\n")
+        self.assertIn(f"LOOKUP ok=True path={path} calls=2", out)
+
+    def test_the_spec_bytes_are_an_order_hint_and_never_an_admission(self) -> None:
+        # Controls (they pass before and after VENUE-LEG-LAUNCH-IDLE-GAP-1): the id computed from the bytes orders the rows and decides nothing.
+        repo, _ = self.make_repo()
+        (repo / LEGS_REL / "stored-crlf.json").write_bytes(b'{"legId": "stored-crlf"}\r\n')
+        _git(repo, "add", "tools")
+        _git(repo, "commit", "-q", "-m", "a spec stored with CRLF")
+        head = _git(repo, "rev-parse", "HEAD")
+        self.assertEqual(_git(repo, "cat-file", "-s", f"HEAD:{LEGS_REL}/stored-crlf.json"), "26", "the fixture must really hold CRLF in the blob")
+        copies = repo.parent / "copies"
+        copies.mkdir()
+        cases = {
+            "CRLFCOPY": b'{"legId": "leg-07", "n": 7}\r\n',        # a CRLF working copy of a spec committed with LF
+            "CRLFBLOB": b'{"legId": "stored-crlf"}\n',              # the computed id names no row; the scan still finds the spec
+            "UNCOMMITTED": b'{"legId": "mine"}\n',
+        }
+        body = ""
+        for name, data in cases.items():
+            (copies / name).write_bytes(data)
+            body += (f"$b = [IO.File]::ReadAllBytes('{copies / name}'); $h = Get-Hint $b\n"
+                     f"$r = Find-DvCommittedLegSpec -RepoRoot '{repo}' -Commit '{head}' -LegSpecSha256 (Get-DvLegSpecSha256 $b) @h\n"
+                     f"Write-Output ('{name} ok=' + $r.ok + ' path=' + $r.relativePath)\n")
+        # the bytes of a committed spec beside the sha256 of an uncommitted one: the wanted sha256 decides, not the bytes
+        body += (f"$h = Get-Hint ([IO.File]::ReadAllBytes((Join-Path '{repo}' '{LEGS_REL}/leg-03.json')))\n"
+                 f"$r = Find-DvCommittedLegSpec -RepoRoot '{repo}' -Commit '{head}' -LegSpecSha256 (Get-DvLegSpecSha256 $b) @h\n"
+                 "Write-Output ('WRONGBYTES ok=' + $r.ok)\n")
+        out = self.spec_lookup(body)
+        self.assertIn(f"CRLFCOPY ok=True path={LEGS_REL}/leg-07.json", out)
+        self.assertIn(f"CRLFBLOB ok=True path={LEGS_REL}/stored-crlf.json", out)
+        self.assertIn("UNCOMMITTED ok=False", out)
+        self.assertIn("WRONGBYTES ok=False", out)
+
     def test_the_blob_cache_keeps_repos_that_differ_only_by_case_apart(self) -> None:
         # HARDENING-2 (3), sol on #472: the default PowerShell hashtable compares keys case-insensitively, so /tmp/Repo and /tmp/repo (two repos
         # on a case-sensitive filesystem) shared one entry. A blob id names its bytes, so no wrong measurement was shown; the cache is still
