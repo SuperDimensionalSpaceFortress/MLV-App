@@ -720,8 +720,14 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertIn(gate.digest(req), orig_rows[0]['runArgs'])
             for mut in (
                 dict(whenSlotFree=None, notBeforeUtc='2099-01-01T00:00:00Z'),
+                dict(whenPrMerged=9999),
+                dict(whenLaneDone=r'C:\runs\OTHER-CARD'),
+                dict(whenFileMatch=r'C:\runs\unrelated.done'),
                 dict(runArgs=orig_rows[0]['runArgs'].replace(gate.digest(req), '0' * 64)),
                 dict(run=str(Path(orig_rows[0]['run']).with_name('dispatch-perf-lane.ps1'))),
+                dict(id=[orig_rows[0]['id'], 'OTHER-CARD']),
+                dict(run=[orig_rows[0]['run'], '']),
+                dict(runArgs=[orig_rows[0]['runArgs'], '']),
                 dict(status='completed'),
             ):
                 rows = [dict(orig_rows[0])]

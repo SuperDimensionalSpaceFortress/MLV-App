@@ -37,7 +37,11 @@ function Register-ProofWorker($Item, $Request) {
         $hash = (Get-FileHash -LiteralPath $Request -Algorithm SHA256).Hash.ToLowerInvariant()
         $argsText += ' -Repo "{0}" -StateDir "{1}" -Request "{2}" -RequestSha256 {3}' -f $Repo, $StateDir, $Request, $hash
     }
-    $existing = @(([IO.File]::ReadAllText($pending) | ConvertFrom-Json) | Where-Object { $_.id -eq $id })
+    $allPending = @([IO.File]::ReadAllText($pending) | ConvertFrom-Json)
+    if (@($allPending | Where-Object { $_.id -isnot [string] -and $_.id -eq $id }).Count -gt 0) {
+        throw "Cannot reconcile worker $id"
+    }
+    $existing = @($allPending | Where-Object { $_.id -is [string] -and $_.id -eq $id })
     if ($existing.Count -eq 0) {
         $body = @"
 Hardware evidence assignment for $($Item.card). Scope is limited to the requested revision and host.
@@ -67,13 +71,20 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($argsText))
         & pwsh -NoProfile -NonInteractive -File (Join-Path $hub 'Add-PendingAction.ps1') -Run $dispatcher -Id $id -RunArgsB64 $encoded -WhenSlotFree -Trigger not-dot
         if ($LASTEXITCODE) { throw "Unconfirmed worker scheduling $id" }
-        $existing = @(([IO.File]::ReadAllText($pending) | ConvertFrom-Json) | Where-Object { $_.id -eq $id })
+        $allPending = @([IO.File]::ReadAllText($pending) | ConvertFrom-Json)
+    if (@($allPending | Where-Object { $_.id -isnot [string] -and $_.id -eq $id }).Count -gt 0) {
+        throw "Cannot reconcile worker $id"
     }
-    if ($existing.Count -ne 1 -or $existing[0].run -ne $dispatcher -or
+    $existing = @($allPending | Where-Object { $_.id -is [string] -and $_.id -eq $id })
+    }
+    if ($existing.Count -ne 1 -or
+        $existing[0].id -isnot [string] -or $existing[0].id -ne $id -or
+        $existing[0].run -isnot [string] -or $existing[0].run -ne $dispatcher -or
         $existing[0].whenSlotFree -isnot [bool] -or !$existing[0].whenSlotFree -or
         $existing[0].notBeforeUtc -or $existing[0].whenPrMerged -or
         $existing[0].whenLaneDone -or $existing[0].whenFileMatch -or
-        $existing[0].runArgs -cne $argsText -or $existing[0].status -notin 'pending','fired','running','done') {
+        $existing[0].runArgs -isnot [string] -or $existing[0].runArgs -cne $argsText -or
+        $existing[0].status -isnot [string] -or $existing[0].status -notin 'pending','fired','running','done') {
         throw "Cannot reconcile worker $id"
     }
 }
