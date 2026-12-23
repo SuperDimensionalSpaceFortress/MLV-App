@@ -353,7 +353,7 @@ $dx = Start-UtilSampleGpu 'cpu' $pw (Join-Path $t 'g5.csv') { @{ state = 'absent
 $r['startNoDgpu'] = @{ status = $dx.status; reason = $dx.reason; proc = ($null -eq $dx.proc) }
 $cf = Start-UtilSampleCpu (Join-Path $t 'no-such\pwsh.exe') 'AAAA' (Join-Path $t 'c1.csv') (Join-Path $t 'c1.stop') 'MLVApp' 0 1000 0 0
 $r['cpuStartMissing'] = @{ status = $cf.status; reason = $cf.reason; proc = ($null -eq $cf.proc) }
-$loop = Invoke-LoopForRows (Join-Path $t 'c2.csv') 2 { throw 'counter exploded' }
+$loop = Invoke-LoopForRows (Join-Path $t 'c2.csv') 2 { throw 'counter exploded' } $null { param($br, $sw) if ($null -ne $br -and $null -ne $sw) { $br['a'] = $sw.Elapsed.TotalMilliseconds; $br['b'] = $br['a'] }; @{} }
 $lines = @([IO.File]::ReadAllLines((Join-Path $t 'c2.csv')))
 $r['cpuLoopThrowingCounter'] = @{ endedBy = $loop.endedBy; header = $lines[0]; rows = ($lines.Count - 1); firstRow = $(if ($lines.Count -gt 1) { $lines[1] }); errors = $loop.counterErrors }
 # A10: a live pid whose start time is not the parent's is a reused pid: parent-gone
@@ -798,7 +798,8 @@ $k1snap = { param($br, $sw)
     if ($script:k1n -eq 1) { $p = [pscustomobject]@{ Id = 1234; Path = 'C:\job\MLVApp.exe'; StartTime = $k1st; TotalProcessorTime = [TimeSpan]::FromSeconds(1) } }
     elseif ($script:k1n -eq 2) { $p = New-ReusedAppDouble }
     else { $p = [pscustomobject]@{ Id = 1234; Path = 'C:\other\Other.exe'; StartTime = $k1st.AddSeconds(500); TotalProcessorTime = [TimeSpan]::FromSeconds(2) } }
-    Get-UtilSampleAppSnapshot @($p) 'C:\job\MLVApp.exe' $sw $br }
+    Get-UtilSampleAppSnapshot @($p) 'C:\job\MLVApp.exe' $sw $br
+    if ($null -ne $br -and $br.ContainsKey('a')) { $br['b'] = $br['a'] } }   # dated by one read: a pause between the two would leave intervalMs empty
 [void](Invoke-LoopForRows (Join-Path $t 'k1.csv') 2 { 5 } $null $k1snap)
 $k1rows = @([IO.File]::ReadAllLines((Join-Path $t 'k1.csv')) | Select-Object -Skip 1)
 $r['k1B1'] = @{ cpuUnderOldKey = $(if ($k1cur.ContainsKey($k1key)) { $k1cur[$k1key][1] }); keys = @($k1cur.Keys).Count; falseCpuSeconds = $k1false; reusedBeforeHandle = @($k1before.Keys).Count
