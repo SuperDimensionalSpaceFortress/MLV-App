@@ -6121,6 +6121,14 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     const int check = source.indexOf( QStringLiteral("waitForAutomatedLookAssist( site"), gate );
     const int admit = source.indexOf( QStringLiteral("m_programmaticPlayLedger.admit( verdict )"), gate );
     ASSERT_TRUE( gate > 0 && gate < check && check < admit );
+    const int refusal = source.indexOf( QStringLiteral("verdict.reason = \"LOOK_ASSIST_NOT_READY\""), check );
+    const int adopt = source.indexOf( QStringLiteral("if( alreadyPlaying && verdict.ok )"), check );
+    ASSERT_TRUE( check < refusal && refusal < adopt && adopt < admit );
+    const int exercise = source.indexOf( QStringLiteral("programmaticPlay( \"profile-exercise-play-action\"") );
+    const int profileClock = source.indexOf( QStringLiteral("playActionClock.start()") );
+    const int profileElapsed = source.indexOf( QStringLiteral("playActionClock.elapsed()") );
+    ASSERT_TRUE( exercise > 0 && exercise < profileClock && profileClock < profileElapsed );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( !playActionClock.isValid() ) return;") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("if( lookBusy || !automatedLookState().ready() ) return;") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("m_activeDynamicLookReceipt == receipt && !m_activeDynamicLookCurve.isEmpty()") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("m_dynamicLookAssistSampler.isSamplingInFlight()") ) );

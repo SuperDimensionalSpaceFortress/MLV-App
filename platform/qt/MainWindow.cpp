@@ -10919,7 +10919,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         playActionSmokeInitialFrame = ui->horizontalSliderPosition->value();
         playActionSmokeFinalFrame = playActionSmokeInitialFrame;
         QElapsedTimer playActionClock;
-        // The frameReady context object: a plain QObject, since nothing runs a nested event loop here any more.
+        // Readiness may pump queued renders of the paused baseline before Play.
         QObject playActionContext;
 
         QMetaObject::Connection readyConnection = connect(
@@ -10928,6 +10928,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             &playActionContext,
             [&]()
             {
+                if( !playActionClock.isValid() ) return;
                 ++playActionSmokeFrameReadyCount;
                 playActionSmokeFinalFrame = ui->horizontalSliderPosition->value();
                 if( playActionSmokeFinalFrame != playActionSmokeInitialFrame )
@@ -10936,7 +10937,6 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
                 }
             } );
 
-        playActionClock.start();
         // PLAYBACK-CLIP-LENGTH-ENFORCE-2: the direct `MLVApp.exe --profile-playback --exercise-play-action`
         // launch is gated HERE, in the app: the window from the current position (the start frame, set
         // above) to the cut-out must be >= 20 s, else Play is never triggered (typed exit 14, zero frames).
@@ -10946,6 +10946,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         forceLoopOffForAutomation( "profile-exercise-play-action" );
         const bool playActionAdmitted = programmaticPlay( "profile-exercise-play-action",
                                                           playGateMinPlayWindowSeconds() );
+        playActionClock.start();
         playActionGateRefused = !playActionAdmitted;
         playActionSmokeStarted = playActionAdmitted && ui->actionPlay->isChecked();
         qApp->processEvents( QEventLoop::AllEvents );
@@ -40586,13 +40587,19 @@ bool MainWindow::programmaticPlay( const char *site, double requestedSeconds )
 {
     // Recheck immediately before admission, including after preflight, window
     // placement or a seek. Manual Play does not pass through this gate.
-    if( !waitForAutomatedLookAssist( site ) ) return false;
+    const bool lookReady = waitForAutomatedLookAssist( site );
     // ENFORCE-2 round 2 (fable PLAY-GATE-ALREADY-PLAYING-1): the caller's window is evaluated even when Play is
     // already running, so an already-running Play is never adopted as the caller's measured Play on the
     // strength of "it is playing". A running Play that passes is left alone (this call did not start it and
     // never toggles it off); one that fails is refused and stopped, like any other refusal.
     const bool alreadyPlaying = ui->actionPlay->isChecked();
-    const playback_frame_range::PlayableWindowVerdict verdict = checkPlayableWindow( site, requestedSeconds );
+    playback_frame_range::PlayableWindowVerdict verdict = checkPlayableWindow( site, requestedSeconds );
+    if( !lookReady )
+    {
+        // Use the same refusal, stop and accounting path as a short window.
+        verdict.ok = false;
+        verdict.reason = "LOOK_ASSIST_NOT_READY";
+    }
     if( alreadyPlaying && verdict.ok )
     {
         // ENFORCE-3 r2 (fable H6): a Play this gate did not start has been counting since whoever started it; adopting
@@ -40610,7 +40617,11 @@ bool MainWindow::programmaticPlay( const char *site, double requestedSeconds )
     {
         if( alreadyPlaying ) programmaticStop( site );
         const QString reason = QString::fromLatin1( m_programmaticPlayLedger.lastRefusalReason );
-        if( reason == QLatin1String( "PLAY_DURATION_TOO_SHORT" ) )
+        if( !lookReady )
+        {
+            m_lastPlayGateRefusalMessage += QStringLiteral( " (site=%1)" ).arg( QString::fromLatin1( site ) );
+        }
+        else if( reason == QLatin1String( "PLAY_DURATION_TOO_SHORT" ) )
         {
             m_lastPlayGateRefusalMessage = QStringLiteral(
                 "PLAY_DURATION_TOO_SHORT (requested=%1 window=%2; site=%3)" )
