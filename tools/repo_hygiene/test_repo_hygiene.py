@@ -998,12 +998,10 @@ class RepoHygieneTests(unittest.TestCase):
                 r"(=|\+=|-=|\*=|/=|\+\+|--)\s*([^\r\n]*)$",
                 active_job,
             )
-            # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2: the bounded runner (Wait-BoundedPipelineChild) is defined in the
-            # pipeline step and repeated verbatim in the Display parity step, so the job holds exactly two copies of the default.
             self.assertEqual(
                 wait_mutations,
-                [("[int]", "=", "240000")] * 2,
-                "bounded children require one active typed 240-second default per runner copy and no later mutation",
+                [("[int]", "=", "240000")],
+                "bounded children require one active typed 240-second default and no later mutation",
             )
 
         assert_product_oracle_process_bounds(product_job)
@@ -1017,10 +1015,7 @@ class RepoHygieneTests(unittest.TestCase):
                 wait_assignment,
                 f"              # {wait_assignment.strip()}\n              [int]$WaitMilliseconds = 300000",
             ),
-            # r2: one runner copy raised while the other keeps 240 s is refused too.
-            product_job.replace(wait_assignment, "              [int]$WaitMilliseconds = 300000", 1),
         )
-        self.assertEqual(product_job.count(wait_assignment), 2)
         for falsified_job in bound_falsifiers:
             with self.assertRaises(AssertionError):
                 assert_product_oracle_process_bounds(falsified_job)

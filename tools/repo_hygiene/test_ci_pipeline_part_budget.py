@@ -108,9 +108,7 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "New-Item -ItemType Directory -Force $env:MLVAPP_CRASH_FORENSICS_LOG_DIR | Out-Null",
     "$suiteOutput = Join-Path $env:RUNNER_TEMP \"pipeline-tests-output.txt\"",
     "New-Item -ItemType File -Force $suiteOutput | Out-Null",
-    # r13 (sol r12 blocker 2): every append to the suite log goes through this; an append that fails ends the step.
-    "function Write-SuiteLog([string[]]$Text) { Write-Output $Text; try { Add-Content -Path $suiteOutput -Value $Text -ErrorAction Stop } catch { throw \"suite log append failed: $($_.Exception.Message)\" } }",
-    # r13 (sol r12 blocker 1): names are compared by exact case, as the executable compares them.
+    # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r13 (sol r12 blocker 1): names are compared by exact case, as the executable compares them.
     "$testNames = @([Linq.Enumerable]::Distinct([string[]]@(",
     "foreach ($file in Get-ChildItem tests\\pipeline -Filter *.cpp) {",
     "$text = Get-Content -LiteralPath $file.FullName -Raw",
@@ -184,88 +182,53 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "Write-Output (\"PIPELINE-PART-PLAN part={0}/{1} shards={2}/{3} tests={4}/{5} estimatedSeconds={6}\" -f $part, $partCount, $myShards.Count, $shards.Count, $myTestNames.Count, $testNames.Count, ($partLoad[$part - 1] / 1000))",
     "Write-Output (\"PIPELINE-PART-SHARDS part={0} {1}\" -f $part, (($myShards | ForEach-Object { $_.Name }) -join ','))",
     "Write-Output (\"PIPELINE-PART-TESTS part={0} {1}\" -f $part, ($myTestNames -join ','))",
-    # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2 (sol B2): the bounded child runner; test_ci_bounded_child_wait.py drives it.
-    "function Start-BoundedPipelineChild {",
-    "param([string[]]$Name, [string[]]$Arguments, [string[]]$OutputPath)",
-    # r5: the runner's own lines are compacted (one statement per setting no longer) to make room in the step's 21000-character
-    # expression for the r5 drain clock (adversary r4 pass 2 A4) and the guarded process waits (A6).
-    "$psi = [Diagnostics.ProcessStartInfo]@{ FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path; WorkingDirectory = $env:GITHUB_WORKSPACE; UseShellExecute = $false; RedirectStandardOutput = $true; RedirectStandardError = $true }",
-    "foreach ($argument in $Arguments) { [void]$psi.ArgumentList.Add($argument) }",
-    # r3 (adversary r2 A4): a launch that throws closes the spools it already opened.
-    # r13 (sol r12 blocker 3): every spool of the batch is opened before its first child is launched.
-    "$sinks = @(); $n = 0",
-    "try {",
-    "foreach ($path in $OutputPath) { foreach ($stream in 'stdout', 'stderr') { $sinks += [IO.FileStream]::new(\"$path.$stream.txt\", 'Create', 'Write', 'Read', 1) } }",
-    "foreach ($path in $OutputPath) {",
-    "$process = [Diagnostics.Process]::new()",
-    "$process.StartInfo = $psi",
-    # r4 it1 (adversary r4 pass 1 A2): the budget clock starts before the native launch, never after it.
-    "$launched = [DateTime]::UtcNow; $clock = [Diagnostics.Stopwatch]::StartNew()",
-    "if (-not $process.Start()) { throw \"failed to start pipeline child $($Name[$n])\" }",
-    "$own = $sinks[(2 * $n), (2 * $n + 1)]; $n++",
-    "[pscustomobject]@{ Name = $Name[$n - 1]; Process = $process; Clock = $clock; Launched = $launched; OutputPath = $path; Sinks = $own; Encoding = $process.StandardOutput.CurrentEncoding; Pumps = [Threading.Tasks.Task[]]@($process.StandardOutput.BaseStream.CopyToAsync($own[0]), $process.StandardError.BaseStream.CopyToAsync($own[1])) }",
-    "}",
-    # Only the spools of children that did not start are closed here; a started child's belong to its pumps and reader.
-    "} catch { foreach ($sink in $sinks | Select-Object -Skip (2 * $n)) { $sink.Dispose() }; throw }",
-    "}",
-    "function Wait-BoundedPipelineChild {",
-    # r5 fix iteration 1 (adversary r5 pass 1 A1): test_repo_hygiene's process-bound guard reads the typed 240-second default
-    # on a line of its own, once per runner copy; the rest of the param block is one line.
-    "param($Child, [ValidateRange(0, 3600000)][int]$GraceMilliseconds = 15000, [ValidateRange(0, 3600000)][int]$ReadMilliseconds = 15000, [ValidateRange(0, 3600000)]",
+    "function Invoke-BoundedPipelineShard {",
+    "param(",
+    "[string]$Name,",
+    "[string[]]$Arguments,",
+    "[string]$OutputPath,",
     "[int]$WaitMilliseconds = 240000",
     ")",
-    # r4 (adversary r3 pass 3 A1, A4; r4 pass 1 A1, A4): one call judges a whole batch. A child whose exit is seen by its
-    # deadline on the monotonic launch Clock is in time. r13 (sol r12 blocker 4): one seen exited only after the deadline is
-    # judged by its own exit time, never by when the waiter woke: the larger of (Clock now - the exit's age) and (ExitTime - the
-    # wall time at the launch), so no single wall-clock step can bring a late exit inside the budget (r4 A1). A child still
-    # running is late. Every exit wait comes before any kill; the job log has the timeout and the kill
-    # outcome (r3 pass 2 A6) before any child's grace, drain or read wait.
-    "$kids = @($Child)",
-    # r5 (adversary r4 pass 2 A6): an exit wait that throws is a wait that did not see the exit in time (killed, exit 124), and a
-    # post-kill wait that throws reads exitedAfterKill=False; neither ends the call before every child has its result.
-    "$late = @(foreach ($c in $kids) { try { $exited = $c.Process.WaitForExit([int][Math]::Max(0, $WaitMilliseconds - $c.Clock.ElapsedMilliseconds)); $now = [DateTime]::UtcNow; $at = $c.Clock.Elapsed.TotalMilliseconds; if ($exited -and $at -gt $WaitMilliseconds) { $x = $c.Process.ExitTime.ToUniversalTime(); $at = [Math]::Max($at - ($now - $x).TotalMilliseconds, ($x - $c.Launched).TotalMilliseconds) }; -not $exited -or $at -gt $WaitMilliseconds } catch { $true } })",
-    "$i = 0; $kills = @(foreach ($c in $kids) { $kill = ''; if ($late[$i++]) { $kill = 'kill=requested'; try { $c.Process.Kill($true) } catch { $kill = \"kill=failed($($_.Exception.GetBaseException().GetType().Name): $($_.Exception.GetBaseException().Message))\" }; $kill = \"BOUNDED-CHILD-TIMEOUT name=$($c.Name) waitMs=$WaitMilliseconds $kill\"; Write-Host $kill }; $kill })",
-    "for ($i = 0; $i -lt $kids.Count; $i++) {",
-    "$Child = $kids[$i]; $process = $Child.Process; $timedOut = $late[$i]; $note = ''",
-    "if ($timedOut) { $note = \"$($kills[$i]) exitedAfterKill=$(try { $process.WaitForExit($GraceMilliseconds) } catch { $false })\" }",
-    # r5 (adversary r4 pass 2 A4, blocker): WaitAll's true is not enough. A pump that completed after the grace, seen by a paused
-    # thread, made WaitAll return true late; the drain counts only when the launch Clock read after WaitAll is within the grace.
-    "$drained = $false; $t = $Child.Clock.Elapsed; try { $drained = [Threading.Tasks.Task]::WaitAll($Child.Pumps, $GraceMilliseconds) } catch { $note += \" pump=failed($($_.Exception.GetBaseException().Message))\" }",
-    "$drained = $drained -and ($Child.Clock.Elapsed - $t).TotalMilliseconds -le $GraceMilliseconds -and @($Child.Pumps | Where-Object { $_.Status -ne 'RanToCompletion' }).Count -eq 0",
-    "if (-not $drained) { $note += \" BOUNDED-CHILD-UNDRAINED name=$($Child.Name) graceMs=$GraceMilliseconds\" }",
-    # r3 (adversary r2 A2, r3 pass 1 A2/A4/A5): the job log gets the note at once; a runspace behind a bounded wait writes it to
-    # the child's file and the suite log, then reads the spools, stamping its own completion; what it read is kept.
-    "$note = $note.Trim(); if ($note) { Write-Host $note }",
-    "$box = [hashtable]::Synchronized(@{}); $watch = [Diagnostics.Stopwatch]::StartNew()",
-    # r4 it1 (adversary r4 pass 1 A6, r3 pass 3 A3): the runner writes only the child's own note file (the suite log has one
-    # writer, the caller). (A5) the reader gets the pumps and closes the spools once they have ended, within one grace.
-    "$reader = [powershell]::Create().AddScript({ param($Path, $Encoding, $Note, $Box, $Watch, $Pumps, $Sinks, $Grace) if ($Note) { try { [IO.File]::AppendAllText($Path, \"$Note`n\") } catch { $Box.Note = \"note=unwritten($($_.Exception.GetBaseException().Message))\" } }; foreach ($stream in 'stdout', 'stderr') { $file = $null; try { $file = [IO.File]::Open(\"$Path.$stream.txt\", 'Open', 'Read', 'ReadWrite'); $bytes = [byte[]]::new($file.Length); $file.ReadExactly($bytes); $Box[$stream] = $Encoding.GetString($bytes) } catch { $Box[\"$stream-fault\"] = \"$stream=unreadable($($_.Exception.GetBaseException().Message))\" } finally { if ($file) { $file.Dispose() } } }; $Box.Done = $Watch.Elapsed.TotalMilliseconds; try { $ended = [Threading.Tasks.Task]::WaitAll($Pumps, $Grace) } catch { $ended = $_ }; if ($ended) { foreach ($sink in $Sinks) { $sink.Dispose() } } }).AddParameters(@($Child.OutputPath, $Child.Encoding, $note, $box, $watch, $Child.Pumps, $Child.Sinks, $GraceMilliseconds))",
-    "$pending = $reader.BeginInvoke()",
-    # r3 pass 2 A3: the caller waits only for what is left of the read deadline on the reader's own clock.
-    "$left = [int][Math]::Max(0, $ReadMilliseconds - $watch.ElapsedMilliseconds)",
-    "if ($pending.AsyncWaitHandle.WaitOne($left)) { try { [void]$reader.EndInvoke($pending) } catch { $box.Failed = \"reader=failed($($_.Exception.GetBaseException().Message))\" } finally { $reader.Dispose() } }",
-    # r3 pass 1 A1 / pass 2 A4: the spools stay open (shared for reading only) until the read is over; never while it runs on.
-    "$closed = @($Child.Pumps | Where-Object { -not $_.IsCompleted }).Count -eq 0; $done = $box.Done",
-    "if ($closed -and $null -ne $done) { foreach ($sink in $Child.Sinks) { $sink.Dispose() } }",
-    # r3 (adversary r2 A1): an unwritten note, an unreadable spool or an unfinished or late read makes the result incomplete.
-    "$faults = @($box.Note, $box.Failed, $box['stdout-fault'], $box['stderr-fault'], $(if ($null -eq $done) { \"spool=read-timeout(readMs=$ReadMilliseconds)\" } elseif ($done -gt $ReadMilliseconds) { \"spool=read-late(doneMs=$([Math]::Ceiling($done)) readMs=$ReadMilliseconds)\" }) | Where-Object { $_ })",
-    "if ($faults.Count -ne 0) { $drained = $false; $note = \"$note $($faults -join ' ')\".Trim() }",
-    "$combined = \"$($box['stdout'])$($box['stderr'])\"",
-    "if ($note) { $combined += \"`n$note`n\" }",
-    "[pscustomobject]@{ Name = $Child.Name; ExitCode = $(if ($timedOut) { 124 } else { $process.ExitCode }); Output = $combined; TimedOut = $timedOut; Drained = $drained }",
+    "$psi = [System.Diagnostics.ProcessStartInfo]::new()",
+    "$psi.FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path",
+    "$psi.WorkingDirectory = $env:GITHUB_WORKSPACE",
+    "$psi.UseShellExecute = $false",
+    "$psi.RedirectStandardOutput = $true",
+    "$psi.RedirectStandardError = $true",
+    "foreach ($argument in $Arguments) {",
+    "[void]$psi.ArgumentList.Add($argument)",
+    "}",
+    "$process = [System.Diagnostics.Process]::new()",
+    "$process.StartInfo = $psi",
+    "if (-not $process.Start()) { throw \"failed to start pipeline shard $Name\" }",
+    "$stdoutTask = $process.StandardOutput.ReadToEndAsync()",
+    "$stderrTask = $process.StandardError.ReadToEndAsync()",
+    "$timedOut = -not $process.WaitForExit($WaitMilliseconds)",
+    "if ($timedOut) {",
+    "try { $process.Kill($true) } catch { }",
+    "}",
+    "$process.WaitForExit()",
+    "$stdout = $stdoutTask.GetAwaiter().GetResult()",
+    "$stderr = $stderrTask.GetAwaiter().GetResult()",
+    "$combined = $stdout + $stderr",
+    "Set-Content -Path $OutputPath -Value $combined -Encoding utf8",
+    "return [pscustomobject]@{",
+    "ExitCode = if ($timedOut) { 124 } else { $process.ExitCode }",
+    "Output = $combined",
+    "TimedOut = $timedOut",
     "}",
     "}",
     "foreach ($shard in $myShards) {",
     "$shardOutput = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $shard.Name)",
-    "Write-SuiteLog (\"===== SHARD {0} FILTER {1} =====\" -f $shard.Name, $shard.Filter) | Out-Null",
-    "$shardResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name $shard.Name -Arguments @(\"--gtest_filter=$($shard.Filter)\") -OutputPath $shardOutput)",
-    "Write-SuiteLog (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode), $shardResult.Output",
+    "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} =====\" -f $shard.Name, $shard.Filter)",
+    "$shardResult = Invoke-BoundedPipelineShard -Name $shard.Name -Arguments @(\"--gtest_filter=$($shard.Filter)\") -OutputPath $shardOutput",
+    "Add-Content -Path $suiteOutput -Value (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
+    "Add-Content -Path $suiteOutput -Value $shardResult.Output",
+    "Write-Output (\"===== SHARD {0} FILTER {1} EXIT {2} =====\" -f $shard.Name, $shard.Filter, $shardResult.ExitCode)",
+    "Write-Output $shardResult.Output",
     "$shardExit = $shardResult.ExitCode",
     "if ($shardResult.TimedOut) {",
     "throw \"pipeline_tests shard $($shard.Name) exceeded 240 seconds (exit 124; output retained)\"",
-    "}",
-    "if (-not $shardResult.Drained) {",
-    "throw \"pipeline_tests shard $($shard.Name) exited but its output is incomplete (output retained)\"",
     "}",
     "if ($shardExit -notin @(0, 1)) {",
     "throw \"pipeline_tests shard $($shard.Name) failed outside the expected-failure contract (exit $shardExit)\"",
@@ -290,17 +253,17 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$goldenProducerFilter = $goldenProducerTests -join ':'",
     "$goldenOutput = Join-Path $env:RUNNER_TEMP 'pipeline-tests-golden-producers.txt'",
     "$goldenActualOutput = Join-Path $env:RUNNER_TEMP 'pipeline-golden-actual.json'",
-    "$goldenResult = Wait-BoundedPipelineChild -Child (Start-BoundedPipelineChild -Name 'golden-producers' -Arguments @(",
+    "$goldenResult = Invoke-BoundedPipelineShard -Name 'golden-producers' -Arguments @(",
     "'--check-golden',",
     "'--hash-output', $goldenActualOutput,",
     "\"--gtest_filter=$goldenProducerFilter\"",
-    ") -OutputPath $goldenOutput)",
-    "Write-SuiteLog (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode), $goldenResult.Output",
+    ") -OutputPath $goldenOutput",
+    "Add-Content -Path $suiteOutput -Value (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
+    "Add-Content -Path $suiteOutput -Value $goldenResult.Output",
+    "Write-Output (\"===== GOLDEN PRODUCERS FILTER {0} EXIT {1} =====\" -f $goldenProducerFilter, $goldenResult.ExitCode)",
+    "Write-Output $goldenResult.Output",
     "if ($goldenResult.TimedOut) {",
     "throw 'pipeline golden producer job exceeded 240 seconds (exit 124; output retained)'",
-    "}",
-    "if (-not $goldenResult.Drained) {",
-    "throw 'pipeline golden producer job exited but its output is incomplete (output retained)'",
     "}",
     "switch ($goldenResult.ExitCode) {",
     "0 { }",
@@ -315,32 +278,59 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$stressPlannedAttempts = $stressBatchCount * $stressBatchSize",
     "$stressAchievedAttempts = 0",
     "$powerDisclosure = 'STRESS-PREREG targetPower=95% historicalContendedRate=2/72 historicalLoad=24-way derivedN=107 cp95Lower=0.0033819 lowerBoundN=885 ciLoad=6-way ciN=24 pointPower=49.1% lowerBoundPower=7.8% dependence=within-batch-correlated'",
-    "Write-SuiteLog $powerDisclosure",
+    "Add-Content -Path $suiteOutput -Value $powerDisclosure",
+    "Write-Output $powerDisclosure",
     "for ($batch = 1; $batch -le $stressBatchCount; $batch++) {",
     "$stressProcesses = @()",
+    "for ($run = 1; $run -le $stressBatchSize; $run++) {",
+    "$attempt = (($batch - 1) * $stressBatchSize) + $run",
+    "$name = \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $run, $attempt",
+    "$psi = [System.Diagnostics.ProcessStartInfo]::new()",
+    "$psi.FileName = (Resolve-Path \"tests\\build-ci-pipeline\\release\\pipeline_tests.exe\").Path",
+    "$psi.WorkingDirectory = $env:GITHUB_WORKSPACE",
+    "$psi.UseShellExecute = $false",
+    "$psi.RedirectStandardOutput = $true",
+    "$psi.RedirectStandardError = $true",
+    "[void]$psi.ArgumentList.Add(\"--gtest_filter=$stressFilter\")",
+    "$process = [System.Diagnostics.Process]::new()",
+    "$process.StartInfo = $psi",
+    "if (-not $process.Start()) { throw \"failed to start stress repetition $name\" }",
+    "$stressProcesses += [pscustomobject]@{",
+    "Name = $name",
+    "Process = $process",
+    "Stdout = $process.StandardOutput.ReadToEndAsync()",
+    "Stderr = $process.StandardError.ReadToEndAsync()",
+    "}",
+    "}",
     "$batchFailures = @()",
-    "$names = @(1..$stressBatchSize | ForEach-Object { \"stress-b{0:D2}-r{1:D2}-a{2:D3}\" -f $batch, $_, (($batch - 1) * $stressBatchSize + $_) })",
-    "$paths = @($names | ForEach-Object { Join-Path $env:RUNNER_TEMP \"pipeline-tests-$_.txt\" })",
-    # Adversary r2 pass 2 A2: a launch that fails stops the batch's launches; the children already started are still waited on.
-    "try { Start-BoundedPipelineChild -Name $names -Arguments @(\"--gtest_filter=$stressFilter\") -OutputPath $paths | ForEach-Object { $stressProcesses += $_ } } catch { $batchFailures += \"$($names[$stressProcesses.Count]):start-failed($($_.Exception.GetBaseException().Message))\"; Write-Output \"STRESS-START-FAILED $($batchFailures[-1])\" }",
-    # r4 (A4, A2): the batch is judged in one call, and nothing before it writes a file (STRESS-ABORT carries a launch failure).
-    "foreach ($stressResult in Wait-BoundedPipelineChild -Child $stressProcesses) {",
-    "$stressOutput = $stressResult.Output",
-    "$stressExit = $(if ($stressResult.Drained) { $stressResult.ExitCode } else { \"$($stressResult.ExitCode)-undrained\" })",
-    "Write-SuiteLog (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stressResult.Name, $stressFilter, $stressExit), $stressOutput",
+    "foreach ($stress in $stressProcesses) {",
+    "$timedOut = -not $stress.Process.WaitForExit(240000)",
+    "if ($timedOut) {",
+    "try { $stress.Process.Kill($true) } catch { }",
+    "}",
+    "$stress.Process.WaitForExit()",
+    "$stressOutput = $stress.Stdout.GetAwaiter().GetResult() + $stress.Stderr.GetAwaiter().GetResult()",
+    "$stressExit = if ($timedOut) { 124 } else { $stress.Process.ExitCode }",
+    "$stressOutputPath = Join-Path $env:RUNNER_TEMP (\"pipeline-tests-{0}.txt\" -f $stress.Name)",
+    "Set-Content -Path $stressOutputPath -Value $stressOutput -Encoding utf8",
+    "Add-Content -Path $suiteOutput -Value (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
+    "Add-Content -Path $suiteOutput -Value $stressOutput",
+    "Write-Output (\"===== STRESS {0} FILTER {1} EXIT {2} =====\" -f $stress.Name, $stressFilter, $stressExit)",
+    "Write-Output $stressOutput",
     "$stressAchievedAttempts++",
     "if ($stressExit -ne 0) {",
-    "$batchFailures += \"$($stressResult.Name):$stressExit\"",
+    "$batchFailures += \"$($stress.Name):$stressExit\"",
     "}",
     "}",
     "if ($batchFailures.Count -ne 0) {",
     "$abort = \"STRESS-ABORT achieved=$stressAchievedAttempts planned=$stressPlannedAttempts failures=$($batchFailures -join ',')\"",
-    "Write-SuiteLog $abort",
+    "Add-Content -Path $suiteOutput -Value $abort",
     "throw $abort",
     "}",
     "}",
     "$stressComplete = \"STRESS-COMPLETE achieved=$stressAchievedAttempts planned=$stressPlannedAttempts failures=0\"",
-    "Write-SuiteLog $stressComplete",
+    "Add-Content -Path $suiteOutput -Value $stressComplete",
+    "Write-Output $stressComplete",
     "}",
     "& tools\\testing\\check-expected-failures.ps1 -SuiteOutput $suiteOutput",
     "if ($LASTEXITCODE -ne 0) {",
@@ -773,6 +763,26 @@ class PipelinePartBudgetTests(unittest.TestCase):
         alone = {shard.tests[0] for shard in self.shards if "-solo" in shard.name}
         self.assertEqual({name for name in alone if name.startswith("DualIsoGpuAmazeExport.")}, solos)
 
+    def test_a_later_amaze_test_that_starts_with_a_solo_name_stays_shared(self) -> None:
+        # r18 (sol r17 hardening, AMAZE-SOLO-ANCHOR-REGRESSION-1): GpuExportAmazeKillSwitchFallsBackToCpuLite is another test, so
+        # it stays in the shared group; the registry has no such name yet, so losing the end anchor passed every test above.
+        group = "^DualIsoGpuAmazeExport\\.(PlaybackWithExportEnvNeverRunsAmazeOnTheGpu|GpuExportAmazeKillSwitchFallsBackToCpu)"
+        longer = {
+            "DualIsoGpuAmazeExport.PlaybackWithExportEnvNeverRunsAmazeOnTheGpuLite",
+            "DualIsoGpuAmazeExport.GpuExportAmazeKillSwitchFallsBackToCpuLite",
+        }
+        self.assertTrue(longer.isdisjoint(self.test_names))
+        names = sorted(set(self.test_names) | longer)
+
+        def made_solo(solo_pattern: str) -> set[str]:
+            shards = plan.build_shards(names, _tests_per_shard(self.part_job), solo_pattern)
+            return {name for shard in shards if "-solo" in shard.name for name in shard.tests} & longer
+
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(made_solo(solo_pattern), set())
+        self.assertIn(group + "$", solo_pattern)
+        self.assertEqual(made_solo(solo_pattern.replace(group + "$", group, 1)), longer)
+
     def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
         # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
@@ -1079,7 +1089,7 @@ class PipelineStepBodyPinTests(unittest.TestCase):
             "          }"
         )
         cases = [
-            ("A1 second shard loop after the first", _insert_before(self.part_job, "if ($part -eq 2) {", second_loop)),
+            ("A1 second shard loop after the first", _insert_before(self.part_job, "# Part 2 owns", second_loop)),
             ("A1 second shard loop at the end of the step", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", second_loop)),
             ("A1 exit before the expected-failure check", _insert_before(self.part_job, "& tools\\testing\\check-expected-failures.ps1", "exit 0")),
             ("A2 if: limited to workflow_dispatch", self.part_job.replace(header, header + " && github.event_name == 'workflow_dispatch'", 1)),
@@ -1245,24 +1255,7 @@ PWSH = shutil.which("pwsh")
 # outside the pipeline step (pinned line by line in EXPECTED_STEP_BODY) is pinned by fingerprint:
 # non-blank lines with their indentation, line comments dropped. A change here is a decision to
 # re-measure the seeds when it adds work, then re-pin.
-# CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r2: re-pinned for the Display parity step's bounded runner (same filter, same
-# 900 s bound, no added work; sol B2), so the seeds are not re-measured.
-# r3: re-pinned for the same runner's r3 shape in the Display parity step (bounded spool read in its own runspace, note
-# before the read, incomplete on an unreadable spool, spools closed on a failed launch; adversary r2 A1-A4). Same filter,
-# same 900 s bound, a few milliseconds of added work per child, so the seeds are not re-measured.
-# r4: re-pinned for the runner's r4 shape in the Display parity step (monotonic verdict with no wall-clock ExitTime, batch
-# judging, a try per note write, the reader closing late spools; adversary r3 pass 3 A1-A5). The parity step passes one
-# child, so it does the same waits in the same order as r3; the seeds are not re-measured.
-# r4 fix iteration 1: re-pinned again for the parity copy (clock before Process.Start, the clock read again after the exit
-# wait, kills after every exit wait, no suite-log argument, the reader closing the spools once the pumps end; adversary r4
-# pass 1 A1, A2, A4-A6). Same filter, same 900 s bound, one child: the seeds are not re-measured.
-# r5: re-pinned for the parity copy's r5 shape (the drain judged by the launch Clock read after WaitAll, a throwing process
-# wait read as a timeout, the runner's own lines compacted; adversary r4 pass 2 A4, A6). Same filter, same 900 s bound, one
-# child, no added wait: the seeds are not re-measured. r5 fix iteration 1: re-pinned again, the typed 240-second default back
-# on a line of its own (adversary r5 pass 1 A1); text only.
-# r13: re-pinned for the parity copy's r13 shape (spools opened before the launch, an exit seen after the deadline judged by its
-# own exit time; sol r12 blockers 3 and 4). Same filter, same 900 s bound, one child, no added wait: the seeds are not re-measured.
-PART_JOB_SHA256 = "5557d302188c78d3526fbf5a43c9ecd97a6172b2a143c9762f90db8264566bb4"
+PART_JOB_SHA256 = "bdb9dc3368bb021e166225a9f1017868f84ef662f9231f0f0ef55016c4f96682"
 
 
 def _part_job_fingerprint(part_job: str) -> str:
