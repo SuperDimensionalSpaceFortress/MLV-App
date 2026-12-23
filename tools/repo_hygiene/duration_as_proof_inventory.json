@@ -130,6 +130,26 @@
     },
     {
       "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( lookAssistStillBusy && m_nextClipAdmission . remainingMs ( ) > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Auto Play Next uses the remaining deadline budget to decide whether to schedule another safety timer. lookAssistStillBusy independently checks Look Assist state. Expiry sends the request through the admission checks.",
+      "lines": [
+        32453
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( ! automatedLookState ( ) . ready ( ) && m_nextClipAdmission . remainingMs ( ) > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Auto Play Next waits for a deferred grade only while the monotonic deadline has time left. automatedLookState().ready() checks the grade and sampler independently. Running out of time cannot establish readiness.",
+      "lines": [
+        32478
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( autoplaySeconds > 0 )",
       "class": "value_fallback_select",
       "clock": "other",
