@@ -39006,9 +39006,12 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     {
         using Handoffs = playback_frame_handoff::Recorder;
         const auto session = static_cast<qulonglong>( m_playbackSmokeSessionId );
-        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4" )
+        // Share the original Play interval with the swap audit. The swap
+        // summary gate comes later, after the trace has been written.
+        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6" )
             .arg( session ).arg( static_cast<qulonglong>( m_playbackHandoffs.seen() ) )
-            .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) );
+            .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) )
+            .arg( m_playbackSmokeStartTime * 1000.0, 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );
         for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )
             qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )
                 .arg( session ).arg( static_cast<qulonglong>( first ) )

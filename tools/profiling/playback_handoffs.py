@@ -12,6 +12,9 @@ swap ring to submissions. A wrapped ring or counters alone cannot establish
 this mapping. Stop-gate time includes end-of-session logging. Only interior
 intervals identify a pair of frame sources. Never change the timing
 arm's logging settings for this check, as synchronous logging affects cadence.
+For new GPU runs use --require-swap-trace --require-stop-clock. The nested
+playback_window measures first swap through Play stop, including a genuine
+terminal pause. The original gate-based metrics also include summary overhead.
 """
 import argparse
 import collections
@@ -142,7 +145,7 @@ def ring_events(header, take):
     return events
 
 
-def swap_trace(events, totals, serials, sources, compact):
+def swap_trace(events, totals, serials, sources, compact, clock):
     require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
             "inactive swap telemetry")
     count = len(events)
@@ -188,6 +191,23 @@ def swap_trace(events, totals, serials, sources, compact):
                              span + last_to_gate, 2)
     interior = frames[-1][1] - frames[0][1]
     require(interior > 1, "indeterminate new frame span")
+    extra = {}
+    if clock is not None:
+        start, stop = clock
+        # Same monotonic clock in the render summary and the swap events.
+        # Subtracting independently rounded millisecond values can leave
+        # one microsecond of disagreement at an exactly coincident gate.
+        overhead = times[-1] + last_to_gate - stop
+        require(start <= times[0] and times[-1] <= stop and overhead >= -1,
+                "swap events outside Play or stop after summary gate")
+        play_tail = stop - frames[-1][1]
+        play_gaps = intervals + [play_tail]
+        extra["playback_window"] = dict(
+            play_to_first_swap_ms=(times[0] - start) / 1000,
+            last_new_frame_to_play_stop_ms=play_tail / 1000,
+            play_stop_to_summary_gate_ms=max(0, overhead) / 1000,
+            max_gap_ms=max(play_gaps) / 1000, p95_gap_ms=p95(play_gaps) / 1000,
+            frames_per_second=round(len(frames) * 1_000_000 / (stop - times[0]), 3))
     return dict(swaps=count, repaints=count - len(frames), max_swap_gap_ms=maximum / 1000,
                 swap_fps=swap_rate, new_frame_fps_including_stop=gated_rate,
                 p95_including_stop_ms=gated_p95 / 1000, p95_between_frames_ms=p95(intervals) / 1000,
@@ -196,11 +216,11 @@ def swap_trace(events, totals, serials, sources, compact):
                 worst_interval_fps_equivalent=round(1_000_000 / worst, 3) if worst else None,
                 max_between_frames_ms=worst / 1000, before_request=serials[idx],
                 after_request=serials[idx + 1], max_including_stop_ms=gated / 1000,
-                before_source=sources[idx], after_source=sources[idx + 1])
+                before_source=sources[idx], after_source=sources[idx + 1], **extra)
 
 
 def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
-          require_swap_trace=False):
+          require_swap_trace=False, require_stop_clock=False):
     require(0 < len(raw) <= LIMIT and b"\0" not in raw, "empty, oversized or binary log")
     require(hashlib.sha256(raw).hexdigest() == sha256.lower(), "log digest mismatch")
     require(re.fullmatch("[0-9a-fA-F]{32}", nonce), "invalid launcher nonce")
@@ -246,7 +266,15 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     n = number(summary.get("presented_frames", ""), 4096)
     require(n >= 2 and str(n) == header.get("rows") == header.get("seen"), "missing or capped rows")
     require(header.get("cols") == COLUMNS, "unknown columns")
-    require(set(header) == {"session", "rows", "seen", "cols"}, "unexpected header")
+    required = {"session", "rows", "seen", "cols"}
+    clock = None
+    if set(header) == required | {"start_qpc_ms", "stop_qpc_ms"}:
+        clock = thousandths(header["start_qpc_ms"]), thousandths(header["stop_qpc_ms"])
+        require(clock[1] > clock[0] and
+                abs(clock[1] - clock[0] - thousandths(summary.get("elapsed_ms", ""))) <= 1,
+                "inconsistent Play clock")
+    else:
+        require(set(header) == required and not require_stop_clock, "missing clock or unexpected header")
     counts = collections.Counter()
     presenters = collections.Counter()
     issues = collections.Counter()
@@ -330,7 +358,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             tag, trace = next(stream, (None, None))
         extra["trace_source"] = "post_stop_ring" if compact else "verbose"
         require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
-        extra["window_swap_trace"] = swap_trace(events, trace, serials, sources, compact)
+        extra["window_swap_trace"] = swap_trace(events, trace, serials, sources, compact, clock)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     for label in PIPELINES:
@@ -345,6 +373,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("--require-swap-trace", action="store_true")
+    parser.add_argument("--require-stop-clock", action="store_true")
     for key in ("sha256", "nonce"):
         parser.add_argument("--" + key, required=True)
     for key in ("width", "height", "engine-mode"):

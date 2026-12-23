@@ -82,6 +82,46 @@ def compact(n, count=None):
 
 
 class PlaybackHandoffTests(unittest.TestCase):
+    def test_play_stop_is_separate_from_the_later_swap_summary(self):
+        original = verbose(log(2))
+        # Last new frame at 150 ms, repaint at 156, Play stops at 160.
+        # The delayed summary arrives at 216. Its 66 ms tail is not a stall.
+        sample = (original.replace("elapsed_ms=54.000", "elapsed_ms=74.000")
+                  .replace("paced_elapsed_ms=41.000", "paced_elapsed_ms=61.000")
+                  .replace("24.390", "16.393")
+                  .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 "))
+        info = inspect(sample, require_swap_trace=True, require_stop_clock=True)
+        self.assertEqual(info["window_swap_trace"]["max_including_stop_ms"], 66)
+        self.assertEqual(info["window_swap_trace"]["playback_window"], dict(
+            play_to_first_swap_ms=14, last_new_frame_to_play_stop_ms=10,
+            play_stop_to_summary_gate_ms=56, max_gap_ms=50, p95_gap_ms=50,
+            frames_per_second=33.333))
+        for bad in (original, sample.replace("86.000", "87.000"),
+                    sample.replace("stop_qpc_ms=160.000 ", ""),
+                    sample.replace("86.000", "81.000").replace("160.000", "155.000"),
+                    sample.replace("86.000", "101.000").replace("160.000", "175.000")):
+            with self.subTest(bad=bad[:80]), self.assertRaises(ValueError):
+                inspect(bad, require_swap_trace=True, require_stop_clock=True)
+
+    def test_light_ring_stop_checks_gate_and_includes_real_terminal_stall(self):
+        # Two new frames at 100 and 101. The gate is 102 and Play ends at 101.9.
+        base = compact(2)
+        def timed(start, stop):
+            return base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms={start} stop_qpc_ms={stop} ")
+        info = inspect(timed("47.900", "101.900"), require_swap_trace=True, require_stop_clock=True)
+        window = info["window_swap_trace"]["playback_window"]
+        self.assertEqual(window["last_new_frame_to_play_stop_ms"], 0.9)
+        self.assertEqual(window["play_stop_to_summary_gate_ms"], 0.1)
+        with self.assertRaises(ValueError):
+            inspect(timed("49.000", "103.000"), require_swap_trace=True, require_stop_clock=True)
+        # An actual late stop must not be discarded either.
+        delayed = (timed("99.000", "153.000").replace("tail_gap_ms=1.000", "tail_gap_ms=53.000")
+                   .replace("new_frame_max_gap_ms=1.000", "new_frame_max_gap_ms=53.000")
+                   .replace("new_frame_p95_gap_ms=1.000", "new_frame_p95_gap_ms=53.000")
+                   .replace("new_frame_swap_fps=1000.000", "new_frame_swap_fps=37.037"))
+        info = inspect(delayed, require_swap_trace=True, require_stop_clock=True)
+        self.assertEqual(info["window_swap_trace"]["playback_window"]["max_gap_ms"], 52)
+
     def test_post_stop_swap_ring_has_a_hard_capacity_and_counts_repaints(self):
         for n, count in [(2, 2), (8, 8), (9, 10), (937, 937), (937, 2048)]:
             with self.subTest(n=n, count=count):
