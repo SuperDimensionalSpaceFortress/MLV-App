@@ -1718,12 +1718,16 @@ using System.Threading;
 public static class MlvBoundedFileWrite {
     public static void WriteUtf8NoBom(string path, string content, int timeoutMs) {
         if (timeoutMs <= 0) throw new TimeoutException("agy final-answer write budget exhausted before temp write");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         Exception failure = null;
         int state = 0; // 0 = running, 1 = timed out (worker deletes temp), 2 = finished in time (caller owns temp)
         var done = new ManualResetEventSlim(false);
-        var bytes = new UTF8Encoding(false).GetBytes(content ?? string.Empty);
+        string payload = content ?? string.Empty;
         var worker = new Thread(() => {
             try {
+                // Encode inside the bounded worker so large payloads never overrun the caller's deadline budget.
+                var bytes = new UTF8Encoding(false).GetBytes(payload);
+                if (Volatile.Read(ref state) == 1) return;
                 using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Delete)) {
                     const int chunk = 65536;
                     for (int offset = 0; offset < bytes.Length; offset += chunk) {
@@ -1744,7 +1748,8 @@ public static class MlvBoundedFileWrite {
         });
         worker.IsBackground = true;
         worker.Start();
-        if (!done.Wait(timeoutMs)) {
+        int remMs = Math.Max(0, timeoutMs - (int)Math.Min(int.MaxValue, sw.ElapsedMilliseconds));
+        if (!done.Wait(remMs)) {
             if (Interlocked.CompareExchange(ref state, 1, 0) != 2) {
                 throw new TimeoutException("agy final-answer temp write exceeded deadline");
             }
