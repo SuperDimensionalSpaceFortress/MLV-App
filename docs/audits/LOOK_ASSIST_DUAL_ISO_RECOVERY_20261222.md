@@ -529,3 +529,22 @@ All 19 folds in the local replay were usable and the model hash was unchanged.
 
 The focused suites passed 391 native tests and 234 Python tests. Windows
 and Ubuntu each accounted for 10,200 tests in 934 classes in partition checks.
+
+### Optional delimiters and multiline batch records
+
+The analyzer now follows the widget and final grade parser when a value
+ends at the channel boundary or end of the curve. A missing ordinate is
+still invalid. The verifier rejects frame counts and image dimensions
+that overflow their native fields.
+
+For evidence stdout only, BatchLogger wraps a write containing internal
+line feeds in a single-line JSON array with the LOOK_ASSIST multiline
+marker. The verifier decodes it after splitting physical records, so a
+path continuation in a receipt or verbose command cannot become an
+export event. Plain runs, log mirrors and progress sinks keep their
+existing format. Use a new capture for multiline paths in auxiliary
+messages. Old plain text cannot always distinguish a path from a record.
+
+A native logger probe checked both ordinary output and opt-in framing.
+The focused runs passed 392 native and 236 Python tests. The Windows
+and Ubuntu partitions each accounted for 10,202 tests in 934 classes.

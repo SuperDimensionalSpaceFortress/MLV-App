@@ -143,6 +143,18 @@ def batch_records(log, stem, source_name):
                 end = len(log)
             lines.append(log[offset:end].removesuffix("\r"))
         offset = end + (2 if log.startswith("\r\n", end) else 1)
+    # New evidence stdout frames every multiline write at BatchLogger::out,
+    # including optional RECEIPT and verbose command records. Unwrap only
+    # after splitting physical lines. Never re-split decoded path contents.
+    marker = "[BATCH] LOOK_ASSIST multiline "
+    for i, line in enumerate(lines):
+        if line.startswith(marker):
+            payload = load_record(line[len(marker):])
+            if (not isinstance(payload, list) or len(payload) != 1
+                    or not isinstance(payload[0], str) or "\n" not in payload[0] or "\0" in payload[0]):
+                raise ValueError("Invalid multiline record")
+            lines[i] = payload[0]
+
     order = ("[BATCH] START ", "[BATCH] FILE ", "[BATCH] MAX_FRAMES ",
              "[BATCH] LOOK_ASSIST controls ", *records, prefix, "[BATCH] DONE ", "[BATCH] COMPLETE ")
     events = tuple(marker for line in lines for marker in (*order, "[BATCH] FAIL ", "[BATCH] ERROR:")
@@ -202,7 +214,7 @@ def verify(metadata, log, reports, rendered_file):
     if byte_count != int(match[6]) or digest.hexdigest() != export["sha256"]:
         raise ValueError("Rendered file differs from the verified export")
     first, last = export.get("first_frame"), export.get("last_frame")
-    if (type(first) is not int or type(last) is not int or first < 0
+    if (type(first) is not int or type(last) is not int or first < 0 or last >= 0xffffffff
             or last - first + 1 != export["decoded_frames"]):
         raise ValueError("Invalid source frame range")
     rgb = export.get("rgb_sha256")
@@ -241,6 +253,8 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Media probe disagrees with export plan")
     source_dims = int(interval[3]), int(interval[4])
     output_dims = int(interval[5]), int(interval[6])
+    if max(*source_dims, *output_dims) > 0x7fffffff:
+        raise ValueError("Geometry outside native integer range")
     if dar not in ("unset", "unchecked"):
         ratio = re.fullmatch(r"([1-9][0-9]*):([1-9][0-9]*)", dar)
         if not ratio or int(ratio[1]) * output_dims[1] != int(ratio[2]) * output_dims[0]:
@@ -312,7 +326,7 @@ def verify(metadata, log, reports, rendered_file):
     complete = re.fullmatch(r"\[BATCH\] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=[0-9]+[.][0-9]",
                             job_line("COMPLETE"))
     original_end = int(bounds[4]) if caps else last + 1
-    if (not file_record or int(file_record[1]) < original_end
+    if (not file_record or not original_end <= int(file_record[1]) <= 0xffffffff
             or not done or int(done[1]) != export["decoded_frames"] or not complete):
         raise ValueError("Missing or contradictory batch completion")
     receipt = ET.fromstring(metadata["look_assist_receipt_xml"])

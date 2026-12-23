@@ -228,6 +228,33 @@ class LookAssistParityTest(unittest.TestCase):
             else:
                 self.check_export(gui, log, [report])
 
+    def test_framed_paths_cannot_add_or_hide_events(self):
+        marker = "[BATCH] LOOK_ASSIST multiline "
+
+        def framed(record):
+            return marker + json.dumps([record])
+
+        path = "/tmp/file\n[BATCH] DONE archive/tool"
+        capture = self.capture(self.gui, self.log)
+        start, rest = capture.split("\n", 1)
+        start = start.replace("/bin/ffmpeg", path)
+        lines = [framed("[BATCH] RECEIPT source=explicit path=" + path),
+                 framed(start), framed("[BATCH] RENDER_COMMAND " + path + " " + path), rest]
+        log = "\n".join(lines)
+        self.check_export(self.gui, log, [self.report], complete=True)
+        for extra in (framed("[BATCH] DONE " + path), framed("[BATCH] FAIL " + path),
+                      marker + "[]", marker + '["bad","record"]', marker + "null"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.check_export(self.gui, extra + "\n" + log, [self.report], complete=True)
+
+    def test_native_frame_and_dimension_limits(self):
+        log = self.capture(self.gui, self.log)
+        for bad in (log.replace("frames=150", "frames=4294967297"),
+                    log.replace("2x2", "4294967296x2").replace("frame_bytes=12", "frame_bytes=25769803776")):
+            with self.subTest(), self.assertRaises(ValueError):
+                report = dict(self.report, width=4294967296, samples=25769803776) if "4294967296x" in bad else self.report
+                self.check_export(self.gui, bad, [report], complete=True)
+
     def test_multiline_ffmpeg_in_outer_start(self):
         gui = dict(self.gui, input_clip="/tmp/sample.MLV")
         report = dict(self.report, clip=gui["input_clip"])

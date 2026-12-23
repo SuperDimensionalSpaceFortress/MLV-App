@@ -294,6 +294,22 @@ TEST(LookAssistScene, ExportRecordsTheResolvedExecutableForFraming)
     ASSERT_TRUE( batch.contains( QStringLiteral("{ \"ffmpeg_executable\", preflightPlan.ffmpegBinaryPlan.resolvedExecutable }") ) );
 }
 
+TEST(LookAssistScene, LegacyGradationCanEndAtChannelBoundary)
+{
+    std::unique_ptr<processingObject_t> processing( new processingObject_t{} );
+    ReceiptSettings receipt;
+    for( const QString &curve : {
+        QStringLiteral("0.5;0.5?0;0;1;1;?0;0;1;1;?0;0;1;1;?"),
+        QStringLiteral("0;0;1;1?0;0;1;1?0;0;1;1?0.5;0.5"),
+        QStringLiteral("0;0;1;1?0;0;1;1?0;0;1;1?0;0;1;1") } )
+    {
+        receipt.setGradationCurve( curve );
+        ASSERT_TRUE( ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
+    }
+    receipt.setGradationCurve( QStringLiteral("0.5?0;0;1;1?0;0;1;1?0;0;1;1") );
+    ASSERT_TRUE( !ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
+}
+
 TEST(LookAssistScene, LegacyGradationCanResetOneChannel)
 {
     std::unique_ptr<processingObject_t> processing( new processingObject_t{} );

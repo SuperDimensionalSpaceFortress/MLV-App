@@ -4606,7 +4606,7 @@ static bool gradationTokenIsNumber( const QString &token )
 int lookAssistParseGradationCurve( const QString &curve, std::vector<LookAssistGradationPoint> lines[4],
                                    bool *wellFormed )
 {
-    // The same walk as Curves::setConfiguration: a line ends at '?', a value at ';', numbers by toFloat.
+    // As in Curves and ReceiptGradeApplier, the last ';' is optional.
     QString config = curve;
     int read = 0;
     bool formed = true;
@@ -4616,23 +4616,20 @@ int lookAssistParseGradationCurve( const QString &curve, std::vector<LookAssistG
         if( config.size() <= 0 ) break;
         while( config.size() > 0 && !config.startsWith( QLatin1Char('?') ) )
         {
-            const int xEnd = config.indexOf( QLatin1Char(';') );
-            if( xEnd < 0 ) { config.clear(); formed = false; break; }   // malformed tail: the widget would spin on it
+            auto takeValue = [&config]() {
+                const int sep = config.indexOf( QLatin1Char(';') );
+                const int mark = config.indexOf( QLatin1Char('?') );
+                const bool terminated = sep >= 0 && ( mark < 0 || sep < mark );
+                const int end = terminated ? sep : ( mark < 0 ? config.size() : mark );
+                const QString value = config.left( end );
+                config.remove( 0, end + ( terminated ? 1 : 0 ) );
+                return value;
+            };
             LookAssistGradationPoint point;
-            const QString xText = config.left( xEnd );
+            const QString xText = takeValue();
+            const QString yText = takeValue();
             point.x = xText.toFloat();
-            config.remove( 0, xEnd + 1 );
-            // An x with no y before the line ends ('?') or the string does: an odd count of tokens (r2 adversary A4).
-            const int lineEnd = config.indexOf( QLatin1Char('?') );
-            const int yEnd = config.indexOf( QLatin1Char(';') );
-            if( yEnd < 0 || ( lineEnd >= 0 && lineEnd < yEnd ) )
-            {
-                formed = false;
-                if( yEnd < 0 ) { config.clear(); break; }
-            }
-            const QString yText = config.left( yEnd );
             point.y = yText.toFloat();
-            config.remove( 0, yEnd + 1 );
             if( !gradationTokenIsNumber( xText ) || !gradationTokenIsNumber( yText ) ) formed = false;
             lines[i].push_back( point );
         }
