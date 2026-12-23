@@ -735,6 +735,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(runArgs=[orig_rows[0]['runArgs'], '']),
                 dict(status='completed'),
                 dict(status='fired', pid=None, fired=None, out=None),
+                dict(status='fired', pid=0, fired='no', out='not-launched'),
             ):
                 rows = [dict(orig_rows[0])]
                 for k, v in mut.items():

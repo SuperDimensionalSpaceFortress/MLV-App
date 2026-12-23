@@ -85,7 +85,7 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         $null -ne $existing[0].whenLaneDone -or $null -ne $existing[0].whenFileMatch -or
         $existing[0].runArgs -isnot [string] -or $existing[0].runArgs -cne $argsText -or
         $existing[0].status -isnot [string] -or $existing[0].status -notin 'pending','fired','running','done' -or
-        ($existing[0].status -eq 'fired' -and -not ($existing[0].pid -gt 0 -or $existing[0].fired -or $existing[0].out))) {
+        ($existing[0].status -eq 'fired' -and -not (($existing[0].pid -is [int] -or $existing[0].pid -is [long]) -and $existing[0].pid -gt 0))) {
         throw "Cannot reconcile worker $id"
     }
 }
