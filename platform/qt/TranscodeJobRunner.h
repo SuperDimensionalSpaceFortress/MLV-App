@@ -125,6 +125,7 @@ public:
         }
         if (m_batchGeneration == batchGen && (!proc || proc->state() == QProcess::NotRunning)) {
             if (m_hasActiveProcess
+                && m_activeProcessStarted
                 && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
                 && proc
                 && proc->exitStatus() == QProcess::NormalExit
@@ -135,6 +136,7 @@ public:
                 }
             }
             m_hasActiveProcess = false;
+            m_activeProcessStarted = false;
             m_slotBusy = false;
         } else if (m_batchGeneration == batchGen) {
             m_cancelBudgetSpent = true;
@@ -220,6 +222,7 @@ private:
                     m_killTimer.stop();
                     ++m_generation;
                     m_hasActiveProcess = false;
+                    m_activeProcessStarted = false;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
 
@@ -271,6 +274,7 @@ private:
                     m_killTimer.stop();
                     ++m_generation;
                     m_hasActiveProcess = false;
+                    m_activeProcessStarted = false;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
                     const QString err = m_cancelled
@@ -323,6 +327,7 @@ private:
         const TranscodeTask task = m_tasks.at(activeIdx);
         const QString outputPath = task.outputPath;
         m_hasActiveProcess = true;
+        m_activeProcessStarted = false;
         const quint64 batchGen = m_batchGeneration;
         const quint64 launchGen = m_generation;
         QPointer<TranscodeJobRunner> self(this);
@@ -332,12 +337,14 @@ private:
         }
         if (m_cancelled || !m_slotBusy || m_generation != launchGen) {
             m_hasActiveProcess = false;
+            m_activeProcessStarted = false;
             if (m_slotBusy) {
                 m_slotBusy = false;
                 emitFinished();
             }
             return;
         }
+        m_activeProcessStarted = true;
         m_process->start(task.command, task.args);
     }
 
@@ -353,6 +360,7 @@ private:
     int m_activeIndex = -1;
     bool m_slotBusy = false;
     bool m_hasActiveProcess = false;
+    bool m_activeProcessStarted = false;
     bool m_cancelled = false;
     bool m_cancelBudgetSpent = false;
 };
