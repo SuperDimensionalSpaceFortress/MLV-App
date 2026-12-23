@@ -65,7 +65,7 @@ TranscodeDialog::~TranscodeDialog()
     if( !m_cancelAttempted )
     {
         m_cancelAttempted = true;
-        m_runner.cancelAndWait(0);
+        m_runner.cancel();
     }
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( "lastTranscodeSourcePath", m_lastSourcePath );
@@ -76,7 +76,7 @@ TranscodeDialog::~TranscodeDialog()
 void TranscodeDialog::reject()
 {
     m_cancelAttempted = true;
-    m_runner.cancelAndWait(0);
+    m_runner.cancel();
     const QStringList completed = m_runner.succeededOutputs();
     if( !completed.isEmpty() )
     {

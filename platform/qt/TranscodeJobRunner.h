@@ -116,7 +116,7 @@ public:
         m_cancelled = true;
         if (proc && proc->state() != QProcess::NotRunning) {
             proc->terminate();
-            if (!proc->waitForFinished(halfWait)) {
+            if (boundedMs > 0 && !proc->waitForFinished(halfWait)) {
                 if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
                     proc->kill();
                     proc->waitForFinished(halfWait);
@@ -213,16 +213,17 @@ private:
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
 
-                    const bool ok = (!m_cancelled
-                                     && exitStatus == QProcess::NormalExit
+                    const bool ok = (exitStatus == QProcess::NormalExit
                                      && exitCode == 0);
                     QString err;
-                    if (m_cancelled) {
-                        err = QStringLiteral("Cancelled");
-                    } else if (exitStatus != QProcess::NormalExit) {
-                        err = QStringLiteral("Process crashed (%1)").arg(task.outputPath);
-                    } else if (exitCode != 0) {
-                        err = QStringLiteral("Exit code %1 (%2)").arg(exitCode).arg(task.outputPath);
+                    if (!ok) {
+                        if (m_cancelled) {
+                            err = QStringLiteral("Cancelled");
+                        } else if (exitStatus != QProcess::NormalExit) {
+                            err = QStringLiteral("Process crashed (%1)").arg(task.outputPath);
+                        } else if (exitCode != 0) {
+                            err = QStringLiteral("Exit code %1 (%2)").arg(exitCode).arg(task.outputPath);
+                        }
                     }
 
                     if (ok) {
