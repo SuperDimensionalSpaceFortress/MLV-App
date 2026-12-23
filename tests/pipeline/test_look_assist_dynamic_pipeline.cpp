@@ -69,12 +69,14 @@ TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandl
     processingSetExposureStops(proc, receipt_grade::exposureStops(job.anchorKeyframe.exposure));
     processingSetWhiteBalance(proc, job.anchorKeyframe.temperature, 0.0);
     LookAssistKeyframeCurve serial;
+    int serialWorkers = 0;
     const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
         clip, proc, 0, job.cutOut0, job.anchorKeyframe, job.wbBounds,
-        job.downscaleFactor, 2, job.config, &serial);
+        job.downscaleFactor, 2, job.config, &serial, nullptr, nullptr, {}, &serialWorkers);
     freeMlvObject(clip);
     processingFreeClone(proc);
     ASSERT_TRUE(ok);
+    ASSERT_EQ(1, serialWorkers);
 
     DynamicLookAssistSampler sampler;
     DynamicLookAssistSampler::Result parallel;
@@ -83,6 +85,8 @@ TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandl
     ASSERT_TRUE(sampler.waitForIdle(90000));
     QCoreApplication::processEvents();
     ASSERT_TRUE(parallel.success);
+    // A failed second open or clone can silently run the serial path.
+    ASSERT_EQ(2, parallel.workersStarted);
     ASSERT_EQ(serial.serialize().toStdString(), parallel.curve.serialize().toStdString());
 }
 

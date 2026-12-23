@@ -59,6 +59,7 @@ public:
         bool success = false;
         bool cancelled = false;
         lookassist::LookAssistKeyframeCurve curve;
+        int workersStarted = 0;
     };
 
     using CompletionCallback = std::function<void( const Result & )>;
@@ -358,7 +359,8 @@ private:
                 &curve,
                 isCancelled,
                 forwardProgress,
-                extraMlvObjects );
+                extraMlvObjects,
+                &result.workersStarted );
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );

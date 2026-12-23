@@ -185,7 +185,9 @@ public:
     /* Samples a clip across [cutIn0, cutOut0] using one cache-free processed thumbnail per sample
      * frame (read-only on llrawproc), estimating highlight-protected exposure deltas and neutral-patch /
      * balance WB updates, then builds a smooth anti-pump keyframe curve via buildLookAssistKeyframeCurve.
-     * Safe to run on a background worker thread with a private mlvObject_t / processingObject_t. */
+     * Safe to run on a background worker thread with a private mlvObject_t / processingObject_t.
+     * workersStarted reports the actual sampling team size (one for the serial path,
+     * zero before dispatch), independent of requested handles or work distribution. */
     static bool sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                              const processingObject_t *baseProcessing,
                                              int cutIn0,
@@ -198,7 +200,8 @@ public:
                                              lookassist::LookAssistKeyframeCurve *outCurve,
                                              const std::function<bool()> &isCancelled = nullptr,
                                              const std::function<void(int completed, int total)> &progressCallback = nullptr,
-                                             const std::vector<mlvObject_t *> &parallelMlvObjects = {});
+                                             const std::vector<mlvObject_t *> &parallelMlvObjects = {},
+                                             int *workersStarted = nullptr);
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff

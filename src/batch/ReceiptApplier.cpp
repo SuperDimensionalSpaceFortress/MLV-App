@@ -1984,8 +1984,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   lookassist::LookAssistKeyframeCurve *outCurve,
                                                   const std::function<bool()> &isCancelled,
                                                   const std::function<void(int completed, int total)> &progressCallback,
-                                                  const std::vector<mlvObject_t *> &parallelMlvObjects)
+                                                  const std::vector<mlvObject_t *> &parallelMlvObjects,
+                                                  int *workersStarted)
 {
+    if( workersStarted ) *workersStarted = 0;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
 
@@ -2153,6 +2155,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     if( workerMlvs.size() <= 1 )
     {
+        if( workersStarted ) *workersStarted = 1;
         for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
         {
             if( isCancelled && isCancelled() )
@@ -2214,6 +2217,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         {
             if( t.joinable() ) t.join();
         }
+        if( workersStarted ) *workersStarted = static_cast<int>( threads.size() );
         for( size_t w = 1; w < workerMlvs.size(); ++w )
         {
             if( extraClones[w] ) processingFreeClone( extraClones[w] );
