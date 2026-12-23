@@ -1224,17 +1224,23 @@ private:
     uint64_t m_lookAssistManualEditSerial = 0;
     uint64_t m_lookAssistDeferredGeneration = 0;
     ReceiptSettings *m_lookAssistPendingAfterPlayReceipt = nullptr;
+    // The GUI thread owns these checks. A Stop, held callback or modal edit
+    // must not give an old automated preparation a fresh clock.
+    using LookAdmission = std::function<bool()>;
+    LookAdmission m_pendingAfterPlayAllowed;
+    LookAdmission m_suppressedResumeAllowed;
+    LookAdmission m_asyncResumeAllowed;
     uint64_t m_lookAssistPendingAfterPlayManualEditSerial = 0;
     void applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame );
     bool drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs = nullptr );
     void invalidateLookAssistAsyncOnManualEdit( const char *control );
     void markManualRawLevelsUserOwned();
-    void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial );
+    void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial, LookAdmission allowed );
     void clearLookAssistPendingAfterPlay();
     void resumePendingLookAssistAfterPlayStop();
     void executePendingLookAssistResume( ReceiptSettings *targetReceipt,
                                          uint64_t resumeGen,
-                                         uint64_t expectedManualEditSerial );
+                                         uint64_t expectedManualEditSerial, LookAdmission allowed );
     bool m_lastLookAssistDiagnosticsValid = false;
     QString m_lastWarnedLookAssistFlavorValue;
     lookassist::LookAssistFlavorOutcome m_lookAssistFlavorOutcome;   // how the last analysis ended: telemetry and setReceipt read it
@@ -1321,11 +1327,13 @@ private:
     const void *m_activeDynamicLookReceipt = nullptr;
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     uint64_t m_failedAutomatedLookGeneration = 0;
+    look_assist_lifecycle::CompletedConstantLook m_completedConstantLook;
     bool m_waitingForAutomatedLook = false;
+    int m_profileLookStartFrame = -1;
     QElapsedTimer m_automatedLookWaitTimer;
     look_assist_lifecycle::AutomatedLook automatedLookState();
     bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
-                                  int sampledFirst = -1, int sampledLast = -1 ) const;
+                                  int sampledFirst = -1, int sampledLast = -1, int sampledAnchor = -1 ) const;
     bool waitForAutomatedLookAssist( const char *site, int *waitMs = nullptr, bool refreshDiagnostics = false );
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
@@ -1348,6 +1356,7 @@ private:
     bool m_autoPlayNextWaitingForLookAssist = false;
     look_assist_lifecycle::NextClipAdmission m_nextClipAdmission;
     look_assist_lifecycle::LookTarget m_nextClipTarget;
+    look_assist_lifecycle::SessionPlayOrigin m_sessionPlayOrigin;
     look_assist_lifecycle::LookTarget automatedLookTarget();
     void recordAutomatedLookRefusal( const char *site, const QString &detail );
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
@@ -2557,7 +2566,8 @@ private:
     void initPlaybackPreviewModeFromSettings( void );
     void initPlaybackPreviewResolutionFromSettings( void );
     void drainLookAssistWorkers( const char *reason );
-    void recordSuppressedLookAssistResume( ReceiptSettings *receipt, uint64_t expectedManualEditSerial );
+    void recordSuppressedLookAssistResume( ReceiptSettings *receipt, uint64_t expectedManualEditSerial,
+                                          LookAdmission allowed );
     void invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, const char *reason );
     bool freeActiveMlvObjectAfterLifecycleBarrier( const char *reason );
     void initPlaybackScaleFactorFromSettings( void );

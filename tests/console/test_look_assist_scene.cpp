@@ -5271,8 +5271,8 @@ TEST(LookAssistScene, AsyncAndHeadlessPostSafetyCallerWiringParity)
         const QString drainBody = window.mid( drainStart, drainEnd - drainStart );
         ASSERT_TRUE( drainBody.contains( QStringLiteral("m_lookAssistApplied.clearIf( canceledTarget );") ) );
         ASSERT_TRUE( drainBody.contains( QStringLiteral("m_lookAssistAsyncTarget = nullptr;") ) );
-        ASSERT_TRUE( drainBody.contains( QStringLiteral("scheduleLookAssistAfterPlay( activeReceipt, expectedManualEditSerial );") ) );
-        ASSERT_TRUE( drainBody.contains( QStringLiteral("executePendingLookAssistResume( activeReceipt, resumeGen, expectedManualEditSerial );") ) );
+        ASSERT_TRUE( drainBody.contains( QStringLiteral("scheduleLookAssistAfterPlay( activeReceipt, expectedManualEditSerial, allowed );") ) );
+        ASSERT_TRUE( drainBody.contains( QStringLiteral("executePendingLookAssistResume( activeReceipt, resumeGen, expectedManualEditSerial, allowed );") ) );
     }
     ASSERT_TRUE( window.contains( QStringLiteral("if( !hardPreApplyStop\n             && ( r.canAnalyzeProcessedColor || asyncNeedsPostBalanceVerification ) )") ) );
     ASSERT_TRUE( window.contains( QStringLiteral("ReceiptApplier::applyLookAssistGradeToProcessing( &probeReceipt, postClone );") ) );
@@ -6157,6 +6157,60 @@ TEST(LookAssistScene, AutomatedLookChargesSetupAndRemeasuresAfterEachPump)
     ASSERT_TRUE( ready.refusal( true, 209998, false ) != nullptr );
 }
 
+TEST(LookAssistScene, SessionSmokeOwnsOnlyTheAutomaticStartOnTheSameVisit)
+{
+    using namespace look_assist_lifecycle;
+    SessionPlayOrigin origin;
+    LookTarget visit{ 3, &origin, true, true };
+    origin.started();
+    ASSERT_FALSE( origin.ownsNext( visit ) );
+    const auto before = origin.starts;
+    origin.started();
+    origin.confirmNext( before, visit, true );
+    ASSERT_TRUE( origin.ownsNext( visit ) );
+    ASSERT_FALSE( origin.ownsNext( {4, &origin, true, true} ) );
+    origin.started();
+    ASSERT_FALSE( origin.ownsNext( visit ) );
+    origin.confirmNext( before, visit, true );
+    ASSERT_FALSE( origin.ownsNext( visit ) );
+    origin.confirmNext( origin.starts - 1, visit, false );
+    ASSERT_FALSE( origin.ownsNext( visit ) );
+}
+
+TEST(LookAssistScene, OnlyCurrentSamplerCanCompleteAConstantLookForAutoNext)
+{
+    using namespace look_assist_lifecycle;
+    const std::vector<lookassist::LookAssistDynamicSample> samples = {
+        {10, true, 0, 5600, 0}, {25, true, 0, 5600, 0}, {40, true, 0, 5600, 0}
+    };
+    auto curve = lookassist::buildLookAssistKeyframeCurve( samples, {25, 0, 5600, 0}, {} );
+    ASSERT_EQ( 1u, curve.keyframes.size() );
+    ASSERT_FALSE( curveSpansCut( curve, 100, 10, 40 ) );
+    ASSERT_TRUE( constantSampleForCut( curve, 100, 10, 40, 25 ) );
+    ASSERT_FALSE( constantSampleForCut( curve, 100, 10, 40, 24 ) );
+    ASSERT_FALSE( constantSampleForCut( curve, 100, 26, 40, 25 ) );
+    const LookTarget target{ 7, &curve, true, true };
+    CompletedConstantLook proof;
+    ASSERT_FALSE( proof.matches( target, 11, curve, 100, 10, 40 ) );
+    proof = { target, 11, 10, 40, 25, curve.serialize() };
+    ASSERT_FALSE( proof.matches( target, 12, curve, 100, 10, 40 ) );
+    ASSERT_FALSE( proof.matches( target, 11, curve, 100, 11, 40 ) );
+    ASSERT_FALSE( proof.matches( {8, &curve, true, true}, 11, curve, 100, 10, 40 ) );
+    ASSERT_FALSE( proof.matches( {7, &proof, true, true}, 11, curve, 100, 10, 40 ) );
+    AutomatedLook look;
+    look.enabled = look.gradeLanded = look.needsCurve = true;
+    ASSERT_FALSE( look.ready() );
+    look.curveApplied = proof.matches( target, 11, curve, 100, 10, 40 );
+    look_assist_pump::AnalysisPump pump;
+    NextClipAdmission admission;
+    int plays = 0;
+    admission.complete( pump, admission.begin(), [&]() { return look.ready(); },
+                        [&]() { ++plays; }, [&]() { --plays; } );
+    ASSERT_EQ( 1, plays );
+    ++curve.keyframes.front().exposure;
+    ASSERT_FALSE( proof.matches( target, 11, curve, 100, 10, 40 ) );
+}
+
 TEST(LookAssistScene, KeyframesMustInterpolateInTheEffectiveCut)
 {
     using look_assist_lifecycle::curveSpansCut;
@@ -6308,7 +6362,10 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_TRUE( source.contains( QStringLiteral("m_nextClipTarget.matches( automatedLookTarget() ) && automatedLookState().ready()") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("look.curveApplied = m_activeDynamicLookReceipt == receipt") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("curveMatchesPlaybackCut( m_activeDynamicLookCurve )") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0 )") ) );
+    const int captureAnchor = source.indexOf( QStringLiteral("const int sampledAnchor = job.anchorKeyframe.frameIndex;") );
+    const int validateCut = source.indexOf( QStringLiteral("curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )"), captureAnchor );
+    const int rememberConstant = source.indexOf( QStringLiteral("m_completedConstantLook = { sampledTarget, result.generation, cutIn0, cutOut0,"), validateCut );
+    ASSERT_TRUE( captureAnchor > 0 && captureAnchor < validateCut && validateCut < rememberConstant );
     ASSERT_TRUE( source.contains( QStringLiteral("first != sampledFirst || last != sampledLast") ) );
     const int verify = source.indexOf( QStringLiteral("if( !smokeTarget.matches( automatedLookTarget() )"), settle );
     ASSERT_TRUE( settle < verify && verify < play );
@@ -6371,6 +6428,15 @@ TEST(LookAssistScene, AutomatedPreparationChecksTheLastPointBeforeEachLaunch)
     const int play = src.indexOf( QStringLiteral("ui->actionPlay->trigger()"), gate );
     ASSERT_TRUE( gate > 0 && gate < window && window < guard && guard < wait && wait < grade );
     ASSERT_TRUE( grade < log && log < last && last < play );
+    const int rollback = src.indexOf( QStringLiteral("--m_programmaticPlayLedger.admitted;"), log );
+    ASSERT_TRUE( last < rollback && rollback < play );
+    for( const auto &assignment : { QStringLiteral("m_sourceAdvance ="), QStringLiteral("m_playRequiredSourceFrames ="),
+                                    QStringLiteral("m_playRequestedSeconds ="), QStringLiteral("m_playPaceFps ="),
+                                    QStringLiteral("m_playPaceHistory =") } )
+    {
+        const int at = src.indexOf( assignment, gate );
+        ASSERT_TRUE( at > rollback && at < play );
+    }
     ASSERT_TRUE( src.contains( QStringLiteral("if( !timer.isValid() ) timer.start();") ) );
     ASSERT_TRUE( src.contains( QStringLiteral("smokeGrade != automatedGradeSnapshot()") ) );
     ASSERT_TRUE( src.contains( QStringLiteral("m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes(") ) );
@@ -6401,6 +6467,54 @@ TEST(LookAssistLifecycle, BaselineTimersCannotOutliveTheirAdmission)
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     ASSERT_EQ( 2, src.count( QStringLiteral("const auto baselineAllowed = captureBaselineAdmission();") ) );
     ASSERT_TRUE( src.count( QStringLiteral("if( !baselineAllowed() )") ) >= 8 );
+}
+
+TEST(LookAssistLifecycle, StopAndSuppressionCannotRenewAnExpiredAutoNextRequest)
+{
+    using namespace look_assist_lifecycle;
+    NextClipAdmission::Clock::time_point now{};
+    NextClipAdmission next( [&]() { return now; } );
+    const auto ticket = next.begin();
+    std::function<bool()> pending = [&next, ticket]() { return next.canContinue( ticket ); };
+    const auto suppressed = pending;
+    pending = {};
+    ASSERT_TRUE( suppressed() );
+    now += std::chrono::seconds( 181 );
+    ASSERT_TRUE( next.reject( ticket ) );
+    ASSERT_FALSE( suppressed() );
+    next.begin();
+    ASSERT_FALSE( suppressed() );
+    const auto src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_EQ( 3, src.count( QStringLiteral("manualEditSerialAtDefer, baselineAllowed );") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("const auto allowed = m_pendingAfterPlayAllowed;") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("const auto allowed = std::move( m_suppressedResumeAllowed );") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("if( !allowed || !allowed() || !m_fileLoaded") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("wbRetreat = !automatedLookBudgetAvailable()") ) );
+}
+
+TEST(LookAssistLifecycle, ProfileAndStartupBindTheRequestedVisitBeforeWaiting)
+{
+    using namespace look_assist_lifecycle;
+    int other = 0;
+    const LookTarget a{ 2, &a, true, true };
+    ASSERT_FALSE( a.matches( {3, &a, true, true} ) );
+    ASSERT_FALSE( a.matches( {2, &other, true, true} ) );
+    const auto src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int setup = src.indexOf( QStringLiteral("profileAnchor( m_profileLookStartFrame,") );
+    const int open = src.indexOf( QStringLiteral("importNewMlv( options.inputPath );"), setup );
+    const int warm = src.indexOf( QStringLiteral("gradeAtStart ? startFrame : startFrame - 1"), open );
+    ASSERT_TRUE( setup > 0 && setup < open && open < warm );
+    ASSERT_TRUE( src.contains( QStringLiteral("ui->horizontalSliderPosition->value() != m_profileLookStartFrame") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("timeout.start( renderWait );") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("paintTimeout.start( warmup ? profileSlice( 3000 ) : 3000 );") ) );
+    const int startup = src.indexOf( QStringLiteral("if( !autoplayTarget.matches( automatedLookTarget() ) )") );
+    const int shortWindow = src.indexOf( QStringLiteral("checkPlayableWindow( \"autoplay\", autoplaySeconds )"), startup );
+    const int timeout = src.indexOf( QStringLiteral("!settleFits"), shortWindow );
+    ASSERT_TRUE( startup > 0 && startup < shortWindow && shortWindow < timeout );
+    const int smoke = src.indexOf( QStringLiteral("if( lookAssistEnabledForSmoke )") );
+    const int target = src.indexOf( QStringLiteral("presentedFramesTargetReachesFloor("), smoke );
+    const int general = src.indexOf( QStringLiteral("checkPlayableWindow( \"gui-smoke-measured\""), smoke );
+    ASSERT_TRUE( smoke > 0 && smoke < target && target < general );
 }
 
 TEST(LookAssistLifecycle, StartupProfileAndPlacementSharePreparationTime)
@@ -6456,7 +6570,7 @@ TEST(LookAssistScene, PreparationChecksLiveControlsFirstClipAndRepeatedWork)
     const int probe = src.indexOf( QStringLiteral("get_fast_subsampled_raw_thumbnail("), candidate );
     ASSERT_TRUE( candidate > 0 && candidate < check && check < probe );
     const int timerCheck = src.indexOf( QStringLiteral("if( !stillWaiting && !( stillCurrent && playing ) ) return;") );
-    const int deferred = src.indexOf( QStringLiteral("scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, manualEditSerialAtDefer );"), timerCheck );
+    const int deferred = src.indexOf( QStringLiteral("scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, manualEditSerialAtDefer, baselineAllowed );"), timerCheck );
     ASSERT_TRUE( timerCheck > 0 && timerCheck < deferred );
 }
 

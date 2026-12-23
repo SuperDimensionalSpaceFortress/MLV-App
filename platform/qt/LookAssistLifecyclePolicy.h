@@ -74,6 +74,15 @@ inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint
         && curve.keyframes.front().frameIndex < last && curve.keyframes.back().frameIndex > first;
 }
 
+// A successful sample can collapse to its anchor when lighting stays
+// constant. A single key from a saved receipt has no such provenance.
+template<class Curve>
+inline bool constantSampleForCut( const Curve &curve, qint64 frames, qint64 first, qint64 last, int anchor )
+{
+    return first >= 0 && first < last && last < frames && first <= anchor && anchor <= last
+        && curve.keyframes.size() == 1 && curve.keyframes.front().frameIndex == anchor;
+}
+
 // A return to the same session row can reuse the receipt address. The clip
 // generation and the effective Look Assist mode belong to the request too.
 struct LookTarget
@@ -83,10 +92,58 @@ struct LookTarget
     bool enabled = false;
     bool dynamic = false;
 
+    // A profile may intentionally change the look while applying a receipt,
+    // but a different open (even on the same row) cannot own the request.
+    bool sameVisit( const LookTarget &now ) const
+    {
+        return receipt && receipt == now.receipt && generation == now.generation;
+    }
+
     bool matches( const LookTarget &now ) const
     {
-        return receipt && receipt == now.receipt && generation == now.generation
-            && enabled == now.enabled && ( !enabled || dynamic == now.dynamic );
+        return sameVisit( now ) && enabled == now.enabled && ( !enabled || dynamic == now.dynamic );
+    }
+};
+
+// Session smoke may observe a running Play after Auto Next, but cannot
+// inherit one started manually, even on a second visit to the same row.
+struct SessionPlayOrigin
+{
+    quint64 starts = 0;
+    quint64 automatic = 0;
+    LookTarget target;
+
+    void started() { ++starts; }
+    void confirmNext( quint64 before, const LookTarget &visit, bool playing )
+    {
+        if( playing && starts == before + 1 )
+        {
+            target = visit;
+            automatic = starts;
+        }
+    }
+    bool ownsNext( const LookTarget &now ) const
+    {
+        return automatic && automatic == starts && target.matches( now );
+    }
+};
+
+// Transient evidence only. Never restore this from a saved or cached receipt.
+struct CompletedConstantLook
+{
+    LookTarget target;
+    quint64 generation = 0;
+    int first = -1, last = -1, anchor = -1;
+    QString keys;
+
+    template<class Curve>
+    bool matches( const LookTarget &current, quint64 sampler, const Curve &curve,
+                  qint64 frames, int cutIn, int cutOut ) const
+    {
+        return generation && generation == sampler && target.enabled && target.dynamic
+            && target.matches( current ) && first == cutIn && last == cutOut
+            && constantSampleForCut( curve, frames, first, last, anchor )
+            && !keys.isEmpty() && keys == curve.serialize();
     }
 };
 

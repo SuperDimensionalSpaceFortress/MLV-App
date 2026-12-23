@@ -3591,6 +3591,11 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                 mutated = self._mutated(anchor, "true /* mutated */", count=1)
                 self._assert_caught(mutated, "programmaticPlay must")
 
+    def test_refusal_cannot_be_cleared_before_admission(self) -> None:
+        anchor = "const bool alreadyPlaying = ui->actionPlay->isChecked();"
+        self._assert_caught(self._mutated(anchor, "lookReady = true; " + anchor),
+                            "programmaticPlay must preserve the readiness result")
+
     def test_missing_or_unconditional_post_look_window_check_is_caught(self) -> None:
         after = "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );"
         for replacement in ("", "verdict = checkPlayableWindow( site, requestedSeconds );",

@@ -878,6 +878,10 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
         # each line separately also matches a dead branch around either check.
         entry = ("{ QScopedValueRollback<QElapsedTimer> playBudget( m_automatedLookWaitTimer ); "
                  + ordered[0] + " bool lookReady = true; " + ordered[1] + " " + ordered[2])
+        # A second true assignment after the wait would discard its refusal.
+        if re.findall(r"\blookReady\s*=\s*([^;]+);", normalised) != [
+                "true", "waitForAutomatedLookAssist( site )", "false", "false"]:
+            problems.append("programmaticPlay must preserve the readiness result through admission")
         if not normalised.startswith(entry):
             problems.append("programmaticPlay must contain the live initial and post-wait window checks at entry")
         last = -1

@@ -4,8 +4,10 @@
 
 For automated playback with Look Assist on, let the player prepare the look
 on the paused clip. In Keyframed mode the initial grade can appear before
-the curve is ready. A multi-frame clip needs at least two applied keys.
-Resample a saved single key before starting a Keyframed run. A deliberate
+the curve is ready. Resample a saved or cached single key. Constant light
+can legitimately produce one key. Accept it only from a successful current
+sample for the same clip visit, receipt, cut, anchor and sampler generation.
+Record it separately from a changing curve in performance comparisons. A deliberate
 static safety fallback is reported separately and must not be counted as a
 Keyframed comparison.
 
