@@ -3848,7 +3848,7 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # patched down to 2 s so the case stays fast). The bound expires -> not live (UNKNOWN) -> no Submit-AgentJob, exit 9 LIVENESS_UNAVAILABLE, keeper stopped, sidecar removed.
         # RED on 13d65263 (no read-back: the open is submitted, exit 0).
         self._mirror_with_bad_sidecar(
-            module_patches=(("[string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)", "[string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 2)"),),
+            module_patches=(("[string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [DateTime]$EndUtc)", "[string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 2, [DateTime]$EndUtc)"),),
             agent_patches=(('$path = Join-Path $notAfterDir "$JobId.json"', '$path = Join-Path $notAfterDir "$JobId.json"; Start-Sleep -Seconds 120'),))
         started = time.monotonic()
         r = self.run_batch(self.specs[:2])
@@ -3887,7 +3887,7 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
         # (c) The runner's own deadline check (Invoke-VenueLeaseBatch.ps1 :349) passed, then the deadline crossed before the read-back: the agent's verdict is
         # state=passed with livenessState=live (ultra-magnus-agent.ps1 :818-825). Simulated by handing the read-back a notAfterUtc 5 s in the past, the sidecar live.
         # r1 typed this LIVENESS_UNAVAILABLE exit 9 with "(read-back live)"; r2 types it DEADLINE exit 3 (the runner's deadline code) and the open is still never submitted.
-        anchor = "    $ast = [System.Management.Automation.Language.Parser]::ParseFile($AgentScript, [ref]$null, [ref]$null)"
+        anchor = "    $ast = [System.Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$null, [ref]$null)"
         self._mirror_with_bad_sidecar(module_patches=((anchor, "    $NotAfterUtc = [DateTime]::UtcNow.AddSeconds(-5).ToString('o')\n" + anchor),))
         b = self._assert_readback_refused(self.run_batch(self.specs[:2]), "live", end_reason="DEADLINE", code=3, detail="the batch deadline passed first")
         rb = b["openLivenessReadback"]
@@ -3907,17 +3907,17 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
 
     # ---------------------------------------------------------------- r3: a read-back that THROWS before the open is submitted is not a sent open (Dot B1 on 46768a21)
     def test_r3_a_readback_that_throws_before_the_open_is_submitted_cancels_nothing_closes_nothing_and_charges_nothing(self) -> None:
-        # VenueChain.psm1 Test-VenueJobLivenessReadback: Test-Path on the agent script succeeds, then the hash (Get-FileHash) or the parse (ParseFile) throws because
-        # the file is locked or vanished. RED on 46768a21: the exception left $op null, the finally block read a null $op as "maybe sent", requested a cancel, submitted
+        # VenueChain.psm1 Test-VenueJobLivenessReadback: reading the agent script, or the parse of what was read, throws because the file is locked or vanished. RED on
+        # 46768a21: the exception left $op null, the finally block read a null $op as "maybe sent", requested a cancel, submitted
         # a close and wrote a full-LeaseCapSec open-unreconciled ledger row for an open that was never submitted, and the exception then escaped past the summary.
-        # (Parser::ParseFile itself does not throw on a missing file: it returns an error AST, which the helper already treats as "functions not defined".) Case 1: the
-        # path Get-FileHash reads is swapped for one that does not exist, so the .NET call really throws. Case 2: a simulated throw where the helper reads the script.
+        # Case 1: the script's one read (r9 of LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: hash and parse are of the same bytes) is pointed at a path that does not exist, as a file that
+        # vanished after the existence probe, so the .NET call really throws. Case 2: a simulated throw where the helper parses the script.
         # The batch ends typed, with its summary.
-        hash_old = "(Get-FileHash -LiteralPath $AgentScript -Algorithm SHA256)"
-        read_old = "    $ast = [System.Management.Automation.Language.Parser]::ParseFile($AgentScript, [ref]$null, [ref]$null)"
+        read_old = "Read-VenueFileBytesBounded -Path $AgentScript -TimeoutSec $TimeoutSec -MissingIsNull @ends"
+        parse_old = "    $ast = [System.Management.Automation.Language.Parser]::ParseInput($scriptText, [ref]$null, [ref]$null)"
         for label, old, new in (
-            ("the hash throws", hash_old, "(Get-FileHash -LiteralPath ($AgentScript + '.vanished') -Algorithm SHA256)"),
-            ("the read throws", read_old, "    throw 'vanished: simulated read failure, the agent script is locked'\n" + read_old),
+            ("the read throws", read_old, "Read-VenueFileBytesBounded -Path ($AgentScript + '.vanished') -TimeoutSec $TimeoutSec @ends"),
+            ("the parse throws", parse_old, "    throw 'vanished: simulated read failure, the agent script is locked'\n" + parse_old),
         ):
             with self.subTest(label):
                 self.setUp()   # a fresh share, claim dir and run dir per case
@@ -6910,8 +6910,9 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for A3: the r3 sweep modelled no worker setup. The runner's own by-name and reconcile loops run on a fake clock against a model of the
         # module's read (setup, then the end asked again, then the read, ended at the earliest of -TimeoutSec from its start and the end it was given): swept over the setup time,
         # the time left (or the window), the read latency and -ClaimPollSec. No read starts at or after its end, and none (nor the reconcile loop) lasts past it.
-        byname = self._r5_cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $jrPoll").replace("[DateTime]::UtcNow", "$script:now")
-        recon = self._r5_cut("$cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()", "Start-Sleep -Seconds $crPoll\n            }").replace("[Diagnostics.Stopwatch]::StartNew()", "$fakeClock")
+        # (r9, adversary-bcb881aa.json A4: the loops poll to their end, so a read that costs nothing never moves the fake clock there: the shortest latency is 1 ms)
+        byname = self._r5_cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $jrPoll }").replace("[DateTime]::UtcNow", "$script:now")
+        recon = self._r5_cut("$cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()", "Start-Sleep -Seconds $crPoll }\n            }").replace("[Diagnostics.Stopwatch]::StartNew()", "$fakeClock")
         got = self._r5_ps("timing-sweep-r5-a3.ps1", [
             "$ErrorActionPreference = 'Stop'",
             "function Step([double]$s) { $script:now = $script:now.AddSeconds($s); $script:sec += $s }",
@@ -6927,7 +6928,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             "  $over = $script:sec - $script:endAt; if ($over -gt 0.001) { $bad.Add(\"$($script:site) end=$($script:endAt) setup=$($script:setup) lat=$($script:lat): a read ended $over s past its end\") }",
             "  [pscustomobject]@{ state = $(if (-not $ok) { 'UNKNOWN' } elseif ($script:site -eq 'byname') { 'FOUND' } else { 'ABSENT' }); result = [pscustomobject]@{ ok = 1 } } }",
             "$t0 = [DateTime]::new(2026, 12, 22, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $found = 0; $script:started = 0; $AgentShare = 'x'; $b = @{ openJobId = 'x' }",
-            "foreach ($script:setup in 0.0, 0.1, 0.5, 1.5, 3.0) { foreach ($script:lat in 0.0, 0.2, 0.7, 1.0, 2.5, 29.0, 31.0, 40.0) {",
+            "foreach ($script:setup in 0.0, 0.1, 0.5, 1.5, 3.0) { foreach ($script:lat in 0.001, 0.2, 0.7, 1.0, 2.5, 29.0, 31.0, 40.0) {",
             "  $script:site = 'byname'; foreach ($ClaimPollSec in 1, 5) { foreach ($end in 0.2, 0.5, 1.0, 1.4, 1.6, 3.0, 10.0, 30.0, 45.0) {",
             "    $script:now = $t0; $script:sec = 0.0; $script:endAt = $end; $deadline = $t0.AddSeconds($end); $op = $null; $openResultTs = $null",
             "    while ($true) {\n" + byname + "\n    }",
@@ -7155,7 +7156,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             "  $there = $script:sec -ge $script:due; $script:sec += $script:lat; $inTime = $null -eq $Clock -or $script:sec - $Clock.start -le $EndSec; $script:sec += $script:tail",
             "  if (-not $inTime) { return $no }; [pscustomobject]@{ state = $(if ($there) { 'FOUND' } else { 'ABSENT' }); result = [pscustomobject]@{ ok = 1 }; error = $null } }",
             "$bad = [Collections.Generic.List[string]]::new(); $points = 0; $found = 0; $exact = $null; $AgentShare = 's'; $b = @{ openJobId = 'x' }; $token = 't'",
-            "foreach ($CancelReconcileSec in 1, 2, 5, 30) { foreach ($ClaimPollSec in 1, 5, 30) { foreach ($script:lat in 0.0, 0.3, 0.9) { foreach ($script:tail in 0.0, 1.5) { foreach ($dueAt in 0.0, 0.5, 1.0) {",
+            "foreach ($CancelReconcileSec in 1, 2, 5, 30) { foreach ($ClaimPollSec in 1, 5, 30) { foreach ($script:lat in 0.001, 0.3, 0.9) { foreach ($script:tail in 0.0, 1.5) { foreach ($dueAt in 0.0, 0.5, 1.0) {",
             "  $script:due = $dueAt * [Math]::Max(0, $CancelReconcileSec - 2)",
             "  $nOps = 1; for ($k = 0; $k -lt $nOps; $k++) { foreach ($script:pause in 0.4, 1.5, 6.0) {",
             "    $tag = \"window=$CancelReconcileSec poll=$ClaimPollSec lat=$($script:lat) tail=$($script:tail) due=$($script:due) pause=$($script:pause) after op $k\"",
@@ -7163,7 +7164,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             loop,
             "    if ($k -eq 0) { $nOps = $script:ops }",   # k = 0 pauses nowhere: it counts the clock operations of this point, and k then runs over all but the last
             "    $points++; $end = $script:sec - $script:firstAt",
-            "    if ($CancelReconcileSec -eq 1 -and $k -eq 1 -and $script:pause -eq 1.5 -and $ClaimPollSec -eq 1 -and $script:lat -eq 0 -and $script:tail -eq 0 -and $null -eq $exact) { $exact = [string]$cr.state }",
+            "    if ($CancelReconcileSec -eq 1 -and $k -eq 1 -and $script:pause -eq 1.5 -and $ClaimPollSec -eq 1 -and $script:lat -eq 0.001 -and $script:tail -eq 0 -and $null -eq $exact) { $exact = [string]$cr.state }",
             "    if ($cr.state -ceq 'FOUND') { $found++; if ($end -gt $CancelReconcileSec -and $script:ops -gt $k) { $bad.Add(\"${tag}: an answer was used $end s into the window\") } }",
             "    elseif ($k -eq 0 -and $script:tail -eq 0 -and $script:lat -le 0.3 -and $CancelReconcileSec -gt 2) { $bad.Add(\"${tag}: a result that landed in time was never read ($($script:reads) reads, given up $end s in)\") }",
             "  } } } } } } }",
@@ -7249,14 +7250,14 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             "  [pscustomobject]@{ state = $(if ($there -and $script:sec -lt $script:end) { 'FOUND' } else { 'ABSENT' }); result = 1; error = $null } }",
             "$t0 = [DateTime]::new(2026, 12, 23, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $AgentShare = 's'; $b = @{ openJobId = 'x' }",
             "$fake = [pscustomobject]@{}; $fake | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalSeconds = $script:sec } }",
-            "foreach ($site in 'open', 'cancel') { foreach ($w in 1, 2, 5, 60) { foreach ($ClaimPollSec in 1, 30) { foreach ($script:lat in 0.0, 0.002, 0.01) { foreach ($before in 0.05, 0.1, 0.15, 0.4) {",
+            "foreach ($site in 'open', 'cancel') { foreach ($w in 1, 2, 5, 60) { foreach ($ClaimPollSec in 1, 30) { foreach ($script:lat in 0.001, 0.002, 0.01) { foreach ($before in 0.05, 0.1, 0.15, 0.4) {",
             "  $script:sec = 0.0; $script:end = [double]$w; $script:due = $w - $before; $script:reads = 0; $points++; $tag = \"$site window=$w poll=$ClaimPollSec lat=$($script:lat) landed $before s before the end\"",
             "  if ($site -ceq 'open') { $deadline = $t0.AddSeconds($w); $op = $null",
             byname.replace("[DateTime]::UtcNow", "$t0.AddSeconds($script:sec)"),
             "    $taken = $null -ne $op } else { $CancelReconcileSec = $w",
             recon.replace("[Diagnostics.Stopwatch]::StartNew()", "$fake"),
             "    $taken = $cr.state -ceq 'FOUND' }",
-            "  if (-not $taken) { $bad.Add(\"${tag}: given up at $($script:sec) s\") }; if ($script:reads -gt 80) { $bad.Add(\"${tag}: $($script:reads) reads\") }",
+            "  if (-not $taken) { $bad.Add(\"${tag}: given up at $($script:sec) s\") }; if ($script:reads -gt $w / [Math]::Min($ClaimPollSec, 5) + 12 + 0.1 / $script:lat) { $bad.Add(\"${tag}: $($script:reads) reads\") }",
             "} } } } }",
             "[pscustomobject]@{ points = $points; nBad = $bad.Count; bad = @($bad | Select-Object -First 12) } | ConvertTo-Json -Compress"])
         self.assertEqual((got["points"], got["nBad"], got["bad"]), (192, 0, []), got)
@@ -7322,19 +7323,222 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
 
     def test_transition_log_best_effort_r7b_adv_a8_the_readback_s_own_setup_asks_the_end_before_each_file_step(self) -> None:
         # adversary-096b6195.json A8: with the end passed during the agent script's Test-Path (or its hash), the read-back still hashed and parsed it before it asked
+        # (r9, adversary-bcb881aa.json A5: the script is one bounded read now, so the file steps are that read and the sidecar's; the bounded read is stubbed to record them)
         got = self._r5_ps("r7b-a8.ps1", [
             "$ErrorActionPreference = 'Stop'", f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking; $vc = Get-Module VenueChain; $s = '{psq(self.share)}'; $o = [ordered]@{{}}",
             "& $vc { $script:steps = [Collections.Generic.List[string]]::new()",
-            "  function script:Test-Path { param([string]$LiteralPath, $PathType) $script:steps.Add('path'); if ($script:slow -ceq 'path') { [Threading.Thread]::Sleep(400) }; [IO.File]::Exists($LiteralPath) }",
-            "  function script:Get-FileHash { param([string]$LiteralPath, $Algorithm) $script:steps.Add('hash'); if ($script:slow -ceq 'hash') { [Threading.Thread]::Sleep(400) }; [pscustomobject]@{ Hash = 'AB' } }",
-            "  function script:Invoke-VenueBoundedRead { $script:steps.Add('read'); [pscustomobject]@{ answered = $false; value = @(); error = 'stub' } } }",
-            "foreach ($c in @('none', 20000), @('path', 200), @('hash', 200), @('late', -1000)) {",
+            "  function script:Get-FileHash { throw 'an unbounded read of the agent script' }",
+            "  function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec, $Clock, $EndSec, $EndUtc)",
+            "    if ($Argument -isnot [hashtable]) { $script:steps.Add('sidecar'); return [pscustomobject]@{ answered = $false; value = @(); error = 'stub' } }",
+            "    $script:steps.Add('script'); if ($script:slow -ceq 'script') { [Threading.Thread]::Sleep(400) }; [pscustomobject]@{ answered = $true; value = @(, [IO.File]::ReadAllBytes($Argument.path)); error = $null } } }",
+            "foreach ($c in @('none', 20000), @('script', 200), @('late', -1000)) {",
             "  & $vc { param($w) $script:slow = $w; $script:steps.Clear() } $c[0]",
             "  $a = Test-VenueJobLivenessReadback -AgentShare $s -JobId 'j1' -EndUtc ([DateTime]::UtcNow.AddMilliseconds($c[1]))",
             "  $o[$c[0]] = (& $vc { $script:steps -join ',' }) + '|' + $a.live + '|' + $a.why }",
             "[pscustomobject]$o | ConvertTo-Json -Compress"])
-        self.assertEqual({k: v.split("|")[:2] for k, v in got.items()}, {"none": ["path,hash,read", "False"], "path": ["path", "False"], "hash": ["path,hash", "False"], "late": ["", "False"]}, got)
-        self.assertIn("end had passed", got["path"], got)
+        self.assertEqual({k: v.split("|")[:2] for k, v in got.items()}, {"none": ["script,sidecar", "False"], "script": ["script", "False"], "late": ["", "False"]}, got)
+        self.assertIn("after the caller's absolute end", got["script"], got)
+        self.assertIn("nothing was started", got["late"], got)
+
+    # ---------------------------------------------------------------- r9: adversary-bcb881aa.json A1, A3, A4, A5
+    def test_transition_log_best_effort_r9_adv_a1_no_leg_is_sent_past_the_idle_bound_when_the_agent_s_receipt_line_is_missing(self) -> None:
+        # adversary-bcb881aa.json A1: the agent releases the lease first and appends its receipt line after, and swallows an append that fails. A line of the runner's own then stalls past the idle bound
+        # and fails: the lease is over and its receipt says nothing (an empty file, or none). That ABSENT launched the leg. The close variants: the START_HEAT_GATE line stalls instead, and the
+        # bound passed by one second. Control: past the allowance but inside the agent's bound (290 of 300 s) a silent receipt still launches.
+        empty = "$lg = Join-Path $AgentShare 'logs'; $null = New-Item -ItemType Directory -Force -Path $lg; [IO.File]::WriteAllText((Join-Path $lg \"lease-batch-$token.jsonl\"), ''); "
+        for name, line_like, act, ago in (("empty receipt", "LEG * RUN batch=*", empty, 100000), ("no receipt file, bound passed by 1 s", "LEG * RUN batch=*", "", 301),
+                                          ("start-heat line", "START_HEAT_GATE *", empty, 301), ("control inside the bound", "LEG * RUN batch=*", empty, 285)):
+            with self.subTest(name):
+                self.setUp()
+                once = (f"if ($Message -like '{line_like}' -and -not $script:tlbIdle) {{ $script:tlbIdle = $true; {act}"
+                        f"$script:idleAnchorTs = [Diagnostics.Stopwatch]::GetTimestamp() - {ago} * [Diagnostics.Stopwatch]::Frequency; "
+                        "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+                runner = self._patched_runner(self._TLB_APPEND, once + self._TLB_APPEND)
+                args, e = self.batch_cmd(self.specs[:1])
+                args[args.index("-File") + 1] = str(runner)
+                r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+                rows = self.batches()
+                res = batch_result(r.stdout)
+                if name.startswith("control"):
+                    self.assertEqual((r.returncode, len(rows), rows[0]["endReason"], res["ran"]), (0, 1, "ALL_LEGS_DONE", 1), r.stdout + r.stderr)
+                    continue
+                self.assertEqual((rows[0]["endReason"], rows[0]["legsAttempted"]), ("LEASE_REMAINING_SHORT", 0), f"a leg was sent on a lease the agent had released\n{r.stdout}{r.stderr}")
+                self.assertIn("no line for the lease", rows[0]["endDetail"])
+                self.assertEqual([k for k in self.kinds() if k.startswith("LEG:") and k.endswith(rows[0]["token"])], [], "no leg may run under that lease's token")
+                self.assertEqual((r.returncode, len(rows), rows[-1]["endReason"], res["ran"], res["notRun"], res["logWriteFailures"]), (0, 2, "ALL_LEGS_DONE", 1, 0, 1), r.stdout + r.stderr)
+                self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    _R9_LAUNCH = ("                $le = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $token -LeaseId ([string]$b.leaseId)", "                $tLeg = [DateTime]::UtcNow; $tLegTs")
+
+    def _r9_line(self, start: str) -> str:
+        """The runner's one line that begins (after its indent) with `start`."""
+        rows = [ln.strip() for ln in RUNNER.read_text(encoding="utf-8").splitlines() if ln.strip().startswith(start)]
+        self.assertEqual(len(rows), 1, "the runner line moved: update this fixture: " + start)
+        return rows[0]
+
+    def _r9_launch_stubs(self) -> list[str]:
+        return ["$ErrorActionPreference = 'Stop'", "function Get-VenueClaimKeeperLoss { $null }", "function L([string]$m) { }", "function LogBest([string]$m) { }", "function Set-Stop { }",
+                "function Set-BatchLeaseIdleEnded { param($B) $B.endReason = 'LEASE_IDLE_ENDED' }",
+                "$claimKeeper = $null; $claim = [pscustomobject]@{ expiresUtc = $null }; $LeaseMarginSec = 0; $legBudget = 60; $AgentShare = 's'; $token = '0123456789ab'; $batchNo = 1; $leg = [pscustomobject]@{ name = 'x' }"]
+
+    def test_transition_log_best_effort_r9_adv_a1_timing_sweep_a_leg_launches_only_inside_the_agent_s_idle_bound(self) -> None:
+        # A1, both sides of every instant it turns on: the runner's OWN launch checks and Get-IdleAllowanceSec run on a fake counter, over the time since the lease's last job, -ProbeIdleMarginSec
+        # (299 is the widest) and what the receipt read says. Nothing launches once the agent's 300 s are spent. A silent readable receipt launches up to the last whole second of them,
+        # an unreadable one up to the last whole second of the allowance.
+        idle = self._r5_cut("function Get-IdleAllowanceSec {", "\n}").replace("[Diagnostics.Stopwatch]::GetTimestamp()", "$script:ts").replace("[double][Diagnostics.Stopwatch]::Frequency", "1.0")
+        got = self._r5_ps("timing-sweep-r9-a1.ps1", self._r9_launch_stubs() + [
+            idle, "function Read-VenueLeaseBatchReceipt { [pscustomobject]@{ state = $script:says; record = $null; error = 'x' } }",
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; $ran = 0; $deadline = [DateTime]::UtcNow.AddDays(1); $leaseEnd = $deadline; $idleAnchorTs = 0.0",
+            "foreach ($ProbeIdleMarginSec in 1, 30, 60, 299) { $probeIdleCap = 300 - $ProbeIdleMarginSec; foreach ($script:says in 'ABSENT', 'UNKNOWN') {",
+            "  foreach ($e in @(0.0, 100.0, 298.9, 299.0, 299.1, 299.9, 300.0, 300.1, 301.0, 360.0, 5000.0) + @(foreach ($d in -1.1, -1.0, -0.5, 0.0, 0.5, 1.0) { [Math]::Max(0.0, $probeIdleCap + $d) })) {",
+            "    $script:ts = $e; $b = @{ leaseId = 'l'; legsAttempted = 1; endReason = $null; endDetail = $null }; $launchShort = $false; $launched = $false",
+            "    foreach ($once in 1) {\n" + self._r7_block(*self._R9_LAUNCH) + "\n      $launched = $true }",
+            "    $points++; if ($launched) { $ran++ }; $limit = $(if ($script:says -ceq 'ABSENT') { 300 } else { $probeIdleCap })",
+            "    if ($launched -and $e -ge 300) { $bad.Add(\"margin=$ProbeIdleMarginSec receipt=$($script:says) ${e} s idle: a leg launched on a lease the agent has released\") }",
+            "    if (-not $launched -and $e -le $limit - 1) { $bad.Add(\"margin=$ProbeIdleMarginSec receipt=$($script:says) ${e} s idle: no leg, with idle time left\") }",
+            "    if ($launched -ne ($b.legsAttempted -eq 1)) { $bad.Add(\"margin=$ProbeIdleMarginSec ${e}: the attempt count is $($b.legsAttempted)\") }",
+            "} } }",
+            "[pscustomobject]@{ points = $points; ran = $ran; nBad = $bad.Count; bad = @($bad | Select-Object -First 12) } | ConvertTo-Json -Compress"])
+        self.assertEqual(got["points"], 4 * 2 * 17, got)
+        self.assertGreater(min(got["ran"], got["points"] - got["ran"]), 30, "the sweep must reach both sides (the case under test)")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r9_adv_a3_timing_sweep_no_receipt_read_before_more_work_outlives_the_deadline(self) -> None:
+        # adversary-bcb881aa.json A3: the receipt read before the launch had only its own 30 s bound, so on a share that does not answer it held the claim up to 30 s past -DeadlineUtc. The runner's OWN
+        # statements of the three reads made before more work is started (after a probe, before a launch, where the room ran short) run on a fake clock against a model of the bounded read,
+        # over the time left (both sides of 0 and of the 30 s) and the share's latency. No read starts at or past the deadline, and none lasts past it.
+        fn = self._r5_cut("function Get-LeaseIdleEnd(", "\n}")
+        launch = self._r7_block(*self._R9_LAUNCH).replace("[DateTime]::UtcNow", "$script:now")
+        got = self._r5_ps("timing-sweep-r9-a3.ps1", self._r9_launch_stubs() + [
+            fn, "function Get-IdleAllowanceSec { 200 }", "$ProbeIdleMarginSec = 60",
+            "function Read-VenueLeaseBatchReceipt { param([string]$AgentShare, [string]$Token, [string]$LeaseId, [int]$TimeoutSec = 30, $EndUtc)",
+            "  $give = [double]$TimeoutSec; if ($null -ne $EndUtc) { $give = [Math]::Min($give, ($EndUtc - $script:now).TotalSeconds) }",
+            "  if ($give -le 0) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; error = 'nothing was started' } }",
+            "  $script:reads++; if ($script:now -ge $deadline) { $bad.Add(\"${tag}: a read started past the deadline\") }",
+            "  $script:now = $script:now.AddSeconds([Math]::Min($script:lat, $give)); $over = ($script:now - $deadline).TotalSeconds; if ($over -gt 0.001 -and $script:left -gt 0) { $bad.Add(\"${tag}: the read held the claim $over s past the deadline\") }",
+            "  [pscustomobject]@{ state = $(if ($script:lat -lt $give) { 'ABSENT' } else { 'UNKNOWN' }); record = $null; error = 'x' } }",
+            "$t0 = [DateTime]::new(2026, 12, 23, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $script:reads = 0; $launchedAt = 0",
+            "foreach ($site in 'probe', 'launch', 'room') { foreach ($script:left in -5.0, -0.1, 0.0, 0.1, 0.5, 5.0, 29.0, 29.9, 30.0, 30.1, 31.0, 600.0) { foreach ($script:lat in 0.01, 0.3, 4.9, 10.0, 29.95, 40.0) {",
+            "  $script:now = $t0; $deadline = $t0.AddSeconds($script:left); $leaseEnd = $t0.AddDays(1); $tag = \"$site left=$($script:left) lat=$($script:lat)\"; $points++",
+            "  $b = @{ leaseId = 'l'; legsAttempted = 1; endReason = $null; endDetail = $null }; $launched = $false",
+            "  if ($site -ceq 'probe') { " + self._r9_line("$ie = Get-LeaseIdleEnd $token") + " } elseif ($site -ceq 'room') { " + self._r9_line("$ieS = Get-LeaseIdleEnd $token") + " }",
+            "  else { foreach ($once in 1) {\n" + launch + "\n      $launched = $true }",
+            "    if ($launched) { $launchedAt++; if ($script:now -ge $deadline) { $bad.Add(\"${tag}: a leg launched past the deadline\") } } elseif ($script:lat -lt $script:left -and $script:lat -lt 30) { $bad.Add(\"${tag}: no leg, with time left ($($b.endReason))\") } }",
+            "} } }",
+            "[pscustomobject]@{ points = $points; reads = $script:reads; launched = $launchedAt; nBad = $bad.Count; bad = @($bad | Select-Object -First 12) } | ConvertTo-Json -Compress"])
+        self.assertEqual(got["points"], 3 * 12 * 6, got)
+        self.assertGreater(min(got["reads"], got["launched"]), 20, "the sweep must reach reads that start and legs that launch")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r9_adv_a3_the_receipt_read_before_a_launch_is_never_started_past_the_deadline(self) -> None:
+        # A3, end to end with the module's own read: the RUN line stalls to 0.2 s before (and, the close variant, 0.1 s after) -DeadlineUtc and fails, and the read's worker takes 1.5 s to set up
+        slow = "& (Get-Module VenueChain) { $script:VenueTestPreBeginDelayMs = 1500 }"
+        for until in ("$deadline.AddMilliseconds(-200)", "$deadline.AddMilliseconds(100)"):
+            with self.subTest(until):
+                self.setUp()
+                said = self.tmp / "r9-a3-receipts.txt"
+                said.unlink(missing_ok=True)
+                site = "$MyInvocation.Line -match '\\$le = '"
+                wrap = ("function Read-VenueLeaseBatchReceipt { param([string]$AgentShare, [string]$Token, [string]$LeaseId = '', [int]$TimeoutSec = 30, $EndUtc) $pass = @{} + $PSBoundParameters; "
+                        f"$ans = VenueChain\\Read-VenueLeaseBatchReceipt @pass; if ({site}) {{ [IO.File]::AppendAllText('{psq(said)}', \"$($ans.state)|$($ans.error)`n\") }}; $ans }}\n")
+                r, _dl, _reads, _rbs = self._tlb_r3_run("LEG * RUN batch=*", until, then=slow, more=((self._TLB_FN_L, wrap + self._TLB_FN_L),))
+                rows = said.read_text(encoding="utf-8").splitlines() if said.exists() else []
+                self.assertEqual(len(rows), 1, r.stdout + r.stderr)
+                self.assertTrue(rows[0].startswith("UNKNOWN|") and "nothing was started" in rows[0], f"the receipt was read past -DeadlineUtc: {rows}")
+                self.assertEqual((r.returncode, batch_result(r.stdout)["stopReason"]), (3, "DEADLINE"), r.stdout + r.stderr)
+                self.assertEqual([k for k in self.kinds() if k.startswith("LEG:")], [], "a leg was launched past the deadline")
+                self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r9_adv_a3_the_module_s_receipt_read_keeps_the_end_it_is_given(self) -> None:
+        # A3 in the module: -EndUtc is honoured before the worker starts, inside a worker that is held, and while a share does not answer; any Kind; absent, the read is as it was (a locked file UNKNOWN)
+        logs = self.share / "logs"
+        logs.mkdir(exist_ok=True)
+        (logs / "lease-batch-0123456789ab.jsonl").write_text('{"token":"0123456789ab","leaseId":"L1","endReason":"idle"}\n', encoding="utf-8")
+        (logs / "lease-batch-ffffffffffff.jsonl").write_text("", encoding="utf-8")
+        got = self._r5_ps("r9-a3-module.ps1", [
+            "$ErrorActionPreference = 'Stop'", f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking; $vc = Get-Module VenueChain; $s = '{psq(self.share)}'; $o = [ordered]@{{}}",
+            "$rd = { param($end, $tok = '0123456789ab') $m = @{}; if ($null -ne $end) { $m.EndUtc = $end }; $x = Read-VenueLeaseBatchReceipt -AgentShare $s -Token $tok -LeaseId 'L1' @m; \"$($x.state)|$($x.error)\" }",
+            "$o.none = & $rd $null; $o.utc = & $rd ([DateTime]::UtcNow.AddSeconds(25)); $o.local = & $rd ([DateTime]::Now.AddSeconds(25)); $o.past = & $rd ([DateTime]::UtcNow.AddSeconds(-1)); $o.localPast = & $rd ([DateTime]::Now.AddSeconds(-1))",
+            "$o.empty = & $rd ([DateTime]::UtcNow.AddSeconds(25)) 'ffffffffffff'; $o.missing = & $rd ([DateTime]::UtcNow.AddSeconds(25)) 'eeeeeeeeeeee'",
+            "$h = [IO.File]::Open((Join-Path $s 'logs\\lease-batch-0123456789ab.jsonl'), 'Open', 'ReadWrite', 'None'); $o.locked = & $rd ([DateTime]::UtcNow.AddSeconds(25)); $h.Dispose()",
+            "$text = & $vc { $script:VenueJobResultWorkerText }; & $vc { $script:VenueJobResultWorkerText = 'param($a) [Threading.Thread]::Sleep(400); ' + ($script:VenueJobResultWorkerText -replace '^param\\(\\$a\\)', '') }",
+            "$t = [Diagnostics.Stopwatch]::StartNew(); $o.held = & $rd ([DateTime]::UtcNow.AddMilliseconds(100)); & $vc { $script:VenueJobResultWorkerText = 'param($a) [Threading.Thread]::Sleep(6000); \"<ABSENT>\"' }",
+            "$t.Restart(); $o.dead = & $rd ([DateTime]::UtcNow.AddMilliseconds(300)); $o.deadMs = $t.ElapsedMilliseconds",
+            "[Console]::Out.WriteLine(([pscustomobject]$o | ConvertTo-Json -Compress)); Complete-VenueProcess -ExitCode 0"])
+        states = {k: str(v).split("|")[0] for k, v in got.items() if k != "deadMs"}
+        self.assertEqual(states, {"none": "FOUND", "utc": "FOUND", "local": "FOUND", "past": "UNKNOWN", "localPast": "UNKNOWN", "empty": "ABSENT", "missing": "ABSENT", "locked": "UNKNOWN", "held": "UNKNOWN", "dead": "UNKNOWN"}, got)
+        self.assertIn("nothing was started", got["past"])
+        self.assertLess(got["deadMs"], 3000, f"the read outlived its end: {got}")
+
+    def test_transition_log_best_effort_r9_adv_a4_timing_sweep_a_receipt_in_the_last_fifty_ms_is_taken_and_one_after_the_end_is_not(self) -> None:
+        # adversary-bcb881aa.json A4: both waits still ended early once their poll fell under 0.02 s, so a receipt that landed up to 40 ms before the end was never read. The runner's OWN loops run on a
+        # fake clock whose sleeps overrun to the next 15.625 ms timer tick, over the landing instant from 50 ms before the end to 50 ms after it, the read's latency, the window and
+        # -ClaimPollSec. Taken whenever one whole read fits between the landing and the end (a read in flight at the landing may have to finish first: two latencies); never when it landed at
+        # or after the end; no read starts at or after the end; and the reads stay bounded.
+        byname = self._r7_block("            while ($true) {\n                # r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "\n        }\n        $adm = $(if ($null -ne $op.result)")
+        recon = self._r7_block("            $cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()", "            $ca = $(if ($cr.state -ceq 'FOUND')")
+        got = self._r5_ps("timing-sweep-r9-a4.ps1", [
+            "$ErrorActionPreference = 'Stop'",
+            "function Start-Sleep { param([double]$Seconds) if ($Seconds -le 0) { throw 'a sleep of no length' }; $to = $script:sec + $Seconds; if ($script:tick -gt 0) { $to = [Math]::Ceiling($to / $script:tick) * $script:tick }; $script:sec = $to }",
+            "function Get-VenueJobResult { param([string]$AgentShare, [string]$JobId, [int]$TimeoutSec = 30, $EndUtc, $Clock, $EndSec)",
+            "  $script:reads++; if ($script:reads -gt 5000) { throw 'the loop spins' }",
+            "  if ($script:sec -ge $script:end) { if ($null -eq $EndUtc -and $null -eq $Clock) { $bad.Add(\"${tag}: a read started past the end\") }; return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'nothing was started' } }",
+            "  $there = $script:sec -ge $script:due; $script:sec += $script:lat",
+            "  [pscustomobject]@{ state = $(if ($script:sec -ge $script:end) { 'UNKNOWN' } elseif ($there) { 'FOUND' } else { 'ABSENT' }); result = 1; error = $null } }",
+            "$t0 = [DateTime]::new(2026, 12, 23, 12, 0, 0, [DateTimeKind]::Utc); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $took = 0; $AgentShare = 's'; $b = @{ openJobId = 'x' }",
+            "$fake = [pscustomobject]@{}; $fake | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalSeconds = $script:sec } }",
+            "foreach ($site in 'open', 'cancel') { foreach ($w in 1, 2, 7) { foreach ($ClaimPollSec in 1, 30) { foreach ($script:tick in 0.0, 0.015625) { foreach ($script:lat in 0.001, 0.002, 0.005, 0.01, 0.02) { for ($ms = 50; $ms -ge -50; $ms -= 5) {",
+            "  $before = $ms / 1000.0; $script:sec = 0.0; $script:end = [double]$w; $script:due = $w - $before; $script:reads = 0; $points++; $tag = \"$site window=$w poll=$ClaimPollSec tick=$($script:tick) lat=$($script:lat) landed $ms ms before the end\"",
+            "  if ($site -ceq 'open') { $deadline = $t0.AddSeconds($w); $op = $null",
+            byname.replace("[DateTime]::UtcNow", "$t0.AddSeconds($script:sec)"),
+            "    $taken = $null -ne $op } else { $CancelReconcileSec = $w",
+            recon.replace("[Diagnostics.Stopwatch]::StartNew()", "$fake"),
+            "    $taken = $cr.state -ceq 'FOUND' }",
+            "  if ($taken) { $took++; if ($before -le 0) { $bad.Add(\"${tag}: taken after the end\") } } elseif ($before -gt 2 * $script:lat + 0.0005) { $bad.Add(\"${tag}: given up at $($script:sec) s\") }",
+            "  if ($script:reads -gt $w / [Math]::Min($ClaimPollSec, 5) + 12 + 0.1 / $script:lat) { $bad.Add(\"${tag}: $($script:reads) reads\") }",
+            "} } } } } }",
+            "[pscustomobject]@{ points = $points; took = $took; nBad = $bad.Count; bad = @($bad | Select-Object -First 12) } | ConvertTo-Json -Compress"])
+        self.assertEqual(got["points"], 2 * 3 * 2 * 2 * 5 * 21, got)
+        self.assertGreater(got["took"], 600, "the sweep must reach receipts the loop takes")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r9_adv_a5_timing_sweep_the_readback_s_agent_script_read_ends_at_the_caller_s_end(self) -> None:
+        # adversary-bcb881aa.json A5: the read-back asked its -EndUtc between the agent script's probe, hash and parse, but each ran on the caller's own thread, so a script on a path that stops answering
+        # held it for as long as that took. The script's read is slow (the module's own seam in its worker; a slow Get-FileHash for a module that hashes on its own thread), over the
+        # delay and the time left. The call is back about when the end is (or, with no end, when its own -TimeoutSec is: the hash had no bound before this card either), and never live.
+        got = self._r5_ps("timing-sweep-r9-a5.ps1", [
+            "$ErrorActionPreference = 'Stop'", f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking; $vc = Get-Module VenueChain; $s = '{psq(self.share)}'",
+            "& $vc { function script:Get-FileHash { param([string]$LiteralPath, $Algorithm) [Threading.Thread]::Sleep($script:VenueTestFileReadDelayMs); Microsoft.PowerShell.Utility\\Get-FileHash @PSBoundParameters } }",
+            "$null = Test-VenueJobLivenessReadback -AgentShare $s -JobId 'j1'; $bad = [Collections.Generic.List[string]]::new(); $points = 0",
+            "foreach ($delay in 4000, 8000) { & $vc { param($d) $script:VenueTestFileReadDelayMs = $d } $delay; foreach ($left in -100, 50, 200, 700, 1500, 0) {",
+            "  $m = @{}; $want = $left; if ($left -eq 0) { $m.TimeoutSec = 1; $want = 1000 } else { $m.EndUtc = [DateTime]::UtcNow.AddMilliseconds($left) }",
+            "  $t = [Diagnostics.Stopwatch]::StartNew(); $a = Test-VenueJobLivenessReadback -AgentShare $s -JobId 'j1' @m; $ms = $t.ElapsedMilliseconds; $points++",
+            "  if ($ms -gt [Math]::Max(0, $want) + 1500) { $bad.Add(\"delay=$delay left=${left}: back after $ms ms\") }; if ($a.live -or $a.livenessState -cne 'UNKNOWN') { $bad.Add(\"delay=$delay left=${left}: $($a.livenessState)\") }",
+            "} }",
+            "& $vc { $script:VenueTestFileReadDelayMs = 0 }; $z = Test-VenueJobLivenessReadback -AgentShare $s -JobId 'j1' -EndUtc ([DateTime]::UtcNow.AddSeconds(25))",
+            "[Console]::Out.WriteLine(([pscustomobject]@{ points = $points; after = $z.livenessState; nBad = $bad.Count; bad = @($bad | Select-Object -First 12) } | ConvertTo-Json -Compress)); Complete-VenueProcess -ExitCode 0"])
+        self.assertEqual((got["points"], got["after"], got["nBad"], got["bad"]), (12, "absent", 0, []), got)
+
+    def test_transition_log_best_effort_r9_adv_a5_timing_sweep_a_held_sidecar_is_not_opened_again_past_the_end(self) -> None:
+        # A5's other half: the agent's own reader (lifted, never rewritten) retries a held sidecar every 200 ms, up to 4 opens, and only the first was behind the caller's end. The module's own worker
+        # text runs with the agent's real functions on a sidecar another handle holds exclusively, over the time left: no open past the end (50 ms allowed for the step from the check to
+        # the open on a busy host). With no end it opens 4 times, as the agent does.
+        (self.share / "notafter" / "j1.json").write_text("{}", encoding="utf-8")
+        got = self._r5_ps("timing-sweep-r9-a5-retry.ps1", [
+            "$ErrorActionPreference = 'Stop'", f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking; $text = & (Get-Module VenueChain) {{ $script:LivenessReadbackText }}",
+            f"$dir = '{psq(self.share / 'notafter')}'; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(AGENT)}', [ref]$null, [ref]$null)",
+            "$fns = @(foreach ($n in 'Get-JobNotAfterVerdict', 'Read-JobNotAfterSidecar') { $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true).Extent.Text })",
+            "$mark = '$reads = $try'; if ($fns[1].Split($mark).Count -ne 2) { throw 'the agent reader moved: update this fixture' }",
+            "$fns[1] = $fns[1].Replace($mark, $mark + '; $global:opens.Add([DateTime]::UtcNow.Ticks)'); $hold = [IO.File]::Open((Join-Path $dir 'j1.json'), 'Open', 'ReadWrite', 'None')",
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; $retried = 0; $run = { param($ticks) $global:opens = [Collections.Generic.List[long]]::new()",
+            "  try { $null = & ([scriptblock]::Create($text)) ([pscustomobject]@{ functions = $fns; dir = $dir; jobId = 'j1'; notAfterUtc = ''; endUtcTicks = $ticks }) } catch { } }",
+            "& $run 0L; $all = $global:opens.Count; & $run ([DateTime]::UtcNow.AddSeconds(30).Ticks); $far = $global:opens.Count",
+            "for ($ms = 20; $ms -le 700; $ms += 40) { $end = [DateTime]::UtcNow.AddMilliseconds($ms).Ticks; & $run $end; $points++; if ($global:opens.Count -gt 1) { $retried++ }",
+            "  foreach ($o in $global:opens) { $late = ($o - $end) / 1e4; if ($late -gt 50) { $bad.Add(\"left=$ms ms: the held sidecar was opened again $late ms past the end\") } } }",
+            "$hold.Dispose(); [pscustomobject]@{ points = $points; all = $all; far = $far; retried = $retried; nBad = $bad.Count; bad = @($bad | Select-Object -First 12) } | ConvertTo-Json -Compress"])
+        self.assertEqual((got["points"], got["all"], got["far"]), (18, 4, 4), got)
+        self.assertGreater(got["retried"], 5, "the sweep must reach retries inside the end (the case under test)")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
 
     def test_transition_log_best_effort_r7_adv_a4_a_worker_that_starts_or_stalls_past_its_end_reads_nothing(self) -> None:
         # adversary-24c1bc72.json A4: the caller's end was asked before the worker was started and never inside it, so a worker scheduled late (or held in its first share step) still read the share
