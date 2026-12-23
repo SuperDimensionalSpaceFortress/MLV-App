@@ -108,28 +108,39 @@ static inline int mlv_stage_timing_enabled(void)
  * lock, so that lock must be the same one for every writer. On Windows an append is a seek to the end and then a write,
  * under a lock each handle has for itself: with two handles on the log, one handle's record can land over the other's.
  * So the stream is one variable that the linker merges across every translation unit that includes this header (a
- * function-local static of a static inline function is one PER unit), and it is set once. NULL until the first record. */
+ * function-local static of a static inline function is one PER unit), and it is set once: NULL until a stream is open. */
 #if defined(_WIN32)
 __declspec(selectany) FILE * g_mlv_stage_timing_stream = NULL;
 #else
 __attribute__((weak)) FILE * g_mlv_stage_timing_stream = NULL;
 #endif
 
-/* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named or it does not open. Threads that find no stream
- * open each open one; the first to publish its own wins, and the others close theirs unused and take the winner's. */
-static inline FILE * mlv_stage_timing_stream(void)
+static inline FILE * mlv_stage_timing_published_stream(void)
 {
 #if defined(_MSC_VER)
-    FILE * stream = (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)&g_mlv_stage_timing_stream, NULL, NULL);
+    return (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)&g_mlv_stage_timing_stream, NULL, NULL);
 #else
-    FILE * stream = __atomic_load_n(&g_mlv_stage_timing_stream, __ATOMIC_ACQUIRE);
+    return __atomic_load_n(&g_mlv_stage_timing_stream, __ATOMIC_ACQUIRE);
 #endif
+}
+
+/* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named. Threads that find no stream open each open one; the
+ * first to publish its own wins, and the others close theirs unused and take the winner's. A named log that does not open
+ * publishes nothing: this record goes to stderr and the next one tries the log again, so one failed open in one place does
+ * not take the log away from the whole process. */
+static inline FILE * mlv_stage_timing_stream(void)
+{
+    FILE * stream = mlv_stage_timing_published_stream();
     if (stream) return stream;
 
     MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
     const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
-    FILE * opened = (path && path[0] != '\0') ? fopen(path, "a") : NULL;
-    if (!opened) opened = stderr;
+    FILE * opened = (path && path[0] != '\0') ? fopen(path, "a") : stderr;
+    if (!opened)
+    {
+        stream = mlv_stage_timing_published_stream();   /* another thread may have opened it meanwhile */
+        return stream ? stream : stderr;
+    }
 
     /* stream is NULL here; a lost exchange leaves the published stream in it */
 #if defined(_MSC_VER)
