@@ -125,6 +125,12 @@ processingObject_t * mlvSetThreadLocalProcessingOverride(processingObject_t * pr
  * render) could land between them: the reader (DualVenueRunner.psm1) reads a llrawproc_dual_iso record by the llrawproc
  * record right before it, and rejected the log. The lines, their order and their text are unchanged. */
 static MLV_STAGE_THREAD_LOCAL int g_mlv_render_decode_depth = 0;
+static MLV_STAGE_THREAD_LOCAL int g_mlv_render_failed = 0;
+
+int mlvLastRenderDecodeFailed(void)
+{
+    return g_mlv_render_failed;
+}
 /* Test seam (video_mlv.h): runs on the writing thread after each write a group makes to the stream. NULL in the product. */
 static void (*g_mlv_llrawproc_stage_group_write_hook)(void *) = NULL;
 static void * g_mlv_llrawproc_stage_group_write_hook_context = NULL;
@@ -8111,6 +8117,7 @@ void getMlvRawFrameDebayered(mlvObject_t * video, uint64_t frameIndex, uint16_t 
     int decoded_fresh = 0;
     if (!getMlvRawFrameDebayeredChecked(video, frameIndex, outputFrame, &decoded_fresh))
     {
+        if (g_mlv_render_decode_depth) g_mlv_render_failed = 1;
         g_mlv_last_debayered_frame_ms = 0.0;
         return;
     }
@@ -9228,6 +9235,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                                                          rgb_frame_size);
     if (!unprocessed_frame)
     {
+        if (g_mlv_render_decode_depth) g_mlv_render_failed = 1;
         memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
         video->current_processed_frame_active = 0;
         g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -9288,6 +9296,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
         }
         if (!mlv_render_scaled_rgb16(video, frameIndex, unprocessed_frame, normalizedScale, threads))
         {
+            if (g_mlv_render_decode_depth) g_mlv_render_failed = 1;
             memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
             video->current_processed_frame_active = 0;
             g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
@@ -9407,6 +9416,13 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
         {
             const double debayer_start = mlv_stage_timing_now();
             getMlvRawFrameDebayered(video, frameIndex, unprocessed_frame);
+            if (g_mlv_render_decode_depth && g_mlv_render_failed)
+            {
+                /* Do not tone-map or cache a failed decode's zero fill. */
+                memset(outputFrame, 0, (size_t)rgb_frame_size * sizeof(uint16_t));
+                video->current_processed_frame_active = 0;
+                return;
+            }
             g_mlv_last_debayered_frame_ms = (mlv_stage_timing_now() - debayer_start) * 1000.0;
             mlv_stage_timing_note_elapsed("debayered_frame", frameIndex, g_mlv_last_debayered_frame_ms);
         }
@@ -9511,6 +9527,7 @@ void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t *
 {
     /* r5 (adversary 22d1a0a7 A1): the render entry (BatchRunner.cpp export loop, CdngSequenceExport.cpp, the GUI
      * exports). Every llrawproc run this thread makes inside the call carries the render-decode mark. */
+    if (!g_mlv_render_decode_depth) g_mlv_render_failed = 0;
     ++g_mlv_render_decode_depth;
     getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, 1, 1, 0);
     --g_mlv_render_decode_depth;
@@ -13355,7 +13372,8 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     }
 
     /* In preview mode we don't need to waste time on audio loading from MAPP */
-    if(open_mode != MLV_OPEN_PREVIEW)
+    if(open_mode != MLV_OPEN_PREVIEW && open_mode != MLV_OPEN_SCAN
+       && !mlv_env_value_is_truthy(getenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT")))
     {
         if(!load_mapp(video)) goto short_cut;
     }

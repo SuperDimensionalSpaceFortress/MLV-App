@@ -168,7 +168,7 @@ int mlvDngBaselineExposureToBias(const int32_t baseline[2],
 
 /* return error codes of and open modes of openMlvClip() */
 enum mlv_err { MLV_ERR_NONE, MLV_ERR_OPEN, MLV_ERR_IO, MLV_ERR_CORRUPTED, MLV_ERR_INVALID };
-enum open_mode { MLV_OPEN_FULL, MLV_OPEN_MAPP, MLV_OPEN_PREVIEW };
+enum open_mode { MLV_OPEN_FULL, MLV_OPEN_MAPP, MLV_OPEN_PREVIEW, MLV_OPEN_SCAN };
 
 /* Functions for saving cut or averaged MLV */
 int saveMlvHeaders(mlvObject_t * video, FILE * output_mlv, int export_audio, int export_mode, uint32_t frame_start, uint32_t frame_end, const char * version, char * error_message);
@@ -218,6 +218,8 @@ int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t * video, const process
  * only use more than one thread in threads argument for speedier preview, not for export
  * as it may have minor artifacts (though I haven't found them yet) */
 void getMlvProcessedFrame8(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
+/* Read on the calling thread immediately after getMlvProcessedFrame16. */
+int mlvLastRenderDecodeFailed(void);
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12, TEST SEAM ONLY (tests/pipeline/test_dual_iso_applied_stage_log.cpp):
  * the hook runs on the writing thread after each write a llrawproc stage group makes to the stage-timing stream

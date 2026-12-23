@@ -1365,6 +1365,7 @@ bool lookAssistDaytimeMixedLight( const LookAssistStats &raw, const LookAssistSt
     const auto &shown = picture.stats;
     return hasRecoverableFloorSignal( raw, meter ) && raw.processedGreenArtifactRatio < 0.04
         && shown.visibleSamples >= 32 && shown.median >= 8.0 && shown.p95 >= 40.0
+        && shown.p95 > shown.p05
         && shown.greenArtifactRatio < 0.04 && shown.magentaArtifactRatio < 0.03
         && lookAssistWarmLocusFraction( picture ) < kTungstenMinWarmLocusFraction;
 }

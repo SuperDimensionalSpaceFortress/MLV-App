@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 import io
-from verify_look_assist_parity import verify
+from tools.testing.verify_look_assist_parity import verify
 
 
 class LookAssistParityTest(unittest.TestCase):
@@ -22,14 +22,17 @@ class LookAssistParityTest(unittest.TestCase):
                             "<tint>16</tint><contrast>14</contrast><pivot>46</pivot>"
                             "<shadows>32</shadows><highlights>-34</highlights><vibrance>3</vibrance>"
                             "<rawBlack>20470</rawBlack><rawWhite>5525</rawWhite>"
-                            "<chromaSmooth>1</chromaSmooth></receipt>"))
+                            "<chromaSmooth>1</chromaSmooth><lookAssistDynamic>1</lookAssistDynamic>"
+                            "<lookAssistKeyframes>" + controls["curve"] + "</lookAssistKeyframes></receipt>"))
         self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"], run_id="a"*32))
                     + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=120"
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
-                        sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120)))
+                        sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
-        self.report = {"hasSignal": True, "sameGeometry": True, "width": 2, "height": 2,
+        self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": "grade", "headlessGrade": "grade",
+                       "guiRaw": "raw", "headlessRaw": "raw", "headlessUnsupported": "",
+                       "guiDecoded": True, "headlessDecoded": True, "hasSignal": True, "sameGeometry": True, "width": 2, "height": 2,
                        "receiptSha256": digest, "clip": self.gui["input_clip"], "frame": 0, "pass": True, "samples": 12,
                        "gradeFingerprintsMatch": True, "mismatchedSamples": 0, "maxAbsDiff": 0}
 
@@ -53,7 +56,7 @@ class LookAssistParityTest(unittest.TestCase):
     def test_wrong_render_run_or_output_is_rejected(self):
         start, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
         for change in (dict(run_id="b"*32), dict(input_clip="C:/Night/sample.MLV"),
-                       dict(sha256=""), dict(output=""), dict(decoded_frames=119)):
+                       dict(sha256=""), dict(output=True), dict(output=""), dict(decoded_frames=119)):
             bad = start + "\n[BATCH] LOOK_ASSIST render " + json.dumps({**json.loads(end), **change})
             with self.subTest(change=change), self.assertRaises(ValueError):
                 verify(self.gui, bad, [self.report])
@@ -64,6 +67,29 @@ class LookAssistParityTest(unittest.TestCase):
         verify(self.gui, self.log, [self.report], path)
         with self.assertRaises(ValueError):
             verify(self.gui, self.log, [self.report], path)
+
+    def test_reject_contradictory_fields(self):
+        for change in (dict(schema="other"), dict(headlessUnsupported="missing"),
+                       dict(headlessGrade="other"), dict(guiRaw="other"), dict(guiDecoded=False)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                verify(self.gui, self.log, [{**self.report, **change}])
+        for key, value in (("analysis_frame", -1), ("scene", []), ("fallback", "false")):
+            log = self.log.replace(json.dumps({key:self.gui["look_assist_"+key]})[1:-1],
+                                   json.dumps({key:value})[1:-1])
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify({**self.gui, "look_assist_"+key:value}, log, [self.report])
+
+    def test_trimmed_render_cannot_credit_source_frame_zero(self):
+        log = self.log.replace('"first_frame": 0', '"first_frame": 120').replace('"last_frame": 119', '"last_frame": 239')
+        with self.assertRaises(ValueError):
+            verify(self.gui, log, [self.report])
+
+    def test_duplicate_slider_or_wrong_dynamic_curve_with_matching_hash(self):
+        for tag in ("<exposure>0</exposure>", "<lookAssistKeyframes>0:0:6000:0</lookAssistKeyframes>"):
+            xml = self.gui["look_assist_receipt_xml"].replace("</receipt>", tag+"</receipt>")
+            report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                verify(dict(self.gui, look_assist_receipt_xml=xml), self.log, [report])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(verify(self.gui, self.log, [self.report])["samples"], 12)

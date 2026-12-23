@@ -402,8 +402,8 @@ private:
         const int cores = 2;
         mlvObject_t *mlv = openPrivateClip(job.clipPath, cores);
         if (!mlv) return result;
-        std::unique_ptr<processingObject_t, decltype(&freeProcessingObject)> processing(nullptr, freeProcessingObject);
-        std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> clip(mlv, freeMlvObject);
+        std::unique_ptr<processingObject_t, void (*)(processingObject_t *)> processing(nullptr, freeProcessingObject);
+        std::unique_ptr<mlvObject_t, void (*)(mlvObject_t *)> clip(mlv, freeMlvObject);
         if (isCancelled()) return result;
 
         resolveThumbnailStretchFactors(mlv, result.gradedReceipt, &result.hStretch, &result.vStretch);
@@ -660,7 +660,8 @@ private:
                             lookassist::lookAssistGradationCurveForFlavor(flavor, scene));
                     }
 
-                    ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc);
+                    if (!ReceiptApplier::applyLookAssistGradeToProcessing(&result.gradedReceipt, proc))
+                        return result;
                     processingSetWhiteBalance(proc, finalTemp, finalTint / 10.0);
 
                     int ds = 1;

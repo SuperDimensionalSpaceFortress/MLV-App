@@ -1157,7 +1157,14 @@ int BatchRunner::exportRenderedVideoFile(
     }
     if( lookAssistApplied )
     {
-        ReceiptApplier::applyLookAssistGradeToProcessing( receipt, processingObject );
+        if( !ReceiptApplier::applyLookAssistGradeToProcessing( receipt, processingObject ) )
+        {
+            freeMlvObject( mlvObject );
+            freeProcessingObject( processingObject );
+            return renderedPreEncodeExit( 4,
+                QStringLiteral("[BATCH] ERROR: Look Assist curve installation failed. clip=%1\n").arg(baseName),
+                baseName, framesToExport, QString() );
+        }
         resetMlvCache( mlvObject );
         resetMlvCachedFrame( mlvObject );
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_LOOK applied=true exposure=%1 contrast=%2\n")
@@ -1413,6 +1420,12 @@ int BatchRunner::exportRenderedVideoFile(
             ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                 renderedDynamicActive, processingObject );
             getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
+            if( mlvLastRenderDecodeFailed() )
+            {
+                BatchLogger::err( QStringLiteral("[BATCH] ERROR: Frame decode failed at %1\n").arg( frameIndex ) );
+                writeFailed = true;
+                break;
+            }
         }
 
         if( scaled )
@@ -1665,6 +1678,17 @@ int BatchRunner::exportRenderedVideoFile(
         return 4;
     }
 
+    // Hash the same private file that was decoded, before another export
+    // can replace the public destination. Close the handle before rename.
+    QString exportDigest;
+    if( qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
+    {
+        QFile file( partialPath );
+        QCryptographicHash digest( QCryptographicHash::Sha256 );
+        if( file.open( QIODevice::ReadOnly ) && digest.addData( &file ) )
+            exportDigest = QString::fromLatin1( digest.result().toHex() );
+    }
+
     /* ---- Publish atomically, now that the output has passed every check ---- */
     if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )
     {
@@ -1695,15 +1719,13 @@ int BatchRunner::exportRenderedVideoFile(
 
     if( qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
     {
-        // Bind the independently decoded export to its decision in this process.
-        QFile file( finalPath );
-        QCryptographicHash digest( QCryptographicHash::Sha256 );
-        const bool hashed = file.open( QIODevice::ReadOnly ) && digest.addData( &file );
         const QJsonObject evidence{
             { "run_id", ReceiptApplier::profileRunId() },
             { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
             { "output", QFileInfo( finalPath ).absoluteFilePath() },
-            { "sha256", hashed ? QString::fromLatin1( digest.result().toHex() ) : QString() },
+            { "sha256", exportDigest },
+            { "first_frame", static_cast<qint64>( cutIn - 1 ) },
+            { "last_frame", static_cast<qint64>( cutOut - 1 ) },
             { "decoded_frames", static_cast<qint64>( decoded.frameCount ) }
         };
         BatchLogger::out( QStringLiteral("[BATCH] LOOK_ASSIST render ")

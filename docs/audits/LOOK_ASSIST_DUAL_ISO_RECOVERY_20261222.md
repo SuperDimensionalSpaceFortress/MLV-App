@@ -94,7 +94,7 @@ delivered ratio supersedes the stored one for a matching clip. Supply
 
 ```text
 python -B tools/testing/train_look_assist_recovery.py <store> --targets <ratios> --aliases <groups> --output <new-file>
-python -B tools/testing/test_train_look_assist_recovery.py
+python -B -m unittest tools.repo_hygiene.test_train_look_assist_recovery tools.repo_hygiene.test_verify_look_assist_parity
 ```
 
 For this one-shot workflow choose a new output path in the private review
@@ -215,7 +215,7 @@ JSON. Run both with the same binary and recovery model.
    preview. The probe now forces a full read without creating an index and
    restores the open preferences. It freezes the saved slider values on
    both sides so the GUI cannot undo the grade when automation turns off.
-4. Run `py -3 tools/testing/verify_look_assist_parity.py <profile.json> <batch.log> <frame-reports...>`.
+4. Run `py -3 tools/testing/verify_look_assist_parity.py <profile.json> <batch.log> <frame-reports...> --rendered <output.mp4>`.
    Compare dynamic keyframes separately from the full-resolution fixed
    grade frame checks. These checks do not measure GPU display scaling
    or claim that a compressed video preserves every source sample.
@@ -294,3 +294,20 @@ it can check the actual bytes, including after a copy.
 ```text
 python tools/testing/verify_look_assist_parity.py gui.json batch.log frame0.json frame59.json frame119.json --rendered clip.mp4
 ```
+
+### Verification safeguards
+
+The separate parity opens scan the clip even if a map arrives after the
+initial path check. The opt-in export and profile runs skip map loading
+as well. A failed full-resolution decode stops the export and invalidates
+the comparison before an authored curve can lift a zero-filled buffer.
+The report records both decode results. A failed profile curve installation
+also stops grade application. The verifier checks both grade and RAW
+fingerprints, the actual source frame interval, unique receipt sliders,
+keyframes, and the digest of the private output before publication.
+
+The mixed-light probe requires measurable luminance variation. A uniform
+orange frame is insufficient. Both optional tone and color probes retain
+an already accepted exposure if an allocation fails. The final diagnostics
+identify rejected white balance after a safety fallback. The trainer
+resolves alias chains before computing holdouts and rejects cycles.

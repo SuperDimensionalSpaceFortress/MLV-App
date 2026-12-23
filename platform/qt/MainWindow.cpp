@@ -72,6 +72,7 @@ extern "C" {
 #include <QByteArray>
 #include <QGuiApplication>
 #include <QSignalBlocker>
+#include <QScopedValueRollback>
 #include <QSettings>
 #include <QCryptographicHash>
 #include <QBuffer>
@@ -9550,6 +9551,8 @@ bool MainWindow::reportUnattended( const QString &text, bool isError )
     return true;
 }
 
+static thread_local bool parityScan = false;
+
 int MainWindow::runReceiptParity(const QString & clipPath, const QString & receiptPath, int frameIndex, const QString & reportPath)
 {
     QTextStream err( stderr );
@@ -9594,6 +9597,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
         return 3;
     }
 
+    QScopedValueRollback<bool> scan( parityScan, true );
     /* r5 A2 (adversary f8b017a7 A2): the GUI open below shows a modal error for a clip it cannot read, and nobody
      * dismisses it in an automation run. The clip is first opened the way the headless path below opens it, so a missing
      * or unreadable clip ends with exit 3 before importNewMlv (and any dialog) is reached. */
@@ -9601,9 +9605,9 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
         int probeErr = MLV_ERR_NONE;
         char probeMsg[256] = { 0 };
 #ifdef Q_OS_UNIX
-        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toUtf8().data(), MLV_OPEN_FULL, &probeErr, probeMsg );
+        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toUtf8().data(), MLV_OPEN_SCAN, &probeErr, probeMsg );
 #else
-        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toLatin1().data(), MLV_OPEN_FULL, &probeErr, probeMsg );
+        mlvObject_t *probe = initMlvObjectWithClip( clipPath.toLatin1().data(), MLV_OPEN_SCAN, &probeErr, probeMsg );
 #endif
         if( probe ) freeMlvObject( probe );
         if( probeErr )
@@ -9680,15 +9684,16 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     };
     const QString guiRaw = rawFingerprint( m_pMlvObject );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+    const bool guiDecoded = !mlvLastRenderDecodeFailed();
     const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
 
     /* ---- Headless path: exactly what a --batch rendered export does ---- */
     int mlvErr = MLV_ERR_NONE;
     char mlvErrMsg[256] = { 0 };
 #ifdef Q_OS_UNIX
-    mlvObject_t *video = initMlvObjectWithClip( clipPath.toUtf8().data(), MLV_OPEN_FULL, &mlvErr, mlvErrMsg );
+    mlvObject_t *video = initMlvObjectWithClip( clipPath.toUtf8().data(), MLV_OPEN_SCAN, &mlvErr, mlvErrMsg );
 #else
-    mlvObject_t *video = initMlvObjectWithClip( clipPath.toLatin1().data(), MLV_OPEN_FULL, &mlvErr, mlvErrMsg );
+    mlvObject_t *video = initMlvObjectWithClip( clipPath.toLatin1().data(), MLV_OPEN_SCAN, &mlvErr, mlvErrMsg );
 #endif
     if( mlvErr )
     {
@@ -9707,6 +9712,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
     const QString headlessRaw = rawFingerprint( video );
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
+    const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed();
     const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
     freeMlvObject( video );
     freeProcessingObject( processing );
@@ -9732,7 +9738,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
      * pass, even when both paths happened to render the same frame without that stage. */
     // getMlvProcessedFrame16 also returns zeroes on allocation failure.
     // A pair of entirely black buffers cannot establish a successful decode.
-    const bool pass = sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
+    const bool pass = guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
 
     QJsonObject report;
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
@@ -9745,6 +9751,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("samples"), (double)guiFrame.size() );
     report.insert( QStringLiteral("sameGeometry"), sameGeometry );
     report.insert( QStringLiteral("hasSignal"), hasSignal );
+    report.insert( QStringLiteral("guiDecoded"), guiDecoded );
+    report.insert( QStringLiteral("headlessDecoded"), headlessDecoded );
     report.insert( QStringLiteral("mismatchedSamples"), (double)mismatched );
     report.insert( QStringLiteral("maxAbsDiff"), maxAbsDiff );
     report.insert( QStringLiteral("guiRaw"), guiRaw );
@@ -14466,7 +14474,8 @@ int MainWindow::openMlv( QString fileName )
 {
     //Select open mode
     int mlvOpenMode;
-    if( ui->actionCreateMappFiles->isChecked() ) mlvOpenMode = MLV_OPEN_MAPP;
+    if( parityScan ) mlvOpenMode = MLV_OPEN_SCAN;
+    else if( ui->actionCreateMappFiles->isChecked() ) mlvOpenMode = MLV_OPEN_MAPP;
     else mlvOpenMode = MLV_OPEN_FULL;
 
     int mlvErr = MLV_ERR_NONE;
@@ -22680,7 +22689,12 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 {
                     probeReceipt.setGradationCurve( workerFlavorCurve );
                 }
-                ReceiptApplier::applyLookAssistGradeToProcessing( &probeReceipt, postClone );
+                if( !ReceiptApplier::applyLookAssistGradeToProcessing( &probeReceipt, postClone ) )
+                {
+                    processingFreeClone( postClone );
+                    *outStats = LookAssistStats();
+                    return false;
+                }
                 processingSetWhiteBalance( postClone, r.temperature, r.tint / 10.0 );
                 mlv_processed_thumbnail_settings_t postSettings;
                 memset( &postSettings, 0, sizeof( postSettings ) );

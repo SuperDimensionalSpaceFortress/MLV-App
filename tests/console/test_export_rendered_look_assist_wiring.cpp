@@ -309,7 +309,11 @@ bool analysisIsWiredUnconditionally(const QString & body)
     // nothing else sits between the catch and the verdict-guarded push.
     const QString catchHead = QStringLiteral(
         ";}catch(...){freeMlvObject(mlvObject);freeProcessingObject(processingObject);returnrenderedPreEncodeExit(");
-    const QString pushHead = QStringLiteral(");}if(lookAssistApplied){ReceiptApplier::");
+    const QString pushHead = QStringLiteral(");}if(lookAssistApplied){if(!ReceiptApplier::");
+    const int gradeEnd = callEnd(body, grade);
+    if (gradeEnd < 0 || !collapseSpaces(body.mid(gradeEnd)).startsWith(
+        QStringLiteral("){freeMlvObject(mlvObject);freeProcessingObject(processingObject);returnrenderedPreEncodeExit(")))
+        return false;
     const QString afterAnalysis = collapseSpaces(body.mid(lookAssistEnd, grade - lookAssistEnd));
     if (!afterAnalysis.startsWith(catchHead) || !afterAnalysis.endsWith(pushHead)) return false;
     const QString exitArguments = afterAnalysis.mid(catchHead.size(), afterAnalysis.size() - catchHead.size() - pushHead.size());
@@ -420,6 +424,10 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
     zeroAnchor.replace(QStringLiteral("lookAssistAnalysisFrameIndex( cutIn, cutIn )"),
                        QStringLiteral("lookAssistAnalysisFrameIndex( cutIn, cutIn ) * 0u"));
     ASSERT_FALSE(analysisIsWiredUnconditionally(zeroAnchor));
+    QString ignoredCurveFailure = body;
+    ignoredCurveFailure.replace(QStringLiteral("if( !ReceiptApplier::applyLookAssistGradeToProcessing("),
+                                QStringLiteral("if( false && !ReceiptApplier::applyLookAssistGradeToProcessing("));
+    ASSERT_FALSE(analysisIsWiredUnconditionally(ignoredCurveFailure));
     QString deadPush = body;
     deadPush.replace(QStringLiteral("if( lookAssistApplied )"), QStringLiteral("if( lookAssistApplied && false )"));
     ASSERT_FALSE(analysisIsWiredUnconditionally(deadPush));
@@ -484,10 +492,10 @@ TEST(ExportRenderedLookAssistWiring, APreEncodeFailureSamplesTheFlagAfterItsLine
     const QString helper = batchRunnerFunction(QStringLiteral("int renderedPreEncodeExit("));
     ASSERT_FALSE(helper.isEmpty());
     ASSERT_TRUE(preEncodeExitSamplesAroundTheLine(helper));
-    // Every failure exit between the analysis and the frame loop goes through it (six: an analysis exception (r6
+    // Every failure exit between the analysis and the frame loop goes through it (seven: a curve failure, an analysis exception (r6
     // adversary A3), an unsupported receipt grade stage (INAPP-BATCH-SPLIT-B-RUNNER-1 r7), plan, partial reservation or
     // invocation, spawn, buffers).
-    ASSERT_EQ(6, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
+    ASSERT_EQ(7, countOccurrences(renderedBody(), QStringLiteral("return renderedPreEncodeExit(")));
     // The predicate catches the r2 shape (one sample, before the line) and a dead second sample.
     QString oneSample = helper;
     oneSample.replace(QStringLiteral("BatchLogger::err( failureLine );"), QStringLiteral("BatchLogger::err( failureLine ); return failureCode;"));

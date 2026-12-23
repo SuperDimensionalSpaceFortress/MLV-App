@@ -11,7 +11,10 @@ def features(row):
     values = [row.get(k) for k in ("gw_r", "gw_b", "wp_r", "wp_b")]
     if not all(type(x) in (int, float) and 0 < x < 8 for x in values):
         return None
-    return (math.log(values[0] / values[1]), math.log(values[2] / values[3]))
+    ratios = (values[0] / values[1], values[2] / values[3])
+    if not all(math.isfinite(r) and r > 0 for r in ratios):
+        return None
+    return tuple(map(math.log, ratios))
 
 
 def fit(rows):
@@ -53,7 +56,20 @@ def predict(model, x):
 
 
 def train(db, outputs, excluded, aliases=None):
-    aliases = aliases or {}
+    # Resolve every mirror chain before eligibility, grouping or fold assignment.
+    mapping = aliases or {}
+    aliases = {}
+    for name in mapping:
+        project = name
+        seen = set()
+        while project in mapping:
+            if project in seen:
+                raise ValueError("cyclic project aliases")
+            seen.add(project)
+            project = mapping[project]
+        aliases[name] = project
+    blocked = set(excluded) | {key for key, info in db.get("projects", {}).items() if info.get("ignored")}
+    blocked = {aliases.get(key, key) for key in blocked}
     if db.get("schema") != "look-teaching-store.v1":
         raise ValueError("unsupported teaching store")
     groups = defaultdict(dict)
@@ -61,9 +77,7 @@ def train(db, outputs, excluded, aliases=None):
     registered = set()
 
     def eligible(project):
-        return (project not in excluded and aliases.get(project, project) not in excluded
-                and not db["projects"].get(project, {}).get("ignored", False)
-                and not db["projects"].get(aliases.get(project, project), {}).get("ignored", False))
+        return aliases.get(project, project) not in blocked
 
     def target(project, clip, ratio):
         if type(ratio) in (int, float) and 0.2 < ratio < 8:

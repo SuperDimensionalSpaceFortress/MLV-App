@@ -850,16 +850,19 @@ bool ReceiptApplier::recoverLookAssistFloor(
     if( mixedLight && recovered == 400 && shown.median < 40.0
      && grade.shadows() == 0 && grade.highlights() == 0 )
     {
-        ReceiptSettings candidate = grade;
-        candidate.setShadows( 32 );
-        candidate.setHighlights( -32 );
-        LookAssistStats toned;
-        if( render( candidate, &toned ) && lookAssistFloorToneImproves( shown, toned, minSamples, originalK ) )
+        tryRecoveryBalance( [&]()
         {
-            grade.setShadows( candidate.shadows() );
-            grade.setHighlights( candidate.highlights() );
-            shown = toned;
-        }
+            ReceiptSettings candidate = grade;
+            candidate.setShadows( 32 );
+            candidate.setHighlights( -32 );
+            LookAssistStats toned;
+            if( render( candidate, &toned ) && lookAssistFloorToneImproves( shown, toned, minSamples, originalK ) )
+            {
+                grade.setShadows( candidate.shadows() );
+                grade.setHighlights( candidate.highlights() );
+                shown = toned;
+            }
+        } );
     }
     // A personal estimate is only a proposal after both the normal balance
     // and the original grade have failed. Never tune a successful flavor.
@@ -1792,9 +1795,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( windowLit.displayRoomCastBefore, 0, 'f', 1 )
             .arg( windowLit.displayRoomCastAfter, 0, 'f', 1 ) );
     }
-    const bool autoWhiteBalanceValid = wb.autoValid;
-    const QString autoWhiteBalanceSource = wb.source;
-    const QString autoWhiteBalanceDecision = wb.decision;
+    bool autoWhiteBalanceValid = wb.autoValid;
+    QString autoWhiteBalanceSource = wb.source;
+    QString autoWhiteBalanceDecision = wb.decision;
     const double autoWhiteBalanceDamping = wb.damping;
     const int autoWhiteBalanceCandidateTemperature = wb.candidateTemperature;
     const int autoWhiteBalanceCandidateTint = wb.candidateTint;
@@ -2002,6 +2005,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )
         {
             headlessSafetyFallback = true;
+            autoWhiteBalanceValid = false;
+            autoWhiteBalanceSource = QStringLiteral("rejected-safety-fallback");
+            autoWhiteBalanceDecision = autoWhiteBalanceSource;
             if( result ) result->warning = safetyOutcome.finalWarning;
             restoreHeadlessLookAssistBaseline( receipt );
             applyRawLevelsToRuntime( receipt, mlvObject, processingObject, true );

@@ -45,7 +45,8 @@ def verify(metadata, log, reports, rendered_file=None):
             or export.get("run_id") != batch["run_id"]
             or export.get("input_clip") != batch["input_clip"]
             or type(export.get("decoded_frames")) is not int or export["decoded_frames"] != int(match[1])
-            or not export.get("output") or not re.fullmatch("[0-9a-f]{64}", export.get("sha256", ""))):
+            or not isinstance(export.get("output"), str) or not export["output"].strip()
+            or not re.fullmatch("[0-9a-f]{64}", export.get("sha256", ""))):
         raise ValueError("Wrong run, clip or output in export record")
     if rendered_file is not None:
         digest = hashlib.sha256()
@@ -54,7 +55,32 @@ def verify(metadata, log, reports, rendered_file=None):
                 digest.update(block)
         if digest.hexdigest() != export["sha256"]:
             raise ValueError("Rendered file differs from the verified export")
+    first, last = export.get("first_frame"), export.get("last_frame")
+    if (type(first) is not int or type(last) is not int or first < 0
+            or last - first + 1 != export["decoded_frames"]):
+        raise ValueError("Invalid source frame range")
+    for line in log.splitlines():
+        if line.startswith("[BATCH] MAX_FRAMES "):
+            bounds = re.search(r" cutIn=([0-9]+) cutOut=([0-9]+) ", line)
+            if not bounds or (int(bounds[1]), int(bounds[2])) != (first+1, last+1):
+                raise ValueError("Contradictory source frame range")
     receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
+    if receipt.tag != "receipt":
+        raise ValueError("Wrong XML root")
+
+    def scalar(tag):
+        nodes = receipt.findall(tag)
+        if len(nodes) != 1 or len(nodes[0]):
+            raise ValueError(f"Missing, repeated or nested receipt field {tag}")
+        return nodes[0].text or ""
+
+    if (scalar("lookAssistKeyframes") != batch["curve"]
+            or (batch["curve"] and scalar("lookAssistDynamic") != "1")):
+        raise ValueError("Receipt keyframes disagree with batch")
+    if (type(batch["analysis_frame"]) is not int or batch["analysis_frame"] != first
+            or type(batch["fallback"]) is not bool or not isinstance(batch["scene"], str)
+            or not batch["scene"].strip()):
+        raise ValueError("Invalid batch decision")
     for name in FIELDS:
         gui = metadata["look_assist_" + name]
         if type(gui) is not type(batch[name]) or gui != batch[name]:
@@ -62,7 +88,7 @@ def verify(metadata, log, reports, rendered_file=None):
         if name in SLIDERS:
             tag = {"raw_black": "rawBlack", "raw_white": "rawWhite",
                    "chroma_smooth": "chromaSmooth"}.get(name, name)
-            if int(receipt.findtext(tag)) != gui:
+            if type(gui) is not int or scalar(tag) != str(gui):
                 raise ValueError(f"GUI receipt differs from slider {name}")
     if not reports:
         raise ValueError("Missing frame comparison")
@@ -75,7 +101,12 @@ def verify(metadata, log, reports, rendered_file=None):
             raise ValueError("Frame report is for a different receipt")
         if Path(report["clip"].replace("\\", "/")) != clip:
             raise ValueError("Wrong clip in frame report")
-        if (type(frame) is not int or not 0 <= frame < int(match[1]) or frame in frames
+        if (type(frame) is not int or not first <= frame <= last or frame in frames
+                or report.get("schema") != "mlvapp.receipt-parity/1"
+                or report.get("headlessUnsupported") != ""
+                or report.get("guiDecoded") is not True or report.get("headlessDecoded") is not True
+                or any(not isinstance(report.get("gui"+key), str) or not report["gui"+key].strip()
+                       or report["gui"+key] != report.get("headless"+key) for key in ("Grade", "Raw"))
                 or report["pass"] is not True or report["gradeFingerprintsMatch"] is not True
                 or any(type(report[k]) is not int or report[k] != 0
                        for k in ("mismatchedSamples", "maxAbsDiff"))

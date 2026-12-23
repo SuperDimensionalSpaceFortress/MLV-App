@@ -1,5 +1,5 @@
 import unittest
-from train_look_assist_recovery import features, recovery_kelvin, train
+from tools.testing.train_look_assist_recovery import features, recovery_kelvin, train
 
 
 class TrainingTest(unittest.TestCase):
@@ -48,6 +48,17 @@ class TrainingTest(unittest.TestCase):
         model, report = train(self.db, [], set(), aliases)
         self.assertEqual(original, model)
         self.assertEqual(audit["validationN"], report["validationN"])
+
+    def test_chained_alias_cannot_leak_holdout(self):
+        model, report = train(self.db, [["mirror", "clip", 2]], {"one"},
+                              {"mirror": "mid", "mid": "one"})
+        self.assertEqual(model["targets"], 60)
+        self.assertNotIn("mid", report["projects"])
+        with self.assertRaises(ValueError):
+            train(self.db, [], set(), {"one": "mid", "mid": "one"})
+
+    def test_underflow_is_not_a_measurement(self):
+        self.assertIsNone(features(dict(gw_r=5e-324, gw_b=7.9, wp_r=1, wp_b=1)))
 
     def test_boolean_is_not_a_measurement(self):
         model, _ = train(self.db, [["extra", "clip", True]], set())
