@@ -446,8 +446,10 @@ TEST(LookAssistDynamicSetWiring, OnlyThePresentedFrameCountsAShownGradeAndOnlyAS
     const QString source = mainWindowCode();
     const QString record = functionCode(source, QStringLiteral("void MainWindow::recordPresentedFrame("));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLookPlayGrades.add("))));
+    // The curve's evaluation allocates: without memory the frame is not counted, and its presentation goes on.
     ASSERT_TRUE(record.contains(QRegularExpression(QStringLiteral(
-        "if\\( ui->actionPlay->isChecked\\(\\) && dynamicLookCurveActive\\(\\) \\)\\s*\\{[^{}]*m_dynamicLookPlayGrades\\.add\\("))));
+        "if\\( ui->actionPlay->isChecked\\(\\) && dynamicLookCurveActive\\(\\) \\) try\\s*\\{[^{}]*dynamicLookGradeAt\\([^{}]*"
+        "m_dynamicLookPlayGrades\\.add\\([^{}]*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
     ASSERT_TRUE(record.contains(QStringLiteral("requestContext.dynamicLookOverride")));
     ASSERT_TRUE(record.contains(QStringLiteral("readyFrame.frameNumber")));
 

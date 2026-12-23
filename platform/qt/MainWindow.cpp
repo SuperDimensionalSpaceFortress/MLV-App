@@ -42698,13 +42698,16 @@ void MainWindow::recordPresentedFrame( const RenderFrameThread::ReadyFrame &read
 {
     ++m_playbackPresentedFrameCount;   // r21 (adversary pass 20 A3): the fps meter advances only when this moved
     m_playbackFpsMeterPresentedStamp = mlvappMonotonicNow();   // INFO-2 r2 (pass 1 A2): the presentation time, taken at the handoff (r22: monotonic)
-    if( ui->actionPlay->isChecked() && dynamicLookCurveActive() )
+    if( ui->actionPlay->isChecked() && dynamicLookCurveActive() ) try
     {
         const RenderFrameThread::DynamicLookOverride &shown = requestContext.dynamicLookOverride;
         const dynamic_look::Tuple wanted = dynamic_look::quantize(
             dynamicLookGradeAt( m_activeDynamicLookCurve, static_cast<int>( readyFrame.frameNumber ) ) );
         m_dynamicLookPlayGrades.add( dynamic_look::classifyShown( shown.active ? shown.source : dynamic_look::Source::None,
                                                                   shown.served, wanted ) );
+    }
+    catch( const std::bad_alloc & ) // the evaluation allocates: this frame is not counted, and it is still presented
+    {
     }
     m_lastPresentedRequestSerial = readyFrame.requestSerial;
     m_lastPresentedRequestContext = requestContext;
