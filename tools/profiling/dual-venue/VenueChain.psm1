@@ -820,10 +820,14 @@ function ConvertFrom-VenueGateLog {
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r17 (adversary-ccfd02b1 A4): ReadAllLines, but sharing write too, so a probe appending to the log at this moment neither ends the
-        # query (a sharing violation) nor loses its line. A line still being written does not match and is counted by the next query.
-        $rd = [IO.StreamReader]::new([IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite), [Text.Encoding]::UTF8)
-        $lines = $(try { while ($null -ne ($l = $rd.ReadLine())) { $l } } finally { $rd.Dispose() })
+        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r17 (adversary-ccfd02b1 A4, adversary-b647c1fa A6): a probe appending at this moment (a sharing violation, -2147024864) does not end
+        # the query: the log is then read sharing write, up to its last line break, so a line still being written waits for the next query. Any other error is thrown as before.
+        $lines = try { [IO.File]::ReadAllLines($p) } catch {
+            if ($_.Exception.GetBaseException().HResult -ne -2147024864) { throw }
+            $rd = [IO.StreamReader]::new([IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite), [Text.Encoding]::UTF8)
+            try { $t = $rd.ReadToEnd() } finally { $rd.Dispose() }
+            $t.Substring(0, $t.LastIndexOfAny([char[]]@(13, 10)) + 1) -split '\r\n|\r|\n'
+        }
         foreach ($line in $lines) {
             $m = $rx.Match($line)
             if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }

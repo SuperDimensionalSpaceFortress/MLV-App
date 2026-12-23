@@ -277,14 +277,19 @@ function Write-Gate([string]$Line) {
 # AppendAllText's sharing (no other writer), reads the first four bytes and writes at the end, so the mark is always that of the file written and cannot go stale. The marks are
 # .NET's own (UTF-16 and UTF-32 in both byte orders; UTF-8, with or without its mark, otherwise), which is how ConvertFrom-VenueGateLog reads the log back. A line it cannot write
 # that way is REFUSED before any byte changes, never written in UTF-8 instead: OPEN_FAILED, ENCODING_UNREADABLE (the first bytes could not be read), ENCODING_UNKNOWN (a NUL and no
-# mark, or a length that is no whole number of the mark's code units). $args[0] is shared with the caller, on the Stopwatch counter: [0] the hard cutoff, asked as the last
-# statement before the open, each read, the length and the write (HARD_CUTOFF); [1] the start of the read in flight, 0 for none; [2] the time the finished reads took. r17
-# (adversary-584acda8 A1): Add-Content's reads are what this append adds to AppendAllText, so they alone have a limit (ENCODING_READ_TIMEOUT, see the wait below). WRITE_FAILED is a write that began and failed; NOT_FINISHED_BY_CUTOFF is an append still running when the caller's wait for it ends at the cutoff: its line may
+# mark, or a length that is no whole number of the mark's code units). r17 (adversary-584acda8 A1, adversary-b647c1fa A1-A5): what this append does beyond AppendAllText is the
+# LOOKUP between the open and the write (the header, the length, the last code unit), so the lookup alone has a limit, set when it starts: what is left of 2 s for the whole run, and
+# half the time then spare (to the cutoff, or, while um-run's least room still fits before it, beyond that room). A lookup past its limit is refused (ENCODING_READ_TIMEOUT).
+# $args[1] is a token that exactly one side takes: the append before its write, or the caller when it stops waiting; so a line reported lost for the limit is never written.
+# $args[0], all on the Stopwatch counter: [0] the hard cutoff, asked as the last statement before the open, each read, the length and the write (HARD_CUTOFF); [1] the lookup's
+# start, 0 before it; [2] its limit; [3] um-run's least room; [4] what is left of the 2 s; [5] the lookup's end.
+# WRITE_FAILED is a write that began and failed; NOT_FINISHED_BY_CUTOFF is an append still running when the caller's wait for it ends at the cutoff: its line may
 # or may not land. A UTF-16 or UTF-32 log whose last line has no line break gets one first, so an old record is never joined to the new line. The reason
 # goes to stdout (GATE_LOG_LINE_LOST), said once per run of lines lost for it, after the line itself; no exit code changes.
-$script:GateLogAppender = { param($path, $text) $ctl = $args[0]; $fs = $null; $why = 'OPEN_FAILED'; try { if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $fs = [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read, 1); $why = 'ENCODING_UNREADABLE'; $b = [byte[]]::new(4); if (($ctl[1] = [Diagnostics.Stopwatch]::GetTimestamp()) -ge $ctl[0]) { return 'HARD_CUTOFF' }; $n = $fs.Read($b, 0, 4); $ctl[2] += [Diagnostics.Stopwatch]::GetTimestamp() - $ctl[1]; $ctl[1] = 0; if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $len = $fs.Length; if ($n -ne [Math]::Min(4L, $len)) { return $why }; $m = [BitConverter]::ToString($b, 0, $n); $cp, $unit = $(if ($m -clike 'EF-BB-BF*') { 65001, 1 } elseif ($m -clike 'FE-FF*') { 1201, 2 } elseif ($m -ceq 'FF-FE-00-00') { 12000, 4 } elseif ($m -clike 'FF-FE*') { 1200, 2 } elseif ($m -ceq '00-00-FE-FF') { 12001, 4 } elseif ($m -clike '*00*') { 0, 1 } else { 65001, 1 }); if ($cp -eq 0 -or $len % $unit -ne 0) { return 'ENCODING_UNKNOWN' }; $enc = [Text.Encoding]::GetEncoding($cp); if ($unit -gt 1 -and $len -gt $unit) { $fs.Position = $len - $unit; if (($ctl[1] = [Diagnostics.Stopwatch]::GetTimestamp()) -ge $ctl[0]) { return 'HARD_CUTOFF' }; $k = $fs.Read($b, 0, $unit); $ctl[2] += [Diagnostics.Stopwatch]::GetTimestamp() - $ctl[1]; $ctl[1] = 0; if ($k -ne $unit) { return $why }; if ($enc.GetString($b, 0, $unit) -cnotmatch '[\r\n]') { $text = [Environment]::NewLine + $text } }; $out = $enc.GetBytes($text); $fs.Position = $len; $why = 'WRITE_FAILED'; if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $fs.Write($out, 0, $out.Length) } catch { $why } finally { if ($null -ne $fs) { $fs.Dispose() } } }
+$script:GateLogAppender = { param($path, $text) $ctl = $args[0]; $once = $args[1]; $fs = $null; $why = 'OPEN_FAILED'; try { if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $fs = [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read, 1); $why = 'ENCODING_UNREADABLE'; $b = [byte[]]::new(4); $t = [Diagnostics.Stopwatch]::GetTimestamp(); $spare = $ctl[0] - $t; if ($spare -gt $ctl[3]) { $spare -= $ctl[3] }; $ctl[2] = $t + [long][Math]::Floor([Math]::Min($ctl[4], $spare / 2)); $ctl[1] = $t; if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $n = $fs.Read($b, 0, 4); if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $len = $fs.Length; if ($n -ne [Math]::Min(4L, $len)) { return $why }; $m = [BitConverter]::ToString($b, 0, $n); $cp, $unit = $(if ($m -clike 'EF-BB-BF*') { 65001, 1 } elseif ($m -clike 'FE-FF*') { 1201, 2 } elseif ($m -ceq 'FF-FE-00-00') { 12000, 4 } elseif ($m -clike 'FF-FE*') { 1200, 2 } elseif ($m -ceq '00-00-FE-FF') { 12001, 4 } elseif ($m -clike '*00*') { 0, 1 } else { 65001, 1 }); if ($cp -eq 0 -or $len % $unit -ne 0) { return 'ENCODING_UNKNOWN' }; $enc = [Text.Encoding]::GetEncoding($cp); if ($unit -gt 1 -and $len -gt $unit) { $fs.Position = $len - $unit; if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $k = $fs.Read($b, 0, $unit); if ($k -ne $unit) { return $why }; if ($enc.GetString($b, 0, $unit) -cnotmatch '[\r\n]') { $text = [Environment]::NewLine + $text } }; $out = $enc.GetBytes($text); $fs.Position = $len; $ctl[5] = [Diagnostics.Stopwatch]::GetTimestamp(); if ($ctl[5] -ge $ctl[2] -or -not $once.Wait(0)) { return 'ENCODING_READ_TIMEOUT' }; $why = 'WRITE_FAILED'; if ([Diagnostics.Stopwatch]::GetTimestamp() -ge $ctl[0]) { return 'HARD_CUTOFF' }; $fs.Write($out, 0, $out.Length) } catch { $why } finally { if ($null -ne $fs) { $fs.Dispose() } } }
 $script:GateLogPs = $null
-$script:GateLogCtl = $null
+$script:GateLogLookupLeft = $null   # ticks left of the run's 2 s for lookups
+$script:GateLogLate = $null   # the append whose lookup passed its limit, while it still runs
 $script:GateLogGivenUp = $false
 $script:GateLogLostWhy = ''
 function Add-GateLogLineByHardCutoff([string]$Line) {
@@ -292,33 +297,36 @@ function Add-GateLogLineByHardCutoff([string]$Line) {
     try {
         if ($null -eq $script:GateLogPs) { $script:GateLogPs = [PowerShell]::Create() }
         $ps = $script:GateLogPs
+        # an append past its limit is not waited for again: lines are lost for the same reason until it ends, and then the log goes on
+        if ($null -ne $script:GateLogLate) { if (-not $script:GateLogLate.IsCompleted) { return }; try { [void]$ps.EndInvoke($script:GateLogLate) } catch { }; $script:GateLogLate = $null }
         $ps.Commands.Clear(); $ps.Streams.Error.Clear()
         # the cutoff on the counter, from the one frame Get-WaitNowUtc uses ($t0, $t0Ts): no clock is read here, so no pause can move it
         $hz = [double][Diagnostics.Stopwatch]::Frequency; $cutTs = [long]($t0Ts + ($hardCutoff - $t0).TotalSeconds * $hz)
-        if ($null -eq $script:GateLogCtl) { $script:GateLogCtl = [long[]]::new(3) }
-        $ctl = $script:GateLogCtl; $ctl[0] = $cutTs; $ctl[1] = 0
-        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine).AddArgument($ctl)
+        if ($null -eq $script:GateLogLookupLeft) { $script:GateLogLookupLeft = [long](2 * $hz) }
+        $need = [long](($UmRunProbeRunSec + $UmRunProbeGraceSec + 1 + $UmRunSlackSec) * $hz)
+        $ctl = [long[]]@($cutTs, 0, 0, $need, $script:GateLogLookupLeft, 0); $once = [Threading.SemaphoreSlim]::new(1, 1)
+        [void]$ps.AddScript($script:GateLogAppender.ToString()).AddArgument($GateLog).AddArgument($Line + [Environment]::NewLine).AddArgument($ctl).AddArgument($once)
         # LEGS-2 r1 (adversary-23f9e1d1.json A2 sibling): asked AFTER the runspace is prepared and immediately before it is launched, so a cutoff that passed while it was prepared (or while the
         # caller was held after an earlier call) starts no append: the line is dropped and the log is given up, as for an append still running at the cutoff
         $why = 'HARD_CUTOFF'
         if (-not (Test-HardCutoffPassed)) {
-            $h = $ps.BeginInvoke(); $why = ''; $ms = 0
-            # r17 (adversary-584acda8 A1): the append is waited for until the cutoff, as before, but a read in flight only while it is under 2 s for all the reads of the run and
-            # under half the time that was spare when it started: the time to the cutoff, or, while um-run's least room still fits before it, the time beyond that room. So a
-            # stalled read costs this line and the later ones (typed), never the probe or its verdict. The wait is in slices of 25 ms at most, each on a fresh clock read.
-            $need = ($UmRunProbeRunSec + $UmRunProbeGraceSec + 1 + $UmRunSlackSec) * $hz
+            $h = $ps.BeginInvoke(); $why = ''; $ms = 0; $writing = $false
+            # waited for until the cutoff, as before, but the lookup only until its limit. A bound under 60 ms away is met without sleeping (a sleep can end
+            # 16 ms late); a lookup that starts during a sleep is seen at its end, so all the lookups of a run cost at most their 2 s and one sleep (41 ms)
             while (-not $h.AsyncWaitHandle.WaitOne([int]$ms)) {
-                $spent = $ctl[2]; $rd = $ctl[1]; $now = [Diagnostics.Stopwatch]::GetTimestamp()   # [2] before [1]: a read that ends in between is never counted twice
-                if ($now -ge $cutTs) { $why = 'NOT_FINISHED_BY_CUTOFF'; break }
-                $spare = $cutTs - $rd; if ($spare -gt $need) { $spare -= $need }
-                if ($rd -gt 0 -and $now - $rd -ge [Math]::Min(2 * $hz - $spent, $spare / 2)) { $why = 'ENCODING_READ_TIMEOUT'; break }
-                $ms = [Math]::Max(1.0, [Math]::Min(25.0, ($cutTs - $now) / $hz * 500))
+                $now = [Diagnostics.Stopwatch]::GetTimestamp(); $end = $cutTs
+                if ($now -ge $cutTs) { $why = 'NOT_FINISHED_BY_CUTOFF'; [void]$once.Wait(0); break }
+                if ($writing) { } elseif ($ctl[1] -eq 0) { if ($cutTs - $now -gt $need) { $end = $cutTs - $need } } elseif ($now -lt $ctl[2]) { $end = $ctl[2] }
+                elseif ($once.Wait(0)) { $why = 'ENCODING_READ_TIMEOUT'; break } else { $writing = $true }
+                $gap = ($end - $now) / $hz * 1000; $ms = $(if ($gap -lt 60) { 0 } else { [Math]::Min(25.0, $gap - 50) })
             }
-            # given up: the cutoff handed over is withdrawn, so a read that returns later is followed by no write
-            if ($why) { $ctl[0] = 0; try { [void]$ps.BeginStop($null, $null) } catch { } } else { try { $why = [string](@($ps.EndInvoke($h)) -join ' ') } catch { $why = 'APPEND_FAILED' } }
+            if ($ctl[1] -ne 0) { $script:GateLogLookupLeft -= $(if ($ctl[5] -ne 0) { $ctl[5] } else { [Diagnostics.Stopwatch]::GetTimestamp() }) - $ctl[1] }
+            if ($why -ceq 'ENCODING_READ_TIMEOUT') { $script:GateLogLate = $h }
+            elseif ($why) { try { [void]$ps.BeginStop($null, $null) } catch { } }
+            else { try { $why = [string](@($ps.EndInvoke($h)) -join ' ') } catch { $why = 'APPEND_FAILED' } }
         }
     } catch { $why = 'APPEND_FAILED'; try { [Console]::Error.WriteLine("gate log line not written: $($_.Exception.Message)") } catch { } }
-    if ($why -clike '*CUTOFF' -or $why -ceq 'ENCODING_READ_TIMEOUT') { $script:GateLogGivenUp = $true }
+    if ($why -clike '*CUTOFF') { $script:GateLogGivenUp = $true }
     if ($why -cne [string]$script:GateLogLostWhy) { $script:GateLogLostWhy = $why; if ($why) { Write-Output "GATE_LOG_LINE_LOST reason=$why log=$GateLog" } }
 }
 # BENCH-THERMAL-GATE-CPU-UNPACED-LEGS-1 r10 (adversary-656e2caf.json A1): the ONE writer of a refusal line (GATE_BUSY, every GATE_CUTOFF phase), each followed by exit 3 (the code every
