@@ -22191,6 +22191,116 @@ class ConformMeasuredFieldsAreJudgedTests(unittest.TestCase):
                                                                   "(Get-DvCriteriaMetrics -Metrics $metrics -Playback $derived"], calls)   # + -Visual (Get-DvTailVisualEvidence ...): EveryFrameTailInFlightVsNeverPaintedTests
 
 
+UNREADABLE_NOTE = " [METRICS_UNREADABLE (could not be measured, which is no missed target): {}]"
+
+
+@requires_windows_pwsh
+class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase):
+    """CORE-PARTITION-NULL-METRIC-OUTCOME-1: a metric that is absent or null was not measured. It still blocks (the outcome stays FAIL and the failure stays
+    in `failures`), but the verdict lists it in `unreadable` and the receipt detail names it, so it no longer reads as a target the app missed."""
+
+    FAKE_REASON = "the measured session wrote no such record"
+
+    def judge(self, cases: dict[str, tuple[list[dict], dict | None]]) -> dict[str, dict]:
+        """{case: (criteria, metrics)} -> {case: the whole verdict of Test-DvCriteria}; one pwsh for the table."""
+        script = ("$out = [ordered]@{}\n"
+                  "foreach ($c in ($env:DVE_CASES | ConvertFrom-Json)) {\n"
+                  "  $v = Test-DvCriteria -Criteria $c.criteria -Metrics $c.metrics\n"
+                  "  $out[[string]$c.name] = [ordered]@{ pass = $v.pass; informational = $v.informational; failures = @($v.failures)\n"
+                  "    unreadable = @($v.unreadable | Where-Object { $null -ne $_ }); failureText = $v.failureText }\n"
+                  "}\nConvertTo-Json -InputObject $out -Compress -Depth 6")
+        proc, out = run_pwsh_json(script, DVE_CASES=json.dumps([{"name": n, "criteria": c, "metrics": m} for n, (c, m) in cases.items()]))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(sorted(out), sorted(cases))
+        return out
+
+    def test_an_unreadable_metric_is_listed_apart_from_a_missed_target_and_both_block(self) -> None:
+        fps = {"metric": "fps", "op": "gt", "value": 0}
+        why = self.FAKE_REASON
+        absent = "metric absent"
+        # name: (criteria, metrics, failures, unreadable as (metric, reason))
+        table = {
+            "null": ([fps], {"fps": None}, [f"fps: {absent}"], [("fps", absent)]),
+            "absent": ([fps], {"other": 1}, [f"fps: {absent}"], [("fps", absent)]),
+            "no metrics at all": ([fps], None, [f"fps: {absent}"], [("fps", absent)]),
+            "null with a reason": ([fps], {"fps": None, "fpsCouldNotCheck": why}, [f"fps: {why}"], [("fps", why)]),
+            "absent with a reason": ([fps], {"fpsCouldNotCheck": why}, [f"fps: {why}"], [("fps", why)]),
+            "a blank reason": ([fps], {"fps": None, "fpsCouldNotCheck": " "}, [f"fps: {absent}"], [("fps", absent)]),
+            "null under ne": ([dict(fps, op="ne")], {"fps": None}, [f"fps: {absent}"], [("fps", absent)]),
+            "null under le": ([dict(fps, op="le")], {"fps": None}, [f"fps: {absent}"], [("fps", absent)]),
+            "zero is a value that misses": ([fps], {"fps": 0}, ["fps gt 0 failed (actual 0)"], []),
+            "false is a value that misses": ([dict(fps, op="eq", value=True)], {"fps": False}, ["fps eq True failed (actual False)"], []),
+            "zero is a value that meets": ([dict(fps, op="eq")], {"fps": 0}, [], []),
+            "one unreadable and one missed": ([fps, {"metric": "rows", "op": "gt", "value": 5}], {"rows": 3, "fpsCouldNotCheck": why},
+                                              [f"fps: {why}", "rows gt 5 failed (actual 3)"], [("fps", why)]),
+            "one unreadable and one met": ([fps, {"metric": "rows", "op": "gt", "value": 1}], {"rows": 3}, [f"fps: {absent}"], [("fps", absent)]),
+            "two unreadable": ([fps, {"metric": "rows", "op": "gt", "value": 1}], {}, [f"fps: {absent}", f"rows: {absent}"], [("fps", absent), ("rows", absent)]),
+            "a metric named like a collection member": ([dict(fps, metric="Keys"), dict(fps, metric="Count")], {"Count": 0}, [f"Keys: {absent}", "Count gt 0 failed (actual 0)"], [("Keys", absent)]),
+            "two criteria on one unreadable metric": ([fps, dict(fps, op="lt", value=60)], {}, [f"fps: {absent}", f"fps: {absent}"], [("fps", absent)]),
+        }
+        got = self.judge({name: (criteria, metrics) for name, (criteria, metrics, _, _) in table.items()})
+        for name, (_, _, failures, unreadable) in table.items():
+            with self.subTest(case=name):
+                v = got[name]
+                self.assertIs(v["pass"], not failures, v)
+                self.assertIs(v["informational"], False, v)
+                self.assertEqual(v["failures"], failures, v)
+                self.assertEqual([(u["metric"], u["reason"]) for u in v["unreadable"]], unreadable, v)
+                note = UNREADABLE_NOTE.format(", ".join(m for m, _ in unreadable)) if unreadable else ""
+                self.assertEqual(v["failureText"], "; ".join(failures) + note, v)
+
+    def test_an_empty_criteria_list_is_still_informational_and_lists_nothing(self) -> None:
+        v = self.judge({"empty": ([], {"fps": None})})["empty"]
+        self.assertEqual((v["pass"], v["informational"], v["failures"], v["unreadable"], v["failureText"]), (True, True, [], [], ""), v)
+
+    def test_an_export_leg_names_the_unreadable_metric_in_its_detail(self) -> None:
+        metrics = {"framesRequested": 30, "framesExported": 30, "exportFps": 1.5, "stageFramesSeen": None, "stageFramesSeenCouldNotCheck": self.FAKE_REASON, "largestStage": "llrawproc"}
+        seen, fps = {"metric": "stageFramesSeen", "op": "eq", "value": 30}, {"metric": "exportFps", "op": "gt", "value": 2}
+        script = ("$m = $env:DVE_METRICS | ConvertFrom-Json\n"
+                  "$e = [pscustomobject]@{ metrics = $m; stages = $null; problems = @(); classMismatch = $false; classDetail = $null }\n"
+                  "$out = foreach ($c in ($env:DVE_CRITERIA | ConvertFrom-Json)) { $o = Get-DvExportOutcome -ResultToken 'EXPORT_CAPTURED' -ExitCode 0 -Evidence $e -Criteria $c.list\n"
+                  "  [ordered]@{ outcome = $o.outcome; detail = $o.detail } }\nConvertTo-Json -InputObject @($out) -Compress -Depth 4")
+        proc, out = run_pwsh_json(script, DVE_METRICS=json.dumps(metrics), DVE_CRITERIA=json.dumps([{"list": [seen]}, {"list": [seen, fps]}, {"list": [fps]}]))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        note = UNREADABLE_NOTE.format("stageFramesSeen")
+        missed = "exportFps gt 2 failed (actual 1.5)"
+        self.assertEqual([(o["outcome"], o["detail"]) for o in out],
+                         [("FAIL", f"EXPORT_CAPTURED: stageFramesSeen: {self.FAKE_REASON}{note}"),
+                          ("FAIL", f"EXPORT_CAPTURED: stageFramesSeen: {self.FAKE_REASON}; {missed}{note}"),
+                          ("FAIL", f"EXPORT_CAPTURED: {missed}")])
+
+    def test_a_playback_leg_writes_the_unreadable_metric_into_the_receipt_detail(self) -> None:
+        """End to end through Invoke-VenueLeg: the committed-shape criterion is rows gt 0; gpuFramesTotal gt 5000 is a target this run misses."""
+        self.make_harness()
+        spec = self.write_spec()
+        body = json.loads(spec.read_text(encoding="utf-8"))
+        for role in body["criteria"].values():
+            role["cuda"].append({"metric": "gpuFramesTotal", "op": "gt", "value": 5000})
+        both = self.tmp / "spec-both.json"
+        both.write_text(json.dumps(body), encoding="utf-8")
+        note, missed = UNREADABLE_NOTE.format("rows"), "gpuFramesTotal gt 5000 failed (actual 900)"
+        for name, spec_path, rows, want in (("unreadable alone", spec, None, "rows: metric absent" + note), ("unreadable and missed", both, None, f"rows: metric absent; {missed}{note}"),
+                                            ("a real zero", spec, 0, "rows gt 0 failed (actual 0)")):
+            with self.subTest(case=name):
+                self.write_artifacts(summary={"rows": rows})
+                proc, receipt, _ = self.run_leg("ultra-magnus", spec_path)
+                self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+                self.assertEqual(receipt["outcome"], "FAIL", receipt["outcomeDetail"])
+                self.assertTrue(receipt["outcomeDetail"].startswith("CAPTURED; criteria failed: " + want), receipt["outcomeDetail"])
+                self.assertEqual("METRICS_UNREADABLE" in receipt["outcomeDetail"], rows is None, receipt["outcomeDetail"])
+
+    def test_a_receipt_written_before_the_note_existed_still_validates_and_an_unreadable_metric_never_derives_a_pass(self) -> None:
+        self.make_harness()
+        repo = self.prod_repo()
+        ev = self.evidence("unread", summary={"rows": None})
+        old = dict(self.receipt_for(repo, ev, outcome="FAIL"), outcomeDetail="CAPTURED; criteria failed: rows: metric absent")
+        new = dict(old, outcomeDetail=old["outcomeDetail"] + UNREADABLE_NOTE.format("rows"))
+        got = self.status_batch(repo, [(old, None), (new, None), (self.receipt_for(repo, ev, outcome="PASS"), None)])
+        self.expect(got[0], "ADVISORY", "a receipt from before the note")
+        self.expect(got[1], "ADVISORY", "a receipt with the note")
+        self.expect(got[2], "INVALID", "a PASS over an unreadable metric", "OUTCOME_NOT_DERIVED")
+
+
 class EveryFrameOldestFirstLegSpecTests(unittest.TestCase):
     """EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1: the unpinned every-frame leg. Master acquires the oldest ready frame first on every drop-frame-off Play,
     pinned or not (PlaybackFrameRange.h playbackAcquiresOldestReadyFirst; the call site's pinned flag is m_playbackSmokeTargetPresentedFrames > 0, which no venue

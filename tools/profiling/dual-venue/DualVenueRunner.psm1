@@ -7068,7 +7068,7 @@ function Get-DvExportOutcome {
         return [pscustomobject]@{ outcome = 'INVALID'; detail = "EXPORT_FRAMES_MISMATCH: the batch exported $(if ($null -eq $exported) { 'no countable number of' } else { $exported }) of the $requested requested frame(s) yet the job reported EXPORT_CAPTURED, and no criterion of the leg sets another expectation"; criteria = $null }
     }
     $verdict = Test-DvCriteria -Criteria $Criteria -Metrics $Evidence.metrics
-    $detail = $(if ($verdict.pass) { "EXPORT_CAPTURED: $(if ($verdict.informational) { 'no gating criteria' } else { 'all criteria met' }); largest stage $($Evidence.metrics.largestStage)" } else { 'EXPORT_CAPTURED: ' + ($verdict.failures -join '; ') })
+    $detail = $(if ($verdict.pass) { "EXPORT_CAPTURED: $(if ($verdict.informational) { 'no gating criteria' } else { 'all criteria met' }); largest stage $($Evidence.metrics.largestStage)" } else { 'EXPORT_CAPTURED: ' + $verdict.failureText })
     [pscustomobject]@{ outcome = $(if ($verdict.pass) { 'PASS' } else { 'FAIL' }); detail = $detail; criteria = $verdict }
 }
 
@@ -8213,20 +8213,27 @@ function Test-DvCriteria {
     FAILS the criterion -- a missing number is never a passing number; when the metrics carry a
     non-empty <metric>CouldNotCheck, that typed reason is the failure text. An empty list is "no gating
     criteria" (informational), reported as such.
+    CORE-PARTITION-NULL-METRIC-OUTCOME-1: `failures` holds every blocking line, measured or not. `unreadable` lists each metric that
+    was absent or null once, as {metric, reason}: it was not measured, so its line is no missed target. `failureText` is what a
+    receipt detail says: the failures, then a note naming the unreadable metrics ('' when nothing failed).
     #>
     param($Criteria, $Metrics)
     # (An empty JSON array reaches here as $null; @($null) would be ONE null criterion.)
     $criteriaList = @($Criteria | Where-Object { $null -ne $_ })
-    if ($criteriaList.Count -eq 0) { return [pscustomobject]@{ pass = $true; informational = $true; failures = @() } }
+    if ($criteriaList.Count -eq 0) { return [pscustomobject]@{ pass = $true; informational = $true; failures = @(); unreadable = @(); failureText = '' } }
     $failures = [System.Collections.Generic.List[string]]::new()
+    # one {metric, reason} per unreadable metric, in criteria order (names compared without case, as the metric lookup does)
+    $unreadable = [System.Collections.Generic.List[object]]::new()
+    $unreadableNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($c in $criteriaList) {
         $prop = $null
         if ($null -ne $Metrics) { $prop = $Metrics.PSObject.Properties[[string]$c.metric] }
         if ($null -eq $prop -or $null -eq $prop.Value) {
             # GPU-DEVICE-LOSS-SELF-HEAL-1 r10: a producer that could not read a metric names why in <metric>CouldNotCheck; the verdict carries that typed reason.
             $why = $(if ($null -ne $Metrics) { $Metrics.PSObject.Properties["$($c.metric)CouldNotCheck"] } else { $null })
-            if ($null -ne $why -and -not [string]::IsNullOrWhiteSpace([string]$why.Value)) { $failures.Add("$($c.metric): $($why.Value)") }
-            else { $failures.Add("$($c.metric): metric absent") }
+            $reason = $(if ($null -ne $why -and -not [string]::IsNullOrWhiteSpace([string]$why.Value)) { [string]$why.Value } else { 'metric absent' })
+            $failures.Add("$($c.metric): $reason")
+            if ($unreadableNames.Add([string]$c.metric)) { $unreadable.Add([pscustomobject]@{ metric = [string]$c.metric; reason = $reason }) }
             continue
         }
         $actual = $prop.Value; $want = $c.value; $ok = $false
@@ -8244,7 +8251,8 @@ function Test-DvCriteria {
         }
         if (-not $ok) { $failures.Add("$($c.metric) $($c.op) $want failed (actual $actual)") }
     }
-    [pscustomobject]@{ pass = ($failures.Count -eq 0); informational = $false; failures = @($failures) }
+    $note = $(if ($unreadable.Count -gt 0) { " [METRICS_UNREADABLE (could not be measured, which is no missed target): $(@($unreadable | ForEach-Object { $_.metric }) -join ', ')]" } else { '' })
+    [pscustomobject]@{ pass = ($failures.Count -eq 0); informational = $false; failures = @($failures); unreadable = @($unreadable); failureText = ($failures -join '; ') + $note }
 }
 
 # PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1: the receipt-level PresentMon gap bound. It is the job's own temporal ceiling
