@@ -45634,8 +45634,20 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
 //Check if there is an update availlable
 void MainWindow::on_actionCheckForUpdates_triggered( void )
 {
+    if( m_manualUpdateDialogOpen ) return;
+    // Cancel any in-flight automatic startup check so its completion cannot stack a second modal
+    // updater or focus-pixel prompt on top of the manual dialog.
+    if( m_pUpdateChecker )
+    {
+        Updater *checker = m_pUpdateChecker;
+        m_pUpdateChecker = nullptr;
+        checker->cancel();
+        checker->deleteLater();
+    }
+    m_manualUpdateDialogOpen = true;
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
     dialog.exec();
+    m_manualUpdateDialogOpen = false;
 
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
@@ -45665,6 +45677,7 @@ void MainWindow::updateCheck(void)
         if( checker ) checker->deleteLater();
 
         m_lookAssistPump.runOrHold( [this, available]() {
+            if( m_manualUpdateDialogOpen ) return;
             if( available ) on_actionCheckForUpdates_triggered();
             else checkFocusPixelUpdate();
 

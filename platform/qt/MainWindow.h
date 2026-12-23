@@ -1216,6 +1216,7 @@ private:
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
     class Updater *m_pUpdateChecker = nullptr;
+    bool m_manualUpdateDialogOpen = false;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     bool m_lastLookAssistSyncGradeApplied = false;
