@@ -58,6 +58,15 @@ class TrainingTest(unittest.TestCase):
             with self.subTest(k=k), self.assertRaises(ValueError):
                 train(self.db, [], set())
 
+    def test_malformed_target_containers_are_not_missing_targets(self):
+        row = self.db["clips"]["one__clip0"]
+        for bad in ([], False, 0, "", ["rbRatio"], True):
+            row["outputTarget"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                train(self.db, [], set())
+        row["outputTarget"] = None
+        self.assertEqual(train(self.db, [], set())[0]["targets"], 79)
+
     def test_duplicate_clip_measurements_must_agree(self):
         before = train(self.db, [], set())
         source = self.db["clips"]["one__clip0"]

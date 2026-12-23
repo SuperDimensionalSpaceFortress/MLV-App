@@ -587,3 +587,22 @@ An isolated Qt widget probe round-tripped each of the four channels
 with zero and one point. It used a stub for the processing setter.
 The focused suites passed 395 native and 244 Python tests. Windows
 and Ubuntu partitions each accounted for 10,210 tests in 934 classes.
+
+### Reopening clips and reporting verification failures
+
+The open-clip comparison now includes the presence and all entries of the
+decoder's CURV table. This keeps an index reopen that lacks the original
+linearisation from supplying a different solve. The curve widget also
+accepts the legacy final separator when restoring a baseline directly.
+
+The evidence record includes the exact input argument printed by the RAW
+decoder. The verifier uses it to interpret relative multiline paths and
+checks the signed frame limit. A failed read after publication reports
+that publication succeeded but verification was inconclusive. A completed
+read with a different digest reports a mismatch. Both return failure for
+the evidence run and leave the published path alone.
+
+The trainer rejects invalid output target containers. The private replay
+gave the same model hash. The focused suites passed 396 native and 246
+Python tests. Each platform partition accounted for 10,212 tests across
+934 classes. An isolated Qt widget replay covered direct baseline loading.

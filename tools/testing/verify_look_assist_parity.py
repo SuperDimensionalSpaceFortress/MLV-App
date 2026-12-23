@@ -86,7 +86,7 @@ def batch_records(log, stem, source_name, dark_frame):
     if "\0" in log:
         raise ValueError("Unexpected NUL in batch log")
 
-    def protect(text, destination="", executable=""):
+    def protect(text, destination="", executable="", opened=""):
         if "\n" in executable:
             field = " ffmpeg=" + executable
             text = text.replace(field, field.replace("\n", "\0"))
@@ -99,9 +99,10 @@ def batch_records(log, stem, source_name, dark_frame):
             text = text.replace(path, path.replace("\n", "\0"))
         # load_all_chunks prints to stdout directly, bypassing BatchLogger.
         # Only protect the native File diagnostic, including split .M00 etc.
-        if "\n" in dark_frame and dark_frame.lower().endswith(".mlv"):
-            path = "File " + dark_frame[:-2]
-            text = text.replace(path, path.replace("\n", "\0"))
+        for name in (opened, dark_frame):
+            if "\n" in name and name.lower().endswith(".mlv"):
+                path = "File " + name[:-2]
+                text = text.replace(path, path.replace("\n", "\0"))
         if "\n" in stem:
             masked = stem.replace("\n", "\0")
             for kind in ("FILE", "MAX_FRAMES", "RENDER_AUDIO_DROPPED", "RENDER_START",
@@ -132,7 +133,12 @@ def batch_records(log, stem, source_name, dark_frame):
     if "ffmpeg_executable" in export and (
             not isinstance(executable, str) or not executable or "\0" in executable):
         raise ValueError("Invalid FFmpeg executable")
-    log = protect(log, destination, executable)
+    # The decoder prints the argument as supplied, which can be relative
+    # even though the profile and input_clip fields are absolute.
+    opened = export.get("open_path", source_name)
+    if not isinstance(opened, str) or not opened or "\0" in opened:
+        raise ValueError("Invalid decoder path")
+    log = protect(log, destination, executable, opened)
     records = {marker: protect(value, destination, executable) for marker, value in records.items()}
     lines = []
     offset = 0
@@ -257,7 +263,7 @@ def verify(metadata, log, reports, rendered_file):
     if byte_count != int(match[6]) or digest.hexdigest() != export["sha256"]:
         raise ValueError("Rendered file differs from the verified export")
     first, last = export.get("first_frame"), export.get("last_frame")
-    if (type(first) is not int or type(last) is not int or first < 0 or last >= 0xffffffff
+    if (type(first) is not int or type(last) is not int or first < 0 or last >= 0x7fffffff
             or last - first + 1 != export["decoded_frames"]):
         raise ValueError("Invalid source frame range")
     rgb = export.get("rgb_sha256")
@@ -358,7 +364,8 @@ def verify(metadata, log, reports, rendered_file):
                     return True
         return False
 
-    if not matches_invocation(job_line("START")):
+    if (not same_argument(export.get("open_path", source_name), clip_text)
+            or not matches_invocation(job_line("START"))):
         raise ValueError("Batch invocation disagrees with the single-file export")
     file_record = re.fullmatch(r"\[BATCH\] FILE " + re.escape(stem) + r" frames=([1-9][0-9]*)",
                                job_line("FILE"))
@@ -367,7 +374,7 @@ def verify(metadata, log, reports, rendered_file):
     complete = re.fullmatch(r"\[BATCH\] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=[0-9]+[.][0-9]",
                             job_line("COMPLETE"))
     original_end = int(bounds[4]) if caps else last + 1
-    if (not file_record or not original_end <= int(file_record[1]) <= 0xffffffff
+    if (not file_record or not original_end <= int(file_record[1]) <= 0x7fffffff
             or not done or int(done[1]) != export["decoded_frames"] or not complete):
         raise ValueError("Missing or contradictory batch completion")
     # The native reader matches local names. Accept only the flat, unqualified

@@ -399,6 +399,23 @@ TEST(LookAssistScene, RecoveryInstallsExportExrMode)
     ASSERT_EQ( 0, stage->exr_mode );
 }
 
+TEST(LookAssistScene, LinearisationTableParticipatesInOpenIdentity)
+{
+    std::unique_ptr<mlvObject_t> clip( new mlvObject_t{} );
+    const auto without = ReceiptApplier::lookAssistMetadataDigest( clip.get() );
+    std::vector<uint16_t> curve( MLV_LINEARISE_LUT_ENTRIES );
+    curve[7936] = 1984;
+    curve[8192] = 2048;
+    clip->linearise_lut = curve.data();
+    const auto with = ReceiptApplier::lookAssistMetadataDigest( clip.get() );
+    ASSERT_TRUE( with != without );
+    auto copy = curve;
+    clip->linearise_lut = copy.data();
+    ASSERT_TRUE( with == ReceiptApplier::lookAssistMetadataDigest( clip.get() ) );
+    copy.back() = 1;
+    ASSERT_TRUE( with != ReceiptApplier::lookAssistMetadataDigest( clip.get() ) );
+}
+
 TEST(LookAssistScene, MetadataChangesInvalidatePrivateSolve)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
@@ -699,7 +716,12 @@ TEST(LookAssistScene, VerifiedExportUsesPrivateOutputAndInstalledCurve)
     const int hash = batch.indexOf( QStringLiteral("verifiedDigest( partialPath )") );
     const int publish = batch.indexOf( QStringLiteral("if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )") );
     ASSERT_TRUE( hash >= 0 && hash < publish );
-    const int recheck = batch.indexOf( QStringLiteral("verifiedDigest( finalPath ) != exportDigest"), publish );
+    const int recheck = batch.indexOf( QStringLiteral("publishedDigest = verifiedDigest( finalPath )"), publish );
+    ASSERT_TRUE( recheck > publish );
+    const int unreadable = batch.indexOf( QStringLiteral("publishedDigest.isEmpty()"), recheck );
+    const int mismatch = batch.indexOf( QStringLiteral("publishedDigest != exportDigest"), recheck );
+    ASSERT_TRUE( unreadable > recheck && mismatch > unreadable );
+    ASSERT_TRUE( batch.indexOf( QStringLiteral("published=true"), recheck ) > recheck );
     ASSERT_TRUE( recheck > publish && batch.indexOf( QStringLiteral("return 4;"), recheck )
                  < batch.indexOf( QStringLiteral("[BATCH] RENDER_VERIFIED"), publish ) );
     ASSERT_TRUE( batch.contains( QStringLiteral("if( !ReceiptApplier::applyLookAssistGradeToProcessing(") ) );

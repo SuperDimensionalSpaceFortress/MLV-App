@@ -1728,10 +1728,21 @@ int BatchRunner::exportRenderedVideoFile(
 
     // Only report verified bytes under the published name. If another
     // writer intervened, do not retry publication or remove their file.
-    if( evidenceMode && verifiedDigest( finalPath ) != exportDigest )
+    if( evidenceMode )
     {
-        BatchLogger::err( QStringLiteral("[BATCH] ERROR: Published output differs from verified bytes. clip=%1\n").arg( baseName ) );
-        return 4;
+        const QString publishedDigest = verifiedDigest( finalPath );
+        if( publishedDigest.isEmpty() )
+        {
+            BatchLogger::err( QStringLiteral("[BATCH] ERROR: published=true verification=inconclusive. Could not read back the expected output. clip=%1 path=%2\n")
+                .arg( baseName, finalPath ) );
+            return 4;
+        }
+        if( publishedDigest != exportDigest )
+        {
+            BatchLogger::err( QStringLiteral("[BATCH] ERROR: published=true verification=mismatch. Published output differs from verified bytes. clip=%1 path=%2\n")
+                .arg( baseName, finalPath ) );
+            return 4;
+        }
     }
 
     knowProgressStrings( QStringList() << probeExecutable << finalPath ); /* F5: container_probe */
@@ -1772,6 +1783,7 @@ int BatchRunner::exportRenderedVideoFile(
             { "rgb_sha256", decodedRgb },
             { "dynamic_active", renderedDynamicActive },
             { "run_id", evidenceId },
+            { "open_path", mlvPath },
             { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
             { "output", QFileInfo( finalPath ).absoluteFilePath() },
             { "sha256", exportDigest },

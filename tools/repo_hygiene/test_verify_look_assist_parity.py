@@ -250,7 +250,8 @@ class LookAssistParityTest(unittest.TestCase):
 
     def test_native_frame_and_dimension_limits(self):
         log = self.capture(self.gui, self.log)
-        for bad in (log.replace("frames=150", "frames=4294967297"),
+        for bad in (log.replace("frames=150", "frames=2147483648"),
+                    log.replace("frames=150", "frames=4294967297"),
                     log.replace("2x2", "4294967296x2").replace("frame_bytes=12", "frame_bytes=25769803776")):
             with self.subTest(), self.assertRaises(ValueError):
                 report = dict(self.report, width=4294967296, samples=25769803776) if "4294967296x" in bad else self.report
@@ -544,6 +545,23 @@ class LookAssistParityTest(unittest.TestCase):
         log = self.log.replace("C:/Day/sample.MLV", source).replace("C:/out/sample.mp4", dest)
         log = log.replace(" sample ", "  ")
         self.check_export(gui, self.capture(gui, log, dest), [dict(self.report, clip=source)], complete=True)
+
+    def test_relative_decoder_paths_with_markers(self):
+        relative = "Day\n[BATCH] DONE archive/sample.MLV"
+        source, dest = "/tmp/" + relative, "/private/sample.mp4"
+        gui = dict(self.gui, input_clip=source)
+        report = dict(self.report, clip=source)
+        log = self.log.replace("C:/Day/sample.MLV", json.dumps(source)[1:-1]).replace("C:/out/sample.mp4", dest)
+        body, export = log.rsplit(" render ", 1)
+        record = dict(json.loads(export), open_path=relative)
+        log = self.capture(gui, body + " render " + json.dumps(record), dest)
+        start, rest = log.split("\n[BATCH] FILE ", 1)
+        framed = "[BATCH] LOOK_ASSIST multiline " + json.dumps([start.replace(source, relative)])
+        log = (framed + f"\nFile {relative} opened\nFile {relative[:-2]}00 not existing\n"
+               + "[BATCH] FILE " + rest)
+        self.check_export(gui, log, [report], complete=True)
+        with self.assertRaises(ValueError):
+            self.check_export(gui, log + "[BATCH] DONE archive/sample.MLV\n", [report], complete=True)
 
     def test_external_dark_frame_diagnostics_are_not_batch_events(self):
         path = "/private/cal\n[BATCH] FAIL dark.MLV"

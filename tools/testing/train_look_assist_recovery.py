@@ -127,11 +127,19 @@ def train(db, outputs, excluded, aliases=None):
         project = row["projectId"]
         return (aliases.get(project, project) != project, key)
 
+    def stored_target(row):
+        output = row.get("outputTarget")
+        if output is None:
+            return None
+        if not isinstance(output, dict):
+            raise ValueError("expected outputTarget to be an object or null")
+        return output.get("rbRatio")
+
     def measurements(row):
         # Compare the fields used for selection and fitting. Keep booleans
         # distinct from numbers, as in features() and target().
         values = (row["env"], row["look"].get("Temperature"),
-                  (row.get("outputTarget") or {}).get("rbRatio"),
+                  stored_target(row),
                   *(row.get(k) for k in ("gw_r", "gw_b", "wp_r", "wp_b")))
         return tuple((isinstance(v, bool), v) for v in values)
 
@@ -161,7 +169,7 @@ def train(db, outputs, excluded, aliases=None):
         temperature = row["look"].get("Temperature")
         if row["env"] == "Indoor" and type(temperature) in (int, float) and 2000 <= temperature <= 10000:
             indoor_by_clip[shoot, clip] = (shoot, features(row), temperature)
-        target(project, clip, (row.get("outputTarget") or {}).get("rbRatio"))
+        target(project, clip, stored_target(row))
     # The caller maps duplicate exports to a common project/clip. A delivered
     # sequence supersedes an XMP approximation. Never infer temperature from a JPEG.
     delivered = {}

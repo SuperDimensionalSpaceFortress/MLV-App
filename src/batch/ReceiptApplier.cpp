@@ -456,6 +456,14 @@ QString ReceiptApplier::lookAssistMetadataDigest(const mlvObject_t *clip)
     append( clip->WBAL );
     append( clip->DARK );
     append( clip->dark_frame_offset );
+    // CURV is loaded by the block reader but can be absent on an index
+    // reopen. Compare the entire zero-padded decoder table, never its address.
+    const uint8_t hasCurve = clip->linearise_lut != nullptr;
+    append( hasCurve );
+    if( hasCurve )
+        hash.addData( QByteArray::fromRawData(
+            reinterpret_cast<const char *>( clip->linearise_lut ),
+            MLV_LINEARISE_LUT_ENTRIES * sizeof( *clip->linearise_lut ) ) );
     return QString::fromLatin1( hash.result().toHex() );
 }
 

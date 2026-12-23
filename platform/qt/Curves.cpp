@@ -160,7 +160,10 @@ void Curves::resetCurrentLine()
 //Load configuration string to settings
 void Curves::setConfiguration(QString config)
 {
-    //qDebug() << "Load gradation curve:" << config;
+    // A saved Look Assist baseline can be restored directly to the
+    // widget without first passing through ReceiptSettings.
+    if( config.endsWith( QLatin1Char('?') ) && config.count( QLatin1Char('?') ) == 3 )
+        config.append( QLatin1Char('?') );
     for( int i = 0; i < 4; i++ )
     {
         if( config.size() <= 0 ) return;
