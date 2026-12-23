@@ -644,6 +644,21 @@ function Get-DvCommittedFile {
                        lastCommit = $(if ($last.exitCode -eq 0) { ([Text.Encoding]::ASCII.GetString($last.bytes)).Trim() } else { $null }) }
 }
 
+function ConvertFrom-DvRunLogBytes {
+    <#
+    .SYNOPSIS
+    CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the ONE decode of the hashed run-log bytes, shared by collection (Invoke-VenueLeg) and receipt
+    validation (Read-DvEvidenceSet). Returns { text = the replacement decode every reader has always read ([Text.Encoding]::UTF8, unchanged); strictUtf8 =
+    the bytes decode as strict UTF-8 (a throwing decoder) }. A raw FF that hashes correctly still decodes to U+FFFD in `text`; `strictUtf8` false lets the
+    CPU reduced-recon criterion read it as CouldNotCheck (Get-DvPlaybackEvidence -LogNotStrictUtf8).
+    #>
+    param([AllowNull()][byte[]]$Bytes)
+    if ($null -eq $Bytes) { return [pscustomobject]@{ text = $null; strictUtf8 = $false } }
+    $strict = $true
+    try { [void][Text.UTF8Encoding]::new($false, $true).GetString($Bytes) } catch { $strict = $false }
+    [pscustomobject]@{ text = [Text.Encoding]::UTF8.GetString($Bytes); strictUtf8 = $strict }
+}
+
 function ConvertTo-DvText([byte[]]$Bytes) {
     $text = [Text.UTF8Encoding]::new($false).GetString($Bytes)
     if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
@@ -1565,9 +1580,11 @@ function Get-DvPlaybackEvidence {
     rehearsal flag and a cross-check. Present on every job terminal that published the run log, so a product failure after a
     sound 20 s run (GPU_RECON_FRAMES_ZERO, CPU_FALLBACK_DETECTED, ...) can be a FAIL while a run with no log stays INVALID.
     -RequestedConform: the leg spec's generatorArgs.playbackConform (Get-DvPlaybackProblems; 'on' never falls back to the native pace rule).
+    -LogNotStrictUtf8: CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the hashed run-log bytes did not decode as strict UTF-8 (ConvertFrom-DvRunLogBytes;
+    both callers, Invoke-VenueLeg and Test-DvReceiptValid, pass it), so cpuReducedReconFrames is CouldNotCheck. Every other field reads the text as before.
     #>
     param($Summary, $EvidenceManifest, $ResultJson, [AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$LogSha256,
-          [Parameter(Mandatory)][string]$ExpectedClipId, [AllowNull()][AllowEmptyString()][string]$RequestedConform = '')
+          [Parameter(Mandatory)][string]$ExpectedClipId, [AllowNull()][AllowEmptyString()][string]$RequestedConform = '', [switch]$LogNotStrictUtf8)
     $sf = Get-DvProp $Summary 'sourceFrames'
     $manifestLog = Get-DvProp $EvidenceManifest 'smokeRunLog'
     $evidence = Get-DvProp $ResultJson 'evidence'
@@ -1587,6 +1604,8 @@ function Get-DvPlaybackEvidence {
     $conformClipField = ConvertTo-DvDouble $conformFields['clip_fps']
     $wrappedField = ConvertTo-DvInt64 $f['wrapped']
     $visualBegin = Get-DvVisualCaptureBeginRecord -LogText $LogText
+    # CPU-REDUCED-RECON-FRAMES-CRITERION-1: the measured session's reduced CPU recon frame count, from the hashed run log only (Get-DvCpuReducedReconRead)
+    $cpuRecon = Get-DvCpuReducedReconRead -LogText $LogText -Session $(if ($null -ne $parsed.session) { [string]$parsed.session } else { '' }) -NotStrictUtf8:$LogNotStrictUtf8
     $bound =(-not [string]::IsNullOrEmpty($LogSha256)) -and ($declaredSha.ToLowerInvariant() -ceq $LogSha256) -and ([string]::IsNullOrEmpty($manifestSha) -or $manifestSha.ToLowerInvariant() -ceq $LogSha256)
     $pb = [ordered]@{
         oracle = 'source_advanced >= required_source_frames >= ceil(20 s x native fps), paced at native fps (or the proven conform playback fps), no fps override, no wrap, the app echoed the nonce the launcher generated; all re-derived from the run log'
@@ -1642,6 +1661,10 @@ function Get-DvPlaybackEvidence {
         # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f): burst_end's burst_captures and the invalidations logged after burst_end
         visualBurstCaptures = $visualBegin.burstCaptures
         visualPostBurstPrepDrops = $visualBegin.postBurstPrepDrops
+        # CPU-REDUCED-RECON-FRAMES-CRITERION-1: the measured session's playback_smoke.cpu_dualiso_recon_scale_summary reduced_recon_frames (an int64), or $null
+        # with the typed reason it could not be read; Get-DvCriteriaMetrics judges it as cpuReducedReconFrames (absent FAILS the criterion)
+        cpuReducedReconFrames = $cpuRecon.value
+        cpuReducedReconFramesCouldNotCheck = $cpuRecon.reason
         # r2 (sol r1 B2): the keys the measured conform line / summary line carry more than once with different values (left out above, so absent);
         # Get-DvCriteriaMetrics names them in its CouldNotCheck reasons and Get-DvPlaybackProblems refuses a summary that carries one.
         conformConflictingFields = @($conformConflicts)
@@ -3166,6 +3189,102 @@ function Get-DvSmokeSessionLineRead {
     @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord }
 }
 
+function Get-DvCpuReducedReconRead {
+    <#
+    .SYNOPSIS
+    CPU-REDUCED-RECON-FRAMES-CRITERION-1 (CPU-SCALE8-X8-LEG-SPEC-1 r2 adversary 93e0a51f A1): how many presented frames the measured session's CPU reduced dual-ISO
+    recon fed, the app's own `playback_smoke.cpu_dualiso_recon_scale_summary session=<n> reduced_recon_frames=<k>` (MainWindow.cpp; counted only when the recon
+    scale was > 1 AND the process stage consumed the reduced recon). Read from the HASHED run log only, never from summary.json or any other lane-writable file.
+    Returns { value = [int64] or $null; reason = $null or why it is not readable }. FAIL CLOSED: every one of these is $null with a reason, never a number:
+    no readable measured session (-Session, the summarySession Get-DvSmokeSummaryFields picks); no record of it (a record is one whose body STARTS with the
+    marker, so the gpu twin or a mention inside another record is none; a record is skipped only when it reads cleanly as ANOTHER session's whole record,
+    and every other one, `session=03` or a malformed shape included, is the measured session's and must read whole: fix iteration 2); a record that
+    lost its tail (LOCATION_UNREADABLE); a record that declares session more than once (`session=` or a quote-masked `session=`, quoted or quote-glued
+    included), or names reduced_recon_frames other than exactly once (a quoted or
+    quote-masked mention counts, an identical repeat too), or whose cut location text names it; a value that is not a plain decimal of 1-18 digits; and records
+    of the measured session that disagree. Records that agree read as one. Pure.
+    r4 (sol r3 B1-B4 on 3ef7eaf3): a record counts only as the app's EXACT record ($appRecord: MainWindow.cpp prints one fixed shape, the nine keys in
+    order, one ASCII space apart, case as printed, each value in its printed form, fallback_reason_last a printable-ASCII text with no quote and no `=`),
+    and only when a line terminator follows it (LogLineField.h writes one after every record; a record cut by EOF may be cut short). So a lone or
+    upper-case `SESSION=3`, a `note="session =4"`, a record split by CR/LF after any field, a vertical tab between fields and an added field are
+    unreadable, never read (B1, B2). Another session's record is skipped only when it is that exact record too. The Qt location suffix is cut BEFORE any
+    declaration check and its text is never read (B4): once the body is the whole fixed record, the cut text can only be the location (the app writes
+    nothing after avg_notch_ms), so a build path holding `session=4` or `reduced_recon_frames` is a path, not a declaration. -NotStrictUtf8 (B3): the
+    hashed bytes did not decode as strict UTF-8 (ConvertFrom-DvRunLogBytes), so the text a replacement decode made of them is not read for this count.
+    The record start admits any number of bracket prefix groups (opus key3 r3 note), so a record with a fourth group is refused, never unseen.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$Session, [switch]$NotStrictUtf8)
+    $marker = 'playback_smoke.cpu_dualiso_recon_scale_summary'
+    $key = 'reduced_recon_frames'
+    $no = { param([string]$why) [pscustomobject]@{ value = $null; reason = $why } }
+    if ([string]::IsNullOrEmpty($Session) -or $Session -cnotmatch '^[0-9]+\z') { return (& $no "the hashed run log names no readable measured session, so its $marker record cannot be chosen") }
+    if ([string]::IsNullOrEmpty($LogText)) { return (& $no "no run log text, so no $marker record for the measured session $Session") }
+    if ($NotStrictUtf8) { return (& $no "the hashed run log is not valid UTF-8 (a strict decode of its bytes throws), so its $marker record cannot be read exactly") }
+    # the raw lines and the record bodies split by the ONE record-break rule, index for index ($script:DvLogLineBreak)
+    $raw = $LogText -split $script:DvLogLineBreak
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    # r1 fix iteration 2 (probes of the r1 re-pass on ebfa0f3d, which ended on a provider error: `session=03`, a doubled space, a record that lost its tail, a
+    # `session=4` in the text cut as the location, `"session"=4`): INVERTED, as the r14 session-mention rule is. Every record whose body STARTS with the marker
+    # is the measured session's unless it reads cleanly as ANOTHER session's whole record (`<marker> session=<n>` with n a canonical decimal that is not the
+    # measured session, its tail readable, one session declaration in the body and none in the cut text; r4: the app's exact, terminated record, whose cut
+    # text is only its location and is not read). Anything else that starts with the marker is
+    # unreadable, never skipped: before, a malformed record of the measured session holding reduced_recon_frames=0 was passed over and another record's 412 read.
+    # r4: any number of bracket prefix groups, so a record the exact shape below refuses is never passed over as no record
+    $startsMarker = '^(?:\[[^\]]*\] )*' + [regex]::Escape($marker) + '(?!' + $script:DvNameChar + ')'
+    # r4 (sol r3 B1, B2): case as printed, and the declaration ends at an ASCII space or the body's end (a vertical tab is no field separator)
+    $exact = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $whole = $script:DvRecordStart + [regex]::Escape($marker) + ' session=(?<s>[0-9]+)( |\z)'
+    # r4: the app's exact record (MainWindow.cpp: session=%1 reduced_recon_frames=%2 full_recon_frames=%3 recon_scale_last=%4 avg_fullres_fixes_ms=%5
+    # avg_downsample_ms=%6 fallback_reason_last="%7" notch_frames=%8 avg_notch_ms=%9; the ms values .arg(x, 0, 'f', 3); %7 is one of the ASCII reasons of
+    # Debayered16ReconReusePolicy.h, with no quote and no `=`)
+    $ms = '-?[0-9]+\.[0-9]{3}'
+    $appRecord = $script:DvRecordStart + [regex]::Escape($marker) + ' session=(?<s>[0-9]+) reduced_recon_frames=[0-9]+ full_recon_frames=[0-9]+ recon_scale_last=-?[0-9]+' +
+        ' avg_fullres_fixes_ms=' + $ms + ' avg_downsample_ms=' + $ms + ' fallback_reason_last="[\x20\x21\x23-\x3C\x3E-\x7E]*" notch_frames=[0-9]+ avg_notch_ms=' + $ms + '\z'
+    # r1 fix iteration 1 (adversary A1 on b83e82e9, its input: fallback_reason_last="session=4"): a session declaration is the WORD session bounded by any
+    # non-name character and followed by `=` or the quote mask (U+001A, what ConvertTo-DvQuoteMaskedBody makes of a quoted `=`), so a quoted or quote-glued
+    # `session=4` counts; before, `(?<!\S)session=` saw neither. Fix iteration 2: a quote between the word and `=` (`"session"=4`) counts too. The word alone in
+    # free text ("no session latched", session_reason) is no declaration. r4 (sol r3 B1, its input: note="session =4"): whitespace and quotes between the
+    # word and `=` count too.
+    $declaration = '(?<!' + $script:DvNameChar + ')session(?=[\s"'']*[=\x1A])'
+    $canon = { param([string]$x) $t = $x.TrimStart([char]'0'); $(if ($t -eq '') { '0' } else { $t }) }
+    $mention = '(?<!' + $script:DvNameChar + ')' + $key + '(?!' + $script:DvNameChar + ')'
+    $values = [System.Collections.Generic.List[int64]]::new()
+    for ($i = 0; $i -lt $bodies.Count; $i++) {
+        $body = $bodies[$i]
+        if (-not [regex]::IsMatch($body, $startsMarker, $script:DvCi)) { continue }
+        $line = $i + 1
+        # r4 (sol r3 B2): the split leaves '' after a final line break, so a record is terminated iff a raw line follows it
+        $terminated = $i -lt $raw.Count - 1
+        $app = [regex]::Match($body, $appRecord, $exact)
+        $sessions = [regex]::Matches($body, $declaration, $script:DvCi).Count
+        $w = [regex]::Match($body, $whole, $exact)
+        $tailLost = $body.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)
+        $s = $(if ($w.Success) { $w.Groups['s'].Value } else { '' })
+        # another session's exact, terminated record: not this session's evidence
+        if ($terminated -and $app.Success -and $sessions -eq 1 -and $s -cmatch '^(0|[1-9][0-9]*)\z' -and (& $canon $s) -cne (& $canon $Session)) { continue }
+        if (-not $terminated) { return (& $no "a $marker record (log line $line) is the run log's last line with no line terminator after it, so it may be cut short") }
+        if ($tailLost) { return (& $no "a $marker record (log line $line) lost its tail to an unreadable location, so its session and $key may be cut from it") }
+        if ($sessions -gt 1) { return (& $no "a $marker record (log line $line) names session more than once, so which session it is cannot be read") }
+        if (-not $w.Success) { return (& $no "a $marker record (log line $line) is not a whole '$marker session=<n>' record, so it may be the measured session's and cannot be read") }
+        if (-not [string]::Equals($s, $Session, [StringComparison]::Ordinal)) {
+            if ((& $canon $s) -ceq (& $canon $Session)) { return (& $no "a $marker record (log line $line) names session=$s, the measured session $Session in another spelling, so it cannot be read") }
+            # r4: another session's number on a record that is not the app's exact record (split, cut, a field added): never skipped
+            return (& $no "a $marker record (log line $line) names session=$s but is not the app's exact record with a canonical session number, so it cannot be skipped as another session's")
+        }
+        $named = [regex]::Matches($body, $mention, $script:DvCi).Count
+        if ($named -ne 1) { return (& $no "the measured session's $marker record (log line $line) names $key $named time(s), not exactly once") }
+        $read = ConvertFrom-DvRecordKeyValues -Record $body
+        $text = $(if ($read.fields.ContainsKey($key)) { [string]$read.fields[$key] } else { '' })
+        if ($text -cnotmatch '^[0-9]{1,18}\z') { return (& $no "the measured session's $marker record (log line $line) carries $key='$text', which is not a plain decimal") }
+        if (-not $app.Success) { return (& $no "the measured session's $marker record (log line $line) is not the app's exact record (its nine fields in order, one space apart, each as printed), so a split, cut or added field cannot be ruled out") }
+        $values.Add([int64]$text)
+    }
+    if ($values.Count -eq 0) { return (& $no "no $marker record for the measured session $Session in the hashed run log") }
+    $distinct = @($values | Sort-Object -Unique)
+    if ($distinct.Count -ne 1) { return (& $no "the measured session's $marker records disagree ($key=$($distinct -join ', ')), so the count is unreadable") }
+    [pscustomobject]@{ value = [int64]$distinct[0]; reason = $null }
+}
+
 # r5 (sol r4 B1 on #726): what Get-DvLogRecordBody puts in place of a location it cannot read. It holds no `=` and no record marker, so no field or
 # marker is read from it, and a whole-line match (the prep_route record) fails on it: the record is unreadable, never absent and never forged.
 $script:DvLocationUnreadable = ' (LOCATION_UNREADABLE)'
@@ -3584,9 +3703,11 @@ $script:PlaybackComparedFields = @('sourceAdvanced', 'requiredSourceFrames', 'na
 $script:PlaybackComparedFieldsWhenStored = @('conformRepeats', 'conformPresented', 'conformConflictingFields', 'summaryConflictingFields',
     'prepReplacedBefore', 'prepReplacedAfter', 'prepStaleDrops', 'prepGenerationDrops',   # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: the tail-credit inputs
     'conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureBeginUtc', 'visualCaptureClipChanged', 'visualTailPrepDrops',   # r4 (adversary A2 on 2e941c3a): the r4 tail-credit inputs
-    'visualBurstCaptures', 'visualPostBurstPrepDrops')   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'visualBurstCaptures', 'visualPostBurstPrepDrops',   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck')   # CPU-REDUCED-RECON-FRAMES-CRITERION-1
 # r4 adversary fix 2 (A5 on b6c53917): the r4 fields compare EXACTLY (an integer as Int64, never through a double; a string ordinally, so "3" plus a NUL is not "3")
-$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops')
+$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops',
+    'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck')
 
 function Get-DvStoredPlaybackFieldProblems {
     <#
@@ -3684,7 +3805,7 @@ function Read-DvEvidenceSet {
     $evidence = Get-DvProp $Receipt 'evidence'
     $dir = $EvidenceDir
     if ([string]::IsNullOrWhiteSpace($dir)) { $dir = [string](Get-DvProp $evidence 'localEvidenceDir') }
-    $res = [ordered]@{ complete = $false; summary = $null; manifest = $null; result = $null; umRun = $null; logText = $null; logSha = $null; dir = $dir; incomplete = @(); invalid = @() }
+    $res = [ordered]@{ complete = $false; summary = $null; manifest = $null; result = $null; umRun = $null; logText = $null; logStrictUtf8 = $false; logSha = $null; dir = $dir; incomplete = @(); invalid = @() }
     if ([string]::IsNullOrWhiteSpace($dir)) {
         $incomplete.Add('EVIDENCE_ABSENT: the receipt names no local evidence directory (evidence.localEvidenceDir) and none was given; nothing can be re-derived')
     } elseif (-not (Test-Path -LiteralPath $dir -PathType Container)) {
@@ -3715,7 +3836,11 @@ function Read-DvEvidenceSet {
             if ($invalid.Count -eq 0) {
                 $res.summary = $parsed['summary']; $res.result = $parsed['result']; $res.umRun = $parsed['umRun']
                 $res.manifest = $(if ($parsed.ContainsKey('manifest')) { $parsed['manifest'] } else { $null })
-                $res.logText = [Text.Encoding]::UTF8.GetString($bytes['logSha256'])
+                # CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the same text as before, and whether the bytes are strict UTF-8 (Test-DvReceiptValid
+                # passes it to Get-DvPlaybackEvidence, as Invoke-VenueLeg does at collection)
+                $logRead = ConvertFrom-DvRunLogBytes -Bytes $bytes['logSha256']
+                $res.logText = $logRead.text
+                $res.logStrictUtf8 = $logRead.strictUtf8
                 $res.logSha = (Get-DvSha256OfBytes $bytes['logSha256'])
                 $res.complete = $true
             }
@@ -5522,20 +5647,32 @@ $script:ExportCdngStageWindowTable = @(
     # ten call sites (adversary pass 22 A2, pass 23 A1), all above :4900, moved every window below by +54; each value re-derived with derive_export_timer_windows on 457da1a1)
     # (CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 forced companion: llrawproc.c added 3 lines above :6131; each value re-derived with derive_export_timer_windows)
     # (CUDA-RECON-AMAZE-KERNEL-OVERLAP-1 forced companion: r7's llrpGpuPlaybackReconDrainBroken and -3 quarantine latches in llrawproc.c moved every window below by +18; each value re-derived with derive_export_timer_windows)
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:6653-6673', 'llrawproc.c:6870-6877') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:6775-6785', 'llrawproc.c:6882-6889') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6806-6826', 'llrawproc.c:6894-6905', 'llrawproc.c:7663-7674') }
-    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :6172-6180, only from inside its windows)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6831-6857', 'llrawproc.c:6910-6925', 'llrawproc.c:7684-7699', 'llrawproc.c:6172-6180') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:6930-6943') }
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:7051-7077', 'llrawproc.c:7082-7541', 'llrawproc.c:7733-7746') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:7785-7798') }
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r6 forced companion: that card's r3-r6 llrawproc.c hunks (the probe boundary record and its note-count mark, the
+    # probe's own-code split, the released-notes take and the drop-only orphan record), all above the worker, moved every window below by +239; each value
+    # re-derived with derive_export_timer_windows on the r6 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 forced companion: r7's llrawproc.c hunks (the sequence-word lookup, fetch and mark, adversary 4b0306a5:A1 and
+    # b6832e0f:A1), all above the worker, moved every window below by +17; each value re-derived with derive_export_timer_windows on the r7 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 forced companion: r8's llrawproc.c hunks (the deadline-gated export lookup, adversary 301908d5:A1, and the
+    # pending-count split, 301908d5:A2, and the lookup sweep's test hook), all above the worker, moved every window below by +57; each value re-derived with
+    # derive_export_timer_windows on the r8 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r11 forced companion, adversary pass 15 A1 on beac2610: r11's llrawproc.c hunks (the probe split's identity check and
+    # eviction bound, sol r10 B1/B2), all above the worker, moved every window below by +36; each value re-derived with derive_export_timer_windows on beac2610)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r14 forced companion, adversary 09272715:A1: the pre-r11 DLL create sites in the probe split's identity check, above the
+    # worker, moved every window below by +12; each value re-derived with derive_export_timer_windows on f4a51c7d)
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:7014-7034', 'llrawproc.c:7231-7238') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:7136-7146', 'llrawproc.c:7243-7250') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7167-7187', 'llrawproc.c:7255-7266', 'llrawproc.c:8024-8035') }
+    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :6533-6541, only from inside its windows)
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7192-7218', 'llrawproc.c:7271-7286', 'llrawproc.c:8045-8060', 'llrawproc.c:6533-6541') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:7291-7304') }
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:7412-7438', 'llrawproc.c:7443-7902', 'llrawproc.c:8094-8107') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:8146-8159') }
     # The lock times. shared_lock: the first lock, the stripes publish lock and relock, the reset lock, AND the refine and publish lock times added to it.
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6627-6773', 'llrawproc.c:6787-6861', 'llrawproc.c:6172-6180',
-        'llrawproc.c:7586-7653', 'llrawproc.c:7815-7819'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7586-7653') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7815-7819') }
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6988-7134', 'llrawproc.c:7148-7222', 'llrawproc.c:6533-6541',
+        'llrawproc.c:7947-8014', 'llrawproc.c:8176-8180'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7947-8014') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:8176-8180') }
     # pre_dualiso_fix: the worker resets it (:6299) and writes it only inside `if (stop_before_dual_iso)` (:6725-6729), which export's literal 0 never enters, so on export it accrues
     # NOWHERE and has no window (r17 key3 B1: the row carried the scaled llrawproc_apply_with_dims_internal call, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.
@@ -7289,7 +7426,7 @@ function Test-DvReceiptValid {
     }
     if ($ev.complete) {
         $derived = Get-DvPlaybackEvidence -Summary $ev.summary -EvidenceManifest $ev.manifest -ResultJson $ev.result -LogText $ev.logText -LogSha256 $ev.logSha -ExpectedClipId $clipId `
-            -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform'))
+            -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform')) -LogNotStrictUtf8:(-not $ev.logStrictUtf8)
         $stored = Get-DvProp $Receipt 'playback'
         if ($null -eq $stored) { $incomplete.Add('RECEIPT_FIELD_ABSENT: the receipt carries no playback block (the source-frame verdict)') }
         else {
@@ -8865,6 +9002,19 @@ function Get-DvCriteriaMetrics {
         }
         elseif ($m.Contains("${name}CouldNotCheck")) { $m.Remove("${name}CouldNotCheck") }
     }
+    # CPU-REDUCED-RECON-FRAMES-CRITERION-1 (93e0a51f A1): cpuReducedReconFrames is the hashed run log's measured-session reduced_recon_frames, as
+    # Get-DvPlaybackEvidence re-derived it (Get-DvCpuReducedReconRead), never a summary.json key of that name (any casing is removed first). A value that is not
+    # an integer >= 0 is absent with a typed CouldNotCheck, so a criterion naming it (the cpu-reduced / receipt specs' cpuReducedReconFrames gt 0) FAILS.
+    foreach ($rrKey in 'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck') { if ($m.Contains($rrKey)) { $m.Remove($rrKey) } }
+    $rrRaw = $(if ($null -ne $Playback) { Get-DvProp $Playback 'cpuReducedReconFrames' } else { $null })
+    $rrValue = $(if (($rrRaw -is [int] -or $rrRaw -is [long]) -and [int64]$rrRaw -ge 0) { [int64]$rrRaw } else { $null })
+    $m['cpuReducedReconFrames'] = $rrValue
+    if ($null -eq $rrValue) {
+        $rrWhy = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'cpuReducedReconFramesCouldNotCheck') } else { '' })
+        $m['cpuReducedReconFramesCouldNotCheck'] = $(if ($null -eq $Playback) { 'no playback block was derived from the run log' }
+                                                     elseif ($rrWhy -ne '') { $rrWhy }
+                                                     else { 'the playback block carries no readable measured-session reduced_recon_frames' })
+    }
     # HFR-NATIVE-60FPS-FULLRES-1 r28 fix iteration 1 (adversary A2 on e052947c): a frozen presentation tail never passes. max_jump and source_fps are
     # measured between the first and the LAST presented frame, so a run that stops presenting at frame 1400 while the engine (the debt cap skipping)
     # reaches 1499 reads max_jump=1, source_fps=24. The conform line's source_advanced is what the presented frames covered; when the engine's
@@ -9709,7 +9859,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText
