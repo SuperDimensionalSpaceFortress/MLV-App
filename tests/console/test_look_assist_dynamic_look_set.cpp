@@ -1,0 +1,722 @@
+// The grade set of a dynamic Look Assist curve (platform/qt/DynamicLookSet.h): what is built when, and which grade each frame shows.
+// The playback model runs the real builder and GUI-side state on a fake clock: a build advances the clock and runs the frames that
+// are due before it ends. The two tests with real threads use a promise and the builder's own state, never a sleep.
+#include "../common/minitest.h"
+
+#include "../../platform/qt/DynamicLookSet.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <functional>
+#include <future>
+#include <memory>
+#include <vector>
+
+using namespace dynamic_look;
+
+namespace
+{
+
+const double kFrameMs = 1000.0 / 24.0;
+
+struct FakeEntry
+{
+    Tuple tuple;
+    int prepared = 0; // how often a publication called it new
+};
+
+struct FakeSnapshot
+{
+    std::vector<Tuple> list;
+    std::function<std::shared_ptr<FakeEntry>( const Tuple & )> onBuild;
+    std::vector<Tuple> tuples( void ) const { return list; }
+    std::shared_ptr<FakeEntry> build( const Tuple &t ) const { return onBuild( t ); }
+};
+
+using FakeLooks = LookState<FakeSnapshot, FakeEntry>;
+
+std::shared_ptr<FakeEntry> entryOf( const Tuple &t )
+{
+    auto e = std::make_shared<FakeEntry>();
+    e->tuple = t;
+    return e;
+}
+
+std::vector<Tuple> exposures( int n )
+{
+    std::vector<Tuple> list;
+    for( int i = 0; i < n; ++i ) list.push_back( { 5 * i, 6000, 0 } );
+    return list;
+}
+
+Identity identityOf( uint64_t baseGen, int frames, int endExposure = 300 )
+{
+    Identity id;
+    id.baseGen = baseGen;
+    id.totalFrames = frames;
+    id.keyframes = { { 0, -300, 6000, 0 }, { frames - 1, endExposure, 6000, 0 } };
+    return id;
+}
+
+// The clip loops while Play is on. Tick k shows frame k % frames at k * kFrameMs and queues every frame up to lookahead ticks ahead;
+// a queued frame keeps the look its lookup served. The curve lands at tick `landing`.
+struct Playback
+{
+    int frames = 121;
+    int landing = 0;
+    int lookahead = 0;
+    double buildMs = 68.0;
+    uint64_t baseGen = 1;
+    std::function<Tuple( int )> grade;
+    std::function<bool( const Tuple & )> fails = []( const Tuple & ) { return false; };
+
+    struct Frame
+    {
+        int queuedAt = 0;      // tick
+        int publishesSeen = 0; // when it was queued
+        bool allBuilt = false; // the last publication had been installed when it was queued
+        Source source = Source::None;
+        Tuple served;
+        Tuple wanted;
+    };
+
+    FakeLooks looks{ false };
+    std::vector<Frame> queued; // by tick
+    int nextTick = 0;
+    double now = 0.0;
+    int snapshots = 0;
+    int builds = 0;
+    std::vector<double> publishMs;
+
+    Tuple wantedAt( int tick ) const { return quantize( grade( tick % frames ) ); }
+    void runTick( void )
+    {
+        const int tick = nextTick++;
+        now = std::max( now, tick * kFrameMs );
+        while( static_cast<int>( queued.size() ) <= tick + lookahead )
+        {
+            Frame f;
+            f.queuedAt = tick;
+            f.publishesSeen = static_cast<int>( publishMs.size() );
+            f.allBuilt = looks.set && looks.set->items.size() + looks.set->failed == std::min( looks.set->tupleTotal, kMaxSetEntries );
+            f.wanted = wantedAt( static_cast<int>( queued.size() ) );
+            if( tick >= landing )
+            {
+                const Served<FakeEntry> s = lookup( f.wanted );
+                f.source = s.source;
+                f.served = s.tuple;
+            }
+            queued.push_back( f );
+        }
+    }
+    // MainWindow::dynamicOverrideCacheEntry while Play is checked.
+    Served<FakeEntry> lookup( const Tuple &wanted )
+    {
+        const Identity id = identityOf( baseGen, frames );
+        looks.keepOnly( id );
+        if( !looks.hasJob )
+        {
+            ++snapshots;
+            auto snapshot = std::make_shared<FakeSnapshot>();
+            snapshot->list = distinctTuples( frames, [this]( int f ) { return quantize( grade( f ) ); } );
+            snapshot->onBuild = [this]( const Tuple &t ) { return build( t ); };
+            looks.start( id, snapshot, [this]() {
+                if( looks.install( []( FakeEntry &e ) { ++e.prepared; } ) ) publishMs.push_back( now );
+            } );
+        }
+        return looks.lookup( wanted );
+    }
+    std::shared_ptr<FakeEntry> build( const Tuple &t )
+    {
+        ASSERT_TRUE( builds < 5000 ); // a job that keeps being restarted fails here instead of playing for ever
+        const double end = now + buildMs;
+        while( nextTick * kFrameMs < end ) runTick();
+        now = end;
+        ++builds;
+        return fails( t ) ? nullptr : entryOf( t );
+    }
+    // Plays until `ticks` ticks ran and every build is done.
+    void play( int ticks )
+    {
+        while( nextTick < ticks )
+        {
+            runTick();
+            looks.builder.runPending();
+        }
+    }
+    // Plays until the set is complete, then one whole loop more.
+    void playPastTheBuilds( void )
+    {
+        play( landing + 1 );
+        play( nextTick + frames + lookahead + 1 );
+    }
+    Source shown( int tick ) const { return classifyShown( queued[tick].source, queued[tick].served, wantedAt( tick ) ); }
+    double steps( int tick ) const { return distanceSteps( queued[tick].served, wantedAt( tick ) ); }
+};
+
+// Sol's B2 input: 0:-300:6000:0;120:300:6000:0, 121 frames, 24 fps, 68 ms a build, landing at frame 20.
+Tuple b2Grade( int frame )
+{
+    return { -300 + 5 * frame, 6000, 0 };
+}
+
+} // namespace
+
+TEST(LookAssistDynamicSet, EveryFrameAfterTheFirstPublicationIsNearItsGradeAndTheSecondLoopIsExact)
+{
+    for( const bool paused : { false, true } ) // paused: the look the last paused frame applied is there before Play
+    {
+        Playback p;
+        p.landing = 20;
+        p.grade = b2Grade;
+        const Tuple before{ -200, 6000, 0 };
+        if( paused ) p.looks.applyFixed( p.baseGen, before, entryOf( before ) );
+        p.playPastTheBuilds();
+        ASSERT_EQ( 1, p.snapshots );
+        ASSERT_EQ( 121, p.builds );
+        ASSERT_NEAR( 1088.0, p.publishMs.front() - 20 * kFrameMs, 0.001 );
+        for( int tick = 0; tick < 20; ++tick ) ASSERT_TRUE( p.shown( tick ) == Source::Base );
+        for( int tick = 20; tick <= 46; ++tick )
+        {
+            ASSERT_TRUE( p.queued[tick].source == ( paused ? Source::Fixed : Source::Base ) );
+            if( paused ) ASSERT_TRUE( p.queued[tick].served == before );
+        }
+        for( int tick = 47; tick <= 120; ++tick )
+        {
+            const Source s = p.shown( tick );
+            ASSERT_TRUE( s == Source::Exact || s == Source::Nearest );
+            ASSERT_TRUE( p.steps( tick ) <= 4.0 );
+        }
+        const int complete = static_cast<int>( std::ceil( p.publishMs.back() / kFrameMs ) );
+        ASSERT_TRUE( complete + 121 <= p.nextTick );
+        for( int tick = complete; tick < complete + 121; ++tick ) ASSERT_TRUE( p.shown( tick ) == Source::Exact );
+    }
+}
+
+TEST(LookAssistDynamicSet, AFrameQueuedBeforeAPublicationKeepsItsLookAndAtMostTheQueueDepthOfThemIsShownAfterIt)
+{
+    for( const int depth : { 0, 1, 2, 3 } )
+    {
+        Playback p;
+        p.landing = 20;
+        p.lookahead = depth;
+        p.grade = b2Grade;
+        p.playPastTheBuilds();
+        int late = 0;
+        for( int tick = 0; tick < p.nextTick; ++tick )
+        {
+            const Playback::Frame &f = p.queued[tick];
+            const bool shownAfter = tick * kFrameMs >= p.publishMs.front();
+            if( f.publishesSeen == 0 )
+            {
+                ASSERT_TRUE( p.shown( tick ) == Source::Base );
+                if( shownAfter ) ++late;
+                continue;
+            }
+            ASSERT_TRUE( p.shown( tick ) == Source::Exact || p.shown( tick ) == Source::Nearest );
+        }
+        ASSERT_EQ( depth, late );
+    }
+}
+
+TEST(LookAssistDynamicSet, AShortCurveIsPublishedOnceAndIsExactFromThen)
+{
+    Playback p;
+    p.frames = 15;
+    p.grade = []( int frame ) { return Tuple{ 5 * frame, 6000, 0 }; };
+    p.playPastTheBuilds();
+    ASSERT_EQ( 15, p.builds );
+    ASSERT_EQ( 1, static_cast<int>( p.publishMs.size() ) );
+    for( int tick = 0; tick < p.nextTick; ++tick )
+    {
+        if( p.queued[tick].publishesSeen ) ASSERT_TRUE( p.shown( tick ) == Source::Exact );
+    }
+}
+
+TEST(LookAssistDynamicSet, ALongCurveStaysWithinTheCapAndWithinOneStep)
+{
+    Playback p;
+    p.frames = 300;
+    p.grade = []( int frame ) { return Tuple{ 0, 2000 + 25 * frame, 0 }; };
+    p.playPastTheBuilds();
+    ASSERT_EQ( 300, static_cast<int>( p.looks.set->tupleTotal ) );
+    ASSERT_EQ( 248, static_cast<int>( p.looks.set->items.size() ) );
+    ASSERT_EQ( 248, p.builds );
+    for( int frame = 0; frame < 300; ++frame )
+    {
+        ASSERT_TRUE( distanceSteps( p.looks.lookup( quantize( p.grade( frame ) ) ).tuple, quantize( p.grade( frame ) ) ) <= 1.0 );
+    }
+}
+
+TEST(LookAssistDynamicSet, BuildOrderCoversTheCurveCoarseToFineWithoutDuplicates)
+{
+    for( const size_t n : { 0, 1, 2, 15, 16, 17, 31, 32, 121, 248, 249, 300, 936 } )
+    {
+        const BuildOrder order = buildOrder( n, kMaxSetEntries );
+        ASSERT_EQ( std::min( n, kMaxSetEntries ), order.indices.size() );
+        std::vector<size_t> sorted = order.indices;
+        std::sort( sorted.begin(), sorted.end() );
+        ASSERT_TRUE( std::adjacent_find( sorted.begin(), sorted.end() ) == sorted.end() );
+        if( n == 0 )
+        {
+            ASSERT_TRUE( order.publishAt.empty() );
+            continue;
+        }
+        ASSERT_TRUE( sorted.back() < n );
+        const auto firstLevel = order.indices.begin() + static_cast<std::ptrdiff_t>( order.publishAt.front() );
+        ASSERT_TRUE( std::find( order.indices.begin(), firstLevel, size_t( 0 ) ) != firstLevel );
+        ASSERT_TRUE( std::find( order.indices.begin(), firstLevel, n - 1 ) != firstLevel );
+        ASSERT_TRUE( std::adjacent_find( order.publishAt.begin(), order.publishAt.end(), std::greater_equal<size_t>() ) == order.publishAt.end() );
+        ASSERT_EQ( order.indices.size(), order.publishAt.back() );
+        if( n <= 16 ) ASSERT_EQ( 1, static_cast<int>( order.publishAt.size() ) );
+        else ASSERT_EQ( 16, static_cast<int>( order.publishAt.front() ) );
+    }
+}
+
+TEST(LookAssistDynamicSet, DistinctTuplesKeepTheOrderOfTheCurve)
+{
+    const int values[] = { 10, 10, 5, 10, 0, 5 };
+    const std::vector<Tuple> t = distinctTuples( 6, [&values]( int f ) { return Tuple{ values[f], 6000, 0 }; } );
+    ASSERT_EQ( 3, static_cast<int>( t.size() ) );
+    ASSERT_EQ( 10, t[0].exposure );
+    ASSERT_EQ( 5, t[1].exposure );
+    ASSERT_EQ( 0, t[2].exposure );
+    // The steps the playing override has always used: half a step rounds away from zero.
+    ASSERT_TRUE( ( quantize( { 3, 6012, 1 } ) == Tuple{ 5, 6000, 2 } ) );
+    ASSERT_TRUE( ( quantize( { -3, 6013, -1 } ) == Tuple{ -5, 6025, -2 } ) );
+    ASSERT_TRUE( ( quantize( { 2, 5987, 0 } ) == Tuple{ 0, 5975, 0 } ) );
+}
+
+TEST(LookAssistDynamicSet, ATieGoesToTheEarlierGradeOfTheCurve)
+{
+    LookSet<FakeEntry> set;
+    set.items.push_back( { 0, 1, { 10, 6000, 0 }, entryOf( { 10, 6000, 0 } ) } );
+    set.items.push_back( { 1, 0, { 0, 6000, 0 }, entryOf( { 0, 6000, 0 } ) } );
+    const Served<FakeEntry> s = serve( &set, Served<FakeEntry>(), Tuple{ 5, 6000, 0 } );
+    ASSERT_TRUE( s.source == Source::Nearest );
+    ASSERT_EQ( 10, s.tuple.exposure );
+    // One step of each kind counts the same.
+    ASSERT_NEAR( 3.0, distanceSteps( { 0, 6000, 0 }, { 5, 5975, -2 } ), 1e-9 );
+}
+
+TEST(LookAssistDynamicSet, MovedDualIsoPeaksTakeNoSecondSnapshot)
+{
+    // Three frames in a row with peaks 29952, 30208 and 30464 while one set builds. The peaks are no part of the identity; the served
+    // copy of the config takes them.
+    struct Config
+    {
+        bool applyHighlightReconstruction = true;
+        bool highlightReconDualIso = true;
+        bool applyGradient = false;
+        int highestGreenDiso = 29952;
+        int gradientHighestGreenDiso = 0;
+        uint64_t signature = 7;
+        uint64_t lutGroupDigests[3] = { 11, 22, 33 };
+    };
+    Playback p;
+    p.grade = b2Grade;
+    const Config built;
+    for( const int peak : { 29952, 30208, 30464 } )
+    {
+        p.lookup( p.wantedAt( 0 ) );
+        Config served = built;
+        refreshDualIsoPeaks( served, peak, peak, 1 );
+        ASSERT_EQ( peak, served.highestGreenDiso );
+        ASSERT_EQ( peak == 29952, served.signature == built.signature );
+    }
+    ASSERT_EQ( 1, p.snapshots );
+    ASSERT_EQ( 1, p.looks.sets );
+}
+
+TEST(LookAssistDynamicSet, ANewKeyInTheMiddleOfAJobEndsItAndTheNewJobRuns)
+{
+    FakeLooks looks( false );
+    int oldBuilds = 0;
+    int newBuilds = 0;
+    int posts = 0;
+    const Identity next = identityOf( 1, 121, 295 ); // one field of one keyframe differs
+    ASSERT_FALSE( identityOf( 1, 121 ) == next );
+    auto second = std::make_shared<FakeSnapshot>();
+    second->list = exposures( 20 );
+    second->onBuild = [&]( const Tuple &t ) { ++newBuilds; return entryOf( t ); };
+    auto first = std::make_shared<FakeSnapshot>();
+    first->list = exposures( 121 );
+    first->onBuild = [&]( const Tuple &t ) {
+        if( ++oldBuilds == 16 ) // the build whose end would publish the first level
+        {
+            looks.keepOnly( next );
+            ASSERT_FALSE( looks.hasJob );
+            looks.start( next, second, [&]() { ++posts; } );
+        }
+        return entryOf( t );
+    };
+    looks.start( identityOf( 1, 121 ), first, []() { ASSERT_TRUE( false ); } );
+    looks.builder.runPending();
+    ASSERT_EQ( 16, oldBuilds );
+    ASSERT_EQ( 20, newBuilds );
+    ASSERT_EQ( 2, posts );
+    ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+    ASSERT_TRUE( looks.set->identity == next );
+    ASSERT_EQ( 20, static_cast<int>( looks.set->items.size() ) );
+    // Every field of the identity counts.
+    for( int field = 0; field < 4; ++field )
+    {
+        Identity other = next;
+        ++other.keyframes[1][field];
+        ASSERT_FALSE( other == next );
+    }
+    ASSERT_FALSE( identityOf( 2, 121, 295 ) == next );
+    Identity shorter = next;
+    --shorter.totalFrames;
+    ASSERT_FALSE( shorter == next );
+}
+
+namespace
+{
+
+// A payload and a snapshot that count themselves, for the tests with a real worker thread.
+struct Counted
+{
+    explicit Counted( std::atomic<int> *n ) : alive( n ) { ++*alive; }
+    ~Counted() { --*alive; }
+    Counted( const Counted & ) = delete;
+    Counted &operator=( const Counted & ) = delete;
+    std::atomic<int> *alive;
+};
+
+struct CountedSnapshot
+{
+    explicit CountedSnapshot( std::atomic<int> *n ) : self( n ) {}
+    Counted self;
+    std::function<void()> onBuild;
+    std::vector<Tuple> tuples( void ) const { return exposures( 121 ); }
+    std::shared_ptr<Counted> build( const Tuple & ) const
+    {
+        onBuild();
+        return std::make_shared<Counted>( self.alive );
+    }
+};
+
+// Runs a job on the builder's own thread up to its 17th build, with the first level published and not taken, ends it with `end`
+// while that build is in flight, and checks that nothing runs or lives on return. The build ends only once it sees the cancel (the
+// builder's figures go back to 0), so it is in flight when `end` is called, whatever the scheduling.
+void endsWithNothingAlive( const std::function<void( SetBuilder<CountedSnapshot, Counted> & )> &end )
+{
+    std::atomic<int> alive{ 0 };
+    std::atomic<int> running{ 0 };
+    std::atomic<int> posts{ 0 };
+    SetBuilder<CountedSnapshot, Counted> builder;
+    std::promise<void> inFlight;
+    int builds = 0;
+    auto snapshot = std::make_shared<CountedSnapshot>( &alive );
+    snapshot->onBuild = [&]() {
+        ++running;
+        if( ++builds == 17 )
+        {
+            inFlight.set_value();
+            while( builder.progress().built != 0 ) std::this_thread::yield();
+        }
+        --running;
+    };
+    builder.start( { identityOf( 1, 121 ), std::move( snapshot ), [&]() { ++posts; } } );
+    inFlight.get_future().wait();
+    builder.retire( std::make_shared<Counted>( &alive ) );
+    ASSERT_EQ( 1, posts.load() );
+    ASSERT_EQ( 1, running.load() );
+    end( builder );
+    ASSERT_EQ( 0, running.load() );
+    ASSERT_EQ( 0, alive.load() );
+    ASSERT_EQ( 17, builds );
+    ASSERT_EQ( 1, posts.load() );
+    ASSERT_TRUE( builder.take().set == nullptr );
+}
+
+} // namespace
+
+TEST(LookAssistDynamicSet, CancelAndWaitIdleLeavesNoBuildAndNoPayload)
+{
+    for( int i = 0; i < 20; ++i )
+    {
+        endsWithNothingAlive( []( SetBuilder<CountedSnapshot, Counted> &b ) { b.cancelAndWaitIdle(); } );
+    }
+}
+
+TEST(LookAssistDynamicSet, StopAndJoinLeavesNoBuildAndNoPayloadAndRefusesALaterJob)
+{
+    for( int i = 0; i < 20; ++i )
+    {
+        endsWithNothingAlive( []( SetBuilder<CountedSnapshot, Counted> &b ) {
+            b.stopAndJoin();
+            std::atomic<int> alive{ 0 };
+            auto late = std::make_shared<CountedSnapshot>( &alive );
+            late->onBuild = []() {};
+            b.start( { identityOf( 1, 121 ), std::move( late ), []() {} } );
+            b.retire( std::make_shared<Counted>( &alive ) );
+            b.cancelAndWaitIdle();
+            ASSERT_EQ( 0, alive.load() );
+        } );
+    }
+}
+
+TEST(LookAssistDynamicSet, AJobAfterACancelBuildsOnTheSameThread)
+{
+    std::atomic<int> alive{ 0 };
+    SetBuilder<CountedSnapshot, Counted> builder;
+    for( int round = 0; round < 3; ++round )
+    {
+        std::promise<void> complete;
+        auto snapshot = std::make_shared<CountedSnapshot>( &alive );
+        snapshot->onBuild = []() {};
+        int posts = 0;
+        builder.start( { identityOf( 1, 121 ), std::move( snapshot ), [&]() { if( ++posts == 4 ) complete.set_value(); } } );
+        complete.get_future().wait(); // 16, 32, 64 and 121 builds
+        const auto p = builder.take();
+        ASSERT_TRUE( p.set != nullptr );
+        ASSERT_EQ( 121, static_cast<int>( p.set->items.size() ) );
+        ASSERT_EQ( 0, static_cast<int>( p.firstNew ) );
+        builder.cancelAndWaitIdle();
+    }
+    ASSERT_EQ( 0, alive.load() );
+}
+
+TEST(LookAssistDynamicSet, AFailedBuildIsSkippedAndAllFailedPublishesNothingAndStartsNothing)
+{
+    Playback one;
+    one.grade = b2Grade;
+    one.fails = []( const Tuple &t ) { return t.exposure == 0; }; // frame 60
+    one.playPastTheBuilds();
+    ASSERT_EQ( 1, static_cast<int>( one.looks.set->failed ) );
+    ASSERT_EQ( 1, static_cast<int>( one.looks.builder.progress().failed ) );
+    ASSERT_EQ( 120, static_cast<int>( one.looks.builder.progress().built ) );
+    for( int frame = 0; frame < 121; ++frame )
+    {
+        const Served<FakeEntry> s = one.looks.lookup( b2Grade( frame ) );
+        ASSERT_TRUE( s.source == ( frame == 60 ? Source::Nearest : Source::Exact ) );
+        ASSERT_TRUE( distanceSteps( s.tuple, b2Grade( frame ) ) <= 1.0 );
+    }
+
+    Playback all;
+    all.grade = b2Grade;
+    all.fails = []( const Tuple & ) { return true; };
+    all.playPastTheBuilds();
+    ASSERT_EQ( 1, all.snapshots );
+    ASSERT_EQ( 121, all.builds );
+    ASSERT_TRUE( all.publishMs.empty() );
+    ASSERT_EQ( 121, static_cast<int>( all.looks.builder.progress().failed ) );
+    for( int tick = 0; tick < all.nextTick; ++tick ) ASSERT_TRUE( all.shown( tick ) == Source::Base );
+}
+
+TEST(LookAssistDynamicSet, AReplacedPublicationKeepsItsEntriesMarkedNew)
+{
+    // The levels of 121 grades are 16, 32, 64 and 121. Bit k of the mask: the GUI thread takes publication k right after its post. Each
+    // entry is prepared exactly once, whatever was replaced untaken.
+    for( int mask = 0; mask < 16; ++mask )
+    {
+        FakeLooks looks( false );
+        int publication = 0;
+        size_t seen = 0;
+        const auto take = [&]() {
+            const auto prepare = []( FakeEntry &e ) { ++e.prepared; };
+            const bool installed = looks.install( prepare );
+            if( !installed ) return;
+            seen = looks.set->items.size();
+            for( const auto &item : looks.set->items ) ASSERT_EQ( 1, item.entry->prepared );
+        };
+        auto snapshot = std::make_shared<FakeSnapshot>();
+        snapshot->list = exposures( 121 );
+        snapshot->onBuild = entryOf;
+        looks.start( identityOf( 1, 121 ), snapshot, [&]() {
+            if( mask & ( 1 << publication++ ) ) take();
+        } );
+        looks.builder.runPending();
+        ASSERT_EQ( 4, publication );
+        take();
+        ASSERT_EQ( 121, static_cast<int>( seen ) );
+    }
+}
+
+TEST(LookAssistDynamicSet, TheFixedLookHoldsUntilTheFirstPublicationAndEndsWithItsSettings)
+{
+    Playback p;
+    p.grade = b2Grade;
+    const Tuple paused{ 17, 5010, 3 }; // a paused grade is not quantized
+    const auto entry = entryOf( paused );
+    p.looks.applyFixed( p.baseGen, paused, entry );
+    int fixed = 0;
+    p.play( 1 );
+    for( int tick = 0; tick < p.nextTick; ++tick )
+    {
+        if( p.queued[tick].publishesSeen ) continue;
+        ASSERT_TRUE( p.queued[tick].source == Source::Fixed );
+        ASSERT_TRUE( p.queued[tick].served == paused );
+        ++fixed;
+    }
+    ASSERT_EQ( 27, fixed );
+    ASSERT_TRUE( p.looks.fixed.entry == entry );
+
+    // Other base settings: the next lookup drops it, and the set with it.
+    p.baseGen = 2;
+    ASSERT_TRUE( p.lookup( p.wantedAt( 0 ) ).source == Source::Base );
+    ASSERT_TRUE( p.looks.fixed.entry == nullptr );
+    ASSERT_TRUE( p.looks.set == nullptr );
+    ASSERT_EQ( 2, p.snapshots );
+}
+
+TEST(LookAssistDynamicSet, ShownGradesAreCountedAgainstTheGradeTheCurveWants)
+{
+    const Tuple a{ 10, 6000, 0 };
+    const Tuple b{ 15, 6000, 0 };
+    ASSERT_TRUE( classifyShown( Source::Exact, a, a ) == Source::Exact );
+    ASSERT_TRUE( classifyShown( Source::Exact, a, b ) == Source::Nearest ); // the curve moved after it was queued
+    ASSERT_TRUE( classifyShown( Source::Nearest, a, a ) == Source::Exact );
+    ASSERT_TRUE( classifyShown( Source::Nearest, a, b ) == Source::Nearest );
+    ASSERT_TRUE( classifyShown( Source::Fixed, a, b ) == Source::Fixed );
+    ASSERT_TRUE( classifyShown( Source::Fixed, a, a ) == Source::Exact );
+    ASSERT_TRUE( classifyShown( Source::Base, a, a ) == Source::Base );
+    ASSERT_TRUE( classifyShown( Source::None, a, a ) == Source::Base ); // queued with no active override
+
+    PlayGradeCounts c;
+    ASSERT_EQ( 0, c.firstExactAt );
+    ASSERT_EQ( 0, c.lastInexactAt );
+    for( const Source s : { Source::Base, Source::Fixed, Source::Nearest, Source::Exact, Source::Nearest, Source::Exact, Source::Exact } ) c.add( s );
+    ASSERT_EQ( 7, c.shown );
+    ASSERT_EQ( 3, c.exact );
+    ASSERT_EQ( 2, c.nearest );
+    ASSERT_EQ( 1, c.fixed );
+    ASSERT_EQ( 1, c.base );
+    ASSERT_EQ( 4, c.firstExactAt );
+    ASSERT_EQ( 5, c.lastInexactAt );
+}
+
+TEST(LookAssistDynamicSet, TimingSweepEveryFrameQueuedAfterAPublicationIsCloseAndAfterTheLastIsExact)
+{
+    // Build time 20..140 ms, number of grades, landing frame and look-ahead depth. After the first publication a frame is at most half
+    // the widest gap of the first level away from its grade; after the last one it is exact, or within one step past the cap.
+    int cases = 0;
+    int worst = 0;
+    for( int buildMs = 20; buildMs <= 140; buildMs += 10 )
+    {
+        for( const int n : { 1, 15, 16, 17, 121, 300 } )
+        {
+            const int gap = n <= 16 ? 0 : ( n - 1 + 14 ) / 15;
+            const double bound = ( gap + 1 ) / 2;
+            for( const int landing : { 0, 1, 20, 119 } )
+            {
+                for( int depth = 0; depth <= 3; ++depth )
+                {
+                    Playback p;
+                    p.frames = std::max( 121, n );
+                    p.buildMs = buildMs;
+                    p.landing = landing;
+                    p.lookahead = depth;
+                    p.grade = [n, &p]( int frame ) { return Tuple{ 5 * ( frame * n / p.frames ), 6000, 0 }; };
+                    p.playPastTheBuilds();
+                    bool ok = p.builds == std::min( n, 248 ) && p.snapshots == 1 && !p.publishMs.empty();
+                    int after = 0;
+                    for( int tick = 0; tick < p.nextTick; ++tick )
+                    {
+                        const Playback::Frame &f = p.queued[tick];
+                        const Source s = p.shown( tick );
+                        const double steps = p.steps( tick );
+                        if( f.publishesSeen > 0 )
+                        {
+                            ok = ok && ( s == Source::Exact || s == Source::Nearest ) && steps <= bound;
+                            worst = std::max( worst, static_cast<int>( steps ) );
+                        }
+                        if( f.allBuilt )
+                        {
+                            ok = ok && ( n <= 248 ? s == Source::Exact : steps <= 1.0 );
+                            ++after;
+                        }
+                    }
+                    if( !ok || after < p.frames )
+                    {
+                        std::printf( "[timing-sweep] build_ms=%d grades=%d landing=%d depth=%d after=%d\n", buildMs, n, landing, depth, after );
+                    }
+                    ASSERT_TRUE( ok );
+                    ASSERT_TRUE( after >= p.frames );
+                    ++cases;
+                }
+            }
+        }
+    }
+    std::printf( "[timing-sweep] points=%d worst_steps=%d\n", cases, worst );
+    ASSERT_EQ( 13 * 6 * 4 * 4, cases );
+}
+
+namespace
+{
+
+struct FakePeakConfig
+{
+    bool applyHighlightReconstruction = true;
+    bool highlightReconDualIso = true;
+    bool applyGradient = false;
+    int highestGreenDiso = 0;
+    int gradientHighestGreenDiso = 0;
+    uint64_t signature = 0x1234;
+    uint64_t lutGroupDigests[3] = { 11, 22, 33 };
+};
+
+} // namespace
+
+TEST(LookAssistDynamicSet, AServedConfigTakesTheLiveDualIsoPeaks)
+{
+    // Every built x live pair of a peak grid (the engine's (i-1)<<8 values and 65535), with and without a gradient, against "a config
+    // built now": its peaks, the same signature and digests exactly when the peaks did not move, a different signature for every other
+    // peak. A config that does not read the peaks is untouched.
+    std::vector<int> peaks;
+    for( int i = 0; i < 256; i += 15 ) peaks.push_back( i << 8 );
+    peaks.push_back( 65535 );
+    for( int gradientOn = 0; gradientOn < 2; ++gradientOn )
+    {
+        for( const int from : peaks )
+        {
+            std::vector<uint64_t> signatures;
+            for( const int to : peaks )
+            {
+                FakePeakConfig c;
+                c.applyGradient = gradientOn != 0;
+                c.highestGreenDiso = from;
+                c.gradientHighestGreenDiso = gradientOn ? from : 0;
+                const FakePeakConfig before = c;
+                refreshDualIsoPeaks( c, to, to, 1 );
+                ASSERT_EQ( to, c.highestGreenDiso );
+                ASSERT_EQ( gradientOn ? to : 0, c.gradientHighestGreenDiso );
+                ASSERT_EQ( from == to, c.signature == before.signature );
+                ASSERT_EQ( from == to, c.lutGroupDigests[1] == before.lutGroupDigests[1] );
+                ASSERT_EQ( before.lutGroupDigests[0], c.lutGroupDigests[0] );
+                ASSERT_EQ( before.lutGroupDigests[2], c.lutGroupDigests[2] );
+                signatures.push_back( c.signature );
+                for( int off = 0; off < 2; ++off )
+                {
+                    FakePeakConfig idle = before;
+                    ( off ? idle.applyHighlightReconstruction : idle.highlightReconDualIso ) = false;
+                    refreshDualIsoPeaks( idle, to, to, 1 );
+                    ASSERT_EQ( from, idle.highestGreenDiso );
+                    ASSERT_EQ( before.signature, idle.signature );
+                }
+            }
+            std::sort( signatures.begin(), signatures.end() );
+            ASSERT_TRUE( std::adjacent_find( signatures.begin(), signatures.end() ) == signatures.end() );
+        }
+    }
+}
+
+TEST(LookAssistDynamicSet, AMovedGradientMaskOrCameraMatrixMovesTheKey)
+{
+    // Every (gradient applied with revision, camera matrix) pair has its own key; a mask no gradient reads has none.
+    std::vector<uint64_t> keys;
+    for( uint64_t revision = 0; revision < 300; ++revision )
+    {
+        for( int cam = 0; cam < 3; ++cam )
+        {
+            keys.push_back( unhashedInputsKey( true, revision, static_cast<uint8_t>( cam ) ) );
+            ASSERT_EQ( unhashedInputsKey( false, 0, static_cast<uint8_t>( cam ) ), unhashedInputsKey( false, revision, static_cast<uint8_t>( cam ) ) );
+        }
+    }
+    for( int cam = 0; cam < 3; ++cam ) keys.push_back( unhashedInputsKey( false, 0, static_cast<uint8_t>( cam ) ) );
+    std::sort( keys.begin(), keys.end() );
+    ASSERT_TRUE( std::adjacent_find( keys.begin(), keys.end() ) == keys.end() );
+}
