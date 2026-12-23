@@ -2273,13 +2273,16 @@ function Get-IdleAllowanceSec {
     [int][Math]::Floor($probeIdleCap - ([Diagnostics.Stopwatch]::GetTimestamp() - $idleAnchorTs) / [double][Diagnostics.Stopwatch]::Frequency)
 }
 
-function Get-LeaseIdleEnd([string]$Token, [string]$LeaseId) {
+function Get-LeaseIdleEnd([string]$Token, [string]$LeaseId, $EndUtc = $null) {
     # LEASE-BATCH-IDLE-END-UNSEEN-1: the agent releases a parked batch lease after LeaseBatchIdleSec (300 s) with no job (ultra-magnus-agent.ps1 Update-LeaseBatchHold) and writes its
     # receipt line (endReason=idle) at once. A quiet probe that waits in Wait-VenueQuiet's queue gate submits no job for that long, so the lease can end under the wait while the runner
     # keeps counting its room. Read BY NAME (logs\lease-batch-<token>.jsonl). Returns the agent's record when this lease ended idle, else $null (absent, unreadable, ended another way:
     # an unreadable share is no evidence, and the leg's own admission still types a lost lease after it runs).
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r9 (adversary-bcb881aa.json A3): -EndUtc is the read's absolute end (the run's deadline, for a read made before more work is started): past it no
+    # read starts and none is waited for. A read that only types a leg that already ran passes none.
+    $idleReadEnd = @{}; if ($null -ne $EndUtc) { $idleReadEnd.EndUtc = $EndUtc }
     if ([string]::IsNullOrWhiteSpace($LeaseId)) { return $null }
-    $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $Token -LeaseId $LeaseId
+    $ar = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $Token -LeaseId $LeaseId @idleReadEnd
     if ($ar.state -ceq 'FOUND' -and $ar.record.endReason -is [string] -and [string]::Equals([string]$ar.record.endReason, 'idle', [StringComparison]::Ordinal)) { return $ar.record }   # exact scalar only (adversary A2: a one-element array casts to 'idle')
     $null
 }
@@ -2958,10 +2961,10 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $jrLeft = ($deadline - [DateTime]::UtcNow).TotalSeconds
                 if ($jrLeft -le 0) { break }
                 if ($jr.state -ceq 'FOUND') { $openResultTs = [Diagnostics.Stopwatch]::GetTimestamp(); $op = [pscustomobject]@{ outcome = 'RECEIPT_BY_NAME'; result = $jr.result; message = $null }; break }
-                # (adversary-096b6195.json A2: a poll is at least 20 ms, about one timer tick, and the wait ends only when not even that fits)
-                $jrPoll = [Math]::Max(0.02, [Math]::Min([Math]::Min([double]$ClaimPollSec, 5.0), $jrLeft / 2))
-                if ($jrPoll -ge $jrLeft) { break }
-                Start-Sleep -Seconds $jrPoll
+                # r9 (adversary-bcb881aa.json A4, 096b6195 A2): the wait ends at its end, never before it. A timer sleep can overrun by about one tick (16 ms), so once half the time left is under
+                # 50 ms the next read follows at once: at most the last 100 ms, each pass paid by a share read. A receipt is missed only when no read fits between its landing and the end.
+                $jrPoll = [Math]::Min([Math]::Min([double]$ClaimPollSec, 5.0), $jrLeft / 2)
+                if ($jrPoll -ge 0.05) { Start-Sleep -Seconds $jrPoll }
             }
         }
         $adm = $(if ($null -ne $op.result) { $op.result.admission } else { $null })
@@ -3144,7 +3147,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 if ($q.verdict -ceq 'VENUE_QUIET_UNKNOWN') { $b.endReason = 'PROBE_VENUE_QUIET_UNKNOWN'; $b.endDetail = $q.reason; Set-Stop 'VENUE_QUIET_UNKNOWN' 6; break }
                 # LEASE-BATCH-IDLE-END-UNSEEN-1: the probe may have waited past the agent's idle bound with no job submitted: if the agent released this lease as idle, the reading
                 # above was taken on a lease that is gone. No leg is launched on it and no more room is counted: the batch ends typed (never LEASE_LOST) and the leg goes to the next batch.
-                $ie = Get-LeaseIdleEnd $token ([string]$b.leaseId)
+                $ie = Get-LeaseIdleEnd $token ([string]$b.leaseId) $deadline
                 if ($null -ne $ie) {
                     # r2 (adversary r2 A2, opus r1 H1): the agent's instant by what ConvertFrom-Json handed back, never through [string] (that drops a DateTime's zone); r2 (adversary r2 A1):
                     # the log line is best effort. r4 (Grok G9): both live in Set-BatchLeaseIdleEnded, shared with every other site that types this end
@@ -3353,7 +3356,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # room checks below (which so also cover the time this read takes): released idle, nothing is launched and the leg goes to the next batch, as after the probe.
                 # (adversary-096b6195.json A4: the agent writes one receipt line per lease, at its end, so a line with ANY end means the lease is over, typed as a leg stopped for that reason is; and a receipt
                 # that cannot be read is trusted only while the agent's idle time is not spent. A release published right after this read is a race no re-read closes, and is not claimed here.)
-                $le = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $token -LeaseId ([string]$b.leaseId)
+                # r9 (adversary-bcb881aa.json A3): the read ends at the run's deadline: past it none starts, and the deadline check below ends the batch
+                $le = Read-VenueLeaseBatchReceipt -AgentShare $AgentShare -Token $token -LeaseId ([string]$b.leaseId) -EndUtc $deadline
                 if ($le.state -ceq 'FOUND') {
                     $b.legsAttempted--; $leWhy = $le.record.endReason
                     if ($leWhy -is [string] -and [string]::Equals($leWhy, 'idle', [StringComparison]::Ordinal)) {
@@ -3364,11 +3368,6 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     }
                     break
                 }
-                if ($le.state -ceq 'UNKNOWN' -and (Get-IdleAllowanceSec) -le 0) {
-                    $b.legsAttempted--; $launchShort = $true; $b.endReason = 'LEASE_REMAINING_SHORT'
-                    $b.endDetail = "at the launch of leg $($leg.name): the agent's idle time for lease $($b.leaseId) is spent and its lease receipt could not be read ($($le.error)): no leg launched, it goes to the next batch"
-                    break
-                }
                 # r8 pass 3 (adversary r8 pass 2 A3): the launch is the leg's dispatch. The guards since the checks above (the output's, the RUN line's) can block on a share, so the
                 # claim and the lease's room are asked again HERE: a lost claim, or less room than the leg's budget, starts nothing (the leg goes to the next batch)
                 $cl = Get-VenueClaimKeeperLoss -Keeper $claimKeeper -ClaimExpiresUtc $claim.expiresUtc
@@ -3377,6 +3376,16 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 if ([DateTime]::UtcNow -ge $deadline) {
                     $b.legsAttempted--; $b.endReason = 'DEADLINE'; $b.endDetail = "at the launch of leg $($leg.name): the run deadline passed (deadline=$($deadline.ToString('o'))): no leg launched"
                     Set-Stop 'DEADLINE' 3; LogBest "DEADLINE batch=$batchNo leg=$($leg.name) phase=launch (the run deadline passed after the probe: no leg launched)"   # r2 (adversary r2 A1): typed first, logged best effort
+                    break
+                }
+                # r9 (adversary-bcb881aa.json A1): the agent releases the lease BEFORE it appends its receipt line, and swallows an append that fails, so no line (ABSENT) is no proof the lease lives: once the
+                # agent's whole idle bound is spent nothing is launched. ABSENT is measured against the bound itself (the allowance plus the margin taken off it: a lease with a readable, silent
+                # receipt is not over inside the margin), an unreadable receipt against the allowance, as before. The time is counted from the last probe's dispatch (Get-IdleAllowanceSec), the only
+                # instant provably no later than its last job, so a probe that itself took the whole bound sends its leg to the next batch too: a lease more, never a leg on a lease that ended.
+                $idleLeft = [long](Get-IdleAllowanceSec) + $(if ($le.state -ceq 'ABSENT') { $ProbeIdleMarginSec } else { 0 })
+                if ($idleLeft -le 0) {
+                    $b.legsAttempted--; $launchShort = $true; $b.endReason = 'LEASE_REMAINING_SHORT'
+                    $b.endDetail = "at the launch of leg $($leg.name): the agent's idle time for lease $($b.leaseId) is spent and its lease receipt $(if ($le.state -ceq 'ABSENT') { 'says nothing (no line for the lease)' } else { "could not be read ($($le.error))" }): no leg launched, it goes to the next batch"
                     break
                 }
                 if ($cl -or $roomAtLaunch -lt $legBudget) {
@@ -3568,7 +3577,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             # r3 adversary pass 2 A2: a room-short end can come before the next probe's receipt read (a busy sleep that woke past the idle release). If the agent released this
             # lease as idle, that is the end (LEASE_IDLE_ENDED, and it counts toward -IdleEndedZeroLegMax), never a room-short one that hides it.
             if ($b.endReason -ceq 'LEASE_REMAINING_SHORT') {
-                $ieS = Get-LeaseIdleEnd $token ([string]$b.leaseId)
+                $ieS = Get-LeaseIdleEnd $token ([string]$b.leaseId) $deadline
                 # r4 (Grok G9): typed through the one helper, so this end clamps leaseEndUtc and logs LEASE_IDLE_ENDED exactly as the in-loop end does
                 if ($null -ne $ieS) { Set-BatchLeaseIdleEnded $b $ieS $(if ($pending.Count -gt 0) { $pending[0].name } else { '' }) 'before the batch ended room-short: the end is the idle release' 'found at the batch end: the room-short end came after the idle release' -AppendDetail }
             }
@@ -3623,7 +3632,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
             # r5 (adversary-f3af8a4c.json A3): the window's end for each read below, on one clock: no read starts or is acted on past it
             # r7 (sol key r6 B3, adversary-24c1bc72.json A5): ONE clock start for all of it: the reads' end, the time left, the loop's end and the receipt's waitedSec. (A second start before
             # this one let a pause between the two give the reads a window that ended after the loop's own.)
-            $cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()
+            $cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew(); $crInTime = $null
             while ($true) {
                 # r3 (adversary-2584b479.json A3 sibling): each read is given at most what is left of -CancelReconcileSec (rounded up, at least 1, at most the helper's 30): a 1 s
                 # window let one stalled read hold the claim for the helper's full 30 s
@@ -3633,11 +3642,12 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 # r7 (sol key r6 B3): the window is asked again once the read is back, on one reading: an answer in hand at or past its end is not used (UNRECONCILED, as an answer that never
                 # came), and the next poll is cut to at most half of what is left (never dropped because a whole one does not fit: adversary-24c1bc72.json A3)
                 $crLeft = $CancelReconcileSec - $tcClock.Elapsed.TotalSeconds
-                if ($crLeft -le 0) { if ($cr.state -cne 'UNKNOWN') { $cr = [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = "the ${CancelReconcileSec} s reconcile window had ended when the read came back: its answer is not used" } }; break }
+                # r9 (A4): the last read is now usually the one the window's end cuts off, so what is recorded then is the last answer that came inside the window (ABSENT, most often)
+                if ($crLeft -le 0) { if ($null -ne $crInTime) { $cr = $crInTime } elseif ($cr.state -cne 'UNKNOWN') { $cr = [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = "the ${CancelReconcileSec} s reconcile window had ended when the read came back: its answer is not used" } }; break }
                 if ($cr.state -ceq 'FOUND') { break }
-                $crPoll = [Math]::Max(0.02, [Math]::Min([Math]::Min([double]$ClaimPollSec, 5.0), $crLeft / 2))   # (adversary-096b6195.json A2: the same shape as the open's poll above)
-                if ($crPoll -ge $crLeft) { break }
-                Start-Sleep -Seconds $crPoll
+                $crInTime = $cr
+                $crPoll = [Math]::Min([Math]::Min([double]$ClaimPollSec, 5.0), $crLeft / 2)   # r9 (adversary-bcb881aa.json A4): the same shape as the open's poll above
+                if ($crPoll -ge 0.05) { Start-Sleep -Seconds $crPoll }
             }
             $ca = $(if ($cr.state -ceq 'FOUND') { $cr.result.admission } else { $null })
             # CANCELLED: it left the gate with no lease. RAN_BEFORE_CANCEL: its lease turned active first, so it is this batch's lease and the close below releases it.
