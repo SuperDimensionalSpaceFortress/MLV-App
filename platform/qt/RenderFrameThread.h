@@ -457,10 +457,22 @@ public:
      * request or warm start can begin while it runs. Returns whether onIdleLocked ran. */
     bool runIfIdleNoWait( bool exceptPlaybackLookahead, int activePlaybackTarget, uint64_t activeGeneration,
                           uint64_t epoch, const std::function<void()> &onIdleLocked );
-    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the caller's own start and end stamps (mlv_stage_timing_now()), so the overlap
-     * window is the window the caller reports. Neither reads the clock again. */
-    void resetPipelineOverlapMeter( double startStageTime );
-    playback_overlap::OverlapSnapshot pipelineOverlapSnapshot( double endStageTime );
+    void resetPipelineOverlapMeter( void );
+    playback_overlap::OverlapSnapshot pipelineOverlapSnapshot( void );
+    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the window from Play to Stop, beside the two above. The caller takes the hold, then
+     * reads its own start or end stamp (mlv_stage_timing_now()), then passes both: no stage call lands in between. */
+    playback_overlap::OverlapMeter::Hold holdPipelineOverlapMeter( void ) { return m_overlapMeter.hold(); }
+    void openPipelineOverlapPlayWindow( const playback_overlap::OverlapMeter::Hold &hold, double startStageTime )
+    {
+        m_overlapMeter.openPlayWindow( hold, startStageTime * 1000.0 );
+    }
+    playback_overlap::OverlapSnapshot pipelineOverlapPlayWindow( playback_overlap::OverlapMeter::Hold hold,
+                                                                double startStageTime, double endStageTime )
+    {
+        playback_overlap::OverlapSnapshot s = m_overlapMeter.playWindow( std::move( hold ), endStageTime * 1000.0 );
+        s.windowMs = ( endStageTime - startStageTime ) * 1000.0;   // as elapsed_ms is computed: the same digits
+        return s;
+    }
     /* CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build span (that thread only). No lock at all: not
      * m_mutex and not the meter's own, which renderEnd takes before a frame is published. */
     void notePlaybackPrepBegin( void )

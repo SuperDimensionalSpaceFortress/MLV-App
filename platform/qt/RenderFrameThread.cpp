@@ -1436,14 +1436,14 @@ bool RenderFrameThread::isIdleExceptPlaybackLookaheadLocked( int activePlaybackT
     return true;
 }
 
-void RenderFrameThread::resetPipelineOverlapMeter( double startStageTime )
+void RenderFrameThread::resetPipelineOverlapMeter( void )
 {
-    m_overlapMeter.reset( startStageTime * 1000.0 );
+    m_overlapMeter.reset( mlv_stage_timing_now() * 1000.0 );
 }
 
-playback_overlap::OverlapSnapshot RenderFrameThread::pipelineOverlapSnapshot( double endStageTime )
+playback_overlap::OverlapSnapshot RenderFrameThread::pipelineOverlapSnapshot( void )
 {
-    return m_overlapMeter.snapshot( endStageTime * 1000.0 );
+    return m_overlapMeter.snapshot( mlv_stage_timing_now() * 1000.0 );
 }
 
 bool RenderFrameThread::downstreamFrameInFlightLocked( int excludeSlotIndex ) const

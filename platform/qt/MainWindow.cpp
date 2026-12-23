@@ -34518,6 +34518,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 
     m_playbackLookaheadRequestsIssued = 0;
     m_playbackLookaheadCoveredRequests = 0;
+    if( m_pRenderThread ) m_pRenderThread->resetPipelineOverlapMeter();
     m_playbackSmokeActive = true;
     // HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1: the GUI thread's sleep trace runs only inside a smoke session
     if( m_playbackDueWake ) m_playbackDueWake->setGuiTraceActive( true );
@@ -34624,9 +34625,13 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
-    m_playbackSmokeStartTime = mlv_stage_timing_now();
-    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window starts at the stamp elapsed_ms starts at
-    if( m_pRenderThread ) m_pRenderThread->resetPipelineOverlapMeter( m_playbackSmokeStartTime );
+    {
+        // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window opens at this stamp, the one elapsed_ms starts at
+        const playback_overlap::OverlapMeter::Hold overlapHold =
+            m_pRenderThread ? m_pRenderThread->holdPipelineOverlapMeter() : playback_overlap::OverlapMeter::Hold();
+        m_playbackSmokeStartTime = mlv_stage_timing_now();
+        if( m_pRenderThread ) m_pRenderThread->openPipelineOverlapPlayWindow( overlapHold, m_playbackSmokeStartTime );
+    }
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
     m_playbackTextureSplit.reset();   // K1 (texture-present split)
@@ -38308,11 +38313,13 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
 {
     if( !m_playbackSmokeActive ) return;
 
+    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window closes at `now`, the stamp elapsed_ms ends at
+    playback_overlap::OverlapMeter::Hold overlapHold =
+        m_pRenderThread ? m_pRenderThread->holdPipelineOverlapMeter() : playback_overlap::OverlapMeter::Hold();
     const double now = mlv_stage_timing_now();
-    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window ends at the stamp elapsed_ms ends at. Read here, before the
-    // lines below take their time: a decode, recon or render call later than `now` would move the totals past it.
-    const playback_overlap::OverlapSnapshot overlap =
-        m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot( now ) : playback_overlap::OverlapSnapshot();
+    const playback_overlap::OverlapSnapshot playOverlap =
+        m_pRenderThread ? m_pRenderThread->pipelineOverlapPlayWindow( std::move( overlapHold ), m_playbackSmokeStartTime, now )
+                        : playback_overlap::OverlapSnapshot();
     const double elapsedMs = ( now - m_playbackSmokeStartTime ) * 1000.0;
     const double elapsedSeconds = elapsedMs > 0.0 ? elapsedMs / 1000.0 : 0.0;
     const int currentPosition = ui->horizontalSliderPosition->value();
@@ -38755,11 +38762,13 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
 
     // PLAYBACK-DECODE-RENDER-OVERLAP-1: the engagement counter. overlap_fraction_of_render is the share of
     // render-busy time some decode/recon ran under (0 = one frame in flight, stages in series).
-    // CPU-S1-PRESENT-INTERVAL-BOUND-1: critical_hop_summary reads this one, taken now as it always was
-    const playback_overlap::OverlapSnapshot hopOverlap =
-        m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot( mlv_stage_timing_now() )
-                        : playback_overlap::OverlapSnapshot();
+    playback_overlap::OverlapSnapshot hopOverlap;   // CPU-S1-PRESENT-INTERVAL-BOUND-1: critical_hop_summary reads this one
     {
+        playback_overlap::OverlapSnapshot overlap =
+            m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot()
+                            : playback_overlap::OverlapSnapshot();
+        hopOverlap = overlap;
+        overlap = playOverlap;   // CPU-AMAZE-FULL-RES-OVERLAP-1: this line is about the window from Play to Stop
         // PLAYBACK-LJ92-DECODE-THROUGHPUT-1: the raw-uint16 prefetch counters are object-scoped (any thread decodes),
         // so they reach this line on every route. Appended at the end; no tools/ parser anchors on the line's end.
         mlvRawUint16PrefetchStats_t raw = {};
@@ -38791,16 +38800,21 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                 .arg( static_cast<qulonglong>( raw.duplicate_publishes ) );
         // CPU-AMAZE-FULL-RES-OVERLAP-1: the prep thread's build time, and the parts of it beside decode/recon and beside a
         // render. An inline GUI-thread build is not in it (playback_prep_inline_present_frames counts those), and upstream
-        // is the decode and recon workers, not the raw prefetch threads. "unavailable" is not a zero: the spans of this
-        // window could not all be read (OverlapSnapshot::prepMeasured).
-        const auto prepMs = [&overlap]( double ms )
+        // is the decode and recon workers, not the raw prefetch threads. "unavailable" is not a zero: either the spans of
+        // this window could not all be read (then all five say so), or a stage was beside a build and may have been waiting
+        // inside the engine. Then only the most the overlap can be is known: the _max_ms fields.
+        const auto knownMs = []( bool known, double ms )
         {
-            return overlap.prepMeasured ? QString::number( ms, 'f', 3 ) : QStringLiteral( "unavailable" );
+            return known ? QString::number( ms, 'f', 3 ) : QStringLiteral( "unavailable" );
         };
         const QString prepOverlapFields =
-            QStringLiteral( " prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3" )
-                .arg( prepMs( overlap.prepBusyMs ), prepMs( overlap.prepUpstreamOverlapMs ),
-                      prepMs( overlap.prepRenderOverlapMs ) );
+            QStringLiteral( " prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3 "
+                            "prep_upstream_overlap_max_ms=%4 prep_render_overlap_max_ms=%5" )
+                .arg( knownMs( overlap.prepMeasured, overlap.prepBusyMs ),
+                      knownMs( overlap.prepUpstreamOverlapExact, overlap.prepUpstreamOverlapMaxMs ),
+                      knownMs( overlap.prepRenderOverlapExact, overlap.prepRenderOverlapMaxMs ),
+                      knownMs( overlap.prepMeasured, overlap.prepUpstreamOverlapMaxMs ),
+                      knownMs( overlap.prepMeasured, overlap.prepRenderOverlapMaxMs ) );
         qInfo().noquote()
             << QStringLiteral(
                    "playback_smoke.overlap_summary session=%1 lookahead_depth=%2 "
