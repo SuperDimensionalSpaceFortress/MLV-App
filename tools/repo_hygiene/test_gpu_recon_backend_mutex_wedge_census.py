@@ -2312,6 +2312,9 @@ def wedge_census_findings(source: str, pins=None, directives=None, includes=None
 
 
 # The reviewed source (`--print-pins`, 2026-12-13, on the llrawproc.c of fork/master ee110b5b; heuristic_findings [] on it).
+# r6: re-derived on the llrawproc.c of fork/master 0fe7143e (heuristic_findings [] on it). PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1
+# moved two pins (the loader: every export lookup reads the probe deadline and a refused one abandons; the guarded check: the
+# probe's boundary record, lent and cleared under the mutex) and added the four LLRAWPROC_GPU_PROBE_OLDER_* defines.
 WEDGE_PINS = {
     'g_llrawproc_gpu_recon_address_wait_state; [#if defined(_WIN32)]': '0ef9a5c422846984',
     'g_llrawproc_gpu_recon_backend_mutex; [#if defined(_WIN32)]': '695a07727793dc40',
@@ -2326,9 +2329,9 @@ WEDGE_PINS = {
     'g_llrawproc_gpu_recon_wake_by_address; [#if defined(_WIN32)]': 'f241d8f9596a45a1',
     'g_llrawproc_gpu_recon_wedged; [#if defined(_WIN32)]': 'a5eb1c99e2adc680',
     'llrawproc_gpu_export_amaze_symbol_present{} [#if defined(_WIN32)]': '88df9f7f6d4b2b70',
-    'llrawproc_gpu_export_backend_available_named{} [#if defined(_WIN32)]': '870e0a5ad19bcbc0',
+    'llrawproc_gpu_export_backend_available_named{} [#if defined(_WIN32)]': '41a352e0e6b49b4a',
     'llrawproc_gpu_recon_address_wait{} [#if defined(_WIN32)]': 'c9a096f8408e1b82',
-    'llrawproc_gpu_recon_backend_available_guarded{} [#if defined(_WIN32)]': '0a3b9cec22cc30f8',
+    'llrawproc_gpu_recon_backend_available_guarded{} [#if defined(_WIN32)]': '9fa757a5e9a5349a',
     'llrawproc_gpu_recon_drain_deferred_releases_locked{} [#if defined(_WIN32)]': '72f85b5ffb7d14c5',
     'llrawproc_gpu_recon_fill_backend_info{} [#if defined(_WIN32)]': '3812b0ba1d23e92e',
     'llrawproc_gpu_recon_lock_slice{} [#if defined(_WIN32)]': 'cea592b6e7778f0d',
@@ -2380,6 +2383,10 @@ WEDGE_PINNED_DIRECTIVES = (   # r4: every #define, #undef and #pragma outside a 
     '#define LLRAWPROC_FAKE_GPU_CUDA_ERROR_ARMED_MAX 4',
     '#define LLRAWPROC_FAKE_GPU_CUDA_ERROR_PENDING IGPU_CUDA_ERROR_PENDING_MAX',
     '#define LLRAWPROC_GPU_PREUPLOAD_NO_FREE_SLOT_RC 4',
+    '#define LLRAWPROC_GPU_PROBE_OLDER_ALL 2',
+    '#define LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING 3',
+    '#define LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ 1',
+    '#define LLRAWPROC_GPU_PROBE_OLDER_NONE 0',
     '#define LLRAWPROC_GPU_RELEASE_RING_CAPACITY LLRP_GPU_RETAINED_OUTSTANDING_MAX',
     '#define LLRP_LAST_RUN_TIMING(X) X(double, g_llrawproc_last_shared_lock_ms) X(double, g_llrawproc_last_dualiso_refine_lock_ms) X(double, g_llrawproc_last_publish_lock_ms) X(double, g_llrawproc_last_total_ms) X(double, g_llrawproc_last_dark_frame_ms) X(double, g_llrawproc_last_vertical_stripes_ms) X(double, g_llrawproc_last_focus_pixels_ms) X(double, g_llrawproc_last_bad_pixels_ms) X(double, g_llrawproc_last_pattern_noise_ms) X(double, g_llrawproc_last_dual_iso_ms) X(int, g_llrawproc_last_dual_iso_outcome) X(double, g_llrawproc_last_chroma_smooth_ms) X(llrpResidualSubstageTiming_t, g_llrawproc_last_residual) X(llrpDualIsoGpuSplitTiming_t, g_llrawproc_last_dual_iso_gpu_split) X(dualiso_full20bit_timing_t, g_llrawproc_last_dual_iso_full20bit_timing) X(double, g_llrawproc_last_pre_dualiso_fix_ms) X(int, g_llrawproc_last_pre_dualiso_fix_completed)',
     '#define LLRP_RESTORE_LAST_RUN_RECORD(type, name) name = g_llrawproc_saved_last_run_timing.name;',
