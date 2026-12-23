@@ -6843,6 +6843,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # adversary-f3af8a4c.json A2: every probe carries the batch's hard cutoff since r3, and Wait-VenueQuiet submits none with under about 245 s left before it (GATE_CUTOFF, exit
         # 3, the GATE_BUSY code). The runner read that as a busy queue and retried it, the lease held, until the deadline. No later probe can fit either: the batch ends DEADLINE
         # on that refusal, outside a thermal wait and inside one. Control: um-run giving up on a wait that was only CUT to fit the cutoff is still a busy retry, and the leg runs.
+        # (r7, sol key r6 B2: outside a thermal wait the cutoff now lies those 245 s after the deadline, so that refusal means the deadline itself has passed; the fake just prints it.)
         for name, modes, extra, env, probes in (("first probe", "CUTOFF,QUIET", (), {}, ["CUTOFF"]),
                                                 ("thermal re-probe", "QUIET,CUTOFF,QUIET", ("-ThermalWaitCapSec", "60", "-ThermalPollSec", "1"), {"FAKE_HEAT": "9"}, ["QUIET", "CUTOFF"]),
                                                 ("control", "CUTWAIT,QUIET", ("-ClaimPollSec", "1"), {}, ["CUTWAIT", "QUIET"])):
@@ -7191,20 +7192,24 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # adversary-24c1bc72.json A1: the LEG RUN append stalls past the agent's idle bound and then fails. Before this card that failure ended the batch; now it is counted and the leg follows it,
         # onto a lease the agent has released as idle (its receipt line is there). The lease is read again after the line: no leg is launched, the batch ends LEASE_IDLE_ENDED, and the
         # leg runs in the next batch on a lease of its own. The failed append is still counted once and ends nothing.
-        idle = ("if ($Message -like 'LEG * RUN batch=*' -and -not $script:tlbIdle) { $script:tlbIdle = $true; $lg = Join-Path $AgentShare 'logs'; $null = New-Item -ItemType Directory -Force -Path $lg; "
-                "[IO.File]::AppendAllText((Join-Path $lg \"lease-batch-$token.jsonl\"), (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $token; leaseId = [string]$b.leaseId; "
-                "endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); heldSec = 301; endReason = 'idle'; why = 'no job for 300 s' } | ConvertTo-Json -Compress) + \"`n\")); "
-                "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
-        runner = self._patched_runner(self._TLB_APPEND, idle + self._TLB_APPEND)
-        args, e = self.batch_cmd(self.specs[:1])
-        args[args.index("-File") + 1] = str(runner)
-        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
-        rows = self.batches()
-        self.assertEqual((rows[0]["endReason"], rows[0]["legsAttempted"]), ("LEASE_IDLE_ENDED", 0), f"a leg was sent on a released lease\n{r.stdout}{r.stderr}")
-        self.assertEqual([k for k in self.kinds() if k.startswith("LEG:") and k.endswith(rows[0]["token"])], [], "no leg may run under the released lease's token")
-        res = batch_result(r.stdout)
-        self.assertEqual((r.returncode, len(rows), rows[-1]["endReason"], res["ran"], res["notRun"], res["logWriteFailures"]), (0, 2, "ALL_LEGS_DONE", 1, 0, 1), r.stdout + r.stderr)
-        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+        # The close variant: the START_HEAT_GATE line, the other line between the probe's own receipt read and the launch, stalls the same way.
+        for line_like in ("LEG * RUN batch=*", "START_HEAT_GATE *"):
+            with self.subTest(line_like):
+                self.setUp()
+                idle = (f"if ($Message -like '{line_like}' -and -not $script:tlbIdle) {{ $script:tlbIdle = $true; $lg = Join-Path $AgentShare 'logs'; $null = New-Item -ItemType Directory -Force -Path $lg; "
+                        "[IO.File]::AppendAllText((Join-Path $lg \"lease-batch-$token.jsonl\"), (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $token; leaseId = [string]$b.leaseId; "
+                        "endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); heldSec = 301; endReason = 'idle'; why = 'no job for 300 s' } | ConvertTo-Json -Compress) + \"`n\")); "
+                        "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+                runner = self._patched_runner(self._TLB_APPEND, idle + self._TLB_APPEND)
+                args, e = self.batch_cmd(self.specs[:1])
+                args[args.index("-File") + 1] = str(runner)
+                r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+                rows = self.batches()
+                self.assertEqual((rows[0]["endReason"], rows[0]["legsAttempted"]), ("LEASE_IDLE_ENDED", 0), f"a leg was sent on a released lease\n{r.stdout}{r.stderr}")
+                self.assertEqual([k for k in self.kinds() if k.startswith("LEG:") and k.endswith(rows[0]["token"])], [], "no leg may run under the released lease's token")
+                res = batch_result(r.stdout)
+                self.assertEqual((r.returncode, len(rows), rows[-1]["endReason"], res["ran"], res["notRun"], res["logWriteFailures"]), (0, 2, "ALL_LEGS_DONE", 1, 0, 1), r.stdout + r.stderr)
+                self.assertFalse(self.claim_path.exists(), "the claim was left behind")
 
     def test_transition_log_best_effort_r7_adv_a4_a_worker_that_starts_or_stalls_past_its_end_reads_nothing(self) -> None:
         # adversary-24c1bc72.json A4: the caller's end was asked before the worker was started and never inside it, so a worker scheduled late (or held in its first share step) still read the share
