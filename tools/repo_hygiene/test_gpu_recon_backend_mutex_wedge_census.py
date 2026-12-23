@@ -105,6 +105,25 @@ def blank_comments(source: str, keep_newlines: bool = True) -> str:
     return "".join(out)
 
 
+def blank_comments_in_layout(source: str) -> str:
+    """r7: blank_comments for the readers that go by a line's column (a function's `{`, `}` and signature start at column
+    0): a comment before a line's code leaves it at the column it had without the comment, and one after it leaves no
+    blanks. Line numbers are kept."""
+    joined = blank_comments(source, keep_newlines=False)   # a blanked newline: the next line starts inside a comment
+    out, at = [], 0
+    for line, bare in zip(source.split("\n"), blank_comments(source).split("\n")):
+        lead = len(bare) - len(bare.lstrip(" "))
+        cut = max((k + 1 for k in range(lead) if line[k] not in " \t"), default=0)   # past the last comment before the code
+        if cut:
+            inside = at > 0 and joined[at - 1] != "\n"
+            indent = "" if inside else line[: len(line) - len(line.lstrip(" \t"))]
+            rest = bare[cut:]
+            bare = indent + (rest[1:] if rest.startswith(" ") else rest)
+        out.append(bare.rstrip(" \t"))
+        at += len(line) + 1
+    return "\n".join(out)
+
+
 def split_top_level(expr: str, op: str):
     """expr split on op where op sits outside every parenthesis."""
     parts, depth, start, i = [], 0, 0, 0
@@ -503,7 +522,7 @@ def census_parts(source: str):
     count (see conditional_scan), and (line, what) for each macro use the census cannot resolve (r1 adversary 376714ca:A2/A3:
     a sensitive macro still named after expansion, one with two definitions or an #undef, an expansion that never settles)."""
     source = source[1:] if source.startswith("﻿") else source   # r4 (adversary 3b77d50b A2): the compiler drops a leading BOM
-    code, guard_dead = conditional_scan(blank_comments(replace_digraphs(splice_lines(source))))
+    code, guard_dead = conditional_scan(blank_comments_in_layout(replace_digraphs(splice_lines(source))))
     macros = unit_macros(code)
     names = sensitive_macros(macros)
     every_body = {}
@@ -537,9 +556,6 @@ def census_parts(source: str):
     code, settled = drop_grouping_parens(code)
     if not settled:   # r4 (r2b B2 sibling): a nest deeper than GROUP_PASSES is reported, not read one layer per pass
         unresolved.append((1, "grouping parentheses nested deeper than %d" % GROUP_PASSES))
-    # r7: the blanks a comment leaves at a line's end go, so a `{` or `}` with a comment after it still opens or closes its
-    # function (line numbers kept; the look-behind keeps the search linear over a long run of blanks)
-    code = re.sub(r"(?<![ \t])[ \t]+$", "", code, flags=re.MULTILINE)
     return code, frozenset(guard_dead), tuple(unresolved)
 
 
@@ -2494,10 +2510,10 @@ def must_replace(source: str, old: str, new: str) -> str:
 
 
 def code_only(source: str) -> str:
-    """r7: the source with comments blanked, line ends trimmed and empty lines dropped (one that ends a `\\` continuation
-    stays). The mutants are built on it, so a comment edit in llrawproc.c never moves a mutant's target."""
+    """r7: the source with comments blanked in layout, line ends trimmed and empty lines dropped (one that ends a `\\`
+    continuation stays). The mutants are built on it, so a comment edit in llrawproc.c never moves a mutant's target."""
     lines = []
-    for line in blank_comments(source).split("\n"):
+    for line in blank_comments_in_layout(source).split("\n"):
         line = line.rstrip()
         if line or (lines and lines[-1].endswith("\\")):
             lines.append(line)
@@ -2776,7 +2792,7 @@ def pass3_red_mutants(s: str):
 class WedgeCensusPass3Tests(unittest.TestCase):
     """r2: the census is a digest pin over every segment of llrawproc.c that names the backend mutex or its wedge machinery,
     so a code edit there reads RED as a re-pin row, and a comment edit, or an edit elsewhere that leaves those segments
-    alone, reads clean."""
+    and every #define, #undef, #pragma and #include alone, reads clean."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -3163,16 +3179,25 @@ class WedgeCensusPass3Tests(unittest.TestCase):
                 self.assert_rows_name(key, wedge_census_findings(mutated))
 
     def test_r7_a_comment_at_every_line_end_changes_no_census_row(self) -> None:
-        # the review aid gates the real source too (H1): a comment after a function's `{` or `}` must not hide the function
+        # the review aid gates the real source too (H1): a comment before or after a function's signature, `{` or `}` must
+        # not hide the function. Each non-blank line of code gets one after it, then one before it.
         lines = self.real.split("\n")
+        bare = blank_comments(self.real).split("\n")
+        after, before = list(lines), list(lines)
         for number, line in enumerate(lines):
-            if line.strip() and not line.endswith("\\") and not (number and lines[number - 1].endswith("\\")):
-                lines[number] = line + " // a8"
-        mutated = "\n".join(lines)
-        self.assertNotEqual(self.real, mutated)
-        self.assertEqual([], wedge_census_findings(mutated))
-        self.assertEqual([], heuristic_findings(mutated))
-        self.assertEqual(census(self.real), census(mutated))
+            if not bare[number].strip() or (number and lines[number - 1].endswith("\\")):
+                continue
+            if not line.endswith("\\"):
+                after[number] = line + " // a8"
+            if line.lstrip()[:1] == bare[number].lstrip()[:1]:   # the line does not start inside a block comment
+                before[number] = "/* a8 */ " + line
+        for name, mutated in (("after", "\n".join(after)), ("before", "\n".join(before))):
+            with self.subTest(comment=name):
+                self.assertNotEqual(self.real, mutated)
+                self.assertEqual([], wedge_census_findings(mutated))
+                self.assertEqual([], heuristic_findings(mutated))
+                self.assertEqual(census(self.real), census(mutated))
+                self.assertEqual(code_only(self.real), code_only(mutated))
 
     def test_r7_property_blank_comments_blanks_exactly_the_comments(self) -> None:
         # exact oracle: the unit is built from pieces, each known to be code or a comment, so what must be left is known
