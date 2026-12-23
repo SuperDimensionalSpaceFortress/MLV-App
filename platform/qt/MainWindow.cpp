@@ -6704,6 +6704,14 @@ void MainWindow::noteSteadyBlurUpload( playback_blur_split::Sample sample, int d
     m_playbackBlurUploadSplit.note( sample );
 }
 
+void MainWindow::noteWindowBlurUpload( playback_blur_split::Sampling sampling, int displayFrame )
+{
+    if( !m_playbackSmokeActive ) return;
+    playback_blur_split::Sample sample = playback_blur_split::fromTiming( GpuDisplayWindow::lastBlurUploadTimingIfActive(), sampling );
+    sample.frame = displayFrame;
+    m_playbackBlurUploadSplit.noteUncounted( sample, playback_slip::kPresentSetupStartupSamples );
+}
+
 void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result )
 {
     // FULLSCREEN-S1S2-PRESENT-GAP-1: the worker-prep present (onPlaybackPrepResultReady) reaches here without drawFrameReady
@@ -6854,8 +6862,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     // true (a synchronous GL window has swapped by then) and at the pixmap swap, before the frame-slot release and the preview cache
     // copy below; the A/V anchor reads it (m_lastPlaybackPresentEndStageTime), the end-of-present time only when nothing stamped.
     double presentHandOffStageTime = 0.0;
-    auto notePresentHandOff = [&presentHandOffStageTime]( bool presented )
+    // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: whether the Look Assist sampler worked, read right before each presenter that
+    // uploads the blur is called and right after it returns.
+    uint64_t samplerActivityBefore = 0, samplerActivityAfter = 0;
+    auto notePresentHandOff = [this, &presentHandOffStageTime, &samplerActivityAfter]( bool presented )
     {
+        samplerActivityAfter = m_dynamicLookAssistSampler.activity();
         if( presented ) presentHandOffStageTime = mlv_stage_timing_now();
         return presented;
     };
@@ -6892,6 +6904,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         bool presentedAmazeTexture = false;
         if( GpuDisplayWindow::isActive() )
         {
+            samplerActivityBefore = m_dynamicLookAssistSampler.activity();
             presentedAmazeTexture = GpuDisplayWindow::presentAmazePostWbTextureIfActive(
                 task.gpuAmazeTextureRawFrame,
                 sourceWidth,
@@ -6903,6 +6916,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 &textureReason,
                 &textureRenderer,
                 &textureTiming );
+            samplerActivityAfter = m_dynamicLookAssistSampler.activity();
+            noteWindowBlurUpload( playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ),
+                                  static_cast<int>( display_frame ) );
             m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
             m_lastPresentTailTimingKnown = true;
             if( presentedAmazeTexture )
@@ -7186,8 +7202,6 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 << " window=" << ( gpuWindowTexturePresentActive ? 1 : 0 )
                 << " wall_ms=" << texturePresentWallStartMs;
         }
-        // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: whether the Look Assist sampler worked is read right around each presenter
-        uint64_t samplerActivityBefore = m_dynamicLookAssistSampler.activity();
         if( hasGpuReconState
          && gpuPlaybackReconAmazeTextureExtensionAvailable )
         {
@@ -7214,6 +7228,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                         textureDisplaySourceHeight,
                         task.stretchX,
                         task.stretchY );
+                samplerActivityBefore = m_dynamicLookAssistSampler.activity();
                 framePresentedByViewport = notePresentHandOff(
                     GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive(
                         task.gpuPlaybackReconTextureInputBayerFrame,
@@ -7246,6 +7261,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             }
             else if( !playback_backend::openGlComputeRequested() )
             {
+                samplerActivityBefore = m_dynamicLookAssistSampler.activity();
                 framePresentedByViewport = notePresentHandOff(
                     GpuDisplayViewport::presentGpuPlaybackReconAmazePostWbTexture(
                         ui->graphicsView,
@@ -7269,7 +7285,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             }
             m_lastPresentBlurUpload = playback_blur_split::fromTiming(
                 texturePresentSetupTiming,
-                playback_blur_split::samplingDuring( samplerActivityBefore, m_dynamicLookAssistSampler.activity() ) );
+                playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ) );
             gpuPlaybackReconAmazeTextureActive = framePresentedByViewport;
             if( framePresentedByViewport )
             {
@@ -7301,13 +7317,13 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
          && !cpuAmazeSkippedForGpuTextureNoReadback )
         {
             const playback_blur_split::Sample replacedBlurUpload = m_lastPresentBlurUpload;
-            samplerActivityBefore = m_dynamicLookAssistSampler.activity();
             // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): the AMaZE attempt above ran its own setup
             // block; the snapshot below replaces it, so the startup window counts it here (smoke sessions only). r4 (pass 7
             // A2): an attempt that stopped before the texture allocation never takes the allocation's ordinal.
             if( m_playbackSmokeActive && texturePresentSetupTimingKnown )
                 m_playbackSlipHistogram.noteUnreportedSetupBlock(
                     present_setup_reader::fromTiming( texturePresentSetupTiming, texturePresentTiming.setup_ms ) );
+            samplerActivityBefore = m_dynamicLookAssistSampler.activity();
             framePresentedByViewport = notePresentHandOff(
                 GpuDisplayViewport::presentGpuPlaybackReconTexture(
                     ui->graphicsView,
@@ -7323,7 +7339,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             texturePresentSetupTimingKnown = true;
             m_lastPresentBlurUpload = playback_blur_split::fromTiming(
                 texturePresentSetupTiming,
-                playback_blur_split::samplingDuring( samplerActivityBefore, m_dynamicLookAssistSampler.activity() ) );
+                playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ) );
             noteSteadyBlurUpload( replacedBlurUpload, static_cast<int>( display_frame ) );   // the replaced attempt's own upload
             if( framePresentedByViewport )
             {
@@ -8201,6 +8217,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
      && presentDisplayShaderRefusedStages.isEmpty()
      && !suppressHybridRgb16ForCapture )
     {
+        samplerActivityBefore = m_dynamicLookAssistSampler.activity();
         framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentRgb16( ui->graphicsView,
                                                                     m_pGraphicsItem,
                                                                     rgb16DisplaySource,
@@ -8209,6 +8226,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                                                                     task.gpuPresentationOptions,
                                                                     hybridOpenGlActive,
                                                                     QSize( sceneWidth, sceneHeight ) ) );
+        if( hybridOpenGlActive )   // else the window took no part, and holds another call's timing
+            noteWindowBlurUpload( playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ),
+                                  static_cast<int>( display_frame ) );
     }
 
     prepRegionGpuMs = prepRegionElapsedMs( prepRegionGpuStartNs );
@@ -26804,6 +26824,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     DynamicLookAssistSampler::IsolatedSampler childSampler;
 #ifdef Q_OS_WIN
     childSampler = DynamicLookAssistProcess::childSampler(
+        m_pMlvObject,
         m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject ) ? m_clipOpenSourceStamp : QByteArray(),
         &MainWindow::lookAssistSamplerReceiptXml );
 #endif

@@ -7,18 +7,32 @@
  *                                    unmap_ms= texsub_ms= client_ms= other_ms= sampling_active=
  * "Steady" is slip_summary's word (PlaybackSlipHistogram.h): not the session's first setup, nor one of the startup ones, nor
  * an upload into a texture allocated in the same call. An upload whose attempt showed nothing, or whose frame another
- * presenter then drew, counts too. total_ms is that setup's blur_upload_ms. route: pbo (through the pixel buffer), client
+ * presenter then drew, counts too. slip_summary sees no setup of the GPU window's AMaZE and RGB16 routes; their uploads count
+ * from a startup of their own (noteUncounted). Not in this line: the uploads of the viewport's own
+ * RGB16 (made as it paints) and post-WB AMaZE routes, which are used only with no GPU window. total_ms is that setup's blur_upload_ms. route: pbo (through the pixel buffer), client
  * (from client memory) or pbo_then_client (the buffer failed, so client memory did it). Each part is the wall time of its own
- * call only (GpuShBlurUploadLaps), 0 when that call was not made; other_ms is the rest of the total, which no part names.
+ * call only (timeCall), 0 when that call was not made; other_ms is the rest of the total, which no part names.
  * sampling_active: a Keyframed Look Assist sampler ran during that whole present (1), at no time in it (0), or started or
  * ended in it (unknown). frame=-1 route=none with zeros: the session had no steady upload. */
 
 #include <QString>
 #include <QtGlobal>
 
+#include <chrono>
 #include <cstdint>
 
 namespace playback_blur_split {
+
+/* Makes one call of the upload and adds its own wall time to part, in ms: the clock is read just before it and just after it,
+ * so a pause between two calls belongs to neither. No part (nullptr): the call alone, no clock read. */
+template <class Clock, class Call>
+inline void timeCall( double *part, Clock now, Call call )
+{
+    if( !part ) { call(); return; }
+    const auto start = now();
+    call();
+    *part += std::chrono::duration<double, std::milli>( now() - start ).count();
+}
 
 enum class Sampling { No, Yes, Unknown };
 
@@ -75,12 +89,20 @@ inline Sample fromTiming( const SetupTiming &st, Sampling sampling )
 class Slowest
 {
 public:
-    void reset() { m_max = Sample(); }
+    void reset() { *this = Slowest(); }
 
     // The first of equal uploads is kept.
     void note( const Sample &s )
     {
         if( s.known && ( !m_max.known || s.totalMs > m_max.totalMs ) ) m_max = s;
+    }
+
+    // An upload by a route whose setups slip_summary does not see: the first one and startupUploads more are not steady.
+    void noteUncounted( const Sample &s, int startupUploads )
+    {
+        if( !s.known && s.totalMs <= 0.0 ) return;   // the present made no upload
+        if( m_uncounted <= startupUploads ) ++m_uncounted;
+        else note( s );
     }
 
     QString line( quint64 session ) const
@@ -108,6 +130,7 @@ public:
 
 private:
     Sample m_max;
+    int m_uncounted = 0;   // the uploads given to noteUncounted() that were not steady
 };
 
 } // namespace playback_blur_split

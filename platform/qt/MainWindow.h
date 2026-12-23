@@ -1672,6 +1672,8 @@ private:
     playback_blur_split::Sample m_lastPresentBlurUpload;
     // Notes the blur upload of the setup that m_playbackSlipHistogram was given last, when that was a steady one.
     void noteSteadyBlurUpload( playback_blur_split::Sample sample, int displayFrame );
+    // Notes the one the GPU window just made on its AMaZE or RGB16 route, whose setups m_playbackSlipHistogram is never given.
+    void noteWindowBlurUpload( playback_blur_split::Sampling sampling, int displayFrame );
     // PLAYBACK-PRESENT-TAIL-TIMING-1: the GpuDisplayWindow recon present tail of the frame presentPlaybackPreparedFrame
     // is presenting (reset at its entry); notePlaybackSmokePresentedFrame reads it for that same frame.
     GpuPresentTailTiming m_lastPresentTailTiming;

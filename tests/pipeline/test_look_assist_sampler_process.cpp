@@ -46,7 +46,8 @@ QByteArray sampleXml(ReceiptSettings receipt)
 {
     return QByteArray("<receipt version=\"4\"><temperature>") + QByteArray::number(receipt.temperature())
         + "</temperature><tint>" + QByteArray::number(receipt.tint())
-        + "</tint><chromaSmooth>" + QByteArray::number(receipt.chromaSmooth()) + "</chromaSmooth></receipt>";
+        + "</tint><chromaSmooth>" + QByteArray::number(receipt.chromaSmooth()) + "</chromaSmooth><dualIso>"
+        + QByteArray::number(receipt.dualIso()) + "</dualIso></receipt>";
 }
 
 QString tinyClip() { return QDir::cleanPath(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"))); }
@@ -223,21 +224,27 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     const QByteArray parts(64, 'b');
     const auto packet = request.encode(parts, sampleXml);
     const auto curve = sampleCurve();
-    const auto reply = Delivery::reply(packet, 47, 3, curve);
+    const QByteArray index(64, 'c');
+    const auto reply = Delivery::reply(packet, 47, 3, index, curve);
     ASSERT_FALSE(reply.isEmpty());
+    ASSERT_TRUE(Delivery::clipIndexOf(reply) == index && Delivery::clipIndexOf("abc").isEmpty());
     LookAssistKeyframeCurve output;
-    Delivery delivery(packet, 47);
+    Delivery delivery(packet, 47, index);
     ASSERT_TRUE(delivery.take(reply, request, parts, sampleXml, output));
     ASSERT_TRUE(output.keyframes == curve.keyframes);
     ASSERT_FALSE(delivery.take(reply, request, parts, sampleXml, output));
 
     output.keyframes.clear();
     const auto rejects = [&](const QByteArray &bytes) {
-        Delivery fresh(packet, 47);
+        Delivery fresh(packet, 47, index);
         return !fresh.take(bytes, request, parts, sampleXml, output) && output.isEmpty();
     };
-    ASSERT_TRUE(rejects(Delivery::reply(packet, 48, 3, curve)));   // another process
-    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 2, curve)));   // fewer private clips than asked
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 48, 3, index, curve)));   // another process
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 2, index, curve)));   // fewer private clips than asked
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, QByteArray(64, 'd'), curve)));   // sampled by another index
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, QByteArray(), curve).isEmpty());         // its private clips differed
+    Delivery noOpenIndex(packet, 47, QByteArray());
+    ASSERT_FALSE(noOpenIndex.take(reply, request, parts, sampleXml, output));
     ASSERT_TRUE(rejects(reply + reply));
     ASSERT_TRUE(rejects(reply.chopped(1)));
     for (int i = 0; i < reply.size(); ++i)
@@ -248,10 +255,10 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     }
     auto changed = curve;
     changed.keyframes.back().frameIndex++;                          // outside the cut
-    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, changed)));
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, index, changed)));
     changed = curve;
     changed.keyframes.front().tint = 101;                           // would not survive serialize()
-    ASSERT_TRUE(Delivery::reply(packet, 47, 3, changed).isEmpty());
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, index, changed).isEmpty());
 
     request.job.receipt.setTint(2);                                 // the grade moved on
     ASSERT_TRUE(rejects(reply));
@@ -269,15 +276,16 @@ TEST(LookAssistSamplerProcess, ReplyAcceptsAConstantCurveOnlyAtTheBuiltAnchor)
     ASSERT_EQ(size_t(1), built.keyframes.size());
     ASSERT_FALSE(built.keyframes.front() == request.job.anchorKeyframe);
     LookAssistKeyframeCurve output;
-    Delivery good(packet, 47);
-    ASSERT_TRUE(good.take(Delivery::reply(packet, 47, 3, built), request, parts, sampleXml, output));
+    const QByteArray index(64, 'c');
+    Delivery good(packet, 47, index);
+    ASSERT_TRUE(good.take(Delivery::reply(packet, 47, 3, index, built), request, parts, sampleXml, output));
     ASSERT_TRUE(output.keyframes == built.keyframes);
 
     output.keyframes.clear();
     LookAssistKeyframeCurve other;
     other.keyframes = {sampleCurve().keyframes.front()};
-    Delivery bad(packet, 47);
-    ASSERT_FALSE(bad.take(Delivery::reply(packet, 47, 3, other), request, parts, sampleXml, output));
+    Delivery bad(packet, 47, index);
+    ASSERT_FALSE(bad.take(Delivery::reply(packet, 47, 3, index, other), request, parts, sampleXml, output));
     ASSERT_TRUE(output.isEmpty());
 }
 
@@ -306,6 +314,8 @@ TEST(LookAssistSamplerProcess, FramesReadProgressThenOneReply)
                                   Frames::progress(1, 3) + Frames::progress(1, 4),
                                   Frames::progress(1, 3) + Frames::progress(1, 3),   // one sample counted twice
                                   Frames::progress(3, 3) + Frames::progress(1, 3) + Frames::progress(3, 3),
+                                  Frames::progress(1, 2) + Frames::reply("abc"),     // a sample of the two is missing
+                                  Frames::progress(3, 3) + Frames::progress(1, 3) + Frames::reply("abc"),
                                   Frames::progress(1, 1) + Frames::progress(1, 1)})
     {
         Frames frames;
@@ -410,6 +420,24 @@ QByteArray writtenDuringSampling(const QString &path)
     writeFile(path, "x", QIODevice::Append);
     static QByteArray first;
     return first.isEmpty() ? first = Source::fingerprint(path) : first;
+}
+
+// A next segment that is there only between the child's two looks at the clip, which is when the child opens it.
+QByteArray segmentDuringSampling(const QString &path)
+{
+    static bool there = false;
+    const QString next = path.chopped(2) + QStringLiteral("00");
+    if (there) QFile::remove(next);
+    const QByteArray seen = Source::fingerprint(path);
+    if (!there) there = QFile::copy(path, next);
+    return seen;
+}
+
+// Fails when the decoder would find a pixel map file, which it looks for in the current folder.
+QByteArray fingerprintWithNoMapInReach(const QString &path)
+{
+    if (!QDir::current().entryList({QStringLiteral("*.fpm"), QStringLiteral("*.bpm")}).isEmpty()) std::_Exit(16);
+    return Source::fingerprint(path);
 }
 
 QByteArray noisyFingerprint(const QString &path)
@@ -525,12 +553,15 @@ Arm runArm(const Sampler::Job &job, Sampler::IsolatedSampler isolated, const QBy
     return arm;
 }
 
+// The clips are Dual ISO ones, which no receipt can switch off (receiptSanitizeClipLocalDualIsoState). The full blend is most of
+// a test's time, so only the exact-curve test has it; the others take the fast one.
 Sampler::Job clipJob(const QString &path, int lastFrame, int workers)
 {
     Sampler::Job job;
     job.clipPath = path;
     job.receipt.setTemperature(5600);
     job.receipt.setChromaSmooth(1);
+    job.receipt.setDualIso(DISO_FAST);
     job.receiptIdentity = &job;
     job.cutIn0 = 0;
     job.cutOut0 = lastFrame;
@@ -551,9 +582,35 @@ int lastFrameOf(const QString &path)
     return frames - 1;
 }
 
+// A clip opened as the player opens its own: with a processing object from the start.
+struct PlayerClip
+{
+    processingObject_t *proc = initProcessingObject();
+    mlvObject_t *clip;
+    explicit PlayerClip(const QString &path) : clip(Sampler::openPrivateClipForSampling(path))
+    {
+        if (clip) setMlvProcessing(clip, proc);
+    }
+    PlayerClip(const PlayerClip &) = delete;
+    PlayerClip &operator=(const PlayerClip &) = delete;
+    ~PlayerClip()
+    {
+        if (clip) freeMlvObject(clip);
+        processingFreeClone(proc);
+    }
+};
+
+Sampler::IsolatedSampler childWithStamp(const QString &path, const QByteArray &stamp,
+                                        const Process::Options &options = Process::Options())
+{
+    const PlayerClip open(path);
+    ASSERT_TRUE(open.clip != nullptr);
+    return Process::childSampler(open.clip, stamp, sampleXml, options);
+}
+
 Sampler::IsolatedSampler childFor(const QString &path, const Process::Options &options = Process::Options())
 {
-    return Process::childSampler(Source::stamp(path), sampleXml, options);
+    return childWithStamp(path, Source::stamp(path), options);
 }
 
 // A failed child: the in-process sampler ran once, gave the in-process curve, and says why it had to.
@@ -584,6 +641,9 @@ TEST(LookAssistSamplerProcess, EveryWorkerCountGivesTheSameCurve)
     ASSERT_TRUE(one.result.success && one.result.curve.isDynamic());
     ASSERT_TRUE(one.progress.size() >= 4);            // enough samples for the sampler to use its extra clips
     const std::string expected = one.result.curve.serialize().toStdString();
+    Sampler::Job other = clipJob(path, 6, 1);
+    other.receipt.setChromaSmooth(0);
+    ASSERT_TRUE(expected != runArm(other, {}).result.curve.serialize().toStdString());   // so a clip without it would show
     for (int run = 0; run < 4; ++run)
     {
         const Arm four = runArm(clipJob(path, 6, 4), {});
@@ -626,7 +686,8 @@ TEST(LookAssistSamplerProcess, ChildCurveEqualsTheInProcessCurve)
     const QString path = largeClip();
     if (!QFile::exists(path)) SKIP_TEST("the large clip fixture is not available");
     ASSERT_TRUE(lastFrameOf(path) >= 6);
-    const Sampler::Job job = clipJob(path, 6, 1);
+    Sampler::Job job = clipJob(path, 6, 1);
+    job.receipt.setDualIso(DISO_20BIT);   // the full blend, as the player plays it
     const Arm here = runArm(job, {});
     const Arm child = runArm(job, childFor(path));
     ASSERT_TRUE(here.result.success && child.result.success);
@@ -684,7 +745,7 @@ TEST(LookAssistSamplerProcess, EachFailedChildFallsBackExactlyOnce)
     assertFellBackOnce(runArm(job, childFor(path), "exit"), reference, "child_exit_3", 1);
     assertFellBackOnce(runArm(job, childFor(path), "crash"), reference, "child_crashed", 1);
     // Clips the child does not take start none.
-    assertFellBackOnce(runArm(job, Process::childSampler(QByteArray(), sampleXml)), reference, "no_open_stamp", 0);
+    assertFellBackOnce(runArm(job, childWithStamp(path, QByteArray())), reference, "no_open_stamp", 0);
     Sampler::Job unclean = job;
     unclean.clipPath = QFileInfo(path).path() + QStringLiteral("/./") + QFileInfo(path).fileName();
     assertFellBackOnce(runArm(unclean, childFor(path)), reference, "unsupported_clip", 0);
@@ -787,7 +848,7 @@ TEST(LookAssistSamplerProcess, AClipReachedThroughAJunctionStartsNoChild)
     const Sampler::Job job = clipJob(path, 2, 1);
     const Arm reference = runArm(job, {});
     // The clip-open stamp is the file's own, whichever name it was opened by.
-    assertFellBackOnce(runArm(job, Process::childSampler(Source::stamp(target), sampleXml)), reference, "unsupported_clip", 0);
+    assertFellBackOnce(runArm(job, childWithStamp(path, Source::stamp(target))), reference, "unsupported_clip", 0);
     ASSERT_TRUE(Source::stamp(path).isEmpty());   // the child refuses the name too
 }
 
@@ -826,40 +887,225 @@ TEST(LookAssistSamplerProcess, AClipOnAnotherVolumeThanItsDriveIsRefusedByItsSta
     const QByteArray elsewhere = QByteArray::number(stamp.left(colon).toULongLong() ^ 1) + stamp.mid(colon);
     const Sampler::Job job = clipJob(path, 2, 1);
     const Arm reference = runArm(job, {});
-    assertFellBackOnce(runArm(job, Process::childSampler(elsewhere, sampleXml)), reference, "unsupported_clip", 0);
+    assertFellBackOnce(runArm(job, childWithStamp(path, elsewhere)), reference, "unsupported_clip", 0);
 }
 
-/* Every time input of the wait, on a fake clock: the first sample and the exit arrive from 300 ms before to 300 ms after
- * their limits, seen by polls of several lengths. A child is accepted exactly when each was SEEN within its limit. */
-TEST(LookAssistSamplerProcess, WhatIsSeenAfterItsSilenceLimitIsLate)
+// ---- The other files that the child's decoder opens by name
+
+namespace {
+
+// A clip of this test's own in dir, with write access.
+QString copiedClip(const QTemporaryDir &dir)
+{
+    const QString path = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("shot"))));
+    ASSERT_TRUE(QFile::copy(tinyClip(), path));
+    ASSERT_TRUE(QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner));
+    return path;
+}
+
+struct ScopedCurrentDir
+{
+    const QString before = QDir::currentPath();
+    explicit ScopedCurrentDir(const QString &dir) { QDir::setCurrent(dir); }
+    ~ScopedCurrentDir() { QDir::setCurrent(before); }
+};
+
+} // namespace
+
+/* The .MAPP next to a clip says where its frames are. Here it is replaced after the player opened the clip, so that every
+ * frame leads to the picture of frame 0. Until then a child is accepted with the .MAPP and without it. */
+TEST(LookAssistSamplerProcess, AnIndexFileReplacedAfterTheOpenIsRefused)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = copiedClip(dir);
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const QByteArray walked = [&] { const PlayerClip open(path); return Sampler::clipIndex(open.clip); }();
+    {
+        int error = 0;
+        char message[256] = {0};
+        mlvObject_t *writes = initMlvObjectWithClip(path.toLatin1().data(), MLV_OPEN_MAPP, &error, message);
+        ASSERT_TRUE(writes && !error);
+        freeMlvObject(writes);
+    }
+    QFile index(path.chopped(4) + QStringLiteral(".MAPP"));
+    ASSERT_TRUE(index.open(QIODevice::ReadWrite));
+    const PlayerClip open(path);
+    ASSERT_TRUE(Sampler::clipIndex(open.clip) == walked);   // the same clip, wherever its index came from
+    const auto child = Process::childSampler(open.clip, Source::stamp(path), sampleXml);
+    const Arm same = runArm(job, child);
+    ASSERT_EQ(std::string("none"), same.result.fallback.toStdString());
+    ASSERT_TRUE(same.result.sampledInChild);
+
+    const auto entry = [&](uint32_t f) {
+        return QByteArray(reinterpret_cast<const char *>(open.clip->video_index + f), int(sizeof(frame_index_t)));
+    };
+    QByteArray bytes = index.readAll();
+    for (uint32_t f = 1; f < open.clip->frames; ++f)
+    {
+        const int at = int(bytes.indexOf(entry(f)));
+        ASSERT_TRUE(at > 0);
+        frame_index_t frame = open.clip->video_index[f];
+        const frame_index_t &first = open.clip->video_index[0];
+        frame.chunk_num = first.chunk_num;
+        frame.frame_size = first.frame_size;
+        frame.frame_offset = first.frame_offset;
+        frame.block_offset = first.block_offset;
+        bytes.replace(at, int(sizeof(frame)), reinterpret_cast<const char *>(&frame), int(sizeof(frame)));
+    }
+    ASSERT_TRUE(index.seek(0) && index.write(bytes) == bytes.size());
+    index.close();
+    const Arm reference = runArm(job, {});
+    assertFellBackOnce(runArm(job, child), reference, "clip_changed", 1, int(reference.progress.size()));
+}
+
+// A segment that another program puts there while the child opens the clip, gone again before the child's last look at it.
+TEST(LookAssistSamplerProcess, ASegmentThatIsThereOnlyWhileTheChildOpensTheClipIsRefused)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = copiedClip(dir);
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+    const Arm arm = runArm(job, childFor(path), "segment");
+    ASSERT_FALSE(QFile::exists(path.chopped(2) + QStringLiteral("00")));   // the child did get to its last look
+    assertFellBackOnce(arm, reference, "clip_changed", 1, int(arm.progress.size() - reference.progress.size()));
+}
+
+// The digest of an open clip tells every change of what the decoder reads from it, and only those.
+TEST(LookAssistSamplerProcess, TheClipIndexCoversWhatAFrameIsReadBy)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const PlayerClip open(tinyClip());
+    ASSERT_TRUE(open.clip && open.clip->frames > 1);
+    const QByteArray index = Sampler::clipIndex(open.clip);
+    ASSERT_EQ(64, int(index.size()));
+    const std::vector<std::function<void(mlvObject_t &, frame_index_t &)>> changes = {
+        [](mlvObject_t &, frame_index_t &f) { ++f.chunk_num; },
+        [](mlvObject_t &, frame_index_t &f) { ++f.frame_number; },
+        [](mlvObject_t &, frame_index_t &f) { ++f.frame_size; },
+        [](mlvObject_t &, frame_index_t &f) { ++f.frame_offset; },
+        [](mlvObject_t &, frame_index_t &f) { ++f.frame_time; },
+        [](mlvObject_t &, frame_index_t &f) { ++f.block_offset; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.filenum; },
+        [](mlvObject_t &c, frame_index_t &) { --c.frames; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.dark_frame_offset; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.original_black_level; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.original_white_level; },
+        [](mlvObject_t &c, frame_index_t &) { c.linearise_lut = &c.original_black_level; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.RAWI.raw_info.bits_per_pixel; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.MLVI.sourceFpsNom; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.IDNT.cameraModel; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.EXPO.isoValue; },
+        [](mlvObject_t &c, frame_index_t &) { ++c.DISO.isoValue; },
+    };
+    for (const auto &change : changes)
+    {
+        const auto copy = std::make_unique<mlvObject_t>(*open.clip);
+        std::vector<frame_index_t> frames(open.clip->video_index, open.clip->video_index + open.clip->frames);
+        copy->video_index = frames.data();
+        ASSERT_TRUE(Sampler::clipIndex(copy.get()) == index);
+        change(*copy, frames.back());
+        ASSERT_FALSE(Sampler::clipIndex(copy.get()) == index);
+    }
+    // A receipt moves the levels of an open clip. It is still the same clip.
+    setMlvBlackLevel(open.clip, 7);
+    setMlvWhiteLevel(open.clip, 8000);
+    ASSERT_TRUE(Sampler::clipIndex(open.clip) == index);
+}
+
+TEST(LookAssistSamplerProcess, AReceiptWithAnExternalDarkFrameStartsNoChild)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    Sampler::Job job = clipJob(tinyClip(), 2, 1);
+    // What a receipt holds when none was chosen. (The other tests' children are accepted with it.)
+    ASSERT_EQ(std::string("No file selected"), job.receipt.darkFrameFileName().toStdString());
+    job.receipt.setDarkFrameFileName(copiedClip(dir));
+    job.receipt.setDarkFrameEnabled(1);
+    const Arm reference = runArm(job, {});
+    assertFellBackOnce(runArm(job, childFor(tinyClip())), reference, "external_dark_frame", 0);
+}
+
+/* The decoder takes a pixel map for the clip's camera and size from the current folder. Such a clip is sampled in the player.
+ * One that comes later does not reach the child, which has a folder of its own as the current one. */
+TEST(LookAssistSamplerProcess, APixelMapFileForTheClipStartsNoChildAndReachesNone)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const ScopedCurrentDir here(dir.path());
+    const Sampler::Job job = clipJob(path, 2, 1);
+    QString map;
+    {
+        const PlayerClip open(path);
+        map = QString::asprintf("%x_%ix%i", open.clip->IDNT.cameraModel, open.clip->RAWI.raw_info.width,
+                                open.clip->RAWI.raw_info.height);
+    }
+    ASSERT_TRUE(writeFile(QStringLiteral("other camera.fpm"), "1 1\n"));
+    const Arm child = runArm(job, childFor(path), "nomap");
+    ASSERT_EQ(std::string("none"), child.result.fallback.toStdString());
+    ASSERT_TRUE(child.result.sampledInChild);
+    for (const char *suffix : {".fpm", ".bpm"})
+    {
+        const QString name = map + QLatin1String(suffix);
+        ASSERT_TRUE(writeFile(name, "8 8\n"));
+        const Arm reference = runArm(job, {});
+        assertFellBackOnce(runArm(job, childFor(path)), reference, "pixel_map_file", 0);
+        ASSERT_TRUE(QFile::remove(name));
+    }
+}
+
+/* Every time input of the wait, on a fake clock: the first sample and the exit come from 300 ms before to 300 ms after their
+ * limits, waits are of several lengths, and the player is late by up to 40 ms after each one. No wait runs past the limit, and
+ * a child is accepted exactly when the sample and the exit were each SEEN within their limit. */
+TEST(LookAssistSamplerProcess, NoWaitRunsPastTheSilenceLimitAndWhatIsSeenAfterItIsLate)
 {
     constexpr int firstMs = 1200, nextMs = 600;
-    int points = 0;
-    for (int poll : {1, 7, 20, 250, 700})
-        for (int first = firstMs - 300; first <= firstMs + 300; first += 10)
-            for (int gap = nextMs - 300; gap <= nextMs + 300; gap += 10)
-            {
-                const auto seenAt = [poll](int t) { return (t + poll - 1) / poll * poll; };
-                const int firstSeen = seenAt(first), exitSeen = seenAt(first + gap);
-                const char *expected = firstSeen >= firstMs ? "first_sample_timeout"
-                    : exitSeen - firstSeen >= nextMs ? "no_progress_timeout" : "";
-                DynamicLookAssistSilence silence(firstMs, nextMs);
-                QString late;
-                for (int now = poll; late.isEmpty() && now <= exitSeen; now += poll)
-                    late = silence.look(now, now >= first ? 1 : 0);
-                ASSERT_EQ(std::string(expected), late.toStdString());
-                ++points;
-            }
-    ASSERT_EQ(5 * 61 * 61, points);
+    int points = 0, accepted = 0;
+    for (int most : {1, 7, 20, 250, 700})
+        for (int held : {0, 3, 40})
+            for (int first = firstMs - 300; first <= firstMs + 300; first += 20)
+                for (int gap = nextMs - 300; gap <= nextMs + 300; gap += 20)
+                {
+                    DynamicLookAssistSilence silence(firstMs, nextMs);
+                    qint64 now = 0, since = 0;
+                    bool sampled = false;
+                    const char *expected = "";
+                    for (;;)
+                    {
+                        const qint64 limitAt = since + (sampled ? nextMs : firstMs);
+                        const int wait = silence.waitMs(now, most);
+                        ASSERT_TRUE(wait > 0 && wait <= most && now + wait <= limitAt);
+                        now += wait + held;
+                        const QString late = silence.late(now);
+                        if (now >= limitAt) expected = sampled ? "no_progress_timeout" : "first_sample_timeout";
+                        ASSERT_EQ(std::string(expected), late.toStdString());
+                        if (!late.isEmpty()) break;
+                        const bool ended = now >= first + gap;
+                        if (now >= first && !sampled) { sampled = true; since = now; }
+                        silence.seen(now, sampled ? 1 : 0);
+                        if (ended) { ++accepted; break; }
+                    }
+                    ++points;
+                }
+    ASSERT_EQ(5 * 3 * 31 * 31, points);
+    ASSERT_TRUE(accepted > points / 10 && accepted < points / 2);
     // Any number of samples may follow, each with the whole limit again; the default limits behave alike.
     DynamicLookAssistSilence longJob(Process::Options().firstSampleMs, Process::Options().noProgressMs);
     qint64 now = 119999;
     for (quint32 records = 1; records <= 100; ++records, now += 59999)
-        ASSERT_TRUE(longJob.look(now, records).isEmpty());
-    ASSERT_EQ(std::string("no_progress_timeout"), longJob.look(now + 1, 101).toStdString());
-    DynamicLookAssistSilence slow(Process::Options().firstSampleMs, Process::Options().noProgressMs);
-    ASSERT_TRUE(slow.look(119990, 0).isEmpty());
-    ASSERT_EQ(std::string("first_sample_timeout"), slow.look(120010, 1).toStdString());
+    {
+        ASSERT_EQ(1, longJob.waitMs(now, 20));
+        ASSERT_TRUE(longJob.late(now).isEmpty());
+        longJob.seen(now, records);
+    }
+    ASSERT_EQ(0, longJob.waitMs(now + 1, 20));   // the player was held past the limit before it could wait
+    ASSERT_EQ(std::string("no_progress_timeout"), longJob.late(now + 1).toStdString());
 }
 
 // The same through a real child: the player looks again only after the limit, when the sample, or the whole reply, is there.
@@ -876,14 +1122,16 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
         Sampler::Job job = clipJob(path, 2, 1);
         job.generation = 1;
         Sampler::IsolatedOutcome outcome;
-        int looks = 0;
+        int looks = 0, counted = 0;
         const auto sampler = childFor(path, options);
         std::unique_ptr<QThread> worker(QThread::create([&] {
             // The third query is the first one of the wait: the two before it precede the launch.
-            outcome = sampler(job, [&] { if (++looks == 3) QThread::msleep(5000); return false; }, [](int, int) {});
+            outcome = sampler(job, [&] { if (++looks == 3) QThread::msleep(5000); return false; },
+                              [&](int, int) { ++counted; });
         }));
         worker->start();
         ASSERT_TRUE(worker->wait(60000));
+        ASSERT_EQ(0, counted);   // nor does a late sample move the "Keyframing Look (n/m)" counter
         ASSERT_TRUE(outcome.curve.isEmpty());
         ASSERT_EQ(std::string("first_sample_timeout"), outcome.fallback.toStdString());
     }
@@ -1065,6 +1313,42 @@ TEST(LookAssistSamplerProcess, AKilledPlayerLeavesNoChild)
     ASSERT_TRUE(WaitForSingleObject(child.handle, 10000) == WAIT_OBJECT_0);
 }
 
+// A killed player cannot remove its child's settings folder. The next child's start does, a day later; it takes nothing else.
+TEST(LookAssistSamplerProcess, AnOldEmptySettingsFolderIsRemovedByTheNextStart)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto folder = [&dir](const char *name, bool old) {
+        const QString made = dir.filePath(QLatin1String(name));
+        ASSERT_TRUE(QDir().mkdir(made));
+        if (!old) return made;
+        const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(made.utf16()), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
+                                          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        const quint64 before = ((quint64(now.dwHighDateTime) << 32) | now.dwLowDateTime) - 25 * quint64(36000000000);
+        const FILETIME then{DWORD(before), DWORD(before >> 32)};
+        const bool set = SetFileTime(handle, &then, &then, &then);
+        CloseHandle(handle);
+        ASSERT_TRUE(set);
+        return made;
+    };
+    const QString used = dir.filePath(QStringLiteral("MLVApp-look-assist-used"));
+    ASSERT_TRUE(QDir().mkdir(used) && writeFile(used + QStringLiteral("/x"), "x"));
+    folder("MLVApp-look-assist-old", true);
+    folder("MLVApp-look-assist-new", false);
+    folder("other-old", true);
+    {
+        const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        ASSERT_EQ(size_t(1), runArm(clipJob(path, 2, 1), childFor(path), "exit").childPids.size());
+    }
+    ASSERT_EQ(std::string("MLVApp-look-assist-new MLVApp-look-assist-used other-old"),
+              QDir(dir.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot, QDir::Name).join(QLatin1Char(' ')).toStdString());
+}
+
 TEST(LookAssistSamplerProcess, TheChildSettingsStoreIsOnlyTheEmptyFolderItWasGiven)
 {
     const char *const name = "MLVAPP_AUTOMATION_SETTINGS_DIR";
@@ -1119,6 +1403,8 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
     const auto parts = mode == "written" ? writtenDuringSampling
+        : mode == "segment" ? segmentDuringSampling
+        : mode == "nomap" ? fingerprintWithNoMapInReach
         : mode == "noisy" ? noisyFingerprint
         : mode == "abort" ? abortsWhileSampling
                           : Source::fingerprint;

@@ -17,8 +17,10 @@
 #include "AutomationSettings.h"
 #include "DynamicLookAssistSource.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QTemporaryDir>
@@ -49,21 +51,27 @@ class DynamicLookAssistSilence
 public:
     DynamicLookAssistSilence(int firstSampleMs, int noProgressMs) : m_firstMs(firstSampleMs), m_nextMs(noProgressMs) {}
 
-    // now: ms since the launch. records: the samples read by then. Returns the reason to give up, or nothing.
-    QString look(qint64 now, quint32 records)
+    // now, here and below: ms since the launch. How long the next wait may be: at most this long, and not past the limit.
+    int waitMs(qint64 now, int most) const { return int(qBound(qint64(0), left(now), qint64(most))); }
+
+    // The reason to give up, or nothing. Asked before anything that was read by now is used, so that nothing late counts.
+    QString late(qint64 now) const
     {
-        QString late;
-        if (now - m_since >= (m_records ? m_nextMs : m_firstMs))
-            late = m_records ? QStringLiteral("no_progress_timeout") : QStringLiteral("first_sample_timeout");
-        if (records != m_records)
-        {
-            m_records = records;
-            m_since = now;
-        }
-        return late;
+        if (left(now) > 0) return {};
+        return m_records ? QStringLiteral("no_progress_timeout") : QStringLiteral("first_sample_timeout");
+    }
+
+    // records: the samples read by now, in time.
+    void seen(qint64 now, quint32 records)
+    {
+        if (records == m_records) return;
+        m_records = records;
+        m_since = now;
     }
 
 private:
+    qint64 left(qint64 now) const { return (m_records ? m_nextMs : m_firstMs) - (now - m_since); }
+
     const int m_firstMs;
     const int m_nextMs;
     qint64 m_since = 0;
@@ -87,14 +95,20 @@ public:
     static const char *modeSwitchName() { return "MLVAPP_LOOK_ASSIST_SAMPLER"; }
 
     /* The child sampler for the clip the player has open; an empty function when the switch asks for the in-process one.
-     * openStamp: the clip's stamp from when it was opened (SourceWriteGuard::openStamp). No file is touched here. */
-    static Sampler::IsolatedSampler childSampler(const QByteArray &openStamp, Request::Writer writer,
-                                                 const Options &options = Options())
+     * openClip: that clip, with its processing object; read here only. openStamp: its stamp from when it was opened
+     * (SourceWriteGuard::openStamp). No file is touched here. */
+    static Sampler::IsolatedSampler childSampler(const mlvObject_t *openClip, const QByteArray &openStamp,
+                                                 Request::Writer writer, const Options &options = Options())
     {
         if (qgetenv(modeSwitchName()) == "inprocess") return {};
-        return [openStamp, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
-                                            const Sampler::ProgressCallback &progress) {
-            return run(job, openStamp, writer, options, cancelled, progress);
+        OpenClip clip;
+        clip.stamp = openStamp;
+        clip.index = Sampler::clipIndex(openClip);
+        clip.pixelMap = QString::asprintf("%x_%ix%i", openClip->IDNT.cameraModel, openClip->RAWI.raw_info.width,
+                                          openClip->RAWI.raw_info.height);
+        return [clip, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
+                                       const Sampler::ProgressCallback &progress) {
+            return run(job, clip, writer, options, cancelled, progress);
         };
     }
 
@@ -146,6 +160,14 @@ public:
     }
 
 private:
+    // The clip as the player has it open.
+    struct OpenClip
+    {
+        QByteArray stamp;
+        QByteArray index;     // Sampler::clipIndex()
+        QString pixelMap;     // the name, without its suffix, by which the decoder looks for a pixel map (pixelproc.c)
+    };
+
     static Outcome fallback(const QString &reason)
     {
         Outcome outcome;
@@ -154,9 +176,10 @@ private:
     }
 
     // On the sampler thread. A cancelled run returns an outcome with neither a curve nor a reason.
-    static Outcome run(const Sampler::Job &job, const QByteArray &openStamp, Request::Writer writer, const Options &options,
+    static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
                        const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
     {
+        const QByteArray &openStamp = open.stamp;
         const auto *app = QCoreApplication::instance();
         if (!app || QThread::currentThread() == app->thread()) return fallback(QStringLiteral("wrong_thread"));
         if (cancelled()) return {};
@@ -168,6 +191,14 @@ private:
         if (!clip.direct()) return fallback(QStringLiteral("unsupported_clip"));
         if (!clip.isTheOpenClip()) return fallback(QStringLiteral("clip_changed"));
         if (!clip.held()) return fallback(QStringLiteral("clip_in_use"));
+        /* The other files the decoder would open by name, which nothing here holds. The dark frame: any name that
+         * ReceiptApplier would try. A pixel map: one in the current folder, where the player's decoder looks. The child has
+         * another current folder, an empty one, so none that comes later reaches it. */
+        ReceiptSettings receipt = job.receipt;
+        if (receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
+            return fallback(QStringLiteral("external_dark_frame"));
+        if (QFileInfo::exists(open.pixelMap + QStringLiteral(".fpm")) || QFileInfo::exists(open.pixelMap + QStringLiteral(".bpm")))
+            return fallback(QStringLiteral("pixel_map_file"));
 
         Request request;
         request.job = job;
@@ -178,7 +209,11 @@ private:
         if (packet.isEmpty()) return fallback(QStringLiteral("request_rejected"));
 
         // Declared in this order so the child is gone before its settings folder is removed.
-        QTemporaryDir settings;
+        const QString prefix = QStringLiteral("MLVApp-look-assist-");
+        // A player that was killed left its folder. rmdir takes an empty one only, and none that a child still runs in.
+        for (const QFileInfo &left : QDir(QDir::tempPath()).entryInfoList({prefix + QLatin1Char('*')}, QDir::Dirs))
+            if (left.lastModified() < QDateTime::currentDateTime().addDays(-1)) QDir().rmdir(left.filePath());
+        QTemporaryDir settings(QDir::tempPath() + QLatin1Char('/') + prefix + QStringLiteral("XXXXXX"));
         if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
         QProcess child;
         JobObject jobObject;
@@ -186,6 +221,7 @@ private:
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
         child.setProcessEnvironment(env);
+        child.setWorkingDirectory(settings.path());
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
         child.setArguments({option(), job.clipPath});
         child.setStandardOutputFile(QProcess::nullDevice());   // the decoder logs there
@@ -203,21 +239,26 @@ private:
         for (;;)
         {
             if (cancelled()) return {};
-            if (child.state() != QProcess::NotRunning) child.waitForFinished(20);
+            if (child.state() != QProcess::NotRunning) child.waitForFinished(silence.waitMs(clock.elapsed(), 20));
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
-            if (!frames.feed(child.readAllStandardError(), progress)) return fallback(QStringLiteral("bad_reply"));
-            const QString late = silence.look(clock.elapsed(), frames.records());
+            const QByteArray bytes = child.readAllStandardError();
+            const qint64 now = clock.elapsed();
+            const QString late = silence.late(now);
             if (!late.isEmpty()) return fallback(late);
+            if (!frames.feed(bytes, progress)) return fallback(QStringLiteral("bad_reply"));
+            silence.seen(now, frames.records());
             if (ended) break;
         }
         if (cancelled()) return {};
         if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
         if (child.exitCode() != 0) return fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()));
         if (!frames.complete()) return fallback(QStringLiteral("bad_reply"));
-        if (!clip.unchanged()) return fallback(QStringLiteral("clip_changed"));
+        // Neither the held segments, nor what the child found by name next to them: another segment, another .MAPP.
+        if (!clip.unchanged() || Delivery::clipIndexOf(frames.replyBytes()) != open.index)
+            return fallback(QStringLiteral("clip_changed"));
 
         Outcome outcome;
-        Delivery delivery(packet, pid);
+        Delivery delivery(packet, pid, open.index);
         if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve))
             return fallback(QStringLiteral("bad_reply"));
         if (cancelled()) return {};

@@ -128,8 +128,8 @@ TEST(LookAssistSamplerProcessWiring, TheSamplerRecordIsLoggedAtTheTopOfTheComple
     ASSERT_TRUE(body.mid(record, firstReturn - record).contains(QStringLiteral("result.recordFields()")));
 }
 
-// The upload keeps its GL calls: the laps are clock reads only. Each lap follows its own call at once, and what came before
-// that call is taken by another lap or by lap(nullptr), so no named part holds another call's time.
+// The upload keeps its GL calls: the laps are clock reads only. Each call is made inside timeCall(), alone, which reads the clock
+// on both sides of it (PlaybackBlurUploadSplit.APauseBetweenTwoCallsBelongsToNeither), so no part holds any other time.
 TEST(LookAssistSamplerProcessWiring, TheUploadLapsAddNoGlCall)
 {
     const QString source = samplerWiringSource(QStringLiteral("platform/qt/GpuPreviewProcessing.cpp"));
@@ -141,7 +141,7 @@ TEST(LookAssistSamplerProcessWiring, TheUploadLapsAddNoGlCall)
     ASSERT_FALSE(body.contains(QStringLiteral("glFinish")));
     ASSERT_FALSE(body.contains(QStringLiteral("glFlush")));
     ASSERT_FALSE(body.contains(QStringLiteral("glFenceSync")));
-    // Every timed call in upload order: "call, then its lap" and nothing between.
+    // Every call in upload order, each the whole body of its own timed().
     struct TimedCall { const char * call; const char * part; };
     const TimedCall calls[] = {
         {"gl->glGenBuffers(1, &pbo);", "gen_ms"},
@@ -156,21 +156,21 @@ TEST(LookAssistSamplerProcessWiring, TheUploadLapsAddNoGlCall)
     int at = 0;
     for (const TimedCall & timed : calls)
     {
-        const QRegularExpression pair(QRegularExpression::escape(QLatin1String(timed.call))
-            + QStringLiteral("\\s*lap\\(&GpuShBlurUploadLaps::%1\\);").arg(QLatin1String(timed.part)));
-        const QRegularExpressionMatch found = pair.match(body, at);
-        if (!found.hasMatch()) std::fprintf(stderr, "no lap right after: %s\n", timed.call);
+        const QRegularExpression alone(QStringLiteral("timed\\(&GpuShBlurUploadLaps::%1, \\[&\\] \\{ (\\w+ = )?")
+            .arg(QLatin1String(timed.part)) + QRegularExpression::escape(QLatin1String(timed.call)) + QStringLiteral(" \\}\\);"));
+        const QRegularExpressionMatch found = alone.match(body, at);
+        if (!found.hasMatch()) std::fprintf(stderr, "not alone in its timed(): %s\n", timed.call);
         ASSERT_TRUE(found.hasMatch());
         at = found.capturedEnd();
     }
     // The unbinds are binds too: on success after the release, and on both failures before the return.
-    ASSERT_EQ(3, static_cast<int>(body.count(QRegularExpression(QStringLiteral(
-        "gl->glBindBuffer\\(GL_PIXEL_UNPACK_BUFFER, 0\\);\\s*lap\\(&GpuShBlurUploadLaps::bind_ms\\);")))));
-    // The lookups before the first call, and a slot that already has its buffer, are charged to no part.
-    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("lap(nullptr);"))));
-    ASSERT_TRUE(QRegularExpression(QStringLiteral("lap\\(nullptr\\);\\s*gl->glGenBuffers")).match(body).hasMatch());
+    ASSERT_EQ(4, static_cast<int>(body.count(QRegularExpression(QStringLiteral(
+        "timed\\(&GpuShBlurUploadLaps::bind_ms, \\[&\\] \\{ gl->glBindBuffer\\(")))));
+    ASSERT_EQ(3, static_cast<int>(body.count(QStringLiteral(
+        "timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });"))));
     ASSERT_TRUE(QRegularExpression(QStringLiteral(
-        "lap\\(nullptr\\);\\s*gl->glBindBuffer\\(GL_PIXEL_UNPACK_BUFFER, set\\.")).match(body).hasMatch());
+        "playback_blur_split::timeCall\\(laps \\? &\\(laps->\\*part\\) : nullptr, [^;]*steady_clock::now[^;]*, call\\);"))
+        .match(body).hasMatch());
     // blur_upload_ms keeps its span and its one steady assignment.
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral(
         "if ( mode != GpuShBlurUploadSkip && setupTiming ) setupTiming->blur_upload_ms += spanMs() - steadyUploadStartMs;"))));
@@ -187,11 +187,15 @@ TEST(LookAssistSamplerProcessWiring, TheClientUploadIsTimedAndTheRouteNamed)
     ASSERT_TRUE(from > 0 && upTo > from);
     const QString steady = body.mid(from, upTo - from);
     ASSERT_EQ(1, static_cast<int>(steady.count(QStringLiteral("->setData("))));
+    // In client mode the total starts after the packing, which is then no part of it.
     ASSERT_TRUE(QRegularExpression(QStringLiteral(
-        "const double clientStartMs = spanMs\\(\\);[^;]*steadyUploadStartMs = clientStartMs;\\s*"
-        "else if \\( setupTiming \\) setupTiming->blur_laps\\.pack_ms \\+= clientStartMs - packStartMs;\\s*"
-        "set\\.shadowsHighlightsBlur->setData\\([^;]*\\);\\s*"
-        "if \\( setupTiming \\) setupTiming->blur_laps\\.client_ms \\+= spanMs\\(\\) - clientStartMs;")).match(steady).hasMatch());
+        "const bool afterPbo = mode == GpuShBlurUploadPbo;\\s*QByteArray packed;\\s*"
+        "playback_blur_split::timeCall\\(setupTiming && afterPbo \\? &setupTiming->blur_laps\\.pack_ms : nullptr, "
+        "[^;]*steady_clock::now[^;]*,\\s*\\[&\\] \\{ packed = packRgb16Texture\\([^;]*\\); \\}\\);\\s*"
+        "if \\( !afterPbo \\) steadyUploadStartMs = spanMs\\(\\);\\s*"
+        "playback_blur_split::timeCall\\(setupTiming \\? &setupTiming->blur_laps\\.client_ms : nullptr, "
+        "[^;]*steady_clock::now[^;]*,\\s*\\[&\\] \\{\\s*set\\.shadowsHighlightsBlur->setData\\([^;]*\\);\\s*\\}\\);"))
+        .match(steady).hasMatch());
     ASSERT_TRUE(QRegularExpression(QStringLiteral(
         "blur_laps\\.route = uploadedThroughPbo \\? \"pbo\"\\s*: mode == GpuShBlurUploadPbo \\? \"pbo_then_client\" : \"client\";"))
         .match(steady).hasMatch());
@@ -206,18 +210,37 @@ TEST(LookAssistSamplerProcessWiring, EveryPresenterAttemptNotesItsOwnUpload)
     ASSERT_FALSE(body.isEmpty());
     const QString before = QStringLiteral("samplerActivityBefore = m_dynamicLookAssistSampler.activity();");
     const QString keep = QStringLiteral("m_lastPresentBlurUpload = playback_blur_split::fromTiming(");
-    ASSERT_EQ(2, static_cast<int>(body.count(before)));
+    ASSERT_EQ(5, static_cast<int>(body.count(before)));
     ASSERT_EQ(2, static_cast<int>(body.count(keep)));
-    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral(
-        "playback_blur_split::samplingDuring( samplerActivityBefore, m_dynamicLookAssistSampler.activity() )"))));
+    ASSERT_EQ(2, static_cast<int>(body.simplified().count(keep + QStringLiteral(
+        " texturePresentSetupTiming, playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ) );"))));
 
-    const int firstBefore = body.indexOf(before);
+    // Read as the statement before each presenter that uploads the blur ...
+    for (const char * presenter : {
+             "presentedAmazeTexture = GpuDisplayWindow::presentAmazePostWbTextureIfActive(",
+             "framePresentedByViewport = notePresentHandOff( GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive(",
+             "framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentGpuPlaybackReconAmazePostWbTexture(",
+             "framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentGpuPlaybackReconTexture(",
+             "framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentRgb16( ui->graphicsView, m_pGraphicsItem, rgb16DisplaySource," })
+    {
+        const bool adjacent = body.simplified().contains(before + QLatin1Char(' ') + QLatin1String(presenter));
+        if (!adjacent) std::fprintf(stderr, "no activity read right before: %s\n", presenter);
+        ASSERT_TRUE(adjacent);
+    }
+    // ... and first thing after its return: as notePresentHandOff begins, or, with no such wrapper, as the next statement.
+    ASSERT_TRUE(body.simplified().contains(QStringLiteral(
+        "( bool presented ) { samplerActivityAfter = m_dynamicLookAssistSampler.activity(); if( presented )")));
+    ASSERT_TRUE(body.simplified().contains(QStringLiteral(
+        "&textureRenderer, &textureTiming ); samplerActivityAfter = m_dynamicLookAssistSampler.activity(); noteWindowBlurUpload(")));
+    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("samplerActivityAfter = m_dynamicLookAssistSampler.activity();"))));
+
     const int window = body.indexOf(QStringLiteral("GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive("));
+    const int firstBefore = body.lastIndexOf(before, window);
     const int viewport = body.indexOf(QStringLiteral("GpuDisplayViewport::presentGpuPlaybackReconAmazePostWbTexture("));
     const int firstKeep = body.indexOf(keep);
     const int saved = body.indexOf(QStringLiteral("const playback_blur_split::Sample replacedBlurUpload = m_lastPresentBlurUpload;"));
-    const int secondBefore = body.indexOf(before, firstBefore + 1);
     const int retry = body.indexOf(QStringLiteral("GpuDisplayViewport::presentGpuPlaybackReconTexture("));
+    const int secondBefore = body.lastIndexOf(before, retry);
     const int secondKeep = body.indexOf(keep, firstKeep + 1);
     const int unreported = body.indexOf(QStringLiteral("m_playbackSlipHistogram.noteUnreportedSetupBlock("));
     const int noteReplaced = body.indexOf(QStringLiteral("noteSteadyBlurUpload( replacedBlurUpload,"));
@@ -237,6 +260,43 @@ TEST(LookAssistSamplerProcessWiring, EveryPresenterAttemptNotesItsOwnUpload)
     const QString presented = samplerWiringBody(source, QStringLiteral("void MainWindow::notePlaybackSmokePresentedFrame("));
     const int reported = presented.indexOf(QStringLiteral("m_playbackSlipHistogram.notePresentSetup("));
     ASSERT_TRUE(reported > 0 && presented.indexOf(QStringLiteral("noteSteadyBlurUpload( m_lastPresentBlurUpload,")) > reported);
+}
+
+// The GPU window has two more routes that upload the blur. slip_summary does not count their setups, so each hands its upload to
+// the line itself. Every call of the upload in a presenter has a timing object, and a route starts with an empty one.
+TEST(LookAssistSamplerProcessWiring, EveryPresenterRouteTimesItsBlurUpload)
+{
+    const QString call = QStringLiteral("gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(");
+    const QRegularExpression timed(QStringLiteral(
+        "gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture\\(\\s*m_lutSet, [\\w.]+, \\w+, \\w+, "
+        "&(setupTiming|m_lastBlurUploadTiming)\\s*\\)"));
+    const QString window = samplerWiringSource(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
+    const QString viewport = samplerWiringSource(QStringLiteral("platform/qt/GpuDisplayViewport.cpp"));
+    ASSERT_EQ(3, static_cast<int>(window.count(call)));
+    ASSERT_EQ(3, static_cast<int>(window.count(timed)));
+    ASSERT_EQ(1, static_cast<int>(viewport.count(call)));
+    ASSERT_EQ(1, static_cast<int>(viewport.count(timed)));
+    const QString clear = QStringLiteral("m_lastBlurUploadTiming = GpuPresentSetupTiming();");
+    for (const char * route : {"bool GpuDisplayWindow::setPresentedAmazePostWbTexture(", "bool GpuDisplayWindow::setPresentedRgb16("})
+    {
+        const QString body = samplerWiringBody(window, QLatin1String(route));
+        const int cleared = body.indexOf(clear);
+        const int firstReturn = body.indexOf(QStringLiteral("return false;"));
+        ASSERT_TRUE(cleared > 0 && firstReturn > cleared && body.indexOf(call) > cleared);
+    }
+    const QString source = samplerWiringSource(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString present = samplerWiringBody(source, QStringLiteral("void MainWindow::presentPlaybackPreparedFrame(")).simplified();
+    const QString note = QStringLiteral(
+        "noteWindowBlurUpload( playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ), "
+        "static_cast<int>( display_frame ) );");
+    ASSERT_EQ(2, static_cast<int>(present.count(note)));
+    // The RGB16 route reaches the window only in a hybrid OpenGL session; in any other the timing is another route's.
+    ASSERT_TRUE(present.contains(QStringLiteral("QSize( sceneWidth, sceneHeight ) ) ); if( hybridOpenGlActive ) ") + note));
+    const QString body = samplerWiringBody(source, QStringLiteral("void MainWindow::noteWindowBlurUpload(")).simplified();
+    ASSERT_TRUE(body.contains(QStringLiteral(
+        "if( !m_playbackSmokeActive ) return; playback_blur_split::Sample sample = playback_blur_split::fromTiming( "
+        "GpuDisplayWindow::lastBlurUploadTimingIfActive(), sampling ); sample.frame = displayFrame; "
+        "m_playbackBlurUploadSplit.noteUncounted( sample, playback_slip::kPresentSetupStartupSamples );")));
 }
 
 // The split line is printed once per smoke session, LIGHT runs included, and leaves slip_summary alone.

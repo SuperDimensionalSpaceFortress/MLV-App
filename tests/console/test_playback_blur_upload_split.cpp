@@ -6,6 +6,7 @@
 #include "../../platform/qt/PlaybackBlurUploadSplit.h"
 #include "../../platform/qt/PlaybackSlipHistogram.h"
 
+#include <chrono>
 #include <string>
 
 namespace {
@@ -85,6 +86,51 @@ TEST(PlaybackBlurUploadSplit, AClientUploadAfterAFailedBufferIsNamed)
                           "gen_ms=0.000 bind_ms=0.000 bufferdata_ms=0.000 map_ms=1.000 pack_ms=2.000 unmap_ms=0.000 "
                           "texsub_ms=0.000 client_ms=800.000 other_ms=1.000 sampling_active=unknown"),
               slowest.line(2).toStdString());
+}
+
+// A part is the time of its own call. What passes between two calls (800 here) is in no part, so it lands in other_ms.
+TEST(PlaybackBlurUploadSplit, APauseBetweenTwoCallsBelongsToNeither)
+{
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point clock;
+    const auto now = [&clock] { return clock; };
+    const auto pass = [&clock](int ms) { clock += std::chrono::milliseconds(ms); };
+    double bufferDataMs = 0.0, mapMs = 0.0;
+    playback_blur_split::timeCall(&bufferDataMs, now, [&] { pass(2); });
+    pass(800);
+    playback_blur_split::timeCall(&mapMs, now, [&] { pass(1); });
+    pass(30);
+    playback_blur_split::timeCall(&mapMs, now, [&] { pass(4); });
+    ASSERT_NEAR(2.0, bufferDataMs, 1e-9);
+    ASSERT_NEAR(5.0, mapMs, 1e-9);
+    bool called = false;
+    playback_blur_split::timeCall(nullptr, [] { return Clock::now(); }, [&] { called = true; });
+    ASSERT_TRUE(called);
+}
+
+// The routes that slip_summary does not count: their first upload and the startup ones after it are not steady either.
+TEST(PlaybackBlurUploadSplit, ARouteThatSlipSummaryDoesNotCountHasAStartupOfItsOwn)
+{
+    playback_blur_split::Slowest slowest;
+    const int startup = playback_slip::kPresentSetupStartupSamples;
+    const auto frameOf = [&slowest] { return slowest.line(1).section(QStringLiteral("frame="), 1).section(QLatin1Char(' '), 0, 0).toInt(); };
+    playback_blur_split::Sample allocation = upload(60.0, 1);
+    allocation.known = false;                                                  // into a texture made in the same call
+    for (int session = 0; session < 2; ++session)
+    {
+        slowest.reset();
+        slowest.noteUncounted(playback_blur_split::Sample(), startup);         // no upload: it takes no place
+        slowest.noteUncounted(allocation, startup);
+        for (int frame = 2; frame <= 1 + startup; ++frame) slowest.noteUncounted(upload(600.0, frame), startup);
+        ASSERT_EQ(-1, frameOf());
+        slowest.noteUncounted(upload(500.0, 2 + startup), startup);
+        ASSERT_EQ(2 + startup, frameOf());
+        slowest.noteUncounted(allocation, startup);
+        slowest.noteUncounted(upload(400.0, 90), startup);
+        ASSERT_EQ(2 + startup, frameOf());
+        slowest.note(upload(700.0, 91));                                       // one line for all routes
+        ASSERT_EQ(91, frameOf());
+    }
 }
 
 // The activity count is odd while the sampler works; a present in which it changed is neither with nor without a sampler.

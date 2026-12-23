@@ -3,7 +3,8 @@
 
 /* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: which clips the sampler child takes (DynamicLookAssistProcess.h), and how the player
  * and the child agree that they read the same files. The identity is the clip-open stamp of VisualCaptureSourceGuard.h: volume
- * and file id, size and last write time of each segment. The .MAPP index is not part of it. A stamp cannot show every write (a
+ * and file id, size and last write time of each segment. What the child finds by name beside them, the .MAPP index and any
+ * further segment, is not part of it: DynamicLookAssistSampler::clipIndex() covers both. A stamp cannot show every write (a
  * store through a mapped view leaves it as it was), so the player also holds the segments against writers while the child reads
  * them (Hold). A clip that another program has open for writing cannot be held, and is sampled in the player. So is a clip
  * whose name leads through a junction, a symbolic link or a substituted drive: the child opens the clip by name, and such a

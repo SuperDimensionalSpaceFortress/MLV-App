@@ -66,6 +66,7 @@ public:
         bool cancelled = false;
         lookassist::LookAssistKeyframeCurve curve;
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
+        QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ
         bool sampledInChild = false;
         QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve
         qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
@@ -288,6 +289,45 @@ public:
         return obj;
     }
 
+    /* What an open clip was read as: which frame is at which place in which segment, and the headers its picture depends on. Two
+     * opens with the same value decode the same frames, wherever each took its index from (the blocks or the .MAPP) and however
+     * many segments it found. The levels are those of the open: a receipt changes the ones in RAWI. For a clip that has its
+     * processing object. The table of a CURV block comes from the segments only, so whether there is one says it all. */
+    static QByteArray clipIndex( const mlvObject_t *clip )
+    {
+        QCryptographicHash hash( QCryptographicHash::Sha256 );
+        const auto add = [&hash]( const auto &value )
+        {
+            hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( &value ), int( sizeof( value ) ) ) );
+        };
+        mlv_rawi_hdr_t rawi = clip->RAWI;
+        rawi.raw_info.black_level = clip->original_black_level;
+        rawi.raw_info.white_level = clip->original_white_level;
+        add( rawi );
+        add( clip->MLVI );
+        add( clip->RAWC );
+        add( clip->IDNT );
+        add( clip->EXPO );
+        add( clip->WBAL );
+        add( clip->DISO );
+        add( clip->DARK );
+        add( clip->dark_frame_offset );
+        add( clip->linearise_lut != nullptr );
+        add( clip->filenum );
+        add( clip->frames );
+        for( uint32_t f = 0; clip->video_index && f < clip->frames; ++f )
+        {
+            const frame_index_t &frame = clip->video_index[f];   // field by field: the struct has padding
+            add( frame.chunk_num );
+            add( frame.frame_number );
+            add( frame.frame_size );
+            add( frame.frame_offset );
+            add( frame.frame_time );
+            add( frame.block_offset );
+        }
+        return hash.result().toHex();
+    }
+
 private:
     struct PendingTask
     {
@@ -411,6 +451,9 @@ private:
                 }
             }
             result.openedSamplerClips = 1 + static_cast<int>( extraMlvObjects.size() );
+            result.clipIndex = clipIndex( privateMlv );
+            for( const mlvObject_t *extra : extraMlvObjects )
+                if( clipIndex( extra ) != result.clipIndex ) result.clipIndex.clear();
             const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateMlv->processing,

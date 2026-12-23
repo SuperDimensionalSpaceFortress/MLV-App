@@ -1,4 +1,5 @@
 #include "GpuPreviewProcessing.h"
+#include "PlaybackBlurUploadSplit.h"
 
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/ThreadExitCache.h"
@@ -3197,15 +3198,10 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
     const bool canMapRange = context->format().version() >= qMakePair(3, 0)
         || ( !context->isOpenGLES() && context->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
     if ( !canMapRange ) return noteShBlurPboFallback("no_map_buffer_range");
-    using LapClock = std::chrono::steady_clock;
-    LapClock::time_point lapStart = laps ? LapClock::now() : LapClock::time_point();
-    // Charges the time since the last lap to a part, or to none (nullptr).
-    const auto lap = [laps, &lapStart](double GpuShBlurUploadLaps::* part)
+    // One call, with the clock read just before and just after it.
+    const auto timed = [laps](double GpuShBlurUploadLaps::* part, auto && call)
     {
-        if ( !laps ) return;
-        const LapClock::time_point now = LapClock::now();
-        if ( part ) laps->*part += std::chrono::duration<double, std::milli>(now - lapStart).count();
-        lapStart = now;
+        playback_blur_split::timeCall(laps ? &(laps->*part) : nullptr, std::chrono::steady_clock::now, call);
     };
     QOpenGLExtraFunctions * gl = context->extraFunctions();
     const int ringSlot = set.shadowsHighlightsBlurPboNext % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
@@ -3213,54 +3209,43 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
     if ( !set.shadowsHighlightsBlurPbos[ringSlot] )
     {
         GLuint pbo = 0;
-        lap(nullptr);
-        gl->glGenBuffers(1, &pbo);
-        lap(&GpuShBlurUploadLaps::gen_ms);
+        timed(&GpuShBlurUploadLaps::gen_ms, [&] { gl->glGenBuffers(1, &pbo); });
         if ( !pbo ) return noteShBlurPboFallback("gen_buffers");
         set.shadowsHighlightsBlurPbos[ringSlot] = pbo;
         set.shadowsHighlightsBlurPboBytes[ringSlot] = 0;
     }
     const int pixelCount = blurWidth * blurHeight;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(pixelCount) * 4 * static_cast<GLsizeiptr>(sizeof(uint16_t));
-    lap(nullptr);
-    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, set.shadowsHighlightsBlurPbos[ringSlot]);
-    lap(&GpuShBlurUploadLaps::bind_ms);
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, set.shadowsHighlightsBlurPbos[ringSlot]); });
     GLbitfield mapFlags = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
     if ( set.shadowsHighlightsBlurPboBytes[ringSlot] != static_cast<int>(bytes) )
     {
-        gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW);
-        lap(&GpuShBlurUploadLaps::bufferdata_ms);
+        timed(&GpuShBlurUploadLaps::bufferdata_ms, [&] { gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW); });
         set.shadowsHighlightsBlurPboBytes[ringSlot] = static_cast<int>(bytes);
     }
     else
     {
         mapFlags = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT;
     }
-    void * mapped = gl->glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, bytes, mapFlags);
-    lap(&GpuShBlurUploadLaps::map_ms);
+    void * mapped = nullptr;
+    timed(&GpuShBlurUploadLaps::map_ms, [&] { mapped = gl->glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, bytes, mapFlags); });
     if ( !mapped )
     {
-        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-        lap(&GpuShBlurUploadLaps::bind_ms);
+        timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });
         return noteShBlurPboFallback("map_failed");
     }
-    packRgb16Into(static_cast<uint16_t *>(mapped), blurRgb16, pixelCount);
-    lap(&GpuShBlurUploadLaps::pack_ms);
-    const bool unmapped = gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) == GL_TRUE;
-    lap(&GpuShBlurUploadLaps::unmap_ms);
+    timed(&GpuShBlurUploadLaps::pack_ms, [&] { packRgb16Into(static_cast<uint16_t *>(mapped), blurRgb16, pixelCount); });
+    bool unmapped = false;
+    timed(&GpuShBlurUploadLaps::unmap_ms, [&] { unmapped = gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) == GL_TRUE; });
     if ( !unmapped )
     {
-        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-        lap(&GpuShBlurUploadLaps::bind_ms);
+        timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });
         return noteShBlurPboFallback("unmap_lost");
     }
-    set.shadowsHighlightsBlur->bind();
-    lap(&GpuShBlurUploadLaps::bind_ms);
-    gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, blurWidth, blurHeight, GL_RGBA, GL_UNSIGNED_SHORT, nullptr);
-    lap(&GpuShBlurUploadLaps::texsub_ms);
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { set.shadowsHighlightsBlur->bind(); });
+    timed(&GpuShBlurUploadLaps::texsub_ms, [&] { gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, blurWidth, blurHeight, GL_RGBA, GL_UNSIGNED_SHORT, nullptr); });
     set.shadowsHighlightsBlur->release();
-    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    lap(&GpuShBlurUploadLaps::bind_ms);
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });
     return true;
 }
 }
@@ -3352,13 +3337,13 @@ bool gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
         // GpuShBlurUploadSkip: MEASUREMENT ONLY, the texture keeps its allocation-time blur.
         if ( mode != GpuShBlurUploadSkip && !uploadedThroughPbo )
         {
-            const double packStartMs = spanMs();
-            const QByteArray packed = packRgb16Texture(blurRgb16, blurWidth * blurHeight);
-            const double clientStartMs = spanMs();
-            if ( mode == GpuShBlurUploadClient ) steadyUploadStartMs = clientStartMs;
-            else if ( setupTiming ) setupTiming->blur_laps.pack_ms += clientStartMs - packStartMs;
-            set.shadowsHighlightsBlur->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, packed.constData());
-            if ( setupTiming ) setupTiming->blur_laps.client_ms += spanMs() - clientStartMs;
+            const bool afterPbo = mode == GpuShBlurUploadPbo;
+            QByteArray packed;
+            playback_blur_split::timeCall(setupTiming && afterPbo ? &setupTiming->blur_laps.pack_ms : nullptr, std::chrono::steady_clock::now,
+                                          [&] { packed = packRgb16Texture(blurRgb16, blurWidth * blurHeight); });
+            if ( !afterPbo ) steadyUploadStartMs = spanMs();
+            playback_blur_split::timeCall(setupTiming ? &setupTiming->blur_laps.client_ms : nullptr, std::chrono::steady_clock::now,
+                                          [&] { set.shadowsHighlightsBlur->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, packed.constData()); });
         }
         if ( setupTiming && mode != GpuShBlurUploadSkip )
             setupTiming->blur_laps.route = uploadedThroughPbo ? "pbo"
