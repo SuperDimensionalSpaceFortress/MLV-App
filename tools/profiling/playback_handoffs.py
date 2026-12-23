@@ -49,9 +49,15 @@ def number(text, maximum=2**64 - 1):
     return value
 
 
+def physical_lines(raw):
+    # Only LF and CRLF terminate a record. Other separators must stay
+    # attached to the fields they would otherwise hide from the validator.
+    return re.split(r"\r?\n", raw.decode("utf-8-sig"))
+
+
 def records(raw, marker=MARKER):
     """Ignore unrelated messages. Never skip an ambiguous, duplicate or malformed record."""
-    for line in raw.decode("utf-8-sig").splitlines():
+    for line in physical_lines(raw):
         match = marker.search(line)
         if not match:
             continue

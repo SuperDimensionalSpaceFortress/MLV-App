@@ -11,9 +11,9 @@ from pathlib import Path
 import re
 
 if __package__:
-    from .playback_handoffs import FIELD, LIMIT, PREFIX, number, require
+    from .playback_handoffs import FIELD, LIMIT, PREFIX, number, physical_lines, require
 else:
-    from playback_handoffs import FIELD, LIMIT, PREFIX, number, require
+    from playback_handoffs import FIELD, LIMIT, PREFIX, number, physical_lines, require
 
 
 SAMPLE = "look_assist.dynamic.sample_start"
@@ -33,7 +33,7 @@ def verify(raw, digest):
     require(hashlib.sha256(raw).hexdigest() == digest.lower(), "receipt log digest mismatch")
     rows = []
     thread = None
-    for line in raw.decode("utf-8-sig").splitlines():
+    for line in physical_lines(raw):
         match = EVENT.search(line)
         if not match:
             continue

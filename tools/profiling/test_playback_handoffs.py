@@ -41,6 +41,14 @@ def inspect(text, **kwargs):
     return audit(raw, **{**options, **kwargs})
 
 
+class PhysicalRecords(unittest.TestCase):
+    def test_contradictory_full_resolution_flag_on_same_record(self):
+        for sep in ("\r", "\v", "\f", "\x85", "\u2028", "\u2029"):
+            broken = log().replace("cut_out=937", "cut_out=937" + sep + "scale_request=4", 1)
+            with self.subTest(sep=sep), self.assertRaises(ValueError):
+                inspect(broken)
+
+
 def verbose(base):
     prefix = base.split("playback_smoke.", 1)[0]
     swaps = "".join(

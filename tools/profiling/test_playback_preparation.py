@@ -25,6 +25,13 @@ def check(rows):
 
 
 class Preparation(unittest.TestCase):
+    def test_a_second_eligibility_flag_cannot_hide_in_one_record(self):
+        for sep in ("\r", "\v", "\f", "\x85", "\u2028", "\u2029"):
+            rows = trace()
+            rows[4] += sep + "eligible=0"
+            with self.subTest(sep=sep), self.assertRaises(ValueError):
+                check(rows)
+
     def test_order_and_independent_setup_time(self):
         self.assertEqual(dict(keyframes=13, preparation_ms=9010, final_precheck_ms=10322,
                               position=0), check(trace()))
