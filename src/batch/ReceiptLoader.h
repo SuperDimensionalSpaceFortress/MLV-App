@@ -21,6 +21,8 @@ public:
     static bool loadFromFile(const QString &receiptPath,
                              ReceiptSettings *receipt,
                              QString *errorMsg);
+    static bool loadFromFile(const QString &receiptPath, ReceiptSettings *receipt,
+                             QString *errorMsg, QString *parsedSha256);
 
     /* Print CDNG-relevant settings from the receipt via BatchLogger.
      * Only prints fields that affect raw/CDNG export — skips color

@@ -7,6 +7,7 @@
 #include "../../platform/qt/ReceiptSettings.h"
 
 #include <QBuffer>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QXmlStreamReader>
@@ -37,6 +38,12 @@ extern "C" {
 bool ReceiptLoader::loadFromFile(const QString &receiptPath,
                                  ReceiptSettings *receipt,
                                  QString *errorMsg)
+{
+    return loadFromFile(receiptPath, receipt, errorMsg, nullptr);
+}
+
+bool ReceiptLoader::loadFromFile(const QString &receiptPath, ReceiptSettings *receipt,
+                                 QString *errorMsg, QString *parsedSha256)
 {
     QFileInfo fi(receiptPath);
     if( !fi.exists() || !fi.isFile() )
@@ -92,6 +99,9 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
         return false;
     }
 
+    // Bind parity reports to exactly the XML bytes the parser saw, without reopening the file.
+    if( parsedSha256 )
+        *parsedSha256 = QString::fromLatin1( QCryptographicHash::hash( receiptBytes, QCryptographicHash::Sha256 ).toHex() );
     *receipt = loaded;
     receipt->setLoaded();
     return true;

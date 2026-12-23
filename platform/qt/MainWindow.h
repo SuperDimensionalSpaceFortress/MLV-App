@@ -1337,6 +1337,8 @@ private:
     lookassist::LookAssistAnalysisCacheKey buildLookAssistAnalysisCacheKey( ReceiptSettings *receipt, int analysisFrame );
     void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint );
     bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
+    void applyLookAssistEntry( ReceiptSettings *receipt, int analysisFrame,
+                               const lookassist::LookAssistAnalysisCacheEntry &cached );
     bool m_autoPlayNextWaitingForLookAssist = false;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QWidget *m_autoPlayNextFullscreenOverlay = nullptr;

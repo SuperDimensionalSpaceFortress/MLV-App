@@ -3190,6 +3190,7 @@ MainWindow::~MainWindow()
     if( !m_fullscreenBarSummaryEmitted ) fullscreenBarEmitSummary();
     killTimer( m_timerId );
     killTimer( m_timerCacheId );
+    m_sessionThumbnailLookAssistWorker.requestStop();
     shutdownR16AdmissionSeedWorker();
     // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1 r2: join the due wake's wait thread and drop its window and native
     // filter first, while every object its callback touches is still alive
@@ -9571,12 +9572,16 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
      * asynchronously after the first settled frame, which is not a receipt-to-pixels question. */
     ReceiptSettings guiReceipt;
     QString receiptError;
-    if( !ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError ) )
+    QString receiptSha256;
+    if( !ReceiptLoader::loadFromFile( receiptPath, &guiReceipt, &receiptError, &receiptSha256 ) )
     {
         err << "[PARITY] ERROR: failed to load receipt: " << receiptPath << " " << receiptError << "\n";
         return 5;
     }
     guiReceipt.setLookAssistEnabled( false );
+    // Compare the saved grade. Otherwise setSliders interprets disabling as
+    // an interactive undo and restores the pre-Look Assist sliders on one side.
+    guiReceipt.setLookAssistBaselineValid( false );
     ReceiptSettings headlessReceipt = guiReceipt;
 
     /* r5 A2 (adversary f8b017a7 A2): the GUI open below shows a modal error for a clip it cannot read, and nobody
@@ -9599,12 +9604,26 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     }
 
     /* ---- GUI path: open the clip as a user would, then setSliders (every handler, every widget) ---- */
-    importNewMlv( clipPath );
+    // Fast Open stops at a preview header. It can miss the Dual ISO block
+    // and leave the GUI rendering a single exposure against a full batch decode.
+    {
+        const QSignalBlocker fastOpenSignals( ui->actionFastOpen );
+        const QSignalBlocker mapSignals( ui->actionCreateMappFiles );
+        const bool fastOpen = ui->actionFastOpen->isChecked();
+        const bool createMap = ui->actionCreateMappFiles->isChecked();
+        ui->actionFastOpen->setChecked( false );
+        ui->actionCreateMappFiles->setChecked( false );
+        importNewMlv( clipPath );
+        ui->actionCreateMappFiles->setChecked( createMap );
+        ui->actionFastOpen->setChecked( fastOpen );
+    }
     if( !m_pMlvObject || !m_fileLoaded )
     {
         err << "[PARITY] ERROR: failed to open clip: " << clipPath << "\n";
         return 3;
     }
+    // Drain import-time debayers before applying the saved RAW settings.
+    disableMlvCaching( m_pMlvObject );
     if( ACTIVE_RECEIPT )
     {
         *ACTIVE_RECEIPT = guiReceipt;
@@ -9633,11 +9652,23 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
         return 2;
     }
     /* An export takes the receipt's debayer (startExportPipe), not the viewer's playback choice. */
+    disableMlvCaching( m_pMlvObject );
     ReceiptGradeApplier::applyDebayer( ACTIVE_RECEIPT ? ACTIVE_RECEIPT : &guiReceipt, m_pMlvObject );
     resetMlvCache( m_pMlvObject );
     resetMlvCachedFrame( m_pMlvObject );
     const int cores = std::max( 1, QThread::idealThreadCount() );
     std::vector<uint16_t> guiFrame( (size_t)width * (size_t)height * 3u );
+    auto rawFingerprint = []( mlvObject_t *clip )
+    {
+        const auto *raw = clip->llrawproc;
+        return QStringLiteral("fix=%1 iso=%2 valid=%3 pattern=%4 correction=%5 ev=%6 delta=%7 interp=%8 chroma=%9 black=%10 white=%11 mean23=%12")
+            .arg( llrpGetFixRawMode( clip ) ).arg( llrpGetDualIsoMode( clip ) ).arg( llrpGetDualIsoValidity( clip ) )
+            .arg( raw->diso_pattern ).arg( raw->diso_auto_correction ).arg( raw->diso_ev_correction )
+            .arg( raw->diso_black_delta ).arg( llrpGetDualIsoInterpolationMethod( clip ) )
+            .arg( llrpGetChromaSmoothMode( clip ) ).arg( getMlvBlackLevel( clip ) ).arg( getMlvWhiteLevel( clip ) )
+            .arg( llrpGetDualIsoPlaybackForceMean23( clip ) );
+    };
+    const QString guiRaw = rawFingerprint( m_pMlvObject );
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
     const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
 
@@ -9664,6 +9695,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     ReceiptGradeApplier::applyDebayer( &headlessReceipt, video );
     std::vector<uint16_t> headlessFrame( (size_t)width * (size_t)height * 3u );
     const bool sameGeometry = (int)getMlvWidth( video ) == width && (int)getMlvHeight( video ) == height;
+    const QString headlessRaw = rawFingerprint( video );
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
     const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
     freeMlvObject( video );
@@ -9692,6 +9724,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
     report.insert( QStringLiteral("clip"), clipPath );
     report.insert( QStringLiteral("receipt"), receiptPath );
+    report.insert( QStringLiteral("receiptSha256"), receiptSha256 );
     report.insert( QStringLiteral("frame"), frameIndex );
     report.insert( QStringLiteral("width"), width );
     report.insert( QStringLiteral("height"), height );
@@ -9699,6 +9732,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("sameGeometry"), sameGeometry );
     report.insert( QStringLiteral("mismatchedSamples"), (double)mismatched );
     report.insert( QStringLiteral("maxAbsDiff"), maxAbsDiff );
+    report.insert( QStringLiteral("guiRaw"), guiRaw );
+    report.insert( QStringLiteral("headlessRaw"), headlessRaw );
     report.insert( QStringLiteral("guiGrade"), guiGrade );
     report.insert( QStringLiteral("headlessGrade"), headlessGrade );
     report.insert( QStringLiteral("gradeFingerprintsMatch"), guiGrade == headlessGrade );
@@ -11250,6 +11285,22 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
                     dualIsoPreviewOverrideActive );
     metadata.insert( QStringLiteral("look_assist_enabled"),
                     ui->checkBoxLookAssistEnable->isChecked() );
+    // Opt-in parity evidence. Capture the landed controls before a second
+    // analysis can replace them. Never write a sidecar beside owner footage.
+    if( lookAssistSettleSmokeRan && ACTIVE_RECEIPT
+     && qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
+    {
+        ReceiptSettings snapshot = *ACTIVE_RECEIPT;
+        QString xml;
+        QXmlStreamWriter writer( &xml );
+        writer.writeStartElement( "receipt" );
+        writer.writeAttribute( "version", "4" );
+        writeXmlElementsToFile( &writer, &snapshot );
+        writer.writeEndElement();
+        metadata.insert( QStringLiteral("look_assist_receipt_xml"), xml );
+        metadata.insert( QStringLiteral("look_assist_curve"), snapshot.lookAssistKeyframes() );
+        metadata.insert( QStringLiteral("look_assist_fallback"), m_lastLookAssistSafetyFallback );
+    }
     metadata.insert( QStringLiteral("look_assist_raw_black"),
                     ui->horizontalSliderRawBlack->value() );
     metadata.insert( QStringLiteral("look_assist_raw_white"),
@@ -20947,19 +20998,18 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
         key.baselineStretchX = receipt->lookAssistBaselineStretchX();
         key.baselineStretchY = receipt->lookAssistBaselineStretchY();
         key.baselineGradationCurve = receipt->lookAssistBaselineGradationCurve();
+        if( ui->labelCurves )
+        {
+            const QString liveCurve = ui->labelCurves->configuration();
+            key.inputCurve = key.baselineGradationCurve.isEmpty() ? liveCurve
+                : lookAssistGradationCurveAfterFilmRestore( liveCurve, key.baselineGradationCurve );
+        }
     }
     return key;
 }
 
-void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
+static void copyLookAssistControls( lookassist::LookAssistAnalysisCacheEntry &entry, ReceiptSettings *receipt )
 {
-    if( !receipt || m_exportInProgress || s_lookAssistMasterScenePass ) return;
-    lookassist::LookAssistAnalysisCacheEntry entry;
-    entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
-    entry.representativeFrame = representativeFrame;
-    entry.safetyFallback = safetyFallback;
-    entry.sceneName = m_lastLookAssistScene;
-    entry.appliedFlavorName = receipt->lookAssistFlavor();
     entry.exposure = receipt->exposure();
     entry.contrast = receipt->contrast();
     entry.pivot = receipt->pivot();
@@ -20972,9 +21022,22 @@ void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int req
     entry.rawWhite = receipt->rawWhite();
     entry.rawLevelsSource = static_cast<int>( receipt->rawLevelsSource() );
     entry.chromaSmooth = receipt->chromaSmooth();
-    entry.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
     entry.gradationCurve = receipt->gradationCurve();
+    entry.restoreCurve = receipt->lookAssistBaselineGradationCurve();
     entry.keyframesSerialized = receipt->lookAssistKeyframes();
+}
+
+void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint )
+{
+    if( !receipt || m_exportInProgress || s_lookAssistMasterScenePass ) return;
+    lookassist::LookAssistAnalysisCacheEntry entry;
+    entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
+    entry.representativeFrame = representativeFrame;
+    entry.safetyFallback = safetyFallback;
+    entry.sceneName = m_lastLookAssistScene;
+    entry.appliedFlavorName = receipt->lookAssistFlavor();
+    copyLookAssistControls( entry, receipt );
+    entry.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
     entry.wbBounds = m_lastLookAssistWbBounds;
     entry.baseTemperature = baseTemp;
     entry.baseTint = baseTint;
@@ -20997,7 +21060,14 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     {
         return false;
     }
+    logInteractionEvent( QStringLiteral("look_assist.cache.hit"), QStringLiteral("frame=%1").arg( analysisFrame ) );
+    applyLookAssistEntry( receipt, analysisFrame, cached );
+    return true;
+}
 
+void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFrame,
+                                       const lookassist::LookAssistAnalysisCacheEntry &cached )
+{
     const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
     {
         look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );
@@ -21030,6 +21100,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
         if( !owned.white ) receipt->setRawWhite( nextRawWhite );
         if( !owned.black && !owned.white ) receipt->setRawLevelsSource( nextRawSource );
         receipt->setChromaSmooth( qBound( 0, cached.chromaSmooth, 3 ) );
+        receipt->setLookAssistBaselineGradationCurve( cached.restoreCurve );
         receipt->setGradationCurve( cached.gradationCurve );
 
         ui->horizontalSliderExposure->setValue( cached.exposure );
@@ -21071,6 +21142,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
 
     m_lastLookAssistDiagnosticsValid = true;
     m_lastLookAssistScene = cached.sceneName;
+    m_lastLookAssistAnalysisFrame = cached.representativeFrame;
     m_lastLookAssistExposure = cached.exposure;
     m_lastLookAssistContrast = cached.contrast;
     m_lastLookAssistPivot = cached.pivot;
@@ -21136,7 +21208,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     }
     m_lastLookAssistSyncGradeApplied = !cached.safetyFallback;
     logInteractionEvent(
-        QStringLiteral("look_assist.cache.hit"),
+        QStringLiteral("look_assist.grade.applied"),
         QStringLiteral("frame=%1 flavor=%2 fallback=%3 exp=%4 temp=%5 tint=%6 keyframes=%7")
             .arg( analysisFrame )
             .arg( cached.appliedFlavorName )
@@ -21145,7 +21217,6 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
             .arg( cached.temperature )
             .arg( cached.tint )
             .arg( static_cast<int>( m_activeDynamicLookCurve.keyframes.size() ) ) );
-    return true;
 }
 
 void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame )
@@ -21597,6 +21668,83 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 width,
                 height );
 
+    // The GUI can otherwise choose a brighter frame and refine the solved WB
+    // again on the playback pipeline. For a manual-lens Dual ISO floor, use
+    // the export solver on the requested source frame, before either step.
+    LookAssistStats candidate = stats;
+    lookAssistSetSceneEv100( &candidate, m_pMlvObject->EXPO.isoValue,
+                             static_cast<double>( m_pMlvObject->EXPO.shutterValue ),
+                             m_pMlvObject->LENS.aperture, ReceiptApplier::lookAssistRecoveryIso( m_pMlvObject ) );
+    int cameraK = 6000, cameraTint = 0;
+    const bool cameraWb = ReceiptApplier::asShotWhiteBalanceControls( m_pMlvObject, &cameraK, &cameraTint );
+    lookAssistSetAsShotWhiteBalance( &candidate, cameraWb, cameraK, cameraTint );
+    if( !s_lookAssistMasterScenePass && !m_lookAssistFallbackRetryInProgress
+     && ReceiptApplier::manualDaytime( m_pMlvObject, candidate ) && m_pMlvObject->path
+     && QByteArray( m_pMlvObject->path ).toLower().endsWith( ".mlv" ) )
+    {
+        // The active row can differ from the loaded clip during a queued export.
+#ifdef Q_OS_UNIX
+        const QString path = QString::fromUtf8( m_pMlvObject->path );
+#else
+        const QString path = QString::fromLatin1( m_pMlvObject->path );
+#endif
+        ReceiptSettings grade = *receipt;
+        // The widget may be newer than the persisted receipt after an edit.
+        if( ui->labelCurves ) grade.setGradationCurve( ui->labelCurves->configuration() );
+        grade.setLookAssistFlavor( lookAssistFlavorName( currentLookAssistFlavor() ) );
+        ReceiptApplier::AnalysisResult decision;
+        bool solved = false;
+        const auto key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
+        updateLookAssistProgress( 20, tr("Analyzing Look Assist...") );
+        m_lookAssistPump.call( [&]()
+        {
+            std::unique_ptr<processingObject_t, decltype(&freeProcessingObject)> processing(
+                initProcessingObject(), freeProcessingObject );
+            if( !processing ) return;
+            std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> video(
+                SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() ),
+                freeMlvObject );
+            if( !video ) return;
+            setMlvProcessing( video.get(), processing.get() );
+            const rawlevels::Policy policy = rawlevels::importPolicy( true );
+            ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
+            solved = ReceiptApplier::applyHeadlessLookAssist(
+                &grade, video.get(), processing.get(), analysisFrame, false, &decision );
+        } );
+        if( solved )
+        {
+            LookAssistAnalysisCacheEntry entry;
+            entry.key = key;
+            entry.representativeFrame = analysisFrame;
+            entry.safetyFallback = decision.fallback;
+            entry.sceneName = decision.scene;
+            entry.appliedFlavorName = grade.lookAssistFlavor();
+            copyLookAssistControls( entry, &grade );
+            entry.chromaSmoothAutoApplied = decision.autoChroma;
+            entry.wbBounds = decision.bounds;
+            entry.baseTemperature = decision.baseTemperature;
+            entry.baseTint = decision.baseTint;
+            entry.autoWhiteBalanceValid = decision.wbValid;
+            entry.autoWhiteBalanceSource = decision.wbSource;
+            entry.autoWhiteBalanceDecision = decision.wbDecision;
+            m_lastLookAssistMedian = decision.raw.median;
+            m_lastLookAssistP05 = decision.raw.p05;
+            m_lastLookAssistP95 = decision.raw.p95;
+            m_lastLookAssistP99 = decision.raw.p99;
+            m_lastLookAssistMedianR = decision.raw.medianR;
+            m_lastLookAssistMedianG = decision.raw.medianG;
+            m_lastLookAssistMedianB = decision.raw.medianB;
+            m_lastLookAssistBalanceR = decision.balance.balanceR;
+            m_lastLookAssistBalanceG = decision.balance.balanceG;
+            m_lastLookAssistBalanceB = decision.balance.balanceB;
+            m_lastLookAssistBalanceSamples = decision.balance.balanceSamples;
+            m_lastLookAssistBalanceSource = decision.processed ? QStringLiteral("processed") : QStringLiteral("raw");
+            if( !m_exportInProgress ) m_lookAssistAnalysisCache.insert( entry );
+            applyLookAssistEntry( receipt, requestedFrame, entry );
+            return;
+        }
+    }
+
     if( !m_lookAssistFallbackRetryAttemptedReceipts.contains( receipt )
      && lookAssistShouldScanRepresentativeFrame( stats )
      && totalFrames > 5 )
@@ -21963,7 +22111,14 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                  stats,
                                                  useProcessedColorStats ? &processedColorStats : nullptr,
                                                  scene );
+    // The detached worker cannot measure the restored grade at display levels.
+    const bool manualDaytime = !s_lookAssistMasterScenePass && scene == LookAssistScene::Night
+        && displayStatsValidUi && ReceiptApplier::manualDaytime( m_pMlvObject, stats );
+    const bool floorNeedsLivePicture = manualDaytime || ( !s_lookAssistMasterScenePass
+        && scene == LookAssistScene::Night && displayStatsValidUi
+        && hasRecoverableFloorSignal( stats, displayStatsUi ) );
     const bool allowAsyncLookAssist = !coolDaylightNeedsLivePicture
+                                   && !floorNeedsLivePicture
                                    && !fluorescentNeedsLivePicture
                                    && ( m_lookAssistForceSyncDepth == 0 );
     if( allowAsyncLookAssist )
@@ -23325,6 +23480,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             m_pMlvObject, analysisFrame, colorDownscaleFactor, colorWidth, colorHeight,
             qMax( 1, mlvappEffectiveWorkerThreadCount() ) ) );
     }
+    const bool mixedLight = manualDaytime && ReceiptApplier::checkMixedLight( wbRequest, displayStatsUi );
     LookAssistWhiteBalanceResolution wb;
     {
     const look_assist_pump::SegmentClock solveSegment( &m_lookAssistApplyTiming.solveMs );
@@ -24113,6 +24269,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
              ? shown.visibleMeanG - ( ( shown.visibleMeanR + shown.visibleMeanB ) * 0.5 )
              : 0.0;
     };
+    LookAssistPostSafetyInput floorSafety;
+    bool savedFloorSafety = false;
     auto postColorCastWarningOf = [&]( bool statsValid, const LookAssistStats &shown ) -> QString
     {
         LookAssistPostSafetyInput safetyInput;
@@ -24138,6 +24296,11 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         safetyInput.postStats = shown;
         safetyInput.allowGreenCastEscalation = allowGreenCastEscalation;
         safetyInput.flavor = flavor;
+        if( !savedFloorSafety )
+        {
+            floorSafety = safetyInput;
+            savedFloorSafety = true;
+        }
         return evaluateLookAssistPostSafety( safetyInput, preset.exposure, preset.exposure ).warning;
     };
     m_lastLookAssistPostVisibleGreenAxis = postVisibleGreenAxisOf( postColorStatsValid, postColorStats );
@@ -24323,18 +24486,60 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             QStringLiteral("look_assist.apply.safety_retreat"),
             lookAssistSafetyRetreatLogFields( firstWarning, appliedExposure, baselineExposure, retreat, analysisFrame ) );
     }
+    if( manualDaytime && scene == LookAssistScene::Night && postColorStatsValid
+     && safetyAction == LookAssistSafetyAction::Keep && !retreatKept )
+    {
+        scene = lookAssistResolveNightWithDaylightPatch( stats, displayStatsUi, wb, postColorStats );
+        m_lastLookAssistScene = lookAssistSceneName( scene );
+    }
+    bool recoveredFloor = false;
     if( safetyAction == LookAssistSafetyAction::RevertBaseline )
     {
         const int safeChromaSmooth = m_lastLookAssistChromaSmooth;
         const bool safeChromaSmoothAuto = m_lastLookAssistChromaSmoothAutoApplied;
         restoreLookAssistSafetyBaseline( receipt, safeChromaSmooth, safeChromaSmoothAuto );
-        if( tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) )
+        if( floorNeedsLivePicture && savedFloorSafety && receipt->lookAssistBaselineValid()
+         && receipt->exposure() == receipt->lookAssistBaselineExposure() )
+        {
+            ReceiptSettings restored = *receipt;
+            const QString warning = m_lastLookAssistColorCastWarning;
+            m_lookAssistPump.call( [&]() {
+                recoveredFloor = ReceiptApplier::recoverLookAssistFloor(
+                    restored, m_pMlvObject, m_pProcessingObject, analysisFrame,
+                    colorDownscaleFactor, colorWidth, colorHeight, stats, displayStatsUi,
+                    floorSafety, warning, mixedLight );
+            } );
+            if( recoveredFloor )
+            {
+                look_assist_lifecycle::ProgrammaticSliderScope recoveryScope( m_lookAssistProgrammaticSliderUpdateDepth );
+                receipt->setExposure( restored.exposure() );
+                receipt->setShadows( restored.shadows() );
+                receipt->setHighlights( restored.highlights() );
+                ui->horizontalSliderExposure->setValue( restored.exposure() );
+                ui->horizontalSliderShadows->setValue( restored.shadows() );
+                ui->horizontalSliderHighlights->setValue( restored.highlights() );
+                if( restored.temperature() != receipt->temperature() )
+                {
+                    receipt->setTemperature( restored.temperature() );
+                    ui->horizontalSliderTemperature->setValue( restored.temperature() );
+                }
+                if( restored.tint() != receipt->tint() )
+                {
+                    receipt->setTint( restored.tint() );
+                    ui->horizontalSliderTint->setValue( restored.tint() );
+                }
+                if( mixedLight ) scene = LookAssistScene::ArtificialLights;
+                m_lastLookAssistScene = lookAssistSceneName( scene );
+                m_lastLookAssistWbBounds = lookAssistWhiteBalanceBounds( stats, scene );
+            }
+        }
+        if( !recoveredFloor && tryRetryLookAssistOnBrighterProcessedFrame( receipt, analysisFrame ) )
         {
             return;
         }
         // If all candidate frames failed only because AWB shifted white balance into a green/blue cast risk,
         // try keeping the selected Look flavor at safe as-shot white balance before falling back to Baseline.
-        if( ( preset.temperatureDelta != 0 || preset.tintDelta != 0 )
+        if( !recoveredFloor && ( preset.temperatureDelta != 0 || preset.tintDelta != 0 )
          && ( canAnalyzeProcessedColor || ( needsPostBalanceVerification && colorWidth > 0 && colorHeight > 0 ) ) )
         {
             preset.temperatureDelta = 0;
@@ -24456,6 +24661,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lastSliderTintValue = ui->horizontalSliderTint->value();
         syncLookAssistDerivedUiToReceipt( receipt );
         storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, true, baseTemperature, baseTint );
+        if( recoveredFloor ) refreshActiveClipLookAssistThumbnail( receipt );
         dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
         return;

@@ -17,6 +17,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/LookAssistRecoveryModel.h"
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/LookAssistAnalysisCache.h"
@@ -116,6 +117,312 @@ QString readRepoFile( const QString &relativePath )
 }
 
 } // namespace
+
+TEST(LookAssistScene, FailedBalanceRecoveryUsesOnlyBoundedLinearPredictions)
+{
+    QJsonObject json{{"schema",1},{"projects",8},{"illuminants",100},{"useRidge",true},
+                     {"mean",QJsonArray{0.,0.}},{"scale",QJsonArray{.2,.2}},
+                     {"slope",QJsonArray{-500.,-250.}},{"intercept",5000},
+                     {"indoorK",4600},{"warmLimit",1.5}};
+    const auto model = RecoveryModel::parse( json );
+    ASSERT_EQ( 4600, model.candidate( {}, 6000 ) );
+    ASSERT_EQ( 4250, model.candidate( {true,.2,.2}, 6000 ) );
+    ASSERT_EQ( 4000, model.candidate( {true,.6,.6}, 6000 ) );
+    ASSERT_EQ( 4600, model.candidate( {true,.7,.1}, 6000 ) );
+    ASSERT_EQ( 6000, model.candidate( {true,-.4,-.4}, 6000 ) );
+    ASSERT_EQ( 3200, model.candidate( {}, 3200 ) );
+    json["scale"] = QJsonArray{0.};
+    ASSERT_EQ( 6000, RecoveryModel::parse(json).candidate( {}, 6000 ) );
+    ASSERT_EQ( 6000, RecoveryModel::parse({}).candidate( {}, 6000 ) );
+
+    std::vector<uint16_t> pixels( 3*2048, 8192 );
+    ASSERT_FALSE( recoveryIlluminant( pixels.data(), 2048, 8192 ).valid );
+    for( int i=0; i<2048; ++i )
+    {
+        const int value = 10 + ( i%512 );
+        pixels[3*i] += 2*value;
+        pixels[3*i+1] += value;
+        pixels[3*i+2] += value;
+    }
+    const auto light = recoveryIlluminant( pixels.data(), 2048, 8192 );
+    ASSERT_TRUE( light.valid );
+    ASSERT_NEAR( std::log(2.), light.gray, 1e-6 );
+    ASSERT_NEAR( std::log(2.), light.white, 1e-6 );
+}
+
+TEST(LookAssistScene, BalanceRecoveryMustImproveWarmthWithoutNewFailures)
+{
+    LookAssistStats before;
+    before.visibleSamples=1200; before.median=41; before.p95=110; before.p99=124;
+    before.visibleMeanR=86; before.visibleMeanG=49; before.visibleMeanB=21;
+    RecoveryModel model;
+    model.warmLimit = 1.5;
+    ASSERT_TRUE( model.excessiveWarmth( before ) );
+    ASSERT_FALSE( lookAssistFloorBalanceImproves( before, before, 32, 4000 ) );
+    auto after=before;
+    after.visibleMeanR=81; after.visibleMeanG=51; after.visibleMeanB=39;
+    ASSERT_FALSE( model.excessiveWarmth( after ) );
+    // A warm background can hide a magenta cast. The observed nearly neutral
+    // pixels are required evidence before approving this particular frame.
+    ASSERT_FALSE( lookAssistFloorBalanceImproves( before, after, 32, 4000 ) );
+    after.balanceSamples=130;
+    after.balanceR=50; after.balanceG=47; after.balanceB=48;
+    ASSERT_TRUE( lookAssistFloorBalanceImproves( before, after, 32, 4000 ) );
+    after.greenArtifactRatio=.15;
+    ASSERT_FALSE( lookAssistFloorBalanceImproves( before, after, 32, 4000 ) );
+    after.greenArtifactRatio=0; after.magentaArtifactRatio=.04;
+    ASSERT_FALSE( lookAssistFloorBalanceImproves( before, after, 32, 4000 ) );
+    after.magentaArtifactRatio=0; after.channelClipHigh=.01;
+    ASSERT_FALSE( lookAssistFloorBalanceImproves( before, after, 32, 4000 ) );
+    after.channelClipHigh=0; after.median=12;
+    ASSERT_FALSE( lookAssistFloorBalanceImproves( before, after, 32, 4000 ) );
+    after.median=41; after.visibleMeanB=90;
+    ASSERT_FALSE( lookAssistFloorBalanceImproves( before, after, 32, 4000 ) );
+}
+
+TEST(LookAssistScene, GuiAndBatchRecoverOnlyAfterRestoringTheBaseline)
+{
+    const auto window = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto batch = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    for( const auto &src : {window,batch} )
+    {
+        ASSERT_TRUE( src.contains("lookAssistResolveNightWithDaylightPatch(") );
+        ASSERT_TRUE( src.contains("checkMixedLight( wbRequest,") );
+    }
+    const int restore = window.indexOf( "restoreLookAssistSafetyBaseline( receipt, safeChromaSmooth," );
+    const int recovery = window.indexOf( "ReceiptApplier::recoverLookAssistFloor(", restore );
+    ASSERT_TRUE( restore>0 && recovery>restore );
+    ASSERT_TRUE( window.indexOf("!recoveredFloor && tryRetryLookAssistOnBrighterProcessedFrame", recovery)>recovery );
+    ASSERT_TRUE( window.contains("&& !floorNeedsLivePicture") );
+    const int rollback = batch.indexOf("restoreHeadlessLookAssistBaseline( receipt );");
+    ASSERT_TRUE( rollback>0 && batch.indexOf("recoverLookAssistFloor( *receipt", rollback)>rollback );
+}
+
+TEST(LookAssistScene, CachedFilmGradesRetainUndoAndRejectEditsToTheLiveCurve)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("grade.setGradationCurve( ui->labelCurves->configuration() )") ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("entry.restoreCurve = receipt->lookAssistBaselineGradationCurve();") ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("receipt->setLookAssistBaselineGradationCurve( cached.restoreCurve );") ) );
+    const QString original = ReceiptSettings().gradationCurve();
+    const QString edited = QStringLiteral("0;0;0.5;0.2;1;1;");
+    for( auto flavor : { LookAssistFlavor::Film, LookAssistFlavor::Vision50d, LookAssistFlavor::Alexa } )
+    {
+        LookAssistAnalysisCache cache;
+        LookAssistAnalysisCacheEntry entry;
+        entry.key.receiptIdentity = &cache;
+        entry.key.flavorId = static_cast<int>( flavor );
+        entry.key.inputCurve = original;
+        entry.restoreCurve = original;
+        entry.gradationCurve = lookAssistGradationCurveForFlavor( flavor, LookAssistScene::Shade );
+        cache.insert( entry );
+        LookAssistAnalysisCacheEntry hit;
+        ASSERT_TRUE( cache.lookup( entry.key, &hit ) );
+        ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( hit.gradationCurve, hit.restoreCurve ) == original );
+        ASSERT_TRUE( lookAssistGradationCurveAfterFilmRestore( edited, hit.restoreCurve ) == edited );
+        entry.key.inputCurve = edited;
+        ASSERT_FALSE( cache.lookup( entry.key, &hit ) );
+    }
+}
+
+TEST(LookAssistScene, ReceiptParityPreservesTheGradedSlidersOnBothPaths)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int start = gui.indexOf( QStringLiteral("int MainWindow::runReceiptParity(") );
+    const int disable = gui.indexOf( QStringLiteral("guiReceipt.setLookAssistEnabled( false );"), start );
+    const int freeze = gui.indexOf( QStringLiteral("guiReceipt.setLookAssistBaselineValid( false );"), disable );
+    const int clone = gui.indexOf( QStringLiteral("ReceiptSettings headlessReceipt = guiReceipt;"), start );
+    const int drain = gui.indexOf( QStringLiteral("disableMlvCaching( m_pMlvObject );"), clone );
+    const int apply = gui.indexOf( QStringLiteral("setSliders( ACTIVE_RECEIPT, false );"), clone );
+    ASSERT_TRUE( start >= 0 && disable > start && freeze > disable && clone > freeze );
+    const int full = gui.indexOf( QStringLiteral("ui->actionFastOpen->setChecked( false );"), clone );
+    const int load = gui.indexOf( QStringLiteral("importNewMlv( clipPath );"), clone );
+    const int restore = gui.indexOf( QStringLiteral("ui->actionFastOpen->setChecked( fastOpen );"), load );
+    ASSERT_TRUE( full > clone && load > full && restore > load );
+    ASSERT_TRUE( drain > restore && apply > drain );
+}
+
+TEST(LookAssistScene, ManualDualIsoUsesExportDecisionBeforeGuiFrameScanAndRefinement)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int apply = gui.indexOf( QStringLiteral("void MainWindow::applyLookAssistToReceipt(") );
+    const int gate = gui.indexOf( QStringLiteral("ReceiptApplier::manualDaytime( m_pMlvObject, candidate )"), apply );
+    const int scan = gui.indexOf( QStringLiteral("lookAssistShouldScanRepresentativeFrame( stats )"), apply );
+    ASSERT_TRUE( apply >= 0 && gate > apply && scan > gate );
+    const auto branch = gui.mid( gate, scan - gate );
+    ASSERT_TRUE( branch.contains( QStringLiteral("ReceiptSettings grade = *receipt;") ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral("lookAssistFlavorName( currentLookAssistFlavor() )") ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral("openPrivateClip( path,") ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral("ReceiptApplier::applyHeadlessLookAssist(") ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral("&grade, video.get(), processing.get(), analysisFrame, false, &decision") ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral("copyLookAssistControls( entry, &grade );") ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral("entry.safetyFallback = decision.fallback;") ) );
+    ASSERT_TRUE( branch.contains( QStringLiteral("applyLookAssistEntry( receipt, requestedFrame, entry );") ) );
+    ASSERT_FALSE( branch.contains( QStringLiteral("setLookAssistBaseline") ) );
+}
+
+TEST(LookAssistScene, ManualDualIsoNeedsDaytimeAndPictureEvidence)
+{
+    LookAssistStats raw;
+    raw.p05 = 31; raw.median = raw.p95 = raw.p99 = 32; raw.dynamicRange = 1;
+    lookAssistSetSceneEv100( &raw, 100, 2518, 0, 1600 );
+    ASSERT_TRUE( lookAssistManualDaytimeCandidate( raw, 12 ) );
+    ASSERT_FALSE( lookAssistManualDaytimeCandidate( raw, 23 ) );
+    ASSERT_FALSE( lookAssistManualDaytimeCandidate( raw, -1 ) );
+    ASSERT_TRUE( classifyLookAssistScene( raw ) == LookAssistScene::Night );
+    LookAssistStats meter;
+    meter.p95 = 1; meter.p99 = 2;
+    LookAssistRenderedPicture picture;
+    picture.width = picture.height = 16;
+    picture.rgb.assign( 16 * 16 * 3, 0 );
+    auto mixed = [&]() {
+        picture.stats = analyzeLookAssistThumbnail( picture.rgb.data(), 16, 16 );
+        return lookAssistDaytimeMixedLight( raw, meter, picture );
+    };
+    ASSERT_FALSE( mixed() );
+    for( int i = 0; i < 256; ++i )
+    {
+        const int value = ( i % 4 == 0 ) ? 90 : 24;
+        for( int c = 0; c < 3; ++c ) picture.rgb[3*i+c] = value;
+    }
+    ASSERT_TRUE( mixed() );
+    for( int i = 0; i < 256; ++i )
+    {
+        picture.rgb[3*i] = 160; picture.rgb[3*i+1] = 120; picture.rgb[3*i+2] = 80;
+    }
+    ASSERT_FALSE( mixed() ); // genuine tungsten remains eligible for the tungsten solver
+    raw.hasAsShotWb = true; raw.asShotTemperature = 3200;
+    ASSERT_FALSE( lookAssistManualDaytimeCandidate( raw, 12 ) );
+    raw.hasAsShotWb = false;
+    lookAssistSetSceneEv100( &raw, 100, 2518, 280, 1600 );
+    ASSERT_FALSE( lookAssistManualDaytimeCandidate( raw, 12 ) );
+    lookAssistSetSceneEv100( &raw, 100, 30000, 0, 1600 );
+    ASSERT_FALSE( lookAssistManualDaytimeCandidate( raw, 12 ) );
+
+    for( int shutter : { 465, 737 } )
+    {
+        lookAssistSetSceneEv100( &raw, 100, shutter, 0, 1600 );
+        ASSERT_TRUE( lookAssistManualDaytimeCandidate( raw, 8 ) );
+        LookAssistStats post;
+        post.median = 84; post.p95 = 160; post.balanceSamples = 800;
+        meter.median = 6; meter.p95 = 48; meter.p99 = 57;
+        LookAssistWhiteBalanceResolution wb;
+        auto resolvePatch = [&]() {
+            LookAssistStats sample = raw;
+            const auto scene = lookAssistResolveNightWithDaylightPatch( sample, meter, wb, post );
+            ASSERT_EQ( scene == LookAssistScene::Shade, sample.manualLensDaylightEvidence );
+            return scene;
+        };
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Night );
+        wb.autoValid = true; wb.source = QStringLiteral("processed-neutral-patch");
+        wb.decision = QStringLiteral("accepted");
+        wb.candidateTemperature = wb.temperature = shutter == 465 ? 6030 : 5970;
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Shade );
+        post.visibleSamples = 1600;
+        post.greenArtifactRatio = 0.237;
+        post.balanceR = post.balanceG = post.balanceB = 112;
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Shade );
+        raw.processedGreenArtifactRatio = 0.097;
+        post.visibleMeanG = 5.6;
+        ASSERT_TRUE( lookAssistManualDaytimeCandidate( raw, 8 ) );
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Shade );
+        post.visibleMeanG = 12;
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Night );
+        raw.processedGreenArtifactRatio = .20;
+        ASSERT_FALSE( lookAssistManualDaytimeCandidate( raw, 8 ) );
+        post.visibleMeanG = 0;
+        raw.processedGreenArtifactRatio = 0;
+        post.balanceG += 10;
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Night );
+        post.balanceG = 112;
+        post.balanceSamples = 60;
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Night );
+        post.balanceSamples = 800;
+        post.magentaArtifactRatio = 0.06;
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Night );
+        post.magentaArtifactRatio = 0;
+        wb.candidateTemperature = 3500;
+        ASSERT_TRUE( resolvePatch() == LookAssistScene::Night );
+    }
+}
+
+TEST(LookAssistScene, RecoverOnlyVerifiedExposureAfterFloorRevert)
+{
+    LookAssistStats raw;
+    raw.p05 = 31; raw.median = raw.p95 = raw.p99 = 32; raw.dynamicRange = 1;
+    lookAssistSetSceneEv100( &raw, 100, 2518, 0, 1600 );
+    LookAssistStats meter;
+    meter.p95 = 1; meter.p99 = 2;
+    LookAssistPostSafetyInput input;
+    input.rawWhite = input.originalRawWhite = 6000;
+    input.floorLiftedNight = input.canAnalyzeProcessedColor = input.chromaSmoothAutoApplied = true;
+    const auto rejected = evaluateLookAssistPostSafety( input, 170, 0 );
+    ASSERT_TRUE( rejected.action == LookAssistSafetyAction::RevertBaseline );
+    LookAssistStats shown;
+    shown.visibleSamples = 700; shown.median = 28; shown.p95 = 90; shown.p99 = 130;
+    LookAssistStats toned = shown;
+    toned.median = 38; toned.p95 = 116; toned.p99 = 155;
+    ASSERT_TRUE( lookAssistFloorToneImproves( shown, toned, 64, 6000 ) );
+    toned.channelClipHigh = 0.01;
+    ASSERT_FALSE( lookAssistFloorToneImproves( shown, toned, 64, 6000 ) );
+    toned.channelClipHigh = 0;
+    toned.p05 = 25;
+    ASSERT_FALSE( lookAssistFloorToneImproves( shown, toned, 64, 6000 ) );
+    toned.p05 = 0; toned.median = 20;
+    ASSERT_FALSE( lookAssistFloorToneImproves( shown, toned, 64, 6000 ) );
+    int calls = 0;
+    bool renderOk = true, clipTopRung = false;
+    QString warning = rejected.warning;
+    auto recover = [&]( int baseline ) {
+        calls = 0;
+        return lookAssistRecoverFloorExposure( raw, meter, input, warning, baseline, 64,
+            [&]( int exposure, LookAssistStats *out ) {
+                ++calls;
+                *out = shown;
+                if( clipTopRung && exposure == 400 ) out->channelClipHigh = 0.02;
+                return renderOk;
+            } );
+    };
+    ASSERT_EQ( 400, recover( 0 ) );
+    ASSERT_EQ( 1, calls );
+    clipTopRung = true;
+    ASSERT_EQ( 350, recover( 0 ) );
+    ASSERT_EQ( 2, calls );
+    clipTopRung = false;
+    shown.aboveVideoWhite = 0.003;
+    ASSERT_EQ( 0, recover( 0 ) );
+    ASSERT_EQ( 5, calls );
+    shown.aboveVideoWhite = 0;
+    shown.visibleMeanG = 80;
+    ASSERT_EQ( 0, recover( 0 ) );
+    shown.visibleMeanG = 0;
+    shown.visibleSamples = 31;
+    ASSERT_EQ( 0, recover( 0 ) );
+    shown.visibleSamples = 700;
+    renderOk = false;
+    ASSERT_EQ( 0, recover( 0 ) );
+    renderOk = true;
+    ASSERT_EQ( 70, recover( 70 ) );
+    ASSERT_EQ( 0, calls );
+    input.rawWhite = 16000;
+    ASSERT_EQ( 0, recover( 0 ) );
+    input.rawWhite = 6000;
+    input.autoWhiteBalanceValid = true;
+    ASSERT_EQ( 0, recover( 0 ) );
+    input.autoWhiteBalanceValid = false;
+    input.postBalanceVerificationRequired = true;
+    ASSERT_EQ( 0, recover( 0 ) );
+    input.postBalanceVerificationRequired = false;
+    meter.p95 = meter.p99 = 0;
+    ASSERT_EQ( 0, recover( 0 ) );
+    meter.p95 = 1; meter.p99 = 2;
+    raw.p99 = 38; // M16-1243 must keep the existing safety fallback
+    ASSERT_EQ( 0, recover( 0 ) );
+    raw.p99 = 32;
+    warning = QStringLiteral("global-blue-cast");
+    ASSERT_EQ( 0, recover( 0 ) );
+    ASSERT_EQ( 0, calls );
+}
 
 TEST(LookAssistScene, Ev100FromClipMetadata)
 {
@@ -2468,7 +2775,7 @@ TEST(LookAssistScene, BothConsumersApplyTheWindowLitCheckOnlyOnTheExposureBound)
     ASSERT_EQ( 1, applier.count( adopt ) );
     ASSERT_EQ( 1, applier.count( QStringLiteral("windowLit.applies") ) );
     const int hWb = applier.indexOf( QStringLiteral("const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(") );
-    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true );"), hWb );
+    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result );"), hWb );
     const int hCheck = applier.indexOf( QStringLiteral("resolveLookAssistWindowLitInterior("), hWb );
     const int hGate = applier.indexOf( QStringLiteral("const bool windowLitApplied = windowLit.applies && !masterScenePass;"), hCheck );
     const int hAdopt = applier.indexOf( adopt, hGate );

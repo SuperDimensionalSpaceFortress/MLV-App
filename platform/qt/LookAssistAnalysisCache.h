@@ -34,6 +34,7 @@ struct LookAssistAnalysisCacheKey
     double baselineStretchX = 1.0;
     double baselineStretchY = 1.0;
     QString baselineGradationCurve;
+    QString inputCurve;
 
     bool operator==( const LookAssistAnalysisCacheKey &other ) const
     {
@@ -60,7 +61,8 @@ struct LookAssistAnalysisCacheKey
             && baselineChromaSmooth == other.baselineChromaSmooth
             && baselineStretchX == other.baselineStretchX
             && baselineStretchY == other.baselineStretchY
-            && baselineGradationCurve == other.baselineGradationCurve;
+            && baselineGradationCurve == other.baselineGradationCurve
+            && inputCurve == other.inputCurve;
     }
 };
 
@@ -86,6 +88,7 @@ struct LookAssistAnalysisCacheEntry
     int chromaSmooth = 0;
     bool chromaSmoothAutoApplied = false;
     QString gradationCurve;
+    QString restoreCurve;
     QString keyframesSerialized;
     LookAssistWhiteBalanceBounds wbBounds;
     int baseTemperature = 6000;

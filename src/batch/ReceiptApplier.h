@@ -61,6 +61,19 @@ public:
                                         uint32_t analysisFrame,
                                         bool masterScenePass = false);
 
+    // Returned only after the final safety pass, including a possible master-scene retry.
+    struct AnalysisResult
+    {
+        lookassist::LookAssistStats raw, balance;
+        lookassist::LookAssistWhiteBalanceBounds bounds;
+        QString scene, wbSource, wbDecision;
+        int baseTemperature = 6000, baseTint = 0;
+        bool processed = false, wbValid = false, autoChroma = false, fallback = false;
+    };
+    static bool applyHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video,
+                                        processingObject_t *processing, uint32_t frame,
+                                        bool masterScenePass, AnalysisResult *result);
+
     /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
      * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the
      * app's slider handlers map them (MainWindow.cpp on_horizontalSlider*_valueChanged; curve channels Y = 0, R = 1,
@@ -82,6 +95,16 @@ public:
     static bool asShotWhiteBalanceControls(mlvObject_t *mlvObject,
                                            int *temperature,
                                            int *tint);
+
+    static bool manualDaytime(mlvObject_t *video, const lookassist::LookAssistStats &raw);
+    static bool checkMixedLight(lookassist::LookAssistWhiteBalanceRequest &request,
+                                const lookassist::LookAssistStats &meter);
+    // Probe only private processing clones. The caller supplies a copy of the restored receipt.
+    static bool recoverLookAssistFloor(
+        ReceiptSettings &grade, mlvObject_t *video, processingObject_t *processing, int frame,
+        int scale, int width, int height, const lookassist::LookAssistStats &raw,
+        const lookassist::LookAssistStats &meter, const lookassist::LookAssistPostSafetyInput &input,
+        const QString &warning, bool mixedLight);
 
     /* The dual-ISO recovery ISO Look Assist credits against the aperture-bounded EV100: the second ISO llrawproc
      * decoded from the DISO block at clip open (its isoValue is an encoding, not an ISO), and only for a clip whose
@@ -114,7 +137,8 @@ public:
                                        int cpuCores,
                                        lookassist::LookAssistStats *out,
                                        int *validSamples = nullptr,
-                                       const std::function<void(int completed, int total)> &progressCallback = nullptr);
+                                       const std::function<void(int completed, int total)> &progressCallback = nullptr,
+                                       const std::function<bool()> &cancelled = {});
 
     /* The same processed thumbnail at an explicit exposure AND white balance (temperature in K, tint in
      * receipt units), through a private clone: the exposure at the PLANNED stops (the preset's, without the

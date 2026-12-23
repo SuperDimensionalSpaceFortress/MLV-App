@@ -1,0 +1,260 @@
+# Look Assist batch export regression, December 22, 2026
+
+## Failed white balance and a black output
+
+A Dual ISO preview can contain almost entirely the raw floor. In the failing
+case, the processed meter measured a median of 0, p95 of 1 and p99 of 2.
+Rejecting the initial grade correctly removed an unverified color adjustment.
+Restoring exposure to zero as part of the same rollback left the output black.
+
+The batch exporter still restores the baseline, including the original balance
+and raw levels. Only the specific failed floor check with no balance decision,
+zero baseline exposure and measurable highlight signal can try recovery.
+It tests the restored grade at exposure slider values 400 through 200 in
+steps of 50. A render failure, poor visibility, clipping or a cast can veto
+recovery. At the ceiling, a mixed-light scene may also receive shadows +32
+and highlights −32 if both were initially zero and a second render shows
+better midtones with preserved blacks and highlights. The fallback warning
+still records the rejected grade. Read the exposure probe and final applied
+line to see the actual result. Dynamic keyframes stay off after rollback.
+
+## Missing aperture and a false night verdict
+
+A valid camera date and daytime hour, short exposure and Dual ISO recovery
+range allow an additional check. A dark frame with no neutral patch must
+show usable detail and little warm-locus coverage in a brighter probe before
+skipping tungsten refinement. A successful recovery then uses the artificial
+lights class. An already accepted daylight balance needs a verified bright
+picture before the shared classifier can reclassify it. Extensive foliage
+can pass only with enough balanced neutral pixels. The batch path keeps the
+accepted static exposure and balance. The initial December 22 change covered batch export only.
+
+## Validation
+
+Run the console tests in test_look_assist_scene.cpp, including
+ManualDualIsoNeedsDaytimeAndPictureEvidence, RecoverOnlyVerifiedExposureAfterFloorRevert
+and CpuAndCudaShareOneClassifier. The other Look Assist console files exercise
+dynamic curves, presets, UI labels, the analysis pump and export wiring.
+Link the console pipeline stubs for the dynamic frame test. Its processing
+fixture lacks the runtime lookup tables used by the production renderer.
+
+Export the first 120 frames with batch Look Assist enabled, H.264 MP4,
+1920 pixels wide and height locked. Decode every frame and average the
+per-frame FFmpeg signalstats YAVG values using identical windows.
+
+| Scene | Previous mean | Corrected mean | Final exposure slider | Final WB |
+| --- | ---: | ---: | ---: | ---: |
+| Indoor mixed light | 17.18 | 54.99 | 400 | 6000 K |
+| Outdoor with foliage | 127.37 | 127.36 | 295 | 6030 K |
+| Outdoor playground | 113.64 | 113.67 | 292 | 5970 K |
+
+Each stream decoded to 120 frames at 1920 × 804. On ten matched samples
+the indoor export measured 53.64 versus 54.04 for the finished reference
+after conversion to video-range luma. The export still looked warmer.
+Brightness alone cannot validate white balance. These are private regression
+examples. They do not establish generalization to unseen projects.
+
+## Evaluating future changes
+
+Use finished frames as targets, record whether each target is a delivered
+JPEG or a render from editing metadata, and exclude duplicates and proxies.
+Hold out complete shoots together. Compare exposure, neutral color, saturation,
+clipping and temporal stability per scene against the current default. Test
+personal tone preferences separately. Borrow color from a nearby manually
+graded shot only when lighting agrees, and meter exposure for every shot.
+Keep evaluation data and media private and separate from the application.
+
+## GUI integration and optional recovery model, December 23, 2026
+
+The active GUI and batch exporter share the manual-lens check, mixed-light
+probe and restoration of a usable exposure. A candidate that needs the live
+picture takes the GUI's synchronous decision path. The analysis pump runs
+the heavy work on a worker. An accepted recovery updates the active receipt,
+sliders, scene, cached result and thumbnail. The restored grade retains the
+fallback flag to prevent dynamic sampling from reapplying the failed solve.
+The GUI's existing adjustment after a successful solve can still produce
+different slider values from batch export.
+
+The five flavor definitions, default selection and saved curves are unchanged.
+The recovery model has no role in an accepted white balance. It runs only
+after the specific dark-frame failure above, a verified exposure recovery,
+mixed-light evidence, a default 6000 K balance with zero tint and a strong
+red excess. Neither a daylight label nor a camera timestamp triggers the model
+by itself.
+
+### Training and installation
+
+Run the trainer on a private copy of the DNG Auto Processor teaching store or
+read it in place. The optional targets file is a JSON array of triples
+`[projectId, clipId, meanRed / meanBlue]` from finished sequences. Give
+mirrors and alternate deliveries the same clip key. Provide a JSON object
+mapping related project IDs to one canonical shoot via `--aliases`. A
+delivered ratio supersedes the stored one for a matching clip. Supply
+`--exclude <shoot>` for each group withheld for evaluation.
+
+```text
+python -B tools/testing/train_look_assist_recovery.py <store> --targets <ratios> --aliases <groups> --output <new-file>
+python -B tools/testing/test_train_look_assist_recovery.py
+```
+
+For this one-shot workflow choose a new output path in the private review
+directory. The trainer refuses replacement. Keep the reviewed JSON with its
+training receipt and record its hash. The app reads one optional file named
+`look-assist-recovery.json` beside the executable. The loader rejects files
+over 4 KiB and unsupported or invalid coefficients. Without that file the
+independent exposure rescue still works. Keep the model, media and project
+identifiers outside source control. The review owner authorizes retirement
+of the local copy and any prior generations after the replacement is verified.
+
+The trainer averages the per-shoot 90th percentiles of the delivered R/B
+ratios to estimate the usual warm range. Only a visible R/B ratio greater
+than twice the bounded estimate warrants a correction. JPEG-only projects
+inform that threshold. They cannot supply a camera white balance label.
+
+Indoor DNG samples provide gray-world and white-patch log R/B and manual
+temperature targets. The trainer fits a two-feature ridge regression and
+enables it only if leaving out whole shoots beats the indoor median on
+average absolute temperature error. The application estimates those features
+from black-subtracted linear image data. Weak or out-of-range readings use
+the indoor median. A prediction can cool the failed result by at most 2000 K.
+The app tries bounded positive tint changes only when the rendered image
+shows green contamination. It requires reduced red excess, retained midtones,
+safe highlights, adequate visible samples and a passing color check before
+using the candidate. Otherwise the verified exposure remains in effect.
+
+### Verification
+
+The private corpus yielded 5,516 eligible targets across 71 shoot groups.
+The indoor subset supplied 474 usable temperature labels and 400 paired
+illuminant samples. Project-held-out temperature MAE on those pairs was
+1,153 K compared with 1,334 K for the median. This measures prediction on
+the DNG features. The MLV image path also needs independent render checks.
+
+The GUI check uses `--profile-playback --input <clip> --frames 3 --threads 1
+--exercise-look-assist-settle --output <new-json>`. Verify that Look Assist
+was enabled and the settle exercise ran, reported valid diagnostics and
+stabilized. Check the final scene and controls in addition to the exit code.
+
+The batch check repeated all three 120-frame exports using both the full
+model and one trained without the two review shoots. Their matching file
+hashes establish that including the shoots did not change these exports.
+The scenes informed development, so this check does not establish performance
+on unseen footage. The two outdoor exports were also identical to the
+previous batch fix. The indoor export changed from 6000 K to 4000 K and
+mean absolute RGB error fell from 13.15 to 9.78 against ten matched finished
+frames. The delivered grade has deeper shadows and more contrast.
+
+The December 23 run exposed a separate shutdown delay under CPU contention.
+The outdoor GUI trace had already recorded profile-complete. A thumbnail
+thread at below-normal priority stayed ready for minutes while the main
+thread waited. Restoring that one test thread to normal priority allowed the
+process to exit within six seconds. For future regression work, measure the
+time between profile completion and process exit under CPU load. Check
+thumbnail cancellation and worker join latency separately from grading.
+No scheduling policy was changed in the application.
+
+All three final GUI probes settled and exited successfully. Two test workers
+needed the temporary scheduling adjustment described above after their
+profiles completed. Final controls were as follows.
+
+| Clip | Scene | GUI exposure / K / tint | Batch exposure / K / tint |
+| --- | --- | --- | --- |
+| Indoor mixed light | Artificial lights | 400 / 4000 / 40 | 400 / 4000 / 60 |
+| Outdoor with foliage | Shade | 160 / 6250 / 22 | 295 / 6030 / 12 |
+| Outdoor playground | Shade | 292 / 5780 / 10 | 292 / 5970 / 16 |
+
+These are slider units. The three MP4 comparisons measure batch output.
+The GUI measures the active processing state separately, including the
+post-balance adjustments. Exact GUI and batch pixel parity remains unverified.
+
+## December 23 follow-up on GUI parity and shutdown
+
+The previous GUI run could choose a different representative frame and
+refine the white balance on a playback image. The indoor example moved
+from frame 0 to frame 160. Both outdoor examples stayed at frame 0, but
+the processing state and the GUI's additional adjustment could still
+change the result. Sharing only the final recovery step did not ensure
+the same inputs.
+
+Manual-lens Dual ISO daylight candidates with a flat RAW thumbnail now
+use the batch decision before the GUI scans alternate frames. The GUI
+passes a copy of the receipt and the requested, corruption-resolved frame
+to a private full clip and processing object. The solve runs through the
+analysis pump. A successful decision uses the existing GUI machinery for
+sliders, owned RAW levels, flavor, curve and safety state. This keeps the
+original disable/restore baseline in the GUI. An unavailable private clip
+or skipped solve leaves the existing GUI path available. The profile
+definitions and trained model are unchanged. Compare the same source
+frame, starting receipt, flavor and model when testing parity.
+
+Shutdown now invalidates thumbnail work before waiting on other workers.
+Workers check cancellation between expensive operations, including display
+meter samples and white balance probes. A pause observed during a job is
+remembered even if playback resumes during cleanup. Only still-current
+jobs can be requeued. On Windows the worker keeps a handle to its own
+thread so shutdown can restore normal priority before joining. An active
+decode still has to finish. No thread is detached or terminated.
+
+### Reproducing the comparison
+
+Use an empty private evidence folder. Set
+`MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT=1` in the test process environment.
+The settle probe includes the saved receipt XML in the profile. It may
+contain local file information. The batch job logs its final controls as
+JSON. Run both with the same binary and recovery model.
+
+1. Run the three-frame GUI settle command above, then repeat with
+   `MLVAPP_LOOK_ASSIST_ASYNC=1`. Measure exit from the final
+   `profile-complete` trace write to process exit. Include a busy CPU run.
+2. Run a fresh batch rendered export with the same source and flavor.
+   Save stdout. Verify that the encoder and decoder report success.
+3. Write the profile's `metadata.look_assist_receipt_xml` as UTF-8 in the
+   evidence folder. For each selected frame run
+   `--receipt-parity --input <clip> --receipt <saved.marxml> --frame <n> --output <new.json>`.
+   Fast Open can omit the Dual ISO block and produce a single-exposure
+   preview. The probe now forces a full read without creating an index and
+   restores the open preferences. It freezes the saved slider values on
+   both sides so the GUI cannot undo the grade when automation turns off.
+4. Run `py -3 tools/testing/verify_look_assist_parity.py <profile.json> <batch.log> <frame-reports...>`.
+   Compare dynamic keyframes separately from the full-resolution fixed
+   grade frame checks. These checks do not measure GPU display scaling
+   or claim that a compressed video preserves every source sample.
+
+The one-off verification owns only its named private output folder.
+Allow 360 MiB of local results for the three 120-frame clips and receipts.
+Preserve review videos and evidence until the owner releases them. Review
+inactive build copies for disposal after verification. Check hashes, sizes
+and capacity before any removal. No recurring job or footage sidecar is
+required.
+
+### Private verification results
+
+The focused Qt console suite passed 357 tests with no skips. Six Python
+tests passed, including negative cases for stale receipts, white balance,
+frame selection, curve drift and mismatched RGB evidence. All six profile
+runs settled with valid diagnostics and exited without intervention while
+other work was running. Times below start at the last profile marker.
+
+| Clip | Scene | Exposure / K / tint in both paths | Default exit | Async opt-in exit |
+| --- | --- | --- | ---: | ---: |
+| Indoor mixed light | Artificial lights | 400 / 4000 / 60 | 755 ms | 738 ms |
+| Outdoor foliage | Shade | 295 / 6030 / 12 | 787 ms | 1188 ms |
+| Outdoor playground | Shade | 292 / 5970 / 16 | 1237 ms | 735 ms |
+
+The Classic renders used the same model as the previous batch review.
+The GUI and batch controls matched at frame 0, including RAW levels and
+chroma smoothing. The mixed light fallback retained no keyframes. The
+outdoor curves agreed at one and five keys respectively. With the GUI
+receipt held fixed, the full-resolution RGB16 comparisons at frames 0,
+59 and 119 matched in all 110,714,688 channel samples. Each H.264 export
+was decoded separately for the 120-frame delivery check.
+
+### Review follow-up
+
+A first solve and a cache replay must both retain the curve to restore
+when disabling Film, Vision3 50D or ARRI Alexa. A live curve edit must
+invalidate a cached grade. The regression exercises all three profiles.
+The parity report now includes the SHA-256 of the XML read by the receipt
+parser. The verifier rejects reports for other receipts of the same clip.
+Use the profile XML as UTF-8 without a BOM. The focused suite with these
+checks passed 358 console tests and six Python tests.

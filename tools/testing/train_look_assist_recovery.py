@@ -1,0 +1,116 @@
+"""Train a local recovery model. Reads DNG Auto Processor's teaching store, never footage."""
+import argparse
+import json
+import math
+import statistics as stats
+from collections import defaultdict
+from pathlib import Path
+
+
+def features(row):
+    values = [row.get(k) for k in ("gw_r", "gw_b", "wp_r", "wp_b")]
+    if not all(isinstance(x, (int, float)) and 0 < x < 8 for x in values):
+        return None
+    return (math.log(values[0] / values[1]), math.log(values[2] / values[3]))
+
+
+def fit(rows):
+    # Two-feature ridge in standard deviation units, with an unpenalized intercept.
+    samples = [(x, t) for _, x, t in rows if x is not None]
+    if len(samples) < 30:
+        raise ValueError("too few indoor illuminants")
+    means = [stats.mean(x[i] for x, _ in samples) for i in range(2)]
+    scales = [stats.pstdev(x[i] for x, _ in samples) for i in range(2)]
+    if min(scales) < 1.e-5:
+        raise ValueError("degenerate illuminants")
+    mean_t = stats.mean(t for _, t in samples)
+    xx = yy = 10.0
+    xy = xt = yt = 0.0
+    for x, t in samples:
+        a, b = [(x[i] - means[i]) / scales[i] for i in range(2)]
+        xx += a * a
+        yy += b * b
+        xy += a * b
+        xt += a * (t - mean_t)
+        yt += b * (t - mean_t)
+    det = xx * yy - xy * xy
+    slopes = [(xt * yy - yt * xy) / det, (yt * xx - xt * xy) / det]
+    return dict(mean=means, scale=scales, slope=slopes, intercept=mean_t,
+                indoorK=stats.median(t for _, _, t in rows), illuminants=len(samples))
+
+
+def predict(model, x):
+    if x is None:
+        return model["indoorK"]
+    z = [(x[i] - model["mean"][i]) / model["scale"][i] for i in range(2)]
+    if max(map(abs, z)) > 3:
+        return model["indoorK"]
+    return max(3200, min(6500, model["intercept"] + sum(a*b for a, b in zip(z, model["slope"]))))
+
+
+def train(db, outputs, excluded, aliases=None):
+    aliases = aliases or {}
+    if db.get("schema") != "look-teaching-store.v1":
+        raise ValueError("unsupported teaching store")
+    groups = defaultdict(dict)
+    indoor = []
+    registered = set()
+
+    def eligible(project):
+        return (project not in excluded and aliases.get(project, project) not in excluded
+                and not db["projects"].get(project, {}).get("ignored", False))
+
+    def target(project, clip, ratio):
+        if isinstance(ratio, (int, float)) and 0.2 < ratio < 8:
+            groups[aliases.get(project, project)][clip] = ratio
+
+    for key, row in db["clips"].items():
+        project = row["projectId"]
+        if project not in db["projects"] or not eligible(project):
+            continue
+        registered.add(project)
+        temperature = row["look"].get("Temperature")
+        if row["env"] == "Indoor" and isinstance(temperature, (int, float)) and 2000 <= temperature <= 10000:
+            indoor.append((aliases.get(project, project), features(row), temperature))
+        target(project, key.partition("__")[2].casefold(), (row.get("outputTarget") or {}).get("rbRatio"))
+    # The caller maps duplicate exports to a common project/clip. A delivered
+    # sequence supersedes an XMP approximation. Never infer temperature from a JPEG.
+    for project, clip, ratio in outputs:
+        if eligible(project):
+            target(project, clip.casefold(), ratio)
+    if len(groups) < 3:
+        raise ValueError("too few projects")
+    # Each shoot gets one vote even if one has hundreds of clips.
+    upper = [stats.quantiles(values.values(), n=10, method="inclusive")[8] if len(values) > 1
+             else next(iter(values.values())) for values in groups.values()]
+    ceiling = min(2.5, max(1.25, stats.mean(upper)))
+    model = fit(indoor)
+    errors = []
+    for project in sorted(set(key for key, _, _ in indoor)):
+        fold = fit([row for row in indoor if row[0] != project])
+        for group, x, t in indoor:
+            if group == project and x:
+                errors.append((abs(fold["indoorK"] - t), abs(predict(fold, x) - t)))
+    baseline, ridge = [stats.mean(v) for v in zip(*errors)]
+    model.update(schema=1, warmLimit=ceiling, useRidge=ridge < baseline,
+                 projects=len(groups), targets=sum(map(len, groups.values())), indoor=len(indoor))
+    return model, dict(registered=len(registered), projects=sorted(groups),
+                       validationN=len(errors), medianMAE=baseline, ridgeMAE=ridge)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("store", type=Path)
+    parser.add_argument("--targets", type=Path, help="JSON array of [project ID, clip ID, rendered mean R/B]")
+    parser.add_argument("--aliases", type=Path, help="JSON mapping of alternate project IDs to shoot IDs")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    model, report = train(json.loads(args.store.read_text(encoding="utf-8-sig")),
+                          json.loads(args.targets.read_text(encoding="utf-8-sig")) if args.targets else [],
+                          set(args.exclude),
+                          json.loads(args.aliases.read_text(encoding="utf-8-sig")) if args.aliases else {})
+    # One new file, never replace a previous generation or write the source store.
+    with args.output.open("x", encoding="utf-8") as out:
+        print(json.dumps(model, allow_nan=False, indent=2), file=out)
+    print(json.dumps(report))

@@ -73,6 +73,10 @@ public:
     };
 
     using CompletionCallback = std::function<void(const Result &)>;
+#ifdef MLV_THUMBNAIL_JOB_TEST
+    // Console tests drive the real queue and join using a controlled decode.
+    std::function<Result(const Job &, const std::function<bool()> &)> runJob;
+#endif
 
     SessionThumbnailLookAssistWorker()
         : m_generation(std::make_shared<std::atomic<uint64_t>>(0))
@@ -126,19 +130,34 @@ public:
         m_cv.notify_all();
     }
 
-    void shutdown()
+    void requestStop()
     {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!m_stopped->load(std::memory_order_acquire))
         {
-            std::lock_guard<std::mutex> lock(m_mutex);
             m_stopped->store(true, std::memory_order_release);
             m_generation->fetch_add(1, std::memory_order_acq_rel);
             m_queue.clear();
             if (m_receiverAlive) m_receiverAlive->store(false, std::memory_order_release);
             m_cv.notify_all();
         }
-        for (std::thread &w : m_workers)
+#ifdef _WIN32
+        // A decode already in progress cannot see the stop flag. Give our own
+        // workers normal scheduling while draining it, even on a saturated CPU.
+        for (auto &worker : m_workers)
+            if (worker.handle) SetThreadPriority(worker.handle, THREAD_PRIORITY_NORMAL);
+#endif
+    }
+
+    void shutdown()
+    {
+        requestStop();
+        for (auto &worker : m_workers)
         {
-            if (w.joinable()) w.join();
+            if (worker.thread.joinable()) worker.thread.join();
+#ifdef _WIN32
+            if (worker.handle) CloseHandle(worker.handle);
+#endif
         }
         m_workers.clear();
     }
@@ -175,9 +194,6 @@ public:
         if (outVStretch) *outVStretch = v;
     }
 
-private:
-    static constexpr int kWorkerThreads = 2;
-
     static mlvObject_t *openPrivateClip(const QString &clipPath, int cpuCores)
     {
         mlvObject_t *obj = initMlvObject();
@@ -211,6 +227,16 @@ private:
         }
         return obj;
     }
+
+private:
+    static constexpr int kWorkerThreads = 2;
+    struct Worker
+    {
+        std::thread thread;
+#ifdef _WIN32
+        HANDLE handle = nullptr;
+#endif
+    };
 
     static int selectRepresentativeAnalysisFrame(mlvObject_t *mlv,
                                                  const std::function<bool()> &isCancelled)
@@ -268,17 +294,25 @@ private:
     void ensureThreadsStartedLocked()
     {
         if (!m_workers.empty()) return;
-        m_workers.reserve(kWorkerThreads);
-        for (int i = 0; i < kWorkerThreads; ++i)
-        {
-            m_workers.emplace_back([this]() { workerLoop(); });
-        }
+        m_workers.resize(kWorkerThreads);
+        for (auto &worker : m_workers)
+            worker.thread = std::thread([this, &worker]() { workerLoop(worker); });
     }
 
-    void workerLoop()
+    void workerLoop(Worker &worker)
     {
 #ifdef _WIN32
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stopped->load(std::memory_order_acquire)) return;
+            // MinGW std::thread::native_handle() need not be a Windows HANDLE.
+            // Only lower priority when we can restore it before joining.
+            if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(),
+                                &worker.handle, THREAD_SET_INFORMATION, FALSE, 0))
+                SetThreadPriority(worker.handle, THREAD_PRIORITY_BELOW_NORMAL);
+        }
+#else
+        (void)worker;
 #endif
         while (true)
         {
@@ -311,24 +345,24 @@ private:
                     || m_generation->load(std::memory_order_acquire) != expectedGen
                     || (receiverAlive && !receiverAlive->load(std::memory_order_acquire));
             };
-            auto isCancelledOrPaused = [this, &isHardCancelled]() -> bool
+            bool pausedDuringJob = false;
+            auto isCancelledOrPaused = [this, &isHardCancelled, &pausedDuringJob]() -> bool
             {
-                return isHardCancelled() || m_pausedAtomic->load(std::memory_order_acquire);
+                pausedDuringJob |= m_pausedAtomic->load(std::memory_order_acquire);
+                return isHardCancelled() || pausedDuringJob;
             };
             if (isHardCancelled()) continue;
-            if (m_pausedAtomic->load(std::memory_order_acquire))
-            {
-                std::lock_guard<std::mutex> lock(m_mutex);
-                if (!isHardCancelled()) m_queue.push_front(std::move(job));
-                continue;
-            }
-
-            Result result = runJob(job, isCancelledOrPaused);
+            Result result;
+            if (!isCancelledOrPaused()) result = runJob(job, isCancelledOrPaused);
             if (isHardCancelled()) continue;
-            if (m_pausedAtomic->load(std::memory_order_acquire) && !result.success)
+            if (!result.success && isCancelledOrPaused())
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
-                if (!isHardCancelled()) m_queue.push_front(std::move(job));
+                if (!isHardCancelled())
+                {
+                    m_queue.push_front(std::move(job));
+                    m_cv.notify_one();
+                }
                 continue;
             }
             if (!result.success) continue;
@@ -351,6 +385,7 @@ private:
         }
     }
 
+#ifndef MLV_THUMBNAIL_JOB_TEST
     static Result runJob(const Job &job, const std::function<bool()> &isCancelled)
     {
         Result result;
@@ -366,15 +401,15 @@ private:
         const int cores = 2;
         mlvObject_t *mlv = openPrivateClip(job.clipPath, cores);
         if (!mlv) return result;
+        std::unique_ptr<processingObject_t, decltype(&freeProcessingObject)> processing(nullptr, freeProcessingObject);
+        std::unique_ptr<mlvObject_t, decltype(&freeMlvObject)> clip(mlv, freeMlvObject);
+        if (isCancelled()) return result;
 
         resolveThumbnailStretchFactors(mlv, result.gradedReceipt, &result.hStretch, &result.vStretch);
 
         processingObject_t *proc = initProcessingObject();
-        if (!proc)
-        {
-            freeMlvObject(mlv);
-            return result;
-        }
+        if (!proc) return result;
+        processing.reset(proc);
 
         setMlvProcessing(mlv, proc);
         {
@@ -382,7 +417,9 @@ private:
             rawPolicy.enabled = true;
             rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, rawPolicy);
         }
+        if (isCancelled()) return result;
         ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc);
+        if (isCancelled()) return result;
 
         // Isolate thumbnail grading from expensive CPU AMaZE Dual-ISO (1.1 s/frame) and pixel-map scans while keeping
         // true 20-bit HQ Dual-ISO reconstruction via Mean23 (diso_averaging = 1, ~8 ms/frame) so dark night clips
@@ -479,7 +516,7 @@ private:
                                 mlv, analysisFrame, colorDs, 1, presetStops, processedOut);
                         }
                         bool processedRendered = renderedAtPreset;
-                        if (!renderedAtPreset)
+                        if (!renderedAtPreset && !isCancelled())
                         {
                             processedRendered = get_area_average_downscale_thumnail(
                                 mlv, analysisFrame, colorDs, 1, processedOut) != 0;
@@ -521,7 +558,8 @@ private:
 
                     lookassist::LookAssistStats displayStats;
                     const bool displayStatsValid = !isCancelled()
-                        && ReceiptApplier::lookAssistDisplayMeter(mlv, analysisFrame, analysisDs, 1, &displayStats);
+                        && ReceiptApplier::lookAssistDisplayMeter(mlv, analysisFrame, analysisDs, 1, &displayStats, nullptr, {}, isCancelled);
+                    if (isCancelled()) return result;
 
                     lookassist::LookAssistPreset preset = lookassist::presetForLookAssistScene(
                         scene,
@@ -573,6 +611,16 @@ private:
                             mlv, analysisFrame, colorDs, colorW, colorH, 1, false);
                         wbRequest.renderTungstenBalance = ReceiptApplier::lookAssistMeasureOnlyDisplayRenderer(
                             mlv, analysisFrame, colorDs, colorW, colorH, 1);
+                        auto interruptible = [&isCancelled](lookassist::LookAssistRenderBalanceFn render)
+                        {
+                            return [&isCancelled, render](double exposure, int temp, int tint,
+                                                          lookassist::LookAssistRenderedPicture *picture)
+                            {
+                                return !isCancelled() && render && render(exposure, temp, tint, picture);
+                            };
+                        };
+                        wbRequest.renderBalance = interruptible(wbRequest.renderBalance);
+                        wbRequest.renderTungstenBalance = interruptible(wbRequest.renderTungstenBalance);
                         wbRequest.rotated180 = (proc->transformation == TR_ROT180);
 
                         const lookassist::LookAssistWhiteBalanceResolution wb =
@@ -580,6 +628,7 @@ private:
                                 wbRequest,
                                 [&](int rawX, int rawY, int *solvedTemp, int *solvedTint)
                                 {
+                                    if (isCancelled()) return;
                                     const int solved = findMlvWhiteBalanceAtAnalysisLevels(
                                         mlv, static_cast<uint64_t>(analysisFrame), rawX, rawY, solvedTemp, solvedTint, 0);
                                     if (!solved && solvedTemp)
@@ -598,6 +647,7 @@ private:
                         lookassist::lookAssistClampWhiteBalance(bounds, &finalTemp, &finalTint);
                     }
 
+                    if (isCancelled()) return result;
                     result.gradedReceipt.setExposure(preset.exposure);
                     result.gradedReceipt.setContrast(preset.contrast);
                     result.gradedReceipt.setPivot(preset.pivot);
@@ -659,11 +709,10 @@ private:
             }
         }
 
-        freeMlvObject(mlv);
-        processingFreeClone(proc);
         return result;
     }
 
+#endif
     std::shared_ptr<std::atomic<uint64_t>> m_generation;
     std::shared_ptr<std::atomic<bool>> m_stopped;
     std::shared_ptr<std::atomic<bool>> m_pausedAtomic;
@@ -675,7 +724,7 @@ private:
     QPointer<QObject> m_receiverGuard;
     std::shared_ptr<std::atomic<bool>> m_receiverAlive;
     CompletionCallback m_onComplete;
-    std::vector<std::thread> m_workers;
+    std::vector<Worker> m_workers;
 };
 
 #endif // SESSIONTHUMBNAILLOOKASSISTWORKER_H

@@ -64,6 +64,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_quality_auto_mode.cpp \
     $$REPO_ROOT/tests/console/test_receipt_loader.cpp \
     $$REPO_ROOT/tests/console/test_receipt_applier.cpp \
+    $$REPO_ROOT/tests/console/test_thumbnail_look_assist_worker.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_scene.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_flavors.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic.cpp \
