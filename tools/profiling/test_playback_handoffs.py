@@ -1,0 +1,136 @@
+"""Synthetic receipts only. No device, GPU, media or launch required."""
+import hashlib
+from pathlib import Path
+import unittest
+
+from tools.profiling.playback_handoffs import COLUMNS, PIPELINES, audit
+
+
+NONCE = "abc3" * 8
+TEXTURE = "gpu_texture_no_readback"
+
+
+def log(n=9, pipeline=TEXTURE):
+    tags = [
+        "start session=1 start_serial=14 frame_telemetry=1 scale_request=1 cut_in=1 cut_out=937",
+        f'summary session=1 reason=play-stop run_nonce={NONCE} presented_frames={n} '
+        'gui_fps_status_text="Playback: 23 fps" start_serial=14 wrapped=0 wrap_count=0 '
+        'jump_to_first_count=0 restart_count=0 total_frames=937 first_presented_frame=0 '
+        f'last_presented_frame={n-1} scale_request_start=1 scale_request_last=1 '
+        'scale_active_last=1 gpu_texture_route_scale_clamp_active=0',
+        "gpu_summary session=1 " + " ".join(f"{k}_frames={n if k == pipeline else 0}" for k in PIPELINES),
+        f"handoffs session=1 seen={n} rows={n} cols={COLUMNS}",
+    ]
+    size = "1808,2268" if pipeline == TEXTURE else "0,0"
+    rows = [f"{i+14},{i},{i},{i},1808,2268,{size},1,{PIPELINES.index(pipeline)},1" for i in range(n)]
+    for first in range(0, n, 8):
+        data = ";".join(rows[first:first+8])
+        tags.append(f"handoff_batch session=1 first={first} data={data}")
+    return "".join(f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] playback_smoke.{t}\r\n" for t in tags)
+
+
+def inspect(text, **kwargs):
+    raw = text.encode("utf-8")
+    options = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808,
+                   height=2268, pipeline=TEXTURE, engine_mode=1, pace="paced")
+    return audit(raw, **{**options, **kwargs})
+
+
+class PlaybackHandoffTests(unittest.TestCase):
+    def test_synthetic_cpu_and_texture_do_not_award_execution(self):
+        for path in ("cpu", TEXTURE):
+            for n in (2, 8, 9, 16, 937):
+                with self.subTest(path=path, n=n):
+                    info = inspect(log(n, path), pipeline=path)
+                    self.assertEqual(info["rows"], n)
+                    self.assertEqual(info["issue_counts"], {})
+                    self.assertEqual(info["pipeline_counts"], {path: n})
+                    self.assertEqual(info["kernel_execution"], "unverified")
+                    self.assertEqual(info["display_swaps"], "unverified")
+
+    def test_bad_binding_and_inconsistent_receipts_fail_closed(self):
+        for options in (dict(sha256="0"*64), dict(nonce="a"*32), dict(nonce="invalid")):
+            with self.assertRaises(ValueError):
+                inspect(log(), **options)
+        for a, b in [
+            ("start session=1", "start session=2"), ("start session=1", "start session=1 session=1"),
+            ("play-stop", "failed"), ("wrapped=0", "wrapped=1"), ("cut_in=1", "cut_in=0"),
+            ("scale_active_last=1", "scale_active_last=2"), ("frame_telemetry=1", "frame_telemetry=0"),
+            ("start_serial=14", "start_serial=19"), ("rows=9", "rows=4097"), ("seen=9", "seen=10"),
+            ("first=8", "first=7"), ("first=8", "first=08"), ("serial,display", "display,serial"),
+            ("cpu_frames=0", "cpu_frames=1"), ("last_presented_frame=8", "last_presented_frame=5"),
+            ("data=14,", "data=18446744073709551616,"), ("data=14,", "data=14,14,"),
+            ("data=14,", "data=14;"), ("data=14,", "data=-1,"), ('23 fps"', "23 fps"),
+            ("first=0", "first=0 first=0"), ("[INFO]", "[ERROR]"),
+        ]:
+            with self.subTest(a=a, b=b), self.assertRaises(ValueError):
+                inspect(log().replace(a, b, 1))
+        for text in (log() + log(), log().rsplit("\r\n", 2)[0], log() + "\0", ""):
+            with self.assertRaises(ValueError):
+                inspect(text)
+
+    def test_each_submission_is_checked_including_middle_frames(self):
+        good = "17,3,3,3,1808,2268,1808,2268,1,4,1"
+        for index, value, issue in (
+            (0, 16, "stale_serial"), (1, 5, "display_request"), (2, 940, "outside_cut"),
+            (3, -1, "missing_source"), (3, 2, "substituted"), (4, 904, "image_size"),
+            (5, 1134, "image_size"), (6, 0, "texture_size"), (7, 1134, "texture_size"),
+            (8, 2, "scale"), (10, -1, "engine_setting"),
+        ):
+            fields = good.split(",")
+            fields[index] = str(value)
+            with self.subTest(issue=issue):
+                result = inspect(log().replace(good, ",".join(fields)))
+                self.assertEqual(result["issue_counts"][issue], 1)
+                self.assertEqual(result["first_issue_index"][issue], 3)
+        result = inspect(log().replace(good, good.replace("17,3,3,3", "17,3,3,1")))
+        self.assertEqual(result["backwards_inputs"], 1)
+        self.assertEqual(result["skipped_input_indices"], 2)
+        held = inspect(log().replace(good, good.replace("17,3,3,3", "17,3,3,2")))
+        self.assertEqual(held["repeated_inputs"], 1)
+
+    def test_mixed_pipeline_has_no_implicit_route_credit(self):
+        mixed = log().replace("cpu_frames=0", "cpu_frames=1").replace(TEXTURE+"_frames=9", TEXTURE+"_frames=8")
+        mixed = mixed.replace(",1,4,1;", ",1,0,1;", 1)
+        result = inspect(mixed)
+        self.assertEqual(result["issue_counts"], {"pipeline": 1})
+        self.assertEqual(result["first_issue_index"]["pipeline"], 0)
+
+    def test_unpaced_needs_its_own_nonce_pacing_and_matching_timing_rows(self):
+        base = log(2)
+        prefix = base.split("start session=", 1)[0]
+        pace = f"pace_unpaced session=1 active=1 drop_frame=0 run_nonce={NONCE}"
+        cols = ("i,frame,pos,t,iv,ready,uil,draw,render,queue,grab,credit,prev_end,ticks,"
+                "busy,pred,max_tick_gap,adv,adv_frames,last_adv,last_tick_diff,audio_syncs")
+        sample = base.replace("frame_telemetry=1", "frame_telemetry=1 drop_frame=0")
+        sample = sample.replace("gpu_summary", pace + "\r\n" + prefix + "gpu_summary")
+        sample += prefix + "present_trace_header session=1 rows=2 cols=" + cols + "\r\n"
+        for i in range(2):
+            sample += prefix + f"present_trace session=1 row={i},{i},2" + ",0"*19 + "\r\n"
+        self.assertTrue(inspect(sample, pace="unpaced")["timing_ids_checked"])
+        with self.assertRaises(ValueError):
+            inspect(sample, pace="paced")
+        with self.assertRaises(ValueError):
+            inspect(base, pace="unpaced")
+        for old, new in [("active=1 ", "active=0 "), ("drop_frame=0", "drop_frame=1"),
+                         (pace, pace.replace(NONCE, "0"*32)), ("row=1,1,2", "row=1,0,2"),
+                         ("row=0,0,2", "row=1,0,2"), ("i,frame,pos", "i,pos,frame"),
+                         ("present_trace_header", "absent_header")]:
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                inspect(sample.replace(old, new), pace="unpaced")
+        with self.assertRaises(ValueError):
+            inspect(sample.rsplit("\r\n", 2)[0], pace="unpaced")
+
+    def test_format_tracks_producer(self):
+        root = Path(__file__).resolve().parents[2] / "platform" / "qt"
+        header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
+        self.assertIn('return "' + COLUMNS + '";', header)
+        self.assertIn("batchSize = 8;", header)
+        self.assertIn("limit = 4096;", header)
+        policy = (root / "MainWindowGpuPreviewPolicy.h").read_text(encoding="utf-8")
+        enum = policy.split("enum class GpuPlaybackPipelineStatus", 1)[1].split("};", 1)[0]
+        self.assertEqual("".join(enum.split()), "{Cpu=0,GpuPreview,GpuReconReadback,GpuTextureReadback,GpuTextureNoReadback")
+
+
+if __name__ == "__main__":
+    unittest.main()
