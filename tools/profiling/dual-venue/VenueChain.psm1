@@ -821,12 +821,20 @@ function ConvertFrom-VenueGateLog {
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
         # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r17 (adversary-ccfd02b1 A4, adversary-b647c1fa A6): a probe appending at this moment (a sharing violation, -2147024864) does not end
-        # the query: the log is then read sharing write, up to its last line break, so a line still being written waits for the next query. Any other error is thrown as before.
+        # the query: the log is then read sharing write, line by line, and a last line with no line break counts only if by then nobody is writing and the log did not grow
+        # (adversary-6f04c388 A4, A5); else it is still being written and waits for the next query. Any other error is thrown as before.
         $lines = try { [IO.File]::ReadAllLines($p) } catch {
             if ($_.Exception.GetBaseException().HResult -ne -2147024864) { throw }
-            $rd = [IO.StreamReader]::new([IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite), [Text.Encoding]::UTF8)
-            try { $t = $rd.ReadToEnd() } finally { $rd.Dispose() }
-            $t.Substring(0, $t.LastIndexOfAny([char[]]@(13, 10)) + 1) -split '\r\n|\r|\n'
+            $fs = [IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $rd = [IO.StreamReader]::new($fs, [Text.Encoding]::UTF8)
+            try {
+                $last = $null; while ($null -ne ($l = $rd.ReadLine())) { if ($null -ne $last) { $last }; $last = $l }
+                $size = $fs.Position; $unit = $rd.CurrentEncoding.GetByteCount("`n"); $b = [byte[]]::new($unit)
+                if ($null -ne $last) {
+                    $fs.Position = [Math]::Max(0L, $size - $unit); $n = $fs.Read($b, 0, $unit)
+                    if ($rd.CurrentEncoding.GetString($b, 0, $n) -cmatch '[\r\n]') { $last }
+                    else { try { $x = [IO.File]::OpenRead($p); try { if ($x.Length -eq $size) { $last } } finally { $x.Dispose() } } catch { } }
+                }
+            } finally { $rd.Dispose() }
         }
         foreach ($line in $lines) {
             $m = $rx.Match($line)

@@ -2399,9 +2399,12 @@ foreach ($k in 'head', 'noAsks', 'askThenPosition', 'noLimit') {
         $w = @([FakeClock]::steps | Where-Object { $_[0] -ceq 'write' }).Count
         $wrote += $w
         # the oracle: every step must start before the cutoff, and the lookup (from the open's end to the write) must end before its limit
-        $begin = $start + $open; $limit = $begin + [Math]::Floor([Math]::Min($budget, ($cut - $begin) / 2))
-        $starts = @($start, $begin, ($begin + $read)) + $(if ($u) { $begin + $read + $len + $pos }); $ready = $begin + $read + $len + $pos + $(if ($u) { $read + $pos })
-        $want = $(if (@($starts | Where-Object { $_ -ge $cut }).Count) { 'HARD_CUTOFF' } elseif ($ready -ge $limit) { 'ENCODING_READ_TIMEOUT' } else { '' })
+        $begin = $start + $open; $limit = $begin + [Math]::Floor([Math]::Min($budget, ($cut - $begin) / 4))
+        # (adversary-6f04c388 A3: no lookup step starts at or past the limit either); the first ask that fails names the reason
+        $asks = @($begin, ($begin + $read)) + $(if ($u) { $begin + $read + $len + $pos }) + ($begin + $read + $len + $pos + $(if ($u) { $read + $pos }))
+        $i = 0; while ($i -lt $asks.Count -and $asks[$i] -lt $limit) { $i++ }
+        $want = $(if ($start -ge $cut) { 'HARD_CUTOFF' } elseif ($i -eq $asks.Count) { '' } elseif ($asks[$i] -ge $cut -and $i -lt $asks.Count - 1) { 'HARD_CUTOFF' } else { 'ENCODING_READ_TIMEOUT' })
+        $late += @([FakeClock]::steps | Where-Object { $_[0] -cne 'open' -and $_[1] -ge $limit }).Count
         if ($late -or $w -ne [int]($want -ceq '') -or $why -cne $want -or $once.CurrentCount -ne 1 - $w) { $bad.Add("utf16=$u budget=$budget start=$start open=$open read=$read len=$len pos=$pos cut=$cut why=$why want=$want late=$late writes=$w") }
     } } } } } } } }
     $out[$k] = [ordered]@{ points = $points; wrote = $wrote; bad = $bad.Count; first = @($bad | Select-Object -First 3) }
@@ -2418,8 +2421,8 @@ $out | ConvertTo-Json -Compress -Depth 4
         back, read = "$fs.Position = $len - $unit; ", "$k = $fs.Read("
         old_order = line.replace(back, "").replace(read, back + read)
         fake = lambda s: re.sub(r"\$fs\.Position = ([^;]+);", r"$fs.SetPosition(\1);", s).replace("[Diagnostics.Stopwatch]::GetTimestamp()", "[FakeClock]::t").replace("[IO.FileStream]::new(", "[FakeStream]::new(").replace("$fs.Length", "$fs.Len()")
-        (self.case / "r16-sweep.json").write_text(json.dumps({"head": fake(line), "noAsks": fake(line.replace("-ge $ctl[0])", "-lt 0)")), "askThenPosition": fake(old_order),
-                                                              "noLimit": fake(line.replace("$ctl[5] -ge $ctl[2] -or ", ""))}), encoding="utf-8")
+        (self.case / "r16-sweep.json").write_text(json.dumps({"head": fake(line), "noAsks": fake(line.replace("-ge $ctl[0])", "-lt 0)").replace("-ge $ctl[2])", "-lt 0)")), "askThenPosition": fake(old_order),
+                                                              "noLimit": fake(line.replace("$ctl[5] -ge $ctl[2] -or ", "").replace("-ge $ctl[2])", "-ge $ctl[0])"))}), encoding="utf-8")
         f = self.case / "r16-sweep.ps1"
         f.write_text(self.APPENDER_SWEEP_PS, encoding="utf-8")
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-In", str(self.case / "r16-sweep.json")], capture_output=True, text=True, timeout=300)
@@ -2433,7 +2436,7 @@ $out | ConvertTo-Json -Compress -Depth 4
         self.assertGreater(got["noLimit"]["bad"], 100, got["noLimit"])
         # adversary-584acda8.json A2: each ask is the statement right before the step it guards (a read's ask is also its start time)
         for step in ("$fs = [IO.FileStream]::new(", "$n = $fs.Read(", "$len = $fs.Length", "$k = $fs.Read(", "$fs.Write("):
-            self.assertRegex(line, r"-ge \$ctl\[0\]\) \{ return 'HARD_CUTOFF' \}; " + re.escape(step), step)
+            self.assertRegex(line, r"-ge \$ctl\[[02]\]\) \{ return (?:'HARD_CUTOFF'|\$\(if \(\$t -ge \$ctl\[0\]\) \{ 'HARD_CUTOFF' \} else \{ 'ENCODING_READ_TIMEOUT' \}\)) \}; " + re.escape(step), step)
 
     # r16 (adversary-ccfd02b1.json A3, adversary-6935b4ea.json A4): every way the caller loses a line says so on stdout, once per run of lines lost for one reason, and a loss at
     # the cutoff gives the log up. The production function with stub appenders. RED on ccfd02b1: a passed cutoff and an append still running at it say nothing; RED on 6935b4ea:
@@ -2456,7 +2459,9 @@ $out | ConvertTo-Json -Compress -Depth 4
                 ("cutoff-passed", "-5", "'NOT_RUN'", 2, "", ["HARD_CUTOFF"]),
                 ("still-running", "2", "Start-Sleep -Seconds 60", 2, "", ["NOT_FINISHED_BY_CUTOFF"]),
                 ("a-lookup-stalls", "60", "$args[0][2] = 1; $args[0][1] = 1; Start-Sleep -Seconds 60", 2, "", ["ENCODING_READ_TIMEOUT"]),
-                ("a-lookup-stalls-and-ends", "60", "if ($text -match '^0') { $args[0][2] = 1; $args[0][1] = 1; Start-Sleep -Milliseconds 500 }", 3, "function Test-HardCutoffPassed { Start-Sleep -Milliseconds 600; $false }", ["ENCODING_READ_TIMEOUT"]),
+                ("a-lookup-stalls-and-ends", "60", "if ($text -match '^0') { $args[0][2] = 1; $args[0][1] = 1; Start-Sleep -Milliseconds 500 }", 3, "function Test-HardCutoffPassed { $script:GateLogLookupLeft = [long]::MaxValue; Start-Sleep -Milliseconds 600; $false }", ["ENCODING_READ_TIMEOUT"]),
+                ("the-lookups-time-is-spent", "60", "'STARTED'", 2, "$script:GateLogLookupLeft = 0", ["ENCODING_READ_TIMEOUT"]),
+                ("a-late-lookup-fails-otherwise", "60", "$args[0][2] = 5; $args[0][5] = 6; 'ENCODING_UNREADABLE'", 2, "", ["ENCODING_READ_TIMEOUT"]),
                 ("refused-by-the-appender-at-the-cutoff", "60", "'HARD_CUTOFF'", 2, "", ["HARD_CUTOFF"]),
                 ("one-reason-twice", "60", "'ENCODING_UNKNOWN'", 2, "", ["ENCODING_UNKNOWN"]),
                 ("lost-written-lost", "60", "if ($text -notmatch '^1') { 'OPEN_FAILED' }", 3, "", ["OPEN_FAILED", "OPEN_FAILED"]),
@@ -2511,17 +2516,17 @@ try { $ids = @((ConvertFrom-VenueGateLog -Path @($log) -Venue bachelor) | ForEac
     # r17 (adversary-584acda8.json A1; the class: 7eeef4f1 A4, 2267c3be A3, a78f1c4b A2, 42996713 A1), then adversary-b647c1fa.json A1, A3, A5: what this append does beyond the base's
     # open and write never takes the probe or its verdict. The production function runs on a fake clock of 0.1 ms ticks; a fake runspace plays an append (open, lookup, write) by the
     # appender's own rules (its limit and token are tested on the literal above). The three durations and the time left are swept across the cutoff and um-run's least room (245 s).
-    # A sleep ends up to 16 ms late, as on Windows, so the lookups cost the caller at most 2 s and one sleep of 41 ms in a run. 'sleepy' is the wait that always slept 25 ms (b647c1fa A1), 'noLimit' the one r16 shipped: both must fail the sweep.
+    # A sleep ends up to 16 ms late, as on Windows, so the lookups cost the caller at most 0.5 s and one sleep of 41 ms in a run. 'sleepy' is the wait that always slept 25 ms (b647c1fa A1), 'noLimit' the one r16 shipped: both must fail the sweep.
     READ_LIMIT_SWEEP_PS = r"""
 param([string]$In)
 $ErrorActionPreference = 'Stop'
 class FakeClock { static [long]$t }
 class FakeRun {
-    static [long]$open; static [long]$read; static [long]$write; static [long]$t0; static [long[]]$ctl; static [object]$once; static [string]$result; static [long]$wroteAt; static [bool]$looked; static [long]$end; static [bool]$stopped
+    static [long]$open; static [long]$read; static [long]$write; static [long]$t0; static [long[]]$ctl; static [object]$once; static [string]$result; static [long]$wroteAt; static [bool]$looked; static [long]$end; static [bool]$stopped; static [object]$handle
     static [void] Begin() { [FakeRun]::t0 = [FakeClock]::t; [FakeRun]::result = ''; [FakeRun]::looked = $false; [FakeRun]::end = -1; [FakeRun]::wroteAt = -1 }
     static [bool] Advance([long]$ticks) {
         $to = [FakeClock]::t + $ticks; $c = [FakeRun]::ctl; $r0 = [FakeRun]::t0 + [FakeRun]::open; $r1 = $r0 + [FakeRun]::read
-        if ($to -ge $r0 -and $c[1] -eq 0) { $spare = $c[0] - $r0; if ($spare -gt $c[3]) { $spare -= $c[3] }; $c[2] = $r0 + [Math]::Floor([Math]::Min($c[4], $spare / 2)); $c[1] = $r0 }
+        if ($to -ge $r0 -and $c[1] -eq 0) { $spare = $c[0] - $r0; if ($spare -gt $c[3]) { $spare -= $c[3] }; $c[2] = $r0 + [Math]::Floor([Math]::Min($c[4], $spare / 4)); $c[1] = $r0 }
         if ($to -ge $r1 -and -not [FakeRun]::looked) {
             [FakeRun]::looked = $true; $c[5] = $r1
             if ($r1 -ge $c[2] -or -not [FakeRun]::once.Wait(0)) { [FakeRun]::result = 'ENCODING_READ_TIMEOUT'; [FakeRun]::end = $r1 } else { [FakeRun]::wroteAt = $r1; [FakeRun]::end = $r1 + [FakeRun]::write }
@@ -2539,7 +2544,7 @@ class FakePs {
     [object]$Commands = [FakeList]::new(); [object]$Streams = [FakeStreams]::new()
     [object] AddScript([object]$x) { return $this }
     [object] AddArgument([object]$x) { if ($x -is [long[]]) { [FakeRun]::ctl = $x } elseif ($x -is [Threading.SemaphoreSlim]) { [FakeRun]::once = $x }; return $this }
-    [object] BeginInvoke() { [FakeRun]::Begin(); return [FakeHandle]::new() }
+    [object] BeginInvoke() { [FakeRun]::Begin(); [FakeRun]::handle = [FakeHandle]::new(); return [FakeRun]::handle }
     [object] EndInvoke([object]$h) { return @([FakeRun]::result) }
     [object] BeginStop([object]$a, [object]$b) { [FakeRun]::stopped = $true; return $null }
 }
@@ -2551,33 +2556,39 @@ function Get-WaitNowUtc { $t0.AddTicks(([FakeClock]::t - $t0Ts) * 1000) }
 foreach ($k in 'head', 'noLimit', 'sleepy') {
     . ([scriptblock]::Create($c.$k))
     $bad = [System.Collections.Generic.List[string]]::new(); $points = 0; $timedOut = 0
-    foreach ($left in 150, 1000, 6000, 20000, 40000, 90000, 600000, 2449900, 2450150, 2450500, 2452000, 2460000, 2490000, 3000000) {
-        foreach ($open in 0, 10, 6000000) { foreach ($write in 0, 10, 6000000) { foreach ($read in 0, 5, 60, 200, 800, 3998, 9900, 19900, 21000, 60000, 110000, 6000000) { foreach ($lines in 1, 6) {
+    foreach ($left in 150, 1000, 6000, 12000, 40000, 90000, 600000, 2449900, 2450150, 2450500, 2452000, 2462000, 2490000, 3000000) {
+        foreach ($open in 0, 10, 6000000) { foreach ($write in 0, 10, 6000000) { foreach ($read in 0, 5, 60, 200, 800, 1240, 2450, 4950, 5100, 20500, 60000, 6000000) { foreach ($shape in @(1, 0), @(6, 0), @(6, 30000)) {
+            $lines, $gap0 = $shape   # the gap: 3 s between lines, in which a late lookup can end (adversary-6f04c388 A2)
             if ($left -gt 90000 -and ($open -gt 10 -or $write -gt 10 -or $read -gt 60000)) { continue }   # minutes of idle slices, no new shape
             $points++
             [FakeRun]::open = $open; [FakeRun]::read = $read; [FakeRun]::write = $write; [FakeRun]::stopped = $false
             [FakeClock]::t = 1000; $hardCutoff = $t0.AddTicks($left * 1000)
             $script:GateLogPs = [FakePs]::new(); $script:GateLogLookupLeft = $null; $script:GateLogLate = $null; $script:GateLogGivenUp = $false; $script:GateLogLostWhy = ''
-            $said = @(); $looked = 0; $lied = $false
+            $said = @(); $looked = 0; $lied = $false; $inCalls = 0; $script:h = $null
             for ($i = 0; $i -lt $lines; $i++) {
-                [FakeRun]::wroteAt = -1; $one = @(Add-GateLogLineByHardCutoff 'line') -join ' '; $said += $one
+                [FakeRun]::wroteAt = -1; $was = [FakeClock]::t; $one = @(Add-GateLogLineByHardCutoff 'line') -join ' '; $said += $one
                 if ([FakeRun]::wroteAt -ge 0) { $looked += $read; if ($one -clike '*READ_TIMEOUT*') { $lied = $true } }
+                $inCalls += [FakeClock]::t - $was; [FakeClock]::t += $gap0
+                if ($gap0 -and [FakeRun]::handle -and [FakeRun]::end -lt 0 -and [FakeClock]::t -ge [FakeRun]::t0 + $open + $read) { [FakeRun]::handle.IsCompleted = $true }
             }
             $said = $said -join ' '; $took = [FakeClock]::t - 1000; $base = [Math]::Min($left, ($open + $write) * $lines)
             $where = "left=$left open=$open read=$read write=$write lines=$lines took=$took base=$base said=$said"
             $prompt = $open -le 10 -and $write -le 10
             if ($said -clike '*READ_TIMEOUT*') { $timedOut++ }
             if ($lied) { $bad.Add("written and reported lost $where") }
-            if ($looked -ge 20000) { $bad.Add("written past the run's 2 s $where") }
-            if ($took -gt [Math]::Min($left + 10, $base + 20000 + 410 + 20)) { $bad.Add("too long $where") }
+            if ($looked -ge 5000) { $bad.Add("written past the run's 0.5 s $where") }
+            if ($inCalls -gt [Math]::Min($left + 10, $base + 5000 + 410 + 20)) { $bad.Add("too long gap=$gap0 in=$inCalls $where") }
+            if ($gap0) { continue }
             if ($prompt -and $took -ge $left -and $base * 2 -lt $left) { $bad.Add("verdict lost $where") }
+            if ($prompt -and $lines -eq 1 -and $left - $took -lt $left * 3 / 4 - $base - 5) { $bad.Add("over a quarter of the time left used $where") }
             $over = $left - $room
             if ($prompt -and $over -gt 0) {
                 if ($over -gt 2 * $base + 20 -and $left - $took -lt $room) { $bad.Add("probe lost $where") }
-                if ($lines -eq 1 -and $left - $took - $room -lt $over / 2 - $base - 5) { $bad.Add("over half the room's margin used $where") }
+                if ($lines -eq 1 -and $left - $took - $room -lt $over * 3 / 4 - $base - 5) { $bad.Add("over a quarter of the room's margin used $where") }
             }
             if (($open -gt 10 -or ($write -gt 10 -and $read -lt 60 -and $left -gt 150)) -and ($took -lt $left -or $said -cnotlike '*NOT_FINISHED_BY_CUTOFF*')) { $bad.Add("the base's own step not waited for $where") }
-            if ($prompt -and $read -le 5 -and $left -ne 150 -and ($said.Trim() -or $took -ne ($open + $read + $write) * $lines)) { $bad.Add("a prompt append lost $where") }
+            # under 20 ms from either bound a quarter can be less than a prompt read: that line is lost, typed, and the bound is kept
+            if ($prompt -and $read -le 5 -and $left -ne 150 -and ($over -le 0 -or $over -gt 200) -and ($said.Trim() -or $took -ne ($open + $read + $write) * $lines)) { $bad.Add("a prompt append lost $where") }
         } } } }
     }
     $out[$k] = [ordered]@{ points = $points; timedOut = $timedOut; bad = $bad.Count; first = @($bad | Select-Object -First 5) }
@@ -2597,7 +2608,7 @@ $out | ConvertTo-Json -Compress -Depth 4
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-In", str(self.case / "r17-limit.json")], capture_output=True, text=True, timeout=500)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(got["head"]["points"], 6 * 9 * 12 * 2 + 8 * 4 * 10 * 2)
+        self.assertEqual(got["head"]["points"], 6 * 9 * 12 * 3 + 8 * 4 * 11 * 3)
         self.assertEqual(got["head"]["bad"], 0, got["head"])
         self.assertGreater(got["head"]["timedOut"], 100, got["head"])
         self.assertGreater(got["noLimit"]["bad"], 100, got["noLimit"])
@@ -2650,20 +2661,25 @@ try { $during = @(& $read) } finally { $w.Dispose() }
 $after = @(& $read)
 $x = [IO.FileStream]::new($Log, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
 try { $x.Lock(0, 1); $locked = @(& $read); $x.Unlock(0, 1) } finally { $x.Dispose() }
-[ordered]@{ during = $during; after = $after; locked = $locked } | ConvertTo-Json -Compress
+$ln = (Select-String -LiteralPath $Module -SimpleMatch '$fs = [IO.FileStream]::new($p,').LineNumber
+$global:w17 = [IO.FileStream]::new($Log, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read, 1)
+$bp = Set-PSBreakpoint -Script $Module -Line $ln -Action { $global:w17.Dispose() }
+try { $left = @(& $read) } finally { Remove-PSBreakpoint -Breakpoint $bp; $global:w17.Dispose() }
+[ordered]@{ during = $during; after = $after; locked = $locked; left = $left } | ConvertTo-Json -Compress
 """
 
     def test_encoding_preserve_1_r17_the_history_reader_reads_beside_an_append(self) -> None:
         f = self.case / "r17-shares.ps1"
         f.write_text(self.READER_SHARES_PS, encoding="utf-8")
         last = "PROBE venue-quiet-probe-20261202T010203004Z bachelor samples=1/1/1 mean=1.0% state=QUIET"
+        self.assertNotIn("ReadToEnd", MODULE.read_text(encoding="utf-8").split("function ConvertFrom-VenueGateLog")[1].split("\nfunction ")[0], "one string of the whole log (adversary-6f04c388 A4)")
         for codec, bom, end in [*((c, b, "") for c, b in self.BOMS.items()), ("utf-8", b"", ""), ("utf-8", b"", "\r\n"), ("utf-8", b"", "\r"), ("utf-8", b"", "\n"), ("utf-16-le", b"\xff\xfe", "\r\n")]:
             with self.subTest(codec=codec, bom=bom, end=end):
                 log = self.case / "r17-shares.log"
                 log.write_bytes(bom + (self.SEED_BUSY + last + end).encode(codec))
                 r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-Module", str(MODULE), "-Log", str(log)], capture_output=True, text=True, timeout=120)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-                self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), {"during": ["BUSY", "QUIET"] if end else ["BUSY"], "after": ["BUSY", "QUIET"], "locked": ["THREW"]})
+                self.assertEqual(json.loads(r.stdout.strip().splitlines()[-1]), {"during": ["BUSY", "QUIET"] if end else ["BUSY"], "after": ["BUSY", "QUIET"], "locked": ["THREW"], "left": ["BUSY", "QUIET"]})
 
     # r11 (adversary-014fc339.json A1, A2 siblings): the lazy Add-Type of Invoke-VenueLeaseBatch.ps1 Get-PhysicalPath also runs in the claim-guard worker's runspace, and the
     # script can be called in-process (& script), where the caller's $PSDefaultParameterValues applies. The function is lifted by AST into a cold pwsh process.
