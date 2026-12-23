@@ -433,6 +433,7 @@ HEADERS += MainWindow.h \
            PlaybackPrepInFlightGate.h \
            PlaybackPrepOwnership.h \
            ClipOpenAbortPolicy.h \
+           PlaybackFrameHandoff.h \
            PlaybackPresentTrace.h \
            PlaybackSlotRelease.h \
            PlaybackSwapInterval.h \

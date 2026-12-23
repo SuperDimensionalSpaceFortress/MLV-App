@@ -1,0 +1,93 @@
+#ifndef PLAYBACKFRAMEHANDOFF_H
+#define PLAYBACKFRAMEHANDOFF_H
+
+// Smoke diagnostics only. Enable frame telemetry and either the existing
+// present trace or MLVAPP_PLAYBACK_FRAME_HANDOFFS=1. The latter also covers
+// paced runs with no timing trace. No change to the timing trace format.
+// Keep the two sizes distinct. The image is the rendered buffer, the recon
+// texture is the candidate supplied to the GPU path. Zero means unavailable.
+// Pipeline is GpuPlaybackPipelineStatus. Engine mode is a per-frame setting,
+// not proof of the executed algorithm. Never infer a missing input (-1) or
+// texture size from the request. Check serial order and exact counts.
+// The runner owns the existing smoke log and its retention. Up to 4096
+// numeric rows per session, under 1 MiB of additional log text. No sidecar.
+// Reset on the next session. Release storage with the window.
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace playback_frame_handoff
+{
+// One GUI submission. Render input is the final index selected by drawFrame,
+// including any held-frame redraw. Neither that index nor the pipeline status
+// certifies pixel identity, the kernel executed on a cache miss, or a swap.
+struct Row
+{
+    std::uint64_t serial;
+    std::uint64_t display;
+    std::uint32_t request;
+    std::int64_t renderInput;
+    int imageWidth, imageHeight;
+    int reconTextureWidth, reconTextureHeight;
+    int scale;
+    int pipeline;
+    int engineMode;
+};
+
+// Only record numeric fields. The smoke runner formats bounded batches after
+// stopping the clock. Never drop a bad row or silently overwrite an older one.
+class Recorder
+{
+public:
+    static constexpr std::size_t limit = 4096;
+    static constexpr std::size_t batchSize = 8;
+
+    void begin( bool enabled )
+    {
+        m_rows.clear();
+        m_seen = 0;
+        m_enabled = enabled;
+        if( enabled ) m_rows.reserve( limit );
+    }
+
+    bool enabled() const { return m_enabled; }
+    std::uint64_t seen() const { return m_seen; }
+    std::size_t size() const { return m_rows.size(); }
+    void note( const Row &row )
+    {
+        if( !m_enabled ) return;
+        ++m_seen;
+        if( m_rows.size() < limit ) m_rows.push_back( row );
+    }
+
+    // Consumers must require seen == rows == presented_frames, a contiguous
+    // sequence of batch offsets and independently matched run/session binding.
+    static const char *columns()
+    {
+        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode";
+    }
+
+    std::string batch( std::size_t first ) const
+    {
+        std::string data;
+        for( std::size_t i = first; i < m_rows.size() && i - first < batchSize; ++i )
+        {
+            const auto &r = m_rows[i];
+            if( i != first ) data += ';';
+            data += std::to_string( r.serial ) + ',' + std::to_string( r.display )
+                  + ',' + std::to_string( r.request ) + ',' + std::to_string( r.renderInput )
+                  + ',' + std::to_string( r.imageWidth ) + ',' + std::to_string( r.imageHeight )
+                  + ',' + std::to_string( r.reconTextureWidth ) + ',' + std::to_string( r.reconTextureHeight )
+                  + ',' + std::to_string( r.scale ) + ',' + std::to_string( r.pipeline )
+                  + ',' + std::to_string( r.engineMode );
+        }
+        return data;
+    }
+
+private:
+    bool m_enabled = false;
+    std::uint64_t m_seen = 0;
+    std::vector<Row> m_rows;
+};
+}
+#endif

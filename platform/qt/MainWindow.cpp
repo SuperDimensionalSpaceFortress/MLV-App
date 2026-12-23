@@ -34623,6 +34623,8 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
+    m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry
+        && ( m_playbackPresentTrace.enabled() || environmentFlagEnabled( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) ) );
     m_playbackSmokeStartTime = mlv_stage_timing_now();
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
@@ -36298,6 +36300,16 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         ++m_playbackSmokeProcessed8PrefetchHits;
     if( telemetryBoolValue( timing, "raw_uint16_prefetch_hit" ) )
         ++m_playbackSmokeRawPrefetchHits;
+    if( m_playbackHandoffs.enabled() )
+    {
+        m_playbackHandoffs.note( {
+            readyFrame.requestSerial, displayFrame, readyFrame.frameNumber, readyFrame.renderInputFrame,
+            readyFrame.renderedImageWidth, readyFrame.renderedImageHeight,
+            readyFrame.gpuPlaybackReconTextureWidth, readyFrame.gpuPlaybackReconTextureHeight,
+            readyFrame.playbackScaleFactorActive, static_cast<int>( gpuPlaybackPipelineStatus ),
+            debayerEngineMode
+        } );
+    }
     switch( gpuPlaybackPipelineStatus )
     {
     case GpuPlaybackPipelineStatus::Cpu:
@@ -38984,6 +38996,18 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     }
 
     // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7: the opt-in per-present trace, written only now that the Play has stopped.
+    if( m_playbackHandoffs.enabled() )
+    {
+        using Handoffs = playback_frame_handoff::Recorder;
+        const auto session = static_cast<qulonglong>( m_playbackSmokeSessionId );
+        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4" )
+            .arg( session ).arg( static_cast<qulonglong>( m_playbackHandoffs.seen() ) )
+            .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) );
+        for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )
+            qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )
+                .arg( session ).arg( static_cast<qulonglong>( first ) )
+                .arg( QString::fromStdString( m_playbackHandoffs.batch( first ) ) );
+    }
     if( m_playbackPresentTrace.enabled() )
     {
         const qulonglong traceSession = static_cast<qulonglong>( m_playbackSmokeSessionId );

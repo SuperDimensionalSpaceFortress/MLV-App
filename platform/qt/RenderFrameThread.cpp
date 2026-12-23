@@ -1937,6 +1937,7 @@ bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,
         frame->playbackScaledImage8 =
             slot.playbackScaledImage8.empty() ? nullptr : slot.playbackScaledImage8.data();
         frame->frameNumber = slot.frameNumber;
+        frame->renderInputFrame = slot.renderInputFrame;
         frame->requestSerial = slot.requestSerial;
         frame->outputMode = slot.outputMode;
         frame->renderedImageWidth = slot.renderedImageWidth;
@@ -6174,6 +6175,9 @@ bad_frame_redraw:
             decodedRawFrameAlreadyReconned = false;
             goto bad_frame_redraw;
         }
+        // Record the last source passed to the renderer, after all redraws.
+        // Keep the requested index used for transport and presentation intact.
+        slot.renderInputFrame = static_cast<int64_t>( frameNumber );
     }
 
     {
