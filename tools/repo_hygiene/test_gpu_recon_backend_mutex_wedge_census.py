@@ -3115,7 +3115,7 @@ class WedgeCensusPass3Tests(unittest.TestCase):
         words = 0
         for a, b in sorted(spans.values(), reverse=True):
             first = a + re.search(r"(?m)^[ \t]*[A-Za-z_]\w*", bare[a:b]).end()
-            gaps = [a + m.start() for m in re.finditer(r"(?<=\w) (?=\w)", bare[a:b]) if unit[a + m.start()] == " "]
+            gaps = [k for k in range(a + 1, b - 1) if unit[k] == bare[k] == " " and bare[k - 1].isalnum() and bare[k + 1].isalnum()]
             words += bool(gaps)
             for name, at, text in (("before", a, "\n" + note + "\n"), ("inside", first, note),
                                    ("wrapped", first, "/* one\n   two ??! */")):
@@ -3138,8 +3138,8 @@ class WedgeCensusPass3Tests(unittest.TestCase):
         unit, spans = self.pinned_spans()
         bare = pin_lex(unit)[2]   # comments, literals and directive lines blanked, offsets kept
         for k, (key, (a, b)) in enumerate(sorted(spans.items())):   # words and marks in turn: one gate run a segment
-            pattern = r"\b\w+\b" if k % 2 == 0 else r"==|!=|<=|>=|&&|\|\||->|\+\+|--|[-+*/%<>=!&|^.,;?:(){}\[\]~]"
-            found = rng.choice(list(re.finditer(pattern, bare[a:b])))
+            marks = r"==|!=|<=|>=|&&|\|\||->|\+\+|--|[-+*/%<>=!&|^.,;?:(){}\[\]~]"
+            found = rng.choice(list(IDENT_RE.finditer(bare[a:b]) if k % 2 == 0 else re.compile(marks).finditer(bare[a:b])))
             token = found.group(0)
             new = token + "0" if k % 2 == 0 else ("-" if token != "-" else "+")
             mutated = unit[: a + found.start()] + new + unit[a + found.end():]
@@ -3152,10 +3152,10 @@ class WedgeCensusPass3Tests(unittest.TestCase):
         unit, spans = self.pinned_spans()
         bare = pin_lex(unit)[2]
         for k, (key, (a, b)) in enumerate(sorted(spans.items())):   # the three ways in turn: one gate run a segment
-            found = rng.choice(list(re.finditer(r"\b\w+\b", bare[a:b])))
+            found = rng.choice(list(IDENT_RE.finditer(bare[a:b])))
             start, end = a + found.start(), a + found.end()
             line_start = unit.rfind("\n", 0, start) + 1
-            line_start += re.search(r"\S", bare[line_start:]).start()   # its first code: a comment may still be open before
+            line_start = len(bare) - len(bare[line_start:].lstrip())   # its first code: a comment may still be open before
             name, mutated = (("one token", unit[:start] + "/*" + unit[start:end] + "*/" + unit[end:]),
                              ("rest of the line", unit[:start] + "//" + unit[start:]),
                              ("the whole line", unit[:line_start] + "//" + unit[line_start:]))[k % 3]
