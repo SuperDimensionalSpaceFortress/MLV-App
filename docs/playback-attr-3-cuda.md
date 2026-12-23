@@ -4,7 +4,8 @@
 
 For automated playback with Look Assist on, let the player prepare the look
 on the paused clip. In Keyframed mode the initial grade can appear before
-the curve is ready. A saved curve can be used without resampling. A deliberate
+the curve is ready. A multi-frame clip needs at least two applied keys.
+Resample a saved single key before starting a Keyframed run. A deliberate
 static safety fallback is reported separately and must not be counted as a
 Keyframed comparison.
 
@@ -16,7 +17,11 @@ session for sustained cadence. The player rechecks readiness before admission.
 The automated wait allows up to 180 seconds and refuses a failed, changed
 or unfinished look. Do not substitute an earlier build that started Play
 while sampling or repeat a one-shot comparison after an uncertain launch.
-Manual Play remains available without this wait.
+The deadline includes setup. A running Qt callback must return safely
+before the refusal can be logged. Keep the runner's independent process
+timeout in place. For a nonzero start, check that the presented baseline
+matches the paused seek position. Manual Play remains available without
+this wait.
 
 Auto Play Next starts one monotonic 180-second deadline when it schedules
 the transition. Opening the clip, sampling, and queued delivery all use

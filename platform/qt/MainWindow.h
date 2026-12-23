@@ -1322,8 +1322,9 @@ private:
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     uint64_t m_failedAutomatedLookGeneration = 0;
     bool m_waitingForAutomatedLook = false;
+    QElapsedTimer m_automatedLookWaitTimer;
     look_assist_lifecycle::AutomatedLook automatedLookState();
-    bool waitForAutomatedLookAssist( const char *site, int *waitMs = nullptr );
+    bool waitForAutomatedLookAssist( const char *site, int *waitMs = nullptr, bool refreshDiagnostics = false );
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;
@@ -1344,6 +1345,9 @@ private:
     bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
     bool m_autoPlayNextWaitingForLookAssist = false;
     look_assist_lifecycle::NextClipAdmission m_nextClipAdmission;
+    look_assist_lifecycle::LookTarget m_nextClipTarget;
+    look_assist_lifecycle::LookTarget automatedLookTarget();
+    void recordAutomatedLookRefusal( const char *site, const QString &detail );
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QWidget *m_autoPlayNextFullscreenOverlay = nullptr;
     QLabel *m_autoPlayNextFullscreenLabel = nullptr;

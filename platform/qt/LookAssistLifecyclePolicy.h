@@ -10,6 +10,40 @@ namespace look_assist_lifecycle
 
 inline constexpr int automatedLookTimeoutMs = 180000;
 
+// Spend only time still available. Recompute after every event pump, including
+// any nested callback. No elapsed interval ever establishes readiness.
+inline int automatedLookSlice( qint64 elapsedMs, int requestedMs )
+{
+    if( elapsedMs < 0 || elapsedMs >= automatedLookTimeoutMs || requestedMs <= 0 ) return 0;
+    return qMin( requestedMs, automatedLookTimeoutMs - static_cast<int>( elapsedMs ) );
+}
+
+// The deferred observer captured the position at setup. A profile can seek
+// before that first frame arrives. Only a presentation at the paused target
+// is eligible. Serial, clip and generation guards remain the caller's job.
+inline bool pausedBaseline( int target, int presented, int *analysisFrame )
+{
+    if( target < 0 || target != presented ) return false;
+    if( analysisFrame ) *analysisFrame = target;
+    return true;
+}
+
+// A return to the same session row can reuse the receipt address. The clip
+// generation and the effective Look Assist mode belong to the request too.
+struct LookTarget
+{
+    quint64 generation = 0;
+    const void *receipt = nullptr;
+    bool enabled = false;
+    bool dynamic = false;
+
+    bool matches( const LookTarget &now ) const
+    {
+        return receipt && receipt == now.receipt && generation == now.generation
+            && enabled == now.enabled && ( !enabled || dynamic == now.dynamic );
+    }
+};
+
 // GUI-thread only. A held delivery can outlive both its timer and its clip.
 // A fresh ticket distinguishes two visits to the same receipt.
 class NextClipAdmission
@@ -23,9 +57,23 @@ public:
     {
         m_until = m_now() + std::chrono::milliseconds( automatedLookTimeoutMs );
         m_pending = true;
+        m_refused = false;
         return ++m_ticket;
     }
 
+    bool pending() const { return m_pending; }
+    bool refused() const { return m_refused; }
+    bool deferWhileBusy( bool sameTarget, bool busy ) const
+    {
+        return sameTarget && busy && remainingMs() > 0;
+    }
+    bool reject( quint64 id )
+    {
+        if( !current( id ) ) return false;
+        m_pending = false;
+        m_refused = true;
+        return true;
+    }
     quint64 ticket() const { return m_ticket; }
     bool current( quint64 id ) const { return m_pending && id == m_ticket; }
     int remainingMs() const
@@ -41,13 +89,13 @@ public:
         pump.runOrHold( [this, id, ready, play, refuse]()
         {
             if( !current( id ) ) return;
-            m_pending = false;
             // Clearing the overlay and rechecking the target can take time.
             // Check the original deadline immediately before invoking Play.
             const bool prepared = ready();
-            if( id != m_ticket ) return;
+            if( !current( id ) ) return;
+            m_pending = false;
             if( prepared && m_now() < m_until ) play();
-            else refuse();
+            else { m_refused = true; refuse(); }
         } );
     }
 
@@ -56,6 +104,7 @@ private:
     Clock::time_point m_until{};
     quint64 m_ticket = 0;
     bool m_pending = false;
+    bool m_refused = false;
 };
 
 // A valid initial analysis can precede the keyframe delivery by seconds.

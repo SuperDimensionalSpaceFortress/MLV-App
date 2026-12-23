@@ -129,6 +129,26 @@
       ]
     },
     {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "if ( elapsedMs < 0 || elapsedMs >= automatedLookTimeoutMs || requestedMs <= 0 ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Clamps each event pump or sleep to the remaining wait budget and returns zero when it is exhausted. The grade, active curve and worker state establish readiness separately.",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "return sameTarget && busy && remainingMs ( ) > 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Defers a busy worker only while the same clip has budget left. The final callback checks the current target and actual grade readiness independently and refuses late delivery.",
+      "lines": [
+        68
+      ]
+    },
+    {
       "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( lookAssistStillBusy && m_nextClipAdmission . remainingMs ( ) > 0 )",
       "class": "value_fallback_select",

@@ -10928,7 +10928,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             &playActionContext,
             [&]()
             {
-                if( !playActionClock.isValid() ) return;
+                if( !playActionClock.isValid() || !ui->actionPlay->isChecked() ) return;
                 ++playActionSmokeFrameReadyCount;
                 playActionSmokeFinalFrame = ui->horizontalSliderPosition->value();
                 if( playActionSmokeFinalFrame != playActionSmokeInitialFrame )
@@ -10946,9 +10946,9 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         forceLoopOffForAutomation( "profile-exercise-play-action" );
         const bool playActionAdmitted = programmaticPlay( "profile-exercise-play-action",
                                                           playGateMinPlayWindowSeconds() );
-        playActionClock.start();
         playActionGateRefused = !playActionAdmitted;
         playActionSmokeStarted = playActionAdmitted && ui->actionPlay->isChecked();
+        if( playActionSmokeStarted ) playActionClock.start();
         qApp->processEvents( QEventLoop::AllEvents );
         bool playActionEndedEarly = false;
         playback_frame_range::PlayStopState playActionState = playback_frame_range::PlayStopState::Continue;
@@ -10968,7 +10968,9 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             playActionEndedEarly = playActionState == playback_frame_range::PlayStopState::EndedEarly;
             playActionSmokeTimedOut = playActionState == playback_frame_range::PlayStopState::SafetyTimeout;
         }
-        playActionSmokeElapsedMs = playActionClock.elapsed();
+        disconnect( readyConnection );
+        playActionSmokeElapsedMs = playActionClock.isValid() ? playActionClock.elapsed() : 0;
+        playActionClock.invalidate();
         playActionSmokeFinalFrame = ui->horizontalSliderPosition->value();
         if( ui->actionPlay->isChecked() )
         {
@@ -10981,7 +10983,6 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             sleepGuiThreadForSmokeRunner( 5 );
         }
         m_frameStillDrawing = m_pRenderThread && !m_pRenderThread->isIdle();
-        disconnect( readyConnection );
         playActionSmokeCutInAfter = ui->spinBoxCutIn->value();
         playActionSmokeCutOutAfter = ui->spinBoxCutOut->value();
 
@@ -11451,6 +11452,26 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
     return 0;
 }
 
+void MainWindow::recordAutomatedLookRefusal( const char *site, const QString &detail )
+{
+    ++m_programmaticPlayLedger.refused;
+    m_programmaticPlayLedger.lastRefusalReason = "LOOK_ASSIST_NOT_READY";
+    m_lastPlayGateRefusalMessage = detail;
+    logInteractionEvent( QStringLiteral("play_gate.refused"),
+        QStringLiteral("site=%1 reason=LOOK_ASSIST_NOT_READY detail=%2")
+            .arg( QString::fromLatin1( site ), detail ) );
+}
+
+look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget()
+{
+    if( !m_fileLoaded || !m_pMlvObject || SESSION_CLIP_COUNT <= 0
+        || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT ) return {};
+    auto *receipt = ACTIVE_RECEIPT;
+    return { m_clipOpenGeneration, receipt,
+             receipt->lookAssistEnabled() && !export_receipt::isLookAssistDisabledByEnv(),
+             receipt->lookAssistDynamic() };
+}
+
 look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
 {
     look_assist_lifecycle::AutomatedLook look;
@@ -11472,13 +11493,13 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
         || m_dynamicLookAssistSampler.isSamplingInFlight();
     look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1;
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
-    look.curveApplied = m_activeDynamicLookReceipt == receipt && !m_activeDynamicLookCurve.isEmpty();
+    look.curveApplied = m_activeDynamicLookReceipt == receipt && m_activeDynamicLookCurve.isDynamic();
     look.failed = look.needsCurve && !look.safetyFallback && m_failedAutomatedLookGeneration != 0
         && m_failedAutomatedLookGeneration == m_dynamicLookAssistSampler.generation();
     return look;
 }
 
-bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs )
+bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool refreshDiagnostics )
 {
     if( m_waitingForAutomatedLook )
     {
@@ -11486,18 +11507,32 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs )
         return false;
     }
     QScopedValueRollback<bool> waiting( m_waitingForAutomatedLook, true );
-    QElapsedTimer timer;
+    QScopedValueRollback<QElapsedTimer> restoreTimer( m_automatedLookWaitTimer );
+    auto &timer = m_automatedLookWaitTimer;
     timer.start();
     const auto initial = automatedLookState();
     if( !initial.enabled ) return true;
-    const auto *receipt = initial.failed ? nullptr : ACTIVE_RECEIPT;
+    const auto target = automatedLookTarget();
     const auto *clip = m_pMlvObject;
+    const int position = ui->horizontalSliderPosition->value();
     bool requested = false;
+    if( refreshDiagnostics && !initial.failed && !m_lastLookAssistDiagnosticsValid && !initial.busy )
+    {
+        // Setup and any synchronous delivery count against this same deadline.
+        on_checkBoxLookAssistEnable_clicked( true );
+        if( timer.elapsed() < look_assist_lifecycle::automatedLookTimeoutMs
+            && target.matches( automatedLookTarget() ) )
+        {
+            requestFrameRefresh( true, "gui-smoke-look-assist-settle" );
+            requested = true;
+        }
+    }
     const char *reason = nullptr;
     while( true )
     {
         const auto state = automatedLookState();
-        const bool sameTarget = !state.failed && ACTIVE_RECEIPT == receipt && m_pMlvObject == clip;
+        const bool sameTarget = !state.failed && target.matches( automatedLookTarget() ) && m_pMlvObject == clip
+            && ( ui->actionPlay->isChecked() || position == ui->horizontalSliderPosition->value() );
         reason = state.refusal( sameTarget, timer.elapsed(), ui->actionPlay->isChecked() );
         if( reason || state.ready() ) break;
 
@@ -11508,11 +11543,13 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs )
             requested = true;
             requestFrameRefresh( true, "automation-look-assist-baseline" );
         }
-        qApp->processEvents( QEventLoop::ExcludeUserInputEvents, 20 );
-        sleepGuiThreadForSmokeRunner( 5 );
+        const int pumpMs = look_assist_lifecycle::automatedLookSlice( timer.elapsed(), 20 );
+        if( pumpMs ) qApp->processEvents( QEventLoop::ExcludeUserInputEvents, pumpMs );
+        const int sleepMs = look_assist_lifecycle::automatedLookSlice( timer.elapsed(), 5 );
+        if( sleepMs ) sleepGuiThreadForSmokeRunner( sleepMs );
     }
     const int elapsed = static_cast<int>( timer.elapsed() );
-    if( waitMs ) *waitMs += elapsed;
+    if( waitMs ) *waitMs = elapsed;
     logInteractionEvent( QStringLiteral("automation.look_assist_ready"),
         QStringLiteral("site=%1 ready=%2 wait_ms=%3 reason=%4")
             .arg( QString::fromLatin1( site ) ).arg( bool01( !reason ) ).arg( elapsed )
@@ -11820,24 +11857,16 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         qApp->processEvents( QEventLoop::AllEvents );
     }
 
-    const bool lookAssistEnabledForSmoke =
-        ACTIVE_RECEIPT
-        && ACTIVE_RECEIPT->lookAssistEnabled()
-        && ui->checkBoxLookAssistEnable->isChecked();
+    const auto smokeTarget = automatedLookTarget();
+    const bool lookAssistEnabledForSmoke = smokeTarget.enabled;
     int lookAssistWaitMs = 0;
     if( lookAssistEnabledForSmoke )
     {
-        QElapsedTimer setup;
-        setup.start();
-        if( !m_lastLookAssistDiagnosticsValid && !automatedLookState().busy )
+        const bool prepared = waitForAutomatedLookAssist( "gui-smoke", &lookAssistWaitMs, true );
+        if( !prepared || !smokeTarget.matches( automatedLookTarget() ) || !m_lastLookAssistDiagnosticsValid )
         {
-            on_checkBoxLookAssistEnable_clicked( true );
-            requestFrameRefresh( true, "gui-smoke-look-assist-settle" );
-        }
-        lookAssistWaitMs = static_cast<int>( setup.elapsed() );
-        if( !waitForAutomatedLookAssist( "gui-smoke", &lookAssistWaitMs )
-            || !m_lastLookAssistDiagnosticsValid )
-        {
+            recordAutomatedLookRefusal( "gui-smoke", !prepared ? m_lastPlayGateRefusalMessage
+                : QStringLiteral("LOOK_ASSIST_TARGET_OR_DIAGNOSTICS_CHANGED") );
             err << "[GUI-SMOKE] ERROR: Look Assist not ready before playback. "
                 << m_lastPlayGateRefusalMessage << "\n";
             return 14;
@@ -12372,6 +12401,13 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // ENFORCE-2 round 2: the measured Play ends at the SOONER of the --seconds timeout and the presented-frames
     // target, so that sooner figure is the window it requests -- and must itself reach the 20 s floor (the old
     // code requested the LARGER of the two and let a short timeout hide behind a long target).
+    if( !smokeTarget.matches( automatedLookTarget() ) )
+    {
+        m_playbackSmokeFullscreenLossLatchArmed = false;
+        recordAutomatedLookRefusal( "gui-smoke-measured", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
+        err << "[GUI-SMOKE] ERROR: " << m_lastPlayGateRefusalMessage << "\n";
+        return 14;
+    }
     if( !programmaticPlay( "gui-smoke-measured",
                            playback_frame_range::smokePlayRequestSeconds(
                                options.durationMs, options.targetPresentedFrames, presentedTargetFps ) ) )
@@ -21151,7 +21187,9 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     bool dynamicSamplingStartedAsync = false;
     if( !cached.safetyFallback && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() )
     {
-        if( !cached.keyframesSerialized.isEmpty() )
+        LookAssistKeyframeCurve cachedCurve;
+        if( LookAssistKeyframeCurve::parse( cached.keyframesSerialized, &cachedCurve )
+            && cachedCurve.isDynamic() )
         {
             receipt->setLookAssistKeyframes( cached.keyframesSerialized );
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -21223,6 +21261,15 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     };
 
     constexpr int kRenderDrainBoundMs = 2000;
+    // A pump callback owns borrowed worker inputs through completion. Never
+    // abandon a worker or launch a new analysis with less than its drain budget.
+    if( m_waitingForAutomatedLook
+        && look_assist_lifecycle::automatedLookSlice( m_automatedLookWaitTimer.elapsed(), kRenderDrainBoundMs )
+           < kRenderDrainBoundMs )
+    {
+        m_lastLookAssistFrameReadyAborted = true;
+        return;
+    }
     auto isRenderAndPrepIdle = [this]()
     {
         if( m_pRenderThread && !m_pRenderThread->isIdle() ) return false;
@@ -23255,7 +23302,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 bool dynamicSamplingStartedAsync = false;
                 if( activeReceipt->lookAssistEnabled() && activeReceipt->lookAssistDynamic() )
                 {
-                    if( !lookassist::canonicalizeLookAssistKeyframes( activeReceipt->lookAssistKeyframes() ).isEmpty() )
+                    LookAssistKeyframeCurve savedCurve;
+                    if( LookAssistKeyframeCurve::parse( activeReceipt->lookAssistKeyframes(), &savedCurve )
+                        && savedCurve.isDynamic() )
                     {
                         refreshActiveDynamicLookCurveFromReceipt( activeReceipt );
                     }
@@ -24524,7 +24573,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         LookAssistKeyframeCurve existingCurve;
         const bool hasValidSavedCurve =
             LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
-            && !existingCurve.isEmpty();
+            && ( m_exportInProgress ? !existingCurve.isEmpty() : existingCurve.isDynamic() );
         if( hasValidSavedCurve )
         {
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -26817,7 +26866,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 clearLookAssistProgress();
                 maybeResumeAutoPlayNextAfterLookAssist( static_cast<const ReceiptSettings *>( identity ) );
             };
-            if( result.cancelled || !result.success )
+            if( result.cancelled || !result.success
+                || ( m_pMlvObject && getMlvFrames( m_pMlvObject ) > 1 && !result.curve.isDynamic() ) )
             {
                 if( result.generation == m_dynamicLookAssistSampler.generation() )
                 {
@@ -32113,6 +32163,10 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
 {
     if( !m_autoPlayNextWaitingForLookAssist || !receipt || m_autoPlayNextPendingReceipt != receipt )
         return;
+    // A queued GUI landing can beat the worker's final in-flight decrement.
+    // Keep the existing timer and ticket until the worker has really left.
+    if( m_nextClipAdmission.deferWhileBusy( m_nextClipTarget.matches( automatedLookTarget() ),
+                                             automatedLookState().busy ) ) return;
     m_nextClipAdmission.complete( m_lookAssistPump, m_nextClipAdmission.ticket(),
         [this, receipt]()
         {
@@ -32122,11 +32176,13 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
             if( statusBar() ) statusBar()->clearMessage();
             return m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
                 && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
-                && ui->actionAutoPlayNext->isChecked() && automatedLookState().ready();
+                && ui->actionAutoPlayNext->isChecked()
+                && m_nextClipTarget.matches( automatedLookTarget() ) && automatedLookState().ready();
         },
         [this]() { startPlayForAutoPlayNext(); },
         [this, receipt]()
         {
+            recordAutomatedLookRefusal( "auto-next", QStringLiteral("LOOK_ASSIST_NEXT_CLIP_REFUSED") );
             if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
                 && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
                 && ui->actionAutoPlayNext->isChecked() && statusBar() )
@@ -32357,12 +32413,14 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
 
             if( !st->clipPlayStarted )
             {
-                const bool lookBusy = m_autoPlayNextWaitingForLookAssist
-                                   || m_lookAssistFallbackRetryInProgress
-                                   || m_dynamicLookAssistSampler.isSamplingInFlight()
-                                   || ( m_lookAssistProgressBar && m_lookAssistProgressBar->isVisible() )
-                                   || ( ACTIVE_RECEIPT->lookAssistEnabled() && !ACTIVE_RECEIPT->lookAssistGradeLanded() );
-                if( lookBusy || !automatedLookState().ready() ) return;
+                if( m_nextClipAdmission.refused() )
+                {
+                    qInfo().noquote() << QStringLiteral("auto_session_smoke.look_refused");
+                    poll->stop();
+                    qApp->exit( 14 );
+                    return;
+                }
+                if( m_nextClipAdmission.pending() || !automatedLookState().ready() ) return;
                 startPlayForAutoSessionSmoke();
                 if( ui->actionPlay->isChecked() )
                 {
@@ -32435,21 +32493,15 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
 
 void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket )
 {
-    const int delay = qMin( 15000, m_nextClipAdmission.remainingMs() );
+    const int delay = qMin( 250, m_nextClipAdmission.remainingMs() );
     QTimer::singleShot( delay, Qt::PreciseTimer, this, [this, pendingReceipt, ticket]()
     {
         if( !m_nextClipAdmission.current( ticket ) || !m_autoPlayNextWaitingForLookAssist
             || m_autoPlayNextPendingReceipt != pendingReceipt )
             return;
-        const bool lookAssistStillBusy =
-            m_lookAssistPump.sessionOpen()
-            || ( m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0 )
-            || m_lookAssistFallbackRetryInProgress
-            || m_dynamicLookAssistSampler.isSamplingInFlight()
-            || ( m_lookAssistProgressBar && m_lookAssistProgressBar->isVisible() )
-            || ( m_autoPlayNextFullscreenOverlay && m_autoPlayNextFullscreenOverlay->isVisible()
-                 && ACTIVE_RECEIPT == pendingReceipt
-                 && !pendingReceipt->lookAssistGradeLanded() );
+        const auto state = automatedLookState();
+        const bool lookAssistStillBusy = m_nextClipTarget.matches( automatedLookTarget() )
+            && !state.failed && !state.ready();
         if( lookAssistStillBusy && m_nextClipAdmission.remainingMs() > 0 )
         {
             scheduleAutoPlayNextSafetyTimeout( pendingReceipt, ticket );
@@ -32461,20 +32513,29 @@ void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendi
 
 void MainWindow::scheduleAutoPlayNextClip( void )
 {
+    const auto origin = automatedLookTarget();
     const quint64 ticket = m_nextClipAdmission.begin();
     m_autoPlayNextWaitingForLookAssist = false;
     m_autoPlayNextPendingReceipt = nullptr;
-    QTimer::singleShot( 0, this, [this, ticket]()
+    QTimer::singleShot( 0, this, [this, ticket, origin]()
     {
-        if( !m_nextClipAdmission.current( ticket ) || !m_nextClipAdmission.remainingMs() ) return;
-        if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
+        const auto reject = [this, ticket]()
+        {
+            if( m_nextClipAdmission.reject( ticket ) )
+                recordAutomatedLookRefusal( "auto-next", QStringLiteral("LOOK_ASSIST_TRANSITION_REFUSED") );
+        };
+        if( !m_nextClipAdmission.current( ticket ) ) return;
+        if( !m_nextClipAdmission.remainingMs() || !origin.matches( automatedLookTarget() )
+            || !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return reject();
         on_actionNext_Clip_triggered();
-        if( !m_nextClipAdmission.current( ticket ) || !m_fileLoaded || SESSION_CLIP_COUNT <= 0
-            || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
-            return;
+        if( !m_nextClipAdmission.current( ticket ) ) return;
+        if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0
+            || !ACTIVE_RECEIPT || m_clipOpenGeneration != origin.generation + 1
+            || ACTIVE_RECEIPT == origin.receipt ) return reject();
         const ReceiptSettings *pendingReceipt = ACTIVE_RECEIPT;
         m_autoPlayNextWaitingForLookAssist = true;
         m_autoPlayNextPendingReceipt = pendingReceipt;
+        m_nextClipTarget = automatedLookTarget();
         if( !automatedLookState().ready() && m_nextClipAdmission.remainingMs() > 0 )
         {
             const QString msg = tr( "Analyzing Look Assist for next clip..." );
@@ -42750,6 +42811,14 @@ bool MainWindow::isLookAssistFrameSettledForAnalysis( int baselineFrame,
         return false;
     }
 
+    if( ( m_waitingForAutomatedLook || m_autoPlayNextWaitingForLookAssist )
+        && !ui->actionPlay->isChecked() )
+    {
+        return look_assist_lifecycle::pausedBaseline(
+            ui->horizontalSliderPosition->value(),
+            static_cast<int>( m_lastPresentedRequestContext.frameNumber ), analysisFrame );
+    }
+
     if( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto ) )
     {
         if( m_playbackQualityAutoDecisionReason
@@ -42758,8 +42827,7 @@ bool MainWindow::isLookAssistFrameSettledForAnalysis( int baselineFrame,
             // Auto normally waits for Play to select a quality level. Automated
             // Play needs the look first. Use only the matching paused baseline
             // after the serial and presentation-generation checks above.
-            if( ( m_automationPacingIsolated || m_autoPlayNextWaitingForLookAssist
-                  || m_waitingForAutomatedLook ) && !ui->actionPlay->isChecked() )
+            if( m_automationPacingIsolated && !ui->actionPlay->isChecked() )
                 return static_cast<int>( m_lastPresentedRequestContext.frameNumber ) == baselineFrame;
             ++m_lookAssistAutoWarmupDeferralCount;
             logInteractionEvent(

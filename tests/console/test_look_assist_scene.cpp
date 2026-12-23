@@ -6101,6 +6101,7 @@ TEST(LookAssistScene, AutoNextDeadlineIncludesDeferredDeliveryAndFinalAdmission)
         held.front()(); // a simultaneous timeout and delivery cannot admit twice
         ASSERT_TRUE( plays == ( expectPlay ? 1 : 0 ) );
         ASSERT_TRUE( refusals == ( expectPlay ? 0 : 1 ) );
+        ASSERT_TRUE( admission.refused() == !expectPlay );
     };
     run( 179999, 0, true );
     run( 180000, 0, false );
@@ -6116,6 +6117,73 @@ TEST(LookAssistScene, AutoNextDeadlineIncludesDeferredDeliveryAndFinalAdmission)
     const auto replacement = admission.begin();
     held.front()();
     ASSERT_TRUE( calls == 0 && admission.current( replacement ) );
+}
+
+TEST(LookAssistScene, AutoNextDefersWorkerTailAndBlocksSessionRetry)
+{
+    using Admission = look_assist_lifecycle::NextClipAdmission;
+    Admission::Clock::time_point now{};
+    Admission admission( [&]() { return now; } );
+    const auto first = admission.begin();
+    ASSERT_TRUE( admission.pending() && !admission.refused() );
+    ASSERT_TRUE( admission.deferWhileBusy( true, true ) );
+    ASSERT_TRUE( admission.current( first ) );
+    ASSERT_FALSE( admission.deferWhileBusy( false, true ) );
+    ASSERT_FALSE( admission.deferWhileBusy( true, false ) );
+    now += std::chrono::milliseconds( 180000 );
+    ASSERT_FALSE( admission.deferWhileBusy( true, true ) );
+    ASSERT_TRUE( admission.reject( first ) );
+    ASSERT_FALSE( admission.pending() );
+    ASSERT_TRUE( admission.refused() );
+    const auto next = admission.begin();
+    ASSERT_FALSE( admission.reject( first ) );
+    ASSERT_TRUE( admission.current( next ) && !admission.refused() );
+}
+
+TEST(LookAssistScene, AutomatedLookChargesSetupAndRemeasuresAfterEachPump)
+{
+    using namespace look_assist_lifecycle;
+    ASSERT_EQ( 20, automatedLookSlice( 0, 20 ) );
+    ASSERT_EQ( 2, automatedLookSlice( 179998, 20 ) );
+    ASSERT_EQ( 2, automatedLookSlice( 179998, 5 ) );
+    ASSERT_EQ( 0, automatedLookSlice( 180000, 5 ) );
+    ASSERT_EQ( 0, automatedLookSlice( 209998, 5 ) );
+    ASSERT_EQ( 0, automatedLookSlice( -1, 5 ) );
+    AutomatedLook ready;
+    ready.enabled = ready.gradeLanded = true;
+    ASSERT_TRUE( ready.refusal( true, 179999, false ) == nullptr );
+    ASSERT_TRUE( ready.refusal( true, 180000, false ) != nullptr );
+    ASSERT_TRUE( ready.refusal( true, 209998, false ) != nullptr );
+}
+
+TEST(LookAssistScene, AutomatedLookRejectsStaleBaselineAndWarmupAfterSeek)
+{
+    int frame = 0;
+    ASSERT_FALSE( look_assist_lifecycle::pausedBaseline( 240, 0, &frame ) );
+    ASSERT_FALSE( look_assist_lifecycle::pausedBaseline( 240, 239, &frame ) );
+    ASSERT_EQ( 0, frame );
+    ASSERT_TRUE( look_assist_lifecycle::pausedBaseline( 240, 240, &frame ) );
+    ASSERT_EQ( 240, frame );
+    ASSERT_FALSE( look_assist_lifecycle::pausedBaseline( -1, -1, &frame ) );
+    ASSERT_TRUE( look_assist_lifecycle::pausedBaseline( 0, 0, nullptr ) );
+}
+
+TEST(LookAssistScene, AutomatedPlayRequiresTheSameVisitAndEffectiveMode)
+{
+    using look_assist_lifecycle::LookTarget;
+    int b = 1, c = 2;
+    const LookTarget original{ 7, &b, true, true };
+    ASSERT_TRUE( original.matches( original ) );
+    ASSERT_FALSE( original.matches( LookTarget{ 9, &b, true, true } ) );
+    ASSERT_FALSE( original.matches( LookTarget{ 7, &c, true, true } ) );
+    ASSERT_FALSE( original.matches( LookTarget{ 7, &b, false, true } ) );
+    ASSERT_FALSE( original.matches( LookTarget{ 7, &b, true, false } ) );
+    ASSERT_FALSE( LookTarget().matches( LookTarget() ) );
+    const LookTarget disabled{ 7, &b, false, true };
+    ASSERT_TRUE( disabled.matches( LookTarget{ 7, &b, false, false } ) );
+    lookassist::LookAssistKeyframeCurve single;
+    ASSERT_TRUE( lookassist::LookAssistKeyframeCurve::parse( QStringLiteral("0:300:5600:0"), &single ) );
+    ASSERT_FALSE( single.isDynamic() );
 }
 
 TEST(LookAssistScene, AutomatedPlaybackWaitsForTheAppliedCurve)
@@ -6174,9 +6242,18 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     const int profileClock = source.indexOf( QStringLiteral("playActionClock.start()") );
     const int profileElapsed = source.indexOf( QStringLiteral("playActionClock.elapsed()") );
     ASSERT_TRUE( exercise > 0 && exercise < profileClock && profileClock < profileElapsed );
-    ASSERT_TRUE( source.contains( QStringLiteral("if( !playActionClock.isValid() ) return;") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("if( lookBusy || !automatedLookState().ready() ) return;") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("m_activeDynamicLookReceipt == receipt && !m_activeDynamicLookCurve.isEmpty()") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( playActionSmokeStarted ) playActionClock.start();") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( !playActionClock.isValid() || !ui->actionPlay->isChecked() ) return;") ) );
+    const int disconnect = source.indexOf( QStringLiteral("disconnect( readyConnection );"), profileClock );
+    const int stop = source.indexOf( QStringLiteral("ui->actionPlay->setChecked( false )"), profileElapsed );
+    ASSERT_TRUE( profileElapsed < disconnect && disconnect < stop );
+    const int refused = source.indexOf( QStringLiteral("if( m_nextClipAdmission.refused() )") );
+    const int trigger = source.indexOf( QStringLiteral("startPlayForAutoSessionSmoke();"), refused );
+    ASSERT_TRUE( refused > 0 && trigger > refused );
+    ASSERT_TRUE( source.contains( QStringLiteral("m_nextClipTarget.matches( automatedLookTarget() ) && automatedLookState().ready()") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("m_activeDynamicLookReceipt == receipt && m_activeDynamicLookCurve.isDynamic()") ) );
+    const int verify = source.indexOf( QStringLiteral("if( !smokeTarget.matches( automatedLookTarget() ) )"), settle );
+    ASSERT_TRUE( settle < verify && verify < play );
     ASSERT_TRUE( source.contains( QStringLiteral("m_dynamicLookAssistSampler.isSamplingInFlight()") ) );
     ASSERT_FALSE( source.contains( QStringLiteral("warmup_during_measured_pass=1") ) );
 }
