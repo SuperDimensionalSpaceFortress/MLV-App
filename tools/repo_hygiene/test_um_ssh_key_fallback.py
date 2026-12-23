@@ -24,6 +24,21 @@ UM_SSH = REPO / "tools" / "profiling" / "um-ssh.ps1"
 RUN_DEADLINE = 120  # seconds for one cold pwsh start plus the resolution (only the TEST-NET UNC cases touch the network)
 UNC_KEY = "\\\\192.0.2.1\\um-ssh-test\\id"  # TEST-NET-1 (RFC 5737): no host answers, so the SMB stat stalls or fails
 
+# Every child writes UTF-8 and this process decodes UTF-8, so the host code page decides neither side. (Hosted shard
+# 7/8: a child on code page 65001 wrote U+200D as UTF-8 and the parent read it as cp1252, which has no byte 0x8D.) The
+# child's two console writers are replaced; [Console]::OutputEncoding is not set, because that setter changes the code
+# page of the console the whole test run shares.
+UTF8_CHILD = ("& { $u = New-Object System.Text.UTF8Encoding $false; "
+              "$o = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $u); $o.AutoFlush = $true; "
+              "[Console]::SetOut($o); "
+              "$e = New-Object System.IO.StreamWriter([Console]::OpenStandardError(), $u); $e.AutoFlush = $true; "
+              "[Console]::SetError($e) }; ")
+
+
+def _run_child(args, **kwargs):
+    """Run one child and read it as UTF-8. Every child here runs UTF8_CHILD first (inline, or through _utf8_file)."""
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", **kwargs)
+
 
 def _long_path(path):
     """Expand 8.3 short names (C:\\Users\\RUNNER~1 on a hosted runner) the way .NET GetFullPath does.
@@ -96,12 +111,20 @@ class UmSshKeyFallbackTests(unittest.TestCase):
             # Parameter names stay bare (a quoted '-Name' is a positional value under -Command); values are quoted.
             quoted = " ".join(a if a.startswith("-") else "'" + a.replace("'", "''") + "'" for a in script_args)
             inner = "$ErrorActionPreference = 'Stop'; & '%s' %s; exit $LASTEXITCODE" % (str(self.script).replace("'", "''"), quoted)
-            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner]
+            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", UTF8_CHILD + inner]
         else:
-            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(self.script)] + script_args
-        result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+            args = [shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", self._utf8_file(self.script)] + script_args
+        result = _run_child(args, timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
         return result.returncode, result.stdout.strip(), result.stdout + result.stderr
+
+    def _utf8_file(self, script):
+        """The -File form of UTF8_CHILD: a wrapper that replaces the writers, then runs `script` with the same
+        arguments (@args keeps parameter names as names) and passes its exit code on."""
+        wrapper = self.tmp / ("utf8-" + Path(script).name)
+        wrapper.write_text(UTF8_CHILD + "\n& '%s' @args\n$ok = $?\n"
+                           "if ($null -eq $LASTEXITCODE) { exit [int](-not $ok) }\nexit $LASTEXITCODE\n"
+                           % str(script).replace("'", "''"), encoding="utf-8-sig")
+        return str(wrapper)
 
     def _assert_chosen(self, expected, **kwargs):
         rc, out, text = self._resolve(**kwargs)
@@ -371,9 +394,8 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                 inner = "& '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath %s; exit $LASTEXITCODE" % (
                     str(self.script).replace("'", "''"), spelled)
                 env = dict(os.environ, USERPROFILE=str(self.profile), MLV_UM_SSH_KEY=str(self.env_key))
-                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
-                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                        timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+                result = _run_child([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", UTF8_CHILD + inner],
+                                    timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
                 text = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 1, text)
                 self.assertEqual(result.stdout.strip(), "", text)
@@ -398,9 +420,8 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         env = dict(os.environ, USERPROFILE=str(self.profile))
         env.pop("MLV_UM_SSH_KEY", None)
         env.update(env_extra or {})
-        result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
+        result = _run_child([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", UTF8_CHILD + inner],
+                            timeout=RUN_DEADLINE, env=env, cwd=str(self.tmp))
         text = result.stdout + result.stderr
         self.assertTrue(trace.is_file(), "Trace-Command wrote no trace file\n" + text)
         return result.returncode, text, trace.read_text(encoding="utf-8", errors="replace")
@@ -549,9 +570,8 @@ class UmSshKeyFallbackTests(unittest.TestCase):
                     str(self.tmp).replace("'", "''"), str(self.script).replace("'", "''"), spelled.replace("'", "''"))
                 env = dict(os.environ, USERPROFILE=str(self.profile))
                 env.pop("MLV_UM_SSH_KEY", None)
-                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
-                                        stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                        timeout=RUN_DEADLINE, env=env, cwd=str(self.root))
+                result = _run_child([self.pwsh, "-NoProfile", "-NonInteractive", "-Command", UTF8_CHILD + inner],
+                                    timeout=RUN_DEADLINE, env=env, cwd=str(self.root))
                 text = result.stdout + result.stderr
                 self.assertEqual(result.returncode, 0, text)
                 self.assertEqual(result.stdout.strip(), str(self.tmp / "rel" / "id_rel"), text)
@@ -563,9 +583,8 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         env.pop("MLV_UM_SSH_KEY", None)
         env.update(env_extra or {})
         started = time.monotonic()
-        result = subprocess.run([shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", inner],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                timeout=RUN_DEADLINE, env=env, cwd=str(cwd or self.tmp))
+        result = _run_child([shell or self.pwsh, "-NoProfile", "-NonInteractive", "-Command", UTF8_CHILD + inner],
+                            timeout=RUN_DEADLINE, env=env, cwd=str(cwd or self.tmp))
         return result.returncode, result.stdout.strip(), result.stdout + result.stderr, time.monotonic() - started
 
     def _hung_ssh(self):
@@ -1045,9 +1064,8 @@ $nt = [System.Threading.Tasks.Task]::Run($newer.Write)
             shells.append(("powershell 5.1", shutil.which("powershell")))
         for label, shell in shells:
             with self.subTest(shell=label):
-                result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-File", str(harness),
-                                         "-Script", str(UM_SSH), "-Work", str(work)],
-                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, cwd=str(self.tmp))
+                result = _run_child([shell, "-NoProfile", "-NonInteractive", "-File", self._utf8_file(harness),
+                                     "-Script", str(UM_SSH), "-Work", str(work)], timeout=600, cwd=str(self.tmp))
                 lines = result.stdout.splitlines()
                 text = result.stdout[-3000:] + result.stderr[-3000:]
                 self.assertEqual(result.returncode, 0, text)
@@ -1070,9 +1088,8 @@ $nt = [System.Threading.Tasks.Task]::Run($newer.Write)
                 self.assertEqual(source.count(old), 1, "mutant site moved: " + old)
                 mutant = self.tmp / ("um-ssh-writer-mutant-%d.ps1" % len(list(self.tmp.glob("um-ssh-writer-mutant-*.ps1"))))
                 mutant.write_text(source.replace(old, new), encoding="ascii")
-                result = subprocess.run([self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(harness),
-                                         "-Script", str(mutant), "-Work", str(work)],
-                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600, cwd=str(self.tmp))
+                result = _run_child([self.pwsh, "-NoProfile", "-NonInteractive", "-File", self._utf8_file(harness),
+                                     "-Script", str(mutant), "-Work", str(work)], timeout=600, cwd=str(self.tmp))
                 lines = result.stdout.splitlines()
                 rows = [l.split("|") for l in lines if l.startswith("P|")]
                 seen = (result.returncode != 0 or "L|0|2|1|NEWER" not in lines or
@@ -1698,10 +1715,9 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
         work = self.tmp / "sweep-work"
         work.mkdir(exist_ok=True)
         self._place(work / "um_r8_key")
-        result = subprocess.run([shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(harness),
-                                 "-Script", str(mutant), "-Work", str(work)],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600,
-                                env=dict(os.environ, USERPROFILE=str(self.profile)), cwd=str(self.tmp))
+        result = _run_child([shell or self.pwsh, "-NoProfile", "-NonInteractive", "-File", self._utf8_file(harness),
+                             "-Script", str(mutant), "-Work", str(work)], timeout=600,
+                            env=dict(os.environ, USERPROFILE=str(self.profile)), cwd=str(self.tmp))
         lines = result.stdout.splitlines()
         text = result.stdout[-3000:] + result.stderr[-3000:]
         if result.returncode != 0 or not lines or lines[-1] != "END":
