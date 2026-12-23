@@ -17,7 +17,11 @@ session for sustained cadence. The player rechecks readiness before admission.
 The automated wait allows up to 180 seconds and refuses a failed, changed
 or unfinished look. Do not substitute an earlier build that started Play
 while sampling or repeat a one-shot comparison after an uncertain launch.
-The deadline includes setup. A running Qt callback must return safely
+The deadline includes setup, GUI settling and logging through the Play
+trigger. Keep the receipt, live trims, curve, cut and paused position
+unchanged after preparation. Keys must be ordered and inside the clip.
+The Play gate checks the window before waiting and again after the event
+pump, so a short clip retains its original refusal. A running Qt callback must return safely
 before the refusal can be logged. Keep the runner's independent process
 timeout in place. For a nonzero start, check that the presented baseline
 matches the paused seek position. Manual Play remains available without

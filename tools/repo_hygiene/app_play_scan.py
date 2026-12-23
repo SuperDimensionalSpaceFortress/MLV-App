@@ -868,7 +868,11 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
         # The gate, in order: evaluate the window, THEN (and only for a Play that is not already running with a
         # passing window) admit to the ledger, THEN trigger. Exact statements are pinned so a `false &&` or a
         # commented-out guard cannot survive.
-        ordered = ("checkPlayableWindow( site, requestedSeconds );",
+        # Distinguish the initial short-window refusal from the recheck after
+        # the GUI event pump. Either call alone would mask removal of the other.
+        ordered = ("auto verdict = checkPlayableWindow( site, requestedSeconds );",
+                   "if( verdict.ok ) { lookReady = waitForAutomatedLookAssist( site );",
+                   "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );",
                    "if( alreadyPlaying && verdict.ok ) {",
                    "if( !m_programmaticPlayLedger.admit( verdict ) )")
         last = -1

@@ -6156,6 +6156,29 @@ TEST(LookAssistScene, AutomatedLookChargesSetupAndRemeasuresAfterEachPump)
     ASSERT_TRUE( ready.refusal( true, 209998, false ) != nullptr );
 }
 
+TEST(LookAssistScene, AutomatedLookRequiresOrderedKeysInsideTheLoadedClip)
+{
+    using look_assist_lifecycle::applicableDynamicCurve;
+    lookassist::LookAssistKeyframeCurve curve;
+    ASSERT_FALSE( applicableDynamicCurve( curve, 1200 ) );
+    curve.keyframes.push_back( {0, 0, 5600, 0} );
+    ASSERT_FALSE( applicableDynamicCurve( curve, 1200 ) );
+    curve.keyframes.push_back( {1, 100, 6500, 10} );
+    ASSERT_FALSE( applicableDynamicCurve( curve, 1 ) );
+    ASSERT_TRUE( applicableDynamicCurve( curve, 2 ) );
+    curve.keyframes.back().frameIndex = 1199;
+    ASSERT_TRUE( applicableDynamicCurve( curve, 1200 ) );
+    curve.keyframes.back().frameIndex = 1200;
+    ASSERT_FALSE( applicableDynamicCurve( curve, 1200 ) );
+    curve.keyframes.front().frameIndex = 1200;
+    curve.keyframes.back().frameIndex = 1201;
+    ASSERT_FALSE( applicableDynamicCurve( curve, 1200 ) );
+    curve.keyframes.front().frameIndex = curve.keyframes.back().frameIndex = 3;
+    ASSERT_FALSE( applicableDynamicCurve( curve, 1200 ) );
+    curve.keyframes.front().frameIndex = -1;
+    ASSERT_FALSE( applicableDynamicCurve( curve, 1200 ) );
+}
+
 TEST(LookAssistScene, AutomatedLookRejectsStaleBaselineAndWarmupAfterSeek)
 {
     int frame = 0;
@@ -6251,11 +6274,66 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     const int trigger = source.indexOf( QStringLiteral("startPlayForAutoSessionSmoke();"), refused );
     ASSERT_TRUE( refused > 0 && trigger > refused );
     ASSERT_TRUE( source.contains( QStringLiteral("m_nextClipTarget.matches( automatedLookTarget() ) && automatedLookState().ready()") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("m_activeDynamicLookReceipt == receipt && m_activeDynamicLookCurve.isDynamic()") ) );
-    const int verify = source.indexOf( QStringLiteral("if( !smokeTarget.matches( automatedLookTarget() ) )"), settle );
+    ASSERT_TRUE( source.contains( QStringLiteral("look.curveApplied = m_activeDynamicLookReceipt == receipt") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("applicableDynamicCurve( m_activeDynamicLookCurve, getMlvFrames( m_pMlvObject ) )") ) );
+    const int verify = source.indexOf( QStringLiteral("if( !smokeTarget.matches( automatedLookTarget() )"), settle );
     ASSERT_TRUE( settle < verify && verify < play );
     ASSERT_TRUE( source.contains( QStringLiteral("m_dynamicLookAssistSampler.isSamplingInFlight()") ) );
     ASSERT_FALSE( source.contains( QStringLiteral("warmup_during_measured_pass=1") ) );
+}
+
+TEST(LookAssistScene, SamplingAndPlayShareTheOriginalDeadline)
+{
+    using namespace look_assist_lifecycle;
+    for( int required : { 1, 2000 } )
+    {
+        const auto allowed = [required]( int elapsed, int transition ) {
+            return mayStartLookWork( automatedLookSlice( elapsed, required ), transition, required );
+        };
+        ASSERT_TRUE( allowed( 180000 - required, required ) );
+        ASSERT_FALSE( allowed( 180001 - required, required ) );
+        ASSERT_FALSE( allowed( 0, required - 1 ) );
+        ASSERT_FALSE( allowed( 181000, 180000 ) );
+        ASSERT_FALSE( allowed( 0, -1 ) );
+    }
+    // A synchronous flush can cross the deadline after readiness was observed.
+    ASSERT_TRUE( mayStartLookWork( automatedLookSlice( 179999, 1 ), 1, 1 ) );
+    ASSERT_FALSE( mayStartLookWork( automatedLookSlice( 180001, 1 ), 1, 1 ) );
+}
+
+TEST(LookAssistScene, AutomatedPreparationChecksTheLastPointBeforeEachLaunch)
+{
+    const auto src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int gate = src.indexOf( QStringLiteral("bool MainWindow::programmaticPlay(") );
+    const int window = src.indexOf( QStringLiteral("checkPlayableWindow( site, requestedSeconds )"), gate );
+    const int guard = src.indexOf( QStringLiteral("if( verdict.ok )"), window );
+    const int wait = src.indexOf( QStringLiteral("waitForAutomatedLookAssist( site )"), gate );
+    const int grade = src.indexOf( QStringLiteral("m_preparedSmokeGrade != automatedGradeSnapshot()"), gate );
+    const int log = src.indexOf( QStringLiteral("play_gate.admitted"), gate );
+    const int last = src.indexOf( QStringLiteral("if( !automatedLookBudgetAvailable() )"), log );
+    const int play = src.indexOf( QStringLiteral("ui->actionPlay->trigger()"), gate );
+    ASSERT_TRUE( gate > 0 && gate < window && window < guard && guard < wait && wait < grade );
+    ASSERT_TRUE( grade < log && log < last && last < play );
+    ASSERT_TRUE( src.contains( QStringLiteral("if( !timer.isValid() ) timer.start();") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("smokeGrade != automatedGradeSnapshot()") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes(") ) );
+    const int progress = src.indexOf( QStringLiteral("updateLookAssistProgress( 70, tr( \"Keyframing Look...\" ) )") );
+    const int submit = src.indexOf( QStringLiteral("m_dynamicLookAssistSampler.start("), progress );
+    const int budget = src.indexOf( QStringLiteral("if( !automatedLookBudgetAvailable() )"), progress );
+    ASSERT_TRUE( progress > 0 && progress < budget && budget < submit );
+    const int refusal = src.indexOf( QStringLiteral("if( m_nextClipAdmission.refused() )") );
+    const int row = src.indexOf( QStringLiteral("if( row != st->observedClipRow )") );
+    ASSERT_TRUE( refusal > 0 && refusal < row );
+}
+
+TEST(LookAssistScene, DelayedAnalysisRejectsASeekOrReplacedPresentation)
+{
+    using look_assist_lifecycle::currentPausedSample;
+    ASSERT_TRUE( currentPausedSample( 1, 1, 2, 2, true ) );
+    ASSERT_FALSE( currentPausedSample( 0, 1, 2, 2, true ) );
+    ASSERT_FALSE( currentPausedSample( 1, 1, 2, 3, true ) );
+    ASSERT_FALSE( currentPausedSample( 1, 1, 2, 2, false ) );
+    ASSERT_FALSE( currentPausedSample( -1, -1, 2, 2, true ) );
 }
 
 TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)

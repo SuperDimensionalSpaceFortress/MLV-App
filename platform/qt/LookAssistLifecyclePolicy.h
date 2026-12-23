@@ -18,6 +18,13 @@ inline int automatedLookSlice( qint64 elapsedMs, int requestedMs )
     return qMin( requestedMs, automatedLookTimeoutMs - static_cast<int>( elapsedMs ) );
 }
 
+// A shared preparation can be constrained by both clocks. Negative
+// remaining time is never treated as an unlimited budget.
+inline bool mayStartLookWork( qint64 available, int transitionRemaining, int required )
+{
+    return required > 0 && available >= required && transitionRemaining >= required;
+}
+
 // The deferred observer captured the position at setup. A profile can seek
 // before that first frame arrives. Only a presentation at the paused target
 // is eligible. Serial, clip and generation guards remain the caller's job.
@@ -25,6 +32,28 @@ inline bool pausedBaseline( int target, int presented, int *analysisFrame )
 {
     if( target < 0 || target != presented ) return false;
     if( analysisFrame ) *analysisFrame = target;
+    return true;
+}
+
+// Check again when the delayed observer actually runs. A seek away and
+// back can keep the frame number while replacing the presentation.
+inline bool currentPausedSample( int frame, int target, quint64 recorded, quint64 current, bool settled )
+{
+    return settled && frame >= 0 && frame == target && recorded == current;
+}
+
+// Receipts can originate on a longer clip. A parsed curve whose second
+// key is beyond EOF would evaluate as a constant across this entire clip.
+template<class Curve>
+inline bool applicableDynamicCurve( const Curve &curve, qint64 frameCount )
+{
+    if( frameCount < 2 || !curve.isDynamic() ) return false;
+    qint64 previous = -1;
+    for( const auto &key : curve.keyframes )
+    {
+        if( key.frameIndex <= previous || key.frameIndex >= frameCount ) return false;
+        previous = key.frameIndex;
+    }
     return true;
 }
 

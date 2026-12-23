@@ -3591,6 +3591,12 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                 mutated = self._mutated(anchor, "true /* mutated */", count=1)
                 self._assert_caught(mutated, "programmaticPlay must")
 
+    def test_missing_or_unconditional_post_look_window_check_is_caught(self) -> None:
+        after = "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );"
+        for replacement in ("", "verdict = checkPlayableWindow( site, requestedSeconds );"):
+            with self.subTest(replacement=replacement):
+                self._assert_caught(self._mutated(after, replacement), "programmaticPlay must contain")
+
     def test_mutation_disabling_the_ledger_guard_with_false_and_is_caught(self) -> None:
         # sol hardening: `false &&` used to leave the substring the old scan looked for.
         self._assert_caught(self._mutated("if( !m_programmaticPlayLedger.admit( verdict ) )",

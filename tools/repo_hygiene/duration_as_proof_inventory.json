@@ -145,7 +145,7 @@
       "clock": "other",
       "justification": "Defers a busy worker only while the same clip has budget left. The final callback checks the current target and actual grade readiness independently and refuses late delivery.",
       "lines": [
-        68
+        97
       ]
     },
     {
@@ -155,7 +155,7 @@
       "clock": "other",
       "justification": "Auto Play Next uses the remaining deadline budget to decide whether to schedule another safety timer. lookAssistStillBusy independently checks Look Assist state. Expiry sends the request through the admission checks.",
       "lines": [
-        32453
+        32590
       ]
     },
     {
@@ -165,7 +165,7 @@
       "clock": "other",
       "justification": "Auto Play Next waits for a deferred grade only while the monotonic deadline has time left. automatedLookState().ready() checks the grade and sampler independently. Running out of time cannot establish readiness.",
       "lines": [
-        32478
+        32624
       ]
     },
     {

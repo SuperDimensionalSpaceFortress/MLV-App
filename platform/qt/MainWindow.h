@@ -2720,6 +2720,9 @@ private:
     double playGateNativeFps() const;
     double playGateMinPlayWindowSeconds() const;
     bool programmaticPlay( const char *site, double requestedSeconds );
+    QByteArray m_preparedSmokeGrade;
+    QByteArray automatedGradeSnapshot();
+    bool automatedLookBudgetAvailable( int requiredMs = 1 ) const;
     void programmaticStop( const char *site );
     void forceLoopOffForAutomation( const char *site );
     void uncheckLoopForAutoPlayNext();
