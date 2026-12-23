@@ -610,6 +610,8 @@ try {
         if ($spec.generatorArgs.PSObject.Properties['cpuQuiescenceThresholdPercent']) { $gen['CpuQuiescenceThresholdPercent'] = [double]$spec.generatorArgs.cpuQuiescenceThresholdPercent }
         # CPU-DUALISO-REDUCED-ISO-NOTCH-1: the app's playback processing ('receipt' lets a cpu leg reach the CPU reduced dual-ISO recon).
         if ($spec.generatorArgs.PSObject.Properties['playbackProcessing']) { $gen['PlaybackProcessing'] = [string]$spec.generatorArgs.playbackProcessing }
+        # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: the debayer the app plays with (refused above unless it is "bilinear" or "amaze" on a backend that can run it).
+        if ($spec.generatorArgs.PSObject.Properties['playbackDebayer']) { $gen['PlaybackDebayer'] = [string]$spec.generatorArgs.playbackDebayer }
         # CPU-DUALISO-PREVIEW-SCALE-VERIFY-1: the app's quality mode ('hq' runs the default mode, Phase 3 Disabled, on a cpu leg).
         if ($spec.generatorArgs.PSObject.Properties['qualityMode']) { $gen['QualityMode'] = [string]$spec.generatorArgs.qualityMode }
         # PLAYBACK-VSYNC-DEFAULT-1: the vsync A/B arm, any leg type (the app reads MLVAPP_SWAP_INTERVAL).
@@ -1278,6 +1280,14 @@ $teamPartitionVerdict = Get-DvTeamPartitionEvidence -Spec $spec -LogText $runLog
 if ($teamPartitionVerdict.named) { $receipt['teamPartition'] = [ordered]@{ requested = $teamPartitionVerdict.requested; observed = $teamPartitionVerdict.observed; verdict = $teamPartitionVerdict.verdict } }
 if ($outcome -in @('PASS', 'FAIL') -and $teamPartitionVerdict.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but TEAM_PARTITION_NOT_HONOURED: $($teamPartitionVerdict.reason). A run whose OpenMP team partition is not the one its leg names (r+p when it asks, otherwise off) is no measurement of that arm"
+    $outcome = 'INVALID'
+}
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1, FAIL CLOSED: a leg that names a debayer counts only when the app's own run log says it was forced, is the one asked for, and every
+# measured frame ran it at full resolution on the leg's route (Get-DvPlaybackDebayerEvidence, one typed reason per refusal). A leg that names none is unchanged.
+$debayerVerdict = Get-DvPlaybackDebayerEvidence -Spec $spec -Backend $Backend -LogText $runLogText -NotStrictUtf8:(-not $runLogStrictUtf8)
+if ($debayerVerdict.named) { $receipt['playbackDebayer'] = [ordered]@{ requested = $debayerVerdict.requested; forced = $debayerVerdict.forced; effective = $debayerVerdict.effective; engineMode = $debayerVerdict.engineMode; reducedFrames = $debayerVerdict.reducedFrames; verdict = $debayerVerdict.verdict; reasonCode = $debayerVerdict.reasonCode } }
+if ($outcome -in @('PASS', 'FAIL') -and $debayerVerdict.blocks) {
+    $detail = "INVALID: the job result was $outcome ($detail) but PLAYBACK_DEBAYER_NOT_HONOURED: $($debayerVerdict.reason). A run that did not play with the debayer its leg names is no measurement of it"
     $outcome = 'INVALID'
 }
 # PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2 (D4b), FAIL CLOSED: a leg whose spec says Look Assist ON (a look leg, or generatorArgs.forceLookAssist) but whose run log does

@@ -2805,6 +2805,100 @@ function Get-DvTeamPartitionEvidence {
     [ordered]@{ requested = $requestedText; observed = $observed; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED'); named = $named }
 }
 
+$script:DvDebayerBilinearIsCpuOnly = 'playbackDebayer "bilinear" is supported on the cpu backend only (the CUDA texture route always debayers with AMaZE)'
+# the receipt's playbackDebayer block: what Invoke-VenueLeg writes and Test-DvReceiptValid re-derives
+$script:DvPlaybackDebayerBlockFields = @('requested', 'forced', 'effective', 'engineMode', 'reducedFrames', 'verdict', 'reasonCode')
+
+function Test-DvPlaybackDebayerValue {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: exactly one of the two values a leg may name, compared ordinally (-ceq ignores a soft hyphen)
+    param([AllowNull()]$Value)
+    ($Value -is [string]) -and ([string]::Equals($Value, 'bilinear', [StringComparison]::Ordinal) -or [string]::Equals($Value, 'amaze', [StringComparison]::Ordinal))
+}
+
+function Get-DvPlaybackDebayerEvidence {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: did a leg that names a debayer (generatorArgs.playbackDebayer = "bilinear" | "amaze"; the smoke runner passes --playback-debayer) play
+    with it? Read ONLY from the app's own run log. The one `gui_smoke.playback_policy` record must say playback_debayer_forced=1 with this request and this effective value.
+    That record is written at start, so the measured session's own records must agree too: the frames took the leg's backend route (gpu_summary), none came from a reduced
+    reconstruction (cpu / gpu recon scale and reuse summaries) or a proxy (prep_summary, scale_active_last), and the debayer engine is the one asked for
+    (debayer_engine_mode_last: 0 bilinear, 1 AMaZE). FAIL CLOSED: a record that is missing, doubled or unreadable blocks, and every refusal has its own reasonCode. A field of the
+    block stays $null until it was read. A leg that does not name the key never blocks. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it.
+    #>
+    param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$Backend, [AllowNull()][AllowEmptyString()][string]$LogText, [switch]$NotStrictUtf8)
+    $out = [ordered]@{ named = $false; requested = $null; forced = $null; effective = $null; engineMode = $null; reducedFrames = $null; verdict = 'NOT_REQUESTED'; reasonCode = $null; reason = $null; blocks = $false }
+    $ga = Get-DvProp $Spec 'generatorArgs'
+    if ($null -eq $ga) { return $out }
+    # a PRESENT key, null included, names the debayer; only an absent one is "not asked for"
+    if ($ga -is [System.Collections.IDictionary]) { if (-not $ga.Contains('playbackDebayer')) { return $out } }
+    elseif ($null -eq $ga.PSObject.Properties['playbackDebayer']) { return $out }
+    $out.named = $true
+    $want = Get-DvProp $ga 'playbackDebayer'
+    $refuse = { param([string]$code, [string]$why) $out.verdict = 'NOT_HONOURED'; $out.blocks = $true; $out.reasonCode = "PLAYBACK_DEBAYER_$code"; $out.reason = "PLAYBACK_DEBAYER_${code}: $why"; $out }
+    $same = { param($a, $b) [string]::Equals([string]$a, [string]$b, [StringComparison]::Ordinal) }
+    if (-not (Test-DvPlaybackDebayerValue $want)) { return (& $refuse 'SPEC_INVALID' "the spec's playbackDebayer is not exactly `"bilinear`" or `"amaze`" (it is $(ConvertTo-Json -InputObject $want -Compress -Depth 3))") }
+    $out.requested = $want
+    $isCpu = & $same $Backend 'cpu'
+    if (-not $isCpu -and ((& $same $want 'bilinear') -or -not (& $same $Backend 'cuda'))) { return (& $refuse 'BACKEND_UNSUPPORTED' "$script:DvDebayerBilinearIsCpuOnly; this leg ran `"$want`" on `"$Backend`"") }
+
+    # ---- what the app says it selected ----
+    $word = { param([string]$w) '(?<!' + $script:DvNameChar + ')' + $w + '(?!' + $script:DvNameChar + ')' }
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    $policies = @($bodies | Where-Object { [regex]::IsMatch($_, (& $word 'gui_smoke\.playback_policy'), $script:DvCi) })
+    if ($policies.Count -eq 0) { return (& $refuse 'POLICY_LINE_MISSING' 'the run log has no gui_smoke.playback_policy record, so the app does not say which debayer it selected') }
+    $policy = [regex]::Match($policies[0], ($script:DvRecordStart + 'interaction_trace event=gui_smoke\.playback_policy playback_debayer_forced=(?<f>[01]) playback_debayer_request=(?<r>[a-z0-9-]+)' +
+        ' playback_debayer_effective=(?<e>[a-z0-9-]+) playback_processing_request='), [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+    $repeated = @('forced', 'request', 'effective' | Where-Object { [regex]::Matches($policies[0], (& $word "playback_debayer_$_"), $script:DvCi).Count -ne 1 })
+    if ($policies.Count -ne 1 -or -not $policy.Success -or $repeated.Count -gt 0 -or $policies[0].EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) {
+        return (& $refuse 'POLICY_LINE_UNREADABLE' "the run log does not hold exactly one whole gui_smoke.playback_policy record naming playback_debayer_forced, _request and _effective once each ($($policies.Count) mention(s) of the record)")
+    }
+    $out.forced = [int]$policy.Groups['f'].Value
+    $out.effective = $policy.Groups['e'].Value
+    if ($out.forced -ne 1) { return (& $refuse 'NOT_FORCED' "the app says playback_debayer_forced=0, so the leg's $want never reached it") }
+    if (-not (& $same $policy.Groups['r'].Value $want)) { return (& $refuse 'REQUEST_MISMATCH' "the app says playback_debayer_request=$($policy.Groups['r'].Value), not the $want the leg names") }
+    if (-not (& $same $out.effective $want)) { return (& $refuse 'EFFECTIVE_MISMATCH' "the app says playback_debayer_effective=$($out.effective), not the $want the leg names") }
+
+    # ---- what the measured session did ----
+    $summary = Get-DvSmokeSummaryFields -LogText $LogText
+    $session = $summary.session
+    if ($null -eq $session) { return (& $refuse 'EVIDENCE_UNREADABLE' 'the run log names no readable measured session') }
+    $n = @{}
+    foreach ($record in @(
+            @('gpu_summary', 'cpu_frames', 'gpu_preview_frames', 'gpu_recon_readback_frames', 'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames'),
+            @('gpu_dualiso_recon_scale_summary', 'reduced_recon_frames'), @('debayered16_recon_reuse_summary', 'reduced_consumed_frames'),
+            @('prep_summary', 'reduced_frames'), @('debayer_detail_summary', 'debayer_engine_mode_last'))) {
+        $marker = "playback_smoke.$($record[0])"
+        $own = @($bodies | Where-Object { $_.IndexOf($marker, [StringComparison]::Ordinal) -ge 0 -and (Test-DvRecordMentionsSession -Body $_ -Marker $marker -Session $session -Fields '.*') })
+        if ($own.Count -ne 1 -or $own[0] -cnotmatch ($script:DvRecordStart + [regex]::Escape($marker) + ' session=' + $session + ' ') -or $own[0].EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) {
+            return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not hold exactly one whole $marker record for the measured session $session ($($own.Count) found)")
+        }
+        foreach ($key in $record[1..($record.Count - 1)]) {
+            $value = [regex]::Match($own[0], "(?<=\s)$key=(?<v>-?[0-9]{1,9})(?!\S)", [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            if (-not $value.Success -or [regex]::Matches($own[0], (& $word $key), $script:DvCi).Count -ne 1) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session's $marker record does not carry exactly one whole-number $key") }
+            $n["$($record[0]).$key"] = [int]$value.Groups['v'].Value
+        }
+    }
+    $cpuRecon = Get-DvCpuReducedReconRead -LogText $LogText -Session $session -NotStrictUtf8:$NotStrictUtf8
+    if ($null -eq $cpuRecon.value) { return (& $refuse 'EVIDENCE_UNREADABLE' $cpuRecon.reason) }
+    $scale = [string]$summary.fields['scale_active_last']
+    if ($scale -cnotmatch '^[0-9]{1,3}\z') { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session's playback_smoke.summary record carries no readable scale_active_last") }
+
+    $texture = $n['gpu_summary.gpu_texture_readback_frames'] + $n['gpu_summary.gpu_texture_no_readback_frames']
+    $other = $n['gpu_summary.gpu_preview_frames'] + $n['gpu_summary.gpu_recon_readback_frames']
+    $cpuFrames = $n['gpu_summary.cpu_frames']
+    if ($other -ne 0 -or $(if ($isCpu) { $cpuFrames -le 0 -or $texture -ne 0 } else { $cpuFrames -ne 0 -or $texture -le 0 })) {
+        return (& $refuse 'ROUTE_MISMATCH' "the measured frames did not all take the $Backend route: cpu_frames=$cpuFrames, gpu texture frames=$texture, gpu preview or readback-to-cpu frames=$other")
+    }
+    # the three counts can name the same frame, so the block reports the largest one, never a sum
+    $out.reducedFrames = [long](@($cpuRecon.value, $n['gpu_dualiso_recon_scale_summary.reduced_recon_frames'], $n['debayered16_recon_reuse_summary.reduced_consumed_frames']) | Measure-Object -Maximum).Maximum
+    if ($out.reducedFrames -ne 0) { return (& $refuse 'REDUCED_RECON' "the run fell back to a reduced reconstruction on $($out.reducedFrames) frame(s), so they are no full-resolution $want") }
+    if ($n['prep_summary.reduced_frames'] -ne 0 -or -not (& $same $scale '1')) { return (& $refuse 'PROXY' "the run fell back to a proxy: prep reduced_frames=$($n['prep_summary.reduced_frames']), scale_active_last=$scale") }
+    $out.engineMode = $n['debayer_detail_summary.debayer_engine_mode_last']
+    if ($out.engineMode -ne $(if (& $same $want 'amaze') { 1 } else { 0 })) { return (& $refuse 'ENGINE_MISMATCH' "the measured session says debayer_engine_mode_last=$($out.engineMode) (0 bilinear, 1 AMaZE), not the $want the leg names") }
+    $out.verdict = 'HONOURED'
+    $out
+}
+
 # The flavors the app can apply (src/batch/LookAssistAnalysis.cpp lookAssistFlavorName). The app's `look_assist_flavor=none` (nothing applied) is not among them.
 $script:DvAppliedLookFlavors = [string[]]@('classic', 'cinematic', 'film', 'vision50d', 'alexa')
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r26 (sol r25 B2 on 620182b3, its inputs: `look_assist_flavor=cinematic` followed by U+200B, U+00AD or
@@ -4085,6 +4179,23 @@ function Get-DvLegSpecShapeRefusal {
         }
         if (($null -eq $teamProps[0]) -ne ($null -eq $teamProps[1])) {
             return 'generatorArgs.reconOmpThreads and generatorArgs.prepOmpThreads are both set or neither (the team partition names both teams)'
+        }
+        # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: a PRESENT playbackDebayer is exactly "bilinear" or "amaze" (compared ordinally; null is refused, absent is "not asked for"), at
+        # full resolution, on a backend that can run it. Refused here, before a lease opens, for the leg and every batch preflight alike.
+        $debayerProp = $genArgsProp.Value.PSObject.Properties['playbackDebayer']
+        if ($null -ne $debayerProp) {
+            if (-not (Test-DvPlaybackDebayerValue $debayerProp.Value)) {
+                return "generatorArgs.playbackDebayer must be `"bilinear`" or `"amaze`" (it is $(ConvertTo-Json -InputObject $debayerProp.Value -Compress -Depth 3))"
+            }
+            $debayerScale = Get-DvProp $Spec 'scaleFactor'
+            if (-not (($debayerScale -is [int] -or $debayerScale -is [long]) -and $debayerScale -eq 1)) {
+                return "generatorArgs.playbackDebayer needs scaleFactor 1 (a reduced scale is not a full debayer; it is $(ConvertTo-Json -InputObject $debayerScale -Compress -Depth 3))"
+            }
+            $debayerBackends = Get-DvProp $Spec 'backends'
+            if ([string]::Equals($debayerProp.Value, 'bilinear', [StringComparison]::Ordinal) -and
+                -not ($debayerBackends -is [array] -and $debayerBackends.Count -eq 1 -and $debayerBackends[0] -is [string] -and [string]::Equals($debayerBackends[0], 'cpu', [StringComparison]::Ordinal))) {
+                return "PLAYBACK_DEBAYER_BACKEND_UNSUPPORTED: $script:DvDebayerBilinearIsCpuOnly, so its backends must be [`"cpu`"]"
+            }
         }
     }
     # r9 (adversary r8 cc8061a2 A1, Dot pr-721, hub ACK 6564543250): legType is ONE string of the schema's enum, compared case-sensitively as the validator
@@ -7618,6 +7729,20 @@ function Test-DvReceiptValid {
                 }
             }
             elseif ($null -ne $storedTeamPartition) { $invalid.Add('TEAM_PARTITION_NOT_FROM_EVIDENCE: the receipt carries a teamPartition block but its committed leg spec names no reconOmpThreads / prepOmpThreads') }
+            # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: a leg that names a debayer its hashed run log does not show is no measurement of it; the receipt's own playbackDebayer block
+            # is re-derived like the teamPartition block, on the backend the hashed summary derives.
+            $debayerVerdict = Get-DvPlaybackDebayerEvidence -Spec $spec -Backend $(if ($production) { $derivedBackend } else { $backend }) -LogText $ev.logText -NotStrictUtf8:(-not $ev.logStrictUtf8)
+            if ($debayerVerdict.blocks) { $invalid.Add("PLAYBACK_DEBAYER_NOT_HONOURED: $($debayerVerdict.reason); a run that did not play with the debayer its leg names is no measurement of it") }
+            $storedDebayer = Get-DvProp $Receipt 'playbackDebayer'
+            if ($debayerVerdict.named) {
+                if ($null -eq $storedDebayer) { $incomplete.Add('RECEIPT_FIELD_ABSENT: the receipt carries no playbackDebayer block and its committed spec names a playbackDebayer') }
+                else {
+                    foreach ($f in $script:DvPlaybackDebayerBlockFields) {
+                        if (-not (Test-DvJsonEquivalent (Get-DvProp $storedDebayer $f) $debayerVerdict[$f])) { $invalid.Add("PLAYBACK_DEBAYER_NOT_FROM_EVIDENCE: playbackDebayer.$f is not what the hashed run log and the committed leg spec derive") }
+                    }
+                }
+            }
+            elseif ($null -ne $storedDebayer) { $invalid.Add('PLAYBACK_DEBAYER_NOT_FROM_EVIDENCE: the receipt carries a playbackDebayer block but its committed leg spec names no playbackDebayer') }
         }
 
         # ---- the CONFORM ARM the run played under: re-derived from the HASHED run log and the COMMITTED spec (HFR-NATIVE-60FPS-FULLRES-1) ----
@@ -9859,7 +9984,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

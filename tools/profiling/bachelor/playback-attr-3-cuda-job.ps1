@@ -416,6 +416,11 @@ param(
     [ValidateSet('', 'receipt', 'subset')]
     [string]$PlaybackProcessing = '',
 
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: the debayer the app plays with, passed to the smoke runner as -PlaybackDebayer (it forwards --playback-debayer).
+    # Empty (the default) adds nothing: the emitted job is the text it was before this parameter. 'bilinear' is refused with -Backend cuda below.
+    [ValidateSet('', 'bilinear', 'amaze', IgnoreCase = $false)]
+    [string]$PlaybackDebayer = '',
+
     # CPU-DUALISO-PREVIEW-SCALE-VERIFY-1: the app's quality mode for the run. 'hq' replaces the job's pinned phase3_hq, so a cpu leg
     # runs the default HighQuality mode (Phase 3 Disabled). Empty (the default) adds nothing: the emitted job is the text it was
     # before this parameter. Refused with -Backend cuda: the CUDA texture route needs Phase 3.
@@ -6649,6 +6654,16 @@ if ($hasLookReceipt) {
 if (-not [string]::IsNullOrWhiteSpace($PlaybackProcessing)) {
     # CPU-DUALISO-REDUCED-ISO-NOTCH-1: only a job that asks for a playback processing mode carries it; every other job is unchanged.
     $template = Edit-DualVenueTemplate $template '-UsePersistedPlaybackSettings ' ("-UsePersistedPlaybackSettings -PlaybackProcessing $PlaybackProcessing ")
+}
+if ($PlaybackDebayer.Length -gt 0) {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: only a job that asks for a debayer carries it. The value is compared ordinally (ValidateSet is linguistic: it takes a soft hyphen).
+    if (-not ([string]::Equals($PlaybackDebayer, 'bilinear', [StringComparison]::Ordinal) -or [string]::Equals($PlaybackDebayer, 'amaze', [StringComparison]::Ordinal))) {
+        throw 'DUAL_VENUE_PLAYBACK_DEBAYER_INVALID -PlaybackDebayer must be exactly bilinear or amaze'
+    }
+    if ($PlaybackDebayer -ceq 'bilinear' -and $Backend -ne 'cpu') {
+        throw 'DUAL_VENUE_PLAYBACK_DEBAYER_BACKEND_UNSUPPORTED -PlaybackDebayer bilinear needs -Backend cpu (the CUDA texture route always debayers with AMaZE)'
+    }
+    $template = Edit-DualVenueTemplate $template '-UsePersistedPlaybackSettings ' ("-UsePersistedPlaybackSettings -PlaybackDebayer $PlaybackDebayer ")
 }
 if ($DisableLookAssist) {
     # UPSTREAM-CPU-BASELINE-1: only a job that asks for Look Assist off carries -DisableLookAssist; every other job is unchanged.
