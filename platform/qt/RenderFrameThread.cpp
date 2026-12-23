@@ -65,6 +65,15 @@ struct ScopedThreadProcessingOverride
     ScopedThreadProcessingOverride &operator=( const ScopedThreadProcessingOverride & ) = delete;
 };
 
+// What a frame with an active dynamic look renders through: the clone it was served, or the live object (the base grade) when it was
+// served none. Some override is always set then: without one, a CinemaDNG frame would add its own baseline exposure and white balance.
+processingObject_t *dynamicLookProcessing( const RenderFrameThread::DynamicLookOverride &look, const mlvObject_t *clip )
+{
+    if( !look.active ) return nullptr;
+    if( look.processingClone ) return look.processingClone.get();
+    return clip ? clip->processing : nullptr;
+}
+
 bool releaseSlotRetainedDeviceBayer(
     const uint16_t * &deviceBayer16,
     int &width,
@@ -5582,9 +5591,7 @@ bad_frame_redraw:
     {
         renderThreadProcessed16StageRan = true;
         const ScopedThreadProcessingOverride dynamicOverrideGuard(
-            m_activeRenderRequest.dynamicLookOverride.active
-                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
-                : nullptr );
+            dynamicLookProcessing( m_activeRenderRequest.dynamicLookOverride, m_pMlvObject ) );
         getMlvProcessedFrame16Scaled( m_pMlvObject,
                                       frameNumber,
                                       slot.rawImage16.data(),
@@ -6086,9 +6093,7 @@ bad_frame_redraw:
         // Every path below reaches one getMlvProcessedFrame8* entry.
         renderThreadProcessed8StageRan = true;
         const ScopedThreadProcessingOverride dynamicOverrideGuard(
-            m_activeRenderRequest.dynamicLookOverride.active
-                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
-                : nullptr );
+            dynamicLookProcessing( m_activeRenderRequest.dynamicLookOverride, m_pMlvObject ) );
         bool renderedFromPhase3Raw = false;
         bool renderedFromReducedRecon = false;
         bool renderedFromGpuTextureNoReadbackStatePath = false;

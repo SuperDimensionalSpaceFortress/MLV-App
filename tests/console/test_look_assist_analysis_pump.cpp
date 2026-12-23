@@ -257,7 +257,7 @@ TEST(LookAssistAnalysisPump, APublishedGradeSetWaitsForTheLanding)
 {
     struct Snapshot
     {
-        std::vector<dynamic_look::Tuple> tuples( void ) const
+        std::vector<dynamic_look::Tuple> tuples( const std::function<bool()> & ) const
         {
             std::vector<dynamic_look::Tuple> list;
             for( int i = 0; i < 40; ++i ) list.push_back( { 5 * i, 6000, 0 } );
@@ -290,7 +290,7 @@ TEST(LookAssistAnalysisPump, APublishedGradeSetWaitsForTheLanding)
 
         pump.beginSession( &worker );
         looks.start( dynamic_look::Identity(), std::make_shared<Snapshot>(), post );
-        looks.builder.runPending();   // 16, 32 and 40 grades
+        looks.builder.runPending();   // three levels, 40 grades
         ASSERT_EQ( 3, posts );
         inCall = true;
         pump.call( []() { sleepMs( 60 ); } );

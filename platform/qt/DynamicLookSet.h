@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
@@ -70,12 +71,13 @@ inline double distanceSteps( const Tuple &a, const Tuple &b )
 }
 
 // The distinct grades of frames 0..totalFrames-1, in the order the curve reaches them. evalQuantized( frame ) gives a Tuple.
-template <typename EvalQuantized>
-std::vector<Tuple> distinctTuples( int totalFrames, const EvalQuantized &evalQuantized )
+// cancelled() is asked at every frame and ends the walk.
+template <typename EvalQuantized, typename Cancelled>
+std::vector<Tuple> distinctTuples( int totalFrames, const EvalQuantized &evalQuantized, const Cancelled &cancelled )
 {
     std::vector<Tuple> tuples;
     std::set<std::array<int, 3>> seen;
-    for( int frame = 0; frame < totalFrames; ++frame )
+    for( int frame = 0; frame < totalFrames && !cancelled(); ++frame )
     {
         const Tuple t = evalQuantized( frame );
         if( seen.insert( { t.exposure, t.temperature, t.tint } ).second ) tuples.push_back( t );
@@ -89,23 +91,34 @@ struct BuildOrder
     std::vector<size_t> publishAt; // publish once this many builds were tried
 };
 
-// Coarse to fine: each level spreads its grades evenly over the curve, first and last included, and adds what is still missing.
-inline BuildOrder buildOrder( size_t n, size_t cap )
+// Coarse to fine: a level of k grades spreads them evenly over the way the curve goes (the distances added up), first and last
+// included, and adds what is still missing. From then on no grade is more than way / ( k - 1 ) from a built one, however the curve
+// jumps. Past the cap the last level stops early, and the 128 level's bound stays.
+inline BuildOrder buildOrder( const std::vector<Tuple> &tuples, size_t cap )
 {
     BuildOrder order;
+    const size_t n = tuples.size();
     const size_t limit = std::min( n, cap );
     if( limit == 0 ) return order;
+    std::vector<double> way( n, 0.0 );
+    for( size_t i = 1; i < n; ++i ) way[i] = way[i - 1] + distanceSteps( tuples[i - 1], tuples[i] );
     std::vector<bool> added( n, false );
+    const auto add = [&]( size_t index ) {
+        if( added[index] || order.indices.size() == limit ) return;
+        added[index] = true;
+        order.indices.push_back( index );
+    };
     for( const size_t level : { size_t( 16 ), size_t( 32 ), size_t( 64 ), size_t( 128 ), limit } )
     {
         const size_t k = std::min( level, limit );
-        for( size_t i = 0; i < k && order.indices.size() < limit; ++i )
+        for( size_t i = 0; i < k; ++i )
         {
-            const size_t index = k == 1 ? 0 : ( 2 * i * ( n - 1 ) + ( k - 1 ) ) / ( 2 * ( k - 1 ) );
-            if( added[index] ) continue;
-            added[index] = true;
-            order.indices.push_back( index );
+            const double target = k == 1 ? 0.0 : way.back() * i / ( k - 1 );
+            size_t index = std::lower_bound( way.begin(), way.end() - 1, target ) - way.begin();
+            if( index > 0 && target - way[index - 1] < way[index] - target ) --index;
+            add( index );
         }
+        for( size_t i = 0; k == limit && i < n; ++i ) add( i ); // places near a jump share a grade: the last level fills up
         if( order.publishAt.empty() || order.publishAt.back() < order.indices.size() ) order.publishAt.push_back( order.indices.size() );
         if( k == limit ) break;
     }
@@ -222,8 +235,8 @@ inline uint64_t unhashedInputsKey( bool applyGradient, uint64_t gradientMaskRevi
     return ( ( applyGradient ? gradientMaskRevision + 1 : 0 ) << 8 ) | camMatrix;
 }
 
-// Builds one set at a time on its own thread. Snapshot has tuples() -> std::vector<Tuple> and build( Tuple ) ->
-// std::shared_ptr<Payload>, null when it failed. start, cancel, take and retire never wait for a build: the mutex guards pointer
+// Builds one set at a time on its own thread. Snapshot has tuples( cancelled ) -> std::vector<Tuple> and build( Tuple ) ->
+// std::shared_ptr<Payload>; null or an exception (no memory) is a failed build. start, cancel, take and retire never wait for a build: the mutex guards pointer
 // moves only, and what they drop is freed on the worker.
 template <typename Snapshot, typename Payload>
 class SetBuilder
@@ -301,10 +314,7 @@ public:
         std::lock_guard<std::mutex> lock( m_mutex );
         return m_progress;
     }
-    void runPending( void )
-    {
-        while( runOnce( false ) ) {}
-    }
+    void runPending( void ) { while( runOnce( false ) ) {} }
 
 private:
     using Garbage = std::list<std::shared_ptr<const void>>;
@@ -349,7 +359,8 @@ private:
             m_busy = true;
         }
         freeRetired();
-        if( job ) runJob( *job, serial );
+        // No memory for the list or a publication: the job ends with what it published.
+        try { if( job ) runJob( *job, serial ); } catch( const std::exception & ) {}
         job.reset();
         {
             std::lock_guard<std::mutex> lock( m_mutex );
@@ -360,8 +371,8 @@ private:
     }
     void runJob( const Job &job, uint64_t serial )
     {
-        const std::vector<Tuple> tuples = job.snapshot->tuples();
-        const BuildOrder order = buildOrder( tuples.size(), kMaxSetEntries );
+        const std::vector<Tuple> tuples = job.snapshot->tuples( [this, serial]() { return m_serial != serial; } );
+        const BuildOrder order = buildOrder( tuples, kMaxSetEntries );
         Set set;
         set.identity = job.identity;
         set.tupleTotal = tuples.size();
@@ -370,18 +381,19 @@ private:
         {
             const size_t index = order.indices[tried++];
             const auto begun = std::chrono::steady_clock::now();
-            std::shared_ptr<Payload> payload = job.snapshot->build( tuples[index] );
+            std::shared_ptr<Payload> payload;
+            try { payload = job.snapshot->build( tuples[index] ); } catch( const std::exception & ) {}
             set.workerMs += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begun ).count();
             if( payload ) set.items.push_back( { index, set.built++, tuples[index], std::move( payload ) } );
             else ++set.failed;
             freeRetired();
-            if( tried == order.publishAt[level] )
             {
-                ++level;
-                if( set.built > 0 ) publish( set, job, serial );
+                std::lock_guard<std::mutex> lock( m_mutex );
+                if( m_serial == serial ) m_progress = { set.tupleTotal, set.built, set.failed, set.workerMs };
             }
-            std::lock_guard<std::mutex> lock( m_mutex );
-            if( m_serial == serial ) m_progress = { set.tupleTotal, set.built, set.failed, set.workerMs };
+            if( tried != order.publishAt[level] ) continue;
+            ++level;
+            if( set.built > 0 ) publish( set, job, serial );
         }
     }
     void publish( const Set &set, const Job &job, uint64_t serial )

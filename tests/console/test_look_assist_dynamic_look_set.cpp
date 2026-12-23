@@ -11,6 +11,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <new>
 #include <vector>
 
 using namespace dynamic_look;
@@ -30,11 +31,14 @@ struct FakeSnapshot
 {
     std::vector<Tuple> list;
     std::function<std::shared_ptr<FakeEntry>( const Tuple & )> onBuild;
-    std::vector<Tuple> tuples( void ) const { return list; }
+    std::function<std::vector<Tuple>( const std::function<bool()> & )> onTuples; // empty: list
+    std::vector<Tuple> tuples( const std::function<bool()> &cancelled ) const { return onTuples ? onTuples( cancelled ) : list; }
     std::shared_ptr<FakeEntry> build( const Tuple &t ) const { return onBuild( t ); }
 };
 
 using FakeLooks = LookState<FakeSnapshot, FakeEntry>;
+
+const auto neverCancelled = []() { return false; };
 
 std::shared_ptr<FakeEntry> entryOf( const Tuple &t )
 {
@@ -119,7 +123,7 @@ struct Playback
         {
             ++snapshots;
             auto snapshot = std::make_shared<FakeSnapshot>();
-            snapshot->list = distinctTuples( frames, [this]( int f ) { return quantize( grade( f ) ); } );
+            snapshot->list = distinctTuples( frames, [this]( int f ) { return quantize( grade( f ) ); }, neverCancelled );
             snapshot->onBuild = [this]( const Tuple &t ) { return build( t ); };
             looks.start( id, snapshot, [this]() {
                 if( looks.install( []( FakeEntry &e ) { ++e.prepared; } ) ) publishMs.push_back( now );
@@ -253,7 +257,7 @@ TEST(LookAssistDynamicSet, BuildOrderCoversTheCurveCoarseToFineWithoutDuplicates
 {
     for( const size_t n : { 0, 1, 2, 15, 16, 17, 31, 32, 121, 248, 249, 300, 936 } )
     {
-        const BuildOrder order = buildOrder( n, kMaxSetEntries );
+        const BuildOrder order = buildOrder( exposures( static_cast<int>( n ) ), kMaxSetEntries );
         ASSERT_EQ( std::min( n, kMaxSetEntries ), order.indices.size() );
         std::vector<size_t> sorted = order.indices;
         std::sort( sorted.begin(), sorted.end() );
@@ -277,7 +281,7 @@ TEST(LookAssistDynamicSet, BuildOrderCoversTheCurveCoarseToFineWithoutDuplicates
 TEST(LookAssistDynamicSet, DistinctTuplesKeepTheOrderOfTheCurve)
 {
     const int values[] = { 10, 10, 5, 10, 0, 5 };
-    const std::vector<Tuple> t = distinctTuples( 6, [&values]( int f ) { return Tuple{ values[f], 6000, 0 }; } );
+    const std::vector<Tuple> t = distinctTuples( 6, [&values]( int f ) { return Tuple{ values[f], 6000, 0 }; }, neverCancelled );
     ASSERT_EQ( 3, static_cast<int>( t.size() ) );
     ASSERT_EQ( 10, t[0].exposure );
     ASSERT_EQ( 5, t[1].exposure );
@@ -390,7 +394,7 @@ struct CountedSnapshot
     explicit CountedSnapshot( std::atomic<int> *n ) : self( n ) {}
     Counted self;
     std::function<void()> onBuild;
-    std::vector<Tuple> tuples( void ) const { return exposures( 121 ); }
+    std::vector<Tuple> tuples( const std::function<bool()> & ) const { return exposures( 121 ); }
     std::shared_ptr<Counted> build( const Tuple & ) const
     {
         onBuild();
@@ -470,7 +474,7 @@ TEST(LookAssistDynamicSet, AJobAfterACancelBuildsOnTheSameThread)
         snapshot->onBuild = []() {};
         int posts = 0;
         builder.start( { identityOf( 1, 121 ), std::move( snapshot ), [&]() { if( ++posts == 4 ) complete.set_value(); } } );
-        complete.get_future().wait(); // 16, 32, 64 and 121 builds
+        complete.get_future().wait(); // 16, 44, 84 and 121 builds
         const auto p = builder.take();
         ASSERT_TRUE( p.set != nullptr );
         ASSERT_EQ( 121, static_cast<int>( p.set->items.size() ) );
@@ -509,7 +513,7 @@ TEST(LookAssistDynamicSet, AFailedBuildIsSkippedAndAllFailedPublishesNothingAndS
 
 TEST(LookAssistDynamicSet, AReplacedPublicationKeepsItsEntriesMarkedNew)
 {
-    // The levels of 121 grades are 16, 32, 64 and 121. Bit k of the mask: the GUI thread takes publication k right after its post. Each
+    // 121 grades are published at 16, 44, 84 and 121 builds. Bit k of the mask: the GUI thread takes publication k right after its post. Each
     // entry is prepared exactly once, whatever was replaced untaken.
     for( int mask = 0; mask < 16; ++mask )
     {
@@ -719,4 +723,129 @@ TEST(LookAssistDynamicSet, AMovedGradientMaskOrCameraMatrixMovesTheKey)
     for( int cam = 0; cam < 3; ++cam ) keys.push_back( unhashedInputsKey( false, 0, static_cast<uint8_t>( cam ) ) );
     std::sort( keys.begin(), keys.end() );
     ASSERT_TRUE( std::adjacent_find( keys.begin(), keys.end() ) == keys.end() );
+}
+
+TEST(LookAssistDynamicSet, AJumpingCurveIsServedWithinTheBoundOfItsLevel)
+{
+    // Every publication p is of level 16, 32, 64, 128 or later, so no wanted grade may be further than way / ( level - 1 ) from the
+    // nearest built one. First the two curves with one four-stop spike, whose spike an even spacing by index leaves out for good (249
+    // grades, spike 124) or in the first level (17 grades, spike 8), then random walks with jumps.
+    const auto check = []( const std::vector<Tuple> &grades ) {
+        double way = 0.0;
+        for( size_t i = 1; i < grades.size(); ++i ) way += distanceSteps( grades[i - 1], grades[i] );
+        const double levels[] = { 16.0, 32.0, 64.0, 128.0 };
+        size_t publication = 0;
+        FakeLooks looks( false );
+        auto snapshot = std::make_shared<FakeSnapshot>();
+        snapshot->list = grades;
+        snapshot->onBuild = entryOf;
+        looks.start( identityOf( 1, static_cast<int>( grades.size() ) ), snapshot, [&]() {
+            ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+            const double level = std::min( levels[std::min( publication++, size_t( 3 ) )], static_cast<double>( grades.size() ) );
+            for( const Tuple &wanted : grades )
+            {
+                ASSERT_TRUE( distanceSteps( looks.lookup( wanted ).tuple, wanted ) * ( level - 1.0 ) <= way + 1e-6 );
+            }
+        } );
+        looks.builder.runPending();
+        ASSERT_TRUE( publication > 0 );
+        const size_t limit = std::min( grades.size(), kMaxSetEntries );
+        ASSERT_EQ( limit, looks.set->items.size() );
+        return looks.set;
+    };
+    for( const int n : { 17, 249 } )
+    {
+        const int spike = n / 2;
+        std::vector<Tuple> grades;
+        for( int i = 0; i < n; ++i ) grades.push_back( { i == spike ? 400 : 0, 2000 + 25 * i, 0 } );
+        const auto complete = check( grades );
+        ASSERT_TRUE( serve( complete.get(), Served<FakeEntry>(), grades[spike] ).source == Source::Exact );
+    }
+    uint32_t state = 12345;
+    const auto random = [&state]( int below ) {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<int>( ( state >> 8 ) % static_cast<uint32_t>( below ) );
+    };
+    for( int run = 0; run < 60; ++run )
+    {
+        const int frames = 2 + random( run % 3 ? 900 : 60 );
+        const int jumpy = 2 + random( 60 );
+        std::vector<Tuple> walk;
+        Tuple t;
+        for( int f = 0; f < frames; ++f )
+        {
+            if( random( jumpy ) == 0 ) t = { 5 * ( random( 161 ) - 80 ), 2000 + 25 * random( 321 ), 2 * ( random( 101 ) - 50 ) };
+            else t.exposure = std::max( -400, std::min( 400, t.exposure + 5 * ( random( 3 ) - 1 ) ) );
+            walk.push_back( t );
+        }
+        check( distinctTuples( frames, [&walk]( int f ) { return walk[static_cast<size_t>( f )]; }, neverCancelled ) );
+    }
+}
+
+TEST(LookAssistDynamicSet, ACancelEndsTheWalkOverTheFramesOfALongClip)
+{
+    FakeLooks looks( false );
+    int walked = 0;
+    int builds = 0;
+    auto snapshot = std::make_shared<FakeSnapshot>();
+    snapshot->onTuples = [&]( const std::function<bool()> &cancelled ) {
+        return distinctTuples( 864000, [&]( int frame ) {
+            ++walked;
+            if( frame == 5 ) looks.dropSet();
+            return Tuple{ 5 * ( frame % 100 ), 6000, 0 };
+        }, cancelled );
+    };
+    snapshot->onBuild = [&]( const Tuple &t ) { ++builds; return entryOf( t ); };
+    looks.start( identityOf( 1, 864000 ), snapshot, []() { ASSERT_TRUE( false ); } );
+    looks.builder.runPending();
+    ASSERT_EQ( 6, walked );
+    ASSERT_EQ( 0, builds );
+}
+
+TEST(LookAssistDynamicSet, NoMemoryForAnEntryIsAFailedBuildAndForTheListEndsTheJob)
+{
+    Playback p;
+    p.grade = b2Grade;
+    p.fails = []( const Tuple &t ) { if( t.exposure == 0 ) throw std::bad_alloc(); return false; }; // frame 60
+    p.playPastTheBuilds();
+    ASSERT_EQ( 1, p.snapshots );
+    ASSERT_EQ( 1, static_cast<int>( p.looks.builder.progress().failed ) );
+    ASSERT_EQ( 120, static_cast<int>( p.looks.set->items.size() ) );
+    ASSERT_TRUE( p.looks.lookup( b2Grade( 60 ) ).source == Source::Nearest );
+
+    FakeLooks looks( false );
+    auto snapshot = std::make_shared<FakeSnapshot>();
+    snapshot->onTuples = []( const std::function<bool()> & ) -> std::vector<Tuple> { throw std::bad_alloc(); };
+    snapshot->onBuild = entryOf;
+    looks.start( identityOf( 1, 121 ), snapshot, []() { ASSERT_TRUE( false ); } );
+    looks.builder.runPending();
+    auto next = std::make_shared<FakeSnapshot>();
+    next->list = exposures( 3 );
+    next->onBuild = entryOf;
+    int posts = 0;
+    looks.start( identityOf( 2, 3 ), next, [&]() { ++posts; } );
+    looks.builder.runPending();
+    looks.builder.cancelAndWaitIdle();
+    ASSERT_EQ( 1, posts );
+}
+
+TEST(LookAssistDynamicSet, TheFiguresOfAPublicationAreThereWhenItIs)
+{
+    // A Stop may read the figures right after the GUI thread took a publication, before the worker goes on.
+    FakeLooks looks( false );
+    auto snapshot = std::make_shared<FakeSnapshot>();
+    snapshot->list = exposures( 121 );
+    snapshot->onBuild = []( const Tuple &t ) { return t.exposure == 0 ? nullptr : entryOf( t ); };
+    int posts = 0;
+    looks.start( identityOf( 1, 121 ), snapshot, [&]() {
+        ++posts;
+        ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+        const auto figures = looks.builder.progress();
+        ASSERT_EQ( looks.set->tupleTotal, figures.tuples );
+        ASSERT_EQ( looks.set->built, figures.built );
+        ASSERT_EQ( looks.set->failed, figures.failed );
+        ASSERT_NEAR( looks.set->workerMs, figures.workerMs, 0.0 );
+    } );
+    looks.builder.runPending();
+    ASSERT_EQ( 4, posts );
 }

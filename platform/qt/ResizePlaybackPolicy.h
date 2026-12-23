@@ -40,6 +40,13 @@ inline bool suppressDuplicatePlaybackDraw( bool frameChanged, int position, int 
     return frameChanged && position == lastDrawnPosition && !redrawAfterResize;
 }
 
+// Such a one-frame Play draws no frame by itself, so it would keep a coarse or base Look Assist grade after the exact one was built.
+// A set of grades that arrives then takes the same single draw. A longer range needs none: its next frame looks its grade up.
+inline bool redrawForNewGrades( bool playChecked, int cutIn, int cutOut )
+{
+    return playChecked && cutIn >= cutOut;
+}
+
 inline const char *actionName( Action a )
 {
     switch( a )

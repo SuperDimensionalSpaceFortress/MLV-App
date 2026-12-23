@@ -26528,6 +26528,8 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         apply( wanted, dynamicOverrideCacheEntry( wanted, false ) );
         return ov;
     }
+    // No curve is active any more (switched off, reset): its set stops building and goes.
+    if( m_dynamicLook.hasJob ) dropDynamicLooks();
 
     // LOOK-ASSIST-DYNAMIC-1 (r8/r9): preserve absolute per-frame BaselineExposure &
     // AsShotNeutral on reopened Dynamic CinemaDNG sequences across GPU and CPU preview.
@@ -26656,11 +26658,11 @@ MainWindow::DynamicLookSnapshot::~DynamicLookSnapshot()
     if( proc ) processingFreeClone( proc );
 }
 
-std::vector<dynamic_look::Tuple> MainWindow::DynamicLookSnapshot::tuples( void ) const
+std::vector<dynamic_look::Tuple> MainWindow::DynamicLookSnapshot::tuples( const std::function<bool()> &cancelled ) const
 {
     return dynamic_look::distinctTuples( totalFrames, [this]( int frame ) {
         return dynamic_look::quantize( dynamicLookGradeAt( curve, frame ) );
-    } );
+    }, cancelled );
 }
 
 // Worker thread: the build of dynamicOverrideCacheEntry, from the snapshot instead of the live processing object.
@@ -26716,7 +26718,8 @@ void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )
 }
 
 // GUI thread, one queued call per publication. The builder hands out nothing of a job that was cancelled or replaced, and every
-// lookup checks the set against the current settings and curve before it serves it. No redraw: a paused frame is already exact.
+// lookup checks the set against the current settings and curve before it serves it. No redraw: a paused frame is already exact, and
+// Play draws its next frame anyway, unless it holds one frame.
 void MainWindow::installDynamicLookSet( void )
 {
     if( !m_pProcessingObject ) return;
@@ -26725,7 +26728,13 @@ void MainWindow::installDynamicLookSet( void )
         entry.processingClone->highest_green_diso = m_pProcessingObject->highest_green_diso;
         entry.processingClone->highest_green_gradient_diso = m_pProcessingObject->highest_green_gradient_diso;
     } );
-    if( installed ) trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
+    if( !installed ) return;
+    trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
+    if( resize_playback_policy::redrawForNewGrades( ui->actionPlay->isChecked(), ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value() ) )
+    {
+        m_playbackRedrawAfterResize = true;
+        m_frameChanged = true;
+    }
 }
 
 size_t MainWindow::dynamicLookPausedCapacity( void ) const

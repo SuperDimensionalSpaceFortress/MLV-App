@@ -2298,7 +2298,7 @@ private:
         DynamicLookSnapshot( const DynamicLookSnapshot & ) = delete;
         DynamicLookSnapshot &operator=( const DynamicLookSnapshot & ) = delete;
         ~DynamicLookSnapshot(); // frees proc
-        std::vector<dynamic_look::Tuple> tuples( void ) const;
+        std::vector<dynamic_look::Tuple> tuples( const std::function<bool()> &cancelled ) const;
         std::shared_ptr<DynamicLookEntry> build( const dynamic_look::Tuple &grade ) const;
     };
     struct DynamicLookPausedEntry

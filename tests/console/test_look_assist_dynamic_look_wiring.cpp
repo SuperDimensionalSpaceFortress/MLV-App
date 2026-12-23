@@ -155,8 +155,8 @@ bool playingPathReturnsBeforeABuild(const QString & lookup)
         "return m_dynamicLook\\.lookup\\( wanted \\);\\s*\\}"));
     const QRegularExpressionMatch m = playing.match(lookup);
     if (!m.hasMatch()) return false;
-    const int clone = lookup.indexOf(QStringLiteral("processingCloneForRenderOverride("));
-    const int build = lookup.indexOf(QStringLiteral("gpuPreviewProcessingBuildConfig("));
+    const int clone = lookup.indexOf(QStringLiteral("processingCloneForRenderOverride")); // the bare name: a call may be spaced
+    const int build = lookup.indexOf(QStringLiteral("gpuPreviewProcessingBuildConfig"));
     return clone > m.capturedEnd() && build > m.capturedEnd();
 }
 
@@ -164,8 +164,8 @@ bool playingPathReturnsBeforeABuild(const QString & lookup)
 bool onlyResolves(const QString & resolve)
 {
     if (resolve.isEmpty() || !resolve.contains(QStringLiteral("entry.processingClone == look.processingClone"))) return false;
-    for (const char * call : {"processingCloneForRenderOverride(", "gpuPreviewProcessingBuildConfig(", "startDynamicLookSet(",
-                              "dynamicOverrideCacheEntry(", "m_dynamicLook.start(", "m_dynamicLook.lookup("}) {
+    for (const char * call : {"processingCloneForRenderOverride", "gpuPreviewProcessingBuildConfig", "startDynamicLookSet",
+                              "dynamicOverrideCacheEntry", "m_dynamicLook.start", "m_dynamicLook.lookup"}) {
         if (resolve.contains(QLatin1String(call))) return false;
     }
     return true;
@@ -358,8 +358,8 @@ TEST(LookAssistDynamicSetWiring, APlayingCurveLookupReturnsBeforeAnyBuild)
 TEST(LookAssistDynamicSetWiring, TheSetStartsFromAPlayingLookupAndAPausedLandingOnly)
 {
     const QString source = mainWindowCode();
-    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("startDynamicLookSet(")))); // the definition and two calls
-    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLook.start("))));
+    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("startDynamicLookSet")))); // the definition and two calls
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLook.start"))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "if\\( landedCurve\\.isDynamic\\(\\) && m_pProcessingObject && !ui->actionPlay->isChecked\\(\\)\\s*"
         "&& gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\)\\.enabled \\)\\s*\\{[^{}]*startDynamicLookSet\\( identity \\);"))));
@@ -386,6 +386,8 @@ TEST(LookAssistDynamicSetWiring, TheConfigOfARequestIsOnlyResolvedNeverBuilt)
         QStringLiteral("dynamicOverrideCacheEntry( look.served, false ); if( entry )"))));
     ASSERT_FALSE(onlyResolves(QString(resolve).replace(QStringLiteral("if( entry )"),
         QStringLiteral("startDynamicLookSet( dynamicLookIdentity() ); if( entry )"))));
+    ASSERT_FALSE(onlyResolves(QString(resolve).replace(QStringLiteral("if( entry )"),
+        QStringLiteral("gpuPreviewProcessingBuildConfig (m_pProcessingObject, reason); if( entry )"))));
     // Both requests, the frame itself and its look-ahead, ask with the override their one lookup returned.
     ASSERT_TRUE(source.contains(QStringLiteral("gpuPreviewProcessingConfigForDynamicOverride( dynamicLookOverride, &dynReason );")));
     ASSERT_TRUE(source.contains(QStringLiteral("gpuPreviewProcessingConfigForDynamicOverride( lookaheadDynamic, nullptr );")));
@@ -467,4 +469,45 @@ TEST(LookAssistDynamicSetWiring, NothingOfThePerGradePrewarmIsLeft)
             ASSERT_FALSE(text.contains(QLatin1String(word)));
         }
     }
+}
+
+TEST(LookAssistDynamicSetWiring, ACurveThatEndedTakesItsSetWithItAtTheNextDraw)
+{
+    // The Dynamic switch, the Look Assist switch and every reset clear the curve; the next draw asks for its look here.
+    const QString frame = functionCode(mainWindowCode(), QStringLiteral("MainWindow::dynamicLookOverrideForFrame( int frameIndex )"));
+    static const QRegularExpression ended(QStringLiteral(
+        "apply\\( wanted, dynamicOverrideCacheEntry\\( wanted, false \\) \\);\\s*return ov;\\s*\\}\\s*"
+        "if\\( m_dynamicLook\\.hasJob \\) dropDynamicLooks\\(\\);"));
+    ASSERT_TRUE(ended.match(frame).hasMatch());
+}
+
+TEST(LookAssistDynamicSetWiring, AnInstallDrawsAFrameThatPlayHolds)
+{
+    // When it applies and what it does to the tick: test_resize_playback_policy.cpp.
+    const QString install = functionCode(mainWindowCode(), QStringLiteral("void MainWindow::installDynamicLookSet( void )"));
+    static const QRegularExpression held(QStringLiteral(
+        "if\\( !installed \\) return;[^{}]*"
+        "if\\( resize_playback_policy::redrawForNewGrades\\( ui->actionPlay->isChecked\\(\\), ui->spinBoxCutIn->value\\(\\), "
+        "ui->spinBoxCutOut->value\\(\\) \\) \\)\\s*"
+        "\\{\\s*m_playbackRedrawAfterResize = true;\\s*m_frameChanged = true;\\s*\\}"));
+    ASSERT_TRUE(held.match(install).hasMatch());
+}
+
+TEST(LookAssistDynamicSetWiring, AFrameServedNoCloneRendersThroughTheLiveObjectNotTheCinemaDngGrade)
+{
+    // video_mlv.c adds a CinemaDNG frame's own exposure and white balance only while no override is set, so a frame the curve grades
+    // must always set one, on both processed paths.
+    const QString render = readSource(QStringLiteral("platform/qt/RenderFrameThread.cpp"), true);
+    static const QRegularExpression guard(QStringLiteral(
+        "const ScopedThreadProcessingOverride dynamicOverrideGuard\\(\\s*"
+        "dynamicLookProcessing\\( m_activeRenderRequest\\.dynamicLookOverride, m_pMlvObject \\) \\);"));
+    ASSERT_EQ(2, static_cast<int>(render.count(guard)));
+    ASSERT_EQ(2, static_cast<int>(render.count(QStringLiteral("dynamicOverrideGuard"))));
+    const QString choose = functionCode(render, QStringLiteral("processingObject_t *dynamicLookProcessing("));
+    ASSERT_TRUE(choose.contains(QRegularExpression(QStringLiteral(
+        "if\\( !look\\.active \\) return nullptr;\\s*if\\( look\\.processingClone \\) return look\\.processingClone\\.get\\(\\);\\s*"
+        "return clip \\? clip->processing : nullptr;"))));
+    const QString mlv = readSource(QStringLiteral("src/mlv/video_mlv.c"), true);
+    ASSERT_TRUE(functionCode(mlv, QStringLiteral("mlv_create_dng_frame_processing_override(const mlvObject_t * video,"))
+        .contains(QStringLiteral("!isDngFolderLoaded(video) || g_mlv_thread_processing_override ||")));
 }
