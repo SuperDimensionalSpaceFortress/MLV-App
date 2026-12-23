@@ -471,6 +471,8 @@ private:
                         ReceiptApplier::asShotWhiteBalanceControls(mlv, &asShotTemp, &asShotTint);
                     lookassist::lookAssistSetAsShotWhiteBalance(&stats, hasAsShot, asShotTemp, asShotTint);
 
+                    const ReceiptApplier::RecoveryMeterExr meterExr(
+                        proc, ReceiptApplier::manualDaytime(mlv, stats), result.gradedReceipt.exrMode());
                     const int colorDs = lookassist::lookAssistIsFlatFloorRawThumbnail(stats)
                         ? qMax(3, analysisDs / 3)
                         : analysisDs;

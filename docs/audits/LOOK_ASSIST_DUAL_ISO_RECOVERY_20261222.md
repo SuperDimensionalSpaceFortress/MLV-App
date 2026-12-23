@@ -672,3 +672,21 @@ accounted for 10,218 tests in 934 classes.
 A separate pre-existing resume limitation remains. A DNG with readable
 level tags and a truncated payload can pass the existing level check.
 The grade record proves settings and cannot establish payload integrity.
+
+### Protect the existing profile renders during recovery metering
+
+The earlier shared receipt setup applied EXR too broadly. On the Windows
+product fixtures this changed output hashes even when the slider values
+were identical. Classic and the window-lit fixture reproduced on the
+prior revision. EXR now follows the receipt only for the manual-lens
+recovery measurement. The temporary setting is restored on scope exit.
+The final grader still uses the receipt, and ordinary receipt setup
+keeps the caller's setting.
+
+Eleven targeted pipeline tests passed with the original references,
+including Classic, Cinematic, Film, daylight balance, window-lit output,
+aperture bounds, logging invariance and serial RGB16 byte identity.
+The console regression covers both checkbox states, ordinary receipt
+application, candidate selection and restoration. The console suite
+passed 404 cases. The Python suite passed 252 and both platform
+partitions accounted for 10,218 tests across 934 classes.

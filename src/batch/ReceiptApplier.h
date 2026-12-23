@@ -31,6 +31,25 @@ public:
     static QString rawFingerprint(mlvObject_t *clip);
     static bool floorRecoveryBlocked(ReceiptSettings &grade);
     static void applyReceiptExrMode(bool checked, processingObject_t *processing);
+
+    // Preliminary measurements for manual-lens floor recovery use the
+    // receipt's EXR mode. Ordinary receipt application and unrelated looks
+    // retain their original pipeline state, including on failed probes.
+    class RecoveryMeterExr
+    {
+    public:
+        RecoveryMeterExr( processingObject_t *p, bool candidate, bool checked )
+            : stage( candidate ? p : nullptr ), previous( stage ? stage->exr_mode : 0 )
+        {
+            if( stage ) applyReceiptExrMode( checked, stage );
+        }
+        ~RecoveryMeterExr() { if( stage ) stage->exr_mode = previous; }
+        RecoveryMeterExr( const RecoveryMeterExr & ) = delete;
+        RecoveryMeterExr &operator=( const RecoveryMeterExr & ) = delete;
+    private:
+        processingObject_t *stage;
+        int previous;
+    };
     static QString lookAssistMetadataDigest(const mlvObject_t *clip);
     static QString lookAssistVideoIndexDigest(const frame_index_t *index, size_t count);
     static QString frameDigest(const uint16_t *rgb, size_t samples);

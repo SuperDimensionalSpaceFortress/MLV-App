@@ -475,6 +475,11 @@ TEST(LookAssistScene, RecoveryInstallsExportExrMode)
 {
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     const auto renderer = readRepoFile( QStringLiteral("src/batch/ReceiptGradeApplier.cpp") );
+    const auto thumbnail = readRepoFile( QStringLiteral("platform/qt/SessionThumbnailLookAssistWorker.h") );
+    const int mode = applier.indexOf( QStringLiteral("meterExr( processingObject, manualDaytime( mlvObject, stats ), receipt->exrMode() )") );
+    ASSERT_TRUE( mode > 0 && mode < applier.indexOf( QStringLiteral("processedThumbnailAtExposure( mlvObject, frameIndex, colorDownscaleFactor"), mode ) );
+    const int preview = thumbnail.indexOf( QStringLiteral("proc, ReceiptApplier::manualDaytime(mlv, stats), result.gradedReceipt.exrMode()") );
+    ASSERT_TRUE( preview > 0 && preview < thumbnail.indexOf( QStringLiteral("const int colorDs ="), preview ) );
     ASSERT_TRUE( applier.contains( QStringLiteral("applyReceiptExrMode( candidate.exrMode(), clone.get() )") ) );
     ASSERT_TRUE( renderer.contains( QStringLiteral("applyReceiptExrMode( receipt->exrMode(), processing )") ) );
     std::unique_ptr<processingObject_t> stage( new processingObject_t{} );

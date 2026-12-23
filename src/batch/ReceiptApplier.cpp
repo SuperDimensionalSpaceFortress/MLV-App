@@ -610,11 +610,6 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
     clampToGuiRanges( receipt );
 
-    // Private GUI, thumbnail and batch meters run before the final grade.
-    // Start them in the same gamut mode as the live receipt.
-    if( receipt->lookAssistEnabled() && processingObject )
-        applyReceiptExrMode( receipt->exrMode(), processingObject );
-
     /* ---- Raw fixes enable/disable ---- */
     llrpSetFixRawMode( mlvObject, (int)receipt->rawFixesEnabled() );
 
@@ -1606,6 +1601,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         const bool hasAsShot = asShotWhiteBalanceControls( mlvObject, &asShotTemperature, &asShotTint );
         lookAssistSetAsShotWhiteBalance( &stats, hasAsShot, asShotTemperature, asShotTint );
     }
+    const RecoveryMeterExr meterExr( processingObject, manualDaytime( mlvObject, stats ), receipt->exrMode() );
     // Colour comes from the rendered picture whenever the RAW thumbnail is a flat floor. The same
     // rendered picture also decides whether the recorded exposure may call the scene daylight.
     const int colorDownscaleFactor = lookAssistIsFlatFloorRawThumbnail( stats )

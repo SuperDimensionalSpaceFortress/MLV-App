@@ -89,12 +89,23 @@ TEST(ReceiptApplier, PrivateAnalysisStartsWithTheReceiptExrMode)
     receipt.setLookAssistEnabled(true);
     receipt.setExrMode(false);
     ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
-    const int unchecked = processing->exr_mode;
-    receipt.setExrMode(true);
-    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
     destroy_runtime_objects(video.get());
-    ASSERT_EQ(1, unchecked);
     ASSERT_EQ(0, processing->exr_mode);
+    for (bool checked : {false, true})
+    {
+        receipt.setExrMode(checked);
+        processing->exr_mode = checked ? 1 : 0;
+        const int initial = processing->exr_mode;
+        {
+            const ReceiptApplier::RecoveryMeterExr ordinary(processing.get(), false, receipt.exrMode());
+            ASSERT_EQ(initial, processing->exr_mode);
+        }
+        {
+            const ReceiptApplier::RecoveryMeterExr recovery(processing.get(), true, receipt.exrMode());
+            ASSERT_EQ(1 - initial, processing->exr_mode);
+        }
+        ASSERT_EQ(initial, processing->exr_mode);
+    }
 }
 
 TEST(ReceiptApplier, FastProxyReceiptMapsToRuntimeState)
