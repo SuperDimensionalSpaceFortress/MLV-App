@@ -26769,7 +26769,7 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
 
 // While the worker is away the user can edit the live controls without
 // saving. Only exposure, temperature and tint have a defined curve offset.
-QByteArray MainWindow::dynamicSamplingGrade()
+QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )
 {
     if( m_slidersDetachedFromReceipt || !ACTIVE_RECEIPT ) return {};
     ReceiptSettings live = *ACTIVE_RECEIPT;
@@ -26781,6 +26781,11 @@ QByteArray MainWindow::dynamicSamplingGrade()
     QByteArray bytes;
     QXmlStreamWriter writer( &bytes );
     writer.writeStartElement( QStringLiteral("controls") );
+    llrawproc_runtime_state_t calibration{};
+    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) ) return {};
+    if( snapshot ) *snapshot = calibration;
+    writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
+        DynamicLookAssistSampler::calibrationId( calibration ) ) );
     writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1(
         DynamicLookAssistSampler::linearisationId( m_pMlvObject ) ) );
     writer.writeAttribute( QStringLiteral("generation"), QString::number( m_clipOpenGeneration ) );
@@ -26814,6 +26819,11 @@ QString MainWindow::dynamicReplayBinding()
     // Capture unsaved controls without saving them or reading mutable render levels.
     ReceiptSettings live = *ACTIVE_RECEIPT;
     captureReceiptControls( &live );
+    llrawproc_runtime_state_t calibration{};
+    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) )
+        return QStringLiteral("invalid");
+    writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
+        DynamicLookAssistSampler::calibrationId( calibration ) ) );
     writer.writeStartElement( QStringLiteral("controls") );
     writeXmlElementsToFile( &writer, &live );
     writer.writeEndElement();
@@ -26872,7 +26882,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     // Unsaved RAW edits must reach every private decoder, including parallel workers.
     captureReceiptControls( &job.receipt );
     job.receiptIdentity = receipt;
-    const QByteArray launchGrade = dynamicSamplingGrade();
+    const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
+    if( launchGrade.isEmpty() ) return;
     const bool rawMatches = job.receipt.rawFixesEnabled() == ui->checkBoxRawFixEnable->isChecked()
         && ( !job.receipt.rawFixesEnabled()
              || ( job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()
@@ -26900,6 +26911,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     QByteArray samplingInputs;
     QXmlStreamWriter writer( &samplingInputs );
     writer.writeStartElement( QStringLiteral("sampling") );
+    writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
+        DynamicLookAssistSampler::calibrationId( job.calibration ) ) );
     writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1( job.liveLinearisation ) );
     writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
     writer.writeAttribute( QStringLiteral("frames"), QString::number( totalFrames ) );

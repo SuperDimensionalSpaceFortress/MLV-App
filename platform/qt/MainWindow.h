@@ -2613,7 +2613,7 @@ private:
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
     void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
     QString dynamicReplayBinding();
-    QByteArray dynamicSamplingGrade();
+    QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr );
     void deleteSession( void );
     bool isFileInSession( QString fileName );
     void pasteReceiptFromClipboardTo( int row );

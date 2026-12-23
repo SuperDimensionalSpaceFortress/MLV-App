@@ -54,6 +54,7 @@ public:
         uint64_t generation = 0;
         QString clipPath;
         QByteArray liveLinearisation;
+        llrawproc_runtime_state_t calibration{};
         ReceiptSettings receipt;
         const void *receiptIdentity = nullptr;
         int cutIn0 = 0;
@@ -64,6 +65,46 @@ public:
         int downscaleFactor = 8;
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
+
+    // Snapshot the decoder under its own lock. The display can still show the
+    // previous frame's sliders after a reset or a Fast-to-HQ transition.
+    static bool captureCalibration( mlvObject_t *clip, ReceiptSettings &receipt,
+                                    llrawproc_runtime_state_t &out )
+    {
+        out = {};
+        if( !receipt.rawFixesEnabled() || receipt.dualIso() != 1 ) return true;
+        llrawproc_runtime_state_t live{};
+        if( !llrpGetSharedRuntimeState( clip, &live ) || !llrpHQDualIso( clip ) ) return false;
+        // Keep the signed pattern (auto-detected vs fixed), matching method,
+        // and unrounded manual values. Mutable per-frame DNG levels are unrelated.
+        const int method = live.diso_auto_correction;
+        if( method != -1 && method != -2 && method != 1 && method != 2 ) return false;
+        if( live.diso_ev_correction != 1.0
+            && !( live.diso_ev_correction <= -0.5 && live.diso_ev_correction >= -6.0 ) ) return false;
+        out = { live.diso_pattern, method > 0 ? -method : method,
+                live.diso_ev_correction, live.diso_black_delta, 0, 0, 0 };
+        return true;
+    }
+
+    static QByteArray calibrationId( const llrawproc_runtime_state_t &state )
+    {
+        return QByteArray::number( state.diso_pattern ) + '/' + QByteArray::number( state.diso_auto_correction )
+            + '/' + QByteArray::number( state.diso_ev_correction, 'g', 17 )
+            + '/' + QByteArray::number( state.diso_black_delta );
+    }
+
+    static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )
+    {
+        if( !clip || !clip->llrawproc || !llrpHQDualIso( clip ) || !llrpGetFixRawMode( clip ) ) return false;
+        auto *raw = clip->llrawproc;
+        raw->diso_pattern = state.diso_pattern;
+        raw->diso_auto_correction = state.diso_auto_correction;
+        raw->diso_ev_correction = state.diso_ev_correction;
+        raw->diso_black_delta = state.diso_black_delta;
+        raw->analysis_calibration = state;
+        const auto seed = llrawproc_analysis_seed( raw );
+        return llrpSharedRuntimeStateEqual( &seed, &state );
+    }
 
     struct Result
     {
@@ -297,7 +338,15 @@ private:
         const int requestedBlackDelta = receipt.dualIsoBlackDelta();
         const int requestedDark = receipt.darkFrameEnabled();
         ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls );
-        if( checkCalibration )
+        if( job.calibration.diso_auto_correction )
+        {
+            if( !installCalibration( clip, job.calibration ) )
+            {
+                closeConfiguredClip( clip );
+                return nullptr;
+            }
+        }
+        else if( checkCalibration )
         {
             const auto &seed = clip->llrawproc->analysis_calibration;
             if( !seed.diso_auto_correction || seed.diso_pattern != requestedPattern

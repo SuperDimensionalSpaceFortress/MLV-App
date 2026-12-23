@@ -120,9 +120,9 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString src = QString::fromUtf8(file.readAll());
-    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade()"));
+    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )"));
     const int replay = src.indexOf(QStringLiteral("QString MainWindow::dynamicReplayBinding()"), snapshot);
-    const int start = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade();"), replay);
+    const int start = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), replay);
     const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), start);
     const int check = src.indexOf(QStringLiteral("launchGrade != dynamicSamplingGrade()"), worker);
     const int install = src.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes("), worker);
@@ -138,6 +138,11 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     const int copy = src.indexOf(QStringLiteral("job.receipt = *receipt;"), replay);
     ASSERT_TRUE(copy > replay && copy < start);
     ASSERT_TRUE(src.mid(copy, start - copy).contains(QStringLiteral("captureReceiptControls( &job.receipt );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("captureCalibration( m_pMlvObject, live, calibration )")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("if( snapshot ) *snapshot = calibration;")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("calibrationId( calibration )")));
+    ASSERT_TRUE(src.mid(replay, copy - replay).contains(QStringLiteral("calibrationId( calibration )")));
+    ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("calibrationId( job.calibration )")));
     for (const auto &input : {"chromaSmooth", "dualIso", "dualIsoInterpolation", "dualIsoAliasMap", "dualIsoFrBlending"})
         ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("job.receipt.%1() ==").arg(input)));
     for (const auto &input : {"effectivePlaybackScaleFactorForRequest()", "m_playbackQualityMode"})

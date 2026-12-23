@@ -100,8 +100,13 @@ TEST(LookAssistDynamicPipeline, LiveDualIsoCalibrationSurvivesIsolatedWorkerRese
     live.setDualIsoAutoCorrected(1);
     ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
     live.setDualIsoForced(DISO_VALID);
-    ASSERT_TRUE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
     live.setDualIsoPattern(4);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoEvCorrection(-99);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoEvCorrection(-100);
+    ASSERT_TRUE(ReceiptApplier::hasLiveDualIsoCalibration(live));
     live.setDualIsoEvCorrection(-400);
     live.setDualIsoBlackDelta(64);
     live.setDarkFrameEnabled(0);
@@ -147,6 +152,100 @@ TEST(LookAssistDynamicPipeline, LiveDualIsoCalibrationSurvivesIsolatedWorkerRese
     ASSERT_EQ(0, reset.diso_pattern);
     ASSERT_EQ(1.0, reset.diso_ev_correction);
     ASSERT_EQ(-1, reset.diso_black_delta);
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+}
+
+TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStaleSliders)
+{
+    using Sampler = DynamicLookAssistSampler;
+    const auto path = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    auto *clip = Sampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    raw->diso1 = 100;
+    raw->diso2 = 800;
+    ReceiptSettings sliders;
+    sliders.setRawFixesEnabled(true);
+    sliders.setDualIsoForced(DISO_VALID);
+    sliders.setDualIso(1);
+    sliders.setDualIsoAutoCorrected(1);
+    sliders.setDualIsoPattern(1);
+    sliders.setDualIsoEvCorrection(0);
+    sliders.setDualIsoBlackDelta(0);
+    sliders.setDarkFrameEnabled(0);
+    sliders.setFocusPixels(0);
+    sliders.setBadPixels(0);
+    sliders.setVerticalStripes(0);
+    sliders.setPatternNoise(0);
+    sliders.setDualIsoInterpolation(1);
+    auto controls = sliders;
+    ReceiptApplier::applyToMlv(&controls, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    raw->diso_pattern = 1;
+    raw->diso_auto_correction = -1;
+    raw->diso_ev_correction = 1.0;
+    raw->diso_black_delta = -1;
+    llrpSetDualIsoMode(clip, 2);
+    llrpSetDualIsoMode(clip, 1);
+    llrawproc_runtime_state_t automatic{};
+    ASSERT_TRUE(Sampler::captureCalibration(clip, sliders, automatic));
+    ASSERT_EQ(1, automatic.diso_pattern);
+    ASSERT_EQ(-1, automatic.diso_auto_correction);
+    ASSERT_EQ(1.0, automatic.diso_ev_correction);
+    ASSERT_EQ(-1, automatic.diso_black_delta);
+    std::vector<uint16_t> original(size_t(getMlvWidth(clip)) * getMlvHeight(clip));
+    ASSERT_EQ(0, getMlvRawFrameUint16(clip, 0, original.data()));
+    auto decoded = original;
+    auto reconstruct = [&] {
+        llrpResetLastRunTimingForCurrentThread();
+        ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(clip, 0, decoded.data(), nullptr));
+        return llrpGetLastDualIsoOutcome();
+    };
+    // Reproduce the old false positive. Direct reading succeeds even with no reconstruction.
+    raw->analysis_calibration = {1, -1, 0.0, 0, 0, 0, 0};
+    ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), reconstruct());
+    LookAssistDynamicConfig cfg;
+    cfg.sampleIntervalSeconds = 0.01;
+    LookAssistKeyframeCurve curve;
+    bool measured = true;
+    auto sample = [&] {
+        return ReceiptApplier::sampleDynamicLookAssistCurve(
+            clip, proc, 0, 1, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+            4, 1, cfg, &curve, nullptr, nullptr, {}, nullptr, nullptr, &measured);
+    };
+    ASSERT_FALSE(sample());
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+    ASSERT_TRUE(Sampler::installCalibration(clip, automatic));
+    ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+    ASSERT_FALSE(decoded == original);
+    ASSERT_TRUE(sample());
+    ASSERT_FALSE(curve.isEmpty());
+    sliders.setDualIsoEvCorrection(-400);
+    sliders.setDualIsoBlackDelta(64);
+    for (const auto &expected : std::vector<llrawproc_runtime_state_t>{
+             {1,-1,1.0,-1,0,0,0}, {1,-2,1.0,-1,0,0,0}, {-2,-1,1.0,64,0,0,0},
+             {1,-1,-2.0,-1,0,0,0}, {1,-2,-2.013,64,0,0,0}})
+    {
+        raw->diso_pattern = expected.diso_pattern;
+        raw->diso_auto_correction = expected.diso_auto_correction;
+        raw->diso_ev_correction = expected.diso_ev_correction;
+        raw->diso_black_delta = expected.diso_black_delta;
+        llrawproc_runtime_state_t snapshot{};
+        ASSERT_TRUE(Sampler::captureCalibration(clip, sliders, snapshot));
+        ASSERT_TRUE(llrpSharedRuntimeStateEqual(&expected, &snapshot));
+        ASSERT_TRUE(Sampler::installCalibration(clip, snapshot));
+        const auto seed = llrawproc_analysis_seed(raw);
+        ASSERT_TRUE(llrpSharedRuntimeStateEqual(&expected, &seed));
+        ASSERT_EQ(bool(llrpSharedRuntimeStateEqual(&automatic, &expected)),
+                  Sampler::calibrationId(automatic) == Sampler::calibrationId(snapshot));
+    }
+    raw->diso_ev_correction = 0.0;
+    ASSERT_FALSE(Sampler::captureCalibration(clip, sliders, automatic));
     freeMlvObject(clip);
     processingFreeClone(proc);
 }
