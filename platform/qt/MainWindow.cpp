@@ -26779,6 +26779,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         this,
         [this, launchExp, launchTemp, launchTint]( const DynamicLookAssistSampler::Result &result )
         {
+            const DynamicLookAssistSampler::Result resultCopy = result;
+            m_lookAssistPump.runOrHold( [this, launchExp, launchTemp, launchTint, resultCopy]()
+            {
+            const auto &result = resultCopy;
             const auto resumeIfWaiting = [this]( const void *identity )
             {
                 clearLookAssistProgress();
@@ -26842,6 +26846,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
+            } );
         },
         [this]( int completed, int total )
         {
