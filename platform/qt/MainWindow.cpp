@@ -26692,13 +26692,13 @@ dynamic_look::Identity MainWindow::dynamicLookIdentity( void )
     return identity;
 }
 
-// GUI thread: one snapshot, then the worker. A failed snapshot records no job, so the next playing lookup tries again.
+// GUI thread: one snapshot, then the worker. A failed snapshot or thread leaves no job, so the next playing lookup tries again.
 void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )
 {
     if( identity.totalFrames <= 0 ) return;
+    auto snapshot = std::make_shared<DynamicLookSnapshot>();
     processingObject_t *clone = processingCloneForRenderOverride( m_pProcessingObject );
     if( !clone ) return;
-    auto snapshot = std::make_shared<DynamicLookSnapshot>();
     snapshot->proc = clone;
     snapshot->liveDualIso = clone->dual_iso;
     if( clone->dual_iso )
@@ -26715,11 +26715,12 @@ void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )
                                    Qt::QueuedConnection );
     };
     m_dynamicLook.start( identity, std::move( snapshot ), post );
+    trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
 }
 
 // GUI thread, one queued call per publication. The builder hands out nothing of a job that was cancelled or replaced, and every
-// lookup checks the set against the current settings and curve before it serves it. No redraw: a paused frame is already exact, and
-// Play draws its next frame anyway, unless it holds one frame.
+// lookup checks the set against the current settings and curve before it serves it. A paused frame is already exact. Play draws its next
+// frame anyway, but a loop that holds one frame has none, so the next tick may draw the same position once more.
 void MainWindow::installDynamicLookSet( void )
 {
     if( !m_pProcessingObject ) return;
@@ -26730,17 +26731,15 @@ void MainWindow::installDynamicLookSet( void )
     } );
     if( !installed ) return;
     trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
-    if( resize_playback_policy::redrawForNewGrades( ui->actionPlay->isChecked(), ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value() ) )
-    {
-        m_playbackRedrawAfterResize = true;
-        m_frameChanged = true;
-    }
+    // Not m_frameChanged: set before a tick it also drops the base config, which re-keys a disabled one and would restart the set.
+    if( ui->actionPlay->isChecked() ) m_playbackRedrawAfterResize = true;
 }
 
 size_t MainWindow::dynamicLookPausedCapacity( void ) const
 {
-    const size_t inSet = m_dynamicLook.set ? m_dynamicLook.set->items.size() : 0;
-    return 256 - std::min( inSet, dynamic_look::kMaxSetEntries );
+    // Until the first publication says how many grades the curve has, the job may build up to the cap.
+    if( !m_dynamicLook.hasJob ) return 256;
+    return 256 - ( m_dynamicLook.set ? std::min( m_dynamicLook.set->tupleTotal, dynamic_look::kMaxSetEntries ) : dynamic_look::kMaxSetEntries );
 }
 
 void MainWindow::trimDynamicLookPausedCache( size_t keep )

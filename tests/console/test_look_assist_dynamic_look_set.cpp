@@ -4,6 +4,7 @@
 #include "../common/minitest.h"
 
 #include "../../platform/qt/DynamicLookSet.h"
+#include "../../platform/qt/ResizePlaybackPolicy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -394,7 +395,12 @@ struct CountedSnapshot
     explicit CountedSnapshot( std::atomic<int> *n ) : self( n ) {}
     Counted self;
     std::function<void()> onBuild;
-    std::vector<Tuple> tuples( const std::function<bool()> & ) const { return exposures( 121 ); }
+    mutable std::function<bool()> cancelled; // worker thread only
+    std::vector<Tuple> tuples( const std::function<bool()> &c ) const
+    {
+        cancelled = c;
+        return exposures( 121 );
+    }
     std::shared_ptr<Counted> build( const Tuple & ) const
     {
         onBuild();
@@ -403,8 +409,8 @@ struct CountedSnapshot
 };
 
 // Runs a job on the builder's own thread up to its 17th build, with the first level published and not taken, ends it with `end`
-// while that build is in flight, and checks that nothing runs or lives on return. The build ends only once it sees the cancel (the
-// builder's figures go back to 0), so it is in flight when `end` is called, whatever the scheduling.
+// while that build is in flight, and checks that nothing runs or lives on return. The build ends only once it sees the cancel, so it
+// is in flight when `end` is called, whatever the scheduling.
 void endsWithNothingAlive( const std::function<void( SetBuilder<CountedSnapshot, Counted> & )> &end )
 {
     std::atomic<int> alive{ 0 };
@@ -414,12 +420,12 @@ void endsWithNothingAlive( const std::function<void( SetBuilder<CountedSnapshot,
     std::promise<void> inFlight;
     int builds = 0;
     auto snapshot = std::make_shared<CountedSnapshot>( &alive );
-    snapshot->onBuild = [&]() {
+    snapshot->onBuild = [&, job = snapshot.get()]() {
         ++running;
         if( ++builds == 17 )
         {
             inFlight.set_value();
-            while( builder.progress().built != 0 ) std::this_thread::yield();
+            while( !job->cancelled() ) std::this_thread::yield();
         }
         --running;
     };
@@ -848,4 +854,77 @@ TEST(LookAssistDynamicSet, TheFiguresOfAPublicationAreThereWhenItIs)
     } );
     looks.builder.runPending();
     ASSERT_EQ( 4, posts );
+}
+
+TEST(LookAssistDynamicSet, AFrameThatPlayHoldsGetsItsExactGrade)
+{
+    // A loop whose ticks all land on one position (Cut In = Cut Out, or Cut 1..2 with Drop Frame), with the real builder, lookup and
+    // duplicate suppression around timerFrameEvent's order: a frame marked changed before the tick drops the base config, and a
+    // disabled base config takes a new key with it. The first draw comes before the first publication.
+    for( const bool baseEnabled : { false, true } )
+    {
+        for( const bool marksFrameChanged : { false, true } ) // true: what an install must not do
+        {
+            FakeLooks looks( false );
+            uint64_t generation = 1;
+            bool frameChanged = false;
+            bool redraw = false;
+            int lastDrawn = -1;
+            int draws = 0;
+            Source onScreen = Source::None;
+            for( int tick = 0; tick < 20; ++tick )
+            {
+                if( frameChanged && !baseEnabled ) ++generation;
+                frameChanged = false; // the tick marks it itself: `true` below
+                if( !resize_playback_policy::suppressDuplicatePlaybackDraw( true, 0, lastDrawn, redraw ) )
+                {
+                    redraw = false;
+                    lastDrawn = 0;
+                    ++draws;
+                    const Identity id = identityOf( generation, 120 );
+                    looks.keepOnly( id );
+                    if( !looks.hasJob )
+                    {
+                        auto snapshot = std::make_shared<FakeSnapshot>();
+                        snapshot->list = exposures( 2 );
+                        snapshot->onBuild = entryOf;
+                        looks.start( id, snapshot, [&]() {
+                            if( !looks.install( []( FakeEntry & ) {} ) ) return;
+                            redraw = true;
+                            frameChanged = marksFrameChanged;
+                        } );
+                    }
+                    onScreen = looks.lookup( { 0, 6000, 0 } ).source;
+                }
+                looks.builder.runPending();
+            }
+            const bool settles = baseEnabled || !marksFrameChanged;
+            ASSERT_TRUE( onScreen == ( settles ? Source::Exact : Source::Base ) );
+            ASSERT_EQ( settles ? 2 : 20, draws );
+            ASSERT_EQ( settles ? 1 : 20, looks.sets );
+        }
+    }
+}
+
+TEST(LookAssistDynamicSet, AJobThatCannotRunIsNotKeptAndTheFiguresOutliveACancel)
+{
+    FakeLooks looks( false );
+    auto snapshot = std::make_shared<FakeSnapshot>();
+    snapshot->list = exposures( 2 );
+    snapshot->onBuild = entryOf;
+    looks.start( identityOf( 1, 120 ), snapshot, []() {} );
+    looks.builder.runPending();
+    looks.dropSet(); // Dynamic switched off, then Stop: the line still tells of the newest set
+    ASSERT_EQ( 2, static_cast<int>( looks.builder.progress().tuples ) );
+    ASSERT_EQ( 2, static_cast<int>( looks.builder.progress().built ) );
+    ASSERT_TRUE( looks.builder.progress().workerMs >= 0.0 );
+    snapshot->list = exposures( 3 );
+    looks.start( identityOf( 2, 120 ), snapshot, []() {} );
+    ASSERT_EQ( 0, static_cast<int>( looks.builder.progress().built ) );
+
+    // A builder that is stopped, like a system that gives no thread, runs nothing: no job is recorded, so the next lookup tries again.
+    looks.builder.stopAndJoin();
+    looks.start( identityOf( 3, 120 ), snapshot, []() {} );
+    ASSERT_FALSE( looks.hasJob );
+    ASSERT_EQ( 2, looks.sets );
 }

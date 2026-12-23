@@ -2319,10 +2319,10 @@ private:
     dynamic_look::Identity dynamicLookIdentity( void );
     void startDynamicLookSet( const dynamic_look::Identity &identity );
     void installDynamicLookSet( void );
-    size_t dynamicLookPausedCapacity( void ) const; // the set and the paused cache hold at most 256 entries together
+    size_t dynamicLookPausedCapacity( void ) const; // what the set, built or building, leaves of 256 entries
     void trimDynamicLookPausedCache( size_t keep );
     void retireDynamicLookPausedCache( void );
-    // Every look goes: the job, the set, the fixed look and the paused cache. Never waits; the worker frees them.
+    // Every look goes: the job, the set, the fixed look and the paused cache. Never waits for a build; the worker frees them.
     void dropDynamicLooks( void );
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;

@@ -348,32 +348,3 @@ TEST(ResizePlaybackPolicyWiring, R8EveryFramePlayAcquiresOldestFirstAndThePinned
                                    identityAt) > identityAt);
 }
 
-// CPU-S1-FS-PLAY-FREEZE-940MS-2 r12 (adversary A1 on 3f12d47d): Cut In = Cut Out = 121, Loop on. The one frame was drawn with the base
-// Look Assist grade before the grades were built. Every later tick lands on the same position, so without a draw of its own the exact
-// grade never reached the screen.
-TEST(ResizePlaybackPolicy, NewGradesDuringAOneFramePlayTakeOneDraw)
-{
-    using resize_playback_policy::redrawForNewGrades;
-    using resize_playback_policy::suppressDuplicatePlaybackDraw;
-    for (const bool playing : {false, true}) {
-        for (int cutIn = 1; cutIn <= 5; ++cutIn) {
-            for (int cutOut = 1; cutOut <= 5; ++cutOut) {
-                ASSERT_EQ(playing && cutIn >= cutOut, redrawForNewGrades(playing, cutIn, cutOut));
-            }
-        }
-    }
-    // Ten ticks at position 120, the grades landing before tick 5: the first tick draws, tick 5 draws, no other does.
-    int lastDrawn = -1;
-    bool redraw = false;
-    std::string drawn;
-    for (int tick = 0; tick < 10; ++tick) {
-        if (tick == 5) redraw = redrawForNewGrades(true, 121, 121);
-        const bool draw = !suppressDuplicatePlaybackDraw(true, 120, lastDrawn, redraw);
-        if (draw) {
-            lastDrawn = 120;
-            redraw = false;
-        }
-        drawn += draw ? '1' : '0';
-    }
-    ASSERT_TRUE(drawn == "1000010000");
-}

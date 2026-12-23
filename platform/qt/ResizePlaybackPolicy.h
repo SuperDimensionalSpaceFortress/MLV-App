@@ -34,17 +34,11 @@ inline Action decide( bool openingInProgress, bool lookAssistSessionOpen, bool p
 // timerFrameEvent's duplicate-position suppression during Play: a tick that marks the frame changed while the position
 // has not moved past the last drawn one re-presents nothing. Adversary A2 on c6993e68: a Play that holds ONE frame (a
 // collapsed looped range, e.g. cut 100..100) never advances, so after a KeepPlaying resize the picture kept its old size
-// forever. A resize during Play arms redrawAfterResize, which lets exactly the next draw through.
+// forever. A resize during Play arms redrawAfterResize, which lets exactly the next draw through. New Look Assist grades that arrive
+// during Play arm it too: the held frame may have been drawn before its own grade was built.
 inline bool suppressDuplicatePlaybackDraw( bool frameChanged, int position, int lastDrawnPosition, bool redrawAfterResize )
 {
     return frameChanged && position == lastDrawnPosition && !redrawAfterResize;
-}
-
-// Such a one-frame Play draws no frame by itself, so it would keep a coarse or base Look Assist grade after the exact one was built.
-// A set of grades that arrives then takes the same single draw. A longer range needs none: its next frame looks its grade up.
-inline bool redrawForNewGrades( bool playChecked, int cutIn, int cutOut )
-{
-    return playChecked && cutIn >= cutOut;
 }
 
 inline const char *actionName( Action a )

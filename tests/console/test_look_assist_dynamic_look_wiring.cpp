@@ -481,16 +481,30 @@ TEST(LookAssistDynamicSetWiring, ACurveThatEndedTakesItsSetWithItAtTheNextDraw)
     ASSERT_TRUE(ended.match(frame).hasMatch());
 }
 
-TEST(LookAssistDynamicSetWiring, AnInstallDrawsAFrameThatPlayHolds)
+TEST(LookAssistDynamicSetWiring, AnInstallArmsOneDrawOfAHeldFrameAndMarksNoFrameChanged)
 {
-    // When it applies and what it does to the tick: test_resize_playback_policy.cpp.
+    // What the two flags do to a tick: AFrameThatPlayHoldsGetsItsExactGrade.
     const QString install = functionCode(mainWindowCode(), QStringLiteral("void MainWindow::installDynamicLookSet( void )"));
     static const QRegularExpression held(QStringLiteral(
-        "if\\( !installed \\) return;[^{}]*"
-        "if\\( resize_playback_policy::redrawForNewGrades\\( ui->actionPlay->isChecked\\(\\), ui->spinBoxCutIn->value\\(\\), "
-        "ui->spinBoxCutOut->value\\(\\) \\) \\)\\s*"
-        "\\{\\s*m_playbackRedrawAfterResize = true;\\s*m_frameChanged = true;\\s*\\}"));
+        "if\\( !installed \\) return;[^{}]*if\\( ui->actionPlay->isChecked\\(\\) \\) m_playbackRedrawAfterResize = true;"));
     ASSERT_TRUE(held.match(install).hasMatch());
+    ASSERT_FALSE(install.contains(QStringLiteral("m_frameChanged")));
+}
+
+TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBeforeItStarts)
+{
+    const QString source = mainWindowCode();
+    const QString start = functionCode(source, QStringLiteral("void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )"));
+    const int owner = start.indexOf(QStringLiteral("std::make_shared<DynamicLookSnapshot>()"));
+    const int clone = start.indexOf(QStringLiteral("processingCloneForRenderOverride("));
+    const int job = start.indexOf(QStringLiteral("m_dynamicLook.start("));
+    ASSERT_TRUE(owner > 0 && clone > owner && job > clone);
+    ASSERT_TRUE(start.indexOf(QStringLiteral("trimDynamicLookPausedCache( dynamicLookPausedCapacity() );")) > job);
+    const QString room = functionCode(source, QStringLiteral("size_t MainWindow::dynamicLookPausedCapacity( void ) const"));
+    static const QRegularExpression left(QStringLiteral(
+        "if\\( !m_dynamicLook\\.hasJob \\) return 256;\\s*return 256 - \\( m_dynamicLook\\.set \\? "
+        "std::min\\( m_dynamicLook\\.set->tupleTotal, dynamic_look::kMaxSetEntries \\) : dynamic_look::kMaxSetEntries \\);"));
+    ASSERT_TRUE(left.match(room).hasMatch());
 }
 
 TEST(LookAssistDynamicSetWiring, AFrameServedNoCloneRendersThroughTheLiveObjectNotTheCinemaDngGrade)

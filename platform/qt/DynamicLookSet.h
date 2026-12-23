@@ -18,12 +18,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -236,8 +237,8 @@ inline uint64_t unhashedInputsKey( bool applyGradient, uint64_t gradientMaskRevi
 }
 
 // Builds one set at a time on its own thread. Snapshot has tuples( cancelled ) -> std::vector<Tuple> and build( Tuple ) ->
-// std::shared_ptr<Payload>; null or an exception (no memory) is a failed build. start, cancel, take and retire never wait for a build: the mutex guards pointer
-// moves only, and what they drop is freed on the worker.
+// std::shared_ptr<Payload>; null or no memory is a failed build. start, cancel, take and retire never wait for a build: the mutex
+// guards pointer moves only, and what they drop is freed on the worker.
 template <typename Snapshot, typename Payload>
 class SetBuilder
 {
@@ -255,7 +256,7 @@ public:
         std::shared_ptr<const Set> set;
         size_t firstNew = 0;
     };
-    // The newest job, up to its last finished build.
+    // The newest job, up to its last finished build; a cancel keeps it.
     struct Progress
     {
         size_t tuples = 0, built = 0, failed = 0;
@@ -266,10 +267,13 @@ public:
     explicit SetBuilder( bool ownThread = true ) : m_ownThread( ownThread ) {}
     ~SetBuilder() { stopAndJoin(); }
 
-    void start( Job job )
+    // False: stopped, or the system gave no thread. No job is left then.
+    bool start( Job job )
     {
         replaceJob( std::make_shared<const Job>( std::move( job ) ) );
-        startThread();
+        const bool runs = startThread();
+        if( !runs ) cancel();
+        return runs;
     }
     void cancel( void ) { replaceJob( nullptr ); }
     // On return no build runs, and nothing the builder held or was given to free is alive.
@@ -301,10 +305,7 @@ public:
     }
     void stopAndJoin( void )
     {
-        {
-            std::lock_guard<std::mutex> lock( m_mutex );
-            m_stopped = true;
-        }
+        m_stopped = true; // the cancel locks after it, so a worker about to wait sees it
         cancel();
         if( m_thread.joinable() ) m_thread.join();
         freeRetired();
@@ -319,9 +320,12 @@ public:
 private:
     using Garbage = std::list<std::shared_ptr<const void>>;
 
-    void startThread( void )
+    bool startThread( void )
     {
-        if( m_ownThread && !m_stopped && !m_thread.joinable() ) m_thread = std::thread( [this]() { while( runOnce( true ) ) {} } );
+        if( m_stopped ) return false;
+        if( !m_ownThread || m_thread.joinable() ) return true;
+        try { m_thread = std::thread( [this]() { while( runOnce( true ) ) {} } ); } catch( const std::system_error & ) {}
+        return m_thread.joinable();
     }
     void replaceJob( std::shared_ptr<const Job> job )
     {
@@ -331,9 +335,9 @@ private:
             ++m_serial;
             dropped.front() = std::move( m_pending );
             dropped.back() = std::move( m_outbox );
+            if( job ) m_progress = Progress();
             if( !m_stopped ) m_pending = std::move( job );
             m_taken = 0;
-            m_progress = Progress();
             m_retired.splice( m_retired.end(), dropped );
         }
         m_wake.notify_one();
@@ -360,12 +364,11 @@ private:
         }
         freeRetired();
         // No memory for the list or a publication: the job ends with what it published.
-        try { if( job ) runJob( *job, serial ); } catch( const std::exception & ) {}
+        try { if( job ) runJob( *job, serial ); } catch( const std::bad_alloc & ) {}
         job.reset();
-        {
-            std::lock_guard<std::mutex> lock( m_mutex );
-            m_busy = false;
-        }
+        std::unique_lock<std::mutex> lock( m_mutex );
+        m_busy = false;
+        lock.unlock();
         m_idle.notify_all();
         return true;
     }
@@ -382,7 +385,7 @@ private:
             const size_t index = order.indices[tried++];
             const auto begun = std::chrono::steady_clock::now();
             std::shared_ptr<Payload> payload;
-            try { payload = job.snapshot->build( tuples[index] ); } catch( const std::exception & ) {}
+            try { payload = job.snapshot->build( tuples[index] ); } catch( const std::bad_alloc & ) {}
             set.workerMs += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begun ).count();
             if( payload ) set.items.push_back( { index, set.built++, tuples[index], std::move( payload ) } );
             else ++set.failed;
@@ -421,7 +424,7 @@ private:
     Progress m_progress;
     size_t m_taken = 0;
     bool m_busy = false;
-    bool m_stopped = false;
+    std::atomic<bool> m_stopped{ false };
     std::thread m_thread;
 };
 
@@ -441,9 +444,8 @@ struct LookState
     {
         dropSet();
         identity = wanted;
-        hasJob = true;
-        ++sets;
-        builder.start( { wanted, std::move( snapshot ), std::move( post ) } );
+        hasJob = builder.start( { wanted, std::move( snapshot ), std::move( post ) } );
+        if( hasJob ) ++sets;
     }
     Served<Entry> lookup( const Tuple &wanted ) const { return serve( set.get(), fixed, wanted ); }
     void applyFixed( uint64_t baseGen, const Tuple &tuple, const std::shared_ptr<Entry> &entry )
