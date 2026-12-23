@@ -4251,7 +4251,7 @@ function Exit-HeavySlot {
             }
             finally { $script:LeaseSlotSnapshots = $savedSnaps }
             Assert-True ($wNone -eq 5000 -and $wNear -ge 1 -and $wNear -le 500 -and $wPast -eq 1) "heat-trace A2(r4): the wait is capped at the earliest bound: none=$wNone near(29.5 s)=$wNear past=$wPast"
-            Assert-True ($agentText.Contains('Start-Sleep -Milliseconds (Get-LeaseSlotSnapshotWaitMs -MaxMs $script:GateLoopSleepMs)') -and $agentText.Contains('$remainingMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $remainingMs')) "heat-trace A2(r4): the wait loop's sleep and the job monitor loop's slice are both capped by it"
+            Assert-True ($agentText.Contains('Start-Sleep -Milliseconds (Get-LeaseSlotSnapshotWaitMs -MaxMs $script:GateLoopSleepMs)') -and $agentText.Contains('$sliceCapMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $waitSliceMs') -and $agentText.Contains('$remainingMs = [int][Math]::Min([double]$sliceCapMs, ')) "heat-trace A2(r4): the wait loop's sleep and the job monitor loop's slice are both capped by it"
             # adversary r4-52d0e792 A1: a heavy-slot.py that is a leaf symlink (here to a missing UNC target) and a configured python that does not
             # exist (Resolve-HeavySlotPython would search PATH) start no probe either. The symlink half needs the right to create one; without it,
             # that half is recorded as not run.

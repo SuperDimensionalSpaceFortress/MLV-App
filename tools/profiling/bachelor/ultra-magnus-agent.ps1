@@ -591,13 +591,15 @@ function Get-FileSha256 {
 
 function ConvertTo-ProcessIdentity {
     # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r9 (opus key3 A4): the identity of the process a Win32_Process ROW describes, so a caller that listed processes never has to
-    # read one again by its pid (which may belong to another process by then).
-    param([Parameter(Mandatory = $true)]$Row)
+    # read one again by its pid (which may belong to another process by then). -Held: an open process object for that pid; it gives the start when the row has none.
+    param([Parameter(Mandatory = $true)]$Row, $Held = $null)
 
     $startUtc = $null
     $startEpochMs = $null
-    if ($Row.CreationDate) {
-        $startUtc = ([DateTime]$Row.CreationDate).ToUniversalTime().ToString("o")
+    $created = $Row.CreationDate
+    if (-not $created -and $null -ne $Held) { try { $created = $Held.StartTime } catch { } }
+    if ($created) {
+        $startUtc = ([DateTime]$created).ToUniversalTime().ToString("o")
         $startEpochMs = [DateTimeOffset]::Parse($startUtc).ToUnixTimeMilliseconds()
     }
     return [pscustomobject]@{
@@ -698,17 +700,35 @@ function Get-DescendantProcessIdentities {
     # (2) A child is described by the ROW that listed it, never by a second read of its pid. (3) What was found under a child is kept only when the child's pid did
     # not pass to another process meanwhile. Open: a process started AFTER the launch by a stranger whose pid the parent or one of its children later gets
     # (card BACHELOR-JOB-OBJECT-CONTAINMENT-1).
-    param([Parameter(Mandatory = $true)][int]$ParentProcessId, [scriptblock]$OnEach = $null, [hashtable]$Exclude = $null)
+    # (4) -DeadlineTicks (the job monitor's walk; the cleanup walks pass none): no renew tick and no process query STARTS at or after it. The children already listed are
+    # returned; what was found under one whose pid could not be checked again in time is not (a later walk lists it again).
+    param([Parameter(Mandatory = $true)][int]$ParentProcessId, [scriptblock]$OnEach = $null, [hashtable]$Exclude = $null, $DeadlineTicks = $null)
 
-    if ($null -ne $OnEach) { $null = & $OnEach }
+    $spent = { $null -ne $DeadlineTicks -and (& ${function:Get-AgentMonotonicTicks}) -ge $DeadlineTicks }
+    if (& $spent) { return }
+    if ($null -ne $OnEach) { $null = & $OnEach; if (& $spent) { return } }
     $children = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$ParentProcessId" -ErrorAction SilentlyContinue)
     foreach ($child in $children) {
         $identity = ConvertTo-ProcessIdentity -Row $child
         if ($null -ne $Exclude -and $Exclude.ContainsKey("$($identity.processId):$($identity.startEpochMs)")) { continue }
-        $below = @(Get-DescendantProcessIdentities -ParentProcessId $identity.processId -OnEach $OnEach -Exclude $Exclude)
-        if ($null -ne $OnEach) { $null = & $OnEach }
+        $rowStart = $identity.startEpochMs
+        if (& $spent) { $identity; continue }
+        if ($null -eq $rowStart) {
+            # the row has no creation time, and a process with no recorded start is never stopped: with a handle held (the pid stays its owner's), list it once more and take the start from the handle
+            $held = $null
+            try {
+                $held = Open-ProcessForStop -ProcessId $identity.processId
+                $again = if ($null -ne $held) { Get-CimInstance Win32_Process -Filter "ProcessId=$($identity.processId)" -ErrorAction Stop }
+                if ($again -and [int]$again.ParentProcessId -eq $ParentProcessId) { $identity = ConvertTo-ProcessIdentity -Row $again -Held $held }
+            }
+            catch { }
+            finally { if ($null -ne $held) { $held.Dispose() } }
+        }
+        $below = @(Get-DescendantProcessIdentities -ParentProcessId $identity.processId -OnEach $OnEach -Exclude $Exclude -DeadlineTicks $DeadlineTicks)
+        if (& $spent) { $identity; continue }
+        if ($null -ne $OnEach) { $null = & $OnEach; if (& $spent) { $identity; continue } }
         $now = Get-ProcessIdentity -ProcessId $identity.processId
-        if (-not $now.exists -or $now.startEpochMs -eq $identity.startEpochMs) { $below }
+        if (-not $now.exists -or $now.startEpochMs -eq $rowStart) { $below }
         elseif ($below.Count -gt 0) { Add-AgentLogLine "descendant walk: pid=$($identity.processId) passed to another process during the walk; $($below.Count) process(es) found under it are not taken as descendants" }
         $identity
     }
@@ -763,7 +783,9 @@ function Stop-IdentifiedProcess {
             if ($null -eq $held) { return $false }
             $match = Test-ProcessIdentityMatch -ProcessId ([int]$Expected.processId) -ExpectedStartUtc $Expected.startUtc -ExpectedStartEpochMs $Expected.startEpochMs -ExpectedImagePath $Expected.imagePath -StartToleranceSeconds 0
             if ($held.HasExited) { return $false }
-            if ($match.matches) {
+            # a live row with no creation time: the start of the process this handle holds
+            $heldStart = if ($match.identity.exists -and $match.imageMatches -and $null -eq $match.identity.startEpochMs) { (ConvertTo-ProcessIdentity -Row ([pscustomobject]@{ ProcessId = $Expected.processId }) -Held $held).startEpochMs }
+            if ($match.matches -or ($null -ne $heldStart -and $heldStart -eq $Expected.startEpochMs)) {
                 $held.Kill()
                 return $true
             }
@@ -800,14 +822,13 @@ function Stop-ProcessTree {
             Add-AgentLogLine "refused process-tree stop pid=$RootProcessId reason=$($rootMatch.reason)"
             return @()
         }
-        $identities = @(
-            @(Get-DescendantProcessIdentities -ParentProcessId $RootProcessId -Exclude $Exclude)
-            $rootMatch.identity
-        )
-        foreach ($expected in $identities) {
+        foreach ($expected in @(Get-DescendantProcessIdentities -ParentProcessId $RootProcessId -Exclude $Exclude)) {
             if (-not $expected.exists) { continue }
             if (Stop-IdentifiedProcess -Expected $expected) { [void]$killed.Add([int]$expected.processId) }
         }
+        # the root was matched above by its marker's rules and its handle has been held since, so it is stopped through that handle, with or without a readable start
+        try { if (-not $root.HasExited) { $root.Kill(); [void]$killed.Add($RootProcessId) } }
+        catch { Add-AgentLogLine "did not stop process pid=$RootProcessId reason=$($_.Exception.Message)" }
         return @($killed)
     }
     finally { $root.Dispose() }
@@ -2526,26 +2547,24 @@ function New-RenewExitStamp {
 }
 
 function Get-AgentUtcNowTicks {
-    # The UTC wall clock in 100 ns units. Read only by Get-JobExitTicks, beside a monotonic reading (a function so a test can move it).
+    # The UTC wall clock in 100 ns units. Read only for Get-JobExitTicks' pairs, between two monotonic readings (a function so a test can move it).
     return [long][DateTime]::UtcNow.Ticks
 }
 
 function Get-JobExitTicks {
     # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r9 (opus key3 and sol r8, A1): WHEN an exited process exited, on the monotonic tick axis, or $null when that cannot be read. The
     # exit stamp is taken AFTER the exit by however long its thread took, so on its own it can put an exit that was in time past the bound. Windows keeps the exit
-    # instant on the wall clock only (Process.ExitTime). Its age at a moment both clocks were read together (the stamp's pair; with no stamp, a pair read here) places it
-    # on the tick axis. The result is held between -NotBeforeTicks (a tick read before a look that still saw the process running) and the stamp (or now), so a
-    # wrong wall reading can never move it outside what the monotonic readings prove.
-    # Known limits: Windows rounds the exit time DOWN to the system clock's tick (up to about 16 ms), so the result can be early by that much: an exit that was in time
-    # never reads late, and one less than a clock tick late can read in time. A wall-clock step between the exit and the pair moves the result inside the two bounds.
+    # instant on the wall clock only (Process.ExitTime). A PAIR is a wall reading between two tick readings; the exit's distance from it on the wall clock places the
+    # exit on the tick axis, to within the pair's width. Two pairs are used: -AlivePair (from, utc, to), read before a look that still saw the process running, and one
+    # read after the exit (the stamp's, else read here). The exit lies between them, so a pair that puts it outside is wrong (the wall clock stepped between that pair
+    # and the exit) and is dropped. Both possible: what both allow, earliest first. Neither: $null.
+    # Known limits, all of them on the late side; the base kept the code of EVERY late exit it saw. Windows rounds the exit time DOWN to the system clock's tick (up to
+    # about 16 ms), so an exit less than that past the bound can read in time. When the two pairs disagree by less than the time between them (a small wall step, or
+    # the wall clock being slewed) nothing here can tell which one is right, so the earlier is taken: a late exit can read in time by that much.
     # .ToUniversalTime() is exact in a DST fall-back hour too: .NET marks which of the two hours a local time it made from a file time belongs to.
-    param([Parameter(Mandatory = $true)]$Process, $Stamp, [long]$NotBeforeTicks, [long]$Frequency)
+    param([Parameter(Mandatory = $true)]$Process, $Stamp, $AlivePair, [long]$Frequency)
     try {
-        if ($null -ne $Stamp -and $Stamp.Stamped) {
-            $pairTicks = [long]$Stamp.PairMonoTicks
-            $pairUtc = [long]$Stamp.ExitUtc.Ticks
-            $notAfterTicks = [long]$Stamp.ExitMonoTicks
-        }
+        if ($null -ne $Stamp -and $Stamp.Stamped) { $afterPair = @{ from = [long]$Stamp.PairMonoTicks; utc = [long]$Stamp.ExitUtc.Ticks; to = [long]$Stamp.ExitMonoTicks } }
         else {
             # the tightest of up to five pairs
             $gapTicks = [long]::MaxValue
@@ -2553,13 +2572,25 @@ function Get-JobExitTicks {
                 $before = [long](& ${function:Get-AgentMonotonicTicks})
                 $utc = [long](& ${function:Get-AgentUtcNowTicks})
                 $after = [long](& ${function:Get-AgentMonotonicTicks})
-                if ($after - $before -lt $gapTicks) { $gapTicks = $after - $before; $pairTicks = $before; $pairUtc = $utc; $notAfterTicks = $after }
+                if ($after - $before -lt $gapTicks) { $gapTicks = $after - $before; $afterPair = @{ from = $before; utc = $utc; to = $after } }
             }
         }
         $exitTime = $Process.ExitTime
         if ($exitTime -isnot [DateTime]) { return $null }
-        $ageTicks = [long][Math]::Round([decimal]($pairUtc - $exitTime.ToUniversalTime().Ticks) * [decimal]$Frequency / 10000000)
-        return [Math]::Max($NotBeforeTicks, [Math]::Min($notAfterTicks, $pairTicks - $ageTicks))
+        $exitUtc = [long]$exitTime.ToUniversalTime().Ticks
+        $roundTicks = [long]($Frequency / 50)   # 20 ms: more than one tick of the system clock
+        $possible = @(foreach ($pair in @($AlivePair, $afterPair)) {
+            $ageTicks = [long][Math]::Round([decimal]($pair.utc - $exitUtc) * [decimal]$Frequency / 10000000)
+            $from = [long]$pair.from - $ageTicks; $to = [long]$pair.to - $ageTicks
+            if ($to + $roundTicks -ge $AlivePair.from -and $from -le $afterPair.to) { @{ from = $from; to = $to } }
+        })
+        if ($possible.Count -eq 0) { return $null }
+        $exitTicks = [long]$possible[0].from
+        if ($possible.Count -eq 2) {
+            $latest = [Math]::Max([long]$possible[0].from, [long]$possible[1].from)
+            $exitTicks = if ($latest -le 1 + [Math]::Min([long]$possible[0].to, [long]$possible[1].to)) { $latest } else { [Math]::Min([long]$possible[0].from, [long]$possible[1].from) }
+        }
+        return [Math]::Max([long]$AlivePair.from, [Math]::Min([long]$afterPair.to, $exitTicks))
     }
     catch { return $null }
 }
@@ -2649,7 +2680,9 @@ function Invoke-HeavySlotStatus {
         if ($p.ExitCode -ne 0) {
             # r6: the error text is detail of a refusal already decided, so a stderr still held open costs at most one capped slice, never the refusal.
             $errLeftTicks = [Math]::Max([long]0, $statusBoundTicks - ((& ${function:Get-AgentMonotonicTicks}) - $statusStartTicks))
-            $errText = if ($errTask.Wait([int][Math]::Min(5000.0, [Math]::Floor($errLeftTicks * 1000.0 / [double]$statusFreq)))) { $errTask.Result.Trim() } else { "(stderr still open)" }
+            # r9: with nothing left the finished text is still read, but no wait starts.
+            $errWaitMs = [int][Math]::Min(5000.0, [Math]::Floor($errLeftTicks * 1000.0 / [double]$statusFreq))
+            $errText = if ($errTask.IsCompleted -or ($errWaitMs -gt 0 -and $errTask.Wait($errWaitMs))) { $errTask.Result.Trim() } else { "(stderr still open)" }
             return @{ ok = $false; lines = $lines; error = "status exit $($p.ExitCode): $errText" }
         }
         return @{ ok = $true; lines = $lines; error = $null }
@@ -5027,6 +5060,10 @@ function Invoke-QueuedJob {
         Complete-AdmissionWaitMarker -JobId $jobId -Status "queue-expired"
         return
     }
+    # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r9 (opus key3 A4): what is alive BEFORE the job exists is never taken for one of its descendants. Read before the queue-age
+    # reading and the cancel, close-job and not-after checks below, so a slow process query cannot carry a job past any of them. $null (unreadable): the walks run
+    # as the base's do, and the stops this card added are not made.
+    $aliveBefore = Get-LiveProcessKeys
     $queueAgeSec = Get-QueueAgeSeconds -Job $Job -Metadata $metadata
     if ($script:Admission.label -eq "cancelled-in-gate") {
         Publish-GateUnlaunchedResult -Job $Job -Metadata $metadata -Admission $script:Admission -QueueAgeSec $queueAgeSec
@@ -5145,9 +5182,6 @@ function Invoke-QueuedJob {
     #                 readback failing): DO NOT LAUNCH. The job is LEFT QUEUED in inbox\ for the next poll, which
     #                 gates and claims it again; nothing is published. A restart meanwhile finds admission-wait, or
     #                 launching with no child and no out file, and re-queues: correct, because nothing launched.
-    # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r9 (opus key3 A4): what is alive BEFORE the job exists is never taken for one of its descendants. Read here, not at the launch, so
-    # that a slow process query delays none of the checks below. $null (unreadable): the walks run as the base's do, and the stops this card added are not made.
-    $aliveBefore = Get-LiveProcessKeys
     $markerPath = Join-Path $running "$jobId.started.json"
     $marker = New-LaunchingMarker -JobId $jobId -Job $Job -Metadata $metadata -OutFile $outFile -ErrFile $errFile -StartedUtc $started -TimeoutSec $effectiveTimeoutSec
     if ($null -eq $marker) {
@@ -5200,6 +5234,7 @@ function Invoke-QueuedJob {
         # launch count too (pass 1 A4). The bound can only be early by the launch helper's work before the child exists, never late.
         $jobFreq = [long](& ${function:Get-AgentMonotonicFrequency})
         $jobBoundTicks = [long][Math]::Ceiling([double]$effectiveTimeoutSec * [double]$jobFreq)
+        $alivePair = @{ from = [long](& ${function:Get-AgentMonotonicTicks}); utc = [long](& ${function:Get-AgentUtcNowTicks}); to = [long](& ${function:Get-AgentMonotonicTicks}) }
         $jobStartTicks = & ${function:Get-AgentMonotonicTicks}
         try {
             $launch = Start-WindowlessRedirectedProcess -FilePath $psExe `
@@ -5240,11 +5275,10 @@ function Invoke-QueuedJob {
         # so an exit that landed between that read and the HasExited look was taken as in time). That read only bounds the exit from above: a slice's
         # WaitForExit wakes at the exit or at the bound, but nothing waits on the child during the slice's own work (the walk, the renew tick, the
         # heartbeat, a marker write), so a child that ended inside its bound can first be SEEN after it. r9: when the read says late, the exit's own
-        # instant decides below. $aliveTicks is a tick read just before the last slice wait that ended with the child still running: it did not exit before that.
+        # instant decides below. $alivePair is both clocks, read just before the last slice wait that ended with the child still running (first: before the launch).
         $deadlineHit = $false
         $exitSeen = $false
         $exitTimed = $false
-        $aliveTicks = $jobStartTicks
         while (-not ($exitSeen = $jobProcess.HasExited) -and -not ($deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks))) {
             if (-not $launchedPersisted) {
                 $launchedPersisted = Write-StartedMarkerVerified -Path $markerPath -Marker $marker -DeadlineTicks $deadlineTicks -Frequency $jobFreq
@@ -5254,7 +5288,7 @@ function Invoke-QueuedJob {
             }
             # BACHELOR-LEASE-RENEW-MARGIN-1 r1: the renew tick also runs inside this walk (before each CIM query), the slow step of
             # a slice under a heavy leg, so a renew due mid-walk is started (and one that exited is collected) there, not a slice later.
-            foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id -OnEach { Invoke-QuietLeaseRenewTick } -Exclude $aliveBefore)) {
+            foreach ($descendant in @(Get-DescendantProcessIdentities -ParentProcessId $jobProcess.Id -OnEach { Invoke-QuietLeaseRenewTick } -Exclude $aliveBefore -DeadlineTicks $deadlineTicks)) {
                 if ($descendant.exists) {
                     $trackedDescendants["$($descendant.processId):$($descendant.startEpochMs)"] = $descendant
                 }
@@ -5286,6 +5320,7 @@ function Invoke-QueuedJob {
             # zero-length look. r9 (sol r8 A2): the snapshot helper runs FIRST and what is left is read last, so nothing but this arithmetic and the
             # thread's own scheduling lies between the reading and the wait.
             $sliceCapMs = Get-LeaseSlotSnapshotWaitMs -MaxMs $waitSliceMs   # AGENT-LEASE-PENDING-HEAT-TRACE-1 r4 (adversary A2): wake at a snapshot probe's bound
+            $slicePair = @{ from = [long](& ${function:Get-AgentMonotonicTicks}); utc = [long](& ${function:Get-AgentUtcNowTicks}) }
             $sliceTicks = & ${function:Get-AgentMonotonicTicks}
             $remainingTicks = $deadlineTicks - $sliceTicks
             if ($remainingTicks -le 0) { continue }
@@ -5299,19 +5334,19 @@ function Invoke-QueuedJob {
                 $exitTimed = $true
                 break
             }
-            $aliveTicks = $sliceTicks
+            $slicePair.to = [long]$sliceTicks
+            $alivePair = $slicePair
         }
         # -and short-circuits: a loop that ended on the loop-top look has not read the clock since it looked, so the clock is read now, after it.
         if ($exitSeen -and -not $exitTimed) { $deadlineHit = ((& ${function:Get-AgentMonotonicTicks}) -ge $deadlineTicks) }
         # r6 (key3 r5 B1), r9 (opus key3 and sol r8, A1): the clock was read late; was the exit late? The child is looked at once more (it can have exited between the
         # loop's look and its clock read), and an exit that was in time takes the base's exited path. A stamp before the deadline proves one: it is taken after the
-        # exit. A stamp at or past the deadline, or none within 100 ms, proves nothing (af270733 published 124 on it), so Windows' own exit time decides, placed
-        # between the monotonic readings (Get-JobExitTicks, which states its limits). No readable exit time is a timeout.
+        # exit. A stamp at or past the deadline, or none yet, proves nothing (af270733 published 124 on it), so Windows' own exit time decides, placed between the
+        # monotonic readings (Get-JobExitTicks, which states its limits). The budget is spent, so nothing here waits. No readable exit time is a timeout.
         if ($deadlineHit -and ($exitSeen -or ($exitSeen = $jobProcess.HasExited))) {
-            if ($null -ne $jobExitStamp -and -not $jobExitStamp.Stamped) { $null = [System.Threading.SpinWait]::SpinUntil([Func[bool]]{ $jobExitStamp.Stamped }, 100) }
             if ($null -ne $jobExitStamp -and $jobExitStamp.Stamped -and [long]$jobExitStamp.ExitMonoTicks -lt $deadlineTicks) { $deadlineHit = $false }
             else {
-                $exitTicks = Get-JobExitTicks -Process $jobProcess -Stamp $jobExitStamp -NotBeforeTicks $aliveTicks -Frequency $jobFreq
+                $exitTicks = Get-JobExitTicks -Process $jobProcess -Stamp $jobExitStamp -AlivePair $alivePair -Frequency $jobFreq
                 if ($null -ne $exitTicks -and $exitTicks -lt $deadlineTicks) { $deadlineHit = $false }
             }
         }

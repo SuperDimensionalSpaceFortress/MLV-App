@@ -735,7 +735,7 @@ $script:NewProc = {
     # r9: the kernel's exit time, on the wall clock only, in 100 ns units, rounded DOWN to COARSE ticks (the system clock's granularity); local, as .NET gives it
     $p | Add-Member -MemberType ScriptProperty -Name ExitTime -Value {
         $at = if ($script:Coarse -gt 0) { $script:ExitAt - ($script:ExitAt % $script:Coarse) } else { $script:ExitAt }
-        [DateTime]::new((ConvertTo-UtcTicks $at), [DateTimeKind]::Utc).ToLocalTime() }
+        [DateTime]::new((ConvertTo-UtcTicks $at (Get-StepAt $script:ExitAt)), [DateTimeKind]::Utc).ToLocalTime() }
     $p | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
     # wakes at the exit or after ms; a zero-length look costs 0.2 ms, so a loop with under 1 ms left still reaches its bound
     $p | Add-Member -MemberType ScriptMethod -Name WaitForExit -Value { param($ms)
@@ -745,25 +745,27 @@ $script:NewProc = {
         return ($script:VT -ge $script:ExitAt) }
     $p
 }
-# r9: the virtual UTC clock beside the virtual ticks. A wall step (STEP seconds) lands after the exit and its stamp, before anything the monitor reads later.
+# r9: the virtual UTC clock beside the virtual ticks. A wall step (STEP seconds) lands at one instant: just before the exit, between the exit and its stamp, or after the stamp.
 $script:Gap = [long]0; $script:Coarse = [long]0; $script:Step = [long]0; $script:Bound = [long]::MaxValue; $script:LateWalks = 0; $script:LateWaits = 0
-function ConvertTo-UtcTicks([long]$Ticks) { [long]639000000000000000 + [long][Math]::Floor([decimal]$Ticks * 10000000 / [decimal]$script:VF) }
-function Get-AgentUtcNowTicks { (ConvertTo-UtcTicks $script:VT) + $script:Step * 10000000 }
+$script:StepWhen = ''; $script:Wide = [long]0; $script:RealWalk = $null
+function ConvertTo-UtcTicks([long]$Ticks, [long]$StepSec = 0) { [long]639000000000000000 + [long][Math]::Floor([decimal]$Ticks * 10000000 / [decimal]$script:VF) + $StepSec * 10000000 }
+function Get-StepAt([long]$Ticks) { $at = switch ($script:StepWhen) { 'before-exit' { $script:ExitAt } 'before-stamp' { $script:ExitAt + 1 } default { $script:ExitAt + $script:Lag + $script:Wide + 1 } }; if ($Ticks -ge $at) { $script:Step } else { 0 } }
+function Get-AgentUtcNowTicks { ConvertTo-UtcTicks $script:VT (Get-StepAt $script:VT) }
 # the exit stamp: taken on its own thread LAG ticks after the exit; STAMP 'none' = the type did not load
 function New-RenewExitStamp { param($Process)
     if ($script:StampMode -eq 'none') { return $null }
     $s = [pscustomobject]@{ }
     $s | Add-Member -MemberType ScriptProperty -Name Stamped -Value { if ($script:VT -lt ($script:ExitAt + $script:Lag)) { $script:VT += [long]($script:VF / 5000) }; $script:VT -ge ($script:ExitAt + $script:Lag) }   # a look that is too early costs 0.2 ms
-    $s | Add-Member -MemberType ScriptProperty -Name ExitMonoTicks -Value { [long]($script:ExitAt + $script:Lag) }
+    $s | Add-Member -MemberType ScriptProperty -Name ExitMonoTicks -Value { [long]($script:ExitAt + $script:Lag + $script:Wide) }
     $s | Add-Member -MemberType ScriptProperty -Name PairMonoTicks -Value { [long]($script:ExitAt + $script:Lag) }
-    $s | Add-Member -MemberType ScriptProperty -Name ExitUtc -Value { [DateTime]::new((ConvertTo-UtcTicks ($script:ExitAt + $script:Lag)), [DateTimeKind]::Utc) }
+    $s | Add-Member -MemberType ScriptProperty -Name ExitUtc -Value { $at = $script:ExitAt + $script:Lag + $script:Wide; [DateTime]::new((ConvertTo-UtcTicks $at (Get-StepAt $at)), [DateTimeKind]::Utc) }   # WIDE: the thread lost the CPU between the pair's first tick and its wall reading
     $s
 }
 $out = [System.Collections.Generic.List[object]]::new()
 foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json)) {
     $script:TimeoutSec = [int]$c.s; $script:VF = [long]$c.f; $script:VT = [long]1000000007; $script:Kind = [string]$c.kind; $script:Work = [long]$c.work
     $script:StampMode = [string]$c.stamp; $script:Lag = [long]$c.lag; $script:Writes = 0; $script:Result = $null; $script:KillAt = $null; $script:BatchExit = $null
-    $script:Gap = [long]$c.gap; $script:Coarse = [long]$c.coarse; $script:Step = [long]$c.step; $script:LateWalks = 0; $script:LateWaits = 0
+    $script:Gap = [long]$c.gap; $script:Coarse = [long]$c.coarse; $script:Step = [long]$c.step; $script:StepWhen = [string]$c.stepWhen; $script:Wide = [long]$c.wide; $script:LateWalks = 0; $script:LateWaits = 0
     $start = $script:VT; $script:Bound = $start + [long]$c.s * [long]$c.f
     $script:ExitAt = $start + [long]$c.exit
     $null = Invoke-QueuedJob -Job $job
@@ -775,7 +777,7 @@ foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json
     WORKS_MS = (0, 40, 700, 1000, 2999, 3000, 5000)
     S = 3
 
-    def cases(self, stamp: str, lags: tuple[int, ...] = (0,), works: tuple[int, ...] = WORKS_MS, **extra: int) -> list[dict]:
+    def cases(self, stamp: str, lags: tuple[int, ...] = (0,), works: tuple[int, ...] = WORKS_MS, **extra: int | str) -> list[dict]:
         out = []
         for f in (10_000_000, 3_579_545):
             bound = self.S * f
@@ -840,6 +842,76 @@ foreach ($c in (Get-Content -LiteralPath $env:CASES_FILE -Raw | ConvertFrom-Json
             if (g["exit"], g["timedOut"], g["batch"]) != want:
                 wrong.append((c, g))
         self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(cases)} verdicts do not follow the exit instant")
+
+    def test_r9_adversary_a1_a_wall_step_or_a_wide_pair_does_not_flip_the_verdict(self) -> None:
+        # The r9 adversary pass's A1 as a sweep. The wall clock steps an hour either way just before the exit, between the exit and its stamp, or after the stamp (with no
+        # stamp: before the monitor's own pair), or the stamp's pair is 10 ms or 250 ms wide. a95c4f4c held the result only between the last live look and the stamp, so a
+        # step between the exit and the stamp, and a wide pair, put it on the wrong side of the bound.
+        ms, cases = 10_000, []
+        for step in (-3600, 3600):
+            for when in ("before-exit", "before-stamp", "after-stamp"):
+                cases += self.cases("exact", lags=(2 * ms, 50 * ms), works=(700, 5000), step=step, stepWhen=when)
+                cases += self.cases("none", works=(700, 5000), step=step, stepWhen=when)
+        for wide in (10 * ms, 250 * ms):
+            cases += self.cases("exact", lags=(2 * ms, 50 * ms), works=(700, 5000), wide=wide)
+        got = self.sweep(cases)
+        wrong = [(c, g) for c, g in zip(cases, got) if (g["exit"], g["timedOut"]) != ((7, False) if c["exit"] < c["s"] * c["f"] else (124, True))]
+        self.assertEqual(wrong[:4], [], f"{len(wrong)} of {len(cases)} verdicts do not follow the exit instant")
+
+    WALK = r"""
+$script:VT = [long]0; function Get-AgentMonotonicTicks { $script:VT }
+function Add-AgentLogLine { param($Line) }
+function Get-Row([int]$ProcessId, [int]$Parent) { [pscustomobject]@{ ProcessId = $ProcessId; ParentProcessId = $Parent; CreationDate = [DateTime]::new(639000000000000000 + $ProcessId, [DateTimeKind]::Utc); ExecutablePath = 'x'; CommandLine = 'x' } }
+# 1 has the children 2 and 3, 2 has 4, 4 has 5; every process query costs QUERY ticks and every renew tick RENEW
+$rows = @((Get-Row 2 1), (Get-Row 3 1), (Get-Row 4 2), (Get-Row 5 4))
+function Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter)
+    if ($script:VT -ge $script:Bound) { $script:Late++ }
+    $script:VT += $script:Query; $field, $n = $Filter -split '='; $rows | Where-Object { $_.$field -eq [int]$n } }
+$out = foreach ($bound in 0..60) { foreach ($cost in @(@(1, 0), @(3, 2), @(1, 20), @(20, 1))) {
+    $script:VT = [long]0; $script:Bound = $bound; $script:Late = 0; $script:LateTicks = 0; $script:Query = $cost[0]; $script:Renew = $cost[1]
+    $tick = { if ($script:VT -ge $script:Bound) { $script:LateTicks++ }; $script:VT += $script:Renew }
+    $found = @(Get-DescendantProcessIdentities -ParentProcessId 1 -OnEach $tick -DeadlineTicks $bound | ForEach-Object { $_.processId })
+    @{ bound = $bound; late = $script:Late; lateTicks = $script:LateTicks; found = $found; end = $script:VT }
+} }
+$script:VT = [long]0; $script:Bound = [long]::MaxValue; $script:Query = 1
+$all = @(Get-DescendantProcessIdentities -ParentProcessId 1 | ForEach-Object { $_.processId })
+[Console]::Out.WriteLine((@{ got = @($out); all = $all } | ConvertTo-Json -Compress -Depth 4))
+"""
+
+    def test_r9_adversary_a3_no_query_and_no_renew_tick_of_the_monitors_walk_starts_on_a_spent_budget(self) -> None:
+        # The r9 adversary pass's A3 on the REAL walk: the deadline is swept over every point of a walk of four processes, with cheap and dear queries and renew ticks. a95c4f4c
+        # checked the clock before the walk only, so a renew tick or a query that crossed the bound was followed by more of them. A cleanup walk (no deadline) finds all.
+        r = run_ps(["Get-DescendantProcessIdentities", "Get-ProcessIdentity", "ConvertTo-ProcessIdentity"], self.WALK)
+        late = [g for g in r["got"] if g["late"] or g["lateTicks"]]
+        self.assertEqual(late[:4], [], f"{len(late)} of {len(r['got'])} walks started a query or a renew tick at or after the bound")
+        self.assertEqual(sorted(r["all"]), [2, 3, 4, 5])
+        self.assertTrue(any(sorted(g["found"]) == [2, 3, 4, 5] for g in r["got"]) and any(not g["found"] for g in r["got"]), "the sweep crosses the end of the walk")
+
+    def test_r9_adversary_a4_the_process_list_is_read_before_the_last_cancel_and_queue_age_checks(self) -> None:
+        # The r9 adversary pass's A4: the before-launch list was read after them, so a query that took 3 s launched a job whose queue age ran out, or whose cancel arrived,
+        # while it ran. The job here has 10 s of queue age left at 9 s; the query costs 0 or 3 s.
+        body = VCLOCK + self.JOB + r"""
+$script:Age = 0; $script:Launched = 0; $script:Expired = 0
+function Get-AgentUtcNowTicks { [long]639000000000000000 }
+function Get-JobMetadata { param($JobId) [pscustomobject]@{ timeoutSec = 3; maxQueueAgeSec = 10 } }
+function Get-QueueAgeSeconds { param($Job, $Metadata) $script:Age }
+function Get-LiveProcessKeys { $script:Age += $script:Cost; if ($script:CancelDuring) { [IO.File]::WriteAllText((Join-Path $cancel 'j-mon.cancel'), 'x') }; @{} }
+function Invoke-QueueExpiredJob { param($Job, $Metadata, $QueueAgeSec, $Admission) $script:Expired++ }
+function Publish-GateUnlaunchedResult { param($Job, $Metadata, $Admission, $QueueAgeSec) $script:Label = $Admission.label }
+function Complete-AdmissionWaitMarker { param($JobId, $Status) }
+function Exit-HeavySlot { }
+function New-LeaseReleaseRecord { param($Phase, $Release) $null }
+function Start-WindowlessRedirectedProcess { $script:Launched++; throw 'launched' }
+function Get-ProcessIdentity { param($ProcessId) }
+$out = foreach ($c in @(@(0, $false), @(3, $false), @(0, $true))) {
+    $script:Age = 9; $script:Cost = $c[0]; $script:CancelDuring = $c[1]; $script:Launched = 0; $script:Expired = 0; $script:Label = ''
+    $null = Invoke-QueuedJob -Job $job
+    @{ launched = $script:Launched; expired = $script:Expired; label = $script:Label }
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 4))
+"""
+        got = run_ps(["Invoke-QueuedJob", "Get-JobExitTicks"], body)["got"]
+        self.assertEqual(got, [{"launched": 1, "expired": 0, "label": ""}, {"launched": 0, "expired": 1, "label": ""}, {"launched": 0, "expired": 0, "label": "cancelled-in-gate"}])
 
     def test_r9_a1_a_coarse_exit_time_costs_at_most_one_clock_tick_and_never_an_in_time_exit(self) -> None:
         # The known limit. Windows records the exit on the system clock, rounded down to its tick (up to 15.625 ms). So an in-time exit is never lost, and a late
@@ -992,7 +1064,7 @@ function Get-CimInstance { [CmdletBinding()] param([Parameter(Position = 0)][str
     if ($Filter -match '^ProcessId=(\d+)$') { $n = [int]$Matches[1]; $rows = @($rows | Where-Object { $_.pid -eq $n }) }
     elseif ($Filter -match '^ParentProcessId=(\d+)$') { $n = [int]$Matches[1]; $rows = @($rows | Where-Object { $_.parent -eq $n }) }
     elseif ($Filter) { throw "unexpected filter $Filter" }
-    $out = @($rows | ForEach-Object { [pscustomobject]@{ ProcessId = $_.pid; ParentProcessId = $_.parent; CreationDate = [DateTimeOffset]::FromUnixTimeMilliseconds($_.start).UtcDateTime; ExecutablePath = 'x'; CommandLine = 'x' } })
+    $out = @($rows | ForEach-Object { [pscustomobject]@{ ProcessId = $_.pid; ParentProcessId = $_.parent; CreationDate = $(if (-not $script:NoStart) { [DateTimeOffset]::FromUnixTimeMilliseconds($_.start).UtcDateTime }); ExecutablePath = 'x'; CommandLine = 'x' } })
     $script:Queries++
     if (-not $script:Swapped -and $script:Queries -eq $script:SwapAfter) { Invoke-Swap }
     $out }
@@ -1001,7 +1073,7 @@ function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) $r = G
 function Open-ProcessForStop { param($ProcessId)
     $r = Get-ProcAt $ProcessId; if ($null -eq $r) { return $null }
     $script:Pins[[int]$ProcessId] = 1 + [int]$script:Pins[[int]$ProcessId]
-    $h = [pscustomobject]@{ Row = $r }
+    $h = [pscustomobject]@{ Row = $r; StartTime = [DateTimeOffset]::FromUnixTimeMilliseconds($r.start).LocalDateTime }
     $h | Add-Member -MemberType ScriptProperty -Name HasExited -Value { -not (Test-ProcAlive $this.Row) }
     $h | Add-Member -MemberType ScriptMethod -Name Kill -Value { Stop-Row $this.Row }
     $h | Add-Member -MemberType ScriptMethod -Name Dispose -Value { $script:Pins[$this.Row.pid]--; if ($script:Swapped -and $this.Row.pid -eq 5001 -and $script:Pins[5001] -eq 0 -and -not $script:F.alive) { $script:F.alive = $true; $script:G.alive = $true } }
@@ -1040,6 +1112,27 @@ foreach ($path in @('tracked', 'tree')) { foreach ($k in 0..14) {
             if not g["swapped"]:
                 self.assertEqual(sorted(g["kills"]), ["own"] if g["path"] == "tracked" else ["grandchild", "own", "root"], g)
         self.assertTrue(any(g["swapped"] for g in got if g["path"] == "tracked" and g["k"]) and any(not g["swapped"] for g in got), "the sweep crosses the end of each stop")
+
+    NO_START = PROCS + r"""
+$script:NoStart = $true
+$out = foreach ($case in @('own', 'reused')) {
+    $script:Table = [System.Collections.Generic.List[object]]::new(); $script:Kills = [System.Collections.Generic.List[string]]::new(); $script:Pins = @{}; $script:Swapped = $true
+    $script:F = [pscustomobject]@{ alive = $true }
+    $null = New-Proc 'root' 4242 1 1797940800000; $own = New-Proc 'own' 5001 4242 1797940801000
+    $tracked = @(Get-DescendantProcessIdentities -ParentProcessId 4242)
+    if ($case -eq 'reused') { $own.alive = $false; $null = New-Proc 'F' 5001 999 1797940801001 }
+    $reported = @(Stop-VerifiedProcessIdentities -Identities $tracked) + @(Stop-ProcessTree -RootProcessId 4242 -RootImagePath 'x')
+    @{ case = $case; start = $tracked[0].startEpochMs; kills = @($script:Kills); reported = $reported; pinned = [int]$script:Pins[5001] + [int]$script:Pins[4242] }
+}
+[Console]::Out.WriteLine((@{ got = @($out) } | ConvertTo-Json -Compress -Depth 4))
+"""
+
+    def test_r9_adversary_a5_a_process_listed_without_a_creation_time_is_stopped_by_the_start_its_handle_gives(self) -> None:
+        # The r9 adversary pass's A5: every Win32_Process row comes back with no creation time. a95c4f4c never stopped such a process, so a child holding the job's output
+        # pipe stayed alive. Its start is read through a held handle, so the job's own child and its root are stopped, and a process that took the child's pid is not.
+        got = run_ps(self.PROC_NAMES, self.NO_START)["got"]
+        self.assertEqual(got, [{"case": "own", "start": 1797940801000, "kills": ["own", "root"], "reported": [5001, 4242], "pinned": 0},
+                               {"case": "reused", "start": 1797940801000, "kills": ["root"], "reported": [4242], "pinned": 0}])
 
     # r9 (opus key3 A4b): the REAL monitor over the table. 5001 is a stranger that was alive before the launch and records parent 4242, the pid the job's root then gets.
     STALE = ("$real = @{}; foreach ($n in @(" + ", ".join(f"'{n}'" for n in PROC_NAMES + ["Get-LiveProcessKeys"]) + ")) { $f = Get-Item \"function:$n\" -ErrorAction SilentlyContinue; if ($f) { $real[$n] = $f.ScriptBlock } }\n"
@@ -1682,7 +1775,7 @@ class StaticGuardTests(unittest.TestCase):
         self.assertNotIn("$adoptFreqValue = if (", ad)
         qj = self.function("Invoke-QueuedJob").replace("\r\n", "\n")
         # r9 (sol r8 A2): the snapshot helper's cap comes first, then what is left, then the wait
-        self.assertRegex(qj, r"\$sliceCapMs = Get-LeaseSlotSnapshotWaitMs -MaxMs \$waitSliceMs *\n\s*\$sliceTicks = & \$\{function:Get-AgentMonotonicTicks\}\n"
+        self.assertRegex(qj, r"\$sliceCapMs = Get-LeaseSlotSnapshotWaitMs -MaxMs \$waitSliceMs *\n\s*\$slicePair = @\{[^\n]*\}\n\s*\$sliceTicks = & \$\{function:Get-AgentMonotonicTicks\}\n"
                              r"\s*\$remainingTicks = \$deadlineTicks - \$sliceTicks\n\s*if \(\$remainingTicks -le 0\) \{ continue \}\n"
                              r"\s*\$remainingMs = \[int\]\[Math\]::Min\(\[double\]\$sliceCapMs, \[Math\]::Floor\(\$remainingTicks \* 1000\.0 / \[double\]\$jobFreq\)\)\n"
                              r"\s*if \(\$jobProcess\.WaitForExit\(\$remainingMs\)\) \{")
