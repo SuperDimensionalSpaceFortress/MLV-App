@@ -165,6 +165,7 @@ private:
         // Before the clip's name is looked up, which could block for long when a folder on the way leads to a network share.
         if (!Source::openedOnItsDrive(job.clipPath, openStamp)) return fallback(QStringLiteral("unsupported_clip"));
         const Source::Hold clip(job.clipPath, openStamp);   // until the child is gone
+        if (!clip.direct()) return fallback(QStringLiteral("unsupported_clip"));
         if (!clip.isTheOpenClip()) return fallback(QStringLiteral("clip_changed"));
         if (!clip.held()) return fallback(QStringLiteral("clip_in_use"));
 

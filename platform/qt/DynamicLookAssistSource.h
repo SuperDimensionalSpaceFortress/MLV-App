@@ -5,7 +5,10 @@
  * and the child agree that they read the same files. The identity is the clip-open stamp of VisualCaptureSourceGuard.h: volume
  * and file id, size and last write time of each segment. The .MAPP index is not part of it. A stamp cannot show every write (a
  * store through a mapped view leaves it as it was), so the player also holds the segments against writers while the child reads
- * them (Hold). A clip that another program has open for writing cannot be held, and is sampled in the player. */
+ * them (Hold). A clip that another program has open for writing cannot be held, and is sampled in the player. So is a clip
+ * whose name leads through a junction, a symbolic link or a substituted drive: the child opens the clip by name, and such a
+ * name can be pointed at another clip and back. Any other name stays with the held clip: Windows renames no folder above an
+ * open file. */
 
 #include "VisualCaptureSourceGuard.h"
 
@@ -68,6 +71,7 @@ private:
     struct Readers {
         std::array<FILE *, 100> files{};   // the clip, then M00 through M98
         int count = 0;
+        bool indirect = false;
         ~Readers()
         {
             for (int i = 0; i < count; ++i) std::fclose(files[i]);
@@ -99,16 +103,20 @@ private:
             FILE *file = std::fopen(name.toLatin1().constData(), "rb");
             if (!file) return State::Failed;
             files[count++] = file;   // closed with the others, also when it is refused below
-            return onLocalVolume(file) ? State::Present : State::Failed;
+            indirect = !underItsOwnName(file, name);
+            return indirect ? State::Failed : State::Present;
         }
-        // A folder on the way may be a link to a network share, which the drive type does not show.
-        static bool onLocalVolume(FILE *file)
+        // Whether the open file's final name is the name it was opened by (short 8.3 parts count as their long names).
+        static bool underItsOwnName(FILE *file, const QString &name)
         {
-            wchar_t final[1024];
+            wchar_t final[1024], given[1024];
             const DWORD length = GetFinalPathNameByHandleW(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))), final,
                                                            DWORD(std::size(final)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-            return length > 0 && length < std::size(final)
-                && !QString::fromWCharArray(final, int(length)).startsWith(QStringLiteral("\\\\?\\UNC\\"), Qt::CaseInsensitive);
+            const DWORD givenLength = GetLongPathNameW(
+                reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(name).utf16()), given, DWORD(std::size(given)));
+            return length > 0 && length < std::size(final) && givenLength > 0 && givenLength < std::size(given)
+                && !QString::fromWCharArray(final, int(length)).compare(
+                       QStringLiteral("\\\\?\\") + QString::fromWCharArray(given, int(givenLength)), Qt::CaseInsensitive);
         }
     };
 
@@ -122,6 +130,7 @@ public:
             : m_same(!openStamp.isEmpty() && m_readers.open(path) == openStamp),
               m_guard(m_readers.files.data(), m_same ? m_readers.count : 0, openStamp) {}
 
+        bool direct() const { return !m_readers.indirect; }  // false when the name leads through a link
         bool isTheOpenClip() const { return m_same; }
         bool held() const { return m_guard.held(); }        // false when a program that can write them has them open
         bool unchanged() const { return m_guard.unchanged(); }

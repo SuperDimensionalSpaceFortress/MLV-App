@@ -757,6 +757,63 @@ TEST(LookAssistSamplerProcess, AClipThatAnotherProgramCanWriteStartsNoChild)
     assertFellBackOnce(runArm(job, open), reference, "clip_in_use", 0);
 }
 
+/* The child opens the clip by name. Where a folder on the way is a junction, that name can lead to another clip for a moment
+ * and back again, and no check by handle or by stamp sees it. Such a clip is sampled in the player. */
+TEST(LookAssistSamplerProcess, AClipReachedThroughAJunctionStartsNoChild)
+{
+    const QString fixture = tinyClip();
+    if (!QFile::exists(fixture)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid() && QDir(dir.path()).mkdir(QStringLiteral("real")));
+    const QString target = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("real/shot"))));
+    ASSERT_TRUE(QFile::copy(fixture, target));
+    struct Junction
+    {
+        const QString name;
+        Junction(const QString &link, const QString &folder) : name(QDir::toNativeSeparators(link))
+        {
+            QProcess mklink;
+            mklink.setProgram(QStringLiteral("cmd.exe"));
+            mklink.setNativeArguments(QStringLiteral("/c mklink /J \"%1\" \"%2\"").arg(name, QDir::toNativeSeparators(folder)));
+            mklink.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+            mklink.start();
+            mklink.waitForFinished(20000);
+        }
+        ~Junction() { RemoveDirectoryW(reinterpret_cast<LPCWSTR>(name.utf16())); }   // the link only, not what it leads to
+    } junction(dir.filePath(QStringLiteral("link")), dir.filePath(QStringLiteral("real")));
+    const QString path = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("link/shot"))));
+    ASSERT_TRUE(QFile::exists(path));
+
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+    // The clip-open stamp is the file's own, whichever name it was opened by.
+    assertFellBackOnce(runArm(job, Process::childSampler(Source::stamp(target), sampleXml)), reference, "unsupported_clip", 0);
+    ASSERT_TRUE(Source::stamp(path).isEmpty());   // the child refuses the name too
+}
+
+// For any other name, the held clip keeps it: no folder above it can be renamed until the child is gone.
+TEST(LookAssistSamplerProcess, AHeldClipKeepsItsName)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid() && QDir(dir.path()).mkpath(QStringLiteral("a/b")));
+    const QString path = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("a/b/shot"))));
+    ASSERT_TRUE(writeFile(path, "clip", QIODevice::WriteOnly));
+    const auto renamed = [&dir](const QString &from, const QString &to) {
+        return MoveFileExW(reinterpret_cast<LPCWSTR>(dir.filePath(from).utf16()),
+                           reinterpret_cast<LPCWSTR>(dir.filePath(to).utf16()), 0) != 0;
+    };
+    {
+        const Source::Hold hold(path, Source::stamp(path));
+        ASSERT_TRUE(hold.direct() && hold.isTheOpenClip() && hold.held());
+        ASSERT_FALSE(renamed(clipName(QStringLiteral("a/b/shot")), clipName(QStringLiteral("a/b/other"))));
+        ASSERT_FALSE(renamed(QStringLiteral("a/b"), QStringLiteral("a/c")));
+        ASSERT_FALSE(renamed(QStringLiteral("a"), QStringLiteral("z")));
+        ASSERT_TRUE(hold.unchanged());
+    }
+    ASSERT_TRUE(renamed(QStringLiteral("a/b"), QStringLiteral("a/c")));
+    ASSERT_TRUE(renamed(QStringLiteral("a"), QStringLiteral("z")));
+}
+
 /* A folder on the way to the clip can lead to a network share although the drive is a local one. The clip-open stamp names
  * the volume the clip was opened on, so such a clip is refused before its name is looked up, which could block for long. */
 TEST(LookAssistSamplerProcess, AClipOnAnotherVolumeThanItsDriveIsRefusedByItsStamp)
