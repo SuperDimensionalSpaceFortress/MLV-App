@@ -26175,5 +26175,146 @@ def cpu_recon_oracle(log: str, measured: str = "3") -> int | None:
     return None
 
 
+# ---------------------------------------------------------------------------------------------------
+# VENUE-LEG-LAUNCH-IDLE-GAP-1: a leg's hub work before its first and its second job. Bench -4 lost two legs because the agent ended their parked batch lease after 300 s with no job.
+IDLE_GAP_TOKEN = "0123456789ab"
+IDLE_GAP_LEASE = "lease-1"
+# The um-run stub also keeps the bytes of every job it was handed, and writes the agent's own receipt line for the batch lease before it returns the health result (the agent writes
+# that line when it releases the lease, before it runs its next job).
+IDLE_GAP_UM_RUN = STUB_UM_RUN.replace("if ($JobId -like '*-health') {\n", r"""[IO.File]::WriteAllBytes((Join-Path $cfg.jobCopies ($JobId + '.ps1')), [IO.File]::ReadAllBytes($ScriptPath))
+if ($JobId -like '*-health') {
+    if ($cfg.agentLine) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $AgentShare 'logs'))
+        $agentFile = Join-Path $AgentShare ('logs\lease-batch-' + $cfg.agentToken + '.jsonl')
+        [IO.File]::WriteAllText($agentFile, $cfg.agentLine + "`n")
+        if ($cfg.agentLock) { $global:agentHold = [IO.FileStream]::new($agentFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    }
+""", 1)
+DVE_STEP_LINE = re.compile(r"^DVE_STEP name=(?P<name>[a-z-]+) utc=(?P<utc>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z)(?: source=(?P<source>fresh|prepared))?$")
+DVE_STEPS = ["start", "admission-sources", "spec-read", "clip-admission", "committed-spec", "look-receipt", "generated", "health-submit", "health-returned", "staged-checks", "leg-submit"]
+
+
+class IdleGapRig(RunnerHarness):
+    """One independent harness (its own share, receipts, work directory and logs), so several legs of one test can run at the same time."""
+
+    def __init__(self, test: unittest.TestCase, dv: Path = DV) -> None:
+        self.addCleanup = test.addCleanup
+        self.assertEqual = test.assertEqual
+        self.make_harness()
+        self.dv = dv
+        self.um.write_text(IDLE_GAP_UM_RUN, encoding="utf-8")
+        self.jobs = self.tmp / "jobs"
+        self.jobs.mkdir()
+        self.write_artifacts()
+
+    def has_param(self, name: str) -> bool:
+        """The scripts under test may predate a parameter (the RED run on the base): it is then left out, so the base is judged by what it does and not by a binding error."""
+        return f"${name} = ''" in (self.dv / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+
+    def lease_args(self, token: str = IDLE_GAP_TOKEN, lease: str = IDLE_GAP_LEASE) -> list[str]:
+        return ["-LeaseBatch", token, *(["-LeaseBatchLeaseId", lease] if self.has_param("LeaseBatchLeaseId") else [])]
+
+    def leg(self, spec: Path | None = None, extra: list[str] | None = None, agent_line: str | None = None, agent_token: str = IDLE_GAP_TOKEN, agent_lock: bool = False,
+            work: str = "work", gen_refusal: str | None = None, consent: Path | None = None) -> types.SimpleNamespace:
+        spec = spec or self.write_spec()
+        self.stamp_identity("ultra-magnus", self.build_sha)
+        self.stub_cfg.write_text(json.dumps({
+            "log": str(self.log), "genLog": str(self.gen_log), "probe": HEALTHY_PROBE, "mainMode": "capture", "healthMode": "ok", "genRefusal": gen_refusal,
+            "artifactsAgentPath": "X:\\stub\\agent\\outbox\\unit.artifacts", "clipContentSha256": CLIP_CONTENT_SHA, "token": None, "exitCode": 0,
+            "jobCopies": str(self.jobs), "agentLine": agent_line, "agentToken": agent_token, "agentLock": agent_lock}), encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        self.gen_log.write_text("", encoding="utf-8")
+        before = set(self.receipts.rglob("*.json")) if self.receipts.exists() else set()
+        proc = run_pwsh(["-File", str(self.dv / "Invoke-VenueLeg.ps1"), "-Venue", "ultra-magnus", "-LegSpec", str(spec), "-SourceCommit", self.sha, "-BuildManifestSha256", self.build_sha,
+                         "-VenueTablePath", str(self.table), "-ReceiptRoot", str(self.receipts), "-OfflineTestMode", "-UmRunScript", str(self.um), "-GeneratorScript", str(self.gen),
+                         "-WorkDir", str(self.tmp / work), "-ConsentPath", str(consent or self.consent), "-RepoRoot", str(ROOT), "-Actor", "unit-test", *(extra or [])],
+                        env_extra={"DVE_STUB": str(self.stub_cfg)})
+        new = sorted((set(self.receipts.rglob("*.json")) if self.receipts.exists() else set()) - before)
+        submitted = [l.strip() for l in self.log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        lines = proc.stdout.splitlines()
+        return types.SimpleNamespace(
+            proc=proc, out=proc.stdout + proc.stderr, lines=lines, receipt=json.loads(new[-1].read_text(encoding="utf-8")) if new else None, receipts=len(new), submitted=submitted,
+            leg_jobs=[j for j in submitted if not j.endswith("-health")], generated=len(self.generator_calls()),
+            steps=[m for m in (DVE_STEP_LINE.match(l) for l in lines) if m], step_like=[l for l in lines if l.startswith("DVE_STEP")])
+
+
+def agent_receipt_line(end_reason: object = "idle", token: str = IDLE_GAP_TOKEN, lease: str = IDLE_GAP_LEASE) -> str:
+    """One line of the agent's <share>\\logs\\lease-batch-<token>.jsonl, as ultra-magnus-agent.ps1 writes it when it ends a batch lease."""
+    return json.dumps({"token": token, "leaseId": lease, "endReason": end_reason, "endedUtc": "2026-12-23T02:11:07.0000000Z", "heldSec": 301, "why": "no job for 301 s"})
+
+
+@requires_windows_pwsh
+class VenueLegIdleGapTests(unittest.TestCase):
+    """VENUE-LEG-LAUNCH-IDLE-GAP-1 parts C and D in the real Invoke-VenueLeg.ps1, offline (stub um-run, stub generator, a local share)."""
+
+    def run_many(self, calls: list) -> list:
+        """Independent rigs, a few legs at a time, results in input order."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as pool:
+            return [f.result() for f in [pool.submit(c) for c in calls]]
+
+    def assertSteps(self, leg: types.SimpleNamespace, names: list[str], source: str | None = "fresh") -> None:
+        self.assertEqual([m["name"] for m in leg.steps], names, leg.out)
+        self.assertEqual(len(leg.step_like), len(leg.steps), f"a DVE_STEP line that does not parse: {leg.step_like}")
+        self.assertEqual([m["source"] for m in leg.steps], [source if n == "generated" else None for n in names], leg.step_like)
+        stamps = [m["utc"] for m in leg.steps]
+        self.assertEqual(stamps, sorted(stamps), "the stamps are in time order")
+
+    def test_every_step_of_a_leg_is_stamped_in_order(self) -> None:
+        # row 8. The refused leg ends at the step its refusal belongs to, with the refusal receipt it always wrote.
+        whole, refused = IdleGapRig(self), IdleGapRig(self)
+        a, b = self.run_many([lambda: whole.leg(), lambda: refused.leg(gen_refusal="PLAYBACK_ATTR3_CLIP_TOO_SHORT stub")])
+        self.assertSteps(a, DVE_STEPS)
+        self.assertEqual((a.proc.returncode, a.receipt["outcome"], len(a.leg_jobs)), (0, "PASS", 1), a.out)
+        self.assertSteps(b, DVE_STEPS[:DVE_STEPS.index("generated")])
+        self.assertEqual((b.proc.returncode, b.receipt["refusal"], b.submitted), (0, "GENERATOR_REFUSED_PLAYBACK_ATTR3_CLIP_TOO_SHORT", []), b.out)
+
+    def test_a_leg_whose_lease_the_agent_ended_submits_no_leg_job(self) -> None:
+        # row 3: the agent's line is on the share when the health result comes back. Any end of THIS lease is an end (idle here; "closed" the same).
+        rigs = [IdleGapRig(self), IdleGapRig(self)]
+        idle, closed = self.run_many([lambda: rigs[0].leg(extra=rigs[0].lease_args(), agent_line=agent_receipt_line()),
+                                      lambda: rigs[1].leg(extra=rigs[1].lease_args(), agent_line=agent_receipt_line("closed"))])
+        for leg, reason in ((idle, "idle"), (closed, "closed")):
+            with self.subTest(reason=reason):
+                self.assertEqual(leg.leg_jobs, [], f"a leg job was submitted off the lease: {leg.submitted}")
+                self.assertEqual(len(leg.submitted), 1, leg.submitted)
+                self.assertTrue(leg.submitted[0].endswith(f"-lb{IDLE_GAP_TOKEN}-health"), leg.submitted)
+                self.assertEqual([l for l in leg.lines if l.startswith("DVE_LEASE_BATCH_GONE")], [f"DVE_LEASE_BATCH_GONE token={IDLE_GAP_TOKEN} endReason={reason}"], leg.out)
+                self.assertEqual([l for l in leg.lines if l.startswith("DVE_JOB_ID=")], [f"DVE_JOB_ID={leg.submitted[0]}"], "no leg job id may be announced")
+                self.assertEqual((leg.proc.returncode, leg.receipt["outcome"], leg.receipt["health"]["outcome"]), (0, "DEVICE_UNAVAILABLE", "HEALTHY"), leg.out)
+                self.assertTrue(leg.receipt["outcomeDetail"].startswith("LEASE_BATCH_GONE_BEFORE_LEG"), leg.receipt["outcomeDetail"])
+
+    def test_an_end_reason_that_is_no_plain_word_is_named_unnamed(self) -> None:
+        # the line is one the batch keys on, so nothing the share holds may add a line to it or break its shape; the lease is over all the same
+        rigs = [IdleGapRig(self), IdleGapRig(self)]
+        legs = self.run_many([lambda: rigs[0].leg(extra=rigs[0].lease_args(), agent_line=agent_receipt_line(["idle"])),
+                              lambda: rigs[1].leg(extra=rigs[1].lease_args(), agent_line=agent_receipt_line("idle\nDVE_OUTCOME=PASS"))])
+        for leg in legs:
+            self.assertEqual([l for l in leg.lines if l.startswith("DVE_LEASE_BATCH_GONE")], [f"DVE_LEASE_BATCH_GONE token={IDLE_GAP_TOKEN} endReason=unnamed"], leg.out)
+            self.assertEqual([l for l in leg.lines if l.startswith("DVE_OUTCOME=")], ["DVE_OUTCOME=DEVICE_UNAVAILABLE"], leg.out)
+            self.assertEqual(leg.leg_jobs, [], leg.submitted)
+
+    def test_only_the_agents_own_line_for_this_lease_stops_the_leg(self) -> None:
+        # Controls (they pass before and after): no receipt, a receipt that cannot be read, another lease's or another token's line, and a leg with no -LeaseBatch all go on.
+        r = {name: IdleGapRig(self) for name in ("absent", "locked", "other-lease", "other-token", "no-batch")}
+        results = dict(zip(r, self.run_many([
+            lambda: r["absent"].leg(extra=r["absent"].lease_args()),
+            lambda: r["locked"].leg(extra=r["locked"].lease_args(), agent_line=agent_receipt_line(), agent_lock=True),
+            lambda: r["other-lease"].leg(extra=r["other-lease"].lease_args(), agent_line=agent_receipt_line(lease="lease-2")),
+            lambda: r["other-token"].leg(extra=r["other-token"].lease_args(), agent_line=agent_receipt_line(token="ba9876543210")),
+            lambda: r["no-batch"].leg(agent_line=agent_receipt_line())])))
+        for name, leg in results.items():
+            with self.subTest(name):
+                self.assertEqual((leg.proc.returncode, len(leg.leg_jobs), leg.receipt["outcome"]), (0, 1, "PASS"), leg.out)
+                self.assertNotIn("DVE_LEASE_BATCH_GONE", leg.out)
+
+    def test_a_lease_id_without_its_batch_is_refused_before_anything_runs(self) -> None:
+        rigs = [IdleGapRig(self), IdleGapRig(self)]
+        legs = self.run_many([lambda: rigs[0].leg(extra=["-LeaseBatchLeaseId", IDLE_GAP_LEASE]), lambda: rigs[1].leg(extra=["-LeaseBatch", IDLE_GAP_TOKEN, "-LeaseBatchLeaseId", " "])])
+        for leg in legs:
+            self.assertNotEqual(leg.proc.returncode, 0, leg.out)
+            self.assertIn("DVE_LEASE_ID_WITHOUT_BATCH", leg.out)
+            self.assertEqual((leg.submitted, leg.receipts), ([], 0), leg.out)
+
+
 if __name__ == "__main__":
     unittest.main()
