@@ -692,7 +692,7 @@ if (!$NotBeforeUtc -or $Id -notlike 'gpu-proof-*') { exit 3 }
             (hub / 'pending-actions.json').write_text("[]")
             (hub / 'Add-PendingAction.ps1').write_text("""param($Id,$Run,$RunArgsB64,[switch]$WhenSlotFree,$Trigger)
 if (!$WhenSlotFree) { exit 3 }
-$row=@{id=$Id;run=$Run;runArgs=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64));status='pending';whenSlotFree=$WhenSlotFree.IsPresent}
+$row=@{id=$Id;whenPrMerged=0;whenLaneDone='';run=$Run;runArgs=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($RunArgsB64));status='pending';fired=$null;pid=$null;out=$null;attempts=0;capacityRearms=0;whenSlotFree=$WhenSlotFree.IsPresent}
 ConvertTo-Json -InputObject @($row) | Set-Content "$PSScriptRoot/pending-actions.json"
 Add-Content "$PSScriptRoot/calls" $Id
 """)
@@ -724,7 +724,10 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(notBeforeUtc=False),
                 dict(notBeforeUtc=0),
                 dict(whenPrMerged=9999),
+                dict(whenPrMerged='0'),
+                dict(whenPrMerged=False),
                 dict(whenLaneDone=r'C:\runs\OTHER-CARD'),
+                dict(whenLaneDone=0),
                 dict(whenFileMatch=r'C:\runs\unrelated.done'),
                 dict(whenFileMatch=0),
                 dict(runArgs=orig_rows[0]['runArgs'].replace(gate.digest(req), '0' * 64)),
@@ -734,6 +737,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(run=[orig_rows[0]['run'], '']),
                 dict(runArgs=[orig_rows[0]['runArgs'], '']),
                 dict(status='completed'),
+                dict(status='running', pid=None, fired=None, out=None),
+                dict(status='done', pid=None, fired=None, out=None),
                 dict(status='fired', pid=None, fired=None, out=None),
                 dict(status='fired', pid=0, fired='no', out='not-launched'),
             ):
