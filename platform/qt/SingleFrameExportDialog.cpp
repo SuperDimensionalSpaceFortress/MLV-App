@@ -89,16 +89,20 @@ void SingleFrameExportDialog::setExportBusy(bool busy)
 void SingleFrameExportDialog::onExportFinished(const SingleFrameExportResult &result)
 {
     setExportBusy( false );
-    if( !result.ok && !result.message.isEmpty() )
+    if( !result.ok )
     {
+        const QString title = result.title.isEmpty() ? tr( "MLV App - Export error" ) : result.title;
+        const QString message = result.message.isEmpty() ? tr( "Export failed." ) : result.message;
         if( result.isWarning )
         {
-            QMessageBox::warning( this, result.title, result.message );
+            QMessageBox::warning( this, title, message );
         }
         else
         {
-            QMessageBox::critical( this, result.title, result.message, QMessageBox::Cancel, QMessageBox::Cancel );
+            QMessageBox::critical( this, title, message, QMessageBox::Cancel, QMessageBox::Cancel );
         }
+        QDialog::reject();
+        return;
     }
     QDialog::accept();
 }

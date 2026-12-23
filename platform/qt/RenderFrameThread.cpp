@@ -2500,6 +2500,11 @@ void RenderFrameThread::detachClipBeforeFree( void )
 void RenderFrameThread::dropQueuedPlaybackReconWarms( void )
 {
     QMutexLocker locker( &m_mutex );
+    dropQueuedPlaybackReconWarmsLocked();
+}
+
+void RenderFrameThread::dropQueuedPlaybackReconWarmsLocked( void )
+{
     playback_recon_warm_run::dropQueuedWarms( m_reconRequests );
 }
 

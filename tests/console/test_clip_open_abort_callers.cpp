@@ -600,6 +600,20 @@ TEST(ClipOpenAbortR4Wiring, ExportCurrentFrameHoldsTheClipAgainstDeferredReopens
                                          QStringLiteral("void MainWindow::rightClickShowFile( void )"));
     ASSERT_TRUE(schedule.contains(QStringLiteral(
         "const bool clipHeld = m_exportInProgress || QApplication::activeModalWidget() != nullptr;")));
+    // ASYNC-SINGLEFRAME-1141-1 r11 (opus/sol/fable r10 B1): never call self-locking
+    // dropQueuedPlaybackReconWarms() while holding m_pRenderThread->lock().
+    const int rLock = frame.indexOf(QStringLiteral("m_pRenderThread->lock();"));
+    const int rDropLocked = frame.indexOf(QStringLiteral("m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();"));
+    const int rUnlock = frame.indexOf(QStringLiteral("m_pRenderThread->unlock();"));
+    ASSERT_TRUE(rLock >= 0);
+    ASSERT_TRUE(rDropLocked > rLock);
+    ASSERT_TRUE(rUnlock > rDropLocked);
+    ASSERT_FALSE(frame.contains(QStringLiteral("m_pRenderThread->dropQueuedPlaybackReconWarms();")));
+    const int rHoldGuard = frame.indexOf(QStringLiteral("if( !exportWasInProgress )"));
+    const int rSetHold = frame.indexOf(QStringLiteral("m_lookAssistPump.setExternalHold( true );"));
+    ASSERT_TRUE(rHoldGuard >= 0);
+    ASSERT_TRUE(rSetHold > rHoldGuard);
+    ASSERT_TRUE(exec > rSetHold);
 }
 
 // adversary 0e65f0cc A2: every site that replaces the loaded clip with an empty object detaches the sliders

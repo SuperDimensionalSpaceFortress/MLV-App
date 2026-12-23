@@ -28891,10 +28891,13 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
     if( m_pRenderThread )
     {
         m_pRenderThread->lock();
-        m_pRenderThread->dropQueuedPlaybackReconWarms();
+        m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();
         m_pRenderThread->unlock();
     }
-    m_lookAssistPump.setExternalHold( true );
+    if( !exportWasInProgress )
+    {
+        m_lookAssistPump.setExternalHold( true );
+    }
     exportDialog->exec();
     m_exportInProgress = exportWasInProgress;
     if( !m_exportInProgress && m_fileLoaded ) m_frameChanged = true;
