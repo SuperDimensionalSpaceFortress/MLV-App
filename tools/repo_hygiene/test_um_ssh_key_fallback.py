@@ -1855,7 +1855,11 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
 
     def test_H3_a_test_net_receipt_or_temp_share_cannot_hold_exit_124(self):
         """The same two sites with real unreachable input (TEST-NET-1, RFC 5737; no host answers, no real share):
-        a stalled receipt share and a TEMP on it. A host whose stack fails the SMB call fast passes trivially."""
+        a stalled receipt share and a TEMP on it. A host whose stack fails the SMB call fast passes trivially.
+
+        Timed from the child's first statement to its exit, so an exit held by an abandoned wait still counts and the
+        shell's own start does not: with TEMP on the share a bare pwsh took 21.4 s to reach its first statement on the
+        hub VM (0.0 s to exit), which failed this limit before um-ssh.ps1 ran at all."""
         self._place(self.explicit_key)
         fake_ssh = self._hung_ssh()
         bound = 2
@@ -1864,11 +1868,16 @@ foreach ($s in 0, 1000, 1900, 2000, 2100) { foreach ($c in 0, 50, 100, 200, 1000
                  ("TEMP", "", {"TMP": unc_dir, "TEMP": unc_dir}))
         for label, extra, env_extra in cases:
             with self.subTest(case=label):
-                inner = "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %d -KeyPath '%s'%s; exit $LASTEXITCODE" % (
+                inner = ("[Console]::Out.WriteLine('T0|' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()); "
+                         "& '%s' -Command x -SshPath '%s' -TimeoutSeconds %d -KeyPath '%s'%s; exit $LASTEXITCODE") % (
                     str(self.script).replace("'", "''"), str(fake_ssh).replace("'", "''"), bound,
                     str(self.explicit_key).replace("'", "''"), extra)
-                rc, out, text, elapsed = self._run_inner(inner, env_extra)
+                rc, out, text, _ = self._run_inner(inner, env_extra)
+                ended = time.time()
                 self.assertEqual(rc, 124, text)
+                started = [line for line in out.splitlines() if line.startswith("T0|")]
+                self.assertEqual(len(started), 1, text)
+                elapsed = ended - int(started[0][3:]) / 1000.0
                 self.assertLess(elapsed, bound + 2 + 9, "the call took %.1f s for a %d s bound\n%s" % (elapsed, bound, text))
 
     def test_header_no_longer_says_vm_only(self):
