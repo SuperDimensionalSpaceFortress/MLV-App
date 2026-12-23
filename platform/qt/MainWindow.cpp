@@ -45658,6 +45658,11 @@ void MainWindow::on_actionCheckForUpdates_triggered( void )
 //Autocheck for updates told there is an update
 void MainWindow::updateCheck(void)
 {
+    if( m_manualUpdateDialogOpen )
+    {
+        return;
+    }
+
     if( m_lookAssistPump.pumping() )
     {
         m_lookAssistPump.hold( [this]() { updateCheck(); } );
