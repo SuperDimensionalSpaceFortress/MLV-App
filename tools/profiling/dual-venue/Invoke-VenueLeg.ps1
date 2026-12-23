@@ -94,7 +94,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A7): ValidateSet binds -Backend CPU as it was typed; everything below reads the one spelling the specs and receipts use
-if ($Backend) { $Backend = $Backend.ToLowerInvariant() }
+if ($Backend) {
+    # (a regex, not ValidateSet alone: the set ignores a soft hyphen, so c<U+00AD>pu bound as cpu and kept its spelling)
+    if ($Backend -notmatch '\A(?:cuda|cpu)\z') { throw "DVE_BACKEND_INVALID -Backend '$Backend' is not cuda or cpu" }
+    $Backend = $Backend.ToLowerInvariant()
+}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 

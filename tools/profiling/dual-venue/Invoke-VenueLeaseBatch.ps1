@@ -285,7 +285,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A7): ValidateSet binds -Backend CPU as it was typed; everything below reads the one spelling the specs and receipts use
-if ($Backend) { $Backend = $Backend.ToLowerInvariant() }
+if ($Backend) {
+    # (a regex, not ValidateSet alone: the set ignores a soft hyphen, so c<U+00AD>pu bound as cpu and kept its spelling)
+    if ($Backend -notmatch '\A(?:cuda|cpu)\z') { throw "DVE_BACKEND_INVALID -Backend '$Backend' is not cuda or cpu" }
+    $Backend = $Backend.ToLowerInvariant()
+}
 # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 r2 (adversary A3 sibling): a caller's $PSNativeCommandUseErrorActionPreference = $true is inherited by `& script`; with Stop it would turn the
 # raw quiet launch's documented non-zero exits into a terminating error. Every raw launch here reads $LASTEXITCODE itself.
 $PSNativeCommandUseErrorActionPreference = $false
@@ -1771,7 +1775,7 @@ if ($legPlanMode) {
             # the scalar form's own patterns (ValidatePattern, case-insensitive) and backend set; \z, not $, so a final LF is not accepted (sol r3 A3)
             if ($sc -notmatch '^[0-9a-f]{40}\z') { Stop-PlanRefused 'BAD_SOURCE_COMMIT' $n "sourceCommit '$sc' is not 40 hex" }
             if ($ms -notmatch '^[0-9a-f]{64}\z') { Stop-PlanRefused 'BAD_MANIFEST_SHA256' $n "buildManifestSha256 '$ms' is not 64 hex" }
-            if ($be -notin @('cuda', 'cpu')) { Stop-PlanRefused 'BAD_BACKEND' $n "backend '$be' is not cuda or cpu" }
+            if ($be -notmatch '\A(?:cuda|cpu)\z') { Stop-PlanRefused 'BAD_BACKEND' $n "backend '$be' is not cuda or cpu" }
             if ($arm -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\z') { Stop-PlanRefused 'BAD_ARM' $n "arm '$arm' is not a label of 1-32 of [A-Za-z0-9._-]" }
             $path = $(if ($ref) { Resolve-LegSpecPath $ref $planDir } else { $null })
             if (-not $path) { Stop-PlanRefused 'LEG_SPEC_MISSING' $n "no leg spec at '$ref'" }

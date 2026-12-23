@@ -2815,36 +2815,51 @@ function Test-DvPlaybackDebayerValue {
     ($Value -is [string]) -and ([string]::Equals($Value, 'bilinear', [StringComparison]::Ordinal) -or [string]::Equals($Value, 'amaze', [StringComparison]::Ordinal))
 }
 
+function Test-DvIsOne {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A9): the JSON number 1 in any spelling the schema's const 1 accepts (1.0 parses to a double); never "1", true or null
+    param([AllowNull()]$Value)
+    (Test-DvNumber $Value) -and $Value -eq 1
+}
+
 function Get-DvDebayerRecords {
     <#
     .SYNOPSIS
     VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3: every candidate for one record of the measured session, so evidence that contradicts itself is refused and never resolved in favour of a pass
     (adversary on 3770689d A3, A4, A5). A line that mentions -Marker in any case is a candidate. The ONLY one left out is a whole record of ANOTHER session. Each candidate comes back as
     { whole; fields }: whole = the app's own shape (an optional [time] [level] [thread] prefix, the head, then key=value fields one space apart, no key twice, nothing else), ended by a
-    line break, starting with its session, holding -Tail (a key the app writes at the end, so a cut record is not whole) and every -Fields key with a value of its pattern. Fields come
-    from that body only, never from a prefix or a location. The caller wants exactly one candidate, and it must be whole.
+    line break, starting with its session, holding -Tail (a key the app writes at the end, so a cut record is not whole), every -Keys key, and every -Fields key with a value of its
+    pattern; the head's own field counts as read, and every `frames` count is a plain decimal, needed or not. Fields come from that body only, never from a prefix or a location. The
+    caller wants exactly one candidate, and it must be whole.
     #>
-    param([AllowEmptyCollection()][object[]]$Lines, [string]$Marker, [string]$Head = $Marker, [string]$Session = '', [string]$Tail, [string]$TailValue, [hashtable]$Fields = @{})
+    param([AllowEmptyCollection()][object[]]$Lines, [string]$Marker, [string]$Head = $Marker, [string]$Session = '', [string]$Tail, [string]$TailValue, [string[]]$Keys = @(), [hashtable]$Fields = @{})
     $exact = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
     $mention = '(?<!' + $script:DvNameChar + ')' + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')'
     $shape = '\A(?:\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\] \[[A-Z]+\] \[0x[0-9a-f]+\] )?' + [regex]::Escape($Head) + '(?<f> [a-z0-9_]+=(?:"[^"\x1A]*"|[^\s"''\x1A=]+))+\z'
+    $headField = [regex]::Match($Head, ' (?<k>[a-z0-9_]+)=(?<v>\S+)\z', $exact)
     foreach ($line in $Lines) {
         if (-not [regex]::IsMatch($line.body, $mention, $script:DvCi)) { continue }
         $m = [regex]::Match($line.body, $shape, $exact)
-        # (a location path holds no `=`: cut text that does may be a field the cut took away)
-        $whole = $m.Success -and $line.ended -and (Get-DvLogRecordDiscardedText -Line $line.raw).IndexOf('=', [StringComparison]::Ordinal) -lt 0
+        $whole = $m.Success -and $line.ended
         $read = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
         if ($whole) {
+            if ($headField.Success) { $read[$headField.Groups['k'].Value] = $headField.Groups['v'].Value }
             foreach ($c in $m.Groups['f'].Captures) {
                 $eq = $c.Value.IndexOf('=', [StringComparison]::Ordinal)
-                if (-not $read.TryAdd($c.Value.Substring(1, $eq - 1), $c.Value.Substring($eq + 1))) { $whole = $false }
+                $key = $c.Value.Substring(1, $eq - 1)
+                if (-not $read.TryAdd($key, $c.Value.Substring($eq + 1))) { $whole = $false }
+                if ($key.EndsWith('frames', [StringComparison]::Ordinal) -and -not [regex]::IsMatch($read[$key], '\A(?:0|[1-9][0-9]{0,8})\z', $exact)) { $whole = $false }
             }
             $wanted = @{ $Tail = $TailValue } + $(if ($Session) { @{ session = '(?:0|[1-9][0-9]{0,8})' } } else { @{} })
             if ($Session -and -not $m.Groups['f'].Captures[0].Value.StartsWith(' session=', [StringComparison]::Ordinal)) { $whole = $false }
             foreach ($key in $wanted.Keys) { if (-not $read.ContainsKey($key) -or -not [regex]::IsMatch($read[$key], "\A(?:$($wanted[$key]))\z", $exact)) { $whole = $false } }
+            foreach ($key in $Keys) { if (-not $read.ContainsKey($key)) { $whole = $false } }
+            foreach ($key in $Fields.Keys) { if (-not $read.ContainsKey($key) -or -not [regex]::IsMatch($read[$key], "\A(?:$($Fields[$key]))\z", $exact)) { $whole = $false } }
+            # the location the body was cut at may hold any path (`C:/build=1/...`), but cut text that names one of this record's own keys may be that field, so it proves nothing
+            $cut = Get-DvLogRecordDiscardedText -Line $line.raw
+            if ($cut -and [regex]::IsMatch($cut, '(?<!' + $script:DvNameChar + ')(?:' + ((@($read.Keys) | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')=', $script:DvCi)) { $whole = $false }
         }
+        # only now, with every rule above met, is it another session's record
         if ($whole -and $Session -and -not [string]::Equals($read['session'], $Session, [StringComparison]::Ordinal)) { continue }
-        foreach ($key in $Fields.Keys) { if (-not $read.ContainsKey($key) -or -not [regex]::IsMatch($read[$key], "\A(?:$($Fields[$key]))\z", $exact)) { $whole = $false } }
         [pscustomobject]@{ whole = $whole; fields = $read }
     }
 }
@@ -2878,7 +2893,7 @@ function Get-DvPlaybackDebayerEvidence {
     VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: did a leg that names a debayer (generatorArgs.playbackDebayer = "bilinear" | "amaze"; the smoke runner passes --playback-debayer) play
     with it? Read ONLY from the app's own run log. The one `gui_smoke.playback_policy` record must say playback_debayer_forced=1 with this request and this effective value.
     That record is written at start, so the measured session's own records must agree too: every presented frame took the leg's backend route (gpu_summary), none came from a
-    reduced reconstruction (cpu / gpu recon scale and reuse summaries) or a proxy (prep_summary, scale_active_last), and the engine is the one asked for (debayer_detail_summary).
+    reduced reconstruction (cpu / gpu recon scale and reuse summaries) or a proxy (prep_summary, scale_active_last, every per-present frame record), and the engine is the one asked for (debayer_detail_summary).
     WHAT THE ENGINE FIELDS PROVE (r3, adversary on 3770689d A1): the mode is the LAST frame's (0 bilinear, 1 AMaZE), and the Bilinear count covers every presented frame. So a Bilinear leg
     is proved for every frame; a CUDA AMaZE leg is too, by its presenter's own count (texture_present_split); a CPU AMaZE leg is proved to have had no Bilinear frame and to have
     ended on AMaZE, but the app logs no count of the other engines (2 to 8), so a switch to one of those and back during play leaves no trace in the log.
@@ -2903,7 +2918,7 @@ function Get-DvPlaybackDebayerEvidence {
 
     # ---- every candidate record of the run log, once ----
     # a body that mentions one of these records, in ANY case and anywhere in it, is a candidate and is never passed over
-    $mention = [regex]::new('(?<!' + $script:DvNameChar + ')(?:gui_smoke\.playback_policy|playback_smoke\.(?:measured_session|summary|gpu_summary|cpu_dualiso_recon_scale_summary|' +
+    $mention = [regex]::new('(?<!' + $script:DvNameChar + ')(?:gui_smoke\.playback_policy|playback_smoke\.(?:measured_session|frame|summary|gpu_summary|cpu_dualiso_recon_scale_summary|' +
         'gpu_dualiso_recon_scale_summary|debayered16_recon_reuse_summary|prep_summary|debayer_detail_summary|texture_present_split))(?!' + $script:DvNameChar + ')', $script:DvCi)
     $bodies = Get-DvLogRecordBodies -LogText $LogText
     $raw = @(([string]$LogText) -split $script:DvLogLineBreak)   # index for index with $bodies
@@ -2914,6 +2929,8 @@ function Get-DvPlaybackDebayerEvidence {
 
     # ---- what the app says it selected ----
     $policies = @(Get-DvDebayerRecords -Lines $lines -Marker 'gui_smoke.playback_policy' -Head 'interaction_trace event=gui_smoke.playback_policy' -Tail 'scopes_during_playback' -TailValue 'hide|throttled|live' `
+            -Keys @('playback_processing_request', 'playback_processing_selected', 'gpu_preview_processing_request', 'gpu_bilinear_debayer_request', 'gpu_amaze_debayer_request',
+                'gpu_amaze_texture_present_environment', 'playback_policy_active', 'drop_frame_forced', 'drop_frame') `
             -Fields @{ playback_debayer_forced = '[01]'; playback_debayer_request = '[a-z0-9-]+'; playback_debayer_effective = '[a-z0-9-]+' })
     if ($policies.Count -eq 0) { return (& $refuse 'POLICY_LINE_MISSING' 'the run log has no gui_smoke.playback_policy record, so the app does not say which debayer it selected') }
     if ($policies.Count -ne 1 -or -not $policies[0].whole) {
@@ -2931,17 +2948,22 @@ function Get-DvPlaybackDebayerEvidence {
     if ($measured.Count -ne 1 -or -not $measured[0].whole) { return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not name exactly one readable measured session ($($measured.Count) playback_smoke.measured_session record(s))") }
     $session = $measured[0].fields['id']
     $n = @{}
+    # `all`: the other keys of a short fixed record, which every build writes (measured: all 237 real run logs of 2026-12-23); a record without them is not the app's
     foreach ($record in @(
             @{ name = 'summary'; tail = 'run_nonce'; tailValue = '[0-9a-f]{32}'; keys = @('presented_frames', 'scale_active_last') },
             @{ name = 'gpu_summary'; tail = 'gpu_texture_no_readback_frames'; keys = @('cpu_frames', 'gpu_preview_frames', 'gpu_recon_readback_frames', 'gpu_texture_readback_frames', 'gpu_texture_no_readback_frames') },
             @{ name = 'cpu_dualiso_recon_scale_summary'; tail = 'avg_notch_ms'; keys = @('reduced_recon_frames') },
-            @{ name = 'gpu_dualiso_recon_scale_summary'; tail = 'retained_outstanding'; keys = @('reduced_recon_frames') },
-            @{ name = 'debayered16_recon_reuse_summary'; tail = 'honour_scale_refusal_counts'; keys = @('reduced_consumed_frames') },
-            @{ name = 'prep_summary'; tail = 'avg_playback_prep_region_image_release_ms'; tailValue = '[0-9]+\.[0-9]{3}'; keys = @('frames', 'reduced_frames') },
-            @{ name = 'debayer_detail_summary'; tail = 'debayer_basic_u16_avx2_used_frames'; keys = @('frames', 'debayer_engine_mode_last', 'debayer_basic_u16_avx2_available_frames', 'debayer_basic_u16_avx2_used_frames') })) {
+            @{ name = 'gpu_dualiso_recon_scale_summary'; tail = 'retained_outstanding'; tailValue = "unknown|$count"; keys = @('reduced_recon_frames', 'full_recon_frames')
+               all = @('recon_scale_last', 'session_scale', 'session_reason', 'fallback_reason_last', 'clip_dims_busy_refusals') },
+            @{ name = 'debayered16_recon_reuse_summary'; tail = 'honour_scale_refusal_counts'; keys = @('reduced_consumed_frames', 'debayered16_recon_consumed_frames', 'debayered16_own_recon_frames')
+               all = @('scope', 'avg_recon_worker_llrawproc_ms', 'avg_render_llrawproc_ms', 'debayered16_fallback_reason_last', 'refused_acquisition_failed', 'refused_gpu_playback_recon',
+                   'refused_settings_changed_during_recon', 'refused_settings_changed_since_recon', 'honour_scale_refusal_last') },
+            @{ name = 'prep_summary'; tail = 'avg_playback_prep_region_image_release_ms'; tailValue = '[0-9]+\.[0-9]{3}'; keys = @('frames', 'cpu_route_frames', 'reduced_frames') },
+            @{ name = 'debayer_detail_summary'; tail = 'debayer_basic_u16_avx2_used_frames'; keys = @('frames', 'debayer_engine_mode_last', 'debayer_basic_u16_avx2_available_frames', 'debayer_basic_u16_avx2_used_frames')
+               all = @('avg_debayered_frame_ms', 'avg_debayer_exclusive_ms', 'avg_debayer_wb_prepare_ms', 'avg_debayer_ca_ms', 'avg_debayer_kernel_ms', 'avg_debayer_wb_undo_ms', 'avg_debayer_pipeline_other_ms') })) {
         $fields = @{}
         foreach ($key in $record.keys) { $fields[$key] = $(if ($key -ceq 'debayer_engine_mode_last') { "(?:-1|$count)" } else { $count }) }   # -1: the engine was never reported
-        $own = @(Get-DvDebayerRecords -Lines $lines -Marker "playback_smoke.$($record.name)" -Session $session -Tail $record.tail -TailValue $(if ($record.ContainsKey('tailValue')) { $record.tailValue } else { '.+' }) -Fields $fields)
+        $own = @(Get-DvDebayerRecords -Lines $lines -Marker "playback_smoke.$($record.name)" -Session $session -Tail $record.tail -TailValue $(if ($record.ContainsKey('tailValue')) { $record.tailValue } else { '.+' }) -Keys @($record['all'] | Where-Object { $_ }) -Fields $fields)
         if ($own.Count -ne 1 -or -not $own[0].whole) {
             return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not hold exactly one whole playback_smoke.$($record.name) record for the measured session $session with one readable $($record.keys -join ', ') ($($own.Count) candidate(s))")
         }
@@ -2956,6 +2978,17 @@ function Get-DvPlaybackDebayerEvidence {
     if ($presented -lt 1 -or $n['prep_summary.frames'] -ne $presented -or $n['debayer_detail_summary.frames'] -ne $presented) {
         return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session's records do not name the same frames: summary presented_frames=$presented, prep_summary frames=$($n['prep_summary.frames']), debayer_detail_summary frames=$($n['debayer_detail_summary.frames'])")
     }
+    # A job that keeps the app's frame log on (a heavy leg) has one playback_smoke.frame record per present, index 1 to presented_frames, each with the scale it was rendered at; every other
+    # job switches that log off and has none. So there are none of them, or exactly one for each present.
+    $frames = @(Get-DvDebayerRecords -Lines $lines -Marker 'playback_smoke.frame' -Session $session -Tail 'processed16_measured' -TailValue '[01]' -Fields @{ index = $count; scale_active = $count })
+    $seen = [System.Collections.Generic.HashSet[long]]::new()
+    foreach ($frame in $frames) {
+        if (-not $frame.whole -or [long]$frame.fields['index'] -lt 1 -or [long]$frame.fields['index'] -gt $presented -or -not $seen.Add([long]$frame.fields['index'])) {
+            return (& $refuse 'EVIDENCE_UNREADABLE' "a playback_smoke.frame record of the measured session $session is unreadable, repeated or names no presented frame ($($frames.Count) record(s), $presented presented)")
+        }
+    }
+    if ($frames.Count -ne 0 -and $frames.Count -ne $presented) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session has $($frames.Count) playback_smoke.frame record(s) for $presented presented frames") }
+    $scaled = @($frames | Where-Object { [long]$_.fields['scale_active'] -ne 1 }).Count
 
     $texture = $n['gpu_summary.gpu_texture_readback_frames'] + $n['gpu_summary.gpu_texture_no_readback_frames']
     $other = $n['gpu_summary.gpu_preview_frames'] + $n['gpu_summary.gpu_recon_readback_frames']
@@ -2966,14 +2999,17 @@ function Get-DvPlaybackDebayerEvidence {
     # the three counts can name the same frame, so the block reports the largest one, never a sum
     $out.reducedFrames = [long](@($cpuRecon.value, $n['gpu_dualiso_recon_scale_summary.reduced_recon_frames'], $n['debayered16_recon_reuse_summary.reduced_consumed_frames']) | Measure-Object -Maximum).Maximum
     if ($out.reducedFrames -ne 0) { return (& $refuse 'REDUCED_RECON' "the run fell back to a reduced reconstruction on $($out.reducedFrames) frame(s), so they are no full-resolution $want") }
-    if ($n['prep_summary.reduced_frames'] -ne 0 -or $n['summary.scale_active_last'] -ne 1) { return (& $refuse 'PROXY' "the run fell back to a proxy: prep reduced_frames=$($n['prep_summary.reduced_frames']), scale_active_last=$($n['summary.scale_active_last'])") }
+    if ($n['prep_summary.reduced_frames'] -ne 0 -or $n['summary.scale_active_last'] -ne 1 -or $scaled -ne 0) {
+        return (& $refuse 'PROXY' "the run fell back to a proxy: prep reduced_frames=$($n['prep_summary.reduced_frames']), scale_active_last=$($n['summary.scale_active_last']), frame records at another scale=$scaled")
+    }
 
     # ---- the engine: the last frame's mode, and the session's own count of frames presented with Bilinear selected ----
     # debayer_basic_u16_avx2_used_frames counts a presented frame when the selected engine was 0 (Bilinear) and the AVX2 path was there (RenderFrameThread.cpp), so with the AVX2 path
     # there on every frame it is the number of Bilinear frames: all of them for a Bilinear leg, none for an AMaZE leg. Without the AVX2 path it counts nothing and proves nothing.
+    # A CUDA leg does not need it: its proof is the AMaZE presenter's own count below, and a host without AVX2 (or MLVAPP_DISABLE_AVX2_DEBAYER=1) still runs that presenter.
     $available = $n['debayer_detail_summary.debayer_basic_u16_avx2_available_frames']
     $bilinear = $n['debayer_detail_summary.debayer_basic_u16_avx2_used_frames']
-    if ($available -ne $presented) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session cannot say which frames ran Bilinear: debayer_basic_u16_avx2_available_frames=$available of $presented presented frames") }
+    if ($(if ($isCpu) { $available -ne $presented } else { $available -gt $presented })) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session cannot say which frames ran Bilinear: debayer_basic_u16_avx2_available_frames=$available of $presented presented frames") }
     $out.engineMode = $n['debayer_detail_summary.debayer_engine_mode_last']
     $isAmaze = & $same $want 'amaze'
     if ($out.engineMode -ne $(if ($isAmaze) { 1 } else { 0 })) { return (& $refuse 'ENGINE_MISMATCH' "the measured session says debayer_engine_mode_last=$($out.engineMode) (0 bilinear, 1 AMaZE), not the $want the leg names") }
@@ -4282,14 +4318,14 @@ function Get-DvLegSpecShapeRefusal {
                 return "generatorArgs.playbackDebayer must be `"bilinear`" or `"amaze`" (it is $(ConvertTo-Json -InputObject $debayerProp.Value -Compress -Depth 3))"
             }
             $debayerScale = Get-DvProp $Spec 'scaleFactor'
-            if (-not (($debayerScale -is [int] -or $debayerScale -is [long]) -and $debayerScale -eq 1)) {
+            if (-not (Test-DvIsOne $debayerScale)) {
                 return "generatorArgs.playbackDebayer needs scaleFactor 1 (a reduced scale is not a full debayer; it is $(ConvertTo-Json -InputObject $debayerScale -Compress -Depth 3))"
             }
             # r3 (adversary on 3770689d A6): an accepted scale other than 1 expects a reduced render, which can never be this leg's full debayer
             $debayerAccepted = Get-DvProp $Spec 'acceptedEffectiveScale'
             if ($null -ne $debayerAccepted) {
                 foreach ($p in $debayerAccepted.PSObject.Properties) {
-                    if (-not (($p.Value -is [int] -or $p.Value -is [long]) -and $p.Value -eq 1)) {
+                    if (-not (Test-DvIsOne $p.Value)) {
                         return "generatorArgs.playbackDebayer needs acceptedEffectiveScale.$($p.Name) 1, as its scaleFactor (it is $(ConvertTo-Json -InputObject $p.Value -Compress -Depth 3))"
                     }
                 }
@@ -7460,6 +7496,8 @@ function Test-DvReceiptValid {
     # R3-R2-RESIDUE-1 A1: text that WAS supplied and the strict reader cannot inspect (deeper than its 64, a comment, a non-object root) cannot be ruled free of a duplicate
     # member, so the receipt is INVALID: the parsed object's own status is never the answer for it (ConvertFrom-Json reads depth 1024 and accepts comments)
     if ($textFacts.unreadable) { $invalid.Add('DISPLAY_PATH_TEXT_UNREADABLE: the receipt text is not strict JSON the display-path reader can inspect (System.Text.Json default options: depth 64, no comments, an object root), so a duplicate venue or venue.displayPath member cannot be ruled out') }
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A6): the same for the playbackDebayer block (text the reader cannot inspect is INVALID above)
+    if (Test-DvReceiptTextRepeatsDebayer -ReceiptText $ReceiptText) { $invalid.Add('PLAYBACK_DEBAYER_DUPLICATE_MEMBER: the receipt text names playbackDebayer, or a member of it, more than once; ConvertFrom-Json keeps only the last, so the receipt contradicts itself') }
 
     $subject = Get-DvProp $Receipt 'subject'
     $clipId = [string](Get-DvProp $subject 'clipId')
@@ -7561,6 +7599,12 @@ function Test-DvReceiptValid {
                 if ($null -ne $spec) {
                     $specTextRefusal = Get-DvLegSpecTextRefusal -SpecText ([string]$leg.text)
                     if ($null -ne $specTextRefusal) { $invalid.Add("LEG_SPEC_NOT_COMMITTED: $specTextRefusal") }
+                    # r3 (adversary on 96300b01 A7): a committed leg that names a debayer meets the contract the runner enforces before it starts (scale 1, a supported backend)
+                    $specGenArgs = Get-DvProp $spec 'generatorArgs'
+                    if ($null -ne $specGenArgs -and $null -ne $specGenArgs.PSObject.Properties['playbackDebayer']) {
+                        $specShapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
+                        if ($null -ne $specShapeRefusal) { $invalid.Add("LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: $specShapeRefusal") }
+                    }
                 }
                 if ($null -ne $spec) {
                     if ([string](Get-DvProp $spec 'legId') -cne $legId -or [string](Get-DvProp $spec 'card') -cne $card -or [string](Get-DvProp $spec 'clipId') -cne $clipId) { $invalid.Add('LEG_SPEC_MISMATCH: the committed leg spec is for another card, leg or clip than the receipt names') }
@@ -9658,6 +9702,27 @@ function Get-DvReceiptTextDisplayPathFacts {
     } catch { $facts = $unreadableFacts }
     finally { $doc.Dispose() }
     $facts
+}
+
+function Test-DvReceiptTextRepeatsDebayer {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A6): does the receipt TEXT hold playbackDebayer more than once, or one block that holds a member more than once (any letter
+    # case, JSON escapes decoded)? No text, or text that is not strict JSON, answers $false: the caller types unreadable text INVALID by itself (Get-DvReceiptTextDisplayPathFacts).
+    param([AllowNull()][AllowEmptyString()][string]$ReceiptText)
+    if ([string]::IsNullOrEmpty($ReceiptText)) { return $false }
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($ReceiptText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { return $false }
+    try {
+        if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $false }
+        $blocks = @(Get-DvJsonMembersNamed -Element $doc.RootElement -Name 'playbackDebayer' -SkipUnreadable)
+        if ($blocks.Count -gt 1) { return $true }
+        foreach ($block in $blocks) {
+            if ($block.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+            $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($member in $block.Value.EnumerateObject()) { if (-not $names.Add($member.Name)) { return $true } }
+        }
+        return $false
+    }
+    catch { return $true }   # a name that cannot be read back: no duplicate can be ruled out
+    finally { $doc.Dispose() }
 }
 
 function Test-DvReceiptCarriesDisplayPath {

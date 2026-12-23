@@ -1859,7 +1859,7 @@ class RunnerHarness:
             log_lines.append(f"interaction_trace event=gui_smoke.visual_state {look_assist_state}".rstrip())
         # a DECOY earlier session with another nonce: the measured session (the marker) is the one that counts
         log_lines += list(extra_log_lines or [])
-        log_lines += ["playback_smoke.summary session=1 reason=warmup source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
+        log_lines += ["playback_smoke.summary session=1 reason=warmup presented_frames=1 scale_active_last=1 source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
                       "playback_smoke.measured_session id=3", summary_line]
         log_bytes = ("\n".join(log_lines) + "\n").encode("utf-8")
         if log:
