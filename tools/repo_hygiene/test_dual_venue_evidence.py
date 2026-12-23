@@ -3639,6 +3639,10 @@ foreach ($leg in (ConvertFrom-Json ([IO.File]::ReadAllText($Legs)))) {
         path, line = "C:\\private\\owner.log", "RESULT=SMOKE_RUN_FAILED EXIT=7 EXCEPTION= ARTIFACTS=X\r\n"
         values = [1, 0, -1073741819, 2**31, 2**63 - 1, 2**63, 1.0, 1.5, True, False, None, "7", "", path, [5], [path], [], {"a": path}]
         cases = [[json.dumps({"smokeExitCode": v}), out] for v in values for out in (line, "")] + [["{}", line], ["{}", ""]]
+        # adversary A3 on f4604d16: the line that is read is the one Get-DvResultToken takes the token from (the first RESULT line), and its number is a process exit code
+        lines = {"started\r\n" + line: 7, "RESULT=SMOKE_RUN_FAILED EXIT= EXCEPTION=X\r\n" + line: None, line + line.replace("7", "99"): 7, "note " + line: None,
+                 line.replace("7", str(2**63)): None, line.replace("7", str(2**31)): None, line.replace("7", str(-2**31)): -2**31, line.replace("7", "7x"): None}
+        cases += [['{"smokeExitCode":null}', out] for out in lines]
         (self.tmp / "notes.json").write_text(json.dumps(cases), encoding="utf-8")
         probe = self.tmp / "note-probe.ps1"
         probe.write_text("""param([string]$Dv, [string]$Cases)
@@ -3658,10 +3662,11 @@ foreach ($case in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
         for (text, out), got in zip(cases, [json.loads(s) for s in proc.stdout.splitlines()], strict=True):
             value = json.loads(text).get("smokeExitCode")
             whole = isinstance(value, int) and not isinstance(value, bool) and value < 2**63
-            said = str(value) if whole else "7 (from the RESULT line)" if out else ""
+            printed = lines.get(out, 7 if out else None)
+            said = str(value) if whole else "" if printed is None else f"{printed} (from the RESULT line)"
             if got != f": smoke exit {said}; no stderr, stdout or run log was published":
-                wrong.append((text, bool(out), got))
-        self.assertEqual(wrong, [])
+                wrong.append((text, out, got))
+        self.assertFalse(wrong, "\n".join([f"{len(wrong)} of {len(cases)} notes are wrong", *map(str, wrong)]))
         # both callers, with the path as the value: the normal end of a failed smoke run, and a failed collection
         for fault, outcome in (("whole", "INVALID"), ("one-brace", "UNRESOLVED")):
             with self.subTest(manifest=fault):

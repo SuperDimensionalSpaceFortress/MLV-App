@@ -545,10 +545,12 @@ function Get-SmokeFailureNote([string]$ResultToken, $Summary, $Evidence, [string
     if ($ResultToken -cne 'SMOKE_RUN_FAILED') { return '' }
     # r3 (adversary A2 on 16d3d113): the summary's exit code is printed only when it is an integer; any other value (a text could hold a path) is not repeated, and the
     # exit code comes from the job's RESULT line, which carries the same number. (Assigned, never piped: a pipeline would unroll a one-element array into its element.)
-    $smokeExit = ''; $code = $null
+    # That line is the first RESULT line, the one Get-DvResultToken takes the token from, and its number must be a process exit code (adversary A3 on f4604d16).
+    $smokeExit = ''; $code = $null; $printed = 0
     if ($null -ne $Summary -and $Summary.PSObject.Properties['smokeExitCode']) { $code = $Summary.smokeExitCode }
+    $resultLine = [string](@($Stdout -split "`r?`n") -match '^RESULT=[A-Z0-9_]' | Select-Object -First 1)
     if ($code -is [long] -or $code -is [int]) { $smokeExit = [string]$code }
-    elseif ($Stdout -cmatch '(?m)^RESULT=SMOKE_RUN_FAILED EXIT=(?<x>-?[0-9]+)(?=\s|$)') { $smokeExit = "$($Matches['x']) (from the RESULT line)" }
+    elseif ($resultLine -cmatch '^RESULT=SMOKE_RUN_FAILED EXIT=(?<x>-?[0-9]+)(?=\s|$)' -and [int]::TryParse($Matches['x'], [ref]$printed)) { $smokeExit = "$printed (from the RESULT line)" }
     $kept = @()
     if ($Evidence['smokeStderrSha256']) { $kept += 'stderr' }
     if ($Evidence['smokeStdoutSha256']) { $kept += 'stdout' }
