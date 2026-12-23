@@ -731,7 +731,10 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
             self.assertTrue(got[key].startswith("THROWN") and "call end" in got[key], (key, p.stdout))
         self.assertEqual(got["FUTURE"], "READ3", "a read inside its end still reads its three bytes: " + p.stdout)
         module = MODULE.read_text(encoding="utf-8")
-        self.assertEqual(module.count("endUtcTicks = "), 1, "the one bounded file read hands its worker the end")
+        self.assertEqual(module.count("endUtcTicks = $endTicks"), 1, "the one bounded file read hands its worker the end")
+        # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1: three more bounded workers are handed their caller's end (the job result, the lease receipt, the sidecar read-back). A new one is counted here.
+        self.assertEqual(module.count("endUtcTicks = $(if ($ends.ContainsKey('EndUtc')) { $ends.EndUtc.Ticks } else { 0L })"), 3, "the by-name, receipt and read-back workers are handed their caller's end")
+        self.assertEqual(module.count("endUtcTicks = "), 4, "a worker argument with an end that this test does not know")
 
     def test_r2n1_a4_the_file_read_worker_also_ends_by_the_callers_monotonic_clock_when_the_wall_clock_was_stepped_back(self) -> None:
         # adversary-7c5bfe86.json A4 (R2-NARROW-1 r2), its input: the worker was handed only a projected UTC tick end. A wall clock stepped back after the caller computed it leaves that end far in the
