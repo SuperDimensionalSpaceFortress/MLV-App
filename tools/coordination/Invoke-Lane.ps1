@@ -1719,15 +1719,36 @@ public static class MlvBoundedFileWrite {
     public static void WriteUtf8NoBom(string path, string content, int timeoutMs) {
         if (timeoutMs <= 0) throw new TimeoutException("agy final-answer write budget exhausted before temp write");
         Exception failure = null;
+        int state = 0; // 0 = running, 1 = timed out (worker deletes temp), 2 = finished in time (caller owns temp)
         var done = new ManualResetEventSlim(false);
+        var bytes = new UTF8Encoding(false).GetBytes(content ?? string.Empty);
         var worker = new Thread(() => {
-            try { File.WriteAllText(path, content, new UTF8Encoding(false)); }
-            catch (Exception ex) { failure = ex; }
-            finally { done.Set(); }
+            try {
+                using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Delete)) {
+                    const int chunk = 65536;
+                    for (int offset = 0; offset < bytes.Length; offset += chunk) {
+                        if (Volatile.Read(ref state) == 1) break;
+                        int count = Math.Min(chunk, bytes.Length - offset);
+                        fs.Write(bytes, offset, count);
+                    }
+                    if (Volatile.Read(ref state) == 0) fs.Flush();
+                }
+            } catch (Exception ex) {
+                failure = ex;
+            } finally {
+                if (Interlocked.CompareExchange(ref state, 2, 0) == 1) {
+                    try { if (File.Exists(path)) File.Delete(path); } catch {}
+                }
+                done.Set();
+            }
         });
         worker.IsBackground = true;
         worker.Start();
-        if (!done.Wait(timeoutMs)) throw new TimeoutException("agy final-answer temp write exceeded deadline");
+        if (!done.Wait(timeoutMs)) {
+            if (Interlocked.CompareExchange(ref state, 1, 0) != 2) {
+                throw new TimeoutException("agy final-answer temp write exceeded deadline");
+            }
+        }
         if (failure != null) throw failure;
     }
 }
