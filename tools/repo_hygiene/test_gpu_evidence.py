@@ -726,6 +726,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(runArgs=orig_rows[0]['runArgs'].replace(gate.digest(req), '0' * 64)),
                 dict(run=str(Path(orig_rows[0]['run']).with_name('dispatch-perf-lane.ps1'))),
                 dict(id=[orig_rows[0]['id'], 'OTHER-CARD']),
+                dict(id=[[orig_rows[0]['id']]]),
                 dict(run=[orig_rows[0]['run'], '']),
                 dict(runArgs=[orig_rows[0]['runArgs'], '']),
                 dict(status='completed'),

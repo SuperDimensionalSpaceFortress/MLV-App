@@ -38,7 +38,7 @@ function Register-ProofWorker($Item, $Request) {
         $argsText += ' -Repo "{0}" -StateDir "{1}" -Request "{2}" -RequestSha256 {3}' -f $Repo, $StateDir, $Request, $hash
     }
     $allPending = @([IO.File]::ReadAllText($pending) | ConvertFrom-Json)
-    if (@($allPending | Where-Object { $_.id -isnot [string] -and $_.id -eq $id }).Count -gt 0) {
+    if (@($allPending | Where-Object { $null -ne $_.id -and $_.id -isnot [string] }).Count -gt 0) {
         throw "Cannot reconcile worker $id"
     }
     $existing = @($allPending | Where-Object { $_.id -is [string] -and $_.id -eq $id })
@@ -72,7 +72,7 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         & pwsh -NoProfile -NonInteractive -File (Join-Path $hub 'Add-PendingAction.ps1') -Run $dispatcher -Id $id -RunArgsB64 $encoded -WhenSlotFree -Trigger not-dot
         if ($LASTEXITCODE) { throw "Unconfirmed worker scheduling $id" }
         $allPending = @([IO.File]::ReadAllText($pending) | ConvertFrom-Json)
-    if (@($allPending | Where-Object { $_.id -isnot [string] -and $_.id -eq $id }).Count -gt 0) {
+    if (@($allPending | Where-Object { $null -ne $_.id -and $_.id -isnot [string] }).Count -gt 0) {
         throw "Cannot reconcile worker $id"
     }
     $existing = @($allPending | Where-Object { $_.id -is [string] -and $_.id -eq $id })
