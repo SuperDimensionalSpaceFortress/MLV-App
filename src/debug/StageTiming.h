@@ -104,23 +104,45 @@ static inline int mlv_stage_timing_enabled(void)
 #define MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST() ((void)0)
 #endif
 
+/* ONE STREAM PER PROCESS (CI-FLAKE-STAGE-TIMING-RECORD-INTERLEAVE-1). Every record is kept whole by its stream's own
+ * lock, so that lock must be the same one for every writer. On Windows an append is a seek to the end and then a write,
+ * under a lock each handle has for itself: with two handles on the log, one handle's record can land over the other's.
+ * So the stream is one variable that the linker merges across every translation unit that includes this header (a
+ * function-local static of a static inline function is one PER unit), and it is set once. NULL until the first record. */
+#if defined(_WIN32)
+__declspec(selectany) FILE * g_mlv_stage_timing_stream = NULL;
+#else
+__attribute__((weak)) FILE * g_mlv_stage_timing_stream = NULL;
+#endif
+
+/* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named or it does not open. Threads that find no stream
+ * open each open one; the first to publish its own wins, and the others close theirs unused and take the winner's. */
 static inline FILE * mlv_stage_timing_stream(void)
 {
-    static int initialized = 0;
-    static FILE * stream = NULL;
+#if defined(_MSC_VER)
+    FILE * stream = (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)&g_mlv_stage_timing_stream, NULL, NULL);
+#else
+    FILE * stream = __atomic_load_n(&g_mlv_stage_timing_stream, __ATOMIC_ACQUIRE);
+#endif
+    if (stream) return stream;
 
-    if (!initialized)
+    MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
+    const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
+    FILE * opened = (path && path[0] != '\0') ? fopen(path, "a") : NULL;
+    if (!opened) opened = stderr;
+
+    /* stream is NULL here; a lost exchange leaves the published stream in it */
+#if defined(_MSC_VER)
+    stream = (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)&g_mlv_stage_timing_stream, opened, NULL);
+    if (!stream) return opened;
+#else
+    if (__atomic_compare_exchange_n(&g_mlv_stage_timing_stream, &stream, opened, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
     {
-        MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
-        const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
-        if (path && path[0] != '\0')
-        {
-            stream = fopen(path, "a");
-        }
-        initialized = 1;
+        return opened;
     }
-
-    return stream ? stream : stderr;
+#endif
+    if (opened != stderr) fclose(opened);
+    return stream;
 }
 
 /* HIGH-RESOLUTION MONOTONIC CLOCK.
@@ -246,8 +268,8 @@ static inline void mlv_stage_timing_note_elapsed(const char * stage, uint64_t fr
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12 (adversary b6751c6b A1): records that the reader reads by their
  * ADJACENCY (video_mlv.c: one llrawproc run's llrawproc, llrawproc_dual_iso, outcome marker and render mark) are written
  * as ONE unit. Each record is formatted into a local buffer, and the buffer goes to the stream in a single fwrite,
- * which the C runtime runs under the stream's own lock. A record another thread writes to that stream therefore lands
- * before or after the group, never inside it. No lock is held across any work but that one write. The record text is
+ * which the C runtime runs under the stream's own lock. Every record of the process goes to that one stream
+ * (mlv_stage_timing_stream), so another thread's record lands before or after the group, never inside it. No lock is held across any work but that one write. The record text is
  * the note functions' text above (a stage name is at most 47 characters, the snapshot's limit), so the reader sees the
  * same lines in the same order. Snapshots are written as each note writes them, before the enabled check. */
 enum { MLV_STAGE_TIMING_GROUP_CAPACITY = 4, MLV_STAGE_TIMING_GROUP_RECORD_BYTES = 512 };
