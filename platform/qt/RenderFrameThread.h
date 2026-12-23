@@ -459,6 +459,10 @@ public:
                           uint64_t epoch, const std::function<void()> &onIdleLocked );
     void resetPipelineOverlapMeter( void );
     playback_overlap::OverlapSnapshot pipelineOverlapSnapshot( void );
+    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build span. Only the meter's own lock, never m_mutex:
+     * the prep thread must not wait on the render thread here. */
+    void notePlaybackPrepBegin( void ) { m_overlapMeter.prepBegin( mlv_stage_timing_now() * 1000.0 ); }
+    void notePlaybackPrepEnd( void ) { m_overlapMeter.prepEnd( mlv_stage_timing_now() * 1000.0 ); }
     /* HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: lock-free, no clock read (the GUI samples it around one
      * texture present). r2 (adversary A1/A2 on 639d7cfc): no retained-slot count is kept beside the slot tokens. */
     playback_overlap::ReconActivity pipelineReconActivity( void ) const { return m_overlapMeter.reconActivity(); }

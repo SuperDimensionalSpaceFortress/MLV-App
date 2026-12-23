@@ -23,6 +23,9 @@
  *    (decode or recon worker), render busy, and both at once, and counts how many
  *    upstream starts began while a downstream frame was still rendering or awaiting
  *    its present. Frames counted are not proof of overlap; this is.
+ *    CPU-AMAZE-FULL-RES-OVERLAP-1 adds the playback prep thread's build span: its busy
+ *    time, and how much of it ran beside upstream work and beside a render.
+ *    A build already running at a reset is not counted.
  */
 
 #ifndef PLAYBACKDECODERENDEROVERLAP_H
@@ -106,6 +109,9 @@ struct OverlapSnapshot
     double renderBusyMs = 0.0;             //!< wall time with the render thread busy
     double overlapMs = 0.0;                //!< wall time with both busy at once
     double windowMs = 0.0;                 //!< wall time since reset
+    double prepBusyMs = 0.0;               //!< wall time with the playback prep thread building a frame
+    double prepUpstreamOverlapMs = 0.0;    //!< ...while a decode or recon worker was busy too
+    double prepRenderOverlapMs = 0.0;      //!< ...while the render thread was busy too
 
     /*! Share of render-busy time that some decode/recon ran under: 0 = strictly serial. */
     double overlapFractionOfRender() const
@@ -155,8 +161,8 @@ inline ReconActivity unpackReconActivity( uint64_t word )
     return a;
 }
 
-/*! Thread-safe: the decode worker, the recon worker and the render thread each
- *  report their own spans. Times are milliseconds on one monotonic clock. */
+/*! Thread-safe: the decode worker, the recon worker, the render thread and the playback prep
+ *  thread each report their own spans. Times are milliseconds on one monotonic clock. */
 class OverlapMeter
 {
 public:
@@ -168,6 +174,7 @@ public:
         m_decodeActive = 0;
         m_reconActive = 0;
         m_renderActive = 0;
+        m_prepActive = 0;
         m_resetMs = nowMs;
         m_lastMs = nowMs;
         m_armed = true;
@@ -221,6 +228,23 @@ public:
         if( m_renderActive > 0 ) --m_renderActive;
     }
 
+    /*! CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build of one frame. */
+    void prepBegin( double nowMs )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        if( !m_armed ) return;
+        advanceLocked( nowMs );
+        ++m_prepActive;
+    }
+
+    void prepEnd( double nowMs )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        if( !m_armed ) return;
+        advanceLocked( nowMs );
+        if( m_prepActive > 0 ) --m_prepActive;
+    }
+
     OverlapSnapshot snapshot( double nowMs )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
@@ -260,6 +284,9 @@ private:
         if( m_reconActive > 0 ) m_snapshot.reconBusyMs += dt;
         if( m_renderActive > 0 ) m_snapshot.renderBusyMs += dt;
         if( m_upstreamActive > 0 && m_renderActive > 0 ) m_snapshot.overlapMs += dt;
+        if( m_prepActive > 0 ) m_snapshot.prepBusyMs += dt;
+        if( m_prepActive > 0 && m_upstreamActive > 0 ) m_snapshot.prepUpstreamOverlapMs += dt;
+        if( m_prepActive > 0 && m_renderActive > 0 ) m_snapshot.prepRenderOverlapMs += dt;
         m_lastMs = nowMs;
         m_snapshot.windowMs = nowMs - m_resetMs;
     }
@@ -270,6 +297,7 @@ private:
     int m_decodeActive = 0;
     int m_reconActive = 0;
     int m_renderActive = 0;
+    int m_prepActive = 0;
     double m_resetMs = 0.0;
     double m_lastMs = 0.0;
     bool m_armed = false;

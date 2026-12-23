@@ -6268,7 +6268,9 @@ void MainWindow::playbackPrepThreadLoop( void )
         // prep-side count (lower-only; fast scaler, rgb16to8, pointwise and box downsample read it)
         // so the prep thread does not oversubscribe against ReconWorker.
         (void)mlvappApplyPlaybackOpenMpThreadCount( mlvappPlaybackPrepWorkerThreadCount() );
+        if( m_pRenderThread ) m_pRenderThread->notePlaybackPrepBegin();   // overlap_summary prep_* fields
         PlaybackPrepResult result = buildPlaybackPrepResult( task, &threadState );
+        if( m_pRenderThread ) m_pRenderThread->notePlaybackPrepEnd();
         result.workerQueueMs = task.workerQueueMs;
         result.workerTotalMs = ( mlv_stage_timing_now() - workerStart ) * 1000.0;
         // CPU-S1-PACE-NEXT-LEVER-1: the borrowed slot must not have changed under the build
@@ -38783,6 +38785,13 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                 .arg( static_cast<qulonglong>( raw.fg_unclaimed_decodes ) )
                 .arg( static_cast<qulonglong>( raw.evicted_unconsumed ) )
                 .arg( static_cast<qulonglong>( raw.duplicate_publishes ) );
+        // CPU-AMAZE-FULL-RES-OVERLAP-1: the prep thread's build time, and the parts of it beside decode/recon and beside a
+        // render. An inline GUI-thread build is not in it (playback_prep_inline_present_frames counts those).
+        const QString prepOverlapFields =
+            QStringLiteral( " prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3" )
+                .arg( overlap.prepBusyMs, 0, 'f', 3 )
+                .arg( overlap.prepUpstreamOverlapMs, 0, 'f', 3 )
+                .arg( overlap.prepRenderOverlapMs, 0, 'f', 3 );
         qInfo().noquote()
             << QStringLiteral(
                    "playback_smoke.overlap_summary session=%1 lookahead_depth=%2 "
@@ -38811,7 +38820,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                    .arg( overlap.decodeBusyMs, 0, 'f', 3 )
                    .arg( overlap.reconBusyMs, 0, 'f', 3 )
                    .arg( static_cast<qulonglong>( overlap.reconStartsHeldForRender ) )
-            + rawPrefetchFields;
+            + rawPrefetchFields + prepOverlapFields;
     }
 
     // PLAYBACK-BACHELOR-PRESENT-JITTER-1: where the lost frames went (PlaybackSlipHistogram.h). Slips and class

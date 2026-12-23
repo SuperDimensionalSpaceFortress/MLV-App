@@ -321,6 +321,106 @@ TEST(PlaybackDecodeRenderOverlapMeter, NextFrameUpstreamUnderTheRenderIsCountedA
     ASSERT_NEAR( s.windowMs, 71.0, 1e-9 );
 }
 
+// CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build span.
+TEST(PlaybackPrepOverlapMeter, PrepAloneIsBusyWithNoOverlap)
+{
+    OverlapMeter meter;
+    meter.prepBegin( 0.0 );              // not armed yet: ignored
+    meter.reset( 10.0 );
+    meter.prepBegin( 12.0 );
+    meter.prepEnd( 28.0 );
+    const OverlapSnapshot s = meter.snapshot( 40.0 );
+    ASSERT_NEAR( s.prepBusyMs, 16.0, 1e-9 );
+    ASSERT_NEAR( s.prepUpstreamOverlapMs, 0.0, 1e-9 );
+    ASSERT_NEAR( s.prepRenderOverlapMs, 0.0, 1e-9 );
+    ASSERT_NEAR( s.windowMs, 30.0, 1e-9 );
+}
+
+TEST(PlaybackPrepOverlapMeter, PrepBesideUpstreamCountsOnlyTheSharedTime)
+{
+    OverlapMeter meter;
+    meter.reset( 0.0 );
+    meter.prepBegin( 0.0 );
+    meter.upstreamBegin( 5.0, true );
+    meter.prepEnd( 16.0 );
+    meter.upstreamEnd( 35.0 );
+    const OverlapSnapshot s = meter.snapshot( 35.0 );
+    ASSERT_NEAR( s.prepBusyMs, 16.0, 1e-9 );
+    ASSERT_NEAR( s.prepUpstreamOverlapMs, 11.0, 1e-9 );
+    ASSERT_NEAR( s.prepRenderOverlapMs, 0.0, 1e-9 );
+}
+
+TEST(PlaybackPrepOverlapMeter, PrepBesideRenderCountsOnlyTheSharedTime)
+{
+    OverlapMeter meter;
+    meter.reset( 0.0 );
+    meter.renderBegin( 0.0, false );
+    meter.prepBegin( 2.0 );
+    meter.renderEnd( 5.0 );
+    meter.prepEnd( 18.0 );
+    const OverlapSnapshot s = meter.snapshot( 18.0 );
+    ASSERT_NEAR( s.prepBusyMs, 16.0, 1e-9 );
+    ASSERT_NEAR( s.prepRenderOverlapMs, 3.0, 1e-9 );
+    ASSERT_NEAR( s.prepUpstreamOverlapMs, 0.0, 1e-9 );
+}
+
+TEST(PlaybackPrepOverlapMeter, AResetWhilePrepIsActiveDropsThatBuildAndNotTheNext)
+{
+    OverlapMeter meter;
+    meter.reset( 0.0 );
+    meter.prepBegin( 0.0 );
+    meter.reset( 10.0 );
+    ASSERT_NEAR( meter.snapshot( 15.0 ).prepBusyMs, 0.0, 1e-9 );
+    meter.prepEnd( 20.0 );               // the dropped build ends: the count must not go negative
+    meter.prepBegin( 30.0 );
+    meter.prepEnd( 35.0 );
+    ASSERT_NEAR( meter.snapshot( 40.0 ).prepBusyMs, 5.0, 1e-9 );
+}
+
+TEST(PlaybackPrepOverlapMeter, AnEndWithoutABeginIsIgnored)
+{
+    OverlapMeter meter;
+    meter.reset( 0.0 );
+    meter.prepEnd( 5.0 );
+    ASSERT_NEAR( meter.snapshot( 8.0 ).prepBusyMs, 0.0, 1e-9 );
+    meter.prepBegin( 10.0 );
+    meter.prepEnd( 14.0 );
+    ASSERT_NEAR( meter.snapshot( 20.0 ).prepBusyMs, 4.0, 1e-9 );
+}
+
+TEST(PlaybackPrepOverlapMeter, PrepLeavesEveryExistingFieldUnchanged)
+{
+    const auto run = []( bool withPrep )
+    {
+        OverlapMeter meter;
+        meter.reset( 0.0 );
+        meter.upstreamBegin( 0.0, false );
+        if( withPrep ) meter.prepBegin( 3.0 );
+        meter.upstreamEnd( 30.0 );
+        meter.renderBegin( 30.0, false );
+        meter.upstreamBegin( 34.0, true );
+        if( withPrep ) meter.prepEnd( 37.0 );
+        meter.renderEnd( 41.0 );
+        meter.upstreamEnd( 60.0 );
+        return meter.snapshot( 71.0 );
+    };
+    const OverlapSnapshot without = run( false );
+    const OverlapSnapshot with = run( true );
+    ASSERT_NEAR( without.overlapMs, 7.0, 1e-9 );
+    ASSERT_NEAR( with.overlapMs, without.overlapMs, 1e-9 );
+    ASSERT_NEAR( with.overlapFractionOfRender(), without.overlapFractionOfRender(), 1e-9 );
+    ASSERT_NEAR( with.upstreamBusyMs, without.upstreamBusyMs, 1e-9 );
+    ASSERT_NEAR( with.reconBusyMs, without.reconBusyMs, 1e-9 );
+    ASSERT_NEAR( with.renderBusyMs, without.renderBusyMs, 1e-9 );
+    ASSERT_NEAR( with.windowMs, without.windowMs, 1e-9 );
+    ASSERT_EQ( with.upstreamStarts, without.upstreamStarts );
+    ASSERT_EQ( with.renderStarts, without.renderStarts );
+    ASSERT_NEAR( without.prepBusyMs, 0.0, 1e-9 );
+    ASSERT_NEAR( with.prepBusyMs, 34.0, 1e-9 );
+    ASSERT_NEAR( with.prepUpstreamOverlapMs, 30.0, 1e-9 );
+    ASSERT_NEAR( with.prepRenderOverlapMs, 7.0, 1e-9 );
+}
+
 TEST(PlaybackDecodeRenderOverlapPipeline, OneFrameInFlightReproducesTheSerialBaseline)
 {
     // depth 0 is master before this card (and the env kill switch): ~47 ms a frame, ~21 fps, no overlap.
@@ -425,4 +525,27 @@ TEST(PlaybackDecodeRenderOverlapWiring, TheRenderThreadReportsEveryStageToTheMet
     ASSERT_TRUE( rft.contains( QStringLiteral("playback_overlap::reconMayStart(") ) );
     ASSERT_TRUE( rft.contains( QStringLiteral("m_reconWaitCondition.wakeAll();\n        m_mutex.unlock();\n        emit frameReady();") ) );
     ASSERT_TRUE( rft.contains( QStringLiteral("playback_overlap::blocksPlaybackAdvance(") ) );
+}
+
+TEST(PlaybackPrepOverlapWiring, OnlyTheWorkerBuildIsTimedAndTheThreeFieldsEndTheSummary)
+{
+    const QString mw = readRepoText( "platform/qt/MainWindow.cpp" );
+    ASSERT_FALSE( mw.isEmpty() );
+    // Once each in the whole file, tight around the worker's build: the inline GUI-thread build stays untimed.
+    ASSERT_EQ( mw.count( QStringLiteral("notePlaybackPrepBegin()") ), 1 );
+    ASSERT_EQ( mw.count( QStringLiteral("notePlaybackPrepEnd()") ), 1 );
+    ASSERT_TRUE( mw.contains( QStringLiteral(
+        "        if( m_pRenderThread ) m_pRenderThread->notePlaybackPrepBegin();   // overlap_summary prep_* fields\n"
+        "        PlaybackPrepResult result = buildPlaybackPrepResult( task, &threadState );\n"
+        "        if( m_pRenderThread ) m_pRenderThread->notePlaybackPrepEnd();\n") ) );
+    ASSERT_TRUE( mw.contains( QStringLiteral(
+        "\" prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3\" )\n"
+        "                .arg( overlap.prepBusyMs, 0, 'f', 3 )\n"
+        "                .arg( overlap.prepUpstreamOverlapMs, 0, 'f', 3 )\n"
+        "                .arg( overlap.prepRenderOverlapMs, 0, 'f', 3 );") ) );
+    ASSERT_TRUE( mw.contains( QStringLiteral("            + rawPrefetchFields + prepOverlapFields;\n") ) );
+    // The two calls take the meter's lock only.
+    const QString rfh = readRepoText( "platform/qt/RenderFrameThread.h" );
+    ASSERT_TRUE( rfh.contains( QStringLiteral("void notePlaybackPrepBegin( void ) { m_overlapMeter.prepBegin( mlv_stage_timing_now() * 1000.0 ); }") ) );
+    ASSERT_TRUE( rfh.contains( QStringLiteral("void notePlaybackPrepEnd( void ) { m_overlapMeter.prepEnd( mlv_stage_timing_now() * 1000.0 ); }") ) );
 }
