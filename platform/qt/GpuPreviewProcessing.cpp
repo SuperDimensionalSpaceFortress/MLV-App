@@ -6631,7 +6631,13 @@ QByteArray gpuPreviewProcessingBoxBlurFragmentShaderSource(void)
         "        else c.y = clamp(px.y + off, 0.0, texSize.y - 1.0);\n"
         "        sum += floor(texture2D(src, (c + vec2(0.5)) / texSize).rgb * 65535.0 + 0.5);\n"
         "    }\n"
+        /* A driver can approximate division with a reciprocal. At integer
+         * boundaries the truncated quotient can then be one low or high.
+         * Recover the CPU quotient by requiring 0 <= rest < diameter.
+         * Even 65536 * 255 fits exactly in the float32 integer range. */
         "    vec3 blurred = floor(sum / diameter);\n"
+        "    vec3 rest = sum - blurred * diameter;\n"
+        "    blurred += step(vec3(diameter), rest) - (vec3(1.0) - step(vec3(0.0), rest));\n"
         "    vec3 outv = mix(center, blurred, channelMask);\n"
         "    gl_FragColor = vec4(outv / 65535.0, 1.0);\n"
         "}\n");
