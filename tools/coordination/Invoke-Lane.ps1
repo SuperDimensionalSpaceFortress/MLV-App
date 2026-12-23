@@ -4615,8 +4615,13 @@ catch {
         $timedOut = $true
         $exitCode = -1
         $failure = $null
-        if ($cfg.engine -eq 'agy' -and ($null -eq $proc -or -not $jobAssigned -or $_.Exception.Message -eq 'launch-budget-exhausted' -or $_.Exception.Message -like 'agy stdin write budget exhausted*')) {
-            $agyNoChildTimeout = $true
+        if ($cfg.engine -eq 'agy') {
+            $providerRefusal = $null
+            $ResolvedModel = 'unknown'
+            $agyDeadlineExpired = $true
+            if ($null -eq $proc -or -not $jobAssigned -or $_.Exception.Message -eq 'launch-budget-exhausted' -or $_.Exception.Message -like 'agy stdin write budget exhausted*') {
+                $agyNoChildTimeout = $true
+            }
         }
     } else {
         $failure = $_.Exception.Message

@@ -2138,3 +2138,50 @@ def test_r41_sol_r40_last_write_failure_clears_output_metadata(tmp_path: Path):
     assert rcpt["outputBytes"] == 0, rcpt
     assert rcpt["outputSha256"].lower() == hashlib.sha256(b"").hexdigest(), rcpt
     assert "simulated last-file write denial" in str(rcpt.get("failure", "")), rcpt
+
+
+def test_r45_timeout_during_final_write_clears_provider_refusal(tmp_path: Path):
+    """sol r44 / fable r44: TimeoutException raised during Write-Utf8NoBomAtomic at agy final-answer
+    write must clear $providerRefusal and set resolvedModel=unknown, exiting 124 with timedOut=true."""
+    fake = tmp_path / "fake_agy_refusal_timeout.cmd"
+    fake.write_text(
+        "@echo off\r\n"
+        "echo Error: rate limit exceeded 1>&2\r\n"
+        "exit /b 1\r\n",
+        encoding="utf-8",
+    )
+    run_dir = tmp_path / "run"
+    board_dir = tmp_path / "board"
+    board_dir.mkdir()
+    inv = _prepare_invoke_lane(tmp_path, fake)
+    src = inv.read_text(encoding="utf-8")
+    needle = "    # PR1145 r40 (sol r39 #1):"
+    assert needle in src
+    stub = (
+        "    function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQpc = 0) {\n"
+        "        if ($Path -eq $lastPath) {\n"
+        "            throw [System.TimeoutException]::new('simulated agy final-answer write deadline')\n"
+        "        }\n"
+        "        Write-Utf8NoBom $Path $Content\n"
+        "    }\n"
+    )
+    inv.write_text(src.replace(needle, stub + needle, 1), encoding="utf-8")
+    env = os.environ.copy()
+    env["MLV_BOARD_ROOT"] = str(board_dir)
+    proc = subprocess.run(
+        [
+            "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(inv),
+            "-Lane", "helium", "-Prompt", "Reply OK",
+            "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_dir),
+            "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+        ],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 124, proc.stdout + proc.stderr
+    rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+    assert rcpt["timedOut"] is True, rcpt
+    assert rcpt.get("providerRefusal") is None, rcpt
+    assert rcpt["resolvedModel"] == "unknown", rcpt
+    assert rcpt["state"] != "refused", rcpt
+
