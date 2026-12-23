@@ -2613,12 +2613,14 @@ private:
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
     void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
     QString dynamicReplayBinding();
+    QByteArray dynamicSamplingGrade();
     void deleteSession( void );
     bool isFileInSession( QString fileName );
     void pasteReceiptFromClipboardTo( int row );
     void setSliders(ReceiptSettings *sliders , bool paste);
     void resetSliders( void );
     void setReceipt( ReceiptSettings *sliders );
+    void captureReceiptControls( ReceiptSettings *receipt );
     void replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings *receiptSource , bool paste);
     void resetReceiptWithDefault( ReceiptSettings *receipt );
     int showFileInEditor(int row);

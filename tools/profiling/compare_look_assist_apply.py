@@ -72,9 +72,12 @@ _INPUT_CHOICES = {
     # RAW sliders cover at most 16 bits. The black slider stores tenths.
     "raw_black": range(655351), "raw_white": range(65536),
 }
+_PLAY_RUNTIME = ("play_raw", "play_iso", "play_interp", "play_alias",
+                 "play_fullres", "play_force_mean", "play_disable_alias")
+_PLAY_EVENTS = ("play.toggled.begin", "play.toggled.end", "play.triggered.begin", "play.triggered.end")
 _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
                    "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
-                   "frame_refresh.request", "play.toggled.begin", "play.triggered.end")
+                   "frame_refresh.request") + _PLAY_EVENTS
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 
 
@@ -251,11 +254,19 @@ def dynamic_replay(rows, arm):
         if "event" in fields or (event in _DYNAMIC_EVENTS + COMPARED_EVENTS + (VISUAL_STATE_EVENT,)
                                  and None in fields.values()):
             return events, f"{arm}: ambiguous {event} at line {number}"
-        if event in ("play.toggled.begin", "look_assist.dynamic.toggle",
-                     "look_assist.toggle.begin", "look_assist.toggle.end"):
+        if event in _PLAY_EVENTS:
             if fields.get("checked") not in ("0", "1"):
                 return events, f"{arm}: invalid {event}.checked at line {number}"
-            if event != "play.toggled.begin" and fields["checked"] == "0":
+            if event.startswith("play.triggered.") and fields.get("action_checked") != fields["checked"]:
+                return events, f"{arm}: mismatched Play action at line {number}"
+            if fields["checked"] == "0":
+                if state in ("starting", "toggled", "triggering"):
+                    return events, f"{arm}: interrupted Play at line {number}"
+                continue
+        if event in ("look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end"):
+            if fields.get("checked") not in ("0", "1"):
+                return events, f"{arm}: invalid {event}.checked at line {number}"
+            if fields["checked"] == "0":
                 state = "idle"
         if event == "frame_refresh.request":
             if not fields.get("reason"):
@@ -275,7 +286,9 @@ def dynamic_replay(rows, arm):
             if fields.get("raw_fixes_enabled") not in ("0", "1"):
                 return events, f"{arm}: missing or invalid RAW correction status at line {number}"
             cut_in, anchor, cut_out = (_int_or_none(fields.get(k)) for k in ("cut_in", "anchor", "cut_out"))
-            if None in (cut_in, anchor, cut_out) or not 0 <= cut_in <= anchor <= cut_out < 2147483647:
+            # A one-frame cut returns the anchor copy without sampling another frame.
+            if (None in (cut_in, anchor, cut_out) or not 0 <= cut_in <= anchor <= cut_out < 2147483647
+                    or cut_in == cut_out):
                 return events, f"{arm}: invalid sample schedule at line {number}"
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
@@ -292,7 +305,8 @@ def dynamic_replay(rows, arm):
             state = "completed"
         elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
             keys = ("position",)
-            if state != "completed" or fields.get("reset_current") != "1" or fields.get("file_loaded") != "1":
+            if (state != "completed" or fields.get("reset_current") != "1"
+                    or fields.get("file_loaded") != "1" or fields.get("play_checked") != "0"):
                 return events, f"{arm}: invalid dynamic refresh request at line {number}"
             refresh_position = _int_or_none(fields.get("position"))
             if refresh_position is None or not cut_in <= refresh_position <= cut_out:
@@ -314,12 +328,26 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: Play at line {number} started at {position}, refreshed {refresh_position}"
             play_position = position
             state = "starting"
-        elif event == "play.triggered.end":
-            if fields.get("checked") == "0" and state != "starting":
-                continue
-            # The triggered handler can wrap to the first frame after the toggle.
+        elif event == "play.toggled.end":
             keys = ("position",)
-            if (state != "starting" or fields.get("checked") != "1" or fields.get("action_checked") != "1"
+            if state != "starting" or _int_or_none(fields.get("position")) != play_position:
+                return events, f"{arm}: missing or changed Play toggle at line {number}"
+            state = "toggled"
+        elif event == "play.triggered.begin":
+            keys = ("position",)
+            if (state != "toggled" or fields.get("file_loaded") != "1"
+                    or fields.get("cut_in") != str(cut_in + 1) or fields.get("cut_out") != str(cut_out + 1)
+                    or _int_or_none(fields.get("position")) != play_position):
+                return events, f"{arm}: missing or changed Play trigger at line {number}"
+            state = "triggering"
+        elif event == "play.triggered.end":
+            # The triggered handler can wrap to the first frame after the toggle.
+            keys = ("position",) + _PLAY_RUNTIME
+            for key in _PLAY_RUNTIME:
+                valid = ("0", "1", "2") if key == "play_iso" else ("0", "1")
+                if fields.get(key) not in valid:
+                    return events, f"{arm}: invalid runtime {key} at line {number}"
+            if (state != "triggering"
                     or fields.get("binding_sha256") != binding or fields.get("open_generation") != generation
                     or _int_or_none(fields.get("position")) != play_position):
                 return events, f"{arm}: missing or changed Play start at line {number}"

@@ -282,11 +282,55 @@ class DynamicCompletionTests(unittest.TestCase):
                 "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64
                 + " measured=1 binding_sha256=" + "c" * 64 + " open_generation=3")
     refresh = line("10.951", "0x1", "frame_refresh.request",
-                   "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 position=0")
+                   "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 play_checked=0 position=0")
     toggle = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
+    toggled = line("11.000", "0x1", "play.toggled.end", "checked=1 position=0")
+    trigger = line("11.001", "0x1", "play.triggered.begin",
+                   "checked=1 action_checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
     triggered = line("11.001", "0x1", "play.triggered.end", "checked=1 reason=no_audio action_checked=1 position=0"
+                     + " play_raw=1 play_iso=1 play_interp=0 play_alias=0 play_fullres=1"
+                     + " play_force_mean=1 play_disable_alias=0"
                      + " binding_sha256=" + "c" * 64 + " open_generation=3")
-    play = toggle + "\n" + triggered
+    play = "\n".join((toggle, toggled, trigger, triggered))
+
+    def test_strict_completion_needs_a_non_anchor_sample(self):
+        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        for last in (0, 1):
+            start = self.start.replace("anchor=30", "anchor=0").replace("cut_out=90", f"cut_out={last}")
+            trace = self.trace(start, done, self.refresh, self.play.replace("cut_out=91", f"cut_out={last + 1}"))
+            self.assertEqual(bool(compare.run(trace, trace, require_dynamic=True)["failures"]), last == 0)
+
+    def test_runtime_iso_setting_overrides_must_match_even_when_selected_controls_match(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for token in ("play_raw=1", "play_iso=1", "play_interp=0", "play_alias=0",
+                      "play_fullres=1", "play_force_mean=1", "play_disable_alias=0"):
+            key = token.split("=")[0]
+            with self.subTest(key=key):
+                changed = good.replace(token, key + ("=1" if token.endswith("0") else "=0"))
+                self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+                for value in ("", key + "=3", token + " " + token):
+                    bad = good.replace(token, value)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_reject_active_refresh_or_interrupted_play(self):
+        parts = self.toggle, self.toggled, self.trigger, self.triggered
+        for refresh in (self.refresh.replace("play_checked=0", value)
+                        for value in ("", "play_checked=1", "play_checked=0 play_checked=1")):
+            trace = self.trace(self.start, self.done, refresh, self.play)
+            self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        for event in parts:
+            stop = event.replace("checked=1", "checked=0")
+            for i in range(1, 4):
+                with self.subTest(event=event, i=i):
+                    trace = self.trace(self.start, self.done, self.refresh, *parts[:i], stop, *parts[i:])
+                    self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+            for broken in ((event, self.done, self.refresh, self.play),
+                           (self.done, self.refresh, *(part for part in parts if part != event))):
+                trace = self.trace(self.start, *broken)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        trace = self.trace(self.start, self.done, self.refresh, *parts, *(
+            event.replace("checked=1", "checked=0") for event in parts), *parts)
+        self.assertFalse(compare.run(trace, trace, require_dynamic=True)["failures"])
 
     def trace(self, *events):
         return "\n".join((arm().rsplit("\n", 2)[0],) + events)

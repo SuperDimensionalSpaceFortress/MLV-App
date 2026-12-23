@@ -370,6 +370,10 @@ private:
                 &result.workersStarted,
                 &result.workersSampled,
                 &result.allSamplesMeasured );
+            // A failed external calibration open may have disabled correction
+            // on this private clip. Check the original request as well.
+            if( requested.rawFixesEnabled() && requested.darkFrameEnabled() == 1 )
+                result.allSamplesMeasured = false;
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );

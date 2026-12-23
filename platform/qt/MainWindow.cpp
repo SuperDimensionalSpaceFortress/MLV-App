@@ -24720,6 +24720,40 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     // r3 (adversary 64a60a72 A2): after a prep-refused open the sliders can describe no receipt
     // (reset values, or an export job's settings); nothing is saved from them until setSliders runs.
     if( m_slidersDetachedFromReceipt ) return;
+    captureReceiptControls( receipt );
+    // The flavor APPLIED, not the one merely selected: after a safety fallback the sliders are the baseline's and the
+    // receipt must not name Cinematic over them. Untouched ungraded clips with Look Assist off keep an empty flavor so
+    // they continue tracking the user's global Default Look Profile until explicitly changed or graded.
+    receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue(
+        receipt,
+        look_assist_lifecycle::flavorToPersistInReceipt(
+            receipt->lookAssistFlavor(),
+            receipt->lookAssistEnabled(),
+            receipt->lookAssistBaselineValid(),
+            receipt->lookAssistGradeLanded(),
+            lookAssistFlavorName( currentLookAssistFlavor() ) ) ) );
+    const bool lookAssistChecked = ui->checkBoxLookAssistEnable->isChecked();
+    const bool dynamicChecked = ui->checkBoxLookAssistDynamic->isChecked();
+    const bool activeCurveMatchesReceipt =
+        ( receipt == m_activeDynamicLookReceipt && !m_activeDynamicLookCurve.isEmpty() );
+    receipt->setLookAssistKeyframes(
+        export_receipt::serializedDynamicKeyframesForSetReceipt(
+            lookAssistChecked,
+            dynamicChecked,
+            activeCurveMatchesReceipt,
+            activeCurveMatchesReceipt ? m_activeDynamicLookCurve.serialize() : QString() ) );
+    // A refused open can leave the empty object with no processing attached.
+    const bool clipProcessingAttached = m_pMlvObject && m_pMlvObject->processing;
+    if( clipProcessingAttached ) receipt->setDualIsoForced( llrpGetDualIsoValidity( m_pMlvObject ) );
+    if( clipProcessingAttached )
+    {
+        receipt->setDualIsoWhite( processingGetWhiteLevel( m_pMlvObject->processing ) );
+        receipt->setDualIsoBlack( processingGetBlackLevel( m_pMlvObject->processing ) );
+    }
+}
+
+void MainWindow::captureReceiptControls( ReceiptSettings *receipt )
+{
     receipt->setExposure( ui->horizontalSliderExposure->value() );
     receipt->setContrast( ui->horizontalSliderContrast->value() );
     receipt->setPivot( ui->horizontalSliderPivot->value() );
@@ -24773,28 +24807,7 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
 
     receipt->setRawFixesEnabled( ui->checkBoxRawFixEnable->isChecked() );
     receipt->setLookAssistEnabled( ui->checkBoxLookAssistEnable->isChecked() );
-    // The flavor APPLIED, not the one merely selected: after a safety fallback the sliders are the baseline's and the
-    // receipt must not name Cinematic over them. Untouched ungraded clips with Look Assist off keep an empty flavor so
-    // they continue tracking the user's global Default Look Profile until explicitly changed or graded.
-    receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue(
-        receipt,
-        look_assist_lifecycle::flavorToPersistInReceipt(
-            receipt->lookAssistFlavor(),
-            receipt->lookAssistEnabled(),
-            receipt->lookAssistBaselineValid(),
-            receipt->lookAssistGradeLanded(),
-            lookAssistFlavorName( currentLookAssistFlavor() ) ) ) );
-    const bool lookAssistChecked = ui->checkBoxLookAssistEnable->isChecked();
-    const bool dynamicChecked = ui->checkBoxLookAssistDynamic->isChecked();
-    receipt->setLookAssistDynamic( dynamicChecked );
-    const bool activeCurveMatchesReceipt =
-        ( receipt == m_activeDynamicLookReceipt && !m_activeDynamicLookCurve.isEmpty() );
-    receipt->setLookAssistKeyframes(
-        export_receipt::serializedDynamicKeyframesForSetReceipt(
-            lookAssistChecked,
-            dynamicChecked,
-            activeCurveMatchesReceipt,
-            activeCurveMatchesReceipt ? m_activeDynamicLookCurve.serialize() : QString() ) );
+    receipt->setLookAssistDynamic( ui->checkBoxLookAssistDynamic->isChecked() );
     receipt->setVerticalStripes( toolButtonVerticalStripesCurrentIndex() );
     receipt->setFocusPixels( toolButtonFocusPixelsCurrentIndex() );
     receipt->setFpiMethod( toolButtonFocusPixelsIntMethodCurrentIndex() );
@@ -24805,10 +24818,6 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     receipt->setPatternNoise( toolButtonPatternNoiseCurrentIndex() );
     receipt->setUpsideDown( toolButtonUpsideDownCurrentIndex() );
     receipt->setDeflickerTarget( ui->spinBoxDeflickerTarget->value() );
-    // r3 (adversary A2): a refused open can leave the empty object (no processing attached); the
-    // receipt then keeps its own clip-local Dual ISO validity and levels.
-    const bool clipProcessingAttached = m_pMlvObject && m_pMlvObject->processing;
-    if( clipProcessingAttached ) receipt->setDualIsoForced( llrpGetDualIsoValidity( m_pMlvObject ) );
     receipt->setDualIso( toolButtonDualIsoCurrentIndex() );
     receipt->setDualIsoPattern( ui->DualIsoPatternComboBox->currentIndex() );
     receipt->setDualIsoEvCorrection( ui->horizontalSliderDualIsoEvCorrection->value() );
@@ -24816,11 +24825,6 @@ void MainWindow::setReceipt( ReceiptSettings *receipt )
     receipt->setDualIsoInterpolation( toolButtonDualIsoInterpolationCurrentIndex() );
     receipt->setDualIsoAliasMap( toolButtonDualIsoAliasMapCurrentIndex() );
     receipt->setDualIsoFrBlending( toolButtonDualIsoFullresBlendingCurrentIndex() );
-    if( clipProcessingAttached )
-    {
-        receipt->setDualIsoWhite( processingGetWhiteLevel( m_pMlvObject->processing ) );
-        receipt->setDualIsoBlack( processingGetBlackLevel( m_pMlvObject->processing ) );
-    }
     receipt->setDarkFrameFileName( ui->lineEditDarkFrameFile->text() );
     receipt->setDarkFrameEnabled( toolButtonDarkFrameSubtractionCurrentIndex() );
     receipt->setRawBlack( ui->horizontalSliderRawBlack->value() );
@@ -26763,11 +26767,32 @@ void MainWindow::prewarmDynamicGpuConfigCacheForActiveCurve( void )
     m_dynamicGpuConfigCachePrewarmedDigest = curveAndBaseDigest != 0 ? curveAndBaseDigest : 1ULL;
 }
 
+// While the worker is away the user can edit the live controls without
+// saving. Only exposure, temperature and tint have a defined curve offset.
+QByteArray MainWindow::dynamicSamplingGrade()
+{
+    if( m_slidersDetachedFromReceipt || !ACTIVE_RECEIPT ) return {};
+    ReceiptSettings live = *ACTIVE_RECEIPT;
+    captureReceiptControls( &live );
+    live.setExposure( 0 );
+    live.setTemperature( 6000 );
+    live.setTint( 0 );
+    live.setLastPlaybackPosition( 0 );
+    QByteArray bytes;
+    QXmlStreamWriter writer( &bytes );
+    writer.writeStartElement( QStringLiteral("controls") );
+    writer.writeAttribute( QStringLiteral("generation"), QString::number( m_clipOpenGeneration ) );
+    writer.writeAttribute( QStringLiteral("flavor"), lookAssistFlavorName( currentLookAssistFlavor() ) );
+    writeXmlElementsToFile( &writer, &live );
+    writer.writeEndElement();
+    return writer.hasError() ? QByteArray() : QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 );
+}
+
 // Snapshot at curve delivery and after Play has normalized the cut. A receipt
 // reload, a different clip, or an uncommitted slider edit invalidates the replay.
 QString MainWindow::dynamicReplayBinding()
 {
-    if( !m_activeDynamicLookReceipt || !receiptOwnedByLoadedClip( "dynamic-replay" )
+    if( m_slidersDetachedFromReceipt || !m_activeDynamicLookReceipt || !receiptOwnedByLoadedClip( "dynamic-replay" )
         || m_activeDynamicLookReceipt != ACTIVE_RECEIPT || !ACTIVE_RECEIPT->lookAssistEnabled()
         || !ACTIVE_RECEIPT->lookAssistDynamic() || m_activeDynamicLookCurve.isEmpty()
         || m_activeDynamicLookCurve.serialize() != ACTIVE_RECEIPT->lookAssistKeyframes() )
@@ -26778,6 +26803,15 @@ QString MainWindow::dynamicReplayBinding()
     writer.writeStartElement( QStringLiteral("play") );
     writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
     writer.writeAttribute( QStringLiteral("row"), QString::number( SESSION_ACTIVE_CLIP_ROW ) );
+    // Capture unsaved controls without saving them or reading mutable render levels.
+    ReceiptSettings live = *ACTIVE_RECEIPT;
+    captureReceiptControls( &live );
+    writer.writeStartElement( QStringLiteral("controls") );
+    writeXmlElementsToFile( &writer, &live );
+    writer.writeEndElement();
+    writer.writeTextElement( QStringLiteral("selectedFlavor"), lookAssistFlavorName( currentLookAssistFlavor() ) );
+    writer.writeTextElement( QStringLiteral("appliedFlavor"),
+        m_lookAssistFlavorOutcome.receiptValue( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistFlavor() ) );
     for( int value : { ui->horizontalSliderExposure->value(), ui->horizontalSliderContrast->value(),
                        ui->horizontalSliderPivot->value(), ui->horizontalSliderShadows->value(),
                        ui->horizontalSliderHighlights->value(), ui->horizontalSliderVibrance->value(),
@@ -26826,6 +26860,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.clipPath = ACTIVE_CLIP->getPath();
     job.receipt = *receipt;
     job.receiptIdentity = receipt;
+    const QByteArray launchGrade = dynamicSamplingGrade();
+    const bool rawMatches = job.receipt.rawFixesEnabled() == ui->checkBoxRawFixEnable->isChecked()
+        && ( !job.receipt.rawFixesEnabled()
+             || ( job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()
+                  && job.receipt.rawWhite() == ui->horizontalSliderRawWhite->value() ) );
     job.cutIn0 = cutIn0;
     job.cutOut0 = cutOut0;
     job.anchorKeyframe.frameIndex = qBound( cutIn0, anchorFrame, cutOut0 );
@@ -26876,7 +26915,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint]( const DynamicLookAssistSampler::Result &result )
+        [this, launchExp, launchTemp, launchTint, launchGrade, rawMatches]( const DynamicLookAssistSampler::Result &result )
         {
             const auto resumeIfWaiting = [this]( const void *identity )
             {
@@ -26910,6 +26949,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
 
             clearDynamicPendingTrim();
+            if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade() )
+            {
+                logInteractionEvent( QStringLiteral("look_assist.dynamic.sample_rejected"),
+                                     QStringLiteral("reason=grade_changed") );
+                resumeIfWaiting( result.receiptIdentity );
+                return;
+            }
             lookassist::LookAssistKeyframeCurve landedCurve = result.curve;
             // Preserve any manual exposure / WB trims made by the user while sampling was in flight.
             const int dExp = ui->horizontalSliderExposure->value() - launchExp;
@@ -26940,7 +26986,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( dTint )
                     .arg( QString::fromLatin1( QCryptographicHash::hash(
                         ACTIVE_RECEIPT->lookAssistKeyframes().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) )
-                    .arg( bool01( result.allSamplesMeasured && result.workersSampled > 0 ) )
+                    .arg( bool01( rawMatches && result.allSamplesMeasured && result.workersSampled > 0 ) )
                     .arg( dynamicReplayBinding() )
                     .arg( m_clipOpenGeneration ) );
             clearLookAssistProgress();
@@ -33981,9 +34027,19 @@ void MainWindow::on_actionPlay_triggered(bool checked)
     if( checked && m_pAudioPlayback ) m_pAudioPlayback->clearStartReport();
 
     const auto replayEvidence = [this, checked]() -> QString {
-        if( !checked || !m_activeDynamicLookReceipt ) return {};
-        return QStringLiteral(" binding_sha256=%1 open_generation=%2")
-            .arg( dynamicReplayBinding() ).arg( m_clipOpenGeneration );
+        if( !checked || !m_activeDynamicLookReceipt || !m_pMlvObject || !m_pMlvObject->llrawproc ) return {};
+        // The toggle has applied the runtime policy. Keep overrides separate
+        // from selected controls and from the pre-Play grade binding.
+        return QStringLiteral(" binding_sha256=%1 open_generation=%2 play_raw=%3 play_iso=%4 play_interp=%5"
+                              " play_alias=%6 play_fullres=%7 play_force_mean=%8 play_disable_alias=%9")
+            .arg( dynamicReplayBinding() ).arg( m_clipOpenGeneration )
+            .arg( llrpGetFixRawMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoInterpolationMethod( m_pMlvObject ) )
+            .arg( llrpGetDualIsoAliasMapMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoFullResBlendingMode( m_pMlvObject ) )
+            .arg( llrpGetDualIsoPlaybackForceMean23( m_pMlvObject ) )
+            .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject ) );
     };
     //If no audio, we have nothing to do here
     if( !doesMlvHaveAudio( m_pMlvObject ) )

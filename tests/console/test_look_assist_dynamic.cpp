@@ -75,6 +75,83 @@ TEST(LookAssistDynamic, BrightnessAlonePreservesNeutralChromaticity)
     }
 }
 
+TEST(LookAssistDynamic, ExchangingBrightnessOnTwoSurfacesKeepsTheirWhiteBalance)
+{
+    std::vector<unsigned char> ref, sample;
+    for (int i = 0; i < 256; ++i)
+    {
+        ref.insert(ref.end(), {88, 80, 74, 146, 160, 174});
+        sample.insert(sample.end(), {176, 160, 148, 73, 80, 87});
+    }
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    for (bool reverse : {false, true})
+    {
+        const auto pair = lookAssistDynamicNeutralPair(reverse ? sample.data() : ref.data(),
+            reverse ? ref.data() : sample.data(), 512, 80, 80);
+        ASSERT_EQ(512, pair.anchor.neutralMidtoneSamples);
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+        int temp = 0, tint = 0;
+        lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+            anchor, {}, &temp, &tint, pair.anchor);
+        ASSERT_EQ(anchor.temperature, temp);
+        ASSERT_EQ(anchor.tint, tint);
+    }
+}
+
+TEST(LookAssistDynamic, DimSharedNeutralsCanCorrectARejectedPatchWithoutSkippingTheSolve)
+{
+    std::vector<unsigned char> ref(512 * 3, 80), sample;
+    for (int i = 0; i < 512; ++i) sample.insert(sample.end(), {27, 32, 37});
+    const auto pair = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 80, 31);
+    ASSERT_EQ(512, pair.sample.balanceSamples);
+    ASSERT_EQ(0, pair.sample.neutralMidtoneSamples);
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(pair.anchor, 512));
+    ASSERT_FALSE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    int temp = 0, tint = 0;
+    lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+        anchor, {}, &temp, &tint, pair.anchor);
+    ASSERT_TRUE(temp > anchor.temperature);
+    ASSERT_EQ(anchor.tint, tint);
+}
+
+TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade()"));
+    const int replay = src.indexOf(QStringLiteral("QString MainWindow::dynamicReplayBinding()"), snapshot);
+    const int start = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade();"), replay);
+    const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), start);
+    const int check = src.indexOf(QStringLiteral("launchGrade != dynamicSamplingGrade()"), worker);
+    const int install = src.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes("), worker);
+    ASSERT_TRUE(snapshot > 0 && snapshot < replay && replay < start && start < worker && worker < check && check < install);
+    const auto inputs = src.mid(snapshot, replay - snapshot);
+    ASSERT_TRUE(inputs.contains(QStringLiteral("captureReceiptControls( &live );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("live.setExposure( 0 );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("live.setTemperature( 6000 );")));
+    ASSERT_TRUE(inputs.contains(QStringLiteral("live.setTint( 0 );")));
+    ASSERT_FALSE(inputs.contains(QStringLiteral("live.setRawBlack(")));
+    ASSERT_TRUE(src.mid(replay, start - replay).contains(QStringLiteral("writeXmlElementsToFile( &writer, &live );")));
+    ASSERT_TRUE(src.contains(QStringLiteral("job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()")));
+    ASSERT_TRUE(src.contains(QStringLiteral("rawMatches && result.allSamplesMeasured")));
+    const int applied = src.indexOf(QStringLiteral("const auto replayEvidence = "));
+    ASSERT_TRUE(applied > 0);
+    ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoAliasMapMode( m_pMlvObject )")));
+    ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject )")));
+    ASSERT_EQ(2, src.count(QStringLiteral("replayEvidence()")));
+}
+
+TEST(LookAssistDynamic, StrictMeasurementRequiresTheActualTargetAndConsistentCorrection)
+{
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(1, false, true));
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(7, false, true));
+    ASSERT_TRUE(lookAssistDynamicMeasurementComplete(8, false, true));
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, false, false));
+    ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, true, true));
+}
+
 TEST(LookAssistDynamic, BrightnessCannotSwitchTheReferenceSurface)
 {
     auto scene = [](int gain) {

@@ -1517,7 +1517,18 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     const LookAssistWhiteBalanceBounds &wbBounds,
     const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
 
+// Only a measured exposure target and every requested sample qualify for replay.
+// An external dark frame can be reopened between decodes. Its identity and
+// successful subtraction are not observable from the returned RGB alone.
+inline bool lookAssistDynamicMeasurementComplete( double anchorMedian, bool externalDarkFrame,
+                                                  bool allFramesMeasured )
+{
+    return anchorMedian >= 8.0 && !externalDarkFrame && allFramesMeasured;
+}
+
 // Two neutral histograms measured over the same thumbnail coordinates.
+// Match intensity within each pair. Count shared midtones separately so a
+// dim fallback cannot by itself displace the full RAW patch solve.
 // Only median and balance fields are populated. The caller owns both RGB buffers.
 struct LookAssistDynamicNeutralPair
 {

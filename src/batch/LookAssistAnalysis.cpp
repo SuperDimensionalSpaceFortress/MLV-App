@@ -46,6 +46,11 @@ static double lookAssistPercentile( const int *histogram, int totalSamples, doub
     return 255.0;
 }
 
+static bool neutralBalanceCandidate( int luma, int spread )
+{
+    return luma >= 20 && luma <= 230 && spread <= qMax( 14, luma / 5 );
+}
+
 static bool neutralMidtone( int luma, int spread )
 {
     return luma >= 40 && luma <= 215 && spread <= qMax( 14, luma / 5 );
@@ -119,9 +124,7 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
             magentaArtifactAxisTotal += -greenAxis;
             stats.magentaArtifactSamples++;
         }
-        if( luma >= 20
-         && luma <= 230
-         && saturationProxy <= qMax( 14, luma / 5 ) )
+        if( neutralBalanceCandidate( luma, saturationProxy ) )
         {
             balanceHistogramR[r]++;
             balanceHistogramG[g]++;
@@ -6583,30 +6586,40 @@ LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
 {
     LookAssistDynamicNeutralPair pair;
     if( !anchorRgb || !sampleRgb || pixels <= 0 || pixels > INT_MAX / 3 ) return pair;
-    auto usable = []( const unsigned char *p ) {
+    auto usable = []( const unsigned char *p, bool &midtone ) {
         const int luma = ( 54 * p[0] + 183 * p[1] + 19 * p[2] ) >> 8;
         const int high = qMax( p[0], qMax( p[1], p[2] ) );
         const int low = qMin( p[0], qMin( p[1], p[2] ) );
-        return neutralMidtone( luma, high - low );
+        midtone = neutralMidtone( luma, high - low );
+        return neutralBalanceCandidate( luma, high - low );
     };
     // A brightness change can move one surface out of the neutral band.
     // Count both sides together, even if the two original counts were equal.
     int anchor[3][256] = {}, sample[3][256] = {};
     int count = 0;
+    int sharedMidtones = 0;
     for( int i = 0; i < pixels; ++i, anchorRgb += 3, sampleRgb += 3 )
     {
-        if( !usable( anchorRgb ) || !usable( sampleRgb ) ) continue;
+        bool aMid, sMid;
+        if( !usable( anchorRgb, aMid ) || !usable( sampleRgb, sMid ) ) continue;
+        if( aMid && sMid ) ++sharedMidtones;
         ++count;
+        // Match the intensity at each coordinate before ranking the channels.
+        // Two surfaces can exchange brightness without changing either color.
+        const int a = anchorRgb[0] + anchorRgb[1] + anchorRgb[2];
+        const int s = sampleRgb[0] + sampleRgb[1] + sampleRgb[2];
+        const int common = qMin( a, s );
         for( int channel = 0; channel < 3; ++channel )
         {
-            ++anchor[channel][anchorRgb[channel]];
-            ++sample[channel][sampleRgb[channel]];
+            ++anchor[channel][( anchorRgb[channel] * common + a / 2 ) / a];
+            ++sample[channel][( sampleRgb[channel] * common + s / 2 ) / s];
         }
     }
     if( count < qMax( 32, pixels / 100 ) ) return pair;
-    auto measure = [count]( LookAssistStats &stats, const int hist[3][256], double median ) {
+    auto measure = [count, sharedMidtones]( LookAssistStats &stats, const int hist[3][256], double median ) {
         stats.median = median;
-        stats.neutralMidtoneSamples = stats.balanceSamples = count;
+        stats.neutralMidtoneSamples = sharedMidtones;
+        stats.balanceSamples = count;
         stats.balanceR = lookAssistPercentile( hist[0], count, 0.50 );
         stats.balanceG = lookAssistPercentile( hist[1], count, 0.50 );
         stats.balanceB = lookAssistPercentile( hist[2], count, 0.50 );

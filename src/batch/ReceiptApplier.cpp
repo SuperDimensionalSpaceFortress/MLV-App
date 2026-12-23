@@ -2287,7 +2287,9 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Keep the existing best-effort curve for interactive use. Strict replay
     // must distinguish a complete stable pass from a copied anchor or dropout.
     if( allSamplesMeasured )
-        *allSamplesMeasured = anchorStats.median > 0.0 && samples.size() == sampleFrames.size();
+        *allSamplesMeasured = lookAssistDynamicMeasurementComplete(
+            anchorStats.median, llrpGetFixRawMode( mlvObject ) && llrpGetDarkFrameMode( mlvObject ) == 1,
+            samples.size() == sampleFrames.size() );
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
     return !outCurve->isEmpty();
 }
