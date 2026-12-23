@@ -1477,6 +1477,14 @@ function Get-VenueRemoteJobState {
     & $out 'NOT_FINISHED' $pending $null
 }
 
+$script:VenueJobResultWorkerText = @'
+param($a)
+$ErrorActionPreference = 'Stop'
+$ask = { if (($a.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $a.endUtcTicks) -or ($null -ne $a.clock -and $a.clock.Elapsed.TotalSeconds -ge $a.clockEndSec)) { throw 'the caller''s end had passed before this step of the read; nothing more was read' } }
+. $ask
+if (-not (Test-Path -LiteralPath $a.path -PathType Leaf)) { '<ABSENT>' } else { . $ask; [IO.File]::ReadAllText($a.path) }
+'@
+
 function Get-VenueJobResult {
     <#
     .SYNOPSIS
@@ -1490,8 +1498,11 @@ function Get-VenueJobResult {
     param([Parameter(Mandatory)][string]$AgentShare, [string]$JobId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [DateTime]$EndUtc, [Diagnostics.Stopwatch]$Clock = $null, [double]$EndSec = 0)
     if ($JobId -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$') { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'no usable job id' } }
     $path = $AgentShare.TrimEnd('\') + '\outbox\' + $JobId + '.result.json'
-    $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc }; if ($null -ne $Clock) { $ends.Clock = $Clock; $ends.EndSec = $EndSec }
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllText($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec @ends
+    # r7 (adversary-24c1bc72.json A4): the worker is handed the same ends and asks them itself right before each of its two share steps ($script:VenueFileReadWorkerText's rule), so one that is
+    # scheduled late, or held in the first step, reads nothing past the caller's end. (A7: -EndUtc is taken as the instant it names, whatever its Kind.)
+    $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc.ToUniversalTime() }; if ($null -ne $Clock) { $ends.Clock = $Clock; $ends.EndSec = $EndSec }
+    $arg = [pscustomobject]@{ path = $path; endUtcTicks = $(if ($ends.ContainsKey('EndUtc')) { $ends.EndUtc.Ticks } else { 0L }); clock = $Clock; clockEndSec = $EndSec }
+    $r = Invoke-VenueBoundedRead -ScriptText $script:VenueJobResultWorkerText -Argument $arg -TimeoutSec $TimeoutSec @ends
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = $r.error } }
     $text = [string](@($r.value) -join "`n")
     if ($text -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; result = $null; error = $null } }
@@ -1648,6 +1659,7 @@ $script:LivenessReadbackText = @'
 param($A)
 foreach ($t in $A.functions) { . ([scriptblock]::Create($t)) }
 $notAfterDir = $A.dir
+if ($A.endUtcTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $A.endUtcTicks) { throw 'the caller''s end had passed before the sidecar was read; no file was touched' }
 $v = Get-JobNotAfterVerdict -Metadata ([pscustomobject]@{ notAfterUtc = $A.notAfterUtc }) -Sidecar (Read-JobNotAfterSidecar -JobId $A.jobId)
 [ordered]@{ state = $v.state; livenessState = $v.livenessState; livenessUntilUtc = $v.livenessUntilUtc; why = $v.why } | ConvertTo-Json -Compress
 '@
@@ -1660,8 +1672,9 @@ function Test-VenueJobLivenessReadback {
     agent script whose functions cannot be lifted, is not live (fail closed). A live sidecar with state 'passed' means the job's own notAfterUtc has passed (the deadline
     crossed): the caller types that DEADLINE, not a liveness failure.
     #>
-    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][string]$JobId, [string]$NotAfterUtc = '', [DateTime]$EndUtc, [string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
+    param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][string]$JobId, [string]$NotAfterUtc = '', [string]$AgentScript = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30, [DateTime]$EndUtc)
     # (LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r5, adversary-f3af8a4c.json A3: -EndUtc, the caller's absolute end, as Get-VenueJobResult: past it, no share read starts: not live)
+    # (r7, adversary-24c1bc72.json A4, A7, A8: the worker asks that end itself right before the sidecar read; its Kind is honoured; and it is the LAST parameter, so every position is as before)
     # r2: agentScriptSha256 is the hash of the checkout's agent script the parser was lifted from, so a later drift between the checkout and the deployed agent shows in the receipt.
     $sha = $null
     $no = { param($why) [pscustomobject]@{ live = $false; state = 'UNKNOWN'; livenessState = 'UNKNOWN'; livenessUntilUtc = $null; why = $why; error = $why; agentScriptSha256 = $sha } }
@@ -1677,8 +1690,8 @@ function Test-VenueJobLivenessReadback {
             if ($null -ne $f) { $f.Extent.Text }
         })
         if ($fns.Count -ne 2) { return & $no 'the agent script does not define both Get-JobNotAfterVerdict and Read-JobNotAfterSidecar' }
-        $arg = [pscustomobject]@{ functions = $fns; dir = ($AgentShare.TrimEnd('\') + '\notafter'); jobId = $JobId; notAfterUtc = $NotAfterUtc }
-        $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc }
+        $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc.ToUniversalTime() }
+        $arg = [pscustomobject]@{ functions = $fns; dir = ($AgentShare.TrimEnd('\') + '\notafter'); jobId = $JobId; notAfterUtc = $NotAfterUtc; endUtcTicks = $(if ($ends.ContainsKey('EndUtc')) { $ends.EndUtc.Ticks } else { 0L }) }
         $r = Invoke-VenueBoundedRead -ScriptText $script:LivenessReadbackText -Argument $arg -TimeoutSec $TimeoutSec @ends
         if (-not $r.answered) { return & $no "read-back: $($r.error)" }
         $v = try { [string](@($r.value) -join '') | ConvertFrom-Json -ErrorAction Stop } catch { $null }

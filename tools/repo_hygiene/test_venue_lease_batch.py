@@ -6672,6 +6672,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
     def test_transition_log_best_effort_r3_adv_a4_a_probe_outside_a_thermal_wait_carries_the_batch_hard_cutoff(self) -> None:
         # adversary-2584b479.json A4: a non-thermal probe passed no -HardCutoffUtc/-HardCutoffTs, so Wait-VenueQuiet's first-probe exemption could submit its job after
         # -DeadlineUtc (a busy retry whose log line stalled to just before it). Every probe now carries the batch deadline as its hard cutoff, on both clocks.
+        # r7 (sol key r6 B2): plus the 245 s of room Wait-VenueQuiet takes off it, so the probe may start until the deadline itself (the r7 sweep judges both sides by that script's own rule)
         rec = self.tmp / "r3-a4-qargs.txt"
         cap = "$captured = @(& $pwshExe @qArgs *>&1"
         runner = self._patched_runner(cap, f"[IO.File]::AppendAllText('{psq(str(rec))}', (($qArgs -join ' ') + \"`n\")); " + cap)
@@ -6685,7 +6686,7 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         for row in rows:
             m = re.search(r"-HardCutoffUtc (\S+)", row)
             self.assertIsNotNone(m, "a probe outside a thermal wait was given no -HardCutoffUtc: " + row)
-            self.assertEqual(datetime.fromisoformat(m.group(1)[:26] + "+00:00").replace(microsecond=0), datetime.fromisoformat(dl.replace("Z", "+00:00")), row)
+            self.assertEqual(datetime.fromisoformat(m.group(1)[:26] + "+00:00").replace(microsecond=0), datetime.fromisoformat(dl.replace("Z", "+00:00")) + timedelta(seconds=245), row)
             self.assertRegex(row, r"-HardCutoffTs [1-9]\d*", row)
 
     def test_transition_log_best_effort_r3_adv_a5_a_leg_is_not_launched_on_a_fractional_room_under_its_budget(self) -> None:
@@ -6752,10 +6753,11 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
             j = text.index(end, i)
             self.assertLess(j - i, 6000, "the block grew past the loop it should end at: " + start)
             return text[i:j + len(end)]
-        byname = cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $ClaimPollSec").replace("[DateTime]::UtcNow", "$script:now")
-        recon = cut("$tcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $cPoll", "Start-Sleep -Seconds $cPoll\n            }")
-        recon = recon.replace("[Diagnostics.Stopwatch]::GetTimestamp()", "$script:sec").replace("[double][Diagnostics.Stopwatch]::Frequency", "1.0")
+        byname = cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $jrPoll").replace("[DateTime]::UtcNow", "$script:now")
+        # (r7, sol key r6 B1 and B3: both loops cut their next poll to the time left, and the reconcile window has one clock start, read through a fake Stopwatch here)
+        recon = cut("$cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()", "Start-Sleep -Seconds $crPoll\n            }").replace("[Diagnostics.Stopwatch]::StartNew()", "$fakeClock")
         ps = ["$ErrorActionPreference = 'Stop'",
+              "$fakeClock = [pscustomobject]@{}; $fakeClock | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalSeconds = $script:sec } }",
               "function Start-Sleep { param([double]$Seconds) $script:now = $script:now.AddSeconds($Seconds); $script:sec += $Seconds }",
               "function Get-VenueJobResult { param([string]$AgentShare, [string]$JobId, [int]$TimeoutSec = 30)",
               "  if ($script:site -eq 'byname' -and $script:now -ge $deadline) { $bad.Add(\"byname dl=$dlSec lat=$($script:lat) poll=${ClaimPollSec}: a read started $(($script:now - $deadline).TotalSeconds) s past the deadline\") }",
@@ -6907,9 +6909,8 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         # TIMING-BOUND-SWEEP-TEST-BEFORE-LEGS-1 for A3: the r3 sweep modelled no worker setup. The runner's own by-name and reconcile loops run on a fake clock against a model of the
         # module's read (setup, then the end asked again, then the read, ended at the earliest of -TimeoutSec from its start and the end it was given): swept over the setup time,
         # the time left (or the window), the read latency and -ClaimPollSec. No read starts at or after its end, and none (nor the reconcile loop) lasts past it.
-        byname = self._r5_cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $ClaimPollSec").replace("[DateTime]::UtcNow", "$script:now")
-        recon = self._r5_cut("$tcTs = [Diagnostics.Stopwatch]::GetTimestamp(); $cPoll", "Start-Sleep -Seconds $cPoll\n            }")
-        recon = recon.replace("[Diagnostics.Stopwatch]::GetTimestamp()", "$script:sec").replace("[double][Diagnostics.Stopwatch]::Frequency", "1.0").replace("[Diagnostics.Stopwatch]::StartNew()", "$fakeClock")
+        byname = self._r5_cut("# r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "Start-Sleep -Seconds $jrPoll").replace("[DateTime]::UtcNow", "$script:now")
+        recon = self._r5_cut("$cr = $null; $tcClock = [Diagnostics.Stopwatch]::StartNew()", "Start-Sleep -Seconds $crPoll\n            }").replace("[Diagnostics.Stopwatch]::StartNew()", "$fakeClock")
         got = self._r5_ps("timing-sweep-r5-a3.ps1", [
             "$ErrorActionPreference = 'Stop'",
             "function Step([double]$s) { $script:now = $script:now.AddSeconds($s); $script:sec += $s }",
