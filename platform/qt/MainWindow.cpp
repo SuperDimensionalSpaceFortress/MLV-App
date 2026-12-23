@@ -45679,10 +45679,14 @@ void MainWindow::updateCheck(void)
         Updater *checker = m_pUpdateChecker;
         m_pUpdateChecker = nullptr;
         if( checker ) checker->deleteLater();
-        if( !success ) return;
 
-        m_lookAssistPump.runOrHold( [this, available]() {
+        m_lookAssistPump.runOrHold( [this, available, success]() {
             if( m_manualUpdateDialogOpen ) return;
+            if( !success )
+            {
+                checkFocusPixelUpdate();
+                return;
+            }
             if( available ) on_actionCheckForUpdates_triggered();
             else checkFocusPixelUpdate();
 

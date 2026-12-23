@@ -26,7 +26,10 @@ CUpdaterDialog::CUpdaterDialog(QWidget *parent, const QString& githubRepoAddress
 
 	connect(ui->buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
 	connect(ui->buttonBox, &QDialogButtonBox::accepted, this, &CUpdaterDialog::applyUpdate);
-	connect(this, &QDialog::rejected, this, [this]() { _updater.cancel(); });
+	connect(this, &QDialog::rejected, this, [this]() {
+        _cancelled = true;
+        _updater.cancel();
+    });
 	connect(&_updater, &Updater::checkFinished, this, [this](bool available, bool success) {
 		onUpdateCheckFinished(available, success);
 	});
@@ -42,17 +45,20 @@ CUpdaterDialog::CUpdaterDialog(QWidget *parent, const QString& githubRepoAddress
 
 CUpdaterDialog::~CUpdaterDialog()
 {
+    _cancelled = true;
     _updater.cancel();
     delete ui;
 }
 
 void CUpdaterDialog::checkUpdate( void )
 {
+    if( _cancelled ) return;
     _updater.checkForUpdatesAsync();
 }
 
 void CUpdaterDialog::onUpdateCheckFinished( bool available, bool success )
 {
+    if( _cancelled ) return;
     if( !success )
     {
         reject();

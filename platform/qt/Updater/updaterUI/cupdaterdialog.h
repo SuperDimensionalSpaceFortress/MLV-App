@@ -24,6 +24,7 @@ private:
     void applyUpdate();
 
     const bool _silent;
+    bool _cancelled = false;
 	QString _latestUpdateUrl;
     Updater _updater;
 };
