@@ -322,7 +322,8 @@ $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumer
 # refuses is refused here, typed and naming the field, before anything is generated or submitted.
 $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
 if ($null -ne $shapeRefusal) { throw "DVE_LEG_SPEC_INVALID $shapeRefusal" }
-if ($spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
+# (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 adversary A7: the schema is ONE string; a collection on the left of -ne filters instead of comparing)
+if ($spec.schema -isnot [string] -or $spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
 if ([string]::IsNullOrWhiteSpace($Backend)) { $Backend = [string]@($spec.backends)[0] }
 if ($Backend -notin @($spec.backends)) { throw "DVE_LEG_SPEC_INVALID backend '$Backend' is not one of this leg's backends ($(@($spec.backends) -join ', '))" }
 # (r9, adversary r8 cc8061a2 A1: Get-DvLegSpecShapeRefusal above refused every legType that is not one enum string, so this compares a string, case-sensitively)
@@ -826,7 +827,7 @@ $token = Get-DvResultToken $stdout
 $artifactsShare = $null
 if ($stdout -match 'ARTIFACTS=(?<p>\S+)') { $artifactsShare = ConvertTo-ShareSidePath $Matches['p'] }
 $summary = $null; $manifest = $null
-$resultJson = $null; $runLogText = $null; $runLogSha = $null
+$resultJson = $null; $runLogText = $null; $runLogSha = $null; $runLogStrictUtf8 = $false
 $evidenceDir = Join-Path $evidenceBase $receipt.receiptId
 # --- EXPORT-VENUE-LEG-1: an export leg is decided HERE, before any playback evidence gate. The job published only summary.json, batch.log, the stage profile
 # (export-profile.json) or stage-timing log, and output-manifest.json (the exported footage stayed on the venue and was deleted there). Each is copied into
@@ -960,7 +961,10 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
         $logBytes = [byte[]](Invoke-DvCollect 'read' $logLocal { , [IO.File]::ReadAllBytes($logLocal) })
         $runLogSha = Get-DvSha256OfBytes $logBytes
         $receipt.evidence.logSha256 = $runLogSha
-        $runLogText = [Text.Encoding]::UTF8.GetString($logBytes)
+        # CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the one shared decode (the same text as before, plus whether the bytes are strict UTF-8)
+        $runLogRead = ConvertFrom-DvRunLogBytes -Bytes $logBytes
+        $runLogText = $runLogRead.text
+        $runLogStrictUtf8 = [bool]$runLogRead.strictUtf8
     }
 }
 if ($null -ne $summary) { $receipt.metrics = Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest }
@@ -969,7 +973,7 @@ if ($null -ne $summary) { $receipt.metrics = Get-DvVerbatimMetrics -Summary $sum
 $playback = $null
 if ($null -ne $summary -or $null -ne $runLogText) {
     $playback = Get-DvPlaybackEvidence -Summary $summary -EvidenceManifest $manifest -ResultJson $resultJson -LogText $runLogText -LogSha256 $runLogSha -ExpectedClipId ([string]$spec.clipId) `
-        -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform'))
+        -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform')) -LogNotStrictUtf8:(-not $runLogStrictUtf8)
     $receipt.playback = $playback
 }
 # The scale the app RENDERED at, from its own run log (never from the spec): the receipt carries both numbers and the leg cannot PASS under a scale it did not render at.
