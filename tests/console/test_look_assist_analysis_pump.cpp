@@ -4,7 +4,7 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
-#include "../../platform/qt/DynamicGpuConfigPrewarmSlicer.h"
+#include "../../platform/qt/DynamicLookSet.h"
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/ReceiptParityPaths.h"
 
@@ -250,60 +250,66 @@ TEST(LookAssistAnalysisPump, AHeldResultThatComesBackDuringAnotherSessionIsHeldA
     ASSERT_EQ( 1, ran );
 }
 
-// CPU-S1-FS-PLAY-FREEZE-940MS-2 r11: a prewarm build that finishes during an analysis posts its install, and the install reads the
-// processing object the analysis is changing. It waits for the landing, stays the only one outstanding while it waits, and does
-// nothing when the clip was freed meanwhile. The queue and the pump are the real ones; MainWindow's own line is pinned below.
-TEST(LookAssistAnalysisPump, APostedPrewarmInstallWaitsForTheLandingAndStaysTheOnlyOne)
+// The grade-set worker posts each publication to the GUI thread, and its install reads the processing object an analysis is changing.
+// A publication posted during an analysis waits for the landing; when the clip was freed meanwhile it installs nothing. The builder and
+// the pump are the real ones; MainWindow's own line is pinned below.
+TEST(LookAssistAnalysisPump, APublishedGradeSetWaitsForTheLanding)
 {
+    struct Snapshot
+    {
+        std::vector<dynamic_look::Tuple> tuples( void ) const
+        {
+            std::vector<dynamic_look::Tuple> list;
+            for( int i = 0; i < 40; ++i ) list.push_back( { 5 * i, 6000, 0 } );
+            return list;
+        }
+        std::shared_ptr<int> build( const dynamic_look::Tuple &t ) const { return std::make_shared<int>( t.exposure ); }
+    };
     for( const bool clipFreed : { false, true } )
     {
         QObject context;
         AnalysisWorker worker;
         AnalysisPump pump;
-        dynamic_prewarm::AsyncBuildQueue<int, int> queue;
+        dynamic_look::LookState<Snapshot, int> looks( false );
         bool inCall = false;
         int posts = 0;
-        int ran = 0;
+        int calls = 0;
+        int installed = 0;
         int ranDuringCall = 0;
         const std::function<void()> install = [&]()
         {
-            if( !queue.takeInstallPost() ) return;
-            ++ran;
+            ++calls;
             if( inCall ) ++ranDuringCall;
+            if( looks.install( []( int & ) {} ) ) ++installed;
         };
-        // What the prewarm worker does after each finish (AsyncBuildQueue::runWorker).
-        const std::function<void()> afterFinish = [&]()
+        const auto post = [&]()
         {
-            if( !queue.claimInstallPost() ) return;
             ++posts;
             QMetaObject::invokeMethod( &context, [&pump, install]() { pump.runOrHold( install ); }, Qt::QueuedConnection );
         };
 
-        queue.armInstallPost( true );
         pump.beginSession( &worker );
-        afterFinish();
+        looks.start( dynamic_look::Identity(), std::make_shared<Snapshot>(), post );
+        looks.builder.runPending();   // 16, 32 and 40 grades
+        ASSERT_EQ( 3, posts );
         inCall = true;
         pump.call( []() { sleepMs( 60 ); } );
-        afterFinish();   // the first one is still held, so this finish posts nothing: the held install drains it too
-        pump.call( []() { sleepMs( 60 ); } );
         inCall = false;
-        ASSERT_TRUE( pump.pumpTicks() >= 2ULL );
-        ASSERT_EQ( 1, posts );
+        ASSERT_TRUE( pump.pumpTicks() >= 1ULL );
         ASSERT_EQ( 0, ranDuringCall );
-        ASSERT_EQ( 0, ran );
+        ASSERT_EQ( 0, calls );
+        ASSERT_TRUE( looks.set == nullptr );
 
-        if( clipFreed ) queue.armInstallPost( false );   // what every lifecycle drop of the queue does
+        if( clipFreed ) looks.dropSet();   // what a clip free does before it waits for the worker
         const auto held = pump.endSession();
-        ASSERT_EQ( 1, static_cast<int>( held.size() ) );
+        ASSERT_EQ( 3, static_cast<int>( held.size() ) );
         for( const auto &work : held ) work();
-        ASSERT_EQ( clipFreed ? 0 : 1, ran );
-
-        // Nothing is left outstanding: the next paused finish posts again.
-        queue.armInstallPost( true );
-        afterFinish();
-        ASSERT_EQ( 2, posts );
+        ASSERT_EQ( 3, calls );
+        ASSERT_EQ( clipFreed ? 0 : 1, installed );   // the first call takes the newest set, the others find nothing
+        ASSERT_EQ( clipFreed, looks.set == nullptr );
+        if( !clipFreed ) ASSERT_EQ( 40, static_cast<int>( looks.set->items.size() ) );
         QCoreApplication::processEvents();
-        ASSERT_EQ( clipFreed ? 1 : 2, ran );
+        ASSERT_EQ( 3, calls );
     }
 }
 
@@ -654,20 +660,20 @@ TEST(LookAssistAnalysisPumpWiring, ATogglePutsAPendingResultOutOfDate)
 TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTheCensus)
 {
     const QString source = mainWindowSource();
-    // The async result, the display-meter progress callback, and the prewarm worker's posted install (held: it reads the live
-    // processing object, which the analysis changes; CPU-S1-FS-PLAY-FREEZE-940MS-2 r11).
+    // The async result, the display-meter progress callback, and the grade-set worker's publication (held: its install
+    // reads the live processing object, which the analysis changes).
     ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
-        "QMetaObject::invokeMethod( this, [this]() { m_lookAssistPump.runOrHold( [this]() { installPostedDynamicGpuConfigBuilds(); } ); }," ) ) ) );
-    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "installPostedDynamicGpuConfigBuilds(" ) ) ) );   // that call and the definition
+        "QMetaObject::invokeMethod( this, [this]() { m_lookAssistPump.runOrHold( [this]() { installDynamicLookSet(); } ); }," ) ) ) );
+    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "installDynamicLookSet(" ) ) ) );   // that call and the definition
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
     // BatchManager::persistFailed -> the batch queue warning (which runs through runOrHold, held),
     // seedR16AmazeTextureAdmissionIfNeeded -> R16 probe completion (harmless to analysis: updates
     // m_r16AdmissionSeedState, reaps m_r16SeedThread, and refreshes the non-modal quality indicator
-    // without mutating MLV/processing state or dispatching frames), and the posted prewarm install (held).
-    ASSERT_EQ( 6,static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    // without mutating MLV/processing state or dispatching frames), and the grade-set publication (held).
+    ASSERT_EQ( 6, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
     const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
     ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );

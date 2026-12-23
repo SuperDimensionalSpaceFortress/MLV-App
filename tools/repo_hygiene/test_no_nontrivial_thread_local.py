@@ -75,11 +75,6 @@ ALLOW_LIST = {
         "static thread_local bool comInitialized = false;",
     ): "trivially destructible bool; registers no destructor",
     (
-        "platform/qt/CrashForensics.cpp",
-        "thread_local CrashForensics::LogAppendStatus t_lastLogAppendStatus = "
-        "CrashForensics::LogAppendStatus::NotAttempted;",
-    ): "trivially destructible enum class (CrashForensics.h LogAppendStatus); registers no destructor",
-    (
         "src/processing/ThreadExitCache.h",
         "T & mlvThreadExitCache() { static thread_local T t; return t; }",
     ): "the helper's non-MinGW branch; the failing ordering is specific to MinGW",

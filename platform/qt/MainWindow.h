@@ -34,7 +34,7 @@
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "DynamicLookAssistSampler.h"
-#include "DynamicGpuConfigPrewarmSlicer.h"
+#include "DynamicLookSet.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
@@ -1364,12 +1364,7 @@ private:
         if( receipt ) receipt->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
-        m_dynamicGpuConfigCache.clear();
-        ++m_dynamicGpuConfigCacheEpoch;
-        m_dynamicGpuConfigBuildQueue.cancel(); // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: no worker build outlives the receipt's curve
-        abandonDynamicGpuConfigPrewarmPass();
-        m_dynamicGpuConfigHeld.release();
-        m_dynamicGpuConfigCachePrewarmedDigest = 0;
+        dropDynamicLooks();
         m_lookAssistSafetyFallbackReceipts.remove( receipt );
         m_lookAssistFallbackRetryAttemptedReceipts.remove( receipt );
         m_lookAssistAnalysisCache.invalidateReceipt( receipt );
@@ -1384,7 +1379,7 @@ private:
     void applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint );
     RenderFrameThread::DynamicLookOverride dynamicLookOverrideForFrame( int frameIndex );
     GpuPreviewProcessingConfig gpuPreviewProcessingConfigForDynamicOverride(
-        int exposure, int temperature, int tint, QString *reason = nullptr );
+        const RenderFrameThread::DynamicLookOverride &look, QString *reason );
     ClipLifecycleBarrier m_clipLifecycleBarrier;
     // PLAYBACK-SOURCE-FRAME-IDENTITY-1 r8 (fable r7 key A1): the open clip's files as they were when it was opened, before
     // any frame of it was decoded (SourceWriteGuard::openStamp), and the clip (lifecycle generation + object) they belong to.
@@ -2277,104 +2272,58 @@ private:
     int m_gpuPreviewProcessingConfigCacheGradientHighestGreenDiso = 0;
     GpuPreviewProcessingConfig m_gpuPreviewProcessingConfigCache;
     QString m_gpuPreviewProcessingConfigCacheReason;
-    struct DynamicGpuConfigCacheEntry
-    {
-        uint64_t baseConfigGen = 0;
-        int exposure = 0;
-        int temperature = 6000;
-        int tint = 0;
-        uint64_t lastUse = 0;
-        GpuPreviewProcessingConfig config;
-        QString reason;
-        std::shared_ptr<processingObject_t> processingClone;
-    };
-    static constexpr size_t kDynamicGpuConfigCacheCapacity = 256;
-    std::vector<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigCache;
-    uint64_t m_dynamicGpuConfigCacheUseCounter = 0;
-    uint64_t m_dynamicGpuConfigCachePrewarmedDigest = 0;
-    // CPU-S1-FS-PLAY-FREEZE-940MS-1: bumped at every clear of m_dynamicGpuConfigCache and part of the prewarm pass identity, so
-    // a clear under a sliced prewarm restarts its cursor. The cursor itself (time-sliced while playing, one pass otherwise):
-    uint64_t m_dynamicGpuConfigCacheEpoch = 0;
-    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r11 (adversary pass on 4208d8ba, A1): bumped by every setGradientMask and part of the base
-    // digest while a gradient is applied, so a moved mask re-keys the build snapshot, the queued jobs, the cache and the held entry.
+    // Bumped by every setGradientMask and part of the base digest while a gradient is applied, so a moved mask re-keys every look.
     uint64_t m_gradientMaskRevision = 0;
-    dynamic_prewarm::Slicer m_dynamicGpuConfigPrewarmSlicer;
-    // The LRU stamps of the pass in progress, reserved at its logical start: the first call that wanted to start it, a deferring
-    // call included (dynamic_prewarm::WalkStampReservation; adversary r5 pass on 5494a06f, A1 and on afae30e5, A2). walkStamp != 0
-    // marks a prewarm lookup.
-    dynamic_prewarm::WalkStampReservation m_dynamicGpuConfigPrewarmStart;
-    // CPU-S1-FS-PLAY-FREEZE-940MS-2 r2: while Play is checked no entry is built on the GUI thread. A miss is submitted to ONE
-    // worker that builds from an immutable snapshot of the processing object (taken once per base generation and cache epoch,
-    // carried by each job), and the GUI thread installs the finished entries on its next prewarm call or render lookup
-    // (installDynamicGpuConfigBuilds) under the install rules of a synchronous build; a result of another base generation or
-    // epoch is dropped. A render miss is served the entry the last render lookup applied under the same base generation (held),
-    // never a GUI-thread build. A pass whose builds are still on the worker records its prewarmed digest once they are all
-    // installed (m_dynamicGpuConfigInstallWait). Paused, Stop and export lookups stay synchronous and exact. The destructor stops
-    // and joins the worker before the processing objects are freed.
-    struct DynamicGpuConfigBuildPayload
+
+    // The grades of a dynamic Look Assist curve (DynamicLookSet.h). While Play is checked no entry is built on the GUI thread: one
+    // worker builds the whole curve from one snapshot. Paused, Stop and export lookups stay synchronous and exact, and their entries
+    // live in the paused cache.
+    struct DynamicLookEntry
     {
         GpuPreviewProcessingConfig config;
         QString reason;
         std::shared_ptr<processingObject_t> processingClone;
     };
-    // The snapshot a job is built from (adversary pass on f5075fe1, A2): a clone of the processing object whose dual-ISO flag
-    // points at a copy it owns, so the worker never reads clip memory the GUI thread writes; liveDualIso is the pointer a
-    // synchronous clone carries, put back on the worker's clone after the build (the render path then reads what it always read).
-    struct DynamicGpuConfigBuildSnapshot
+    struct DynamicLookSnapshot
     {
+        // A clone whose dual-ISO flag points at the copy below, so the worker never reads clip memory the GUI thread writes.
+        // liveDualIso is the pointer a synchronous clone carries; build() puts it on what it returns.
         processingObject_t *proc = nullptr;
         int dualIso = 0;
         int *liveDualIso = nullptr;
-        ~DynamicGpuConfigBuildSnapshot(); // frees proc (MainWindow.cpp)
+        lookassist::LookAssistKeyframeCurve curve;
+        int totalFrames = 0;
+
+        DynamicLookSnapshot() = default;
+        DynamicLookSnapshot( const DynamicLookSnapshot & ) = delete;
+        DynamicLookSnapshot &operator=( const DynamicLookSnapshot & ) = delete;
+        ~DynamicLookSnapshot(); // frees proc
+        std::vector<dynamic_look::Tuple> tuples( void ) const;
+        std::shared_ptr<DynamicLookEntry> build( const dynamic_look::Tuple &grade ) const;
     };
-    using DynamicGpuConfigBuildQueue = dynamic_prewarm::AsyncBuildQueue<DynamicGpuConfigBuildSnapshot, DynamicGpuConfigBuildPayload>;
-    DynamicGpuConfigBuildQueue m_dynamicGpuConfigBuildQueue;
-    std::thread m_dynamicGpuConfigBuildThread;
-    std::shared_ptr<const DynamicGpuConfigBuildSnapshot> m_dynamicGpuConfigBuildSnapshot;
-    uint64_t m_dynamicGpuConfigBuildSnapshotGen = 0;
-    uint64_t m_dynamicGpuConfigBuildSnapshotEpoch = 0;
-    dynamic_prewarm::InstallWait m_dynamicGpuConfigInstallWait;
-    // A playing call installs a finished entry only before its entry deadline, asked before each install (r4, adversary pass 3
-    // on 1eba6bf5, A1; it replaces f5075fe1 A8's count of two); the next call takes the rest, in finish order.
-    // r4 (adversary pass 4 on dc4fae50, A1): the identity of a pass the not-playing install ended because it handed builds to the
-    // worker (0: none). The next prewarm call of that identity walks it, a continue-only Stop redraw included; cleared when used
-    // and by every abandon.
-    uint64_t m_dynamicGpuConfigRewalkDigest = 0;
-    // r9 (sol r8 on 25abdc4e): the held entry itself, its clone shared, so evicting the cache's copy keeps the applied look. Released
-    // on a base-generation change, at every epoch bump and at the clip free.
-    dynamic_prewarm::HeldEntry<DynamicGpuConfigCacheEntry> m_dynamicGpuConfigHeld;
-    int m_dynamicGpuConfigHeldServed = 0; // render misses served the held entry since the last prewarm record (telemetry)
-    bool submitDynamicGpuConfigBuild( const dynamic_prewarm::BuildJob &job, bool front );
-    void installDynamicGpuConfigBuilds( uint64_t baseGen, const std::function<double()> &callElapsedMs );
-    // r9 (sol r8 on 25abdc4e): the one queued call a build finished while not playing posts to the GUI thread.
-    void installPostedDynamicGpuConfigBuilds( void );
-    void stopDynamicGpuConfigBuildWorker( void );
-    // installFinished: the first lookup of a frame request (dynamicLookOverrideForFrame) installs the worker's finished entries;
-    // the request's later lookups (its preview config) do not, so one request never mixes two grades (adversary pass on
-    // a86c7e0b, A3). syncBuild: the reopened-CinemaDNG metadata grade is always built exactly, playing or not (A4).
-    const DynamicGpuConfigCacheEntry *dynamicOverrideCacheEntry(
-        int exposure, int temperature, int tint, bool *builtOut = nullptr, uint64_t walkStamp = 0,
-        bool installFinished = false, bool syncBuild = false );
-    void prewarmDynamicGpuConfigCacheForActiveCurve( dynamic_prewarm::Site site, bool mayStartPass );
-    // While Play is checked the records only join m_dynamicGpuConfigPrewarmDeferred, whoever ends the pass (adversary r5 pass
-    // on 5494a06f, A2); otherwise they are written now, after any that waited, in order.
-    // The list is the allocation-free dynamic_prewarm::EndedPasses (adversary r7 pass on fb2ba9ed, A1), taken as it is.
-    void logDynamicGpuConfigPrewarmPasses( const dynamic_prewarm::EndedPasses &passes );
-    // Returns what the sink took (CPU-S1-FS-PLAY-FREEZE-940MS-2 r1, sol r9 A1): a batch the sink failed on waits for a bounded
-    // retry; only a sink that stays down drops it, counted and reported once a later flush writes everything.
-    dynamic_prewarm::FlushResult flushDynamicGpuConfigPrewarmRecords( void );
-    dynamic_prewarm::DeferredRecords m_dynamicGpuConfigPrewarmDeferred; // bounded; past the bound folded, never dropped (A3); a sink down for kMaxFlushAttempts flushes drops it, counted
-    // Its spare list, made once, so no flush makes or frees a list (adversary r8 pass on d9bc76b5, A1).
-    dynamic_prewarm::DeferredRecordWriter m_dynamicGpuConfigPrewarmWriter;
-    // Ends a pass in progress (one done=0 telemetry record); no-op when idle. Called wherever the cache or the curve goes away,
-    // the lifecycle ends of the cache (clip free, New Session, receipt reset) included. A start reserved ahead by a deferring call
-    // goes too: the next pass starts afresh.
-    void abandonDynamicGpuConfigPrewarmPass( void )
+    struct DynamicLookPausedEntry
     {
-        logDynamicGpuConfigPrewarmPasses( m_dynamicGpuConfigPrewarmSlicer.reset() );
-        m_dynamicGpuConfigPrewarmStart.drop();
-        m_dynamicGpuConfigRewalkDigest = 0;
-    }
+        uint64_t baseGen = 0;
+        dynamic_look::Tuple tuple;
+        uint64_t lastUse = 0;
+        std::shared_ptr<DynamicLookEntry> entry;
+    };
+    using DynamicLookServed = dynamic_look::Served<DynamicLookEntry>;
+    dynamic_look::LookState<DynamicLookSnapshot, DynamicLookEntry> m_dynamicLook;
+    std::vector<DynamicLookPausedEntry> m_dynamicLookPausedCache;
+    uint64_t m_dynamicLookPausedUseCounter = 0;
+    dynamic_look::PlayGradeCounts m_dynamicLookPlayGrades;
+    bool dynamicLookCurveActive( void );
+    uint64_t dynamicLookBaseGen( void );
+    DynamicLookServed dynamicOverrideCacheEntry( const dynamic_look::Tuple &wanted, bool syncBuild );
+    dynamic_look::Identity dynamicLookIdentity( void );
+    void startDynamicLookSet( const dynamic_look::Identity &identity );
+    void installDynamicLookSet( void );
+    size_t dynamicLookPausedCapacity( void ) const; // the set and the paused cache hold at most 256 entries together
+    void trimDynamicLookPausedCache( size_t keep );
+    void retireDynamicLookPausedCache( void );
+    // Every look goes: the job, the set, the fixed look and the paused cache. Never waits; the worker frees them.
+    void dropDynamicLooks( void );
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;
     PresentationRequestContext m_lastPresentedRequestContext;
     bool m_lastPresentedRequestContextValid = false;

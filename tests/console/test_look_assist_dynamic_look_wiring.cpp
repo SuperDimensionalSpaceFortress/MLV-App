@@ -1,0 +1,470 @@
+// How MainWindow.cpp uses the grade set of a dynamic Look Assist curve (platform/qt/DynamicLookSet.h; its behaviour is tested in
+// test_look_assist_dynamic_look_set.cpp). MainWindow.cpp needs a full GUI build, so this reads the source as code: comments removed,
+// literals blanked. Each structural rule is a function that must also refuse a mutated copy.
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+
+#include <QFile>
+#include <QRegularExpression>
+#include <QString>
+#include <QStringList>
+#include <QTextStream>
+
+#include <cstdint>
+
+namespace
+{
+
+// Whether the R at i, followed by a quote, opens a raw string: it stands alone or after an encoding prefix (u8, u, U or L), and that
+// prefix is not the end of a longer identifier.
+bool opensRawString(const QString & source, int i)
+{
+    const auto wordAt = [&source](int k) {
+        return k >= 0 && (source.at(k).isLetterOrNumber() || source.at(k) == QLatin1Char('_'));
+    };
+    int start = i;
+    if (i >= 2 && source.at(i - 2) == QLatin1Char('u') && source.at(i - 1) == QLatin1Char('8')) start = i - 2;
+    else if (i >= 1 && QStringLiteral("uUL").contains(source.at(i - 1))) start = i - 1;
+    return !wordAt(start - 1);
+}
+
+// C++ source with // and /* */ comments removed (each replaced by one space; newlines kept). String, character and raw string
+// literals are copied as they are, so a "//" inside a literal is not taken for a comment; blankLiterals=true then replaces
+// every character between a literal's delimiters with a space (same length), so code text quoted in a literal is not code either.
+// Both views have the same length and offsets.
+QString blankLiteralBody(const QString & literal, int openLen, int closeLen)
+{
+    QString out = literal;
+    for (int k = openLen; k < out.size() - closeLen; ++k) {
+        if (out.at(k) != QLatin1Char('\n')) out[k] = QLatin1Char(' ');
+    }
+    return out;
+}
+
+QString stripComments(const QString & source, bool blankLiterals)
+{
+    QString out;
+    out.reserve(source.size());
+    const int n = source.size();
+    int i = 0;
+    while (i < n) {
+        const QChar c = source.at(i);
+        const QChar next = (i + 1 < n) ? source.at(i + 1) : QChar();
+        if (c == QLatin1Char('/') && next == QLatin1Char('/')) {
+            // A backslash that ends a line splices the next line into the comment (translation phase 2; GCC also allows spaces or
+            // tabs between the backslash and the newline). Each spliced newline is kept, so line numbers stay put.
+            const int start = i;
+            i += 2;
+            while (i < n) {
+                if (source.at(i) == QLatin1Char('\n')) {
+                    int k = i - 1;
+                    while (k > start + 1 && (source.at(k) == QLatin1Char(' ') || source.at(k) == QLatin1Char('\t')
+                                             || source.at(k) == QLatin1Char('\r'))) --k;
+                    if (k <= start + 1 || source.at(k) != QLatin1Char('\\')) break;
+                    out += QLatin1Char('\n');
+                }
+                ++i;
+            }
+            out += QLatin1Char(' ');
+            continue;
+        }
+        if (c == QLatin1Char('/') && next == QLatin1Char('*')) {
+            i += 2;
+            while (i < n && !(source.at(i) == QLatin1Char('*') && i + 1 < n && source.at(i + 1) == QLatin1Char('/'))) {
+                if (source.at(i) == QLatin1Char('\n')) out += QLatin1Char('\n');
+                ++i;
+            }
+            i = qMin(n, i + 2);
+            out += QLatin1Char(' ');
+            continue;
+        }
+        if (c == QLatin1Char('R') && next == QLatin1Char('"') && opensRawString(source, i)) {
+            const int open = source.indexOf(QLatin1Char('('), i + 2);
+            if (open > 0) {
+                const QString closer = QLatin1Char(')') + source.mid(i + 2, open - (i + 2)) + QLatin1Char('"');
+                const int close = source.indexOf(closer, open + 1);
+                const int end = (close < 0) ? n : close + closer.size();
+                const QString literal = source.mid(i, end - i);
+                const int closeLen = (close < 0) ? 0 : closer.size();
+                out += blankLiterals ? blankLiteralBody(literal, open + 1 - i, closeLen) : literal;
+                i = end;
+                continue;
+            }
+        }
+        if (c == QLatin1Char('"') || c == QLatin1Char('\'')) {
+            const QChar quote = c;
+            const int start = i;
+            ++i;
+            while (i < n && source.at(i) != quote && source.at(i) != QLatin1Char('\n')) {
+                if (source.at(i) == QLatin1Char('\\') && i + 1 < n) ++i;
+                ++i;
+            }
+            const bool closed = i < n && source.at(i) == quote;
+            if (closed) ++i;
+            const QString literal = source.mid(start, i - start);
+            out += blankLiterals ? blankLiteralBody(literal, 1, closed ? 1 : 0) : literal;
+            continue;
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
+QString readSource(const QString & relativePath, bool blankLiterals)
+{
+    const QString path = repo_file_path(relativePath);
+    ASSERT_FALSE(path.isEmpty());
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    QTextStream stream(&file);
+    return stripComments(stream.readAll(), blankLiterals);
+}
+
+QString mainWindowCode()
+{
+    return readSource(QStringLiteral("platform/qt/MainWindow.cpp"), true);
+}
+
+// The body of the one function whose definition starts with signature, up to its closing brace. Empty: not there, or not once.
+QString functionCode(const QString & source, const QString & signature)
+{
+    const int at = source.indexOf(signature);
+    if (at < 0 || source.indexOf(signature, at + 1) >= 0) return QString();
+    const int open = source.indexOf(QLatin1Char('{'), at);
+    int depth = 0;
+    for (int i = open; open > 0 && i < source.size(); ++i) {
+        if (source.at(i) == QLatin1Char('{')) ++depth;
+        if (source.at(i) == QLatin1Char('}') && --depth == 0) return source.mid(open, i - open + 1);
+    }
+    return QString();
+}
+
+QString lookupCode(const QString & source)
+{
+    return functionCode(source, QStringLiteral("MainWindow::dynamicOverrideCacheEntry( const dynamic_look::Tuple &wanted, bool syncBuild )"));
+}
+
+// The curve path of a playing lookup returns from the set, whatever it found, before any clone or build.
+bool playingPathReturnsBeforeABuild(const QString & lookup)
+{
+    static const QRegularExpression playing(QStringLiteral(
+        "if\\( !syncBuild \\)\\s*\\{\\s*m_dynamicLook\\.keepOnly\\( identity \\);\\s*"
+        "if\\( ui->actionPlay->isChecked\\(\\) \\)\\s*\\{\\s*"
+        "if\\( !m_dynamicLook\\.hasJob \\) startDynamicLookSet\\( identity \\);\\s*"
+        "return m_dynamicLook\\.lookup\\( wanted \\);\\s*\\}"));
+    const QRegularExpressionMatch m = playing.match(lookup);
+    if (!m.hasMatch()) return false;
+    const int clone = lookup.indexOf(QStringLiteral("processingCloneForRenderOverride("));
+    const int build = lookup.indexOf(QStringLiteral("gpuPreviewProcessingBuildConfig("));
+    return clone > m.capturedEnd() && build > m.capturedEnd();
+}
+
+// The served config is looked up only: no build, no start, no second lookup that could serve another entry.
+bool onlyResolves(const QString & resolve)
+{
+    if (resolve.isEmpty() || !resolve.contains(QStringLiteral("entry.processingClone == look.processingClone"))) return false;
+    for (const char * call : {"processingCloneForRenderOverride(", "gpuPreviewProcessingBuildConfig(", "startDynamicLookSet(",
+                              "dynamicOverrideCacheEntry(", "m_dynamicLook.start(", "m_dynamicLook.lookup("}) {
+        if (resolve.contains(QLatin1String(call))) return false;
+    }
+    return true;
+}
+
+bool clipFreeWaitsForTheWorker(const QString & freeClip)
+{
+    const int drop = freeClip.indexOf(QStringLiteral("dropDynamicLooks();"));
+    const int wait = freeClip.indexOf(QStringLiteral("m_dynamicLook.builder.cancelAndWaitIdle();"));
+    const int gone = freeClip.indexOf(QStringLiteral("freeMlvObject("));
+    return drop >= 0 && wait > drop && gone > wait;
+}
+
+} // namespace
+
+TEST(LookAssistDynamicSetWiring, StripperReadsCodeOnly)
+{
+    const QString text = QStringLiteral(
+        "a();\n// startDynamicLookSet( identity );\n/* m_dynamicLook.start(\n); */\n"
+        "s = \"http://x\"; t = '\"'; u = R\"d(// kept)d\"; q = \"startDynamicLookSet( identity );\"; b();\n");
+    const QString code = stripComments(text, true);
+    const QString literals = stripComments(text, false);
+    ASSERT_FALSE(code.contains(QStringLiteral("startDynamicLookSet(")));
+    ASSERT_FALSE(literals.contains(QStringLiteral("m_dynamicLook.start(")));
+    ASSERT_TRUE(literals.contains(QStringLiteral("\"http://x\"")));
+    ASSERT_TRUE(literals.contains(QStringLiteral("R\"d(// kept)d\"")));
+    ASSERT_TRUE(literals.contains(QStringLiteral("startDynamicLookSet(")));
+    ASSERT_TRUE(code.contains(QStringLiteral("a();")));
+    ASSERT_TRUE(code.contains(QStringLiteral("b();")));
+    ASSERT_EQ(5, static_cast<int>(code.count(QLatin1Char('\n'))));
+    ASSERT_EQ(literals.indexOf(QStringLiteral("b();")), code.indexOf(QStringLiteral("b();")));
+}
+
+TEST(LookAssistDynamicSetWiring, StripperReadsEveryRawStringPrefix)
+{
+    // A quote and a comment opener inside the raw string: read as an ordinary literal, both would leak and hide the code behind them.
+    for (const char * prefix : {"", "u8", "u", "U", "L"}) {
+        const QString text = QStringLiteral("x = ") + QLatin1String(prefix) + QStringLiteral("R\"d(one \" // two )\" hidden(); )d\"; seen();\n");
+        const QString code = stripComments(text, true);
+        ASSERT_FALSE(code.contains(QStringLiteral("hidden();")));
+        ASSERT_FALSE(code.contains(QStringLiteral("two")));
+        ASSERT_TRUE(code.contains(QStringLiteral("seen();")));
+        ASSERT_EQ(text.size(), code.size());
+    }
+    // An identifier that only ends like a prefix opens no raw string: the ordinary literal ends at its own quote.
+    for (const char * word : {"macroR", "au8R", "_LR", "2uR"}) {
+        const QString code = stripComments(QLatin1String(word) + QStringLiteral("\"d(\"; seen(); \")d\";\n"), true);
+        ASSERT_TRUE(code.contains(QStringLiteral("seen();")));
+    }
+}
+
+TEST(LookAssistDynamicSetWiring, StripperLineCommentSpliceIsAComment)
+{
+    // "// disabled \" and a newline right before a call. Line
+    // splicing (translation phase 2) joins the next line to the comment, so the call is commented out and must not be code.
+    const QString spliced = QStringLiteral(
+        "a();\n// disabled \\\nstartDynamicLookSet( identity );\nb();\n");
+    const QString code = stripComments(spliced, true);
+    ASSERT_FALSE(code.contains(QStringLiteral("startDynamicLookSet(")));
+    ASSERT_TRUE(code.contains(QStringLiteral("a();")));
+    ASSERT_TRUE(code.contains(QStringLiteral("b();")));
+    ASSERT_EQ(4, static_cast<int>(code.count(QLatin1Char('\n'))));
+    ASSERT_EQ(code.size(), stripComments(spliced, false).size());
+
+    // GCC also splices when only spaces or tabs follow the backslash; a chain of splices continues the comment; a backslash that
+    // is not the last character of its line splices nothing.
+    const QString variants = QStringLiteral(
+        "// one \\ \t\nc1();\n// two \\\nc2(); \\\nc3();\nk1();\n// path C:\\dir\\x y\nk2();\n// \\\n\nk3();\n");
+    const QString v = stripComments(variants, true);
+    ASSERT_FALSE(v.contains(QStringLiteral("c1();")));
+    ASSERT_FALSE(v.contains(QStringLiteral("c2();")));
+    ASSERT_FALSE(v.contains(QStringLiteral("c3();")));
+    ASSERT_TRUE(v.contains(QStringLiteral("k1();")));
+    ASSERT_TRUE(v.contains(QStringLiteral("k2();")));
+    ASSERT_TRUE(v.contains(QStringLiteral("k3();")));
+    ASSERT_EQ(static_cast<int>(variants.count(QLatin1Char('\n'))), static_cast<int>(v.count(QLatin1Char('\n'))));
+}
+
+TEST(LookAssistDynamicSetWiring, StripperMatchesAConstructedOracleOnGeneratedSources)
+{
+    // Property test (FIX-ROUND-CLASS-SWEEP-1 item 4, a lexer defect): generated sources built from segments whose kind is known
+    // by construction. The oracle is the construction: every kN token is code (exactly once in the code view), every cN token is
+    // inside a comment (absent from both views), every lN token is inside a string literal (absent from the code view, once in
+    // the literal view). Segments cover line comments with 0-3 splices (with and without spaces after the backslash), a
+    // mid-line backslash, block comments, string literals holding comment openers and an escaped quote, and a '\\' literal.
+    // Both views keep every newline and have the same length.
+    uint32_t state = 0x9E3779B9u;
+    const auto rnd = [&state]( uint32_t m ) {
+        state = state * 1664525u + 1013904223u;
+        return ( state >> 8 ) % m;
+    };
+    int id = 0;
+    for (int program = 0; program < 3000; ++program) {
+        QString src;
+        QStringList codeTokens;
+        QStringList commentTokens;
+        QStringList literalTokens;
+        const auto tok = [&id]( char kind ) {
+            return QString(QChar::fromLatin1(kind)) + QString::number(++id) + QStringLiteral("_();");
+        };
+        const int segments = 1 + static_cast<int>(rnd(10));
+        for (int s = 0; s < segments; ++s) {
+            switch (rnd(6)) {
+            case 0: {
+                const QString k = tok('k');
+                codeTokens << k;
+                src += k + QLatin1Char('\n');
+                break;
+            }
+            case 1: {
+                const QString c = tok('c');
+                commentTokens << c;
+                src += QStringLiteral("// ") + c;
+                const int splices = static_cast<int>(rnd(4));
+                for (int j = 0; j < splices; ++j) {
+                    const QString cj = tok('c');
+                    commentTokens << cj;
+                    src += QStringLiteral(" \\") + (rnd(2) ? QStringLiteral(" \t") : QString()) + QLatin1Char('\n') + cj;
+                }
+                src += QLatin1Char('\n');
+                break;
+            }
+            case 2: {
+                const QString c = tok('c');
+                const QString k = tok('k');
+                commentTokens << c;
+                codeTokens << k;
+                src += QStringLiteral("// ") + c + QStringLiteral(" a\\b\n") + k + QLatin1Char('\n');
+                break;
+            }
+            case 3: {
+                const QString c1 = tok('c');
+                const QString c2 = tok('c');
+                const QString k = tok('k');
+                commentTokens << c1 << c2;
+                codeTokens << k;
+                src += QStringLiteral("/* ") + c1 + QStringLiteral(" \\\n") + c2 + QStringLiteral(" */ ") + k + QLatin1Char('\n');
+                break;
+            }
+            case 4: {
+                const QString l = tok('l');
+                const QString k = tok('k');
+                literalTokens << l;
+                codeTokens << k;
+                src += QStringLiteral("s = \"// ") + l + QStringLiteral(" /* \\\" \"; ") + k + QLatin1Char('\n');
+                break;
+            }
+            default: {
+                const QString k = tok('k');
+                codeTokens << k;
+                src += QStringLiteral("c = '\\\\'; ") + k + QLatin1Char('\n');
+                break;
+            }
+            }
+        }
+        const QString code = stripComments(src, true);
+        const QString literals = stripComments(src, false);
+        ASSERT_EQ(code.size(), literals.size());
+        ASSERT_EQ(static_cast<int>(src.count(QLatin1Char('\n'))), static_cast<int>(code.count(QLatin1Char('\n'))));
+        for (const QString & k : codeTokens) ASSERT_EQ(1, static_cast<int>(code.count(k)));
+        for (const QString & c : commentTokens) {
+            ASSERT_FALSE(code.contains(c));
+            ASSERT_FALSE(literals.contains(c));
+        }
+        for (const QString & l : literalTokens) {
+            ASSERT_FALSE(code.contains(l));
+            ASSERT_EQ(1, static_cast<int>(literals.count(l)));
+        }
+    }
+}
+
+TEST(LookAssistDynamicSetWiring, APlayingCurveLookupReturnsBeforeAnyBuild)
+{
+    const QString lookup = lookupCode(mainWindowCode());
+    ASSERT_FALSE(lookup.isEmpty());
+    ASSERT_TRUE(playingPathReturnsBeforeABuild(lookup));
+
+    // Mutated copies: the return only with an entry found, a build before the return, and no return at all.
+    const QString ret = QStringLiteral("return m_dynamicLook.lookup( wanted );");
+    ASSERT_EQ(1, static_cast<int>(lookup.count(ret)));
+    ASSERT_FALSE(playingPathReturnsBeforeABuild(QString(lookup).replace(ret,
+        QStringLiteral("if( m_dynamicLook.lookup( wanted ).entry ) ") + ret)));
+    ASSERT_FALSE(playingPathReturnsBeforeABuild(QString(lookup).replace(ret,
+        QStringLiteral("processingCloneForRenderOverride( m_pProcessingObject ); ") + ret)));
+    ASSERT_FALSE(playingPathReturnsBeforeABuild(QString(lookup).replace(ret, QString())));
+    ASSERT_FALSE(playingPathReturnsBeforeABuild(
+        QStringLiteral("{ gpuPreviewProcessingBuildConfig( m_pProcessingObject, nullptr ); ") + lookup.mid(1)));
+}
+
+TEST(LookAssistDynamicSetWiring, TheSetStartsFromAPlayingLookupAndAPausedLandingOnly)
+{
+    const QString source = mainWindowCode();
+    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("startDynamicLookSet(")))); // the definition and two calls
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLook.start("))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "if\\( landedCurve\\.isDynamic\\(\\) && m_pProcessingObject && !ui->actionPlay->isChecked\\(\\)\\s*"
+        "&& gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\)\\.enabled \\)\\s*\\{[^{}]*startDynamicLookSet\\( identity \\);"))));
+    // The reopened-CinemaDNG grade is built synchronously; the curve is not.
+    const QString frame = functionCode(source, QStringLiteral("MainWindow::dynamicLookOverrideForFrame( int frameIndex )"));
+    ASSERT_EQ(1, static_cast<int>(frame.count(QStringLiteral("dynamicOverrideCacheEntry( wanted, false )"))));
+    ASSERT_EQ(1, static_cast<int>(frame.count(QStringLiteral("dynamicOverrideCacheEntry( wanted, true )"))));
+    ASSERT_TRUE(frame.indexOf(QStringLiteral("getMlvDngFrameGradeEx(")) < frame.indexOf(QStringLiteral("dynamicOverrideCacheEntry( wanted, true )")));
+    // Only a lookup that is not playing writes the fixed look, and only on the curve path.
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLook.applyFixed("))));
+    const QString lookup = lookupCode(source);
+    ASSERT_TRUE(lookup.contains(QStringLiteral("if( !syncBuild ) m_dynamicLook.applyFixed( baseGen, wanted, entry );")));
+    ASSERT_TRUE(lookup.indexOf(QStringLiteral("m_dynamicLook.applyFixed(")) > lookup.indexOf(QStringLiteral("return m_dynamicLook.lookup( wanted );")));
+}
+
+TEST(LookAssistDynamicSetWiring, TheConfigOfARequestIsOnlyResolvedNeverBuilt)
+{
+    const QString source = mainWindowCode();
+    const QString resolve = functionCode(source, QStringLiteral(
+        "MainWindow::gpuPreviewProcessingConfigForDynamicOverride(\n    const RenderFrameThread::DynamicLookOverride &look, QString *reason )"));
+    ASSERT_TRUE(onlyResolves(resolve));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("dynamic_look::refreshDualIsoPeaks( config, m_pProcessingObject->highest_green_diso,")));
+    ASSERT_FALSE(onlyResolves(QString(resolve).replace(QStringLiteral("if( entry )"),
+        QStringLiteral("dynamicOverrideCacheEntry( look.served, false ); if( entry )"))));
+    ASSERT_FALSE(onlyResolves(QString(resolve).replace(QStringLiteral("if( entry )"),
+        QStringLiteral("startDynamicLookSet( dynamicLookIdentity() ); if( entry )"))));
+    // Both requests, the frame itself and its look-ahead, ask with the override their one lookup returned.
+    ASSERT_TRUE(source.contains(QStringLiteral("gpuPreviewProcessingConfigForDynamicOverride( dynamicLookOverride, &dynReason );")));
+    ASSERT_TRUE(source.contains(QStringLiteral("gpuPreviewProcessingConfigForDynamicOverride( lookaheadDynamic, nullptr );")));
+}
+
+TEST(LookAssistDynamicSetWiring, TheBaseDigestCarriesWhatABuildClonesAndTheConfigDoesNotHash)
+{
+    const QString source = mainWindowCode();
+    const QString digest = functionCode(source, QStringLiteral("inline uint64_t computeDynamicBaseConfigDigest("));
+    const int enabledPart = digest.indexOf(QStringLiteral("uint64_t h = 14695981039346656037ULL;"));
+    ASSERT_TRUE(enabledPart > 0);
+    ASSERT_TRUE(digest.indexOf(QStringLiteral("mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupGamma] );")) > enabledPart);
+    ASSERT_TRUE(digest.indexOf(QStringLiteral(
+        "mix64( dynamic_look::unhashedInputsKey( baseCfg.applyGradient, gradientMaskRevision, proc->use_cam_matrix ) );")) > enabledPart);
+    ASSERT_FALSE(digest.contains(QStringLiteral("GpuPreviewLutGroupWbMatrix"))); // every entry replaces the white balance
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("computeDynamicBaseConfigDigest(")))); // the definition and one call
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "computeDynamicBaseConfigDigest\\( gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\), m_pProcessingObject,\\s*"
+        "m_gpuPreviewProcessingConfigCacheGeneration, m_gradientMaskRevision \\);"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("processingSetGradientMask("))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "processingSetGradientMask\\( m_pProcessingObject,[^;]*;\\s*\\+\\+m_gradientMaskRevision;"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_gradientMaskRevision;"))));
+}
+
+TEST(LookAssistDynamicSetWiring, AClipFreeWaitsForTheWorkerFirst)
+{
+    const QString source = mainWindowCode();
+    const QString freeClip = functionCode(source, QStringLiteral("bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )"));
+    ASSERT_TRUE(clipFreeWaitsForTheWorker(freeClip));
+    const QString wait = QStringLiteral("m_dynamicLook.builder.cancelAndWaitIdle();");
+    ASSERT_FALSE(clipFreeWaitsForTheWorker(QString(freeClip).replace(wait, QString())));
+    ASSERT_FALSE(clipFreeWaitsForTheWorker(QString(freeClip).replace(wait, QString()) + wait)); // after the free
+    // Every other end of the looks: New Session and the receipt reset drop them, and the destructor joins the worker before the clip goes.
+    ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::deleteSession()")).contains(QStringLiteral("dropDynamicLooks();")));
+    ASSERT_TRUE(functionCode(readSource(QStringLiteral("platform/qt/MainWindow.h"), true),
+        QStringLiteral("void resetDynamicLookAssistStateForReceipt(")).contains(QStringLiteral("dropDynamicLooks();")));
+    const QString drop = functionCode(source, QStringLiteral("void MainWindow::dropDynamicLooks( void )"));
+    ASSERT_TRUE(drop.contains(QStringLiteral("m_dynamicLook.dropSet();")));
+    ASSERT_TRUE(drop.contains(QStringLiteral("m_dynamicLook.dropFixed();")));
+    ASSERT_TRUE(drop.contains(QStringLiteral("retireDynamicLookPausedCache();")));
+    const QString gone = functionCode(source, QStringLiteral("MainWindow::~MainWindow()"));
+    const int join = gone.indexOf(QStringLiteral("m_dynamicLook.builder.stopAndJoin();"));
+    ASSERT_TRUE(join > 0 && join < gone.indexOf(QStringLiteral("freeActiveMlvObjectAfterLifecycleBarrier(")));
+}
+
+TEST(LookAssistDynamicSetWiring, OnlyThePresentedFrameCountsAShownGradeAndOnlyAStopWritesTheLine)
+{
+    const QString source = mainWindowCode();
+    const QString record = functionCode(source, QStringLiteral("void MainWindow::recordPresentedFrame("));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLookPlayGrades.add("))));
+    ASSERT_TRUE(record.contains(QRegularExpression(QStringLiteral(
+        "if\\( ui->actionPlay->isChecked\\(\\) && dynamicLookCurveActive\\(\\) \\)\\s*\\{[^{}]*m_dynamicLookPlayGrades\\.add\\("))));
+    ASSERT_TRUE(record.contains(QStringLiteral("requestContext.dynamicLookOverride")));
+    ASSERT_TRUE(record.contains(QStringLiteral("readyFrame.frameNumber")));
+
+    const QString literals = readSource(QStringLiteral("platform/qt/MainWindow.cpp"), false);
+    ASSERT_EQ(1, static_cast<int>(literals.count(QStringLiteral("look_assist.dynamic.play_grades"))));
+    const QString toggled = functionCode(literals, QStringLiteral("void MainWindow::on_actionPlay_toggled("));
+    ASSERT_TRUE(toggled.contains(QRegularExpression(QStringLiteral(
+        "if\\( checked \\)\\s*\\{\\s*m_dynamicLookPlayGrades = dynamic_look::PlayGradeCounts\\(\\);\\s*m_dynamicLook\\.sets = 0;\\s*\\}\\s*"
+        "else if\\( m_dynamicLookPlayGrades\\.shown > 0 \\)\\s*\\{[^{}]*\"look_assist\\.dynamic\\.play_grades\""))));
+    ASSERT_TRUE(toggled.contains(QStringLiteral(
+        "\"shown=%1 exact=%2 nearest=%3 fixed=%4 base=%5 first_exact_at=%6 last_inexact_at=%7\"")));
+    ASSERT_TRUE(toggled.contains(QStringLiteral("\" sets=%8 tuples=%9 built=%10 failed=%11 worker_ms=%12\"")));
+}
+
+TEST(LookAssistDynamicSetWiring, NothingOfThePerGradePrewarmIsLeft)
+{
+    for (const char * file : {"platform/qt/MainWindow.cpp", "platform/qt/MainWindow.h", "platform/qt/RenderFrameThread.h",
+                              "platform/qt/CrashForensics.cpp", "platform/qt/CrashForensics.h", "platform/qt/MLVApp.pro"}) {
+        const QString path = repo_file_path(QString::fromLatin1(file));
+        ASSERT_FALSE(path.isEmpty());
+        QFile f(path);
+        ASSERT_TRUE(f.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString text = QString::fromUtf8(f.readAll()); // comments too
+        for (const char * word : {"look_assist.dynamic.prewarm", "LogAppendStatus", "dynamic_prewarm", "DynamicGpuConfigPrewarm",
+                                  "m_dynamicGpuConfig"}) {
+            ASSERT_FALSE(text.contains(QLatin1String(word)));
+        }
+    }
+}

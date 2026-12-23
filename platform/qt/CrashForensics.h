@@ -47,16 +47,6 @@ QString install(int argc, char * argv[]);
 QString currentLogFilePath();
 
 /*!
- * CPU-S1-FS-PLAY-FREEZE-940MS-2 r1 (sol r9 A1): what the calling thread's last write to the rotating log
- * did. NotAttempted: no write since resetLastLogAppendStatus() (a message the logging rules filtered never
- * reaches the sink); NoSink: install() did not open a log; Written: the line was appended and flushed;
- * Failed: the open, the write or the flush failed and the line is not in the log.
- */
-enum class LogAppendStatus { NotAttempted, NoSink, Written, Failed };
-void resetLastLogAppendStatus();
-LogAppendStatus lastLogAppendStatus();
-
-/*!
  * Absolute path of the logs directory (the parent of the rotating log).
  */
 QString logsDirectoryPath();

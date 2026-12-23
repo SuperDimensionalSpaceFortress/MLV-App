@@ -16,6 +16,7 @@
 #include "../../src/mlv_include.h"
 #include "MainWindowGpuPreviewPolicy.h"
 #include "Debayered16ReconReusePolicy.h"
+#include "DynamicLookSet.h"
 #include "Phase3Mode.h"
 #include "PlaybackAmazeOffloadPolicy.h"
 #include "PlaybackDecodeRenderOverlap.h"
@@ -172,6 +173,9 @@ public:
         int exposure = 0;
         int temperature = 6000;
         int tint = 0;
+        // What the clone was built for; exposure, temperature and tint above stay the wanted grade.
+        dynamic_look::Source source = dynamic_look::Source::None;
+        dynamic_look::Tuple served;
         std::shared_ptr<processingObject_t> processingClone;
     };
 
