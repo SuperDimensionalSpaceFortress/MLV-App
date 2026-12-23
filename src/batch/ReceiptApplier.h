@@ -29,6 +29,7 @@ public:
     // Shared only by the opt-in, single-export parity diagnostic.
     static QString sourceDigest(mlvObject_t *video);
     static QString rawFingerprint(mlvObject_t *clip);
+    static QString frameDigest(const uint16_t *rgb, size_t samples);
     static QString gradationDigest(const processingObject_t *processing);
 
     /* rawLevels (RAW-LEVELS-AUTO-DETECT-1): when given, the RAW levels are validated and fixed into the receipt by

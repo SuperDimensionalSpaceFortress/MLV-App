@@ -1232,7 +1232,7 @@ int BatchRunner::exportRenderedVideoFile(
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
     BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
     const QString evidenceGrade = evidenceMode ? ReceiptGradeApplier::gradeFingerprint( processingObject ).trimmed() : QString();
-    QJsonArray decodedRaw;
+    QJsonArray decodedRaw, decodedRgb;
     const QString gradationDigest = evidenceMode ? ReceiptApplier::gradationDigest( processingObject ) : QString();
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
@@ -1438,7 +1438,11 @@ int BatchRunner::exportRenderedVideoFile(
 
         // Recon publishes Dual ISO calibration during the decode. Look Assist may
         // already have warmed the batch pipeline, unlike a fresh GUI receipt.
-        if( evidenceMode ) decodedRaw.append( ReceiptApplier::rawFingerprint( mlvObject ) );
+        if( evidenceMode )
+        {
+            decodedRaw.append( ReceiptApplier::rawFingerprint( mlvObject ) );
+            decodedRgb.append( ReceiptApplier::frameDigest( frameBuffer, sourcePixels ) );
+        }
 
         if( scaled )
         {
@@ -1760,6 +1764,7 @@ int BatchRunner::exportRenderedVideoFile(
             { "source_sha256", sourceDigest },
             { "gradation_sha256", gradationDigest },
             { "grade", evidenceGrade }, { "raw_frames", decodedRaw },
+            { "rgb_sha256", decodedRgb },
             { "dynamic_active", renderedDynamicActive },
             { "run_id", evidenceId },
             { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },

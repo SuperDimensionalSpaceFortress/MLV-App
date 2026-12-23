@@ -398,3 +398,21 @@ samples. The last profile marker preceded process exit by 322–375 ms.
 The four previously failing native checks passed in a 374-test run.
 Both Python partitions accounted for 10,176 tests, with 210 focused
 tests executed locally.
+
+### Export trims and per-frame RGB verification
+
+When the export queue captures a slider adjustment before dynamic
+sampling finishes, the export clone applies the saved delta to the
+completed curve. One-key grades also update the static controls.
+The shared cache remains unchanged. An empty result leaves the trim
+for the existing sampler. The regression queues a +50 exposure change
+and exercises white balance offsets and clipping at slider limits.
+
+The opt-in verification now records full-resolution RGB16 digests before
+resizing. Compare those to the GUI's export render at the same frame,
+including dynamic keyframes. Keep the fixed-grade comparison separate.
+The raw fingerprint includes alias suppression, full-resolution blending
+and averaging. The applied grade digest includes sharpening mask and bias.
+The verifier also requires one or more frame reports, counts one-shot
+iterators once, retains native POSIX backslashes and rejects contradictory
+render records and keyframes on a reverted grade.

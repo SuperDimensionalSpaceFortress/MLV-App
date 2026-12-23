@@ -53,17 +53,21 @@ class LookAssistParityTest(unittest.TestCase):
                             "<chromaSmooth>1</chromaSmooth><lookAssistDynamic>1</lookAssistDynamic>"
                             "<gradationCurve>" + controls["gradation"] + "</gradationCurve>"
                             "<lookAssistKeyframes>" + controls["curve"] + "</lookAssistKeyframes></receipt>"))
-        start = "[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=C:/out/sample.mp4"
-        verified = "[BATCH] RENDER_VERIFIED sample decoded_frames=120 decoded_duration=5.0"
+        start = "[BATCH] RENDER_START sample codec=h264 container=mp4 source=2x2 output=2x2 scaled=false fps=24 frames=120 cutIn=1 cutOut=120 out=C:/out/sample.mp4"
+        verified = ("[BATCH] RENDER_VERIFIED sample decoded_frames=120 decoded_duration=5.0"
+                    " decoded_frame_bytes=12 dimensions=2x2 bytes=5 container_probe=C:/video tools/ffprobe.exe"
+                    " probe_source=ffprobe-json codec=h264 container=mp4 sar=unset dar=unset")
         self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"], run_id="a"*32))
                     + "\n" + start + "\n" + verified
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
                         start_record=start, verified_record=verified,
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
                         source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw_frames=["raw"]*120,
+                        rgb_sha256=["d"*64]*120,
                         sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
         self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": "grade", "headlessGrade": "grade",
+                       "dynamicExport": True, "exportRgbSha256": "d"*64,
                        "guiRawBefore": "auto", "headlessRawBefore": "auto",
                        "guiRaw": "raw", "headlessRaw": "raw", "headlessUnsupported": "",
                        "guiDecoded": True, "headlessDecoded": True, "hasSignal": True, "sameGeometry": True, "width": 2, "height": 2,
@@ -137,6 +141,7 @@ class LookAssistParityTest(unittest.TestCase):
             self.check_export(gui, self.log, [report])
         gui["look_assist_curve"] = ""
         log = self.log.replace(curve, "").replace('"dynamic_active": true', '"dynamic_active": false')
+        report["dynamicExport"] = False
         self.assertEqual(self.check_export(gui, log, [report])["samples"], 12)
         for invalid in ("<lookAssistKeyframes>0:0:6000:0</lookAssistKeyframes>",
                         "<lookAssistKeyframes/><lookAssistKeyframes/>"):
@@ -265,6 +270,40 @@ class LookAssistParityTest(unittest.TestCase):
         for original in ("codec=h264", "decoded_frames=120"):
             with self.assertRaises(ValueError):
                 self.check_export(self.gui, self.log.replace(original, original+" unexpected=true", 1), [self.report])
+
+    def test_verification_consumes_reports_once(self):
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, self.log, iter(()))
+        result = self.check_export(self.gui, self.log, iter([self.report]))
+        self.assertEqual(result["samples"], 12)
+
+    def test_applied_pixels_and_dynamic_state_must_match(self):
+        for change in (dict(exportRgbSha256="e"*64), dict(dynamicExport=False)):
+            with self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log, [dict(self.report, **change)])
+        with self.assertRaises(ValueError):
+            self.check_export(dict(self.gui, look_assist_fallback=True),
+                              self.log.replace('"fallback": false', '"fallback": true'), [self.report])
+
+    def test_conflicting_fields_in_both_record_copies(self):
+        for old, new in ((" frames=120", " frames=119 frames=120"),
+                         ("decoded_frames=120", "decoded_frames=120 decoded_frames=119"),
+                         ("decoded_frames=120", "decoded_frames=120 run_id=ignored")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(old, new), [self.report])
+
+    def test_posix_backslash_is_part_of_name(self):
+        path = "/tmp/review/take\\A.MLV"
+        log = self.log.replace("C:/Day/", "/tmp/review/")
+        prefix, end = log.split("\n[BATCH] LOOK_ASSIST render ")
+        controls, start, verified = prefix.split("\n")
+        controls = controls.replace("sample", "take\\\\A")
+        start, verified = (row.replace("sample", "take\\A") for row in (start, verified))
+        log = "\n".join([controls, start, verified, "[BATCH] LOOK_ASSIST render " + end.replace("sample", "take\\\\A")])
+        gui = dict(self.gui, input_clip=path)
+        self.check_export(gui, log, [dict(self.report, clip=path)])
+        with self.assertRaises(ValueError):
+            self.check_export(gui, log, [dict(self.report, clip=path.replace("\\", "/"))])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(self.check_export(self.gui, self.log, [self.report])["samples"], 12)

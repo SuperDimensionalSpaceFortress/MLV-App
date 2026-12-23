@@ -76,16 +76,23 @@ def verify(metadata, log, reports, rendered_file):
         if metadata["look_assist_" + flag] is not True:
             raise ValueError(f"Invalid GUI probe ({flag})")
     # Path equality on Windows folds case even for a case-sensitive folder.
-    clip_text = metadata["input_clip"].replace("\\", "/")
-    if not (PureWindowsPath(clip_text).is_absolute() or
-            (PurePosixPath(clip_text).is_absolute() and not clip_text.startswith("//"))):
+    source_name = metadata["input_clip"]
+    posix = source_name.startswith("/") and not source_name.startswith("//")
+
+    def source_path(name):
+        return name if posix else name.replace("\\", "/")
+
+    clip_text = source_path(source_name)
+    clip = PurePosixPath(clip_text) if posix else PureWindowsPath(clip_text)
+    if not clip.is_absolute():
         raise ValueError("Expected an absolute source path")
-    clip = Path(clip_text)
     # U+0085 and U+2028 can occur inside filenames. Only LF and CRLF delimit log records.
     lines = log.replace("\r\n", "\n").split("\n")
     rendered = [line for line in lines if line.startswith("[BATCH] RENDER_VERIFIED ")]
     match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
-                      + r" decoded_frames=([1-9][0-9]*)(?:\s|$)", rendered[0])
+                      + r" decoded_frames=([1-9][0-9]*) decoded_duration=\S+ decoded_frame_bytes=[0-9]+"
+                      + r" dimensions=[0-9]+x[0-9]+ bytes=[0-9]+ container_probe=.+"
+                      + r" probe_source=\S+ codec=\S+ container=\S+ sar=\S+ dar=\S+$", rendered[0])
              if len(rendered) == 1 else None)
     if not match:
         raise ValueError(f"No verified batch export for {clip.name}")
@@ -94,7 +101,7 @@ def verify(metadata, log, reports, rendered_file):
     if len(rows) != 1:
         raise ValueError(f"Expected one batch decision, got {len(rows)}")
     batch = rows[0]
-    if batch.get("input_clip", "").replace("\\", "/") != clip_text:
+    if source_path(batch.get("input_clip", "")) != clip_text:
         raise ValueError("Wrong clip in batch controls")
     prefix = "[BATCH] LOOK_ASSIST render "
     exports = [load_record(line[len(prefix):]) for line in lines if line.startswith(prefix)]
@@ -120,6 +127,10 @@ def verify(metadata, log, reports, rendered_file):
     if (type(first) is not int or type(last) is not int or first < 0
             or last - first + 1 != export["decoded_frames"]):
         raise ValueError("Invalid source frame range")
+    rgb = export.get("rgb_sha256")
+    if (not isinstance(rgb, list) or len(rgb) != export["decoded_frames"]
+            or any(not isinstance(s, str) or not re.fullmatch("[0-9a-f]{64}", s) for s in rgb)):
+        raise ValueError("Missing full-resolution RGB evidence")
     raw_frames = export.get("raw_frames")
     if (not isinstance(raw_frames, list) or len(raw_frames) != export["decoded_frames"]
             or any(not isinstance(state, str) or not state.strip() for state in raw_frames)):
@@ -132,7 +143,8 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Missing or inconsistent source or gradation digest")
     starts = [line for line in lines if line.startswith("[BATCH] RENDER_START ")]
     interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
-                         + r" codec=\S+ (?:\S+ )*?frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)$",
+                         + r" codec=\S+ container=\S+ source=[0-9]+x[0-9]+ output=[0-9]+x[0-9]+"
+                         + r" scaled=(?:true|false) fps=\S+ frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)$",
                          starts[0]) if len(starts) == 1 else None)
     if (not interval or starts[0] != export.get("start_record") or interval[4] != export["output"]
             or lines.index(starts[0]) >= lines.index(rendered[0])
@@ -167,7 +179,7 @@ def verify(metadata, log, reports, rendered_file):
     dynamic = scalar("lookAssistDynamic")
     if (curve != batch["curve"] or dynamic not in ("0", "1")
             or batch.get("dynamic_enabled") is not (dynamic == "1")
-            or (curve and dynamic != "1")
+            or (curve and (dynamic != "1" or batch.get("fallback") is not False))
             or export.get("dynamic_active") is not (keyframe_count(curve) >= 2)):
         raise ValueError("Receipt keyframes disagree with batch")
     if (type(batch["analysis_frame"]) is not int or batch["analysis_frame"] != first
@@ -183,6 +195,7 @@ def verify(metadata, log, reports, rendered_file):
                    "chroma_smooth": "chromaSmooth"}.get(name, name)
             if type(gui) is not int or scalar(tag) != str(gui):
                 raise ValueError(f"GUI receipt differs from slider {name}")
+    reports = list(reports)
     if not reports:
         raise ValueError("Missing frame comparison")
     xml = metadata["look_assist_receipt_xml"].replace("\r\n", "\n")
@@ -192,6 +205,9 @@ def verify(metadata, log, reports, rendered_file):
         frame = report["frame"]
         if type(frame) is not int or not first <= frame <= last or frame in frames:
             raise ValueError("Invalid or repeated frame index")
+        if (report.get("dynamicExport") is not export["dynamic_active"]
+                or report.get("exportRgbSha256") != rgb[frame - first]):
+            raise ValueError("Batch and GUI export pixels differ")
         if report.get("guiGrade") != export.get("grade") or report.get("guiRaw") != raw_frames[frame - first]:
             raise ValueError("Verified export used different grade or RAW settings")
         if (report.get("sourceSha256") != source or report.get("headlessSourceSha256") != source
@@ -200,7 +216,7 @@ def verify(metadata, log, reports, rendered_file):
             raise ValueError("Frame source or installed gradation differs from batch")
         if report.get("receiptSha256") != expected:
             raise ValueError("Frame report is for a different receipt")
-        if report["clip"].replace("\\", "/") != clip_text:
+        if source_path(report["clip"]) != clip_text:
             raise ValueError("Wrong clip in frame report")
         if (report.get("schema") != "mlvapp.receipt-parity/1"
                 or report.get("headlessUnsupported") != ""

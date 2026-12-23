@@ -9606,6 +9606,9 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
         err << "[PARITY] ERROR: failed to load receipt: " << receiptPath << " " << receiptError << "\n";
         return 5;
     }
+    lookassist::LookAssistKeyframeCurve exportCurve;
+    const bool dynamicExport = mlvLookAssistEvidenceEnabled()
+        && ReceiptApplier::resolveBatchDynamicLookAssistCurve( true, &guiReceipt, &exportCurve );
     guiReceipt.setLookAssistEnabled( false );
     // Compare the saved grade. Otherwise setSliders interprets disabling as
     // an interactive undo and restores the pre-Look Assist sliders on one side.
@@ -9788,6 +9791,25 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("headlessDecoded"), headlessDecoded );
     report.insert( QStringLiteral("mismatchedSamples"), (double)mismatched );
     report.insert( QStringLiteral("maxAbsDiff"), maxAbsDiff );
+    if( evidenceMode )
+    {
+        // The existing comparison freezes the grade. Independently compare the
+        // GUI export pixels with the batch encoder input, including live keys.
+        bool exportDecoded = guiDecoded;
+        if( dynamicExport )
+        {
+            ReceiptApplier::DynamicLookAssistFrameState state;
+            ReceiptApplier::applyDynamicLookAssistForFrame(
+                exportCurve, m_pProcessingObject, frameIndex, &state );
+            ReceiptApplier::ScopedDynamicExportOverride overrideGrade( true, m_pProcessingObject );
+            resetMlvCachedFrame( m_pMlvObject );
+            getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
+            exportDecoded = !mlvLastRenderDecodeFailed();
+        }
+        report.insert( QStringLiteral("dynamicExport"), dynamicExport );
+        report.insert( QStringLiteral("exportRgbSha256"), exportDecoded
+                       ? ReceiptApplier::frameDigest( guiFrame.data(), guiFrame.size() ) : QString() );
+    }
     report.insert( QStringLiteral("guiRawBefore"), guiRawBefore );
     report.insert( QStringLiteral("headlessRawBefore"), headlessRawBefore );
     report.insert( QStringLiteral("guiRaw"), guiRaw );
@@ -21127,8 +21149,18 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
 }
 
 void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFrame,
-                                       const lookassist::LookAssistAnalysisCacheEntry &cached )
+                                       const lookassist::LookAssistAnalysisCacheEntry &solved )
 {
+    // A cached result must remain reusable by the next untrimmed job.
+    auto cached = solved;
+    if( m_exportInProgress && !cached.safetyFallback && receipt->lookAssistDynamic() )
+    {
+        const auto pending = m_exportPendingDynamicTrims.find( receipt );
+        if( pending != m_exportPendingDynamicTrims.end()
+         && export_receipt::applyPendingTrimToSampledGrade(
+                cached.keyframesSerialized, cached.exposure, cached.temperature, cached.tint, *pending ) )
+            m_exportPendingDynamicTrims.erase( pending );
+    }
     const rawlevels::LevelsOwnership owned = rawlevels::levelsOwnership( receipt );
     {
         look_assist_lifecycle::ProgrammaticSliderScope sliderScope( m_lookAssistProgrammaticSliderUpdateDepth );

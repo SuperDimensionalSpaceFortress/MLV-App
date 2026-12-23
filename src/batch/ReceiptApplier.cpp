@@ -416,12 +416,22 @@ QString ReceiptApplier::sourceDigest(mlvObject_t *video)
 QString ReceiptApplier::rawFingerprint( mlvObject_t *clip )
 {
     const auto *raw = clip->llrawproc;
-    return QStringLiteral("fix=%1 iso=%2 valid=%3 pattern=%4 correction=%5 ev=%6 delta=%7 interp=%8 chroma=%9 black=%10 white=%11 mean23=%12 debayer=%13")
+    return QStringLiteral("fix=%1 iso=%2 valid=%3 pattern=%4 correction=%5 ev=%6 delta=%7 interp=%8 chroma=%9 black=%10 white=%11 mean23=%12 debayer=%13 alias=%14 blend=%15 avg=%16 disableAlias=%17")
         .arg( llrpGetFixRawMode( clip ) ).arg( llrpGetDualIsoMode( clip ) ).arg( llrpGetDualIsoValidity( clip ) )
         .arg( raw->diso_pattern ).arg( raw->diso_auto_correction ).arg( raw->diso_ev_correction )
         .arg( raw->diso_black_delta ).arg( llrpGetDualIsoInterpolationMethod( clip ) )
         .arg( llrpGetChromaSmoothMode( clip ) ).arg( getMlvBlackLevel( clip ) ).arg( getMlvWhiteLevel( clip ) )
-        .arg( llrpGetDualIsoPlaybackForceMean23( clip ) ).arg( clip->use_amaze );
+        .arg( llrpGetDualIsoPlaybackForceMean23( clip ) ).arg( clip->use_amaze )
+        .arg( raw->diso_alias_map ).arg( raw->diso_frblending ).arg( raw->diso_averaging )
+        .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( clip ) );
+}
+
+QString ReceiptApplier::frameDigest(const uint16_t *rgb, size_t samples)
+{
+    if( !rgb || !samples || samples > size_t( INT_MAX ) / sizeof(*rgb) ) return {};
+    const auto bytes = QByteArray::fromRawData( reinterpret_cast<const char *>( rgb ),
+                                               int( samples * sizeof(*rgb) ) );
+    return QString::fromLatin1( QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 ).toHex() );
 }
 
 QString ReceiptApplier::gradationDigest(const processingObject_t *p)
@@ -442,6 +452,8 @@ QString ReceiptApplier::gradationDigest(const processingObject_t *p)
                                               int( pixels * sizeof(*mask) ) ) );
         return true;
     };
+    addValue( p->sh_masking );
+    addValue( p->sharpen_bias );
     addValue( p->gradient_enable );
     if( p->gradient_enable )
     {

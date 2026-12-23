@@ -264,6 +264,47 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
                  < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
 }
 
+TEST(LookAssistScene, ExportTrimRetainsSingleKeyAndClampsDynamicKeys)
+{
+    const auto trim = export_receipt::computeDynamicPendingTrimDelta(250, 6300, 8, 200, 6000, 3);
+    int exp = 200, kelvin = 6000, tint = 3;
+    QString keys;
+    ASSERT_TRUE( !export_receipt::applyPendingTrimToSampledGrade( keys, exp, kelvin, tint, trim ) );
+    keys = QStringLiteral("0:200:6000:3;12:380:9900:99");
+    ASSERT_TRUE( export_receipt::applyPendingTrimToSampledGrade( keys, exp, kelvin, tint, trim ) );
+    ASSERT_TRUE( keys == QStringLiteral("0:250:6300:8;12:400:10000:100") );
+    ASSERT_TRUE( exp == 200 && kelvin == 6000 && tint == 3 );
+    keys = QStringLiteral("0:200:6000:3");
+    ASSERT_TRUE( export_receipt::applyPendingTrimToSampledGrade( keys, exp, kelvin, tint, trim ) );
+    ASSERT_TRUE( exp == 250 && kelvin == 6300 && tint == 8 );
+    ASSERT_TRUE( keys == QStringLiteral("0:250:6300:8") );
+}
+
+TEST(LookAssistScene, ExportAppliesPendingTrimToPrivateOrCachedSolveOnce)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int begin = gui.indexOf( QStringLiteral("void MainWindow::applyLookAssistEntry(") );
+    const int pending = gui.indexOf( QStringLiteral("m_exportPendingDynamicTrims.find( receipt )"), begin );
+    const int trim = gui.indexOf( QStringLiteral("export_receipt::applyPendingTrimToSampledGrade("), pending );
+    const int consume = gui.indexOf( QStringLiteral("m_exportPendingDynamicTrims.erase( pending )"), trim );
+    ASSERT_TRUE( begin > 0 && pending > begin && trim > pending && consume > trim
+              && consume < gui.indexOf( QStringLiteral("receipt->setExposure( cached.exposure )"), begin ) );
+}
+
+TEST(LookAssistScene, ExportEvidenceBindsSpatialAndRawSettingsAndRenderedSamples)
+{
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    const auto apply = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( apply.contains( QStringLiteral("addValue( p->sh_masking )") ) );
+    ASSERT_TRUE( apply.contains( QStringLiteral("raw->diso_frblending") ) );
+    ASSERT_TRUE( apply.contains( QStringLiteral("raw->diso_alias_map") ) );
+    const int render = batch.indexOf( QStringLiteral("getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer") );
+    const int digest = batch.indexOf( QStringLiteral("ReceiptApplier::frameDigest("), render );
+    ASSERT_TRUE( digest > render && digest < batch.indexOf( QStringLiteral("if( scaled )"), render ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("ReceiptApplier::frameDigest(") ) );
+}
+
 TEST(LookAssistScene, EvidenceIncludesEnabledLocalAdjustments)
 {
     std::unique_ptr<processingObject_t> p( new processingObject_t{} );
