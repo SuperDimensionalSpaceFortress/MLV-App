@@ -6066,6 +6066,7 @@ def test_codex_pin_promoter_refuses_when_its_final_evidence_cannot_be_written(tm
     assert pin.exists(), "the pin was published before the final rewrite"
     assert ev["result"].startswith("PUBLISHING") and ev["exitCode"] is None, (ev["result"], ev["exitCode"])
     assert "final evidence write failed" in log and str(pin) in log, log
+    assert "the pin IS published at" in log, "r20: read again after the failed write, and still this run's pin"
 
 
 def test_codex_pin_promoter_refuses_an_evidence_dir_that_already_holds_a_promotion(tmp_path):
@@ -6199,18 +6200,18 @@ def test_codex_pin_promoter_launches_the_resolver_exactly_once(tmp_path):
 def test_codex_lane_resolver_call_is_bounded_by_the_lane_deadline(fixture_tree):
     # r4 (r2b pass 3 A11): the lane ran the tier resolver with `& python ... 2>&1`, which has no deadline, so
     # a resolver stalled on a cache read (a UNC catalogue) held the lane far past -TimeoutSec. The call is now
-    # bounded by what is left of the lane's own budget (and never more than 30 s): a stall is a typed
-    # codex-tier-resolution-failed naming the timeout, well inside the lane budget.
+    # bounded by what is left of the lane's own budget (and never more than 30 s). r20 (adversary pass 19 A1): here the
+    # LANE's 20 s ends first, so the stall is the lane's typed timeout (124), no longer a failed tier resolution (127).
     cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol")
     (fixture_tree["root"] / "resolve-codex-tier.py").write_text("import time\ntime.sleep(150)\n", encoding="utf-8")
     cmd[cmd.index("-TimeoutSec") + 1] = "20"
     started = time.monotonic()
     r = run_lane(cmd, env, timeout=140)
     elapsed = time.monotonic() - started
-    assert r.returncode != 0, (r.stdout, r.stderr)
+    assert r.returncode == 124, (r.stdout, r.stderr)
     q = json.loads(receipt.read_text(encoding="utf-8"))
-    assert q["state"] == "failed" and "codex-tier-resolution-failed" in (q["failure"] or ""), q.get("failure")
-    assert "timed out" in q["failure"], q["failure"]
+    assert q["timedOut"] is True and not q["failure"], (q["state"], q.get("failure"))
+    assert "lane budget ran out during tier resolution" in r.stdout and "resolver timed out" in r.stdout, r.stdout[-1500:]
     assert q["resolvedModel"] == "unknown"
     assert elapsed < 90, elapsed
 
@@ -8374,7 +8375,9 @@ def test_r14_iter2_a6_the_promoter_applies_the_launchers_mcp_stream_cap():
     # r17 (sol r15 INV-2): the cap is applied WHILE the streams are read (Invoke-Bounded -StreamCapChars, which stops reading and ends the child
     # when a stream crosses it), so the old after-the-fact `.Length -gt` text is replaced by the capped call and a check of its result. The
     # behaviour rows are test_r17_b2_*; this keeps the cap inside the mcp-list step and the two numbers equal.
-    block = text[text.index("$MCP_LIST_STREAM_CAP_CHARS = "):text.index("Stop-Promotion 17")]
+    # r20: the end is searched from the cap on; since r19 Invoke-Bounded holds an earlier exit 17 of its own.
+    start = text.index("$MCP_LIST_STREAM_CAP_CHARS = ")
+    block = text[start:text.index("Stop-Promotion 17", start)]
     assert "Invoke-Bounded -Step 'mcp-list'" in block and "-StreamCapChars $MCP_LIST_STREAM_CAP_CHARS" in block
     assert "$lr.capExceeded" in block
 
@@ -9070,6 +9073,140 @@ def test_r18_a3_a_path_on_a_session_only_drive_is_used_by_its_saved_filesystem_p
     pin = json.loads((scratch / "codex-pin.json").read_text(encoding="utf-8"))
     assert receipt["exitCode"] == 0 and Path(pin["promotionEvidence"]) == scratch / "evidence" / "promotion.json", pin["promotionEvidence"]
     assert Path(receipt["exe"]) == bin_dir / "codex.cmd", receipt["exe"]
+
+
+# r20 (adversary pass 19 on 9ea0b13a): A1 and A2 in the launcher's tier resolution, A3 and A4 in the promoter.
+_R20_RESOLVER_HARNESS = r"""
+param([string]$Launcher, [string]$Cases, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$null)
+function Get-StatementsFrom([string]$Name) {
+    $first = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -ceq $Name }, $true)
+    $all = @($first.Parent.Statements); return $all[([array]::IndexOf($all, $first))..($all.Count - 1)]
+}
+# A1: the launcher's own deadline statement and the resolver call that follows it. A2: its own drain statements, up to the exit code read.
+$callText = (@(Get-StatementsFrom '$resolverDeadlineMs')[0..1] | ForEach-Object { $_.Extent.Text }) -join "`n"
+$drainText = (@(foreach ($st in (Get-StatementsFrom '$resolverDrained')) { if ($st.Extent.Text.StartsWith('$resolverExit =')) { break }; $st.Extent.Text })) -join "`n"
+$callBlock = [scriptblock]::Create($callText); $drainBlock = [scriptblock]::Create($drainText)
+# The fake lane clock: every read returns now, then moves on by `step`.
+$script:nowMs = 0.0; $script:stepMs = 0.0
+$sw = [pscustomobject]@{}
+$sw | Add-Member ScriptProperty Elapsed { $at = $script:nowMs; $script:nowMs += $script:stepMs; [pscustomobject]@{ TotalMilliseconds = $at } }
+$cfg = [pscustomobject]@{ tier = 'sol' }; $PYTHON_EXE = 'python.exe'; $CODEX_TIER_RESOLVER_TIMEOUT_MS = 30000
+function Resolve-CodexModelTier($Tier, $PythonExe, $Clock, $DeadlineMs) {
+    $script:nowMs = $DeadlineMs + [double]$case.endMs
+    if ($case.kind -ceq 'timeout') { throw "codex-tier-resolution-failed: tier 'sol' resolver timed out after 1 s" }
+    if ($case.kind -ceq 'other') { throw "codex-tier-resolution-failed: tier 'sol' did not resolve: resolver timed out (quoted)" }
+    return [pscustomobject]@{ Model = 'gpt-6.2-sol' }
+}
+function Get-Read([string]$Kind) {
+    $source = [System.Threading.Tasks.TaskCompletionSource[string]]::new()
+    if ($Kind -ceq 'done') { $source.SetResult('x') } elseif ($Kind -ceq 'fault') { $source.SetException([System.IO.IOException]::new('injected-read-fault')) }
+    return $source.Task
+}
+$rows = @(foreach ($case in (Get-Content -LiteralPath $Cases -Raw | ConvertFrom-Json)) {
+    $got = 'returned'
+    try {
+        if ($case.part -ceq 'call') {
+            $TimeoutSec = [int]$case.laneSec; $script:stepMs = 0.0; $script:nowMs = [double]$case.entryMs
+            . $callBlock
+        } else {
+            $Tier = 'sol'; $TimeoutMs = 1000.0; $DeadlineMs = 1000.0; $Clock = $sw; $resolverJob = [IntPtr]::Zero
+            $resolverStdout = Get-Read 'done'; $resolverStderr = Get-Read $case.kind
+            $script:stepMs = [double]$case.stepMs; $script:nowMs = [double]$case.atMs
+            . $drainBlock
+        }
+    } catch {
+        $got = if ($_.Exception -is [TimeoutException]) { 'lane-timeout' } elseif ($_.Exception.Message -clike '*output could not be read: injected-read-fault') { 'read-fault' }
+            elseif ($_.Exception.Message -clike "codex-tier-resolution-failed: tier 'sol' resolver timed out*") { 'resolver-timeout' }
+            elseif ($_.Exception.Message -clike 'codex-tier-resolution-failed:*') { 'resolver-failed' } else { "raw: $($_.Exception.Message)" }
+    }
+    $got
+})
+[System.IO.File]::WriteAllText($Out, (ConvertTo-Json -InputObject $rows -Compress))
+"""
+
+
+def _r20_resolver_rows(tmp_path, cases):
+    harness = tmp_path / "resolver.ps1"; harness.write_text(_R20_RESOLVER_HARNESS, encoding="ascii")
+    cases_file = tmp_path / "resolver-cases.json"; cases_file.write_text(json.dumps(cases), encoding="utf-8"); out = tmp_path / "resolver-rows.json"
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness), "-Launcher", str(CANDIDATE), "-Cases", str(cases_file), "-Out", str(out)],
+                       capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, (r.stdout[-1500:], r.stderr[-1500:])
+    rows = json.loads(out.read_text(encoding="utf-8")); assert len(rows) == len(cases)
+    return rows
+
+
+def test_r20_a1_a_lane_budget_that_ends_in_the_tier_resolver_is_the_lane_timeout_across_the_sweep(tmp_path):
+    # Adversary pass 19 A1, its inputs: -TimeoutSec 0, and a 1 s lane that reaches the resolver at 1001 ms. Both ended 127 (failed), not 124.
+    # TIMING_SWEEP: inputs = lane budget {0, 1, 29, 30, 31, 60} s x resolver entry (0..2000 ms by 100, and the budget -1, 0, +1 ms) x end of the resolver
+    # around its own deadline (-1 to +40 ms) x {timeout, another failure, success}. Property: the lane's timeout exactly when the lane's deadline is the
+    # one that stopped the resolver or has passed when the failure is seen; the resolver's own 30 s cap and other failures inside the budget keep theirs.
+    cases = [{"part": "call", "laneSec": lane, "entryMs": entry, "endMs": end, "kind": kind} for lane in (0, 1, 29, 30, 31, 60)
+             for entry in sorted({*range(0, 2001, 100), max(0, lane * 1000 - 1), lane * 1000, lane * 1000 + 1})
+             for end in (-1.0, -0.5, 0.0, 0.5, 1.0, 40.0) for kind in ("timeout", "other", "ok")]
+    def want(c):
+        lane = c["laneSec"] * 1000.0; deadline = min(c["entryMs"] + 30000.0, lane)
+        if c["kind"] == "ok":
+            return "returned"
+        if deadline + c["endMs"] >= lane or (c["kind"] == "timeout" and deadline >= lane):
+            return "lane-timeout"
+        return "resolver-timeout" if c["kind"] == "timeout" else "resolver-failed"
+    assert {want(c) for c in cases} == {"returned", "lane-timeout", "resolver-timeout", "resolver-failed"}, "both sides of both deadlines are swept"
+    bad = [(c, got, want(c)) for c, got in zip(cases, _r20_resolver_rows(tmp_path, cases)) if got != want(c)]
+    assert not bad, (len(bad), len(cases), bad[:5])
+
+
+def test_r20_a2_a_faulted_resolver_read_is_not_a_timeout_across_the_deadline_sweep(tmp_path):
+    # Adversary pass 19 A2. TIMING_SWEEP: inputs = the instant of the drain (970..1005 ms by 1, against a 1000 ms deadline) x the time each clock read takes
+    # {0, 0.5, 1, 3} ms x stderr {done, fault, pending}. Property: a fault seen inside the deadline is a read failure; anything at or past it is a timeout.
+    cases = [{"part": "drain", "atMs": at, "stepMs": step, "kind": kind} for at in range(970, 1006) for step in (0.0, 0.5, 1.0, 3.0)
+             for kind in ("done", "fault", "pending")]
+    def want(c):
+        inside = c["atMs"] + c["stepMs"] < 1000.0   # the clock read after the drain
+        return {"done": "returned", "fault": "read-fault"}.get(c["kind"], "resolver-timeout") if inside else "resolver-timeout"
+    bad = [(c, got, want(c)) for c, got in zip(cases, _r20_resolver_rows(tmp_path, cases)) if got != want(c)]
+    assert not bad, (len(bad), len(cases), bad[:5])
+
+
+def test_r20_a2_a_resolver_whose_stderr_read_faults_fails_as_a_read_fault_with_budget_left(fixture_tree):
+    # Adversary pass 19 A2, its input: the resolver exits 0 with a complete stdout, and the stderr read ends in an IOException long before the deadline.
+    # The launcher reported a timeout and a child holding the pipes.
+    read = "$resolverStderr = $resolverProc.StandardError.ReadToEndAsync()"
+    def mutation(text):
+        assert text.count(read) == 1, "the resolver's stderr read moved; update this fixture mutation"
+        return text.replace(read, "$resolverStderr = [System.Threading.Tasks.Task]::FromException[string]([System.IO.IOException]::new('injected-read-fault'))")
+    cmd, env, receipt = prepare(fixture_tree, "normal", lane="sol", mutation=mutation)
+    r = run_lane(cmd, env, timeout=140)
+    q = json.loads(receipt.read_text(encoding="utf-8"))
+    assert r.returncode == 127 and q["state"] == "failed" and q["timedOut"] is False, (r.returncode, q["state"], q.get("failure"))
+    assert q["failure"].startswith("codex-tier-resolution-failed:") and "output could not be read: injected-read-fault" in q["failure"], q["failure"]
+    assert "timed out" not in q["failure"] and not (fixture_tree["root"] / "args.json").exists(), q["failure"]
+
+
+def test_r20_a3_a_failed_receipt_write_does_not_claim_the_pin_another_promotion_has_replaced(tmp_path):
+    # Adversary pass 19 A3, its input: promotion B publishes at the same -PinFile after A's readback, then A's next receipt write meets a reader. A said
+    # its own pin IS published there. The control (no B) is test_codex_pin_promoter_refuses_when_its_final_evidence_cannot_be_written.
+    anchor = '$publishedPending = "PUBLISHED codex'
+    other = "[System.IO.File]::WriteAllText($PinFile + '.b', 'B'); [System.IO.File]::Move($PinFile + '.b', $PinFile, $true); " + _HOLD_EVIDENCE + "; "
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=_r17_promoter_copy_replacing(tmp_path, anchor, other + anchor))
+    assert code == 16 and pin.read_text(encoding="utf-8") == "B", log
+    assert "IS published" not in log and "this run's pin WAS published at" in log and "does not confirm it is still there" in log, log
+
+
+@pytest.mark.parametrize("step_name,want", [("sandbox-probe-elevated", 17), ("write-probe-control", 17), ("mcp-list", 17), ("exec-probe:fake-model", 17),
+                                            ("resolve-tiers", 18)])
+def test_r20_a4_a_promotion_step_whose_child_cannot_be_started_is_a_recorded_refusal(tmp_path, step_name, want):
+    # Adversary pass 19 A4, its input: the install vanishes after the version check. Process.Start threw past every refusal, so promotion.json stayed
+    # STARTED and the script ended in a raw error. resolve-tiers is the control: its caller already refused, as exit 18, and still does.
+    old = "    $psi.FileName = $Exe\n"
+    new = f"    $psi.FileName = $(if ($Step -ceq '{step_name}') {{ $Exe + '.gone' }} else {{ $Exe }})\n"
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=_r17_promoter_copy_replacing(tmp_path, old, new),
+                                           model=None if step_name == "resolve-tiers" else "fake-model")
+    assert code == want and f"REFUSED exit {want} -- " in log, log
+    assert ev["exitCode"] == want and ev["result"].startswith("REFUSED: "), (ev["result"], ev["exitCode"])
+    assert step[step_name]["outcome"].startswith("FAILED: start-failed: " if want == 17 else "FAILED: "), step[step_name]
+    assert not pin.exists()
 
 
 # B7 (INV-6) and the hardening item: the fixture-cleanup helpers.

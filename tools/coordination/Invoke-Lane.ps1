@@ -443,9 +443,13 @@ function Resolve-CodexModelTier {
     # A grandchild holding the pipes must not turn the bounded wait into an unbounded drain. r5 (r4 pass A1): the
     # drain gets only what is LEFT of the one deadline, never a fresh allowance, and a result that completes after
     # the deadline is refused like a late exit: a usable result must arrive before the deadline.
-    $resolverDrained = $false
+    $resolverDrained = $false; $resolverReadFault = $null
     $resolverDrainMs = [int][math]::Floor([math]::Max(0.0, $DeadlineMs - $Clock.Elapsed.TotalMilliseconds))
-    try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), $resolverDrainMs) } catch { $resolverDrained = $false }
+    # r20 (adversary pass 19 A2): WaitAll throws only when both reads have ended and one FAULTED. Inside the deadline that is a read failure, not a timeout.
+    try { $resolverDrained = [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($resolverStdout, $resolverStderr), $resolverDrainMs) } catch { $resolverReadFault = $_.Exception.GetBaseException().Message }
+    if ($null -ne $resolverReadFault -and $Clock.Elapsed.TotalMilliseconds -lt $DeadlineMs) {
+        throw "codex-tier-resolution-failed: tier '$Tier' resolver output could not be read: $resolverReadFault"
+    }
     if (-not $resolverDrained -or $Clock.Elapsed.TotalMilliseconds -ge $DeadlineMs) {
         $resolverKillNote = ''
         try { [MlvLaneJob]::TerminateOrThrow($resolverJob) } catch { $resolverKillNote = "; job kill failed: $($_.Exception.Message)" }
@@ -3196,7 +3200,18 @@ if ($cfg.engine -eq 'claude') {
         # r4 (r2b pass 3 A11): bounded by what is left of this lane's -TimeoutSec, and never more than 30 s.
         # r5 (r4 pass A6): the deadline is a point on the lane's own clock, read again inside the call.
         $resolverDeadlineMs = [math]::Min($sw.Elapsed.TotalMilliseconds + [double]$CODEX_TIER_RESOLVER_TIMEOUT_MS, $TimeoutSec * 1000.0)
-        $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE -Clock $sw -DeadlineMs $resolverDeadlineMs
+        try {
+            $tierResolution = Resolve-CodexModelTier -Tier $cfg.tier -PythonExe $PYTHON_EXE -Clock $sw -DeadlineMs $resolverDeadlineMs
+        } catch {
+            # r20 (adversary pass 19 A1): a resolver stopped by the LANE's deadline, or any resolver failure seen after it, is the lane's own timeout
+            # (exit 124), as in the MCP listing. Expiry of the resolver's own 30 s with lane budget left stays codex-tier-resolution-failed.
+            $laneLimitMs = $TimeoutSec * 1000.0
+            $laneBound = $resolverDeadlineMs -ge $laneLimitMs -and
+                $_.Exception.Message.StartsWith("codex-tier-resolution-failed: tier '$($cfg.tier)' resolver timed out", [System.StringComparison]::Ordinal)
+            if (-not $laneBound -and $sw.Elapsed.TotalMilliseconds -lt $laneLimitMs) { throw }
+            Write-Host "[codex-tier] the lane budget ran out during tier resolution: $($_.Exception.Message)"
+            throw [TimeoutException]::new('launch-budget-exhausted')
+        }
         $CodexModelsFetchedAt = $tierResolution.FetchedAt
         $CodexModelsClientVersion = $tierResolution.ClientVersion
         $tierResolution.Model

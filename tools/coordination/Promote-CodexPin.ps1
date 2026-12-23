@@ -55,7 +55,8 @@ Exit codes:
   16  pin or evidence write failed (promotion.json is written before the pin is published, so a
       failed evidence write leaves no pin)
   17  `codex mcp list --json` unreadable, so MCP could not be disabled for the exec probe; or, in any
-      step, reading a child's stdout or stderr faulted (stream-read-faulted, naming the stream)
+      step but the tier resolver's start (18), a child could not be started (start-failed) or reading its
+      stdout or stderr faulted (stream-read-faulted, naming the stream)
   18  model resolution failed for the exec probe: some tier in -Tiers did not resolve (stale or
       missing models cache, no listed model) (pass -Model to skip it)
   19  write probe UNPROVEN: refused, but not provably by the sandbox (see step 4)
@@ -225,7 +226,15 @@ function Invoke-Bounded {
     # late exit 0.
     $deadlineMs = [math]::Max(1, $TimeoutSec) * 1000
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $p = [System.Diagnostics.Process]::Start($psi)
+    # r20 (adversary pass 19 A4): a child that cannot be started is a typed refusal; the raw throw left the claimed evidence at STARTED.
+    # The tier resolver's caller already books its own start failure as exit 18.
+    try { $p = [System.Diagnostics.Process]::Start($psi) }
+    catch {
+        if ($Step -ceq 'resolve-tiers') { throw }
+        $why = "start-failed: $($_.Exception.GetBaseException().Message)"
+        Add-Step $Step "FAILED: $why"
+        Stop-Promotion 17 "${Step}: ${why}"
+    }
     $capOut = $null; $capErr = $null; $capExceeded = $false
     if ($StreamCapChars -gt 0) {
         Initialize-CappedStreamType
@@ -1215,7 +1224,9 @@ Assert-PinOutsideEvidence 'after the publication'
 $publishedPending = "PUBLISHED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile (final checks pending)"
 $evidence.result = $publishedPending; $evidence.exitCode = $null
 if (-not (Write-Evidence)) {
-    Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); the pin IS published at $PinFile"
+    # r20 (adversary pass 19 A3): the pin is not held yet, so another promotion may have replaced it since the readback above. Read it again before saying so.
+    $pinNow = if ((Get-PinReadback).State -ceq 'MATCH') { "the pin IS published at $PinFile" } else { "this run's pin WAS published at $PinFile, but reading that path again does not confirm it is still there" }
+    Write-Host "[promote-codex-pin] REFUSED exit 16 -- final evidence write failed ($evidencePath still says PUBLISHING); $pinNow"
     exit 16
 }
 try {
