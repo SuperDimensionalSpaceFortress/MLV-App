@@ -1771,6 +1771,7 @@ public static class MlvBoundedFileWrite {
             finally {
                 if (Interlocked.CompareExchange(ref state, 2, 0) == 1) {
                     try { if (File.Exists(sourcePath)) File.Delete(sourcePath); } catch {}
+                    try { if (File.Exists(destPath)) File.Delete(destPath); } catch {}
                 }
                 done.Set();
             }
