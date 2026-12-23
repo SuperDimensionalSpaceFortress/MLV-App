@@ -33,7 +33,9 @@ def features(row):
     return tuple(map(math.log, ratios))
 
 
-def fit(rows):
+def fit(rows, projects):
+    if projects < 3:
+        raise ValueError("too few projects")
     # Two-feature ridge in standard deviation units, with an unpenalized intercept.
     samples = [(x, t) for _, x, t in rows if x is not None]
     if len(samples) < 30:
@@ -54,8 +56,15 @@ def fit(rows):
         yt += b * (t - mean_t)
     det = xx * yy - xy * xy
     slopes = [(xt * yy - yt * xy) / det, (yt * xx - xt * xy) / det]
+    # Match RecoveryModel::parse for both held-out and published models.
+    indoor_k = stats.median(t for _, _, t in rows)
+    if not (2500 <= indoor_k <= 7500 and 2000 <= mean_t <= 10000
+            and all(abs(x) < 2 for x in means)
+            and all(1e-5 < x < 2 for x in scales)
+            and all(abs(x) < 5000 for x in slopes)):
+        raise ValueError("recovery model outside runtime limits")
     return dict(mean=means, scale=scales, slope=slopes, intercept=mean_t,
-                indoorK=stats.median(t for _, _, t in rows), illuminants=len(samples))
+                indoorK=indoor_k, illuminants=len(samples))
 
 
 def recovery_kelvin(value):
@@ -161,24 +170,26 @@ def train(db, outputs, excluded, aliases=None):
              else next(iter(values.values())) for values in groups.values()]
     ceiling = min(2.5, max(1.25, stats.mean(upper)))
     indoor = [indoor_by_clip[key] for key in sorted(indoor_by_clip)]
-    model = fit(indoor)
-    # Match RecoveryModel::parse before publishing even a median-only model.
-    if not (2500 <= model["indoorK"] <= 7500 and 2000 <= model["intercept"] <= 10000
-            and all(abs(x) < 2 for x in model["mean"])
-            and all(1e-5 < x < 2 for x in model["scale"])
-            and all(abs(x) < 5000 for x in model["slope"])):
-        raise ValueError("recovery model outside runtime limits")
+    model = fit(indoor, len(groups))
+    unavailable = 0
     errors = []
     for project in sorted(set(key for key, _, _ in indoor)):
-        fold = fit([row for row in indoor if row[0] != project])
+        try:
+            fold = fit([row for row in indoor if row[0] != project], len(groups.keys() - {project}))
+        except ValueError:
+            # With no loadable model both runtime paths retain the 6000 K input.
+            unavailable += 1
+            fold = None
         for group, x, t in indoor:
             if group == project and x:
-                errors.append((abs(recovery_kelvin(fold["indoorK"]) - t), abs(predict(fold, x) - t)))
+                median = recovery_kelvin(fold["indoorK"]) if fold else 6000
+                estimate = predict(fold, x) if fold else 6000
+                errors.append((abs(median - t), abs(estimate - t)))
     baseline, ridge = [stats.mean(v) for v in zip(*errors)]
     model.update(schema=1, warmLimit=ceiling, useRidge=ridge < baseline,
                  projects=len(groups), targets=sum(map(len, groups.values())), indoor=len(indoor))
     return model, dict(registered=len(registered), projects=sorted(groups),
-                       validationN=len(errors), medianMAE=baseline, ridgeMAE=ridge)
+                       unavailableFolds=unavailable, validationN=len(errors), medianMAE=baseline, ridgeMAE=ridge)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,9 @@ def gradation_channels(value):
         raise ValueError("Missing gradation")
     channels = []
     for channel in value.removesuffix("?").split("?"):
+        if not channel:
+            channels.append(())
+            continue
         tokens = channel.removesuffix(";").split(";")
         if (len(tokens) % 2 or any(not re.fullmatch(
                 r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", n)
@@ -79,7 +82,10 @@ def batch_records(log, stem, source_name):
     if "\0" in log:
         raise ValueError("Unexpected NUL in batch log")
 
-    def protect(text, destination=""):
+    def protect(text, destination="", executable=""):
+        if "\n" in executable:
+            field = " ffmpeg=" + executable
+            text = text.replace(field, field.replace("\n", "\0"))
         if "\n" in destination:
             text = text.replace(destination, destination.replace("\n", "\0"))
         # Only protect a known path or a native basename field. The stem
@@ -112,8 +118,13 @@ def batch_records(log, stem, source_name):
     destination = export.get("output")
     if not isinstance(destination, str) or not destination.strip() or "\0" in destination:
         raise ValueError("Invalid destination")
-    log = protect(log, destination)
-    records = {marker: protect(value, destination) for marker, value in records.items()}
+    # Older captures did not duplicate the resolved executable in JSON.
+    executable = export.get("ffmpeg_executable", "")
+    if "ffmpeg_executable" in export and (
+            not isinstance(executable, str) or not executable or "\0" in executable):
+        raise ValueError("Invalid FFmpeg executable")
+    log = protect(log, destination, executable)
+    records = {marker: protect(value, destination, executable) for marker, value in records.items()}
     lines = []
     offset = 0
     while offset < len(log):
@@ -230,6 +241,10 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Media probe disagrees with export plan")
     source_dims = int(interval[3]), int(interval[4])
     output_dims = int(interval[5]), int(interval[6])
+    if dar not in ("unset", "unchecked"):
+        ratio = re.fullmatch(r"([1-9][0-9]*):([1-9][0-9]*)", dar)
+        if not ratio or int(ratio[1]) * output_dims[1] != int(ratio[2]) * output_dims[0]:
+            raise ValueError("Display aspect disagrees with square-pixel output")
     if ((int(match[4]), int(match[5])) != output_dims
             or int(match[3]) != output_dims[0] * output_dims[1] * 3
             or (interval[7] == "false" and source_dims != output_dims)
@@ -278,7 +293,8 @@ def verify(metadata, log, reports, rendered_file):
             return False
         # A filename can contain either of the field separators.
         for boundary in re.finditer(re.escape(suffix), line):
-            if boundary.end() == len(line):
+            executable = line[boundary.end():]
+            if not executable or export.get("ffmpeg_executable", executable) != executable:
                 continue
             paths = line[len(prefix):boundary.start()]
             for sep in re.finditer(" output=", paths):

@@ -288,6 +288,27 @@ TEST(LookAssistScene, RecoveryReplayIncludesProbeInputs)
     ASSERT_TRUE( !store.contains( entry.key ) );
 }
 
+TEST(LookAssistScene, ExportRecordsTheResolvedExecutableForFraming)
+{
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    ASSERT_TRUE( batch.contains( QStringLiteral("{ \"ffmpeg_executable\", preflightPlan.ffmpegBinaryPlan.resolvedExecutable }") ) );
+}
+
+TEST(LookAssistScene, LegacyGradationCanResetOneChannel)
+{
+    std::unique_ptr<processingObject_t> processing( new processingObject_t{} );
+    ReceiptSettings receipt;
+    const QString identity = QStringLiteral("1e-5;1e-5;1;1;");
+    const QString tail = QStringLiteral("?") + identity + QStringLiteral("?") + identity;
+    for( const QString &reset : { QStringLiteral("0.5;0.5;"), QString() } )
+    {
+        receipt.setGradationCurve( identity + QStringLiteral("?") + reset + tail );
+        ASSERT_TRUE( ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
+    }
+    receipt.setGradationCurve( identity + QStringLiteral("?0.5;") + tail );
+    ASSERT_TRUE( !ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
+}
+
 TEST(LookAssistScene, ModelChangesCannotReplaySafetyFallback)
 {
     LookAssistAnalysisCache cache;

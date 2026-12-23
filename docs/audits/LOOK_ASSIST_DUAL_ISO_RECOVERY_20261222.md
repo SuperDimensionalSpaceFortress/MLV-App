@@ -513,3 +513,19 @@ from the controlled run. They cannot authenticate edited logs.
 
 The focused run passed 389 native and 230 Python tests. Both platform
 partitions accounted for 10,196 tests in 934 classes.
+
+### Legacy channel resets and model eligibility
+
+The preliminary installer now honors the same identity reset as the final
+renderer for a channel with zero or one complete point. A lone coordinate
+still fails. New evidence includes the resolved FFmpeg executable so
+line breaks in its path are preserved when checking the invocation. A
+measured display aspect must agree with the output's square pixels.
+
+Each held-out fit now has to satisfy the runtime model bounds and project
+minimum. If a fold cannot load, both estimates retain the original 6000 K
+probe temperature. The training report counts these folds separately.
+All 19 folds in the local replay were usable and the model hash was unchanged.
+
+The focused suites passed 391 native tests and 234 Python tests. Windows
+and Ubuntu each accounted for 10,200 tests in 934 classes in partition checks.

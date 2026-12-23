@@ -215,6 +215,38 @@ class LookAssistParityTest(unittest.TestCase):
             with self.subTest(log=log), self.assertRaises(ValueError):
                 self.check_export(self.gui, log, [self.report])
 
+    def test_gradation_identity_resets(self):
+        for reset in ("", "0.5;0.5;", "0.5;"):
+            curve = "0;0;1;1;?" + reset + "?" + "0;0;1;1;?"*2
+            xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?"*4, curve)
+            gui = dict(self.gui, look_assist_receipt_xml=xml)
+            log = self.log.replace("0;0;1;1;?"*4, curve)
+            report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+            if reset == "0.5;":
+                with self.assertRaises(ValueError):
+                    self.check_export(gui, log, [report])
+            else:
+                self.check_export(gui, log, [report])
+
+    def test_multiline_ffmpeg_in_outer_start(self):
+        gui = dict(self.gui, input_clip="/tmp/sample.MLV")
+        report = dict(self.report, clip=gui["input_clip"])
+        for marker in ("\n[BATCH] RENDER_VERIFIED ", "\r\n[BATCH] FILE ", " output="):
+            path = "/private/tool" + marker + "archive/ffmpeg"
+            body, export = self.log.replace("C:/Day/", "/tmp/").rsplit(" render ", 1)
+            record = dict(json.loads(export), ffmpeg_executable=path)
+            log = self.capture(gui, body + " render " + json.dumps(record))
+            self.check_export(gui, log.replace("ffmpeg=/bin/ffmpeg", "ffmpeg=" + path), [report], complete=True)
+            with self.assertRaises(ValueError):
+                self.check_export(gui, log, [report], complete=True)
+
+    def test_measured_aspect_matches_decoded_dimensions(self):
+        log = self.log.replace("sar=unset dar=unset", "sar=1:1 dar=2:2")
+        self.check_export(self.gui, log, [self.report])
+        for ratio in ("3:2", "0:0", "1:0", "invalid"):
+            with self.subTest(ratio=ratio), self.assertRaises(ValueError):
+                self.check_export(self.gui, log.replace("dar=2:2", "dar=" + ratio), [self.report])
+
     def test_same_gradation_with_qt_exponent_padding(self):
         xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "1e-05;1e-05;1;1;?")
         log = self.log.replace("0;0;1;1;?", "1e-5;1e-5;1;1;?")

@@ -2702,14 +2702,9 @@ bool ReceiptApplier::applyLookAssistGradeToProcessing(ReceiptSettings *receipt,
             logLookAssistCurveNotApplied( "malformed gradation curve" );
             return false;
         }
-        // Every line the widget draws has its two end points at least; a line with fewer is not a curve, so nothing is
-        // pushed rather than a mix of graded and reset channels (adversary A2 on 16d54744).
-        for( const std::vector<lookassist::LookAssistGradationPoint> &line : lines )
-            if( line.size() < 2 )
-            {
-                logLookAssistCurveNotApplied( "a line has fewer than two points" );
-                return false;
-            }
+        // A complete channel with zero or one pair resets its table to
+        // identity in processingSetGCurve, matching ReceiptGradeApplier.
+        // An unmatched coordinate still fails the parse before any write.
         // Copies: the spline helper nudges equal x values in place, as it does on the widget's own arrays.
         for( int channel = 0; channel < 4; ++channel )
         {
@@ -2743,8 +2738,11 @@ bool ReceiptApplier::applyLookAssistGradeToProcessing(ReceiptSettings *receipt,
         memcpy( snapshot + channel * ( tableBytes / sizeof( uint16_t ) ), tables[channel], tableBytes );
     for( int channel = 0; channel < 4; ++channel )
     {
-        if( processingSetGCurve( processingObject, static_cast<int>( xs[channel].size() ), xs[channel].data(),
-                                 ys[channel].data(), static_cast<uint8_t>( channel ) ) != 0 )
+        float none = 0.0f;
+        if( processingSetGCurve( processingObject, static_cast<int>( xs[channel].size() ),
+                                 xs[channel].empty() ? &none : xs[channel].data(),
+                                 ys[channel].empty() ? &none : ys[channel].data(),
+                                 static_cast<uint8_t>( channel ) ) != 0 )
         {
             for( int restore = 0; restore < 4; ++restore )
                 memcpy( tables[restore], snapshot + restore * ( tableBytes / sizeof( uint16_t ) ), tableBytes );

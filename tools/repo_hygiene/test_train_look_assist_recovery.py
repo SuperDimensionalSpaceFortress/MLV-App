@@ -42,6 +42,15 @@ class TrainingTest(unittest.TestCase):
         self.assertEqual(audit["medianMAE"], 600)
         self.assertEqual(audit["ridgeMAE"], 600)
 
+    def test_unavailable_folds_keep_original_temperature(self):
+        for row in self.db["clips"].values():
+            row["look"]["Temperature"] = 2000 if row["projectId"] in ("one", "two") else 7000
+        model, audit = train(self.db, [], set())
+        self.assertEqual(model["indoorK"], 4500)
+        self.assertEqual(audit["medianMAE"], 2500)
+        self.assertEqual(audit["ridgeMAE"], 2166.5)
+        self.assertEqual(audit["unavailableFolds"], 2)
+
     def test_reject_model_outside_runtime_limits(self):
         for k in (2200, 8000):
             for row in self.db["clips"].values():
@@ -124,6 +133,10 @@ class TrainingTest(unittest.TestCase):
         self.assertEqual(audit["projects"], ["one", "three", "two"])
         self.assertEqual(model["targets"], 60)
         self.assertEqual(audit["validationN"], 60)
+        self.assertFalse(model["useRidge"])
+        self.assertEqual(audit["medianMAE"], audit["ridgeMAE"])
+        self.assertEqual(audit["unavailableFolds"], 3)
+        model, audit = train(self.db, [], set())
         self.assertTrue(model["useRidge"])
         self.assertLess(audit["ridgeMAE"], audit["medianMAE"])
 

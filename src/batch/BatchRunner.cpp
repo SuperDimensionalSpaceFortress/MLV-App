@@ -1759,6 +1759,7 @@ int BatchRunner::exportRenderedVideoFile(
         // Bind the original log lines to this run without changing the
         // grammar consumed by venue scripts and JSON progress readers.
         const QJsonObject evidence{
+            { "ffmpeg_executable", preflightPlan.ffmpegBinaryPlan.resolvedExecutable },
             { "start_record", startRecord.chopped( 1 ) },
             { "verified_record", verifiedRecord.chopped( 1 ) },
             { "source_sha256", sourceDigest },
