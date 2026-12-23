@@ -50,56 +50,104 @@ def policy(forced: str = "1", request: str = "amaze", effective: str = "amaze", 
             " drop_frame_forced=0 drop_frame=1 scopes_during_playback=hide")
 
 
+PARTS = ("context", "setup", "setup_lut", "setup_blur", "amaze_kernel", "amaze_handoff", "amaze_wall", "recon_wall", "paint", "swap", "post", "wall", "host_gap", "tail_window",
+         "draw_total", "release")
+# One whole record as the app prints it, from a real scale-1 venue log (numbers only); AppFormatTests holds each field list to the app source.
+SUMMARY = ('playback_smoke.summary session=3 reason=play-stop elapsed_ms=30000.000 presented_frames=900 presented_fps=15.496 timeline_delta=599 timeline_delta_abs=599 timeline_fps=18.790'
+           ' skipped_or_unpresented_frames=105 first_present_ms=119.933 avg_present_interval_ms=64.405 max_present_interval_ms=121.128 avg_render_total_ms=52.718 max_render_total_ms=69.881'
+           ' avg_render_work_ms=9.701 avg_queue_wait_ms=43.016 avg_llrawproc_ms=0.000 avg_processed8_ms=na avg_draw_total_ms=66.541 max_draw_total_ms=118.600 worker_threads_start=16'
+           ' worker_threads_last=16 worker_thread_cap_active_last=1 openmp_threads_last=16 openmp_thread_cap_active_last=1 scale_request_start=1 scale_request_last=1 scale_active_last=1'
+           ' quality_mode=4 start_position=0 current_position=599 first_presented_frame=0 last_presented_frame=597 start_serial=6 prep_stale_drops=0 prep_generation_drops=0 prep_replaced_before=0'
+           ' prep_replaced_after=0 still_drawing=1 pending_advance=1 preroll_requested=0 play_to_first_valid=1 play_to_first_ms=118.237 frame_telemetry=1 gui_fps_status_text="Playback: 13 fps"'
+           ' gui_fps_status_value=13.000 avg_playback_prep_pre_enqueue_ms=0.022 avg_playback_prep_worker_queue_ms=1.753 avg_playback_prep_worker_build_ms=41.922 avg_playback_prep_worker_total_ms=41.928'
+           ' avg_playback_prep_result_queue_ms=9.445 avg_playback_prep_total_before_finish_ms=63.879 playback_prep_inline_present_frames=0 auto_target_fps=30 auto_reason_last=warmup_hq auto_avg_ms=0.000'
+           ' auto_budget_ms=33.333 auto_sample_count=0 auto_avg_fps_equivalent=0.000 auto_budget_fps_equivalent=30.000 auto_headroom_capability_last=0 auto_validated_no_readback_capability_observed=0'
+           ' auto_validated_no_readback_capability_demoted_last=0 present_nothing_drops=0 gpu_texture_route_scale_clamp_active=0 gpu_texture_route_scale_clamp_requested_scale=0'
+           ' screensaver_blocked_count=0 wrapped=0 total_frames=937 clip_seconds=39.081 wrap_count=0 jump_to_first_count=0 restart_count=0 source_advanced=600 required_source_frames=600'
+           ' native_fps=23.976 pace_fps=23.976 fps_override=0 source_start_frame=0 run_nonce=' + "ab" * 16)
+FRAME = ('playback_smoke.frame session=3 index=1 elapsed_ms=40.000 interval_ms=40.000 display_frame=0 position=0 serial=6 scale_request=1 scale_active=1 worker_threads=16 worker_thread_cap_active=1'
+         ' openmp_threads=16 openmp_thread_cap_active=1 render_total_ms=52.718 render_work_ms=9.701 queue_wait_ms=43.016 llrawproc_ms=0.000 processed8_ms=na draw_total_ms=66.541 still_drawing=0'
+         ' pending_advance=0 queued_playback_drops=0 present_ui_signal_latency_ms=0.100 present_draw_present_ms=0.200 present_overlays_scopes_ms=0.000 present_render_slot_release_ms=0.000'
+         ' present_pacing_ms=0.000 processed16_setup_ms=na processed16_core_math_ms=na processed16_local_tone_ms=na processed16_threading_overhead_ms=na processed8_setup_ms=na'
+         ' processed8_core_math_ms=na processed8_local_tone_ms=na processed8_threading_overhead_ms=na ' + " ".join(f"gpu_playback_recon_async_h2d_{k}=0" for k in (
+             "env_enabled", "available", "accepted", "used", "exact_match", "submitted_while_prior_run_active", "ready_before_run")) +
+         ' gpu_playback_recon_async_h2d_host_staging_ms=0.000 gpu_playback_recon_async_h2d_upload_ms=0.000 gpu_playback_recon_async_h2d_upload_wait_ms=0.000 ' +
+         " ".join(f"prep_region_{k}_ms=0.000" for k in ("setup", "gpu", "image", "present", "finish", "total", "unattributed")) + ' processed8_measured=0 processed16_measured=0')
+LATER_PREP = " avg_playback_prep_pointwise_team_skew_ms=0.512"   # appended by the CPU-S1-PREP-POINTWISE-LEVER-1 builds (5 real logs); not in this tree's app
+
+
+def put(line: str, **fields: object) -> str:
+    """The same record with these fields given other values; each one must be there exactly once."""
+    for key, value in fields.items():
+        line, n = re.subn(rf'(?<= ){key}=("[^"]*"|\S+)', lambda _: f"{key}={value}", line)
+        assert n == 1, (key, n)
+    return line
+
+
 def session_records(backend: str = "cpu", engine: str = "1", session: int = 3, cpu_reduced: str = "0", gpu_reduced: str = "0", reuse_reduced: str = "0",
                     prep_reduced: str = "0", cpu_frames: str | None = None, preview: str = "0", readback: str = "0", texture: str | None = None, bilinear: str | None = None,
-                    available: str = "900", prep_frames: str = "900", detail_frames: str = "900", splits: tuple[tuple[str, str], ...] = (("window", "899"),)) -> dict[str, str]:
-    """The measured session's own records, keyed by what each one proves. `bilinear` is debayer_basic_u16_avx2_used_frames: the frames presented while Bilinear was the selected
-    engine, so 900 of 900 on a Bilinear leg and 0 on an AMaZE one. `splits` (cuda only) is what the AMaZE presenter drew per path, the path's first present left out."""
-    cpu_frames = cpu_frames if cpu_frames is not None else ("900" if backend == "cpu" else "0")
-    texture = texture if texture is not None else ("0" if backend == "cpu" else "900")
-    bilinear = bilinear if bilinear is not None else ("900" if engine == "0" else "0")
+                    available: str | None = None, prep_frames: str | None = None, detail_frames: str | None = None, splits: tuple[tuple[str, str], ...] | None = None, n: int = 900,
+                    prepared: int | None = None) -> dict[str, str]:
+    """The measured session's own records after its summary, whole and in the order the app writes them, keyed by what each one proves. `bilinear` is debayer_basic_u16_avx2_used_frames: the
+    frames presented while Bilinear was the selected engine, so all of them on a Bilinear leg and none on an AMaZE one. `splits` (cuda by default) is what the AMaZE presenter drew per path,
+    the path's first present left out. `prepared` is cpu_route_frames."""
+    cpu = backend == "cpu"
+    own = lambda value, default: str(default) if value is None else value
+    prepared = (n if cpu else 0) if prepared is None else prepared
+    counts = lambda name: f"{name}:{prepared}" if prepared else "none"
+    recon = f"scale_unsupported:{n}" if cpu else "none"
+    full = max(0, n - int(cpu_reduced)) if cpu_reduced.isdigit() else n
+    ms = lambda prefix, value: " ".join(f"{prefix}{part}_ms={value}" for part in PARTS)
     records = {
-        "route": (f"playback_smoke.gpu_summary session={session} cpu_frames={cpu_frames} gpu_preview_frames={preview} gpu_recon_readback_frames={readback}"
-                  f" gpu_texture_readback_frames=0 gpu_texture_no_readback_frames={texture}"),
-        "cpu_recon": (f"playback_smoke.cpu_dualiso_recon_scale_summary session={session} reduced_recon_frames={cpu_reduced} full_recon_frames=900 recon_scale_last=1"
+        "route": (f"playback_smoke.gpu_summary session={session} cpu_frames={own(cpu_frames, n if cpu else 0)} gpu_preview_frames={preview} gpu_recon_readback_frames={readback}"
+                  f" gpu_texture_readback_frames=0 gpu_texture_no_readback_frames={own(texture, 0 if cpu else n)}")}
+    for path, frames in (splits if splits is not None else () if cpu else (("window", str(n - 1)),)):
+        records[f"split {path}"] = (f"playback_smoke.texture_present_split session={session} path={path} frames={frames} painted={frames} tail_window_known={frames} recon_in_flight=0 pct_sampled=0"
+                                    f" first_wall_ms=9.432 median_draw_total_ms=2.953 {ms('avg_', '1.156')} {ms('p95_', '1.428')} slip_events=0 slip_recon_in_flight=0 {ms('slip_avg_', '0.000')}"
+                                    " any_slip_events=0 any_slip_avg_draw_total_ms=0.000 any_slip_avg_amaze_kernel_ms=0.000 any_slip_avg_amaze_handoff_ms=0.000"
+                                    f" amaze_route={'inline' if frames == '0' else 'slot'} amaze_route_inline=0 amaze_route_slot={frames} amaze_route_slot_fallback=0 amaze_route_warm_reuse=0"
+                                    " amaze_route_bridge=0 amaze_route_gl_compute=0")
+    records.update({
+        "cpu_recon": (f"playback_smoke.cpu_dualiso_recon_scale_summary session={session} reduced_recon_frames={cpu_reduced} full_recon_frames={full} recon_scale_last=1"
                       ' avg_fullres_fixes_ms=0.000 avg_downsample_ms=0.000 fallback_reason_last="debayered16 reduced recon: preview scale is not 2 or 4"'
                       " notch_frames=0 avg_notch_ms=0.000"),
         "gpu_recon": (f"playback_smoke.gpu_dualiso_recon_scale_summary session={session} reduced_recon_frames={gpu_reduced} full_recon_frames=0 recon_scale_last=0"
                       ' session_scale=1 session_reason="preview scale 1 (full resolution)" fallback_reason_last="" clip_dims_busy_refusals=0 retained_outstanding=1'),
-        "prep": (f"playback_smoke.prep_summary session={session} frames={prep_frames} cpu_route_frames=900 avg_playback_prep_worker_build_ms=39.265 fused8_frames=900"
-                 f" reduced_frames={prep_reduced} playback_prep_reduced_factor=1 playback_prep_reduced_refusal_reason=scale_1 refusal_counts=scale_1:900"
-                 " avg_playback_prep_region_image_set_pixmap_ms=3.193 avg_playback_prep_region_image_release_ms=0.004"),
-        "reuse": (f"playback_smoke.debayered16_recon_reuse_summary session={session} scope=presented_frames debayered16_recon_consumed_frames=900"
+        "prep": (f"playback_smoke.prep_summary session={session} frames={own(prep_frames, n)} cpu_route_frames={prepared} " + " ".join(f"avg_playback_prep_{k}_ms=1.905" for k in (
+                     "worker_build", "alloc", "reduce", "sh_expand", "pointwise", "chroma", "sharpen", "median", "rgb16to8", "downscale", "post", "span_build")) +
+                 f" span_coverage=0.998 fused8_frames=0 reduced_frames={prep_reduced} playback_prep_reduced_factor={int(prepared > 0)}"
+                 f" playback_prep_reduced_refusal_reason={'scale_1' if prepared else 'unset'} refusal_counts={counts('scale_1')} playback_prep_downscale_branch={'fast' if prepared else 'unset'}"
+                 f" downscale_branch_counts={counts('fast')} playback_prep_stage_mask={2 if prepared else -1} playback_prep_pointwise_fast_frames={prepared} playback_prep_pointwise_fast=1.000"
+                 " playback_prep_pointwise_omp_threads=16.000 playback_prep_pointwise_omp_threads_last=16"
+                 f" playback_prep_pointwise_fast_refusal={'none' if prepared else 'unset'} pointwise_fast_refusal_counts={counts('none')} " + " ".join(f"avg_playback_prep_region_{k}_ms=0.025" for k in (
+                     "setup", "image", "present", "finish", "total", "unattributed", "image_from_image", "image_viewport")) +
+                 f" avg_playback_prep_handoff_ms=0.123 handoff_borrowed_rgb16_frames={prepared} handoff_owned_rgb16_bytes=0 handoff_borrowed_rgb16_mutated_frames=0 " +
+                 " ".join(f"avg_playback_prep_region_image_{k}_ms=0.005" for k in ("magenta", "hash", "set_pixmap", "release"))),
+        "reuse": (f"playback_smoke.debayered16_recon_reuse_summary session={session} scope=presented_frames debayered16_recon_consumed_frames={n if cpu else 0}"
                   ' debayered16_own_recon_frames=0 avg_recon_worker_llrawproc_ms=12.500 avg_render_llrawproc_ms=0.100 debayered16_fallback_reason_last="" refused_acquisition_failed=0'
                   " refused_gpu_playback_recon=0 refused_settings_changed_during_recon=0 refused_settings_changed_since_recon=0"
-                  f" reduced_consumed_frames={reuse_reduced} honour_scale_refusal_last=scale_unsupported"
-                  " honour_scale_refusal_counts=scale_unsupported:900"),
-        "engine": (f"playback_smoke.debayer_detail_summary session={session} frames={detail_frames} avg_debayered_frame_ms=1.528 avg_debayer_exclusive_ms=1.400 avg_debayer_wb_prepare_ms=0.000"
+                  f" reduced_consumed_frames={reuse_reduced} honour_scale_refusal_last={'scale_unsupported' if cpu else 'unset'} honour_scale_refusal_counts={recon}"),
+        "engine": (f"playback_smoke.debayer_detail_summary session={session} frames={own(detail_frames, n)} avg_debayered_frame_ms=1.528 avg_debayer_exclusive_ms=1.400 avg_debayer_wb_prepare_ms=0.000"
                    f" avg_debayer_ca_ms=0.000 avg_debayer_kernel_ms=1.300 avg_debayer_wb_undo_ms=0.000 avg_debayer_pipeline_other_ms=0.128 debayer_engine_mode_last={engine}"
-                   f" debayer_basic_u16_avx2_available_frames={available} debayer_basic_u16_avx2_used_frames={bilinear}"),
-    }
-    if backend == "cuda":
-        for path, frames in splits:
-            records[f"split {path}"] = (f"playback_smoke.texture_present_split session={session} path={path} frames={frames} painted={frames} first_wall_ms=12.166"
-                                        " any_slip_events=0 any_slip_avg_draw_total_ms=0.000 any_slip_avg_amaze_kernel_ms=0.000 any_slip_avg_amaze_handoff_ms=0.000")
+                   f" debayer_basic_u16_avx2_available_frames={own(available, n)} debayer_basic_u16_avx2_used_frames={own(bilinear, n if engine == '0' else 0)}"),
+    })
     return records
 
 
 def frame_records(scales: list[int], session: int = 3) -> list[str]:
-    """The per-present records a job that keeps the app's frame log on (a heavy leg) has: one per presented frame, index 1 to n."""
-    return [f"playback_smoke.frame session={session} index={i} elapsed_ms={i * 40}.000 interval_ms=40.000 display_frame={i - 1} position={i - 1} serial={i} scale_request=1"
-            f" scale_active={scale} processed8_ms=na still_drawing=0 prep_region_total_ms=0.000 prep_region_unattributed_ms=0.000 processed8_measured=0 processed16_measured=0"
-            for i, scale in enumerate(scales, 1)]
+    """The per-present records of a HEAVY leg (the app's frame log is on): one per presented frame, index 1 to n."""
+    return [put(FRAME, session=session, index=i, elapsed_ms=f"{i * 40}.000", display_frame=i - 1, position=i - 1, serial=i, scale_active=scale) for i, scale in enumerate(scales, 1)]
 
 
 def spec_for(value: object, backend: str = "cpu", scale: int = 1, **args: object) -> dict:
-    return {"backends": [backend], "scaleFactor": scale, "generatorArgs": {KEY: value, **args}}
+    """A leg whose app logs no frame records (LIGHT, as the six comparison legs); HEAVY below is the same leg with one per present."""
+    return {"backends": [backend], "scaleFactor": scale, "generatorArgs": {KEY: value, "telemetryArm": "LIGHT", **args}}
 
 
-def run_log(policy_lines: list[str], records: dict[str, str], scale_active: str = "1", extra: list[str] | None = None, presented: str = "900") -> str:
-    return "\n".join([*policy_lines, "playback_smoke.measured_session id=3", *records.values(), *(extra or []),
-                      f"playback_smoke.summary session=3 reason=play-stop presented_frames={presented} scale_request_last=1 scale_active_last={scale_active}"
-                      f' gui_fps_status_text="Playback: 23 fps" run_nonce={"ab" * 16}']) + "\n"
+def run_log(policy_lines: list[str], records: dict[str, str], scale_active: str = "1", extra: list[str] | None = None, presented: str = "900", frames: list[str] | None = None) -> str:
+    """The records in the order the app writes them; `extra` comes after the measured session's own."""
+    return "\n".join([*policy_lines, "playback_smoke.measured_session id=3", *(frames or []), put(SUMMARY, presented_frames=presented, scale_active_last=scale_active),
+                      *records.values(), *(extra or [])]) + "\n"
 
 
 def bump(line: str) -> str:
@@ -283,6 +331,46 @@ class PlaybackDebayerSpecRefusalTests(unittest.TestCase):
             with self.subTest(backends=backends):
                 self.assertIsNotNone(refusal)
 
+    def test_r4_a_member_the_contract_reads_is_spelled_exactly(self) -> None:
+        """Adversary A6 on 45d0200b: the shipped leg with the key written PlaybackDebayer ran as a debayer leg, and nothing but PowerShell read it as one."""
+        leg = json.loads((DV / "legs" / "m16-1243-debayer-cpu-amaze-paced-fullscreen-s1.json").read_text(encoding="utf-8"))
+        text = json.dumps(dict(leg, acceptedEffectiveScale={"cpu": 1}))
+        names = (KEY, "generatorArgs", "scaleFactor", "acceptedEffectiveScale", "backends", "telemetryArm")
+        bad = [json.loads(text.replace(f'"{name}"', f'"{other}"')) for name in names for other in (name[0].upper() + name[1:], name.upper())] + [json.loads(text.replace(f'"{KEY}"', f'"play{SHY}backDebayer"'))]
+        for spec, refusal in zip(bad, self.refusals(bad)):
+            with self.subTest(members=sorted(set(spec) | set(spec.get("generatorArgs", {})))):
+                self.assertIsNotNone(refusal)
+                self.assertIn("spells each member as the schema does", refusal)
+        self.assertEqual(self.refusals([json.loads(text), leg]), [None, None])
+        plain = {k: v for k, v in leg.items() if k != "generatorArgs"}
+        self.assertEqual(self.refusals([dict(plain, generatorArgs={"TelemetryArm": "light"}), dict(plain, GeneratorArgs={"UNPACED": True})]), [None, None], "a leg without the key is judged as before")
+        proc, out = run_pwsh_json(f"Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -DisableNameChecking\n"
+                                  "ConvertTo-Json -Compress -InputObject @($env:DVE_TEXTS | ConvertFrom-Json | ForEach-Object {\n"
+                                  "  [string](Get-VenueLegSpecRefusal -Bytes ([Text.Encoding]::UTF8.GetBytes($_)) -Path 'unit.json' -Backend cpu -PlannedLegType speed).code })",
+                                  DVE_TEXTS=json.dumps([json.dumps(leg), json.dumps(leg).replace(f'"{KEY}"', '"PlaybackDebayer"')]))
+        self.assertEqual(out, ["", "LEG_SPEC_INVALID"], proc.stdout + proc.stderr)
+
+    def test_r4_a_telemetry_arm_nobody_can_check_is_refused(self) -> None:
+        bad = ["light", "Heavy", "", None, True, 1, ["LIGHT"], f"LI{SHY}GHT"]
+        specs = [dict(self.full("amaze"), generatorArgs={KEY: "amaze", "telemetryArm": arm}) for arm in [*bad, "LIGHT", "HEAVY"]]
+        got = self.refusals(specs)
+        for arm, refusal in zip(bad, got):
+            with self.subTest(arm=repr(arm)):
+                self.assertIsNotNone(refusal)
+                self.assertIn("telemetryArm", refusal)
+        self.assertEqual(got[-2:], [None, None])
+
+    def test_r4_a_refused_backend_is_the_typed_usage_exit(self) -> None:
+        """Adversary A7 on 45d0200b: both runners threw, so a bad -Backend ended in exit 1 instead of the usage exit 2 every other bad argument has."""
+        with tempfile.TemporaryDirectory() as tmp:
+            common = ["-LegSpec", str(DV / "legs" / "m16-1243-debayer-cpu-amaze-paced-fullscreen-s1.json"), "-Backend", f"c{SHY}pu", "-SourceCommit", "a" * 40, "-BuildManifestSha256", "b" * 64, "-Venue", "bachelor"]
+            runs = {name: ["-File", str(DV / name), *common, "-RunDir", str(Path(tmp) / name)] for name in ("Invoke-VenueChain.ps1", "Invoke-VenueLeaseBatch.ps1")}
+            for (name, _), proc, usage in zip(runs.items(), run_pwsh_many(list(runs.values())), ("CHAIN_USAGE", "BATCH_USAGE")):
+                with self.subTest(script=name):
+                    self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                    self.assertIn(f"{usage} DVE_BACKEND_INVALID", proc.stderr)
+                    self.assertFalse((Path(tmp) / name).exists(), "nothing ran")
+
     def test_r3_every_entry_point_canonicalises_the_backend_before_it_is_used(self) -> None:
         """Adversary A7 on 3770689d and A5 on 96300b01: ValidateSet accepts -Backend CPU, and c<soft hyphen>pu, and keeps the spelling. The first use of $Backend in each script that
         takes one is the same guard; it is run here behind the script's own ValidateSet, so what comes out is cuda, cpu or a refusal."""
@@ -295,7 +383,11 @@ class PlaybackDebayerSpecRefusalTests(unittest.TestCase):
             code = "\n".join(l for l in body.splitlines() if not l.lstrip().startswith("#"))
             start = code.index("$Backend") - 4
             self.assertTrue(code[start:].startswith("if ($Backend) {\n"), (name, code[start:start + 200]))
-            guards.add(code[start:code.index("\n}\n", start) + 3])
+            guard = code[start:code.index("\n}\n", start) + 3]
+            # r4 (A7): the refusal itself is the script's own: a typed usage exit where the script has one, a throw in the leg, which has none
+            refuse = "throw" if name == "Invoke-VenueLeg.ps1" else "Stop-Usage"
+            self.assertEqual(guard.count(f'{{ {refuse} "DVE_BACKEND_INVALID '), 1, (name, guard))
+            guards.add(guard.replace(f"{{ {refuse} ", "{ throw "))
         self.assertEqual(len(guards), 1, guards)
         typed = ["cpu", "CPU", "Cuda", f"c{SHY}pu", f"{SHY}cuda", "cu\u200bda", ""]
         proc, out = run_pwsh_json("function Get-Canonical { param([ValidateSet('cuda', 'cpu')][string]$Backend = '')\n" + guards.pop() + "\n$Backend }\n"
@@ -476,9 +568,8 @@ def r3_cases() -> dict[str, tuple[dict, str, str | None]]:
     amaze, bilinear, cuda = spec_for("amaze"), spec_for("bilinear"), spec_for("amaze", "cuda")
     engine, route, unreadable = "PLAYBACK_DEBAYER_ENGINE_MISMATCH", "PLAYBACK_DEBAYER_ROUTE_MISMATCH", "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE"
     good = run_log(ok, cpu)
-    two_plays = "\n".join(["playback_smoke.measured_session id=4", *session_records(session=4, engine="0").values(),
-                           f"playback_smoke.summary session=4 presented_frames=900 scale_active_last=2 run_nonce={'ab' * 16}"]) + "\n"
-    summary = good.splitlines()[-1]
+    two_plays = "\n".join(["playback_smoke.measured_session id=4", put(SUMMARY, session=4, scale_active_last=2), *session_records(session=4, engine="0").values()]) + "\n"
+    summary = next(l for l in good.splitlines() if l.startswith("playback_smoke.summary "))
     return {
         "A1 one Bilinear frame in an AMaZE leg": (amaze, run_log(ok, session_records(bilinear="1")), engine),
         "A1 the old fixture, every frame Bilinear and AMaZE last": (amaze, run_log(ok, session_records(bilinear="900")), engine),
@@ -487,9 +578,10 @@ def r3_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A1 the AVX2 path was missing on one frame": (amaze, run_log(ok, session_records(available="899")), unreadable),
         "A1 the AVX2 path was never there": (amaze, run_log(ok, session_records(available="0")), unreadable),
         "A1 CUDA, one frame from another presenter": (cuda, run_log(ok, session_records("cuda", splits=(("window", "898"),))), engine),
-        # 17 of the 21 real CUDA scale-1 logs come from builds that end the record at any_slip_avg_amaze_handoff_ms (the fixture); later builds append these fields
-        "A1 CUDA, a later build's longer presenter record": (cuda, run_log(ok, {k: v + (" amaze_route=slot amaze_route_inline=0 amaze_route_slot=899 amaze_route_bridge=0 amaze_route_gl_compute=0"
-                                                                                       if k == "split window" else "") for k, v in session_records("cuda").items()}), None),
+        # 17 of the 21 real CUDA scale-1 logs come from builds that end the record at any_slip_avg_amaze_handoff_ms, 4 from builds that end it at amaze_route_bridge; this tree's app writes the fixture
+        "A1 CUDA, an older build's presenter record": (cuda, run_log(ok, {k: v.split(" amaze_route=")[0] for k, v in session_records("cuda").items()}), None),
+        "A1 CUDA, a build before the GL compute count": (cuda, run_log(ok, {k: v.split(" amaze_route_gl_compute=")[0] for k, v in session_records("cuda").items()}), None),
+        "A1 a build with the later prep field": (amaze, run_log(ok, {k: v + (LATER_PREP if k == "prep" else "") for k, v in cpu.items()}), None),
         "A1 CUDA, no presenter count": (cuda, run_log(ok, session_records("cuda", splits=())), unreadable),
         "A1 CUDA, both present paths": (cuda, run_log(ok, session_records("cuda", splits=(("window", "499"), ("viewport", "399")))), None),
         "A1 CUDA, both present paths, one frame short": (cuda, run_log(ok, session_records("cuda", splits=(("window", "499"), ("viewport", "398")))), engine),
@@ -523,6 +615,7 @@ def r3_cases() -> dict[str, tuple[dict, str, str | None]]:
 def r3b_cases() -> dict[str, tuple[dict, str, str | None]]:
     """r3, second pass: the adversary's inputs on 96300b01 (its A1 to A4 and A8), with their variants."""
     ok, cpu, amaze, cuda = [policy()], session_records(), spec_for("amaze"), spec_for("amaze", "cuda")
+    heavy, heavy_cuda = spec_for("amaze", telemetryArm="HEAVY"), spec_for("amaze", "cuda", telemetryArm="HEAVY")
     unreadable, no_policy, proxy = "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE", "PLAYBACK_DEBAYER_POLICY_LINE_UNREADABLE", "PLAYBACK_DEBAYER_PROXY"
     good, one = run_log(ok, cpu), [1] * 900
     swap = lambda name, old, new: run_log(ok, {**cpu, name: cpu[name].replace(old, new)})
@@ -536,7 +629,7 @@ def r3b_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A1 retained_outstanding is no count": (amaze, swap("gpu_recon", "retained_outstanding=1", "retained_outstanding=banana"), unreadable),
         "A1 retained_outstanding is unknown": (amaze, swap("gpu_recon", "retained_outstanding=1", "retained_outstanding=unknown"), None),
         "A1 a negative full_recon_frames": (amaze, swap("gpu_recon", "full_recon_frames=0", "full_recon_frames=-1"), unreadable),
-        "A1 a negative count no rule reads": (amaze, swap("prep", "fused8_frames=900", "fused8_frames=-900"), unreadable),
+        "A1 a negative count no rule reads": (amaze, swap("prep", "fused8_frames=0", "fused8_frames=-900"), unreadable),
         "A1 a negative count in the presenter record": (cuda, run_log(ok, {k: v.replace(" frames=899 ", " frames=899 tail_frames=-1 ") for k, v in session_records("cuda").items()}), unreadable),
         "A2 another session's cut detail record": (amaze, good + "playback_smoke.debayer_detail_summary session=4 debayer_basic_u16_avx2_used_frames=1\n", unreadable),
         "A2 another session's cut route record": (amaze, good + "playback_smoke.gpu_summary session=4 gpu_texture_no_readback_frames=0\n", unreadable),
@@ -544,16 +637,16 @@ def r3b_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A2 another session's cut presenter record": (cuda, run_log(ok, session_records("cuda"), extra=["playback_smoke.texture_present_split session=4 any_slip_avg_amaze_handoff_ms=0.000"]), unreadable),
         "A2 another session's cut frame record": (amaze, good + "playback_smoke.frame session=4 processed16_measured=0\n", unreadable),
         "A3 an equals sign in the policy line's location": (amaze, run_log([policy() + " (C:/build=1/MainWindow.cpp:11694)"], cpu), None),
-        "A4 every present at full scale": (amaze, run_log(ok, cpu, extra=frame_records(one)), None),
-        "A4 every present at full scale, and another play at half": (amaze, run_log(ok, cpu, extra=frame_records(one) + frame_records([2, 2], session=4)), None),
-        "A4 the first present at half scale": (amaze, run_log(ok, cpu, extra=frame_records([2] + one[1:])), proxy),
-        "A4 a middle present at quarter scale": (amaze, run_log(ok, cpu, extra=frame_records(one[:450] + [4] + one[451:])), proxy),
-        "A4 CUDA, the first present at half scale": (cuda, run_log(ok, session_records("cuda"), extra=frame_records([2] + one[1:])), proxy),
-        "A4 one record at half scale and no other": (amaze, run_log(ok, cpu, extra=frame_records([2])), unreadable),
-        "A4 one present without its record": (amaze, run_log(ok, cpu, extra=frame_records(one)[1:]), unreadable),
-        "A4 a present with two records": (amaze, run_log(ok, cpu, extra=frame_records(one) + frame_records([2])), unreadable),
-        "A4 a present past the last one": (amaze, run_log(ok, cpu, extra=frame_records(one + [1])[1:]), unreadable),
-        "A4 a present whose scale is unreadable": (amaze, run_log(ok, cpu, extra=[frame_records([1])[0].replace("scale_active=1", "scale_active=na"), *frame_records(one)[1:]]), unreadable),
+        "A4 every present at full scale": (heavy, run_log(ok, cpu, frames=frame_records(one)), None),
+        "A4 every present at full scale, and another play at half": (heavy, run_log(ok, cpu, frames=frame_records(one) + frame_records([2, 2], session=4)), None),
+        "A4 the first present at half scale": (heavy, run_log(ok, cpu, frames=frame_records([2] + one[1:])), proxy),
+        "A4 a middle present at quarter scale": (heavy, run_log(ok, cpu, frames=frame_records(one[:450] + [4] + one[451:])), proxy),
+        "A4 CUDA, the first present at half scale": (heavy_cuda, run_log(ok, session_records("cuda"), frames=frame_records([2] + one[1:])), proxy),
+        "A4 one record at half scale and no other": (heavy, run_log(ok, cpu, frames=frame_records([2])), unreadable),
+        "A4 one present without its record": (heavy, run_log(ok, cpu, frames=frame_records(one)[1:]), unreadable),
+        "A4 a present with two records": (heavy, run_log(ok, cpu, frames=frame_records(one) + frame_records([2])), unreadable),
+        "A4 a present past the last one": (heavy, run_log(ok, cpu, frames=frame_records(one + [1])[1:]), unreadable),
+        "A4 a present whose scale is unreadable": (heavy, run_log(ok, cpu, frames=[frame_records([1])[0].replace("scale_active=1", "scale_active=na"), *frame_records(one)[1:]]), unreadable),
         "A8 CUDA on a host without AVX2": (cuda, run_log(ok, session_records("cuda", available="0")), None),
         "A8 CUDA, AVX2 there on some frames": (cuda, run_log(ok, session_records("cuda", available="450")), None),
         "A8 CUDA, more AVX2 frames than presents": (cuda, run_log(ok, session_records("cuda", available="901")), unreadable),
@@ -565,57 +658,278 @@ def r3b_cases() -> dict[str, tuple[dict, str, str | None]]:
     return out
 
 
+def r4_cases() -> dict[str, tuple[dict, str, str | None]]:
+    """r4: the adversary's inputs on 45d0200b (its A1 to A5) with the variants it names, then close ones. All but the ones marked None and "not a base hole" read HONOURED there."""
+    ok, cpu, gpu = [policy()], session_records(), session_records("cuda")
+    amaze, cuda, heavy = spec_for("amaze"), spec_for("amaze", "cuda"), spec_for("amaze", telemetryArm="HEAVY")
+    default = {"backends": ["cpu"], "scaleFactor": 1, "generatorArgs": {KEY: "amaze"}}
+    unreadable, no_policy, proxy, route, order, contradictory = ("PLAYBACK_DEBAYER_" + r for r in (
+        "EVIDENCE_UNREADABLE", "POLICY_LINE_UNREADABLE", "PROXY", "ROUTE_MISMATCH", "EVIDENCE_OUT_OF_ORDER", "EVIDENCE_CONTRADICTORY"))
+    short = "playback_smoke.texture_present_split session=3 path=window frames=899{} any_slip_avg_amaze_handoff_ms=0.000"
+    one, summary = [1] * 900, SUMMARY
+    with_ = lambda name, **fields: run_log(ok, {**cpu, name: put(cpu[name], **fields)})
+    says = lambda **fields: run_log(ok, cpu).replace(summary, put(summary, **fields))
+    split = lambda **fields: run_log(ok, {**gpu, "split window": put(gpu["split window"], **fields)})
+    lines = run_log(ok, cpu).splitlines()
+    first, rest = lines[0], lines[1:]
+    after = lambda i: "\n".join([*rest[:i], first, *rest[i:]]) + "\n"
+    rows = frame_records(one)
+    return {
+        "A1 a presenter record of four fields": (cuda, run_log(ok, {**gpu, "split window": short.format("")}), unreadable),
+        "A1 a presenter record with painted=-1": (cuda, run_log(ok, {**gpu, "split window": short.format(" painted=-1")}), unreadable),
+        "A1 another session's debayer record with an unreadable time": (amaze, run_log(ok, cpu, extra=[put(session_records(session=4)["engine"], avg_debayered_frame_ms="oops")]), unreadable),
+        "A1 a policy value that is no bit": (amaze, run_log([put(policy(), drop_frame_forced=9)], cpu), no_policy),
+        "A1 a policy value of no known mode": (amaze, run_log([put(policy(), gpu_amaze_debayer_request="metal")], cpu), no_policy),
+        "A2 HEAVY without a frame record": (heavy, run_log(ok, cpu), unreadable),
+        "A2 no arm named, without a frame record": (default, run_log(ok, cpu), unreadable),
+        "A2 no arm named, every frame record": (default, run_log(ok, cpu, frames=rows), None),
+        "A2 LIGHT with every frame record": (amaze, run_log(ok, cpu, frames=rows), unreadable),
+        "A3 cpu_route_frames above presented": (amaze, with_("prep", cpu_route_frames=901), route),
+        "A3 cpu_route_frames below presented": (amaze, with_("prep", cpu_route_frames=899), route),
+        "A3 a leg outside the counted CPU route": (amaze, run_log(ok, session_records(prepared=0)), None),
+        "A3 cpu_route_frames on a CUDA leg": (cuda, run_log(ok, session_records("cuda", prepared=900)), route),
+        "A3 a reduced factor of 2": (amaze, with_("prep", playback_prep_reduced_factor=2), proxy),
+        "A3 a session scale of 2": (amaze, with_("gpu_recon", session_scale=2), proxy),
+        "A3 a CPU recon scale of 2": (amaze, with_("cpu_recon", recon_scale_last=2), proxy),
+        "A3 a GPU recon scale of 4": (amaze, with_("gpu_recon", recon_scale_last=4), proxy),
+        "A3 a scale request of 2 at the start": (amaze, says(scale_request_start=2), proxy),
+        "A3 a scale request of 2 at the end": (amaze, says(scale_request_last=2), proxy),
+        "A3 the texture route's scale clamp": (amaze, says(gpu_texture_route_scale_clamp_active=1), proxy),
+        "A3 the texture route's requested clamp": (amaze, says(gpu_texture_route_scale_clamp_requested_scale=2), proxy),
+        "A3 a source that was already reduced": (amaze, with_("prep", refusal_counts="scale_1:899,source_already_reduced:1"), proxy),
+        "A3 a reduced scale the recon honoured": (amaze, with_("reuse", honour_scale_refusal_counts="admitted:900"), proxy),
+        "A3 a frame record that asked for half scale": (heavy, run_log(ok, cpu, frames=[put(rows[0], scale_request=2), *rows[1:]]), proxy),
+        "A3 refusal counts of other frames": (amaze, with_("prep", refusal_counts="scale_1:899"), contradictory),
+        "A3 recon frames of another run": (amaze, with_("cpu_recon", full_recon_frames=899), contradictory),
+        "A3 a count above presented no rule names": (amaze, with_("prep", fused8_frames=901), contradictory),
+        "A3 honour counts of other frames": (amaze, with_("reuse", honour_scale_refusal_counts="scale_unsupported:901"), contradictory),
+        "A3 more painted frames than drawn": (cuda, split(painted=900), contradictory),
+        "A3 slips above the frames": (cuda, split(slip_events=3), contradictory),
+        "A3 presenter routes of other frames": (cuda, split(amaze_route_slot=898), contradictory),
+        "A3 a presenter route its counts deny": (cuda, split(amaze_route="bridge"), contradictory),
+        "A3 a mixed presenter route": (cuda, split(amaze_route="mixed", amaze_route_slot=898, amaze_route_inline=1), None),
+        "A4 a CUDA presenter record in a CPU run": (amaze, run_log(ok, {"route": cpu["route"], "split window": gpu["split window"], **cpu}), route),
+        "A4 the same at the end of the log": (amaze, run_log(ok, cpu, extra=[gpu["split window"]]), order),
+        "A4 GPU recon frames in a CPU run": (amaze, with_("gpu_recon", full_recon_frames=900), route),
+        "A4 a CPU frame record with a GPU recon": (heavy, run_log(ok, cpu, frames=[put(rows[0], gpu_playback_recon_async_h2d_used=1), *rows[1:]]), route),
+        "A4 a presenter on OpenGL compute": (cuda, split(amaze_route="gl_compute", amaze_route_slot=0, amaze_route_gl_compute=899), route),
+        "A5 the policy line after the measured session": (amaze, after(1), order),
+        "A5 the policy line after the summary": (amaze, after(2), order),
+        "A5 the policy line at the end": (amaze, after(len(rest)), order),
+        "A5 the policy line after the frame records": (heavy, "\n".join([rest[0], *rows, first, *rest[1:]]) + "\n", order),
+        "A5 frame records after the summary": (heavy, run_log(ok, cpu, extra=rows), order),
+        "A5 frame records before the session is named": (heavy, "\n".join([first, *rows[:2], rest[0], *rows[2:], *rest[1:]]) + "\n", None),
+    }
+
+
 def oracle(rng: random.Random) -> tuple[dict, str, str | None]:
     """One generated leg and the answer its log must give, worked out from the facts it was built from (whole numbers), never by reading the log."""
     backend, want = rng.choice((("cpu", "bilinear"), ("cpu", "amaze"), ("cuda", "amaze")))
+    cpu = backend == "cpu"
     n = rng.choice((1, 2, 900, 123456789))
-    near = lambda v: v if rng.random() < 0.93 else rng.choice((0, 1, max(0, v - 1), v + 1, 999999999))
+    near = lambda v: v if rng.random() < 0.95 else rng.choice((0, 1, max(0, v - 1), v + 1, 999999999))
     want_mode = int(want == "amaze")
     mode = near(want_mode)
-    texture_all = n if backend == "cuda" else 0
+    texture_all = 0 if cpu else n
     f = {"cpu_frames": near(n - texture_all), "texture": near(texture_all), "preview": near(0), "readback": near(0), "cpu_reduced": near(0), "gpu_reduced": near(0), "reuse_reduced": near(0),
          "prep_reduced": near(0), "available": near(n), "bilinear": near(0 if want_mode else n), "prep_frames": near(n), "detail_frames": near(n)}
-    scale, drawn = near(1), near(n)
+    prepared = near(rng.choice((0, n)) if cpu else 0)
+    scale, drawn = near(1), near(0 if cpu else n)
     first = rng.randint(1, drawn) if drawn else 0
     splits = [p for p in (("window", first), ("viewport", drawn - first)) if p[1] > 0]
-    policy_text = policy(request=want, effective=want)
-    scales = [near(1) for _ in range(n)] if n < 3 and rng.random() < 0.6 else []
-    records = session_records(backend, engine=str(mode), splits=tuple((p, str(c - 1)) for p, c in splits), **{k: str(v) for k, v in f.items()})
-    lines = run_log([policy_text], records, scale_active=str(scale), presented=str(n), extra=frame_records(scales)).splitlines()
-    spec = spec_for(want, backend)
+    arm = rng.choice(("HEAVY", "LIGHT")) if n < 3 else "LIGHT"
+    scales = [near(1) for _ in range(n)] if (arm == "HEAVY") == (rng.random() < 0.93) and n < 3 else []
+    records = session_records(backend, engine=str(mode), splits=tuple((p, str(c - 1)) for p, c in splits), n=n, prepared=prepared, **{k: str(v) for k, v in f.items()})
+    if rng.random() < 0.5:   # a build whose presenter record ends before its route fields
+        records = {k: v.split(" amaze_route=")[0] for k, v in records.items()}
+    odd = rng.choice((None,) * 12 + ("factor", "session scale", "counts", "full"))   # one more fact no other field agrees with
+    if odd == "factor":
+        records["prep"] = put(records["prep"], playback_prep_reduced_factor=2)
+    elif odd == "session scale":
+        records["gpu_recon"] = put(records["gpu_recon"], session_scale=4)
+    elif odd == "counts":
+        records["prep"] = put(records["prep"], refusal_counts="scale_1:999999998")
+    elif odd == "full":
+        records["cpu_recon"] = put(records["cpu_recon"], full_recon_frames=n - 1)
+    lines = run_log([policy(request=want, effective=want)], records, scale_active=str(scale), presented=str(n), frames=frame_records(scales)).splitlines()
+    spec = spec_for(want, backend, telemetryArm=arm)
+    swapped, answer = False, lambda reason: (spec, "\n".join(lines) + "\n", reason and "PLAYBACK_DEBAYER_" + reason)
     if rng.random() < 0.3:
         at = rng.randrange(len(lines))
-        kind = "gone" if rng.random() < 0.3 else rng.choice(sorted(DAMAGE))
-        is_policy, is_split = "playback_policy" in lines[at], "texture_present_split" in lines[at]
-        lines_before = lines[at]
-        lines[at:at + 1] = DAMAGE[kind](lines[at])
-        if is_policy:
-            return spec, "\n".join(lines) + "\n", "PLAYBACK_DEBAYER_POLICY_LINE_" + ("MISSING" if kind == "gone" else "UNREADABLE")
-        if "playback_smoke.frame " in lines_before and kind == "gone" and n == 1:
-            scales = []   # no frame record at all is a job that switched the frame log off
-        elif not is_split:
-            return spec, "\n".join(lines) + "\n", "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE"
-        if is_split:
-            splits = [] if kind != "gone" else [s for s in splits if f"path={s[0]} " in "\n".join(lines)]
-    log = "\n".join(lines) + "\n"
-    if f["prep_frames"] != n or f["detail_frames"] != n:
-        return spec, log, "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE"
-    if f["preview"] + f["readback"] or (f["cpu_frames"], f["texture"]) != (n - texture_all, texture_all):
-        return spec, log, "PLAYBACK_DEBAYER_ROUTE_MISMATCH"
+        hit = lines[at]
+        if rng.random() < 0.25:
+            pair = rng.sample([i for i, l in enumerate(lines) if not l.startswith("playback_smoke.frame ")], 2)
+            lines[pair[0]], lines[pair[1]] = lines[pair[1]], lines[pair[0]]
+            swapped = True
+        else:
+            kind = "gone" if rng.random() < 0.3 else rng.choice(sorted(DAMAGE))
+            lines[at:at + 1] = DAMAGE[kind](hit)
+            if "playback_policy" in hit:
+                return answer("POLICY_LINE_" + ("MISSING" if kind == "gone" else "UNREADABLE"))
+            older = kind == "cut before its last field" and " amaze_route_gl_compute=" in hit   # what is left is a whole record of the build before that field
+            if "texture_present_split" not in hit or not (older or kind == "gone"):
+                return answer("EVIDENCE_UNREADABLE")
+            splits = [s for s in splits if f"path={s[0]} " in "\n".join(lines)]
+    if f["prep_frames"] != n or f["detail_frames"] != n or len(scales) != (n if arm == "HEAVY" else 0):
+        return answer("EVIDENCE_UNREADABLE")
+    if swapped:
+        return answer("EVIDENCE_OUT_OF_ORDER")
+    if f["preview"] + f["readback"] or (f["cpu_frames"], f["texture"]) != (n - texture_all, texture_all) or prepared not in ((0, n) if cpu else (0,)) or (cpu and splits):
+        return answer("ROUTE_MISMATCH")
     if f["cpu_reduced"] or f["gpu_reduced"] or f["reuse_reduced"]:
-        return spec, log, "PLAYBACK_DEBAYER_REDUCED_RECON"
-    if f["prep_reduced"] or scale != 1 or any(s != 1 for s in scales):
-        return spec, log, "PLAYBACK_DEBAYER_PROXY"
-    if f["available"] > n or (backend == "cpu" and f["available"] != n):
-        return spec, log, "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE"
+        return answer("REDUCED_RECON")
+    if f["prep_reduced"] or scale != 1 or any(s != 1 for s in scales) or odd in ("factor", "session scale"):
+        return answer("PROXY")
+    if f["available"] > n or (cpu and f["available"] != n):
+        return answer("EVIDENCE_UNREADABLE")
     if mode != want_mode or f["bilinear"] != (0 if want_mode else n):
-        return spec, log, "PLAYBACK_DEBAYER_ENGINE_MISMATCH"
-    if backend == "cuda":
+        return answer("ENGINE_MISMATCH")
+    if not cpu:
         if not splits:
-            return spec, log, "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE"
+            return answer("EVIDENCE_UNREADABLE")
         if sum(c for _, c in splits) != n:
-            return spec, log, "PLAYBACK_DEBAYER_ENGINE_MISMATCH"
-    return spec, log, None
+            return answer("ENGINE_MISMATCH")
+    return answer("EVIDENCE_CONTRADICTORY" if odd else None)
+
+
+# ---- the app source, read for the record formats (never a list kept here) ----
+RECORD_KEYS = {"policy": "policy", "measured_session": "measured_session", "frame": "frame", "summary": "summary", "gpu_summary": "route", "split": "split window", "cpu_recon": "cpu_recon",
+               "gpu_recon": "gpu_recon", "prep": "prep", "reuse": "reuse", "detail": "engine"}   # the module's record kind -> the fixture's
+
+
+def app_literal(source: str, start: str) -> str:
+    """The C++ string literal, with the ones glued to it, that starts with `start`."""
+    at = source.index(f'"{start}')
+    parts = []
+    while (m := re.compile(r'\s*"((?:[^"\\]|\\.)*)"').match(source, at)):
+        parts.append(m.group(1).replace('\\"', '"'))
+        at = m.end()
+    return "".join(parts)
+
+
+def app_fields() -> dict[str, list[tuple[str, str]]]:
+    """record kind -> its ordered (field, value format) list, out of the app's own format strings."""
+    main = (ROOT / "platform" / "qt" / "MainWindow.cpp").read_text(encoding="utf-8", errors="replace")
+    header = (ROOT / "platform" / "qt" / "PlaybackTexturePresentSplit.h").read_text(encoding="utf-8")
+    texts = {"policy": app_literal(main, "playback_debayer_forced=%1"), "measured_session": app_literal(main, "playback_smoke.measured_session id="),
+             "frame": app_literal(main, "playback_smoke.frame session=") + app_literal(main, " processed8_measured=%1"), "summary": app_literal(main, "playback_smoke.summary session="),
+             "gpu_summary": app_literal(main, "playback_smoke.gpu_summary session="), "cpu_recon": app_literal(main, "playback_smoke.cpu_dualiso_recon_scale_summary session="),
+             "gpu_recon": app_literal(main, "playback_smoke.gpu_dualiso_recon_scale_summary session="),
+             "prep": app_literal(main, "playback_smoke.prep_summary session=") + app_literal(main, " avg_playback_prep_handoff_ms=%1"),
+             "reuse": app_literal(main, "playback_smoke.debayered16_recon_reuse_summary session="), "detail": app_literal(main, "playback_smoke.debayer_detail_summary session=")}
+    out = {kind: re.findall(r'(?:^| )([A-Za-z0-9_]+)=("%\d+"|%\d+|\S+)', text) for kind, text in texts.items()}
+    part = dict(re.findall(r'case Part::(\w+): return "(\w+)";', header))
+    body = header[header.index("inline std::string formatLine("):]
+    body = body[:body.index("return out;")]
+    split = []
+    for m in re.finditer(r'out \+= " (?P<text>\w+)=";|appendInt\( out, "(?P<int>\w+)"|" (?P<ms>\w+)=%\.3f"|appendMs\( out, "(?P<prefix>\w+)", (?:static_cast<Part>\( i \)|Part::(?P<part>\w+))', body):
+        if m["prefix"]:
+            split += [(f"{m['prefix']}{name}_ms", "%") for name in ([part[m["part"]]] if m["part"] else part.values())]
+        else:
+            split.append((m["text"] or m["int"] or m["ms"], "%"))
+    out["split"] = split
+    return out
+
+
+def fields_of(line: str) -> list[str]:
+    """A record's ` key=value` fields, in order."""
+    return re.findall(r' [A-Za-z0-9_]+=(?:"[^"]*"|\S+)', line.replace("interaction_trace event=gui_smoke.playback_policy", "interaction_trace"))
+
+
+@requires_windows_pwsh
+class PlaybackDebayerRecordTests(unittest.TestCase):
+    """r4: the strict record reader. Every row is made from the app's own field lists, so a new field is covered without a new test."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = app_fields()
+        proc, cls.table = run_pwsh_json("& (Get-Module DualVenueRunner) { ConvertTo-Json -Compress -Depth 4 -InputObject @($script:DvDebayerRecords.Keys | ForEach-Object { $r = $script:DvDebayerRecords[$_]\n"
+                                        "  [ordered]@{ kind = $_; marker = $r.marker; fields = $r.fields; later = @($r['later'] | Where-Object { $_ }) } }) }")
+        assert cls.table is not None, proc.stdout + proc.stderr
+        two = dict(n=2)
+        cls.logs = {"cpu": (spec_for("amaze"), run_log([policy()], session_records(**two), presented="2").splitlines()),
+                    "cuda": (spec_for("amaze", "cuda"), run_log([policy()], session_records("cuda", splits=(("window", "0"), ("viewport", "0")), **two), presented="2").splitlines()),
+                    "heavy": (spec_for("amaze", telemetryArm="HEAVY"), run_log([policy()], session_records(**two), presented="2", frames=frame_records([1, 1])).splitlines())}
+
+    def verdicts(self, rows: list[tuple[str, dict, list[str], bool]]) -> None:
+        proc, out = run_pwsh_evidence_cases("Get-DvPlaybackDebayerEvidence -Backend ([string]$_.spec.backends[0])", [(spec, "\n".join(lines) + "\n") for _, spec, lines, _ in rows])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(rows))
+        for (label, _spec, _lines, honoured), v in zip(rows, out):
+            with self.subTest(case=label):
+                self.assertEqual(v["verdict"], "HONOURED" if honoured else "NOT_HONOURED", v)
+                if not honoured:
+                    self.assertTrue(v["reason"].startswith(v["reasonCode"] + ": "), v)
+
+    def each_record(self) -> list[tuple[str, dict, list[str], int]]:
+        """One line of every record kind, in a log that reads HONOURED: (kind, spec, log lines, the line's index)."""
+        out = []
+        for row in self.table:
+            spec, lines = self.logs[{"split": "cuda", "frame": "heavy"}.get(row["kind"], "cpu")]
+            out.append((row["kind"], spec, lines, next(i for i, l in enumerate(lines) if marker_of(l) == row["marker"])))
+        return out
+
+    def test_r4_every_record_kind_has_exactly_the_fields_the_app_prints_in_its_order(self) -> None:
+        self.assertEqual({row["kind"] for row in self.table}, set(self.app))
+        self.assertEqual({k: len(v) for k, v in self.app.items()}, {"policy": 13, "measured_session": 1, "frame": 54, "summary": 80, "gpu_summary": 6, "split": 70, "cpu_recon": 9, "gpu_recon": 9,
+                                                                   "prep": 46, "reuse": 14, "detail": 12}, "the app source was read whole")
+        for row in self.table:
+            with self.subTest(kind=row["kind"]):
+                shapes = [f.split(":", 1) for f in row["fields"].split(" ")]
+                later = [f.split(":", 1)[0] for group in row["later"] for f in group.split(" ")]
+                names = [name for name, _ in shapes] + (later if row["kind"] == "split" else [])
+                self.assertEqual(names, [name for name, _ in self.app[row["kind"]]])
+                if row["kind"] == "prep":
+                    self.assertEqual(later, fields_names(LATER_PREP))
+                for (name, shape), (_, written) in zip(shapes, self.app[row["kind"]]):
+                    self.assertEqual(shape == "q", written.startswith('"'), name)
+                    if not written.startswith(("%", '"')):
+                        self.assertEqual(shape, written, name)
+
+    def test_r4_the_fixture_logs_read_honoured_and_hold_every_field(self) -> None:
+        self.verdicts([(name, spec, lines, True) for name, (spec, lines) in self.logs.items()])
+        for kind, _spec, lines, at in self.each_record():
+            self.assertEqual(fields_names(lines[at]), [name for name, _ in self.app[kind]], kind)
+
+    def test_r4_a_record_without_any_one_field_refuses(self) -> None:
+        # a build before amaze_route_gl_compute ends its presenter record one field earlier: that whole older record is the one line left when the last field goes
+        rows = [(f"{kind} without{field}", spec, [*lines[:at], lines[at].replace(field, "", 1), *lines[at + 1:]], field.startswith(" amaze_route_gl_compute="))
+                for kind, spec, lines, at in self.each_record() for field in fields_of(lines[at])]
+        self.assertEqual(len(rows), sum(map(len, self.app.values())))
+        self.assertEqual(sum(row[3] for row in rows), 1)
+        self.verdicts(rows)
+
+    def test_r4_a_record_with_any_one_field_twice_refuses(self) -> None:
+        rows = [(f"{kind} with{field} twice, {where}", spec, [*lines[:at], new, *lines[at + 1:]], False) for kind, spec, lines, at in self.each_record() for field in fields_of(lines[at])
+                for where, new in (("side by side", lines[at].replace(field, field * 2, 1)), ("at the end", lines[at] + field))]
+        self.assertEqual(len(rows), 2 * sum(map(len, self.app.values())))
+        self.verdicts(rows)
+
+    def test_r4_a_record_with_two_fields_or_one_value_out_of_place_refuses(self) -> None:
+        rows = []
+        for kind, spec, lines, at in self.each_record():
+            fields = fields_of(lines[at])
+            for a, b in zip(fields, fields[1:]):
+                rows.append((f"{kind}:{b} before{a}", spec, [*lines[:at], lines[at].replace(a + b, b + a, 1), *lines[at + 1:]], False))
+            for field in fields:
+                rows.append((f"{kind}:{field} unreadable", spec, [*lines[:at], lines[at].replace(field, field.split("=")[0] + "=?", 1), *lines[at + 1:]], False))
+        self.verdicts(rows)
+
+    def test_r4_two_records_in_each_others_place_refuse(self) -> None:
+        rows = []
+        for name, (spec, lines) in self.logs.items():
+            for i in range(len(lines)):
+                for j in range(i + 1, len(lines)):
+                    new = list(lines)
+                    new[i], new[j] = new[j], new[i]
+                    # the app can log its first frame record just before it names the session
+                    rows.append((f"{name}: {marker_of(lines[i])} <-> {marker_of(lines[j])}", spec, new, (marker_of(lines[i]), marker_of(lines[j]), j - i) == ("playback_smoke.measured_session", "playback_smoke.frame", 1)))
+        self.assertEqual(sum(row[3] for row in rows), 1)
+        self.verdicts(rows)
+
+
+def fields_names(line: str) -> list[str]:
+    return [f.strip().split("=", 1)[0] for f in fields_of(line)]
 
 
 @requires_windows_pwsh
@@ -643,17 +957,17 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
         return out
 
     def test_r3_every_adversary_input_and_its_variant(self) -> None:
-        table = {**r3_cases(), **{"second pass, " + name: row for name, row in r3b_cases().items()}}
+        table = {**r3_cases(), **{"second pass, " + name: row for name, row in r3b_cases().items()}, **{"r4, " + name: row for name, row in r4_cases().items()}}
         for (name, (_spec, _log, reason)), v in zip(table.items(), self.answers([row[:2] for row in table.values()])):
             with self.subTest(case=name):
                 self.assertEqual((v["verdict"], v["reasonCode"]), ("HONOURED", None) if reason is None else ("NOT_HONOURED", reason), v)
 
     def test_r3_every_kind_of_damage_to_every_required_record_refuses(self) -> None:
         rows: list[tuple[str, dict, str, bool]] = []
-        two = session_records(cpu_frames="2", prep_frames="2", detail_frames="2", available="2")
-        heavy = (spec_for("amaze"), run_log([policy()], two, extra=frame_records([1, 1]), presented="2"), None)
+        heavy = (spec_for("amaze", telemetryArm="HEAVY"), run_log([policy()], session_records(n=2), frames=frame_records([1, 1]), presented="2"), None)
         for name, (spec, log, _) in {**{n: cases()[n] for n in ("cpu amaze", "cpu bilinear", "cuda amaze")}, "cpu amaze, heavy": heavy}.items():
-            lines = log.splitlines()
+            # (the presenter record that ends where every build's does: the newest one cut before its last field is a whole record of the build before it, RecordTests)
+            lines = [l.split(" amaze_route=")[0] for l in log.splitlines()]
             rows.append((name + ", undamaged", spec, log, True))
             for i, line in enumerate(lines):
                 for kind, damage in DAMAGE.items():
@@ -671,7 +985,7 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
         rows = [oracle(rng) for _ in range(600)]
         reasons = {reason for _, _, reason in rows}
         self.assertEqual(reasons, {None, *("PLAYBACK_DEBAYER_" + r for r in ("POLICY_LINE_MISSING", "POLICY_LINE_UNREADABLE", "EVIDENCE_UNREADABLE", "ROUTE_MISMATCH", "REDUCED_RECON",
-                                                                             "PROXY", "ENGINE_MISMATCH"))}, "the generator must reach every answer")
+                                                                             "PROXY", "ENGINE_MISMATCH", "EVIDENCE_OUT_OF_ORDER", "EVIDENCE_CONTRADICTORY"))}, "the generator must reach every answer")
         for i, ((spec, log, reason), v) in enumerate(zip(rows, self.answers([row[:2] for row in rows]))):
             with self.subTest(row=i):
                 self.assertEqual((v["verdict"], v["reasonCode"]), ("HONOURED", None) if reason is None else ("NOT_HONOURED", reason), f"{v}\n{spec}\n{log}")
@@ -694,19 +1008,40 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
 
 # what each refusal needs to be seen end to end in a receipt: one case per typed reason (a spec the leg refuses up front has no receipt)
 RECEIPT_CASES = ("policy line missing", "policy line twice", "not forced", "another request", "another effective", "engine record missing", "cpu leg with a gpu frame",
-                 "cpu reduced recon", "prep proxy", "the engine switched", "A1 one Bilinear frame in an AMaZE leg", "A2 one of 900 frames", "A3 an upper-case record")
+                 "cpu reduced recon", "prep proxy", "the engine switched", "A1 one Bilinear frame in an AMaZE leg", "A2 one of 900 frames", "A3 an upper-case record",
+                 "A1 a policy value that is no bit", "A3 cpu_route_frames above presented", "A3 a reduced factor of 2", "A3 refusal counts of other frames", "A4 a CUDA presenter record in a CPU run")
 FULL_SCALE = {"scale_request_last": 1, "scale_active_last": 1}
 CPU_SUMMARY = {"gpuFramesTotal": 0, "cpuFrames": 900, "backend": "cpu"}
 UNPACED_LINE = "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0 run_nonce=n1"
 
 
 def log_lines(log: str) -> list[str]:
-    """A case's records without the session marker and summary the harness writes itself."""
+    """A case's records without the session marker and summary the harness writes itself (WholeRecordLog puts them in the app's order)."""
     return [l for l in log.splitlines() if l and not l.startswith(("playback_smoke.measured_session", "playback_smoke.summary "))]
 
 
+class WholeRecordLog:
+    """The harness log as the app writes it: each playback_smoke.summary the harness abbreviates is a whole record with the harness's values, and the debayer records stand in the app's order."""
+
+    ORDER = ("gui_smoke.playback_policy", "playback_smoke.measured_session", "playback_smoke.frame", "playback_smoke.summary", "playback_smoke.gpu_summary", "playback_smoke.texture_present_split",
+             "playback_smoke.cpu_dualiso_recon_scale_summary", "playback_smoke.gpu_dualiso_recon_scale_summary", "playback_smoke.prep_summary", "playback_smoke.debayered16_recon_reuse_summary",
+             "playback_smoke.debayer_detail_summary")
+
+    def run_log_lines(self, lines: list[str]) -> list[str]:
+        def whole(line: str) -> str:
+            if not line.startswith("playback_smoke.summary "):
+                return line
+            return put(SUMMARY, **dict(re.findall(r" (\w+)=(\S+)", line)))
+
+        def rank(line: str) -> int:
+            if line.startswith("playback_smoke.summary session=1 "):
+                return 0   # the harness's earlier play
+            return next((i for i, marker in enumerate(self.ORDER) if marker + " " in line.lower()), 0)
+        return sorted(map(whole, lines), key=rank)
+
+
 @requires_windows_pwsh
-class PlaybackDebayerRunnerTests(EvidenceFactory, unittest.TestCase):
+class PlaybackDebayerRunnerTests(WholeRecordLog, EvidenceFactory, unittest.TestCase):
     """Invoke-VenueLeg end to end against a stub generator and a stub um-run (offline test mode: no venue is reached)."""
 
     def setUp(self) -> None:
@@ -716,7 +1051,7 @@ class PlaybackDebayerRunnerTests(EvidenceFactory, unittest.TestCase):
     def leg(self, value: object, lines: list[str], backend: str = "cpu", extra: list[str] | None = None, swap: tuple[str, str] | None = None,
             **args: object) -> tuple[subprocess.CompletedProcess, dict | None, list[str]]:
         self.write_artifacts(extra_log_lines=lines, line=FULL_SCALE, summary=dict(CPU_SUMMARY) if backend == "cpu" else None)
-        path = self.write_spec(scale=1, generator_args={**({} if value is None else {KEY: value}), **args})
+        path = self.write_spec(scale=1, generator_args={**({} if value is None else {KEY: value, "telemetryArm": "LIGHT"}), **args})
         spec = json.loads(path.read_text(encoding="utf-8"))
         spec["backends"] = [backend]
         text = json.dumps(spec)
@@ -767,7 +1102,7 @@ class PlaybackDebayerRunnerTests(EvidenceFactory, unittest.TestCase):
                                                                   "reducedFrames": 0, "verdict": "HONOURED", "reasonCode": None})
 
     def test_each_mismatch_is_invalid_with_its_typed_reason(self) -> None:
-        table = {**cases(), **r3_cases()}
+        table = {**cases(), **r3_cases(), **r4_cases()}
         for name in RECEIPT_CASES:
             _spec, log, reason = table[name]
             with self.subTest(case=name):
@@ -795,7 +1130,7 @@ class PlaybackDebayerRunnerTests(EvidenceFactory, unittest.TestCase):
 
 
 @requires_windows_pwsh
-class PlaybackDebayerReceiptTests(EvidenceFactory, unittest.TestCase):
+class PlaybackDebayerReceiptTests(WholeRecordLog, EvidenceFactory, unittest.TestCase):
     """Test-DvReceiptValid re-derives the block from the hashed run log and the committed spec, so a receipt cannot claim a debayer its log does not show."""
 
     BLOCK = {"requested": "amaze", "forced": 1, "effective": "amaze", "engineMode": 1, "reducedFrames": 0, "verdict": "HONOURED", "reasonCode": None}
@@ -804,7 +1139,7 @@ class PlaybackDebayerReceiptTests(EvidenceFactory, unittest.TestCase):
         self.make_harness()
 
     def production(self, value: str | None, log: str, block: dict | None, swap: tuple[str, str] | None = None):
-        path = self.write_spec(scale=1, generator_args=None if value is None else {KEY: value})
+        path = self.write_spec(scale=1, generator_args=None if value is None else {KEY: value, "telemetryArm": "LIGHT"})
         spec = json.loads(path.read_text(encoding="utf-8"))
         spec["backends"] = ["cpu"]
         text = json.dumps(spec)

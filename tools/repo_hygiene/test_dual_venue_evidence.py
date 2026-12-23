@@ -1830,6 +1830,10 @@ class RunnerHarness:
         path.write_text(json.dumps(spec), encoding="utf-8")
         return path
 
+    def run_log_lines(self, lines: list[str]) -> list[str]:
+        """The run log's lines, as written; a class whose reader needs whole app records in the app's order overrides it (test_playback_debayer_leg.py)."""
+        return lines
+
     def write_artifacts(self, summary: dict | None = None, manifest: dict | None = None, source_frames: dict | None | bool = True,
                         nonce: str | None = NONCE, sheet: bool = False, line: dict | None = None, observed_nonce: str | None | bool = True,
                         manifest_nonce: str | None | bool = True, log: bool = True, result: bool = True, isolated: str | None = "run_scoped",
@@ -1859,9 +1863,9 @@ class RunnerHarness:
             log_lines.append(f"interaction_trace event=gui_smoke.visual_state {look_assist_state}".rstrip())
         # a DECOY earlier session with another nonce: the measured session (the marker) is the one that counts
         log_lines += list(extra_log_lines or [])
-        log_lines += ["playback_smoke.summary session=1 reason=warmup presented_frames=1 scale_active_last=1 source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
+        log_lines += ["playback_smoke.summary session=1 reason=warmup source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
                       "playback_smoke.measured_session id=3", summary_line]
-        log_bytes = ("\n".join(log_lines) + "\n").encode("utf-8")
+        log_bytes = ("\n".join(self.run_log_lines(log_lines)) + "\n").encode("utf-8")
         if log:
             (self.artifacts / "logs").mkdir(exist_ok=True)
             (self.artifacts / "logs" / "smoke-run.log").write_bytes(log_bytes)
