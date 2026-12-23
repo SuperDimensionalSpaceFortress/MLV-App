@@ -3830,8 +3830,9 @@ function Read-DvEvidenceSet {
             $parsed = @{}
             foreach ($pair in @(@('summaryJsonSha256', 'summary'), @('evidenceManifestSha256', 'manifest'), @('resultJsonSha256', 'result'), @('umRunJsonSha256', 'umRun'), @('contactFramesJsonSha256', 'contactFrames'))) {
                 if (-not $bytes.ContainsKey($pair[0])) { continue }
-                try { $parsed[$pair[1]] = (ConvertTo-DvText $bytes[$pair[0]]) | ConvertFrom-Json -ErrorAction Stop }
-                catch { $invalid.Add("EVIDENCE_UNPARSABLE: $($script:EvidenceFileMap[$pair[0]]) is not valid JSON") }
+                # VENUE-LEG-EVIDENCE-READ-GUARD-1 r2 (sol A1): the strict reader collection uses (Invoke-VenueLeg's Read-DvCollectedJson), so both judge the same bytes alike
+                $parsed[$pair[1]] = ConvertFrom-DvStrictJsonBytes -Bytes $bytes[$pair[0]]
+                if ($null -eq $parsed[$pair[1]]) { $invalid.Add("EVIDENCE_UNPARSABLE: $($script:EvidenceFileMap[$pair[0]]) is not valid JSON (one whole object, strict UTF-8)") }
             }
             if ($invalid.Count -eq 0) {
                 $res.summary = $parsed['summary']; $res.result = $parsed['result']; $res.umRun = $parsed['umRun']

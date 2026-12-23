@@ -528,14 +528,28 @@ function Invoke-DvCollect([string]$Step, [string]$Path, [scriptblock]$Action) {
 }
 
 function Read-DvCollectedJson([string]$Path) {
-    # VENUE-LEG-EVIDENCE-READ-GUARD-1: one collected JSON record. Text that is not one whole JSON object (cut part-way, empty, a bare null) is a file that did not
+    # VENUE-LEG-EVIDENCE-READ-GUARD-1: one collected JSON record. Bytes that are not one whole JSON object (cut part-way, empty, a bare null) are a file that did not
     # arrive whole: a failed 'parse' step of the collection, never a RUNNER_ERROR and never read as a file the job did not publish.
-    $text = Invoke-DvCollect 'read' $Path { [IO.File]::ReadAllText($Path) }
+    # r2 (sol A1): the module's strict reader, the one Read-DvEvidenceSet uses on the same bytes later. ConvertFrom-Json alone also takes a raw NUL between or
+    # after the tokens and a trailing comma, which no writer of these files emits (ConvertTo-Json does not).
+    $bytes = [byte[]](Invoke-DvCollect 'read' $Path { , [IO.File]::ReadAllBytes($Path) })
     Invoke-DvCollect 'parse' $Path {
-        $doc = ConvertFrom-Json -InputObject $text -NoEnumerate -ErrorAction Stop
-        if ($doc -isnot [System.Management.Automation.PSCustomObject]) { throw 'the file is not one whole JSON object' }
+        $doc = ConvertFrom-DvStrictJsonBytes -Bytes $bytes
+        if ($null -eq $doc) { throw "the file is not one whole JSON object in strict UTF-8 JSON ($($bytes.Length) bytes)" }
         $doc
     }
+}
+
+function Get-SmokeFailureNote([string]$ResultToken, $Summary, $Evidence) {
+    # DVE-LEG-TERMINALS-1 item 3: why a smoke run failed, and which of its records are kept (never a path: tokens and counts only). '' for any other result, and
+    # when the summary that holds the exit code could not be read.
+    if ($ResultToken -cne 'SMOKE_RUN_FAILED' -or $null -eq $Summary) { return '' }
+    $smokeExit = $(if ($Summary.PSObject.Properties['smokeExitCode']) { [string]$Summary.smokeExitCode } else { '' })
+    $kept = @()
+    if ($Evidence['smokeStderrSha256']) { $kept += 'stderr' }
+    if ($Evidence['smokeStdoutSha256']) { $kept += 'stdout' }
+    if ($Evidence['logSha256']) { $kept += 'run log' }
+    ": smoke exit $smokeExit; " + $(if ($kept.Count -gt 0) { 'kept as hashed local evidence: ' + ($kept -join ', ') } else { 'no stderr, stdout or run log was published' })
 }
 
 $workDirResolved = if ([string]::IsNullOrWhiteSpace($WorkDir)) { Join-Path ([IO.Path]::GetTempPath()) "dve-$runStamp-$([guid]::NewGuid().ToString('N').Substring(0,8))" } else { $WorkDir }
@@ -898,6 +912,7 @@ if ($isExport) {
 }
 if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Container)) {
     Invoke-DvCollect 'mkdir' $evidenceDir { New-Item -ItemType Directory -Force -Path $evidenceDir | Out-Null }
+    $receipt.evidence.localEvidenceDir = $evidenceDir   # (named first: a step that fails below still leaves a receipt that says where the evidence is)
     # The run's OWN records are copied into the LOCAL evidence directory (under .claude-state in production: they name an owner clip's
     # run and stay local), hashed THERE, and everything below is parsed from those local copies -- so the receipt's sha256 claims
     # are over the exact bytes the proof was derived from, and Test-DvReceiptValid can re-hash and re-derive it later.
@@ -942,14 +957,11 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     $logLocal = Join-Path $evidenceDir 'logs\smoke-run.log'
     if (Test-Path -LiteralPath $summaryLocal) {
         $receipt.evidence.summaryJsonSha256 = Invoke-DvCollect 'hash' $summaryLocal { Get-DvSha256OfFile $summaryLocal }
-        $summary = Read-DvCollectedJson $summaryLocal
     }
     if (Test-Path -LiteralPath $manifestLocal) {
         $receipt.evidence.evidenceManifestSha256 = Invoke-DvCollect 'hash' $manifestLocal { Get-DvSha256OfFile $manifestLocal }
-        $manifest = Read-DvCollectedJson $manifestLocal
     }
     $receipt.evidence.artifactIndexPath = $artifactsShare.TrimEnd('\') + '\artifact-index.json'
-    $receipt.evidence.localEvidenceDir = $evidenceDir
     # GPU-DEVICE-LOSS-SELF-HEAL-1 r2: a leg with generatorArgs.automationSettingsDir publishes <artifacts>\self-heal (each pre-launch's result, run log, GPU field
     # log and INI; the measured run's GPU field log and INI; the store's delete record); it is fetched back into the local evidence. Absent on every other leg.
     $selfHealShare = Join-Path $artifactsShare 'self-heal'
@@ -962,7 +974,6 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     # the proof is re-derived from).
     if (Test-Path -LiteralPath $resultLocal -PathType Leaf) {
         $receipt.evidence.resultJsonSha256 = Invoke-DvCollect 'hash' $resultLocal { Get-DvSha256OfFile $resultLocal }
-        $resultJson = Read-DvCollectedJson $resultLocal
     }
     if (Test-Path -LiteralPath $logLocal -PathType Leaf) {
         # (the comma keeps the byte[] one object: a pipeline would unroll it byte by byte)
@@ -974,6 +985,11 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
         $runLogText = $runLogRead.text
         $runLogStrictUtf8 = [bool]$runLogRead.strictUtf8
     }
+    # r2 (sol A2): parsed LAST, once every record is copied, hashed and named, so a file that did not arrive whole costs the receipt nothing the others say. A file
+    # that was hashed above is read here whatever a second Test-Path would say; the summary comes first because it holds the smoke exit the failure detail reports.
+    if ($receipt.evidence.summaryJsonSha256) { $summary = Read-DvCollectedJson $summaryLocal }
+    if ($receipt.evidence.evidenceManifestSha256) { $manifest = Read-DvCollectedJson $manifestLocal }
+    if ($receipt.evidence.resultJsonSha256) { $resultJson = Read-DvCollectedJson $resultLocal }
 }
 if ($null -ne $summary) { $receipt.metrics = Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest }
 # The receipt oracle's verdict, RE-DERIVED from the run log and the launcher's result (not from a summary the job wrote about
@@ -1001,15 +1017,9 @@ if ($exitCode -ne 0 -and $resolved.outcome -eq 'CAPTURED') {
     $resolved = [pscustomobject]@{ outcome = 'INVALID'; detail = "$($resolved.detail) but the job exited $exitCode; a capture that disagrees with its own exit code is not evidence" }
 }
 
-# DVE-LEG-TERMINALS-1 item 3: the receipt says why a smoke run failed, and where the evidence that proves it is kept (never a path: tokens and counts only).
-if ($token -ceq 'SMOKE_RUN_FAILED' -and $null -ne $summary) {
-    $smokeExit = $(if ($summary.PSObject.Properties['smokeExitCode']) { [string]$summary.smokeExitCode } else { '' })
-    $kept = @()
-    if ($receipt.evidence['smokeStderrSha256']) { $kept += 'stderr' }
-    if ($receipt.evidence['smokeStdoutSha256']) { $kept += 'stdout' }
-    if ($runLogSha) { $kept += 'run log' }
-    $resolved.detail = "$($resolved.detail): smoke exit $smokeExit; " + $(if ($kept.Count -gt 0) { 'kept as hashed local evidence: ' + ($kept -join ', ') } else { 'no stderr, stdout or run log was published' })
-}
+# DVE-LEG-TERMINALS-1 item 3: the receipt says why a smoke run failed, and where the evidence that proves it is kept.
+$smokeNote = Get-SmokeFailureNote $token $summary $receipt.evidence
+if ($smokeNote) { $resolved.detail = "$($resolved.detail)$smokeNote" }
 
 # P6 again, from the job's own record: a summary that names a different venue than declared is a mismatch.
 if ($null -ne $summary -and $summary.PSObject.Properties['display'] -and $summary.display -and $summary.display.PSObject.Properties['venue']) {
@@ -1404,7 +1414,7 @@ if ($outcome -in @('PASS', 'FAIL') -and $selfHealLaunches.Count -gt 0) {
     if ($message.StartsWith('DVE_COLLECTION|')) {
         $parts = $message.Split('|', 4)
         # (the job's own result stays readable: a leg whose smoke run failed and left a half-written result.json still says so)
-        Complete-Receipt 'UNRESOLVED' "collection-failed: $($parts[1]) $($parts[2]) $($parts[3]) (the job result was $(if ($token) { $token } else { 'no RESULT line' }))"
+        Complete-Receipt 'UNRESOLVED' "collection-failed: $($parts[1]) $($parts[2]) $($parts[3]) (the job result was $(if ($token) { $token } else { 'no RESULT line' })$(Get-SmokeFailureNote $token $summary $receipt.evidence))"
     }
     Complete-Receipt 'UNRESOLVED' "RUNNER_ERROR: $message"
 }

@@ -3492,6 +3492,9 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
                 hold_exclusive(self, path)
             elif fault == "cut":
                 path.write_bytes(path.read_bytes()[:path.stat().st_size // 2])
+            elif fault in ("nul-after", "text-after", "trailing-comma", "bom-and-newline"):   # r2 (sol A1): the whole object, and something more
+                body = path.read_bytes()
+                path.write_bytes({"nul-after": body + b"\0", "text-after": body + b"\r\n{}", "trailing-comma": body[:-1] + b",}", "bom-and-newline": b"\xef\xbb\xbf" + body + b"\r\n"}[fault])
             elif fault != "whole":
                 path.write_bytes({"empty": b"", "null": b"null", "nul-filled": b"\0" * 64}[fault])
 
@@ -3504,9 +3507,12 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
 
     def assert_unreadable_evidence_is_a_failed_collection(self, name: str) -> None:
         """Before the fix: a cut summary.json / evidence-manifest.json was UNRESOLVED RUNNER_ERROR; a cut result.json and every empty file read as an absent
-        file, so an empty evidence-manifest.json beside a product-failure terminal was still counted as a FAIL, and the receipt never named the file."""
+        file, so an empty evidence-manifest.json beside a product-failure terminal was still counted as a FAIL, and the receipt never named the file.
+        r2 (sol A1): a whole object followed by a NUL or by more text, or with a trailing comma, was read as whole. r2 (sol A2): the receipt lost the evidence
+        folder, the run log's sha256 and the smoke exit, which do not depend on the file that failed."""
         for fault, token in (("cut", None), ("cut", "GPU_RECON_FRAMES_ZERO"), ("cut", "SMOKE_RUN_FAILED"), ("empty", None), ("empty", "GPU_RECON_FRAMES_ZERO"),
-                             ("null", "GPU_RECON_FRAMES_ZERO"), ("nul-filled", "GPU_RECON_FRAMES_ZERO")):
+                             ("empty", "SMOKE_RUN_FAILED"), ("null", "GPU_RECON_FRAMES_ZERO"), ("nul-filled", "GPU_RECON_FRAMES_ZERO"),
+                             ("nul-after", None), ("text-after", None), ("trailing-comma", None)):
             with self.subTest(file=name, fault=fault, token=token):
                 proc, receipt = self.run_leg_with_evidence_fault(name, fault, token)
                 detail = receipt["outcomeDetail"]
@@ -3514,11 +3520,18 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
                 self.assertIn("DVE_OUTCOME=UNRESOLVED", proc.stdout)
                 self.assertRegex(detail, r"\Acollection-failed: parse \S.*[\\/]" + re.escape(name) + r" \S", "the step, the file and the reason")
                 self.assertNotIn("RUNNER_ERROR", detail)
-                self.assertTrue(detail.endswith(f"(the job result was {token or 'MEASUREMENT_CAPTURED'})"), detail)
+                smoke = ": smoke exit 1; kept as hashed local evidence: run log" if token == "SMOKE_RUN_FAILED" and name != "summary.json" else ""
+                self.assertTrue(detail.endswith(f"(the job result was {token or 'MEASUREMENT_CAPTURED'}{smoke})"), detail)
                 self.assertIsNone(receipt["metrics"], "nothing is counted from a leg whose evidence did not arrive whole")
-        with self.subTest(file=name, fault="whole on the retry"):
-            _, receipt = self.run_leg_with_evidence_fault(name, "whole")
-            self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+                kept, folder = receipt["evidence"], receipt["evidence"]["localEvidenceDir"]
+                self.assertIsNotNone(folder, "the receipt says where the evidence is")
+                for key, file in (("summaryJsonSha256", "summary.json"), ("evidenceManifestSha256", "evidence-manifest.json"), ("resultJsonSha256", "result.json"),
+                                  ("logSha256", "logs/smoke-run.log")):
+                    self.assertEqual(kept[key], hashlib.sha256((Path(folder) / file).read_bytes()).hexdigest(), f"evidence.{key} is the kept {file}")
+        for fault in ("bom-and-newline", "whole"):
+            with self.subTest(file=name, fault=f"{fault}: a retry that finds the file whole"):
+                _, receipt = self.run_leg_with_evidence_fault(name, fault)
+                self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
 
     def test_an_unreadable_summary_json_is_a_failed_collection(self) -> None:
         self.assert_unreadable_evidence_is_a_failed_collection("summary.json")
@@ -3549,40 +3562,81 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
             self.doCleanups()
             self.make_harness()
 
-    def test_evidence_json_cut_at_any_byte_is_refused_and_a_whole_one_is_read(self) -> None:
-        # The runner's own reader, taken from the script by its AST, over every proper prefix of one document (a cut can land anywhere, not only mid-string).
-        whole = '{"a":"x","b":[1,{"c":null}],"d":-12.5e3,"e":{"f":true}}'
-        cases = [whole[:n] for n in range(len(whole))] + ["null", "[]", "[{}]", "7", '"x"', whole + "{", "\0" * 8, " \r\n"]
-        (self.tmp / "cases.json").write_text(json.dumps({"bad": cases, "good": [whole, whole + "\n", "\ufeff" + whole, "{}"]}), encoding="utf-8")
-        probe = self.tmp / "reader-probe.ps1"
-        probe.write_text("""param([string]$Runner, [string]$Cases, [string]$Scratch)
+    def test_evidence_json_is_read_only_when_it_is_exactly_one_whole_object_by_collection_and_by_the_verifier(self) -> None:
+        """r2 (sol A1): the runner's own reader (taken from the script by its AST) and the receipt verifier's (Read-DvEvidenceSet) against Python's strict json, over
+        every prefix of one document, every prefix with a NUL tail, and one stray piece of text at every position. Both must say what the oracle says, and read its value."""
+        whole = '{"a":"x\\u0000y","b":[1,{"c":null}],"d":-12.5e3,"e":{"f":true}}\r\n'
+        cases = [whole[:n] for n in range(len(whole) + 1)] + [whole[:n] + "\0" * (len(whole) - n) for n in range(len(whole))]
+        cases += [whole[:n] + piece + whole[n:] for n in range(len(whole) + 1) for piece in ("\0", ",", " ", "\t", "x", "}", "{}", "/**/")]
+        cases += ["null", "[]", "[{}]", "7", '"x"', " \r\n", "{}", "{}\0", "{} \n", '{"a":1,}', '{"a":[1,]}', "{'a':1}", "{a:1}", '{"a":NaN}', '{"a":0x10}', '{"a":1,"a":2}', '{"a":1,"A":2}']
+        encoded = [c.encode("utf-8") for c in cases]
+        encoded += [b"\xef\xbb\xbf" + whole.encode("utf-8"), b"\xef\xbb\xbf{}\0", b'{"a":"\xff"}', "{}".encode("utf-16"), b"\xef\xbb\xbf" * 2 + b"{}"]
+
+        def one_object(pairs: list[tuple[str, object]]) -> dict:
+            if len({k.lower() for k, _ in pairs}) != len(pairs):
+                raise ValueError("a member is given twice")
+            return dict(pairs)
+
+        def refuse(name: str) -> None:
+            raise ValueError(name)
+
+        def oracle(data: bytes) -> dict | None:
+            try:
+                doc = json.loads(data.removeprefix(b"\xef\xbb\xbf").decode("utf-8"), object_pairs_hook=one_object, parse_constant=refuse)
+            except ValueError:
+                return None
+            return doc if isinstance(doc, dict) else None
+
+        (self.tmp / "cases.json").write_text(json.dumps([base64.b64encode(b).decode("ascii") for b in encoded]), encoding="utf-8")
+        probe, scratch = self.tmp / "reader-probe.ps1", self.tmp / "evidence-probe"
+        probe.write_text("""param([string]$Dv, [string]$Cases, [string]$Scratch)
 $ErrorActionPreference = 'Stop'
-$ast = [Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$null, [ref]$null)
+$module = Import-Module (Join-Path $Dv 'DualVenueRunner.psm1') -DisableNameChecking -PassThru
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Dv 'Invoke-VenueLeg.ps1'), [ref]$null, [ref]$null)
 foreach ($name in 'Invoke-DvCollect', 'Read-DvCollectedJson') {
     $fn = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true))
     if ($fn.Count -ne 1) { throw "$name is defined $($fn.Count) times" }
     . ([scriptblock]::Create($fn[0].Extent.Text))
 }
-$set = [IO.File]::ReadAllText($Cases) | ConvertFrom-Json
-foreach ($kind in 'bad', 'good') {
-    $i = 0
-    foreach ($text in $set.$kind) {
-        [IO.File]::WriteAllText($Scratch, $text, [Text.UTF8Encoding]::new($false))
-        $said = try { "READ $((Read-DvCollectedJson $Scratch).GetType().Name)" } catch { [string]$_.Exception.Message }
-        "$kind $i $said"
-        $i++
-    }
+[void](New-Item -ItemType Directory -Force -Path (Join-Path $Scratch 'logs'))
+$files = [ordered]@{ summaryJsonSha256 = 'summary.json'; evidenceManifestSha256 = 'evidence-manifest.json'; resultJsonSha256 = 'result.json'; umRunJsonSha256 = 'um-run.json'; logSha256 = 'logs\\smoke-run.log' }
+$fields = 'summary', 'manifest', 'result'
+$plain = [Text.Encoding]::UTF8.GetBytes('{}')
+$plainSha = Get-DvSha256OfBytes $plain
+$claims = [ordered]@{}
+foreach ($key in $files.Keys) { [IO.File]::WriteAllBytes((Join-Path $Scratch $files[$key]), $plain); $claims[$key] = $plainSha }
+$i = 0
+foreach ($b64 in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
+    $bytes = [Convert]::FromBase64String($b64)
+    $key = @($files.Keys)[$i % 3]; $path = Join-Path $Scratch $files[$key]
+    [IO.File]::WriteAllBytes($path, $bytes); $claims[$key] = Get-DvSha256OfBytes $bytes
+    $row = [ordered]@{ collected = $null; why = $null; verified = $null; reasons = @() }
+    try { $row.collected = Read-DvCollectedJson $path } catch { $row.why = [string]$_.Exception.Message }
+    $set = & $module { param($r, $d) Read-DvEvidenceSet -Receipt $r -EvidenceDir $d } ([pscustomobject]@{ evidence = [pscustomobject]$claims }) $Scratch
+    if ($set.complete) { $row.verified = $set.($fields[$i % 3]) }
+    $row.reasons = @($set.invalid) + @($set.incomplete)
+    ConvertTo-Json -InputObject $row -Compress -Depth 9
+    [IO.File]::WriteAllBytes($path, $plain); $claims[$key] = $plainSha
+    $i++
 }
 """, encoding="utf-8")
-        scratch = self.tmp / "evidence.json"
-        proc = run_pwsh(["-File", str(probe), "-Runner", str(DV / "Invoke-VenueLeg.ps1"), "-Cases", str(self.tmp / "cases.json"), "-Scratch", str(scratch)])
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(DV), "-Cases", str(self.tmp / "cases.json"), "-Scratch", str(scratch)])
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        lines = proc.stdout.splitlines()
-        self.assertEqual(len(lines), len(cases) + 4, proc.stdout)
-        for i, text in enumerate(cases):
-            self.assertTrue(lines[i].startswith(f"bad {i} DVE_COLLECTION|parse|{scratch}|"), f"{text!r}: {lines[i]}")
-        for i in range(4):
-            self.assertEqual(lines[len(cases) + i], f"good {i} READ PSCustomObject")
+        rows = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(len(rows), len(encoded), proc.stderr)
+        names, wrong, read = ("summary.json", "evidence-manifest.json", "result.json"), [], 0
+        for i, (data, row) in enumerate(zip(encoded, rows)):
+            want, name = oracle(data), names[i % 3]
+            read += want is not None
+            if want is None:
+                sound = (row["collected"] is None and (row["why"] or "").startswith(f"DVE_COLLECTION|parse|{scratch / name}|")
+                         and row["verified"] is None and len(row["reasons"]) == 1 and row["reasons"][0].startswith(f"EVIDENCE_UNPARSABLE: {name} "))
+            else:
+                sound = row["why"] is None and row["collected"] == want and row["verified"] == want and not row["reasons"]
+            if not sound:
+                wrong.append((data, "read" if want is not None else "refuse", row))
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(encoded)} byte strings are not judged as the oracle judges them")
+        self.assertGreater(read, 40, "whole objects (white space added between tokens, a BOM, an escaped NUL, a trailing newline) are among the cases")
 
 # ---------------------------------------------------------------------------------------------------
 # DUAL-VENUE-EVIDENCE-2 round 1 (successor of PR #207; sol r2 BLOCKER: Test-DvReceiptValid validated a hand-built production PASS).
