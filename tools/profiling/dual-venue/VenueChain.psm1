@@ -820,7 +820,11 @@ function ConvertFrom-VenueGateLog {
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        foreach ($line in [IO.File]::ReadAllLines($p)) {
+        # VENUE-CHAIN-LOG-ENCODING-PRESERVE-1 r17 (adversary-ccfd02b1 A4): ReadAllLines, but sharing write too, so a probe appending to the log at this moment neither ends the
+        # query (a sharing violation) nor loses its line. A line still being written does not match and is counted by the next query.
+        $rd = [IO.StreamReader]::new([IO.FileStream]::new($p, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite), [Text.Encoding]::UTF8)
+        $lines = $(try { while ($null -ne ($l = $rd.ReadLine())) { $l } } finally { $rd.Dispose() })
+        foreach ($line in $lines) {
             $m = $rx.Match($line)
             if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
             $id = $m.Groups[1].Value
