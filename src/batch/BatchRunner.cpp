@@ -1233,7 +1233,6 @@ int BatchRunner::exportRenderedVideoFile(
     BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
     const QString evidenceGrade = evidenceMode ? ReceiptGradeApplier::gradeFingerprint( processingObject ).trimmed() : QString();
     QJsonArray decodedRaw;
-    const QString evidenceTag = evidenceMode ? QStringLiteral(" run_id=") + evidenceId : QString();
     const QString gradationDigest = evidenceMode ? ReceiptApplier::gradationDigest( processingObject ) : QString();
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
@@ -1325,7 +1324,7 @@ int BatchRunner::exportRenderedVideoFile(
     const bool scaled   = plan.ffmpegFramePlan.scaled;
 
     knowProgressStrings( QStringList() << finalPath << partialPath ); /* F5 */
-    BatchLogger::out(QStringLiteral("[BATCH] RENDER_START %1 codec=%2 container=%3 source=%4x%5 output=%6x%7 scaled=%8 fps=%9 frames=%10 cutIn=%11 cutOut=%12 out=%13\n")
+    const QString startRecord = QStringLiteral("[BATCH] RENDER_START %1 codec=%2 container=%3 source=%4x%5 output=%6x%7 scaled=%8 fps=%9 frames=%10 cutIn=%11 cutOut=%12 out=%13\n")
         .arg(baseName,
              plan.outputVerificationPlan.expectedCodec,
              plan.outputVerificationPlan.expectedContainer,
@@ -1333,8 +1332,9 @@ int BatchRunner::exportRenderedVideoFile(
              QString::number(outWidth), QString::number(outHeight),
              scaled ? QStringLiteral("true") : QStringLiteral("false"),
              plan.ffmpegFramePlan.frameRateArgument,
-             QString::number(framesToExport), QString::number(cutIn), QString::number(cutOut) + evidenceTag,
-             evidenceMode ? QFileInfo( finalPath ).absoluteFilePath() : finalPath));
+             QString::number(framesToExport), QString::number(cutIn), QString::number(cutOut),
+             evidenceMode ? QFileInfo( finalPath ).absoluteFilePath() : finalPath);
+    BatchLogger::out( startRecord );
     if( BatchContext::isVerbose() )
     {
         BatchLogger::out(QStringLiteral("[BATCH] RENDER_COMMAND %1 %2\n")
@@ -1556,15 +1556,15 @@ int BatchRunner::exportRenderedVideoFile(
     if( outputBytes < static_cast<qint64>( plan.outputVerificationPlan.nonEmptyMinimumBytes ) )
         failures << QStringLiteral("output-bytes=%1").arg(outputBytes);
 
-    auto verifiedDigest = [&]() -> QString {
-        QFile file( partialPath );
+    auto verifiedDigest = [&]( const QString &path ) -> QString {
+        QFile file( path );
         QCryptographicHash digest( QCryptographicHash::Sha256 );
         if( !file.open( QIODevice::ReadOnly ) || file.size() != outputBytes
             || !digest.addData( &file ) || file.error() != QFileDevice::NoError
             || file.pos() != outputBytes || file.size() != outputBytes ) return {};
         return QString::fromLatin1( digest.result().toHex() );
     };
-    const QString beforeDecodeDigest = evidenceMode && failures.isEmpty() ? verifiedDigest() : QString();
+    const QString beforeDecodeDigest = evidenceMode && failures.isEmpty() ? verifiedDigest( partialPath ) : QString();
 
     /* (a) Playability, frame count and duration, read back by decoding the file. */
     const DecodeProbeFacts decoded = decodeProbe( ffmpegExecutable, partialPath );
@@ -1689,7 +1689,7 @@ int BatchRunner::exportRenderedVideoFile(
     }
     // A replacement of the same length after the last probe is still a
     // different output. Match the digest from before decoding as well.
-    const QString exportDigest = evidenceMode && failures.isEmpty() ? verifiedDigest() : QString();
+    const QString exportDigest = evidenceMode && failures.isEmpty() ? verifiedDigest( partialPath ) : QString();
     if( evidenceMode && failures.isEmpty() )
     {
         if( exportDigest.isEmpty() || exportDigest != beforeDecodeDigest
@@ -1722,10 +1722,18 @@ int BatchRunner::exportRenderedVideoFile(
         return 4;
     }
 
+    // Only report verified bytes under the published name. If another
+    // writer intervened, do not retry publication or remove their file.
+    if( evidenceMode && verifiedDigest( finalPath ) != exportDigest )
+    {
+        BatchLogger::err( QStringLiteral("[BATCH] ERROR: Published output differs from verified bytes. clip=%1\n").arg( baseName ) );
+        return 4;
+    }
+
     knowProgressStrings( QStringList() << probeExecutable << finalPath ); /* F5: container_probe */
-    BatchLogger::out(QStringLiteral("[BATCH] RENDER_VERIFIED %1 decoded_frames=%2 decoded_duration=%3 decoded_frame_bytes=%4 dimensions=%5x%6 bytes=%7 container_probe=%8 probe_source=%13 codec=%9 container=%10 sar=%11 dar=%12\n")
+    const QString verifiedRecord = QStringLiteral("[BATCH] RENDER_VERIFIED %1 decoded_frames=%2 decoded_duration=%3 decoded_frame_bytes=%4 dimensions=%5x%6 bytes=%7 container_probe=%8 probe_source=%13 codec=%9 container=%10 sar=%11 dar=%12\n")
         .arg(baseName,
-             QString::number(decoded.frameCount) + evidenceTag,
+             QString::number(decoded.frameCount),
              QString::number(decoded.durationSeconds, 'f', 3),
              QString::number(decodedFrameBytes),
              QString::number(outWidth), QString::number(outHeight),
@@ -1739,11 +1747,16 @@ int BatchRunner::exportRenderedVideoFile(
              facts.parsed
                 ? ( facts.displayAspectRatio.isEmpty() ? QStringLiteral("unset") : facts.displayAspectRatio )
                 : QStringLiteral("unchecked"),
-             facts.parsed ? facts.source : QStringLiteral("none")));
+             facts.parsed ? facts.source : QStringLiteral("none"));
+    BatchLogger::out( verifiedRecord );
 
     if( evidenceMode )
     {
+        // Bind the original log lines to this run without changing the
+        // grammar consumed by venue scripts and JSON progress readers.
         const QJsonObject evidence{
+            { "start_record", startRecord.chopped( 1 ) },
+            { "verified_record", verifiedRecord.chopped( 1 ) },
             { "source_sha256", sourceDigest },
             { "gradation_sha256", gradationDigest },
             { "grade", evidenceGrade }, { "raw_frames", decodedRaw },

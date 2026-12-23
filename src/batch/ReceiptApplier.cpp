@@ -430,6 +430,27 @@ QString ReceiptApplier::gradationDigest(const processingObject_t *p)
     QCryptographicHash hash( QCryptographicHash::Sha256 );
     for( const auto *table : { p->gcurve_y, p->gcurve_r, p->gcurve_g, p->gcurve_b } )
         hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>(table), sizeof(p->gcurve_y) ) );
+    // Analysis clones omit spatial masks. Include the active settings and
+    // mask samples here so independently applied local edits cannot pass.
+    auto addValue = [&]( const auto &value ) {
+        hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( &value ), sizeof(value) ) );
+    };
+    auto addMask = [&]( const auto *mask, size_t pixels ) {
+        if( !mask || !pixels || pixels > size_t( INT_MAX ) / sizeof(*mask) ) return false;
+        addValue( pixels );
+        hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( mask ),
+                                              int( pixels * sizeof(*mask) ) ) );
+        return true;
+    };
+    addValue( p->gradient_enable );
+    if( p->gradient_enable )
+    {
+        addValue( p->gradient_exposure_stops );
+        addValue( p->gradient_contrast );
+        if( !addMask( p->gradient_mask, p->gradient_mask_pixels ) ) return {};
+    }
+    addValue( p->vignette_strength );
+    if( p->vignette_strength && !addMask( p->vignette_mask, p->vignette_mask_pixels ) ) return {};
     return QString::fromLatin1( hash.result().toHex() );
 }
 
@@ -864,7 +885,8 @@ bool ReceiptApplier::recoverLookAssistFloor(
      || qint64( width ) * height > INT_MAX / 3 ) return false;
     // The export installs these authored stages after the probe. Never
     // promote an exposure on evidence that cannot include their clipping.
-    if( grade.lutEnabled() || grade.filterEnabled() ) return false;
+    if( grade.lutEnabled() || grade.filterEnabled()
+     || grade.isGradientEnabled() || grade.vignetteStrength() != 0 ) return false;
     const int minSamples = qMax( 32, width * height / 100 );
     const int originalK = grade.temperature() == -1 ? input.baseTemperature : grade.temperature();
     auto render = [&]( ReceiptSettings candidate, LookAssistStats *shown ) {

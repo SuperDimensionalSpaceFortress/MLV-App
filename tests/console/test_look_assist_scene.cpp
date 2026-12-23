@@ -17,6 +17,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../src/batch/LookAssistAnalysis.h"
+#include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/LookAssistRecoveryModel.h"
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../platform/qt/ExportReceiptClone.h"
@@ -263,11 +264,52 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
                  < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
 }
 
+TEST(LookAssistScene, EvidenceIncludesEnabledLocalAdjustments)
+{
+    std::unique_ptr<processingObject_t> p( new processingObject_t{} );
+    const QString plain = ReceiptApplier::gradationDigest( p.get() );
+    ASSERT_TRUE( !plain.isEmpty() );
+    p->gradient_enable = 1;
+    ASSERT_TRUE( ReceiptApplier::gradationDigest( p.get() ).isEmpty() );
+    uint16_t mask[] = { 0, 65535 };
+    p->gradient_mask = mask;
+    p->gradient_mask_pixels = 2;
+    p->gradient_exposure_stops = 4;
+    const QString gradient = ReceiptApplier::gradationDigest( p.get() );
+    ASSERT_TRUE( !gradient.isEmpty() && gradient != plain );
+    mask[0] = 1;
+    ASSERT_TRUE( ReceiptApplier::gradationDigest( p.get() ) != gradient );
+    mask[0] = 0;
+    p->gradient_exposure_stops = 2;
+    ASSERT_TRUE( ReceiptApplier::gradationDigest( p.get() ) != gradient );
+    p->gradient_enable = 0;
+    ASSERT_TRUE( ReceiptApplier::gradationDigest( p.get() ) == plain );
+    p->vignette_strength = 10;
+    ASSERT_TRUE( ReceiptApplier::gradationDigest( p.get() ).isEmpty() );
+    float vignette[] = { 0.1f, 0.5f };
+    p->vignette_mask = vignette;
+    p->vignette_mask_pixels = 2;
+    const QString edge = ReceiptApplier::gradationDigest( p.get() );
+    ASSERT_TRUE( !edge.isEmpty() && edge != plain );
+    vignette[1] = 0.7f;
+    ASSERT_TRUE( ReceiptApplier::gradationDigest( p.get() ) != edge );
+}
+
+TEST(LookAssistScene, EvidencePreservesExistingRenderRecords)
+{
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    ASSERT_TRUE( !batch.contains( QStringLiteral("+ evidenceTag") ) );
+    ASSERT_TRUE( batch.contains( QStringLiteral("\"start_record\", startRecord") ) );
+    ASSERT_TRUE( batch.contains( QStringLiteral("\"verified_record\", verifiedRecord") ) );
+}
+
 TEST(LookAssistScene, RecoveryCannotCertifyAnUnrepresentedLutOrFilter)
 {
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     const int floor = applier.indexOf( QStringLiteral("bool ReceiptApplier::recoverLookAssistFloor(") );
-    const int guard = applier.indexOf( QStringLiteral("if( grade.lutEnabled() || grade.filterEnabled() ) return false;"), floor );
+    const int guard = applier.indexOf( QStringLiteral("if( grade.lutEnabled() || grade.filterEnabled()"), floor );
+    const int masks = applier.indexOf( QStringLiteral("grade.isGradientEnabled() || grade.vignetteStrength() != 0 ) return false;"), guard );
+    ASSERT_TRUE( masks > guard && masks < applier.indexOf( QStringLiteral("auto render ="), floor ) );
     ASSERT_TRUE( floor > 0 && guard > floor && guard < applier.indexOf( QStringLiteral("auto render ="), floor ) );
 }
 
@@ -351,9 +393,12 @@ TEST(LookAssistScene, ParityNeedsSignalAndPrivateFallbackRetainsWarning)
 TEST(LookAssistScene, VerifiedExportUsesPrivateOutputAndInstalledCurve)
 {
     const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
-    const int hash = batch.indexOf( QStringLiteral("QFile file( partialPath );") );
+    const int hash = batch.indexOf( QStringLiteral("verifiedDigest( partialPath )") );
     const int publish = batch.indexOf( QStringLiteral("if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )") );
     ASSERT_TRUE( hash >= 0 && hash < publish );
+    const int recheck = batch.indexOf( QStringLiteral("verifiedDigest( finalPath ) != exportDigest"), publish );
+    ASSERT_TRUE( recheck > publish && batch.indexOf( QStringLiteral("return 4;"), recheck )
+                 < batch.indexOf( QStringLiteral("[BATCH] RENDER_VERIFIED"), publish ) );
     ASSERT_TRUE( batch.contains( QStringLiteral("if( !ReceiptApplier::applyLookAssistGradeToProcessing(") ) );
 }
 

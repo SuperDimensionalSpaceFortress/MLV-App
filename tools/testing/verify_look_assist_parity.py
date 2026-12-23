@@ -10,7 +10,7 @@ from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import xml.etree.ElementTree as ET
 
 
@@ -28,6 +28,26 @@ def load_record(text):
             record[name] = value
         return record
     return json.loads(text, object_pairs_hook=unique)
+
+
+def keyframe_count(curve):
+    # Accept exactly the format written by LookAssistKeyframeCurve::serialize.
+    if not curve:
+        return 0
+    entries = curve.split(";")
+    if len(entries) > 256:
+        raise ValueError("Too many keyframes")
+    last = -1
+    for entry in entries:
+        fields = entry.split(":")
+        if len(fields) != 4 or any(not re.fullmatch(r"0|-?[1-9][0-9]{0,9}", s) for s in fields):
+            raise ValueError("Invalid keyframe encoding")
+        frame, exposure, kelvin, tint = map(int, fields)
+        if not (last < frame <= 2147483647 and -400 <= exposure <= 400
+                and 2000 <= kelvin <= 10000 and -100 <= tint <= 100):
+            raise ValueError("Keyframe outside supported bounds")
+        last = frame
+    return len(entries)
 
 
 def gradation_channels(value):
@@ -57,12 +77,15 @@ def verify(metadata, log, reports, rendered_file):
             raise ValueError(f"Invalid GUI probe ({flag})")
     # Path equality on Windows folds case even for a case-sensitive folder.
     clip_text = metadata["input_clip"].replace("\\", "/")
+    if not (PureWindowsPath(clip_text).is_absolute() or
+            (PurePosixPath(clip_text).is_absolute() and not clip_text.startswith("//"))):
+        raise ValueError("Expected an absolute source path")
     clip = Path(clip_text)
     # U+0085 and U+2028 can occur inside filenames. Only LF and CRLF delimit log records.
     lines = log.replace("\r\n", "\n").split("\n")
     rendered = [line for line in lines if line.startswith("[BATCH] RENDER_VERIFIED ")]
     match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
-                      + r" decoded_frames=([1-9][0-9]*) run_id=([0-9a-f]{32})(?:\s|$)", rendered[0])
+                      + r" decoded_frames=([1-9][0-9]*)(?:\s|$)", rendered[0])
              if len(rendered) == 1 else None)
     if not match:
         raise ValueError(f"No verified batch export for {clip.name}")
@@ -79,7 +102,7 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Expected a single export record")
     export = exports[0]
     if (not re.fullmatch("[0-9a-f]{32}", batch.get("run_id", ""))
-            or export.get("run_id") != batch["run_id"] or match[2] != batch["run_id"]
+            or export.get("run_id") != batch["run_id"] or export.get("verified_record") != rendered[0]
             or export.get("input_clip") != batch["input_clip"]
             or type(export.get("decoded_frames")) is not int or export["decoded_frames"] != int(match[1])
             or not isinstance(export.get("output"), str) or not export["output"].strip()
@@ -109,9 +132,10 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Missing or inconsistent source or gradation digest")
     starts = [line for line in lines if line.startswith("[BATCH] RENDER_START ")]
     interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
-                         + r" codec=\S+ (?:\S+ )*?frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) run_id=([0-9a-f]{32}) out=(.+)$",
+                         + r" codec=\S+ (?:\S+ )*?frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)$",
                          starts[0]) if len(starts) == 1 else None)
-    if (not interval or interval[4] != batch["run_id"] or interval[5] != export["output"]
+    if (not interval or starts[0] != export.get("start_record") or interval[4] != export["output"]
+            or lines.index(starts[0]) >= lines.index(rendered[0])
             or tuple(map(int, interval.groups()[:3])) != (last-first+1, first+1, last+1)):
         raise ValueError("Render start disagrees with verified source frame range")
     caps = [line for line in lines if line.startswith("[BATCH] MAX_FRAMES ")]
@@ -144,7 +168,7 @@ def verify(metadata, log, reports, rendered_file):
     if (curve != batch["curve"] or dynamic not in ("0", "1")
             or batch.get("dynamic_enabled") is not (dynamic == "1")
             or (curve and dynamic != "1")
-            or export.get("dynamic_active") is not (len(curve.split(";")) >= 2)):
+            or export.get("dynamic_active") is not (keyframe_count(curve) >= 2)):
         raise ValueError("Receipt keyframes disagree with batch")
     if (type(batch["analysis_frame"]) is not int or batch["analysis_frame"] != first
             or type(batch["fallback"]) is not bool or not isinstance(batch["scene"], str)

@@ -356,8 +356,8 @@ clips. The project ID itself can contain a double underscore.
 The GUI checks that the private solver and displayed clip have the same
 open files, including split chunks. The verifier requires version 4 receipt
 XML, unique field names, the exact RAW settings and debayer, and the base
-grade fingerprint for the export. The start and decode lines carry the same
-per-export ID as the structured records. A cancellation that arrives during
+grade fingerprint for the export. The structured export record binds the start
+and decode lines to the per-export ID. A cancellation that arrives during
 verification is checked again before publication.
 
 ### Comparing Dual ISO calibration on the same frame
@@ -375,3 +375,26 @@ The verifier rejects a missing, truncated or shifted calibration record
 when it cannot establish that match. The opt-in evidence log adds one
 RAW fingerprint per decoded frame. Keep the private check bounded to
 the 120-frame fixture interval. This change leaves the grade untouched.
+
+### Local adjustments and verified exports
+
+A gradient or vignette can change the displayed exposure after the
+analysis clone drops its masks. The recovery guard now leaves the
+baseline in place when either is active. The evidence digest covers
+the enabled adjustments and their masks as well as gradation tables.
+
+The verifier requires absolute sources, parses the application's
+serialized keyframe bounds and order, and compares both original batch
+records against copies in the per-export JSON. This keeps existing log
+readers compatible. In evidence mode the exporter compares the file
+under the published name to the verified digest before logging success.
+A mismatch fails the run without deleting or retrying that file. Keep
+using an empty private output directory with one writer. Concurrent
+replacement of a path by another application is outside this protocol.
+
+The three Classic fixture runs decoded 120 frames apiece. All nine
+fixed-grade comparisons had zero differences across 110,714,688 RGB
+samples. The last profile marker preceded process exit by 322–375 ms.
+The four previously failing native checks passed in a 374-test run.
+Both Python partitions accounted for 10,176 tests, with 210 focused
+tests executed locally.

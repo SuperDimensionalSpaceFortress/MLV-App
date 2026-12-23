@@ -53,10 +53,12 @@ class LookAssistParityTest(unittest.TestCase):
                             "<chromaSmooth>1</chromaSmooth><lookAssistDynamic>1</lookAssistDynamic>"
                             "<gradationCurve>" + controls["gradation"] + "</gradationCurve>"
                             "<lookAssistKeyframes>" + controls["curve"] + "</lookAssistKeyframes></receipt>"))
+        start = "[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=C:/out/sample.mp4"
+        verified = "[BATCH] RENDER_VERIFIED sample decoded_frames=120 decoded_duration=5.0"
         self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"], run_id="a"*32))
-                    + "\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 run_id="+"a"*32+" out=C:/out/sample.mp4"
-                    + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=120 run_id="+"a"*32
+                    + "\n" + start + "\n" + verified
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
+                        start_record=start, verified_record=verified,
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
                         source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw_frames=["raw"]*120,
                         sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
@@ -159,7 +161,7 @@ class LookAssistParityTest(unittest.TestCase):
         for log in (self.log.replace("cutIn=1 cutOut=120", "cutIn=121 cutOut=240"),
                     self.log.replace("frames=120 cutIn", "frames=100 cutIn"),
                     self.log.replace("RENDER_START", "MISSING_START"),
-                    self.log + "\\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=test"):
+                    self.log + "\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=test"):
             with self.subTest(log=log), self.assertRaises(ValueError):
                 self.check_export(self.gui, log, [self.report])
 
@@ -200,7 +202,7 @@ class LookAssistParityTest(unittest.TestCase):
                 self.check_export(self.gui, self.log, [report])
         for change in ("cutOut=120", "decoded_frames=120"):
             with self.assertRaises(ValueError):
-                self.check_export(self.gui, self.log.replace(change+" run_id=a", change+" run_id=b"), [self.report])
+                self.check_export(self.gui, self.log.replace(change, change+" run_id=b", 1), [self.report])
         with self.assertRaises(ValueError):
             self.check_export(self.gui, self.log.replace('"decoded_frames": 120', '"decoded_frames":119,"decoded_frames":120'), [self.report])
 
@@ -235,6 +237,34 @@ class LookAssistParityTest(unittest.TestCase):
                           [self.report, dict(frame, guiRaw="changed", headlessRaw="changed")])
         with self.assertRaises(ValueError):
             self.check_export(self.gui, self.log, [dict(self.report, guiRawBefore="manual")])
+
+    def test_receipt_and_batch_must_have_native_keyframes(self):
+        old = self.gui["look_assist_curve"]
+        for curve in ("bad;bad", old+";", "0:401:6000:0;1:0:6000:0",
+                      "0:-401:6000:0", "0:0:10001:0", "0:0:1999:0", "0:0:6000:-101",
+                      "2147483648:0:6000:0", "1:0:6000:0;0:0:6000:0", "0:0:6000:0;0:0:6000:0",
+                      "0:0.1:6000:0", "01:0:6000:0", "0:+1:6000:0",
+                      ";".join(f"{i}:0:6000:0" for i in range(257))):
+            xml = self.gui["look_assist_receipt_xml"].replace(old, curve)
+            gui = dict(self.gui, look_assist_receipt_xml=xml, look_assist_curve=curve)
+            report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+            log = self.log.replace(old, curve)
+            if ";" not in curve:
+                log = log.replace('"dynamic_active": true', '"dynamic_active": false')
+            with self.subTest(curve=curve[:40]), self.assertRaises(ValueError):
+                self.check_export(gui, log, [report])
+
+    def test_source_must_be_absolute_even_when_all_records_agree(self):
+        for root in ("relative/", "C:relative/", "../"):
+            name = self.gui["input_clip"].replace("C:/Day/", root)
+            with self.subTest(root=root), self.assertRaises(ValueError):
+                self.check_export(dict(self.gui, input_clip=name), self.log.replace("C:/Day/", root),
+                                  [dict(self.report, clip=name)])
+
+    def test_render_rows_must_be_bound_to_the_export(self):
+        for original in ("codec=h264", "decoded_frames=120"):
+            with self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(original, original+" unexpected=true", 1), [self.report])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(self.check_export(self.gui, self.log, [self.report])["samples"], 12)
