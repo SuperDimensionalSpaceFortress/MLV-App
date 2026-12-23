@@ -506,10 +506,17 @@ the selector and is corrected on the receipt).
 ## Dynamic white balance
 
 For each sampled frame, the sampler compares the same pixel positions in the graded anchor
-and sample. Only low-chroma midtones (luma 40–215) in both thumbnails contribute. At least
-128 shared pixels covering a quarter of the image and a mild cast in both frames are required
-to bypass the isolated RAW solve. A rejected solve with too little common evidence preserves
-the anchor white balance. Exposure continues to use the whole image.
+and sample. Bypassing the isolated RAW solve requires at least 128 shared low-chroma
+midtones (luma 40–215) covering a quarter of the image and a mild cast in both frames.
+When the patch is missing or rejected, the paired fallback can use dimmer neutral pixels.
+With too little common evidence, the anchor white balance remains in effect.
+Exposure continues to use the whole image.
+
+Private sampling checks the live RAW linearisation table against every private
+decoder and keeps the selected Dual ISO mode, including Off. A decoder that
+could not apply all four grade curves cannot contribute samples. An internal dark
+frame must actually be subtracted on each metered decode and successful RAW patch
+solve. A failed subtraction invalidates the curve, even when RGB decoding succeeds.
 
 Strict dynamic replay requires a measured anchor, every scheduled sample, and at least one
 measured non-anchor frame. A stable curve may have one key. An interrupted or partial pass

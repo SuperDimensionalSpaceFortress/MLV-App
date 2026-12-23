@@ -105,6 +105,11 @@ def make_full_set(root, trace=None, sha=SHA, applied=(132, 132, 134), master=(14
 
 
 class DecisionGate(unittest.TestCase):
+    def test_duplicate_temperature_cannot_hide_after_a_non_lf_separator(self):
+        for sep in ("\v", "\f", "\x85", "\u2028", "\u2029", "\r"):
+            trace = sync_trace().rstrip() + sep + "final_temp=4700\n"
+            self.assertTrue(chk.parse_log_text(trace).get("arm_defect"))
+
     def test_the_refined_daylight_decision_passes_in_both_modes(self):
         with tempfile.TemporaryDirectory() as root:
             make_full_set(root)

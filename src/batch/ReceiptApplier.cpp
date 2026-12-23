@@ -432,7 +432,8 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
 void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
                                  processingObject_t *processingObject,
-                                 const rawlevels::Policy *rawLevels)
+                                 const rawlevels::Policy *rawLevels,
+                                 DualIsoSelection selection)
 {
     /* sol r3 A7: values outside a GUI slider's range grade as the slider's end, as in the GUI. */
     clampToGuiRanges( receipt );
@@ -494,6 +495,9 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
 
     /* ==== Dual ISO — complex logic faithfully extracted from setSliders() ==== */
 
+    // Import can discover Dual ISO on a new clip. A live sampler has an
+    // explicit mode on this very clip. Still sanitize clip-local calibration.
+    const int liveDualIsoMode = receipt->dualIso();
     receiptSanitizeClipLocalDualIsoState( receipt, mlvObject );
 
     /* RAW-LEVELS-AUTO-DETECT-1: validate-and-fix the RAW levels into the receipt (the same resolver setSliders calls,
@@ -618,6 +622,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     }
 
     /* Step 5: Set dual ISO mode and reset levels */
+    if( selection == DualIsoSelection::LiveControls && liveDualIsoMode >= 0 && liveDualIsoMode <= 2 )
+        receipt->setDualIso( liveDualIsoMode );
     llrpSetDualIsoMode( mlvObject, receipt->dualIso() );
     processingSetBlackAndWhiteLevel( mlvObject->processing,
                                      getMlvBlackLevel( mlvObject ),
@@ -2061,6 +2067,17 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     const bool rotated180 = ( baseProcessing->transformation == TR_ROT180 );
     const int prevReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
 
+    // RGB output can succeed even when reading an internal DARK block failed.
+    // Verify each actual decode on its own thread, before another can replace
+    // its status. Never combine corrected frames with uncorrected ones.
+    const bool needInternalDark = llrpGetFixRawMode( mlvObject ) && llrpGetDarkFrameMode( mlvObject ) == 2;
+    std::atomic<bool> missingDark{ false };
+    const auto checkDark = [&]( mlvObject_t *clip ) {
+        if( !needInternalDark || llrpDarkFrameAppliedForCurrentThread( clip ) ) return true;
+        missingDark.store( true, std::memory_order_relaxed );
+        return false;
+    };
+
     // Render anchor frame once to establish the target midtone luminance.
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
@@ -2068,6 +2085,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     if( get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
+        checkDark( mlvObject );
         anchorStats = analyzeDynamicLookAssistThumbnail( thumb.data(), width, height );
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
@@ -2104,6 +2122,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
+        if( !checkDark( workerMlv ) ) return sample;
         const LookAssistStats sStats = analyzeDynamicLookAssistThumbnail( workerThumb.data(), width, height );
         if( sStats.median <= 0.0 )
         {
@@ -2157,6 +2176,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                            &solvedTint,
                                                            0 ) != 0 );
         }
+        if( hasPatchSolve && !checkDark( workerMlv ) ) return sample;
         lookAssistResolveDynamicSampleWhiteBalance(
             pair.sample,
             patch,
@@ -2275,7 +2295,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( prevReadOnly );
     processingFreeClone( clone );
 
-    if( cancelled.load( std::memory_order_acquire ) ) return false;
+    if( cancelled.load( std::memory_order_acquire ) || missingDark.load( std::memory_order_relaxed ) ) return false;
 
     std::vector<LookAssistDynamicSample> samples;
     samples.reserve( orderedSamples.size() );

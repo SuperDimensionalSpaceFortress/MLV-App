@@ -20,6 +20,7 @@
 #include <cstring>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 using namespace lookassist;
@@ -35,6 +36,135 @@ TEST(LookAssistDynamicPipeline, DynamicMeterPreservesColorForNeutralPatchSelecti
     ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE);
     // Zero in processing space destroys the chroma needed to reject colored patches.
     ASSERT_EQ(1.0, meter.vibrance);
+}
+
+TEST(LookAssistDynamicPipeline, PrivateDecoderRejectsDifferentLinearisation)
+{
+    auto mock = std::make_unique<mlvObject_t>();
+    const auto absent = DynamicLookAssistSampler::linearisationId(mock.get());
+    ASSERT_FALSE(absent.isEmpty());
+    std::vector<uint16_t> table(MLV_LINEARISE_LUT_ENTRIES, 0);
+    mock->linearise_lut = table.data();
+    const auto zero = DynamicLookAssistSampler::linearisationId(mock.get());
+    ASSERT_TRUE(absent != zero);
+    table.back() = 123;
+    const auto changed = DynamicLookAssistSampler::linearisationId(mock.get());
+    ASSERT_TRUE(zero != changed);
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_TRUE(QFile::exists(job.clipPath));
+    job.liveLinearisation = changed;
+    job.cutOut0 = 1;
+    job.receiptIdentity = &job.receipt;
+    DynamicLookAssistSampler sampler;
+    QObject receiver;
+    int replies = 0;
+    DynamicLookAssistSampler::Result result;
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { result = r; ++replies; });
+    ASSERT_TRUE(sampler.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(1, replies);
+    ASSERT_FALSE(result.success);
+    ASSERT_EQ(0, result.workersStarted);
+    ASSERT_FALSE(result.allSamplesMeasured);
+
+    // With matching decoder state, a malformed fourth channel must still
+    // stop the job before any frame is metered.
+    job.liveLinearisation = absent;
+    job.receipt.setGradationCurve(QStringLiteral("1e-5;1e-5;0.5;0.62;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?0.5;"));
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { result = r; ++replies; });
+    ASSERT_TRUE(sampler.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(2, replies);
+    ASSERT_FALSE(result.success);
+    ASSERT_EQ(0, result.workersStarted);
+    ASSERT_FALSE(result.allSamplesMeasured);
+}
+
+TEST(LookAssistDynamicPipeline, LiveDualIsoOffSurvivesPrivateSetupAndMissingInternalDarkFails)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    setMlvCpuCores(clip, 2);
+    clip->llrawproc->diso_validity = DISO_VALID;
+    clip->llrawproc->diso1 = 100;
+    clip->llrawproc->diso2 = 800;
+    ReceiptSettings live;
+    live.setRawFixesEnabled(true);
+    live.setDualIso(0);
+    live.setDarkFrameEnabled(0);
+    ReceiptSettings imported = live;
+    ReceiptApplier::applyToMlv(&imported, clip, proc);
+    ASSERT_EQ(1, llrpGetDualIsoMode(clip));
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    ASSERT_EQ(0, llrpGetDualIsoMode(clip));
+    ASSERT_EQ(0, int(live.dualIso()));
+
+    // A neutral internal calibration first succeeds. Then point its read
+    // past EOF while keeping the video frames intact. No fixture is edited.
+    llrpSetDarkFrameMode(clip, 2);
+    auto *raw = clip->llrawproc;
+    raw->dark_frame_size = uint32_t(clip->RAWI.xRes) * clip->RAWI.yRes * sizeof(uint16_t);
+    raw->dark_frame_data = static_cast<uint16_t *>(calloc(raw->dark_frame_size + 4, 1));
+    ASSERT_TRUE(raw->dark_frame_data != nullptr);
+    raw->dark_frame_loaded_mode = 2;
+    raw->dark_frame_hdr.black_level = 0;
+    LookAssistDynamicConfig config;
+    config.maxKeyframes = 5;
+    config.sampleIntervalSeconds = 0.06;
+    const int last = int(getMlvFrames(clip)) - 1;
+    ASSERT_TRUE(lookAssistDynamicSampleFrames(0, last, getMlvFramerate(clip), config).size() >= 4);
+    LookAssistKeyframeCurve curve;
+    bool measured = false;
+    auto sample = [&]() {
+        return ReceiptApplier::sampleDynamicLookAssistCurve(
+            clip, proc, 0, last, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+            8, 2, config, &curve, nullptr, nullptr, {}, nullptr, nullptr, &measured);
+    };
+    ASSERT_TRUE(sample());
+    ASSERT_TRUE(llrpDarkFrameAppliedForCurrentThread(clip));
+
+    // One bad private worker must invalidate the whole pass, even when
+    // the anchor and the first worker both decoded correctly.
+    auto *extra = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(extra != nullptr);
+    auto *extraProc = initProcessingObject();
+    ASSERT_TRUE(extraProc != nullptr);
+    setMlvProcessing(extra, extraProc);
+    ReceiptApplier::applyToMlv(&live, extra, extraProc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    memcpy(extra->DARK.blockType, "DARK", 4);
+    extra->DARK.blockSize = sizeof(extra->DARK) + 16;
+    extra->dark_frame_offset = uint64_t(1) << 34;
+    llrpSetDarkFrameMode(extra, 2);
+    int started = 0;
+    measured = true;
+    const bool mixed = ReceiptApplier::sampleDynamicLookAssistCurve(
+        clip, proc, 0, last, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+        8, 2, config, &curve, nullptr, nullptr, {extra}, &started, nullptr, &measured);
+    freeMlvObject(extra);
+    processingFreeClone(extraProc);
+    ASSERT_EQ(2, started);
+    ASSERT_FALSE(mixed);
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+
+    llrpSetDarkFrameMode(clip, 0);
+    llrpSetDarkFrameMode(clip, 2);
+    memcpy(clip->DARK.blockType, "DARK", 4);
+    clip->DARK.blockSize = sizeof(clip->DARK) + 16;
+    clip->dark_frame_offset = uint64_t(1) << 34;
+    measured = true;
+    ASSERT_FALSE(sample());
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+    ASSERT_FALSE(llrpDarkFrameAppliedForCurrentThread(clip));
+    freeMlvObject(clip);
+    processingFreeClone(proc);
 }
 
 TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandle)

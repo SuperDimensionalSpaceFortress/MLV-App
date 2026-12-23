@@ -17,6 +17,7 @@
 #include "../../src/mlv_include.h"
 #include "ReceiptSettings.h"
 
+#include <QCryptographicHash>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QObject>
@@ -37,10 +38,22 @@
 class DynamicLookAssistSampler
 {
 public:
+    // A cached index can omit the CURV block even when the file header
+    // matches. Bind the table actually used to decode the live clip.
+    static QByteArray linearisationId( const mlvObject_t *clip )
+    {
+        if( !clip ) return {};
+        if( !clip->linearise_lut ) return QByteArrayLiteral( "none" );
+        const auto bytes = QByteArray::fromRawData( reinterpret_cast<const char *>( clip->linearise_lut ),
+            int( MLV_LINEARISE_LUT_ENTRIES * sizeof( *clip->linearise_lut ) ) );
+        return QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 ).toHex();
+    }
+
     struct Job
     {
         uint64_t generation = 0;
         QString clipPath;
+        QByteArray liveLinearisation;
         ReceiptSettings receipt;
         const void *receiptIdentity = nullptr;
         int cutIn0 = 0;
@@ -263,6 +276,11 @@ private:
     {
         mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
         if( !clip ) return nullptr;
+        if( !job.liveLinearisation.isEmpty() && linearisationId( clip ) != job.liveLinearisation )
+        {
+            freeMlvObject( clip );
+            return nullptr;
+        }
         processingObject_t *proc = initProcessingObject();
         if( !proc )
         {
@@ -272,8 +290,22 @@ private:
         setMlvProcessing( clip, proc );
         setMlvCpuCores( clip, cores );
         ReceiptSettings receipt = job.receipt;
-        ReceiptApplier::applyToMlv( &receipt, clip, proc );
-        ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, proc );
+        const int requestedDualIso = receipt.dualIso();
+        const int requestedDark = receipt.darkFrameEnabled();
+        ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls );
+        if( receipt.rawFixesEnabled() && ( ( requestedDualIso >= 0 && llrpGetDualIsoMode( clip ) != requestedDualIso )
+                                       || ( requestedDark == 2 && llrpGetDarkFrameMode( clip ) != 2 ) ) )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
+        // The grade can set the sliders yet fail to install its four curve
+        // tables. Never meter that partial grade on any worker.
+        if( !ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, proc ) )
+        {
+            closeConfiguredClip( clip );
+            return nullptr;
+        }
         processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
         processingSetWhiteBalance( proc, job.anchorKeyframe.temperature,
                                    receipt_grade::tint( job.anchorKeyframe.tint ) );

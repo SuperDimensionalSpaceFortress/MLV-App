@@ -75,7 +75,7 @@ _INPUT_CHOICES = {
 _PLAY_RUNTIME = ("play_raw", "play_iso", "play_interp", "play_alias",
                  "play_fullres", "play_force_mean", "play_disable_alias")
 _PLAY_EVENTS = ("play.toggled.begin", "play.toggled.end", "play.triggered.begin", "play.triggered.end")
-_DYNAMIC_EVENTS = ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
+_DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
                    "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
                    "frame_refresh.request") + _PLAY_EVENTS
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
@@ -84,7 +84,7 @@ _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)
 def parse_log(text, *, strict_inputs=False):
     """Keep trace fields and clock-only rows from the same timestamped log."""
     rows = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(text.split("\n"), 1):
         match = _LINE_RX.match(line)
         if not match:
             stamp = _STAMP_RX.match(line)
@@ -247,6 +247,7 @@ def dynamic_replay(rows, arm):
     refresh_position = play_position = None
     binding = generation = None
     cut_in = cut_out = None
+    launch_raw = None
     launch = {}
     state = "idle"
     for number, _stamp, event, fields in rows:
@@ -282,7 +283,14 @@ def dynamic_replay(rows, arm):
             for key, choices in _INPUT_CHOICES.items():
                 if _int_or_none(fields.get(key)) not in choices:
                     return events, f"{arm}: invalid {event}.{key} at line {number}"
+            # Black is recorded in tenths of a RAW unit. White uses whole units.
+            if int(fields["raw_black"]) >= 10 * int(fields["raw_white"]):
+                return events, f"{arm}: invalid RAW level order at line {number}"
+        elif event == "look_assist.dynamic.sample_rejected":
+            state = "idle"
+            continue
         elif event == "look_assist.dynamic.sample_start":
+            launch_raw = fields.get("raw_fixes_enabled")
             keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
             if fields.get("raw_fixes_enabled") not in ("0", "1"):
                 return events, f"{arm}: missing or invalid RAW correction status at line {number}"
@@ -349,7 +357,7 @@ def dynamic_replay(rows, arm):
                 valid = ("0", "1", "2") if key == "play_iso" else ("0", "1")
                 if fields.get(key) not in valid:
                     return events, f"{arm}: invalid runtime {key} at line {number}"
-            if (state != "triggering"
+            if (state != "triggering" or fields.get("play_raw") != launch_raw
                     or fields.get("binding_sha256") != binding or fields.get("open_generation") != generation
                     or _int_or_none(fields.get("position")) != play_position):
                 return events, f"{arm}: missing or changed Play start at line {number}"
@@ -392,8 +400,12 @@ def measures(rows):
                 dynamic_clock_ok = False
         previous = stamp
         if event == "look_assist.dynamic.sample_start":
+            out.pop("dynamic_ms", None)
             dynamic_stamp = stamp
             dynamic_clock_ok = True
+        elif event == "look_assist.dynamic.sample_rejected":
+            dynamic_stamp = None
+            out.pop("dynamic_ms", None)
         elif event == "look_assist.dynamic.sample_complete" and dynamic_stamp is not None:
             out["dynamic_ms"] = _gap_ms(dynamic_stamp, stamp) if dynamic_clock_ok else None
             dynamic_stamp = None
@@ -446,9 +458,9 @@ def main(argv=None):
     parser.add_argument("--json", action="store_true", help="print the whole report as JSON")
     args = parser.parse_args(argv)
     try:
-        with open(args.control, encoding="utf-8", errors="replace") as handle:
+        with open(args.control, encoding="utf-8", errors="replace", newline="") as handle:
             control_text = handle.read()
-        with open(args.treatment, encoding="utf-8", errors="replace") as handle:
+        with open(args.treatment, encoding="utf-8", errors="replace", newline="") as handle:
             treatment_text = handle.read()
     except OSError as error:
         print("UNREADABLE %s" % error, file=sys.stderr)

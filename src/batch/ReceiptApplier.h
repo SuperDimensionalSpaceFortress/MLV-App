@@ -29,10 +29,12 @@ public:
     /* rawLevels (RAW-LEVELS-AUTO-DETECT-1): when given, the RAW levels are validated and fixed into the receipt by
      * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
      * "[BATCH] RAW_LEVELS ..."; nullptr = no validation. */
+    enum class DualIsoSelection { ImportedReceipt, LiveControls };
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
                             processingObject_t *processingObject,
-                            const rawlevels::Policy *rawLevels = nullptr);
+                            const rawlevels::Policy *rawLevels = nullptr,
+                            DualIsoSelection selection = DualIsoSelection::ImportedReceipt);
 
     /* Canonical raw black/white level application from receipt to mlvObject + llrawproc + processingObject
      * (native-range clamp, black/white pair clamp, 16-bit processing bit-depth scaling, DNG level reset).

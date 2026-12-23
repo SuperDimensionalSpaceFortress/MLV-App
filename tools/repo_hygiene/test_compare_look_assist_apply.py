@@ -293,6 +293,28 @@ class DynamicCompletionTests(unittest.TestCase):
                      + " binding_sha256=" + "c" * 64 + " open_generation=3")
     play = "\n".join((toggle, toggled, trigger, triggered))
 
+    def test_rejected_pass_cannot_supply_a_completion_or_duration(self):
+        rejection = line("10.949", "0x1", "look_assist.dynamic.sample_rejected", "reason=grade_changed")
+        trace = self.trace(self.start, rejection, self.done, self.refresh, self.play)
+        report = compare.run(trace, trace, require_dynamic=True)
+        self.assertTrue(report["failures"])
+        self.assertIsNone(report["control"].get("dynamic_ms"))
+
+    def test_identical_arms_cannot_excuse_contradictory_raw_settings(self):
+        trace = self.trace(self.start, self.done, self.refresh, self.play)
+        for before, after in (("play_raw=1", "play_raw=0"), ("raw_white=16200", "raw_white=2047"),
+                              ("raw_black=20470", "raw_black=162000")):
+            broken = trace.replace(before, after)
+            self.assertNotEqual(trace, broken)
+            self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
+
+    def test_refresh_fields_use_physical_log_records(self):
+        for sep in ("\v", "\f", "\x85", "\u2028", "\u2029", "\r"):
+            broken = self.trace(self.start, self.done, self.refresh + sep + "reason=look-assist-dynamic-off", self.play)
+            self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
+        good = self.trace(self.start, self.done, self.refresh, self.play).replace("\n", "\r\n")
+        self.assertFalse(compare.run(good, good, require_dynamic=True)["failures"])
+
     def test_playback_changes_require_a_fresh_sample(self):
         for reason in ("playback-scale-factor-change", "playback-quality-mode-change"):
             change = self.refresh.replace("look-assist-dynamic-ready", reason)

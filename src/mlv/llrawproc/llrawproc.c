@@ -65,6 +65,7 @@ static MLV_THREAD_LOCAL double g_llrawproc_last_dualiso_refine_lock_ms = 0.0;
 static MLV_THREAD_LOCAL double g_llrawproc_last_publish_lock_ms = 0.0;
 static MLV_THREAD_LOCAL double g_llrawproc_last_total_ms = 0.0;
 static MLV_THREAD_LOCAL double g_llrawproc_last_dark_frame_ms = 0.0;
+static MLV_THREAD_LOCAL const mlvObject_t * g_llrawproc_subtracted_video = NULL;
 static MLV_THREAD_LOCAL double g_llrawproc_last_vertical_stripes_ms = 0.0;
 static MLV_THREAD_LOCAL double g_llrawproc_last_focus_pixels_ms = 0.0;
 static MLV_THREAD_LOCAL double g_llrawproc_last_bad_pixels_ms = 0.0;
@@ -6255,8 +6256,14 @@ static void llrawproc_note_output_levels(const mlvObject_t * video, const llrawp
     g_llrawproc_last_output_white_level = state->dng_white_level;
 }
 
+int llrpDarkFrameAppliedForCurrentThread(const mlvObject_t * video)
+{
+    return video && g_llrawproc_subtracted_video == video;
+}
+
 void llrpResetLastOutputLevelsForCurrentThread(void)
 {
+    g_llrawproc_subtracted_video = NULL;
     g_llrawproc_last_output_levels_video = NULL;
 }
 
@@ -6874,6 +6881,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     g_llrawproc_last_publish_lock_ms = 0.0;
     g_llrawproc_last_total_ms = 0.0;
     g_llrawproc_last_dark_frame_ms = 0.0;
+    g_llrawproc_subtracted_video = NULL;
     g_llrawproc_last_vertical_stripes_ms = 0.0;
     g_llrawproc_last_focus_pixels_ms = 0.0;
     g_llrawproc_last_bad_pixels_ms = 0.0;
@@ -7027,6 +7035,8 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
             printf("Subtracting Dark Frame... ");
 #endif
             df_subtract(video, raw_image_buff, raw_image_size);
+            if (shared->dark_frame_data && shared->dark_frame_size == raw_image_size)
+                g_llrawproc_subtracted_video = video;
 #ifndef STDOUT_SILENT
             printf("Done\n\n");
 #endif
@@ -7235,6 +7245,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                              raw_info.bits_per_pixel,
                              raw_image_buff,
                              raw_image_size);
+        g_llrawproc_subtracted_video = video;
         dark_frame_ms += (mlv_stage_timing_now() - dark_frame_start) * 1000.0;
     }
 
@@ -8580,6 +8591,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     g_llrawproc_last_publish_lock_ms = 0.0;
     g_llrawproc_last_total_ms = 0.0;
     g_llrawproc_last_dark_frame_ms = 0.0;
+    g_llrawproc_subtracted_video = NULL;
     g_llrawproc_last_vertical_stripes_ms = 0.0;
     g_llrawproc_last_focus_pixels_ms = 0.0;
     g_llrawproc_last_bad_pixels_ms = 0.0;
@@ -8794,6 +8806,7 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
                              raw_info.bits_per_pixel,
                              raw_image_buff,
                              raw_image_size);
+        g_llrawproc_subtracted_video = video;
         g_llrawproc_last_dark_frame_ms = (mlv_stage_timing_now() - dark_frame_start) * 1000.0;
     }
 
@@ -9129,6 +9142,7 @@ void llrpResetLastRunTimingForCurrentThread(void)
     g_llrawproc_last_publish_lock_ms = 0.0;
     g_llrawproc_last_total_ms = 0.0;
     g_llrawproc_last_dark_frame_ms = 0.0;
+    g_llrawproc_subtracted_video = NULL;
     g_llrawproc_last_vertical_stripes_ms = 0.0;
     g_llrawproc_last_focus_pixels_ms = 0.0;
     g_llrawproc_last_bad_pixels_ms = 0.0;

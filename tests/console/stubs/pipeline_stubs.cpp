@@ -98,6 +98,7 @@ void llrpFreeDarkFrameExtFileName(mlvObject_t * video)
     }
 }
 int llrpGetDarkFrameMode(mlvObject_t * video) { return video->llrawproc->dark_frame; }
+int llrpDarkFrameAppliedForCurrentThread(const mlvObject_t *) { return 0; }
 void llrpSetDarkFrameMode(mlvObject_t * video, int value) { video->llrawproc->dark_frame = value; }
 int llrpGetDarkFrameExtStatus(mlvObject_t * video) { return video->llrawproc->dark_frame_filename ? 1 : 0; }
 int llrpGetDarkFrameIntStatus(mlvObject_t *) { return 0; }

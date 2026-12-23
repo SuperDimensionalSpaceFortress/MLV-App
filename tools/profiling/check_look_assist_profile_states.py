@@ -224,7 +224,7 @@ def parse_log_text(text):
     newest_dump = None       # the newest picture_dump line anywhere in the log
     dump_lines = 0
     arm_defect = None        # the first line of any table event (or picture_dump) that is ambiguous or ill-typed, anywhere in the log
-    for line in text.splitlines():
+    for line in text.split("\n"):
         event, start = line_event(line)
         marked = event is not None          # False: no interaction_trace tag (back-compat reading, never owns a dump)
         pairs = FIELD.findall(line[start:])
@@ -349,7 +349,7 @@ def parse_log_text(text):
 def read_log_text(directory):
     text = ""
     for path in sorted(glob.glob(os.path.join(directory, "logs", "*.log"))):
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as handle:
             text += handle.read() + "\n"
     return text
 

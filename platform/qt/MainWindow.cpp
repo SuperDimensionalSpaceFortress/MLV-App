@@ -26781,6 +26781,8 @@ QByteArray MainWindow::dynamicSamplingGrade()
     QByteArray bytes;
     QXmlStreamWriter writer( &bytes );
     writer.writeStartElement( QStringLiteral("controls") );
+    writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1(
+        DynamicLookAssistSampler::linearisationId( m_pMlvObject ) ) );
     writer.writeAttribute( QStringLiteral("generation"), QString::number( m_clipOpenGeneration ) );
     writer.writeAttribute( QStringLiteral("scale"), QString::number( effectivePlaybackScaleFactorForRequest() ) );
     writer.writeAttribute( QStringLiteral("quality"), QString::number( m_playbackQualityMode ) );
@@ -26803,6 +26805,8 @@ QString MainWindow::dynamicReplayBinding()
     QByteArray bytes;
     QXmlStreamWriter writer( &bytes );
     writer.writeStartElement( QStringLiteral("play") );
+    writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1(
+        DynamicLookAssistSampler::linearisationId( m_pMlvObject ) ) );
     writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
     writer.writeAttribute( QStringLiteral("row"), QString::number( SESSION_ACTIVE_CLIP_ROW ) );
     writer.writeAttribute( QStringLiteral("scale"), QString::number( effectivePlaybackScaleFactorForRequest() ) );
@@ -26863,6 +26867,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     DynamicLookAssistSampler::Job job;
     job.clipPath = ACTIVE_CLIP->getPath();
     job.receipt = *receipt;
+    job.liveLinearisation = DynamicLookAssistSampler::linearisationId( m_pMlvObject );
+    if( job.liveLinearisation.isEmpty() ) return;
     // Unsaved RAW edits must reach every private decoder, including parallel workers.
     captureReceiptControls( &job.receipt );
     job.receiptIdentity = receipt;
@@ -26890,6 +26896,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     QByteArray samplingInputs;
     QXmlStreamWriter writer( &samplingInputs );
     writer.writeStartElement( QStringLiteral("sampling") );
+    writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1( job.liveLinearisation ) );
     writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
     writer.writeAttribute( QStringLiteral("frames"), QString::number( totalFrames ) );
     writer.writeAttribute( QStringLiteral("downscale"), QString::number( job.downscaleFactor ) );
