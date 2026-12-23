@@ -543,16 +543,21 @@ function Read-DvCollectedJson([string]$Path, [byte[]]$Bytes) {
 function Get-SmokeFailureNote([string]$ResultToken, $Summary, $Evidence, [string]$Stdout) {
     # DVE-LEG-TERMINALS-1 item 3: why a smoke run failed, and which of its records are kept (never a path: tokens and counts only). '' for any other result.
     if ($ResultToken -cne 'SMOKE_RUN_FAILED') { return '' }
-    $smokeExit = $(if ($null -ne $Summary -and $Summary.PSObject.Properties['smokeExitCode']) { [string]$Summary.smokeExitCode } else { '' })
+    # r3 (adversary A2 on 16d3d113): the summary's exit code is printed only when it is an integer; any other value (a text could hold a path) is not repeated, and the
+    # exit code comes from the job's RESULT line, which carries the same number. (Assigned, never piped: a pipeline would unroll a one-element array into its element.)
+    $smokeExit = ''; $code = $null
+    if ($null -ne $Summary -and $Summary.PSObject.Properties['smokeExitCode']) { $code = $Summary.smokeExitCode }
+    if ($code -is [long] -or $code -is [int]) { $smokeExit = [string]$code }
+    elseif ($Stdout -cmatch '(?m)^RESULT=SMOKE_RUN_FAILED EXIT=(?<x>-?[0-9]+)(?=\s|$)') { $smokeExit = "$($Matches['x']) (from the RESULT line)" }
     $kept = @()
     if ($Evidence['smokeStderrSha256']) { $kept += 'stderr' }
     if ($Evidence['smokeStdoutSha256']) { $kept += 'stdout' }
     if ($Evidence['logSha256']) { $kept += 'run log' }
     if ($null -eq $Summary) {
-        # a collection failure with no readable summary (adversary A2 on 5a30d66c): the job prints the same exit code on its RESULT line. What is not kept is not
-        # said to be unpublished, because the step that failed may have come before it was copied.
+        # a collection failure with no readable summary (adversary A2 on 5a30d66c). What is not kept is not said to be unpublished, because the step that failed may
+        # have come before it was copied.
         $said = @()
-        if ($Stdout -cmatch '(?m)^RESULT=SMOKE_RUN_FAILED EXIT=(?<x>-?[0-9]+)(?=\s|$)') { $said += "smoke exit $($Matches['x']) (from the RESULT line)" }
+        if ($smokeExit) { $said += "smoke exit $smokeExit" }
         if ($kept.Count -gt 0) { $said += 'kept as hashed local evidence: ' + ($kept -join ', ') }
         return $(if ($said.Count -gt 0) { ': ' + ($said -join '; ') } else { '' })
     }
@@ -962,7 +967,7 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     $manifestLocal = Join-Path $evidenceDir 'evidence-manifest.json'
     $resultLocal = Join-Path $evidenceDir 'result.json'
     $logLocal = Join-Path $evidenceDir 'logs\smoke-run.log'
-    $summaryBytes = $null; $manifestBytes = $null; $resultBytes = $null   # each is read once: the sha256 and the parse below are over the same bytes
+    $summaryBytes = $null; $manifestBytes = $null; $resultBytes = $null; $resultSha = $null   # each is read once: the sha256 and the parse below are over the same bytes
     if (Test-Path -LiteralPath $summaryLocal) {
         $summaryBytes = [byte[]](Invoke-DvCollect 'hash' $summaryLocal { , [IO.File]::ReadAllBytes($summaryLocal) })
         $receipt.evidence.summaryJsonSha256 = Get-DvSha256OfBytes $summaryBytes
@@ -984,7 +989,7 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     # the proof is re-derived from).
     if (Test-Path -LiteralPath $resultLocal -PathType Leaf) {
         $resultBytes = [byte[]](Invoke-DvCollect 'hash' $resultLocal { , [IO.File]::ReadAllBytes($resultLocal) })
-        $receipt.evidence.resultJsonSha256 = Get-DvSha256OfBytes $resultBytes
+        $resultSha = Get-DvSha256OfBytes $resultBytes   # (not on the receipt yet: see the end of this block)
     }
     if (Test-Path -LiteralPath $logLocal -PathType Leaf) {
         # (the comma keeps the byte[] one object: a pipeline would unroll it byte by byte)
@@ -998,16 +1003,13 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     }
     # r2 (sol A2): parsed LAST, once every record is copied, hashed and named, so a file that did not arrive whole does not cost the receipt the evidence folder or
     # the run log's sha256. The summary comes first: it holds the smoke exit the failure detail reports.
-    try {
-        if ($null -ne $summaryBytes) { $summary = Read-DvCollectedJson $summaryLocal $summaryBytes }
-        if ($null -ne $manifestBytes) { $manifest = Read-DvCollectedJson $manifestLocal $manifestBytes }
-        if ($null -ne $resultBytes) { $resultJson = Read-DvCollectedJson $resultLocal $resultBytes }
-    } catch {
-        # The chain and the lease batch COUNT a quiet leg whose receipt binds a quiet result.json, even when its outcome is no verdict (Get-VenueLegHostLoad). A leg
-        # whose evidence did not arrive whole counts for nothing, so its receipt binds none (adversary A1 on 5a30d66c).
-        $receipt.evidence.resultJsonSha256 = $null
-        throw
-    }
+    if ($null -ne $summaryBytes) { $summary = Read-DvCollectedJson $summaryLocal $summaryBytes }
+    if ($null -ne $manifestBytes) { $manifest = Read-DvCollectedJson $manifestLocal $manifestBytes }
+    if ($null -ne $resultBytes) { $resultJson = Read-DvCollectedJson $resultLocal $resultBytes }
+    # The chain and the lease batch COUNT a quiet leg whose receipt binds a quiet result.json, even when its outcome is no verdict (Get-VenueLegHostLoad). A leg whose
+    # evidence did not arrive whole counts for nothing, so result.json is bound only HERE, once every record above was read and parsed: whatever step stops the
+    # collection before this line, the receipt binds none (r3, adversary A1 on 16d3d113 and on 5a30d66c).
+    $receipt.evidence.resultJsonSha256 = $resultSha
 }
 if ($null -ne $summary) { $receipt.metrics = Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest }
 # The receipt oracle's verdict, RE-DERIVED from the run log and the launcher's result (not from a summary the job wrote about
@@ -1036,7 +1038,7 @@ if ($exitCode -ne 0 -and $resolved.outcome -eq 'CAPTURED') {
 }
 
 # DVE-LEG-TERMINALS-1 item 3: the receipt says why a smoke run failed, and where the evidence that proves it is kept.
-if ($null -ne $summary) { $resolved.detail = "$($resolved.detail)$(Get-SmokeFailureNote $token $summary $receipt.evidence)" }
+if ($null -ne $summary) { $resolved.detail = "$($resolved.detail)$(Get-SmokeFailureNote $token $summary $receipt.evidence $stdout)" }
 
 # P6 again, from the job's own record: a summary that names a different venue than declared is a mismatch.
 if ($null -ne $summary -and $summary.PSObject.Properties['display'] -and $summary.display -and $summary.display.PSObject.Properties['venue']) {
