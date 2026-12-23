@@ -116,10 +116,12 @@ public:
         m_cancelled = true;
         if (proc && proc->state() != QProcess::NotRunning) {
             proc->terminate();
-            if (boundedMs > 0 && !proc->waitForFinished(halfWait)) {
-                if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
-                    proc->kill();
-                    proc->waitForFinished(halfWait);
+            if (boundedMs > 0) {
+                if (!proc->waitForFinished(halfWait)) {
+                    if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
+                        proc->kill();
+                        proc->waitForFinished(halfWait);
+                    }
                 }
             }
         }
