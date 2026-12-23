@@ -765,14 +765,13 @@ class PipelinePartBudgetTests(unittest.TestCase):
 
     def test_a_later_amaze_test_that_starts_with_a_solo_name_stays_shared(self) -> None:
         # r18 (sol r17 hardening, AMAZE-SOLO-ANCHOR-REGRESSION-1): GpuExportAmazeKillSwitchFallsBackToCpuLite is another test, so
-        # it stays in the shared group; the registry has no such name yet, so losing the end anchor passed every test above.
+        # it stays in the shared group, whether or not the registry has such a name yet (adversary r18 pass 1 A1).
         group = "^DualIsoGpuAmazeExport\\.(PlaybackWithExportEnvNeverRunsAmazeOnTheGpu|GpuExportAmazeKillSwitchFallsBackToCpu)"
         longer = {
             "DualIsoGpuAmazeExport.PlaybackWithExportEnvNeverRunsAmazeOnTheGpuLite",
             "DualIsoGpuAmazeExport.GpuExportAmazeKillSwitchFallsBackToCpuLite",
         }
-        self.assertTrue(longer.isdisjoint(self.test_names))
-        names = sorted(set(self.test_names) | longer)
+        names =sorted(set(self.test_names) | longer)
 
         def made_solo(solo_pattern: str) -> set[str]:
             shards = plan.build_shards(names, _tests_per_shard(self.part_job), solo_pattern)
