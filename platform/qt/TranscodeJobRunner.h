@@ -38,7 +38,16 @@ public:
 
     ~TranscodeJobRunner() override
     {
-        cancelAndWait();
+        m_killTimer.stop();
+        ++m_generation;
+        if (!m_cancelBudgetSpent) {
+            cancelAndWait();
+        }
+        if (m_process && m_process->state() != QProcess::NotRunning) {
+            releaseRunningProcessNonBlocking();
+            m_hasActiveProcess = false;
+            m_slotBusy = false;
+        }
     }
 
     bool isRunning() const { return m_slotBusy; }
@@ -62,6 +71,7 @@ public:
         ++m_batchGeneration;
         ++m_generation;
         m_cancelled = false;
+        m_cancelBudgetSpent = false;
         m_hasActiveProcess = false;
         // Detach any prior QProcess so synchronous FailedToStart/finished replacement
         // leaves Qt's unwinding callbacks isolated on the retired instance.
@@ -116,6 +126,8 @@ public:
         if (m_batchGeneration == batchGen && (!proc || proc->state() == QProcess::NotRunning)) {
             m_hasActiveProcess = false;
             m_slotBusy = false;
+        } else if (m_batchGeneration == batchGen) {
+            m_cancelBudgetSpent = true;
         }
     }
 
@@ -133,6 +145,34 @@ private:
         const QStringList errors = m_errors;
         const bool cancelled = m_cancelled;
         emit finished(succeeded, errors, cancelled);
+    }
+
+    void releaseRunningProcessNonBlocking()
+    {
+        if (!m_process) {
+            return;
+        }
+        QProcess *proc = m_process;
+        m_process = nullptr;
+        proc->disconnect(this);
+        if (proc->state() != QProcess::NotRunning) {
+            proc->setParent(nullptr);
+            QObject::connect(proc,
+                             QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+                             proc,
+                             &QObject::deleteLater);
+            QObject::connect(proc,
+                             &QProcess::errorOccurred,
+                             proc,
+                             [proc](QProcess::ProcessError) {
+                                 if (proc->state() == QProcess::NotRunning) {
+                                     proc->deleteLater();
+                                 }
+                             });
+            proc->kill();
+        } else {
+            proc->deleteLater();
+        }
     }
 
     void detachProcess()
@@ -301,6 +341,7 @@ private:
     bool m_slotBusy = false;
     bool m_hasActiveProcess = false;
     bool m_cancelled = false;
+    bool m_cancelBudgetSpent = false;
 };
 
 #endif // TRANSCODEJOBRUNNER_H

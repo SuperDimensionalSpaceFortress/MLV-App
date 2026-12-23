@@ -42,6 +42,7 @@ private:
     QStringList m_fileExt;
     QString m_filter;
     bool supportedFileType( QString fileName );
+    bool m_cancelAttempted = false;
 };
 
 #endif // TRANSCODEDIALOG_H

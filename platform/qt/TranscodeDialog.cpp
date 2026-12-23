@@ -61,7 +61,12 @@ TranscodeDialog::TranscodeDialog(QWidget *parent) :
 //Destructor
 TranscodeDialog::~TranscodeDialog()
 {
-    m_runner.cancelAndWait();
+    QObject::disconnect(&m_runner, nullptr, this, nullptr);
+    if( !m_cancelAttempted )
+    {
+        m_cancelAttempted = true;
+        m_runner.cancelAndWait();
+    }
     auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
     set.setValue( "lastTranscodeSourcePath", m_lastSourcePath );
     set.setValue( "lastTranscodeTargetPath", m_lastTargetPath );
@@ -70,6 +75,7 @@ TranscodeDialog::~TranscodeDialog()
 
 void TranscodeDialog::reject()
 {
+    m_cancelAttempted = true;
     m_runner.cancelAndWait();
     const QStringList completed = m_runner.succeededOutputs();
     if( !completed.isEmpty() )

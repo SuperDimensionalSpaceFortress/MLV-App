@@ -39,6 +39,27 @@ static QStringList sleepArgs()
 #endif
 }
 
+static QStringList termIgnoringArgs(int seconds, const QString &readyFile)
+{
+#ifdef Q_OS_WIN
+    Q_UNUSED(readyFile);
+    return {QStringLiteral("/c"), QStringLiteral("ping -n %1 127.0.0.1 >nul").arg(seconds)};
+#else
+    return {QStringLiteral("-c"),
+            QStringLiteral("trap '' TERM; printf ready > '%1'; sleep %2").arg(readyFile).arg(seconds)};
+#endif
+}
+
+static bool waitForChildReady(const QString &readyFile)
+{
+#ifdef Q_OS_WIN
+    Q_UNUSED(readyFile);
+    return true;
+#else
+    return pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); });
+#endif
+}
+
 static bool pumpUntilDone(int timeoutMs, const std::function<bool()> &pred)
 {
     if (pred()) {
@@ -334,12 +355,12 @@ TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadlin
         cancelledOut = c;
     });
 
-#ifdef Q_OS_WIN
-    const QStringList longArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 6 127.0.0.1 >nul")};
-#else
-    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("trap '' TERM; sleep 6")};
-#endif
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_sweep_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    const QStringList longArgs = termIgnoringArgs(6, readyFile);
     ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("long_cancel.mlv")}}));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
     QElapsedTimer timer;
     timer.start();
     runner.cancel();
@@ -631,12 +652,12 @@ TEST(TranscodeRunner, SecondTaskStartedListenerReceivesValidPathWhenFirstRestart
 TEST(TranscodeRunner, CancelAndWaitNegativeTimeoutStillKillsUnresponsiveChild)
 {
     TranscodeJobRunner runner;
-#ifdef Q_OS_WIN
-    const QStringList longArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 10 127.0.0.1 >nul")};
-#else
-    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("trap '' TERM; sleep 10")};
-#endif
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_neg_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    const QStringList longArgs = termIgnoringArgs(10, readyFile);
     ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("unresp.mlv")}}));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
     QElapsedTimer timer;
     timer.start();
     // With qMax(0, -3)==0, kill() fires immediately without hanging on -1; pump briefly for OS reaping.
@@ -654,11 +675,9 @@ TEST(TranscodeRunner, SynchronousFinishedRestartKeepsReplacementBatchRunning)
     QStringList errorsOut;
     bool cancelledOut = true;
 
-#ifdef Q_OS_WIN
-    const QStringList longArgs = {QStringLiteral("/c"), QStringLiteral("ping -n 10 127.0.0.1 >nul")};
-#else
-    const QStringList longArgs = {QStringLiteral("-c"), QStringLiteral("trap '' TERM; sleep 10")};
-#endif
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_sync_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    const QStringList longArgs = termIgnoringArgs(10, readyFile);
 
     QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &e, bool c) {
         if (!restarted) {
@@ -676,6 +695,8 @@ TEST(TranscodeRunner, SynchronousFinishedRestartKeepsReplacementBatchRunning)
     }, Qt::DirectConnection);
 
     ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("a_long.mlv")}}));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
     runner.cancelAndWait(2000);
     ASSERT_TRUE(restarted);
     ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedCount > 0; }));
@@ -684,4 +705,29 @@ TEST(TranscodeRunner, SynchronousFinishedRestartKeepsReplacementBatchRunning)
     ASSERT_EQ(succeededOut.size(), 1);
     ASSERT_TRUE(succeededOut[0] == QStringLiteral("b_ok.mlv"));
     ASSERT_EQ(errorsOut.size(), 1);
+}
+
+TEST(TranscodeRunner, DestructorDoesNotRewaitOrEmitAfterExhaustedCancelBudget)
+{
+    int finishedAfterDisconnect = 0;
+    QObject receiver;
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_dtor_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    {
+        TranscodeJobRunner runner;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &receiver, [&](const QStringList &, const QStringList &, bool) {
+            ++finishedAfterDisconnect;
+        });
+        ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("stuck.mlv")}}));
+        ASSERT_TRUE(waitForChildReady(readyFile));
+        QFile::remove(readyFile);
+        QElapsedTimer dtorTimer;
+        runner.cancelAndWait(0);
+        // Simulate TranscodeDialog::~TranscodeDialog disconnecting before deleting ui / destroying member runner.
+        QObject::disconnect(&runner, nullptr, &receiver, nullptr);
+        dtorTimer.start();
+        // ~TranscodeJobRunner must not re-run a blocking wait or emit back to receiver.
+    }
+    QCoreApplication::processEvents();
+    ASSERT_EQ(finishedAfterDisconnect, 0);
 }
