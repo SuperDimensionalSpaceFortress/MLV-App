@@ -791,8 +791,8 @@ try {
     # VENUE-LEG-PRINT-DVE-JOB-ID-1: the id this call submits under goes to stdout BEFORE the submit, so a chain that kills this client mid-wait still holds the remote job's identity
     # (Get-VenueRemoteJobIds in VenueChain.psm1 reads `DVE_JOB_ID=<id>` lines). um-run's own output stays suppressed (Submit-VenueJob collects its information stream, never shows it).
     $probeJobId = "$jobStem-health"
+    Write-LegStep 'health-submit'   # (a submit's stamp is the moment before its id is printed; the id line stays the statement right before the submit)
     Write-Output "DVE_JOB_ID=$probeJobId"
-    Write-LegStep 'health-submit'   # (a submit's stamp is the moment it is handed to um-run)
     $probeRun = Submit-VenueJob -ScriptPath $probeJob -JobId $probeJobId -TimeoutSec 120 -QueueSec 120 -ClaimedExtraSec 60
     Write-LegStep 'health-returned'
     Write-NotAfterVerdict $probeRun
@@ -882,8 +882,8 @@ try {
 
     # --- 6. submit (the venue's settings are isolated by the app; the receipt proves it from the run log) -----
     $timeoutSec = [int]$generated.recommendedJobTimeoutSec + 120
-    Write-Output "DVE_JOB_ID=$jobStem"   # VENUE-LEG-PRINT-DVE-JOB-ID-1: before the submit, same id (see the health probe above)
     Write-LegStep 'leg-submit'
+    Write-Output "DVE_JOB_ID=$jobStem"   # VENUE-LEG-PRINT-DVE-JOB-ID-1: before the submit, same id (see the health probe above)
     $run = Submit-VenueJob -ScriptPath $jobFile -JobId $jobStem -TimeoutSec $timeoutSec -QueueSec ([int]$spec.timeouts.queueWaitSec) -ClaimedExtraSec ([int]$spec.timeouts.extraClaimedWaitSec)
     Write-NotAfterVerdict $run
     $receipt.evidence.umRunOutcome = $run.umOutcome
