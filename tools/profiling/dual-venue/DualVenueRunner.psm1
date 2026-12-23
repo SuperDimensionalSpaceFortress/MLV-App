@@ -2822,8 +2822,10 @@ function Test-DvIsOne {
 }
 
 # ---- r4: the app's records a debayer verdict rests on, each as its writer prints it ----
-# One table, in the order the app writes them: the record's marker, where its format string is, and its WHOLE ordered field list as <key>:<shape>. `later` lists fields that only newer builds
-# append, one group per build, so a record of an older build is still whole. test_playback_debayer_leg.py reads the same lists out of the app source and fails when they differ.
+# One table, in the order the app writes them: the record's marker, where its format string is, and its WHOLE ordered field list as <key>:<shape>. `later` lists fields appended to the record by
+# later builds, one group per change; `app` says how many of those groups this tree's app writes, `builds` how many a build that writes another number does (every such build in the 237 real run
+# logs of 2026-12-23). The log's first line names its build, so a record is whole only in the one form its build writes, and a cut newer record is never taken for an older one.
+# test_playback_debayer_leg.py reads the same lists out of the app source and fails when they differ.
 $script:DvDebayerShapes = @{
     n = '0|[1-9][0-9]{0,8}'; f = '0|[1-9][0-9]{0,8}'   # a count; f: a count of presented frames, so never above presented_frames
     u = '0|[1-9][0-9]{0,19}'; i = '0|-?[1-9][0-9]{0,8}'; b = '[01]'; ms = '-?(0|[1-9][0-9]*)\.[0-9]{3}'; na = 'na|-?(0|[1-9][0-9]*)\.[0-9]{3}'
@@ -2861,7 +2863,9 @@ $script:DvDebayerRecords = [ordered]@{
                     $_.Substring(0, $at) + ((@('context', 'setup', 'setup_lut', 'setup_blur', 'amaze_kernel', 'amaze_handoff', 'amaze_wall', 'recon_wall', 'paint', 'swap', 'post', 'wall', 'host_gap', 'tail_window', 'draw_total', 'release') |
                             ForEach-Object { "$each${_}_ms:ms" }) -join ' ') }) -join ' ') +
         ' any_slip_events:f any_slip_avg_draw_total_ms:ms any_slip_avg_amaze_kernel_ms:ms any_slip_avg_amaze_handoff_ms:ms'
-        later = @('amaze_route:w amaze_route_inline:f amaze_route_slot:f amaze_route_slot_fallback:f amaze_route_warm_reuse:f amaze_route_bridge:f', 'amaze_route_gl_compute:f') }
+        later = @('amaze_route:w amaze_route_inline:f amaze_route_slot:f amaze_route_slot_fallback:f amaze_route_warm_reuse:f amaze_route_bridge:f', 'amaze_route_gl_compute:f'); app = 2   # (430fb5787, 2e31dcd4a)
+        builds = @{ '1f244117718d28dc16bdef2a287e37c5b61f16a6' = 0; 'be1fc05ef9e865cc0c24fc4520e922397c4ee26e' = 0; '087639ab341cd9fbcd6fff11634ed7cdc3e0e86c' = 0; '3768044ae99aeaf7c17aaf8cceaf1e2b4ef977ec' = 0
+            'cf09566f88f0e0c842ae1427d2bb626ffd724925' = 0; '874cbd2d747a5dd1f63431a8233481c067c65e87' = 1; '4b9b5d8a3c6a116cb6bae4c51aff52951082dcd7' = 1; 'd512e82d3274a8b57333d867473a598879d4fed1' = 1 } }
     cpu_recon = @{ marker = 'playback_smoke.cpu_dualiso_recon_scale_summary'; source = 'MainWindow.cpp:39447'
         fields = 'session:n reduced_recon_frames:f full_recon_frames:f recon_scale_last:i avg_fullres_fixes_ms:ms avg_downsample_ms:ms fallback_reason_last:q notch_frames:n avg_notch_ms:ms' }
     gpu_recon = @{ marker = 'playback_smoke.gpu_dualiso_recon_scale_summary'; source = 'MainWindow.cpp:39467'
@@ -2874,18 +2878,20 @@ $script:DvDebayerRecords = [ordered]@{
         ((@('setup', 'image', 'present', 'finish', 'total', 'unattributed', 'image_from_image', 'image_viewport') | ForEach-Object { "avg_playback_prep_region_${_}_ms:ms" }) -join ' ') +
         ' avg_playback_prep_handoff_ms:ms handoff_borrowed_rgb16_frames:f handoff_owned_rgb16_bytes:u handoff_borrowed_rgb16_mutated_frames:n ' +
         ((@('magenta', 'hash', 'set_pixmap', 'release') | ForEach-Object { "avg_playback_prep_region_image_${_}_ms:ms" }) -join ' ')
-        later = @('avg_playback_prep_pointwise_team_skew_ms:ms') }   # (CPU-S1-PREP-POINTWISE-LEVER-1 builds, ffe282612: not in this tree's app, in 5 of the 237 real run logs of 2026-12-23)
+        later = @('avg_playback_prep_pointwise_team_skew_ms:ms'); app = 0   # (CPU-S1-PREP-POINTWISE-LEVER-1, not in this tree's app)
+        builds = @{ 'a3e4f6db0e51c64abf0c027dedf9a61cc7ca3256' = 1; 'ffe282612b94891fdcc4dc6c534fbaebbae0ddbc' = 1 } }
     reuse = @{ marker = 'playback_smoke.debayered16_recon_reuse_summary'; source = 'MainWindow.cpp:39786'; fields = 'session:n scope:presented_frames debayered16_recon_consumed_frames:f debayered16_own_recon_frames:f ' +
         'avg_recon_worker_llrawproc_ms:ms avg_render_llrawproc_ms:ms debayered16_fallback_reason_last:q refused_acquisition_failed:f refused_gpu_playback_recon:f refused_settings_changed_during_recon:f ' +
         'refused_settings_changed_since_recon:f reduced_consumed_frames:f honour_scale_refusal_last:w honour_scale_refusal_counts:per' }
     detail = @{ marker = 'playback_smoke.debayer_detail_summary'; source = 'MainWindow.cpp:39857'; fields = 'session:n frames:f avg_debayered_frame_ms:ms avg_debayer_exclusive_ms:ms avg_debayer_wb_prepare_ms:ms avg_debayer_ca_ms:ms ' +
         'avg_debayer_kernel_ms:ms avg_debayer_wb_undo_ms:ms avg_debayer_pipeline_other_ms:ms debayer_engine_mode_last:i debayer_basic_u16_avx2_available_frames:f debayer_basic_u16_avx2_used_frames:f' }
 }
+$script:DvDebayerLinePrefix = '\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\] \[[A-Z]+\] \[0x[0-9a-f]+\] '
 $script:DvDebayerPatterns = $null
 
 function Get-DvDebayerPatterns {
-    # each record kind's patterns, built once from the table above: `line` is the one whole line the app prints (optional [time] [level] [thread] prefix, the marker, every field in order, one
-    # space apart, each value of its shape, nothing else; every value a named group), `mention` the marker in any case, `keys` one of the record's own fields, `presented` its f fields
+    # each record kind's patterns, built once from the table above: `lines` holds, for each number of later groups, the one whole line the app prints (optional [time] [level] [thread] prefix, the
+    # marker, every field in order, one space apart, each value of its shape, nothing else; every value a named group), `mention` the marker in any case, `keys` one of the record's own fields, `presented` its f fields
     if ($null -ne $script:DvDebayerPatterns) { return $script:DvDebayerPatterns }
     $built = [ordered]@{}
     $edge = $script:DvNameChar
@@ -2900,12 +2906,11 @@ function Get-DvDebayerPatterns {
                         if ($shape -ceq 'f') { $presented.Add($key) }
                         " $key=(?<$key>$(if ($script:DvDebayerShapes.ContainsKey($shape)) { $script:DvDebayerShapes[$shape] } else { $shape }))" }) -join ''
             })
-        $tail = ''
-        for ($i = $groups.Count - 1; $i -ge 1; $i--) { $tail = "($($groups[$i])$tail)?" }   # a later build's group only behind the one before it
         $head = $(if ($kind -ceq 'policy') { 'interaction_trace event=' } else { '' }) + $row.marker
         $built[$kind] = @{
-            line = [regex]::new('\A(\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\] \[[A-Z]+\] \[0x[0-9a-f]+\] )?' + [regex]::Escape($head) + $groups[0] + $tail + '\z',
-                [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture')
+            lines = @(for ($i = 0; $i -lt $groups.Count; $i++) {
+                    [regex]::new("\A($script:DvDebayerLinePrefix)?" + [regex]::Escape($head) + ($groups[0..$i] -join '') + '\z', [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture')
+                })
             mention = [regex]::new("(?<!$edge)$([regex]::Escape($row.marker))(?!$edge)", $script:DvCi)
             keys = [regex]::new("(?<!$edge)(?:$($names -join '|'))=", $script:DvCi)
             presented = $presented
@@ -2920,7 +2925,7 @@ function Read-DvDebayerRecords {
     .SYNOPSIS
     VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r4 (adversary on 45d0200b A1 to A5): the run log parsed ONCE into its debayer records, kind -> candidates in log order, each { at (line index); whole; f (the
     value groups) }. A line that mentions a record's marker in any case, anywhere in it, is a candidate for it, so nothing that names a record is passed over. `whole` is the one line the app
-    prints (Get-DvDebayerPatterns), ended by a line break, whose cut-off location names none of the record's own fields (it may be that field). There is no per-field check beside it.
+    of the log's build prints (Get-DvDebayerPatterns; the first line's run_metadata build_sha, else this tree's app), ended by a line break, whose cut-off location names none of the record's own fields (it may be that field). There is no per-field check beside it.
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText)
     $patterns = Get-DvDebayerPatterns
@@ -2928,12 +2933,15 @@ function Read-DvDebayerRecords {
     foreach ($kind in $patterns.Keys) { $found[$kind] = [System.Collections.Generic.List[object]]::new() }
     $bodies = Get-DvLogRecordBodies -LogText $LogText
     $raw = @(([string]$LogText) -split $script:DvLogLineBreak)   # index for index with $bodies
+    $build = [regex]::Match($raw[0], '\A(' + $script:DvDebayerLinePrefix + ')run_metadata=\{"app_version":"[^"]*","build_sha":"(?<sha>[0-9a-f]{40})"', [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture').Groups['sha'].Value
     $any = [regex]::new((@($script:DvDebayerRecords.Values | ForEach-Object { [regex]::Escape($_.marker) }) -join '|'), $script:DvCi)
     for ($i = 0; $i -lt $bodies.Count; $i++) {
         if (-not $any.IsMatch($bodies[$i])) { continue }
         foreach ($kind in $patterns.Keys) {
             if (-not $patterns[$kind].mention.IsMatch($bodies[$i])) { continue }
-            $m = $patterns[$kind].line.Match($bodies[$i])
+            $row = $script:DvDebayerRecords[$kind]
+            $form = $(if (-not $row.ContainsKey('later')) { 0 } elseif ($row.builds.ContainsKey($build)) { $row.builds[$build] } else { $row.app })
+            $m = $patterns[$kind].lines[$form].Match($bodies[$i])
             $cut = $(if ($m.Success) { Get-DvLogRecordDiscardedText -Line $raw[$i] } else { '' })
             $found[$kind].Add([pscustomobject]@{ at = $i; whole = ($m.Success -and $i -lt $raw.Count - 1 -and -not ($cut -and $patterns[$kind].keys.IsMatch($cut))); f = $m.Groups })
         }
@@ -2952,6 +2960,15 @@ function Get-DvDebayerRequest {
     $ga = Get-DvProp $Spec 'generatorArgs'
     if ($null -eq $ga) { return $null }
     $named = { param($o, [string]$name) Get-DvKeys $o | Where-Object { $_ -ieq $name } }
+    # (generatorArgs written as an array: PowerShell reads a member of its items, so a key in one names a debayer; no array is a leg)
+    $items = [System.Collections.Generic.Queue[object]]::new()
+    if ($ga -is [array]) { $items.Enqueue($ga) }
+    while ($items.Count -gt 0) {
+        foreach ($item in $items.Dequeue()) {
+            if ($item -is [array]) { $items.Enqueue($item) }
+            elseif ($null -ne $item -and @(& $named $item 'playbackDebayer').Count -gt 0) { return [pscustomobject]@{ value = 'amaze'; telemetryArm = 'HEAVY'; refusal = 'generatorArgs must be a single JSON object (it is an array)' } }
+        }
+    }
     $key = @(& $named $ga 'playbackDebayer')
     if ($key.Count -eq 0) { return $null }
     $other = [System.Collections.Generic.List[string]]::new()
@@ -3038,10 +3055,12 @@ function Get-DvPlaybackDebayerEvidence {
     if ($measured.Count -ne 1 -or -not $measured[0].whole) { return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not name exactly one readable measured session ($($measured.Count) playback_smoke.measured_session record(s))") }
     $session = $measured[0].f['id'].Value
     $own = @{}
+    $others = [System.Collections.Generic.List[int]]::new()
     foreach ($kind in $script:DvDebayerRecords.Keys) {
         if ($kind -cin @('policy', 'measured_session')) { continue }
         # a record is another session's only when it is whole and says so
         $own[$kind] = @($log[$kind] | Where-Object { -not ($_.whole -and -not (& $same $_.f['session'].Value $session)) })
+        foreach ($record in $log[$kind]) { if ($record.whole -and -not (& $same $record.f['session'].Value $session)) { $others.Add($record.at) } }
         $broken = @($own[$kind] | Where-Object { -not $_.whole }).Count
         if ($broken -ne 0 -or ($kind -cnotin @('frame', 'split') -and $own[$kind].Count -ne 1)) {
             return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not hold exactly one whole $($script:DvDebayerRecords[$kind].marker) record, as the app prints it, for $(if ($kind -ceq 'frame') { 'each present of' } elseif ($kind -ceq 'split') { 'each present path of' } else { 'the' }) measured session $session ($($own[$kind].Count) candidate(s), $broken not whole)")
@@ -3059,6 +3078,7 @@ function Get-DvPlaybackDebayerEvidence {
     $frames = $own['frame']
     $logged = $(if (& $same $request.telemetryArm 'HEAVY') { $presented } else { 0 })
     if ($frames.Count -ne $logged) { return (& $refuse 'EVIDENCE_UNREADABLE' "a $($request.telemetryArm) leg logs $logged playback_smoke.frame record(s) for $presented presented frames, and the measured session has $($frames.Count)") }
+    if ($logged -ne 0 -and (& $v 'summary' 'frame_telemetry') -ne 1) { return (& $refuse 'EVIDENCE_UNREADABLE' 'the summary says frame_telemetry=0, and the app logs no frame record without it, so the frame records are not of this session') }
     for ($i = 0; $i -lt $frames.Count; $i++) {
         if ([long]$frames[$i].f['index'].Value -ne $i + 1) { return (& $refuse 'EVIDENCE_UNREADABLE' "playback_smoke.frame record $($i + 1) of the measured session names frame $($frames[$i].f['index'].Value), so a present is missing, repeated or out of order") }
     }
@@ -3070,6 +3090,10 @@ function Get-DvPlaybackDebayerEvidence {
         if ($written[$i].at -le $written[$i - 1].at) { return (& $refuse 'EVIDENCE_OUT_OF_ORDER' "line $($written[$i].at + 1) of the run log is written after line $($written[$i - 1].at + 1) by the app: the policy, the measured session, its summary, then its route, presenter (window, viewport), CPU recon, GPU recon, prep, reuse and debayer records") }
     }
     if ($frames.Count -gt 0 -and ($frames[0].at -lt $policies[0].at -or $frames[-1].at -gt $own['summary'][0].at)) { return (& $refuse 'EVIDENCE_OUT_OF_ORDER' 'a playback_smoke.frame record of the measured session stands before the policy record or after the session''s summary') }
+
+    # (one session plays at a time, and its stop writes all its records at once: another session's record can only stand before the measured one's first or after its last)
+    $begin = $(if ($frames.Count -gt 0) { [Math]::Min($frames[0].at, $measured[0].at) } else { $measured[0].at })
+    foreach ($at in $others) { if ($at -gt $begin -and $at -lt $written[-1].at) { return (& $refuse 'EVIDENCE_OUT_OF_ORDER' "line $($at + 1) of the run log is another session's record inside the measured session $session (lines $($begin + 1) to $($written[-1].at + 1))") } }
 
     # ---- the backend: every record that names a route names this one ----
     $texture = (& $v 'gpu_summary' 'gpu_texture_readback_frames') + (& $v 'gpu_summary' 'gpu_texture_no_readback_frames')
@@ -3096,7 +3120,7 @@ function Get-DvPlaybackDebayerEvidence {
     if ($out.reducedFrames -ne 0) { return (& $refuse 'REDUCED_RECON' "the run fell back to a reduced reconstruction on $($out.reducedFrames) frame(s), so they are no full-resolution $want") }
     $proxy = @(foreach ($fact in @(
                 @('summary', 'scale_request_start', 1), @('summary', 'scale_request_last', 1), @('summary', 'scale_active_last', 1), @('summary', 'gpu_texture_route_scale_clamp_active', 0),
-                @('summary', 'gpu_texture_route_scale_clamp_requested_scale', 0), @('gpu_recon', 'session_scale', 1), @('gpu_recon', 'recon_scale_last', 0, 1), @('cpu_recon', 'recon_scale_last', 0, 1),
+                @('summary', 'gpu_texture_route_scale_clamp_requested_scale', 0), @('gpu_recon', 'session_scale', 1), @('gpu_recon', 'recon_scale_last', 0), @('cpu_recon', 'recon_scale_last', 0, 1),
                 @('prep', 'reduced_frames', 0), @('prep', 'playback_prep_reduced_factor', [int]($prepared -gt 0)))) {
             $is = & $v $fact[0] $fact[1]
             if ($is -notin $fact[2..($fact.Count - 1)]) { "$($fact[0]) $($fact[1])=$is" }
@@ -3138,20 +3162,31 @@ function Get-DvPlaybackDebayerEvidence {
     }
     $equal = { param([string]$what, [long]$is, [long]$must) if ($is -ne $must) { $faults.Add("$what is $is, not $must") } }
     $atMost = { param([string]$what, [long]$is, [long]$most) if ($is -gt $most) { $faults.Add("$what is $is, above $most") } }
-    $total = { param([string]$kind, [string]$key) $sum = [long]0; foreach ($part in $own[$kind][0].f[$key].Value.Split(',')) { if ($part -cne 'none') { $sum += [long]$part.Split(':')[1] } }; $sum }
+    # a counted reason list (joinCounts, MainWindow.cpp:39538, over a map): "none" when it counted nothing, else each name once, the last reason among them
+    $total = { param([string]$kind, [string]$key, [string]$lastKey)
+        $sum = [long]0; $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        $text = $own[$kind][0].f[$key].Value; $last = $own[$kind][0].f[$lastKey].Value
+        foreach ($part in $text.Split(',')) { if ($part -cne 'none') { $sum += [long]$part.Split(':')[1]; if (-not $names.Add($part.Split(':')[0])) { $faults.Add("$kind $key names $($part.Split(':')[0]) twice") } } }
+        if (-not $(if ($names.Count -eq 0) { & $same $last 'unset' } else { $names.Contains($last) })) { $faults.Add("$kind $lastKey=$last is not a reason $key counts") }
+        $sum }
     $reconned = (& $v 'reuse' 'debayered16_recon_consumed_frames') + (& $v 'reuse' 'debayered16_own_recon_frames')
     & $equal 'cpu_recon reduced and full frames together' ((& $v 'cpu_recon' 'reduced_recon_frames') + (& $v 'cpu_recon' 'full_recon_frames')) $presented
-    & $equal 'prep refusal_counts together' (& $total 'prep' 'refusal_counts') $prepared
-    & $equal 'prep pointwise_fast_refusal_counts together' (& $total 'prep' 'pointwise_fast_refusal_counts') $prepared
-    & $equal 'reuse honour_scale_refusal_counts together' (& $total 'reuse' 'honour_scale_refusal_counts') $reconned
-    & $atMost 'prep downscale_branch_counts together' (& $total 'prep' 'downscale_branch_counts') $presented
+    & $equal 'prep refusal_counts together' (& $total 'prep' 'refusal_counts' 'playback_prep_reduced_refusal_reason') $prepared
+    & $equal 'prep pointwise_fast_refusal_counts together' (& $total 'prep' 'pointwise_fast_refusal_counts' 'playback_prep_pointwise_fast_refusal') $prepared
+    & $equal 'reuse honour_scale_refusal_counts together' (& $total 'reuse' 'honour_scale_refusal_counts' 'honour_scale_refusal_last') $reconned
+    & $atMost 'prep downscale_branch_counts together' (& $total 'prep' 'downscale_branch_counts' 'playback_prep_downscale_branch') $presented
     & $atMost 'reuse consumed and own recon frames together' $reconned $presented
+    # (counted only on the CPU route; counted only for a frame that ran its own recon; counted only in a session latched at a reduced scale)
+    foreach ($key in 'fused8_frames', 'playback_prep_pointwise_fast_frames', 'handoff_borrowed_rgb16_frames') { & $atMost "prep $key" (& $v 'prep' $key) $prepared }
+    $refused = [long]0; foreach ($key in 'refused_acquisition_failed', 'refused_gpu_playback_recon', 'refused_settings_changed_during_recon', 'refused_settings_changed_since_recon') { $refused += & $v 'reuse' $key }
+    & $atMost 'reuse refused frames together' $refused (& $v 'reuse' 'debayered16_own_recon_frames')
+    & $equal 'gpu_recon full_recon_frames of a session at scale 1' (& $v 'gpu_recon' 'full_recon_frames') 0
     foreach ($split in $splits) {
         $s = { param([string]$key) [long]$split.f[$key].Value }
         foreach ($pair in @(@('painted', 'frames'), @('tail_window_known', 'frames'), @('recon_in_flight', 'frames'), @('any_slip_events', 'frames'), @('slip_events', 'any_slip_events'), @('slip_recon_in_flight', 'slip_events'))) {
             & $atMost "split $($pair[0])" (& $s $pair[0]) (& $s $pair[1])
         }
-        if (-not $split.f['amaze_route'].Success) { continue }   # (an older build's record ends before the route fields)
+        if (-not $split.f['amaze_route'].Success) { continue }   # (a build whose record ends before the route fields)
         $routes = @('inline', 'slot', 'slot_fallback', 'warm_reuse', 'bridge', 'gl_compute' | Where-Object { $split.f["amaze_route_$_"].Success -and (& $s "amaze_route_$_") -gt 0 })
         $sum = [long]0; foreach ($route in $routes) { $sum += & $s "amaze_route_$route" }
         & $equal 'split amaze_route counts together' $sum (& $s 'frames')
@@ -4461,6 +4496,9 @@ function Get-DvLegSpecShapeRefusal {
             $debayerAccepted = Get-DvProp $Spec 'acceptedEffectiveScale'
             if ($null -ne $debayerAccepted) {
                 foreach ($p in $debayerAccepted.PSObject.Properties) {
+                    if (-not ([string]::Equals($p.Name, 'cpu', [StringComparison]::Ordinal) -or [string]::Equals($p.Name, 'cuda', [StringComparison]::Ordinal))) {
+                        return "generatorArgs.playbackDebayer needs acceptedEffectiveScale to name `"cuda`" or `"cpu`" (it names `"$($p.Name)`")"
+                    }
                     if (-not (Test-DvIsOne $p.Value)) {
                         return "generatorArgs.playbackDebayer needs acceptedEffectiveScale.$($p.Name) 1, as its scaleFactor (it is $(ConvertTo-Json -InputObject $p.Value -Compress -Depth 3))"
                     }
@@ -4472,9 +4510,9 @@ function Get-DvLegSpecShapeRefusal {
                 return "PLAYBACK_DEBAYER_BACKEND_UNSUPPORTED: $script:DvDebayerBilinearIsCpuOnly, so its backends must be [`"cpu`"]"
             }
             # r3 (A7): a backend is spelled one way, "cuda" or "cpu"; the evidence reader and the receipt compare it exactly
-            if (-not ($debayerBackends -is [array]) -or $debayerBackends.Count -eq 0 -or
+            if (-not ($debayerBackends -is [array]) -or $debayerBackends.Count -eq 0 -or @($debayerBackends | Sort-Object -Unique).Count -ne $debayerBackends.Count -or
                 @($debayerBackends | Where-Object { -not ($_ -is [string] -and ([string]::Equals($_, 'cpu', [StringComparison]::Ordinal) -or [string]::Equals($_, 'cuda', [StringComparison]::Ordinal))) }).Count -gt 0) {
-                return "generatorArgs.playbackDebayer needs backends spelled `"cuda`" or `"cpu`" (they are $(ConvertTo-Json -InputObject $debayerBackends -Compress -Depth 3))"
+                return "generatorArgs.playbackDebayer needs backends spelled `"cuda`" or `"cpu`", each once (they are $(ConvertTo-Json -InputObject $debayerBackends -Compress -Depth 3))"
             }
         }
     }

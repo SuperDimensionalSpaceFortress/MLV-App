@@ -76,6 +76,14 @@ FRAME = ('playback_smoke.frame session=3 index=1 elapsed_ms=40.000 interval_ms=4
 LATER_PREP = " avg_playback_prep_pointwise_team_skew_ms=0.512"   # appended by the CPU-S1-PREP-POINTWISE-LEVER-1 builds (5 real logs); not in this tree's app
 
 
+def meta(build: str) -> str:
+    """The run log's first line, which names the build that wrote it."""
+    return f'[2026-12-10T08:43:44.929Z] [INFO] [0x24298] run_metadata={{"app_version":"1.16.0.0","build_sha":"{build}","command_line":["MLVApp.exe"]}}'
+
+
+ENDS_BEFORE_ROUTE, ENDS_AT_BRIDGE, TEAM_SKEW = "be1fc05ef9e865cc0c24fc4520e922397c4ee26e", "874cbd2d747a5dd1f63431a8233481c067c65e87", "ffe282612b94891fdcc4dc6c534fbaebbae0ddbc"
+
+
 def put(line: str, **fields: object) -> str:
     """The same record with these fields given other values; each one must be there exactly once."""
     for key, value in fields.items():
@@ -350,6 +358,15 @@ class PlaybackDebayerSpecRefusalTests(unittest.TestCase):
                                   DVE_TEXTS=json.dumps([json.dumps(leg), json.dumps(leg).replace(f'"{KEY}"', '"PlaybackDebayer"')]))
         self.assertEqual(out, ["", "LEG_SPEC_INVALID"], proc.stdout + proc.stderr)
 
+    def test_r4_the_backends_and_accepted_scales_have_the_schemas_shape(self) -> None:
+        """The pass on 52afea8f, A9: a backend listed twice and an accepted scale for no backend passed the preflight; the schema refuses both."""
+        good = dict(self.full("amaze"), acceptedEffectiveScale={"cpu": 1})
+        bad = [dict(good, backends=["cpu", "cpu"]), dict(good, backends=["cuda", "cpu", "cuda"]), dict(good, acceptedEffectiveScale={"CPU": 1}), dict(good, acceptedEffectiveScale={"other": 1})]
+        for spec, refusal in zip(bad, self.refusals(bad)):
+            with self.subTest(spec=spec):
+                self.assertIsNotNone(refusal)
+        self.assertEqual(self.refusals([good, dict(good, backends=["cuda", "cpu"])]), [None, None])
+
     def test_r4_a_telemetry_arm_nobody_can_check_is_refused(self) -> None:
         bad = ["light", "Heavy", "", None, True, 1, ["LIGHT"], f"LI{SHY}GHT"]
         specs = [dict(self.full("amaze"), generatorArgs={KEY: "amaze", "telemetryArm": arm}) for arm in [*bad, "LIGHT", "HEAVY"]]
@@ -579,9 +596,9 @@ def r3_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A1 the AVX2 path was never there": (amaze, run_log(ok, session_records(available="0")), unreadable),
         "A1 CUDA, one frame from another presenter": (cuda, run_log(ok, session_records("cuda", splits=(("window", "898"),))), engine),
         # 17 of the 21 real CUDA scale-1 logs come from builds that end the record at any_slip_avg_amaze_handoff_ms, 4 from builds that end it at amaze_route_bridge; this tree's app writes the fixture
-        "A1 CUDA, an older build's presenter record": (cuda, run_log(ok, {k: v.split(" amaze_route=")[0] for k, v in session_records("cuda").items()}), None),
-        "A1 CUDA, a build before the GL compute count": (cuda, run_log(ok, {k: v.split(" amaze_route_gl_compute=")[0] for k, v in session_records("cuda").items()}), None),
-        "A1 a build with the later prep field": (amaze, run_log(ok, {k: v + (LATER_PREP if k == "prep" else "") for k, v in cpu.items()}), None),
+        "A1 CUDA, an older build's presenter record": (cuda, run_log([meta(ENDS_BEFORE_ROUTE), *ok], {k: v.split(" amaze_route=")[0] for k, v in session_records("cuda").items()}), None),
+        "A1 CUDA, a build before the GL compute count": (cuda, run_log([meta(ENDS_AT_BRIDGE), *ok], {k: v.split(" amaze_route_gl_compute=")[0] for k, v in session_records("cuda").items()}), None),
+        "A1 a build with the later prep field": (amaze, run_log([meta(TEAM_SKEW), *ok], {k: v + (LATER_PREP if k == "prep" else "") for k, v in cpu.items()}), None),
         "A1 CUDA, no presenter count": (cuda, run_log(ok, session_records("cuda", splits=())), unreadable),
         "A1 CUDA, both present paths": (cuda, run_log(ok, session_records("cuda", splits=(("window", "499"), ("viewport", "399")))), None),
         "A1 CUDA, both present paths, one frame short": (cuda, run_log(ok, session_records("cuda", splits=(("window", "499"), ("viewport", "398")))), engine),
@@ -638,7 +655,7 @@ def r3b_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A2 another session's cut frame record": (amaze, good + "playback_smoke.frame session=4 processed16_measured=0\n", unreadable),
         "A3 an equals sign in the policy line's location": (amaze, run_log([policy() + " (C:/build=1/MainWindow.cpp:11694)"], cpu), None),
         "A4 every present at full scale": (heavy, run_log(ok, cpu, frames=frame_records(one)), None),
-        "A4 every present at full scale, and another play at half": (heavy, run_log(ok, cpu, frames=frame_records(one) + frame_records([2, 2], session=4)), None),
+        "A4 every present at full scale, and another play at half": (heavy, run_log(ok, cpu, frames=frame_records(one), extra=frame_records([2, 2], session=4)), None),
         "A4 the first present at half scale": (heavy, run_log(ok, cpu, frames=frame_records([2] + one[1:])), proxy),
         "A4 a middle present at quarter scale": (heavy, run_log(ok, cpu, frames=frame_records(one[:450] + [4] + one[451:])), proxy),
         "A4 CUDA, the first present at half scale": (heavy_cuda, run_log(ok, session_records("cuda"), frames=frame_records([2] + one[1:])), proxy),
@@ -722,6 +739,50 @@ def r4_cases() -> dict[str, tuple[dict, str, str | None]]:
     }
 
 
+def r4b_cases() -> dict[str, tuple[dict, str, str | None]]:
+    """r4, the pass on 52afea8f: its A1 to A5 (each read HONOURED there) with close variants. Its A6 is not a fault: see the location cases of r3b."""
+    ok, cpu, gpu = [policy()], session_records(), session_records("cuda")
+    amaze, cuda, heavy = spec_for("amaze"), spec_for("amaze", "cuda"), spec_for("amaze", telemetryArm="HEAVY")
+    unreadable, order, route, proxy, contradictory = ("PLAYBACK_DEBAYER_" + r for r in ("EVIDENCE_UNREADABLE", "EVIDENCE_OUT_OF_ORDER", "ROUTE_MISMATCH", "PROXY", "EVIDENCE_CONTRADICTORY"))
+    with_ = lambda name, **fields: run_log(ok, {**cpu, name: put(cpu[name], **fields)})
+    on_gpu = lambda name, **fields: run_log(ok, {**gpu, name: put(gpu[name], **fields)})
+    gl = put(gpu["split window"], amaze_route="gl_compute", amaze_route_slot=0, amaze_route_gl_compute=899)
+    cut = lambda at, first=(), line=gl: run_log([*first, *ok], {**gpu, "split window": line.split(at)[0]})
+    lines = run_log(ok, cpu).splitlines()
+    foreign = [put(SUMMARY, session=4), session_records(session=4)["engine"], frame_records([1], session=4)[0]]
+    rows = frame_records([1] * 900)
+    out = {
+        "A1 a presenter record cut before its route fields": (cuda, cut(" amaze_route="), unreadable),
+        "A1 the same, on a CUDA route": (cuda, cut(" amaze_route=", line=gpu["split window"]), unreadable),
+        "A1 a presenter record cut before its GL compute count": (cuda, cut(" amaze_route_gl_compute=", line=gpu["split window"]), unreadable),
+        "A1 the same from a build no list names": (cuda, cut(" amaze_route=", [meta("12" * 20)]), unreadable),
+        "A1 an ENDS_AT_BRIDGE build cut before its route fields": (cuda, cut(" amaze_route=", [meta(ENDS_AT_BRIDGE)]), unreadable),
+        "A1 an older build with a newer build's record": (cuda, run_log([meta(ENDS_BEFORE_ROUTE), *ok], gpu), unreadable),
+        "A1 a build named after the first line": (cuda, cut(" amaze_route=").replace("\n", "\n" + meta(ENDS_BEFORE_ROUTE) + "\n", 1), unreadable),
+        "A1 a TEAM_SKEW build without its last field": (amaze, run_log([meta(TEAM_SKEW), *ok], cpu), unreadable),
+        "A1 the later prep field from this tree's app": (amaze, run_log(ok, {**cpu, "prep": cpu["prep"] + LATER_PREP}), unreadable),
+        "A1 a named build of this tree's form": (cuda, run_log([meta("12" * 20), *ok], gpu), None),
+        "A2 the same record after the measured session's last": (amaze, "\n".join([*lines, foreign[0]]) + "\n", None),
+        "A2 the same record before the measured session": (amaze, "\n".join([lines[0], foreign[0], *lines[1:]]) + "\n", None),
+        "A3 a reason that was never counted": (amaze, with_("prep", refusal_counts="foreign_reason:900"), contradictory),
+        "A3 a reason with nothing counted": (cuda, on_gpu("prep", playback_prep_reduced_refusal_reason="scale_1"), contradictory),
+        "A3 two different reasons": (amaze, with_("prep", refusal_counts="other:1,scale_1:899"), None),
+        "A4 GPU recon frames in a CUDA session at scale 1": (cuda, on_gpu("gpu_recon", full_recon_frames=900), contradictory),
+        "A4 a GPU recon scale without a recon": (cuda, on_gpu("gpu_recon", recon_scale_last=1), proxy),
+        "A4 refused frames that ran no recon of their own": (amaze, with_("reuse", refused_gpu_playback_recon=900), contradictory),
+        "A4 refused frames that did": (amaze, with_("reuse", debayered16_recon_consumed_frames=898, debayered16_own_recon_frames=2, refused_gpu_playback_recon=1, refused_acquisition_failed=1), None),
+        "A5 frame records without frame telemetry": (heavy, run_log(ok, cpu, frames=rows).replace(" frame_telemetry=1 ", " frame_telemetry=0 "), unreadable),
+    }
+    for i in range(2, len(lines)):
+        for record in foreign:
+            out[f"A2 another session's {marker_of(record)} before line {i + 1}"] = (amaze, "\n".join([*lines[:i], record, *lines[i:]]) + "\n", order)
+    for name, key, reason in (("prep", "refusal_counts", "scale_1"), ("prep", "downscale_branch_counts", "fast"), ("prep", "pointwise_fast_refusal_counts", "none"), ("reuse", "honour_scale_refusal_counts", "scale_unsupported")):
+        out[f"A3 {key} names one reason twice"] = (amaze, with_(name, **{key: f"{reason}:450,{reason}:450"}), contradictory)
+    for key in ("fused8_frames", "playback_prep_pointwise_fast_frames", "handoff_borrowed_rgb16_frames"):
+        out[f"A4 {key} without a CPU route frame"] = (cuda, on_gpu("prep", **{key: 900}), contradictory)
+    return out
+
+
 def oracle(rng: random.Random) -> tuple[dict, str, str | None]:
     """One generated leg and the answer its log must give, worked out from the facts it was built from (whole numbers), never by reading the log."""
     backend, want = rng.choice((("cpu", "bilinear"), ("cpu", "amaze"), ("cuda", "amaze")))
@@ -740,20 +801,22 @@ def oracle(rng: random.Random) -> tuple[dict, str, str | None]:
     arm = rng.choice(("HEAVY", "LIGHT")) if n < 3 else "LIGHT"
     scales = [near(1) for _ in range(n)] if (arm == "HEAVY") == (rng.random() < 0.93) and n < 3 else []
     records = session_records(backend, engine=str(mode), splits=tuple((p, str(c - 1)) for p, c in splits), n=n, prepared=prepared, **{k: str(v) for k, v in f.items()})
+    build = []
     if rng.random() < 0.5:   # a build whose presenter record ends before its route fields
-        records = {k: v.split(" amaze_route=")[0] for k, v in records.items()}
+        records, build = {k: v.split(" amaze_route=")[0] for k, v in records.items()}, [meta(ENDS_BEFORE_ROUTE)]
     odd = rng.choice((None,) * 12 + ("factor", "session scale", "counts", "full"))   # one more fact no other field agrees with
     if odd == "factor":
         records["prep"] = put(records["prep"], playback_prep_reduced_factor=2)
     elif odd == "session scale":
         records["gpu_recon"] = put(records["gpu_recon"], session_scale=4)
     elif odd == "counts":
-        records["prep"] = put(records["prep"], refusal_counts="scale_1:999999998")
+        records["prep"] = put(records["prep"], refusal_counts="scale_1:999999998", playback_prep_reduced_refusal_reason="scale_1")
     elif odd == "full":
         records["cpu_recon"] = put(records["cpu_recon"], full_recon_frames=n - 1)
     lines = run_log([policy(request=want, effective=want)], records, scale_active=str(scale), presented=str(n), frames=frame_records(scales)).splitlines()
     spec = spec_for(want, backend, telemetryArm=arm)
-    swapped, answer = False, lambda reason: (spec, "\n".join(lines) + "\n", reason and "PLAYBACK_DEBAYER_" + reason)
+    whole_log = lambda: "\n".join([*build, *lines]) + "\n"
+    swapped, answer = False, lambda reason: (spec, whole_log(), reason and "PLAYBACK_DEBAYER_" + reason)
     if rng.random() < 0.3:
         at = rng.randrange(len(lines))
         hit = lines[at]
@@ -766,8 +829,7 @@ def oracle(rng: random.Random) -> tuple[dict, str, str | None]:
             lines[at:at + 1] = DAMAGE[kind](hit)
             if "playback_policy" in hit:
                 return answer("POLICY_LINE_" + ("MISSING" if kind == "gone" else "UNREADABLE"))
-            older = kind == "cut before its last field" and " amaze_route_gl_compute=" in hit   # what is left is a whole record of the build before that field
-            if "texture_present_split" not in hit or not (older or kind == "gone"):
+            if "texture_present_split" not in hit or kind != "gone":
                 return answer("EVIDENCE_UNREADABLE")
             splits = [s for s in splits if f"path={s[0]} " in "\n".join(lines)]
     if f["prep_frames"] != n or f["detail_frames"] != n or len(scales) != (n if arm == "HEAVY" else 0):
@@ -892,11 +954,9 @@ class PlaybackDebayerRecordTests(unittest.TestCase):
             self.assertEqual(fields_names(lines[at]), [name for name, _ in self.app[kind]], kind)
 
     def test_r4_a_record_without_any_one_field_refuses(self) -> None:
-        # a build before amaze_route_gl_compute ends its presenter record one field earlier: that whole older record is the one line left when the last field goes
-        rows = [(f"{kind} without{field}", spec, [*lines[:at], lines[at].replace(field, "", 1), *lines[at + 1:]], field.startswith(" amaze_route_gl_compute="))
+        rows = [(f"{kind} without{field}", spec, [*lines[:at], lines[at].replace(field, "", 1), *lines[at + 1:]], False)
                 for kind, spec, lines, at in self.each_record() for field in fields_of(lines[at])]
         self.assertEqual(len(rows), sum(map(len, self.app.values())))
-        self.assertEqual(sum(row[3] for row in rows), 1)
         self.verdicts(rows)
 
     def test_r4_a_record_with_any_one_field_twice_refuses(self) -> None:
@@ -957,7 +1017,8 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
         return out
 
     def test_r3_every_adversary_input_and_its_variant(self) -> None:
-        table = {**r3_cases(), **{"second pass, " + name: row for name, row in r3b_cases().items()}, **{"r4, " + name: row for name, row in r4_cases().items()}}
+        table = {**r3_cases(), **{"second pass, " + name: row for name, row in r3b_cases().items()}, **{"r4, " + name: row for name, row in r4_cases().items()},
+                 **{"r4 second pass, " + name: row for name, row in r4b_cases().items()}}
         for (name, (_spec, _log, reason)), v in zip(table.items(), self.answers([row[:2] for row in table.values()])):
             with self.subTest(case=name):
                 self.assertEqual((v["verdict"], v["reasonCode"]), ("HONOURED", None) if reason is None else ("NOT_HONOURED", reason), v)
@@ -966,8 +1027,7 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
         rows: list[tuple[str, dict, str, bool]] = []
         heavy = (spec_for("amaze", telemetryArm="HEAVY"), run_log([policy()], session_records(n=2), frames=frame_records([1, 1]), presented="2"), None)
         for name, (spec, log, _) in {**{n: cases()[n] for n in ("cpu amaze", "cpu bilinear", "cuda amaze")}, "cpu amaze, heavy": heavy}.items():
-            # (the presenter record that ends where every build's does: the newest one cut before its last field is a whole record of the build before it, RecordTests)
-            lines = [l.split(" amaze_route=")[0] for l in log.splitlines()]
+            lines = log.splitlines()
             rows.append((name + ", undamaged", spec, log, True))
             for i, line in enumerate(lines):
                 for kind, damage in DAMAGE.items():
@@ -1224,6 +1284,14 @@ class PlaybackDebayerReceiptTests(WholeRecordLog, EvidenceFactory, unittest.Test
         receipt["scale"] = dict(receipt["scale"], requestedScale=2, effectiveScale=1, acceptedEffectiveScale=1)
         reasons = self.assertNotValid(receipt, repo, "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs.playbackDebayer needs scaleFactor 1", status="INVALID")
         self.assertEqual([r.split(":")[0] for r in reasons], ["LEG_SPEC_INVALID", "VENUE_ANCHOR_ABSENT"], "the spec is the only fault")
+
+    def test_r4_a_committed_spec_with_the_key_inside_an_array_is_no_leg(self) -> None:
+        """The pass on 52afea8f, A8: generatorArgs written as a list held the key where no reader looked, so the validator read a leg that names no debayer."""
+        for wrap in ("[%s]", '[{"unpaced": true}, [%s]]'):
+            with self.subTest(wrap=wrap):
+                args = json.dumps({KEY: "amaze", "telemetryArm": "LIGHT"})
+                repo, receipt = self.production("amaze", cases()["cpu amaze"][1], None, swap=(f'"generatorArgs": {args}', '"generatorArgs": ' + wrap % args))
+                self.assertNotValid(receipt, repo, "LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: generatorArgs must be a single JSON object", status="INVALID")
 
     def test_a_missing_block_is_incomplete_and_an_uninvited_one_is_invalid(self) -> None:
         log = cases()["cpu amaze"][1]
