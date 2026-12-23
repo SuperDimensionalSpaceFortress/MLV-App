@@ -27,6 +27,12 @@ public:
      * grading, LUT, filter, vignette, sharpening, CA, vidstab, etc. */
     static void printCdngSettings(const ReceiptSettings *receipt);
 
+    /* Read one plain RAW levels element (rawBlack / rawWhite with int64_t pre-v4 clamp,
+     * or rawLevels* metadata) if positioned at one. Shared by batch ReceiptLoader and GUI MainWindow. */
+    static bool readXmlRawLevelsElement(QXmlStreamReader *Rxml,
+                                        ReceiptSettings *receipt,
+                                        int version);
+
 private:
     ReceiptLoader() = delete; /* Pure static */
 

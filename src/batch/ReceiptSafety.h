@@ -65,14 +65,21 @@ static inline bool receiptSanitizeClipLocalDualIsoState( ReceiptSettings *receip
         const int originalBlack = getMlvOriginalBlackLevel( mlvObject );
         const int originalWhite = getMlvOriginalWhiteLevel( mlvObject );
         const int originalRawBlackSlider = originalBlack * 10;
-        if( originalBlack > 0
+        /* RAW-LEVELS-AUTO-DETECT-1: levels with a provenance (1 auto, 2 user, 3 header pinned, 4 pasted; see
+         * rawlevels::Source) were decided for THIS clip and are kept; legacy (0) and validation-off (5) receipts are
+         * reset to the header as before. */
+        const int levelsSource = receipt->rawLevelsSource();
+        const bool levelsOwned = levelsSource >= 1 && levelsSource <= 4;
+        if( !levelsOwned
+         && originalBlack > 0
          && receipt->rawBlack() != -1
          && receipt->rawBlack() != originalRawBlackSlider )
         {
             receipt->setRawBlack( originalRawBlackSlider );
             changed = true;
         }
-        if( originalWhite > 0
+        if( !levelsOwned
+         && originalWhite > 0
          && receipt->rawWhite() != -1
          && receipt->rawWhite() != originalWhite )
         {

@@ -263,6 +263,7 @@
      <addaction name="actionPlaybackShowQualityIndicator"/>
      <addaction name="actionPlaybackVSync"/>
      <addaction name="menuPlaybackScopesDuringPlayback"/>
+     <addaction name="actionAutoHideEditPanelDuringPlayback"/>
      <addaction name="menuPlaybackPreviewMode"/>
      <addaction name="menuPlaybackPreviewResolution"/>
      <addaction name="menuPlaybackScaleFactor"/>
@@ -277,6 +278,7 @@
     <addaction name="actionSeekForwardOneSecond"/>
     <addaction name="actionGoto_Last_Frame"/>
     <addaction name="actionLoop"/>
+    <addaction name="actionAutoPlayNext"/>
     <addaction name="separator"/>
     <addaction name="actionPrevious_Clip"/>
     <addaction name="actionNext_Clip"/>
@@ -398,6 +400,7 @@
    <addaction name="actionNextFrame"/>
    <addaction name="actionGoto_Last_Frame"/>
    <addaction name="actionLoop"/>
+   <addaction name="actionAutoPlayNext"/>
    <addaction name="separator"/>
    <addaction name="actionAudioOutput"/>
    <addaction name="separator"/>
@@ -2841,35 +2844,131 @@ QGroupBox::indicator:checked:disabled {
                     </widget>
                    </item>
                    <item row="3" column="0" colspan="4">
-                    <widget class="QComboBox" name="comboBoxLookAssistFlavor">
-                     <property name="toolTip">
-                      <string>Look Assist flavor: the look laid over Look Assist's analysis. Classic, Cinematic, Film grade, Kodak Vision3 50D or ARRI Alexa: hover an item for what it does. Exposure and white balance are the same in every flavor; changing it re-runs Look Assist on the current clip.</string>
+                    <layout class="QHBoxLayout" name="horizontalLayoutLookAssistFlavor">
+                     <property name="spacing">
+                      <number>4</number>
+                     </property>
+                     <property name="leftMargin">
+                      <number>0</number>
+                     </property>
+                     <property name="topMargin">
+                      <number>0</number>
+                     </property>
+                     <property name="rightMargin">
+                      <number>0</number>
+                     </property>
+                     <property name="bottomMargin">
+                      <number>0</number>
                      </property>
                      <item>
-                      <property name="text">
-                       <string>Classic</string>
-                      </property>
+                      <widget class="QComboBox" name="comboBoxLookAssistFlavor">
+                       <property name="sizePolicy">
+                        <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+                         <horstretch>1</horstretch>
+                         <verstretch>0</verstretch>
+                        </sizepolicy>
+                       </property>
+                       <property name="minimumSize">
+                        <size>
+                         <width>0</width>
+                         <height>0</height>
+                        </size>
+                       </property>
+                       <property name="sizeAdjustPolicy">
+                        <enum>QComboBox::AdjustToMinimumContentsLengthWithIcon</enum>
+                       </property>
+                       <property name="minimumContentsLength">
+                        <number>8</number>
+                       </property>
+                       <property name="toolTip">
+                        <string>Look Assist flavor: the look laid over Look Assist's analysis. Classic, Cinematic, Film grade, Kodak Vision3 50D or ARRI Alexa: hover an item for what it does. Exposure and white balance are the same in every flavor; changing it re-runs Look Assist on the current clip.</string>
+                       </property>
+                       <item>
+                        <property name="text">
+                         <string>Classic — Balanced Neutral</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>Cinematic — Punchy Contrast</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>Film — Matte Teal / Warm</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>Vision3 50D — Vivid Daylight</string>
+                        </property>
+                       </item>
+                       <item>
+                        <property name="text">
+                         <string>ARRI Alexa — Soft Highlights</string>
+                        </property>
+                       </item>
+                      </widget>
                      </item>
                      <item>
-                      <property name="text">
-                       <string>Cinematic</string>
-                      </property>
+                      <widget class="QToolButton" name="toolButtonLookAssistSetDefault">
+                       <property name="sizePolicy">
+                        <sizepolicy hsizetype="Fixed" vsizetype="Fixed">
+                         <horstretch>0</horstretch>
+                         <verstretch>0</verstretch>
+                        </sizepolicy>
+                       </property>
+                       <property name="toolTip">
+                        <string>Set the currently selected Look Assist flavor as the default look profile for all newly opened and ungraded clips.</string>
+                       </property>
+                       <property name="text">
+                        <string>Default</string>
+                       </property>
+                       <property name="checkable">
+                        <bool>true</bool>
+                       </property>
+                       <property name="checked">
+                        <bool>true</bool>
+                       </property>
+                       <property name="autoRaise">
+                        <bool>false</bool>
+                       </property>
+                      </widget>
                      </item>
-                     <item>
-                      <property name="text">
-                       <string>Film grade</string>
-                      </property>
-                     </item>
-                     <item>
-                      <property name="text">
-                       <string>Kodak Vision3 50D</string>
-                      </property>
-                     </item>
-                     <item>
-                      <property name="text">
-                       <string>ARRI Alexa</string>
-                      </property>
-                     </item>
+                    </layout>
+                   </item>
+                   <item row="4" column="0" colspan="4">
+                    <widget class="QLabel" name="labelLookAssistFlavorSummary">
+                     <property name="font">
+                      <font>
+                       <pointsize>9</pointsize>
+                      </font>
+                     </property>
+                     <property name="styleSheet">
+                      <string notr="true">color: palette(placeholder-text);</string>
+                     </property>
+                     <property name="text">
+                      <string>Balanced contrast and natural colour — safe starting point for any clip.</string>
+                     </property>
+                     <property name="wordWrap">
+                      <bool>true</bool>
+                     </property>
+                    </widget>
+                   </item>
+                   <item row="5" column="0" colspan="4">
+                    <widget class="QCheckBox" name="checkBoxLookAssistDynamic">
+                     <property name="toolTip">
+                      <string>Smoothly adapt exposure and white balance across lighting changes over time using keyframes. On by default; uncheck for a static clip-wide look.</string>
+                     </property>
+                     <property name="checked">
+                      <bool>true</bool>
+                     </property>
+                     <property name="text">
+                      <string>Dynamic (Keyframed)</string>
+                     </property>
+                     <property name="checked">
+                      <bool>false</bool>
+                     </property>
                     </widget>
                    </item>
                   </layout>
@@ -10414,6 +10513,17 @@ QGroupBox::indicator:checked:disabled {
     <string>Never ending playback</string>
    </property>
   </action>
+  <action name="actionAutoPlayNext">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Auto Play Next</string>
+   </property>
+   <property name="toolTip">
+    <string>Automatically play next clip when current clip ends</string>
+   </property>
+  </action>
   <action name="actionDropFrameMode">
    <property name="checkable">
     <bool>true</bool>
@@ -10438,6 +10548,9 @@ QGroupBox::indicator:checked:disabled {
    </property>
   </action>
   <action name="actionZoom100">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
    <property name="icon">
     <iconset resource="ressources.qrc">
      <normaloff>:/RetinaIMG/RetinaIMG/Actions-zoom-100-icon.png</normaloff>:/RetinaIMG/RetinaIMG/Actions-zoom-100-icon.png</iconset>
@@ -11470,6 +11583,20 @@ QGroupBox::indicator:checked:disabled {
    </property>
    <property name="toolTip">
     <string>Scopes update on every played frame, like upstream MLV App. This costs the most playback speed.</string>
+   </property>
+  </action>
+  <action name="actionAutoHideEditPanelDuringPlayback">
+   <property name="checkable">
+    <bool>true</bool>
+   </property>
+   <property name="checked">
+    <bool>true</bool>
+   </property>
+   <property name="text">
+    <string>Auto-Hide Edit Panel During Playback</string>
+   </property>
+   <property name="toolTip">
+    <string>Temporarily hide the right Edit panel while playing in a window and restore it when playback stops, reducing play-start delay.</string>
    </property>
   </action>
   <action name="actionPlaybackAutoTarget24">

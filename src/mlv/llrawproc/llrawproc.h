@@ -60,6 +60,10 @@ void applyLLRawProcObjectWorkerIsolatedAnalysisWithChromaSmooth(mlvObject_t * vi
  * the vertical-stripe one-shot all land in a private per-thread shadow. Off by default; only measure-only analysis
  * (the Look Assist window-lit verification) turns it on. Returns the previous value. */
 int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled);
+/* Tells this thread that the frame being processed is a DNG export frame. Dual ISO AMaZE runs on the GPU only while it
+ * is on. dng.c turns it on around its applyLLRawProcObject call and puts the old value back; playback, preview and
+ * rendered export never set it. Off by default. Returns the previous value. */
+int llrpSetDngExportForCurrentThread(int enabled);
 /* The output levels (dng bit depth / black / white) of the last llrawproc run on the calling thread that completed for
  * `video`, live or isolated: the levels its frame is at, which a display render syncs the processing object to. Returns
  * 0 when no run completed for `video` since the last reset on this thread (e.g. the frame came from a cache). */
@@ -68,6 +72,11 @@ int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_de
 void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePresentPreferredForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled);
+/* Thread-scoped OpenGL routing for Qt's prepare-only path. Negative means
+ * explicitly selected but unavailable, zero leaves native CUDA policy alone.
+ * The setter returns the previous value for nested planning scopes. */
+int llrpSetOpenGlReconRouteForCurrentThread(int route);
+int llrpOpenGlReconRouteForCurrentThread(void);
 int llrpResetGpuPlaybackReconRunForTesting(void);
 int llrpGpuPlaybackReconLastRunAttemptedForTesting(void);
 int llrpGpuPlaybackReconLastRunRcForTesting(void);
@@ -115,6 +124,11 @@ typedef struct
     const double * fullres_curve;
     const float * randn05;
     int apply_dither;
+    /* CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1: 1 when this prepared state is for a
+     * reduced-scale (x2/x4) GPU recon that requires the backend's reduced
+     * ISO-period notch kernel. Carried with the state so direct device and GL
+     * texture runs apply the notch identically to retained-device runs. */
+    int reduced_iso_notch;
     /* Zero-based identity of the frame this state was prepared for. The async-H2D
      * preupload gate in llrawproc_gpu_recon_run_backend() keys on this value
      * to decide whether a previously host-staged upload matches the frame
@@ -284,6 +298,50 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
  * clip or LUTs and never runs. 1 when the backend is available; load_ms (may be NULL) receives the call's wall
  * time. Always 0 in a build without the GPU recon loader. */
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2: as llrpGpuPlaybackReconPreloadBackend, but creates the backend NAMED here instead of
+ * the one the environment names (the startup probe passes the name the applied bundle pins). 0 for a NULL or empty
+ * name, and always 0 in a build without the GPU recon loader. */
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): is the playback backend DLL installed? Without an
+ * MLVAPP_GPU_PLAYBACK_RECON_DLL / _RECON_DLL / _EXPORT_DLL path, the loader takes igpu_recon_cuda.dll ONLY from the
+ * application directory (never the working directory or PATH). 1: that file is there (or a test seam stands in for
+ * the DLL, or r11: it cannot be ruled out, e.g. access denied); 0: it is observed absent, and the loader will load nothing;
+ * -1: unknown until a load is tried: an explicit DLL path is set (the user's own choice), or r11 (adversary A5) the
+ * application-directory path cannot be formed (the loader then loads nothing). A file check only: no load, no lock.
+ * Always 0 in a build without the GPU recon loader. */
+int llrpGpuPlaybackReconBackendInstalled(void);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r19 (adversary 4dd9315f:A1): PlaybackBackend pins the default DLL's absence while the session's
+ * label says "not installed" and the CUDA environment is on anyway (the profiling preset applies it whatever was observed).
+ * While pinned, the loader refuses the default application-directory DLL (one added since, or one still cached), so the route
+ * stays the CPU recon the label names. r24 (adversary d7d4c8d1:A2): it refuses every other DLL key too (an explicit
+ * MLVAPP_GPU_EXPORT_DLL the raw worker's export lookup takes, or a playback DLL path set after the label). Only the session's own probe (the one thread with a probe deadline,
+ * llrpGpuPlaybackReconSetProbeDeadlineForThisThread) loads past the pin, and the session sets the pin again from that probe's
+ * answer, so no other thread loads a DLL between the check and the new label. */
+void llrpGpuPlaybackReconPinDefaultAbsence(int pinned);
+int llrpGpuPlaybackReconDefaultAbsencePinned(void);
+/* r19 (adversary 6a14e44d:A6): PlaybackBackend pins recon OFF while the session's label says "CPU recon (profiling preset:
+ * GPU safe start)" and the preset's CUDA environment is on. A clip open can lift the safe start (GpuDeviceLossBreaker), and
+ * the loader then started CUDA recon from any DLL under that label. While pinned the loader refuses every recon DLL except on
+ * the session's own probe thread; the session lifts it from that probe's answer (the preset accepted again), or when the preset
+ * is turned off. */
+void llrpGpuPlaybackReconPinOff(int pinned);
+int llrpGpuPlaybackReconPinnedOff(void);
+/* r10 (adversary A1 on 71e67f52): a startup probe that timed out may hold the backend mutex for good. While wedged, the info
+ * read only takes the mutex if it is free, and the availability checks, the preload and the GL reset answer "no backend" at
+ * once instead of waiting. PlaybackBackend sets it on a probe timeout; r11 (adversary A1 on 115f56f4): it stays set for the
+ * session, a late return included, so a backend a late create makes is never used under the session's CPU label.
+ * r11 (Grok G4 on ac39795e): EVERY blocking acquisition of the backend mutex outside the test seams checks it first: the
+ * recon run, the copy to GL, the retained release, the outstanding count, the size-change refusals and the notch read too
+ * (tools/repo_hygiene/test_gpu_recon_backend_mutex_wedge_census.py lists them and fails on a new unguarded one). */
+void llrpGpuPlaybackReconSetWedged(int wedged);
+int llrpGpuPlaybackReconWedged(void);
+/* PLAYBACK-BACKEND-SETTING-UI-1 r18 (adversary a3ad0e1d:A1): a bounded probe's worker hands its shared deadline to the loader
+ * (what is left of it, in microseconds, measured AFTER sampled_qpc = llrpGpuPlaybackReconProbeClockNow(), so a pause between
+ * the two can only bring the deadline earlier; none left means it has come; r18 6a14e44d:A1). On this thread only, llrpGpuPlaybackReconWedged() then answers 1 once the
+ * deadline has come, so every wedge read before a loader stage (the DLL load, the backend create) refuses a stage the waiter has
+ * already given up on, before the window's thread has woken to set the session's wedge. */
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us);
+long long llrpGpuPlaybackReconProbeClockNow(void);
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1: the paused recon warm run (platform/qt/PlaybackReconWarmRun.h) runs the
  * Play frame-0 prepare-only recon on the recon worker thread. Save moves this thread's last-run playback recon state
  * (what the llrpGpuPlaybackReconGetLast* calls return) aside and leaves it empty; Restore drops what the warm left and
@@ -309,6 +367,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
 typedef void (*llrpGpuPlaybackPreuploadObserver_t)(uint64_t, const uint16_t *, size_t);
 void llrpSetGpuPlaybackPreuploadObserverForTesting(llrpGpuPlaybackPreuploadObserver_t observer);
 int llrpGpuPlaybackReconResetGlTextureResources(void);
+int llrpGpuPlaybackReconDrainBroken(void);
 int llrpGpuPlaybackReconRunGlTexture(const llrpGpuPlaybackReconState_t * state,
                                      const uint16_t * raw_input_bayer14,
                                      size_t raw_image_size,
@@ -334,7 +393,12 @@ int llrpGpuPlaybackReconGetLastRetainedDeviceBayer16(
     llrpGpuPlaybackRetainedDeviceBayer16_t * retained_out);
 int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token);
 /* PLAYBACK-CUDA-HONOUR-SCALE-1: retained outputs not yet released, and how
- * many runs were refused because they needed new clip dimensions meanwhile. */
+ * many runs were refused because they needed new clip dimensions meanwhile.
+ * PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4): in a wedged session
+ * (llrpGpuPlaybackReconWedged) neither waits on the backend mutex; each
+ * answers its UNKNOWN value below at once. */
+#define LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN (-1)
+#define LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN ((uint64_t)-1)
 int llrpGpuPlaybackReconRetainedOutstandingCount(void);
 /* HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 r7: the deferred-release
  * lever's engagement. A release that finds the backend mutex busy is queued
@@ -406,7 +470,33 @@ void llrpSetGpuReconEventLogger(llrpGpuReconEventLogger_t logger);
  * "recon:preupload" on the preupload's own thread, failure only; its "no free
  * slot" back-pressure return is not reported unless a CUDA code was noted.
  * NULL uninstalls; with no sink the cost is one pointer test per call, and with
- * a sink one relaxed load per call while no code is pending. */
+ * a sink one relaxed load per call while no code is pending.
+ * PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4/r5: when the CUDA probe's
+ * availability check (llrpGpuPlaybackReconProbeBackend) is refused, the codes
+ * kept from before its own create (a released backend's, the destroy of the
+ * backend this check replaced included) are emitted first, as
+ * "recon:uncaptured" orphans. The codes noted from its create on (its create's,
+ * and the cleanup of the backend it failed to make) follow as orphans of stage
+ * LLRP_GPU_STAGE_PROBE_CREATE, so a listener can tell the probe's own code from
+ * an older one by the record alone. r5: the check makes no drain call of its
+ * own; a loaded backend's pending codes stay for the next captured call.
+ * r8: a DLL with no sequence word but with its pending words (r5, r6) splits
+ * each channel at its pending count read at the mark: a code is sent as the
+ * probe's only when it was queued behind every code pending then.
+ * r11 (sol r10 B1, B2): a code is the probe's only by its identity, never by
+ * its place alone: it lies provably after the mark AND its site is a "create:"
+ * site (only igpu_recon_create notes those, and it runs only under the backend
+ * mutex the probe holds). r14: or one of the exact sites a DLL built before
+ * r11 noted inside igpu_recon_create ("cudaSetDevice(dev)",
+ * "cudaGetDeviceProperties(&prop, dev)", "stream_rc", "const_rc"; no version
+ * notes them anywhere else). A code whose owner the record cannot prove goes out as
+ * LLRP_GPU_STAGE_PROBE_UNATTRIBUTED: one provably after the mark at any other
+ * site (another operation's), one the pending split cannot place because the
+ * ring dropped notes after the mark, and every appended code of a DLL that gave
+ * the mark no count. A listener books no key for it (neither the open clip nor
+ * the startup key) and never sets safe start from it. */
+#define LLRP_GPU_STAGE_PROBE_CREATE "recon:probe_create"
+#define LLRP_GPU_STAGE_PROBE_UNATTRIBUTED "recon:probe_unattributed"
 typedef void (*llrpGpuStageTelemetrySink_t)(const char * stage, int rc, double ms,
                                             int cuda_code, const char * cuda_name,
                                             const char * site, const char * role,
@@ -460,7 +550,32 @@ typedef struct
     int allocated_bytes_valid;
     uint64_t allocated_bytes;
     int skip_code;
+    /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1: this export run's GPU Dual-ISO recon configure outcome (all 0 when
+     * the run never reached the configure decision: CPU-only, skipped, backend unavailable). configure_evaluated:
+     * the decision was reached. cache_hit: evaluated and no configure call was made (set_iso_pattern, set_clip,
+     * set_luts or set_reduced_iso_notch). set_iso_pattern / set_luts / set_reduced_iso_notch: that call was made.
+     * set_clip_reason: llrpGpuReconSetClipReason_t (NONE when set_clip was not called). configure_failed: a
+     * configure call made by this run returned non-zero. */
+    int configure_evaluated;
+    int cache_hit;
+    int set_iso_pattern;
+    int set_clip_reason;
+    int set_luts;
+    int configure_failed;
+    int set_reduced_iso_notch;
 } llrpGpuExportTelemetry_t;
+
+/* Why a GPU recon run called set_clip. The numbers are fixed (the export profile JSON writes each one's name):
+ * append only. */
+typedef enum
+{
+    LLRP_GPU_RECON_SET_CLIP_REASON_NONE = 0,
+    LLRP_GPU_RECON_SET_CLIP_REASON_FIRST = 1,
+    LLRP_GPU_RECON_SET_CLIP_REASON_DIMS = 2,
+    LLRP_GPU_RECON_SET_CLIP_REASON_PATTERN = 3,
+    LLRP_GPU_RECON_SET_CLIP_REASON_LEVELS = 4,
+    LLRP_GPU_RECON_SET_CLIP_REASON_COUNT = 5
+} llrpGpuReconSetClipReason_t;
 
 typedef enum
 {

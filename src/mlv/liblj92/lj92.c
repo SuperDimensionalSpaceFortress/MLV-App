@@ -1397,6 +1397,8 @@ static void free_memory(ljp* self) {
     self->rowcache = NULL;
 }
 
+static void lj92_note_live_handles(long delta);
+
 int lj92_open(lj92* lj,
               uint8_t* data, int datalen,
               int* width,int* height, int* bitdepth, int* components) {
@@ -1452,6 +1454,7 @@ int lj92_open(lj92* lj,
         *bitdepth = self->bits;
         *components = self->components;
         *lj = self;
+        lj92_note_live_handles(1);
     }
     return ret;
 }
@@ -1582,10 +1585,32 @@ double lj92_get_last_pred1_fast_path_predictor_ms(void) {
     return g_lj92_last_pred1_fast_path_predictor_ms;
 }
 
+/* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 (R6): open decoder handles, process-wide; a test reads it to prove no path
+ * leaks a handle (the decode-failure branch of getMlvRawFrameUint16Direct used to). */
+static long g_lj92_live_handles = 0;
+
+static void lj92_note_live_handles(long delta) {
+#if defined(__GNUC__)
+    __atomic_add_fetch(&g_lj92_live_handles, delta, __ATOMIC_ACQ_REL);
+#else
+    g_lj92_live_handles += delta;
+#endif
+}
+
+long lj92_live_handles_for_testing(void) {
+#if defined(__GNUC__)
+    return __atomic_load_n(&g_lj92_live_handles, __ATOMIC_ACQUIRE);
+#else
+    return g_lj92_live_handles;
+#endif
+}
+
 void lj92_close(lj92 lj) {
     ljp* self = lj;
-    if (self != NULL)
+    if (self != NULL) {
         free_memory(self);
+        lj92_note_live_handles(-1);
+    }
     free(self);
 }
 

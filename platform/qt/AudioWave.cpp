@@ -8,8 +8,10 @@
 #include <QDebug>
 #include <QLinearGradient>
 #include <QPainter>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include "AudioWave.h"
-#include "math.h"
 
 //Constructor
 AudioWave::AudioWave()
@@ -41,55 +43,69 @@ AudioWave::~AudioWave()
 QImage AudioWave::getMonoWave(int16_t *pAudioTrack, uint64_t audioSize, uint16_t width, int pixelRatio)
 {
     if( width == 0 ) return *m_pAudioWave;
+    if( pixelRatio <= 0 ) pixelRatio = 1;
     delete m_pAudioWave;
 
-    width *= pixelRatio;
+    const uint64_t scaledWidth = static_cast<uint64_t>( width ) * static_cast<uint64_t>( pixelRatio );
+    const int imgWidth = static_cast<int>( scaledWidth > 65535ULL ? 65535ULL : scaledWidth );
+    const int imgHeight = 32 * pixelRatio;
 
-    m_pAudioWave = new QImage( width, 32 * pixelRatio, QImage::Format_RGB888 );
+    m_pAudioWave = new QImage( imgWidth, imgHeight, QImage::Format_RGB888 );
 
     //Background with gradient
-    QRect rect( 0, 0, width, 32 * pixelRatio );
+    QRect rect( 0, 0, imgWidth, imgHeight );
     QPainter painter( m_pAudioWave );
     QLinearGradient gradient( rect.topLeft(), (rect.topLeft() + rect.bottomLeft() ) / 2 ); // diagonal gradient from top-left to bottom-right
     gradient.setColorAt( 0, QColor( 99, 120, 106, 255 ) );
     gradient.setColorAt( 1, QColor( 43, 74, 53, 255 ) );
     painter.fillRect(rect, gradient);
 
-    //If no data -> no wave -> return
-    if( pAudioTrack == NULL ) return *m_pAudioWave;
+    //If no data or shorter than 1 int16 sample -> no wave -> return
+    const uint64_t totalSamples = audioSize / sizeof( int16_t );
+    if( pAudioTrack == NULL || totalSamples == 0 || imgWidth <= 0 ) return *m_pAudioWave;
 
-    uint64_t pointPackageSize = audioSize / (uint64_t)width / sizeof(int16_t);
+    const uint64_t pointPackageSize = totalSamples / static_cast<uint64_t>( imgWidth );
+    const int maxBarHeight = imgHeight - 1;
 
     //For each point in the graphic
-    for( uint64_t x = 0; x < (uint64_t)width; x++ )
+    for( int x = 0; x < imgWidth; x++ )
     {
-        int16_t y = 0;
+        int32_t maxPeak = 0;
 
-        //pack samples to
-        for( uint64_t i = 0; i < pointPackageSize; i++ )
+        if( pointPackageSize > 0 )
         {
-            //positive part
-            if( pAudioTrack[ ( ( pointPackageSize * x ) + i ) ] > y )
+            const uint64_t base = pointPackageSize * static_cast<uint64_t>( x );
+            for( uint64_t i = 0; i < pointPackageSize && ( base + i ) < totalSamples; i++ )
             {
-                y = pAudioTrack[ ( ( pointPackageSize * x ) + i ) ];
-            }
-            //negativ part (mirrored)
-            else if( -pAudioTrack[ ( ( pointPackageSize * x ) + i ) ] > y )
-            {
-                y = -pAudioTrack[ ( ( pointPackageSize * x ) + i ) ] - 1;
+                const int32_t sample = static_cast<int32_t>( pAudioTrack[base + i] );
+                const int32_t mag = sample >= 0 ? sample : ( sample == -32768 ? 32767 : -sample - 1 );
+                if( mag > maxPeak ) maxPeak = mag;
             }
         }
+        else
+        {
+            // Tiny truncated clip (< imgWidth samples): map column x safely into [0, totalSamples - 1]
+            const uint64_t sampleIdx = ( static_cast<uint64_t>( x ) * totalSamples ) / static_cast<uint64_t>( imgWidth );
+            const int32_t sample = static_cast<int32_t>( pAudioTrack[sampleIdx] );
+            maxPeak = sample >= 0 ? sample : ( sample == -32768 ? 32767 : -sample - 1 );
+        }
+
+        // Guard zero/silent energy BEFORE calling log() so log(0) -> -inf -> UB cast can never occur
+        if( maxPeak <= 0 ) continue;
 
         //Some funny math to make it nice at max height of 32 pixel
-        y = ( 100.0 * log( y ) + y / 10.0 ) / 116 * pixelRatio;
-        //And make it safe
-        if( y > ( ( 32  * pixelRatio ) - 1 ) ) y = ( 32  * pixelRatio ) - 1;
+        const double scaled = ( 100.0 * std::log( static_cast<double>( maxPeak ) ) + static_cast<double>( maxPeak ) / 10.0 )
+                            / 116.0 * static_cast<double>( pixelRatio );
+        if( !std::isfinite( scaled ) || scaled <= 0.0 ) continue;
+        const double clamped = scaled > static_cast<double>( maxBarHeight ) ? static_cast<double>( maxBarHeight ) : scaled;
+        const int barHeight = static_cast<int>( clamped );
 
         //Paint point
-        for( int i = 0; i < y; i++ )
+        for( int i = 0; i < barHeight; i++ )
         {
-            QColor color = QColor( m_red[(int)(i / pixelRatio)], m_green[(int)(i / pixelRatio)], 100, 255 );
-            m_pAudioWave->setPixelColor( x, ( 32  * pixelRatio ) - 1 - i, color );
+            const int lutIdx = std::max( 0, std::min( 31, i / pixelRatio ) );
+            QColor color = QColor( m_red[lutIdx], m_green[lutIdx], 100, 255 );
+            m_pAudioWave->setPixelColor( x, imgHeight - 1 - i, color );
         }
     }
 

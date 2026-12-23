@@ -21,6 +21,7 @@ EXPORTS
     igpu_recon_take_cuda_error
     igpu_recon_drain_cuda_errors
     igpu_recon_cuda_error_pending_word
+    igpu_recon_cuda_error_sequence_word
     igpu_recon_last_device_output
     igpu_recon_retain_last_device_output
     igpu_recon_release_retained_device_output
@@ -28,3 +29,4 @@ EXPORTS
     igpu_recon_allocated_bytes
     igpu_recon_set_reduced_iso_notch
     igpu_recon_set_iso_pattern
+    igpu_recon_set_amaze_frame
