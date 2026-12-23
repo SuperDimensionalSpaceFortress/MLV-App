@@ -138,6 +138,16 @@ QJsonArray Updater::parseReleaseList( bool *ok ) const
         return QJsonArray();
     }
 
+    const QJsonArray array = doc.array();
+    for( const QJsonValue &entry : array )
+    {
+        if( !entry.isObject() )
+        {
+            qDebug() << "paths json file contains non-object release entry.";
+            return QJsonArray();
+        }
+    }
+
     if( ok ) *ok = true;
-    return doc.array();
+    return array;
 }
