@@ -26,7 +26,9 @@ static void (*g_beforeStageTimingOpenHook)() = nullptr;
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -679,12 +681,14 @@ TEST(DualIsoAppliedStageLog, ConcurrentRunsKeepEachGroupWholeUnderAForcedInterle
 namespace
 {
 
-// Runs `childTest` in `mode` with timing on and compares the whole log with `expected`, line by line.
-void assertChildWritesExactly(const QString & mode, const QString & childTest, const QStringList & expected)
+// Runs `childTest` in `mode` with timing on and compares the log's whole text with the `expected` lines. The child runs
+// `childTest` alone, so it never gets back here.
+void assertChildWritesExactly(const QString & mode, const QString & childTest, const QStringList & expected,
+                              const QString & logName = QStringLiteral("stage-timing.log"))
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QString file = dir.filePath(QStringLiteral("stage-timing.log"));
+    const QString file = dir.filePath(logName);
     const ChildRun run = runChild(mode, file, true, childTest);
     if (run.exitCode != 0) std::cerr << run.output.toStdString() << "\n";
     ASSERT_TRUE(run.finished);
@@ -693,12 +697,10 @@ void assertChildWritesExactly(const QString & mode, const QString & childTest, c
 
     QFile log(file);
     ASSERT_TRUE(log.open(QIODevice::ReadOnly | QIODevice::Text));
-    const QStringList lines = QString::fromUtf8(log.readAll()).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-    if (lines != expected) {
-        std::cerr << "stage log (" << lines.size() << " lines):\n";
-        for (const QString & line : lines) std::cerr << "  " << line.toStdString() << "\n";
-    }
-    ASSERT_TRUE(lines == expected);
+    const QString text = QString::fromUtf8(log.readAll());
+    const QString expectedText = expected.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    if (text != expectedText) std::cerr << "stage log:\n" << text.toStdString() << "expected:\n" << expectedText.toStdString();
+    ASSERT_TRUE(text == expectedText);
 }
 
 struct FirstOpenGate
@@ -706,7 +708,9 @@ struct FirstOpenGate
     std::mutex m;
     std::condition_variable cv;
     int arrived = 0;
-    bool firstReturned = false;
+    int returned = 0;
+    FILE * streams[2] = { nullptr, nullptr };   // in the order the threads returned
+    void (*beforeSecondOpens)() = nullptr;
     bool timedOut = false;
 };
 
@@ -722,7 +726,33 @@ void holdBothFirstOpens()
     gate.cv.notify_all();
     if (!gate.cv.wait_for(lock, std::chrono::seconds(30), [&gate] { return gate.arrived >= 2; })) gate.timedOut = true;
     if (order < 2) return;
-    if (!gate.cv.wait_for(lock, std::chrono::seconds(30), [&gate] { return gate.firstReturned; })) gate.timedOut = true;
+    if (!gate.cv.wait_for(lock, std::chrono::seconds(30), [&gate] { return gate.returned >= 1; })) gate.timedOut = true;
+    if (gate.beforeSecondOpens) gate.beforeSecondOpens();
+}
+
+// Two threads ask for the stream through the hold above; g_firstOpenGate then has what each one got. Asserts nothing.
+void raceTheFirstOpen(void (*beforeSecondOpens)())
+{
+    g_firstOpenGate.beforeSecondOpens = beforeSecondOpens;
+    g_beforeStageTimingOpenHook = holdBothFirstOpens;
+    const auto openStream = [] {
+        FILE * const stream = mlv_stage_timing_stream();
+        {
+            std::lock_guard<std::mutex> lock(g_firstOpenGate.m);
+            g_firstOpenGate.streams[g_firstOpenGate.returned++] = stream;
+        }
+        g_firstOpenGate.cv.notify_all();
+    };
+    std::thread one(openStream);
+    std::thread two(openStream);
+    one.join();
+    two.join();
+    g_beforeStageTimingOpenHook = nullptr;
+}
+
+void makeTheLogsFolder()
+{
+    QDir().mkpath(QFileInfo(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")).path());
 }
 
 } // namespace
@@ -744,7 +774,6 @@ TEST(DualIsoAppliedStageLog, ChildWritesFromTwoTranslationUnitsUnderTheReExec)
 
 TEST(DualIsoAppliedStageLog, TranslationUnitsShareOneStream)
 {
-    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
     assertChildWritesExactly(
         QStringLiteral("two_units"),
         QStringLiteral("DualIsoAppliedStageLog.ChildWritesFromTwoTranslationUnitsUnderTheReExec"),
@@ -760,25 +789,11 @@ TEST(DualIsoAppliedStageLog, ChildRacesTheFirstOpenUnderTheReExec)
     if (qgetenv(kChildModeVar) != "first_open_race") return;
     ASSERT_TRUE(mlv_stage_timing_enabled());
 
-    g_beforeStageTimingOpenHook = holdBothFirstOpens;
-    FILE * streams[2] = { nullptr, nullptr };
-    const auto openStream = [&streams](int index) {
-        streams[index] = mlv_stage_timing_stream();
-        {
-            std::lock_guard<std::mutex> lock(g_firstOpenGate.m);
-            g_firstOpenGate.firstReturned = true;
-        }
-        g_firstOpenGate.cv.notify_all();
-    };
-    std::thread one(openStream, 0);
-    std::thread two(openStream, 1);
-    one.join();
-    two.join();
-    g_beforeStageTimingOpenHook = nullptr;
-
+    raceTheFirstOpen(nullptr);
+    FILE * const * const streams = g_firstOpenGate.streams;
     ASSERT_EQ(2, g_firstOpenGate.arrived);   // both threads found no stream open
     ASSERT_FALSE(g_firstOpenGate.timedOut);
-    ASSERT_TRUE(streams[0] != nullptr && streams[0] != stderr);
+    ASSERT_TRUE(streams[0]!= nullptr && streams[0] != stderr);
     ASSERT_TRUE(streams[1] != nullptr && streams[1] != stderr);
     if (streams[0] != streams[1]) std::cerr << "two streams are open on the log: the threads got different FILE pointers\n";
     ASSERT_TRUE(streams[0] == streams[1]);
@@ -791,10 +806,43 @@ TEST(DualIsoAppliedStageLog, ChildRacesTheFirstOpenUnderTheReExec)
 
 TEST(DualIsoAppliedStageLog, ThreadsThatRaceTheFirstOpenShareOneStream)
 {
-    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
     assertChildWritesExactly(
         QStringLiteral("first_open_race"),
         QStringLiteral("DualIsoAppliedStageLog.ChildRacesTheFirstOpenUnderTheReExec"),
         { QStringLiteral("[mlv-stage-timing] frame=0 stage=test_race ms=1.000"),
           QStringLiteral("[mlv-stage-timing] frame=1 stage=test_race ms=1.000") });
+}
+
+// Runs only under the re-exec below (the mode variable unset is a no-op pass).
+TEST(DualIsoAppliedStageLog, ChildOpensTheLogAfterAFailedOpenUnderTheReExec)
+{
+    if (qgetenv(kChildModeVar) != "late_log") return;
+    ASSERT_TRUE(mlv_stage_timing_enabled());
+
+    // The first thread cannot open the log (its folder is missing). The folder is there before the second one opens.
+    raceTheFirstOpen(makeTheLogsFolder);
+    FILE * const * const streams = g_firstOpenGate.streams;
+    ASSERT_EQ(2, g_firstOpenGate.arrived);
+    ASSERT_FALSE(g_firstOpenGate.timedOut);
+    ASSERT_TRUE(streams[0] == stderr);
+    if (streams[1] == stderr) std::cerr << "the log opens now, but the failed open left stderr as the stream\n";
+    ASSERT_TRUE(streams[1] != nullptr && streams[1] != stderr);
+    ASSERT_TRUE(mlv_stage_timing_stream() == streams[1]);
+
+    std::fprintf(streams[1], "[mlv-stage-timing] frame=3 stage=test_late ms=1.000\n");
+    std::fflush(streams[1]);
+    mlvNoteLlrawprocStageGroupForTest(5, 4.0, 2.0, LLRP_DUAL_ISO_OUTCOME_APPLIED, 0);   // another unit, the same log
+}
+
+// (adversary 7ec37874:A1) A log that does not open yet must not send the rest of the process's records to stderr.
+TEST(DualIsoAppliedStageLog, LogThatOpensLateGetsEveryLaterRecord)
+{
+    assertChildWritesExactly(
+        QStringLiteral("late_log"),
+        QStringLiteral("DualIsoAppliedStageLog.ChildOpensTheLogAfterAFailedOpenUnderTheReExec"),
+        { QStringLiteral("[mlv-stage-timing] frame=3 stage=test_late ms=1.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc ms=4.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso ms=2.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_applied ms=0.000") },
+        QStringLiteral("not-there-yet/stage-timing.log"));
 }
