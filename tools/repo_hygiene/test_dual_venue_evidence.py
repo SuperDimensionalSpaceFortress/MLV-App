@@ -3473,10 +3473,10 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(receipt["outcome"], "FAIL")
 
     # -- VENUE-LEG-EVIDENCE-READ-GUARD-1: a half-written evidence file is a failed collection -----------------------------
-    def run_leg_with_evidence_fault(self, name: str, fault: str, token: str | None = None, dv: Path = DV) -> tuple[subprocess.CompletedProcess, dict]:
+    def run_leg_with_evidence_fault(self, name: str, fault: str, token: str | None = None, dv: Path = DV, **capture) -> tuple[subprocess.CompletedProcess, dict]:
         """One leg whose published `name` carries `fault`, applied after the harness's own last write of it (stamp_identity)."""
         if token is None:
-            self.write_artifacts()
+            self.write_artifacts(**capture)
         elif token == "SMOKE_RUN_FAILED":
             self.write_artifacts(source_frames=False, summary={"result": token, "smokeExitCode": 1})
         else:
@@ -3498,9 +3498,10 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
             elif fault != "whole":
                 path.write_bytes({"empty": b"", "null": b"null", "nul-filled": b"\0" * 64}[fault])
 
-        codes = {"GPU_RECON_FRAMES_ZERO": 13, "SMOKE_RUN_FAILED": 18}
+        # (the job prints the smoke's exit code after this token, as playback-attr-3-cuda-job.ps1 does)
+        codes = {"GPU_RECON_FRAMES_ZERO": ("GPU_RECON_FRAMES_ZERO", 13), "SMOKE_RUN_FAILED": ("SMOKE_RUN_FAILED EXIT=1", 18)}
         with unittest.mock.patch.object(self, "stamp_identity", stamp_then_break):
-            proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(), token=(token, codes[token]) if token else None, dv=dv)
+            proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(), token=codes[token] if token else None, dv=dv)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIsNotNone(receipt, "a leg that ran always ends in a receipt:\n" + proc.stdout + proc.stderr)
         return proc, receipt
@@ -3520,13 +3521,15 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
                 self.assertIn("DVE_OUTCOME=UNRESOLVED", proc.stdout)
                 self.assertRegex(detail, r"\Acollection-failed: parse \S.*[\\/]" + re.escape(name) + r" \S", "the step, the file and the reason")
                 self.assertNotIn("RUNNER_ERROR", detail)
-                smoke = ": smoke exit 1; kept as hashed local evidence: run log" if token == "SMOKE_RUN_FAILED" and name != "summary.json" else ""
+                source = " (from the RESULT line)" if name == "summary.json" else ""
+                smoke = f": smoke exit 1{source}; kept as hashed local evidence: run log" if token == "SMOKE_RUN_FAILED" else ""
                 self.assertTrue(detail.endswith(f"(the job result was {token or 'MEASUREMENT_CAPTURED'}{smoke})"), detail)
                 self.assertIsNone(receipt["metrics"], "nothing is counted from a leg whose evidence did not arrive whole")
                 kept, folder = receipt["evidence"], receipt["evidence"]["localEvidenceDir"]
                 self.assertIsNotNone(folder, "the receipt says where the evidence is")
-                for key, file in (("summaryJsonSha256", "summary.json"), ("evidenceManifestSha256", "evidence-manifest.json"), ("resultJsonSha256", "result.json"),
-                                  ("logSha256", "logs/smoke-run.log")):
+                self.assertIsNone(kept["resultJsonSha256"], "a receipt that binds result.json lets the chain count the leg")
+                self.assertIn(hashlib.sha256((Path(folder) / name).read_bytes()).hexdigest(), detail, "the refusal names the refused bytes")
+                for key, file in (("summaryJsonSha256", "summary.json"), ("evidenceManifestSha256", "evidence-manifest.json"), ("logSha256", "logs/smoke-run.log")):
                     self.assertEqual(kept[key], hashlib.sha256((Path(folder) / file).read_bytes()).hexdigest(), f"evidence.{key} is the kept {file}")
         for fault in ("bom-and-newline", "whole"):
             with self.subTest(file=name, fault=f"{fault}: a retry that finds the file whole"):
@@ -3541,6 +3544,36 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
 
     def test_an_unreadable_result_json_is_a_failed_collection(self) -> None:
         self.assert_unreadable_evidence_is_a_failed_collection("result.json")
+
+    def test_a_leg_whose_evidence_did_not_arrive_whole_is_never_a_counted_leg(self) -> None:
+        """Adversary A1 on 5a30d66c: the chain and the lease batch count a leg by its pre-load and host load, whatever its outcome. The readers here are theirs."""
+        quiet = {"state": "quiet", "provisional": False, "before": {"collected": True}, "after": {"collected": True}}
+        rows = [("summary.json", "whole")] + [(n, f) for n in ("summary.json", "evidence-manifest.json", "result.json") for f in ("cut", "nul-after", "trailing-comma")]
+        paths = []
+        for name, fault in rows:
+            proc, receipt = self.run_leg_with_evidence_fault(name, fault, summary={"cpuQuiescence": {"timeMeanPercent": 5}}, host_load=quiet)
+            self.assertEqual(receipt["outcome"], "PASS" if fault == "whole" else "UNRESOLVED", receipt["outcomeDetail"])
+            paths.append(re.search(r"(?m)^DVE_RECEIPT_PATH=(.+?)\r?$", proc.stdout)[1])
+        (self.tmp / "paths.json").write_text(json.dumps(paths), encoding="utf-8")
+        proc = run_pwsh(["-Command", f"Import-Module '{DV / 'VenueChain.psm1'}' -DisableNameChecking; foreach ($p in (ConvertFrom-Json (Get-Content -Raw -LiteralPath '{self.tmp / 'paths.json'}'))) {{ "
+                         "$h = Get-VenueLegHostLoad -ReceiptPath $p -PlannedLegType 'speed'; $m = Get-VenueLegPreLoadMean -ReceiptPath $p; "
+                         "\"$($h.state) $([bool](Get-VenueReferenceHostLoadRefusal -LegId 'unit' -Standing $h)) $m\" }"])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        said = proc.stdout.splitlines()
+        self.assertEqual(said[0], "quiet False 5", "the control: the same leg with whole evidence is a counted leg")
+        self.assertEqual([(row, line) for row, line in zip(rows[1:], said[1:], strict=True) if not line.startswith("unknown True")], [])
+
+    def test_the_receipt_is_derived_from_the_bytes_it_hashed(self) -> None:
+        """Adversary A3 on 5a30d66c: the three local files are replaced after they were hashed. What the receipt says still comes from the hashed bytes."""
+        anchor = "        # (the comma keeps the byte[] one object: a pipeline would unroll it byte by byte)\n"
+        swap = ("        [IO.File]::WriteAllText($summaryLocal, '{\"result\":\"SMOKE_RUN_FAILED\",\"smokeExitCode\":9}')\n"
+                "        foreach ($f in $manifestLocal, $resultLocal) { [IO.File]::WriteAllText($f, '{') }\n")
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", anchor, swap + anchor)])
+        _, receipt = self.run_leg_with_evidence_fault("summary.json", "whole", "SMOKE_RUN_FAILED", dv=dv)
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("smoke exit 1; kept", receipt["outcomeDetail"])
+        for key, name in (("summaryJsonSha256", "summary.json"), ("evidenceManifestSha256", "evidence-manifest.json"), ("resultJsonSha256", "result.json")):
+            self.assertEqual(receipt["evidence"][key], hashlib.sha256((self.artifacts / name).read_bytes()).hexdigest(), key)
 
     def test_a_missing_or_locked_evidence_file_keeps_its_typed_outcome(self) -> None:
         # Typed before the fix too: an unpublished file is judged by the receipt oracle (INVALID for a capture), and a held one is a failed copy, or a
@@ -3611,7 +3644,7 @@ foreach ($b64 in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
     $key = @($files.Keys)[$i % 3]; $path = Join-Path $Scratch $files[$key]
     [IO.File]::WriteAllBytes($path, $bytes); $claims[$key] = Get-DvSha256OfBytes $bytes
     $row = [ordered]@{ collected = $null; why = $null; verified = $null; reasons = @() }
-    try { $row.collected = Read-DvCollectedJson $path } catch { $row.why = [string]$_.Exception.Message }
+    try { $row.collected = Read-DvCollectedJson $path $bytes } catch { $row.why = [string]$_.Exception.Message }
     $set = & $module { param($r, $d) Read-DvEvidenceSet -Receipt $r -EvidenceDir $d } ([pscustomobject]@{ evidence = [pscustomobject]$claims }) $Scratch
     if ($set.complete) { $row.verified = $set.($fields[$i % 3]) }
     $row.reasons = @($set.invalid) + @($set.incomplete)

@@ -527,28 +527,35 @@ function Invoke-DvCollect([string]$Step, [string]$Path, [scriptblock]$Action) {
     }
 }
 
-function Read-DvCollectedJson([string]$Path) {
+function Read-DvCollectedJson([string]$Path, [byte[]]$Bytes) {
     # VENUE-LEG-EVIDENCE-READ-GUARD-1: one collected JSON record. Bytes that are not one whole JSON object (cut part-way, empty, a bare null) are a file that did not
     # arrive whole: a failed 'parse' step of the collection, never a RUNNER_ERROR and never read as a file the job did not publish.
     # r2 (sol A1): the module's strict reader, the one Read-DvEvidenceSet uses on the same bytes later. ConvertFrom-Json alone also takes a raw NUL between or
-    # after the tokens and a trailing comma, which no writer of these files emits (ConvertTo-Json does not).
-    $bytes = [byte[]](Invoke-DvCollect 'read' $Path { , [IO.File]::ReadAllBytes($Path) })
+    # after the tokens and a trailing comma, which no writer of these files emits (ConvertTo-Json does not). -Bytes are the bytes the receipt's sha256 was taken
+    # from: the file is never opened a second time (adversary A3 on 5a30d66c), and a refusal names that sha256.
     Invoke-DvCollect 'parse' $Path {
-        $doc = ConvertFrom-DvStrictJsonBytes -Bytes $bytes
-        if ($null -eq $doc) { throw "the file is not one whole JSON object in strict UTF-8 JSON ($($bytes.Length) bytes)" }
+        $doc = ConvertFrom-DvStrictJsonBytes -Bytes $Bytes
+        if ($null -eq $doc) { throw "the file is not one whole JSON object in strict UTF-8 JSON ($($Bytes.Length) bytes, sha256 $(Get-DvSha256OfBytes $Bytes))" }
         $doc
     }
 }
 
-function Get-SmokeFailureNote([string]$ResultToken, $Summary, $Evidence) {
-    # DVE-LEG-TERMINALS-1 item 3: why a smoke run failed, and which of its records are kept (never a path: tokens and counts only). '' for any other result, and
-    # when the summary that holds the exit code could not be read.
-    if ($ResultToken -cne 'SMOKE_RUN_FAILED' -or $null -eq $Summary) { return '' }
-    $smokeExit = $(if ($Summary.PSObject.Properties['smokeExitCode']) { [string]$Summary.smokeExitCode } else { '' })
+function Get-SmokeFailureNote([string]$ResultToken, $Summary, $Evidence, [string]$Stdout) {
+    # DVE-LEG-TERMINALS-1 item 3: why a smoke run failed, and which of its records are kept (never a path: tokens and counts only). '' for any other result.
+    if ($ResultToken -cne 'SMOKE_RUN_FAILED') { return '' }
+    $smokeExit = $(if ($null -ne $Summary -and $Summary.PSObject.Properties['smokeExitCode']) { [string]$Summary.smokeExitCode } else { '' })
     $kept = @()
     if ($Evidence['smokeStderrSha256']) { $kept += 'stderr' }
     if ($Evidence['smokeStdoutSha256']) { $kept += 'stdout' }
     if ($Evidence['logSha256']) { $kept += 'run log' }
+    if ($null -eq $Summary) {
+        # a collection failure with no readable summary (adversary A2 on 5a30d66c): the job prints the same exit code on its RESULT line. What is not kept is not
+        # said to be unpublished, because the step that failed may have come before it was copied.
+        $said = @()
+        if ($Stdout -cmatch '(?m)^RESULT=SMOKE_RUN_FAILED EXIT=(?<x>-?[0-9]+)(?=\s|$)') { $said += "smoke exit $($Matches['x']) (from the RESULT line)" }
+        if ($kept.Count -gt 0) { $said += 'kept as hashed local evidence: ' + ($kept -join ', ') }
+        return $(if ($said.Count -gt 0) { ': ' + ($said -join '; ') } else { '' })
+    }
     ": smoke exit $smokeExit; " + $(if ($kept.Count -gt 0) { 'kept as hashed local evidence: ' + ($kept -join ', ') } else { 'no stderr, stdout or run log was published' })
 }
 
@@ -955,11 +962,14 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     $manifestLocal = Join-Path $evidenceDir 'evidence-manifest.json'
     $resultLocal = Join-Path $evidenceDir 'result.json'
     $logLocal = Join-Path $evidenceDir 'logs\smoke-run.log'
+    $summaryBytes = $null; $manifestBytes = $null; $resultBytes = $null   # each is read once: the sha256 and the parse below are over the same bytes
     if (Test-Path -LiteralPath $summaryLocal) {
-        $receipt.evidence.summaryJsonSha256 = Invoke-DvCollect 'hash' $summaryLocal { Get-DvSha256OfFile $summaryLocal }
+        $summaryBytes = [byte[]](Invoke-DvCollect 'hash' $summaryLocal { , [IO.File]::ReadAllBytes($summaryLocal) })
+        $receipt.evidence.summaryJsonSha256 = Get-DvSha256OfBytes $summaryBytes
     }
     if (Test-Path -LiteralPath $manifestLocal) {
-        $receipt.evidence.evidenceManifestSha256 = Invoke-DvCollect 'hash' $manifestLocal { Get-DvSha256OfFile $manifestLocal }
+        $manifestBytes = [byte[]](Invoke-DvCollect 'hash' $manifestLocal { , [IO.File]::ReadAllBytes($manifestLocal) })
+        $receipt.evidence.evidenceManifestSha256 = Get-DvSha256OfBytes $manifestBytes
     }
     $receipt.evidence.artifactIndexPath = $artifactsShare.TrimEnd('\') + '\artifact-index.json'
     # GPU-DEVICE-LOSS-SELF-HEAL-1 r2: a leg with generatorArgs.automationSettingsDir publishes <artifacts>\self-heal (each pre-launch's result, run log, GPU field
@@ -973,7 +983,8 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     # The launcher's result.json (the nonce it generated, the sha256 of the run-log snapshot) and the app's run log (the summary line
     # the proof is re-derived from).
     if (Test-Path -LiteralPath $resultLocal -PathType Leaf) {
-        $receipt.evidence.resultJsonSha256 = Invoke-DvCollect 'hash' $resultLocal { Get-DvSha256OfFile $resultLocal }
+        $resultBytes = [byte[]](Invoke-DvCollect 'hash' $resultLocal { , [IO.File]::ReadAllBytes($resultLocal) })
+        $receipt.evidence.resultJsonSha256 = Get-DvSha256OfBytes $resultBytes
     }
     if (Test-Path -LiteralPath $logLocal -PathType Leaf) {
         # (the comma keeps the byte[] one object: a pipeline would unroll it byte by byte)
@@ -985,11 +996,18 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
         $runLogText = $runLogRead.text
         $runLogStrictUtf8 = [bool]$runLogRead.strictUtf8
     }
-    # r2 (sol A2): parsed LAST, once every record is copied, hashed and named, so a file that did not arrive whole costs the receipt nothing the others say. A file
-    # that was hashed above is read here whatever a second Test-Path would say; the summary comes first because it holds the smoke exit the failure detail reports.
-    if ($receipt.evidence.summaryJsonSha256) { $summary = Read-DvCollectedJson $summaryLocal }
-    if ($receipt.evidence.evidenceManifestSha256) { $manifest = Read-DvCollectedJson $manifestLocal }
-    if ($receipt.evidence.resultJsonSha256) { $resultJson = Read-DvCollectedJson $resultLocal }
+    # r2 (sol A2): parsed LAST, once every record is copied, hashed and named, so a file that did not arrive whole does not cost the receipt the evidence folder or
+    # the run log's sha256. The summary comes first: it holds the smoke exit the failure detail reports.
+    try {
+        if ($null -ne $summaryBytes) { $summary = Read-DvCollectedJson $summaryLocal $summaryBytes }
+        if ($null -ne $manifestBytes) { $manifest = Read-DvCollectedJson $manifestLocal $manifestBytes }
+        if ($null -ne $resultBytes) { $resultJson = Read-DvCollectedJson $resultLocal $resultBytes }
+    } catch {
+        # The chain and the lease batch COUNT a quiet leg whose receipt binds a quiet result.json, even when its outcome is no verdict (Get-VenueLegHostLoad). A leg
+        # whose evidence did not arrive whole counts for nothing, so its receipt binds none (adversary A1 on 5a30d66c).
+        $receipt.evidence.resultJsonSha256 = $null
+        throw
+    }
 }
 if ($null -ne $summary) { $receipt.metrics = Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest }
 # The receipt oracle's verdict, RE-DERIVED from the run log and the launcher's result (not from a summary the job wrote about
@@ -1018,8 +1036,7 @@ if ($exitCode -ne 0 -and $resolved.outcome -eq 'CAPTURED') {
 }
 
 # DVE-LEG-TERMINALS-1 item 3: the receipt says why a smoke run failed, and where the evidence that proves it is kept.
-$smokeNote = Get-SmokeFailureNote $token $summary $receipt.evidence
-if ($smokeNote) { $resolved.detail = "$($resolved.detail)$smokeNote" }
+if ($null -ne $summary) { $resolved.detail = "$($resolved.detail)$(Get-SmokeFailureNote $token $summary $receipt.evidence)" }
 
 # P6 again, from the job's own record: a summary that names a different venue than declared is a mismatch.
 if ($null -ne $summary -and $summary.PSObject.Properties['display'] -and $summary.display -and $summary.display.PSObject.Properties['venue']) {
@@ -1414,7 +1431,7 @@ if ($outcome -in @('PASS', 'FAIL') -and $selfHealLaunches.Count -gt 0) {
     if ($message.StartsWith('DVE_COLLECTION|')) {
         $parts = $message.Split('|', 4)
         # (the job's own result stays readable: a leg whose smoke run failed and left a half-written result.json still says so)
-        Complete-Receipt 'UNRESOLVED' "collection-failed: $($parts[1]) $($parts[2]) $($parts[3]) (the job result was $(if ($token) { $token } else { 'no RESULT line' })$(Get-SmokeFailureNote $token $summary $receipt.evidence))"
+        Complete-Receipt 'UNRESOLVED' "collection-failed: $($parts[1]) $($parts[2]) $($parts[3]) (the job result was $(if ($token) { $token } else { 'no RESULT line' })$(Get-SmokeFailureNote $token $summary $receipt.evidence $stdout))"
     }
     Complete-Receipt 'UNRESOLVED' "RUNNER_ERROR: $message"
 }
