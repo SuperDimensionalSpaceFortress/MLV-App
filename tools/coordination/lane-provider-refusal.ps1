@@ -101,7 +101,7 @@ function New-RefusalRecord {
         'provider-usage-limit' { 'owner rotates the provider account; re-dispatch the same prompt after a probe' }
         'provider-rate-limit'  { 'wait and re-dispatch the same prompt; no rotation implied' }
         'provider-auth'        { 'owner re-authenticates the provider CLI; never an agent keystroke' }
-        'provider-content-filter' { 'release the claim and re-dispatch on another seat (another provider family); the same prompt on the same provider is refused again; no rotation implied' }
+        'provider-content-filter' { 'stop: the provider declined this content; do not retry, reword or send it to another seat or provider; park it until a hub ruling reopens it; no rotation implied' }
         default                { 'unclassified provider error; read the matched line' }
     }
     return [ordered]@{ kind = $Kind; engine = $Engine; match = $Match.Trim(); retryAfter = $retry; remedy = $remedy }

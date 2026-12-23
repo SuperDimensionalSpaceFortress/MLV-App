@@ -2916,7 +2916,9 @@ def test_content_filter_the_real_pr880_codex_stderr_is_a_provider_content_filter
         assert r["kind"] == "provider-content-filter", r
         assert r["engine"] == "codex" and r["retryAfter"] is None, r
         assert "flagged for possible cybersecurity risk" in r["match"], r
-        assert "unclassified" not in r["remedy"] and "another" in r["remedy"], r
+        # HUB ruling 2026-12-22T04:51:30Z: declined work is parked until a hub ruling reopens it, never sent again.
+        assert "unclassified" not in r["remedy"] and "hub ruling" in r["remedy"], r
+        assert "re-dispatch" not in r["remedy"], r
 
 
 def test_content_filter_line_names_exactly_one_kind(tmp_path):
@@ -2926,7 +2928,8 @@ def test_content_filter_line_names_exactly_one_kind(tmp_path):
 
 def test_content_filter_invoke_lane_wiring_books_the_pr880_shape_refused_exit_125(tmp_path):
     # the #880 receipt: exit 1, empty stdout, no last-message answer, the line on stderr. Refused, never ended-incomplete,
-    # so the board's terminal-state readers (dispatch-claim Test-ClaimTerminal: 'refused') release and re-dispatch it.
+    # so the board's terminal-state readers (dispatch-claim Test-ClaimTerminal: 'refused') release the claim. The declined
+    # work is not sent again, here or elsewhere: it stays parked until a hub ruling reopens it.
     w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
                                       exit_code=1, receipt=True, rollout=_content_filter_rollout())
     assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
