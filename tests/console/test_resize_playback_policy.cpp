@@ -347,4 +347,3 @@ TEST(ResizePlaybackPolicyWiring, R8EveryFramePlayAcquiresOldestFirstAndThePinned
     ASSERT_TRUE(mainWindow.indexOf(QStringLiteral("static_cast<qlonglong>( pinStartFrame ) + options.targetPresentedFrames"),
                                    identityAt) > identityAt);
 }
-
