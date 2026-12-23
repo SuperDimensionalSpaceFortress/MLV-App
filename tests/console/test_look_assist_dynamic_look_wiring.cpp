@@ -538,6 +538,20 @@ TEST(LookAssistDynamicSetWiring, AFrameThatPlayHoldsIsDrawnAgainForANewCurveALos
     ASSERT_TRUE(polled > 0 && polled < tick.indexOf(QStringLiteral("suppressDuplicatePlaybackDraw(")));
 }
 
+TEST(LookAssistDynamicSetWiring, WhatAPlayingTickAsksOfTheBuilderNeverWaitsForItsMutex)
+{
+    // Behaviour while the worker holds it: APlayingTickDoesNotWaitWhileTheWorkerHoldsItsMutex. This also covers a tick that does take a set.
+    const QString header = readSource(QStringLiteral("platform/qt/DynamicLookSet.h"), true);
+    const QString take = functionCode(header, QStringLiteral("Publication take( void )"));
+    ASSERT_TRUE(take.contains(QRegularExpression(QStringLiteral(
+        "std::unique_lock<std::mutex> lock\\( m_mutex, std::try_to_lock \\);\\s*if\\( !lock \\) return \\{\\};"))));
+    ASSERT_EQ(1, static_cast<int>(take.count(QStringLiteral("m_mutex"))));
+    ASSERT_FALSE(functionCode(header, QStringLiteral("bool ranOut( void ) const")).contains(QStringLiteral("m_mutex")));
+    const QString install = functionCode(header, QStringLiteral("bool install( const PrepareNew &prepareNew )"));
+    ASSERT_EQ(1, static_cast<int>(install.count(QStringLiteral("builder."))));
+    ASSERT_TRUE(install.contains(QStringLiteral("builder.take();")));
+}
+
 TEST(LookAssistDynamicSetWiring, ABuiltGradeNeedsNoMoreMemoryToBeHandedOver)
 {
     // Every allocation of a job comes before its first build. Under real allocation failures: the round's own program, oom-r14.cpp.
@@ -645,18 +659,24 @@ TEST(LookAssistDynamicSetWiring, TheGradeSetTakesTheDualIsoPeaksTheLastFinishedR
     ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )"))
         .contains(QStringLiteral("setDualIsoPeaks( clone, m_pRenderThread->lastDualIsoPeaks() );")));
 
-    // One atomic pair, stored by the thread that wrote the fields, after the render's last processed stage.
+    // One atomic pair, stored by the thread that wrote the fields, after the render's last processed stage. A look's frame leaves its
+    // peaks in the clone it rendered through and the live object untouched, so the pair comes from the object the guard chose.
     const QString header = readSource(QStringLiteral("platform/qt/RenderFrameThread.h"), true);
     ASSERT_TRUE(header.contains(QStringLiteral("return m_lastDualIsoPeaks.load( std::memory_order_acquire );")));
     const QString render = readSource(QStringLiteral("platform/qt/RenderFrameThread.cpp"), true);
-    ASSERT_TRUE(functionCode(render, QStringLiteral("void RenderFrameThread::handOverDualIsoPeaks( void )")).contains(QStringLiteral(
-        "m_lastDualIsoPeaks.store( { live->highest_green_diso, live->highest_green_gradient_diso }, std::memory_order_release );")));
-    const QString call = QStringLiteral("    handOverDualIsoPeaks();");
+    ASSERT_TRUE(functionCode(render, QStringLiteral("void RenderFrameThread::handOverDualIsoPeaks( const processingObject_t *rendered )")).contains(QStringLiteral(
+        "m_lastDualIsoPeaks.store( { rendered->highest_green_diso, rendered->highest_green_gradient_diso }, std::memory_order_release );")));
+    const QString call = QStringLiteral(" handOverDualIsoPeaks( ");
     ASSERT_EQ(2, static_cast<int>(render.count(call)));
-    ASSERT_TRUE(functionCode(render, QStringLiteral("void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageHeight)")).contains(call));
+    ASSERT_TRUE(functionCode(render, QStringLiteral("void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageHeight)"))
+        .contains(QStringLiteral("handOverDualIsoPeaks( m_pMlvObject ? m_pMlvObject->processing : nullptr );")));
     const QString draw = functionCode(render, QStringLiteral("void RenderFrameThread::drawFrame( int slotIndex,"));
     ASSERT_TRUE(draw.lastIndexOf(QStringLiteral("dynamicOverrideGuard")) > 0);
     ASSERT_TRUE(draw.indexOf(call) > draw.lastIndexOf(QStringLiteral("getMlvProcessedFrame")));
+    ASSERT_TRUE(draw.contains(QRegularExpression(QStringLiteral(
+        "if\\( renderThreadProcessed8StageRan \\|\\| renderThreadProcessed16StageRan \\)\\s*\\{\\s*"
+        "const processingObject_t \\*rendered = dynamicLookProcessing\\( m_activeRenderRequest\\.dynamicLookOverride, m_pMlvObject \\);\\s*"
+        "handOverDualIsoPeaks\\( rendered \\|\\| !m_pMlvObject \\? rendered : m_pMlvObject->processing \\);\\s*\\}"))));
     ASSERT_FALSE(draw.contains(QRegularExpression(QStringLiteral("\\n    (    )?return;")))); // no render ends before the handover
 }
 

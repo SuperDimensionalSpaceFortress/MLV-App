@@ -1142,11 +1142,10 @@ RenderFrameThread::~RenderFrameThread()
     }
 }
 
-void RenderFrameThread::handOverDualIsoPeaks( void )
+void RenderFrameThread::handOverDualIsoPeaks( const processingObject_t *rendered )
 {
-    const processingObject_t *live = m_pMlvObject ? m_pMlvObject->processing : nullptr;
-    if( !live ) return;
-    m_lastDualIsoPeaks.store( { live->highest_green_diso, live->highest_green_gradient_diso }, std::memory_order_release );
+    if( !rendered ) return;
+    m_lastDualIsoPeaks.store( { rendered->highest_green_diso, rendered->highest_green_gradient_diso }, std::memory_order_release );
 }
 
 //Init all objects
@@ -1167,7 +1166,7 @@ void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageH
     m_decodeWorkerStop = false;
     m_reconWorkerStop = false;
     m_pMlvObject = pMlvObject;
-    handOverDualIsoPeaks();
+    handOverDualIsoPeaks( m_pMlvObject ? m_pMlvObject->processing : nullptr );
     m_imageWidth = imageWidth;
     m_imageHeight = imageHeight;
     m_activeUseGpuBilinearDebayer = false;
@@ -7826,7 +7825,12 @@ bad_frame_redraw:
         slot.dualIsoEvCorrection = m_pMlvObject->llrawproc->diso_ev_correction;
         slot.dualIsoBlackDelta = m_pMlvObject->llrawproc->diso_black_delta;
     }
-    handOverDualIsoPeaks();
+    // A processed stage leaves its peaks in the object it rendered through: the clone of a look, else the live object. Without one no peak moved.
+    if( renderThreadProcessed8StageRan || renderThreadProcessed16StageRan )
+    {
+        const processingObject_t *rendered = dynamicLookProcessing( m_activeRenderRequest.dynamicLookOverride, m_pMlvObject );
+        handOverDualIsoPeaks( rendered || !m_pMlvObject ? rendered : m_pMlvObject->processing );
+    }
 
     const double renderThreadEndStageTime = mlv_stage_timing_now();
     const double renderThreadWorkMs = (renderThreadEndStageTime - render_start) * 1000.0;

@@ -327,10 +327,12 @@ public:
         std::unique_lock<std::mutex> lock( m_mutex );
         m_idle.wait( lock, [this]() { return !m_busy && m_pending.empty() && m_retired.empty(); } );
     }
+    // Every playing tick comes here, so it never waits: while the worker holds the mutex nothing is given out, and the next tick asks again.
     Publication take( void )
     {
         Garbage taken; // declared before the lock: its node is freed after the unlock
-        std::lock_guard<std::mutex> lock( m_mutex );
+        const std::unique_lock<std::mutex> lock( m_mutex, std::try_to_lock );
+        if( !lock ) return {};
         taken.swap( m_outbox );
         if( taken.empty() ) return {};
         const auto set = std::static_pointer_cast<const Set>( taken.front() );
@@ -365,12 +367,8 @@ public:
         std::lock_guard<std::mutex> lock( m_mutex );
         return m_progress;
     }
-    // The job got no memory to begin with: it built nothing and may be started again.
-    bool ranOut( void ) const
-    {
-        std::lock_guard<std::mutex> lock( m_mutex );
-        return m_ranOut;
-    }
+    // The job got no memory to begin with: it built nothing and may be started again. No lock: every playing tick and lookup asks.
+    bool ranOut( void ) const { return m_ranOut; }
     void runPending( void ) { while( runOnce( false ) ) {} }
 
 private:
@@ -482,7 +480,7 @@ private:
     Garbage m_retired;
     Progress m_progress;
     size_t m_taken = 0;
-    bool m_ranOut = false;
+    std::atomic<bool> m_ranOut{ false }; // written under the mutex
     bool m_busy = false;
     std::atomic<bool> m_stopped{ false };
     Thread m_thread;
@@ -517,18 +515,19 @@ struct LookState
         fixed = { Source::Fixed, tuple, entry };
     }
     // The queued call of a publication. prepareNew( entry ) runs for the entries no earlier publication gave out: a render may
-    // already use the others. False: the publication was cancelled, or an earlier call took it.
+    // already use the others. False: the publication was cancelled, an earlier call took it, or the worker held the mutex.
     template <typename PrepareNew>
     bool install( const PrepareNew &prepareNew )
     {
-        auto p = builder.take();
+        const auto p = builder.take();
         if( !p.set ) return false;
         for( const auto &item : p.set->items )
         {
             if( item.rank >= p.firstNew ) prepareNew( *item.entry );
         }
-        set.swap( p.set );
-        builder.retire( std::move( p.set ) );
+        // The replaced set is an earlier one of the same job (start() dropped any other), and the new one holds every grade of it: only
+        // its list is freed here, no grade. To retire it would take the worker's mutex.
+        set = p.set;
         return true;
     }
     void dropSet( void )

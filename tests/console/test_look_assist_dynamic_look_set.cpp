@@ -519,8 +519,12 @@ TEST(LookAssistDynamicSet, AJobAfterACancelBuildsOnTheSameThread)
         int posts = 0;
         builder.start( { identityOf( 1, 121 ), std::move( snapshot ), [&]() { if( ++posts == 4 ) complete.set_value(); } } );
         complete.get_future().wait(); // 16, 44, 84 and 121 builds
-        const auto p = builder.take();
-        ASSERT_TRUE( p.set != nullptr );
+        auto p = builder.take();
+        while( !p.set ) // the worker held the mutex just then: ask again, as the next tick does
+        {
+            std::this_thread::yield();
+            p = builder.take();
+        }
         ASSERT_EQ( 121, static_cast<int>( p.set->items.size() ) );
         ASSERT_EQ( 0, static_cast<int>( p.firstNew ) );
         builder.cancelAndWaitIdle();
@@ -1013,6 +1017,76 @@ TEST(LookAssistDynamicSet, APublicationWhoseCallGotNoMemoryWaitsForThePollAndThe
         ASSERT_EQ( 40, static_cast<int>( figures.built ) );
         ASSERT_EQ( figures.built, looks.set->items.size() );
         for( const Tuple &t : exposures( 40 ) ) ASSERT_TRUE( looks.lookup( t ).source == Source::Exact );
+    }
+}
+
+namespace
+{
+
+// The builder's private mutex, to hold it as a preempted worker does. An explicit instantiation may name a private member.
+struct BuilderMutex
+{
+    using Member = std::mutex SetBuilder<FakeSnapshot, FakeEntry>::*;
+    friend Member memberOf( BuilderMutex );
+};
+template <typename Tag, typename Tag::Member member>
+struct MemberOf
+{
+    friend typename Tag::Member memberOf( Tag ) { return member; }
+};
+template struct MemberOf<BuilderMutex, &SetBuilder<FakeSnapshot, FakeEntry>::m_mutex>;
+
+} // namespace
+
+TEST(LookAssistDynamicSet, APlayingTickDoesNotWaitWhileTheWorkerHoldsItsMutex)
+{
+    // 40 grades, published at 16, 32 and 40. The first publication is on screen or none is; the last one waits in the outbox.
+    for( const bool shown : { false, true } )
+    {
+        FakeLooks looks( false );
+        int calls = 0;
+        auto snapshot = std::make_shared<FakeSnapshot>();
+        snapshot->list = exposures( 40 );
+        snapshot->onBuild = entryOf;
+        const Identity id = identityOf( 1, 40 );
+        looks.start( id, snapshot, [&]() {
+            if( calls++ == 0 && shown ) ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+        } );
+        looks.builder.runPending();
+        ASSERT_EQ( 3, calls );
+
+        // What a playing tick asks (pollDynamicLookSet), then the lookup of its draw.
+        bool installed = true;
+        bool stands = false;
+        Source look = Source::None;
+        std::promise<void> returned;
+        std::unique_lock<std::mutex> worker( looks.builder.*memberOf( BuilderMutex() ) );
+        std::thread tick( [&]() {
+            installed = looks.install( []( FakeEntry & ) {} );
+            stands = looks.jobStands();
+            looks.keepOnly( id );
+            look = looks.lookup( { 5 * 39, 6000, 0 } ).source;
+            returned.set_value();
+        } );
+        // The limit ends the test only for a tick that does wait.
+        const bool free = returned.get_future().wait_for( std::chrono::seconds( 20 ) ) == std::future_status::ready;
+        worker.unlock();
+        tick.join();
+        ASSERT_TRUE( free );
+        ASSERT_FALSE( installed );
+        ASSERT_TRUE( stands );
+        ASSERT_TRUE( look == ( shown ? Source::Exact : Source::Base ) ); // the first level has both ends of the curve
+
+        // The next tick takes the set, and the grades of the replaced one live on in it.
+        const auto before = looks.set;
+        ASSERT_TRUE( looks.install( []( FakeEntry &e ) { ++e.prepared; } ) );
+        ASSERT_EQ( 40, static_cast<int>( looks.set->items.size() ) );
+        for( const auto &item : looks.set->items ) ASSERT_EQ( shown && item.rank < 16 ? 0 : 1, item.entry->prepared );
+        for( size_t i = 0; before && i < before->items.size(); ++i )
+        {
+            const auto now = looks.lookup( before->items[i].tuple );
+            ASSERT_TRUE( now.source == Source::Exact && now.entry == before->items[i].entry );
+        }
     }
 }
 

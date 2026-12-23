@@ -26800,8 +26800,9 @@ void MainWindow::installDynamicLookSet( void )
     redrawHeldFrameForDynamicLook();
 }
 
-// Every playing tick. Takes a publication whose queued call got no memory. And while the curve has no job (no memory for its start,
-// or none for its list), one more draw even of a held frame: its lookup starts the job again.
+// Every playing tick, and never a wait for the worker. Takes a publication whose queued call got no memory or met the worker's lock. And
+// while the curve has no job (no memory for its start, or none for its list), one more draw even of a held frame: its lookup starts the
+// job again.
 void MainWindow::pollDynamicLookSet( void )
 {
     if( m_lookAssistPump.sessionOpen() || !dynamicLookCurveActive() ) return;

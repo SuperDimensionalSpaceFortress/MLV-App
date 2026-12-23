@@ -428,8 +428,9 @@ public:
                       const ReadyFrame::PresentationContext &presentationContext,
                       const PresentationPreparationOptions &presentationPreparation );
     void setGpuPlaybackReconTextureLutSnapshotGeneration( uint64_t generation );
-    /* The dual-ISO highlight peaks of the clip's processing object as the last finished render left them. A render writes those
-     * two fields without a lock, so the grade set of a dynamic look takes them from here, never from the object. Never waits. */
+    /* The dual-ISO highlight peaks as the last finished processed render left them in the object it rendered through: a look's clone,
+     * or the clip's own. A render writes those two fields without a lock, so the grade set of a dynamic look takes them from here,
+     * never from the object. Never waits. */
     struct DualIsoPeaks
     {
         uint16_t main;
@@ -806,7 +807,7 @@ private:
     uint64_t m_gpuPlaybackReconTextureLutCacheUseCounter = 0;
     std::atomic<uint64_t> m_gpuPlaybackReconTextureLutSnapshotGeneration{1};
     std::atomic<DualIsoPeaks> m_lastDualIsoPeaks{ DualIsoPeaks{ 0, 0 } };
-    void handOverDualIsoPeaks( void ); // the render thread after a render, or init() while none runs
+    void handOverDualIsoPeaks( const processingObject_t *rendered ); // the render thread after a render, or init() while none runs
     struct PendingRetainedBayerRelease
     {
         const uint16_t *deviceBayer16 = nullptr;
