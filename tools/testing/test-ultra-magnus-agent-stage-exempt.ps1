@@ -101,6 +101,8 @@ foreach ($name in @('Get-LeaseBatchToken', 'Test-LeaseBatchCloseJobId', 'Test-Le
         'Get-LeaseBatchAdmission', 'Open-LeaseBatch', 'Use-LeaseBatchForJob', 'Get-LeaseBatchJobStop', 'Complete-LeaseBatchJob', 'Write-LeaseBatchReceipt', 'Close-LeaseBatch',
         'Close-LeaseBatchAfterRelease', 'Sync-LeaseBatchForJob',
         'Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks',   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age (lifted when present, like the rest; r2: in ticks)
+        # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r9: the walk, the stops and the monitor call these (a stop through a held handle, what was alive before the launch, the exit instant)
+        'ConvertTo-ProcessIdentity', 'Get-LiveProcessKeys', 'Open-ProcessForStop', 'Stop-IdentifiedProcess', 'Get-AgentUtcNowTicks', 'Get-JobExitTicks',
         'Initialize-RenewExitStamp', 'New-RenewExitStamp')) {   # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r6: Invoke-QueuedJob stamps the job root's exit
     $fn = Find-Function $name
     if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }

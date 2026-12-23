@@ -69,7 +69,7 @@
    "tools.repo_hygiene.test_bachelor_agent_heavy_slot_gate.BoundedRunTests": 8.5,
    "tools.repo_hygiene.test_bachelor_agent_heavy_slot_gate.HostileExceptionRenderingTests": 0.1,
    "tools.repo_hygiene.test_bachelor_agent_monotonic_clock.DeadlineReachTests": 28.0,
-   "tools.repo_hygiene.test_bachelor_agent_monotonic_clock.JobMonitorSweepTests": 38.0,
+   "tools.repo_hygiene.test_bachelor_agent_monotonic_clock.JobMonitorSweepTests": 95.0,
    "tools.repo_hygiene.test_bachelor_agent_monotonic_clock.RetryCooldownSweepTests": 6.0,
    "tools.repo_hygiene.test_bachelor_agent_monotonic_clock.StaticGuardTests": 0.1,
    "tools.repo_hygiene.test_bachelor_agent_monotonic_clock.TickBoundarySweepTests": 4.0,

@@ -129,8 +129,10 @@ $liftBatchR3 = @('Test-LeaseBatchClosePending', 'Get-LeaseBatchJobStop')
 # not the batch r2 inventory (which a full run asserts before this case), so a full run against a base agent reaches the case; the case asserts it.
 $liftWaitMonotonic = @('Get-AgentMonotonicTicks', 'Get-AgentMonotonicFrequency',   # r4 (luna r3): the frequency seam, optional the same way
     'Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks')   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age on the monotonic clock (r2: in ticks); optional, so the wall-step cases run RED on dc9c3f00
+# BACHELOR-LEASE-MONOTONIC-CLOCK-1 r9: the walk, the stops and the job monitor call these; optional, so a base agent without them still reaches its cases.
+$liftStopByHandle = @('ConvertTo-ProcessIdentity', 'Get-LiveProcessKeys', 'Open-ProcessForStop', 'Stop-IdentifiedProcess', 'Get-AgentUtcNowTicks', 'Get-JobExitTicks')
 $batchLifted = [System.Collections.Generic.List[string]]::new()
-foreach ($name in $liftBatch + $liftBatchR2 + $liftBatchR3 + $liftWaitMonotonic) {
+foreach ($name in $liftBatch + $liftBatchR2 + $liftBatchR3 + $liftWaitMonotonic + $liftStopByHandle) {
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)); $batchLifted.Add($name) }
 }
