@@ -322,15 +322,14 @@ if ($ExpectSpecSha256) {
 # copy is CRLF and the committed blob is LF, and a raw-byte hash would refuse every committed spec as LEG_SPEC_NOT_COMMITTED (fable r1 B2).
 $legSpecSha256 = Get-DvLegSpecSha256 $specBytes
 # (-NoEnumerate, r6 fable r5 key hardening / adversary r5 A4: a one-element array root is an array, never its inner object)
-$specText = [Text.Encoding]::UTF8.GetString($specBytes)
-$spec = $specText | ConvertFrom-Json -NoEnumerate
+$spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumerate
 # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5 (sol r4 B1) / r6 (adversary r5 A1): the root, every control container this runner (and its module) reads
 # members of, and look.pairedSeekFrames are checked by Get-DvLegSpecShapeRefusal -- the predicate the lease batch's preflight calls too -- and a spec it
 # refuses is refused here, typed and naming the field, before anything is generated or submitted.
 $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
 if ($null -ne $shapeRefusal) { throw "DVE_LEG_SPEC_INVALID $shapeRefusal" }
 # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A9): a repeated member is refused here as the batch and the chain refuse it, by the same strict reader
-$specTextRefusal = Get-DvLegSpecTextRefusal -SpecText $specText
+$specTextRefusal = Get-DvLegSpecTextRefusal -SpecText ([Text.Encoding]::UTF8.GetString($specBytes))
 if ($null -ne $specTextRefusal) { throw "DVE_LEG_SPEC_INVALID $specTextRefusal" }
 # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 adversary A7: the schema is ONE string; a collection on the left of -ne filters instead of comparing)
 if ($spec.schema -isnot [string] -or $spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
