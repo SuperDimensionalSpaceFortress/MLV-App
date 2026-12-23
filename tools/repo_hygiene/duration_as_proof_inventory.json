@@ -4628,10 +4628,10 @@
       "anchor": "ASSERT_NEAR ( s . prepUpstreamOverlapMs , 0.0 , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: OverlapMeter is driven with literal injected times and no upstream span, so the prep/upstream overlap must be exactly 0. It checks the meter's arithmetic on a known input (the same test pins prepBusyMs at 16 ms), not that any stage ran.",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: OverlapMeter is driven with literal injected times where no decode or recon span touches the prep span, so the shared time must be exactly 0. The same tests pin prepBusyMs to 10 and 16 ms and require prepMeasured, so the 0 is a computed result, not that any stage ran.",
       "lines": [
-        334,
-        364
+        467,
+        510
       ]
     },
     {
@@ -4639,40 +4639,10 @@
       "anchor": "ASSERT_NEAR ( s . prepRenderOverlapMs , 0.0 , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the same injected-time OverlapMeter arithmetic as the prepUpstreamOverlapMs row above, with no render span, so the prep/render overlap must be exactly 0. No stage runs.",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the same injected-time OverlapMeter arithmetic as the prepUpstreamOverlapMs row above, with no render span touching the prep span. No stage runs.",
       "lines": [
-        335,
-        350
-      ]
-    },
-    {
-      "path": "tests/console/test_playback_decode_render_overlap.cpp",
-      "anchor": "ASSERT_NEAR ( meter . snapshot ( 15.0 ) . prepBusyMs , 0.0 , 1 e - 9 ) ;",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: after reset( 10.0 ) drops an active prep span, 5 ms of injected time must add nothing to prepBusyMs. Checks the reset contract on literal times; no stage runs.",
-      "lines": [
-        373
-      ]
-    },
-    {
-      "path": "tests/console/test_playback_decode_render_overlap.cpp",
-      "anchor": "ASSERT_NEAR ( meter . snapshot ( 8.0 ) . prepBusyMs , 0.0 , 1 e - 9 ) ;",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: a prepEnd with no prepBegin must leave prepBusyMs at 0. Checks the guarded decrement on literal injected times; no stage runs.",
-      "lines": [
-        385
-      ]
-    },
-    {
-      "path": "tests/console/test_playback_decode_render_overlap.cpp",
-      "anchor": "ASSERT_NEAR ( without . prepBusyMs , 0.0 , 1 e - 9 ) ;",
-      "class": "not_run_proof_structural",
-      "clock": "other",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the control run of the injected-time scenario never calls prepBegin, so prepBusyMs must stay 0 while the paired run reads 34 ms. Checks the meter's arithmetic; no stage runs.",
-      "lines": [
-        418
+        468,
+        511
       ]
     }
   ]

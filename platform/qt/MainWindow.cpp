@@ -38786,12 +38786,17 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                 .arg( static_cast<qulonglong>( raw.evicted_unconsumed ) )
                 .arg( static_cast<qulonglong>( raw.duplicate_publishes ) );
         // CPU-AMAZE-FULL-RES-OVERLAP-1: the prep thread's build time, and the parts of it beside decode/recon and beside a
-        // render. An inline GUI-thread build is not in it (playback_prep_inline_present_frames counts those).
+        // render. An inline GUI-thread build is not in it (playback_prep_inline_present_frames counts those), and upstream
+        // is the decode and recon workers, not the raw prefetch threads. "unavailable" is not a zero: the spans of this
+        // window could not all be read (OverlapSnapshot::prepMeasured).
+        const auto prepMs = [&overlap]( double ms )
+        {
+            return overlap.prepMeasured ? QString::number( ms, 'f', 3 ) : QStringLiteral( "unavailable" );
+        };
         const QString prepOverlapFields =
             QStringLiteral( " prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3" )
-                .arg( overlap.prepBusyMs, 0, 'f', 3 )
-                .arg( overlap.prepUpstreamOverlapMs, 0, 'f', 3 )
-                .arg( overlap.prepRenderOverlapMs, 0, 'f', 3 );
+                .arg( prepMs( overlap.prepBusyMs ), prepMs( overlap.prepUpstreamOverlapMs ),
+                      prepMs( overlap.prepRenderOverlapMs ) );
         qInfo().noquote()
             << QStringLiteral(
                    "playback_smoke.overlap_summary session=%1 lookahead_depth=%2 "

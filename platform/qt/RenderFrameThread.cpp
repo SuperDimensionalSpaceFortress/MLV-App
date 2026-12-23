@@ -2266,7 +2266,7 @@ bool RenderFrameThread::takeDecodeRequestForWorker( DecodeQueueEntry *entry )
     const int takenSlotIndex = m_decodeRequests.front().slotIndex;
     if( entry ) *entry = m_decodeRequests.front();
     m_decodeRequests.pop_front();
-    m_overlapMeter.upstreamBegin( mlv_stage_timing_now() * 1000.0,
+    m_overlapMeter.upstreamBegin( overlapStageStampMsLocked(),
                                   downstreamFrameInFlightLocked( takenSlotIndex ),
                                   playback_overlap::UpstreamStage::Decode );
     return true;
@@ -2390,7 +2390,7 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
 void RenderFrameThread::signalDecodeDoneFromWorker( int slotIndex )
 {
     QMutexLocker locker( &m_mutex );
-    m_overlapMeter.upstreamEnd( mlv_stage_timing_now() * 1000.0,
+    m_overlapMeter.upstreamEnd( overlapStageStampMsLocked(),
                                 playback_overlap::UpstreamStage::Decode );
     if( !m_stop && slotIndex >= 0 )
     {
@@ -2450,7 +2450,7 @@ bool RenderFrameThread::takeReconRequestForWorker( ReconQueueEntry *entry )
         if( m_warmRunning ) bumpBusyEpoch();
     }
     if( heldForRender ) m_overlapMeter.noteReconHeldForRender();
-    m_overlapMeter.upstreamBegin( mlv_stage_timing_now() * 1000.0,
+    m_overlapMeter.upstreamBegin( overlapStageStampMsLocked(),
                                   downstreamFrameInFlightLocked( takenSlotIndex ),
                                   playback_overlap::UpstreamStage::Recon );
     return true;
@@ -3282,7 +3282,7 @@ void RenderFrameThread::signalReconDoneFromWorker( int slotIndex )
     const Debayered16ReconDoneStamp reconDone = debayered16ReconDoneStampForEntry(
         slotIndex, [this]() { return debayered16ReconDoneStamp( m_pMlvObject ); } );
     QMutexLocker locker( &m_mutex );
-    m_overlapMeter.upstreamEnd( mlv_stage_timing_now() * 1000.0,
+    m_overlapMeter.upstreamEnd( overlapStageStampMsLocked(),
                                 playback_overlap::UpstreamStage::Recon );
     if( !m_stop && slotIndex >= 0 )
     {
@@ -3716,7 +3716,7 @@ void RenderFrameThread::runPhase3( void )
         request.phase3BeforeUnlockStageTime =
             playbackSmokeTimelineTelemetryEnabled() ? mlv_stage_timing_now() : 0.0;
         m_activeRenderRequest = request;
-        m_overlapMeter.renderBegin( mlv_stage_timing_now() * 1000.0,
+        m_overlapMeter.renderBegin( overlapStageStampMsLocked(),
                                     upstreamWorkInFlightLocked( slotIndex ) );
 
         m_mutex.unlock();
@@ -3725,7 +3725,7 @@ void RenderFrameThread::runPhase3( void )
         m_activeRenderRequest = request;
         renderDecodedSlot( slotIndex, request, activePhase3Mode );
         m_mutex.lock();
-        m_overlapMeter.renderEnd( mlv_stage_timing_now() * 1000.0 );
+        m_overlapMeter.renderEnd( overlapStageStampMsLocked() );
 
         if( activePhase3Mode != Phase3Mode::Disabled
          && m_frameSlots[slotIndex].state.load( std::memory_order_acquire ) == SlotState::Decoding )

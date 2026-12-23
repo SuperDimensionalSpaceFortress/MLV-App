@@ -24,15 +24,19 @@
  *    upstream starts began while a downstream frame was still rendering or awaiting
  *    its present. Frames counted are not proof of overlap; this is.
  *    CPU-AMAZE-FULL-RES-OVERLAP-1 adds the playback prep thread's build span: its busy
- *    time, and how much of it ran beside upstream work and beside a render.
- *    A build already running at a reset is not counted.
+ *    time, and how much of it ran beside upstream work and beside a render. Those three
+ *    come from recorded spans (SpanLog), not from the running totals: the prep thread
+ *    never takes the meter's lock, and the order in which events arrive cannot change them.
  */
 
 #ifndef PLAYBACKDECODERENDEROVERLAP_H
 #define PLAYBACKDECODERENDEROVERLAP_H
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 
 namespace playback_overlap
@@ -109,6 +113,7 @@ struct OverlapSnapshot
     double renderBusyMs = 0.0;             //!< wall time with the render thread busy
     double overlapMs = 0.0;                //!< wall time with both busy at once
     double windowMs = 0.0;                 //!< wall time since reset
+    bool prepMeasured = false;             //!< false: the three prep fields below are not available (never read them as 0)
     double prepBusyMs = 0.0;               //!< wall time with the playback prep thread building a frame
     double prepUpstreamOverlapMs = 0.0;    //!< ...while a decode or recon worker was busy too
     double prepRenderOverlapMs = 0.0;      //!< ...while the render thread was busy too
@@ -161,11 +166,155 @@ inline ReconActivity unpackReconActivity( uint64_t word )
     return a;
 }
 
-/*! Thread-safe: the decode worker, the recon worker, the render thread and the playback prep
- *  thread each report their own spans. Times are milliseconds on one monotonic clock. */
+/*! One stretch of wall time, milliseconds. */
+struct BusySpan
+{
+    double beginMs = 0.0;
+    double endMs = 0.0;
+};
+
+/*! Pure: the wall time shared by two lists of spans inside \a window. Each list is in time order and its own
+ *  spans do not overlap one another. A list is anything with size() and operator[] giving a BusySpan. */
+template <typename ListA, typename ListB>
+double sharedBusyMs( const ListA &a, const ListB &b, const BusySpan &window )
+{
+    double sum = 0.0;
+    size_t i = 0;
+    size_t j = 0;
+    while( i < a.size() && j < b.size() )
+    {
+        const BusySpan sa = a[i];
+        const BusySpan sb = b[j];
+        double from = window.beginMs;
+        if( sa.beginMs > from ) from = sa.beginMs;
+        if( sb.beginMs > from ) from = sb.beginMs;
+        double to = window.endMs;
+        if( sa.endMs < to ) to = sa.endMs;
+        if( sb.endMs < to ) to = sb.endMs;
+        if( to > from ) sum += to - from;
+        if( sa.endMs < sb.endMs ) ++i; else ++j;
+    }
+    return sum;
+}
+
+/*! CPU-AMAZE-FULL-RES-OVERLAP-1: the begin and end stamps of one activity, the newest of them kept in a ring made by
+ *  the constructor. One writer at a time, and it never waits or allocates. Any thread may read without a lock; a
+ *  reader that the writer has lapped is told so and must drop what it read.
+ *  Every atomic here is sequentially consistent on purpose: the lap check below is argued in that one order. */
+class SpanLog
+{
+public:
+    explicit SpanLog( size_t capacity )
+        : m_capacity( capacity < 2 ? 2 : capacity ), m_slots( new Slot[m_capacity] )
+    {
+    }
+
+    /*! A begin while a span is open, or an end while none is, changes nothing. */
+    void begin( double ms )
+    {
+        const uint64_t step = m_step.load();
+        if( step & 1 ) return;
+        m_slots[( step >> 1 ) % m_capacity].beginMs.store( ms );
+        m_step.store( step + 1 );
+    }
+
+    void end( double ms )
+    {
+        const uint64_t step = m_step.load();
+        if( !( step & 1 ) ) return;
+        m_slots[( step >> 1 ) % m_capacity].endMs.store( ms );
+        m_step.store( step + 1 );
+    }
+
+    /*! The recorded spans that reach into a window: a list for sharedBusyMs(). */
+    class View
+    {
+    public:
+        size_t size() const { return static_cast<size_t>( m_recorded - m_first ); }
+        BusySpan operator[]( size_t i ) const { return m_log->spanAt( m_first + i, m_openIndex, m_openEndMs ); }
+
+    private:
+        friend class SpanLog;
+        const SpanLog *m_log = nullptr;
+        uint64_t m_first = 0;        // the first span that ends inside the window
+        uint64_t m_oldestRead = 0;   // the oldest slot looked at to find it
+        uint64_t m_recorded = 0;     // one past the newest span
+        uint64_t m_openIndex = 0;    // the span still running, or m_recorded when none is
+        double m_openEndMs = 0.0;
+    };
+
+    /*! Every span that ends after \a window.beginMs; one still running is taken to run to window.endMs. False when the
+     *  ring no longer holds them all. */
+    bool viewOf( const BusySpan &window, View *view ) const
+    {
+        const uint64_t step = m_step.load();
+        View v;
+        v.m_log = this;
+        v.m_recorded = ( step + 1 ) >> 1;
+        v.m_openIndex = step >> 1;
+        v.m_openEndMs = window.endMs;
+        v.m_first = v.m_recorded;
+        v.m_oldestRead = v.m_recorded;
+        while( v.m_first > 0 )
+        {
+            if( lapped( v.m_first - 1, v.m_recorded ) ) return false;
+            v.m_oldestRead = v.m_first - 1;
+            if( spanAt( v.m_oldestRead, v.m_openIndex, v.m_openEndMs ).endMs <= window.beginMs ) break;
+            --v.m_first;
+        }
+        *view = v;
+        return true;
+    }
+
+    /*! Call after the last read of \a view: false when the writer may have overwritten part of it meanwhile. */
+    bool stillHolds( const View &view ) const
+    {
+        return !lapped( view.m_oldestRead, ( m_step.load() + 1 ) >> 1 );
+    }
+
+private:
+    struct Slot
+    {
+        std::atomic<double> beginMs{ 0.0 };
+        std::atomic<double> endMs{ 0.0 };
+    };
+
+    /* The writer may be storing span `next` now, over span next - capacity; the step count tells of it only afterwards.
+     * So a ring of N slots answers for its newest N - 1 spans. */
+    bool lapped( uint64_t index, uint64_t next ) const { return next - index >= m_capacity; }
+
+    BusySpan spanAt( uint64_t index, uint64_t openIndex, double openEndMs ) const
+    {
+        const Slot &slot = m_slots[index % m_capacity];
+        BusySpan span;
+        span.beginMs = slot.beginMs.load();
+        span.endMs = index == openIndex ? openEndMs : slot.endMs.load();
+        return span;
+    }
+
+    const size_t m_capacity;
+    const std::unique_ptr<Slot[]> m_slots;
+    std::atomic<uint64_t> m_step{ 0 };   // spans closed * 2, plus 1 while one is open
+};
+
+/*! Spans kept per activity (512 KiB each). At one build a frame and 23.976 fps that is 22 minutes of play; a longer
+ *  window reports its prep fields as not available. */
+inline constexpr size_t kOverlapSpanCapacity = 32768;
+
+/*! Thread-safe: the decode worker, the recon worker and the render thread each
+ *  report their own spans. Times are milliseconds on one monotonic clock.
+ *  CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread reports its builds too, without this class's lock.
+ *  A caller that reads a live clock announces it first (announceStageStamp / announcePrepStamp), and reset() and
+ *  snapshot() are given a time read before the call. Then a snapshot that finds no announcement open knows every
+ *  stamp up to its own time is recorded. */
 class OverlapMeter
 {
 public:
+    explicit OverlapMeter( size_t spanCapacity = kOverlapSpanCapacity )
+        : m_prepSpans( spanCapacity ), m_upstreamSpans( spanCapacity ), m_renderSpans( spanCapacity )
+    {
+    }
+
     void reset( double nowMs )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
@@ -174,17 +323,21 @@ public:
         m_decodeActive = 0;
         m_reconActive = 0;
         m_renderActive = 0;
-        m_prepActive = 0;
         m_resetMs = nowMs;
         m_lastMs = nowMs;
         m_armed = true;
     }
+
+    /*! Before the clock read of the next upstream or render call. Those callers take turns under one lock of their own
+     *  (RenderFrameThread::m_mutex), held from here until that call returns, so one flag serves them all. */
+    void announceStageStamp() { m_stageStampPending.store( true ); }
 
     void upstreamBegin( double nowMs, bool downstreamFrameInFlight,
                         UpstreamStage stage = UpstreamStage::Recon )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
         if( stage == UpstreamStage::Recon ) noteReconActivityLocked( true );
+        noteStageSpanLocked( m_upstreamSpans, m_upstreamDepth, true, nowMs );
         if( !m_armed ) return;
         advanceLocked( nowMs );
         ++m_upstreamActive;
@@ -197,6 +350,7 @@ public:
     {
         std::lock_guard<std::mutex> lock( m_mutex );
         if( stage == UpstreamStage::Recon ) noteReconActivityLocked( false );
+        noteStageSpanLocked( m_upstreamSpans, m_upstreamDepth, false, nowMs );
         if( !m_armed ) return;
         advanceLocked( nowMs );
         if( m_upstreamActive > 0 ) --m_upstreamActive;
@@ -213,6 +367,7 @@ public:
     void renderBegin( double nowMs, bool upstreamWorkInFlight )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
+        noteStageSpanLocked( m_renderSpans, m_renderDepth, true, nowMs );
         if( !m_armed ) return;
         advanceLocked( nowMs );
         ++m_renderActive;
@@ -223,33 +378,42 @@ public:
     void renderEnd( double nowMs )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
+        noteStageSpanLocked( m_renderSpans, m_renderDepth, false, nowMs );
         if( !m_armed ) return;
         advanceLocked( nowMs );
         if( m_renderActive > 0 ) --m_renderActive;
     }
 
-    /*! CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build of one frame. */
+    /*! CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build of one frame. That one thread only, and no lock:
+     *  whatever stops it in here holds up nobody. announcePrepStamp() comes before its clock read. */
+    void announcePrepStamp() { m_prepStampPending.store( true ); }
+
     void prepBegin( double nowMs )
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
-        if( !m_armed ) return;
-        advanceLocked( nowMs );
-        ++m_prepActive;
+        m_prepSpans.begin( nowMs );
+        m_prepStampPending.store( false );
     }
 
     void prepEnd( double nowMs )
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
-        if( !m_armed ) return;
-        advanceLocked( nowMs );
-        if( m_prepActive > 0 ) --m_prepActive;
+        m_prepSpans.end( nowMs );
+        m_prepStampPending.store( false );
     }
 
     OverlapSnapshot snapshot( double nowMs )
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
-        if( m_armed ) advanceLocked( nowMs );
-        return m_snapshot;
+        OverlapSnapshot s;
+        BusySpan window;
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            if( m_armed ) advanceLocked( nowMs );
+            s = m_snapshot;
+            if( !m_armed ) return s;
+            window.beginMs = m_resetMs;
+            window.endMs = nowMs;
+        }
+        measurePrep( window, &s );
+        return s;
     }
 
     /*! HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: the recon worker's activity, read lock-free and with no
@@ -275,6 +439,49 @@ private:
         }
     }
 
+    /* The times the stage was busy at all, for the prep overlaps. Counted armed or not and never cleared, so a stage
+     * running across a reset keeps its true begin and end; the totals above drop such a stage, as they always did. */
+    void noteStageSpanLocked( SpanLog &spans, int &depth, bool begin, double nowMs )
+    {
+        if( begin )
+        {
+            if( depth++ == 0 ) spans.begin( nowMs );
+        }
+        else if( depth > 0 && --depth == 0 )
+        {
+            spans.end( nowMs );
+        }
+        m_stageStampPending.store( false );
+    }
+
+    /* Without the lock, so a long window's arithmetic holds up no stage. */
+    void measurePrep( const BusySpan &window, OverlapSnapshot *s ) const
+    {
+        // First: a stamp being taken now may be older than the window's end and is not in a log yet.
+        if( m_prepStampPending.load() || m_stageStampPending.load() ) return;
+        SpanLog::View prep;
+        SpanLog::View upstream;
+        SpanLog::View render;
+        if( !m_prepSpans.viewOf( window, &prep ) || !m_upstreamSpans.viewOf( window, &upstream )
+         || !m_renderSpans.viewOf( window, &render ) )
+        {
+            return;
+        }
+        const std::array<BusySpan, 1> whole = { { window } };
+        const double busyMs = sharedBusyMs( prep, whole, window );
+        const double upstreamMs = sharedBusyMs( prep, upstream, window );
+        const double renderMs = sharedBusyMs( prep, render, window );
+        if( !m_prepSpans.stillHolds( prep ) || !m_upstreamSpans.stillHolds( upstream )
+         || !m_renderSpans.stillHolds( render ) )
+        {
+            return;
+        }
+        s->prepBusyMs = busyMs;
+        s->prepUpstreamOverlapMs = upstreamMs;
+        s->prepRenderOverlapMs = renderMs;
+        s->prepMeasured = true;
+    }
+
     void advanceLocked( double nowMs )
     {
         if( nowMs <= m_lastMs ) return;
@@ -284,9 +491,6 @@ private:
         if( m_reconActive > 0 ) m_snapshot.reconBusyMs += dt;
         if( m_renderActive > 0 ) m_snapshot.renderBusyMs += dt;
         if( m_upstreamActive > 0 && m_renderActive > 0 ) m_snapshot.overlapMs += dt;
-        if( m_prepActive > 0 ) m_snapshot.prepBusyMs += dt;
-        if( m_prepActive > 0 && m_upstreamActive > 0 ) m_snapshot.prepUpstreamOverlapMs += dt;
-        if( m_prepActive > 0 && m_renderActive > 0 ) m_snapshot.prepRenderOverlapMs += dt;
         m_lastMs = nowMs;
         m_snapshot.windowMs = nowMs - m_resetMs;
     }
@@ -297,11 +501,17 @@ private:
     int m_decodeActive = 0;
     int m_reconActive = 0;
     int m_renderActive = 0;
-    int m_prepActive = 0;
     double m_resetMs = 0.0;
     double m_lastMs = 0.0;
     bool m_armed = false;
     std::atomic<uint64_t> m_reconActivityWord{ 0 };   // packReconActivity( starts, active )
+    SpanLog m_prepSpans;               // written by the prep thread, without m_mutex
+    SpanLog m_upstreamSpans;           // decode or recon busy; written under m_mutex
+    SpanLog m_renderSpans;             // written under m_mutex
+    int m_upstreamDepth = 0;           // decode and recon calls running now, across resets
+    int m_renderDepth = 0;
+    std::atomic<bool> m_prepStampPending{ false };
+    std::atomic<bool> m_stageStampPending{ false };
 };
 
 } // namespace playback_overlap
