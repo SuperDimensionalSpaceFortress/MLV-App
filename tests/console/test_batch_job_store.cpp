@@ -2793,6 +2793,329 @@ TEST(BatchWorkerPool, ACutCensusNeverGrowsOwedPastItsDistinctPidsPlusOneList)
     ASSERT_EQ(40 * 5 * 3 * 3, points);
 }
 
+namespace {
+
+/* r15 (sol key r14 on PR #1096): one tree's censuses and its release decision, as trackMembers, killTree and settle() of
+ * 5b141d83 run them (transcribed: that head has no function for the decision). */
+struct CensusRig
+{
+    /* The job's query: fills ids with at most capacity pids, answers whether the list is whole, else sets error */
+    typedef std::function<bool(quint32 capacity, QVector<quintptr> &ids, unsigned long &error, quint32 &assigned)> Query;
+    typedef std::function<bool(quint32 pid)> Hold;
+    typedef std::function<bool()> Spent;
+
+    QVector<quint32> owed;
+    bool lost = false;
+    bool killWhole = false;
+
+    bool census(const Query &query, const Hold &hold, const Spent &spent)
+    {
+        const auto read = [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+            QVector<quintptr> ids;
+            unsigned long error = 0;
+            quint32 assignedNow = 0;
+            const bool queried = query(capacity, ids, error, assignedNow);
+            return BatchWorkerPool::listedPids(queried, error, quint32(ids.size()), ids.constData(), assignedNow, capacity,
+                                               pids, assigned, spent);
+        };
+        return BatchWorkerPool::censusOf(read, hold, spent, owed, lost);
+    }
+    void kill(const Query &query, const Hold &hold)
+    {
+        const bool whole = census(query, hold, []() { return false; });
+        lost = BatchWorkerPool::killCensusLatch(lost, killWhole, whole);
+        if (whole) killWhole = true;
+    }
+    bool gone(bool active, const Query &query, const Hold &hold, const Spent &spent)
+    {
+        if ((active || !owed.isEmpty()) && !spent()) census(query, hold, spent);
+        return BatchWorkerPool::treeGone(lost, !owed.isEmpty(), active, QVector<void*>(), spent);
+    }
+};
+
+/* A job on a fake clock. running: the processes not yet signaled. jobList: what the job lists now. listed: every pid a
+ * query ever returned. A slot is given back when the rig says gone and no held process still runs (the handle waits). */
+struct FakeTree
+{
+    CensusRig rig;
+    QVector<quint32> running;
+    QVector<quintptr> jobList;
+    QVector<quint32> listed;
+    QVector<quint32> held;
+    int failingQueries = 0;  /* this many queries answer ERROR_ACCESS_DENIED before one succeeds */
+    int queryMs = 0;
+    int holdMs = 0;
+    int cutAfterCopies = -1; /* the wait passes right after this many pids of a list were copied */
+    int flipAt = 0;          /* the wait passes at this query of spent() */
+    qint64 now = 0;
+    qint64 deadline = BatchWorkerPool::settleTickMs;
+    int asked = 0;
+    int copyChecks = -1;     /* spent() queries since the last job query, -1 before one */
+    int queries = 0;
+    int lateStarts = 0;
+
+    bool isSpent() const { return (flipAt > 0 && asked >= flipAt) || now >= deadline; }
+    bool spent()
+    {
+        ++asked;
+        if (copyChecks >= 0 && ++copyChecks > cutAfterCopies && cutAfterCopies >= 0) now = qMax(now, deadline + 2);
+        return isSpent();
+    }
+    CensusRig::Query query()
+    {
+        return [this](quint32 capacity, QVector<quintptr> &ids, unsigned long &error, quint32 &assigned) {
+            if (isSpent()) ++lateStarts;
+            ++queries;
+            copyChecks = 0;
+            now += queryMs;
+            if (failingQueries > 0)
+            {
+                --failingQueries;
+                error = 5;
+                return false;
+            }
+            ids = jobList.mid(0, int(capacity));
+            assigned = quint32(jobList.size());
+            for (quintptr id : ids)
+                if (!listed.contains(quint32(id))) listed << quint32(id);
+            error = jobList.size() > int(capacity) ? 234ul : 0ul;
+            return error == 0ul;
+        };
+    }
+    CensusRig::Hold hold()
+    {
+        return [this](quint32 pid) {
+            if (isSpent()) ++lateStarts;
+            now += holdMs;
+            if (!isSpent() && !held.contains(pid)) held << pid;
+            return !isSpent();
+        };
+    }
+    bool heldOneRuns() const
+    {
+        for (quint32 pid : held)
+            if (running.contains(pid)) return true;
+        return false;
+    }
+    void kill()
+    {
+        rig.kill(query(), hold());
+        now = 0;
+    }
+    /* one settle() tick, on a clock of its own; answers whether the slot is given back */
+    bool tick(bool active)
+    {
+        now = 0;
+        asked = 0;
+        copyChecks = -1;
+        return rig.gone(active, query(), hold(), [this]() { return spent(); }) && !heldOneRuns();
+    }
+};
+
+} // namespace
+
+/* r15, sol key r14 on PR #1096 (its input): an earlier census holds 8000. A settle tick's query returns [8000, 9000] and
+ * the tick's 10 ms pass before any pid is copied (12 ms), or after 8000 was. On the next ticks the job counts no active
+ * process and lists none, 8000 is signaled and 9000 is not. The slot stays held until 9000 has ended too. */
+TEST(BatchWorkerPool, AnEncoderInAListTheTickCutShortHoldsTheSlotUntilItEnds)
+{
+    for (int copied : { 0, 1 })
+    {
+        FakeTree tree;
+        tree.running << 8000u << 9000u;
+        tree.jobList << 8000u;
+        tree.kill();
+        ASSERT_TRUE(tree.held == QVector<quint32>() << 8000u);
+
+        tree.jobList << 9000u;
+        tree.queryMs = copied == 0 ? 12 : 9;
+        tree.cutAfterCopies = copied;
+        ASSERT_TRUE(!tree.tick(true));
+        ASSERT_TRUE(tree.listed.contains(9000u));
+
+        tree.queryMs = 0;
+        tree.cutAfterCopies = -1;
+        tree.jobList.clear();
+        tree.running.removeAll(8000u);
+        for (int i = 0; i < 3; ++i) ASSERT_TRUE(!tree.tick(false));
+        tree.running.clear();
+        ASSERT_TRUE(tree.tick(false));
+        ASSERT_EQ(0, tree.lateStarts);
+    }
+}
+
+/* r15: a census that ended incomplete, whoever took it, holds the slot until a later one ends whole; the slot is then
+ * given back on that tick. Every process has ended here, so nothing but the census holds it. Incomplete is a query that
+ * fails (censusReads times per census) or one that returns after the tick; taken by 1, 2, 3 or 5 ticks in a row, or first
+ * by the second kill census (finish(), after stop()'s whole one). */
+TEST(BatchWorkerPool, TheSlotIsHeldFromAnIncompleteCensusUntilAWholeOne)
+{
+    for (bool late : { false, true })
+        for (bool secondKill : { false, true })
+            for (int ticks : { 1, 2, 3, 5 })
+            {
+                FakeTree tree;
+                tree.jobList << 8000u;
+                tree.kill();
+                tree.jobList.clear();
+                if (secondKill)
+                {
+                    tree.failingQueries = BatchWorkerPool::censusReads;
+                    tree.kill();
+                }
+                tree.queryMs = late ? 12 : 0;
+                int releases = 0;
+                for (int i = 0; i < ticks; ++i)
+                {
+                    tree.failingQueries = late ? 0 : int(BatchWorkerPool::censusReads);
+                    if (tree.tick(i == 0 && !secondKill)) ++releases;
+                }
+                /* the job counts nothing now, and one more census is incomplete */
+                tree.failingQueries = late ? 0 : int(BatchWorkerPool::censusReads);
+                if (tree.tick(false)) ++releases;
+                ASSERT_EQ(0, releases);
+                tree.failingQueries = 0;
+                tree.queryMs = 0;
+                ASSERT_TRUE(tree.tick(false));
+                ASSERT_EQ(0, tree.lateStarts);
+            }
+}
+
+/* r15 (control): nothing incomplete, nothing waited for. A job whose list is empty and a job that has already finished are
+ * freed on the first tick after their whole kill census, with no further query; after an incomplete census, an empty job
+ * is freed on the first whole one. */
+TEST(BatchWorkerPool, AnEmptyOrFinishedJobIsFreedOnItsFirstWholeCensus)
+{
+    for (bool listsItsWorker : { false, true })
+    {
+        FakeTree tree;
+        if (listsItsWorker) tree.jobList << 8000u;
+        tree.kill();
+        ASSERT_EQ(1, tree.queries);
+        ASSERT_TRUE(tree.tick(false));
+        ASSERT_EQ(1, tree.queries);
+    }
+    FakeTree tree;
+    tree.kill();
+    tree.failingQueries = BatchWorkerPool::censusReads;
+    ASSERT_TRUE(!tree.tick(true));
+    ASSERT_TRUE(tree.tick(false));
+}
+
+/* r15, TB-01 sweep of the blocker. 1 to 3 settle ticks are cut short, the job then counts and lists nothing, and what the
+ * cut queries returned still runs. Cut at every query of spent() (1st to 60th for lists of 1, 2 and 3 pids, to the
+ * (4n+60)th for 64, 65 and 130, which a first read of 64 lists whole, and short), and by time: queries of 0 to 100 ms and
+ * pid checks of 0 to 25 ms on both sides of the 10 ms tick. The slot is never given back while a pid any query returned
+ * runs; it is given back on the first tick after they ended; and no query or pid check starts once the tick is spent. */
+TEST(BatchWorkerPool, NoCutOfACensusEverFreesTheSlotOfAProcessItsQueryReturned)
+{
+    int points = 0;
+    int listedPoints = 0;
+    const auto run = [&](FakeTree &tree, int n, int cuts) -> bool {
+        const int flipAt = tree.flipAt;
+        const int queryMs = tree.queryMs;
+        const int holdMs = tree.holdMs;
+        tree.flipAt = 0;
+        tree.queryMs = tree.holdMs = 0;
+        tree.running << 8000u;
+        tree.jobList << 8000u;
+        tree.kill();
+        tree.flipAt = flipAt;
+        tree.queryMs = queryMs;
+        tree.holdMs = holdMs;
+        tree.jobList.clear();
+        tree.listed.clear();
+        for (int i = 0; i < n; ++i)
+        {
+            tree.jobList << quintptr(9000 + 4 * i);
+            tree.running << quint32(9000 + 4 * i);
+        }
+        for (int c = 0; c < cuts; ++c)
+            if (tree.tick(true)) return false;
+        tree.flipAt = 0;
+        tree.queryMs = tree.holdMs = 0;
+        tree.jobList.clear();
+        tree.running.removeAll(8000u);
+        ++points;
+        if (tree.listed.isEmpty()) return tree.tick(false) && tree.lateStarts == 0; /* no query ran: residual r1 */
+        ++listedPoints;
+        for (int i = 0; i < 2; ++i)
+            if (tree.tick(false)) return false;
+        /* one at a time: the last listed process alone still holds the slot */
+        const quint32 last = tree.listed.last();
+        tree.running.clear();
+        tree.running << last;
+        if (tree.tick(false)) return false;
+        tree.running.clear();
+        return tree.tick(false) && tree.lateStarts == 0;
+    };
+    for (int n : { 1, 2, 3, 64, 65, 130 })
+        for (int cuts : { 1, 2, 3 })
+            for (int flipAt = 1; flipAt <= (n <= 3 ? 60 : 4 * n + 60); ++flipAt)
+            {
+                FakeTree tree;
+                tree.flipAt = flipAt;
+                ASSERT_TRUE(run(tree, n, cuts));
+            }
+    ASSERT_EQ(3 * (3 * 60 + 316 + 320 + 580), points);
+    points = 0;
+    for (int n : { 1, 2, 5, 65 })
+        for (int cuts : { 1, 2, 3 })
+            for (int queryMs : { 0, 1, 5, 9, 10, 11, 25, 100 })
+                for (int holdMs : { 0, 1, 3, 9, 10, 11, 25 })
+                {
+                    FakeTree tree;
+                    tree.queryMs = queryMs;
+                    tree.holdMs = holdMs;
+                    ASSERT_TRUE(run(tree, n, cuts));
+                }
+    ASSERT_EQ(4 * 3 * 8 * 7, points);
+    ASSERT_TRUE(listedPoints > 4 * 3 * 8 * 7); /* most points returned a list: the sweep is not vacuous */
+}
+
+/* r15: the shutdown wait (waitForTree over the same decision) with an incomplete census. TB-01 sweep: the tree wait starts
+ * at 2800 to 3050 ms of 3000 in 10 ms steps, queries take 0, 3, 10, 25 or 60 ms, and the first 0, 1 or 2 censuses fail, or
+ * all of them. The tree is confirmed only by a census that ended whole before the deadline, never by one after it; a tree
+ * whose censuses all fail is reported not exited; and the wait ends within its limit plus the one call it had started. */
+TEST(BatchWorkerPool, TheShutdownWaitConfirmsNoTreeWhoseCensusStayedIncomplete)
+{
+    int points = 0;
+    for (int start = 2800; start <= 3050; start += 10)
+        for (int queryMs : { 0, 3, 10, 25, 60 })
+            for (int failing : { 0, 1, 2, 1000 })
+            {
+                FakeTree tree;
+                tree.jobList << 8000u;
+                tree.kill();
+                tree.jobList.clear();
+                tree.queryMs = queryMs;
+                tree.failingQueries = failing * BatchWorkerPool::censusReads;
+                const int failingAtStart = tree.failingQueries;
+                const int queriesBefore = tree.queries;
+                tree.deadline = 3000;
+                tree.now = start;
+                int probes = 0;
+                const bool gone = BatchWorkerPool::waitForTree(
+                    3000, [&]() { return tree.now; },
+                    [&](const std::function<bool()> &spent) {
+                        return tree.rig.gone(probes++ == 0, tree.query(), tree.hold(), spent) && !tree.heldOneRuns();
+                    },
+                    [&](int ms) { tree.now += ms; });
+                if (gone)
+                {
+                    ASSERT_TRUE(tree.now < 3000);
+                    ASSERT_TRUE(tree.queries - queriesBefore > failingAtStart);
+                }
+                if (failing == 1000) ASSERT_TRUE(!gone);
+                /* the failing censuses, the whole one and three 10 ms sleeps fit with room to spare */
+                if (failing < 1000 && start + (failingAtStart + 1) * queryMs + 40 < 3000) ASSERT_TRUE(gone);
+                ASSERT_TRUE(tree.now <= qMax(3000, start) + qMax(queryMs, int(BatchWorkerPool::waitSliceMs)));
+                ASSERT_EQ(0, tree.lateStarts);
+                ++points;
+            }
+    ASSERT_EQ(26 * 5 * 4, points);
+}
+
 /* INAPP-BATCH-SPLIT-C-GUI-1 (adversary df68a662 A1, the json's input with a placeholder clip path): one paused CDNG
  * job with no estimate (estimateTotal 0, framesTotal 0, resume on) whose 100 DNGs are all on disk. The child says
  * FILE A frames=100, RESUME A already_complete existing=100, DONE A exported=0 skipped=100, and exits 0. DONE settles
