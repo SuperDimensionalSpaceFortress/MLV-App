@@ -124,6 +124,16 @@ public:
             }
         }
         if (m_batchGeneration == batchGen && (!proc || proc->state() == QProcess::NotRunning)) {
+            if (m_hasActiveProcess
+                && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
+                && proc
+                && proc->exitStatus() == QProcess::NormalExit
+                && proc->exitCode() == 0) {
+                const QString completedPath = m_tasks.at(m_activeIndex).outputPath;
+                if (!m_succeededOutputs.contains(completedPath)) {
+                    m_succeededOutputs.append(completedPath);
+                }
+            }
             m_hasActiveProcess = false;
             m_slotBusy = false;
         } else if (m_batchGeneration == batchGen) {
@@ -227,7 +237,9 @@ private:
                     }
 
                     if (ok) {
-                        m_succeededOutputs.append(task.outputPath);
+                        if (!m_succeededOutputs.contains(task.outputPath)) {
+                            m_succeededOutputs.append(task.outputPath);
+                        }
                     } else if (!m_cancelled) {
                         m_errors.append(err);
                     }
