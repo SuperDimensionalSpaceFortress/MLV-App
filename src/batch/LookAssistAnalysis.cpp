@@ -5600,6 +5600,45 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
     return decision;
 }
 
+bool lookAssistTryBaselineWhiteBalance(
+    LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
+    const std::function<bool( int temperature, int tint, LookAssistStats *stats )> &render )
+{
+    if( !render || !input.canAnalyzeProcessedColor || !input.postStatsRendered
+     || !input.autoWhiteBalanceValid || input.baseTemperature <= 0
+     || ( input.finalTemperature == input.baseTemperature && input.finalTint == input.baseTint ) )
+        return false;
+
+    const auto first = evaluateLookAssistPostSafety( input, appliedExposure, baselineExposure );
+    if( first.action == LookAssistSafetyAction::Keep
+     || ( first.warning != QStringLiteral("processed-floor-lifted-awb-risk")
+       && first.warning != QStringLiteral("global-green-cast")
+       && first.warning != QStringLiteral("localized-green-artifact") ) )
+        return false;
+
+    LookAssistPostSafetyInput retry = input;
+    retry.finalTemperature = input.baseTemperature;
+    retry.finalTint = input.baseTint;
+    retry.postStats = LookAssistStats();
+    if( !render( retry.finalTemperature, retry.finalTint, &retry.postStats )
+     || !lookAssistRetreatMeasurementHasVisibleCoverage( true, retry.postStats, minSamples )
+     || retry.postStats.balanceSamples < qMax( 32, minSamples )
+     || !lookAssistHasNeutralBalanceSamples( retry.postStats ) )
+        return false;
+
+    retry.postStatsValid = true;
+    retry.allowGreenCastEscalation = true;
+    retry.autoWhiteBalanceValid = false;
+    retry.autoWhiteBalanceDecision = QStringLiteral("retreated-to-baseline-wb");
+    const auto checked = evaluateLookAssistPostSafety( retry, appliedExposure, baselineExposure );
+    if( checked.action != LookAssistSafetyAction::Keep || checked.warning != QStringLiteral("none")
+     || !lookAssistPostAppliedBalanceIsVerifiedNeutral( true, retry.postStats, checked.visibleGreenAxis ) )
+        return false;
+
+    input = retry;
+    return true;
+}
+
 LookAssistPostSafetyOutcome lookAssistResolvePostSafety(
     const LookAssistPostSafetyInput &input,
     int appliedExposure,

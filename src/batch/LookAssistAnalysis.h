@@ -1342,6 +1342,12 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                            int appliedExposure,
                                                            int baselineExposure );
 
+// Try the original temperature and tint on a fresh clone at the SAME exposure and grade.
+// Replace the measured input only when that image clears the full safety check.
+bool lookAssistTryBaselineWhiteBalance(
+    LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
+    const std::function<bool( int temperature, int tint, LookAssistStats *stats )> &render );
+
 struct LookAssistPostSafetyOutcome
 {
     LookAssistPostSafetyDecision initial;

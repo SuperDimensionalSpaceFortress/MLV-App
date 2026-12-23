@@ -22347,6 +22347,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             const int autoWhiteBalanceCandidateTint = wb.candidateTint;
             int temperature = wb.temperature;
             int tint = wb.tint;
+            bool manualDaylightApplied = false;
             {
                 LookAssistStats manualDaylightStats = statsCopy;
                 LookAssistScene manualDaylightScene = sceneCopy;
@@ -22360,6 +22361,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     manualDaylightDisplay );
                 if( manualDaylight.applies )
                 {
+                    manualDaylightApplied = true;
                     statsCopy = manualDaylightStats;
                     sceneCopy = manualDaylightScene;
                     preset = manualDaylightPreset;
@@ -22482,7 +22484,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 ? lookAssistGradationCurveForFlavor( r.flavor, r.sceneId )
                 : QString();
 
-            auto renderWorkerPost = [&]( int testExposure, LookAssistStats *outStats ) -> bool
+            auto renderWorkerPost = [&]( int testExposure, int testTemperature, int testTint, LookAssistStats *outStats ) -> bool
             {
                 if( isCancelled() || !outStats || !mlvObj || !workerProcessingSnapshot
                  || colorWidthCopy <= 0 || colorHeightCopy <= 0 )
@@ -22508,7 +22510,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     probeReceipt.setGradationCurve( workerFlavorCurve );
                 }
                 ReceiptApplier::applyLookAssistGradeToProcessing( &probeReceipt, postClone );
-                processingSetWhiteBalance( postClone, r.temperature, r.tint / 10.0 );
+                processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );
                 mlv_processed_thumbnail_settings_t postSettings;
                 memset( &postSettings, 0, sizeof( postSettings ) );
                 // DISPLAY_LEVELS + KEEP_CLONE_LEVELS matches Sync & Headless 1:1 on both clip classes:
@@ -22559,7 +22561,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 r.workerPostStatsAttempted = true;
                 const bool postRenderedOk =
                     ( colorWidthCopy > 0 && colorHeightCopy > 0 )
-                    && renderWorkerPost( r.preset.exposure, &asyncPostColorStats );
+                    && renderWorkerPost( r.preset.exposure, r.temperature, r.tint, &asyncPostColorStats );
                 asyncPostStatsRendered = postRenderedOk && asyncPostColorStats.visibleSamples >= 32;
                 asyncPostColorStatsValid =
                     postRenderedOk
@@ -22677,6 +22679,28 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             {
                 return;
             }
+            if( !manualDaylightApplied && r.baseTemperature >= tempMin && r.baseTemperature <= tempMax
+             && r.baseTint >= tintMin && r.baseTint <= tintMax
+             && lookAssistTryBaselineWhiteBalance(
+                    asyncSafetyInput, r.preset.exposure, asyncBaselineExposure, asyncMinBalanceSamples,
+                    [&]( int temp, int tintValue, LookAssistStats *out ) {
+                        return renderWorkerPost( r.preset.exposure, temp, tintValue, out );
+                    } ) )
+            {
+                r.temperature = asyncSafetyInput.finalTemperature;
+                r.tint = asyncSafetyInput.finalTint;
+                r.preset.temperatureDelta = r.preset.tintDelta = 0;
+                r.autoWhiteBalanceValid = false;
+                r.autoWhiteBalanceDecision = asyncSafetyInput.autoWhiteBalanceDecision;
+                asyncPostColorStats = asyncSafetyInput.postStats;
+                asyncPostStatsRendered = asyncPostColorStatsValid = true;
+                asyncPostVisibleGreenAxis = asyncPostColorStats.visibleMeanG
+                    - ( asyncPostColorStats.visibleMeanR + asyncPostColorStats.visibleMeanB ) * 0.5;
+                asyncPostBlueAmberAxis = asyncPostColorStats.balanceB - asyncPostColorStats.balanceR;
+                asyncPostGreenArtifactRatio = asyncPostColorStats.greenArtifactRatio;
+                asyncPostGreenArtifactMeanAxis = asyncPostColorStats.greenArtifactMeanAxis;
+                asyncSafetyWarning = QStringLiteral("none");
+            }
             int workerProbeExposure = r.preset.exposure;
             r.workerSafetyOutcome = lookAssistResolvePostSafety(
                 asyncSafetyInput,
@@ -22695,7 +22719,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                         return m;
                     }
                     LookAssistStats rungStats;
-                    const bool rungRendered = renderWorkerPost( workerProbeExposure, &rungStats );
+                    const bool rungRendered = renderWorkerPost( workerProbeExposure, r.temperature, r.tint, &rungStats );
                     const bool hasBalance =
                         rungRendered && rungStats.median > 0.0
                         && rungStats.balanceSamples >= asyncMinBalanceSamples;
@@ -23474,6 +23498,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 .arg( windowLit.displayRoomCastBefore, 0, 'f', 1 )
                 .arg( windowLit.displayRoomCastAfter, 0, 'f', 1 ) );
     }
+    bool manualDaylightApplied = false;
     if( !windowLitApplied && !s_lookAssistMasterScenePass )
     {
         LookAssistStats manualDaylightStats = stats;
@@ -23488,6 +23513,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             manualDaylightDisplay );
         if( manualDaylight.applies )
         {
+            manualDaylightApplied = true;
             stats = manualDaylightStats;
             scene = manualDaylightScene;
             preset = manualDaylightPreset;
@@ -23510,9 +23536,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     .arg( analysisFrame ) );
         }
     }
-    const bool autoWhiteBalanceValid = wb.autoValid;
+    bool autoWhiteBalanceValid = wb.autoValid;
     const QString autoWhiteBalanceSource = wb.source;
-    const QString autoWhiteBalanceDecision = wb.decision;
+    QString autoWhiteBalanceDecision = wb.decision;
     const double autoWhiteBalanceDamping = wb.damping;
     const int autoWhiteBalanceTemperature = wb.solvedTemperature;
     const int autoWhiteBalanceTint = wb.solvedTint;
@@ -23563,7 +23589,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // when canAnalyzeProcessedColor holds.
     const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
     bool lastPostRendered = false;
-    auto analyzePostAppliedLook = [&]() -> bool
+    auto measurePostLook = [&]( int testTemperature, int testTint, LookAssistStats *out ) -> bool
     {
         QByteArray postProcessedThumbnail;
         postProcessedThumbnail.resize( colorWidth * colorHeight * 3 );
@@ -23573,6 +23599,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             processingObject_t *postClone = processingCloneForAnalysis( m_pProcessingObject );
             if( postClone )
             {
+                if( testTemperature > 0 )
+                    processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );
                 mlv_processed_thumbnail_settings_t postSettings;
                 memset( &postSettings, 0, sizeof( postSettings ) );
                 postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;
@@ -23587,18 +23615,21 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 processingFreeClone( postClone );
             }
         } );
-        lastPostRendered = ( postRendered != 0 );
-        // r3 adversary pass 5 A1: an unrendered buffer (allocation failure) holds stale bytes, never a measurement.
+        // A failed render must never reuse the previous measurement.
         if( !postRendered )
         {
-            postColorStats = LookAssistStats();
+            *out = LookAssistStats();
             return false;
         }
-        postColorStats = analyzeLookAssistThumbnail(
+        *out = analyzeLookAssistThumbnail(
                     reinterpret_cast<const unsigned char *>( postProcessedThumbnail.constData() ),
-                    colorWidth,
-                    colorHeight );
-        return postColorStats.median > 0.0
+                    colorWidth, colorHeight );
+        return true;
+    };
+    auto analyzePostAppliedLook = [&]() -> bool
+    {
+        lastPostRendered = measurePostLook( 0, 0, &postColorStats );
+        return lastPostRendered && postColorStats.median > 0.0
             && postColorStats.balanceSamples >= minColorBalanceSamples;
     };
     if( canAnalyzeProcessedColor )
@@ -24046,6 +24077,58 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         }
     }
 
+    auto postSafetyInputFor = [&]( bool statsValid, const LookAssistStats &shown ) -> LookAssistPostSafetyInput
+    {
+        LookAssistPostSafetyInput safetyInput;
+        safetyInput.scene = scene;
+        safetyInput.floorLiftedNight = floorLiftedNightThumbnail;
+        safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
+        safetyInput.useProcessedColorStats = useProcessedColorStats;
+        safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
+        safetyInput.autoWhiteBalanceSource = autoWhiteBalanceSource;
+        safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
+        safetyInput.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
+        safetyInput.baseTemperature = baseTemperature;
+        safetyInput.baseTint = baseTint;
+        safetyInput.finalTemperature = temperature;
+        safetyInput.finalTint = tint;
+        safetyInput.rawWhite = receipt->rawWhite() != -1
+                             ? receipt->rawWhite()
+                             : ui->horizontalSliderRawWhite->value();
+        safetyInput.originalRawWhite = m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
+        safetyInput.postStatsValid = statsValid;
+        safetyInput.postStatsRendered = lastPostRendered && shown.visibleSamples >= 32;
+        safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;
+        safetyInput.postStats = shown;
+        safetyInput.allowGreenCastEscalation = allowGreenCastEscalation;
+        safetyInput.flavor = flavor;
+        return safetyInput;
+    };
+    auto retryInput = postSafetyInputFor( postColorStatsValid, postColorStats );
+    if( !manualDaylightApplied && !windowLitApplied && !s_lookAssistMasterScenePass
+     && baseTemperature >= ui->horizontalSliderTemperature->minimum()
+     && baseTemperature <= ui->horizontalSliderTemperature->maximum()
+     && baseTint >= ui->horizontalSliderTint->minimum() && baseTint <= ui->horizontalSliderTint->maximum()
+     && lookAssistTryBaselineWhiteBalance(
+            retryInput, preset.exposure,
+            receipt->lookAssistBaselineValid() ? receipt->lookAssistBaselineExposure() : preset.exposure,
+            minColorBalanceSamples, measurePostLook ) )
+    {
+        temperature = retryInput.finalTemperature;
+        tint = retryInput.finalTint;
+        preset.temperatureDelta = preset.tintDelta = 0;
+        postTemperatureDelta = -initialTemperatureDelta;
+        postTintDelta = -initialTintDelta;
+        autoWhiteBalanceValid = false;
+        autoWhiteBalanceDecision = retryInput.autoWhiteBalanceDecision;
+        postColorStats = retryInput.postStats;
+        postColorStatsValid = lastPostRendered = true;
+        receipt->setTemperature( temperature );
+        receipt->setTint( tint );
+        ui->horizontalSliderTemperature->setValue( temperature );
+        ui->horizontalSliderTint->setValue( tint );
+    }
+
     m_lastLookAssistDiagnosticsValid = true;
     m_lastLookAssistScene = lookAssistSceneName( scene );
     m_lastLookAssistMedian = stats.median;
@@ -24115,30 +24198,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     };
     auto postColorCastWarningOf = [&]( bool statsValid, const LookAssistStats &shown ) -> QString
     {
-        LookAssistPostSafetyInput safetyInput;
-        safetyInput.scene = scene;
-        safetyInput.floorLiftedNight = floorLiftedNightThumbnail;
-        safetyInput.canAnalyzeProcessedColor = canAnalyzeProcessedColor;
-        safetyInput.useProcessedColorStats = useProcessedColorStats;
-        safetyInput.autoWhiteBalanceValid = autoWhiteBalanceValid;
-        safetyInput.autoWhiteBalanceSource = autoWhiteBalanceSource;
-        safetyInput.autoWhiteBalanceDecision = autoWhiteBalanceDecision;
-        safetyInput.chromaSmoothAutoApplied = m_lastLookAssistChromaSmoothAutoApplied;
-        safetyInput.baseTemperature = baseTemperature;
-        safetyInput.baseTint = baseTint;
-        safetyInput.finalTemperature = temperature;
-        safetyInput.finalTint = tint;
-        safetyInput.rawWhite = receipt->rawWhite() != -1
-                             ? receipt->rawWhite()
-                             : ui->horizontalSliderRawWhite->value();
-        safetyInput.originalRawWhite = m_pMlvObject ? (int)getMlvOriginalWhiteLevel( m_pMlvObject ) : -1;
-        safetyInput.postStatsValid = statsValid;
-        safetyInput.postStatsRendered = lastPostRendered && shown.visibleSamples >= 32;
-        safetyInput.postBalanceVerificationRequired = needsPostBalanceVerification;
-        safetyInput.postStats = shown;
-        safetyInput.allowGreenCastEscalation = allowGreenCastEscalation;
-        safetyInput.flavor = flavor;
-        return evaluateLookAssistPostSafety( safetyInput, preset.exposure, preset.exposure ).warning;
+        return evaluateLookAssistPostSafety( postSafetyInputFor( statsValid, shown ),
+                                             preset.exposure, preset.exposure ).warning;
     };
     m_lastLookAssistPostVisibleGreenAxis = postVisibleGreenAxisOf( postColorStatsValid, postColorStats );
     m_lastLookAssistPostTemperatureDelta = postTemperatureDelta;

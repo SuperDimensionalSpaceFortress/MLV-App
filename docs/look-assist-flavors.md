@@ -505,6 +505,13 @@ the selector and is corrected on the receipt).
 
 ## Reporting
 
+When an automatic white balance shift triggers a green cast or a floor-lifted AWB risk, Look Assist
+first checks the original temperature and tint at the selected exposure. It renders one fresh
+thumbnail with the same grade. A verified neutral result keeps the exposure, contrast, vibrance,
+flavor and curve. The batch log records `safety_wb_retreat` and the decision
+`retreated-to-baseline-wb`. A failed render, inadequate samples or a remaining cast leaves the
+existing exposure retreat and safety fallback in force. Saved keyframes keep their original values.
+
 The flavor applied is always reported, appended to the end of the existing lines (never inserted):
 
 * GUI `look_assist.apply.result`: `... next_serial=<n> <decision trace fields> flavor=<classic|cinematic|film|vision50d|alexa>` (the trace is LOOK-ASSIST-DIAG-LOGGING-1's, `has_ev100=` .. `playback_scale=`; flavor comes after it).

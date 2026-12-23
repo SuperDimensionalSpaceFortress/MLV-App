@@ -1615,9 +1615,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             .arg( windowLit.displayRoomCastBefore, 0, 'f', 1 )
             .arg( windowLit.displayRoomCastAfter, 0, 'f', 1 ) );
     }
-    const bool autoWhiteBalanceValid = wb.autoValid;
+    bool autoWhiteBalanceValid = wb.autoValid;
     const QString autoWhiteBalanceSource = wb.source;
-    const QString autoWhiteBalanceDecision = wb.decision;
+    QString autoWhiteBalanceDecision = wb.decision;
     const double autoWhiteBalanceDamping = wb.damping;
     const int autoWhiteBalanceCandidateTemperature = wb.candidateTemperature;
     const int autoWhiteBalanceCandidateTint = wb.candidateTint;
@@ -1626,6 +1626,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
     const int tint = windowLitApplied ? windowLit.appliedTint : wb.tint;
     int finalTemperature = temperature;
     int finalTint = tint;
+    bool manualDaylightApplied = false;
     if( !windowLitApplied && !masterScenePass )
     {
         LookAssistStats manualDaylightStats = stats;
@@ -1644,6 +1645,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             scene = manualDaylightScene;
             preset = manualDaylightPreset;
             lookAssistApplyFlavorDeltas( &preset, scene, flavor );
+            manualDaylightApplied = true;
             finalTemperature = manualDaylight.appliedTemperature;
             finalTint = manualDaylight.appliedTint;
         }
@@ -1683,7 +1685,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                    ? receipt->rawWhite()
                                    : static_cast<int>( getMlvWhiteLevel( mlvObject ) );
         const int headlessOriginalRawWhite = static_cast<int>( getMlvOriginalWhiteLevel( mlvObject ) );
-        auto renderHeadlessPost = [&]( int testExposure, LookAssistStats *outStats ) -> bool
+        auto renderHeadlessPost = [&]( int testExposure, int testTemperature, int testTint, LookAssistStats *outStats ) -> bool
         {
             if( colorWidth <= 0 || colorHeight <= 0 )
             {
@@ -1695,7 +1697,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             ReceiptSettings probeReceipt = *receipt;
             probeReceipt.setExposure( qBound( -400, testExposure, 400 ) );
             applyLookAssistGradeToProcessing( &probeReceipt, clone );
-            processingSetWhiteBalance( clone, finalTemperature, finalTint / 10.0 );
+            processingSetWhiteBalance( clone, testTemperature, testTint / 10.0 );
             QByteArray postThumb;
             postThumb.resize( colorWidth * colorHeight * 3 );
             mlv_processed_thumbnail_settings_t postSettings;
@@ -1717,7 +1719,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         };
 
         LookAssistStats postStats;
-        const bool postRendered = renderHeadlessPost( preset.exposure, &postStats );
+        const bool postRendered = renderHeadlessPost( preset.exposure, finalTemperature, finalTint, &postStats );
         const bool postStatsValid =
             postRendered && postStats.median > 0.0 && postStats.balanceSamples >= minColorBalanceSamples;
         LookAssistPostSafetyInput safetyInput;
@@ -1749,6 +1751,24 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                   finalTint );
         safetyInput.flavor = flavor;
 
+        if( !windowLitApplied && !manualDaylightApplied && !masterScenePass
+         && lookAssistTryBaselineWhiteBalance(
+                safetyInput, preset.exposure, baselineExposure, minColorBalanceSamples,
+                [&]( int temp, int tintValue, LookAssistStats *out ) {
+                    return renderHeadlessPost( preset.exposure, temp, tintValue, out );
+                } ) )
+        {
+            autoWhiteBalanceValid = false;
+            autoWhiteBalanceDecision = safetyInput.autoWhiteBalanceDecision;
+            finalTemperature = safetyInput.finalTemperature;
+            finalTint = safetyInput.finalTint;
+            receipt->setTemperature( finalTemperature );
+            receipt->setTint( finalTint );
+            BatchLogger::out( QStringLiteral(
+                "[BATCH] LOOK_ASSIST safety_wb_retreat frame=%1 exposure=%2 decision=%3\n" )
+                .arg( frameIndex ).arg( preset.exposure ).arg( safetyInput.autoWhiteBalanceDecision ) );
+        }
+
         int currentProbeExposure = preset.exposure;
         const LookAssistPostSafetyOutcome safetyOutcome = lookAssistResolvePostSafety(
             safetyInput,
@@ -1763,7 +1783,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             {
                 LookAssistRetreatMeasurement m;
                 LookAssistStats rungStats;
-                const bool rungRendered = renderHeadlessPost( currentProbeExposure, &rungStats );
+                const bool rungRendered = renderHeadlessPost( currentProbeExposure, finalTemperature, finalTint, &rungStats );
                 const bool hasBalance =
                     rungRendered && rungStats.median > 0.0 && rungStats.balanceSamples >= minColorBalanceSamples;
                 const bool hasVisible =

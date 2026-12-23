@@ -9052,11 +9052,16 @@ TEST(LookAssistScene, RawPatchClippedHighlightRejectedAndGlobalBlueCastGuardPres
         // Sync GUI display-level parity (HQ Dual-ISO) + post-walk needsPostBalanceVerification freshness
         // + mutex-synchronized shared DNG level read in mlvSetAnalysisProcessingDisplayLevels.
         {
-            const int syncAnalyzeAt = window.indexOf( QStringLiteral("auto analyzePostAppliedLook = [&]() -> bool") );
+            const int syncAnalyzeAt = window.indexOf( QStringLiteral("auto measurePostLook =") );
             ASSERT_TRUE( syncAnalyzeAt > 0 );
             const int syncAnalyzeEnd = window.indexOf( QStringLiteral("\n    if( canAnalyzeProcessedColor )"), syncAnalyzeAt );
             ASSERT_TRUE( syncAnalyzeEnd > syncAnalyzeAt );
             const QString syncAnalyzeBody = window.mid( syncAnalyzeAt, syncAnalyzeEnd - syncAnalyzeAt );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("lastPostRendered = measurePostLook( 0, 0, &postColorStats );") ) );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("if( !postRendered )") ) );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );") ) );
+            ASSERT_EQ( 2, window.count( QStringLiteral("lookAssistTryBaselineWhiteBalance(") ) );
+            ASSERT_EQ( 1, applier.count( QStringLiteral("lookAssistTryBaselineWhiteBalance(") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("get_area_average_downscale_thumnail_with_processing_cachefree(") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("processingFreeClone( postClone );") ) );
@@ -9930,6 +9935,74 @@ TEST(LookAssistScene, DarkAtZeroEvIndoorTungstenAndResidualAmberRefinement)
             ASSERT_EQ( std::string("processed-neutral-patch"), wb.source.toStdString() );
             ASSERT_EQ( 5370, wb.temperature );
         }
+    }
+}
+
+TEST(LookAssistScene, WhiteBalanceRetreatKeepsGradeOnlyOnFreshCleanMeasurement)
+{
+    LookAssistPostSafetyInput risk;
+    risk.floorLiftedNight = risk.useProcessedColorStats = risk.canAnalyzeProcessedColor = true;
+    risk.autoWhiteBalanceValid = risk.postStatsRendered = risk.postStatsValid = true;
+    risk.baseTemperature = 6000;
+    risk.baseTint = 5;
+    risk.finalTemperature = 4200;
+    risk.finalTint = -25;
+    risk.postStats.balanceSamples = risk.postStats.visibleSamples = 200;
+    risk.postStats.balanceR = risk.postStats.balanceG = risk.postStats.balanceB = 70.0;
+    risk.postStats.visibleMeanR = risk.postStats.visibleMeanG = risk.postStats.visibleMeanB = 70.0;
+    risk.postStats.median = 25.0;
+    LookAssistStats clean = risk.postStats;
+    clean.median = 70.0;
+    LookAssistPostSafetyInput green = risk;
+    green.floorLiftedNight = false;
+    green.finalTemperature = green.baseTemperature;
+    green.postStats = clean;
+    green.postStats.visibleMeanG = 88.0;
+    green.postStats.greenArtifactRatio = 0.30;
+    green.postStats.greenArtifactMeanAxis = 45.0;
+    LookAssistPostSafetyInput cast = green;
+    cast.postStats.balanceG = 90.0;
+    for( auto in : { risk, green, cast } )
+    {
+        const auto before = evaluateLookAssistPostSafety( in, 240, 0 );
+        ASSERT_TRUE( before.action != LookAssistSafetyAction::Keep );
+        int calls = 0;
+        const bool recovered = lookAssistTryBaselineWhiteBalance( in, 240, 0, 100,
+            [&]( int temperature, int tint, LookAssistStats *out ) {
+                ++calls;
+                *out = clean;
+                return temperature == 6000 && tint == 5;
+            } );
+        ASSERT_TRUE( recovered );
+        ASSERT_EQ( 1, calls );
+        ASSERT_EQ( 6000, in.finalTemperature );
+        ASSERT_EQ( 5, in.finalTint );
+        ASSERT_TRUE( !in.autoWhiteBalanceValid );
+        const auto kept = lookAssistResolvePostSafety( in, 240, 0, {}, {} );
+        ASSERT_TRUE( kept.finalAction == LookAssistSafetyAction::Keep && !kept.retreated );
+        ASSERT_EQ( 240, kept.finalExposure );
+    }
+    for( int failure = 0; failure < 7; ++failure )
+    {
+        auto in = risk;
+        if( failure == 5 ) in.postStatsRendered = false;
+        if( failure == 6 ) in.autoWhiteBalanceValid = false;
+        int calls = 0;
+        const bool recovered = lookAssistTryBaselineWhiteBalance( in, 240, 0, 100,
+            [&]( int, int, LookAssistStats *out ) {
+                ++calls;
+                *out = clean;
+                if( failure == 1 ) out->balanceSamples = 99;
+                if( failure == 2 ) out->visibleSamples = 31;
+                if( failure == 3 ) *out = cast.postStats;
+                if( failure == 4 ) out->balanceG = 45.0;
+                return failure != 0;
+            } );
+        ASSERT_TRUE( !recovered );
+        ASSERT_EQ( failure >= 5 ? 0 : 1, calls );
+        ASSERT_EQ( 4200, in.finalTemperature );
+        ASSERT_EQ( -25, in.finalTint );
+        ASSERT_EQ( 25, static_cast<int>( in.postStats.median ) );
     }
 }
 
