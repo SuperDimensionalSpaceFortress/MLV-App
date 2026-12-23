@@ -45671,10 +45671,10 @@ void MainWindow::updateCheck(void)
 
     m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
     connect(m_pUpdateChecker, &Updater::checkFinished, this, [this](bool available, bool success) {
-        Q_UNUSED(success);
         Updater *checker = m_pUpdateChecker;
         m_pUpdateChecker = nullptr;
         if( checker ) checker->deleteLater();
+        if( !success ) return;
 
         m_lookAssistPump.runOrHold( [this, available]() {
             if( m_manualUpdateDialogOpen ) return;

@@ -53,7 +53,13 @@ void CUpdaterDialog::checkUpdate( void )
 
 void CUpdaterDialog::onUpdateCheckFinished( bool available, bool success )
 {
-    Q_UNUSED(success);
+    if( !success )
+    {
+        reject();
+        if (!_silent)
+            QMessageBox::warning(this, tr("Update check failed"), tr("Could not check for updates. Please try again later."));
+        return;
+    }
     if( !available )
     {
         accept();
