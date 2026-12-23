@@ -1217,6 +1217,7 @@ private:
     look_assist_pump::AnalysisPump m_lookAssistPump;
     class Updater *m_pUpdateChecker = nullptr;
     bool m_manualUpdateDialogOpen = false;
+    quint64 m_updateCheckGeneration = 0;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     bool m_lastLookAssistSyncGradeApplied = false;

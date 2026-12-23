@@ -45644,6 +45644,7 @@ void MainWindow::on_actionCheckForUpdates_triggered( void )
         checker->cancel();
         checker->deleteLater();
     }
+    ++m_updateCheckGeneration;
     m_manualUpdateDialogOpen = true;
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
     dialog.exec();
@@ -45674,14 +45675,15 @@ void MainWindow::updateCheck(void)
         return;
     }
 
+    const quint64 gen = m_updateCheckGeneration;
     m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
-    connect(m_pUpdateChecker, &Updater::checkFinished, this, [this](bool available, bool success) {
+    connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, gen](bool available, bool success) {
         Updater *checker = m_pUpdateChecker;
         m_pUpdateChecker = nullptr;
         if( checker ) checker->deleteLater();
 
-        m_lookAssistPump.runOrHold( [this, available, success]() {
-            if( m_manualUpdateDialogOpen ) return;
+        m_lookAssistPump.runOrHold( [this, gen, available, success]() {
+            if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
             if( !success )
             {
                 checkFocusPixelUpdate();
