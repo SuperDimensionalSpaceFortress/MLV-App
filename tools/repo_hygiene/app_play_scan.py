@@ -184,9 +184,8 @@ PINNED_STOP_STATEMENTS = {
     "MainWindow::programmaticPlay": (
         "m_sourceAdvance = playback_frame_range::SourceFrameAdvanceCounter(); "
         "m_playRequiredSourceFrames = verdict.requiredFrames;",
-        "if( alreadyPlaying && verdict.ok ) { m_sourceAdvance = playback_frame_range::SourceFrameAdvanceCounter(); "
-        "m_sourceAdvance.begin( ui->horizontalSliderPosition->value() ); m_playRequiredSourceFrames = verdict.requiredFrames; "
-        "m_playRequestedSeconds = requestedSeconds; m_playPaceFps = verdict.paceFps; return true; }",
+        "const bool alreadyPlaying = ui->actionPlay->isChecked();",
+        'if( alreadyPlaying && verdict.ok ) { verdict.ok = false; verdict.reason = "PLAY_ALREADY_RUNNING"; }',
     ),
     "MainWindow::getFramerate": (
         "if( m_fpsOverride && !m_automationPacingIsolated ) return m_frameRate;",
@@ -1093,7 +1092,7 @@ def _scan_stop_sites(blank: str, keep: str) -> list[str]:
 # engine_target, ``m_sourceAdvance.armed ? m_sourceAdvance.highWater : -1 )``, a prvalue (int64_t vs int) nothing can write through. Any other use of
 # them (a parenthesised or shift-assigned write included) stays unreviewed.
 PINNED_COUNTER_WRITES = {
-    "MainWindow::programmaticPlay": {"reset": 2, "begin": 1, "required": 2},   # the admitted Play + the adopted running Play
+    "MainWindow::programmaticPlay": {"reset": 1, "required": 1},   # only a newly admitted Play
     "MainWindow::on_actionPlay_toggled": {"begin": 1},                          # the FIRST Play start arms the counter
     "MainWindow::playbackHandling": {"tick": 3},                                # the three engine position advances
 }
@@ -1260,12 +1259,12 @@ def _scan_counter_writes(blank: str, keep: str) -> list[str]:
 
 # ENFORCE-4 (fable hardening COUNTER-PIN-SCOPE-1): the SAFETY BUDGET (m_playRequestedSeconds, which every wait derives
 # its wall-clock net from) and the engine pace (m_playPaceFps, which the admission and the receipt oracle read) are
-# written only at the two reviewed programmaticPlay sites (the adopted running Play, the admitted Play), each from the
+# written only for a newly admitted programmaticPlay request, each from the
 # gate's own values. Anywhere else -- a stray `m_playRequestedSeconds = 3600;` after the gate -- fails the scan.
 # member -> (the only allowed assignment, {function: count})
 PINNED_BUDGET_WRITES = {
-    "m_playRequestedSeconds": (re.compile(r"\s*=\s*requestedSeconds\s*;"), {"MainWindow::programmaticPlay": 2}),
-    "m_playPaceFps": (re.compile(r"\s*=\s*verdict\.paceFps\s*;"), {"MainWindow::programmaticPlay": 2}),
+    "m_playRequestedSeconds": (re.compile(r"\s*=\s*requestedSeconds\s*;"), {"MainWindow::programmaticPlay": 1}),
+    "m_playPaceFps": (re.compile(r"\s*=\s*verdict\.paceFps\s*;"), {"MainWindow::programmaticPlay": 1}),
 }
 _SCALAR_WRITE_AFTER = re.compile(_WRITE_OP)   # r31: the shared rule (a parenthesised budget write is a write too)
 

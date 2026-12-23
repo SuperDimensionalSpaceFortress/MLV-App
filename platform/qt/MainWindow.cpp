@@ -3068,7 +3068,13 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
             // PLAYBACK-CLIP-LENGTH-ENFORCE-3: the autoplay hook is automation -- it never reads the venue's
             // persisted fpsOverride / drop-frame setting. Isolated BEFORE the clip opens, so the playback timer
             // the open starts runs at the clip's native fps.
-            if( qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SECONDS" ) > 0 ) isolateAutomationPacing( "autoplay" );
+            const int autoplaySeconds = qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SECONDS" );
+            QScopedValueRollback<QElapsedTimer> startupBudget( m_automatedLookWaitTimer );
+            if( autoplaySeconds > 0 )
+            {
+                m_automatedLookWaitTimer.start();
+                isolateAutomationPacing( "autoplay" );
+            }
             openMlvSet( startupFiles );
 
             // Automation hook (test/headless): MLVAPP_AUTOPLAY_SECONDS auto-plays the opened clip via
@@ -3080,20 +3086,46 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
             //   MLVAPP_AUTOPLAY_SETTLE_MS settle delay before Play (default 2500)
             //   MLVAPP_AUTOPLAY_EXIT      >0 quits the app shortly after the auto-stop
             //   MLVAPP_AUTOPLAY_LOOP      IGNORED (loud): no venue playback may loop
-            const int autoplaySeconds = qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SECONDS" );
             if( autoplaySeconds > 0 )
             {
                 int autoplaySettleMs = qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SETTLE_MS" );
                 if( autoplaySettleMs <= 0 ) autoplaySettleMs = 2500;
                 const bool autoplayExit = qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_EXIT" ) > 0;
                 const bool autoplayLoop = qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_LOOP" ) > 0;
-                // Play waits for a running Look Assist analysis, as a user's Play click does.
+                // Keep the pre-open clock across the settle delay and every pump retry.
+                const auto autoplayClock = m_automatedLookWaitTimer;
+                const bool settleFits = automatedLookBudgetAvailable( autoplaySettleMs );
+                const bool timedLook = automatedLookTarget().enabled;
                 const auto startAutoplay = std::make_shared<std::function<void()>>();
-                *startAutoplay = [this, startAutoplay, autoplaySeconds, autoplayExit, autoplayLoop]()
+                const std::weak_ptr<std::function<void()>> pendingStart = startAutoplay;
+                *startAutoplay = [this, pendingStart, autoplaySeconds, autoplayExit, autoplayLoop,
+                                  autoplayClock, timedLook, settleFits]()
                 {
-                    if( m_lookAssistPump.sessionOpen() )
+                    QScopedValueRollback<QElapsedTimer> resumeBudget( m_automatedLookWaitTimer, autoplayClock );
+                    const auto refuseAutoplay = [this, autoplaySeconds, autoplayExit]() {
+                        logInteractionEvent( QStringLiteral("autoplay.refused"),
+                            QStringLiteral("reason=%1 window_seconds=%2")
+                                .arg( QString::fromLatin1( m_programmaticPlayLedger.lastRefusalReason ) )
+                                .arg( autoplaySeconds ) );
+                        m_automationVerdict.fail();
+                        if( autoplayExit )
+                            QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
+                        return;
+                    };
+                    const bool waiting = m_lookAssistPump.sessionOpen();
+                    if( ( timedLook || automatedLookTarget().enabled )
+                        && ( !automatedLookBudgetAvailable() || !settleFits ) )
                     {
-                        QTimer::singleShot( 50, this, [startAutoplay]() { (*startAutoplay)(); } );
+                        recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+                        refuseAutoplay();
+                        return;
+                    }
+                    if( waiting )
+                    {
+                        const int pause = timedLook || automatedLookTarget().enabled
+                            ? qMin( 50, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) ) : 50;
+                        if( const auto retry = pendingStart.lock() )
+                            QTimer::singleShot( pause, Qt::PreciseTimer, this, [retry]() { (*retry)(); } );
                         return;
                     }
                     // PLAYBACK-CLIP-LENGTH-ENFORCE-1 round 2 / ENFORCE-2 (owner rule 2026-09-30): the autoplay
@@ -3106,13 +3138,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                     forceLoopOffForAutomation( "autoplay" );
                     if( !programmaticPlay( "autoplay", autoplaySeconds ) )
                     {
-                        logInteractionEvent( QStringLiteral("autoplay.refused"),
-                            QStringLiteral("reason=%1 window_seconds=%2")
-                                .arg( QString::fromLatin1( m_programmaticPlayLedger.lastRefusalReason ) )
-                                .arg( autoplaySeconds ) );
-                        m_automationVerdict.fail();
-                        if( autoplayExit )
-                            QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
+                        refuseAutoplay();
                         return;
                     }
                     logInteractionEvent( QStringLiteral("autoplay.play"),
@@ -3155,7 +3181,10 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                     } );
                     autoplayPoll->start();
                 };
-                QTimer::singleShot( autoplaySettleMs, this, [startAutoplay]() { (*startAutoplay)(); } );
+                const int delay = timedLook
+                    ? qMin( autoplaySettleMs, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) )
+                    : autoplaySettleMs;
+                QTimer::singleShot( delay, Qt::PreciseTimer, this, [startAutoplay]() { (*startAutoplay)(); } );
             }
         }
     }
@@ -9737,6 +9766,9 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
 
     // PLAYBACK-CLIP-LENGTH-ENFORCE-2: Loop is forced OFF at every automation entry (it is never persisted
     // and starts unchecked, but a test entry must not depend on that).
+    QScopedValueRollback<QElapsedTimer> profileBudget( m_automatedLookWaitTimer );
+    if( options.exercisePlayAction || options.exerciseLookAssistSettle || options.exerciseLookAssistToggle )
+        m_automatedLookWaitTimer.start();
     forceLoopOffForAutomation( "profile-entry" );
     isolateAutomationPacing( "profile-entry" );
 
@@ -11541,6 +11573,17 @@ std::chrono::steady_clock::time_point MainWindow::automatedLookWorkDeadline() co
     return until;
 }
 
+// A timer can outlive the visit and its live Play budget.
+std::function<bool()> MainWindow::captureBaselineAdmission() const
+{
+    return [this, deadline = automatedLookWorkDeadline(), ticket = m_nextClipAdmission.ticket(),
+            next = m_nextClipAdmission.pending()]() {
+        return std::chrono::steady_clock::now() < deadline
+            && ( !next || m_nextClipAdmission.canContinue( ticket ) )
+            && automatedLookBudgetAvailable();
+    };
+}
+
 QByteArray MainWindow::automatedGradeSnapshot()
 {
     if( m_slidersDetachedFromReceipt || !automatedLookTarget().receipt || !automatedLookState().ready() ) return {};
@@ -11583,7 +11626,11 @@ bool MainWindow::waitForAutomatedLookAssist( const char *site, int *waitMs, bool
     QScopedValueRollback<bool> waiting( m_waitingForAutomatedLook, true );
     auto &timer = m_automatedLookWaitTimer;
     const auto initial = automatedLookState();
-    if( !initial.enabled ) return true;
+    if( !initial.enabled )
+    {
+        m_automatedLookWaitTimer.invalidate(); // scoped by the programmatic Play caller
+        return true;
+    }
     if( !timer.isValid() ) timer.start();
     const auto target = automatedLookTarget();
     const auto *clip = m_pMlvObject;
@@ -12282,7 +12329,9 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // the measured play trigger below -- a process launched by a background measurement job
     // otherwise plays occluded/background, which a compositor can present at far fewer
     // frames than the app submits.
+    if( smokeExpired() ) return 14;
     forcePlaybackSmokeWindowForeground();
+    if( smokeExpired() ) return 14;
 
     // CUDA-PERF-PLAYBACK-FULLSCREEN-1: measured playback must be captured full screen --
     // full screen is how the owner watches, and it changes the present path (window size,
@@ -12365,7 +12414,9 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
     // Entering full screen hides chrome and re-lays-out the window -- re-verify (and, if
     // it slipped, re-establish) OS foreground now rather than trusting the pre-fullscreen
     // check above to still describe the window actually being measured.
+    if( smokeExpired() ) return 14;
     forcePlaybackSmokeWindowForeground();
+    if( smokeExpired() ) return 14;
 
     // CUDA-PLAYBACK-FULLSCREEN-UI-1 round 2: a full-screen measured run must never
     // silently fall back to windowed or a wrong-sized GPU viewport -- fail closed here,
@@ -20506,10 +20557,17 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         auto readyConnection = std::make_shared<QMetaObject::Connection>();
         const uint64_t expectedDeferredGen = ++m_lookAssistDeferredGeneration;
         const uint64_t manualEditSerialAtDefer = m_lookAssistManualEditSerial;
+        const auto baselineAllowed = captureBaselineAdmission();
         auto applyAfterBaselineFrame =
-            [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, manualEditSerialAtDefer, applied, readyConnection]()
+            [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, manualEditSerialAtDefer, applied, readyConnection, baselineAllowed]()
         {
             if( *applied ) return;
+            if( !baselineAllowed() )
+            {
+                *applied = true;
+                disconnect( *readyConnection );
+                return;
+            }
             const bool activeReceiptValid =
                 SESSION_CLIP_COUNT > 0
                 && SESSION_ACTIVE_CLIP_ROW >= 0
@@ -20584,8 +20642,13 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             if( !automatedPause ) disconnect( *readyConnection );
             QTimer::singleShot( 50, this, [this, activeReceiptAtLoad, baselineFrame, analysisFrame,
                 expectedDeferredGen, manualEditSerialAtDefer, automatedPause, presentedGeneration,
-                baselineRequestFloor, applied, readyConnection]()
+                baselineRequestFloor, applied, readyConnection, baselineAllowed]()
             {
+                if( !baselineAllowed() )
+                {
+                    disconnect( *readyConnection );
+                    return;
+                }
                 if( automatedPause )
                 {
                     const bool stillCurrent = m_fileLoaded && m_lookAssistDeferredGeneration == expectedDeferredGen
@@ -20658,6 +20721,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                         .arg( static_cast<qulonglong>(
                             m_playbackQualityAutoDecisionSampleCount ) ) );
 
+                if( !baselineAllowed() ) return;
                 applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame );
                 if( m_lastLookAssistFrameReadyAborted ) return;
                 m_lookAssistApplied.markApplied( ACTIVE_RECEIPT );
@@ -20676,9 +20740,15 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 applyAfterBaselineFrame();
             } );
 
-        QTimer::singleShot( 3000, this, [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection]()
+        QTimer::singleShot( 3000, this, [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection, baselineAllowed]()
         {
             if( *applied ) return;
+            if( !baselineAllowed() )
+            {
+                *applied = true;
+                disconnect( *readyConnection );
+                return;
+            }
             const bool activeReceiptValid =
                 SESSION_CLIP_COUNT > 0
                 && SESSION_ACTIVE_CLIP_ROW >= 0
@@ -20709,6 +20779,11 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                           ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
                           : -1 )
                     .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
+            if( !baselineAllowed() )
+            {
+                disconnect( *readyConnection );
+                return;
+            }
             requestFrameRefresh( true, "look-assist-baseline-load-retry" );
             QTimer::singleShot( 3000, this, [applied, readyConnection]()
             {
@@ -21134,17 +21209,18 @@ bool MainWindow::drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs )
         if( !lk.owns_lock() ) return false;
         return !m_playbackPrepInFlight.inFlightLocked();
     };
-    bool idle = isIdleNow();
-    while( !idle )
+    const qint64 boundNs = qint64( boundMs ) * 1000000;
+    bool idle = false;
+    while( clock.nsecsElapsed() < boundNs )
     {
-        const qint64 remainingMs = static_cast<qint64>( boundMs ) - clock.elapsed();
-        if( remainingMs <= 0 ) break;
-        QThread::msleep( static_cast<unsigned long>( qMin<qint64>( 4, remainingMs ) ) );
         idle = isIdleNow();
+        const qint64 remainingMs = ( boundNs - clock.nsecsElapsed() ) / 1000000;
+        if( idle || remainingMs <= 0 ) break;
+        QThread::msleep( static_cast<unsigned long>( qMin<qint64>( 4, remainingMs ) ) );
     }
-    const qint64 finalElapsed = clock.elapsed();
-    if( waitedMs ) *waitedMs = static_cast<int>( finalElapsed );
-    return idle && finalElapsed <= boundMs;
+    const qint64 observedNs = clock.nsecsElapsed();
+    if( waitedMs ) *waitedMs = static_cast<int>( observedNs / 1000000 );
+    return idle && observedNs < boundNs;
 }
 
 // LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: the first-frame analysis, with the GUI thread pumping through its heavy calls. The
@@ -21408,6 +21484,8 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
         return;
     }
 
+    // A pump turn can consume or cancel the pending transition during the drain.
+    const auto drainAllowed = captureBaselineAdmission();
     auto prepareBaselineBeforeApply = [this]( ReceiptSettings *target )
     {
         if( !target ) return;
@@ -21438,7 +21516,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     if( s_analysisInline || m_exportInProgress || m_lookAssistPump.sessionOpen() )
     {
         int renderWaitMs = 0;
-        const bool renderIdle = automatedLookBudgetAvailable( kRenderDrainBoundMs ) && drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs );
+        bool renderIdle = automatedLookBudgetAvailable( kRenderDrainBoundMs ) && drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs );
         if( !renderIdle || renderWaitMs > 0 )
         {
             logInteractionEvent(
@@ -21448,6 +21526,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
                     .arg( renderWaitMs )
                     .arg( kRenderDrainBoundMs ) );
         }
+        renderIdle = renderIdle && drainAllowed();
         if( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( renderIdle ) )
         {
             m_lastLookAssistFrameReadyAborted = true;
@@ -21477,7 +21556,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
      && m_lookAssistAnalysisCache.contains( buildLookAssistAnalysisCacheKey( receipt, analysisFrame ) ) )
     {
         int renderWaitMs = 0;
-        const bool renderIdle = automatedLookBudgetAvailable( kRenderDrainBoundMs ) && drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs );
+        bool renderIdle = automatedLookBudgetAvailable( kRenderDrainBoundMs ) && drainRenderAndPrepBoundedNoPump( kRenderDrainBoundMs, &renderWaitMs );
         if( !renderIdle || renderWaitMs > 0 )
         {
             logInteractionEvent(
@@ -21487,6 +21566,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
                     .arg( renderWaitMs )
                     .arg( kRenderDrainBoundMs ) );
         }
+        renderIdle = renderIdle && drainAllowed();
         if( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( renderIdle ) )
         {
             m_lastLookAssistFrameReadyAborted = true;
@@ -21514,7 +21594,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
 
     // A render already running would overlap the analysis; let it finish and present first.
     int renderWaitMs = 0;
-    const bool renderIdle = automatedLookBudgetAvailable( kRenderDrainBoundMs ) && m_lookAssistPump.drainUntil(
+    bool renderIdle = automatedLookBudgetAvailable( kRenderDrainBoundMs ) && m_lookAssistPump.drainUntil(
         isRenderAndPrepIdle,
         kRenderDrainBoundMs,
         &renderWaitMs );
@@ -21528,6 +21608,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
                 .arg( kRenderDrainBoundMs ) );
     }
 
+    renderIdle = renderIdle && drainAllowed();
     if( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( renderIdle ) )
     {
         m_lastLookAssistFrameReadyAborted = true;
@@ -34669,9 +34750,12 @@ bool MainWindow::placePlaybackSmokeWindowWindowed( QScreen *target,
     bool verified = false;
     for( int attempt = 0; attempt < 200; ++attempt )
     {
+        if( !automatedLookBudgetAvailable() ) return false;
         qApp->processEvents( QEventLoop::AllEvents );
+        if( !automatedLookBudgetAvailable() ) return false;
         verified = isMaximized() && target && this->screen() == target;
         if( verified ) break;
+        if( !automatedLookBudgetAvailable( 5 ) ) return false;
         QThread::msleep( 5 );
     }
 
@@ -34738,7 +34822,9 @@ bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )
     bool gpuVerified = true; // vacuously true when the GPU display path is not active
     for( int attempt = 0; attempt < 200; ++attempt )
     {
+        if( !automatedLookBudgetAvailable() ) return false;
         qApp->processEvents( QEventLoop::AllEvents );
+        if( !automatedLookBudgetAvailable() ) return false;
         presentationScreen = this->screen();
         const bool onTarget = ( presentationScreen == target );
         const bool borderActive = windowsFullscreenBorderActive( this );
@@ -34771,6 +34857,7 @@ bool MainWindow::enterPlaybackSmokeFullscreen( QScreen *target )
         }
 
         if( mainVerified && gpuVerified ) break;
+        if( !automatedLookBudgetAvailable( 5 ) ) return false;
         QThread::msleep( 5 );
     }
 
@@ -40977,10 +41064,8 @@ bool MainWindow::programmaticPlay( const char *site, double requestedSeconds )
             lookReady = false;
         }
     }
-    // ENFORCE-2 round 2 (fable PLAY-GATE-ALREADY-PLAYING-1): the caller's window is evaluated even when Play is
-    // already running, so an already-running Play is never adopted as the caller's measured Play on the
-    // strength of "it is playing". A running Play that passes is left alone (this call did not start it and
-    // never toggles it off); one that fails is refused and stopped, like any other refusal.
+    // A manual start during setup has no reservation for this request.
+    // Never attach a fresh measurement window to an existing Play.
     const bool alreadyPlaying = ui->actionPlay->isChecked();
     if( !lookReady )
     {
@@ -40990,15 +41075,8 @@ bool MainWindow::programmaticPlay( const char *site, double requestedSeconds )
     }
     if( alreadyPlaying && verdict.ok )
     {
-        // ENFORCE-3 r2 (fable H6): a Play this gate did not start has been counting since whoever started it; adopting
-        // that count would credit footage played before the window was evaluated. The counter is RESET and re-armed at
-        // the current position, so the adopted Play is measured -- from here -- against the window just admitted.
-        m_sourceAdvance = playback_frame_range::SourceFrameAdvanceCounter();
-        m_sourceAdvance.begin( ui->horizontalSliderPosition->value() );
-        m_playRequiredSourceFrames = verdict.requiredFrames;
-        m_playRequestedSeconds = requestedSeconds;
-        m_playPaceFps = verdict.paceFps;
-        return true;
+        verdict.ok = false;
+        verdict.reason = "PLAY_ALREADY_RUNNING";
     }
 
     if( !m_programmaticPlayLedger.admit( verdict ) )
@@ -42255,7 +42333,9 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     {
         constexpr int kToggleDrainBoundMs = 2000;
         int toggleWaitMs = 0;
-        const bool toggleRenderIdle = drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &toggleWaitMs );
+        const bool toggleRenderIdle = automatedLookBudgetAvailable( kToggleDrainBoundMs )
+            && drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &toggleWaitMs )
+            && automatedLookBudgetAvailable();
         if( look_assist_lifecycle::shouldAbortOnRenderDrainTimeout( toggleRenderIdle ) )
         {
             QSignalBlocker checkBlocker( ui->checkBoxLookAssistEnable );
@@ -42321,10 +42401,17 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
         auto readyConnection = std::make_shared<QMetaObject::Connection>();
         const uint64_t expectedDeferredGen = ++m_lookAssistDeferredGeneration;
         const uint64_t manualEditSerialAtDefer = m_lookAssistManualEditSerial;
+        const auto baselineAllowed = captureBaselineAdmission();
         auto applyAfterBaselineFrame =
-            [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, manualEditSerialAtDefer, applied, readyConnection]()
+            [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, manualEditSerialAtDefer, applied, readyConnection, baselineAllowed]()
         {
             if( *applied ) return;
+            if( !baselineAllowed() )
+            {
+                *applied = true;
+                disconnect( *readyConnection );
+                return;
+            }
             const bool activeReceiptValid =
                 SESSION_CLIP_COUNT > 0
                 && SESSION_ACTIVE_CLIP_ROW >= 0
@@ -42406,6 +42493,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
                     .arg( static_cast<qulonglong>(
                         m_playbackQualityAutoDecisionSampleCount ) ) );
 
+            if( !baselineAllowed() ) return;
             applyLookAssistFromFrameReady( ACTIVE_RECEIPT, analysisFrame );
             if( m_lastLookAssistFrameReadyAborted ) return;
             m_lookAssistApplied.markApplied( ACTIVE_RECEIPT );
@@ -42437,9 +42525,15 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
                 applyAfterBaselineFrame();
             } );
 
-        QTimer::singleShot( 3000, this, [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection]()
+        QTimer::singleShot( 3000, this, [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection, baselineAllowed]()
         {
             if( *applied ) return;
+            if( !baselineAllowed() )
+            {
+                *applied = true;
+                disconnect( *readyConnection );
+                return;
+            }
             const bool activeReceiptValid =
                 SESSION_CLIP_COUNT > 0
                 && SESSION_ACTIVE_CLIP_ROW >= 0
@@ -42470,6 +42564,11 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
                           ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
                           : -1 )
                     .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
+            if( !baselineAllowed() )
+            {
+                disconnect( *readyConnection );
+                return;
+            }
             requestFrameRefresh( true, "look-assist-toggle-baseline-retry" );
             QTimer::singleShot( 3000, this, [applied, readyConnection]()
             {

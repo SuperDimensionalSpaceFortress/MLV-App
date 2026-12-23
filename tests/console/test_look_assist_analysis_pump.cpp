@@ -266,6 +266,20 @@ TEST(LookAssistAnalysisPump, ExpiredWorkDoesNotRunOnEitherRoute)
     pump.endSession();
 }
 
+TEST(LookAssistAnalysisPump, LateIdleIsNeverAccepted)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+    int waited = 0;
+    ASSERT_FALSE( pump.drainUntil( []() {
+        std::this_thread::sleep_for( std::chrono::milliseconds( 3 ) );
+        return true;
+    }, 1, &waited ) );
+    ASSERT_FALSE( pump.drainingRender() );
+    pump.endSession();
+}
+
 TEST(LookAssistAnalysisPump, TheRenderDrainPresentsAndIsBounded)
 {
     AnalysisWorker worker;

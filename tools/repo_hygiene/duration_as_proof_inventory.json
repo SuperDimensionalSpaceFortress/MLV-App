@@ -108,12 +108,12 @@
     },
     {
       "path": "platform/qt/MainWindow.cpp",
-      "anchor": "if ( remainingMs <= 0 ) break ;",
+      "anchor": "if ( idle || remainingMs <= 0 ) break ;",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "LOOK-ASSIST-P1-LIFECYCLE-PARITY-1: drainRenderAndPrepBoundedNoPump stops sleeping once remainingMs = boundMs - clock.elapsed() reaches zero so the non-pumping poll respects its 2000 ms deadline. Whether render/prep is idle is read from isIdleNoWait() and try_to_lock on m_playbackPrepInFlight, never from elapsed duration.",
+      "justification": "LOOK-ASSIST-P1-LIFECYCLE-PARITY-1: drainRenderAndPrepBoundedNoPump stops sleeping at idle or when no complete millisecond remains so the non-pumping poll respects its 2000 ms deadline. Whether render/prep is idle is read from isIdleNoWait() and try_to_lock on m_playbackPrepInFlight, never from elapsed duration.",
       "lines": [
-        19471
+        21216
       ]
     },
     {
@@ -180,6 +180,16 @@
     },
     {
       "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "bool canContinue ( quint64 id ) const { return current ( id ) && remainingMs ( ) > 0 ; }",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "A baseline callback needs the active visit and time left on its original deadline. This check only permits work. The presented frame and grade still require separate checks.",
+      "lines": [
+        127
+      ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
       "anchor": "return sameTarget && busy && ! failed && remainingMs ( ) > 0 ;",
       "class": "value_fallback_select",
       "clock": "other",
@@ -225,7 +235,8 @@
       "clock": "other",
       "justification": "MLVAPP_AUTOPLAY_SECONDS is an automation/test env-var config flag: >0 enables the auto-play-then-stop hook, 0 (unset) leaves it off. A feature-enablement config decision, not proof that any pipeline stage ran.",
       "lines": [
-        2738
+        3073,
+        3089
       ]
     },
     {

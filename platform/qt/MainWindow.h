@@ -2729,6 +2729,7 @@ private:
     QByteArray automatedGradeSnapshot();
     bool automatedLookBudgetAvailable( int requiredMs = 1 ) const;
     std::chrono::steady_clock::time_point automatedLookWorkDeadline() const;
+    std::function<bool()> captureBaselineAdmission() const;
     void programmaticStop( const char *site );
     void forceLoopOffForAutomation( const char *site );
     void uncheckLoopForAutoPlayNext();

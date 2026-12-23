@@ -124,6 +124,7 @@ public:
     }
     quint64 ticket() const { return m_ticket; }
     bool current( quint64 id ) const { return m_pending && id == m_ticket; }
+    bool canContinue( quint64 id ) const { return current( id ) && remainingMs() > 0; }
     int remainingMs() const
     {
         const auto left = m_until - m_now();

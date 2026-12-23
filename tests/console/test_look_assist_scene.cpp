@@ -6290,6 +6290,8 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_TRUE( gate > 0 && gate < check && check < admit );
     const int refusal = source.indexOf( QStringLiteral("verdict.reason = \"LOOK_ASSIST_NOT_READY\""), check );
     const int adopt = source.indexOf( QStringLiteral("if( alreadyPlaying && verdict.ok )"), check );
+    ASSERT_TRUE( source.mid( adopt, admit - adopt ).contains( QStringLiteral("PLAY_ALREADY_RUNNING") ) );
+    ASSERT_FALSE( source.mid( adopt, admit - adopt ).contains( QStringLiteral("return true;") ) );
     ASSERT_TRUE( check < refusal && refusal < adopt && adopt < admit );
     const int exercise = source.indexOf( QStringLiteral("programmaticPlay( \"profile-exercise-play-action\"") );
     const int profileClock = source.indexOf( QStringLiteral("playActionClock.start()") );
@@ -6381,6 +6383,43 @@ TEST(LookAssistScene, AutomatedPreparationChecksTheLastPointBeforeEachLaunch)
     ASSERT_TRUE( refusal > 0 && refusal < row );
 }
 
+TEST(LookAssistLifecycle, BaselineTimersCannotOutliveTheirAdmission)
+{
+    using namespace look_assist_lifecycle;
+    NextClipAdmission::Clock::time_point now{};
+    NextClipAdmission next( [&]() { return now; } );
+    const auto first = next.begin();
+    now += std::chrono::milliseconds( automatedLookTimeoutMs - 30 );
+    ASSERT_TRUE( next.canContinue( first ) );
+    now += std::chrono::milliseconds( 50 );
+    ASSERT_FALSE( next.canContinue( first ) );
+    ASSERT_TRUE( next.reject( first ) );
+    ASSERT_FALSE( next.canContinue( first ) );
+    const auto again = next.begin();
+    ASSERT_TRUE( next.canContinue( again ) );
+    ASSERT_FALSE( next.canContinue( first ) );
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_EQ( 2, src.count( QStringLiteral("const auto baselineAllowed = captureBaselineAdmission();") ) );
+    ASSERT_TRUE( src.count( QStringLiteral("if( !baselineAllowed() )") ) >= 8 );
+}
+
+TEST(LookAssistLifecycle, StartupProfileAndPlacementSharePreparationTime)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    for( const auto &sites : { qMakePair( QStringLiteral("startupBudget("), QStringLiteral("openMlvSet( startupFiles );") ),
+                               qMakePair( QStringLiteral("profileBudget("), QStringLiteral("importNewMlv( options.inputPath );") ) } )
+    {
+        const int entry = src.indexOf( sites.first );
+        const int start = src.indexOf( QStringLiteral("m_automatedLookWaitTimer.start();"), entry );
+        const int open = src.indexOf( sites.second, entry );
+        ASSERT_TRUE( entry > 0 && entry < start && start < open );
+    }
+    ASSERT_TRUE( src.contains( QStringLiteral("resumeBudget( m_automatedLookWaitTimer, autoplayClock )") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral("automatedLookBudgetAvailable( autoplaySettleMs )") ) );
+    ASSERT_EQ( 2, src.count( QStringLiteral("if( !automatedLookBudgetAvailable( 5 ) ) return false;") ) );
+    ASSERT_EQ( 2, src.count( QStringLiteral("if( smokeExpired() ) return 14;\n    forcePlaybackSmokeWindowForeground();") ) );
+}
+
 TEST(LookAssistScene, PreparationNeverBorrowsFractionalMilliseconds)
 {
     using namespace look_assist_lifecycle;
@@ -6459,6 +6498,8 @@ TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
     // non-session routes (inline applyLookAssistFromFrameReady + toggle) use non-pumping, non-blocking drainRenderAndPrepBoundedNoPump()
     // with isIdleNoWait(), std::try_to_lock, and strict boundMs enforcement.
     ASSERT_EQ( 1, window.count( QStringLiteral("m_lookAssistPump.drainUntil(") ) );
+    ASSERT_TRUE( window.contains( QStringLiteral("automatedLookBudgetAvailable( kToggleDrainBoundMs )") ) );
+    ASSERT_EQ( 3, window.count( QStringLiteral("renderIdle = renderIdle && drainAllowed();") ) );
     const int noPumpFn = window.indexOf( QStringLiteral("bool MainWindow::drainRenderAndPrepBoundedNoPump(") );
     const int applyFromReady = window.indexOf( QStringLiteral("void MainWindow::applyLookAssistFromFrameReady(") );
     ASSERT_TRUE( noPumpFn > 0 && applyFromReady > noPumpFn );
@@ -6466,7 +6507,7 @@ TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
     ASSERT_TRUE( noPumpBody.contains( QStringLiteral("m_pRenderThread->isIdleNoWait()") ) );
     ASSERT_FALSE( noPumpBody.contains( QStringLiteral("m_pRenderThread->isIdle()") ) );
     ASSERT_TRUE( noPumpBody.contains( QStringLiteral("std::try_to_lock") ) );
-    ASSERT_TRUE( noPumpBody.contains( QStringLiteral("return idle && finalElapsed <= boundMs;") ) );
+    ASSERT_TRUE( noPumpBody.contains( QStringLiteral("return idle && observedNs < boundNs;") ) );
     const int applyFromReadyEnd = window.indexOf( QStringLiteral("MainWindow::LookAssistApplyTimingScope::LookAssistApplyTimingScope("), applyFromReady );
     ASSERT_TRUE( applyFromReady > 0 && applyFromReadyEnd > applyFromReady );
     const QString applyFromReadyBody = window.mid( applyFromReady, applyFromReadyEnd - applyFromReady );

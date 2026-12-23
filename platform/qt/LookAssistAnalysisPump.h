@@ -326,18 +326,22 @@ public:
         QElapsedTimer clock;
         clock.start();
         m_drainingRender = true;
-        bool wentIdle = idle();
-        while( !wentIdle && clock.elapsed() < boundMs )
+        const qint64 boundNs = qint64( boundMs ) * 1000000;
+        bool wentIdle = false;
+        while( clock.nsecsElapsed() < boundNs )
         {
-            pumpTurn();
-            const qint64 remaining = boundMs - clock.elapsed();
-            if( remaining <= 0 ) break;
-            std::this_thread::sleep_for( std::chrono::milliseconds( qMin<qint64>( kTurnWaitMs, remaining ) ) );
             wentIdle = idle();
+            if( wentIdle || clock.nsecsElapsed() >= boundNs ) break;
+            pumpTurn();
+            const qint64 leftNs = boundNs - clock.nsecsElapsed();
+            if( leftNs <= 0 ) break;
+            std::this_thread::sleep_for( std::chrono::nanoseconds(
+                qMin<qint64>( qint64( kTurnWaitMs ) * 1000000, leftNs ) ) );
         }
         m_drainingRender = false;
-        if( waitedMs ) *waitedMs = static_cast<int>( clock.elapsed() );
-        return wentIdle;
+        const qint64 observedNs = clock.nsecsElapsed();
+        if( waitedMs ) *waitedMs = static_cast<int>( observedNs / 1000000 );
+        return wentIdle && observedNs < boundNs;
     }
 
 private:

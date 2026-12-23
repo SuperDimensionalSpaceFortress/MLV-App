@@ -24,7 +24,11 @@ trigger. Keep the receipt, live trims, curve, cut and paused position
 unchanged after preparation. Keys must be ordered and inside the clip.
 The interval between the first and last keys must overlap the effective cut
 by at least one frame interval. Ignore a late delivery sampled for a different cut.
-The clock starts before opening the clip. Queued probes check the original
+Startup autoplay, the playback profile and GUI smoke all start the clock
+before opening the clip. Startup delay, retries, window placement and render
+drains share that budget. A manual Play cannot become a measured Play.
+After an Auto Play Next refusal, pending baseline callbacks for that visit
+cannot restart grading. Queued probes check the original
 deadline before starting. A worker that has started must finish safely.
 The Play gate checks the window before waiting and again after the event
 pump, so a short clip retains its original refusal. A running Qt callback must return safely
