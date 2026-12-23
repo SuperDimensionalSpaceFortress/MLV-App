@@ -7102,14 +7102,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
     worker->seeded_runtime_state = llrawproc_capture_shared_runtime_state(shared);
     if (isolated_analysis)
     {
-        llrawproc_runtime_state_t analysis_seed = { 0 };
-        worker_diso_pattern = 0;
-        worker_diso_auto_correction = -1;
-        worker_diso_ev_correction = 1.0;
-        worker_diso_black_delta = -1;
-        analysis_seed.diso_auto_correction = -1;
-        analysis_seed.diso_ev_correction = 1.0;
-        analysis_seed.diso_black_delta = -1;
+        const llrawproc_runtime_state_t analysis_seed = llrawproc_analysis_seed(shared);
+        worker_diso_pattern = analysis_seed.diso_pattern;
+        worker_diso_auto_correction = analysis_seed.diso_auto_correction;
+        worker_diso_ev_correction = analysis_seed.diso_ev_correction;
+        worker_diso_black_delta = analysis_seed.diso_black_delta;
         worker->seeded_runtime_state = analysis_seed;
     }
     dark_frame_mode = shared->dark_frame;
@@ -8770,14 +8767,11 @@ static int llrawproc_apply_with_dims_internal(mlvObject_t * video,
     worker->seeded_runtime_state = llrawproc_capture_shared_runtime_state(shared);
     if (isolated_analysis)
     {
-        llrawproc_runtime_state_t analysis_seed = { 0 };
-        worker_diso_pattern = 0;
-        worker_diso_auto_correction = -1;
-        worker_diso_ev_correction = 1.0;
-        worker_diso_black_delta = -1;
-        analysis_seed.diso_auto_correction = -1;
-        analysis_seed.diso_ev_correction = 1.0;
-        analysis_seed.diso_black_delta = -1;
+        const llrawproc_runtime_state_t analysis_seed = llrawproc_analysis_seed(shared);
+        worker_diso_pattern = analysis_seed.diso_pattern;
+        worker_diso_auto_correction = analysis_seed.diso_auto_correction;
+        worker_diso_ev_correction = analysis_seed.diso_ev_correction;
+        worker_diso_black_delta = analysis_seed.diso_black_delta;
         worker->seeded_runtime_state = analysis_seed;
     }
     dark_frame_mode = shared->dark_frame;

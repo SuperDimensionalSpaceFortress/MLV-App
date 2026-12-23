@@ -429,6 +429,18 @@ void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
  * ORDERING matches setSliders() exactly.
  * ----------------------------------------------------------------------- */
 
+bool ReceiptApplier::hasLiveDualIsoCalibration(ReceiptSettings &receipt)
+{
+    // A GUI snapshot carries the clip's validity. Without a clip binding
+    // the auto-corrected bit alone cannot make the constructor's three
+    // zeroes a calibration (zero EV rejects every Dual ISO frame).
+    // Non-default controls can precede the first displayed frame.
+    return receipt.rawFixesEnabled() && ( receipt.dualIso() == 1 || receipt.dualIso() == 2 )
+        && ( ( receipt.dualIsoForced() != -1 && receipt.dualIsoAutoCorrected() )
+             || receipt.dualIsoPattern() != 0
+             || receipt.dualIsoEvCorrection() != 0 || receipt.dualIsoBlackDelta() != 0 );
+}
+
 void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                                  mlvObject_t *mlvObject,
                                  processingObject_t *processingObject,
@@ -495,10 +507,24 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
 
     /* ==== Dual ISO — complex logic faithfully extracted from setSliders() ==== */
 
-    // Import can discover Dual ISO on a new clip. A live sampler has an
-    // explicit mode on this very clip. Still sanitize clip-local calibration.
+    // Imports cannot inherit another clip's calibration. Only the private
+    // decoder for this open clip can reuse an explicit live calibration.
     const int liveDualIsoMode = receipt->dualIso();
+    const bool liveCalibration = selection == DualIsoSelection::LiveControls
+        && hasLiveDualIsoCalibration( *receipt )
+        && ( llrpGetDualIsoValidity( mlvObject ) == DISO_VALID || receipt->dualIsoForced() == DISO_FORCED );
+    const int livePattern = receipt->dualIsoPattern();
+    const int liveEv = receipt->dualIsoEvCorrection();
+    const int liveBlack = receipt->dualIsoBlackDelta();
+    mlvObject->llrawproc->analysis_calibration = {};
     receiptSanitizeClipLocalDualIsoState( receipt, mlvObject );
+    if( liveCalibration )
+    {
+        receipt->setDualIsoAutoCorrected( 1 );
+        receipt->setDualIsoPattern( livePattern );
+        receipt->setDualIsoEvCorrection( liveEv );
+        receipt->setDualIsoBlackDelta( liveBlack );
+    }
 
     /* RAW-LEVELS-AUTO-DETECT-1: validate-and-fix the RAW levels into the receipt (the same resolver setSliders calls,
      * right after the same sanitizer). nullptr = no validation (tests, perf and other callers are unchanged). */
@@ -625,6 +651,17 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     if( selection == DualIsoSelection::LiveControls && liveDualIsoMode >= 0 && liveDualIsoMode <= 2 )
         receipt->setDualIso( liveDualIsoMode );
     llrpSetDualIsoMode( mlvObject, receipt->dualIso() );
+    if( liveCalibration )
+    {
+        auto *raw = mlvObject->llrawproc;
+        // Sentinel values ask the worker to calculate the missing component.
+        // Do not reuse calibration it happened to compute on an earlier frame.
+        raw->diso_ev_correction = liveEv == 1 ? 1.0 : liveEv / 200.0;
+        raw->diso_black_delta = liveBlack;
+        raw->diso_auto_correction = receipt->dualIsoForced() == DISO_FORCED ? -2 : -1;
+        raw->analysis_calibration = { raw->diso_pattern, raw->diso_auto_correction,
+                                      raw->diso_ev_correction, raw->diso_black_delta, 0, 0, 0 };
+    }
     processingSetBlackAndWhiteLevel( mlvObject->processing,
                                      getMlvBlackLevel( mlvObject ),
                                      getMlvWhiteLevel( mlvObject ),

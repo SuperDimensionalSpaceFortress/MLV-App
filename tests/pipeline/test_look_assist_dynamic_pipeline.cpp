@@ -81,6 +81,76 @@ TEST(LookAssistDynamicPipeline, PrivateDecoderRejectsDifferentLinearisation)
     ASSERT_FALSE(result.allSamplesMeasured);
 }
 
+TEST(LookAssistDynamicPipeline, LiveDualIsoCalibrationSurvivesIsolatedWorkerReset)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    auto *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    raw->diso1 = 100;
+    raw->diso2 = 800;
+    ReceiptSettings live;
+    live.setRawFixesEnabled(true);
+    live.setDualIso(1);
+    live.setDualIsoAutoCorrected(1);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoForced(DISO_VALID);
+    ASSERT_TRUE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoPattern(4);
+    live.setDualIsoEvCorrection(-400);
+    live.setDualIsoBlackDelta(64);
+    live.setDarkFrameEnabled(0);
+    ReceiptSettings imported = live;
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    ASSERT_EQ(1, llrpGetDualIsoMode(clip));
+    ASSERT_EQ(1, int(live.dualIsoAutoCorrected()));
+    ASSERT_EQ(4, raw->diso_pattern);
+    ASSERT_EQ(-2.0, raw->diso_ev_correction);
+    ASSERT_EQ(64, raw->diso_black_delta);
+    raw->diso_pattern = 2;
+    raw->diso_ev_correction = -3.0;
+    raw->diso_black_delta = 8;
+    const auto seed = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(4, seed.diso_pattern);
+    ASSERT_EQ(-2.0, seed.diso_ev_correction);
+    ASSERT_EQ(64, seed.diso_black_delta);
+    ASSERT_EQ(0, seed.dng_black_level);
+    // An unsaved edit before the first display may have only one manual
+    // correction. Neither automatic sentinel should reuse a previous frame.
+    live.setDualIsoAutoCorrected(0);
+    live.setDualIsoEvCorrection(1);
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    const auto autoEv = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(1.0, autoEv.diso_ev_correction);
+    ASSERT_EQ(64, autoEv.diso_black_delta);
+    ASSERT_EQ(4, autoEv.diso_pattern);
+    ASSERT_EQ(-1, autoEv.diso_auto_correction);
+    raw->diso_validity = DISO_INVALID;
+    live.setDualIsoForced(DISO_FORCED);
+    live.setDualIsoEvCorrection(-400);
+    live.setDualIsoBlackDelta(-1);
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    const auto forced = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(DISO_FORCED, llrpGetDualIsoValidity(clip));
+    ASSERT_EQ(-2, forced.diso_auto_correction);
+    ASSERT_EQ(-2.0, forced.diso_ev_correction);
+    ASSERT_EQ(-1, forced.diso_black_delta);
+    raw->diso_validity = DISO_VALID;
+    ReceiptApplier::applyToMlv(&imported, clip, proc);
+    ASSERT_EQ(0, int(imported.dualIsoAutoCorrected()));
+    const auto reset = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(0, reset.diso_pattern);
+    ASSERT_EQ(1.0, reset.diso_ev_correction);
+    ASSERT_EQ(-1, reset.diso_black_delta);
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+}
+
 TEST(LookAssistDynamicPipeline, LiveDualIsoOffSurvivesPrivateSetupAndMissingInternalDarkFails)
 {
     const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));

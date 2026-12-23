@@ -26879,6 +26879,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                   && job.receipt.rawWhite() == ui->horizontalSliderRawWhite->value()
                   && job.receipt.chromaSmooth() == toolButtonChromaSmoothCurrentIndex()
                   && job.receipt.dualIso() == toolButtonDualIsoCurrentIndex()
+                  && ( job.receipt.dualIso() == 0
+                       || ( job.receipt.dualIsoPattern() == ui->DualIsoPatternComboBox->currentIndex()
+                            && job.receipt.dualIsoEvCorrection() == ui->horizontalSliderDualIsoEvCorrection->value()
+                            && job.receipt.dualIsoBlackDelta() == ui->horizontalSliderDualIsoBlackDelta->value() ) )
                   && job.receipt.dualIsoInterpolation() == toolButtonDualIsoInterpolationCurrentIndex()
                   && job.receipt.dualIsoAliasMap() == toolButtonDualIsoAliasMapCurrentIndex()
                   && job.receipt.dualIsoFrBlending() == toolButtonDualIsoFullresBlendingCurrentIndex() ) );

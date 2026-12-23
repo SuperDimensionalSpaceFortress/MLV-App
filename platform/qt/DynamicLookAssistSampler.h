@@ -291,8 +291,23 @@ private:
         setMlvCpuCores( clip, cores );
         ReceiptSettings receipt = job.receipt;
         const int requestedDualIso = receipt.dualIso();
+        const bool checkCalibration = ReceiptApplier::hasLiveDualIsoCalibration( receipt );
+        const int requestedPattern = receipt.dualIsoPattern();
+        const int requestedEv = receipt.dualIsoEvCorrection();
+        const int requestedBlackDelta = receipt.dualIsoBlackDelta();
         const int requestedDark = receipt.darkFrameEnabled();
         ReceiptApplier::applyToMlv( &receipt, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls );
+        if( checkCalibration )
+        {
+            const auto &seed = clip->llrawproc->analysis_calibration;
+            if( !seed.diso_auto_correction || seed.diso_pattern != requestedPattern
+                || seed.diso_ev_correction != ( requestedEv == 1 ? 1.0 : requestedEv / 200.0 )
+                || seed.diso_black_delta != requestedBlackDelta )
+            {
+                closeConfiguredClip( clip );
+                return nullptr;
+            }
+        }
         if( receipt.rawFixesEnabled() && ( ( requestedDualIso >= 0 && llrpGetDualIsoMode( clip ) != requestedDualIso )
                                        || ( requestedDark == 2 && llrpGetDarkFrameMode( clip ) != 2 ) ) )
         {

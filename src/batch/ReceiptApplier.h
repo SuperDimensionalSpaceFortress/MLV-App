@@ -30,6 +30,7 @@ public:
      * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
      * "[BATCH] RAW_LEVELS ..."; nullptr = no validation. */
     enum class DualIsoSelection { ImportedReceipt, LiveControls };
+    static bool hasLiveDualIsoCalibration(ReceiptSettings &receipt);
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
                             processingObject_t *processingObject,

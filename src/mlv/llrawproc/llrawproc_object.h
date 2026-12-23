@@ -185,6 +185,18 @@ typedef struct
     /* stripe corrections */
     stripes_correction stripe_corrections;
 
+    /* Private sampler only. A nonzero correction mode pins an immutable
+     * calibration, independent of previous frame analyses and DNG levels. */
+    llrawproc_runtime_state_t analysis_calibration;
+
 } llrawprocObject_t;
+
+static inline llrawproc_runtime_state_t llrawproc_analysis_seed(const llrawprocObject_t *shared)
+{
+    if (shared->analysis_calibration.diso_auto_correction)
+        return shared->analysis_calibration;
+    const llrawproc_runtime_state_t automatic = { 0, -1, 1.0, -1, 0, 0, 0 };
+    return automatic;
+}
 
 #endif
