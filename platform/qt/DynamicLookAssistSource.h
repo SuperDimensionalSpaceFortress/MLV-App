@@ -1,0 +1,101 @@
+#ifndef DYNAMIC_LOOK_ASSIST_SOURCE_H
+#define DYNAMIC_LOOK_ASSIST_SOURCE_H
+
+/* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: which clips the sampler child takes (DynamicLookAssistProcess.h), and how the player
+ * and the child agree that they read the same files. The identity is the clip-open stamp of VisualCaptureSourceGuard.h: volume
+ * and file id, size and last write time of each segment. The files are opened by name, read-only, and closed again: nothing is
+ * locked, so other programs can still write them, and a write shows up as a changed stamp. The .MAPP index is not part of it. */
+
+#include "VisualCaptureSourceGuard.h"
+
+#ifdef Q_OS_WIN
+#include <QCryptographicHash>
+#include <QDir>
+#include <QString>
+#include <array>
+#include <iterator>
+
+class DynamicLookAssistSource
+{
+public:
+    using Guard = visual_capture_source_difference::SourceWriteGuard;
+
+    /* A clip on a local drive whose whole path is printable ASCII. The decoder hands a narrow path to fopen, so any other
+     * character could name another file in a process with another code page. No file is opened here. */
+    static bool supportedPath(const QString &path)
+    {
+        const auto name = QDir::fromNativeSeparators(path);
+        if (name.size() < 8 || name[0].unicode() > 126 || !name[0].isLetter() || name.mid(1, 2) != QStringLiteral(":/")
+            || name.indexOf(QLatin1Char(':'), 2) >= 0 || QDir::cleanPath(name) != name
+            || !name.endsWith(QStringLiteral(".mlv"), Qt::CaseInsensitive))
+            return false;
+        for (QChar c : name)
+            if (c.unicode() < 32 || c.unicode() > 126) return false;
+        const wchar_t root[] = {wchar_t(name[0].unicode()), L':', L'\\', 0};
+        const UINT type = GetDriveTypeW(root);
+        return type != DRIVE_REMOTE && type != DRIVE_UNKNOWN && type != DRIVE_NO_ROOT_DIR;
+    }
+
+    /* The stamp of the clip's segments as they are on disk now, equal to the clip-open stamp while the clip is unchanged.
+     * Empty when the path is unsupported or a segment cannot be read. */
+    static QByteArray stamp(const QString &path)
+    {
+        if (!supportedPath(path)) return {};
+        const auto name = QDir::fromNativeSeparators(path);
+        // Match load_all_chunks in video_mlv.c, including its stopping
+        // point at the first absent part. An inaccessible part is an error.
+        using State = Readers::State;
+        Readers readers;
+        if (readers.add(name) != State::Present) return {};
+        for (int i = 0; i < 99; ++i) {
+            const auto suffix = QString::number(i).rightJustified(2, QLatin1Char('0'));
+            const auto state = readers.add(name.chopped(2) + suffix);
+            if (state == State::Failed) return {};
+            if (state == State::Absent) break;
+        }
+        return Guard::openStamp(readers.files.data(), readers.count);
+    }
+
+    // What the request and the reply carry in place of the stamp; empty for an empty stamp.
+    static QByteArray identity(const QByteArray &stamp)
+    {
+        return stamp.isEmpty() ? QByteArray() : QCryptographicHash::hash(stamp, QCryptographicHash::Sha256).toHex();
+    }
+
+    // The child's own reading of the clip it was given.
+    static QByteArray fingerprint(const QString &path) { return identity(stamp(path)); }
+
+private:
+    struct Readers {
+        std::array<FILE *, 100> files{};   // the clip, then M00 through M98
+        int count = 0;
+        ~Readers()
+        {
+            for (int i = 0; i < count; ++i) std::fclose(files[i]);
+        }
+        enum class State { Present, Absent, Failed };
+        State add(const QString &name)
+        {
+            const DWORD flags = GetFileAttributesW(reinterpret_cast<LPCWSTR>(name.utf16()));
+            if (flags == INVALID_FILE_ATTRIBUTES)
+                return GetLastError() == ERROR_FILE_NOT_FOUND ? State::Absent : State::Failed;
+            if (flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+                return State::Failed;
+            FILE *file = std::fopen(name.toLatin1().constData(), "rb");
+            if (!file) return State::Failed;
+            files[count++] = file;   // closed with the others, also when it is refused below
+            return onLocalVolume(file) ? State::Present : State::Failed;
+        }
+        // A folder on the way may be a link to a network share, which the drive type does not show.
+        static bool onLocalVolume(FILE *file)
+        {
+            wchar_t final[1024];
+            const DWORD length = GetFinalPathNameByHandleW(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))), final,
+                                                           DWORD(std::size(final)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+            return length > 0 && length < std::size(final)
+                && !QString::fromWCharArray(final, int(length)).startsWith(QStringLiteral("\\\\?\\UNC\\"), Qt::CaseInsensitive);
+        }
+    };
+};
+#endif // Q_OS_WIN
+#endif // DYNAMIC_LOOK_ASSIST_SOURCE_H

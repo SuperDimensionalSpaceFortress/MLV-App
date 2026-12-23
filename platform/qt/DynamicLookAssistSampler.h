@@ -9,7 +9,11 @@
  * never blocked or mutated. Uses shared monotonic generation + stopped flags checked
  * both before QMetaObject::invokeMethod and inside the queued lambda, explicit
  * stopAndJoin() shutdown, and QObject::destroyed cancellation so callbacks queued
- * before stop/cancel or receiver teardown become guaranteed no-ops. */
+ * before stop/cancel or receiver teardown become guaranteed no-ops.
+ *
+ * PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: start() can be given an isolated sampler (a child process, see
+ * DynamicLookAssistProcess.h) that is asked first, on this worker thread. When it gives a reason instead of a curve, the
+ * sampling above runs here, once. */
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
@@ -17,6 +21,7 @@
 #include "../../src/mlv_include.h"
 #include "ReceiptSettings.h"
 
+#include <QCryptographicHash>
 #include <QFileInfo>
 #include <QMetaObject>
 #include <QObject>
@@ -32,7 +37,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
+#include <vector>
 
 class DynamicLookAssistSampler
 {
@@ -49,6 +54,8 @@ public:
         lookassist::LookAssistWhiteBalanceBounds wbBounds;
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
+        // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
+        int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
 
     struct Result
@@ -58,10 +65,36 @@ public:
         bool success = false;
         bool cancelled = false;
         lookassist::LookAssistKeyframeCurve curve;
+        int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
+        bool sampledInChild = false;
+        QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve
+        qint64 elapsedMs = 0;                               // from the start of the task to its delivery
+
+        // The fields of the look_assist.dynamic.sampler record. The digest is of the sampler's curve, before manual trims.
+        QString recordFields() const
+        {
+            return QStringLiteral( "mode=%1 fallback=%2 elapsed_ms=%3 curve_sha256=%4" )
+                .arg( sampledInChild ? QStringLiteral( "child" ) : QStringLiteral( "inprocess" ), fallback )
+                .arg( elapsedMs )
+                .arg( curve.isEmpty() ? QStringLiteral( "none" )
+                    : QString::fromLatin1( QCryptographicHash::hash(
+                          curve.serialize().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) );
+        }
     };
 
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
+
+    // What an isolated sampler returns: a curve, or the reason there is none. Neither: it was cancelled.
+    struct IsolatedOutcome
+    {
+        lookassist::LookAssistKeyframeCurve curve;
+        QString fallback;
+    };
+    /* Called on the worker thread, which it may block. It must return soon after the cancellation query turns true, and may
+     * keep neither callback. */
+    using IsolatedSampler = std::function<IsolatedOutcome(
+        const Job &, const std::function<bool()> &cancelled, const ProgressCallback & )>;
 
     DynamicLookAssistSampler()
         : m_generation( std::make_shared<std::atomic<uint64_t>>( 0 ) )
@@ -119,9 +152,10 @@ public:
             m_pending = PendingTask{};
         }
         m_cv.notify_all();
-        if( m_thread.joinable() )
+        if( m_thread )
         {
-            m_thread.join();
+            m_thread->wait();
+            m_thread.reset();
         }
     }
 
@@ -135,7 +169,8 @@ public:
             [this]() { return !m_hasPending && !m_busy; } );
     }
 
-    uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete, ProgressCallback onProgress = nullptr )
+    uint64_t start( Job job, QObject *receiver, CompletionCallback onComplete, ProgressCallback onProgress = nullptr,
+                    IsolatedSampler isolated = nullptr )
     {
         std::shared_ptr<std::atomic<bool>> receiverAlive =
             std::make_shared<std::atomic<bool>>( receiver != nullptr );
@@ -185,9 +220,11 @@ public:
             {
                 return gen;
             }
-            if( !m_thread.joinable() )
+            if( !m_thread )
             {
-                m_thread = std::thread( [this]() { runLoop(); } );
+                // A Qt thread: the isolated sampler drives a QProcess on it.
+                m_thread.reset( QThread::create( [this]() { runLoop(); } ) );
+                m_thread->start();
             }
             m_pending = PendingTask{
                 std::move( job ),
@@ -195,7 +232,9 @@ public:
                 QPointer<QObject>( receiver ),
                 std::move( receiverAlive ),
                 std::move( onComplete ),
-                std::move( onProgress )
+                std::move( onProgress ),
+                std::move( isolated ),
+                std::chrono::steady_clock::time_point()
             };
             m_hasPending = true;
             m_inFlightGeneration->store( gen, std::memory_order_release );
@@ -251,6 +290,8 @@ private:
         std::shared_ptr<std::atomic<bool>> receiverAlive;
         CompletionCallback onComplete;
         ProgressCallback onProgress;
+        IsolatedSampler isolated;
+        std::chrono::steady_clock::time_point startedAt;
     };
 
     void executeTask( const PendingTask &task )
@@ -271,6 +312,43 @@ private:
         {
             result.cancelled = true;
             return;
+        }
+
+        auto forwardProgress = [&]( int completed, int total )
+        {
+            if( !task.onProgress || !task.rawReceiver || !task.receiverAlive ) return;
+            if( m_stopped->load( std::memory_order_acquire ) || isCancelled() ) return;
+            QPointer<QObject> guard = task.receiverGuard;
+            auto genPtr = m_generation;
+            auto stoppedPtr = m_stopped;
+            auto alivePtr = task.receiverAlive;
+            const uint64_t expectedGen = task.job.generation;
+            ProgressCallback progCb = task.onProgress;
+            QMetaObject::invokeMethod(
+                task.rawReceiver,
+                [guard, genPtr, stoppedPtr, alivePtr, expectedGen, progCb, completed, total]()
+                {
+                    if( guard.isNull() || !alivePtr->load( std::memory_order_acquire ) ) return;
+                    if( stoppedPtr->load( std::memory_order_acquire ) ) return;
+                    if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
+                    progCb( completed, total );
+                },
+                Qt::QueuedConnection );
+        };
+
+        if( task.isolated )
+        {
+            IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
+            if( isCancelled() ) return;
+            if( !outcome.curve.isEmpty() )
+            {
+                result.success = true;
+                result.sampledInChild = true;
+                result.curve = std::move( outcome.curve );
+                deliver( task, std::move( result ) );
+                return;
+            }
+            result.fallback = outcome.fallback.isEmpty() ? QStringLiteral( "no_curve" ) : outcome.fallback;
         }
 
         mlvObject_t *privateMlv = openPrivateClipForSampling( task.job.clipPath );
@@ -303,29 +381,8 @@ private:
 
         if( !isCancelled() )
         {
-            auto forwardProgress = [&]( int completed, int total )
-            {
-                if( !task.onProgress || !task.rawReceiver || !task.receiverAlive ) return;
-                if( m_stopped->load( std::memory_order_acquire ) || isCancelled() ) return;
-                QPointer<QObject> guard = task.receiverGuard;
-                auto genPtr = m_generation;
-                auto stoppedPtr = m_stopped;
-                auto alivePtr = task.receiverAlive;
-                const uint64_t expectedGen = task.job.generation;
-                ProgressCallback progCb = task.onProgress;
-                QMetaObject::invokeMethod(
-                    task.rawReceiver,
-                    [guard, genPtr, stoppedPtr, alivePtr, expectedGen, progCb, completed, total]()
-                    {
-                        if( guard.isNull() || !alivePtr->load( std::memory_order_acquire ) ) return;
-                        if( stoppedPtr->load( std::memory_order_acquire ) ) return;
-                        if( genPtr->load( std::memory_order_acquire ) != expectedGen ) return;
-                        progCb( completed, total );
-                    },
-                    Qt::QueuedConnection );
-            };
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
+            const int parallelWorkerCount = qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
             for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
             {
@@ -335,6 +392,7 @@ private:
                     extraMlvObjects.push_back( extra );
                 }
             }
+            result.openedSamplerClips = 1 + static_cast<int>( extraMlvObjects.size() );
             const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateProc,
@@ -382,6 +440,8 @@ private:
     void deliver( const PendingTask &task, Result result )
     {
         if( !task.onComplete ) return;
+        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - task.startedAt ).count();
         std::unique_lock<std::mutex> deliveryLock( *m_deliveryMutex );
         if( !m_acceptingDeliveries || m_stopped->load( std::memory_order_acquire ) ) return;
         if( m_generation->load( std::memory_order_acquire ) != task.job.generation ) return;
@@ -453,6 +513,7 @@ private:
             m_hasPending = false;
             m_busy = true;
             lock.unlock();
+            task.startedAt = std::chrono::steady_clock::now();
             executeTask( task );
             lock.lock();
             m_busy = false;
@@ -476,7 +537,7 @@ private:
     bool m_hasPending = false;
     bool m_busy = false;
     bool m_stop = false;
-    std::thread m_thread;
+    std::unique_ptr<QThread> m_thread;
 };
 
 #endif // DYNAMIC_LOOK_ASSIST_SAMPLER_H

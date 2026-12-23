@@ -1,0 +1,723 @@
+// PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the Keyframed Look Assist sampler in a child process. The child here is this test
+// executable (never MLVApp): main() hands every start with DynamicLookAssistProcess::option() to lookAssistSamplerTestChild().
+
+#include "../common/minitest.h"
+#include "../common/repo_paths.h"
+#include "look_assist_sampler_test_child.h"
+
+#include "../../platform/qt/DynamicLookAssistDelivery.h"
+#include "../../platform/qt/DynamicLookAssistProcess.h"
+#include "../../platform/qt/DynamicLookAssistRequest.h"
+#include "../../platform/qt/DynamicLookAssistSampler.h"
+#include "../../platform/qt/DynamicLookAssistSource.h"
+#include "../../src/batch/ReceiptLoader.h"
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
+
+#include <cstdio>
+#include <functional>
+#include <limits>
+#include <utility>
+#include <vector>
+
+#ifdef Q_OS_WIN
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+using namespace lookassist;
+
+namespace {
+
+using Request = DynamicLookAssistRequest;
+using Delivery = DynamicLookAssistDelivery;
+using Frames = DynamicLookAssistFrames;
+using Sampler = DynamicLookAssistSampler;
+
+// The receipt fields these tests set, in place of MainWindow's full writer.
+QByteArray sampleXml(ReceiptSettings receipt)
+{
+    return QByteArray("<receipt version=\"4\"><temperature>") + QByteArray::number(receipt.temperature())
+        + "</temperature><tint>" + QByteArray::number(receipt.tint())
+        + "</tint><chromaSmooth>" + QByteArray::number(receipt.chromaSmooth()) + "</chromaSmooth></receipt>";
+}
+
+QString tinyClip() { return QDir::cleanPath(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"))); }
+QString largeClip() { return QDir::cleanPath(repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"))); }
+// A clip name of ours, with the fixtures' extension.
+QString clipName(const QString &base) { return base + QLatin1Char('.') + QFileInfo(tinyClip()).suffix(); }
+
+Request sampleRequest()
+{
+    Request request;
+    request.nonce = QByteArray(32, 'a');
+    request.generation = 882;
+    auto &job = request.job;
+    job.clipPath = clipName(QStringLiteral("local"));
+    job.receipt.setTemperature(6330);
+    job.receipt.setTint(-12);
+    job.receipt.setChromaSmooth(1);
+    job.cutIn0 = 11;
+    job.cutOut0 = 141;
+    job.workerCount = 3;
+    job.downscaleFactor = 10;
+    job.anchorKeyframe = {99, 380, 7200, 10};
+    job.wbBounds = {4800, 9900, -35, 10};
+    job.config = {0.75, 31, 9, 7.25, 3, 0.22, 190, 110.25, 21};
+    return request;
+}
+
+LookAssistKeyframeCurve sampleCurve()
+{
+    LookAssistKeyframeCurve curve;
+    curve.keyframes = {{11, 320, 6140, -10}, {99, 380, 7200, 10}, {141, 355, 6920, 6}};
+    return curve;
+}
+
+} // namespace
+
+// ---- The request
+
+TEST(LookAssistSamplerProcess, RequestCarriesTheWholeJobAndNoPlayerState)
+{
+    auto request = sampleRequest();
+    const QByteArray parts(64, 'b');
+    request.job.receiptIdentity = &request;
+    request.job.generation = 17;
+    const auto bytes = request.encode(parts, sampleXml);
+    ASSERT_FALSE(bytes.isEmpty());
+    Request result;
+    ASSERT_TRUE(Request::decode(bytes, request.job.clipPath, parts, sampleXml, result));
+    ASSERT_TRUE(result.job.receiptIdentity == nullptr && result.job.generation == 0);
+    ASSERT_TRUE(result.job.anchorKeyframe == request.job.anchorKeyframe);
+    ASSERT_TRUE(result.job.config.emaAlpha == 0.22 && result.job.wbBounds.minTint == -35);
+    ASSERT_EQ(3, result.job.workerCount);
+    ASSERT_EQ(10, result.job.downscaleFactor);
+    ASSERT_EQ(6330, result.job.receipt.temperature());
+    ASSERT_EQ(-12, result.job.receipt.tint());
+    ASSERT_EQ(1, result.job.receipt.chromaSmooth());
+    ASSERT_TRUE(result.encode(parts, sampleXml) == bytes);
+}
+
+TEST(LookAssistSamplerProcess, RequestRejectsStaleOrCorruptData)
+{
+    auto request = sampleRequest();
+    const QByteArray parts(64, 'b');
+    const auto bytes = request.encode(parts, sampleXml);
+    ASSERT_FALSE(bytes.isEmpty());
+    Request result;
+    result.generation = 123;
+    result.job.receipt.setTemperature(7110);
+    const QString path = request.job.clipPath;
+    ASSERT_FALSE(Request::decode(bytes, path + QLatin1Char('2'), parts, sampleXml, result));
+    ASSERT_FALSE(Request::decode(bytes, path, QByteArray(64, 'c'), sampleXml, result));
+    ASSERT_FALSE(Request::decode(bytes + "x", path, parts, sampleXml, result));
+    ASSERT_FALSE(Request::decode(bytes.chopped(1), path, parts, sampleXml, result));
+    for (int i = 0; i < bytes.size(); ++i)
+    {
+        QByteArray damaged = bytes;
+        damaged[i] = char(damaged.at(i) ^ 1);
+        ASSERT_FALSE(Request::decode(damaged, path, parts, sampleXml, result));
+    }
+    ASSERT_TRUE(result.generation == 123);
+    ASSERT_EQ(7110, result.job.receipt.temperature());
+    request.generation++;
+    ASSERT_FALSE(request.encode(parts, sampleXml) == bytes);
+}
+
+TEST(LookAssistSamplerProcess, RequestBoundsAndReceiptRoundTrip)
+{
+    const auto request = sampleRequest();
+    const QByteArray parts(64, 'b');
+    const auto bytes = request.encode(parts, sampleXml);
+    ASSERT_FALSE(bytes.isEmpty());
+    const auto oversized = [](ReceiptSettings) { return QByteArray(Request::maxBytes, 'x'); };
+    ASSERT_TRUE(request.encode(parts, oversized).isEmpty());
+    ASSERT_TRUE(request.encode(parts, nullptr).isEmpty());
+    ASSERT_TRUE(request.encode(parts.chopped(1), sampleXml).isEmpty());
+
+    // A reader that loses a grade field refuses the job instead of sampling another grade.
+    const auto withoutTint = [](ReceiptSettings r) { r.setTint(0); return sampleXml(r); };
+    Request output;
+    output.job.receipt.setTint(8);
+    ASSERT_FALSE(Request::decode(bytes, request.job.clipPath, parts, withoutTint, output));
+    ASSERT_FALSE(Request::decode(QByteArray(Request::maxBytes + 1, 'x'), request.job.clipPath, parts, sampleXml, output));
+    ASSERT_EQ(8, output.job.receipt.tint());
+
+    const std::vector<std::function<void(Request &)>> breaks = {
+        [](Request &r) { r.nonce[0] = 'z'; },
+        [](Request &r) { r.generation = 0; },
+        [](Request &r) { r.job.workerCount = 5; },
+        [](Request &r) { r.job.anchorKeyframe.frameIndex = r.job.cutOut0 + 1; },
+        [](Request &r) { r.job.wbBounds.minTint = r.job.wbBounds.maxTint + 1; },
+        [](Request &r) { r.job.config.emaAlpha = std::numeric_limits<double>::quiet_NaN(); },
+    };
+    for (const auto &damage : breaks)
+    {
+        auto bad = request;
+        damage(bad);
+        ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
+    }
+}
+
+TEST(LookAssistSamplerProcess, ReceiptFromBytesMatchesTheSavedFileAndRefusesBrokenXml)
+{
+    const QByteArray xml(
+        "<receipt version=\"4\">\r\n"
+        "<temperature>6330</temperature><tint>-12</tint><exposure>380</exposure>"
+        "<rawBlack>20470</rawBlack><rawWhite>5530</rawWhite><rawLevelsSource>1</rawLevelsSource>"
+        "<lookAssistEnabled>1</lookAssistEnabled><lookAssistDynamic>1</lookAssistDynamic>"
+        "<lookAssistFlavor>cinematic</lookAssistFlavor>"
+        "<lookAssistKeyframes>0:380:7200:10;30:370:6900:8</lookAssistKeyframes>"
+        "</receipt>");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile file(dir.filePath(QStringLiteral("grade.marxml")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(xml.size(), file.write(xml));
+    file.close();
+    ReceiptSettings saved, snapshot;
+    QString error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(file.fileName(), &saved, &error));
+    ASSERT_TRUE(ReceiptLoader::loadFromBytes(xml, &snapshot, &error));
+    for (auto *receipt : {&saved, &snapshot})
+    {
+        ASSERT_EQ(6330, receipt->temperature());
+        ASSERT_EQ(-12, receipt->tint());
+        ASSERT_EQ(380, receipt->exposure());
+        ASSERT_EQ(20470, receipt->rawBlack());
+        ASSERT_EQ(5530, receipt->rawWhite());
+        ASSERT_EQ(1, receipt->rawLevelsSource());
+        ASSERT_TRUE(receipt->lookAssistEnabled() && receipt->lookAssistDynamic());
+        ASSERT_TRUE(receipt->lookAssistFlavor() == QStringLiteral("cinematic"));
+        ASSERT_TRUE(receipt->lookAssistKeyframes() == QStringLiteral("0:380:7200:10;30:370:6900:8"));
+    }
+    for (const QByteArray &bad : {QByteArray(), QByteArray("<empty/>"),
+                                  QByteArray("<receipt><temperature>7800</temperature>"),
+                                  QByteArray("<receipt><tint>22</tint></receipt><broken")})
+    {
+        ASSERT_FALSE(ReceiptLoader::loadFromBytes(bad, &snapshot, &error));
+        ASSERT_FALSE(error.isEmpty());
+        ASSERT_EQ(6330, snapshot.temperature());
+        ASSERT_EQ(-12, snapshot.tint());
+    }
+}
+
+// ---- The reply
+
+TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
+{
+    auto request = sampleRequest();
+    const QByteArray parts(64, 'b');
+    const auto packet = request.encode(parts, sampleXml);
+    const auto curve = sampleCurve();
+    const auto reply = Delivery::reply(packet, 47, 3, curve);
+    ASSERT_FALSE(reply.isEmpty());
+    LookAssistKeyframeCurve output;
+    Delivery delivery(packet, 47);
+    ASSERT_TRUE(delivery.take(reply, request, parts, sampleXml, output));
+    ASSERT_TRUE(output.keyframes == curve.keyframes);
+    ASSERT_FALSE(delivery.take(reply, request, parts, sampleXml, output));
+
+    output.keyframes.clear();
+    const auto rejects = [&](const QByteArray &bytes) {
+        Delivery fresh(packet, 47);
+        return !fresh.take(bytes, request, parts, sampleXml, output) && output.isEmpty();
+    };
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 48, 3, curve)));   // another process
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 2, curve)));   // fewer private clips than asked
+    ASSERT_TRUE(rejects(reply + reply));
+    ASSERT_TRUE(rejects(reply.chopped(1)));
+    for (int i = 0; i < reply.size(); ++i)
+    {
+        auto bad = reply;
+        bad[i] = char(bad.at(i) ^ 1);
+        ASSERT_TRUE(rejects(bad));
+    }
+    auto changed = curve;
+    changed.keyframes.back().frameIndex++;                          // outside the cut
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, changed)));
+    changed = curve;
+    changed.keyframes.front().tint = 101;                           // would not survive serialize()
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, changed).isEmpty());
+
+    request.job.receipt.setTint(2);                                 // the grade moved on
+    ASSERT_TRUE(rejects(reply));
+}
+
+// Constant lighting: the curve is the anchor as the builder bounds it, which need not be the anchor of the job.
+TEST(LookAssistSamplerProcess, ReplyAcceptsAConstantCurveOnlyAtTheBuiltAnchor)
+{
+    auto request = sampleRequest();
+    request.job.anchorKeyframe = {99, 380, 7203, 14};               // tint above wbBounds.maxTint
+    const QByteArray parts(64, 'b');
+    const auto packet = request.encode(parts, sampleXml);
+    ASSERT_FALSE(packet.isEmpty());
+    const auto built = buildLookAssistKeyframeCurve({}, request.job.anchorKeyframe, request.job.wbBounds, request.job.config);
+    ASSERT_EQ(size_t(1), built.keyframes.size());
+    ASSERT_FALSE(built.keyframes.front() == request.job.anchorKeyframe);
+    LookAssistKeyframeCurve output;
+    Delivery good(packet, 47);
+    ASSERT_TRUE(good.take(Delivery::reply(packet, 47, 3, built), request, parts, sampleXml, output));
+    ASSERT_TRUE(output.keyframes == built.keyframes);
+
+    output.keyframes.clear();
+    LookAssistKeyframeCurve other;
+    other.keyframes = {sampleCurve().keyframes.front()};
+    Delivery bad(packet, 47);
+    ASSERT_FALSE(bad.take(Delivery::reply(packet, 47, 3, other), request, parts, sampleXml, output));
+    ASSERT_TRUE(output.isEmpty());
+}
+
+TEST(LookAssistSamplerProcess, FramesReadProgressThenOneReply)
+{
+    const QByteArray stream = Frames::progress(1, 3) + Frames::progress(3, 3) + Frames::progress(2, 3) + Frames::reply("abc");
+    for (int step : {1, 4, int(stream.size())})
+    {
+        Frames frames;
+        std::vector<std::pair<int, int>> seen;
+        for (int at = 0; at < stream.size(); at += step)
+            ASSERT_TRUE(frames.feed(stream.mid(at, step), [&](int c, int t) { seen.push_back({c, t}); }));
+        ASSERT_TRUE(frames.complete());
+        ASSERT_TRUE(frames.replyBytes() == "abc");
+        ASSERT_TRUE(seen == (std::vector<std::pair<int, int>>{{1, 3}, {3, 3}, {2, 3}}));
+    }
+    // A reply alone is complete: a job with nothing to meter sends no progress. Half a reply is not.
+    Frames alone;
+    ASSERT_TRUE(alone.feed(Frames::reply("abc"), {}) && alone.complete());
+    Frames half;
+    ASSERT_TRUE(half.feed(Frames::reply("abc").chopped(1), {}));
+    ASSERT_FALSE(half.complete());
+    for (const QByteArray &bad : {QByteArray("warning"), Frames::reply("abc") + "x", Frames::reply(QByteArray()),
+                                  Frames::reply(QByteArray(Delivery::maxBytes + 1, 'x')).left(5),
+                                  Frames::progress(0, 3), Frames::progress(4, 3), Frames::progress(1, 0),
+                                  Frames::progress(1, 3) + Frames::progress(1, 4),
+                                  Frames::progress(1, 1) + Frames::progress(1, 1)})
+    {
+        Frames frames;
+        ASSERT_FALSE(frames.feed(bad, {}));
+        ASSERT_FALSE(frames.feed(Frames::reply("abc"), {}));        // it stays refused
+        ASSERT_FALSE(frames.complete());
+    }
+}
+
+#ifdef Q_OS_WIN
+
+// ---- The clip
+
+namespace {
+
+using Source = DynamicLookAssistSource;
+using Process = DynamicLookAssistProcess;
+
+bool writeFile(const QString &name, const QByteArray &bytes, QIODevice::OpenMode mode = QIODevice::NewOnly)
+{
+    QFile file(name);
+    return file.open(QIODevice::WriteOnly | mode) && file.write(bytes) == bytes.size();
+}
+
+QByteArray openStampOf(const QStringList &names)
+{
+    std::vector<FILE *> files;
+    for (const QString &name : names) files.push_back(std::fopen(name.toLatin1().constData(), "rb"));
+    const QByteArray stamp = Source::Guard::openStamp(files.data(), int(files.size()));
+    for (FILE *file : files)
+        if (file) std::fclose(file);
+    return stamp;
+}
+
+} // namespace
+
+TEST(LookAssistSamplerProcess, OnlyAsciiPathsOnALocalDriveAreSupported)
+{
+    const QString local = QDir::cleanPath(QDir::tempPath()) + QLatin1Char('/');
+    ASSERT_TRUE(Source::supportedPath(clipName(local + QStringLiteral("shot one"))));
+    ASSERT_TRUE(Source::supportedPath(QDir::toNativeSeparators(clipName(local + QStringLiteral("shot one")))));
+    ASSERT_FALSE(Source::supportedPath(clipName(local + QStringLiteral("sh") + QChar(0x00F6) + QStringLiteral("t"))));
+    ASSERT_FALSE(Source::supportedPath(clipName(local + QStringLiteral("sh") + QChar(0x4E00) + QStringLiteral("t"))));
+    ASSERT_FALSE(Source::supportedPath(clipName(local + QStringLiteral("a/../shot"))));
+    ASSERT_FALSE(Source::supportedPath(clipName(QStringLiteral("//server/share/shot"))));
+    ASSERT_FALSE(Source::supportedPath(clipName(QStringLiteral("shot"))));
+    ASSERT_FALSE(Source::supportedPath(local + QStringLiteral("shot_folder")));
+    ASSERT_FALSE(Source::supportedPath(QString()));
+}
+
+TEST(LookAssistSamplerProcess, StampEqualsTheClipOpenStampUntilTheClipChanges)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString base = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("shot one"))));
+    const QString next = base.chopped(2) + QStringLiteral("00");
+    const QString added = base.chopped(2) + QStringLiteral("01");
+    ASSERT_TRUE(writeFile(base, "frame") && writeFile(next, "frame"));
+    const QByteArray open = openStampOf({base, next});
+    ASSERT_FALSE(open.isEmpty());
+    ASSERT_TRUE(Source::stamp(base) == open);
+    ASSERT_FALSE(openStampOf({base}) == open);
+    ASSERT_FALSE(openStampOf({next, base}) == open);
+    ASSERT_EQ(64, static_cast<int>(Source::fingerprint(base).size()));
+    ASSERT_TRUE(Source::fingerprint(base) == Source::identity(open));
+    ASSERT_TRUE(Source::identity(QByteArray()).isEmpty());
+
+    // The index file is not part of the identity, and nothing is held: the clip can be written, and that shows.
+    ASSERT_TRUE(writeFile(base.chopped(4) + QStringLiteral(".MAPP"), "index"));
+    ASSERT_TRUE(Source::stamp(base) == open);
+    ASSERT_TRUE(writeFile(next, "x", QIODevice::Append));
+    const QByteArray written = Source::stamp(base);
+    ASSERT_FALSE(written.isEmpty() || written == open);
+    ASSERT_TRUE(writeFile(added, "frame"));
+    ASSERT_FALSE(Source::stamp(base) == written);
+    ASSERT_TRUE(QFile::remove(base));
+    ASSERT_TRUE(Source::stamp(base).isEmpty());
+}
+
+// ---- The child process
+
+namespace {
+
+const char *const childModeName = "MLV_TEST_LOOK_ASSIST_CHILD_MODE";
+const char *const childLogName = "MLV_TEST_LOOK_ASSIST_CHILD_LOG";
+
+struct ScopedEnv
+{
+    const char *name;
+    QByteArray before;
+    bool had;
+    ScopedEnv(const char *n, const QByteArray &value) : name(n), before(qgetenv(n)), had(qEnvironmentVariableIsSet(n))
+    {
+        qputenv(name, value);
+    }
+    ~ScopedEnv() { if (had) qputenv(name, before); else qunsetenv(name); }
+};
+
+// The child's side of each failure the player must survive.
+QByteArray writtenDuringSampling(const QString &path)
+{
+    static QByteArray first;
+    if (first.isEmpty()) return first = Source::fingerprint(path);
+    writeFile(path, "x", QIODevice::Append);   // the last check of the child misses it; the player's must not
+    return first;
+}
+
+QByteArray noisyFingerprint(const QString &path)
+{
+    std::fprintf(stderr, "decoder warning\n");
+    std::fflush(stderr);
+    return Source::fingerprint(path);
+}
+
+// One arm: the sampler with or without a child, on a receiver whose events are pumped here, as in the player.
+struct Arm
+{
+    int deliveries = 0;
+    Sampler::Result result;
+    std::vector<std::pair<int, int>> progress;
+    std::vector<qint64> childPids;
+
+    bool childrenGone() const
+    {
+        for (qint64 pid : childPids)
+        {
+            const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, DWORD(pid));
+            if (!process) continue;
+            const bool gone = WaitForSingleObject(process, 5000) == WAIT_OBJECT_0;
+            CloseHandle(process);
+            if (!gone) return false;
+        }
+        return true;
+    }
+};
+
+using OnProgress = std::function<void(Sampler &)>;
+
+Arm runArm(const Sampler::Job &job, Sampler::IsolatedSampler isolated, const QByteArray &childMode = QByteArray(),
+           const OnProgress &onProgress = OnProgress())
+{
+    Arm arm;
+    QTemporaryDir dir;
+    const QString log = dir.filePath(QStringLiteral("children.txt"));
+    const ScopedEnv mode(childModeName, childMode);
+    const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    {
+        QObject receiver;
+        Sampler sampler;
+        bool ended = false;
+        sampler.start(job, &receiver,
+                      [&](const Sampler::Result &result) { ++arm.deliveries; arm.result = result; ended = true; },
+                      [&](int completed, int total) {
+                          arm.progress.push_back({completed, total});
+                          if (onProgress) { onProgress(sampler); ended = true; }
+                      },
+                      std::move(isolated));
+        QElapsedTimer clock;
+        clock.start();
+        while (!ended && clock.elapsed() < 120000)
+        {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(1);
+        }
+        ASSERT_TRUE(ended);
+        // Whatever the worker still does ends promptly, and a second delivery would show here.
+        ASSERT_TRUE(sampler.waitForIdle(20000));
+        QCoreApplication::processEvents();
+        QCoreApplication::sendPostedEvents(&receiver, QEvent::MetaCall);
+    }
+    QFile file(log);
+    if (file.open(QIODevice::ReadOnly))
+        for (const QByteArray &line : file.readAll().split('\n'))
+            if (!line.isEmpty()) arm.childPids.push_back(line.toLongLong());
+    return arm;
+}
+
+Sampler::Job clipJob(const QString &path, int lastFrame, int workers)
+{
+    Sampler::Job job;
+    job.clipPath = path;
+    job.receipt.setTemperature(5600);
+    job.receipt.setChromaSmooth(1);
+    job.receiptIdentity = &job;
+    job.cutIn0 = 0;
+    job.cutOut0 = lastFrame;
+    job.anchorKeyframe = {0, 0, 5600, 0};
+    job.wbBounds = {2000, 10000, -100, 100};
+    job.config.sampleIntervalSeconds = 0.06;
+    job.downscaleFactor = 8;
+    job.workerCount = workers;
+    return job;
+}
+
+int lastFrameOf(const QString &path)
+{
+    mlvObject_t *clip = Sampler::openPrivateClipForSampling(path);
+    if (!clip) return -1;
+    const int frames = int(getMlvFrames(clip));
+    freeMlvObject(clip);
+    return frames - 1;
+}
+
+Sampler::IsolatedSampler childFor(const QString &path, const Process::Options &options = Process::Options())
+{
+    return Process::childSampler(Source::stamp(path), sampleXml, options);
+}
+
+// A failed child: the in-process sampler ran once, gave the in-process curve, and says why it had to.
+void assertFellBackOnce(const Arm &arm, const Arm &reference, const char *reason, int launches, int childProgress = 0)
+{
+    ASSERT_EQ(1, arm.deliveries);
+    ASSERT_TRUE(arm.result.success);
+    ASSERT_FALSE(arm.result.sampledInChild);
+    ASSERT_EQ(std::string(reason), arm.result.fallback.toStdString());
+    ASSERT_EQ(1, arm.result.openedSamplerClips);
+    ASSERT_TRUE(arm.result.curve.keyframes == reference.result.curve.keyframes);
+    ASSERT_EQ(reference.progress.size() + size_t(childProgress), arm.progress.size());
+    ASSERT_EQ(size_t(launches), arm.childPids.size());
+    ASSERT_TRUE(arm.childrenGone());
+    ASSERT_TRUE(arm.result.recordFields().startsWith(
+        QStringLiteral("mode=inprocess fallback=%1 elapsed_ms=").arg(QLatin1String(reason))));
+}
+
+} // namespace
+
+/* Exact equality is checked with one worker clip. With more, the in-process sampler itself is not repeatable on a clip whose
+ * receipt changes the raw frame: its extra clips are opened without the receipt (DynamicLookAssistSampler::executeTask), so
+ * the curve depends on which worker meters which frame. The same job run four times in-process gave two different curves. */
+TEST(LookAssistSamplerProcess, ChildCurveEqualsTheInProcessCurve)
+{
+    const QString path = largeClip();
+    if (!QFile::exists(path)) SKIP_TEST("the large clip fixture is not available");
+    ASSERT_TRUE(lastFrameOf(path) >= 6);
+    const Sampler::Job job = clipJob(path, 6, 1);
+    const Arm here = runArm(job, {});
+    const Arm child = runArm(job, childFor(path));
+    ASSERT_TRUE(here.result.success && child.result.success);
+    ASSERT_EQ(1, here.deliveries);
+    ASSERT_EQ(1, child.deliveries);
+    ASSERT_EQ(size_t(0), here.childPids.size());
+    ASSERT_EQ(size_t(1), child.childPids.size());
+    ASSERT_TRUE(child.childrenGone());
+    ASSERT_TRUE(child.result.sampledInChild && !here.result.sampledInChild);
+    ASSERT_TRUE(here.result.curve.isDynamic());   // a moving curve, not two copies of the anchor
+    ASSERT_EQ(here.result.curve.serialize().toStdString(), child.result.curve.serialize().toStdString());
+    ASSERT_TRUE(here.result.curve.keyframes == child.result.curve.keyframes);
+    ASSERT_TRUE(here.progress == child.progress);  // "Keyframing Look (n/m)" counts the same
+    ASSERT_TRUE(child.progress.size() > 1);
+    // The records differ in mode and time only.
+    const auto digest = [](const Arm &arm) { return arm.result.recordFields().section(QStringLiteral("curve_sha256="), 1); };
+    ASSERT_EQ(64, static_cast<int>(digest(child).size()));
+    ASSERT_EQ(digest(here).toStdString(), digest(child).toStdString());
+    ASSERT_TRUE(child.result.recordFields().startsWith(QStringLiteral("mode=child fallback=none elapsed_ms=")));
+}
+
+// The player's usual count. The child's reply is refused unless it opened all four private clips.
+TEST(LookAssistSamplerProcess, AChildWithFourWorkerClipsIsAccepted)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Arm child = runArm(clipJob(path, 2, 4), childFor(path));
+    ASSERT_EQ(std::string("none"), child.result.fallback.toStdString());
+    ASSERT_TRUE(child.result.success && child.result.sampledInChild);
+    ASSERT_EQ(size_t(1), child.childPids.size());
+}
+
+TEST(LookAssistSamplerProcess, DecoderOutputDoesNotReachTheReply)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Arm arm = runArm(clipJob(path, 2, 1), childFor(path), "noisy");
+    ASSERT_EQ(std::string("none"), arm.result.fallback.toStdString());
+    ASSERT_TRUE(arm.result.success && arm.result.sampledInChild);
+}
+
+TEST(LookAssistSamplerProcess, EachFailedChildFallsBackExactlyOnce)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+    ASSERT_TRUE(reference.result.success);
+
+    Process::Options missing;
+    missing.program = QDir::tempPath() + QStringLiteral("/no such sampler.exe");
+    assertFellBackOnce(runArm(job, childFor(path, missing)), reference, "launch_failed", 0);
+    assertFellBackOnce(runArm(job, childFor(path), "garbage"), reference, "bad_reply", 1);
+    assertFellBackOnce(runArm(job, childFor(path), "nothing"), reference, "bad_reply", 1);
+    assertFellBackOnce(runArm(job, childFor(path), "exit"), reference, "child_exit_3", 1);
+    assertFellBackOnce(runArm(job, childFor(path), "crash"), reference, "child_crashed", 1);
+    // Clips the child does not take start none.
+    assertFellBackOnce(runArm(job, Process::childSampler(QByteArray(), sampleXml)), reference, "no_open_stamp", 0);
+    Sampler::Job unclean = job;
+    unclean.clipPath = QFileInfo(path).path() + QStringLiteral("/./") + QFileInfo(path).fileName();
+    assertFellBackOnce(runArm(unclean, childFor(path)), reference, "unsupported_clip", 0);
+    Sampler::Job refused = job;
+    refused.config.sampleIntervalSeconds = 0.05;   // below what the request carries; it samples the same two frames
+    assertFellBackOnce(runArm(refused, childFor(path)), reference, "request_rejected", 0);
+}
+
+TEST(LookAssistSamplerProcess, AChangedClipFallsBackExactlyOnce)
+{
+    const QString fixture = tinyClip();
+    if (!QFile::exists(fixture)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("shot"))));
+    ASSERT_TRUE(QFile::copy(fixture, path));
+    ASSERT_TRUE(QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner));
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+
+    // Written while the child sampled it, after the child's own last look: the reply is not used.
+    assertFellBackOnce(runArm(job, childFor(path), "written"), reference, "clip_changed", 1,
+                       int(reference.progress.size()));
+    // Not the clip the player opened: no child.
+    const auto stale = childFor(path);
+    ASSERT_TRUE(writeFile(path, "x", QIODevice::Append));
+    assertFellBackOnce(runArm(job, stale), reference, "clip_changed", 0);
+}
+
+TEST(LookAssistSamplerProcess, ASilentChildEndsAtTheProgressLimits)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+
+    Process::Options first;
+    first.firstSampleMs = 3000;
+    assertFellBackOnce(runArm(job, childFor(path, first), "silent"), reference, "first_sample_timeout", 1);
+    // One sample arrives (and is forwarded), then nothing.
+    Process::Options stalled;
+    stalled.noProgressMs = 500;
+    const Arm arm = runArm(job, childFor(path, stalled), "stall");
+    assertFellBackOnce(arm, reference, "no_progress_timeout", 1, 1);
+    ASSERT_TRUE(arm.progress.front() == std::make_pair(1, 5));
+    // The defaults are the owner card's limits.
+    ASSERT_EQ(120000, Process::Options().firstSampleMs);
+    ASSERT_EQ(60000, Process::Options().noProgressMs);
+}
+
+TEST(LookAssistSamplerProcess, CancellingStopsTheChildAndDoesNotFallBack)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const std::vector<OnProgress> ways = {
+        [](Sampler &sampler) { sampler.cancel(); },          // clip change, Look Assist off
+        [](Sampler &sampler) { sampler.stopAndJoin(); },     // app close
+    };
+    for (const OnProgress &cancel : ways)
+    {
+        QElapsedTimer clock;
+        qint64 cancelledAt = 0;
+        clock.start();
+        const Arm arm = runArm(job, childFor(path), "stall", [&](Sampler &sampler) {
+            cancelledAt = clock.elapsed();
+            cancel(sampler);
+        });
+        ASSERT_EQ(0, arm.deliveries);
+        ASSERT_EQ(size_t(1), arm.progress.size());           // the child's one sample; an in-process run would add its own
+        ASSERT_EQ(size_t(1), arm.childPids.size());
+        ASSERT_TRUE(arm.childrenGone());
+        ASSERT_TRUE(clock.elapsed() - cancelledAt < 20000);  // the stalled child would have slept for a minute
+    }
+}
+
+TEST(LookAssistSamplerProcess, TheSwitchKeepsSamplingInProcess)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    for (const char *other : {"", "child", "InProcess", "inprocess ", "0"})
+    {
+        const ScopedEnv env(Process::modeSwitchName(), other);
+        ASSERT_TRUE(bool(childFor(path)));
+    }
+    const ScopedEnv env("MLVAPP_LOOK_ASSIST_SAMPLER", "inprocess");
+    ASSERT_FALSE(bool(childFor(path)));
+    const Arm arm = runArm(clipJob(path, 2, 1), childFor(path));
+    ASSERT_EQ(size_t(0), arm.childPids.size());
+    ASSERT_TRUE(arm.result.success && !arm.result.sampledInChild);
+    ASSERT_TRUE(arm.result.recordFields().startsWith(QStringLiteral("mode=inprocess fallback=none elapsed_ms=")));
+}
+
+TEST(LookAssistSamplerProcess, TheChildIsNeverRunFromTheGuiThread)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.generation = 1;
+    const auto outcome = childFor(path)(job, [] { return false; }, [](int, int) {});
+    ASSERT_TRUE(outcome.curve.isEmpty());
+    ASSERT_EQ(std::string("wrong_thread"), outcome.fallback.toStdString());
+}
+
+int lookAssistSamplerTestChild(int argc, char **argv)
+{
+    if (argc < 2 || QString::fromLocal8Bit(argv[1]) != Process::option()) return -1;
+    writeFile(QString::fromLocal8Bit(qgetenv(childLogName)), QByteArray::number(qint64(GetCurrentProcessId())) + '\n',
+              QIODevice::Append);
+    const QByteArray mode = qgetenv(childModeName);
+    const auto send = [](const QByteArray &bytes) {
+        _setmode(_fileno(stderr), _O_BINARY);
+        std::fwrite(bytes.constData(), 1, size_t(bytes.size()), stderr);
+        std::fflush(stderr);
+    };
+    if (mode == "exit") return 3;
+    if (mode == "nothing") return 0;
+    if (mode == "garbage") { send("not a reply"); return 0; }
+    if (mode == "crash") TerminateProcess(GetCurrentProcess(), 0xC0000005u);
+    if (mode == "stall") send(Frames::progress(1, 5));
+    if (mode == "stall" || mode == "silent") { Sleep(60000); return 0; }
+    QCoreApplication app(argc, argv);
+    const auto parts = mode == "written" ? writtenDuringSampling : mode == "noisy" ? noisyFingerprint : Source::fingerprint;
+    return Process::serve(app, parts, sampleXml) ? 0 : 15;
+}
+
+#else
+
+int lookAssistSamplerTestChild(int, char **) { return -1; }
+
+#endif // Q_OS_WIN

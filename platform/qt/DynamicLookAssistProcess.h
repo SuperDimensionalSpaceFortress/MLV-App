@@ -1,0 +1,289 @@
+#ifndef DYNAMIC_LOOK_ASSIST_PROCESS_H
+#define DYNAMIC_LOOK_ASSIST_PROCESS_H
+
+/* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the Keyframed Look Assist sampler in a child process of the player.
+ *
+ * Why: on Bachelor (CUDA AMaZE) the shadows/highlights blur upload stalled once per clip for 0.2-0.9 s in 14 of 17 runs
+ * whose sampler had run inside the player, and in 0 of 29 runs whose sampler had run in a child. What the graphics driver
+ * does with the sampler's work in its process is inferred from that, not observed.
+ *
+ * What: the child is this same executable, started by the sampler thread. It runs the same DynamicLookAssistSampler with the
+ * same job and sends the curve back, so the curve is the in-process one. Anything the child cannot take, or any failure,
+ * is reported as a reason and the caller samples in-process, once. Cancellation is not a failure. */
+
+#include "DynamicLookAssistDelivery.h"
+
+#ifdef Q_OS_WIN
+#include "DynamicLookAssistSource.h"
+
+#include <QElapsedTimer>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QTemporaryDir>
+#include <QUuid>
+
+#include <cstdio>
+#include <functional>
+#include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+
+// The limits are on silence, not on the whole job: a long clip may take as long as it needs while samples keep arriving.
+struct DynamicLookAssistProcessOptions
+{
+    int firstSampleMs = 120000;   // from launch to the first sampled frame (opening and indexing the clip)
+    int noProgressMs = 60000;     // from one sampled frame to the next, and from the last one to the exit
+    QString program;              // empty: this executable (tests name a missing one)
+};
+
+class DynamicLookAssistProcess
+{
+    using Request = DynamicLookAssistRequest;
+    using Delivery = DynamicLookAssistDelivery;
+    using Sampler = DynamicLookAssistSampler;
+    using Source = DynamicLookAssistSource;
+
+public:
+    using Options = DynamicLookAssistProcessOptions;
+    using Outcome = Sampler::IsolatedOutcome;
+
+    static QString option() { return QStringLiteral("--look-assist-sampler-child"); }
+
+    // The control arm: MLVAPP_LOOK_ASSIST_SAMPLER=inprocess keeps the sampler in the player. Any other value is the default.
+    static const char *modeSwitchName() { return "MLVAPP_LOOK_ASSIST_SAMPLER"; }
+
+    /* The child sampler for the clip the player has open; an empty function when the switch asks for the in-process one.
+     * openStamp: the clip's stamp from when it was opened (SourceWriteGuard::openStamp). No file is touched here. */
+    static Sampler::IsolatedSampler childSampler(const QByteArray &openStamp, Request::Writer writer,
+                                                 const Options &options = Options())
+    {
+        if (qgetenv(modeSwitchName()) == "inprocess") return {};
+        return [openStamp, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
+                                            const Sampler::ProgressCallback &progress) {
+            return run(job, openStamp, writer, options, cancelled, progress);
+        };
+    }
+
+    /* The child's main(): one request from stdin, progress and the reply on the pipe it was given as stderr. False (and no
+     * reply) for any start that is not the player's own. */
+    static bool serve(QCoreApplication &app, DynamicLookAssistWorker::Parts parts, Request::Writer writer)
+    {
+        if (QCoreApplication::instance() != &app || app.inherits("QGuiApplication")
+            || QThread::currentThread() != app.thread() || app.thread()->loopLevel() || !parts || !writer)
+            return false;
+        const auto args = app.arguments();
+        if (args.size() != 3 || args.at(1) != option() || args.at(2).isEmpty()) return false;
+        const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+        BOOL contained = FALSE;
+        if (!IsProcessInJob(GetCurrentProcess(), nullptr, &contained) || !contained
+            || GetFileType(input) != FILE_TYPE_PIPE || GetFileType(GetStdHandle(STD_ERROR_HANDLE)) != FILE_TYPE_PIPE)
+            return false;
+        const Pipe output;
+        if (!output.handle) return false;
+
+        QByteArray packet;
+        char chunk[4096];
+        for (;;)
+        {
+            DWORD count = 0;
+            if (!ReadFile(input, chunk, sizeof(chunk), &count, nullptr))
+            {
+                if (GetLastError() != ERROR_BROKEN_PIPE) return false;
+                break;
+            }
+            if (!count || packet.size() + int(count) > Request::maxBytes) return false;
+            packet.append(chunk, int(count));
+        }
+        const auto response = DynamicLookAssistWorker::sample(
+            app, packet, args.at(2), parts, writer, [&output](int completed, int total) {
+                output.send(DynamicLookAssistFrames::progress(completed, total));
+            });
+        return !response.isEmpty() && output.send(DynamicLookAssistFrames::reply(response));
+    }
+
+private:
+    static Outcome fallback(const QString &reason)
+    {
+        Outcome outcome;
+        outcome.fallback = reason;
+        return outcome;
+    }
+
+    // On the sampler thread. A cancelled run returns an outcome with neither a curve nor a reason.
+    static Outcome run(const Sampler::Job &job, const QByteArray &openStamp, Request::Writer writer, const Options &options,
+                       const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
+    {
+        const auto *app = QCoreApplication::instance();
+        if (!app || QThread::currentThread() == app->thread()) return fallback(QStringLiteral("wrong_thread"));
+        if (cancelled()) return {};
+        if (!Source::supportedPath(job.clipPath)) return fallback(QStringLiteral("unsupported_clip"));
+        if (openStamp.isEmpty()) return fallback(QStringLiteral("no_open_stamp"));
+        const auto unchanged = [&] { return Source::stamp(job.clipPath) == openStamp; };
+        if (!unchanged()) return fallback(QStringLiteral("clip_changed"));
+
+        Request request;
+        request.job = job;
+        request.generation = job.generation;
+        request.nonce = QUuid::createUuid().toByteArray(QUuid::Id128);
+        const auto parts = Source::identity(openStamp);
+        const auto packet = request.encode(parts, writer);
+        if (packet.isEmpty()) return fallback(QStringLiteral("request_rejected"));
+
+        // Declared in this order so the child is gone before its settings folder is removed.
+        QTemporaryDir settings;
+        if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
+        QProcess child;
+        JobObject jobObject;
+        const Teardown teardown{jobObject, child};
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
+        child.setProcessEnvironment(env);
+        child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
+        child.setArguments({option(), job.clipPath});
+        child.setStandardOutputFile(QProcess::nullDevice());   // the decoder logs there
+        child.setReadChannel(QProcess::StandardError);
+        if (cancelled()) return {};
+        if (!jobObject.start(child)) return fallback(QStringLiteral("launch_failed"));
+        const qint64 pid = child.processId();
+
+        if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
+        child.closeWriteChannel();
+        DynamicLookAssistFrames frames;
+        QElapsedTimer silence;
+        silence.start();
+        for (;;)
+        {
+            if (cancelled()) return {};
+            if (child.state() != QProcess::NotRunning) child.waitForFinished(20);
+            const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
+            const quint32 before = frames.records();
+            if (!frames.feed(child.readAllStandardError(), progress)) return fallback(QStringLiteral("bad_reply"));
+            if (frames.records() != before) silence.restart();
+            if (ended) break;
+            if (silence.elapsed() >= (frames.records() ? options.noProgressMs : options.firstSampleMs))
+                return fallback(frames.records() ? QStringLiteral("no_progress_timeout")
+                                                 : QStringLiteral("first_sample_timeout"));
+        }
+        if (cancelled()) return {};
+        if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
+        if (child.exitCode() != 0) return fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()));
+        if (!frames.complete()) return fallback(QStringLiteral("bad_reply"));
+        if (!unchanged()) return fallback(QStringLiteral("clip_changed"));
+
+        Outcome outcome;
+        Delivery delivery(packet, pid);
+        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve))
+            return fallback(QStringLiteral("bad_reply"));
+        if (cancelled()) return {};
+        return outcome;
+    }
+
+    /* The child's own copy of its reply pipe. Every other writer of stderr in the child (the decoder prints there on some
+     * Dual ISO clips) is sent to NUL, so only send() reaches the player. */
+    struct Pipe
+    {
+        HANDLE handle = nullptr;
+
+        Pipe()
+        {
+            const HANDLE self = GetCurrentProcess();
+            if (!DuplicateHandle(self, GetStdHandle(STD_ERROR_HANDLE), self, &handle, 0, FALSE, DUPLICATE_SAME_ACCESS))
+                handle = nullptr;
+            if (!handle) return;
+            if (!std::freopen("NUL", "w", stderr))
+            {
+                CloseHandle(handle);
+                handle = nullptr;
+                return;
+            }
+            SetStdHandle(STD_ERROR_HANDLE, reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(stderr))));
+        }
+        Pipe(const Pipe &) = delete;
+        Pipe &operator=(const Pipe &) = delete;
+        ~Pipe() { if (handle) CloseHandle(handle); }
+
+        bool send(const QByteArray &bytes) const
+        {
+            DWORD sent = 0;
+            return WriteFile(handle, bytes.constData(), DWORD(bytes.size()), &sent, nullptr) && sent == DWORD(bytes.size());
+        }
+    };
+
+    /* A kill-on-close job. The child joins it as it is created (as in BatchWorkerPool): assigning it afterwards would leave
+     * a moment in which a player that dies leaves the child behind. */
+    struct JobObject
+    {
+        HANDLE handle = nullptr;
+
+        JobObject() = default;
+        JobObject(const JobObject &) = delete;
+        JobObject &operator=(const JobObject &) = delete;
+        ~JobObject() { close(); }
+
+        void close()
+        {
+            if (handle) CloseHandle(handle);
+            handle = nullptr;
+        }
+
+        bool start(QProcess &child)
+        {
+            handle = CreateJobObjectW(nullptr, nullptr);
+            if (!handle) return false;
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if (!SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+            SIZE_T size = 0;
+            InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+            if (!size) return false;
+            std::vector<char> storage(size);
+            auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+            if (!InitializeProcThreadAttributeList(list, 2, 0, &size)) return false;
+            // PROC_THREAD_ATTRIBUTE_JOB_LIST and PROC_THREAD_ATTRIBUTE_HANDLE_LIST, also for older MinGW headers.
+            constexpr DWORD_PTR jobListAttribute = 0x0002000D;
+            constexpr DWORD_PTR handleListAttribute = 0x00020002;
+            const bool ready = UpdateProcThreadAttribute(list, 0, jobListAttribute, &handle, sizeof(handle), nullptr, nullptr);
+            if (ready)
+            {
+                STARTUPINFOEXW startup = {};
+                HANDLE inherited[3] = {};
+                child.setCreateProcessArgumentsModifier([&](QProcess::CreateProcessArguments *a) {
+                    startup.StartupInfo = *a->startupInfo;
+                    startup.StartupInfo.cb = sizeof(startup);
+                    startup.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+                    startup.StartupInfo.wShowWindow = SW_HIDE;
+                    // Only the three standard handles: not the player's open clip, nor another process's pipes.
+                    inherited[0] = startup.StartupInfo.hStdInput;
+                    inherited[1] = startup.StartupInfo.hStdOutput;
+                    inherited[2] = startup.StartupInfo.hStdError;
+                    UpdateProcThreadAttribute(list, 0, handleListAttribute, inherited, sizeof(inherited), nullptr, nullptr);
+                    startup.lpAttributeList = list;
+                    a->startupInfo = &startup.StartupInfo;
+                    a->flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+                });
+                child.start();
+                child.setCreateProcessArgumentsModifier({});
+            }
+            DeleteProcThreadAttributeList(list);
+            return ready && child.state() == QProcess::Running && child.processId() > 0;
+        }
+    };
+
+    // Every way out of run() ends the child and waits for it.
+    struct Teardown
+    {
+        JobObject &job;
+        QProcess &child;
+        ~Teardown()
+        {
+            job.close();
+            if (child.state() != QProcess::NotRunning) child.waitForFinished(5000);
+        }
+    };
+};
+#endif // Q_OS_WIN
+#endif // DYNAMIC_LOOK_ASSIST_PROCESS_H

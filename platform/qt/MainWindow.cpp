@@ -6,6 +6,7 @@
  */
 
 #include "MainWindow.h"
+#include "DynamicLookAssistProcess.h"
 #include <QProgressBar>
 #include <QVBoxLayout>
 #include "../../src/batch/CdngSequenceExport.h"
@@ -6702,6 +6703,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     const PlaybackDueWakeDeferScope dueWakeDeferScope( this );
     m_lastPresentTailTiming = GpuPresentTailTiming();   // PLAYBACK-PRESENT-TAIL-TIMING-1: never a previous frame's
     m_lastPresentTailTimingKnown = false;
+    m_lastPresentBlurUpload = playback_blur_split::Sample();
     const PlaybackPrepTask &task = result.task;
     RenderFrameThread::ReadyFrame readyFrame = task.readyFrame;
     const uint64_t display_frame = task.displayFrame;
@@ -7553,6 +7555,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         if( texturePresentSetupTimingKnown )
         {
             const GpuPresentSetupTiming &st = texturePresentSetupTiming;
+            m_lastPresentBlurUpload = playback_blur_split::fromTiming( st );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms"), st.program_ms );
             readyFrame.stageTimingTelemetry.insert(
@@ -19364,6 +19367,19 @@ void MainWindow::readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings
     receipt->setLookAssistGradeLanded( receipt->lookAssistEnabled() && receipt->lookAssistBaselineValid() );
 }
 
+QByteArray MainWindow::lookAssistSamplerReceiptXml( ReceiptSettings receipt )
+{
+    QByteArray xml;
+    QXmlStreamWriter writer( &xml );
+    writer.writeStartDocument();
+    writer.writeStartElement( QStringLiteral("receipt") );
+    writer.writeAttribute( QStringLiteral("version"), QStringLiteral("4") );
+    writeXmlElementsToFile( &writer, &receipt );
+    writer.writeEndElement();
+    writer.writeEndDocument();
+    return writer.hasError() ? QByteArray() : xml;
+}
+
 //Write all receipt elements to xml
 void MainWindow::writeXmlElementsToFile(QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt)
 {
@@ -26765,11 +26781,20 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicPendingTrimLaunchTint = launchTint;
     updateLookAssistProgress( 70, tr( "Keyframing Look..." ) );
 
+    // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the sampler works in a child process, so that its decoding is not in the process
+    // that presents (DynamicLookAssistProcess.h). A clip the child cannot take, and any failure, is sampled here instead.
+    DynamicLookAssistSampler::IsolatedSampler childSampler;
+#ifdef Q_OS_WIN
+    childSampler = DynamicLookAssistProcess::childSampler(
+        m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject ) ? m_clipOpenSourceStamp : QByteArray(),
+        &MainWindow::lookAssistSamplerReceiptXml );
+#endif
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
         [this, launchExp, launchTemp, launchTint]( const DynamicLookAssistSampler::Result &result )
         {
+            logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
             {
                 clearLookAssistProgress();
@@ -26841,7 +26866,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             updateLookAssistProgress(
                 pct,
                 tr( "Keyframing Look (%1/%2)..." ).arg( completed ).arg( total ) );
-        } );
+        }, std::move( childSampler ) );
 }
 
 void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint )
@@ -34627,6 +34652,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
     m_playbackTextureSplit.reset();   // K1 (texture-present split)
+    m_playbackBlurUploadSplit.reset();
     // PLAYBACK-STARTUP-CATCHUP-BURST-1: the timeline owes the wall time since Play only when the legacy startup banks
     // it; otherwise paced playback starts at the first present, and a later skip is a slip, never startup catch-up.
     if( mlvappPlaybackStartupCatchupLegacyRequested() )
@@ -35614,6 +35640,13 @@ void MainWindow::notePlaybackSmokePresentedFrame(
             m_playbackSlipHistogram.notePresentSetup( present_setup_reader::forPresentedFrame(
                 timing, lutMiss.constData(), m_lastPresentTailTimingKnown, m_lastPresentTailTiming, isFullScreen(),
                 slipSample.displayFrame ) );   // lutMiss outlives the call (notePresentSetup copies it)
+            // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: this same present's blur upload, when that setup was a steady one
+            if( m_playbackSlipHistogram.lastPresentSetupSteady() )
+            {
+                m_lastPresentBlurUpload.frame = slipSample.displayFrame;
+                m_lastPresentBlurUpload.samplingActive = m_dynamicLookAssistSampler.isSamplingInFlight();
+                m_playbackBlurUploadSplit.note( m_lastPresentBlurUpload );
+            }
         }
     }
     const double presentDrawPresentMs = drawImageMs + drawPresentMs;
@@ -38981,6 +39014,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                 static_cast<unsigned long long>( m_playbackSmokeSessionId ), path, agg,
                 slip.textureGuiLateSlips[static_cast<size_t>( p )], slip.textureAllSlips[static_cast<size_t>( p )] ) );
         }
+        // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: which upload call the slowest steady blur upload spent its time in (LIGHT)
+        qInfo().noquote() << m_playbackBlurUploadSplit.line( static_cast<quint64>( m_playbackSmokeSessionId ) );
     }
 
     // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7: the opt-in per-present trace, written only now that the Play has stopped.

@@ -26,6 +26,7 @@
 #include "../../src/batch/EnvFlags.h"
 #include "debug/ForceSingleThread.h"
 #include "OutputDirIdentity.h"   // last: it pulls in <windows.h>
+#include "DynamicLookAssistProcess.h"   // <windows.h> too
 
 #include <QByteArray>
 #include <QCommandLineParser>
@@ -2067,6 +2068,24 @@ int main(int argc, char *argv[])
     {
         return hub_host_playback_guard::kRefusalExitCode;
     }
+#ifdef Q_OS_WIN
+    // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: this process is the Keyframed Look Assist sampler of a running player
+    // (DynamicLookAssistProcess.h). It is refused on the hub host above, like any start without a batch flag. It has no window,
+    // no GPU startup and no crash log, and its settings store is the empty folder the player made for it.
+    if (argc > 1 && QString::fromLocal8Bit(argv[1]) == DynamicLookAssistProcess::option())
+    {
+        const QString dir = qEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR");
+        if (argc != 3 || !QDir::isAbsolutePath(dir) || !QDir(dir).exists() || !QDir(dir).isEmpty()
+            || automation_settings::isolate(dir) != dir)
+            return 14;
+        // The process-wide decoder switches the player reads at its start; the environment is the player's.
+        phase3InitKillSwitches();
+        mlvapp_force_singlethread_init();
+        QCoreApplication app(argc, argv);
+        return DynamicLookAssistProcess::serve(app, DynamicLookAssistSource::fingerprint,
+                                               &MainWindow::lookAssistSamplerReceiptXml) ? 0 : 15;
+    }
+#endif
     bool automationSettingsDirCreated = false;
     QString automationSettingsDir;
     if (automationRun || autoSessionSmoke)
