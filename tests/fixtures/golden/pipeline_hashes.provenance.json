@@ -61,7 +61,7 @@
   },
   "generator": {
     "executable": "pipeline_tests.exe",
-    "source_state_commit": "def3d4b43f98c692e075737e152b7a853cef62fc",
+    "source_state_commit": "8ac284a4d8136cea0d0fbdcca230cd0a51f31f29",
     "dependency_snapshot": {
       "complete": false,
       "scope": "listed_generator_sources_and_declared_fixture_receipt_inputs_only",
@@ -84,14 +84,14 @@
       "compiler": "MinGW 13.1",
       "evidence": {
         "path": ".github/workflows/tests.yml",
-        "sha256": "b633996a8944cf7577e2303f3d55b37429adba2d48b914a73a1c3352d98837dc",
+        "sha256": "3d99acb61b5ebc794b5b8a79a03cb27ed6f6281b94284d58b3c6668ae24d3a15",
         "hash_mode": "lf_normalized_sha256"
       }
     },
     "sources": [
       {
         "path": "tests/pipeline/test_main.cpp",
-        "sha256": "e0d1b1643d540d966d375e6f3be5aa3936fafa42bd952a79f9d80f866ff8041a",
+        "sha256": "fe89951177054684912c10075f766b14358f78b4662cfa2ef4aa85e1727b9992",
         "hash_mode": "lf_normalized_sha256"
       },
       {
