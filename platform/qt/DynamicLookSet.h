@@ -18,13 +18,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <set>
-#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -238,8 +238,8 @@ inline uint64_t unhashedInputsKey( bool applyGradient, uint64_t gradientMaskRevi
 
 // Builds one set at a time on its own thread. Snapshot has tuples( cancelled ) -> std::vector<Tuple> and build( Tuple ) ->
 // std::shared_ptr<Payload>; null or no memory is a failed build. start, cancel, take and retire never wait for a build: the mutex
-// guards pointer moves only, and what they drop is freed on the worker.
-template <typename Snapshot, typename Payload>
+// guards pointer moves only, and what they drop is freed on the worker (by the caller when the system gives no thread or no memory).
+template <typename Snapshot, typename Payload, typename Thread = std::thread>
 class SetBuilder
 {
 public:
@@ -267,40 +267,56 @@ public:
     explicit SetBuilder( bool ownThread = true ) : m_ownThread( ownThread ) {}
     ~SetBuilder() { stopAndJoin(); }
 
-    // False: stopped, or the system gave no thread. No job is left then.
+    // False: no snapshot, stopped, or the system gave no thread. The job was never queued then and is freed on return.
     bool start( Job job )
     {
-        replaceJob( std::make_shared<const Job>( std::move( job ) ) );
-        const bool runs = startThread();
-        if( !runs ) cancel();
-        return runs;
+        Garbage queued;
+        if( job.snapshot ) queued.push_back( std::make_shared<const Job>( std::move( job ) ) );
+        cancel();
+        if( queued.empty() || !startThread() ) return false;
+        std::lock_guard<std::mutex> lock( m_mutex );
+        m_progress = Progress();
+        m_pending.swap( queued );
+        m_wake.notify_one();
+        return true;
     }
-    void cancel( void ) { replaceJob( nullptr ); }
+    // Only list nodes move, so it needs no memory: the destructor comes through here.
+    void cancel( void ) noexcept
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        ++m_serial;
+        m_taken = 0;
+        m_retired.splice( m_retired.end(), m_pending );
+        m_retired.splice( m_retired.end(), m_outbox );
+        m_wake.notify_one();
+    }
     // On return no build runs, and nothing the builder held or was given to free is alive.
     void cancelAndWaitIdle( void )
     {
         cancel();
         if( !m_thread.joinable() ) return freeRetired();
         std::unique_lock<std::mutex> lock( m_mutex );
-        m_idle.wait( lock, [this]() { return !m_busy && !m_pending && m_retired.empty(); } );
+        m_idle.wait( lock, [this]() { return !m_busy && m_pending.empty() && m_retired.empty(); } );
     }
     Publication take( void )
     {
+        Garbage taken; // declared before the lock: its node is freed after the unlock
         std::lock_guard<std::mutex> lock( m_mutex );
-        Publication p{ std::move( m_outbox ), m_taken };
-        if( p.set ) m_taken = p.set->built;
-        return p;
+        taken.swap( m_outbox );
+        if( taken.empty() ) return {};
+        const auto set = std::static_pointer_cast<const Set>( taken.front() );
+        return { set, std::exchange( m_taken, set->built ) };
     }
     void retire( std::shared_ptr<const void> what )
     {
         if( !what ) return;
         Garbage node;
-        node.push_back( std::move( what ) ); // moved: the caller's reference must not be the last one
+        try { node.push_back( std::move( what ) ); } catch( const std::bad_alloc & ) { return; } // moved: no reference stays here
         {
             std::lock_guard<std::mutex> lock( m_mutex );
             m_retired.splice( m_retired.end(), node );
         }
-        startThread();
+        if( !startThread() ) freeRetired();
         m_wake.notify_one();
     }
     void stopAndJoin( void )
@@ -324,23 +340,8 @@ private:
     {
         if( m_stopped ) return false;
         if( !m_ownThread || m_thread.joinable() ) return true;
-        try { m_thread = std::thread( [this]() { while( runOnce( true ) ) {} } ); } catch( const std::system_error & ) {}
+        try { m_thread = Thread( [this]() { while( runOnce( true ) ) {} } ); } catch( const std::exception & ) {} // no thread or no memory
         return m_thread.joinable();
-    }
-    void replaceJob( std::shared_ptr<const Job> job )
-    {
-        Garbage dropped( 2 ); // made here: nothing is allocated or freed under the mutex
-        {
-            std::lock_guard<std::mutex> lock( m_mutex );
-            ++m_serial;
-            dropped.front() = std::move( m_pending );
-            dropped.back() = std::move( m_outbox );
-            if( job ) m_progress = Progress();
-            if( !m_stopped ) m_pending = std::move( job );
-            m_taken = 0;
-            m_retired.splice( m_retired.end(), dropped );
-        }
-        m_wake.notify_one();
     }
     void freeRetired( void )
     {
@@ -351,21 +352,21 @@ private:
     // One round of the worker: frees what was retired, then runs the pending job. False: stopped, or nothing to do and !wait.
     bool runOnce( bool wait )
     {
-        std::shared_ptr<const Job> job;
+        Garbage job;
         uint64_t serial = 0;
         {
             std::unique_lock<std::mutex> lock( m_mutex );
-            const auto ready = [this]() { return m_stopped || m_pending || !m_retired.empty(); };
+            const auto ready = [this]() { return m_stopped || !m_pending.empty() || !m_retired.empty(); };
             if( wait ) m_wake.wait( lock, ready );
             if( m_stopped || !ready() ) return false;
-            job = std::move( m_pending );
+            job.swap( m_pending );
             serial = m_serial;
             m_busy = true;
         }
         freeRetired();
         // No memory for the list or a publication: the job ends with what it published.
-        try { if( job ) runJob( *job, serial ); } catch( const std::bad_alloc & ) {}
-        job.reset();
+        try { if( !job.empty() ) runJob( *static_cast<const Job *>( job.front().get() ), serial ); } catch( const std::bad_alloc & ) {}
+        job.clear();
         std::unique_lock<std::mutex> lock( m_mutex );
         m_busy = false;
         lock.unlock();
@@ -404,7 +405,8 @@ private:
         auto copy = std::make_shared<Set>( set );
         std::sort( copy->items.begin(), copy->items.end(),
                    []( const typename Set::Item &a, const typename Set::Item &b ) { return a.index < b.index; } );
-        std::shared_ptr<const Set> published = std::move( copy );
+        Garbage published;
+        published.push_back( std::move( copy ) );
         {
             std::lock_guard<std::mutex> lock( m_mutex );
             if( m_serial != serial ) return;
@@ -418,18 +420,18 @@ private:
     std::condition_variable m_wake;
     std::condition_variable m_idle;
     std::atomic<uint64_t> m_serial{ 0 };
-    std::shared_ptr<const Job> m_pending;
-    std::shared_ptr<const Set> m_outbox;
+    Garbage m_pending; // none or one Job
+    Garbage m_outbox;  // none or one Set
     Garbage m_retired;
     Progress m_progress;
     size_t m_taken = 0;
     bool m_busy = false;
     std::atomic<bool> m_stopped{ false };
-    std::thread m_thread;
+    Thread m_thread;
 };
 
 // The GUI thread's side: the one job, its set and the fixed look. Every member is called on the GUI thread only.
-template <typename Snapshot, typename Entry>
+template <typename Snapshot, typename Entry, typename Thread = std::thread>
 struct LookState
 {
     explicit LookState( bool ownThread = true ) : builder( ownThread ) {}
@@ -481,7 +483,7 @@ struct LookState
         fixed = Served<Entry>();
     }
 
-    SetBuilder<Snapshot, Entry> builder;
+    SetBuilder<Snapshot, Entry, Thread> builder;
     Identity identity;
     bool hasJob = false; // stays true when every build failed: the same job is not started again by itself
     std::shared_ptr<const LookSet<Entry>> set;

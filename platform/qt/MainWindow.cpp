@@ -26458,6 +26458,14 @@ inline uint64_t computeDynamicBaseConfigDigest(
     // camera matrix choice (a bool there). WbMatrix stays out: it moves with the base white balance, which every entry replaces.
     mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupGamma] );
     mix64( dynamic_look::unhashedInputsKey( baseCfg.applyGradient, gradientMaskRevision, proc->use_cam_matrix ) );
+    // The base tables sample these at the base exposure only, and an entry builds its own tables at another one: the transfer
+    // function itself, the gradient's exposure, and whether exposure goes into the gradient's matrix or its gamma.
+    for( const char *c = proc->transfer_function_string; c && *c; ++c ) mix64( static_cast<unsigned char>( *c ) );
+    uint64_t gradientStops = 0;
+    static_assert( sizeof( gradientStops ) == sizeof( proc->gradient_exposure_stops ), "the bits of a double" );
+    if( baseCfg.applyGradient ) std::memcpy( &gradientStops, &proc->gradient_exposure_stops, sizeof( gradientStops ) );
+    mix64( gradientStops );
+    mix64( proc->tonemap_function );
     h &= ~( 1ULL << 63 );
     return h != 0 ? h : 1ULL;
 }
@@ -26572,7 +26580,9 @@ uint64_t MainWindow::dynamicLookBaseGen( void )
 
 // syncBuild: the reopened-CinemaDNG metadata grade, always built exactly here, playing or not; it leaves the grade set alone.
 // A curve lookup made while Play is checked never clones or builds: it starts the set when none matches and is served from it.
+// Without memory the frame gets the base grade, and the next lookup tries again.
 MainWindow::DynamicLookServed MainWindow::dynamicOverrideCacheEntry( const dynamic_look::Tuple &wanted, bool syncBuild )
+try
 {
     if( !m_pProcessingObject )
     {
@@ -26595,7 +26605,7 @@ MainWindow::DynamicLookServed MainWindow::dynamicOverrideCacheEntry( const dynam
 
     if( !entry )
     {
-        if( !m_dynamicLookPausedCache.empty() && m_dynamicLookPausedCache.front().baseGen != baseGen ) retireDynamicLookPausedCache();
+        if( !m_dynamicLookPausedCache.empty() && m_dynamicLookPausedCache.front().baseGen != baseGen ) trimDynamicLookPausedCache( 0 );
         for( DynamicLookPausedEntry &paused : m_dynamicLookPausedCache )
         {
             if( !( paused.tuple == wanted ) ) continue;
@@ -26623,6 +26633,10 @@ MainWindow::DynamicLookServed MainWindow::dynamicOverrideCacheEntry( const dynam
     if( !syncBuild ) m_dynamicLook.applyFixed( baseGen, wanted, entry );
     return { dynamic_look::Source::Exact, wanted, entry };
 }
+catch( const std::bad_alloc & )
+{
+    return {};
+}
 
 // The config of the very entry the request's lookup was served: the one whose clone the override carries. Never starts or builds one.
 GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverride(
@@ -26645,12 +26659,18 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForDynamicOverr
         {
             if( reason ) *reason = entry->reason;
             GpuPreviewProcessingConfig config = entry->config;
-            dynamic_look::refreshDualIsoPeaks( config, m_pProcessingObject->highest_green_diso,
-                                               m_pProcessingObject->highest_green_gradient_diso, GpuPreviewLutGroupHighestGreenDiso );
+            const RenderFrameThread::DualIsoPeaks peaks = m_pRenderThread->lastDualIsoPeaks();
+            dynamic_look::refreshDualIsoPeaks( config, peaks.main, peaks.gradient, GpuPreviewLutGroupHighestGreenDiso );
             return config;
         }
     }
     return gpuPreviewProcessingConfigForCurrentSettings( reason );
+}
+
+static void setDualIsoPeaks( processingObject_t *clone, RenderFrameThread::DualIsoPeaks peaks )
+{
+    clone->highest_green_diso = peaks.main;
+    clone->highest_green_gradient_diso = peaks.gradient;
 }
 
 MainWindow::DynamicLookSnapshot::~DynamicLookSnapshot()
@@ -26692,14 +26712,17 @@ dynamic_look::Identity MainWindow::dynamicLookIdentity( void )
     return identity;
 }
 
-// GUI thread: one snapshot, then the worker. A failed snapshot or thread leaves no job, so the next playing lookup tries again.
+// GUI thread: one snapshot, then the worker. A failed snapshot or thread, or no memory for either, leaves no job: the frame keeps
+// the fixed or base grade, and the next playing lookup tries again.
 void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )
+try
 {
     if( identity.totalFrames <= 0 ) return;
     auto snapshot = std::make_shared<DynamicLookSnapshot>();
     processingObject_t *clone = processingCloneForRenderOverride( m_pProcessingObject );
     if( !clone ) return;
     snapshot->proc = clone;
+    setDualIsoPeaks( clone, m_pRenderThread->lastDualIsoPeaks() ); // the copied ones may be a running render's
     snapshot->liveDualIso = clone->dual_iso;
     if( clone->dual_iso )
     {
@@ -26717,17 +26740,20 @@ void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )
     m_dynamicLook.start( identity, std::move( snapshot ), post );
     trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
 }
+catch( const std::bad_alloc & )
+{
+}
 
 // GUI thread, one queued call per publication. The builder hands out nothing of a job that was cancelled or replaced, and every
 // lookup checks the set against the current settings and curve before it serves it. A paused frame is already exact. Play draws its next
 // frame anyway, but a loop that holds one frame has none, so the next tick may draw the same position once more.
 void MainWindow::installDynamicLookSet( void )
 {
-    if( !m_pProcessingObject ) return;
+    if( !m_pProcessingObject || !m_pRenderThread ) return;
     // The peaks may have moved since the snapshot. Only entries new in this publication take them: a render may be using the others.
-    const bool installed = m_dynamicLook.install( [this]( DynamicLookEntry &entry ) {
-        entry.processingClone->highest_green_diso = m_pProcessingObject->highest_green_diso;
-        entry.processingClone->highest_green_gradient_diso = m_pProcessingObject->highest_green_gradient_diso;
+    const RenderFrameThread::DualIsoPeaks peaks = m_pRenderThread->lastDualIsoPeaks();
+    const bool installed = m_dynamicLook.install( [peaks]( DynamicLookEntry &entry ) {
+        setDualIsoPeaks( entry.processingClone.get(), peaks );
     } );
     if( !installed ) return;
     trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
@@ -26753,18 +26779,11 @@ void MainWindow::trimDynamicLookPausedCache( size_t keep )
     }
 }
 
-void MainWindow::retireDynamicLookPausedCache( void )
-{
-    if( m_dynamicLookPausedCache.empty() ) return;
-    m_dynamicLook.builder.retire( std::make_shared<std::vector<DynamicLookPausedEntry>>( std::move( m_dynamicLookPausedCache ) ) );
-    m_dynamicLookPausedCache.clear();
-}
-
 void MainWindow::dropDynamicLooks( void )
 {
     m_dynamicLook.dropSet();
     m_dynamicLook.dropFixed();
-    retireDynamicLookPausedCache();
+    trimDynamicLookPausedCache( 0 );
 }
 
 void MainWindow::startDynamicLookAssistSamplingForReceipt(

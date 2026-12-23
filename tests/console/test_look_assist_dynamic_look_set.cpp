@@ -13,6 +13,8 @@
 #include <future>
 #include <memory>
 #include <new>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 using namespace dynamic_look;
@@ -469,6 +471,41 @@ TEST(LookAssistDynamicSet, StopAndJoinLeavesNoBuildAndNoPayloadAndRefusesALaterJ
     }
 }
 
+namespace
+{
+
+// std::thread on a system that gives no thread.
+struct RefusedThread
+{
+    RefusedThread() = default;
+    template <typename Run>
+    explicit RefusedThread( Run && ) { throw std::system_error( std::make_error_code( std::errc::resource_unavailable_try_again ) ); }
+    bool joinable( void ) const { return false; }
+    void join( void ) {}
+};
+
+} // namespace
+
+TEST(LookAssistDynamicSet, AThreadThatCannotStartKeepsNothingOfTheRefusedJobs)
+{
+    // Every draw of a Play tries again: 120 draws, and nothing of any of them may stay.
+    std::atomic<int> alive{ 0 };
+    LookState<CountedSnapshot, Counted, RefusedThread> looks;
+    for( int draw = 0; draw < 120; ++draw )
+    {
+        auto snapshot = std::make_shared<CountedSnapshot>( &alive );
+        snapshot->onBuild = []() { ASSERT_TRUE( false ); };
+        looks.start( identityOf( 1, 121 ), std::move( snapshot ), []() {} );
+        ASSERT_FALSE( looks.hasJob );
+        ASSERT_EQ( 0, alive.load() );
+        looks.builder.retire( std::make_shared<Counted>( &alive ) );
+        ASSERT_EQ( 0, alive.load() );
+    }
+    ASSERT_EQ( 0, looks.sets );
+    // The destructor cancels: that must not need memory (the list nodes only move).
+    static_assert( noexcept( std::declval<SetBuilder<CountedSnapshot, Counted> &>().cancel() ), "cancel cannot fail" );
+}
+
 TEST(LookAssistDynamicSet, AJobAfterACancelBuildsOnTheSameThread)
 {
     std::atomic<int> alive{ 0 };
@@ -920,6 +957,11 @@ TEST(LookAssistDynamicSet, AJobThatCannotRunIsNotKeptAndTheFiguresOutliveACancel
     snapshot->list = exposures( 3 );
     looks.start( identityOf( 2, 120 ), snapshot, []() {} );
     ASSERT_EQ( 0, static_cast<int>( looks.builder.progress().built ) );
+
+    // A job without a snapshot has nothing to build from.
+    looks.start( identityOf( 3, 120 ), nullptr, []() {} );
+    ASSERT_FALSE( looks.hasJob );
+    looks.builder.runPending();
 
     // A builder that is stopped, like a system that gives no thread, runs nothing: no job is recorded, so the next lookup tries again.
     looks.builder.stopAndJoin();

@@ -2321,7 +2321,6 @@ private:
     void installDynamicLookSet( void );
     size_t dynamicLookPausedCapacity( void ) const; // what the set, built or building, leaves of 256 entries
     void trimDynamicLookPausedCache( size_t keep );
-    void retireDynamicLookPausedCache( void );
     // Every look goes: the job, the set, the fixed look and the paused cache. Never waits for a build; the worker frees them.
     void dropDynamicLooks( void );
     std::deque<PresentationRequestContext> m_pendingPresentationRequests;

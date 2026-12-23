@@ -381,7 +381,7 @@ TEST(LookAssistDynamicSetWiring, TheConfigOfARequestIsOnlyResolvedNeverBuilt)
     const QString resolve = functionCode(source, QStringLiteral(
         "MainWindow::gpuPreviewProcessingConfigForDynamicOverride(\n    const RenderFrameThread::DynamicLookOverride &look, QString *reason )"));
     ASSERT_TRUE(onlyResolves(resolve));
-    ASSERT_TRUE(resolve.contains(QStringLiteral("dynamic_look::refreshDualIsoPeaks( config, m_pProcessingObject->highest_green_diso,")));
+    ASSERT_TRUE(resolve.contains(QStringLiteral("dynamic_look::refreshDualIsoPeaks( config, peaks.main, peaks.gradient,")));
     ASSERT_FALSE(onlyResolves(QString(resolve).replace(QStringLiteral("if( entry )"),
         QStringLiteral("dynamicOverrideCacheEntry( look.served, false ); if( entry )"))));
     ASSERT_FALSE(onlyResolves(QString(resolve).replace(QStringLiteral("if( entry )"),
@@ -402,6 +402,13 @@ TEST(LookAssistDynamicSetWiring, TheBaseDigestCarriesWhatABuildClonesAndTheConfi
     ASSERT_TRUE(digest.indexOf(QStringLiteral("mix64( baseCfg.lutGroupDigests[GpuPreviewLutGroupGamma] );")) > enabledPart);
     ASSERT_TRUE(digest.indexOf(QStringLiteral(
         "mix64( dynamic_look::unhashedInputsKey( baseCfg.applyGradient, gradientMaskRevision, proc->use_cam_matrix ) );")) > enabledPart);
+    // The gamma tables sample the transfer function and the gradient's exposure at the base exposure only: an edit from x to
+    // split(x,1.5,x,0) leaves them as they are and changes a grade one stop up. So the inputs themselves are in the key.
+    ASSERT_TRUE(digest.indexOf(QStringLiteral(
+        "for( const char *c = proc->transfer_function_string; c && *c; ++c ) mix64( static_cast<unsigned char>( *c ) );")) > enabledPart);
+    ASSERT_TRUE(digest.contains(QRegularExpression(QStringLiteral(
+        "if\\( baseCfg\\.applyGradient \\) std::memcpy\\( &gradientStops, &proc->gradient_exposure_stops, sizeof\\( gradientStops \\) \\);\\s*"
+        "mix64\\( gradientStops \\);\\s*mix64\\( proc->tonemap_function \\);"))));
     ASSERT_FALSE(digest.contains(QStringLiteral("GpuPreviewLutGroupWbMatrix"))); // every entry replaces the white balance
     ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("computeDynamicBaseConfigDigest(")))); // the definition and one call
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
@@ -428,7 +435,7 @@ TEST(LookAssistDynamicSetWiring, AClipFreeWaitsForTheWorkerFirst)
     const QString drop = functionCode(source, QStringLiteral("void MainWindow::dropDynamicLooks( void )"));
     ASSERT_TRUE(drop.contains(QStringLiteral("m_dynamicLook.dropSet();")));
     ASSERT_TRUE(drop.contains(QStringLiteral("m_dynamicLook.dropFixed();")));
-    ASSERT_TRUE(drop.contains(QStringLiteral("retireDynamicLookPausedCache();")));
+    ASSERT_TRUE(drop.contains(QStringLiteral("trimDynamicLookPausedCache( 0 );")));
     const QString gone = functionCode(source, QStringLiteral("MainWindow::~MainWindow()"));
     const int join = gone.indexOf(QStringLiteral("m_dynamicLook.builder.stopAndJoin();"));
     ASSERT_TRUE(join > 0 && join < gone.indexOf(QStringLiteral("freeActiveMlvObjectAfterLifecycleBarrier(")));
@@ -505,6 +512,56 @@ TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBef
         "if\\( !m_dynamicLook\\.hasJob \\) return 256;\\s*return 256 - \\( m_dynamicLook\\.set \\? "
         "std::min\\( m_dynamicLook\\.set->tupleTotal, dynamic_look::kMaxSetEntries \\) : dynamic_look::kMaxSetEntries \\);"));
     ASSERT_TRUE(left.match(room).hasMatch());
+}
+
+TEST(LookAssistDynamicSetWiring, TheGradeSetTakesTheDualIsoPeaksTheLastFinishedRenderHandedOver)
+{
+    // A CPU render writes the two peaks of the live object without a lock. The GUI thread may install a publication or serve a config
+    // while it does, so those take the pair the render thread handed over. A census of every mention in MainWindow.cpp: the one
+    // direct read left is the base config's own (master has it too), and the one write goes to a clone.
+    const QString source = mainWindowCode();
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("highest_green_diso"))));
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("highest_green_gradient_diso"))));
+    const QString base = functionCode(source, QStringLiteral(
+        "GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForCurrentSettings(\n    QString *reason )"));
+    ASSERT_EQ(1, static_cast<int>(base.count(QStringLiteral("processing->highest_green_diso"))));
+    ASSERT_EQ(1, static_cast<int>(base.count(QStringLiteral("processing->highest_green_gradient_diso"))));
+    const QString set = functionCode(source, QStringLiteral("static void setDualIsoPeaks( processingObject_t *clone, RenderFrameThread::DualIsoPeaks peaks )"));
+    ASSERT_TRUE(set.contains(QStringLiteral("clone->highest_green_diso = peaks.main;")));
+    ASSERT_TRUE(set.contains(QStringLiteral("clone->highest_green_gradient_diso = peaks.gradient;")));
+    const QString install = functionCode(source, QStringLiteral("void MainWindow::installDynamicLookSet( void )"));
+    ASSERT_TRUE(install.contains(QStringLiteral("peaks = m_pRenderThread->lastDualIsoPeaks();")));
+    ASSERT_TRUE(install.contains(QStringLiteral("setDualIsoPeaks( entry.processingClone.get(), peaks );")));
+    ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )"))
+        .contains(QStringLiteral("setDualIsoPeaks( clone, m_pRenderThread->lastDualIsoPeaks() );")));
+
+    // One atomic pair, stored by the thread that wrote the fields, after the render's last processed stage.
+    const QString header = readSource(QStringLiteral("platform/qt/RenderFrameThread.h"), true);
+    ASSERT_TRUE(header.contains(QStringLiteral("return m_lastDualIsoPeaks.load( std::memory_order_acquire );")));
+    const QString render = readSource(QStringLiteral("platform/qt/RenderFrameThread.cpp"), true);
+    ASSERT_TRUE(functionCode(render, QStringLiteral("void RenderFrameThread::handOverDualIsoPeaks( void )")).contains(QStringLiteral(
+        "m_lastDualIsoPeaks.store( { live->highest_green_diso, live->highest_green_gradient_diso }, std::memory_order_release );")));
+    const QString call = QStringLiteral("    handOverDualIsoPeaks();");
+    ASSERT_EQ(2, static_cast<int>(render.count(call)));
+    ASSERT_TRUE(functionCode(render, QStringLiteral("void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageHeight)")).contains(call));
+    const QString draw = functionCode(render, QStringLiteral("void RenderFrameThread::drawFrame( int slotIndex,"));
+    ASSERT_TRUE(draw.lastIndexOf(QStringLiteral("dynamicOverrideGuard")) > 0);
+    ASSERT_TRUE(draw.indexOf(call) > draw.lastIndexOf(QStringLiteral("getMlvProcessedFrame")));
+    ASSERT_FALSE(draw.contains(QRegularExpression(QStringLiteral("\\n    (    )?return;")))); // no render ends before the handover
+}
+
+TEST(LookAssistDynamicSetWiring, NoMemoryLeavesTheFrameItsFixedOrBaseGradeAndNoJob)
+{
+    // One guard around a set start (the frame keeps what the lookup serves) and one around the whole lookup (the base grade).
+    const QString source = mainWindowCode();
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "void MainWindow::startDynamicLookSet\\( const dynamic_look::Identity &identity \\)\\s*try\\s*\\{[^}]*make_shared<DynamicLookSnapshot>"))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "trimDynamicLookPausedCache\\( dynamicLookPausedCapacity\\(\\) \\);\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "MainWindow::dynamicOverrideCacheEntry\\( const dynamic_look::Tuple &wanted, bool syncBuild \\)\\s*try\\s*\\{"))));
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "return \\{ dynamic_look::Source::Exact, wanted, entry \\};\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*return \\{\\};\\s*\\}"))));
 }
 
 TEST(LookAssistDynamicSetWiring, AFrameServedNoCloneRendersThroughTheLiveObjectNotTheCinemaDngGrade)
