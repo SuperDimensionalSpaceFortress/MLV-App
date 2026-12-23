@@ -49,6 +49,21 @@ class TrainingTest(unittest.TestCase):
         self.assertEqual(original, model)
         self.assertEqual(audit["validationN"], report["validationN"])
 
+    def test_ineligible_canonical_row_overrules_mirror(self):
+        for change in (dict(env="Outdoor"), dict(look={"Temperature": 0}), dict(outputTarget=None)):
+            with self.subTest(change=change):
+                self.setUp()
+                source = self.db["clips"]["one__clip0"]
+                mirror = dict(source, projectId="mirror", look={"Temperature": 4000},
+                              outputTarget={"rbRatio": 5})
+                source.update(change)
+                expected, report = train(self.db, [], set())
+                self.db["projects"]["mirror"] = {}
+                self.db["clips"]["mirror__CLIP0"] = mirror
+                model, audit = train(self.db, [], set(), {"mirror": "one"})
+                self.assertEqual(expected, model)
+                self.assertEqual(report["validationN"], audit["validationN"])
+
     def test_chained_alias_cannot_leak_holdout(self):
         model, report = train(self.db, [["mirror", "clip", 2]], {"one"},
                               {"mirror": "mid", "mid": "one"})

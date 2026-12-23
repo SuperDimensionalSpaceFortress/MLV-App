@@ -9686,6 +9686,9 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     getMlvProcessedFrame16( m_pMlvObject, frameIndex, guiFrame.data(), cores );
     const bool guiDecoded = !mlvLastRenderDecodeFailed();
     const QString guiGrade = ReceiptGradeApplier::gradeFingerprint( m_pProcessingObject ).trimmed();
+    const bool evidenceMode = mlvLookAssistEvidenceEnabled();
+    const QString guiSource = evidenceMode ? ReceiptApplier::sourceDigest( m_pMlvObject ) : QString();
+    const QString guiGradation = ReceiptApplier::gradationDigest( m_pProcessingObject );
 
     /* ---- Headless path: exactly what a --batch rendered export does ---- */
     int mlvErr = MLV_ERR_NONE;
@@ -9714,6 +9717,8 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     if( sameGeometry ) getMlvProcessedFrame16( video, frameIndex, headlessFrame.data(), cores );
     const bool headlessDecoded = sameGeometry && !mlvLastRenderDecodeFailed();
     const QString headlessGrade = ReceiptGradeApplier::gradeFingerprint( processing ).trimmed();
+    const QString headlessSource = evidenceMode ? ReceiptApplier::sourceDigest( video ) : QString();
+    const QString headlessGradation = ReceiptApplier::gradationDigest( processing );
     freeMlvObject( video );
     freeProcessingObject( processing );
 
@@ -9738,11 +9743,20 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
      * pass, even when both paths happened to render the same frame without that stage. */
     // getMlvProcessedFrame16 also returns zeroes on allocation failure.
     // A pair of entirely black buffers cannot establish a successful decode.
-    const bool pass = guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
+    const bool pass = ( !evidenceMode || ( !guiSource.isEmpty() && guiSource == headlessSource
+                         && !guiGradation.isEmpty() && guiGradation == headlessGradation ) )
+                   && guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
 
     QJsonObject report;
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
-    report.insert( QStringLiteral("clip"), clipPath );
+    report.insert( QStringLiteral("clip"), QFileInfo( clipPath ).absoluteFilePath() );
+    if( evidenceMode )
+    {
+        report.insert( QStringLiteral("sourceSha256"), guiSource );
+        report.insert( QStringLiteral("headlessSourceSha256"), headlessSource );
+        report.insert( QStringLiteral("guiGradationSha256"), guiGradation );
+        report.insert( QStringLiteral("headlessGradationSha256"), headlessGradation );
+    }
     report.insert( QStringLiteral("receipt"), receiptPath );
     report.insert( QStringLiteral("receiptSha256"), receiptSha256 );
     report.insert( QStringLiteral("frame"), frameIndex );
@@ -11311,7 +11325,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
     // Opt-in parity evidence. Capture the landed controls before a second
     // analysis can replace them. Never write a sidecar beside owner footage.
     if( lookAssistSettleSmokeRan && ACTIVE_RECEIPT
-     && qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
+     && mlvLookAssistEvidenceEnabled() )
     {
         ReceiptSettings snapshot = *ACTIVE_RECEIPT;
         QString xml;
@@ -11321,6 +11335,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         writeXmlElementsToFile( &writer, &snapshot );
         writer.writeEndElement();
         metadata.insert( QStringLiteral("look_assist_receipt_xml"), xml );
+        metadata.insert( QStringLiteral("look_assist_source_sha256"), ReceiptApplier::sourceDigest( m_pMlvObject ) );
         metadata.insert( QStringLiteral("look_assist_curve"), snapshot.lookAssistKeyframes() );
         metadata.insert( QStringLiteral("look_assist_fallback"), m_lastLookAssistSafetyFallback );
     }

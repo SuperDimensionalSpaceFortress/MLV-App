@@ -2,6 +2,8 @@
 #define _video_mlv_
 
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 #include "raw.h"
 #include "mlv.h"
@@ -218,6 +220,12 @@ int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t * video, const process
  * only use more than one thread in threads argument for speedier preview, not for export
  * as it may have minor artifacts (though I haven't found them yet) */
 void getMlvProcessedFrame8(mlvObject_t * video, uint64_t frameIndex, uint8_t * outputFrame, int threads);
+/* The documented opt-in is the literal 1. All evidence writers and map gates share it. */
+static inline int mlvLookAssistEvidenceEnabled(void)
+{
+    const char *value = getenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT");
+    return value && strcmp(value, "1") == 0;
+}
 /* Read on the calling thread immediately after getMlvProcessedFrame16. */
 int mlvLastRenderDecodeFailed(void);
 void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int threads);

@@ -89,6 +89,9 @@ def train(db, outputs, excluded, aliases=None):
         project = row["projectId"]
         return (aliases.get(project, project) == project, key)
 
+    # Resolve ownership before filtering. A rejected original must not
+    # silently re-enable an older mirror's indoor label or target.
+    canonical = {}
     for key, row in sorted(db["clips"].items(), key=source_order):
         project = row["projectId"]
         if project not in db["projects"] or not eligible(project):
@@ -96,6 +99,9 @@ def train(db, outputs, excluded, aliases=None):
         registered.add(project)
         shoot = aliases.get(project, project)
         clip = key.partition("__")[2].casefold()
+        canonical[shoot, clip] = row
+    for (shoot, clip), row in sorted(canonical.items()):
+        project = row["projectId"]
         temperature = row["look"].get("Temperature")
         if row["env"] == "Indoor" and type(temperature) in (int, float) and 2000 <= temperature <= 10000:
             indoor_by_clip[shoot, clip] = (shoot, features(row), temperature)

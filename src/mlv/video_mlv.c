@@ -12913,7 +12913,7 @@ int openMcrawClip(mlvObject_t * video, char * mcrawPath, int open_mode, char * e
     readMlvAudioData(video);
 
     /* Save mapp file if this feature is on */
-    if (open_mode == MLV_OPEN_MAPP)  {
+    if (open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled())  {
        save_mapp(video);
     }
 
@@ -13373,7 +13373,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
 
     /* In preview mode we don't need to waste time on audio loading from MAPP */
     if(open_mode != MLV_OPEN_PREVIEW && open_mode != MLV_OPEN_SCAN
-       && !mlv_env_value_is_truthy(getenv("MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT")))
+       && !mlvLookAssistEvidenceEnabled())
     {
         if(!load_mapp(video)) goto short_cut;
     }
@@ -14058,7 +14058,7 @@ int openMlvClip(mlvObject_t * video, char * mlvPath, int open_mode, char * error
     readMlvAudioData(video);
 
     /* Save mapp file if this feature is on */
-    if(open_mode == MLV_OPEN_MAPP) save_mapp(video);
+    if(open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled()) save_mapp(video);
 
 short_cut:
 

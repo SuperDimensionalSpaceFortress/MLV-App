@@ -236,6 +236,19 @@ TEST(LookAssistScene, PrivateSolvesRespectImportValidationOptOut)
     ASSERT_TRUE( worker.contains( QStringLiteral("resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy)") ) );
 }
 
+TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
+{
+    const auto core = readRepoFile( QStringLiteral("src/mlv/video_mlv.c") );
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    ASSERT_TRUE( core.count( QStringLiteral("open_mode == MLV_OPEN_MAPP && !mlvLookAssistEvidenceEnabled()") ) == 2 );
+    ASSERT_TRUE( core.contains( QStringLiteral("&& !mlvLookAssistEvidenceEnabled())\n    {\n        if(!load_mapp") ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("QStringLiteral(\"clip\"), QFileInfo( clipPath ).absoluteFilePath()") ) );
+    const int refuse = batch.indexOf( QStringLiteral("if( exportDigest.isEmpty()") );
+    ASSERT_TRUE( refuse > 0 && batch.indexOf( QStringLiteral("return 4;"), refuse )
+                 < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
+}
+
 TEST(LookAssistScene, ParityRefusesCachedMapBeforeClipProbe)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );

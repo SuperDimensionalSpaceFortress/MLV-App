@@ -311,3 +311,24 @@ orange frame is insufficient. Both optional tone and color probes retain
 an already accepted exposure if an allocation fails. The final diagnostics
 identify rejected white balance after a safety fallback. The trainer
 resolves alias chains before computing holdouts and rejects cycles.
+### Source and grade identity in verification
+
+Use the literal value `1` for `MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT` in all
+three processes. Other spellings leave evidence mode off. This mode
+suppresses both loading and saving MAPP files. It reads every open source
+chunk in decoder order and hashes the concatenation of the binary SHA-256
+digests of those chunks. Allow extra time for those reads on split clips.
+The profile, controls, verified export and both fixed-grade frame paths must
+agree on that identity. The frame report uses an absolute source path even
+when the input argument was relative.
+
+The verifier compares the receipt's gradation curve with the batch decision.
+It checks the digest of the four installed Y, R, G and B lookup tables
+against both frame paths. The single render-start record must agree with the
+verified source interval and decoded count. A missing digest prevents
+publication. Regenerate old evidence with the same build for all three steps.
+
+Training resolves canonical project and clip ownership before checking
+indoor eligibility or stored output targets. A stale duplicate cannot supply
+a temperature or stored target that the original no longer qualifies for.
+Delivered targets continue to take precedence.

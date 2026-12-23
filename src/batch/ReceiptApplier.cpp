@@ -10,6 +10,7 @@
 #include "../../platform/qt/DualIsoPatternMapping.h"
 
 #include <QByteArray>
+#include <QCryptographicHash>
 #include <QDate>
 #include <QCoreApplication>
 #include <QFile>
@@ -379,6 +380,47 @@ void ReceiptApplier::applyRawLevelsToRuntime(ReceiptSettings *receipt,
     /* RAW-LEVELS-AUTO-DETECT-1: the DNG black / white llrawproc publishes are re-derived from the levels just set
      * (the dual-ISO step above reset them from the header's). */
     llrpResetDngBWLevels( mlvObject );
+}
+
+// Evidence only. Hash each open MLV chunk, including split files, in decoder
+// order. Hash the fixed-size digests together so chunk boundaries count.
+// Never reopen by name: the path may have been replaced since the clip opened.
+QString ReceiptApplier::sourceDigest(mlvObject_t *video)
+{
+    if( !video || !video->file || !video->main_file_mutex || video->filenum <= 0 ) return {};
+    QCryptographicHash source( QCryptographicHash::Sha256 );
+    QByteArray buffer( 1024 * 1024, Qt::Uninitialized );
+    for( int i = 0; i < video->filenum; ++i )
+    {
+        QCryptographicHash chunk( QCryptographicHash::Sha256 );
+        FILE *file = video->file[i];
+        if( !file || pthread_mutex_lock( &video->main_file_mutex[i] ) != 0 ) return {};
+        fpos_t position;
+        const bool saved = fgetpos( file, &position ) == 0;
+        bool ok = saved && fseek( file, 0, SEEK_SET ) == 0;
+        bool any = false;
+        while( ok )
+        {
+            const size_t n = fread( buffer.data(), 1, size_t(buffer.size()), file );
+            if( n == 0 ) { ok = feof( file ) && !ferror( file ); break; }
+            chunk.addData( QByteArray::fromRawData( buffer.constData(), int(n) ) );
+            any = true;
+        }
+        if( saved && fsetpos( file, &position ) != 0 ) ok = false;
+        pthread_mutex_unlock( &video->main_file_mutex[i] );
+        if( !ok || !any ) return {};
+        source.addData( chunk.result() );
+    }
+    return QString::fromLatin1( source.result().toHex() );
+}
+
+QString ReceiptApplier::gradationDigest(const processingObject_t *p)
+{
+    if( !p ) return {};
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    for( const auto *table : { p->gcurve_y, p->gcurve_r, p->gcurve_g, p->gcurve_b } )
+        hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>(table), sizeof(p->gcurve_y) ) );
+    return QString::fromLatin1( hash.result().toHex() );
 }
 
 QString ReceiptApplier::profileRunId()
@@ -2123,7 +2165,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         if( !headlessSafetyFallback ) result->warning.clear();
     }
 
-    if( !result && qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
+    if( !result && mlvLookAssistEvidenceEnabled() )
     {
 #ifdef Q_OS_UNIX
         const QString input = QString::fromUtf8( mlvObject->path );
@@ -2133,6 +2175,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         const QJsonObject controls{
             { "input_clip", QFileInfo( input ).absoluteFilePath() },
             { "run_id", profileRunId() },
+            { "source_sha256", sourceDigest( mlvObject ) },
+            { "gradation", receipt->gradationCurve() },
             { "exposure", receipt->exposure() }, { "contrast", receipt->contrast() },
             { "pivot", receipt->pivot() }, { "temperature", receipt->temperature() },
             { "tint", receipt->tint() }, { "vibrance", receipt->vibrance() },

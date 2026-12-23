@@ -13,7 +13,7 @@ class LookAssistParityTest(unittest.TestCase):
         controls = dict(exposure=292, temperature=5970, tint=16, pivot=46, contrast=14,
                         shadows=32, highlights=-34, vibrance=3, raw_black=20470,
                         raw_white=5525, chroma_smooth=1, analysis_frame=0, scene="shade",
-                        fallback=False, curve="0:293:5840:8;60:294:5680:6")
+                        fallback=False, source_sha256="b"*64, gradation="0;0;1;1;?"*4, curve="0:293:5840:8;60:294:5680:6")
         self.gui = {"look_assist_" + k: v for k, v in controls.items()}
         self.gui.update(input_clip="C:/Day/sample.MLV", look_assist_enabled=True,
                         look_assist_diagnostics_valid=True, look_assist_settle_smoke_ran=True,
@@ -23,16 +23,21 @@ class LookAssistParityTest(unittest.TestCase):
                             "<shadows>32</shadows><highlights>-34</highlights><vibrance>3</vibrance>"
                             "<rawBlack>20470</rawBlack><rawWhite>5525</rawWhite>"
                             "<chromaSmooth>1</chromaSmooth><lookAssistDynamic>1</lookAssistDynamic>"
+                            "<gradationCurve>" + controls["gradation"] + "</gradationCurve>"
                             "<lookAssistKeyframes>" + controls["curve"] + "</lookAssistKeyframes></receipt>"))
         self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"], run_id="a"*32))
+                    + "\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=sample.mp4"
                     + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=120"
                     + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
+                        source_sha256="b"*64, gradation_sha256="c"*64,
                         sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
         self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": "grade", "headlessGrade": "grade",
                        "guiRaw": "raw", "headlessRaw": "raw", "headlessUnsupported": "",
                        "guiDecoded": True, "headlessDecoded": True, "hasSignal": True, "sameGeometry": True, "width": 2, "height": 2,
+                       "sourceSha256": "b"*64, "headlessSourceSha256": "b"*64,
+                       "guiGradationSha256": "c"*64, "headlessGradationSha256": "c"*64,
                        "receiptSha256": digest, "clip": self.gui["input_clip"], "frame": 0, "pass": True, "samples": 12,
                        "gradeFingerprintsMatch": True, "mismatchedSamples": 0, "maxAbsDiff": 0}
 
@@ -108,6 +113,36 @@ class LookAssistParityTest(unittest.TestCase):
             digest = hashlib.sha256(changed.encode()).hexdigest()
             with self.subTest(tag=invalid), self.assertRaises(ValueError):
                 verify(dict(gui, look_assist_receipt_xml=changed), log, [dict(report, receiptSha256=digest)])
+
+    def test_source_bytes_and_installed_gradation_must_match(self):
+        for field in ("sourceSha256", "headlessSourceSha256", "guiGradationSha256", "headlessGradationSha256"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify(self.gui, self.log, [{**self.report, field: "f"*64}])
+        for old in ("b"*64, "c"*64):
+            with self.assertRaises(ValueError):
+                verify(self.gui, self.log.replace(old, "a"*64), [self.report])
+        xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "0;0;0.5;0.2;1;1;?", 1)
+        with self.assertRaises(ValueError):
+            verify(dict(self.gui, look_assist_receipt_xml=xml), self.log,
+                   [dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())])
+
+    def test_start_record_must_confirm_the_same_interval(self):
+        for log in (self.log.replace("cutIn=1 cutOut=120", "cutIn=121 cutOut=240"),
+                    self.log.replace("frames=120 cutIn", "frames=100 cutIn"),
+                    self.log.replace("RENDER_START", "MISSING_START"),
+                    self.log + "\\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=test"):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                verify(self.gui, log, [self.report])
+
+    def test_same_gradation_with_qt_exponent_padding(self):
+        xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "1e-05;1e-05;1;1;?")
+        log = self.log.replace("0;0;1;1;?", "1e-5;1e-5;1;1;?")
+        report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        gui = dict(self.gui, look_assist_receipt_xml=xml)
+        self.assertEqual(verify(gui, log, [report])["samples"], 12)
+        for changed in ("1e-4", "NaN", "Infinity", "", "1.1e-5"):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                verify(gui, log.replace("1e-5", changed, 1), [report])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(verify(self.gui, self.log, [self.report])["samples"], 12)

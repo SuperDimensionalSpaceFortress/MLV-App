@@ -6,6 +6,7 @@ the batch render. Supply the profile JSON, batch stdout and one or more
 Use --rendered to supply the exported file.
 """
 import argparse
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import re
@@ -16,6 +17,27 @@ import xml.etree.ElementTree as ET
 SLIDERS = ("exposure", "contrast", "pivot", "temperature", "tint", "vibrance",
            "shadows", "highlights", "raw_black", "raw_white", "chroma_smooth")
 FIELDS = SLIDERS + ("analysis_frame", "scene", "curve", "fallback")
+
+
+def gradation_channels(value):
+    # Qt pads the exponent in the XML (1e-05) while the batch default uses
+    # 1e-5. Preserve channel and point order and compare exact decimal values.
+    if not isinstance(value, str):
+        raise ValueError("Missing gradation")
+    channels = []
+    for channel in value.removesuffix("?").split("?"):
+        tokens = channel.removesuffix(";").split(";")
+        if (len(tokens) % 2 or any(not re.fullmatch(
+                r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", n)
+                for n in tokens)):
+            raise ValueError("Invalid gradation coordinates")
+        try:
+            channels.append(tuple(map(Decimal, tokens)))
+        except InvalidOperation as exc:
+            raise ValueError("Invalid gradation number") from exc
+    if len(channels) != 4:
+        raise ValueError("Expected four gradation channels")
+    return channels
 
 
 def verify(metadata, log, reports, rendered_file=None):
@@ -59,6 +81,18 @@ def verify(metadata, log, reports, rendered_file=None):
     if (type(first) is not int or type(last) is not int or first < 0
             or last - first + 1 != export["decoded_frames"]):
         raise ValueError("Invalid source frame range")
+    source = metadata.get("look_assist_source_sha256")
+    gradation = export.get("gradation_sha256")
+    if (not isinstance(source, str) or not re.fullmatch("[0-9a-f]{64}", source)
+            or source != batch.get("source_sha256") or source != export.get("source_sha256")
+            or not isinstance(gradation, str) or not re.fullmatch("[0-9a-f]{64}", gradation)):
+        raise ValueError("Missing or inconsistent source or gradation digest")
+    starts = [line for line in log.splitlines() if line.startswith("[BATCH] RENDER_START ")]
+    interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
+                         + r" codec=\S+ (?:\S+ )*?frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=",
+                         starts[0]) if len(starts) == 1 else None)
+    if not interval or tuple(map(int, interval.groups())) != (last-first+1, first+1, last+1):
+        raise ValueError("Render start disagrees with verified source frame range")
     for line in log.splitlines():
         if line.startswith("[BATCH] MAX_FRAMES "):
             bounds = re.search(r" cutIn=([0-9]+) cutOut=([0-9]+) ", line)
@@ -74,6 +108,8 @@ def verify(metadata, log, reports, rendered_file=None):
             raise ValueError(f"Missing, repeated or nested receipt field {tag}")
         return nodes[0].text or ""
 
+    if gradation_channels(scalar("gradationCurve")) != gradation_channels(batch.get("gradation")):
+        raise ValueError("Receipt gradation differs from batch")
     # The GUI omits an empty keyframe list even in dynamic mode.
     curve = scalar("lookAssistKeyframes") if receipt.findall("lookAssistKeyframes") else ""
     if (curve != batch["curve"]
@@ -99,6 +135,10 @@ def verify(metadata, log, reports, rendered_file=None):
     frames = []
     for report in reports:
         frame = report["frame"]
+        if (report.get("sourceSha256") != source or report.get("headlessSourceSha256") != source
+                or report.get("guiGradationSha256") != gradation
+                or report.get("headlessGradationSha256") != gradation):
+            raise ValueError("Frame source or installed gradation differs from batch")
         if report.get("receiptSha256") != expected:
             raise ValueError("Frame report is for a different receipt")
         if Path(report["clip"].replace("\\", "/")) != clip:

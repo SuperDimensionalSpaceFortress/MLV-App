@@ -1227,6 +1227,8 @@ int BatchRunner::exportRenderedVideoFile(
 
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
     BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
+    const bool evidenceMode = mlvLookAssistEvidenceEnabled();
+    const QString gradationDigest = evidenceMode ? ReceiptApplier::gradationDigest( processingObject ) : QString();
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
     double stretchX = STRETCH_H_100;
@@ -1488,6 +1490,7 @@ int BatchRunner::exportRenderedVideoFile(
     }
 
     const QString diagnostics = pipeline.diagnostics().trimmed();
+    const QString sourceDigest = evidenceMode && !cancelled ? ReceiptApplier::sourceDigest( mlvObject ) : QString();
 
     free( frameBuffer );
     free( scaledBuffer );
@@ -1664,6 +1667,22 @@ int BatchRunner::exportRenderedVideoFile(
                 .arg(facts.sampleAspectRatio);
         }
     }
+    // Hash the same private file that was decoded, before another export
+    // can replace the public destination. Close the handle before rename.
+    QString exportDigest;
+    if( evidenceMode && failures.isEmpty() )
+    {
+        QFile file( partialPath );
+        QCryptographicHash digest( QCryptographicHash::Sha256 );
+        if( file.open( QIODevice::ReadOnly ) && file.size() == outputBytes
+            && digest.addData( &file ) && file.error() == QFileDevice::NoError
+            && file.pos() == outputBytes && file.size() == outputBytes )
+            exportDigest = QString::fromLatin1( digest.result().toHex() );
+        file.close();
+        if( exportDigest.isEmpty() || sourceDigest.isEmpty() || gradationDigest.isEmpty() )
+            failures << QStringLiteral("verification evidence digest unavailable");
+    }
+
     stageTiming.note( MLV_STAGE_EXPORT_VERIFY, cutOut - 1, verifyStart );
 
     if( !failures.isEmpty() )
@@ -1676,17 +1695,6 @@ int BatchRunner::exportRenderedVideoFile(
         BatchLogger::err(QStringLiteral("[BATCH] ERROR: BatchRunner rendered-video output verification failed. clip=%1 out=%2 failures=[%3]\n")
             .arg(baseName, finalPath, failures.join( QStringLiteral("; ") )));
         return 4;
-    }
-
-    // Hash the same private file that was decoded, before another export
-    // can replace the public destination. Close the handle before rename.
-    QString exportDigest;
-    if( qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
-    {
-        QFile file( partialPath );
-        QCryptographicHash digest( QCryptographicHash::Sha256 );
-        if( file.open( QIODevice::ReadOnly ) && digest.addData( &file ) )
-            exportDigest = QString::fromLatin1( digest.result().toHex() );
     }
 
     /* ---- Publish atomically, now that the output has passed every check ---- */
@@ -1717,9 +1725,11 @@ int BatchRunner::exportRenderedVideoFile(
                 : QStringLiteral("unchecked"),
              facts.parsed ? facts.source : QStringLiteral("none")));
 
-    if( qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
+    if( evidenceMode )
     {
         const QJsonObject evidence{
+            { "source_sha256", sourceDigest },
+            { "gradation_sha256", gradationDigest },
             { "run_id", ReceiptApplier::profileRunId() },
             { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
             { "output", QFileInfo( finalPath ).absoluteFilePath() },
@@ -2032,10 +2042,10 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     }
 
     /* --- Receipt resolution (4-way priority) ---
-     * 1. --receipt <file>       → explicit, exit 5 on failure
-     * 2. --default-receipt      → GUI default, exit 5 if not configured/missing
-     * 3. auto-detect            → GUI default if enabled in QSettings, warn on missing
-     * 4. none                   → use defaults */
+     * 1. --receipt <file>       â†’ explicit, exit 5 on failure
+     * 2. --default-receipt      â†’ GUI default, exit 5 if not configured/missing
+     * 3. auto-detect            â†’ GUI default if enabled in QSettings, warn on missing
+     * 4. none                   â†’ use defaults */
     QString receiptPath = BatchContext::receiptPath();
     bool useDefault     = BatchContext::useDefaultReceipt();
     ReceiptSettings receipt;  /* default-constructed */
@@ -2070,7 +2080,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     }
     else if( useDefault )
     {
-        /* Priority 2: --default-receipt flag — read GUI's QSettings */
+        /* Priority 2: --default-receipt flag â€” read GUI's QSettings */
         QSettings set( QSettings::UserScope,
                        QStringLiteral("magiclantern.MLVApp"),
                        QStringLiteral("MLVApp") );
@@ -2109,7 +2119,7 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
     }
     else
     {
-        /* Priority 3: auto-detect — check GUI QSettings silently */
+        /* Priority 3: auto-detect â€” check GUI QSettings silently */
         QSettings set( QSettings::UserScope,
                        QStringLiteral("magiclantern.MLVApp"),
                        QStringLiteral("MLVApp") );
@@ -2495,7 +2505,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
     /* The output folder and frame-file stem: the clip's base name unless a job named it. */
     QString baseName = outputName.isEmpty() ? QFileInfo(mlvPath).completeBaseName() : outputName;
 
-    /* Open MLV file using the C API — same as MainWindow::openMlv() */
+    /* Open MLV file using the C API â€” same as MainWindow::openMlv() */
     int mlvErr = MLV_ERR_NONE;
     char mlvErrMsg[256] = { 0 };
 
@@ -2910,7 +2920,7 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
         }
     }
 
-    /* Print runtime FINGERPRINT — proves settings reached the pipeline */
+    /* Print runtime FINGERPRINT â€” proves settings reached the pipeline */
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
 
     /* r19 (Codex K6 delta): freeze the pre-export expected (BlackLevel, WhiteLevel) from frame 0 BEFORE export
