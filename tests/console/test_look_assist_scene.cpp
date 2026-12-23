@@ -21,6 +21,7 @@
 #include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/LookAssistAnalysisCache.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
+#include "../../platform/qt/LookAssistAnalysisPump.h"
 
 #include <QFile>
 #include <QRegularExpression>
@@ -6070,6 +6071,51 @@ TEST(LookAssistScene, P0HeadlessWindowLitAppliesNonClassicFlavorDeltas)
                           || ( withFlavor.vibrance != baseClassic.vibrance );
         ASSERT_TRUE( anyDiff );
     }
+}
+
+TEST(LookAssistScene, AutoNextDeadlineIncludesDeferredDeliveryAndFinalAdmission)
+{
+    using Admission = look_assist_lifecycle::NextClipAdmission;
+    using Clock = Admission::Clock;
+    using Ms = std::chrono::milliseconds;
+    look_assist_pump::AnalysisWorker worker;
+    look_assist_pump::AnalysisPump pump;
+    Clock::time_point now{};
+    Admission admission( [&]() { return now; } );
+    auto run = [&]( int deliveryMs, int finalDelayMs, bool expectPlay )
+    {
+        int plays = 0, refusals = 0;
+        const auto origin = now;
+        const auto ticket = admission.begin();
+        pump.beginSession( &worker );
+        now = origin + Ms( 179990 );
+        ASSERT_TRUE( admission.remainingMs() == 10 );
+        admission.complete( pump, ticket,
+            [&]() { now += Ms( finalDelayMs ); return true; },
+            [&]() { ++plays; }, [&]() { ++refusals; } );
+        ASSERT_TRUE( plays == 0 && refusals == 0 );
+        auto held = pump.endSession();
+        ASSERT_TRUE( held.size() == 1 );
+        now = origin + Ms( deliveryMs );
+        held.front()();
+        held.front()(); // a simultaneous timeout and delivery cannot admit twice
+        ASSERT_TRUE( plays == ( expectPlay ? 1 : 0 ) );
+        ASSERT_TRUE( refusals == ( expectPlay ? 0 : 1 ) );
+    };
+    run( 179999, 0, true );
+    run( 180000, 0, false );
+    run( 180001, 0, false );
+    run( 179999, 2, false );
+
+    int calls = 0;
+    const auto old = admission.begin();
+    pump.beginSession( &worker );
+    admission.complete( pump, old, [&]() { ++calls; return true; },
+                        [&]() { ++calls; }, [&]() { ++calls; } );
+    auto held = pump.endSession();
+    const auto replacement = admission.begin();
+    held.front()();
+    ASSERT_TRUE( calls == 0 && admission.current( replacement ) );
 }
 
 TEST(LookAssistScene, AutomatedPlaybackWaitsForTheAppliedCurve)

@@ -18,6 +18,12 @@ or unfinished look. Do not substitute an earlier build that started Play
 while sampling or repeat a one-shot comparison after an uncertain launch.
 Manual Play remains available without this wait.
 
+Auto Play Next starts one monotonic 180-second deadline when it schedules
+the transition. Opening the clip, sampling, and queued delivery all use
+that same time budget. A ready result must reach the final Play decision
+before the deadline. At or after the deadline the clip remains paused.
+An older callback cannot start a later visit to the same clip.
+
 Within-run refresh-period + prep-region attribution for the CUDA playback path on Bachelor.
 Bachelor cannot resolve a timing A/B below about 2x (A/A noise), so this measurement is judged
 **within one run**: the share of presented frames landing on 1, 2, or 3+ display refreshes,

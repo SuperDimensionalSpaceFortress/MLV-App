@@ -32113,25 +32113,25 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
 {
     if( !m_autoPlayNextWaitingForLookAssist || !receipt || m_autoPlayNextPendingReceipt != receipt )
         return;
-    // A delivery can arrive inside the analysis pump. Defer until it returns.
-    if( m_lookAssistPump.sessionOpen() )
-    {
-        m_lookAssistPump.runOrHold( [this, receipt]() { maybeResumeAutoPlayNextAfterLookAssist( receipt ); } );
-        return;
-    }
-    m_autoPlayNextWaitingForLookAssist = false;
-    m_autoPlayNextPendingReceipt = nullptr;
-    hideAutoPlayNextFullscreenOverlay();
-    if( statusBar() ) statusBar()->clearMessage();
-    if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 ) return;
-    if( ACTIVE_RECEIPT != receipt ) return;
-    if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
-    if( !automatedLookState().ready() )
-    {
-        statusBar()->showMessage( tr( "Look Assist was not ready. Automatic playback stopped." ), 10000 );
-        return;
-    }
-    startPlayForAutoPlayNext();
+    m_nextClipAdmission.complete( m_lookAssistPump, m_nextClipAdmission.ticket(),
+        [this, receipt]()
+        {
+            m_autoPlayNextWaitingForLookAssist = false;
+            m_autoPlayNextPendingReceipt = nullptr;
+            hideAutoPlayNextFullscreenOverlay();
+            if( statusBar() ) statusBar()->clearMessage();
+            return m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
+                && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
+                && ui->actionAutoPlayNext->isChecked() && automatedLookState().ready();
+        },
+        [this]() { startPlayForAutoPlayNext(); },
+        [this, receipt]()
+        {
+            if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
+                && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
+                && ui->actionAutoPlayNext->isChecked() && statusBar() )
+                statusBar()->showMessage( tr( "Look Assist was not ready in time. Automatic playback stopped." ), 10000 );
+        } );
 }
 
 void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
@@ -32433,11 +32433,13 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
     } );
 }
 
-void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, int attemptsLeft )
+void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket )
 {
-    QTimer::singleShot( 15000, this, [this, pendingReceipt, attemptsLeft]()
+    const int delay = qMin( 15000, m_nextClipAdmission.remainingMs() );
+    QTimer::singleShot( delay, Qt::PreciseTimer, this, [this, pendingReceipt, ticket]()
     {
-        if( !m_autoPlayNextWaitingForLookAssist || m_autoPlayNextPendingReceipt != pendingReceipt )
+        if( !m_nextClipAdmission.current( ticket ) || !m_autoPlayNextWaitingForLookAssist
+            || m_autoPlayNextPendingReceipt != pendingReceipt )
             return;
         const bool lookAssistStillBusy =
             m_lookAssistPump.sessionOpen()
@@ -32448,32 +32450,33 @@ void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendi
             || ( m_autoPlayNextFullscreenOverlay && m_autoPlayNextFullscreenOverlay->isVisible()
                  && ACTIVE_RECEIPT == pendingReceipt
                  && !pendingReceipt->lookAssistGradeLanded() );
-        if( lookAssistStillBusy && attemptsLeft > 1 )
+        if( lookAssistStillBusy && m_nextClipAdmission.remainingMs() > 0 )
         {
-            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, attemptsLeft - 1 );
+            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, ticket );
             return;
         }
-        // Never trigger playback re-entrantly inside an active Look Assist pump turn; hold until landing if still open.
-        m_lookAssistPump.runOrHold( [this, pendingReceipt]()
-        {
-            maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
-        } );
+        maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
     } );
 }
 
 void MainWindow::scheduleAutoPlayNextClip( void )
 {
-    QTimer::singleShot( 0, this, [this]()
+    const quint64 ticket = m_nextClipAdmission.begin();
+    m_autoPlayNextWaitingForLookAssist = false;
+    m_autoPlayNextPendingReceipt = nullptr;
+    QTimer::singleShot( 0, this, [this, ticket]()
     {
+        if( !m_nextClipAdmission.current( ticket ) || !m_nextClipAdmission.remainingMs() ) return;
         if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
         on_actionNext_Clip_triggered();
-        if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
+        if( !m_nextClipAdmission.current( ticket ) || !m_fileLoaded || SESSION_CLIP_COUNT <= 0
+            || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
             return;
-        if( !automatedLookState().ready() )
+        const ReceiptSettings *pendingReceipt = ACTIVE_RECEIPT;
+        m_autoPlayNextWaitingForLookAssist = true;
+        m_autoPlayNextPendingReceipt = pendingReceipt;
+        if( !automatedLookState().ready() && m_nextClipAdmission.remainingMs() > 0 )
         {
-            const ReceiptSettings *pendingReceipt = ACTIVE_RECEIPT;
-            m_autoPlayNextWaitingForLookAssist = true;
-            m_autoPlayNextPendingReceipt = pendingReceipt;
             const QString msg = tr( "Analyzing Look Assist for next clip..." );
             if( isFullScreen() )
             {
@@ -32483,10 +32486,10 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             {
                 statusBar()->showMessage( msg, 0 );
             }
-            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, 12 );
+            scheduleAutoPlayNextSafetyTimeout( pendingReceipt, ticket );
             return;
         }
-        startPlayForAutoPlayNext();
+        maybeResumeAutoPlayNextAfterLookAssist( pendingReceipt );
     } );
 }
 

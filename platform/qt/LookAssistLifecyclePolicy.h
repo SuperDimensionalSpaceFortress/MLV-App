@@ -2,9 +2,61 @@
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
 #include <QString>
+#include <chrono>
+#include <functional>
 
 namespace look_assist_lifecycle
 {
+
+inline constexpr int automatedLookTimeoutMs = 180000;
+
+// GUI-thread only. A held delivery can outlive both its timer and its clip.
+// A fresh ticket distinguishes two visits to the same receipt.
+class NextClipAdmission
+{
+public:
+    using Clock = std::chrono::steady_clock;
+    using Now = std::function<Clock::time_point()>;
+    explicit NextClipAdmission( Now now = Clock::now ) : m_now( now ) {}
+
+    quint64 begin()
+    {
+        m_until = m_now() + std::chrono::milliseconds( automatedLookTimeoutMs );
+        m_pending = true;
+        return ++m_ticket;
+    }
+
+    quint64 ticket() const { return m_ticket; }
+    bool current( quint64 id ) const { return m_pending && id == m_ticket; }
+    int remainingMs() const
+    {
+        const auto left = m_until - m_now();
+        if( !m_pending || left <= Clock::duration::zero() ) return 0;
+        return int( std::chrono::ceil<std::chrono::milliseconds>( left ).count() );
+    }
+
+    template<class Pump, class Ready, class Play, class Refuse>
+    void complete( Pump &pump, quint64 id, Ready ready, Play play, Refuse refuse )
+    {
+        pump.runOrHold( [this, id, ready, play, refuse]()
+        {
+            if( !current( id ) ) return;
+            m_pending = false;
+            // Clearing the overlay and rechecking the target can take time.
+            // Check the original deadline immediately before invoking Play.
+            const bool prepared = ready();
+            if( id != m_ticket ) return;
+            if( prepared && m_now() < m_until ) play();
+            else refuse();
+        } );
+    }
+
+private:
+    Now m_now;
+    Clock::time_point m_until{};
+    quint64 m_ticket = 0;
+    bool m_pending = false;
+};
 
 // A valid initial analysis can precede the keyframe delivery by seconds.
 // A previous curve is not usable while a replacement is being computed.
@@ -24,13 +76,12 @@ struct AutomatedLook
                               && ( !needsCurve || safetyFallback || curveApplied ) );
     }
 
-    // Only used after an enabled look was requested. Match the existing
-    // twelve 15-second Auto Play Next checks. A deadline never grants Play.
+    // Only used after an enabled look was requested. A deadline never grants Play.
     const char *refusal( bool sameTarget, qint64 elapsedMs, bool alreadyPlaying ) const
     {
         if( failed ) return "LOOK_ASSIST_FAILED";
         if( !enabled || !sameTarget ) return "LOOK_ASSIST_TARGET_CHANGED";
-        if( elapsedMs >= 180000 ) return "LOOK_ASSIST_TIMEOUT";
+        if( elapsedMs >= automatedLookTimeoutMs ) return "LOOK_ASSIST_TIMEOUT";
         if( alreadyPlaying && !ready() ) return "LOOK_ASSIST_ALREADY_PLAYING";
         return nullptr;
     }

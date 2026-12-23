@@ -1343,6 +1343,7 @@ private:
     void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint );
     bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
     bool m_autoPlayNextWaitingForLookAssist = false;
+    look_assist_lifecycle::NextClipAdmission m_nextClipAdmission;
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QWidget *m_autoPlayNextFullscreenOverlay = nullptr;
     QLabel *m_autoPlayNextFullscreenLabel = nullptr;
@@ -1350,7 +1351,7 @@ private:
     QProgressBar *m_lookAssistProgressBar = nullptr;
     void showAutoPlayNextFullscreenOverlay( const QString &text );
     void hideAutoPlayNextFullscreenOverlay( void );
-    void scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, int attemptsLeft = 4 );
+    void scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket );
     void maybeStartAutoSessionSmokeFromEnv( void );
     void updateLookAssistProgress( int percent, const QString &message );
     void clearLookAssistProgress( void );
