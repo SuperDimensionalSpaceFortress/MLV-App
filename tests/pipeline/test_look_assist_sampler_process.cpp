@@ -20,6 +20,7 @@
 #include <QTemporaryDir>
 
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <utility>
@@ -694,8 +695,131 @@ TEST(LookAssistSamplerProcess, TheChildIsNeverRunFromTheGuiThread)
     ASSERT_EQ(std::string("wrong_thread"), outcome.fallback.toStdString());
 }
 
+// ---- A child that crashes, and a player that does
+
+namespace {
+
+/* This process starts its children with no error mode, as a player started from the desktop does. A test run started by the
+ * fleet's launcher has the dialogs off already, and a child inherits that. */
+struct ScopedErrorDialogs
+{
+    UINT before = SetErrorMode(0);
+    ~ScopedErrorDialogs() { SetErrorMode(before); }
+};
+
+// A child held by a dialog reaches this limit, and the reason is then first_sample_timeout.
+Process::Options crashOptions()
+{
+    Process::Options options;
+    options.firstSampleMs = 20000;
+    return options;
+}
+
+QByteArray abortsWhileSampling(const QString &) { std::abort(); }
+
+const char *const testPlayerOption = "--look-assist-sampler-test-player";
+
+// A player in the middle of sampling: it runs until it is killed.
+int samplerTestPlayer(int argc, char **argv)
+{
+    QCoreApplication app(argc, argv);
+    const QString path = app.arguments().value(2);
+    const Sampler::Job job = clipJob(path, 2, 1);
+    QObject receiver;
+    Sampler sampler;
+    sampler.start(job, &receiver, [&app](const Sampler::Result &) { app.exit(20); }, [](int, int) {}, childFor(path));
+    return app.exec();
+}
+
+} // namespace
+
+// A real access violation, and the abort() that an uncaught C++ exception ends in, both with error dialogs allowed.
+TEST(LookAssistSamplerProcess, ACrashedChildIsNotHeldByADialogAndFallsBackOnce)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const ScopedErrorDialogs dialogs;
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+    assertFellBackOnce(runArm(job, childFor(path, crashOptions()), "fault"), reference, "child_crashed", 1);
+    assertFellBackOnce(runArm(job, childFor(path, crashOptions()), "abort"), reference, "child_exit_3", 1);
+}
+
+// The player is ended from outside, so none of its destructors run: only its job can take the child along.
+TEST(LookAssistSamplerProcess, AKilledPlayerLeavesNoChild)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString log = dir.filePath(QStringLiteral("children.txt"));
+    auto env = QProcessEnvironment::systemEnvironment();
+    env.remove(QString::fromLatin1(Process::modeSwitchName()));
+    env.insert(QString::fromLatin1(childModeName), QStringLiteral("silent"));
+    env.insert(QString::fromLatin1(childLogName), log);
+    env.insert(QStringLiteral("TEMP"), dir.path());   // the killed player leaves the child's settings folder behind
+    env.insert(QStringLiteral("TMP"), dir.path());
+    QProcess player;
+    player.setProcessEnvironment(env);
+    player.setStandardOutputFile(QProcess::nullDevice());
+    player.setStandardErrorFile(QProcess::nullDevice());
+    player.start(QCoreApplication::applicationFilePath(), {QString::fromLatin1(testPlayerOption), path});
+    ASSERT_TRUE(player.waitForStarted(30000));
+
+    QByteArray line;
+    QElapsedTimer clock;
+    clock.start();
+    while (!line.endsWith('\n') && clock.elapsed() < 60000 && !player.waitForFinished(20))
+    {
+        QFile file(log);
+        if (file.open(QIODevice::ReadOnly)) line = file.readAll();
+    }
+    ASSERT_TRUE(line.endsWith('\n'));
+    struct Child
+    {
+        HANDLE handle;
+        ~Child()
+        {
+            if (!handle) return;
+            TerminateProcess(handle, 1);   // a failed test leaves none behind either
+            CloseHandle(handle);
+        }
+    } child{OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, DWORD(line.trimmed().toLongLong()))};
+    ASSERT_TRUE(child.handle != nullptr);
+    ASSERT_TRUE(WaitForSingleObject(child.handle, 500) == WAIT_TIMEOUT);   // alive, and it stays so by itself
+    ASSERT_TRUE(player.state() == QProcess::Running);
+
+    player.kill();
+    ASSERT_TRUE(player.waitForFinished(10000));
+    ASSERT_TRUE(WaitForSingleObject(child.handle, 10000) == WAIT_OBJECT_0);
+}
+
+TEST(LookAssistSamplerProcess, TheChildSettingsStoreIsOnlyTheEmptyFolderItWasGiven)
+{
+    const char *const name = "MLVAPP_AUTOMATION_SETTINGS_DIR";
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString used = dir.filePath(QStringLiteral("used"));
+    const QString fresh = dir.filePath(QStringLiteral("fresh"));
+    ASSERT_TRUE(QDir().mkpath(used) && QDir().mkpath(fresh));
+    ASSERT_TRUE(writeFile(used + QStringLiteral("/MLVApp.ini"), "x"));
+    for (const QString &bad : {QString(), QStringLiteral("."), dir.filePath(QStringLiteral("missing")), used})
+    {
+        const ScopedEnv env(name, bad.toLocal8Bit());
+        ASSERT_FALSE(Process::useChildSettings());
+        ASSERT_FALSE(automation_settings::isolated());
+    }
+    const ScopedEnv env(name, fresh.toLocal8Bit());
+    const bool taken = Process::useChildSettings();
+    const QString store = automation_settings::storeFile();
+    automation_settings::releaseForTest();
+    ASSERT_TRUE(taken);
+    ASSERT_EQ((fresh + QStringLiteral("/MLVApp.ini")).toStdString(), store.toStdString());
+}
+
 int lookAssistSamplerTestChild(int argc, char **argv)
 {
+    if (argc == 3 && qstrcmp(argv[1], testPlayerOption) == 0) return samplerTestPlayer(argc, argv);
     if (argc < 2 || QString::fromLocal8Bit(argv[1]) != Process::option()) return -1;
     writeFile(QString::fromLocal8Bit(qgetenv(childLogName)), QByteArray::number(qint64(GetCurrentProcessId())) + '\n',
               QIODevice::Append);
@@ -711,8 +835,19 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     if (mode == "crash") TerminateProcess(GetCurrentProcess(), 0xC0000005u);
     if (mode == "stall") send(Frames::progress(1, 5));
     if (mode == "stall" || mode == "silent") { Sleep(60000); return 0; }
+    if (mode == "fault" || mode == "abort") SetErrorMode(0);   // this executable's main() switched the dialogs off; MLVApp's does not
+    if (mode == "fault")
+    {
+        int *volatile nowhere = nullptr;
+        *nowhere = 1;
+    }
+    // From here on as in MLVApp's main().
+    if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
-    const auto parts = mode == "written" ? writtenDuringSampling : mode == "noisy" ? noisyFingerprint : Source::fingerprint;
+    const auto parts = mode == "written" ? writtenDuringSampling
+        : mode == "noisy" ? noisyFingerprint
+        : mode == "abort" ? abortsWhileSampling
+                          : Source::fingerprint;
     return Process::serve(app, parts, sampleXml) ? 0 : 15;
 }
 

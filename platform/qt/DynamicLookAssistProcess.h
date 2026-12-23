@@ -14,8 +14,10 @@
 #include "DynamicLookAssistDelivery.h"
 
 #ifdef Q_OS_WIN
+#include "AutomationSettings.h"
 #include "DynamicLookAssistSource.h"
 
+#include <QDir>
 #include <QElapsedTimer>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -66,6 +68,14 @@ public:
                                             const Sampler::ProgressCallback &progress) {
             return run(job, openStamp, writer, options, cancelled, progress);
         };
+    }
+
+    /* In the child's main(), before anything opens a setting: its store is the empty folder run() made for it. False (and the
+     * process keeps the native store, so it must end) for any other folder. */
+    static bool useChildSettings()
+    {
+        const QString dir = qEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR");
+        return QDir::isAbsolutePath(dir) && QDir(dir).exists() && QDir(dir).isEmpty() && automation_settings::isolate(dir) == dir;
     }
 
     /* The child's main(): one request from stdin, progress and the reply on the pipe it was given as stderr. False (and no

@@ -2074,10 +2074,7 @@ int main(int argc, char *argv[])
     // no GPU startup and no crash log, and its settings store is the empty folder the player made for it.
     if (argc > 1 && QString::fromLocal8Bit(argv[1]) == DynamicLookAssistProcess::option())
     {
-        const QString dir = qEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR");
-        if (argc != 3 || !QDir::isAbsolutePath(dir) || !QDir(dir).exists() || !QDir(dir).isEmpty()
-            || automation_settings::isolate(dir) != dir)
-            return 14;
+        if (argc != 3 || !DynamicLookAssistProcess::useChildSettings()) return 14;
         // The process-wide decoder switches the player reads at its start; the environment is the player's.
         phase3InitKillSwitches();
         mlvapp_force_singlethread_init();
