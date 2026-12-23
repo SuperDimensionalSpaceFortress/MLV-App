@@ -264,6 +264,71 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
                  < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
 }
 
+TEST(LookAssistScene, CompareSourceOnlyAfterInitialisingOriginalLevels)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int open = gui.indexOf( QStringLiteral("SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() )") );
+    const int init = gui.indexOf( QStringLiteral("setMlvProcessing( video.get(), processing.get() )"), open );
+    const int guard = gui.indexOf( QStringLiteral("lookAssistOpenIdentity( video.get() ) != sourceIdentity"), open );
+    ASSERT_TRUE( open > 0 && init > open && guard > init );
+}
+
+TEST(LookAssistScene, RecoveryReplayIncludesProbeInputs)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto cache = readRepoFile( QStringLiteral("platform/qt/LookAssistAnalysisCache.h") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("key.probeInputs = { receipt->exrMode()") ) );
+    ASSERT_TRUE( cache.contains( QStringLiteral("probeInputs == other.probeInputs") ) );
+    LookAssistAnalysisCacheEntry entry;
+    entry.key.receiptIdentity = &entry;
+    entry.key.probeInputs = { 0, 1, 1 };
+    LookAssistAnalysisCache store;
+    store.insert( entry );
+    entry.key.probeInputs[0] = 1;
+    ASSERT_TRUE( !store.contains( entry.key ) );
+}
+
+TEST(LookAssistScene, RecoveryInstallsExportExrMode)
+{
+    const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const auto renderer = readRepoFile( QStringLiteral("src/batch/ReceiptGradeApplier.cpp") );
+    ASSERT_TRUE( applier.contains( QStringLiteral("applyReceiptExrMode( candidate.exrMode(), clone.get() )") ) );
+    ASSERT_TRUE( renderer.contains( QStringLiteral("applyReceiptExrMode( receipt->exrMode(), processing )") ) );
+    std::unique_ptr<processingObject_t> stage( new processingObject_t{} );
+    ReceiptSettings grade;
+    grade.setExrMode( false );
+    ReceiptApplier::applyReceiptExrMode( grade.exrMode(), stage.get() );
+    ASSERT_EQ( 1, stage->exr_mode );
+    grade.setExrMode( true );
+    ReceiptApplier::applyReceiptExrMode( grade.exrMode(), stage.get() );
+    ASSERT_EQ( 0, stage->exr_mode );
+}
+
+TEST(LookAssistScene, MetadataChangesInvalidatePrivateSolve)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("ReceiptApplier::lookAssistMetadataDigest( clip )") ) );
+    std::unique_ptr<mlvObject_t> clip( new mlvObject_t{} );
+    clip->RTCI.tm_hour = 12;
+    const QString original = ReceiptApplier::lookAssistMetadataDigest( clip.get() );
+    clip->RTCI.tm_hour = 23;
+    ASSERT_TRUE( original != ReceiptApplier::lookAssistMetadataDigest( clip.get() ) );
+    clip->RTCI.tm_hour = 12;
+    clip->RAWI.raw_info.black_level = 2048;
+    ASSERT_TRUE( original == ReceiptApplier::lookAssistMetadataDigest( clip.get() ) );
+    clip->EXPO.isoValue = 3200;
+    ASSERT_TRUE( original != ReceiptApplier::lookAssistMetadataDigest( clip.get() ) );
+}
+
+TEST(LookAssistScene, FailedDynamicDecodeFailsTheParityCommand)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int extra = gui.indexOf( QStringLiteral("exportDecoded = !mlvLastRenderDecodeFailed()") );
+    const int guard = gui.indexOf( QStringLiteral("pass = pass && exportDecoded && !exportDigest.isEmpty()"), extra );
+    const int result = gui.indexOf( QStringLiteral("report.insert( QStringLiteral(\"pass\"), pass )"), extra );
+    ASSERT_TRUE( extra > 0 && guard > extra && result > guard );
+}
+
 TEST(LookAssistScene, SubsecondSourceChangesInvalidateReplay)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );

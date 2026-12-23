@@ -71,7 +71,29 @@ def gradation_channels(value):
     return channels
 
 
-def batch_records(log, stem):
+def batch_records(log, stem, source_name):
+    # FILE, progress and DONE repeat the input path or basename verbatim.
+    # A physical LF in one of them can introduce a false record marker.
+    # JSON strings never contain literal LFs. NUL cannot be a filename byte.
+    if "\0" in log:
+        raise ValueError("Unexpected NUL in batch log")
+
+    def protect(text):
+        # Only protect a known path or a native basename field. The stem
+        # itself can be a single LF, which would erase every log delimiter.
+        if "\n" in source_name:
+            path = source_name.rsplit(".", 1)[0] + "."
+            text = text.replace(path, path.replace("\n", "\0"))
+        if "\n" in stem:
+            masked = stem.replace("\n", "\0")
+            for kind in ("FILE", "MAX_FRAMES", "RENDER_AUDIO_DROPPED", "RENDER_START",
+                         "RENDER_PROGRESS", "RENDER_VERIFIED", "DONE", "DEBAYER_ADVISOR"):
+                marker = "[BATCH] " + kind + " "
+                text = text.replace(marker + stem + " ", marker + masked + " ")
+            text = text.replace("/" + stem + ".", "/" + masked + ".")
+        return text
+
+    log = protect(log)
     # JSON escapes embedded line feeds. Use the exact copies in the final
     # evidence object to frame the human records, including multiline paths.
     prefix = "[BATCH] LOOK_ASSIST render "
@@ -85,6 +107,7 @@ def batch_records(log, stem):
     if any(not isinstance(value, str) or not value.startswith(marker + stem + " ")
            for marker, value in records.items()):
         raise ValueError("Invalid export record copies")
+    records = {marker: protect(value) for marker, value in records.items()}
     lines = []
     offset = 0
     while offset < len(log):
@@ -98,10 +121,7 @@ def batch_records(log, stem):
                 raise ValueError("Trailing data in original record")
             lines.append(expected)
         else:
-            start = offset
-            if log.startswith("[BATCH] MAX_FRAMES " + stem + " ", offset):
-                start += len("[BATCH] MAX_FRAMES " + stem + " ")
-            end = log.find("\n", start)
+            end = log.find("\n", offset)
             if end == -1:
                 end = len(log)
             lines.append(log[offset:end].removesuffix("\r"))
@@ -110,7 +130,7 @@ def batch_records(log, stem):
     events = [marker for line in lines for marker in order if line.startswith(marker)]
     if tuple(events) not in (order, order[1:]):
         raise ValueError("Missing, duplicated or out-of-order batch records")
-    return lines, export
+    return [line.replace("\0", "\n") for line in lines], export
 
 
 def verify(metadata, log, reports, rendered_file):
@@ -128,7 +148,7 @@ def verify(metadata, log, reports, rendered_file):
     clip = PurePosixPath(clip_text) if posix else PureWindowsPath(clip_text)
     if not clip.is_absolute():
         raise ValueError("Expected an absolute source path")
-    lines, export = batch_records(log, clip.stem)
+    lines, export = batch_records(log, clip.stem, source_name)
     rendered = [line for line in lines if line.startswith("[BATCH] RENDER_VERIFIED ")]
     match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
                       + r" decoded_frames=([1-9][0-9]*) decoded_duration=([0-9]+(?:\.[0-9]+)?) decoded_frame_bytes=([1-9][0-9]*)"
@@ -183,7 +203,7 @@ def verify(metadata, log, reports, rendered_file):
     starts = [line for line in lines if line.startswith("[BATCH] RENDER_START ")]
     interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
                          + r" codec=(h264|hevc|prores) container=(mp4|mov|matroska) source=([1-9][0-9]*)x([1-9][0-9]*) output=([1-9][0-9]*)x([1-9][0-9]*)"
-                         + r" scaled=(true|false) fps=([0-9]+(?:\.[0-9]+)?) frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)\Z",
+                         + r" scaled=(true|false) fps=([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]{1,3})?) frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)\Z",
                          starts[0], re.DOTALL) if len(starts) == 1 else None)
     if (not interval or starts[0] != export.get("start_record") or interval[12] != export["output"]
             or tuple(map(int, interval.groups()[8:11])) != (last-first+1, first+1, last+1)):
@@ -195,6 +215,8 @@ def verify(metadata, log, reports, rendered_file):
         if probe != "unavailable" or (codec, formats, sar, dar) != ("unchecked",) * 4:
             raise ValueError("Inconsistent unavailable probe")
     elif (source_kind not in ("ffprobe-json", "ffmpeg-dump")
+          or probe == "unavailable" or dar == "unchecked"
+          or "unchecked" in formats.split(",")
           or codec != interval[1] or interval[2] not in formats.split(",")
           or sar not in ("unset", "1:1", "0:1", "1:1(implied)")):
         raise ValueError("Media probe disagrees with export plan")

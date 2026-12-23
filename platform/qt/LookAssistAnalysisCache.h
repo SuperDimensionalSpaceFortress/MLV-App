@@ -3,6 +3,7 @@
 
 #include "../../src/batch/LookAssistAnalysis.h"
 
+#include <QList>
 #include <QString>
 #include <list>
 
@@ -18,6 +19,7 @@ struct LookAssistAnalysisCacheKey
     int flavorId = 0;
     bool dynamicEnabled = false;
     bool recoveryBlocked = false;
+    QList<int> probeInputs;
     int rawLevelsSource = 0;
     int rawBlack = -1;
     int rawWhite = -1;
@@ -48,6 +50,7 @@ struct LookAssistAnalysisCacheKey
             && flavorId == other.flavorId
             && dynamicEnabled == other.dynamicEnabled
             && recoveryBlocked == other.recoveryBlocked
+            && probeInputs == other.probeInputs
             && rawLevelsSource == other.rawLevelsSource
             && rawBlack == other.rawBlack
             && rawWhite == other.rawWhite

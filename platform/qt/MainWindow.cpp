@@ -9553,6 +9553,7 @@ static QString lookAssistOpenIdentity( mlvObject_t *clip )
     // arrived between opening the clip and running the private solve.
     QString identity = ReceiptApplier::lookAssistVideoIndexDigest( clip->video_index, getMlvFrames( clip ) );
     if( identity.isEmpty() ) return {};
+    identity += ReceiptApplier::lookAssistMetadataDigest( clip );
     for( int i = 0; i < clip->filenum; ++i )
     {
         FILE *file = clip->file[i];
@@ -9781,7 +9782,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
      * pass, even when both paths happened to render the same frame without that stage. */
     // getMlvProcessedFrame16 also returns zeroes on allocation failure.
     // A pair of entirely black buffers cannot establish a successful decode.
-    const bool pass = ( !evidenceMode || ( !guiSource.isEmpty() && guiSource == headlessSource
+    bool pass = ( !evidenceMode || ( !guiSource.isEmpty() && guiSource == headlessSource
                          && !guiGradation.isEmpty() && guiGradation == headlessGradation ) )
                    && guiDecoded && headlessDecoded && sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
 
@@ -9823,8 +9824,10 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
             exportDecoded = !mlvLastRenderDecodeFailed();
         }
         report.insert( QStringLiteral("dynamicExport"), dynamicExport );
-        report.insert( QStringLiteral("exportRgbSha256"), exportDecoded
-                       ? ReceiptApplier::frameDigest( guiFrame.data(), guiFrame.size() ) : QString() );
+        const QString exportDigest = exportDecoded
+            ? ReceiptApplier::frameDigest( guiFrame.data(), guiFrame.size() ) : QString();
+        pass = pass && exportDecoded && !exportDigest.isEmpty();
+        report.insert( QStringLiteral("exportRgbSha256"), exportDigest );
     }
     report.insert( QStringLiteral("guiRawBefore"), guiRawBefore );
     report.insert( QStringLiteral("headlessRawBefore"), headlessRawBefore );
@@ -21079,6 +21082,15 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     {
         key.dynamicEnabled = receipt->lookAssistDynamic();
         key.recoveryBlocked = ReceiptApplier::floorRecoveryBlocked( *receipt );
+        key.probeInputs = { receipt->exrMode(), receipt->agx(), receipt->rawFixesEnabled(),
+            receipt->focusPixels(), receipt->fpiMethod(), receipt->badPixels(), receipt->bpsMethod(),
+            receipt->bpiMethod(), receipt->chromaSmooth(), receipt->patternNoise(), receipt->upsideDown(),
+            receipt->verticalStripes(), receipt->dualIsoForced(), receipt->dualIso(), receipt->dualIsoAutoCorrected(),
+            receipt->dualIsoPattern(), receipt->dualIsoEvCorrection(), receipt->dualIsoBlackDelta(),
+            receipt->dualIsoInterpolation(), receipt->dualIsoAliasMap(), receipt->dualIsoFrBlending(),
+            receipt->deflickerTarget(), receipt->darkFrameEnabled() };
+        // An external calibration file can change independently of the clip.
+        if( receipt->darkFrameEnabled() == 1 ) key.receiptIdentity = nullptr;
         key.rawLevelsSource = receipt->rawLevelsSource();
         const rawlevels::LevelsOwnership keyOwned = rawlevels::levelsOwnership( receipt );
         lookassist::resolveAnalysisCacheKeyRawLevels(
@@ -21819,8 +21831,11 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             std::unique_ptr<mlvObject_t, void (*)(mlvObject_t *)> video(
                 SessionThumbnailLookAssistWorker::openPrivateClip( path, mlvappEffectiveWorkerThreadCount() ),
                 freeMlvObject );
-            if( !video || sourceIdentity.isEmpty() || lookAssistOpenIdentity( video.get() ) != sourceIdentity ) return;
+            if( !video || sourceIdentity.isEmpty() ) return;
+            // setMlvProcessing snapshots the original RAW levels. Compare
+            // like-for-like before applying any receipt overrides.
             setMlvProcessing( video.get(), processing.get() );
+            if( lookAssistOpenIdentity( video.get() ) != sourceIdentity ) return;
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
             solved = ReceiptApplier::applyHeadlessLookAssist(
                 &grade, video.get(), processing.get(), analysisFrame, false, &decision );

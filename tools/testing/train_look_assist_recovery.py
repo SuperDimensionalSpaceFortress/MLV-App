@@ -92,7 +92,12 @@ def train(db, outputs, excluded, aliases=None):
             seen.add(project)
             project = mapping[project]
         aliases[name] = project
-    blocked = set(excluded) | {key for key, info in db.get("projects", {}).items() if info.get("ignored")}
+    projects = db.get("projects")
+    if not isinstance(projects, dict) or any(
+            not valid_id(key) or not isinstance(info, dict) or type(info.get("ignored", False)) is not bool
+            for key, info in projects.items()):
+        raise ValueError("expected project records with boolean ignored flags")
+    blocked = set(excluded) | {key for key, info in projects.items() if info.get("ignored")}
     blocked = {aliases.get(key, key) for key in blocked}
     if db.get("schema") != "look-teaching-store.v1":
         raise ValueError("unsupported teaching store")

@@ -474,3 +474,21 @@ The trainer refuses duplicate JSON fields at every depth. Rerunning
 the registered store and delivered targets produced the same model.
 All 383 focused native tests and 225 Python tests passed. Windows and
 Ubuntu each accounted for 10,191 tests in 934 classes.
+
+### Capture metadata and EXR mode
+
+The GUI and private analysis must agree on the capture headers as well
+as the ordered index. Check the headers after attaching the processing
+object, which snapshots the original RAW levels, and before applying a
+receipt. Comparing too soon in the first test build sent all three clips
+to the older GUI path. The cache also checks the RAW processing inputs
+and the EXR checkbox and skips reuse with external dark frames. The
+recovery preview and batch renderer use the same inverted EXR switch.
+
+The parity command now fails when the extra dynamic export read fails
+or the export digest is missing. The log reader handles scientific
+notation in the frame rate, repeated multiline names in progress output
+and the unavailable probe fields. It expects a complete, single-export
+capture. The trainer rejects non-boolean ignored flags. The private
+model was unchanged. Both platform partitions covered 10,194 tests in
+934 classes. The focused suites passed 388 native and 228 Python tests.

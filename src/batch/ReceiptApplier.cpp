@@ -426,6 +426,39 @@ QString ReceiptApplier::rawFingerprint( mlvObject_t *clip )
         .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( clip ) );
 }
 
+void ReceiptApplier::applyReceiptExrMode(bool checked, processingObject_t *processing)
+{
+    // Match MainWindow::on_checkBoxExrMode_toggled. The checkbox is inverted.
+    if( checked ) processingDisableExr( processing );
+    else processingEnableExr( processing );
+}
+
+QString ReceiptApplier::lookAssistMetadataDigest(const mlvObject_t *clip)
+{
+    // An index sidecar also supplies capture metadata. Match the packed MLV
+    // headers used in the decode, camera balance and scene decisions. Use
+    // original levels because the displayed clip can already have slider edits.
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    auto append = [&]( const auto &header ) {
+        hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( &header ), sizeof(header) ) );
+    };
+    auto raw = clip->RAWI;
+    raw.raw_info.black_level = clip->original_black_level;
+    raw.raw_info.white_level = clip->original_white_level;
+    append( clip->MLVI );
+    append( raw );
+    append( clip->RAWC );
+    append( clip->IDNT );
+    append( clip->RTCI );
+    append( clip->EXPO );
+    append( clip->LENS );
+    append( clip->DISO );
+    append( clip->WBAL );
+    append( clip->DARK );
+    append( clip->dark_frame_offset );
+    return QString::fromLatin1( hash.result().toHex() );
+}
+
 bool ReceiptApplier::floorRecoveryBlocked(ReceiptSettings &grade)
 {
     // The emergency exposure probe starts on the normal tonemapped pipeline.
@@ -439,7 +472,7 @@ bool ReceiptApplier::floorRecoveryBlocked(ReceiptSettings &grade)
         || ( grade.profile() != 0 && grade.profile() != 2 )
         || ( grade.tonemap() != -1 && grade.tonemap() != 1 )
         || ( grade.gamut() != -1 && grade.gamut() != 0 ) || grade.gamma() != 315
-        || !grade.allowCreativeAdjustments() || grade.exrMode() || !grade.agx()
+        || !grade.allowCreativeAdjustments() || !grade.agx()
         || ( grade.camMatrixUsed() != -1 && grade.camMatrixUsed() != 1 )
         || grade.toningStrength() || grade.saturation() || grade.clarity() || grade.lightening()
         || grade.ds() != 20 || grade.dr() != 70 || grade.ls() != 0 || grade.lr() != 50
@@ -944,6 +977,7 @@ bool ReceiptApplier::recoverLookAssistFloor(
         std::unique_ptr<processingObject_t, decltype(&processingFreeClone)> clone(
             processingCloneForAnalysis( processing ), processingFreeClone );
         if( !clone || !applyLookAssistGradeToProcessing( &candidate, clone.get() ) ) return false;
+        applyReceiptExrMode( candidate.exrMode(), clone.get() );
         const int kelvin = candidate.temperature() == -1 ? input.baseTemperature : candidate.temperature();
         processingSetWhiteBalance( clone.get(), kelvin, candidate.tint() / 10.0 );
         QByteArray pixels( width * height * 3, Qt::Uninitialized );

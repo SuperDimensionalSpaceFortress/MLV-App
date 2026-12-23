@@ -397,8 +397,7 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
     if( receipt->allowCreativeAdjustments() ) processingAllowCreativeAdjustments( processing );
     else processingDontAllowCreativeAdjustments( processing );
     /* The EXR checkbox is inverted in the GUI handler: checked = EXR mode OFF. */
-    if( !receipt->exrMode() ) processingEnableExr( processing );
-    else processingDisableExr( processing );
+    ReceiptApplier::applyReceiptExrMode( receipt->exrMode(), processing );
     if( receipt->agx() ) processingEnableAgX( processing );
     else processingDisableAgX( processing );
 

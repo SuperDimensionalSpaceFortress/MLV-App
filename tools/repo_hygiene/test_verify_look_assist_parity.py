@@ -339,9 +339,26 @@ class LookAssistParityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check_export(self.gui, self.log, [dict(self.report, width=1, height=4)])
 
+    def test_producer_frame_rate_notation(self):
+        for fps, duration in (("1e-05", "12000000.000"), ("2.4E+01", "5.000")):
+            log = self.log.replace("fps=24", "fps="+fps).replace("decoded_duration=5.0",
+                                                                  "decoded_duration="+duration)
+            self.check_export(self.gui, log, [self.report])
+
+    def test_unavailable_and_measured_values_cannot_mix(self):
+        for old, new in (("C:/video tools/ffprobe.exe", "unavailable"),
+                         ("dar=unset", "dar=unchecked"), ("sar=unset", "sar=unchecked")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(old, new), [self.report])
+        log = self.log.replace("C:/video tools/ffprobe.exe probe_source=ffprobe-json codec=h264 "
+                               "container=mp4 sar=unset dar=unset", "unavailable probe_source=none "
+                               "codec=unchecked container=unchecked sar=unchecked dar=unchecked")
+        self.check_export(self.gui, log, [self.report])
+
     def test_multiline_posix_names(self):
         controls, start, verified, export = self.log.split("\n")
-        for name in ("day\nnight", "day\r\nnight", "day\rnight", "day\n[BATCH] RENDER_START take"):
+        for name in ("\n", "\n[BATCH]", "day\nnight", "day\r\nnight", "day\rnight",
+                     "day\n[BATCH] RENDER_START take"):
             source = "/private/" + name + ".MLV"
             dest = "/private/" + name + ".mp4"
             def renamed(line):
@@ -351,6 +368,9 @@ class LookAssistParityTest(unittest.TestCase):
                           start_record=renamed(start), verified_record=renamed(verified))
             log = "\n".join([controls.replace("C:/Day/sample.MLV", json.dumps(source)[1:-1]),
                              renamed(start), renamed(verified), "[BATCH] LOOK_ASSIST render " + json.dumps(record)])
+            log = ("File " + source + " opened\nFile " + source[:-3] + "M00 opened\n"
+                   + "[BATCH] FILE " + name + " frames=120\n" + log
+                   + "\n[BATCH] DONE " + name + " exported=120 skipped=0 elapsed=2.5\n")
             gui = dict(self.gui, input_clip=source)
             with self.subTest(name=name):
                 self.check_export(gui, log, [dict(self.report, clip=source)])

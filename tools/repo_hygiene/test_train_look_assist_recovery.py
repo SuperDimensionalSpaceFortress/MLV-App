@@ -14,6 +14,12 @@ class TrainingTest(unittest.TestCase):
                     "gw_r": 1 + i/100, "gw_b": 1, "wp_r": 1 + i/90, "wp_b": 1,
                     "outputTarget": {"rbRatio": 1.3 + i/50}}
 
+    def test_ignored_flag_requires_a_boolean(self):
+        for value in (None, "false", 0, 1, [], {}):
+            self.db["projects"]["copy"]["ignored"] = value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                train(self.db, [], set())
+
     def test_duplicate_training_keys_are_rejected_at_every_depth(self):
         from tools.testing.train_look_assist_recovery import load_training_json
         for data in ('{"mirror":"one","mirror":"training"}',
