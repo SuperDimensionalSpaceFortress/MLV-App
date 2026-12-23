@@ -771,9 +771,9 @@ TEST(LookAssistDynamicSet, AMovedGradientMaskOrCameraMatrixMovesTheKey)
 TEST(LookAssistDynamicSet, AJumpingCurveIsServedWithinTheBoundOfItsLevel)
 {
     // Every publication p is of level 16, 32, 64, 128 or later, so no wanted grade may be further than way / ( level - 1 ) from the
-    // nearest built one. First the two curves with one four-stop spike, whose spike an even spacing by index leaves out for good (249
+    // nearest built one, plus the furthest a failed grade is from its own nearest built one (0 when no build failed). First the two curves with one four-stop spike, whose spike an even spacing by index leaves out for good (249
     // grades, spike 124) or in the first level (17 grades, spike 8), then random walks with jumps.
-    const auto check = []( const std::vector<Tuple> &grades ) {
+    const auto check = []( const std::vector<Tuple> &grades, const std::function<bool( size_t )> &fails ) {
         double way = 0.0;
         for( size_t i = 1; i < grades.size(); ++i ) way += distanceSteps( grades[i - 1], grades[i] );
         const double levels[] = { 16.0, 32.0, 64.0, 128.0 };
@@ -781,27 +781,38 @@ TEST(LookAssistDynamicSet, AJumpingCurveIsServedWithinTheBoundOfItsLevel)
         FakeLooks looks( false );
         auto snapshot = std::make_shared<FakeSnapshot>();
         snapshot->list = grades;
-        snapshot->onBuild = entryOf;
+        std::vector<Tuple> failed;
+        snapshot->onBuild = [&]( const Tuple &t ) {
+            if( !fails( static_cast<size_t>( std::find( grades.begin(), grades.end(), t ) - grades.begin() ) ) ) return entryOf( t );
+            failed.push_back( t );
+            return std::shared_ptr<FakeEntry>();
+        };
         looks.start( identityOf( 1, static_cast<int>( grades.size() ) ), snapshot, [&]() {
             ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+            double failedReach = 0.0;
+            for( const Tuple &t : failed ) failedReach = std::max( failedReach, distanceSteps( looks.lookup( t ).tuple, t ) );
             const double level = std::min( levels[std::min( publication++, size_t( 3 ) )], static_cast<double>( grades.size() ) );
             for( const Tuple &wanted : grades )
             {
-                ASSERT_TRUE( distanceSteps( looks.lookup( wanted ).tuple, wanted ) * ( level - 1.0 ) <= way + 1e-6 );
+                ASSERT_TRUE( ( distanceSteps( looks.lookup( wanted ).tuple, wanted ) - failedReach ) * ( level - 1.0 ) <= way + 1e-6 );
             }
         } );
         looks.builder.runPending();
         ASSERT_TRUE( publication > 0 );
         const size_t limit = std::min( grades.size(), kMaxSetEntries );
-        ASSERT_EQ( limit, looks.set->items.size() );
+        ASSERT_EQ( limit, looks.set->items.size() + failed.size() );
         return looks.set;
     };
+    const auto none = []( size_t ) { return false; };
+    // 40 grades one step apart, the first one fails: at the first publication frame 0 is three steps off, where 39 / 15 = 2.6 holds
+    // for a level without a failure. Every other single failure too.
+    for( size_t bad = 0; bad < 40; ++bad ) check( exposures( 40 ), [bad]( size_t i ) { return i == bad; } );
     for( const int n : { 17, 249 } )
     {
         const int spike = n / 2;
         std::vector<Tuple> grades;
         for( int i = 0; i < n; ++i ) grades.push_back( { i == spike ? 400 : 0, 2000 + 25 * i, 0 } );
-        const auto complete = check( grades );
+        const auto complete = check( grades, none );
         ASSERT_TRUE( serve( complete.get(), Served<FakeEntry>(), grades[spike] ).source == Source::Exact );
     }
     uint32_t state = 12345;
@@ -821,7 +832,10 @@ TEST(LookAssistDynamicSet, AJumpingCurveIsServedWithinTheBoundOfItsLevel)
             else t.exposure = std::max( -400, std::min( 400, t.exposure + 5 * ( random( 3 ) - 1 ) ) );
             walk.push_back( t );
         }
-        check( distinctTuples( frames, [&walk]( int f ) { return walk[static_cast<size_t>( f )]; }, neverCancelled ) );
+        const std::vector<Tuple> grades = distinctTuples( frames, [&walk]( int f ) { return walk[static_cast<size_t>( f )]; }, neverCancelled );
+        check( grades, none );
+        const size_t every = 3 + static_cast<size_t>( random( 20 ) );
+        check( grades, [every]( size_t i ) { return i % every == 1; } );
     }
 }
 
@@ -896,50 +910,108 @@ TEST(LookAssistDynamicSet, TheFiguresOfAPublicationAreThereWhenItIs)
 TEST(LookAssistDynamicSet, AFrameThatPlayHoldsGetsItsExactGrade)
 {
     // A loop whose ticks all land on one position (Cut In = Cut Out, or Cut 1..2 with Drop Frame), with the real builder, lookup and
-    // duplicate suppression around timerFrameEvent's order: a frame marked changed before the tick drops the base config, and a
-    // disabled base config takes a new key with it. The first draw comes before the first publication.
-    for( const bool baseEnabled : { false, true } )
+    // duplicate suppression around timerFrameEvent's order: poll, suppress, draw. The curve is there at the first draw or lands later;
+    // the first starts, the first lists and the call of a publication may get no memory. One draw each, and then the exact grade.
+    for( const int landing : { 0, 5 } )
     {
-        for( const bool marksFrameChanged : { false, true } ) // true: what an install must not do
+        for( const int refusedStarts : { 0, 1, 3 } )
         {
-            FakeLooks looks( false );
-            uint64_t generation = 1;
-            bool frameChanged = false;
-            bool redraw = false;
-            int lastDrawn = -1;
-            int draws = 0;
-            Source onScreen = Source::None;
-            for( int tick = 0; tick < 20; ++tick )
+            for( const int refusedLists : { 0, 1, 3 } )
             {
-                if( frameChanged && !baseEnabled ) ++generation;
-                frameChanged = false; // the tick marks it itself: `true` below
-                if( !resize_playback_policy::suppressDuplicatePlaybackDraw( true, 0, lastDrawn, redraw ) )
+                for( const bool lostCall : { false, true } )
                 {
-                    redraw = false;
-                    lastDrawn = 0;
-                    ++draws;
-                    const Identity id = identityOf( generation, 120 );
-                    looks.keepOnly( id );
-                    if( !looks.hasJob )
+                    FakeLooks looks( false );
+                    bool redraw = false;
+                    int lastDrawn = -1;
+                    int draws = 0;
+                    int starts = 0;
+                    int lists = 0;
+                    Source onScreen = Source::None;
+                    const auto install = [&]() { if( looks.install( []( FakeEntry & ) {} ) ) redraw = true; };
+                    for( int tick = 0; tick < 30; ++tick )
                     {
-                        auto snapshot = std::make_shared<FakeSnapshot>();
-                        snapshot->list = exposures( 2 );
-                        snapshot->onBuild = entryOf;
-                        looks.start( id, snapshot, [&]() {
-                            if( !looks.install( []( FakeEntry & ) {} ) ) return;
-                            redraw = true;
-                            frameChanged = marksFrameChanged;
-                        } );
+                        if( tick == landing ) redraw = true;
+                        if( tick >= landing )
+                        {
+                            install();
+                            if( !looks.jobStands() ) redraw = true;
+                        }
+                        if( !resize_playback_policy::suppressDuplicatePlaybackDraw( true, 0, lastDrawn, redraw ) )
+                        {
+                            redraw = false;
+                            lastDrawn = 0;
+                            ++draws;
+                            if( tick < landing ) continue;
+                            const Identity id = identityOf( 1, 120 );
+                            looks.keepOnly( id );
+                            if( !looks.hasJob && ++starts > refusedStarts )
+                            {
+                                auto snapshot = std::make_shared<FakeSnapshot>();
+                                snapshot->onTuples = [&]( const std::function<bool()> & ) {
+                                    if( ++lists <= refusedLists ) throw std::bad_alloc();
+                                    return exposures( 2 );
+                                };
+                                snapshot->onBuild = entryOf;
+                                looks.start( id, snapshot, [&]() {
+                                    if( lostCall ) throw std::bad_alloc();
+                                    install();
+                                } );
+                            }
+                            onScreen = looks.lookup( { 0, 6000, 0 } ).source;
+                        }
+                        looks.builder.runPending();
                     }
-                    onScreen = looks.lookup( { 0, 6000, 0 } ).source;
+                    ASSERT_TRUE( onScreen == Source::Exact );
+                    ASSERT_EQ( 2 + refusedStarts + refusedLists + ( landing ? 1 : 0 ), draws );
                 }
-                looks.builder.runPending();
             }
-            const bool settles = baseEnabled || !marksFrameChanged;
-            ASSERT_TRUE( onScreen == ( settles ? Source::Exact : Source::Base ) );
-            ASSERT_EQ( settles ? 2 : 20, draws );
-            ASSERT_EQ( settles ? 1 : 20, looks.sets );
         }
+    }
+}
+
+TEST(LookAssistDynamicSet, AJobWithoutMemoryForItsListIsStartedAgainForTheSameSettings)
+{
+    FakeLooks looks( false );
+    const Identity id = identityOf( 1, 121 );
+    auto snapshot = std::make_shared<FakeSnapshot>();
+    snapshot->list = exposures( 40 );
+    snapshot->onTuples = []( const std::function<bool()> & ) -> std::vector<Tuple> { throw std::bad_alloc(); };
+    snapshot->onBuild = entryOf;
+    looks.start( id, snapshot, []() {} );
+    looks.builder.runPending();
+    ASSERT_EQ( 0, static_cast<int>( looks.builder.progress().built ) );
+    looks.keepOnly( id );
+    ASSERT_FALSE( looks.hasJob );
+    snapshot->onTuples = nullptr;
+    looks.start( id, snapshot, []() {} );
+    looks.builder.runPending();
+    looks.keepOnly( id );
+    ASSERT_TRUE( looks.hasJob );
+    ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+    ASSERT_EQ( 40, static_cast<int>( looks.set->items.size() ) );
+}
+
+TEST(LookAssistDynamicSet, APublicationWhoseCallGotNoMemoryWaitsForThePollAndTheJobGoesOn)
+{
+    // 40 grades, published at 16, 32 and 40. Bit k of the mask: the call of publication k gets no memory.
+    for( int mask = 0; mask < 8; ++mask )
+    {
+        FakeLooks looks( false );
+        int calls = 0;
+        auto snapshot = std::make_shared<FakeSnapshot>();
+        snapshot->list = exposures( 40 );
+        snapshot->onBuild = entryOf;
+        looks.start( identityOf( 1, 40 ), snapshot, [&]() {
+            if( mask & ( 1 << calls++ ) ) throw std::bad_alloc();
+            ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+        } );
+        looks.builder.runPending();
+        ASSERT_EQ( 3, calls );
+        ASSERT_EQ( ( mask & 4 ) != 0, looks.install( []( FakeEntry & ) {} ) ); // the poll of the next tick
+        const auto figures = looks.builder.progress();
+        ASSERT_EQ( 40, static_cast<int>( figures.built ) );
+        ASSERT_EQ( figures.built, looks.set->items.size() );
+        for( const Tuple &t : exposures( 40 ) ) ASSERT_TRUE( looks.lookup( t ).source == Source::Exact );
     }
 }
 

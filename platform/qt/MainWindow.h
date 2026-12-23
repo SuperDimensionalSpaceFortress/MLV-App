@@ -35,6 +35,7 @@
 #include "LookAssistAnalysisPump.h"
 #include "DynamicLookAssistSampler.h"
 #include "DynamicLookSet.h"
+#include "DynamicLookBaseKey.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
@@ -2274,6 +2275,9 @@ private:
     QString m_gpuPreviewProcessingConfigCacheReason;
     // Bumped by every setGradientMask and part of the base digest while a gradient is applied, so a moved mask re-keys every look.
     uint64_t m_gradientMaskRevision = 0;
+    // The base digest of a disabled base config (DynamicLookBaseKey.h) and the config generation it was read at; 0: none yet.
+    uint64_t m_dynamicLookDisabledBaseKey = 0;
+    uint64_t m_dynamicLookDisabledBaseGeneration = 0;
 
     // The grades of a dynamic Look Assist curve (DynamicLookSet.h). While Play is checked no entry is built on the GUI thread: one
     // worker builds the whole curve from one snapshot. Paused, Stop and export lookups stay synchronous and exact, and their entries
@@ -2319,7 +2323,9 @@ private:
     dynamic_look::Identity dynamicLookIdentity( void );
     void startDynamicLookSet( const dynamic_look::Identity &identity );
     void installDynamicLookSet( void );
-    size_t dynamicLookPausedCapacity( void ) const; // what the set, built or building, leaves of 256 entries
+    void pollDynamicLookSet( void );
+    void redrawHeldFrameForDynamicLook( void );
+    size_t dynamicLookPausedCapacity( void ) const; // what the set, built or building, leaves of kMaxKeptEntries
     void trimDynamicLookPausedCache( size_t keep );
     // Every look goes: the job, the set, the fixed look and the paused cache. Never waits for a build; the worker frees them.
     void dropDynamicLooks( void );

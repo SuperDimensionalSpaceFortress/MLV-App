@@ -69,6 +69,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic_look_set.cpp \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic_look_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_dynamic_look_base_key.cpp \
     $$REPO_ROOT/tests/console/test_rendered_video_runner.cpp \
     $$REPO_ROOT/tests/console/test_sync_download_waiter.cpp \
     $$REPO_ROOT/tests/console/test_download_manager.cpp \

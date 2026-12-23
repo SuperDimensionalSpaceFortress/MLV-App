@@ -45,6 +45,9 @@ inline bool operator==( const Tuple &a, const Tuple &b )
 }
 
 static constexpr size_t kMaxSetEntries = 248;
+// The set and the paused cache together. At most 256 grades may be alive: four places are left for the fixed look, the entry being
+// made and what the worker has not freed yet.
+static constexpr size_t kMaxKeptEntries = 252;
 
 inline int quantizeSignedStep( int val, int step )
 {
@@ -93,8 +96,10 @@ struct BuildOrder
 };
 
 // Coarse to fine: a level of k grades spreads them evenly over the way the curve goes (the distances added up), first and last
-// included, and adds what is still missing. From then on no grade is more than way / ( k - 1 ) from a built one, however the curve
-// jumps. Past the cap the last level stops early, and the 128 level's bound stays.
+// included, and adds what is still missing. From then on no grade is more than way / ( k - 1 ) from one of the level's, however the
+// curve jumps. Past the cap the last level stops early, and the 128 level's bound stays.
+// A build can fail, so from a BUILT grade it is at most way / ( k - 1 ) + the distance from the failed grade to its nearest built one.
+// Without a failure that second part is 0. Holding a level back for a failed grade would cost every other frame its look.
 inline BuildOrder buildOrder( const std::vector<Tuple> &tuples, size_t cap )
 {
     BuildOrder order;
@@ -256,7 +261,7 @@ public:
         std::shared_ptr<const Set> set;
         size_t firstNew = 0;
     };
-    // The newest job, up to its last finished build; a cancel keeps it.
+    // The newest job, up to its last finished build; a cancel keeps it. The last build counts only together with its publication.
     struct Progress
     {
         size_t tuples = 0, built = 0, failed = 0;
@@ -286,6 +291,7 @@ public:
         std::lock_guard<std::mutex> lock( m_mutex );
         ++m_serial;
         m_taken = 0;
+        m_ranOut = false;
         m_retired.splice( m_retired.end(), m_pending );
         m_retired.splice( m_retired.end(), m_outbox );
         m_wake.notify_one();
@@ -331,6 +337,12 @@ public:
         std::lock_guard<std::mutex> lock( m_mutex );
         return m_progress;
     }
+    // The job got no memory to begin with: it built nothing and may be started again.
+    bool ranOut( void ) const
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        return m_ranOut;
+    }
     void runPending( void ) { while( runOnce( false ) ) {} }
 
 private:
@@ -364,15 +376,17 @@ private:
             m_busy = true;
         }
         freeRetired();
-        // No memory for the list or a publication: the job ends with what it published.
-        try { if( !job.empty() ) runJob( *static_cast<const Job *>( job.front().get() ), serial ); } catch( const std::bad_alloc & ) {}
+        bool ranOut = false;
+        try { if( !job.empty() ) runJob( *static_cast<const Job *>( job.front().get() ), serial ); } catch( const std::bad_alloc & ) { ranOut = true; }
         job.clear();
         std::unique_lock<std::mutex> lock( m_mutex );
+        if( ranOut && m_serial == serial ) m_ranOut = true;
         m_busy = false;
         lock.unlock();
         m_idle.notify_all();
         return true;
     }
+    // The memory for the list and for every publication is taken before the first build: what is built is always handed over.
     void runJob( const Job &job, uint64_t serial )
     {
         const std::vector<Tuple> tuples = job.snapshot->tuples( [this, serial]() { return m_serial != serial; } );
@@ -380,6 +394,17 @@ private:
         Set set;
         set.identity = job.identity;
         set.tupleTotal = tuples.size();
+        set.items.reserve( order.indices.size() );
+        Garbage nodes; // the publications to come, in order; unpublished they are written through `copies`
+        std::vector<Set *> copies;
+        copies.reserve( order.publishAt.size() );
+        for( const size_t entries : order.publishAt )
+        {
+            const auto copy = std::make_shared<Set>( set );
+            copy->items.reserve( entries );
+            nodes.push_back( copy );
+            copies.push_back( copy.get() );
+        }
         size_t level = 0;
         for( size_t tried = 0; tried < order.indices.size() && m_serial == serial; )
         {
@@ -391,28 +416,28 @@ private:
             if( payload ) set.items.push_back( { index, set.built++, tuples[index], std::move( payload ) } );
             else ++set.failed;
             freeRetired();
+            Garbage published; // freed after the unlock: an untaken set this one replaces, or this one after a cancel
+            if( tried == order.publishAt[level] )
+            {
+                Set &copy = *copies[level++];
+                copy.items.assign( set.items.begin(), set.items.end() ); // reserved
+                std::sort( copy.items.begin(), copy.items.end(),
+                           []( const typename Set::Item &a, const typename Set::Item &b ) { return a.index < b.index; } );
+                copy.built = set.built;
+                copy.failed = set.failed;
+                copy.workerMs = set.workerMs;
+                published.splice( published.end(), nodes, nodes.begin() );
+            }
+            const bool due = !published.empty() && set.built > 0;
             {
                 std::lock_guard<std::mutex> lock( m_mutex );
-                if( m_serial == serial ) m_progress = { set.tupleTotal, set.built, set.failed, set.workerMs };
+                if( m_serial != serial ) return;
+                m_progress = { set.tupleTotal, set.built, set.failed, set.workerMs };
+                if( due ) m_outbox.swap( published ); // m_taken still says what the GUI thread has seen
             }
-            if( tried != order.publishAt[level] ) continue;
-            ++level;
-            if( set.built > 0 ) publish( set, job, serial );
+            // Without memory for the call the set stays in the outbox, and the owner's next poll takes it.
+            try { if( due && job.post ) job.post(); } catch( const std::bad_alloc & ) {}
         }
-    }
-    void publish( const Set &set, const Job &job, uint64_t serial )
-    {
-        auto copy = std::make_shared<Set>( set );
-        std::sort( copy->items.begin(), copy->items.end(),
-                   []( const typename Set::Item &a, const typename Set::Item &b ) { return a.index < b.index; } );
-        Garbage published;
-        published.push_back( std::move( copy ) );
-        {
-            std::lock_guard<std::mutex> lock( m_mutex );
-            if( m_serial != serial ) return;
-            m_outbox.swap( published ); // an untaken one is freed at the return; m_taken still says what the GUI thread has seen
-        }
-        if( job.post ) job.post();
     }
 
     const bool m_ownThread;
@@ -425,6 +450,7 @@ private:
     Garbage m_retired;
     Progress m_progress;
     size_t m_taken = 0;
+    bool m_ranOut = false;
     bool m_busy = false;
     std::atomic<bool> m_stopped{ false };
     Thread m_thread;
@@ -436,10 +462,12 @@ struct LookState
 {
     explicit LookState( bool ownThread = true ) : builder( ownThread ) {}
 
-    // Lets go of a job and set of other settings or another curve, and of a fixed look of other settings.
+    // A job is there and did not run out of memory before its first build.
+    bool jobStands( void ) const { return hasJob && !builder.ranOut(); }
+    // Lets go of a job and set of other settings or another curve, or of a job that ran out, and of a fixed look of other settings.
     void keepOnly( const Identity &wanted )
     {
-        if( hasJob && !( identity == wanted ) ) dropSet();
+        if( hasJob && !( jobStands() && identity == wanted ) ) dropSet();
         if( fixedBaseGen != wanted.baseGen ) dropFixed();
     }
     void start( const Identity &wanted, std::shared_ptr<const Snapshot> snapshot, std::function<void()> post )

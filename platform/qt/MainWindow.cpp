@@ -3686,6 +3686,8 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
         setMlvCpuCores( m_pMlvObject, cores );
     }
 
+    if( ui->actionPlay->isChecked() ) pollDynamicLookSet();
+
     //Trigger Drawing
     static int lastDrawnPlaybackPosition = -1;
     if( !ui->actionPlay->isChecked() )
@@ -26428,12 +26430,11 @@ namespace
 inline uint64_t computeDynamicBaseConfigDigest(
     const GpuPreviewProcessingConfig &baseCfg,
     const processingObject_t *proc,
-    uint64_t fallbackGeneration,
     uint64_t gradientMaskRevision )
 {
     if( !baseCfg.enabled )
     {
-        return ( 1ULL << 63 ) | ( fallbackGeneration & ~( 1ULL << 63 ) );
+        return ( 1ULL << 63 ) | dynamic_look::liveSettingsKey( *proc, gradientMaskRevision );
     }
     uint64_t h = 14695981039346656037ULL;
     auto mix64 = [&h]( uint64_t v )
@@ -26484,7 +26485,14 @@ void MainWindow::refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *rece
     {
         m_activeDynamicLookCurve = std::move( parsed );
         m_activeDynamicLookReceipt = receipt;
+        redrawHeldFrameForDynamicLook();
     }
+}
+
+// A loop that holds one frame draws it once, and only a draw looks its grade up: a new curve needs one more.
+void MainWindow::redrawHeldFrameForDynamicLook( void )
+{
+    if( ui->actionPlay->isChecked() ) m_playbackRedrawAfterResize = true;
 }
 
 static dynamic_look::Tuple dynamicLookGradeAt( const lookassist::LookAssistKeyframeCurve &curve, int frameIndex )
@@ -26529,11 +26537,17 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
         if( served.entry ) ov.processingClone = served.entry->processingClone;
     };
 
-    if( dynamicLookCurveActive() )
+    if( dynamicLookCurveActive() ) try
     {
         const dynamic_look::Tuple exact = dynamicLookGradeAt( m_activeDynamicLookCurve, frameIndex );
         const dynamic_look::Tuple wanted = ui->actionPlay->isChecked() ? dynamic_look::quantize( exact ) : exact;
         apply( wanted, dynamicOverrideCacheEntry( wanted, false ) );
+        return ov;
+    }
+    catch( const std::bad_alloc & ) // the evaluation allocates: this draw shows the base grade
+    {
+        apply( {}, {} );
+        redrawHeldFrameForDynamicLook();
         return ov;
     }
     // No curve is active any more (switched off, reset): its set stops building and goes.
@@ -26565,7 +26579,9 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
                 }
 
                 const dynamic_look::Tuple wanted{ targetExp, targetTemp, targetTint };
-                apply( wanted, dynamicOverrideCacheEntry( wanted, true ) );
+                for( int attempt = 0; attempt < 2 && !ov.processingClone; ++attempt ) apply( wanted, dynamicOverrideCacheEntry( wanted, true ) );
+                // No memory twice: served nothing, not the base grade, so the engine builds the frame's own grade (dynamicLookProcessing).
+                if( !ov.processingClone ) ov.source = dynamic_look::Source::None;
             }
         }
     }
@@ -26574,13 +26590,20 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
 
 uint64_t MainWindow::dynamicLookBaseGen( void )
 {
-    return computeDynamicBaseConfigDigest( gpuPreviewProcessingConfigForCurrentSettings( nullptr ), m_pProcessingObject,
-                                           m_gpuPreviewProcessingConfigCacheGeneration, m_gradientMaskRevision );
+    const GpuPreviewProcessingConfig base = gpuPreviewProcessingConfigForCurrentSettings( nullptr );
+    if( base.enabled ) return computeDynamicBaseConfigDigest( base, m_pProcessingObject, m_gradientMaskRevision );
+    // A disabled base is read whole (a few MB), so once per config generation: a changed setting always moves that before a draw.
+    if( m_dynamicLookDisabledBaseGeneration != m_gpuPreviewProcessingConfigCacheGeneration )
+    {
+        m_dynamicLookDisabledBaseKey = computeDynamicBaseConfigDigest( base, m_pProcessingObject, m_gradientMaskRevision );
+        m_dynamicLookDisabledBaseGeneration = m_gpuPreviewProcessingConfigCacheGeneration;
+    }
+    return m_dynamicLookDisabledBaseKey;
 }
 
 // syncBuild: the reopened-CinemaDNG metadata grade, always built exactly here, playing or not; it leaves the grade set alone.
 // A curve lookup made while Play is checked never clones or builds: it starts the set when none matches and is served from it.
-// Without memory the frame gets the base grade, and the next lookup tries again.
+// Without memory the frame gets the base grade, and the next lookup tries again: a held frame is drawn once more for it.
 MainWindow::DynamicLookServed MainWindow::dynamicOverrideCacheEntry( const dynamic_look::Tuple &wanted, bool syncBuild )
 try
 {
@@ -26635,6 +26658,7 @@ try
 }
 catch( const std::bad_alloc & )
 {
+    redrawHeldFrameForDynamicLook();
     return {};
 }
 
@@ -26732,13 +26756,14 @@ try
     }
     snapshot->curve = m_activeDynamicLookCurve;
     snapshot->totalFrames = identity.totalFrames;
+    // The worker may finish a build before start() returns, so the room for the whole set is made first.
+    trimDynamicLookPausedCache( dynamic_look::kMaxKeptEntries - dynamic_look::kMaxSetEntries );
     // Held while a Look Assist analysis pumps the event loop: the install reads the processing object the analysis changes.
     const auto post = [this]() {
         QMetaObject::invokeMethod( this, [this]() { m_lookAssistPump.runOrHold( [this]() { installDynamicLookSet(); } ); },
                                    Qt::QueuedConnection );
     };
     m_dynamicLook.start( identity, std::move( snapshot ), post );
-    trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
 }
 catch( const std::bad_alloc & )
 {
@@ -26757,15 +26782,25 @@ void MainWindow::installDynamicLookSet( void )
     } );
     if( !installed ) return;
     trimDynamicLookPausedCache( dynamicLookPausedCapacity() );
-    // Not m_frameChanged: set before a tick it also drops the base config, which re-keys a disabled one and would restart the set.
-    if( ui->actionPlay->isChecked() ) m_playbackRedrawAfterResize = true;
+    // Not m_frameChanged: set before a tick it also drops the base config, which no new grade changes.
+    redrawHeldFrameForDynamicLook();
+}
+
+// Every playing tick. Takes a publication whose queued call got no memory. And while the curve has no job (no memory for its start,
+// or none for its list), one more draw even of a held frame: its lookup starts the job again.
+void MainWindow::pollDynamicLookSet( void )
+{
+    if( m_lookAssistPump.sessionOpen() || !dynamicLookCurveActive() ) return;
+    installDynamicLookSet();
+    if( !m_dynamicLook.jobStands() ) redrawHeldFrameForDynamicLook();
 }
 
 size_t MainWindow::dynamicLookPausedCapacity( void ) const
 {
     // Until the first publication says how many grades the curve has, the job may build up to the cap.
-    if( !m_dynamicLook.hasJob ) return 256;
-    return 256 - ( m_dynamicLook.set ? std::min( m_dynamicLook.set->tupleTotal, dynamic_look::kMaxSetEntries ) : dynamic_look::kMaxSetEntries );
+    if( !m_dynamicLook.hasJob ) return dynamic_look::kMaxKeptEntries;
+    return dynamic_look::kMaxKeptEntries
+         - ( m_dynamicLook.set ? std::min( m_dynamicLook.set->tupleTotal, dynamic_look::kMaxSetEntries ) : dynamic_look::kMaxSetEntries );
 }
 
 void MainWindow::trimDynamicLookPausedCache( size_t keep )
@@ -26901,14 +26936,16 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
             invalidateGpuPreviewProcessingConfigCache();
-            // Paused, the set starts now, so Play finds it built. While playing the next lookup starts it. With a disabled base config
-            // the next draw moves the key, so a set started here would be thrown away.
-            if( landedCurve.isDynamic() && m_pProcessingObject && !ui->actionPlay->isChecked()
-             && gpuPreviewProcessingConfigForCurrentSettings( nullptr ).enabled )
+            // Paused, the set starts now, so Play finds it built. While playing the lookup of the next draw starts it.
+            redrawHeldFrameForDynamicLook();
+            if( landedCurve.isDynamic() && m_pProcessingObject && !ui->actionPlay->isChecked() ) try
             {
                 const dynamic_look::Identity identity = dynamicLookIdentity();
                 m_dynamicLook.keepOnly( identity );
                 if( !m_dynamicLook.hasJob ) startDynamicLookSet( identity );
+            }
+            catch( const std::bad_alloc & ) // no memory for the key: no job, and the landing goes on
+            {
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
@@ -26945,6 +26982,7 @@ void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dT
     m_activeDynamicLookCurve.applyManualOffset( dExp, dTemp, dTint );
     ACTIVE_RECEIPT->setLookAssistKeyframes( m_activeDynamicLookCurve.serialize() );
     invalidateGpuPreviewProcessingConfigCache();
+    redrawHeldFrameForDynamicLook();
 }
 
 GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForCurrentSettings(

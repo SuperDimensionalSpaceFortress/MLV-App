@@ -360,9 +360,13 @@ TEST(LookAssistDynamicSetWiring, TheSetStartsFromAPlayingLookupAndAPausedLanding
     const QString source = mainWindowCode();
     ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("startDynamicLookSet")))); // the definition and two calls
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLook.start"))));
+    // The landing: the key is built inside the guard, and what follows (progress cleanup, the paused refresh) is outside it. A frame
+    // that Play holds gets one more draw, whose lookup starts the set.
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "if\\( landedCurve\\.isDynamic\\(\\) && m_pProcessingObject && !ui->actionPlay->isChecked\\(\\)\\s*"
-        "&& gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\)\\.enabled \\)\\s*\\{[^{}]*startDynamicLookSet\\( identity \\);"))));
+        "redrawHeldFrameForDynamicLook\\(\\);\\s*"
+        "if\\( landedCurve\\.isDynamic\\(\\) && m_pProcessingObject && !ui->actionPlay->isChecked\\(\\) \\) try\\s*"
+        "\\{\\s*const dynamic_look::Identity identity = dynamicLookIdentity\\(\\);[^{}]*startDynamicLookSet\\( identity \\);\\s*\\}\\s*"
+        "catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}\\s*logInteractionEvent\\([^{}]*clearLookAssistProgress\\(\\);\\s*requestFrameRefresh\\("))));
     // The reopened-CinemaDNG grade is built synchronously; the curve is not.
     const QString frame = functionCode(source, QStringLiteral("MainWindow::dynamicLookOverrideForFrame( int frameIndex )"));
     ASSERT_EQ(1, static_cast<int>(frame.count(QStringLiteral("dynamicOverrideCacheEntry( wanted, false )"))));
@@ -410,10 +414,17 @@ TEST(LookAssistDynamicSetWiring, TheBaseDigestCarriesWhatABuildClonesAndTheConfi
         "if\\( baseCfg\\.applyGradient \\) std::memcpy\\( &gradientStops, &proc->gradient_exposure_stops, sizeof\\( gradientStops \\) \\);\\s*"
         "mix64\\( gradientStops \\);\\s*mix64\\( proc->tonemap_function \\);"))));
     ASSERT_FALSE(digest.contains(QStringLiteral("GpuPreviewLutGroupWbMatrix"))); // every entry replaces the white balance
-    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("computeDynamicBaseConfigDigest(")))); // the definition and one call
-    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "computeDynamicBaseConfigDigest\\( gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\), m_pProcessingObject,\\s*"
-        "m_gpuPreviewProcessingConfigCacheGeneration, m_gradientMaskRevision \\);"))));
+    // A disabled base is keyed by its settings, not by the config generation: every refresh moves that, Play start's too, and the last
+    // paused look would go. The generation only says when to read the settings again.
+    ASSERT_TRUE(digest.contains(QRegularExpression(QStringLiteral(
+        "if\\( !baseCfg\\.enabled \\)\\s*\\{\\s*return \\( 1ULL << 63 \\) \\| dynamic_look::liveSettingsKey\\( \\*proc, gradientMaskRevision \\);"))));
+    ASSERT_FALSE(digest.contains(QStringLiteral("eneration")));
+    ASSERT_EQ(3, static_cast<int>(source.count(QStringLiteral("computeDynamicBaseConfigDigest(")))); // the definition and two calls
+    ASSERT_TRUE(functionCode(source, QStringLiteral("uint64_t MainWindow::dynamicLookBaseGen( void )")).contains(QRegularExpression(QStringLiteral(
+        "if\\( base\\.enabled \\) return computeDynamicBaseConfigDigest\\( base, m_pProcessingObject, m_gradientMaskRevision \\);\\s*"
+        "if\\( m_dynamicLookDisabledBaseGeneration != m_gpuPreviewProcessingConfigCacheGeneration \\)\\s*\\{\\s*"
+        "m_dynamicLookDisabledBaseKey = computeDynamicBaseConfigDigest\\( base, m_pProcessingObject, m_gradientMaskRevision \\);\\s*"
+        "m_dynamicLookDisabledBaseGeneration = m_gpuPreviewProcessingConfigCacheGeneration;\\s*\\}\\s*return m_dynamicLookDisabledBaseKey;"))));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("processingSetGradientMask("))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "processingSetGradientMask\\( m_pProcessingObject,[^;]*;\\s*\\+\\+m_gradientMaskRevision;"))));
@@ -486,6 +497,7 @@ TEST(LookAssistDynamicSetWiring, ACurveThatEndedTakesItsSetWithItAtTheNextDraw)
     const QString frame = functionCode(mainWindowCode(), QStringLiteral("MainWindow::dynamicLookOverrideForFrame( int frameIndex )"));
     static const QRegularExpression ended(QStringLiteral(
         "apply\\( wanted, dynamicOverrideCacheEntry\\( wanted, false \\) \\);\\s*return ov;\\s*\\}\\s*"
+        "catch\\( const std::bad_alloc & \\)\\s*\\{[^}]*\\{\\}, \\{\\} \\);\\s*redrawHeldFrameForDynamicLook\\(\\);\\s*return ov;\\s*\\}\\s*"
         "if\\( m_dynamicLook\\.hasJob \\) dropDynamicLooks\\(\\);"));
     ASSERT_TRUE(ended.match(frame).hasMatch());
 }
@@ -495,9 +507,53 @@ TEST(LookAssistDynamicSetWiring, AnInstallArmsOneDrawOfAHeldFrameAndMarksNoFrame
     // What the two flags do to a tick: AFrameThatPlayHoldsGetsItsExactGrade.
     const QString install = functionCode(mainWindowCode(), QStringLiteral("void MainWindow::installDynamicLookSet( void )"));
     static const QRegularExpression held(QStringLiteral(
-        "if\\( !installed \\) return;[^{}]*if\\( ui->actionPlay->isChecked\\(\\) \\) m_playbackRedrawAfterResize = true;"));
+        "if\\( !installed \\) return;[^{}]*redrawHeldFrameForDynamicLook\\(\\);"));
     ASSERT_TRUE(held.match(install).hasMatch());
     ASSERT_FALSE(install.contains(QStringLiteral("m_frameChanged")));
+}
+
+TEST(LookAssistDynamicSetWiring, AFrameThatPlayHoldsIsDrawnAgainForANewCurveALostCallAndAMissingJob)
+{
+    const QString source = mainWindowCode();
+    ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::redrawHeldFrameForDynamicLook( void )"))
+        .contains(QStringLiteral("if( ui->actionPlay->isChecked() ) m_playbackRedrawAfterResize = true;")));
+    // Every place that gives the active curve new keyframes: the landing, a receipt's curve, a manual offset.
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("m_activeDynamicLookCurve = "))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_activeDynamicLookCurve.applyManualOffset("))));
+    for (const char * signature : {"void MainWindow::refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *receipt )",
+                                   "void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dTint )",
+                                   "void MainWindow::startDynamicLookAssistSamplingForReceipt("}) {
+        const QString code = functionCode(source, QString::fromLatin1(signature));
+        ASSERT_TRUE(code.lastIndexOf(QStringLiteral("redrawHeldFrameForDynamicLook();")) > code.lastIndexOf(QStringLiteral("m_activeDynamicLookCurve")) - 200);
+        ASSERT_TRUE(code.contains(QStringLiteral("redrawHeldFrameForDynamicLook();")));
+    }
+    // The playing tick takes a set whose queued call got no memory, and asks for a draw while the curve has no job, before the
+    // duplicate suppression reads the flag.
+    const QString poll = functionCode(source, QStringLiteral("void MainWindow::pollDynamicLookSet( void )"));
+    ASSERT_TRUE(poll.contains(QRegularExpression(QStringLiteral(
+        "if\\( m_lookAssistPump\\.sessionOpen\\(\\) \\|\\| !dynamicLookCurveActive\\(\\) \\) return;\\s*installDynamicLookSet\\(\\);\\s*"
+        "if\\( !m_dynamicLook\\.jobStands\\(\\) \\) redrawHeldFrameForDynamicLook\\(\\);"))));
+    const QString tick = functionCode(source, QStringLiteral("void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )"));
+    const int polled = tick.indexOf(QStringLiteral("if( ui->actionPlay->isChecked() ) pollDynamicLookSet();"));
+    ASSERT_TRUE(polled > 0 && polled < tick.indexOf(QStringLiteral("suppressDuplicatePlaybackDraw(")));
+}
+
+TEST(LookAssistDynamicSetWiring, ABuiltGradeNeedsNoMoreMemoryToBeHandedOver)
+{
+    // Every allocation of a job comes before its first build. Under real allocation failures: the round's own program, oom-r14.cpp.
+    const QString header = readSource(QStringLiteral("platform/qt/DynamicLookSet.h"), true);
+    const QString job = functionCode(header, QStringLiteral("void runJob( const Job &job, uint64_t serial )"));
+    const int builds = job.indexOf(QStringLiteral("for( size_t tried = 0;"));
+    ASSERT_TRUE(builds > 0);
+    ASSERT_TRUE(job.indexOf(QStringLiteral("set.items.reserve( order.indices.size() );")) < builds);
+    ASSERT_TRUE(job.indexOf(QStringLiteral("copy->items.reserve( entries );")) < builds);
+    const QString after = job.mid(builds);
+    for (const char * allocates : {"make_shared", "std::vector", "reserve(", "std::list", "Set copy", "Set( "}) {
+        ASSERT_FALSE(after.contains(QLatin1String(allocates)));
+    }
+    ASSERT_EQ(1, static_cast<int>(after.count(QStringLiteral("push_back(")))); // into the reserved items
+    // The figures of the last build and its set go out under one lock.
+    ASSERT_TRUE(after.contains(QRegularExpression(QStringLiteral("m_progress = \\{[^}]*\\};\\s*if\\( due \\) m_outbox\\.swap\\( published \\);"))));
 }
 
 TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBeforeItStarts)
@@ -508,10 +564,13 @@ TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBef
     const int clone = start.indexOf(QStringLiteral("processingCloneForRenderOverride("));
     const int job = start.indexOf(QStringLiteral("m_dynamicLook.start("));
     ASSERT_TRUE(owner > 0 && clone > owner && job > clone);
-    ASSERT_TRUE(start.indexOf(QStringLiteral("trimDynamicLookPausedCache( dynamicLookPausedCapacity() );")) > job);
+    // The worker may finish a build before start() returns, so the room for a whole set is there before the job is.
+    const int trim = start.indexOf(QStringLiteral("trimDynamicLookPausedCache( dynamic_look::kMaxKeptEntries - dynamic_look::kMaxSetEntries );"));
+    ASSERT_TRUE(trim > clone && trim < job);
+    ASSERT_EQ(1, static_cast<int>(start.count(QStringLiteral("trimDynamicLookPausedCache("))));
     const QString room = functionCode(source, QStringLiteral("size_t MainWindow::dynamicLookPausedCapacity( void ) const"));
     static const QRegularExpression left(QStringLiteral(
-        "if\\( !m_dynamicLook\\.hasJob \\) return 256;\\s*return 256 - \\( m_dynamicLook\\.set \\? "
+        "if\\( !m_dynamicLook\\.hasJob \\) return dynamic_look::kMaxKeptEntries;\\s*return dynamic_look::kMaxKeptEntries\\s*- \\( m_dynamicLook\\.set \\? "
         "std::min\\( m_dynamicLook\\.set->tupleTotal, dynamic_look::kMaxSetEntries \\) : dynamic_look::kMaxSetEntries \\);"));
     ASSERT_TRUE(left.match(room).hasMatch());
 }
@@ -559,11 +618,11 @@ TEST(LookAssistDynamicSetWiring, NoMemoryLeavesTheFrameItsFixedOrBaseGradeAndNoJ
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "void MainWindow::startDynamicLookSet\\( const dynamic_look::Identity &identity \\)\\s*try\\s*\\{[^}]*make_shared<DynamicLookSnapshot>"))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "trimDynamicLookPausedCache\\( dynamicLookPausedCapacity\\(\\) \\);\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
+        "m_dynamicLook\\.start\\( identity, std::move\\( snapshot \\), post \\);\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "MainWindow::dynamicOverrideCacheEntry\\( const dynamic_look::Tuple &wanted, bool syncBuild \\)\\s*try\\s*\\{"))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "return \\{ dynamic_look::Source::Exact, wanted, entry \\};\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*return \\{\\};\\s*\\}"))));
+        "return \\{ dynamic_look::Source::Exact, wanted, entry \\};\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*redrawHeldFrameForDynamicLook\\(\\);\\s*return \\{\\};\\s*\\}"))));
 }
 
 TEST(LookAssistDynamicSetWiring, AFrameServedNoCloneRendersThroughTheLiveObjectNotTheCinemaDngGrade)
@@ -578,9 +637,17 @@ TEST(LookAssistDynamicSetWiring, AFrameServedNoCloneRendersThroughTheLiveObjectN
     ASSERT_EQ(2, static_cast<int>(render.count(QStringLiteral("dynamicOverrideGuard"))));
     const QString choose = functionCode(render, QStringLiteral("processingObject_t *dynamicLookProcessing("));
     ASSERT_TRUE(choose.contains(QRegularExpression(QStringLiteral(
-        "if\\( !look\\.active \\) return nullptr;\\s*if\\( look\\.processingClone \\) return look\\.processingClone\\.get\\(\\);\\s*"
+        "if\\( !look\\.active \\|\\| look\\.source == dynamic_look::Source::None \\) return nullptr;\\s*if\\( look\\.processingClone \\) return look\\.processingClone\\.get\\(\\);\\s*"
         "return clip \\? clip->processing : nullptr;"))));
     const QString mlv = readSource(QStringLiteral("src/mlv/video_mlv.c"), true);
     ASSERT_TRUE(functionCode(mlv, QStringLiteral("mlv_create_dng_frame_processing_override(const mlvObject_t * video,"))
         .contains(QStringLiteral("!isDngFolderLoaded(video) || g_mlv_thread_processing_override ||")));
+    // The frame's own metadata grade is the other case: when the GUI thread had no memory for it twice, no override is set and the
+    // engine builds it. Only this branch says Source::None; a curve's lookup never does.
+    const QString main = mainWindowCode();
+    const QString frame = functionCode(main, QStringLiteral("MainWindow::dynamicLookOverrideForFrame( int frameIndex )"));
+    ASSERT_TRUE(frame.contains(QRegularExpression(QStringLiteral(
+        "for\\( int attempt = 0; attempt < 2 && !ov\\.processingClone; \\+\\+attempt \\) apply\\( wanted, dynamicOverrideCacheEntry\\( wanted, true \\) \\);\\s*"
+        "if\\( !ov\\.processingClone \\) ov\\.source = dynamic_look::Source::None;"))));
+    ASSERT_EQ(1, static_cast<int>(main.count(QStringLiteral("source = dynamic_look::Source::None"))));
 }

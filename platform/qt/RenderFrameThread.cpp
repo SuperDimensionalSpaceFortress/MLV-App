@@ -67,9 +67,10 @@ struct ScopedThreadProcessingOverride
 
 // What a frame with an active dynamic look renders through: the clone it was served, or the live object (the base grade) when it was
 // served none. Some override is always set then: without one, a CinemaDNG frame would add its own baseline exposure and white balance.
+// Source::None is that very grade when the GUI thread had no memory for it: no override, and the engine builds it itself.
 processingObject_t *dynamicLookProcessing( const RenderFrameThread::DynamicLookOverride &look, const mlvObject_t *clip )
 {
-    if( !look.active ) return nullptr;
+    if( !look.active || look.source == dynamic_look::Source::None ) return nullptr;
     if( look.processingClone ) return look.processingClone.get();
     return clip ? clip->processing : nullptr;
 }

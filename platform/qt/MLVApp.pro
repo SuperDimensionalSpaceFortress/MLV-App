@@ -398,6 +398,7 @@ HEADERS += MainWindow.h \
            LookAssistAnalysisPump.h \
            DynamicLookAssistSampler.h \
            DynamicLookSet.h \
+           DynamicLookBaseKey.h \
            SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \
            PlaybackConformPolicy.h \
