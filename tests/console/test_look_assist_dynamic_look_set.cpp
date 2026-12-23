@@ -28,6 +28,7 @@ struct FakeEntry
 {
     Tuple tuple;
     int prepared = 0; // how often a publication called it new
+    LivingGrade living;
 };
 
 struct FakeSnapshot
@@ -1013,6 +1014,147 @@ TEST(LookAssistDynamicSet, APublicationWhoseCallGotNoMemoryWaitsForThePollAndThe
         ASSERT_EQ( figures.built, looks.set->items.size() );
         for( const Tuple &t : exposures( 40 ) ) ASSERT_TRUE( looks.lookup( t ).source == Source::Exact );
     }
+}
+
+namespace
+{
+
+// How MainWindow keeps its grades (dynamicOverrideCacheEntry, startDynamicLookSet, installDynamicLookSet, dropDynamicLooks), around the
+// real builder and state. The worker runs only inside runPending(), and a build calls duringBuild: the GUI thread while the worker is slow.
+struct Keeper
+{
+    FakeLooks looks{ false };
+    std::vector<std::shared_ptr<FakeEntry>> paused; // oldest first
+    std::function<void()> duringBuild = []() {};
+    bool building = false;
+    bool cancelledInBuild = false; // the job of the build in flight was dropped
+    size_t most = 0;               // alive right after a grade was made, with no cancelled job in its build
+    size_t mostCancelled = 0;      // the same with one
+
+    size_t capacity( void ) const
+    {
+        if( !looks.hasJob ) return kMaxKeptEntries;
+        return kMaxKeptEntries - ( looks.set ? std::min( looks.set->tupleTotal, kMaxSetEntries ) : kMaxSetEntries );
+    }
+    void trim( size_t keep )
+    {
+        while( paused.size() > keep )
+        {
+            looks.builder.retire( std::move( paused.front() ) );
+            paused.erase( paused.begin() );
+        }
+    }
+    void note( void )
+    {
+        size_t &m = cancelledInBuild ? mostCancelled : most;
+        m = std::max( m, LivingGrade::alive() );
+    }
+    void pausedGrade( bool fixed )
+    {
+        trim( capacity() - 1 );
+        looks.builder.makeRoom();
+        paused.push_back( entryOf( {} ) );
+        if( fixed ) looks.applyFixed( 1, {}, paused.back() );
+        note();
+    }
+    void drop( void )
+    {
+        looks.dropSet();
+        cancelledInBuild = building;
+        trim( 0 );
+    }
+    void start( int grades )
+    {
+        auto snapshot = std::make_shared<FakeSnapshot>();
+        snapshot->list = exposures( grades );
+        snapshot->onBuild = [this]( const Tuple &t ) {
+            building = true;
+            cancelledInBuild = false;
+            auto entry = entryOf( t );
+            note();
+            duringBuild();
+            building = cancelledInBuild = false;
+            return entry;
+        };
+        trim( kMaxKeptEntries - kMaxSetEntries );
+        looks.start( identityOf( 1, grades ), snapshot, [this]() {
+            if( looks.install( []( FakeEntry & ) {} ) ) trim( capacity() );
+        } );
+        cancelledInBuild = building;
+    }
+};
+
+} // namespace
+
+TEST(LookAssistDynamicSet, ASlowWorkerNeverLetsMoreGradesLiveThanTheBound)
+{
+    ASSERT_EQ( size_t( 0 ), LivingGrade::alive() );
+    {
+        // A pause and 600 new grades while the worker frees nothing: the cache is full at 252, and each further one frees one.
+        Keeper k;
+        for( int i = 0; i < 600; ++i ) k.pausedGrade( true );
+        ASSERT_EQ( kMaxKeptEntries, k.most );
+    }
+    {
+        // The worst case: a job is dropped in its last build, then 600 paused grades beside another fixed look, all while that build
+        // runs. Nothing is refused, so the job's 248 and the kept 252 and the fixed look live together.
+        Keeper k;
+        int builds = 0;
+        k.duringBuild = [&]() {
+            if( ++builds != static_cast<int>( kMaxSetEntries ) ) return;
+            k.drop();
+            k.pausedGrade( true );
+            for( int i = 0; i < 600; ++i ) k.pausedGrade( false );
+            ASSERT_EQ( kMaxKeptEntries, k.paused.size() );
+        };
+        k.start( 300 );
+        k.looks.builder.runPending();
+        ASSERT_EQ( static_cast<int>( kMaxSetEntries ), builds );
+        ASSERT_EQ( kMaxSetEntries + kMaxKeptEntries + 1, k.mostCancelled );
+        ASSERT_TRUE( k.mostCancelled <= kMaxAliveEntries );
+        ASSERT_EQ( kMaxKeptEntries + 1, LivingGrade::alive() ); // the build ended: the job's are gone
+        ASSERT_TRUE( k.most <= 256 );
+    }
+    // Random orders of paused grades, dropped jobs, new jobs and worker rounds, before and inside the builds.
+    uint32_t state = 4711;
+    const auto random = [&state]( int below ) {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<int>( ( state >> 8 ) % static_cast<uint32_t>( below ) );
+    };
+    size_t most = 0;
+    size_t mostCancelled = 0;
+    for( int run = 0; run < 200; ++run )
+    {
+        Keeper k;
+        int startsLeft = 6;
+        const auto step = [&]() {
+            const int what = random( 40 );
+            if( what == 0 ) k.drop();
+            else if( what == 1 && startsLeft > 0 )
+            {
+                --startsLeft;
+                k.start( 1 + random( 300 ) );
+            }
+            else if( what < 6 )
+            {
+                for( int i = random( 300 ); i > 0; --i ) k.pausedGrade( random( 2 ) != 0 );
+            }
+            else k.pausedGrade( random( 2 ) != 0 );
+        };
+        k.duringBuild = [&]() { for( int i = random( 60 ) == 0 ? random( 60 ) : 0; i > 0; --i ) step(); };
+        for( int i = 0; i < 40; ++i )
+        {
+            step();
+            if( random( 3 ) == 0 ) k.looks.builder.runPending();
+        }
+        most = std::max( most, k.most );
+        mostCancelled = std::max( mostCancelled, k.mostCancelled );
+    }
+    std::printf( "[living-grades] most=%d with_a_cancelled_job=%d bound=%d\n", static_cast<int>( most ), static_cast<int>( mostCancelled ),
+                 static_cast<int>( kMaxAliveEntries ) );
+    ASSERT_TRUE( most <= 256 );
+    ASSERT_TRUE( mostCancelled > 256 && mostCancelled <= kMaxAliveEntries );
+    ASSERT_EQ( size_t( 0 ), LivingGrade::alive() );
 }
 
 TEST(LookAssistDynamicSet, AJobThatCannotRunIsNotKeptAndTheFiguresOutliveACancel)

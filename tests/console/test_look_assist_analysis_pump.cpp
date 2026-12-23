@@ -664,8 +664,15 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     // reads the live processing object, which the analysis changes).
     ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
-        "QMetaObject::invokeMethod( this, [this]() { m_lookAssistPump.runOrHold( [this]() { installDynamicLookSet(); } ); }," ) ) ) );
-    ASSERT_EQ( 2, static_cast<int>( source.count( QStringLiteral( "installDynamicLookSet(" ) ) ) );   // that call and the definition
+        "QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );" ) ) ) );
+    const QString deliver = functionBody( source, QStringLiteral( "void MainWindow::deliverDynamicLookSet(" ) );
+    ASSERT_TRUE( deliver.contains( QStringLiteral(
+        "if( m_lookAssistPump.sessionOpen() ) m_lookAssistPump.hold( [this]() { deliverDynamicLookSet(); } );\n    else installDynamicLookSet();" ) ) );
+    // The definition, the delivery above, and the playing tick's poll, which returns while an analysis session is open.
+    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "installDynamicLookSet(" ) ) ) );
+    const QString poll = functionBody( source, QStringLiteral( "void MainWindow::pollDynamicLookSet(" ) );
+    const int guard = poll.indexOf( QStringLiteral( "if( m_lookAssistPump.sessionOpen() || !dynamicLookCurveActive() ) return;" ) );
+    ASSERT_TRUE( guard >= 0 && guard < poll.indexOf( QStringLiteral( "installDynamicLookSet();" ) ) );
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),

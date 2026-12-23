@@ -45,9 +45,31 @@ inline bool operator==( const Tuple &a, const Tuple &b )
 }
 
 static constexpr size_t kMaxSetEntries = 248;
-// The set and the paused cache together. At most 256 grades may be alive: four places are left for the fixed look, the entry being
-// made and what the worker has not freed yet.
+// The set and the paused cache together. The fixed look, the grade the worker is freeing and the one being made come on top: at most 256
+// are alive while the worker has no cancelled job and no dropped set in hand.
 static constexpr size_t kMaxKeptEntries = 252;
+// The real upper bound. A cancelled job holds what it built until its current build ends, a dropped set until the worker has freed it, and
+// the GUI thread neither waits for that nor refuses to keep a grade: the kept ones, the fixed look, the grades of one such job or set (the
+// worker has one at a time), and one more it is freeing. A request that is queued or on screen may hold the clone of a grade that is gone;
+// those come on top.
+static constexpr size_t kMaxAliveEntries = kMaxKeptEntries + 1 + kMaxSetEntries + 1;
+
+// A member of every grade. alive(): how many there are, whoever holds them: the cache, a set, the worker or the retired list.
+struct LivingGrade
+{
+    LivingGrade() { ++count(); }
+    ~LivingGrade() { --count(); }
+    LivingGrade( const LivingGrade & ) = delete;
+    LivingGrade &operator=( const LivingGrade & ) = delete;
+    static size_t alive( void ) { return count(); }
+
+private:
+    static std::atomic<size_t> &count( void )
+    {
+        static std::atomic<size_t> n{ 0 };
+        return n;
+    }
+};
 
 inline int quantizeSignedStep( int val, int step )
 {
@@ -243,7 +265,8 @@ inline uint64_t unhashedInputsKey( bool applyGradient, uint64_t gradientMaskRevi
 
 // Builds one set at a time on its own thread. Snapshot has tuples( cancelled ) -> std::vector<Tuple> and build( Tuple ) ->
 // std::shared_ptr<Payload>; null or no memory is a failed build. start, cancel, take and retire never wait for a build: the mutex
-// guards pointer moves only, and what they drop is freed on the worker (by the caller when the system gives no thread or no memory).
+// guards pointer moves only, and what they drop is freed on the worker (by the caller when the system gives no thread or no memory, and
+// by makeRoom()).
 template <typename Snapshot, typename Payload, typename Thread = std::thread>
 class SetBuilder
 {
@@ -325,6 +348,11 @@ public:
         if( !startThread() ) freeRetired();
         m_wake.notify_one();
     }
+    // The owner calls it before it makes a grade: with kMaxKeptEntries alive it frees retired ones itself. It never waits for the worker.
+    void makeRoom( void )
+    {
+        while( LivingGrade::alive() >= kMaxKeptEntries && freeOneRetired() ) {}
+    }
     void stopAndJoin( void )
     {
         m_stopped = true; // the cancel locks after it, so a worker about to wait sees it
@@ -355,11 +383,15 @@ private:
         try { m_thread = Thread( [this]() { while( runOnce( true ) ) {} } ); } catch( const std::exception & ) {} // no thread or no memory
         return m_thread.joinable();
     }
-    void freeRetired( void )
+    // One at a time: a slow thread has one item in hand, and makeRoom() reaches the others.
+    void freeRetired( void ) { while( freeOneRetired() ) {} }
+    bool freeOneRetired( void )
     {
-        Garbage garbage; // declared before the lock: freed after the unlock
+        Garbage one; // declared before the lock: freed after the unlock
         std::lock_guard<std::mutex> lock( m_mutex );
-        garbage.swap( m_retired );
+        if( m_retired.empty() ) return false;
+        one.splice( one.end(), m_retired, m_retired.begin() );
+        return true;
     }
     // One round of the worker: frees what was retired, then runs the pending job. False: stopped, or nothing to do and !wait.
     bool runOnce( bool wait )

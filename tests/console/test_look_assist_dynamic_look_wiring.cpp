@@ -575,6 +575,55 @@ TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBef
     ASSERT_TRUE(left.match(room).hasMatch());
 }
 
+TEST(LookAssistDynamicSetWiring, ALookupMakesRoomBeforeItClonesAndEveryGradeIsCounted)
+{
+    // What the order is for: ASlowWorkerNeverLetsMoreGradesLiveThanTheBound.
+    const QString lookup = lookupCode(mainWindowCode());
+    static const QRegularExpression room(QStringLiteral(
+        "if\\( !entry \\)\\s*\\{\\s*trimDynamicLookPausedCache\\( dynamicLookPausedCapacity\\(\\) - 1 \\);\\s*"
+        "m_dynamicLook\\.builder\\.makeRoom\\(\\);\\s*processingObject_t \\*rawClone = processingCloneForRenderOverride\\("));
+    ASSERT_TRUE(room.match(lookup).hasMatch());
+    ASSERT_EQ(1, static_cast<int>(lookup.count(QStringLiteral("dynamicLookPausedCapacity()"))));
+    ASSERT_TRUE(functionCode(readSource(QStringLiteral("platform/qt/MainWindow.h"), true), QStringLiteral("struct DynamicLookEntry\n"))
+        .contains(QStringLiteral("dynamic_look::LivingGrade living;")));
+}
+
+TEST(LookAssistDynamicSetWiring, APublicationThatGetsNoMemoryToBeHeldStaysInTheOutboxAndThrowsNothing)
+{
+    // Held work runs from a timer after the landing, and another analysis may be open by then: it comes back through the same guard.
+    const QString source = mainWindowCode();
+    ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
+        "void MainWindow::deliverDynamicLookSet\\( void \\)\\s*try\\s*\\{\\s*"
+        "if\\( m_lookAssistPump\\.sessionOpen\\(\\) \\) m_lookAssistPump\\.hold\\( \\[this\\]\\(\\) \\{ deliverDynamicLookSet\\(\\); \\} \\);\\s*"
+        "else installDynamicLookSet\\(\\);\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
+    ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::startDynamicLookSet( const dynamic_look::Identity &identity )"))
+        .contains(QStringLiteral("QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );")));
+}
+
+TEST(LookAssistDynamicSetWiring, OnlyAnIsolatedAutomationRunCanHoldPlayWithoutADraw)
+{
+    // playbackHandling's two measurement holds return before the tick marks a frame changed, so redrawHeldFrameForDynamicLook() draws
+    // nothing there. Both ask m_automationPacingIsolated first (the paced one through pacedMeasuredHoldReached, whose rows are in
+    // test_playback_frame_range.cpp), and only the three automation entries set that: a user's Play never holds this way.
+    const QString source = mainWindowCode();
+    const QString playback = functionCode(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
+    ASSERT_TRUE(playback.contains(QRegularExpression(QStringLiteral(
+        "if\\( playback_frame_range::pacedMeasuredHoldReached\\( m_automationPacingIsolated, [^{}]*\\{\\s*notePacedMeasuredHold\\(\\);\\s*return;"))));
+    ASSERT_TRUE(playback.contains(QRegularExpression(QStringLiteral(
+        "if\\( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested\\(\\) && programmaticPlayConsumed\\(\\)[^{};]*\\) return;"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QRegularExpression(QStringLiteral("m_automationPacingIsolated\\s*=[^=]")))));
+    ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::isolateAutomationPacing( const char *site )"))
+        .contains(QStringLiteral("m_automationPacingIsolated = true;")));
+    const QString literals = readSource(QStringLiteral("platform/qt/MainWindow.cpp"), false);
+    ASSERT_EQ(4, static_cast<int>(literals.count(QStringLiteral("isolateAutomationPacing(")))); // the definition and the three below
+    ASSERT_TRUE(literals.contains(QStringLiteral(
+        "if( qEnvironmentVariableIntValue( \"MLVAPP_AUTOPLAY_SECONDS\" ) > 0 ) isolateAutomationPacing( \"autoplay\" );")));
+    ASSERT_TRUE(functionCode(literals, QStringLiteral("int MainWindow::runHeadlessPlaybackProfile("))
+        .contains(QStringLiteral("isolateAutomationPacing( \"profile-entry\" );")));
+    ASSERT_TRUE(functionCode(literals, QStringLiteral("int MainWindow::runGuiPlaybackSmoke("))
+        .contains(QStringLiteral("isolateAutomationPacing( \"gui-smoke-entry\" );")));
+}
+
 TEST(LookAssistDynamicSetWiring, TheGradeSetTakesTheDualIsoPeaksTheLastFinishedRenderHandedOver)
 {
     // A CPU render writes the two peaks of the live object without a lock. The GUI thread may install a publication or serve a config

@@ -26489,7 +26489,8 @@ void MainWindow::refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *rece
     }
 }
 
-// A loop that holds one frame draws it once, and only a draw looks its grade up: a new curve needs one more.
+// A loop that holds one frame draws it once, and only a draw looks its grade up: a new curve needs one more. The two measurement holds in
+// playbackHandling draw nothing more. Only an isolated automation run enters them, and there one more draw would be a measured frame.
 void MainWindow::redrawHeldFrameForDynamicLook( void )
 {
     if( ui->actionPlay->isChecked() ) m_playbackRedrawAfterResize = true;
@@ -26581,6 +26582,7 @@ RenderFrameThread::DynamicLookOverride MainWindow::dynamicLookOverrideForFrame( 
                 const dynamic_look::Tuple wanted{ targetExp, targetTemp, targetTint };
                 for( int attempt = 0; attempt < 2 && !ov.processingClone; ++attempt ) apply( wanted, dynamicOverrideCacheEntry( wanted, true ) );
                 // No memory twice: served nothing, not the base grade, so the engine builds the frame's own grade (dynamicLookProcessing).
+                // The preview config and the raw shortcuts have no such step: there the frame shows the current settings, as on master.
                 if( !ov.processingClone ) ov.source = dynamic_look::Source::None;
             }
         }
@@ -26639,6 +26641,8 @@ try
     }
     if( !entry )
     {
+        trimDynamicLookPausedCache( dynamicLookPausedCapacity() - 1 );
+        m_dynamicLook.builder.makeRoom();
         processingObject_t *rawClone = processingCloneForRenderOverride( m_pProcessingObject );
         if( !rawClone )
         {
@@ -26650,7 +26654,6 @@ try
         entry = std::make_shared<DynamicLookEntry>();
         entry->config = gpuPreviewProcessingBuildConfig( clone.get(), &entry->reason );
         entry->processingClone = std::move( clone );
-        trimDynamicLookPausedCache( dynamicLookPausedCapacity() - 1 );
         m_dynamicLookPausedCache.push_back( { baseGen, wanted, ++m_dynamicLookPausedUseCounter, entry } );
     }
     if( !syncBuild ) m_dynamicLook.applyFixed( baseGen, wanted, entry );
@@ -26758,10 +26761,8 @@ try
     snapshot->totalFrames = identity.totalFrames;
     // The worker may finish a build before start() returns, so the room for the whole set is made first.
     trimDynamicLookPausedCache( dynamic_look::kMaxKeptEntries - dynamic_look::kMaxSetEntries );
-    // Held while a Look Assist analysis pumps the event loop: the install reads the processing object the analysis changes.
     const auto post = [this]() {
-        QMetaObject::invokeMethod( this, [this]() { m_lookAssistPump.runOrHold( [this]() { installDynamicLookSet(); } ); },
-                                   Qt::QueuedConnection );
+        QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );
     };
     m_dynamicLook.start( identity, std::move( snapshot ), post );
 }
@@ -26769,7 +26770,20 @@ catch( const std::bad_alloc & )
 {
 }
 
-// GUI thread, one queued call per publication. The builder hands out nothing of a job that was cancelled or replaced, and every
+// GUI thread, one queued call per publication. Held while a Look Assist analysis pumps the event loop: the install reads the processing
+// object the analysis changes. Held work comes back here and asks again. Without memory to hold it the set stays in the outbox, and the
+// next playing tick takes it; no exception leaves a Qt callback.
+void MainWindow::deliverDynamicLookSet( void )
+try
+{
+    if( m_lookAssistPump.sessionOpen() ) m_lookAssistPump.hold( [this]() { deliverDynamicLookSet(); } );
+    else installDynamicLookSet();
+}
+catch( const std::bad_alloc & )
+{
+}
+
+// GUI thread, from the call above or a playing tick. The builder hands out nothing of a job that was cancelled or replaced, and every
 // lookup checks the set against the current settings and curve before it serves it. A paused frame is already exact. Play draws its next
 // frame anyway, but a loop that holds one frame has none, so the next tick may draw the same position once more.
 void MainWindow::installDynamicLookSet( void )

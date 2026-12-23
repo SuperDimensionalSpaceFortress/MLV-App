@@ -2287,6 +2287,7 @@ private:
         GpuPreviewProcessingConfig config;
         QString reason;
         std::shared_ptr<processingObject_t> processingClone;
+        dynamic_look::LivingGrade living;
     };
     struct DynamicLookSnapshot
     {
@@ -2322,6 +2323,7 @@ private:
     DynamicLookServed dynamicOverrideCacheEntry( const dynamic_look::Tuple &wanted, bool syncBuild );
     dynamic_look::Identity dynamicLookIdentity( void );
     void startDynamicLookSet( const dynamic_look::Identity &identity );
+    void deliverDynamicLookSet( void );
     void installDynamicLookSet( void );
     void pollDynamicLookSet( void );
     void redrawHeldFrameForDynamicLook( void );
