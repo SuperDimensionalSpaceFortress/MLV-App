@@ -2943,6 +2943,20 @@ B1_DRIVER = HELPER_SOURCE + r"""
 $cat = "[Diagnostics.PerformanceCounterCategory]::new('Processor Information')"
 if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor Information category (the stub anchor)' }
 $hb = $hb.Replace($cat, '$cpFakeCat')
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the helper runs on a counted clock (New-CpWatch and Get-CpNow in the prelude), which only a Start-Sleep moves, by
+# exactly what it asked for: the helper's own poll sleep and the pauses this fixture injects. So its stamps and its verdict are the polls and stalls it
+# decided on, and time the host takes from it is in neither. A clock read this does not find would let host time back in, so one that is left is refused.
+# $cpCounted $false leaves the helper on the host's clocks, for a test of those clocks themselves (R11_HELPER_BASE_DRIVER).
+$cpCounted = $true
+if ($cpCounted) {
+    $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
+    if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
+}
+# The load worker is a real thread. How long the host takes to let it end is not under test here (B4_DRIVER holds one past the 5000 ms join), so the join
+# waits for it; a worker that never ends is this driver's own 90 s kill.
+$lj = 't.Join(5000)'
+if (-not $hb.Contains($lj)) { throw 'the helper no longer joins its load workers (the join anchor)' }
+$hb = $hb.Replace($lj, 't.Join(-1)')
 # CORE-PARTITION-R14B-A1A-TIMING-1 r2: the knob (CP_LOAD_STARVE_MS, default none) holds the real load worker off its first pass for that long, as a host that
 # gives a BelowNormal thread no CPU does, so the fixture is proven independent of how soon the worker's first pass completes. The hold is a 5 ms sleep loop
 # that ends at the stop flag, so Halt() joins it at once, as it joins a starved worker that gets CPU again (the hold is not a second, join-time mechanism).
@@ -2951,18 +2965,35 @@ if ($env:CP_LOAD_STARVE_MS) {
     if (-not $hb.Contains($lp)) { throw 'the helper no longer has the load worker loop (the starve anchor)' }
     $hb = $hb.Replace($lp, "for (int sl = 0; sl < $([int]$env:CP_LOAD_STARVE_MS) && !stop; sl += 5) { System.Threading.Thread.Sleep(5); } " + $lp)
 }
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the knob (CP_LOAD_JOIN_HOLD_MS, default none) keeps the worker from ending for that long after the stop flag.
+if ($env:CP_LOAD_JOIN_HOLD_MS) {
+    $lt = 'Interlocked.Add(ref total, (long)b.Length * 8); }'
+    if (-not $hb.Contains($lt)) { throw 'the helper no longer has the load worker loop (the join-hold anchor)' }
+    $hb = $hb.Replace($lt, "$lt System.Threading.Thread.Sleep($([int]$env:CP_LOAD_JOIN_HOLD_MS));")
+}
 $prelude = @'
 $cpFakeCat = [pscustomobject]@{}; $cpFakeCat | Add-Member -MemberType ScriptMethod -Name ReadCategory -Value { @{} }
-$global:cpF = @{ sw = [Diagnostics.Stopwatch]::StartNew(); firstAt = $null; exitAt = [long]::MaxValue; stalled = $false; stopped = $false; start = $null; loadSeen = $false }
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the counted clock, in ms since $cpEpoch (the driver's launch instant is 1 s before it). Start-Sleep really sleeps too: the load worker is real.
+$global:cpMs = [long]0; $global:cpEpoch = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+function global:Start-Sleep([int]$Milliseconds) { [Threading.Thread]::Sleep($Milliseconds); $global:cpMs += $Milliseconds }
+function global:Get-CpNow { $global:cpEpoch.AddMilliseconds($global:cpMs) }
+function global:New-CpWatch { $w = [pscustomobject]@{ from = $global:cpMs }
+    $w | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { [long]($global:cpMs - $this.from) }
+    $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromMilliseconds([double]($global:cpMs - $this.from)) }
+    $w }
+$global:cpF = @{ sw = New-CpWatch; firstAt = $null; exitAt = [long]::MaxValue; stalled = $false; stopped = $false; start = $null; loadSeen = $false }
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: a paused host. CP_HOST_PAUSE ('point=ms,point=ms', default none) holds this process once at each named point: enum
+# (the first enumeration), birth (the StartTime read), alive-read (the last read that saw the double alive), gone-read (the first one that sees it gone).
+# It is host time, so it does not move the counted clock; the CP_*_DELAY_MS knobs and the delayed case's stall are the helper's own time and do.
+function global:Wait-CpHost([string]$At) { foreach ($hp in @([string]$env:CP_HOST_PAUSE -split ',')) { $n, $v = $hp -split '='; if ($n -eq $At -and -not $global:cpF["paused-$At"]) { $global:cpF["paused-$At"] = $true; [Threading.Thread]::Sleep([int]$v) } } }
 # CORE-PARTITION-B1-RECUR-1: a slow host (hosted Windows: the helper's Add-Type compile and topology read before its first poll) spends real time between this
 # prelude and the helper's first sighting; the knob injects that time (CP_SETUP_DELAY_MS, default none) so the fixture is proven independent of it.
 if ($env:CP_SETUP_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_SETUP_DELAY_MS) }
 # CORE-PARTITION-HELPER-PID-REUSE-1: its handle opens, as a real app's does (the helper refuses a measured app it could not pin with a held handle)
 # CORE-PARTITION-B1-RECUR-1 (r3): the birth stamp is taken at the last read the helper makes before it stamps first sight, the StartTime getter (Get-CpBirth,
 # first read stamps), never at prelude time (r1) and never in the enumeration (r2 finding): the host time the helper spends on its own setup, or paused
-# between the enumeration and its first sighting (CP_ENUM_DELAY_MS), cannot push the first sighting past the runner-launch tolerance. Residual: the few
-# statements between that read and the first-sight stamp have no pause point.
-function global:Get-CpBirth { if ($null -eq $global:cpF.start) { $global:cpF.start = [DateTime]::UtcNow }; $global:cpF.start }
+# between the enumeration and its first sighting (CP_ENUM_DELAY_MS), cannot push the first sighting past the runner-launch tolerance.
+function global:Get-CpBirth { if ($null -eq $global:cpF.start) { $global:cpF.start = Get-CpNow; Wait-CpHost 'birth' }; $global:cpF.start }
 # CORE-PARTITION-R14B-A1A-TIMING-1 r2: the double's life is tied to the load it is asserted against, never to the wall clock alone. The helper's one load
 # worker (BelowNormal) adds to its byte total only after a full pass, and the helper keeps the count read at its last alive poll, so a host that starves the
 # worker for the double's whole life leaves loadBytes 0 and partitionLoadApplied false. The double therefore exits only after a poll has read the worker's
@@ -2976,14 +3007,14 @@ $global:cpP | Add-Member -MemberType ScriptProperty -Name StartTime -Value { Get
 $global:cpP | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name HasExited -Value {
     $e = $global:cpF.sw.ElapsedMilliseconds -ge $global:cpF.exitAt
-    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, 'stop') }
+    if ($e -and -not $global:cpF.stopped) { $global:cpF.stopped = $true; [IO.File]::WriteAllText($env:MLV_CP_MEASURED, '5000'); [IO.File]::WriteAllText($env:MLV_CP_STOP, [string](Get-CpNow).Ticks); Wait-CpHost 'gone-read' }
     $e }
 $global:cpP | Add-Member -MemberType ScriptProperty -Name ProcessorAffinity -Value {
     $t = $global:cpF.sw.ElapsedMilliseconds
     if ($null -eq $global:cpF.firstAt) { $global:cpF.firstAt = $t }
-    elseif (-not $global:cpF.stalled -and (Test-CpExitDue $t $global:cpF.firstAt (Test-CpLoadRan))) { $global:cpF.stalled = $true; $global:cpF.exitAt = $t + 100; if ($env:CP_MODE -eq 'delayed') { Start-Sleep -Milliseconds 1500 } }
+    elseif (-not $global:cpF.stalled -and (Test-CpExitDue $t $global:cpF.firstAt (Test-CpLoadRan))) { $global:cpF.stalled = $true; $global:cpF.exitAt = $t + 100; if ($env:CP_MODE -eq 'delayed') { Start-Sleep -Milliseconds 1500 }; Wait-CpHost 'alive-read' }
     [int64]4095 }
-function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id) if ($PSBoundParameters.ContainsKey('Id')) { return (@($global:cpP, $global:cpQ) | Where-Object { $null -ne $_ -and $_.Id -eq $Id }) }; if (-not $global:cpF.stopped -and $global:cpF.sw.ElapsedMilliseconds -lt $global:cpF.exitAt) { if ($env:CP_ENUM_DELAY_MS -and -not $global:cpF.enumDelayed) { $global:cpF.enumDelayed = $true; Start-Sleep -Milliseconds ([int]$env:CP_ENUM_DELAY_MS) }; $global:cpP } }
+function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id) if ($PSBoundParameters.ContainsKey('Id')) { return (@($global:cpP, $global:cpQ) | Where-Object { $null -ne $_ -and $_.Id -eq $Id }) }; if (-not $global:cpF.stopped -and $global:cpF.sw.ElapsedMilliseconds -lt $global:cpF.exitAt) { if ($env:CP_ENUM_DELAY_MS -and -not $global:cpF.enumDelayed) { $global:cpF.enumDelayed = $true; Start-Sleep -Milliseconds ([int]$env:CP_ENUM_DELAY_MS) }; Wait-CpHost 'enum'; $global:cpP } }
 '@
 $src = $prelude + "`n" + ((@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n")
 $src = $src + "`n" + $hb
@@ -2992,7 +3023,7 @@ foreach ($mode in @('delayed', 'tight')) {
     $dir = Join-Path $env:CP_DIR $mode
     [void](New-Item -ItemType Directory -Path $dir)
     $hp = Join-Path $dir 'helper.ps1'; [IO.File]::WriteAllText($hp, $src)
-    $launch = [DateTime]::UtcNow.AddSeconds(-1).Ticks
+    $launch = [DateTime]::new(2026, 1, 1, 0, 0, 0, [DateTimeKind]::Utc).AddSeconds(-1).Ticks
     [IO.File]::WriteAllText((Join-Path $dir 'launch'), [string]$launch)
     $psi = [Diagnostics.ProcessStartInfo]::new("$env:ProgramFiles\PowerShell\7\pwsh.exe", "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$hp`"")
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
@@ -3013,10 +3044,11 @@ foreach ($mode in @('delayed', 'tight')) {
     if ($env:CP_TEARDOWN_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:CP_TEARDOWN_DELAY_MS) }
     $end = [DateTime]::UtcNow.Ticks
     # CORE-PARTITION-R14B-A1A-TIMING-1: the runner's exit is the moment the double's exit was first read, which is when the job writes the stop: the
-    # stop file's own write time (no extra write in the double's exit path, which runs before the helper stamps the app gone, adversary 6006172f A1).
+    # counted time the double writes into the stop file (the helper only looks for the file; no extra write in the double's exit path, which runs before
+    # the helper stamps the app gone, adversary 6006172f A1).
     # The helper's own teardown and this driver's wait come after it and are no part of the runner's window (the PREDECESSOR-CLOCK-STEP-1 reading
     # of the late-read driver, which stamps its end at the stop poll).
-    $end = ([IO.FileInfo](Join-Path $dir 'stop')).LastWriteTimeUtc.Ticks
+    $end = [int64][IO.File]::ReadAllText((Join-Path $dir 'stop'))
     $rec = [IO.File]::ReadAllText((Join-Path $dir 'helper.json')) | ConvertFrom-Json
     $i = @($rec.instances | Where-Object { $_.pid -eq 5000 })[0]
     $start = [int64]$i.startUtcTicks
@@ -3093,7 +3125,7 @@ def _r14b_unidentified_driver() -> str:
                       "$global:cpQ | Add-Member -MemberType ScriptMethod -Name Refresh -Value { }\n"
                       "$global:cpQ | Add-Member -MemberType ScriptProperty -Name Path -Value { if ($env:CP_MODE -eq 'unreadable-path') { throw [ComponentModel.Win32Exception]::new(5) }; $env:MLV_CP_EXE }\n"
                       "$global:cpQ | Add-Member -MemberType ScriptProperty -Name StartTime -Value { if ($env:CP_MODE -eq 'unreadable-start') { throw [ComponentModel.Win32Exception]::new(5) }; (Get-CpBirth).AddSeconds(-5) }\n"),
-                     ("$global:cpP } }\n'@", "$global:cpP }; if ($env:CP_MODE -like 'unreadable-*') { $global:cpQ } }\n'@"),
+                     ("Wait-CpHost 'enum'; $global:cpP } }\n'@", "Wait-CpHost 'enum'; $global:cpP }; if ($env:CP_MODE -like 'unreadable-*') { $global:cpQ } }\n'@"),
                      ("foreach ($mode in @('delayed', 'tight')) {", "foreach ($mode in @('unreadable-path', 'unreadable-start', 'tight')) {"),
                      ("    $out[$mode] = [ordered]@{ endedBy = $rec.endedBy;",
                       "    $out[$mode] = [ordered]@{ vwhy = [string]$v.why; unidentified = @(@($rec.others) | Where-Object { $null -ne $_ -and $null -ne $_.unidentified }).Count; endedBy = $rec.endedBy;")):
@@ -3553,20 +3585,20 @@ class CorePartitionR10Tests(unittest.TestCase):
         """CORE-PARTITION-B1-RECUR-1 r3 (sol r1 on 1706fb2d, blocker): the r1 fix stamped the double's birth inside Get-Process, so a pause between that
         enumeration and the helper's first-sighting stamp (the helper reads Handle, Path and StartTime in between) still pushed the first sighting past
         the runner-launch tolerance. 2000 ms injected right after the enumeration must change nothing: the birth is stamped at the last read the helper
-        makes before it stamps first sight (the StartTime getter). Residual: the few statements between that read and the first-sight stamp have no
-        pause point."""
+        makes before it stamps first sight (the StartTime getter)."""
         self.check_b1(self.drive("b1-enum-pause", B1_DRIVER, True, {"CP_ENUM_DELAY_MS": "2000"}))
 
     def test_the_b1_doubles_exit_path_does_no_io_beyond_the_jobs_own_two_writes(self) -> None:
         """CORE-PARTITION-R14B-A1A-TIMING-1 (adversary 6006172f A1, major): the double's HasExited getter runs before the helper stamps the app gone,
-        so every write in it is host time added to the endpoint bound (goneMs - aliveMs, 1000 ms) of a control the fixture must leave accepted. The
-        exit path writes what the job's stop writes (the measured pid and the stop file) and nothing else; the runner's end is read back from the
-        stop file's own write time."""
+        so every write in it delays that stamp. The exit path writes what the job's stop writes (the measured pid and the stop file, which carries the
+        runner's end) and nothing else."""
         m = re.search(r"-Name HasExited -Value \{(.*?)\n    \$e \}", B1_DRIVER, re.S)
         self.assertIsNotNone(m, "the B1 double's HasExited getter changed shape")
         self.assertEqual(m.group(1).count("WriteAllText"), 2, f"the double's exit path writes more than the job's measured pid and stop file: {m.group(1)}")
 
     def check_b1(self, got: dict) -> None:
+        """The stamps are counted, not timed (CORE-PARTITION-R10-B1-ENDPOINT-GAP-1): the tight gap is the helper's own poll sleep and the delayed one is
+        that plus the whole 1500 ms stall, on any host."""
         delayed, tight = got["delayed"], got["tight"]
         for case in (delayed, tight):
             self.assertEqual(case["endedBy"], "stop-file", got)
@@ -3576,6 +3608,7 @@ class CorePartitionR10Tests(unittest.TestCase):
         self.assertIn("appAffinityObserved=coverage-endpoint-gap", delayed["why"])
         self.assertIn("partitionLoadGBps=coverage-endpoint-gap", delayed["why"])
         self.assertLessEqual(tight["endpointMs"], 1000, tight)
+        self.assertEqual((delayed["goneMs"] - delayed["aliveMs"]) - (tight["goneMs"] - tight["aliveMs"]), 1500, f"the endpoint gap is not the counted stall, or host time is in it: {got}")
         self.assertEqual([tight["bench"], tight["load"]], [True, True], f"a tight-poll exit was refused: {tight}")
 
     def test_r14b_a1_a_same_name_process_the_helper_cannot_identify_refuses_the_overlap_verdict(self) -> None:
@@ -3608,6 +3641,21 @@ class CorePartitionR10Tests(unittest.TestCase):
         """CORE-PARTITION-R14B-A1A-TIMING-1 r2, the B1 driver the r14b one is built on: the same 6000 ms before the worker's first pass must leave the delayed
         and tight cases exactly as check_b1 pins them (the delayed case is refused for its endpoint gap whether or not the load ran)."""
         self.check_b1(self.drive("b1-starved-load", B1_DRIVER, True, {"CP_LOAD_STARVE_MS": "6000"}))
+
+    def test_b1_a_host_pause_between_the_last_alive_read_and_the_gone_read_is_not_the_helpers_endpoint_gap(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 (merge_group run 46856620660, heavy shard 4/23: endpointMs 7493, aliveMs 4993, goneMs 12486): the
+        hosted runner stopped the tight control for 7 s between its last alive poll and the poll that saw it gone, and the helper, correctly, refused
+        the gap it had measured on the host's clock. 7000 ms of host time injected there must change nothing."""
+        self.check_b1(self.drive("b1-host-pause", B1_DRIVER, True, {"CP_HOST_PAUSE": "alive-read=7000"}))
+
+    def test_b1_a_host_pause_at_any_other_read_of_the_double_changes_nothing(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1, the class: 2500 ms of host time (over every tolerance the verdict applies) at each other read of the
+        double (its enumeration, its birth, its exit), and a load worker the host does not let end for 6000 ms after the stop flag."""
+        self.check_b1(self.drive("b1-host-pause-elsewhere", B1_DRIVER, True, {"CP_HOST_PAUSE": "enum=2500,birth=2500,gone-read=2500", "CP_LOAD_JOIN_HOLD_MS": "6000"}))
+
+    def test_r14b_a1_a_host_pause_is_not_the_helpers_endpoint_gap(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1, the driver built on the B1 one: its control is refused for the same host pause."""
+        self.check_r14b_a1(self.drive("r14b-a1-host-pause", R14B_UNIDENTIFIED_DRIVER, True, {"CP_HOST_PAUSE": "birth=2500,alive-read=2500"}))
 
     def test_the_b1_doubles_exit_waits_for_the_load_worker_across_every_worker_delay_and_poll_phase(self) -> None:
         """CORE-PARTITION-R14B-A1A-TIMING-1 r2, TIMING_SWEEP over the double's exit gate on a fake clock: the worker's first-pass delay 0..36000 ms (500 ms
@@ -4336,6 +4384,7 @@ def _r11_helper_base_driver() -> str:
     shared monotonic clock before the helper starts (t0) and after it exits (t1)."""
     d = B1_DRIVER
     for old, new in (("foreach ($mode in @('delayed', 'tight')) {", "foreach ($mode in @('tight')) {"),
+                     ("$cpCounted = $true\n", "$cpCounted = $false\n"),  # the clock under test is the helper's real one
                      ("    $sw = [Diagnostics.Stopwatch]::StartNew()\n    $h = [Diagnostics.Process]::Start($psi)\n",
                       "    $t0 = [Diagnostics.Stopwatch]::GetTimestamp() / [double][Diagnostics.Stopwatch]::Frequency * 1000\n"
                       "    $sw = [Diagnostics.Stopwatch]::StartNew()\n    $h = [Diagnostics.Process]::Start($psi)\n"),
