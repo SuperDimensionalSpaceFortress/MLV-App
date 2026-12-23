@@ -74,7 +74,9 @@ def verify(metadata, log, reports, rendered_file=None):
             raise ValueError(f"Missing, repeated or nested receipt field {tag}")
         return nodes[0].text or ""
 
-    if (scalar("lookAssistKeyframes") != batch["curve"]
+    # The GUI omits an empty keyframe list even in dynamic mode.
+    curve = scalar("lookAssistKeyframes") if receipt.findall("lookAssistKeyframes") else ""
+    if (curve != batch["curve"]
             or (batch["curve"] and scalar("lookAssistDynamic") != "1")):
         raise ValueError("Receipt keyframes disagree with batch")
     if (type(batch["analysis_frame"]) is not int or batch["analysis_frame"] != first

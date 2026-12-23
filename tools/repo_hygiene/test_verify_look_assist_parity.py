@@ -91,6 +91,24 @@ class LookAssistParityTest(unittest.TestCase):
             with self.subTest(tag=tag), self.assertRaises(ValueError):
                 verify(dict(self.gui, look_assist_receipt_xml=xml), self.log, [report])
 
+    def test_omitted_empty_keyframes_round_trip(self):
+        curve = self.gui["look_assist_curve"]
+        tag = "<lookAssistKeyframes>" + curve + "</lookAssistKeyframes>"
+        xml = self.gui["look_assist_receipt_xml"].replace(tag, "")
+        report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        gui = dict(self.gui, look_assist_receipt_xml=xml)
+        with self.assertRaises(ValueError):
+            verify(gui, self.log, [report])
+        gui["look_assist_curve"] = ""
+        log = self.log.replace(curve, "")
+        self.assertEqual(verify(gui, log, [report])["samples"], 12)
+        for invalid in ("<lookAssistKeyframes>0:0:6000:0</lookAssistKeyframes>",
+                        "<lookAssistKeyframes/><lookAssistKeyframes/>"):
+            changed = xml.replace("</receipt>", invalid+"</receipt>")
+            digest = hashlib.sha256(changed.encode()).hexdigest()
+            with self.subTest(tag=invalid), self.assertRaises(ValueError):
+                verify(dict(gui, look_assist_receipt_xml=changed), log, [dict(report, receiptSha256=digest)])
+
     def test_matching_controls_and_frame(self):
         self.assertEqual(verify(self.gui, self.log, [self.report])["samples"], 12)
 
