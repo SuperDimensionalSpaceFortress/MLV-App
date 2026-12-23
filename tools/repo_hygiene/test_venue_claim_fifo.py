@@ -1353,6 +1353,7 @@ exit $LASTEXITCODE
                     + appender[0] + "\n"
                     + self.UMRUN_WAITS_STUB +
                     "$script:GateLogPs = $null; $script:GateLogGivenUp = $false\n"
+                    "$t0Ts = [Diagnostics.Stopwatch]::GetTimestamp(); $t0 = [DateTime]::UtcNow\n"
                     f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
                     f"$GateLog = '{log}'; $markerPath = '{marker}'\n"
                     "$script:UmRunWorker = { param($m) [IO.File]::WriteAllText($m, 'ran'); 'ok' }\n"
@@ -2274,10 +2275,13 @@ $lost = @([IO.File]::ReadAllLines((Join-Path $RunDir 'quiet-leg-r16.out.txt')) |
 
     def test_encoding_preserve_1_r16_a_hard_cutoff_probe_appends_in_the_reused_gate_logs_encoding(self) -> None:
         # RED on e213a3fc: the four UTF-16 / UTF-32 rows read ["BUSY"], and their bytes do not decode in the file's encoding
+        # the -open rows (adversary-6935b4ea.json A1): the old record has no line break after it, and must stay a record of its own
         rows = [(codec, codec, bom) for codec, bom in self.BOMS.items()] + [("utf-8-plain", "utf-8", b""), ("absent", "utf-8", None)]
+        rows += [(f"{codec}-open", codec, bom) for codec, bom in self.BOMS.items() if codec != "utf-8"]
         for label, codec, bom in rows:
             with self.subTest(seed=label):
-                seed = None if bom is None else bom + self.SEED_BUSY.encode(codec)
+                old = self.SEED_BUSY.split(" note=")[0] if label.endswith("-open") else self.SEED_BUSY
+                seed = None if bom is None else bom + old.encode(codec)
                 got, raw = self.run_batch_probe(label, seed)
                 self.assertTrue(raw.startswith(seed or b"GATE "), raw[:80])
                 lines = raw[len(bom or b""):].decode(codec).splitlines()   # strict: every byte is in the one encoding
@@ -2341,7 +2345,8 @@ try { $held = @(& $script:GateLogAppender $f $c.text ([long]::MaxValue)) -join '
         def oracle(raw: bytes) -> bytes | None:
             for bom, codec, unit in ((b"\xfe\xff", "utf-16-be", 2), (b"\xff\xfe\x00\x00", "utf-32-le", 4), (b"\xff\xfe", "utf-16-le", 2), (b"\x00\x00\xfe\xff", "utf-32-be", 4)):
                 if raw.startswith(bom):
-                    return text.encode(codec) if len(raw) % unit == 0 else None
+                    open_line = len(raw) > unit and raw[-unit:] not in ("\r".encode(codec), "\n".encode(codec))
+                    return (("\r\n" if open_line else "") + text).encode(codec) if len(raw) % unit == 0 else None
             return None if 0 in raw[:4] and not raw.startswith(b"\xef\xbb\xbf") else text.encode("utf-8")
 
         d = self.case / "r16-oracle"
@@ -2371,11 +2376,11 @@ try { $held = @(& $script:GateLogAppender $f $c.text ([long]::MaxValue)) -join '
     APPENDER_SWEEP_PS = r"""
 param([string]$In)
 $ErrorActionPreference = 'Stop'
-class FakeClock { static [long]$t; static [System.Collections.Generic.List[object]]$steps; static [long]$openMs; static [long]$readMs; static [long]$lenMs }
+class FakeClock { static [long]$t; static [System.Collections.Generic.List[object]]$steps; static [long]$openMs; static [long]$readMs; static [long]$lenMs; static [bool]$utf16 }
 class FakeStream {
     [long]$Position = 0
     FakeStream([object]$p, [object]$m, [object]$a, [object]$s, [object]$b) { [FakeClock]::steps.Add(@('open', [FakeClock]::t)); [FakeClock]::t += [FakeClock]::openMs }
-    [int] Read([byte[]]$b, [int]$o, [int]$n) { [FakeClock]::steps.Add(@('read', [FakeClock]::t)); [FakeClock]::t += [FakeClock]::readMs; for ($i = 0; $i -lt $n; $i++) { $b[$o + $i] = 0x50 }; return $n }
+    [int] Read([byte[]]$b, [int]$o, [int]$n) { [FakeClock]::steps.Add(@('read', [FakeClock]::t)); [FakeClock]::t += [FakeClock]::readMs; for ($i = 0; $i -lt $n; $i++) { $b[$o + $i] = 0x50 }; if ([FakeClock]::utf16 -and $n -eq 4) { $b[0] = 0xFF; $b[1] = 0xFE }; return $n }
     [void] Write([byte[]]$b, [int]$o, [int]$n) { [FakeClock]::steps.Add(@('write', [FakeClock]::t)) }
     [long] Len() { [FakeClock]::steps.Add(@('length', [FakeClock]::t)); [FakeClock]::t += [FakeClock]::lenMs; return 100 }
     [void] Dispose() { }
@@ -2385,16 +2390,16 @@ $out = [ordered]@{}
 foreach ($k in 'head', 'noAsks') {
     . ([scriptblock]::Create($c.$k))
     $bad = [System.Collections.Generic.List[string]]::new(); $points = 0; $wrote = 0
-    foreach ($start in 0, 25, 300) { foreach ($open in 0, 25, 300) { foreach ($read in 0, 25, 300) { foreach ($len in 0, 25, 300) { for ($cut = -25; $cut -le 1250; $cut += 25) {
+    foreach ($u in $false, $true) { [FakeClock]::utf16 = $u; foreach ($start in 0, 25, 300) { foreach ($open in 0, 25, 300) { foreach ($read in 0, 25, 300) { foreach ($len in 0, 25, 300) { for ($cut = -25; $cut -le 1550; $cut += 75) {
         $points++
         [FakeClock]::t = $start; [FakeClock]::openMs = $open; [FakeClock]::readMs = $read; [FakeClock]::lenMs = $len; [FakeClock]::steps = [System.Collections.Generic.List[object]]::new()
         $why = @(& $script:GateLogAppender 'x' 'line' ([long]$cut)) -join ' '
         $late = @([FakeClock]::steps | Where-Object { $_[1] -ge $cut }).Count
         $w = @([FakeClock]::steps | Where-Object { $_[0] -ceq 'write' }).Count
         $wrote += $w
-        $fits = ($start + $open + $read + $len) -lt $cut
-        if ($late -or $w -ne [int]$fits -or $why -cne $(if ($fits) { '' } else { 'HARD_CUTOFF' })) { $bad.Add("start=$start open=$open read=$read len=$len cut=$cut why=$why late=$late writes=$w") }
-    } } } } }
+        $fits = ($start + $open + $read * (1 + [int]$u) + $len) -lt $cut
+        if ($late -or $w -ne [int]$fits -or $why -cne $(if ($fits) { '' } else { 'HARD_CUTOFF' })) { $bad.Add("utf16=$u start=$start open=$open read=$read len=$len cut=$cut why=$why late=$late writes=$w") }
+    } } } } } }
     $out[$k] = [ordered]@{ points = $points; wrote = $wrote; bad = $bad.Count; first = @($bad | Select-Object -First 3) }
 }
 $out | ConvertTo-Json -Compress -Depth 4
@@ -2413,32 +2418,49 @@ $out | ConvertTo-Json -Compress -Depth 4
         r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(f), "-In", str(self.case / "r16-sweep.json")], capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         got = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(got["head"]["points"], 81 * 52)
+        self.assertEqual(got["head"]["points"], 2 * 81 * 22)
         self.assertEqual(got["head"]["bad"], 0, got["head"])
         self.assertTrue(0 < got["head"]["wrote"] < got["head"]["points"], got["head"])
         self.assertGreater(got["noAsks"]["bad"], 100, got["noAsks"])
 
-    # r16 (adversary-ccfd02b1.json A3): every way the caller loses a line says so on stdout, once per run of lines lost for one reason, and a loss at the cutoff gives the log up.
-    # The production function with stub appenders. RED on ccfd02b1: a passed cutoff and an append still running at it say nothing.
+    # r16 (adversary-ccfd02b1.json A3, adversary-6935b4ea.json A4): every way the caller loses a line says so on stdout, once per run of lines lost for one reason, and a loss at
+    # the cutoff gives the log up. The production function with stub appenders. RED on ccfd02b1: a passed cutoff and an append still running at it say nothing; RED on 6935b4ea:
+    # a launch that throws says nothing on stdout.
+    def run_lost_lines(self, offset: str, stub: str, calls: int, setup: str = "") -> str:
+        script = (self.lift("Test-HardCutoffPassed", "Add-GateLogLineByHardCutoff")
+                  + f"$script:GateLogAppender = {{ param($path, $text) {stub} }}\n"
+                  + "$script:GateLogPs = $null; $script:GateLogGivenUp = $false; $script:GateLogLostWhy = ''; $GateLog = 'x.log'\n"
+                  + "$t0Ts = [Diagnostics.Stopwatch]::GetTimestamp(); $t0 = [DateTime]::UtcNow\n"
+                  + f"$hardCutoff = $t0.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n{setup}\n"
+                  + f"for ($i = 0; $i -lt {calls}; $i++) {{ Add-GateLogLineByHardCutoff \"$i line\" }}\n"
+                  + "\"givenUp=$($script:GateLogGivenUp)\"; \"cutoffTs=$([long]($t0Ts + ($hardCutoff - $t0).TotalSeconds * [double][Diagnostics.Stopwatch]::Frequency))\"\n"
+                  + "[Environment]::Exit(0)\n")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
     def test_encoding_preserve_1_r16_every_lost_gate_log_line_has_one_typed_reason(self) -> None:
-        for name, offset, stub, calls, want in (
-                ("cutoff-passed", "-5", "'NOT_RUN'", 2, ["HARD_CUTOFF"]),
-                ("still-running", "2", "Start-Sleep -Seconds 60", 2, ["NOT_FINISHED_BY_CUTOFF"]),
-                ("refused-by-the-appender-at-the-cutoff", "60", "'HARD_CUTOFF'", 2, ["HARD_CUTOFF"]),
-                ("one-reason-twice", "60", "'ENCODING_UNKNOWN'", 2, ["ENCODING_UNKNOWN"]),
-                ("lost-written-lost", "60", "if ($text -notmatch '^1') { 'OPEN_FAILED' }", 3, ["OPEN_FAILED", "OPEN_FAILED"]),
-                ("written", "60", "", 2, [])):
+        for name, offset, stub, calls, setup, want in (
+                ("cutoff-passed", "-5", "'NOT_RUN'", 2, "", ["HARD_CUTOFF"]),
+                ("still-running", "2", "Start-Sleep -Seconds 60", 2, "", ["NOT_FINISHED_BY_CUTOFF"]),
+                ("refused-by-the-appender-at-the-cutoff", "60", "'HARD_CUTOFF'", 2, "", ["HARD_CUTOFF"]),
+                ("one-reason-twice", "60", "'ENCODING_UNKNOWN'", 2, "", ["ENCODING_UNKNOWN"]),
+                ("lost-written-lost", "60", "if ($text -notmatch '^1') { 'OPEN_FAILED' }", 3, "", ["OPEN_FAILED", "OPEN_FAILED"]),
+                ("launch-throws", "60", "", 2, "$script:GateLogPs = 'not a runspace'", ["APPEND_FAILED"]),
+                ("written", "60", "", 2, "", [])):
             with self.subTest(case=name):
-                script = (self.lift("Test-HardCutoffPassed", "Add-GateLogLineByHardCutoff")
-                          + f"$script:GateLogAppender = {{ param($path, $text) {stub} }}\n"
-                          + "$script:GateLogPs = $null; $script:GateLogGivenUp = $false; $script:GateLogLostWhy = ''; $GateLog = 'x.log'\n"
-                          + f"$hardCutoff = [DateTime]::UtcNow.AddSeconds({offset}); function Get-WaitNowUtc {{ [DateTime]::UtcNow }}\n"
-                          + f"for ($i = 0; $i -lt {calls}; $i++) {{ Add-GateLogLineByHardCutoff \"$i line\" }}\n"
-                          + "\"givenUp=$($script:GateLogGivenUp)\"; [Environment]::Exit(0)\n")
-                r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
-                got = r.stdout.split("\n")
-                self.assertEqual([l.strip() for l in got if l.startswith("GATE_LOG_LINE_LOST ")], [f"GATE_LOG_LINE_LOST reason={w} log=x.log" for w in want], r.stdout + r.stderr)
-                self.assertIn(f"givenUp={any(w.endswith('CUTOFF') for w in want)}", r.stdout)
+                out = self.run_lost_lines(offset, stub, calls, setup)
+                self.assertEqual([l.strip() for l in out.splitlines() if l.startswith("GATE_LOG_LINE_LOST ")], [f"GATE_LOG_LINE_LOST reason={w} log=x.log" for w in want], out)
+                self.assertIn(f"givenUp={any(w.endswith('CUTOFF') for w in want)}", out)
+
+    # adversary-6935b4ea.json A2: the cutoff handed to the append is the caller's own, whatever pause falls between the caller's clock reads (here 2 s at each). RED on 6935b4ea:
+    # it was made from two clock reads, so the pause moved it 2 s earlier and an append with time left was refused.
+    def test_encoding_preserve_1_r16_a_pause_between_clock_reads_does_not_move_the_appends_cutoff(self) -> None:
+        out = self.run_lost_lines("60", "'TS' + $args[0]", 1, "function Get-WaitNowUtc { Start-Sleep -Seconds 2; [DateTime]::UtcNow }")
+        handed = re.search(r"reason=TS(\d+) ", out)
+        exact = re.search(r"cutoffTs=(\d+)", out)
+        self.assertTrue(handed and exact, out)
+        self.assertLess(abs(int(handed.group(1)) - int(exact.group(1))), 1000, out)
 
     # r16 (sol r15 B2): the history read adds nothing to the time before the chain's deadline guard (Invoke-VenueChain.ps1: the rate table is read, then the first leg asks
     # [DateTime]::UtcNow -ge $deadline). One cold process reads a one-record log and COUNTS the code builds on that path: each Add-Type command and each .Compile() call in the
