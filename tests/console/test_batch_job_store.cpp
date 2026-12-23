@@ -2917,36 +2917,45 @@ struct FakeTree
     }
 };
 
+/* Sol key r14's input: an earlier census holds 8000. A settle tick's query returns [8000, 9000] and the tick's 10 ms pass
+ * before any pid is copied (12 ms), or after 8000 was. On the next ticks the job counts no active process and lists none,
+ * 8000 is signaled and 9000 is not. The slot stays held until 9000 has ended too. */
+void checkAListCutAfter(int copied)
+{
+    FakeTree tree;
+    tree.running << 8000u << 9000u;
+    tree.jobList << 8000u;
+    tree.kill();
+    ASSERT_TRUE(tree.held == QVector<quint32>() << 8000u);
+
+    tree.jobList << 9000u;
+    tree.queryMs = copied == 0 ? 12 : 9;
+    tree.cutAfterCopies = copied;
+    ASSERT_TRUE(!tree.tick(true));
+    ASSERT_TRUE(tree.listed.contains(9000u));
+
+    tree.queryMs = 0;
+    tree.cutAfterCopies = -1;
+    tree.jobList.clear();
+    tree.running.removeAll(8000u);
+    for (int i = 0; i < 3; ++i) ASSERT_TRUE(!tree.tick(false));
+    tree.running.clear();
+    ASSERT_TRUE(tree.tick(false));
+    ASSERT_EQ(0, tree.lateStarts);
+}
+
 } // namespace
 
-/* r15, sol key r14 on PR #1096 (its input): an earlier census holds 8000. A settle tick's query returns [8000, 9000] and
- * the tick's 10 ms pass before any pid is copied (12 ms), or after 8000 was. On the next ticks the job counts no active
- * process and lists none, 8000 is signaled and 9000 is not. The slot stays held until 9000 has ended too. */
+/* r15, sol key r14 on PR #1096: no pid of the list was copied before the tick was spent. */
 TEST(BatchWorkerPool, AnEncoderInAListTheTickCutShortHoldsTheSlotUntilItEnds)
 {
-    for (int copied : { 0, 1 })
-    {
-        FakeTree tree;
-        tree.running << 8000u << 9000u;
-        tree.jobList << 8000u;
-        tree.kill();
-        ASSERT_TRUE(tree.held == QVector<quint32>() << 8000u);
+    checkAListCutAfter(0);
+}
 
-        tree.jobList << 9000u;
-        tree.queryMs = copied == 0 ? 12 : 9;
-        tree.cutAfterCopies = copied;
-        ASSERT_TRUE(!tree.tick(true));
-        ASSERT_TRUE(tree.listed.contains(9000u));
-
-        tree.queryMs = 0;
-        tree.cutAfterCopies = -1;
-        tree.jobList.clear();
-        tree.running.removeAll(8000u);
-        for (int i = 0; i < 3; ++i) ASSERT_TRUE(!tree.tick(false));
-        tree.running.clear();
-        ASSERT_TRUE(tree.tick(false));
-        ASSERT_EQ(0, tree.lateStarts);
-    }
+/* r15, sol key r14 on PR #1096: 8000 was copied, 9000 was not. */
+TEST(BatchWorkerPool, AnEncoderAfterTheLastPidTheTickCopiedHoldsTheSlotUntilItEnds)
+{
+    checkAListCutAfter(1);
 }
 
 /* r15: a census that ended incomplete, whoever took it, holds the slot until a later one ends whole; the slot is then
