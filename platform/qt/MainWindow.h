@@ -2627,6 +2627,7 @@ private:
     void setSliders(ReceiptSettings *sliders , bool paste);
     void resetSliders( void );
     void setReceipt( ReceiptSettings *sliders );
+    void captureReceiptControls( ReceiptSettings *receipt );
     void replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings *receiptSource , bool paste);
     void resetReceiptWithDefault( ReceiptSettings *receipt );
     int showFileInEditor(int row);
@@ -2715,6 +2716,8 @@ private:
     // exercise modes, GUI-smoke measured Play) goes through programmaticPlay(); user input handlers
     // (on_actionPlay_triggered, the Loop menu) are never gated. See PlaybackFrameRange.h.
     playback_frame_range::PlayableWindowVerdict checkPlayableWindow( const char *site, double requestedSeconds );
+    void reportPlayRefusal( const char *site, const playback_frame_range::PlayableWindowVerdict &verdict,
+                            bool lookReady );
     // PLAYBACK-CLIP-LENGTH-HFR-10S-1: the loaded clip's NATIVE fps (0 when no clip: the 20 s floor) and the play floor
     // derived from it (playback_frame_range::minPlayWindowSeconds).
     double playGateNativeFps() const;

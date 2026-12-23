@@ -6250,6 +6250,19 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     const QString source = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const int smoke = source.indexOf( QStringLiteral("int MainWindow::runGuiPlaybackSmoke(") );
     const int wait = source.indexOf( QStringLiteral("waitForAutomatedLookAssist( \"gui-smoke\""), smoke );
+    const int preflight = source.indexOf( QStringLiteral("checkPlayableWindow( \"gui-smoke-measured\""), smoke );
+    const int shortWindow = source.indexOf( QStringLiteral("if( !window.ok )"), preflight );
+    const int reason = source.indexOf( QStringLiteral("m_programmaticPlayLedger.lastRefusalReason = window.reason;"), shortWindow );
+    const int exitGate = source.indexOf( QStringLiteral("return 14;"), reason );
+    ASSERT_TRUE( smoke < preflight && preflight < shortWindow && shortWindow < reason && reason < exitGate && exitGate < wait );
+    const int sample = source.indexOf( QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt(") );
+    const int range = source.indexOf( QStringLiteral("playback_frame_range::engineCutRangeForPlay("), sample );
+    const int submit = source.indexOf( QStringLiteral("job.cutOut0 = cutOut0;"), sample );
+    ASSERT_TRUE( sample > 0 && sample < range && range < submit );
+    const auto selection = source.mid( range, submit - range );
+    ASSERT_TRUE( selection.contains( QStringLiteral("!f3CutRangeRepairDisabledByEnvironment()") ) );
+    ASSERT_TRUE( selection.contains( QStringLiteral("cutIn0 = range.cutIn - 1") ) );
+    ASSERT_TRUE( selection.contains( QStringLiteral("cutOut0 = qMax( cutIn0, range.cutOut - 1 )") ) );
     const int settle = source.indexOf( QStringLiteral("gui_smoke.look_assist_settle"), smoke );
     const int play = source.indexOf( QStringLiteral("programmaticPlay( \"gui-smoke-measured\""), smoke );
     const int clock = source.indexOf( QStringLiteral("playbackClock.restart()"), play );
@@ -6324,6 +6337,46 @@ TEST(LookAssistScene, AutomatedPreparationChecksTheLastPointBeforeEachLaunch)
     const int refusal = src.indexOf( QStringLiteral("if( m_nextClipAdmission.refused() )") );
     const int row = src.indexOf( QStringLiteral("if( row != st->observedClipRow )") );
     ASSERT_TRUE( refusal > 0 && refusal < row );
+}
+
+TEST(LookAssistScene, PreparationNeverBorrowsFractionalMilliseconds)
+{
+    using namespace look_assist_lifecycle;
+    ASSERT_EQ( 0, wholeLookBudgetMs( -1 ) );
+    ASSERT_EQ( 2000, wholeLookBudgetMs( 178000000000LL ) );
+    ASSERT_EQ( 1999, wholeLookBudgetMs( 178000900000LL ) );
+    ASSERT_EQ( 0, wholeLookBudgetMs( 179999999999LL ) );
+    ASSERT_EQ( 0, wholeLookBudgetMs( 180002000000LL ) );
+    NextClipAdmission::Clock::time_point now{};
+    NextClipAdmission next( [&]() { return now; } );
+    next.begin();
+    now += std::chrono::microseconds( 178000900 );
+    ASSERT_EQ( 1999, next.remainingMs() );
+    ASSERT_FALSE( mayStartLookWork( 2000, next.remainingMs(), 2000 ) );
+}
+
+TEST(LookAssistScene, PreparationChecksLiveControlsFirstClipAndRepeatedWork)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int grade = src.indexOf( QStringLiteral("QByteArray MainWindow::automatedGradeSnapshot()") );
+    const int controls = src.indexOf( QStringLiteral("captureReceiptControls( &live );"), grade );
+    const int serialize = src.indexOf( QStringLiteral("writeXmlElementsToFile( &xml, &live );"), controls );
+    ASSERT_TRUE( grade > 0 && grade < controls && controls < serialize );
+    ASSERT_TRUE( src.contains( QStringLiteral("receipt->setSaturation( ui->horizontalSliderSaturation->value() );") ) );
+    const int first = src.indexOf( QStringLiteral("void MainWindow::maybeStartAutoSessionSmokeFromEnv") );
+    const int timer = src.indexOf( QStringLiteral("m_automatedLookWaitTimer.start();"), first );
+    const int open = src.indexOf( QStringLiteral("openMlvSet( paths );"), first );
+    const int failure = src.indexOf( QStringLiteral("if( look.failed || !automatedLookBudgetAvailable() )"), open );
+    const int play = src.indexOf( QStringLiteral("startPlayForAutoSessionSmoke();"), open );
+    ASSERT_TRUE( first > 0 && first < timer && timer < open && open < failure && failure < play );
+    ASSERT_TRUE( src.mid( failure, play - failure ).contains( QStringLiteral("qApp->exit( 14 );") ) );
+    const int candidate = src.indexOf( QStringLiteral("if( candFrame == analysisFrame ) continue;") );
+    const int check = src.indexOf( QStringLiteral("if( !automatedLookBudgetAvailable() ) return;"), candidate );
+    const int probe = src.indexOf( QStringLiteral("get_fast_subsampled_raw_thumbnail("), candidate );
+    ASSERT_TRUE( candidate > 0 && candidate < check && check < probe );
+    const int timerCheck = src.indexOf( QStringLiteral("if( !stillWaiting && !( stillCurrent && playing ) ) return;") );
+    const int deferred = src.indexOf( QStringLiteral("scheduleLookAssistAfterPlay( ACTIVE_RECEIPT, manualEditSerialAtDefer );"), timerCheck );
+    ASSERT_TRUE( timerCheck > 0 && timerCheck < deferred );
 }
 
 TEST(LookAssistScene, DelayedAnalysisRejectsASeekOrReplacedPresentation)

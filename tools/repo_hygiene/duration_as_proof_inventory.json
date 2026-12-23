@@ -130,6 +130,46 @@
     },
     {
       "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "return elapsedNs < 0 || elapsedNs >= budgetNs ? 0 : int ( ( budgetNs - elapsedNs ) / 1000000 ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Bounds the next operation to whole milliseconds left on the preparation clock. Current grade and worker state determine readiness independently.",
+      "lines": [
+        26
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , wholeLookBudgetMs ( - 1 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure budget arithmetic with negative elapsed time. This fixture runs no playback stage.",
+      "lines": [
+        6345
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , wholeLookBudgetMs ( 179999999999LL ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure budget arithmetic with less than one millisecond left. This fixture runs no playback stage.",
+      "lines": [
+        6348
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , wholeLookBudgetMs ( 180002000000LL ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure budget arithmetic with a deadline already passed. This fixture runs no playback stage.",
+      "lines": [
+        6349
+      ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
       "anchor": "if ( elapsedMs < 0 || elapsedMs >= automatedLookTimeoutMs || requestedMs <= 0 ) return 0 ;",
       "class": "value_fallback_select",
       "clock": "other",

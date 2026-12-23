@@ -18,6 +18,14 @@ inline int automatedLookSlice( qint64 elapsedMs, int requestedMs )
     return qMin( requestedMs, automatedLookTimeoutMs - static_cast<int>( elapsedMs ) );
 }
 
+// A duration that must fit before the deadline needs the number of complete
+// milliseconds left. Rounding elapsed time down would lend the operation time.
+inline int wholeLookBudgetMs( qint64 elapsedNs )
+{
+    constexpr qint64 budgetNs = qint64( automatedLookTimeoutMs ) * 1000000;
+    return elapsedNs < 0 || elapsedNs >= budgetNs ? 0 : int( ( budgetNs - elapsedNs ) / 1000000 );
+}
+
 // A shared preparation can be constrained by both clocks. Negative
 // remaining time is never treated as an unlimited budget.
 inline bool mayStartLookWork( qint64 available, int transitionRemaining, int required )
@@ -109,7 +117,7 @@ public:
     {
         const auto left = m_until - m_now();
         if( !m_pending || left <= Clock::duration::zero() ) return 0;
-        return int( std::chrono::ceil<std::chrono::milliseconds>( left ).count() );
+        return int( std::chrono::duration_cast<std::chrono::milliseconds>( left ).count() );
     }
 
     template<class Pump, class Ready, class Play, class Refuse>
