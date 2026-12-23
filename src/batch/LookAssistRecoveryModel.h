@@ -8,7 +8,19 @@
 #include <cmath>
 #include <cstdint>
 
+#include <new>
+
 namespace lookassist {
+
+template<class Probe>
+inline void tryRecoveryBalance( Probe probe )
+{
+    try { probe(); }
+    catch( const std::bad_alloc & )
+    {
+        // An optional measurement must not discard a recovered exposure.
+    }
+}
 
 // DNG Auto Processor's gray-world and white-patch features use the low-chroma
 // half of linear, black-subtracted midtones. Never feed them display RGB.

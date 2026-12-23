@@ -12,7 +12,7 @@ class LookAssistParityTest(unittest.TestCase):
                         raw_white=5525, chroma_smooth=1, analysis_frame=0, scene="shade",
                         fallback=False, curve="0:293:5840:8;60:294:5680:6")
         self.gui = {"look_assist_" + k: v for k, v in controls.items()}
-        self.gui.update(input_clip="sample.MLV", look_assist_enabled=True,
+        self.gui.update(input_clip="C:/Day/sample.MLV", look_assist_enabled=True,
                         look_assist_diagnostics_valid=True, look_assist_settle_smoke_ran=True,
                         look_assist_settle_smoke_stable=True, look_assist_receipt_xml=(
                             "<receipt><exposure>292</exposure><temperature>5970</temperature>"
@@ -20,11 +20,29 @@ class LookAssistParityTest(unittest.TestCase):
                             "<shadows>32</shadows><highlights>-34</highlights><vibrance>3</vibrance>"
                             "<rawBlack>20470</rawBlack><rawWhite>5525</rawWhite>"
                             "<chromaSmooth>1</chromaSmooth></receipt>"))
-        self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(controls)
+        self.log = ("[BATCH] LOOK_ASSIST controls " + json.dumps(dict(controls, input_clip=self.gui["input_clip"]))
                     + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=120")
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
-        self.report = {"receiptSha256": digest, "clip": "sample.MLV", "frame": 0, "pass": True, "samples": 12,
+        self.report = {"hasSignal": True, "sameGeometry": True, "width": 2, "height": 2,
+                       "receiptSha256": digest, "clip": self.gui["input_clip"], "frame": 0, "pass": True, "samples": 12,
                        "gradeFingerprintsMatch": True, "mismatchedSamples": 0, "maxAbsDiff": 0}
+
+    def test_batch_must_be_for_one_matching_input_and_positive_decode(self):
+        for log in (self.log.replace("C:/Day/", "C:/Night/"),
+                    self.log.replace("=120", "=0"), self.log.replace("=120", "=12bad"),
+                    self.log.replace("[BATCH]", "prefix [BATCH]"),
+                    self.log + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=3"):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                verify(self.gui, log, [self.report])
+
+    def test_reject_impossible_and_mistyped_reports(self):
+        for field, value in (("hasSignal", False), ("sameGeometry", False), ("width", True),
+                             ("height", 3), ("samples", 9), ("frame", -1), ("frame", 120), ("frame", None), ("frame", "0"),
+                             ("frame", False), ("samples", True), ("samples", 1.5), ("samples", 1e308),
+                             ("pass", "false"), ("gradeFingerprintsMatch", "false"),
+                             ("maxAbsDiff", False), ("mismatchedSamples", 0.0)):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                verify(self.gui, self.log, [{**self.report, field: value}])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(verify(self.gui, self.log, [self.report])["samples"], 12)

@@ -58,6 +58,7 @@ public:
         QString clipPath;
         QString defaultFlavor;
         ReceiptSettings initialReceipt;
+        rawlevels::Policy rawPolicy = rawlevels::importPolicy( true );
     };
 
     struct Result
@@ -412,11 +413,7 @@ private:
         processing.reset(proc);
 
         setMlvProcessing(mlv, proc);
-        {
-            rawlevels::Policy rawPolicy;
-            rawPolicy.enabled = true;
-            rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, rawPolicy);
-        }
+        rawlevels::resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy);
         if (isCancelled()) return result;
         ReceiptApplier::applyToMlv(&result.gradedReceipt, mlv, proc);
         if (isCancelled()) return result;

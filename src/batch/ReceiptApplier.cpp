@@ -858,37 +858,40 @@ bool ReceiptApplier::recoverLookAssistFloor(
     // and the original grade have failed. Never tune a successful flavor.
     if( mixedLight && originalK == 6000 && grade.tint() == 0 )
     {
-        const auto model = readRecoveryModel();
-        if( model.excessiveWarmth( shown ) )
+        tryRecoveryBalance( [&]()
         {
-            const auto light = measureRecoveryLight( video, processing, frame, scale, width*height );
-            ReceiptSettings candidate = grade;
-            const int kelvin = model.candidate( light, originalK );
-            candidate.setTemperature( kelvin );
-            LookAssistStats check;
-            bool accepted = false;
-            for( int probeTint : { 0, 20, 40, 60 } )
+            const auto model = readRecoveryModel();
+            if( model.excessiveWarmth( shown ) )
             {
-                if( kelvin >= originalK ) break;
-                candidate.setTint( probeTint );
-                if( !render( candidate, &check ) ) break;
-                accepted = lookAssistFloorBalanceImproves( shown, check, minSamples, kelvin );
-                BatchLogger::out( QStringLiteral(
-                    "[BATCH] LOOK_ASSIST recovery_wb linear=%1 gray=%2 white=%3 candidate=%4 tint=%5 accepted=%6 green=%7 magenta=%8\n" )
-                    .arg( light.valid ).arg( light.gray ).arg( light.white ).arg( kelvin ).arg( probeTint )
-                    .arg( accepted ).arg( check.greenArtifactRatio ).arg( check.magentaArtifactRatio ) );
-                if( accepted )
+                const auto light = measureRecoveryLight( video, processing, frame, scale, width*height );
+                ReceiptSettings candidate = grade;
+                const int kelvin = model.candidate( light, originalK );
+                candidate.setTemperature( kelvin );
+                LookAssistStats check;
+                bool accepted = false;
+                for( int probeTint : { 0, 20, 40, 60 } )
                 {
-                    grade.setTemperature( kelvin );
-                    grade.setTint( probeTint );
-                    shown = check;
-                    break;
+                    if( kelvin >= originalK ) break;
+                    candidate.setTint( probeTint );
+                    if( !render( candidate, &check ) ) break;
+                    accepted = lookAssistFloorBalanceImproves( shown, check, minSamples, kelvin );
+                    BatchLogger::out( QStringLiteral(
+                        "[BATCH] LOOK_ASSIST recovery_wb linear=%1 gray=%2 white=%3 candidate=%4 tint=%5 accepted=%6 green=%7 magenta=%8\n" )
+                        .arg( light.valid ).arg( light.gray ).arg( light.white ).arg( kelvin ).arg( probeTint )
+                        .arg( accepted ).arg( check.greenArtifactRatio ).arg( check.magentaArtifactRatio ) );
+                    if( accepted )
+                    {
+                        grade.setTemperature( kelvin );
+                        grade.setTint( probeTint );
+                        shown = check;
+                        break;
+                    }
+                    // Positive tint can address measured green, never clipping or a blue shift.
+                    if( check.greenArtifactRatio < 0.04 || check.magentaArtifactRatio >= 0.03
+                     || check.channelClipHigh > 0.002 || check.aboveVideoWhite > 0.002 ) break;
                 }
-                // Positive tint can address measured green, never clipping or a blue shift.
-                if( check.greenArtifactRatio < 0.04 || check.magentaArtifactRatio >= 0.03
-                 || check.channelClipHigh > 0.002 || check.aboveVideoWhite > 0.002 ) break;
             }
-        }
+        } );
     }
     BatchLogger::out( QStringLiteral(
         "[BATCH] LOOK_ASSIST exposure_probe exposure=%1 median=%2 p95=%3 p99=%4 visible=%5 aboveWhite=%6 channelClip=%7\n" )
@@ -1992,6 +1995,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )
         {
             headlessSafetyFallback = true;
+            if( result ) result->warning = safetyOutcome.finalWarning;
             restoreHeadlessLookAssistBaseline( receipt );
             applyRawLevelsToRuntime( receipt, mlvObject, processingObject, true );
             const int targetChromaSmooth = qBound(
@@ -2103,11 +2107,18 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         result->wbValid = autoWhiteBalanceValid;
         result->autoChroma = chromaSmoothAutoApplied;
         result->fallback = headlessSafetyFallback;
+        if( !headlessSafetyFallback ) result->warning.clear();
     }
 
     if( !result && qEnvironmentVariableIntValue( "MLVAPP_PROFILE_LOOK_ASSIST_RECEIPT" ) == 1 )
     {
+#ifdef Q_OS_UNIX
+        const QString input = QString::fromUtf8( mlvObject->path );
+#else
+        const QString input = QString::fromLatin1( mlvObject->path );
+#endif
         const QJsonObject controls{
+            { "input_clip", QFileInfo( input ).absoluteFilePath() },
             { "exposure", receipt->exposure() }, { "contrast", receipt->contrast() },
             { "pivot", receipt->pivot() }, { "temperature", receipt->temperature() },
             { "tint", receipt->tint() }, { "vibrance", receipt->vibrance() },

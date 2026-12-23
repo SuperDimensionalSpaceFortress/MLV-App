@@ -7,6 +7,7 @@ the batch render. Supply the profile JSON, batch stdout and one or more
 import argparse
 import hashlib
 import json
+import re
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -21,17 +22,23 @@ def verify(metadata, log, reports):
         if metadata["look_assist_" + flag] is not True:
             raise ValueError(f"Invalid GUI probe ({flag})")
     clip = Path(metadata["input_clip"].replace("\\", "/"))
-    if f"[BATCH] RENDER_VERIFIED {clip.stem} decoded_frames=" not in log:
+    rendered = [line for line in log.splitlines() if line.startswith("[BATCH] RENDER_VERIFIED ")]
+    match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
+                      + r" decoded_frames=([1-9][0-9]*)(?:\s|$)", rendered[0])
+             if len(rendered) == 1 else None)
+    if not match:
         raise ValueError(f"No verified batch export for {clip.name}")
     marker = "[BATCH] LOOK_ASSIST controls "
-    rows = [json.loads(line.split(marker, 1)[1]) for line in log.splitlines() if marker in line]
+    rows = [json.loads(line.split(marker, 1)[1]) for line in log.splitlines() if line.startswith(marker)]
     if len(rows) != 1:
         raise ValueError(f"Expected one batch decision, got {len(rows)}")
     batch = rows[0]
+    if Path(batch.get("input_clip", "").replace("\\", "/")) != clip:
+        raise ValueError("Wrong clip in batch controls")
     receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
     for name in FIELDS:
         gui = metadata["look_assist_" + name]
-        if gui != batch[name]:
+        if type(gui) is not type(batch[name]) or gui != batch[name]:
             raise ValueError(f"{name} differs, GUI {gui!r}, batch {batch[name]!r}")
         if name in SLIDERS:
             tag = {"raw_black": "rawBlack", "raw_white": "rawWhite",
@@ -49,9 +56,14 @@ def verify(metadata, log, reports):
             raise ValueError("Frame report is for a different receipt")
         if Path(report["clip"].replace("\\", "/")) != clip:
             raise ValueError("Wrong clip in frame report")
-        if (not report["pass"] or not report["gradeFingerprintsMatch"]
-                or report["mismatchedSamples"] or report["maxAbsDiff"]
-                or report["samples"] <= 0 or frame in frames):
+        if (type(frame) is not int or not 0 <= frame < int(match[1]) or frame in frames
+                or report["pass"] is not True or report["gradeFingerprintsMatch"] is not True
+                or any(type(report[k]) is not int or report[k] != 0
+                       for k in ("mismatchedSamples", "maxAbsDiff"))
+                or report.get("hasSignal") is not True or report.get("sameGeometry") is not True
+                or any(type(report[k]) is not int or report[k] <= 0
+                       for k in ("samples", "width", "height"))
+                or report["samples"] != report["width"] * report["height"] * 3):
             raise ValueError(f"Failed or repeated comparison for frame {frame}")
         frames.append(frame)
     return {"controls": batch, "frames": frames, "samples": sum(r["samples"] for r in reports)}

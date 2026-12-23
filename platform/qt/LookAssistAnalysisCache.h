@@ -71,6 +71,7 @@ struct LookAssistAnalysisCacheEntry
     LookAssistAnalysisCacheKey key;
     int representativeFrame = -1;
     bool safetyFallback = false;
+    QString warning;
     QString sceneName;
     int sceneId = 0;
     QString appliedFlavorName;

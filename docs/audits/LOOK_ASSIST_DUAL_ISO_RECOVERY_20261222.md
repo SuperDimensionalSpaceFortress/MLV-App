@@ -258,3 +258,24 @@ The parity report now includes the SHA-256 of the XML read by the receipt
 parser. The verifier rejects reports for other receipts of the same clip.
 Use the profile XML as UTF-8 without a BOM. The focused suite with these
 checks passed 358 console tests and six Python tests.
+
+### Independent review follow-up
+
+Private solves and thumbnails inherit the GUI import validation policy.
+A failed allocation during optional color recovery keeps the accepted
+exposure. The fallback warning survives a cache replay.
+
+Run the parity check on a clip without an adjacent MAPP cache. The check
+leaves existing maps intact and refuses to certify metadata from them.
+Use frames with visible signal. The renderer can return an all-zero buffer
+on allocation failure, which makes a completely black pair inconclusive.
+Regenerate both reports and batch logs with the updated binary. The
+verifier requires the source path in the opt-in controls record, one
+positive decoded frame count and integer RGB sample counts consistent
+with the reported geometry. Frame numbers refer to a render starting at
+the beginning of the source.
+
+The trainer counts each canonical project and clip once for indoor
+fitting and held-out validation. It ignores boolean measurements and
+checks model bounds against the application before creating an output.
+Retraining on the original private corpus produced an identical file.

@@ -9,7 +9,7 @@ from pathlib import Path
 
 def features(row):
     values = [row.get(k) for k in ("gw_r", "gw_b", "wp_r", "wp_b")]
-    if not all(isinstance(x, (int, float)) and 0 < x < 8 for x in values):
+    if not all(type(x) in (int, float) and 0 < x < 8 for x in values):
         return None
     return (math.log(values[0] / values[1]), math.log(values[2] / values[3]))
 
@@ -53,26 +53,35 @@ def train(db, outputs, excluded, aliases=None):
     if db.get("schema") != "look-teaching-store.v1":
         raise ValueError("unsupported teaching store")
     groups = defaultdict(dict)
-    indoor = []
+    indoor_by_clip = {}
     registered = set()
 
     def eligible(project):
         return (project not in excluded and aliases.get(project, project) not in excluded
-                and not db["projects"].get(project, {}).get("ignored", False))
+                and not db["projects"].get(project, {}).get("ignored", False)
+                and not db["projects"].get(aliases.get(project, project), {}).get("ignored", False))
 
     def target(project, clip, ratio):
-        if isinstance(ratio, (int, float)) and 0.2 < ratio < 8:
+        if type(ratio) in (int, float) and 0.2 < ratio < 8:
             groups[aliases.get(project, project)][clip] = ratio
 
-    for key, row in db["clips"].items():
+    # Mirrors go first so the original project wins independent of store order.
+    def source_order(item):
+        key, row = item
+        project = row["projectId"]
+        return (aliases.get(project, project) == project, key)
+
+    for key, row in sorted(db["clips"].items(), key=source_order):
         project = row["projectId"]
         if project not in db["projects"] or not eligible(project):
             continue
         registered.add(project)
+        shoot = aliases.get(project, project)
+        clip = key.partition("__")[2].casefold()
         temperature = row["look"].get("Temperature")
-        if row["env"] == "Indoor" and isinstance(temperature, (int, float)) and 2000 <= temperature <= 10000:
-            indoor.append((aliases.get(project, project), features(row), temperature))
-        target(project, key.partition("__")[2].casefold(), (row.get("outputTarget") or {}).get("rbRatio"))
+        if row["env"] == "Indoor" and type(temperature) in (int, float) and 2000 <= temperature <= 10000:
+            indoor_by_clip[shoot, clip] = (shoot, features(row), temperature)
+        target(project, clip, (row.get("outputTarget") or {}).get("rbRatio"))
     # The caller maps duplicate exports to a common project/clip. A delivered
     # sequence supersedes an XMP approximation. Never infer temperature from a JPEG.
     for project, clip, ratio in outputs:
@@ -84,7 +93,14 @@ def train(db, outputs, excluded, aliases=None):
     upper = [stats.quantiles(values.values(), n=10, method="inclusive")[8] if len(values) > 1
              else next(iter(values.values())) for values in groups.values()]
     ceiling = min(2.5, max(1.25, stats.mean(upper)))
+    indoor = [indoor_by_clip[key] for key in sorted(indoor_by_clip)]
     model = fit(indoor)
+    # Match RecoveryModel::parse before publishing even a median-only model.
+    if not (2500 <= model["indoorK"] <= 7500 and 2000 <= model["intercept"] <= 10000
+            and all(abs(x) < 2 for x in model["mean"])
+            and all(1e-5 < x < 2 for x in model["scale"])
+            and all(abs(x) < 5000 for x in model["slope"])):
+        raise ValueError("recovery model outside runtime limits")
     errors = []
     for project in sorted(set(key for key, _, _ in indoor)):
         fold = fit([row for row in indoor if row[0] != project])

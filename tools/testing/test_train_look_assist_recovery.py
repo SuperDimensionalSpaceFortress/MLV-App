@@ -14,6 +14,32 @@ class TrainingTest(unittest.TestCase):
                     "gw_r": 1 + i/100, "gw_b": 1, "wp_r": 1 + i/90, "wp_b": 1,
                     "outputTarget": {"rbRatio": 1.3 + i/50}}
 
+    def test_reject_model_outside_runtime_limits(self):
+        for k in (2200, 8000):
+            for row in self.db["clips"].values():
+                row["look"]["Temperature"] = k
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                train(self.db, [], set())
+
+    def test_mirrors_cannot_change_fit_or_holdout_weight(self):
+        for row in self.db["clips"].values():
+            row["look"]["Temperature"] = 6000 if row["projectId"] == "one" else 4000
+        original, audit = train(self.db, [], set())
+        aliases = {"mirror" + str(i): "one" for i in range(3)}
+        for name in aliases:
+            self.db["projects"][name] = {}
+            for i in range(20):
+                clip = "__clip" + str(i)
+                self.db["clips"][name + clip.upper()] = dict(self.db["clips"]["one" + clip], projectId=name)
+        model, report = train(self.db, [], set(), aliases)
+        self.assertEqual(original, model)
+        self.assertEqual(audit["validationN"], report["validationN"])
+
+    def test_boolean_is_not_a_measurement(self):
+        model, _ = train(self.db, [["extra", "clip", True]], set())
+        self.assertEqual(model["targets"], 80)
+        self.assertIsNone(features(dict(gw_r=True, gw_b=1, wp_r=1, wp_b=1)))
+
     def test_holdout_excludes_entire_project_and_its_export(self):
         model, audit = train(self.db, [["export", "d", 4]], {"four"}, {"export": "four"})
         self.assertEqual(audit["projects"], ["one", "three", "two"])

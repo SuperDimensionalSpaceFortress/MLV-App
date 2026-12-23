@@ -225,6 +225,50 @@ TEST(LookAssistScene, CachedFilmGradesRetainUndoAndRejectEditsToTheLiveCurve)
     }
 }
 
+TEST(LookAssistScene, PrivateSolvesRespectImportValidationOptOut)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto worker = readRepoFile( QStringLiteral("platform/qt/SessionThumbnailLookAssistWorker.h") );
+    const int gate = gui.indexOf( QStringLiteral("ReceiptApplier::manualDaytime( m_pMlvObject, candidate )") );
+    const int policy = gui.indexOf( QStringLiteral("const rawlevels::Policy policy = rawLevelsImportPolicy( false );"), gate );
+    ASSERT_TRUE( gate >= 0 && policy > gate && policy < gui.indexOf( QStringLiteral("m_lookAssistPump.call("), gate ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("job.rawPolicy = rawLevelsImportPolicy( false );") ) );
+    ASSERT_TRUE( worker.contains( QStringLiteral("resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy)") ) );
+}
+
+TEST(LookAssistScene, ParityRefusesCachedMapBeforeClipProbe)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int start = gui.indexOf( QStringLiteral("int MainWindow::runReceiptParity(") );
+    const int check = gui.indexOf( QStringLiteral("mapInfo.exists() || mapInfo.isSymLink()"), start );
+    const int refuse = gui.indexOf( QStringLiteral("return 3;"), check );
+    ASSERT_TRUE( start >= 0 && check > start && refuse > check
+                 && refuse < gui.indexOf( QStringLiteral("initMlvObjectWithClip("), start ) );
+}
+
+TEST(LookAssistScene, ParityNeedsSignalAndPrivateFallbackRetainsWarning)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("hasSignal && mismatched == 0") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("result->warning = safetyOutcome.finalWarning;") ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("entry.warning = decision.warning;") ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("m_lastLookAssistColorCastWarning = cached.warning;") ) );
+}
+
+TEST(LookAssistScene, OptionalWhiteBalanceAllocationFailurePreservesExposure)
+{
+    ReceiptSettings grade;
+    grade.setExposure( 400 );
+    grade.setTemperature( 6000 );
+    grade.setTint( 0 );
+    tryRecoveryBalance( [&]() { throw std::bad_alloc(); } );
+    ASSERT_EQ( 400, grade.exposure() );
+    ASSERT_EQ( 6000, grade.temperature() );
+    tryRecoveryBalance( [&]() { grade.setTint( 20 ); } );
+    ASSERT_EQ( 20, grade.tint() );
+}
+
 TEST(LookAssistScene, ReceiptParityPreservesTheGradedSlidersOnBothPaths)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );

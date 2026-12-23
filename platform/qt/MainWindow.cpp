@@ -9584,6 +9584,16 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     guiReceipt.setLookAssistBaselineValid( false );
     ReceiptSettings headlessReceipt = guiReceipt;
 
+    // MLV_OPEN_FULL still trusts an existing map. It cannot prove that the
+    // index and Dual ISO metadata belong to the current bytes. Leave it intact.
+    const QFileInfo sourceInfo( clipPath );
+    const QFileInfo mapInfo( sourceInfo.dir(), sourceInfo.completeBaseName() + QStringLiteral(".MAPP") );
+    if( mapInfo.exists() || mapInfo.isSymLink() )
+    {
+        err << "[PARITY] ERROR: use a clip without a cached MAPP file for verification\n";
+        return 3;
+    }
+
     /* r5 A2 (adversary f8b017a7 A2): the GUI open below shows a modal error for a clip it cannot read, and nobody
      * dismisses it in an automation run. The clip is first opened the way the headless path below opens it, so a missing
      * or unreadable clip ends with exit 3 before importNewMlv (and any dialog) is reached. */
@@ -9703,11 +9713,13 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
 
     /* ---- Compare ---- */
     qint64 mismatched = 0;
+    bool hasSignal = false;
     int maxAbsDiff = 0;
     if( sameGeometry )
     {
         for( size_t i = 0; i < guiFrame.size(); ++i )
         {
+            hasSignal |= guiFrame[i] != 0;
             const int d = std::abs( (int)guiFrame[i] - (int)headlessFrame[i] );
             if( d )
             {
@@ -9718,7 +9730,9 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     }
     /* sol r3 A6 sibling: a receipt the rendered export refuses (an unreproducible stage) is never a parity
      * pass, even when both paths happened to render the same frame without that stage. */
-    const bool pass = sameGeometry && mismatched == 0 && grade.unsupported.isEmpty();
+    // getMlvProcessedFrame16 also returns zeroes on allocation failure.
+    // A pair of entirely black buffers cannot establish a successful decode.
+    const bool pass = sameGeometry && hasSignal && mismatched == 0 && grade.unsupported.isEmpty();
 
     QJsonObject report;
     report.insert( QStringLiteral("schema"), QStringLiteral("mlvapp.receipt-parity/1") );
@@ -9730,6 +9744,7 @@ int MainWindow::runReceiptParity(const QString & clipPath, const QString & recei
     report.insert( QStringLiteral("height"), height );
     report.insert( QStringLiteral("samples"), (double)guiFrame.size() );
     report.insert( QStringLiteral("sameGeometry"), sameGeometry );
+    report.insert( QStringLiteral("hasSignal"), hasSignal );
     report.insert( QStringLiteral("mismatchedSamples"), (double)mismatched );
     report.insert( QStringLiteral("maxAbsDiff"), maxAbsDiff );
     report.insert( QStringLiteral("guiRaw"), guiRaw );
@@ -21034,6 +21049,7 @@ void MainWindow::storeLookAssistAnalysisCache( ReceiptSettings *receipt, int req
     entry.key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
     entry.representativeFrame = representativeFrame;
     entry.safetyFallback = safetyFallback;
+    entry.warning = m_lastLookAssistColorCastWarning;
     entry.sceneName = m_lastLookAssistScene;
     entry.appliedFlavorName = receipt->lookAssistFlavor();
     copyLookAssistControls( entry, receipt );
@@ -21158,6 +21174,7 @@ void MainWindow::applyLookAssistEntry( ReceiptSettings *receipt, int analysisFra
     m_lastLookAssistChromaSmoothAutoApplied = cached.chromaSmoothAutoApplied;
     m_lastLookAssistWbBounds = cached.wbBounds;
     m_lastLookAssistSafetyFallback = cached.safetyFallback;
+    m_lastLookAssistColorCastWarning = cached.warning;
 
     const LookAssistFlavor flavor = currentLookAssistFlavor();
     if( cached.safetyFallback )
@@ -21694,6 +21711,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         grade.setLookAssistFlavor( lookAssistFlavorName( currentLookAssistFlavor() ) );
         ReceiptApplier::AnalysisResult decision;
         bool solved = false;
+        const rawlevels::Policy policy = rawLevelsImportPolicy( false );
         const auto key = buildLookAssistAnalysisCacheKey( receipt, requestedFrame );
         updateLookAssistProgress( 20, tr("Analyzing Look Assist...") );
         m_lookAssistPump.call( [&]()
@@ -21706,7 +21724,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 freeMlvObject );
             if( !video ) return;
             setMlvProcessing( video.get(), processing.get() );
-            const rawlevels::Policy policy = rawlevels::importPolicy( true );
             ReceiptApplier::applyToMlv( &grade, video.get(), processing.get(), &policy );
             solved = ReceiptApplier::applyHeadlessLookAssist(
                 &grade, video.get(), processing.get(), analysisFrame, false, &decision );
@@ -21717,6 +21734,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
             entry.key = key;
             entry.representativeFrame = analysisFrame;
             entry.safetyFallback = decision.fallback;
+            entry.warning = decision.warning;
             entry.sceneName = decision.scene;
             entry.appliedFlavorName = grade.lookAssistFlavor();
             copyLookAssistControls( entry, &grade );
@@ -25631,6 +25649,7 @@ void MainWindow::enqueueSessionThumbnailLookAssist( ClipInformation *clip )
     job.clipPath = clip->getPath();
     job.defaultFlavor = look_assist_lifecycle::normalizeDefaultLookAssistFlavor( m_defaultLookAssistFlavor );
     job.initialReceipt = *clipReceipt;
+    job.rawPolicy = rawLevelsImportPolicy( false );
     m_sessionThumbnailLookAssistWorker.enqueue( std::move( job ) );
 }
 

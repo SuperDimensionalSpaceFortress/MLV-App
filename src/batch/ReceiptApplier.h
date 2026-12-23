@@ -66,7 +66,7 @@ public:
     {
         lookassist::LookAssistStats raw, balance;
         lookassist::LookAssistWhiteBalanceBounds bounds;
-        QString scene, wbSource, wbDecision;
+        QString scene, wbSource, wbDecision, warning;
         int baseTemperature = 6000, baseTint = 0;
         bool processed = false, wbValid = false, autoChroma = false, fallback = false;
     };
