@@ -2873,7 +2873,8 @@ function Get-DvPlaybackDebayerEvidence {
             return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not hold exactly one whole $marker record for the measured session $session ($($own.Count) found)")
         }
         foreach ($key in $record[1..($record.Count - 1)]) {
-            $value = [regex]::Match($own[0], "(?<=\s)$key=(?<v>-?[0-9]{1,9})(?!\S)", [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            # only the engine mode may be negative (-1, never reported): a negative count could cancel a real one in the sums below
+            $value = [regex]::Match($own[0], "(?<=\s)$key=(?<v>$(if ($key -ceq 'debayer_engine_mode_last') { '-?' })[0-9]{1,9})(?!\S)", [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
             if (-not $value.Success -or [regex]::Matches($own[0], (& $word $key), $script:DvCi).Count -ne 1) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session's $marker record does not carry exactly one whole-number $key") }
             $n["$($record[0]).$key"] = [int]$value.Groups['v'].Value
         }

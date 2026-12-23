@@ -328,6 +328,7 @@ def cases() -> dict[str, tuple[dict, str, str | None]]:
     out["engine field missing"] = (amaze, run_log(ok, {**cpu, "engine": cpu["engine"].replace(" debayer_engine_mode_last=1", "")}), "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE")
     out["engine field twice"] = (amaze, run_log(ok, {**cpu, "engine": cpu["engine"] + " debayer_engine_mode_last=0"}), "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE")
     out["route count is no number"] = (amaze, run_log(ok, session_records(cpu_frames="na")), "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE")
+    out["a negative count hides a positive one"] = (amaze, run_log(ok, session_records(preview="1", readback="-1")), "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE")
     out["prep count is no number"] = (amaze, run_log(ok, session_records(prep_reduced="na")), "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE")
     out["scale is not reported"] = (amaze, run_log(ok, cpu).replace(" scale_active_last=1", ""), "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE")
     return out
