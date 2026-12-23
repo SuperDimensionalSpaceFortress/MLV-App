@@ -134,6 +134,8 @@ QString lookAssistSceneName( LookAssistScene scene );
 
 /* rgb = interleaved 8-bit RGB thumbnail of width*height pixels. */
 LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height );
+// Dynamic sampling uses the same midtone support for its cast gate and residual.
+LookAssistStats analyzeDynamicLookAssistThumbnail( const unsigned char *rgb, int width, int height );
 
 /* EV at ISO 100 = log2( N^2 / t ) - log2( ISO / 100 ), from the MLV EXPO/LENS blocks
  * (iso, shutter in microseconds, f-number * 100). False when any value is missing/zero. */

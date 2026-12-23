@@ -2068,7 +2068,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     if( get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
-        anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        anchorStats = analyzeDynamicLookAssistThumbnail( thumb.data(), width, height );
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
@@ -2104,7 +2104,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
-        const LookAssistStats sStats = analyzeLookAssistThumbnail( workerThumb.data(), width, height );
+        const LookAssistStats sStats = analyzeDynamicLookAssistThumbnail( workerThumb.data(), width, height );
         if( sStats.median <= 0.0 )
         {
             return sample;

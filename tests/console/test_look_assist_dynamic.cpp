@@ -135,6 +135,16 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     ASSERT_FALSE(inputs.contains(QStringLiteral("live.setRawBlack(")));
     ASSERT_TRUE(src.mid(replay, start - replay).contains(QStringLiteral("writeXmlElementsToFile( &writer, &live );")));
     ASSERT_TRUE(src.contains(QStringLiteral("job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()")));
+    const int copy = src.indexOf(QStringLiteral("job.receipt = *receipt;"), replay);
+    ASSERT_TRUE(copy > replay && copy < start);
+    ASSERT_TRUE(src.mid(copy, start - copy).contains(QStringLiteral("captureReceiptControls( &job.receipt );")));
+    for (const auto &input : {"chromaSmooth", "dualIso", "dualIsoInterpolation", "dualIsoAliasMap", "dualIsoFrBlending"})
+        ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("job.receipt.%1() ==").arg(input)));
+    for (const auto &input : {"effectivePlaybackScaleFactorForRequest()", "m_playbackQualityMode"})
+    {
+        ASSERT_TRUE(inputs.contains(input));
+        ASSERT_TRUE(src.mid(replay, copy - replay).contains(input));
+    }
     ASSERT_TRUE(src.contains(QStringLiteral("rawMatches && result.allSamplesMeasured")));
     const int applied = src.indexOf(QStringLiteral("const auto replayEvidence = "));
     ASSERT_TRUE(applied > 0);
@@ -184,6 +194,32 @@ TEST(LookAssistDynamic, BrightnessCannotSwitchTheReferenceSurface)
         ASSERT_EQ(anchor.temperature, temperature);
         ASSERT_EQ(anchor.tint, tint);
     }
+}
+
+TEST(LookAssistDynamic, HighlightMajorityCannotSteerSharedMidtones)
+{
+    std::vector<unsigned char> ref(512 * 3, 120), sample(ref);
+    for (int i = 128; i < 512; ++i)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            ref[3*i+c] = 220;
+            sample[3*i+c] = 212 + 8*c;
+        }
+    }
+    const auto scene = analyzeDynamicLookAssistThumbnail(sample.data(), 32, 16);
+    ASSERT_EQ(120, scene.balanceR);
+    ASSERT_EQ(120, scene.balanceB);
+    ASSERT_EQ(212, analyzeLookAssistThumbnail(sample.data(), 32, 16).balanceR);
+    const auto pair = lookAssistDynamicNeutralPair(ref.data(), sample.data(), 512, 220, 218);
+    ASSERT_EQ(128, pair.sample.balanceSamples);
+    ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(pair.sample, 512));
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    int temp = 0, tint = 0;
+    lookAssistResolveDynamicSampleWhiteBalance(pair.sample, {}, false, 0, 0,
+        anchor, {}, &temp, &tint, pair.anchor);
+    ASSERT_EQ(anchor.temperature, temp);
+    ASSERT_EQ(anchor.tint, tint);
 }
 
 TEST(LookAssistDynamic, SharedMidtonesRetainRealColorChangesAndRejectDisjointSupport)

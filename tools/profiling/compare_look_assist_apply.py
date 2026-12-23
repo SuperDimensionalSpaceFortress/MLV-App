@@ -271,7 +271,8 @@ def dynamic_replay(rows, arm):
         if event == "frame_refresh.request":
             if not fields.get("reason"):
                 return events, f"{arm}: invalid refresh reason at line {number}"
-            if fields["reason"] == "look-assist-dynamic-off":
+            if fields["reason"] in ("look-assist-dynamic-off", "playback-scale-factor-change",
+                                     "playback-quality-mode-change"):
                 state = "idle"
         if event in ANALYSIS_START_EVENTS or event in ("look_assist.setSliders.begin", "look_assist.setSliders.end"):
             state = "idle"
@@ -295,7 +296,8 @@ def dynamic_replay(rows, arm):
             keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256", "binding_sha256")
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
-            if fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or ""):
+            if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
+                    or int(generation) >= 2**64):
                 return events, f"{arm}: incomplete sampling or missing clip generation at line {number}"
             count = _int_or_none(fields.get("keyframes"))
             # GUI jobs use the default LookAssistDynamicConfig cap of 48.

@@ -293,6 +293,22 @@ class DynamicCompletionTests(unittest.TestCase):
                      + " binding_sha256=" + "c" * 64 + " open_generation=3")
     play = "\n".join((toggle, toggled, trigger, triggered))
 
+    def test_playback_changes_require_a_fresh_sample(self):
+        for reason in ("playback-scale-factor-change", "playback-quality-mode-change"):
+            change = self.refresh.replace("look-assist-dynamic-ready", reason)
+            self.assertIn(reason, change)
+            for parts in ((self.start, change, self.done, self.refresh),
+                          (self.start, self.done, self.refresh, change)):
+                trace = self.trace(*parts, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_open_generation_fits_unsigned_64_bits(self):
+        trace = self.trace(self.start, self.done, self.refresh, self.play)
+        for value in (2**64 - 1, 2**64):
+            changed = trace.replace("open_generation=3", f"open_generation={value}")
+            result = compare.run(changed, changed, require_dynamic=True)
+            self.assertEqual(bool(result["failures"]), value == 2**64)
+
     def test_strict_completion_needs_a_non_anchor_sample(self):
         done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
         for last in (0, 1):

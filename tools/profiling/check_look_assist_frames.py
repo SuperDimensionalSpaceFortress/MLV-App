@@ -42,7 +42,9 @@ def measure(image, content=None, neutral=None):
         left, top = (content or (0, 0))[:2]
         patch = region(frame, (neutral[0] - left, neutral[1] - top,
                                neutral[2] - left, neutral[3] - top))
-        values["rgb"] = ImageStat.Stat(patch).mean
+        stats = ImageStat.Stat(patch)
+        values["rgb"] = stats.mean
+        values["counts"].update(rgb_sum=list(map(int, stats.sum)), patch_pixels=patch.width * patch.height)
     return values
 
 
@@ -54,6 +56,13 @@ def _fraction(stats, key):
     if key in counts:
         return Fraction(counts[key], counts["pixels"])
     return Fraction(str(stats[key]))
+
+
+def _neutral(stats):
+    counts = stats.get("counts", {})
+    if "rgb_sum" in counts:
+        return [Fraction(total, counts["patch_pixels"]) for total in counts["rgb_sum"]]
+    return [Fraction(str(code)) for code in stats["rgb"]]
 
 
 def failures(reference, candidate):
@@ -73,7 +82,7 @@ def failures(reference, candidate):
     if ("rgb" in reference) != ("rgb" in candidate):
         errors.append("neutral comparison requires both patches")
     elif "rgb" in reference:
-        before, after = reference["rgb"], candidate["rgb"]
+        before, after = _neutral(reference), _neutral(candidate)
         if min(before) < 32 or max(before) > 235 or max(before) - min(before) > 12:
             errors.append("reference patch is not a usable neutral")
         if min(after) < 32 or max(after) > 235:

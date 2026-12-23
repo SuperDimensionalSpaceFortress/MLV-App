@@ -20,6 +20,22 @@ def frame(mean=50, dark=0.1, bright=0.02, aspect=2.4, rgb=(180, 185, 177)):
 
 
 class LookAssistFrames(unittest.TestCase):
+    @unittest.skipIf(Image is None, "install Pillow for the PNG integration check")
+    def test_exact_neutral_drift_for_fractional_means(self):
+        from io import BytesIO
+
+        def patch(red, extra=0):
+            image = Image.new("RGB", (3, 1))
+            image.putdata([(v + red + (extra if i == 0 else 0), v, v)
+                           for i, v in enumerate((58, 59, 59))])
+            data = BytesIO()
+            image.save(data, format="PNG")
+            with Image.open(data) as png:
+                return measure(png, neutral=(0, 0, 3, 1))
+
+        self.assertEqual([], failures(patch(0), patch(6)))
+        self.assertEqual(["neutral channel drift"], failures(patch(0), patch(6, 1)))
+
     def test_luma_and_aspect_limits_are_inclusive(self):
         ref = frame(mean=25.5, aspect=1)
         for mean, aspect in ((30.6, 1.01), (20.4, 0.99)):

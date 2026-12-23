@@ -26782,6 +26782,8 @@ QByteArray MainWindow::dynamicSamplingGrade()
     QXmlStreamWriter writer( &bytes );
     writer.writeStartElement( QStringLiteral("controls") );
     writer.writeAttribute( QStringLiteral("generation"), QString::number( m_clipOpenGeneration ) );
+    writer.writeAttribute( QStringLiteral("scale"), QString::number( effectivePlaybackScaleFactorForRequest() ) );
+    writer.writeAttribute( QStringLiteral("quality"), QString::number( m_playbackQualityMode ) );
     writer.writeAttribute( QStringLiteral("flavor"), lookAssistFlavorName( currentLookAssistFlavor() ) );
     writeXmlElementsToFile( &writer, &live );
     writer.writeEndElement();
@@ -26803,6 +26805,8 @@ QString MainWindow::dynamicReplayBinding()
     writer.writeStartElement( QStringLiteral("play") );
     writer.writeAttribute( QStringLiteral("clip"), QString::number( static_cast<qulonglong>( m_pMlvObject->MLVI.fileGuid ) ) );
     writer.writeAttribute( QStringLiteral("row"), QString::number( SESSION_ACTIVE_CLIP_ROW ) );
+    writer.writeAttribute( QStringLiteral("scale"), QString::number( effectivePlaybackScaleFactorForRequest() ) );
+    writer.writeAttribute( QStringLiteral("quality"), QString::number( m_playbackQualityMode ) );
     // Capture unsaved controls without saving them or reading mutable render levels.
     ReceiptSettings live = *ACTIVE_RECEIPT;
     captureReceiptControls( &live );
@@ -26859,12 +26863,19 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     DynamicLookAssistSampler::Job job;
     job.clipPath = ACTIVE_CLIP->getPath();
     job.receipt = *receipt;
+    // Unsaved RAW edits must reach every private decoder, including parallel workers.
+    captureReceiptControls( &job.receipt );
     job.receiptIdentity = receipt;
     const QByteArray launchGrade = dynamicSamplingGrade();
     const bool rawMatches = job.receipt.rawFixesEnabled() == ui->checkBoxRawFixEnable->isChecked()
         && ( !job.receipt.rawFixesEnabled()
              || ( job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()
-                  && job.receipt.rawWhite() == ui->horizontalSliderRawWhite->value() ) );
+                  && job.receipt.rawWhite() == ui->horizontalSliderRawWhite->value()
+                  && job.receipt.chromaSmooth() == toolButtonChromaSmoothCurrentIndex()
+                  && job.receipt.dualIso() == toolButtonDualIsoCurrentIndex()
+                  && job.receipt.dualIsoInterpolation() == toolButtonDualIsoInterpolationCurrentIndex()
+                  && job.receipt.dualIsoAliasMap() == toolButtonDualIsoAliasMapCurrentIndex()
+                  && job.receipt.dualIsoFrBlending() == toolButtonDualIsoFullresBlendingCurrentIndex() ) );
     job.cutIn0 = cutIn0;
     job.cutOut0 = cutOut0;
     job.anchorKeyframe.frameIndex = qBound( cutIn0, anchorFrame, cutOut0 );

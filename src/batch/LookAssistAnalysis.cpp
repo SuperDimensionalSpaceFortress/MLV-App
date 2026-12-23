@@ -56,7 +56,12 @@ static bool neutralMidtone( int luma, int spread )
     return luma >= 40 && luma <= 215 && spread <= qMax( 14, luma / 5 );
 }
 
-LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height )
+static bool broadNeutralMidtones( int count, int pixels )
+{
+    return count >= 128 && count <= pixels && int64_t( count ) * 4 >= pixels;
+}
+
+static LookAssistStats analyzeThumbnail( const unsigned char *rgb, int width, int height, bool dynamic )
 {
     LookAssistStats stats;
     if( !rgb || width <= 0 || height <= 0 ) return stats;
@@ -65,6 +70,7 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     int histogramR[256] = { 0 };
     int histogramG[256] = { 0 };
     int histogramB[256] = { 0 };
+    int midtones[3][256] = {};
     int balanceHistogramR[256] = { 0 };
     int balanceHistogramG[256] = { 0 };
     int balanceHistogramB[256] = { 0 };
@@ -130,7 +136,16 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
             balanceHistogramG[g]++;
             balanceHistogramB[b]++;
             stats.balanceSamples++;
-            if( neutralMidtone( luma, saturationProxy ) ) ++stats.neutralMidtoneSamples;
+            if( neutralMidtone( luma, saturationProxy ) )
+            {
+                ++stats.neutralMidtoneSamples;
+                if( dynamic )
+                {
+                    ++midtones[0][r];
+                    ++midtones[1][g];
+                    ++midtones[2][b];
+                }
+            }
         }
     }
 
@@ -145,7 +160,15 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     stats.medianG = lookAssistPercentile( histogramG, totalSamples, 0.50 );
     stats.medianB = lookAssistPercentile( histogramB, totalSamples, 0.50 );
 
-    if( stats.balanceSamples >= qMax( 32, totalSamples / 100 ) )
+    if( dynamic && broadNeutralMidtones( stats.neutralMidtoneSamples, totalSamples ) )
+    {
+        stats.balanceSamples = stats.neutralMidtoneSamples;
+        stats.independentNeutralSubset = stats.balanceSamples != totalSamples;
+        stats.balanceR = lookAssistPercentile( midtones[0], stats.balanceSamples, 0.50 );
+        stats.balanceG = lookAssistPercentile( midtones[1], stats.balanceSamples, 0.50 );
+        stats.balanceB = lookAssistPercentile( midtones[2], stats.balanceSamples, 0.50 );
+    }
+    else if( stats.balanceSamples >= qMax( 32, totalSamples / 100 ) )
     {
         stats.balanceR = lookAssistPercentile( balanceHistogramR, stats.balanceSamples, 0.50 );
         stats.balanceG = lookAssistPercentile( balanceHistogramG, stats.balanceSamples, 0.50 );
@@ -186,6 +209,16 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     stats.channelClipHigh = (double)channelClipHighSamples / (double)totalSamples;
     stats.aboveVideoWhite = (double)aboveVideoWhiteSamples / (double)totalSamples;
     return stats;
+}
+
+LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height )
+{
+    return analyzeThumbnail( rgb, width, height, false );
+}
+
+LookAssistStats analyzeDynamicLookAssistThumbnail( const unsigned char *rgb, int width, int height )
+{
+    return analyzeThumbnail( rgb, width, height, true );
 }
 
 bool lookAssistSceneEv100( double isoValue, double shutterMicroseconds, double apertureTimes100, double *ev100 )
@@ -6596,6 +6629,7 @@ LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
     // A brightness change can move one surface out of the neutral band.
     // Count both sides together, even if the two original counts were equal.
     int anchor[3][256] = {}, sample[3][256] = {};
+    int anchorMid[3][256] = {}, sampleMid[3][256] = {};
     int count = 0;
     int sharedMidtones = 0;
     for( int i = 0; i < pixels; ++i, anchorRgb += 3, sampleRgb += 3 )
@@ -6611,11 +6645,21 @@ LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
         const int common = qMin( a, s );
         for( int channel = 0; channel < 3; ++channel )
         {
-            ++anchor[channel][( anchorRgb[channel] * common + a / 2 ) / a];
-            ++sample[channel][( sampleRgb[channel] * common + s / 2 ) / s];
+            const int ar = ( anchorRgb[channel] * common + a / 2 ) / a;
+            const int sr = ( sampleRgb[channel] * common + s / 2 ) / s;
+            ++anchor[channel][ar];
+            ++sample[channel][sr];
+            if( aMid && sMid )
+            {
+                ++anchorMid[channel][ar];
+                ++sampleMid[channel][sr];
+            }
         }
     }
     if( count < qMax( 32, pixels / 100 ) ) return pair;
+    // Preserve the low-light fallback when there is no broad midtone region.
+    const bool useMidtones = broadNeutralMidtones( sharedMidtones, pixels );
+    if( useMidtones ) count = sharedMidtones;
     auto measure = [count, sharedMidtones]( LookAssistStats &stats, const int hist[3][256], double median ) {
         stats.median = median;
         stats.neutralMidtoneSamples = sharedMidtones;
@@ -6624,8 +6668,8 @@ LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
         stats.balanceG = lookAssistPercentile( hist[1], count, 0.50 );
         stats.balanceB = lookAssistPercentile( hist[2], count, 0.50 );
     };
-    measure( pair.anchor, anchor, anchorMedian );
-    measure( pair.sample, sample, sampleMedian );
+    measure( pair.anchor, useMidtones ? anchorMid : anchor, anchorMedian );
+    measure( pair.sample, useMidtones ? sampleMid : sample, sampleMedian );
     return pair;
 }
 
@@ -6635,8 +6679,8 @@ bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pi
     // existing median residual if at least a quarter of the image supports it.
     // Keep the full RAW solve for dim scenes, sparse neutrals or strong casts.
     return pixelCount > 0 && stats.median >= 64.0 && !stats.balanceFromWholeImage
-        && stats.neutralMidtoneSamples >= 128 && stats.neutralMidtoneSamples <= stats.balanceSamples
-        && stats.balanceSamples <= pixelCount && int64_t( stats.neutralMidtoneSamples ) * 4 >= pixelCount
+        && broadNeutralMidtones( stats.neutralMidtoneSamples, pixelCount )
+        && stats.neutralMidtoneSamples <= stats.balanceSamples && stats.balanceSamples <= pixelCount
         && lookAssistHasNeutralBalanceSamples( stats )
         && std::abs( stats.balanceB - stats.balanceR ) <= 16.0
         && std::abs( stats.balanceG - ( stats.balanceR + stats.balanceB ) * 0.5 ) <= 16.0;
