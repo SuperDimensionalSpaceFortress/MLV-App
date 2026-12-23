@@ -1962,8 +1962,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   lookassist::LookAssistKeyframeCurve *outCurve,
                                                   const std::function<bool()> &isCancelled,
                                                   const std::function<void(int completed, int total)> &progressCallback,
-                                                  const std::vector<mlvObject_t *> &parallelMlvObjects)
+                                                  const std::vector<mlvObject_t *> &parallelMlvObjects,
+                                                  bool *allSamplesMeasured)
 {
+    if( allSamplesMeasured ) *allSamplesMeasured = false;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
 
@@ -2027,10 +2029,12 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Render anchor frame once to establish the target midtone luminance.
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
+    double measuredAnchorMedian = 0.0;
     if( get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
         const LookAssistStats anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        measuredAnchorMedian = anchorStats.median;
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
@@ -2205,6 +2209,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     std::vector<LookAssistDynamicSample> samples;
     samples.reserve( orderedSamples.size() );
+    if( allSamplesMeasured )
+        *allSamplesMeasured = measuredLookAssistCut( measuredAnchorMedian, anchorFrame, sampleFrames, orderedSamples );
     for( const LookAssistDynamicSample &s : orderedSamples )
     {
         if( s.valid ) samples.push_back( s );

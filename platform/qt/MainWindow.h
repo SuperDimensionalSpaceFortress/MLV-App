@@ -1331,6 +1331,7 @@ private:
     bool m_waitingForAutomatedLook = false;
     int m_profileLookStartFrame = -1;
     QElapsedTimer m_automatedLookWaitTimer;
+    bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
     look_assist_lifecycle::AutomatedLook automatedLookState();
     bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
                                   int sampledFirst = -1, int sampledLast = -1, int sampledAnchor = -1 ) const;

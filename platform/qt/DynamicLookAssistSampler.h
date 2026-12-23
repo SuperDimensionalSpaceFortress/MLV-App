@@ -59,6 +59,7 @@ public:
         const void *receiptIdentity = nullptr;
         bool success = false;
         bool cancelled = false;
+        bool allSamplesMeasured = false;
         lookassist::LookAssistKeyframeCurve curve;
     };
 
@@ -365,7 +366,8 @@ private:
                 &curve,
                 isCancelled,
                 forwardProgress,
-                extraMlvObjects );
+                extraMlvObjects,
+                &result.allSamplesMeasured );
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 freeMlvObject( extra );

@@ -7,6 +7,9 @@ on the paused clip. In Keyframed mode the initial grade can appear before
 the curve is ready. Resample a saved or cached single key. Constant light
 can legitimately produce one key. Accept it only from a successful current
 sample for the same clip visit, receipt, cut, anchor and sampler generation.
+Require a usable anchor and valid readings for every scheduled frame,
+including a frame away from the anchor. Failed metering can also return
+one key, which does not establish constant lighting.
 Record it separately from a changing curve in performance comparisons. A deliberate
 static safety fallback is reported separately and must not be counted as a
 Keyframed comparison.

@@ -1458,6 +1458,23 @@ struct LookAssistDynamicSample
     int tint = 0;
 };
 
+// A curve can contain just the anchor both for constant lighting and for
+// failed metering. Decide from the scheduled readings before smoothing.
+inline bool measuredLookAssistCut( double anchorMedian, int anchor,
+                                   const std::vector<int> &frames,
+                                   const std::vector<LookAssistDynamicSample> &readings )
+{
+    if( !( anchorMedian >= 8.0 ) || frames.size() < 2 || readings.size() != frames.size() )
+        return false;
+    bool measuredAwayFromAnchor = false;
+    for( std::size_t i = 0; i < frames.size(); ++i )
+    {
+        if( !readings[i].valid || readings[i].frameIndex != frames[i] ) return false;
+        if( frames[i] != anchor ) measuredAwayFromAnchor = true;
+    }
+    return measuredAwayFromAnchor;
+}
+
 static const int kLookAssistExposureMin = -400;
 static const int kLookAssistExposureMax = 400;
 static const int kLookAssistDynamicMaxSerializedKeyframes = 256;

@@ -3103,7 +3103,12 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                                   autoplayClock, autoplayTarget, timedLook, settleFits]()
                 {
                     QScopedValueRollback<QElapsedTimer> resumeBudget( m_automatedLookWaitTimer, autoplayClock );
-                    const auto refuseAutoplay = [this, autoplaySeconds, autoplayExit]() {
+                    const auto endPreparation = [this, &resumeBudget]() {
+                        m_automatedLookWaitTimer.invalidate();
+                        resumeBudget.commit();
+                    };
+                    const auto refuseAutoplay = [this, autoplaySeconds, autoplayExit, &endPreparation]() {
+                        endPreparation();
                         logInteractionEvent( QStringLiteral("autoplay.refused"),
                             QStringLiteral("reason=%1 window_seconds=%2")
                                 .arg( QString::fromLatin1( m_programmaticPlayLedger.lastRefusalReason ) )
@@ -3113,12 +3118,6 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                             QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
                         return;
                     };
-                    if( !autoplayTarget.matches( automatedLookTarget() ) )
-                    {
-                        recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
-                        refuseAutoplay();
-                        return;
-                    }
                     // Preserve the original short-window refusal even when
                     // the requested settle delay exceeds the entire budget.
                     const auto window = checkPlayableWindow( "autoplay", autoplaySeconds );
@@ -3126,6 +3125,12 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                     {
                         m_programmaticPlayLedger.admit( window );
                         reportPlayRefusal( "autoplay", window, true );
+                        refuseAutoplay();
+                        return;
+                    }
+                    if( !autoplayTarget.matches( automatedLookTarget() ) )
+                    {
+                        recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
                         refuseAutoplay();
                         return;
                     }
@@ -3158,6 +3163,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                         refuseAutoplay();
                         return;
                     }
+                    endPreparation();
                     logInteractionEvent( QStringLiteral("autoplay.play"),
                         QStringLiteral("seconds=%1 playing=%2")
                             .arg( autoplaySeconds )
@@ -3201,6 +3207,9 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                 const int delay = timedLook
                     ? qMin( autoplaySettleMs, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) )
                     : autoplaySettleMs;
+                // Deferred baseline work also runs between callbacks. Leave the
+                // pre-open clock installed until the terminal admission decision.
+                startupBudget.commit();
                 QTimer::singleShot( delay, Qt::PreciseTimer, this, [startAutoplay]() { (*startAutoplay)(); } );
             }
         }
@@ -10657,6 +10666,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
                 trace(label + QStringLiteral("-auto-playback-settle-refused: ") + lookAssistSettleSmokeFailure);
                 return false;
             }
+            m_automatedLookWaitTimer.invalidate(); // Play now owns its independent consumption window.
             qApp->processEvents( QEventLoop::AllEvents );
             if( !ui->actionPlay->isChecked() )
             {
@@ -11565,6 +11575,14 @@ look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget()
     return { m_clipOpenGeneration, receipt,
              receipt->lookAssistEnabled() && !export_receipt::isLookAssistDisabledByEnv(),
              receipt->lookAssistDynamic() };
+}
+
+bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
+{
+    // A saved grade is still valid for ordinary editing and export. Only an
+    // automated start needs proof that it covers this exact playback cut.
+    const bool preparing = m_automatedLookWaitTimer.isValid() || m_nextClipAdmission.pending();
+    return preparing && !m_exportInProgress ? curveMatchesPlaybackCut( curve ) : !curve.isEmpty();
 }
 
 bool MainWindow::curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
@@ -21526,7 +21544,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     {
         LookAssistKeyframeCurve cachedCurve;
         if( LookAssistKeyframeCurve::parse( cached.keyframesSerialized, &cachedCurve )
-            && curveMatchesPlaybackCut( cachedCurve ) )
+            && canReuseLookCurve( cachedCurve ) )
         {
             receipt->setLookAssistKeyframes( cached.keyframesSerialized );
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -23685,7 +23703,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 {
                     LookAssistKeyframeCurve savedCurve;
                     if( LookAssistKeyframeCurve::parse( activeReceipt->lookAssistKeyframes(), &savedCurve )
-                        && curveMatchesPlaybackCut( savedCurve ) )
+                        && canReuseLookCurve( savedCurve ) )
                     {
                         refreshActiveDynamicLookCurveFromReceipt( activeReceipt );
                     }
@@ -24961,7 +24979,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         LookAssistKeyframeCurve existingCurve;
         const bool hasValidSavedCurve =
             LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
-            && ( m_exportInProgress ? !existingCurve.isEmpty() : curveMatchesPlaybackCut( existingCurve ) );
+            && canReuseLookCurve( existingCurve );
         if( hasValidSavedCurve )
         {
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -27274,7 +27292,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             };
             if( result.cancelled || !result.success
                 || std::chrono::steady_clock::now() >= sampledDeadline
-                || !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor ) )
+                || !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0,
+                                             result.allSamplesMeasured ? sampledAnchor : -1 ) )
             {
                 if( result.generation == m_dynamicLookAssistSampler.generation() )
                 {
@@ -27317,7 +27336,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
-            if( landedCurve.keyframes.size() == 1 )
+            if( result.allSamplesMeasured && landedCurve.keyframes.size() == 1 )
                 m_completedConstantLook = { sampledTarget, result.generation, cutIn0, cutOut0,
                                             sampledAnchor, landedCurve.serialize() };
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
@@ -32878,6 +32897,15 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     return;
                 }
                 if( m_nextClipAdmission.pending() ) return;
+                // Only the first visit may start here. Later visits must have
+                // already started through the confirmed Auto Next path above.
+                if( !m_automatedLookWaitTimer.isValid() && !running )
+                {
+                    poll->stop();
+                    recordAutomatedLookRefusal( "auto-session-smoke", QStringLiteral("NEXT_PLAY_TARGET_CHANGED") );
+                    qApp->exit( 14 );
+                    return;
+                }
                 const auto look = automatedLookState();
                 if( look.failed || !automatedLookBudgetAvailable() )
                 {
