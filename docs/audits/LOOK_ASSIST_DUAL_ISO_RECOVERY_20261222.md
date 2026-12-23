@@ -452,3 +452,25 @@ before a frame cap. An explicit resize can run even when its dimensions
 match the source. The command line reader preserves carriage returns in
 POSIX names. The regression run passed 381 native and 221 Python tests.
 Both platform partitions covered 10,187 tests in 934 classes.
+
+### Toning, source timestamps and verification inputs
+
+The emergency probe cannot evaluate an authored toning strength or
+sharpen mask, so either setting prevents recovery. The normal Look
+Assist profile is unchanged. The source check now includes nanoseconds
+of modification and status change times on POSIX. This catches writes
+in the same second on filesystems that expose the precision. Keep the
+source stable during the run. File metadata is a cache key, not a
+content digest.
+
+Use one unmodified stdout capture per clip. The verifier uses the JSON
+copies of the start and verification records to read multiline paths.
+It checks record order, codec, container aliases, sample aspect ratio
+and decoded duration using the native one-frame tolerance plus display
+rounding. When the probe is unavailable the decoder check still runs,
+but the log must mark the format and aspect fields unchecked.
+
+The trainer refuses duplicate JSON fields at every depth. Rerunning
+the registered store and delivered targets produced the same model.
+All 383 focused native tests and 225 Python tests passed. Windows and
+Ubuntu each accounted for 10,191 tests in 934 classes.

@@ -441,11 +441,11 @@ bool ReceiptApplier::floorRecoveryBlocked(ReceiptSettings &grade)
         || ( grade.gamut() != -1 && grade.gamut() != 0 ) || grade.gamma() != 315
         || !grade.allowCreativeAdjustments() || grade.exrMode() || !grade.agx()
         || ( grade.camMatrixUsed() != -1 && grade.camMatrixUsed() != 1 )
-        || grade.saturation() || grade.clarity() || grade.lightening()
+        || grade.toningStrength() || grade.saturation() || grade.clarity() || grade.lightening()
         || grade.ds() != 20 || grade.dr() != 70 || grade.ls() != 0 || grade.lr() != 50
         || grade.hueVsHue() != flat || grade.hueVsSaturation() != flat
         || grade.hueVsLuminance() != flat || grade.lumaVsSaturation() != flat
-        || grade.sharpen() || grade.chromaBlur() || grade.isHighlightReconstruction()
+        || grade.sharpen() || grade.shMasking() || grade.chromaBlur() || grade.isHighlightReconstruction()
         || grade.isChromaSeparation() || grade.denoiserStrength() || grade.rbfDenoiserLuma()
         || grade.rbfDenoiserChroma() || grade.grainStrength() || grade.caRed() || grade.caBlue()
         || grade.caDesaturate() || grade.vidStabEnabled();

@@ -14,6 +14,14 @@ class TrainingTest(unittest.TestCase):
                     "gw_r": 1 + i/100, "gw_b": 1, "wp_r": 1 + i/90, "wp_b": 1,
                     "outputTarget": {"rbRatio": 1.3 + i/50}}
 
+    def test_duplicate_training_keys_are_rejected_at_every_depth(self):
+        from tools.testing.train_look_assist_recovery import load_training_json
+        for data in ('{"mirror":"one","mirror":"training"}',
+                     '{"projects":{"one":{"ignored":true,"ignored":false}}}',
+                     '{"clips":{"one__clip":{"env":"Outdoor","env":"Indoor"}}}'):
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                load_training_json(data)
+
     def test_validation_uses_runtime_clamp_and_rounding(self):
         self.assertEqual(recovery_kelvin(5000.5), 5001)
         self.assertEqual(recovery_kelvin(5000.49), 5000)

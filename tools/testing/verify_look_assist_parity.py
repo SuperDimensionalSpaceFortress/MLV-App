@@ -71,6 +71,48 @@ def gradation_channels(value):
     return channels
 
 
+def batch_records(log, stem):
+    # JSON escapes embedded line feeds. Use the exact copies in the final
+    # evidence object to frame the human records, including multiline paths.
+    prefix = "[BATCH] LOOK_ASSIST render "
+    parts = log.split("\n")
+    tail = next((row for row in reversed(parts) if row.startswith(prefix)), None)
+    if tail is None:
+        raise ValueError("Missing export record")
+    export = load_record(tail[len(prefix):])
+    records = {"[BATCH] RENDER_START ": export.get("start_record"),
+               "[BATCH] RENDER_VERIFIED ": export.get("verified_record")}
+    if any(not isinstance(value, str) or not value.startswith(marker + stem + " ")
+           for marker, value in records.items()):
+        raise ValueError("Invalid export record copies")
+    lines = []
+    offset = 0
+    while offset < len(log):
+        # Never use a stripped or newline-normalized copy for matching.
+        expected = next((s for marker, s in records.items() if log.startswith(marker, offset)), None)
+        if expected is not None:
+            if not log.startswith(expected, offset):
+                raise ValueError("Original record disagrees with export")
+            end = offset + len(expected)
+            if end < len(log) and not log.startswith(("\r\n", "\n"), end):
+                raise ValueError("Trailing data in original record")
+            lines.append(expected)
+        else:
+            start = offset
+            if log.startswith("[BATCH] MAX_FRAMES " + stem + " ", offset):
+                start += len("[BATCH] MAX_FRAMES " + stem + " ")
+            end = log.find("\n", start)
+            if end == -1:
+                end = len(log)
+            lines.append(log[offset:end].removesuffix("\r"))
+        offset = end + (2 if log.startswith("\r\n", end) else 1)
+    order = ("[BATCH] MAX_FRAMES ", "[BATCH] LOOK_ASSIST controls ", *records, prefix)
+    events = [marker for line in lines for marker in order if line.startswith(marker)]
+    if tuple(events) not in (order, order[1:]):
+        raise ValueError("Missing, duplicated or out-of-order batch records")
+    return lines, export
+
+
 def verify(metadata, log, reports, rendered_file):
     for flag in ("enabled", "diagnostics_valid", "settle_smoke_ran", "settle_smoke_stable"):
         if metadata["look_assist_" + flag] is not True:
@@ -86,13 +128,13 @@ def verify(metadata, log, reports, rendered_file):
     clip = PurePosixPath(clip_text) if posix else PureWindowsPath(clip_text)
     if not clip.is_absolute():
         raise ValueError("Expected an absolute source path")
-    # U+0085 and U+2028 can occur inside filenames. Only LF and CRLF delimit log records.
-    lines = log.replace("\r\n", "\n").split("\n")
+    lines, export = batch_records(log, clip.stem)
     rendered = [line for line in lines if line.startswith("[BATCH] RENDER_VERIFIED ")]
     match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
                       + r" decoded_frames=([1-9][0-9]*) decoded_duration=([0-9]+(?:\.[0-9]+)?) decoded_frame_bytes=([1-9][0-9]*)"
-                      + r" dimensions=([1-9][0-9]*)x([1-9][0-9]*) bytes=([1-9][0-9]*) container_probe=.+"
-                      + r" probe_source=\S+ codec=\S+ container=\S+ sar=\S+ dar=\S+$", rendered[0])
+                      + r" dimensions=([1-9][0-9]*)x([1-9][0-9]*) bytes=([1-9][0-9]*) container_probe=(.+)"
+                      + r" probe_source=(\S+) codec=(\S+) container=(\S+) sar=(\S+) dar=(\S+)\Z",
+                      rendered[0], re.DOTALL)
              if len(rendered) == 1 else None)
     if not match:
         raise ValueError(f"No verified batch export for {clip.name}")
@@ -103,11 +145,6 @@ def verify(metadata, log, reports, rendered_file):
     batch = rows[0]
     if source_path(batch.get("input_clip", "")) != clip_text:
         raise ValueError("Wrong clip in batch controls")
-    prefix = "[BATCH] LOOK_ASSIST render "
-    exports = [load_record(line[len(prefix):]) for line in lines if line.startswith(prefix)]
-    if len(exports) != 1:
-        raise ValueError("Expected a single export record")
-    export = exports[0]
     if (not re.fullmatch("[0-9a-f]{32}", batch.get("run_id", ""))
             or export.get("run_id") != batch["run_id"] or export.get("verified_record") != rendered[0]
             or export.get("input_clip") != batch["input_clip"]
@@ -145,20 +182,36 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Missing or inconsistent source or gradation digest")
     starts = [line for line in lines if line.startswith("[BATCH] RENDER_START ")]
     interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
-                         + r" codec=\S+ container=\S+ source=([1-9][0-9]*)x([1-9][0-9]*) output=([1-9][0-9]*)x([1-9][0-9]*)"
-                         + r" scaled=(true|false) fps=([0-9]+(?:\.[0-9]+)?) frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)$",
-                         starts[0]) if len(starts) == 1 else None)
-    if (not interval or starts[0] != export.get("start_record") or interval[10] != export["output"]
-            or lines.index(starts[0]) >= lines.index(rendered[0])
-            or tuple(map(int, interval.groups()[6:9])) != (last-first+1, first+1, last+1)):
+                         + r" codec=(h264|hevc|prores) container=(mp4|mov|matroska) source=([1-9][0-9]*)x([1-9][0-9]*) output=([1-9][0-9]*)x([1-9][0-9]*)"
+                         + r" scaled=(true|false) fps=([0-9]+(?:\.[0-9]+)?) frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)\Z",
+                         starts[0], re.DOTALL) if len(starts) == 1 else None)
+    if (not interval or starts[0] != export.get("start_record") or interval[12] != export["output"]
+            or tuple(map(int, interval.groups()[8:11])) != (last-first+1, first+1, last+1)):
         raise ValueError("Render start disagrees with verified source frame range")
-    source_dims = int(interval[1]), int(interval[2])
-    output_dims = int(interval[3]), int(interval[4])
+    # Mirror BatchRunner's probe rules. FFprobe lists aliases for the
+    # same container. An unavailable probe has a distinct, all-unchecked form.
+    probe, source_kind, codec, formats, sar, dar = match.groups()[6:]
+    if source_kind == "none":
+        if probe != "unavailable" or (codec, formats, sar, dar) != ("unchecked",) * 4:
+            raise ValueError("Inconsistent unavailable probe")
+    elif (source_kind not in ("ffprobe-json", "ffmpeg-dump")
+          or codec != interval[1] or interval[2] not in formats.split(",")
+          or sar not in ("unset", "1:1", "0:1", "1:1(implied)")):
+        raise ValueError("Media probe disagrees with export plan")
+    source_dims = int(interval[3]), int(interval[4])
+    output_dims = int(interval[5]), int(interval[6])
     if ((int(match[4]), int(match[5])) != output_dims
             or int(match[3]) != output_dims[0] * output_dims[1] * 3
-            or (interval[5] == "false" and source_dims != output_dims)
-            or Decimal(interval[6]) <= 0 or Decimal(match[2]) <= 0):
+            or (interval[7] == "false" and source_dims != output_dims)
+            or Decimal(interval[8]) <= 0 or Decimal(match[2]) <= 0):
         raise ValueError("Render geometry or decoded size disagrees with the export")
+    # The producer allows one frame of timing error. Account for the
+    # printed duration (3 decimals) and Qt's 6 significant digits for fps.
+    fps, seconds = Decimal(interval[8]), Decimal(match[2])
+    fps_rounding = Decimal(5).scaleb(fps.adjusted() - 6)
+    if abs(fps * seconds - export["decoded_frames"]) > (
+            1 + fps * Decimal("0.0005") + (seconds + Decimal("0.0005")) * fps_rounding):
+        raise ValueError("Decoded duration disagrees with frame count and rate")
     caps = [line for line in lines if line.startswith("[BATCH] MAX_FRAMES ")]
     if caps:
         bounds = (re.fullmatch(r"\[BATCH\] MAX_FRAMES " + re.escape(clip.stem)

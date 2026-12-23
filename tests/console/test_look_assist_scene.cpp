@@ -264,6 +264,31 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
                  < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
 }
 
+TEST(LookAssistScene, SubsecondSourceChangesInvalidateReplay)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("info.st_mtim.tv_nsec") ) );
+    ASSERT_TRUE( gui.contains( QStringLiteral("info.st_mtimespec.tv_nsec") ) );
+    LookAssistAnalysisCacheEntry entry;
+    entry.key.receiptIdentity = &entry;
+    entry.key.sourceIdentity = QStringLiteral("index:3:77:2048:1798016400:100000000");
+    LookAssistAnalysisCache store;
+    store.insert( entry );
+    auto updated = entry.key;
+    updated.sourceIdentity = QStringLiteral("index:3:77:2048:1798016400:900000000");
+    ASSERT_TRUE( !store.contains( updated ) );
+}
+
+TEST(LookAssistScene, AuthoredToningPreventsFloorRecovery)
+{
+    ReceiptSettings grade;
+    grade.setTone( 0 );
+    grade.setToningStrength( 100 );
+    ASSERT_TRUE( ReceiptApplier::floorRecoveryBlocked( grade ) );
+    grade.setToningStrength( 0 );
+    ASSERT_TRUE( !ReceiptApplier::floorRecoveryBlocked( grade ) );
+}
+
 TEST(LookAssistScene, CacheBindsTheOpenClipAndIndex)
 {
     const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );

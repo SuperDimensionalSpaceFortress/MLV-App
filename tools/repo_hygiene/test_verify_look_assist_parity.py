@@ -339,6 +339,43 @@ class LookAssistParityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check_export(self.gui, self.log, [dict(self.report, width=1, height=4)])
 
+    def test_multiline_posix_names(self):
+        controls, start, verified, export = self.log.split("\n")
+        for name in ("day\nnight", "day\r\nnight", "day\rnight", "day\n[BATCH] RENDER_START take"):
+            source = "/private/" + name + ".MLV"
+            dest = "/private/" + name + ".mp4"
+            def renamed(line):
+                return line.replace("C:/Day/", "/private/").replace("C:/out/", "/private/").replace("sample", name)
+            record = json.loads(export.split(" render ", 1)[1])
+            record.update(input_clip=source, output=dest,
+                          start_record=renamed(start), verified_record=renamed(verified))
+            log = "\n".join([controls.replace("C:/Day/sample.MLV", json.dumps(source)[1:-1]),
+                             renamed(start), renamed(verified), "[BATCH] LOOK_ASSIST render " + json.dumps(record)])
+            gui = dict(self.gui, input_clip=source)
+            with self.subTest(name=name):
+                self.check_export(gui, log, [dict(self.report, clip=source)])
+
+    def test_mismatched_duration_and_out_of_order_export(self):
+        controls, start, verified, export = self.log.split("\n")
+        for log in (self.log.replace("fps=24", "fps=48"),
+                    self.log.replace("decoded_duration=5.0", "decoded_duration=1.1"),
+                    "\n".join([start, controls, verified, export]),
+                    "\n".join([controls, start, export, verified])):
+            with self.assertRaises(ValueError):
+                self.check_export(self.gui, log, [self.report])
+        self.check_export(self.gui, self.log.replace("decoded_duration=5.0", "decoded_duration=5.042"),
+                          [self.report])
+
+    def test_probe_matches_requested_format(self):
+        for old, new in (("ffprobe-json codec=h264", "ffprobe-json codec=hevc"),
+                         ("container=mp4 sar=", "container=mov sar="),
+                         ("sar=unset", "sar=2:1"), ("ffprobe-json", "invalid")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(old, new), [self.report])
+        for probe in ("ffprobe-json", "ffmpeg-dump"):
+            log = self.log.replace("ffprobe-json", probe).replace("container=mp4 sar=", "container=mov,mp4,m4a sar=")
+            self.check_export(self.gui, log, [self.report])
+
     def test_equal_size_explicit_resize_is_valid(self):
         self.check_export(self.gui, self.log.replace("scaled=false", "scaled=true"), [self.report])
 

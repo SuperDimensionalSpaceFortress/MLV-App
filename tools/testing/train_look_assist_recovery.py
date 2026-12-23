@@ -7,6 +7,22 @@ from collections import defaultdict
 from pathlib import Path
 
 
+def load_training_json(text):
+    # A duplicate alias or ignored flag could move a held-out project into training.
+    def unique(pairs):
+        record = {}
+        for key, value in pairs:
+            if key in record:
+                raise ValueError("duplicate training field")
+            record[key] = value
+        return record
+
+    def reject_constant(token):
+        raise ValueError(f"invalid JSON number {token}")
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=reject_constant)
+
+
 def features(row):
     values = [row.get(k) for k in ("gw_r", "gw_b", "wp_r", "wp_b")]
     if not all(type(x) in (int, float) and 0 < x < 8 for x in values):
@@ -168,11 +184,11 @@ if __name__ == "__main__":
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    aliases = json.loads(args.aliases.read_text(encoding="utf-8-sig")) if args.aliases else {}
+    aliases = load_training_json(args.aliases.read_text(encoding="utf-8-sig")) if args.aliases else {}
     if not isinstance(aliases, dict):
         parser.error("--aliases must be a JSON object")
-    model, report = train(json.loads(args.store.read_text(encoding="utf-8-sig")),
-                          json.loads(args.targets.read_text(encoding="utf-8-sig")) if args.targets else [],
+    model, report = train(load_training_json(args.store.read_text(encoding="utf-8-sig")),
+                          load_training_json(args.targets.read_text(encoding="utf-8-sig")) if args.targets else [],
                           set(args.exclude),
                           aliases)
     # One new file, never replace a previous generation or write the source store.

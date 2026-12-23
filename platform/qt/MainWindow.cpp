@@ -9569,8 +9569,18 @@ static QString lookAssistOpenIdentity( mlvObject_t *clip )
 #else
         struct stat info{};
         if( fstat( fileno( file ), &info ) != 0 ) return {};
-        identity += QStringLiteral("%1:%2:%3:%4;").arg( qulonglong(info.st_dev) ).arg( qulonglong(info.st_ino) )
-                .arg( qlonglong(info.st_size) ).arg( qlonglong(info.st_mtime) );
+        // Preserve the filesystem's precision. Same-sized payload rewrites
+        // within one second can leave both the inode and frame index intact.
+#if defined(Q_OS_DARWIN)
+        const auto modifiedNs = info.st_mtimespec.tv_nsec;
+        const auto changedNs = info.st_ctimespec.tv_nsec;
+#else
+        const auto modifiedNs = info.st_mtim.tv_nsec;
+        const auto changedNs = info.st_ctim.tv_nsec;
+#endif
+        identity += QStringLiteral("%1:%2:%3:%4:%5:%6:%7;").arg( qulonglong(info.st_dev) ).arg( qulonglong(info.st_ino) )
+                .arg( qlonglong(info.st_size) ).arg( qlonglong(info.st_mtime) ).arg( qlonglong(modifiedNs) )
+                .arg( qlonglong(info.st_ctime) ).arg( qlonglong(changedNs) );
 #endif
     }
     return identity;
