@@ -2436,7 +2436,10 @@ def is_finding_path(path: str) -> bool:
 
 
 def range_added_items(repo: pathlib.Path, rev_range: str) -> set[str]:
-    return set(git_paths(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=", rev_range, "--", OUTBOX_DIR))
+    """Outbox paths any commit in `rev_range` adds. `--full-history`: a path-limited log otherwise drops a merged
+    side branch whose net change under OUTBOX_DIR is empty, though its commits are judged one by one."""
+    return set(git_paths(repo, "log", "--full-history", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
+                         rev_range, "--", OUTBOX_DIR))
 
 
 def check_commit_bare(repo: pathlib.Path, sha: str, deny_terms: list[tuple[str, str]]) -> list[str]:
@@ -2897,7 +2900,7 @@ def cmd_stop(repo: pathlib.Path, rev_range: str, deny_terms: list[tuple[str, str
     rc, out, _err = git_try(repo, "rev-list", "--no-merges", f"--since={since}", rev_range)
     if rc != 0:
         return 0
-    added = set(git_paths(repo, "log", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
+    added = set(git_paths(repo, "log", "--full-history", "--no-merges", "--diff-filter=A", "--name-only", "--format=",
                           f"--since={since}", rev_range, "--", OUTBOX_DIR))
     problems: list[str] = []
     for sha in out.split():

@@ -1076,6 +1076,53 @@ def test_merge_commits_are_not_checked_but_their_branch_commits_are(tmp_path):
     assert ob.check_commits(src, f"{base}..HEAD", []) == {}
 
 
+SIDE_ITEM = "doctrine-outbox/20260929-side-item.md"
+
+
+def _side_branch_item_repo(tmp_path):
+    """A merged side branch that adds an outbox item and then removes it, so the merge is TREESAME to
+    master under doctrine-outbox/ and a path-limited `git log` simplifies the whole branch away."""
+    src, base = _range_repo(tmp_path)
+    git(src, "checkout", "-b", "feature")
+    _commit(src, {"agents/a.md": "a\n", SIDE_ITEM: item_text()},
+            "side adds the item\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(src, "rm", "-q", SIDE_ITEM)
+    git(src, "commit", "-m", "side retires the item")
+    git(src, "checkout", "master")
+    _commit(src, {"src/m.cpp": "m\n"}, "master moves on")
+    git(src, "merge", "--no-ff", "feature", "-m", "Merge pull request #2 from feature")
+    return src, base
+
+
+def test_an_item_from_a_merged_side_branch_that_nets_to_zero_still_counts_as_added_in_range(tmp_path):
+    src, base = _side_branch_item_repo(tmp_path)
+    assert ob.range_added_items(src, f"{base}..HEAD") == {SIDE_ITEM}
+    assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+
+
+def test_the_stop_hook_counts_an_item_from_a_merged_side_branch_that_nets_to_zero(tmp_path, monkeypatch, capsys):
+    src, base = _side_branch_item_repo(tmp_path)
+    monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+    assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_an_item_added_then_removed_counts_as_added_in_a_linear_and_a_merged_history_alike(tmp_path, monkeypatch, capsys):
+    """The one behaviour `--full-history` changes: a linear history already counted such an item."""
+    linear, linear_base = _range_repo(tmp_path / "linear")
+    _commit(linear, {"agents/a.md": "a\n", SIDE_ITEM: item_text()},
+            "adds the item\n\nDoctrine-Export: outbox 20260929-side-item.md")
+    git(linear, "rm", "-q", SIDE_ITEM)
+    git(linear, "commit", "-m", "retires the item")
+    merged, merged_base = _side_branch_item_repo(tmp_path / "merged")
+    for src, base in ((linear, linear_base), (merged, merged_base)):
+        assert ob.range_added_items(src, f"{base}..HEAD") == {SIDE_ITEM}
+        assert ob.check_commits(src, f"{base}..HEAD", []) == {}
+        monkeypatch.setattr(ob.sys, "stdin", __import__("io").StringIO("{}"))
+        assert ob.cmd_stop(src, f"{base}..HEAD", []) == 0
+        assert capsys.readouterr().out == ""
+
+
 def test_an_unresolvable_range_is_unknown_not_a_pass(tmp_path, capsys):
     src = init_source(tmp_path)
     assert ob.main(["--repo", str(src), "check-commits"]) == 2  # default refs/remotes/fork/master absent
