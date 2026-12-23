@@ -537,6 +537,9 @@ def census_parts(source: str):
     code, settled = drop_grouping_parens(code)
     if not settled:   # r4 (r2b B2 sibling): a nest deeper than GROUP_PASSES is reported, not read one layer per pass
         unresolved.append((1, "grouping parentheses nested deeper than %d" % GROUP_PASSES))
+    # r7: the blanks a comment leaves at a line's end go, so a `{` or `}` with a comment after it still opens or closes its
+    # function (line numbers kept; the look-behind keeps the search linear over a long run of blanks)
+    code = re.sub(r"(?<![ \t])[ \t]+$", "", code, flags=re.MULTILINE)
     return code, frozenset(guard_dead), tuple(unresolved)
 
 
@@ -3082,11 +3085,17 @@ class WedgeCensusPass3Tests(unittest.TestCase):
         self.assertTrue(all(row.startswith("re-pin needed: ") for row in rows), rows)
 
     def test_r7_correcting_a_comment_stays_green(self) -> None:
-        # the r6 formal key's repro: the waiter's comment still says "then Sleep(1)"; correct the words, change no code
-        stale = "then Sleep(1) (one timer tick"
+        # the r6 formal key's input: a correction to the comment above the waiter, no code changed. It and the rewording
+        # quote no comment text, so correcting llrawproc.c's comments cannot turn this test red
+        unit, spans = self.pinned_spans()
+        waiter = spans["llrawproc_wait_on_address_fn; [#if defined(_WIN32)]"][0]
+        reworded = "".join("z" if old.isalpha() and old != bare else old
+                           for old, bare in zip(self.real, blank_comments(self.real)))
         for name, mutated in (
-                ("the r6 key repro", must_replace(self.real, stale, "then a timed wait for a release (one timer tick")),
-                ("every comment reworded", re.sub(r"(?s)/\*.*?\*/", lambda m: re.sub(r"[A-Za-z]", "z", m.group(0)), self.real)),
+                ("a correction above the waiter",
+                 self.real.replace("\r\n", "\n").replace("\\\n", "")[:waiter] + "\n/* past the yield slices: a timed wait "
+                 "for a release */\n" + unit[waiter:]),
+                ("every comment reworded", reworded),
                 ("a comment naming the mutex in an unpinned function",
                  self.real + "\nstatic void a8_doc(void)\n{\n    /* never takes " + A8_MUTEX + " */\n}\n"),
                 ("a paste and digraphs in a comment", "/* a ## b, %: <% <: :> %> and really??! */\n" + self.real),
@@ -3146,11 +3155,24 @@ class WedgeCensusPass3Tests(unittest.TestCase):
             found = rng.choice(list(re.finditer(r"\b\w+\b", bare[a:b])))
             start, end = a + found.start(), a + found.end()
             line_start = unit.rfind("\n", 0, start) + 1
+            line_start += re.search(r"\S", bare[line_start:]).start()   # its first code: a comment may still be open before
             name, mutated = (("one token", unit[:start] + "/*" + unit[start:end] + "*/" + unit[end:]),
                              ("rest of the line", unit[:start] + "//" + unit[start:]),
                              ("the whole line", unit[:line_start] + "//" + unit[line_start:]))[k % 3]
             with self.subTest(segment=key, edit=name, token=found.group(0)):
                 self.assert_rows_name(key, wedge_census_findings(mutated))
+
+    def test_r7_a_comment_at_every_line_end_changes_no_census_row(self) -> None:
+        # the review aid gates the real source too (H1): a comment after a function's `{` or `}` must not hide the function
+        lines = self.real.split("\n")
+        for number, line in enumerate(lines):
+            if line.strip() and not line.endswith("\\") and not (number and lines[number - 1].endswith("\\")):
+                lines[number] = line + " // a8"
+        mutated = "\n".join(lines)
+        self.assertNotEqual(self.real, mutated)
+        self.assertEqual([], wedge_census_findings(mutated))
+        self.assertEqual([], heuristic_findings(mutated))
+        self.assertEqual(census(self.real), census(mutated))
 
     def test_r7_property_blank_comments_blanks_exactly_the_comments(self) -> None:
         # exact oracle: the unit is built from pieces, each known to be code or a comment, so what must be left is known
