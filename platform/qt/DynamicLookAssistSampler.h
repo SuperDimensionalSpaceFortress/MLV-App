@@ -68,7 +68,7 @@ public:
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
         bool sampledInChild = false;
         QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve
-        qint64 elapsedMs = 0;                               // from the start of the task to its delivery
+        qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
 
         // The fields of the look_assist.dynamic.sampler record. The digest is of the sampler's curve, before manual trims.
         QString recordFields() const
@@ -121,6 +121,13 @@ public:
     {
         const uint64_t inFlight = m_inFlightGeneration->load( std::memory_order_acquire );
         return inFlight != 0 && inFlight == m_generation->load( std::memory_order_acquire );
+    }
+
+    /* Counts the starts and the ends of the worker's tasks: odd while it works on one, a cancelled one included, and even
+     * before a queued task starts and while a finished result waits in the event queue. */
+    uint64_t activity() const
+    {
+        return m_activity.load();
     }
 
     uint64_t cancel()
@@ -294,6 +301,38 @@ private:
         std::chrono::steady_clock::time_point startedAt;
     };
 
+    /* A private clip ready to be metered. The receipt sets raw corrections on the clip itself and levels on its processing
+     * object, so every worker's clip gets both; without them it would meter another picture than the first clip does. */
+    static mlvObject_t *openGradedClip( const Job &job, int cores )
+    {
+        mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
+        processingObject_t *proc = clip ? initProcessingObject() : nullptr;
+        if( !proc )
+        {
+            if( clip ) freeMlvObject( clip );
+            return nullptr;
+        }
+        setMlvProcessing( clip, proc );
+        disableMlvCaching( clip );
+        setMlvCpuCores( clip, cores );
+
+        ReceiptSettings receiptCopy = job.receipt;
+        ReceiptApplier::applyToMlv( &receiptCopy, clip, proc );
+        ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, proc );
+        processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
+        processingSetWhiteBalance( proc, job.anchorKeyframe.temperature, receipt_grade::tint( job.anchorKeyframe.tint ) );
+        return clip;
+    }
+
+    static void closeGradedClip( mlvObject_t *clip )
+    {
+        processingObject_t *privateProc = clip->processing;
+        freeMlvObject( clip );
+        /* Use processingFreeClone to ensure transfer-function strings and compiled
+         * expressions are released cleanly along with the processor buffers. */
+        processingFreeClone( privateProc );
+    }
+
     void executeTask( const PendingTask &task )
     {
         auto isCancelled = [this, &task]() -> bool
@@ -351,33 +390,13 @@ private:
             result.fallback = outcome.fallback.isEmpty() ? QStringLiteral( "no_curve" ) : outcome.fallback;
         }
 
-        mlvObject_t *privateMlv = openPrivateClipForSampling( task.job.clipPath );
+        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
+        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores );
         if( !privateMlv )
         {
             deliver( task, std::move( result ) );
             return;
         }
-
-        processingObject_t *privateProc = initProcessingObject();
-        if( !privateProc )
-        {
-            freeMlvObject( privateMlv );
-            deliver( task, std::move( result ) );
-            return;
-        }
-
-        setMlvProcessing( privateMlv, privateProc );
-        disableMlvCaching( privateMlv );
-        const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
-        setMlvCpuCores( privateMlv, samplerCores );
-
-        ReceiptSettings receiptCopy = task.job.receipt;
-        ReceiptApplier::applyToMlv( &receiptCopy, privateMlv, privateProc );
-        ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, privateProc );
-        processingSetExposureStops( privateProc, receipt_grade::exposureStops( task.job.anchorKeyframe.exposure ) );
-        processingSetWhiteBalance( privateProc,
-                                   task.job.anchorKeyframe.temperature,
-                                   receipt_grade::tint( task.job.anchorKeyframe.tint ) );
 
         if( !isCancelled() )
         {
@@ -386,16 +405,15 @@ private:
             std::vector<mlvObject_t *> extraMlvObjects;
             for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
             {
-                if( mlvObject_t *extra = openPrivateClipForSampling( task.job.clipPath ) )
+                if( mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ) ) )
                 {
-                    setMlvCpuCores( extra, qMax( 1, samplerCores / parallelWorkerCount ) );
                     extraMlvObjects.push_back( extra );
                 }
             }
             result.openedSamplerClips = 1 + static_cast<int>( extraMlvObjects.size() );
             const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
-                privateProc,
+                privateMlv->processing,
                 task.job.cutIn0,
                 task.job.cutOut0,
                 task.job.anchorKeyframe,
@@ -409,7 +427,7 @@ private:
                 extraMlvObjects );
             for( mlvObject_t *extra : extraMlvObjects )
             {
-                freeMlvObject( extra );
+                closeGradedClip( extra );
             }
             if( isCancelled() )
             {
@@ -426,10 +444,7 @@ private:
             result.cancelled = true;
         }
 
-        freeMlvObject( privateMlv );
-        /* Use processingFreeClone to ensure transfer-function strings and compiled
-         * expressions are released cleanly along with the processor buffers. */
-        processingFreeClone( privateProc );
+        closeGradedClip( privateMlv );
 
         if( !result.cancelled && !isCancelled() )
         {
@@ -514,7 +529,9 @@ private:
             m_busy = true;
             lock.unlock();
             task.startedAt = std::chrono::steady_clock::now();
+            ++m_activity;
             executeTask( task );
+            ++m_activity;
             lock.lock();
             m_busy = false;
             if( !m_hasPending )
@@ -527,6 +544,7 @@ private:
     std::shared_ptr<std::atomic<uint64_t>> m_generation;
     std::shared_ptr<std::atomic<uint64_t>> m_inFlightGeneration;
     std::shared_ptr<std::atomic<bool>> m_stopped;
+    std::atomic<uint64_t> m_activity{ 0 };
     std::shared_ptr<std::mutex> m_deliveryMutex;
     bool m_acceptingDeliveries = true;
     QMetaObject::Connection m_receiverDestroyedConn;

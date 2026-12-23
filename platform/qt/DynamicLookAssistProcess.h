@@ -42,6 +42,34 @@ struct DynamicLookAssistProcessOptions
     QString program;              // empty: this executable (tests name a missing one)
 };
 
+/* Those limits, as the player applies them at each look: a sample or an exit counts from when it was seen, and one that is
+ * first seen at or after its limit came too late. */
+class DynamicLookAssistSilence
+{
+public:
+    DynamicLookAssistSilence(int firstSampleMs, int noProgressMs) : m_firstMs(firstSampleMs), m_nextMs(noProgressMs) {}
+
+    // now: ms since the launch. records: the samples read by then. Returns the reason to give up, or nothing.
+    QString look(qint64 now, quint32 records)
+    {
+        QString late;
+        if (now - m_since >= (m_records ? m_nextMs : m_firstMs))
+            late = m_records ? QStringLiteral("no_progress_timeout") : QStringLiteral("first_sample_timeout");
+        if (records != m_records)
+        {
+            m_records = records;
+            m_since = now;
+        }
+        return late;
+    }
+
+private:
+    const int m_firstMs;
+    const int m_nextMs;
+    qint64 m_since = 0;
+    quint32 m_records = 0;
+};
+
 class DynamicLookAssistProcess
 {
     using Request = DynamicLookAssistRequest;
@@ -75,7 +103,9 @@ public:
     static bool useChildSettings()
     {
         const QString dir = qEnvironmentVariable("MLVAPP_AUTOMATION_SETTINGS_DIR");
-        return QDir::isAbsolutePath(dir) && QDir(dir).exists() && QDir(dir).isEmpty() && automation_settings::isolate(dir) == dir;
+        const auto everything = QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot;
+        return QDir::isAbsolutePath(dir) && QDir(dir).exists() && QDir(dir).isEmpty(everything)
+            && automation_settings::isolate(dir) == dir;
     }
 
     /* The child's main(): one request from stdin, progress and the reply on the pipe it was given as stderr. False (and no
@@ -132,8 +162,11 @@ private:
         if (cancelled()) return {};
         if (!Source::supportedPath(job.clipPath)) return fallback(QStringLiteral("unsupported_clip"));
         if (openStamp.isEmpty()) return fallback(QStringLiteral("no_open_stamp"));
-        const auto unchanged = [&] { return Source::stamp(job.clipPath) == openStamp; };
-        if (!unchanged()) return fallback(QStringLiteral("clip_changed"));
+        // Before the clip's name is looked up, which could block for long when a folder on the way leads to a network share.
+        if (!Source::openedOnItsDrive(job.clipPath, openStamp)) return fallback(QStringLiteral("unsupported_clip"));
+        const Source::Hold clip(job.clipPath, openStamp);   // until the child is gone
+        if (!clip.isTheOpenClip()) return fallback(QStringLiteral("clip_changed"));
+        if (!clip.held()) return fallback(QStringLiteral("clip_in_use"));
 
         Request request;
         request.job = job;
@@ -157,32 +190,30 @@ private:
         child.setStandardOutputFile(QProcess::nullDevice());   // the decoder logs there
         child.setReadChannel(QProcess::StandardError);
         if (cancelled()) return {};
+        QElapsedTimer clock;
+        clock.start();
         if (!jobObject.start(child)) return fallback(QStringLiteral("launch_failed"));
         const qint64 pid = child.processId();
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
         child.closeWriteChannel();
         DynamicLookAssistFrames frames;
-        QElapsedTimer silence;
-        silence.start();
+        DynamicLookAssistSilence silence(options.firstSampleMs, options.noProgressMs);
         for (;;)
         {
             if (cancelled()) return {};
             if (child.state() != QProcess::NotRunning) child.waitForFinished(20);
             const bool ended = child.state() == QProcess::NotRunning;   // read after this: an ended child has nothing more
-            const quint32 before = frames.records();
             if (!frames.feed(child.readAllStandardError(), progress)) return fallback(QStringLiteral("bad_reply"));
-            if (frames.records() != before) silence.restart();
+            const QString late = silence.look(clock.elapsed(), frames.records());
+            if (!late.isEmpty()) return fallback(late);
             if (ended) break;
-            if (silence.elapsed() >= (frames.records() ? options.noProgressMs : options.firstSampleMs))
-                return fallback(frames.records() ? QStringLiteral("no_progress_timeout")
-                                                 : QStringLiteral("first_sample_timeout"));
         }
         if (cancelled()) return {};
         if (child.exitStatus() != QProcess::NormalExit) return fallback(QStringLiteral("child_crashed"));
         if (child.exitCode() != 0) return fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()));
         if (!frames.complete()) return fallback(QStringLiteral("bad_reply"));
-        if (!unchanged()) return fallback(QStringLiteral("clip_changed"));
+        if (!clip.unchanged()) return fallback(QStringLiteral("clip_changed"));
 
         Outcome outcome;
         Delivery delivery(packet, pid);

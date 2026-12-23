@@ -3170,7 +3170,7 @@ bool noteShBlurPboFallback(const char * why)
  * into the mapping (no 2 MB QByteArray), and glTexSubImage2D sources offset 0 of the
  * bound buffer. Returns false, with nothing uploaded and no buffer left bound, when
  * the context cannot do it; the caller then uploads from client memory.
- * laps (optional): PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1, the wall time of each part. */
+ * laps (optional): PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1, the wall time of each call. */
 bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
                             const uint16_t * blurRgb16,
                             int blurWidth,
@@ -3199,11 +3199,12 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
     if ( !canMapRange ) return noteShBlurPboFallback("no_map_buffer_range");
     using LapClock = std::chrono::steady_clock;
     LapClock::time_point lapStart = laps ? LapClock::now() : LapClock::time_point();
+    // Charges the time since the last lap to a part, or to none (nullptr).
     const auto lap = [laps, &lapStart](double GpuShBlurUploadLaps::* part)
     {
         if ( !laps ) return;
         const LapClock::time_point now = LapClock::now();
-        laps->*part += std::chrono::duration<double, std::milli>(now - lapStart).count();
+        if ( part ) laps->*part += std::chrono::duration<double, std::milli>(now - lapStart).count();
         lapStart = now;
     };
     QOpenGLExtraFunctions * gl = context->extraFunctions();
@@ -3212,31 +3213,35 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
     if ( !set.shadowsHighlightsBlurPbos[ringSlot] )
     {
         GLuint pbo = 0;
+        lap(nullptr);
         gl->glGenBuffers(1, &pbo);
+        lap(&GpuShBlurUploadLaps::gen_ms);
         if ( !pbo ) return noteShBlurPboFallback("gen_buffers");
         set.shadowsHighlightsBlurPbos[ringSlot] = pbo;
         set.shadowsHighlightsBlurPboBytes[ringSlot] = 0;
     }
-    lap(&GpuShBlurUploadLaps::gen_ms);
     const int pixelCount = blurWidth * blurHeight;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(pixelCount) * 4 * static_cast<GLsizeiptr>(sizeof(uint16_t));
+    lap(nullptr);
     gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, set.shadowsHighlightsBlurPbos[ringSlot]);
+    lap(&GpuShBlurUploadLaps::bind_ms);
     GLbitfield mapFlags = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
     if ( set.shadowsHighlightsBlurPboBytes[ringSlot] != static_cast<int>(bytes) )
     {
         gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW);
+        lap(&GpuShBlurUploadLaps::bufferdata_ms);
         set.shadowsHighlightsBlurPboBytes[ringSlot] = static_cast<int>(bytes);
     }
     else
     {
         mapFlags = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT;
     }
-    lap(&GpuShBlurUploadLaps::bufferdata_ms);
     void * mapped = gl->glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, bytes, mapFlags);
     lap(&GpuShBlurUploadLaps::map_ms);
     if ( !mapped )
     {
         gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        lap(&GpuShBlurUploadLaps::bind_ms);
         return noteShBlurPboFallback("map_failed");
     }
     packRgb16Into(static_cast<uint16_t *>(mapped), blurRgb16, pixelCount);
@@ -3246,13 +3251,16 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
     if ( !unmapped )
     {
         gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        lap(&GpuShBlurUploadLaps::bind_ms);
         return noteShBlurPboFallback("unmap_lost");
     }
     set.shadowsHighlightsBlur->bind();
+    lap(&GpuShBlurUploadLaps::bind_ms);
     gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, blurWidth, blurHeight, GL_RGBA, GL_UNSIGNED_SHORT, nullptr);
+    lap(&GpuShBlurUploadLaps::texsub_ms);
     set.shadowsHighlightsBlur->release();
     gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    lap(&GpuShBlurUploadLaps::texsub_ms);
+    lap(&GpuShBlurUploadLaps::bind_ms);
     return true;
 }
 }
@@ -3344,10 +3352,17 @@ bool gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
         // GpuShBlurUploadSkip: MEASUREMENT ONLY, the texture keeps its allocation-time blur.
         if ( mode != GpuShBlurUploadSkip && !uploadedThroughPbo )
         {
+            const double packStartMs = spanMs();
             const QByteArray packed = packRgb16Texture(blurRgb16, blurWidth * blurHeight);
-            if ( mode == GpuShBlurUploadClient ) steadyUploadStartMs = spanMs();
+            const double clientStartMs = spanMs();
+            if ( mode == GpuShBlurUploadClient ) steadyUploadStartMs = clientStartMs;
+            else if ( setupTiming ) setupTiming->blur_laps.pack_ms += clientStartMs - packStartMs;
             set.shadowsHighlightsBlur->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, packed.constData());
+            if ( setupTiming ) setupTiming->blur_laps.client_ms += spanMs() - clientStartMs;
         }
+        if ( setupTiming && mode != GpuShBlurUploadSkip )
+            setupTiming->blur_laps.route = uploadedThroughPbo ? "pbo"
+                : mode == GpuShBlurUploadPbo ? "pbo_then_client" : "client";
         if ( mode != GpuShBlurUploadSkip && setupTiming ) setupTiming->blur_upload_ms += spanMs() - steadyUploadStartMs;
         if ( setupTiming ) setupTiming->blur_steady_upload = mode != GpuShBlurUploadSkip;
         set.shadowsHighlightsBlurReady = true;

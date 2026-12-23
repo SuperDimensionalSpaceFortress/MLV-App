@@ -3,8 +3,9 @@
 
 /* PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: which clips the sampler child takes (DynamicLookAssistProcess.h), and how the player
  * and the child agree that they read the same files. The identity is the clip-open stamp of VisualCaptureSourceGuard.h: volume
- * and file id, size and last write time of each segment. The files are opened by name, read-only, and closed again: nothing is
- * locked, so other programs can still write them, and a write shows up as a changed stamp. The .MAPP index is not part of it. */
+ * and file id, size and last write time of each segment. The .MAPP index is not part of it. A stamp cannot show every write (a
+ * store through a mapped view leaves it as it was), so the player also holds the segments against writers while the child reads
+ * them (Hold). A clip that another program has open for writing cannot be held, and is sampled in the player. */
 
 #include "VisualCaptureSourceGuard.h"
 
@@ -40,20 +41,18 @@ public:
      * Empty when the path is unsupported or a segment cannot be read. */
     static QByteArray stamp(const QString &path)
     {
-        if (!supportedPath(path)) return {};
-        const auto name = QDir::fromNativeSeparators(path);
-        // Match load_all_chunks in video_mlv.c, including its stopping
-        // point at the first absent part. An inaccessible part is an error.
-        using State = Readers::State;
         Readers readers;
-        if (readers.add(name) != State::Present) return {};
-        for (int i = 0; i < 99; ++i) {
-            const auto suffix = QString::number(i).rightJustified(2, QLatin1Char('0'));
-            const auto state = readers.add(name.chopped(2) + suffix);
-            if (state == State::Failed) return {};
-            if (state == State::Absent) break;
-        }
-        return Guard::openStamp(readers.files.data(), readers.count);
+        return readers.open(path);
+    }
+
+    /* Whether the clip was opened on the volume its drive letter names. Asks the local drive only, never the clip: the stamp
+     * starts with the volume it was opened on, which is another one when a folder on the way is a link to a share. */
+    static bool openedOnItsDrive(const QString &path, const QByteArray &openStamp)
+    {
+        const wchar_t root[] = {wchar_t(path.at(0).unicode()), L':', L'\\', 0};
+        DWORD serial = 0;
+        return GetVolumeInformationW(root, nullptr, 0, &serial, nullptr, nullptr, nullptr, 0)
+            && openStamp.startsWith(QByteArray::number(quint64(serial)) + ':');
     }
 
     // What the request and the reply carry in place of the stamp; empty for an empty stamp.
@@ -72,6 +71,22 @@ private:
         ~Readers()
         {
             for (int i = 0; i < count; ++i) std::fclose(files[i]);
+        }
+        // Opens every segment and returns their stamp; empty when one cannot be read.
+        QByteArray open(const QString &path)
+        {
+            if (!supportedPath(path)) return {};
+            const auto name = QDir::fromNativeSeparators(path);
+            // Match load_all_chunks in video_mlv.c, including its stopping
+            // point at the first absent part. An inaccessible part is an error.
+            if (add(name) != State::Present) return {};
+            for (int i = 0; i < 99; ++i) {
+                const auto suffix = QString::number(i).rightJustified(2, QLatin1Char('0'));
+                const auto state = add(name.chopped(2) + suffix);
+                if (state == State::Failed) return {};
+                if (state == State::Absent) break;
+            }
+            return Guard::openStamp(files.data(), count);
         }
         enum class State { Present, Absent, Failed };
         State add(const QString &name)
@@ -95,6 +110,26 @@ private:
             return length > 0 && length < std::size(final)
                 && !QString::fromWCharArray(final, int(length)).startsWith(QStringLiteral("\\\\?\\UNC\\"), Qt::CaseInsensitive);
         }
+    };
+
+public:
+    /* The segments of the clip the player opened, kept as they are: while this exists no other program can open them for
+     * writing, and readers (the child, the player) are not affected. */
+    class Hold
+    {
+    public:
+        Hold(const QString &path, const QByteArray &openStamp)
+            : m_same(!openStamp.isEmpty() && m_readers.open(path) == openStamp),
+              m_guard(m_readers.files.data(), m_same ? m_readers.count : 0, openStamp) {}
+
+        bool isTheOpenClip() const { return m_same; }
+        bool held() const { return m_guard.held(); }        // false when a program that can write them has them open
+        bool unchanged() const { return m_guard.unchanged(); }
+
+    private:
+        Readers m_readers;
+        const bool m_same;
+        const Guard m_guard;
     };
 };
 #endif // Q_OS_WIN

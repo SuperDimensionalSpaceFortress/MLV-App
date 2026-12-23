@@ -6697,6 +6697,13 @@ static void guiHopWaitNoteViewportPaint( void *context, double startS, double en
     static_cast<gui_hop_wait::Recorder *>( context )->push( gui_hop_wait::Kind::ViewportPaint, startS, endS );
 }
 
+void MainWindow::noteSteadyBlurUpload( playback_blur_split::Sample sample, int displayFrame )
+{
+    if( !m_playbackSmokeActive || !m_playbackSlipHistogram.lastPresentSetupSteady() ) return;
+    sample.frame = displayFrame;
+    m_playbackBlurUploadSplit.note( sample );
+}
+
 void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result )
 {
     // FULLSCREEN-S1S2-PRESENT-GAP-1: the worker-prep present (onPlaybackPrepResultReady) reaches here without drawFrameReady
@@ -7179,6 +7186,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 << " window=" << ( gpuWindowTexturePresentActive ? 1 : 0 )
                 << " wall_ms=" << texturePresentWallStartMs;
         }
+        // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: whether the Look Assist sampler worked is read right around each presenter
+        uint64_t samplerActivityBefore = m_dynamicLookAssistSampler.activity();
         if( hasGpuReconState
          && gpuPlaybackReconAmazeTextureExtensionAvailable )
         {
@@ -7258,6 +7267,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                     GpuDisplayViewport::lastPresentSetupTimingFor( ui->graphicsView );
                 texturePresentSetupTimingKnown = true;
             }
+            m_lastPresentBlurUpload = playback_blur_split::fromTiming(
+                texturePresentSetupTiming,
+                playback_blur_split::samplingDuring( samplerActivityBefore, m_dynamicLookAssistSampler.activity() ) );
             gpuPlaybackReconAmazeTextureActive = framePresentedByViewport;
             if( framePresentedByViewport )
             {
@@ -7288,6 +7300,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
          && !gpuAmazeDebayerInlineDrainBroken()
          && !cpuAmazeSkippedForGpuTextureNoReadback )
         {
+            const playback_blur_split::Sample replacedBlurUpload = m_lastPresentBlurUpload;
+            samplerActivityBefore = m_dynamicLookAssistSampler.activity();
             // PLAYBACK-WINDOWED-S2-BLUR-UPLOAD-STALL-1 r2 iteration 1 (pass 4 A1): the AMaZE attempt above ran its own setup
             // block; the snapshot below replaces it, so the startup window counts it here (smoke sessions only). r4 (pass 7
             // A2): an attempt that stopped before the texture allocation never takes the allocation's ordinal.
@@ -7307,6 +7321,10 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
             texturePresentSetupTiming =
                 GpuDisplayViewport::lastPresentSetupTimingFor( ui->graphicsView );
             texturePresentSetupTimingKnown = true;
+            m_lastPresentBlurUpload = playback_blur_split::fromTiming(
+                texturePresentSetupTiming,
+                playback_blur_split::samplingDuring( samplerActivityBefore, m_dynamicLookAssistSampler.activity() ) );
+            noteSteadyBlurUpload( replacedBlurUpload, static_cast<int>( display_frame ) );   // the replaced attempt's own upload
             if( framePresentedByViewport )
             {
                 /* LOOK-LABEL-PLAYBACK-INFO-1 r20 A1: the R16 bilinear shader debayered this frame on the GPU; the label reads these flags. */
@@ -7555,7 +7573,6 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         if( texturePresentSetupTimingKnown )
         {
             const GpuPresentSetupTiming &st = texturePresentSetupTiming;
-            m_lastPresentBlurUpload = playback_blur_split::fromTiming( st );
             readyFrame.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms"), st.program_ms );
             readyFrame.stageTimingTelemetry.insert(
@@ -8354,6 +8371,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
          && readyFrame.stageTimingTelemetry.contains( QStringLiteral("gpu_playback_recon_texture_present_setup_program_ms") ) )
             m_playbackSlipHistogram.noteUnreportedSetupBlock(
                 present_setup_reader::fromTelemetry( readyFrame.stageTimingTelemetry ) );
+        noteSteadyBlurUpload( m_lastPresentBlurUpload, static_cast<int>( display_frame ) );   // known only when that setup ran
         logInteractionEvent(
             QStringLiteral("draw_frame_ready.present_nothing"),
             QStringLiteral("serial=%1 display_frame=%2 amaze_texture_candidate=%3 "
@@ -35641,12 +35659,7 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                 timing, lutMiss.constData(), m_lastPresentTailTimingKnown, m_lastPresentTailTiming, isFullScreen(),
                 slipSample.displayFrame ) );   // lutMiss outlives the call (notePresentSetup copies it)
             // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: this same present's blur upload, when that setup was a steady one
-            if( m_playbackSlipHistogram.lastPresentSetupSteady() )
-            {
-                m_lastPresentBlurUpload.frame = slipSample.displayFrame;
-                m_lastPresentBlurUpload.samplingActive = m_dynamicLookAssistSampler.isSamplingInFlight();
-                m_playbackBlurUploadSplit.note( m_lastPresentBlurUpload );
-            }
+            noteSteadyBlurUpload( m_lastPresentBlurUpload, slipSample.displayFrame );
         }
     }
     const double presentDrawPresentMs = drawImageMs + drawPresentMs;

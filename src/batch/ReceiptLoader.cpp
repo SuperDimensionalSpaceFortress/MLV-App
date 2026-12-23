@@ -72,6 +72,12 @@ bool ReceiptLoader::parseReceipt(QByteArray &receiptBytes,
                                  ReceiptSettings *receipt,
                                  QString *errorMsg)
 {
+    if( !receipt )
+    {
+        if( errorMsg )
+            *errorMsg = QStringLiteral("No receipt to load %1 into").arg(receiptPath);
+        return false;
+    }
     QBuffer receiptBuffer( &receiptBytes );
     receiptBuffer.open( QIODevice::ReadOnly );
     QXmlStreamReader Rxml;

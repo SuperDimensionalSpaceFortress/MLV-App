@@ -1670,6 +1670,8 @@ private:
     // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the session's slowest steady blur upload, and the present on hand's own.
     playback_blur_split::Slowest m_playbackBlurUploadSplit;
     playback_blur_split::Sample m_lastPresentBlurUpload;
+    // Notes the blur upload of the setup that m_playbackSlipHistogram was given last, when that was a steady one.
+    void noteSteadyBlurUpload( playback_blur_split::Sample sample, int displayFrame );
     // PLAYBACK-PRESENT-TAIL-TIMING-1: the GpuDisplayWindow recon present tail of the frame presentPlaybackPreparedFrame
     // is presenting (reset at its entry); notePlaybackSmokePresentedFrame reads it for that same frame.
     GpuPresentTailTiming m_lastPresentTailTiming;

@@ -12,6 +12,7 @@
 #include <QtEndian>
 
 #include <functional>
+#include <vector>
 
 // One request, one terminal result. The caller first checks normal exit, cancellation and clip identity, and supplies the
 // pid from the process it started, never from the reply. Use on a single thread.
@@ -119,10 +120,13 @@ public:
                 if (m_data.size() < 9) return true;
                 const quint32 completed = value(1);
                 const quint32 total = value(5);
-                if (!total || total > maxTotal || (m_total && total != m_total)
-                    || !completed || completed > total || ++m_records > total)
+                if (!total || total > maxTotal || (m_total && total != m_total) || !completed || completed > total)
                     return bad();
                 m_total = total;
+                m_seen.resize(size_t(total) + 1);
+                if (m_seen[completed]) return bad();   // each count comes once
+                m_seen[completed] = true;
+                ++m_records;
                 m_data.remove(0, 9);
                 if (onProgress) onProgress(int(completed), int(total));
                 continue;
@@ -164,6 +168,7 @@ private:
     QByteArray m_reply;
     quint32 m_total = 0;
     quint32 m_records = 0;
+    std::vector<bool> m_seen;
     bool m_complete = false;
     bool m_bad = false;
 };

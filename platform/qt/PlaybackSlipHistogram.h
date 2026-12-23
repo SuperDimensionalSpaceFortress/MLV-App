@@ -786,12 +786,14 @@ public:
      *  Every block after ordinal 1 takes its ordinal as before (r2 pass 4 A1). */
     void noteUnreportedSetupBlock( const PresentSetupSample &s )
     {
+        m_lastSetupSteady = false;
         if( !presentSetupMeasured( s ) || m_setupMeasured == 0 ) return;
         noteUnreportedSetupBlocks( 1 );
+        m_lastSetupSteady = s.textureAllocated || m_setupMeasured > 1 + kPresentSetupStartupSamples;
     }
 
-    /*! PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: whether the setup last given to notePresentSetup counted as steady, for the
-     *  blur-upload split line (PlaybackBlurUploadSplit.h). */
+    /*! PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: whether the setup last given to notePresentSetup or noteUnreportedSetupBlock
+     *  is a steady one, for the blur-upload split line (PlaybackBlurUploadSplit.h). */
     bool lastPresentSetupSteady() const { return m_lastSetupSteady; }
 
     /*! PLAYBACK-GL-PRESENT-SETUP-STALL-1: one texture-present setup block (a present that ran a presenter). The
