@@ -33,7 +33,9 @@
 #      or ended under a leg (LEASE_EXPIRED, 7b), the agent released it as idle while a probe waited with no job (LEASE_IDLE_ENDED: read from the agent's receipt after each probe;
 #      no leg launches on that reading, the leg goes to the next batch; r3: -IdleEndedZeroLegMax consecutive such batches with no leg launched stop the run LEASE_IDLE_CHURN, exit 14,
 #      and an in-lease probe's wait is cut below the agent's idle bound, AGENT_IDLE_BOUND_UNKNOWN exit 10 when the agent script gives none), the deadline passed (DEADLINE), or a probe
-#      could not measure (PROBE_<verdict>: the run stops). An open still
+#      could not measure (PROBE_<verdict>: the run stops). VENUE-LEG-LAUNCH-IDLE-GAP-1: a leg that finds the agent has ended this lease before its own job (DVE_LEASE_BATCH_GONE) submits
+#      none: the batch ends LEASE_IDLE_ENDED (or LEASE_LOST when the agent's line is no idle one), its row is LEASE_GONE_BEFORE_LEG (uncounted) and the leg stays pending. Idle ends are
+#      capped by -IdleEndedZeroLegMax (exit 14); after 2 LEASE_LOST stops the leg gets that row as its final one and the run exits 7. An open still
 #      unanswered is cancelled and reconciled first (7a). The light job
 #      lease-batch-close-<stamp>-lb<token> then releases the lease at once (the agent's idle bound would, later). The agent's own batch receipt is read by
 #      name (logs\lease-batch-<token>.jsonl), and the claim is released.
@@ -2296,7 +2298,10 @@ if ($null -ne $preIdleSec) {
 }
 
 $pending = [System.Collections.Generic.List[object]]::new()
-foreach ($p in $plan) { $pending.Add($p) }
+# (VENUE-LEG-LAUNCH-IDLE-GAP-1: planIndex is the plan ENTRY's own key: a leg name can repeat only by mistake, and what is kept per leg below must never pass from one entry to another)
+foreach ($p in $plan) { $p | Add-Member -NotePropertyName planIndex -NotePropertyValue $pending.Count; $pending.Add($p) }
+$legGoneStops = @{}        # planIndex -> how often that leg stopped before its job on a lease the agent had ended with no idle line (LEASE_LOST), see $LegGoneStopMax
+$LegGoneStopMax = 2        # an idle end is capped by -IdleEndedZeroLegMax; a LEASE_LOST end resets that count, so each leg has this cap of its own and no run opens lease after lease
 # r5 (V-01, Invoke-VenueChain's r4 rule): leg name -> the first FOREIGN_FLOOR line any probe of that leg printed, in any attempt or batch. Sticky: a leg
 # once seen contended is COOLDOWN_UNMET (uncounted) whatever a later QUIET probe reads; it never carries into the next leg.
 $legForeign = @{}
@@ -2473,6 +2478,7 @@ function Write-RunSummary {
         leaseExpired = @($results | Where-Object { $_.status -ceq 'LEASE_EXPIRED' }).Count
         leaseExpiredKillUnconfirmed = @($results | Where-Object { $_.status -ceq 'LEASE_EXPIRED' -and $_.class -ceq 'LEASE_EXPIRED_KILL_UNCONFIRMED' }).Count   # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1: of leaseExpired, the legs whose lease-end kill was not confirmed
         thermalSkipped = @($results | Where-Object { $_.status -ceq 'THERMAL_HOT_SKIPPED' }).Count
+        leaseGone = @($results | Where-Object { $_.status -ceq 'LEASE_GONE_BEFORE_LEG' }).Count   # VENUE-LEG-LAUNCH-IDLE-GAP-1: legs given up after $LegGoneStopMax stops before their job
         batches = @($batches | ForEach-Object { [ordered]@{ batch = $_.batch; token = $_.token; leaseId = $_.leaseId; endReason = $_.endReason; legsAttempted = $_.legsAttempted; legsRan = $_.legsRan; legsCounted = $_.legsCounted; retries = $_.retries } })
     }
     if ($script:outputRedirect) { $summary.outputRedirect = $script:outputRedirect }
@@ -3196,6 +3202,8 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $lArgs += @('-ExpectSpecSha256', [string]$leg.specSha256)
                 if ($SheetCopyDir) { $lArgs += @('-SheetCopyDir', $SheetCopyDir) }
                 if ($ReceiptRoot) { $lArgs += @('-ReceiptRoot', $ReceiptRoot) }   # LEASE-BATCH-RECEIPT-ROOT-1: the one leg call site, so an in-lease retry forwards it too; empty adds no argument
+                # VENUE-LEG-LAUNCH-IDLE-GAP-1: the lease the leg is meant to run on; the leg stops before its job when the agent has already ended it (DVE_LEASE_BATCH_GONE, read below)
+                if (-not [string]::IsNullOrWhiteSpace([string]$b.leaseId)) { $lArgs += @('-LeaseBatchLeaseId', [string]$b.leaseId) }
                 L "LEG $($leg.name) RUN batch=$batchNo lease=$($b.leaseId) quietMean=$(Format-Mean $q.mean) roomSec=$room legBudgetSec=$legBudget spec=$($leg.spec) backend=$(if ($leg.backend) { $leg.backend } else { 'spec' })$(if ($legPlanMode) { " arm=$($leg.arm) sourceCommit=$($leg.sourceCommit) buildManifestSha256=$($leg.buildManifestSha256)" })"
                 if ($script:RunOutputAliased) { $b.legsAttempted--; Stop-BatchOnSuppression $b; break }   # r7: the RUN line itself was refused: the leg is not started
                 # r8 pass 3 (adversary r8 pass 2 A3): the launch is the leg's dispatch. The guards since the checks above (the output's, the RUN line's) can block on a share, so the
@@ -3238,6 +3246,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $legCode = $lp.exit
                 $legSec = [int]([DateTime]::UtcNow - $tLeg).TotalSeconds
                 # a leg killed at the lease's end says nothing about how long a leg takes
+                $legBudgetWas = $legBudget
                 if (-not $lp.timedOut -and $legSec -gt $legBudget) { $legBudget = [Math]::Min(2700, $legSec) }
                 $legLines = @($text -split "`r?`n")
                 $o = $legLines | Where-Object { $_ -match '^DVE_OUTCOME=(\S+)' } | Select-Object -Last 1
@@ -3269,6 +3278,28 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                     $b.endReason = 'LEASE_EXPIRED'; $b.endDetail = "leg $($leg.name) was still running at the lease's end ($legSec s, bound $legBoundSec s): $killWords; job $legJobId cancel=$($cx.state)$(if ($cx.error) { " ($($cx.error))" })"
                     L "LEG $($leg.name) $expiredClass batch=$batchNo legSec=$legSec boundSec=$legBoundSec outcome=INVALID counted=False killConfirmed=$killOk jobId=$legJobId cancel=$($cx.state) ($killWords at the lease's end)"
                     if ($exitCode -eq 0) { $exitCode = 7 }
+                    break
+                }
+                # VENUE-LEG-LAUNCH-IDLE-GAP-1: the leg stopped by itself before its job, because the agent had already ended this batch's lease (its own line, on stdout alone, whole, with
+                # this batch's token) and it announced no leg job. Nothing ran and nothing is on the agent: there is no result to look for, no job to withdraw, no LEG_FAILED. The leg is
+                # not consumed. Read before the job's result and before the exit code, whatever that is.
+                $goneLine = $legStdoutLines | Where-Object { $_ -cmatch ('^DVE_LEASE_BATCH_GONE token=' + $token + ' endReason=[A-Za-z0-9._-]+\z') } | Select-Object -Last 1
+                if ($goneLine -and -not $legJobId) {
+                    $goneReason = $goneLine.Substring($goneLine.IndexOf(' endReason=', [StringComparison]::Ordinal) + ' endReason='.Length)
+                    $b.legsAttempted--; $inFlightLeg = $null
+                    $legBudget = $legBudgetWas   # a leg that never ran its job says nothing about how long a leg takes (as a killed one)
+                    $goneIe = Get-LeaseIdleEnd $token ([string]$b.leaseId)
+                    if ($null -eq $goneIe) { $legGoneStops[$leg.planIndex] = 1 + [int]$legGoneStops[$leg.planIndex] }
+                    $goneStops = [int]$legGoneStops[$leg.planIndex]
+                    $goneFinal = ($null -eq $goneIe -and $goneStops -ge $LegGoneStopMax)
+                    $row = [ordered]@{ batch = $batchNo; attempt = $attempt; status = 'LEASE_GONE_BEFORE_LEG'; outcome = 'NOT_RUN'; class = $(if ($null -ne $goneIe) { 'LEASE_IDLE_ENDED' } else { 'LEASE_LOST' }); counted = $false
+                        printedOutcome = $outcome; receipt = $receipt; legExit = $legCode; legSec = $legSec; leaseEndReason = $goneReason; goneStops = $goneStops; requeued = -not $goneFinal; heatAtProbe = $th.firstHeat; heatAtProbeText = $th.firstHeatText }
+                    $b.legs.Add([pscustomobject]$row); Add-PlanIdentity $b.legs[$b.legs.Count - 1] $leg
+                    if ($null -ne $goneIe) { Set-BatchLeaseIdleEnded $b $goneIe $leg.name "before leg $($leg.name)'s job: the leg stopped by itself, nothing was submitted for it" 'the leg stopped before its job: not consumed' }
+                    else { $b.endReason = 'LEASE_LOST'; $b.endDetail = "the agent had ended lease $($b.leaseId) (endReason=$goneReason) before leg $($leg.name)'s job: the leg stopped by itself, nothing was submitted for it (stop $goneStops of $LegGoneStopMax)" }
+                    # the final row last: the batch is typed first, so a log append that throws cannot lose either
+                    if ($goneFinal) { Add-Result $leg 'LEASE_GONE_BEFORE_LEG' $row; $pending.RemoveAt(0); if ($exitCode -eq 0) { $exitCode = 7 } }
+                    LogBest "LEG $($leg.name) LEASE_GONE_BEFORE_LEG batch=$batchNo lease=$($b.leaseId) endReason=$goneReason legSec=$legSec stops=$goneStops max=$LegGoneStopMax requeued=$(-not $goneFinal) receipt=$receipt (no leg job was submitted; $(if ($goneFinal) { 'uncounted, and not asked for again' } else { 'the leg stays pending' }))"
                     break
                 }
                 # Did it run on THIS batch's lease? Read by name, bounded.

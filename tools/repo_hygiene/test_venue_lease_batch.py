@@ -442,6 +442,25 @@ $leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec)
 $held = [bool]($env:FAKE_CLAIM_PATH -and (Test-Path -LiteralPath $env:FAKE_CLAIM_PATH))
 Add-Content -LiteralPath $env:FAKE_EVENTS -Value ("{0} LEG {1} leaseBatch={2} claimHeld={3}" -f [DateTime]::UtcNow.Ticks, $leaf, $LeaseBatch, $held)
 $jobId = "dve-$leaf-$Venue-cpu-2026102300000$k$(if ($LeaseBatch) { "-lb$LeaseBatch" })"
+# VENUE-LEG-LAUNCH-IDLE-GAP-1: FAKE_LEG_MODES 'gone' | 'gonelost' | 'goneexit2' = the real leg's own stop before its leg job, because the agent had already ended this batch's lease: only the
+# health job was submitted, a receipt is written, DVE_LEASE_BATCH_GONE is printed. gone / goneexit2: the agent's line says idle (goneexit2: the receipt write failed, exit 2); gonelost: it says
+# lease-lost, so no idle line exists. goneforeign / gonejob are NOT that stop: another token's line, or a leg that did announce its job.
+$goneMode = Pick $env:FAKE_LEG_MODES $k 'ok'
+if ($goneMode -like 'gone*') {
+    Add-Content -LiteralPath (Join-Path $share 'fake-leg-leaseids.txt') -Value "leaf=$leaf args=$($args -join ' ')"
+    $goneReason = $(if ($goneMode -eq 'gonelost') { 'lease-lost' } else { 'idle' })
+    if ($goneMode -in 'gone', 'gonelost', 'goneexit2') {
+        New-Item -ItemType Directory -Force -Path (Join-Path $share 'logs') | Out-Null
+        Add-Content -LiteralPath (Join-Path $share "logs\lease-batch-$($st.token).jsonl") -Value (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $st.token; leaseId = $st.leaseId; endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); heldSec = 301; endReason = $goneReason; why = 'no job for 301s > 300s'; jobsRun = 1 }) | ConvertTo-Json -Compress)
+    }
+    [Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health")
+    if ($goneMode -eq 'gonejob') { [Console]::Out.WriteLine("DVE_JOB_ID=$jobId") }
+    [Console]::Out.WriteLine("DVE_LEASE_BATCH_GONE token=$(if ($goneMode -eq 'goneforeign') { 'ffffffffffff' } else { $LeaseBatch }) endReason=$goneReason")
+    $gr = Join-Path $env:FAKE_LEG_ROOT "gone-$k.json"; Set-Content -LiteralPath $gr -Value '{}'
+    [Console]::Out.WriteLine('DVE_OUTCOME=DEVICE_UNAVAILABLE'); [Console]::Out.WriteLine('DVE_DETAIL=LEASE_BATCH_GONE_BEFORE_LEG: fake')
+    [Console]::Out.WriteLine("DVE_RECEIPT_PATH=$gr"); [Console]::Out.WriteLine("DVE_RECEIPT_SHA256=$((Get-FileHash -LiteralPath $gr -Algorithm SHA256).Hash.ToLowerInvariant())"); [Console]::Out.Flush()
+    exit $(if ($goneMode -eq 'goneexit2') { 2 } else { 0 })
+}
 [Console]::Out.WriteLine("DVE_JOB_ID=$jobId-health"); [Console]::Out.WriteLine("DVE_JOB_ID=$jobId"); [Console]::Out.Flush()
 # r3: FAKE_LEG_MODES per call: ok | exit3 (died without a receipt) | hang (still running at lease end: it starts a grandchild, records both pids, and sleeps)
 $legMode = Pick $env:FAKE_LEG_MODES $k 'ok'
@@ -1061,6 +1080,66 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertEqual(list((self.share / "notafter").iterdir()), [], "the open's sidecar was left behind")
         self.assertIsNone(b["claimRenew"]["lost"], b["claimRenew"])
         self.assertIn(f" BATCH_OPEN_LIVENESS batch=1 job=lease-batch-open-", log)
+
+    # ---------------------------------------------------------------- VENUE-LEG-LAUNCH-IDLE-GAP-1: a leg that stopped before its job, its lease already ended
+    def _gone(self, modes: str, *extra: str, specs: int = 1):
+        r = self.run_batch(self.specs[:specs], *extra, FAKE_LEG_MODES=modes)
+        return r, self.batches(), batch_result(r.stdout), [k for k in self.kinds() if k.startswith("OPEN:")], [k for k in self.kinds() if k.startswith("LEG:")]
+
+    def test_idle_gap_a_leg_that_stopped_before_its_job_stays_pending_and_counts_in_the_next_batch(self) -> None:
+        # row 4. RED on dad546d7c: the leg is consumed uncounted by the first batch (there is no second batch, counted 0). goneexit2 = the leg's receipt write failed too (exit 2): the same end.
+        for mode in ("gone", "goneexit2"):
+            with self.subTest(mode):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                r, bs, res, opens, legs = self._gone(f"{mode},ok", specs=2)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual((res["ran"], res["counted"], res["failed"], res["notRun"]), (2, 2, 0, 0), res)
+                t1, t2 = (b["token"] for b in bs)
+                self.assertEqual(legs, [f"LEG:fx-a:{t1}", f"LEG:fx-a:{t2}", f"LEG:fx-b:{t2}"], "the leg is asked for again first, on a lease of its own")
+                self.assertEqual([(b["endReason"], b["legsAttempted"], b["legsRan"], b["legsCounted"]) for b in bs], [("LEASE_IDLE_ENDED", 0, 0, 0), ("ALL_LEGS_DONE", 2, 2, 2)])
+                [row] = bs[0]["legs"]
+                self.assertEqual((row["status"], row["class"], row["outcome"], row["counted"], row["requeued"], row["leaseEndReason"]),
+                                 ("LEASE_GONE_BEFORE_LEG", "LEASE_IDLE_ENDED", "NOT_RUN", False, True, "idle"), row)
+                self.assertIn("before leg 01-fx-a-spec's job", bs[0]["endDetail"])
+                self.assertTrue(Path(row["receipt"]).is_file(), row)
+                self.assertEqual([x["name"] for x in res["legs"]], ["01-fx-a-spec", "02-fx-b-spec"], "no final row for a leg that is asked for again")
+                self.assertEqual(list((self.share / "cancel").iterdir()), [], "nothing was submitted, so nothing is withdrawn")
+                self.assertEqual((self.share / "fake-leg-leaseids.txt").read_text(encoding="utf-8").strip(), "leaf=fx-a args=-LeaseBatchLeaseId lease-1", "the leg is told which lease it is to run on")
+
+    def test_idle_gap_the_same_stop_on_every_batch_never_opens_lease_after_lease(self) -> None:
+        # row 5. RED on dad546d7c: one stop consumes the leg, exit 0. With the agent's idle line the run ends LEASE_IDLE_CHURN after -IdleEndedZeroLegMax batches; with none the leg has its own cap.
+        for label, modes, extra, code, stop, ends in (
+                ("idle", "gone", (), 14, "LEASE_IDLE_CHURN", ["LEASE_IDLE_ENDED"] * 2),
+                ("idle-max-3", "gone", ("-IdleEndedZeroLegMax", "3"), 14, "LEASE_IDLE_CHURN", ["LEASE_IDLE_ENDED"] * 3),
+                ("lost", "gonelost", (), 7, None, ["LEASE_LOST"] * 2),
+                ("lost-idle-lost", "gonelost,gone,gonelost", (), 7, None, ["LEASE_LOST", "LEASE_IDLE_ENDED", "LEASE_LOST"])):
+            with self.subTest(label):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                r, bs, res, opens, legs = self._gone(modes, *extra)
+                self.assertEqual((r.returncode, res["exitCode"], res["stopReason"]), (code, code, stop), r.stdout + r.stderr)
+                self.assertEqual([(b["endReason"], b["legsAttempted"]) for b in bs], [(e, 0) for e in ends])
+                self.assertEqual((len(opens), len(legs)), (len(ends), len(ends)), "no further lease is opened")
+                [final] = res["legs"]
+                if stop:
+                    self.assertEqual((final["status"], final["verdict"], res["leaseGone"]), ("NOT_RUN", stop, 0), final)
+                else:
+                    self.assertEqual((final["status"], final["counted"], final["outcome"], final["goneStops"], final["requeued"], res["leaseGone"]), ("LEASE_GONE_BEFORE_LEG", False, "NOT_RUN", 2, False, 1), final)
+                self.assertEqual((res["ran"], res["counted"]), (0, 0))
+
+    def test_idle_gap_one_leg_at_its_own_cap_does_not_take_the_next_leg_with_it(self) -> None:
+        r, bs, res, opens, legs = self._gone("gonelost,gonelost,ok", specs=2)
+        self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
+        self.assertEqual([(x["name"], x["status"]) for x in res["legs"]], [("01-fx-a-spec", "LEASE_GONE_BEFORE_LEG"), ("02-fx-b-spec", "RAN")])
+        self.assertEqual((len(opens), res["counted"]), (3, 1))
+
+    def test_idle_gap_only_this_batchs_own_line_and_no_announced_job_is_that_stop(self) -> None:
+        # controls: another token's line, or a leg that DID announce its job, is judged as before (consumed, uncounted, one lease)
+        for mode in ("goneforeign", "gonejob"):
+            with self.subTest(mode):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                r, bs, res, opens, legs = self._gone(f"{mode},ok")
+                self.assertEqual((len(opens), len(legs), res["counted"]), (1, 1, 0), r.stdout + r.stderr)
+                self.assertNotIn("LEASE_GONE_BEFORE_LEG", r.stdout + (self.run_dir / "batch.log").read_text(encoding="utf-8"))
 
     # ---------------------------------------------------------------- VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-1
     def test_a_leg_whose_smoke_host_load_is_unknown_is_recorded_but_never_counted(self) -> None:
@@ -1843,7 +1922,7 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         self.assertIn("endReason = 'LEASE_IDLE_ENDED'", body)
         self.assertIn("ConvertTo-AgentUtc $Ie.endedUtc", body)
         self.assertIn('LogBest "LEASE_IDLE_ENDED batch=', body)
-        self.assertEqual(text.count("Set-BatchLeaseIdleEnded $b "), 4, "the probe read, the room-short end, and the RETRY and RAN off-lease ends")
+        self.assertEqual(text.count("Set-BatchLeaseIdleEnded $b "), 5, "the probe read, the room-short end, the RETRY and RAN off-lease ends, and the leg that stopped before its job")
 
     # ---------------------------------------------------------------- r4 (Grok G6 on #817): the run's own in-lease waits vs the agent's idle bound, refused before any lease
     def test_lease_batch_idle_end_r4_grok_g6_a_cooldown_or_margin_past_the_idle_bound_is_refused_before_any_lease(self) -> None:
