@@ -1285,9 +1285,15 @@ $manifest = @{ deploy = $deploy }
         end = text.index("\nfunction Exit-BuildPackageLock", start)
         fn = text[start:end]
         fn = fn.replace("$budgetMs = 600000", "$budgetMs = 60000", 1)
+        worker_publish = (
+            "$ResultSlot.value = $res\n"
+            "                        $ResultSlot.publishedTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()\n"
+            "                        $ResultSlot.done = $true"
+        )
+        self.assertIn(worker_publish, fn)
         fn = fn.replace(
-            "$ResultSlot.value = $res",
-            "Start-Sleep -Milliseconds 1500; $ResultSlot.value = $res",
+            worker_publish,
+            "# caller-only post-cancel probe: suppress worker write so only injected publication runs",
             1,
         )
         caller_rem = "                $remMs = [int][Math]::Floor([Math]::Max(0, ([long]($deadlineTicks - [System.Diagnostics.Stopwatch]::GetTimestamp()) * 1000) / [System.Diagnostics.Stopwatch]::Frequency))"
@@ -1390,9 +1396,15 @@ $manifest = @{ deploy = $deploy }
         with tempfile.TemporaryDirectory() as tmp:
             for idx, (delta, should_throw) in enumerate(cases):
                 fn = base_fn.replace("$budgetMs = 600000", "$budgetMs = 60000", 1)
+                worker_publish = (
+                    "$ResultSlot.value = $res\n"
+                    "                        $ResultSlot.publishedTicks = [System.Diagnostics.Stopwatch]::GetTimestamp()\n"
+                    "                        $ResultSlot.done = $true"
+                )
+                self.assertIn(worker_publish, fn)
                 fn = fn.replace(
-                    "$ResultSlot.value = $res",
-                    "Start-Sleep -Milliseconds 1500; $ResultSlot.value = $res",
+                    worker_publish,
+                    "# caller-only post-cancel probe: suppress worker write so only injected publication runs",
                     1,
                 )
                 fn = fn.replace(
