@@ -346,4 +346,43 @@ TEST(UpdaterAsync, CancelSuppressesLateCallback)
     ASSERT_EQ(res.count, 0);
 }
 
+TEST(UpdaterAsync, WritesAndReadsConfiguredReleasesPathWhenCwdDiffers)
+{
+    QTemporaryDir workDir;
+    QTemporaryDir cacheDir;
+    ASSERT_TRUE(workDir.isValid());
+    ASSERT_TRUE(cacheDir.isValid());
+    ScopedUpdaterCurrentDir cwd(workDir.path());
+
+    const QString releasesPath = cacheDir.filePath(QStringLiteral("releases"));
+    {
+        QFile stale(releasesPath);
+        ASSERT_TRUE(stale.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        stale.write(R"([{"tag_name":"1.9.0","body":"Old","html_url":"https://example.invalid/r/1.9.0"}])");
+    }
+
+    UpdaterFakeNetworkManager nam;
+    Updater updater(nullptr,
+                    QUrl(QStringLiteral("https://example.invalid/releases")),
+                    QStringLiteral("2.0.0"),
+                    &nam,
+                    releasesPath);
+
+    UpdaterSignalResult res;
+    QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool available, bool success) {
+        ++res.count;
+        res.lastAvailable = available;
+        res.lastSuccess = success;
+    });
+
+    updater.checkForUpdatesAsync();
+    ASSERT_EQ(nam.replies.size(), 1);
+    nam.replies[0]->finishNow(true, R"([{"tag_name":"2.1.0","body":"New","html_url":"https://example.invalid/r/2.1.0"}])");
+    ASSERT_EQ(res.count, 1);
+    ASSERT_TRUE(res.lastSuccess);
+    ASSERT_TRUE(res.lastAvailable);
+    ASSERT_TRUE(updater.getDownloadUrl() == QStringLiteral("https://example.invalid/r/2.1.0"));
+    ASSERT_FALSE(QFile::exists(workDir.filePath(QStringLiteral("releases"))));
+}
+
 #include "test_updater_async.moc"

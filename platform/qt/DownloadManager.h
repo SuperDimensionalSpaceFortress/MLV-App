@@ -69,6 +69,7 @@ class DownloadManager : public QObject
     // later request finishing successfully must not flip the aggregate
     // result back to success.
     bool m_operationFailed;
+    QString m_outputFilePath;
 
 public:
     // externalManager: optional, not owned by DownloadManager -- purely for
@@ -77,6 +78,9 @@ public:
     // constructor's behaviour) creates and owns one internally.
     explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr);
     void doDownload(const QUrl &url);
+    // Optional explicit destination path (e.g. Updater's releases file). When
+    // empty (default), downloadFinished() writes to saveFileName(url) in CWD.
+    void setOutputFilePath(const QString &path) { m_outputFilePath = path; }
     QString saveFileName(const QUrl &url);
     bool saveToDisk(const QString &filename, QIODevice *data);
     bool isDownloadReady();

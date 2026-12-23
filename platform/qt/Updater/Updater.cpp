@@ -28,8 +28,11 @@ Updater::Updater(QObject *parent,
     , m_url(url)
     , m_version(version)
     , m_downloadUrl("")
-    , m_releasesFilePath(releasesFilePath)
+    , m_releasesFilePath(releasesFilePath.isEmpty()
+                             ? QString("%1/releases").arg(QCoreApplication::applicationDirPath())
+                             : releasesFilePath)
 {
+    m_manager->setOutputFilePath(m_releasesFilePath);
     connect(m_manager, &DownloadManager::downloadsFinished,
             this, &Updater::onDownloadsFinished);
 }

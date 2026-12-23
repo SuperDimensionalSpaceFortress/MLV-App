@@ -177,7 +177,7 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
                 qPrintable(reply->errorString()));
         m_downloadSucess = false;
     } else {
-        QString filename = saveFileName(url);
+        QString filename = m_outputFilePath.isEmpty() ? saveFileName(url) : m_outputFilePath;
         if (filename.isEmpty()) {
             fprintf(stderr, "Rejected invalid pixel-map filename from %s\n",
                     url.toEncoded().constData());
