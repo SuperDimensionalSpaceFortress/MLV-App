@@ -15,6 +15,7 @@
 #include "BatchRenderStageTiming.h"
 
 #include <QAtomicInt>
+#include <QUuid>
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
@@ -1138,12 +1139,15 @@ int BatchRunner::exportRenderedVideoFile(
      * first, so Ctrl+C during the analysis is the typed cancellation below, not a kill
      * (adversary A9 on 16d54744). */
     BatchRenderCancelScope cancelScope;
+    // One process can render the same input with multiple receipts.
+    const bool evidenceMode = mlvLookAssistEvidenceEnabled();
+    const QString evidenceId = evidenceMode ? QUuid::createUuid().toString( QUuid::Id128 ) : QString();
     bool lookAssistApplied = false;
     try
     {
         lookAssistApplied = ReceiptApplier::applyHeadlessLookAssist(
             receipt, mlvObject, processingObject,
-            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ) );
+            CdngSequenceExport::lookAssistAnalysisFrameIndex( cutIn, cutIn ), false, nullptr, evidenceId );
     }
     catch( ... )
     {
@@ -1227,7 +1231,6 @@ int BatchRunner::exportRenderedVideoFile(
 
     ReceiptApplier::printFingerprint( mlvObject, processingObject );
     BatchLogger::out( ReceiptGradeApplier::gradeFingerprint( processingObject ) );
-    const bool evidenceMode = mlvLookAssistEvidenceEnabled();
     const QString gradationDigest = evidenceMode ? ReceiptApplier::gradationDigest( processingObject ) : QString();
 
     /* ---- Complete the plan against the clip's real geometry ------------- */
@@ -1730,7 +1733,7 @@ int BatchRunner::exportRenderedVideoFile(
         const QJsonObject evidence{
             { "source_sha256", sourceDigest },
             { "gradation_sha256", gradationDigest },
-            { "run_id", ReceiptApplier::profileRunId() },
+            { "run_id", evidenceId },
             { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
             { "output", QFileInfo( finalPath ).absoluteFilePath() },
             { "sha256", exportDigest },

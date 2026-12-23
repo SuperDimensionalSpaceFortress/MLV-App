@@ -236,6 +236,20 @@ TEST(LookAssistScene, PrivateSolvesRespectImportValidationOptOut)
     ASSERT_TRUE( worker.contains( QStringLiteral("resolveReceiptRawLevels(&result.gradedReceipt, mlv, job.rawPolicy)") ) );
 }
 
+TEST(LookAssistScene, EvidenceIdIsLocalToOneRenderedExport)
+{
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const int start = batch.indexOf( QStringLiteral("int BatchRunner::exportRenderedVideoFile(") );
+    const int id = batch.indexOf( QStringLiteral("const QString evidenceId ="), start );
+    const int solve = batch.indexOf( QStringLiteral("ReceiptApplier::applyHeadlessLookAssist("), start );
+    ASSERT_TRUE( start >= 0 && id > start && solve > id );
+    ASSERT_TRUE( batch.mid( id, solve - id ).contains( QStringLiteral("QUuid::createUuid()") ) );
+    ASSERT_TRUE( batch.mid( solve, batch.indexOf( QLatin1Char(';'), solve ) - solve ).contains( QStringLiteral("evidenceId") ) );
+    ASSERT_TRUE( applier.contains( QStringLiteral("\"run_id\", evidenceId") ) );
+    ASSERT_TRUE( batch.contains( QStringLiteral("\"run_id\", evidenceId") ) );
+}
+
 TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
 {
     const auto core = readRepoFile( QStringLiteral("src/mlv/video_mlv.c") );
@@ -2883,7 +2897,7 @@ TEST(LookAssistScene, BothConsumersApplyTheWindowLitCheckOnlyOnTheExposureBound)
     ASSERT_EQ( 1, applier.count( adopt ) );
     ASSERT_EQ( 1, applier.count( QStringLiteral("windowLit.applies") ) );
     const int hWb = applier.indexOf( QStringLiteral("const LookAssistWhiteBalanceResolution wb = resolveLookAssistWhiteBalance(") );
-    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result );"), hWb );
+    const int hMaster = applier.indexOf( QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId );"), hWb );
     const int hCheck = applier.indexOf( QStringLiteral("resolveLookAssistWindowLitInterior("), hWb );
     const int hGate = applier.indexOf( QStringLiteral("const bool windowLitApplied = windowLit.applies && !masterScenePass;"), hCheck );
     const int hAdopt = applier.indexOf( adopt, hGate );
@@ -5012,7 +5026,7 @@ TEST(LookAssistScene, ManualLensCinemaShutterDualIsoDaylightReclassifiesWithoutH
         ASSERT_TRUE( scene == LookAssistScene::Night );
     }
 
-    // 4. K6 #4 & #5: Pre-damped tungsten solver result (4400 K raw candidate damped to 5300 K in preset —
+    // 4. K6 #4 & #5: Pre-damped tungsten solver result (4400 K raw candidate damped to 5300 K in preset â€”
     // applied temp 5300 K passes >= 4900 K on its own!) MUST STILL BE REJECTED by the pre-damped candidate check.
     {
         LookAssistStats stats = makeManualDualIsoRaw( 100.0, 15608.0, 1600.0 );

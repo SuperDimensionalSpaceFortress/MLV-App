@@ -27,7 +27,6 @@ public:
     static void clampToGuiRanges(ReceiptSettings *receipt);
 
     // Shared only by the opt-in, single-export parity diagnostic.
-    static QString profileRunId();
     static QString sourceDigest(mlvObject_t *video);
     static QString gradationDigest(const processingObject_t *processing);
 
@@ -77,7 +76,8 @@ public:
     };
     static bool applyHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video,
                                         processingObject_t *processing, uint32_t frame,
-                                        bool masterScenePass, AnalysisResult *result);
+                                        bool masterScenePass, AnalysisResult *result,
+                                        const QString &evidenceId = QString());
 
     /* Pushes the grade applyHeadlessLookAssist wrote into the receipt (exposure, contrast, pivot, vibrance, shadows,
      * highlights and, when it is not the default, the gradation curve) into the processing object, mapped the way the

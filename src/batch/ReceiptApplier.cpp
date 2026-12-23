@@ -18,7 +18,6 @@
 #include <QJsonObject>
 #include "LookAssistRecoveryModel.h"
 #include <QFileInfo>
-#include <QUuid>
 #include <QtGlobal>
 
 #include <algorithm>
@@ -421,12 +420,6 @@ QString ReceiptApplier::gradationDigest(const processingObject_t *p)
     for( const auto *table : { p->gcurve_y, p->gcurve_r, p->gcurve_g, p->gcurve_b } )
         hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>(table), sizeof(p->gcurve_y) ) );
     return QString::fromLatin1( hash.result().toHex() );
-}
-
-QString ReceiptApplier::profileRunId()
-{
-    static const QString id = QUuid::createUuid().toString( QUuid::Id128 );
-    return id;
 }
 
 void ReceiptApplier::clampToGuiRanges(ReceiptSettings *r)
@@ -1343,7 +1336,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              mlvObject_t *mlvObject,
                                              processingObject_t *processingObject,
                                              uint32_t analysisFrame,
-                                             bool masterScenePass, AnalysisResult *result)
+                                             bool masterScenePass, AnalysisResult *result,
+                                             const QString &evidenceId)
 {
     static const bool s_noLookAssist =
         qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
@@ -1765,7 +1759,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         // it gives back the levels the receipt applied (r3, r2 adversary A6 on 40efaff7). Its own auto-fix reads only the
         // clip's original levels and the baseline it restores, so a pass that does not skip ends on the same levels.
         restoreHeadlessRawLevels( levelsBeforeAutoFix, receipt, mlvObject, processingObject );
-        return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result );
+        return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId );
     }
     // The window-lit check runs on copies (the GUI does the same; see there): by colour alone it only logs; it APPLIES
     // when the aperture-bounded exposure rules night out and a verified surface backs the balance. Never in master's pass.
@@ -2165,7 +2159,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         if( !headlessSafetyFallback ) result->warning.clear();
     }
 
-    if( !result && mlvLookAssistEvidenceEnabled() )
+    if( !result && !evidenceId.isEmpty() )
     {
 #ifdef Q_OS_UNIX
         const QString input = QString::fromUtf8( mlvObject->path );
@@ -2174,7 +2168,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
 #endif
         const QJsonObject controls{
             { "input_clip", QFileInfo( input ).absoluteFilePath() },
-            { "run_id", profileRunId() },
+            { "run_id", evidenceId },
             { "source_sha256", sourceDigest( mlvObject ) },
             { "gradation", receipt->gradationCurve() },
             { "exposure", receipt->exposure() }, { "contrast", receipt->contrast() },

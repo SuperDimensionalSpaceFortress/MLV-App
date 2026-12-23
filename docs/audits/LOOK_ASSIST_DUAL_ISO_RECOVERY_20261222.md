@@ -332,3 +332,9 @@ Training resolves canonical project and clip ownership before checking
 indoor eligibility or stored output targets. A stale duplicate cannot supply
 a temperature or stored target that the original no longer qualifies for.
 Delivered targets continue to take precedence.
+
+Each rendered job entry has its own run ID, including repeated exports of
+the same clip in one process. Use the complete log for just that export.
+The comparison expects the flat, unqualified receipt written by the GUI.
+It preserves path case and requires the rendered file in both the command
+line and Python interfaces.

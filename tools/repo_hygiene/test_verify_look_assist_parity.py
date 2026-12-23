@@ -9,6 +9,34 @@ from tools.testing.verify_look_assist_parity import verify
 
 
 class LookAssistParityTest(unittest.TestCase):
+    @staticmethod
+    def check_export(gui, log, reports, rendered_file=None):
+        if rendered_file is None:
+            rendered_file = Mock(spec=Path)
+            rendered_file.open.return_value = io.BytesIO(b"video")
+        return verify(gui, log, reports, rendered_file)
+
+    def test_needs_rendered_bytes(self):
+        with self.assertRaises((ValueError, TypeError)):
+            verify(self.gui, self.log, [self.report])
+        with self.assertRaises(ValueError):
+            verify(self.gui, self.log, [self.report], None)
+
+    def test_namespaced_or_nested_shadow_fields_are_refused(self):
+        for tag in ('<ext:exposure xmlns:ext="urn:look-test">291</ext:exposure>',
+                    '<nested><exposure>291</exposure></nested>'):
+            xml = self.gui["look_assist_receipt_xml"].replace("</receipt>", tag + "</receipt>")
+            report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+            with self.subTest(tag=tag), self.assertRaises(ValueError):
+                self.check_export(dict(self.gui, look_assist_receipt_xml=xml), self.log, [report])
+
+    def test_preserve_source_path_case(self):
+        other = self.gui["input_clip"].replace("Day", "day")
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, self.log.replace("Day/", "day/"), [self.report])
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, self.log, [dict(self.report, clip=other)])
+
     def setUp(self):
         controls = dict(exposure=292, temperature=5970, tint=16, pivot=46, contrast=14,
                         shadows=32, highlights=-34, vibrance=3, raw_black=20470,
@@ -47,7 +75,7 @@ class LookAssistParityTest(unittest.TestCase):
                     self.log.replace("[BATCH]", "prefix [BATCH]"),
                     self.log + "\n[BATCH] RENDER_VERIFIED sample decoded_frames=3"):
             with self.subTest(log=log), self.assertRaises(ValueError):
-                verify(self.gui, log, [self.report])
+                self.check_export(self.gui, log, [self.report])
 
     def test_reject_impossible_and_mistyped_reports(self):
         for field, value in (("hasSignal", False), ("sameGeometry", False), ("width", True),
@@ -56,7 +84,7 @@ class LookAssistParityTest(unittest.TestCase):
                              ("pass", "false"), ("gradeFingerprintsMatch", "false"),
                              ("maxAbsDiff", False), ("mismatchedSamples", 0.0)):
             with self.subTest(field=field, value=value), self.assertRaises(ValueError):
-                verify(self.gui, self.log, [{**self.report, field: value}])
+                self.check_export(self.gui, self.log, [{**self.report, field: value}])
 
     def test_wrong_render_run_or_output_is_rejected(self):
         start, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
@@ -64,37 +92,37 @@ class LookAssistParityTest(unittest.TestCase):
                        dict(sha256=""), dict(output=True), dict(output=""), dict(decoded_frames=119)):
             bad = start + "\n[BATCH] LOOK_ASSIST render " + json.dumps({**json.loads(end), **change})
             with self.subTest(change=change), self.assertRaises(ValueError):
-                verify(self.gui, bad, [self.report])
+                self.check_export(self.gui, bad, [self.report])
 
     def test_render_file_matches_export_digest(self):
         path = Mock(spec=Path)
         path.open.side_effect = [io.BytesIO(b"video"), io.BytesIO(b"other")]
-        verify(self.gui, self.log, [self.report], path)
+        self.check_export(self.gui, self.log, [self.report], path)
         with self.assertRaises(ValueError):
-            verify(self.gui, self.log, [self.report], path)
+            self.check_export(self.gui, self.log, [self.report], path)
 
     def test_reject_contradictory_fields(self):
         for change in (dict(schema="other"), dict(headlessUnsupported="missing"),
                        dict(headlessGrade="other"), dict(guiRaw="other"), dict(guiDecoded=False)):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                verify(self.gui, self.log, [{**self.report, **change}])
+                self.check_export(self.gui, self.log, [{**self.report, **change}])
         for key, value in (("analysis_frame", -1), ("scene", []), ("fallback", "false")):
             log = self.log.replace(json.dumps({key:self.gui["look_assist_"+key]})[1:-1],
                                    json.dumps({key:value})[1:-1])
             with self.subTest(key=key), self.assertRaises(ValueError):
-                verify({**self.gui, "look_assist_"+key:value}, log, [self.report])
+                self.check_export({**self.gui, "look_assist_"+key:value}, log, [self.report])
 
     def test_trimmed_render_cannot_credit_source_frame_zero(self):
         log = self.log.replace('"first_frame": 0', '"first_frame": 120').replace('"last_frame": 119', '"last_frame": 239')
         with self.assertRaises(ValueError):
-            verify(self.gui, log, [self.report])
+            self.check_export(self.gui, log, [self.report])
 
     def test_duplicate_slider_or_wrong_dynamic_curve_with_matching_hash(self):
         for tag in ("<exposure>0</exposure>", "<lookAssistKeyframes>0:0:6000:0</lookAssistKeyframes>"):
             xml = self.gui["look_assist_receipt_xml"].replace("</receipt>", tag+"</receipt>")
             report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
             with self.subTest(tag=tag), self.assertRaises(ValueError):
-                verify(dict(self.gui, look_assist_receipt_xml=xml), self.log, [report])
+                self.check_export(dict(self.gui, look_assist_receipt_xml=xml), self.log, [report])
 
     def test_omitted_empty_keyframes_round_trip(self):
         curve = self.gui["look_assist_curve"]
@@ -103,27 +131,27 @@ class LookAssistParityTest(unittest.TestCase):
         report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
         gui = dict(self.gui, look_assist_receipt_xml=xml)
         with self.assertRaises(ValueError):
-            verify(gui, self.log, [report])
+            self.check_export(gui, self.log, [report])
         gui["look_assist_curve"] = ""
         log = self.log.replace(curve, "")
-        self.assertEqual(verify(gui, log, [report])["samples"], 12)
+        self.assertEqual(self.check_export(gui, log, [report])["samples"], 12)
         for invalid in ("<lookAssistKeyframes>0:0:6000:0</lookAssistKeyframes>",
                         "<lookAssistKeyframes/><lookAssistKeyframes/>"):
             changed = xml.replace("</receipt>", invalid+"</receipt>")
             digest = hashlib.sha256(changed.encode()).hexdigest()
             with self.subTest(tag=invalid), self.assertRaises(ValueError):
-                verify(dict(gui, look_assist_receipt_xml=changed), log, [dict(report, receiptSha256=digest)])
+                self.check_export(dict(gui, look_assist_receipt_xml=changed), log, [dict(report, receiptSha256=digest)])
 
     def test_source_bytes_and_installed_gradation_must_match(self):
         for field in ("sourceSha256", "headlessSourceSha256", "guiGradationSha256", "headlessGradationSha256"):
             with self.subTest(field=field), self.assertRaises(ValueError):
-                verify(self.gui, self.log, [{**self.report, field: "f"*64}])
+                self.check_export(self.gui, self.log, [{**self.report, field: "f"*64}])
         for old in ("b"*64, "c"*64):
             with self.assertRaises(ValueError):
-                verify(self.gui, self.log.replace(old, "a"*64), [self.report])
+                self.check_export(self.gui, self.log.replace(old, "a"*64), [self.report])
         xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "0;0;0.5;0.2;1;1;?", 1)
         with self.assertRaises(ValueError):
-            verify(dict(self.gui, look_assist_receipt_xml=xml), self.log,
+            self.check_export(dict(self.gui, look_assist_receipt_xml=xml), self.log,
                    [dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())])
 
     def test_start_record_must_confirm_the_same_interval(self):
@@ -132,34 +160,34 @@ class LookAssistParityTest(unittest.TestCase):
                     self.log.replace("RENDER_START", "MISSING_START"),
                     self.log + "\\n[BATCH] RENDER_START sample codec=h264 frames=120 cutIn=1 cutOut=120 out=test"):
             with self.subTest(log=log), self.assertRaises(ValueError):
-                verify(self.gui, log, [self.report])
+                self.check_export(self.gui, log, [self.report])
 
     def test_same_gradation_with_qt_exponent_padding(self):
         xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "1e-05;1e-05;1;1;?")
         log = self.log.replace("0;0;1;1;?", "1e-5;1e-5;1;1;?")
         report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
         gui = dict(self.gui, look_assist_receipt_xml=xml)
-        self.assertEqual(verify(gui, log, [report])["samples"], 12)
+        self.assertEqual(self.check_export(gui, log, [report])["samples"], 12)
         for changed in ("1e-4", "NaN", "Infinity", "", "1.1e-5"):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
-                verify(gui, log.replace("1e-5", changed, 1), [report])
+                self.check_export(gui, log.replace("1e-5", changed, 1), [report])
 
     def test_matching_controls_and_frame(self):
-        self.assertEqual(verify(self.gui, self.log, [self.report])["samples"], 12)
+        self.assertEqual(self.check_export(self.gui, self.log, [self.report])["samples"], 12)
 
     def test_prior_gui_wb_frame_and_dynamic_drift_are_detected(self):
         for key, value in (("temperature", 5780), ("tint", 10), ("analysis_frame", 160),
                            ("curve", ""), ("raw_white", 6000), ("settle_smoke_stable", False)):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                verify({**self.gui, "look_assist_" + key: value}, self.log, [self.report])
+                self.check_export({**self.gui, "look_assist_" + key: value}, self.log, [self.report])
 
     def test_wrong_frame_evidence_and_stale_receipts_are_rejected(self):
         for changed in ({"receiptSha256": "0" * 64}, {"clip": "other.MLV"}, {"mismatchedSamples": 1},
                         {"gradeFingerprintsMatch": False}, {"samples": 0}):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
-                verify(self.gui, self.log, [{**self.report, **changed}])
+                self.check_export(self.gui, self.log, [{**self.report, **changed}])
         with self.assertRaises(ValueError):
-            verify(self.gui, self.log, [])
+            self.check_export(self.gui, self.log, [])
         self.gui["look_assist_receipt_xml"] = self.gui["look_assist_receipt_xml"].replace("5970", "5780")
         with self.assertRaises(ValueError):
-            verify(self.gui, self.log, [self.report])
+            self.check_export(self.gui, self.log, [self.report])

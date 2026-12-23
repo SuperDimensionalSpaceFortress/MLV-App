@@ -320,9 +320,12 @@ bool analysisIsWiredUnconditionally(const QString & body)
     if (exitArguments.contains(QLatin1Char(';')) || exitArguments.contains(QLatin1Char('{')) || exitArguments.contains(QLatin1Char('}')))
         return false;
     return collapseSpaces(body.mid(applyEnd, lookAssist - applyEnd))
-               == QStringLiteral(";BatchRenderCancelScopecancelScope;boollookAssistApplied=false;try{lookAssistApplied=")
+               == QStringLiteral(";BatchRenderCancelScopecancelScope;"
+                                 "constboolevidenceMode=mlvLookAssistEvidenceEnabled();"
+                                 "constQStringevidenceId=evidenceMode?QUuid::createUuid().toString(QUuid::Id128):QString();"
+                                 "boollookAssistApplied=false;try{lookAssistApplied=")
         && collapseSpaces(callArguments(body, lookAssist))
-               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn)");
+               == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn),false,nullptr,evidenceId");
 }
 
 const QString kCancelCheck = QStringLiteral("BatchRenderCancelScope::cancelled()");
@@ -405,6 +408,10 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
 {
     const QString body = renderedBody();
     ASSERT_TRUE(analysisIsWiredUnconditionally(body));
+    QString unbound = body;
+    unbound.replace(QStringLiteral("false, nullptr, evidenceId"), QStringLiteral("false, nullptr, QString()"));
+    ASSERT_TRUE(unbound != body);
+    ASSERT_FALSE(analysisIsWiredUnconditionally(unbound));
     // The mutations the r1 reviewers showed passing the older checks now fail.
     QString deadBranch = body;
     deadBranch.replace(QStringLiteral("bool lookAssistApplied = false;"), QStringLiteral("if (false) {} bool lookAssistApplied = false;"));
@@ -723,7 +730,7 @@ QString receiptApplierSource()
 TEST(ExportRenderedLookAssistWiring, MastersPassStartsFromTheEntryLevels)
 {
     const QString source = receiptApplierSource();
-    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result );");
+    const QString tail = QStringLiteral("return applyHeadlessLookAssist( receipt, mlvObject, processingObject, analysisFrame, true, result, evidenceId );");
     ASSERT_EQ(1, countOccurrences(source, tail));
     const int tailAt = source.indexOf(tail);
     const int state = source.lastIndexOf(QStringLiteral("daylight_fallback_state"), tailAt);

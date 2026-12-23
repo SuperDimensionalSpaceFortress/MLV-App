@@ -40,11 +40,13 @@ def gradation_channels(value):
     return channels
 
 
-def verify(metadata, log, reports, rendered_file=None):
+def verify(metadata, log, reports, rendered_file):
     for flag in ("enabled", "diagnostics_valid", "settle_smoke_ran", "settle_smoke_stable"):
         if metadata["look_assist_" + flag] is not True:
             raise ValueError(f"Invalid GUI probe ({flag})")
-    clip = Path(metadata["input_clip"].replace("\\", "/"))
+    # Path equality on Windows folds case even for a case-sensitive folder.
+    clip_text = metadata["input_clip"].replace("\\", "/")
+    clip = Path(clip_text)
     rendered = [line for line in log.splitlines() if line.startswith("[BATCH] RENDER_VERIFIED ")]
     match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
                       + r" decoded_frames=([1-9][0-9]*)(?:\s|$)", rendered[0])
@@ -56,7 +58,7 @@ def verify(metadata, log, reports, rendered_file=None):
     if len(rows) != 1:
         raise ValueError(f"Expected one batch decision, got {len(rows)}")
     batch = rows[0]
-    if Path(batch.get("input_clip", "").replace("\\", "/")) != clip:
+    if batch.get("input_clip", "").replace("\\", "/") != clip_text:
         raise ValueError("Wrong clip in batch controls")
     prefix = "[BATCH] LOOK_ASSIST render "
     exports = [json.loads(line[len(prefix):]) for line in log.splitlines() if line.startswith(prefix)]
@@ -70,13 +72,14 @@ def verify(metadata, log, reports, rendered_file=None):
             or not isinstance(export.get("output"), str) or not export["output"].strip()
             or not re.fullmatch("[0-9a-f]{64}", export.get("sha256", ""))):
         raise ValueError("Wrong run, clip or output in export record")
-    if rendered_file is not None:
-        digest = hashlib.sha256()
-        with rendered_file.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024*1024), b""):
-                digest.update(block)
-        if digest.hexdigest() != export["sha256"]:
-            raise ValueError("Rendered file differs from the verified export")
+    if rendered_file is None:
+        raise ValueError("Missing rendered file")
+    digest = hashlib.sha256()
+    with rendered_file.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024*1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != export["sha256"]:
+        raise ValueError("Rendered file differs from the verified export")
     first, last = export.get("first_frame"), export.get("last_frame")
     if (type(first) is not int or type(last) is not int or first < 0
             or last - first + 1 != export["decoded_frames"]):
@@ -99,8 +102,10 @@ def verify(metadata, log, reports, rendered_file=None):
             if not bounds or (int(bounds[1]), int(bounds[2])) != (first+1, last+1):
                 raise ValueError("Contradictory source frame range")
     receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
-    if receipt.tag != "receipt":
-        raise ValueError("Wrong XML root")
+    # The native reader matches local names. Accept only the flat, unqualified
+    # XML written by this profile so another element cannot shadow a slider.
+    if receipt.tag != "receipt" or any("}" in node.tag or len(node) for node in receipt):
+        raise ValueError("Expected a flat receipt without namespaces")
 
     def scalar(tag):
         nodes = receipt.findall(tag)
@@ -141,7 +146,7 @@ def verify(metadata, log, reports, rendered_file=None):
             raise ValueError("Frame source or installed gradation differs from batch")
         if report.get("receiptSha256") != expected:
             raise ValueError("Frame report is for a different receipt")
-        if Path(report["clip"].replace("\\", "/")) != clip:
+        if report["clip"].replace("\\", "/") != clip_text:
             raise ValueError("Wrong clip in frame report")
         if (type(frame) is not int or not first <= frame <= last or frame in frames
                 or report.get("schema") != "mlvapp.receipt-parity/1"
