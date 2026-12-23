@@ -8214,8 +8214,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     const bool suppressHybridRgb16ForCapture =
         hybridOpenGlActive && ( mlv_pipeline_capture_enabled() != 0 || task.frameGrabActive );
     if( !framePresentedByViewport && gpu16PreviewActive && rgb16DisplaySource
-     && presentDisplayShaderRefusedStages.isEmpty()
-     && !suppressHybridRgb16ForCapture )
+     && !suppressHybridRgb16ForCapture
+     && presentDisplayShaderRefusedStages.isEmpty() )
     {
         samplerActivityBefore = m_dynamicLookAssistSampler.activity();
         framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentRgb16( ui->graphicsView,

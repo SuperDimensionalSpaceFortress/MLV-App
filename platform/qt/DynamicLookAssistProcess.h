@@ -17,7 +17,6 @@
 #include "AutomationSettings.h"
 #include "DynamicLookAssistSource.h"
 
-#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
@@ -129,6 +128,7 @@ public:
         if (QCoreApplication::instance() != &app || app.inherits("QGuiApplication")
             || QThread::currentThread() != app.thread() || app.thread()->loopLevel() || !parts || !writer)
             return false;
+        SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);   // a crash ends it, with no dialog
         const auto args = app.arguments();
         if (args.size() != 3 || args.at(1) != option() || args.at(2).isEmpty()) return false;
         const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
@@ -208,18 +208,28 @@ private:
         const auto packet = request.encode(parts, writer);
         if (packet.isEmpty()) return fallback(QStringLiteral("request_rejected"));
 
+        // The child's folder is made in the temporary one. On a share that could block for long, so that is asked by name only:
+        // QDir::tempPath() would already look the folder up.
+        wchar_t temp[MAX_PATH + 1];
+        const DWORD tempLength = GetTempPathW(MAX_PATH + 1, temp);
+        if (!tempLength || tempLength > MAX_PATH
+            || !Source::onLocalDrive(QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)))))
+            return fallback(QStringLiteral("temp_not_local"));
+
         // Declared in this order so the child is gone before its settings folder is removed.
-        const QString prefix = QStringLiteral("MLVApp-look-assist-");
-        // A player that was killed left its folder. rmdir takes an empty one only, and none that a child still runs in.
-        for (const QFileInfo &left : QDir(QDir::tempPath()).entryInfoList({prefix + QLatin1Char('*')}, QDir::Dirs))
-            if (left.lastModified() < QDateTime::currentDateTime().addDays(-1)) QDir().rmdir(left.filePath());
-        QTemporaryDir settings(QDir::tempPath() + QLatin1Char('/') + prefix + QStringLiteral("XXXXXX"));
+        QTemporaryDir settings;
         if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
         QProcess child;
         JobObject jobObject;
         const Teardown teardown{jobObject, child};
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
+        // Its current folder is another one, so a relative output path must be named in full.
+        for (const char *output : {"MLVAPP_PIPELINE_CAPTURE_DIR", "MLVAPP_STAGE_TIMING_FILE"})
+        {
+            const QString name = QString::fromLatin1(output), path = env.value(name);
+            if (!path.isEmpty()) env.insert(name, QDir(path).absolutePath());
+        }
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settings.path());
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);

@@ -3244,7 +3244,7 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
     }
     timed(&GpuShBlurUploadLaps::bind_ms, [&] { set.shadowsHighlightsBlur->bind(); });
     timed(&GpuShBlurUploadLaps::texsub_ms, [&] { gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, blurWidth, blurHeight, GL_RGBA, GL_UNSIGNED_SHORT, nullptr); });
-    set.shadowsHighlightsBlur->release();
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { set.shadowsHighlightsBlur->release(); });
     timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });
     return true;
 }

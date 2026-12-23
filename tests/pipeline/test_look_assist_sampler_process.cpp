@@ -47,7 +47,8 @@ QByteArray sampleXml(ReceiptSettings receipt)
     return QByteArray("<receipt version=\"4\"><temperature>") + QByteArray::number(receipt.temperature())
         + "</temperature><tint>" + QByteArray::number(receipt.tint())
         + "</tint><chromaSmooth>" + QByteArray::number(receipt.chromaSmooth()) + "</chromaSmooth><dualIso>"
-        + QByteArray::number(receipt.dualIso()) + "</dualIso></receipt>";
+        + QByteArray::number(receipt.dualIso()) + "</dualIso><gradationCurve>" + receipt.gradationCurve().toLatin1()
+        + "</gradationCurve></receipt>";
 }
 
 QString tinyClip() { return QDir::cleanPath(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"))); }
@@ -447,6 +448,15 @@ QByteArray noisyFingerprint(const QString &path)
     return Source::fingerprint(path);
 }
 
+// A second between the last sample and the reply.
+QByteArray slowToReply(const QString &path)
+{
+    static bool sampled = false;
+    if (sampled) Sleep(1000);
+    sampled = true;
+    return Source::fingerprint(path);
+}
+
 quint64 startTimeOf(HANDLE process)
 {
     FILETIME start, end, kernel, user;
@@ -611,6 +621,19 @@ Sampler::IsolatedSampler childWithStamp(const QString &path, const QByteArray &s
 Sampler::IsolatedSampler childFor(const QString &path, const Process::Options &options = Process::Options())
 {
     return childWithStamp(path, Source::stamp(path), options);
+}
+
+// The child alone, on a thread of its own as the sampler's: nothing samples in this process.
+Sampler::IsolatedOutcome outcomeOf(const Sampler::IsolatedSampler &child, Sampler::Job job,
+                                   const std::function<bool()> &cancelled = [] { return false; },
+                                   const Sampler::ProgressCallback &progress = [](int, int) {})
+{
+    job.generation = 1;
+    Sampler::IsolatedOutcome outcome;
+    std::unique_ptr<QThread> worker(QThread::create([&] { outcome = child(job, cancelled, progress); }));
+    worker->start();
+    ASSERT_TRUE(worker->wait(120000));
+    return outcome;
 }
 
 // A failed child: the in-process sampler ran once, gave the in-process curve, and says why it had to.
@@ -982,6 +1005,7 @@ TEST(LookAssistSamplerProcess, TheClipIndexCoversWhatAFrameIsReadBy)
     ASSERT_TRUE(open.clip && open.clip->frames > 1);
     const QByteArray index = Sampler::clipIndex(open.clip);
     ASSERT_EQ(64, int(index.size()));
+    std::vector<uint16_t> table(MLV_LINEARISE_LUT_ENTRIES);   // the table of a CURV block, as the decoder allocates it
     const std::vector<std::function<void(mlvObject_t &, frame_index_t &)>> changes = {
         [](mlvObject_t &, frame_index_t &f) { ++f.chunk_num; },
         [](mlvObject_t &, frame_index_t &f) { ++f.frame_number; },
@@ -994,7 +1018,7 @@ TEST(LookAssistSamplerProcess, TheClipIndexCoversWhatAFrameIsReadBy)
         [](mlvObject_t &c, frame_index_t &) { ++c.dark_frame_offset; },
         [](mlvObject_t &c, frame_index_t &) { ++c.original_black_level; },
         [](mlvObject_t &c, frame_index_t &) { ++c.original_white_level; },
-        [](mlvObject_t &c, frame_index_t &) { c.linearise_lut = &c.original_black_level; },
+        [&table](mlvObject_t &c, frame_index_t &) { c.linearise_lut = table.data(); },
         [](mlvObject_t &c, frame_index_t &) { ++c.RAWI.raw_info.bits_per_pixel; },
         [](mlvObject_t &c, frame_index_t &) { ++c.MLVI.sourceFpsNom; },
         [](mlvObject_t &c, frame_index_t &) { ++c.IDNT.cameraModel; },
@@ -1010,10 +1034,73 @@ TEST(LookAssistSamplerProcess, TheClipIndexCoversWhatAFrameIsReadBy)
         change(*copy, frames.back());
         ASSERT_FALSE(Sampler::clipIndex(copy.get()) == index);
     }
+    // Every sample is looked up in the table, so one other entry in it is another picture.
+    const auto linearised = std::make_unique<mlvObject_t>(*open.clip);
+    linearised->linearise_lut = table.data();
+    const QByteArray withTable = Sampler::clipIndex(linearised.get());
+    for (size_t entry : {size_t(0), size_t(4096), table.size() - 1})
+    {
+        ++table[entry];
+        ASSERT_FALSE(Sampler::clipIndex(linearised.get()) == withTable);
+        --table[entry];
+        ASSERT_TRUE(Sampler::clipIndex(linearised.get()) == withTable);
+    }
     // A receipt moves the levels of an open clip. It is still the same clip.
     setMlvBlackLevel(open.clip, 7);
     setMlvWhiteLevel(open.clip, 8000);
     ASSERT_TRUE(Sampler::clipIndex(open.clip) == index);
+}
+
+/* The child replies only for the whole grade of the receipt. Its own clips can lack a part: a curve that does not parse is laid on
+ * none of them. The player then samples as it always did. */
+TEST(LookAssistSamplerProcess, AGradeThatIsNotLaidOnWholeGivesNoReply)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.receipt.setGradationCurve(QStringLiteral(
+        "1e-5;1e-5;0.5;0.62;1;1;?1e-5;1e-5;0.5;0.40;1;1;?1e-5;1e-5;0.5;0.55;1;1;?1e-5;1e-5;0.5;0.47;1;1;"));
+    const Arm whole = runArm(job, childFor(path));
+    ASSERT_EQ(std::string("none"), whole.result.fallback.toStdString());
+    ASSERT_TRUE(whole.result.sampledInChild);
+    job.receipt.setGradationCurve(QStringLiteral("1e-5;1e-5;0.5;0.62;1;1;"));   // one line of the four
+    const Arm reference = runArm(job, {});
+    assertFellBackOnce(runArm(job, childFor(path)), reference, "child_exit_15", 1, int(reference.progress.size()));
+}
+
+// The decoder can save its stages and their times. A relative name for those is the player's, also for the child's frames.
+TEST(LookAssistSamplerProcess, ARelativeOutputPathIsThePlayersOwn)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid() && QDir(dir.path()).mkdir(QStringLiteral("shots")));
+    const auto child = childFor(path);
+    const ScopedCurrentDir here(dir.path());
+    const ScopedEnv folder("MLVAPP_PIPELINE_CAPTURE_DIR", "shots");
+    const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+    const ScopedEnv times("MLVAPP_STAGE_TIMING_FILE", "times.txt");
+    const auto outcome = outcomeOf(child, clipJob(path, 2, 1));
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_FALSE(outcome.curve.isEmpty());
+    const bool shots = !QDir(dir.filePath(QStringLiteral("shots"))).entryList({QStringLiteral("*.bin")}, QDir::Files).isEmpty();
+    const bool timed = QFileInfo(dir.filePath(QStringLiteral("times.txt"))).size() > 0;
+    std::fprintf(stderr, "in the player's folder: shots=%d times=%d\n", int(shots), int(timed));
+    ASSERT_TRUE(shots && timed);
+}
+
+/* The child's folder is made in the temporary one. On a share that could take long, and neither closing the player nor the limits
+ * on silence would end it, so such a player samples by itself. */
+TEST(LookAssistSamplerProcess, ATemporaryFolderOnAShareStartsNoChild)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    const ScopedEnv temp("TEMP", "\\\\localhost\\no such share\\temp");
+    const ScopedEnv tmp("TMP", "\\\\localhost\\no such share\\temp");
+    const auto outcome = outcomeOf(child, clipJob(path, 2, 1));
+    ASSERT_TRUE(outcome.curve.isEmpty());
+    ASSERT_EQ(std::string("temp_not_local"), outcome.fallback.toStdString());   // no_settings_dir: it did look there
 }
 
 TEST(LookAssistSamplerProcess, AReceiptWithAnExternalDarkFrameStartsNoChild)
@@ -1119,22 +1206,46 @@ TEST(LookAssistSamplerProcess, ALateSampleAndALateReplyAreNotAccepted)
     for (const char *mode : {"stall", ""})
     {
         const ScopedEnv child(childModeName, mode);
-        Sampler::Job job = clipJob(path, 2, 1);
-        job.generation = 1;
-        Sampler::IsolatedOutcome outcome;
         int looks = 0, counted = 0;
-        const auto sampler = childFor(path, options);
-        std::unique_ptr<QThread> worker(QThread::create([&] {
-            // The third query is the first one of the wait: the two before it precede the launch.
-            outcome = sampler(job, [&] { if (++looks == 3) QThread::msleep(5000); return false; },
-                              [&](int, int) { ++counted; });
-        }));
-        worker->start();
-        ASSERT_TRUE(worker->wait(60000));
+        // The third query is the first one of the wait: the two before it precede the launch.
+        const auto outcome = outcomeOf(childFor(path, options), clipJob(path, 2, 1),
+                                       [&] { if (++looks == 3) QThread::msleep(5000); return false; },
+                                       [&](int, int) { ++counted; });
         ASSERT_EQ(0, counted);   // nor does a late sample move the "Keyframing Look (n/m)" counter
         ASSERT_TRUE(outcome.curve.isEmpty());
         ASSERT_EQ(std::string("first_sample_timeout"), outcome.fallback.toStdString());
     }
+
+    // A sample in time. By the player's next look the child has replied and ended, but that look is after the next limit.
+    options.firstSampleMs = 60000;
+    options.noProgressMs = 1500;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString log = dir.filePath(QStringLiteral("children.txt"));
+    const ScopedEnv child(childModeName, "slow reply");
+    const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    int counted = 0, inTime = 0;
+    bool ended = false;
+    const auto outcome = outcomeOf(childFor(path, options), clipJob(path, 2, 1),
+                                   [&] {
+                                       if (!counted || inTime) return false;
+                                       inTime = counted;
+                                       QFile file(log);
+                                       bool gone = false;
+                                       const HANDLE process = file.open(QIODevice::ReadOnly)
+                                           ? ChildId::fromLine(file.readAll()).open(SYNCHRONIZE, &gone) : nullptr;
+                                       if (!process) return false;
+                                       ended = WaitForSingleObject(process, 30000) == WAIT_OBJECT_0;
+                                       CloseHandle(process);
+                                       QThread::msleep(options.noProgressMs);
+                                       return false;
+                                   },
+                                   [&](int, int) { ++counted; });
+    ASSERT_TRUE(ended);
+    ASSERT_TRUE(inTime > 0);
+    ASSERT_EQ(inTime, counted);
+    ASSERT_TRUE(outcome.curve.isEmpty());
+    ASSERT_EQ(std::string("no_progress_timeout"), outcome.fallback.toStdString());
 }
 
 TEST(LookAssistSamplerProcess, ASilentChildEndsAtTheProgressLimits)
@@ -1234,6 +1345,21 @@ Process::Options crashOptions()
 
 QByteArray abortsWhileSampling(const QString &) { std::abort(); }
 
+QByteArray faultsWhileSampling(const QString &)
+{
+    int *volatile nowhere = nullptr;
+    *nowhere = 1;
+    return {};
+}
+
+// Fails when a crash from here on could be held by a dialog.
+QByteArray fingerprintWithNoDialogs(const QString &path)
+{
+    const UINT off = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+    if ((GetErrorMode() & off) != off) std::_Exit(17);
+    return Source::fingerprint(path);
+}
+
 const char *const testPlayerOption = "--look-assist-sampler-test-player";
 
 // A player in the middle of sampling: it runs until it is killed.
@@ -1258,6 +1384,8 @@ TEST(LookAssistSamplerProcess, ACrashedChildIsNotHeldByADialogAndFallsBackOnce)
     const ScopedErrorDialogs dialogs;
     const Sampler::Job job = clipJob(path, 2, 1);
     const Arm reference = runArm(job, {});
+    // Whether a crash shows a dialog is also a setting of the machine, so the child's own switch is checked by itself.
+    ASSERT_EQ(std::string("none"), runArm(job, childFor(path), "no dialogs").result.fallback.toStdString());
     assertFellBackOnce(runArm(job, childFor(path, crashOptions()), "fault"), reference, "child_crashed", 1);
     assertFellBackOnce(runArm(job, childFor(path, crashOptions()), "abort"), reference, "child_exit_3", 1);
 }
@@ -1313,42 +1441,6 @@ TEST(LookAssistSamplerProcess, AKilledPlayerLeavesNoChild)
     ASSERT_TRUE(WaitForSingleObject(child.handle, 10000) == WAIT_OBJECT_0);
 }
 
-// A killed player cannot remove its child's settings folder. The next child's start does, a day later; it takes nothing else.
-TEST(LookAssistSamplerProcess, AnOldEmptySettingsFolderIsRemovedByTheNextStart)
-{
-    const QString path = tinyClip();
-    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    const auto folder = [&dir](const char *name, bool old) {
-        const QString made = dir.filePath(QLatin1String(name));
-        ASSERT_TRUE(QDir().mkdir(made));
-        if (!old) return made;
-        const HANDLE handle = CreateFileW(reinterpret_cast<LPCWSTR>(made.utf16()), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ,
-                                          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        FILETIME now;
-        GetSystemTimeAsFileTime(&now);
-        const quint64 before = ((quint64(now.dwHighDateTime) << 32) | now.dwLowDateTime) - 25 * quint64(36000000000);
-        const FILETIME then{DWORD(before), DWORD(before >> 32)};
-        const bool set = SetFileTime(handle, &then, &then, &then);
-        CloseHandle(handle);
-        ASSERT_TRUE(set);
-        return made;
-    };
-    const QString used = dir.filePath(QStringLiteral("MLVApp-look-assist-used"));
-    ASSERT_TRUE(QDir().mkdir(used) && writeFile(used + QStringLiteral("/x"), "x"));
-    folder("MLVApp-look-assist-old", true);
-    folder("MLVApp-look-assist-new", false);
-    folder("other-old", true);
-    {
-        const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
-        const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
-        ASSERT_EQ(size_t(1), runArm(clipJob(path, 2, 1), childFor(path), "exit").childPids.size());
-    }
-    ASSERT_EQ(std::string("MLVApp-look-assist-new MLVApp-look-assist-used other-old"),
-              QDir(dir.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot, QDir::Name).join(QLatin1Char(' ')).toStdString());
-}
-
 TEST(LookAssistSamplerProcess, TheChildSettingsStoreIsOnlyTheEmptyFolderItWasGiven)
 {
     const char *const name = "MLVAPP_AUTOMATION_SETTINGS_DIR";
@@ -1393,12 +1485,8 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     if (mode == "crash") TerminateProcess(GetCurrentProcess(), 0xC0000005u);
     if (mode == "stall") send(Frames::progress(1, 5));
     if (mode == "stall" || mode == "silent") { Sleep(60000); return 0; }
-    if (mode == "fault" || mode == "abort") SetErrorMode(0);   // this executable's main() switched the dialogs off; MLVApp's does not
-    if (mode == "fault")
-    {
-        int *volatile nowhere = nullptr;
-        *nowhere = 1;
-    }
+    // This executable's main() switched the dialogs off; MLVApp's does not.
+    if (mode == "fault" || mode == "abort" || mode == "no dialogs") SetErrorMode(0);
     // From here on as in MLVApp's main().
     if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
@@ -1406,6 +1494,9 @@ int lookAssistSamplerTestChild(int argc, char **argv)
         : mode == "segment" ? segmentDuringSampling
         : mode == "nomap" ? fingerprintWithNoMapInReach
         : mode == "noisy" ? noisyFingerprint
+        : mode == "slow reply" ? slowToReply
+        : mode == "no dialogs" ? fingerprintWithNoDialogs
+        : mode == "fault" ? faultsWhileSampling
         : mode == "abort" ? abortsWhileSampling
                           : Source::fingerprint;
     return Process::serve(app, parts, sampleXml) ? 0 : 15;

@@ -18,7 +18,6 @@
 #include <QDir>
 #include <QString>
 #include <array>
-#include <iterator>
 
 class DynamicLookAssistSource
 {
@@ -30,12 +29,19 @@ public:
     static bool supportedPath(const QString &path)
     {
         const auto name = QDir::fromNativeSeparators(path);
-        if (name.size() < 8 || name[0].unicode() > 126 || !name[0].isLetter() || name.mid(1, 2) != QStringLiteral(":/")
-            || name.indexOf(QLatin1Char(':'), 2) >= 0 || QDir::cleanPath(name) != name
+        if (name.size() < 8 || name.indexOf(QLatin1Char(':'), 2) >= 0 || QDir::cleanPath(name) != name
             || !name.endsWith(QStringLiteral(".mlv"), Qt::CaseInsensitive))
             return false;
         for (QChar c : name)
             if (c.unicode() < 32 || c.unicode() > 126) return false;
+        return onLocalDrive(name);
+    }
+
+    // Whether a full path, with '/' as its separator, starts with the letter of a local drive. Nothing on it is looked up.
+    static bool onLocalDrive(const QString &name)
+    {
+        if (name.size() < 3 || name[0].unicode() > 126 || !name[0].isLetter() || name.mid(1, 2) != QStringLiteral(":/"))
+            return false;
         const wchar_t root[] = {wchar_t(name[0].unicode()), L':', L'\\', 0};
         const UINT type = GetDriveTypeW(root);
         return type != DRIVE_REMOTE && type != DRIVE_UNKNOWN && type != DRIVE_NO_ROOT_DIR;
@@ -112,10 +118,10 @@ private:
         {
             wchar_t final[1024], given[1024];
             const DWORD length = GetFinalPathNameByHandleW(reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file))), final,
-                                                           DWORD(std::size(final)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+                                                           DWORD(ARRAYSIZE(final)), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
             const DWORD givenLength = GetLongPathNameW(
-                reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(name).utf16()), given, DWORD(std::size(given)));
-            return length > 0 && length < std::size(final) && givenLength > 0 && givenLength < std::size(given)
+                reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(name).utf16()), given, DWORD(ARRAYSIZE(given)));
+            return length > 0 && length < ARRAYSIZE(final) && givenLength > 0 && givenLength < ARRAYSIZE(given)
                 && !QString::fromWCharArray(final, int(length)).compare(
                        QStringLiteral("\\\\?\\") + QString::fromWCharArray(given, int(givenLength)), Qt::CaseInsensitive);
         }

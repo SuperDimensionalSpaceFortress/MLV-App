@@ -152,6 +152,7 @@ TEST(LookAssistSamplerProcessWiring, TheUploadLapsAddNoGlCall)
         {"gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) == GL_TRUE;", "unmap_ms"},
         {"set.shadowsHighlightsBlur->bind();", "bind_ms"},
         {"gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, blurWidth, blurHeight, GL_RGBA, GL_UNSIGNED_SHORT, nullptr);", "texsub_ms"},
+        {"set.shadowsHighlightsBlur->release();", "bind_ms"},
     };
     int at = 0;
     for (const TimedCall & timed : calls)

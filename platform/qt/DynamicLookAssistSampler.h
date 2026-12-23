@@ -66,7 +66,7 @@ public:
         bool cancelled = false;
         lookassist::LookAssistKeyframeCurve curve;
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
-        QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ
+        QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
         bool sampledInChild = false;
         QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve
         qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
@@ -292,7 +292,7 @@ public:
     /* What an open clip was read as: which frame is at which place in which segment, and the headers its picture depends on. Two
      * opens with the same value decode the same frames, wherever each took its index from (the blocks or the .MAPP) and however
      * many segments it found. The levels are those of the open: a receipt changes the ones in RAWI. For a clip that has its
-     * processing object. The table of a CURV block comes from the segments only, so whether there is one says it all. */
+     * processing object. */
     static QByteArray clipIndex( const mlvObject_t *clip )
     {
         QCryptographicHash hash( QCryptographicHash::Sha256 );
@@ -313,6 +313,9 @@ public:
         add( clip->DARK );
         add( clip->dark_frame_offset );
         add( clip->linearise_lut != nullptr );
+        if( clip->linearise_lut )   // always allocated whole
+            hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( clip->linearise_lut ),
+                                                   int( MLV_LINEARISE_LUT_ENTRIES * sizeof( *clip->linearise_lut ) ) ) );
         add( clip->filenum );
         add( clip->frames );
         for( uint32_t f = 0; clip->video_index && f < clip->frames; ++f )
@@ -342,8 +345,9 @@ private:
     };
 
     /* A private clip ready to be metered. The receipt sets raw corrections on the clip itself and levels on its processing
-     * object, so every worker's clip gets both; without them it would meter another picture than the first clip does. */
-    static mlvObject_t *openGradedClip( const Job &job, int cores )
+     * object, so every worker's clip gets both; without them it would meter another picture than the first clip does.
+     * graded: whether the whole grade is on it. A malformed curve is laid on none, and memory can run out for one of them. */
+    static mlvObject_t *openGradedClip( const Job &job, int cores, bool *graded )
     {
         mlvObject_t *clip = openPrivateClipForSampling( job.clipPath );
         processingObject_t *proc = clip ? initProcessingObject() : nullptr;
@@ -358,7 +362,7 @@ private:
 
         ReceiptSettings receiptCopy = job.receipt;
         ReceiptApplier::applyToMlv( &receiptCopy, clip, proc );
-        ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, proc );
+        *graded = ReceiptApplier::applyLookAssistGradeToProcessing( &receiptCopy, proc );
         processingSetExposureStops( proc, receipt_grade::exposureStops( job.anchorKeyframe.exposure ) );
         processingSetWhiteBalance( proc, job.anchorKeyframe.temperature, receipt_grade::tint( job.anchorKeyframe.tint ) );
         return clip;
@@ -431,7 +435,8 @@ private:
         }
 
         const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
-        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores );
+        bool graded = false;
+        mlvObject_t *privateMlv = openGradedClip( task.job, samplerCores, &graded );
         if( !privateMlv )
         {
             deliver( task, std::move( result ) );
@@ -445,13 +450,19 @@ private:
             std::vector<mlvObject_t *> extraMlvObjects;
             for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
             {
-                if( mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ) ) )
+                bool sameGrade = false;
+                mlvObject_t *extra = openGradedClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade );
+                if( extra && sameGrade == graded )
                 {
                     extraMlvObjects.push_back( extra );
                 }
+                else if( extra )
+                {
+                    closeGradedClip( extra );   // it would meter another picture than the first clip
+                }
             }
             result.openedSamplerClips = 1 + static_cast<int>( extraMlvObjects.size() );
-            result.clipIndex = clipIndex( privateMlv );
+            if( graded ) result.clipIndex = clipIndex( privateMlv );
             for( const mlvObject_t *extra : extraMlvObjects )
                 if( clipIndex( extra ) != result.clipIndex ) result.clipIndex.clear();
             const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
