@@ -163,6 +163,10 @@ public:
                 break;
             }
         }
+        // Floor recovery may consult the optional model on each solve.
+        // Evict an older decision for this receipt, but never replay a
+        // fallback across model installation, removal or replacement.
+        if( entry.safetyFallback ) return;
         m_entries.push_front( entry );
         while( static_cast<int>( m_entries.size() ) > m_capacity )
         {

@@ -9,6 +9,7 @@ import argparse
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
+import posixpath
 import re
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import xml.etree.ElementTree as ET
@@ -78,7 +79,9 @@ def batch_records(log, stem, source_name):
     if "\0" in log:
         raise ValueError("Unexpected NUL in batch log")
 
-    def protect(text):
+    def protect(text, destination=""):
+        if "\n" in destination:
+            text = text.replace(destination, destination.replace("\n", "\0"))
         # Only protect a known path or a native basename field. The stem
         # itself can be a single LF, which would erase every log delimiter.
         if "\n" in source_name:
@@ -93,11 +96,10 @@ def batch_records(log, stem, source_name):
             text = text.replace("/" + stem + ".", "/" + masked + ".")
         return text
 
-    log = protect(log)
     # JSON escapes embedded line feeds. Use the exact copies in the final
     # evidence object to frame the human records, including multiline paths.
     prefix = "[BATCH] LOOK_ASSIST render "
-    parts = log.split("\n")
+    parts = protect(log).split("\n")
     tail = next((row for row in reversed(parts) if row.startswith(prefix)), None)
     if tail is None:
         raise ValueError("Missing export record")
@@ -107,7 +109,11 @@ def batch_records(log, stem, source_name):
     if any(not isinstance(value, str) or not value.startswith(marker + stem + " ")
            for marker, value in records.items()):
         raise ValueError("Invalid export record copies")
-    records = {marker: protect(value) for marker, value in records.items()}
+    destination = export.get("output")
+    if not isinstance(destination, str) or not destination.strip() or "\0" in destination:
+        raise ValueError("Invalid destination")
+    log = protect(log, destination)
+    records = {marker: protect(value, destination) for marker, value in records.items()}
     lines = []
     offset = 0
     while offset < len(log):
@@ -126,10 +132,12 @@ def batch_records(log, stem, source_name):
                 end = len(log)
             lines.append(log[offset:end].removesuffix("\r"))
         offset = end + (2 if log.startswith("\r\n", end) else 1)
-    order = ("[BATCH] MAX_FRAMES ", "[BATCH] LOOK_ASSIST controls ", *records, prefix)
-    events = [marker for line in lines for marker in order if line.startswith(marker)]
-    if tuple(events) not in (order, order[1:]):
-        raise ValueError("Missing, duplicated or out-of-order batch records")
+    order = ("[BATCH] START ", "[BATCH] FILE ", "[BATCH] MAX_FRAMES ",
+             "[BATCH] LOOK_ASSIST controls ", *records, prefix, "[BATCH] DONE ", "[BATCH] COMPLETE ")
+    events = tuple(marker for line in lines for marker in (*order, "[BATCH] FAIL ", "[BATCH] ERROR:")
+                   if line.startswith(marker))
+    if events not in (order, order[:2] + order[3:]):
+        raise ValueError("Expected one complete successful export in order")
     return [line.replace("\0", "\n") for line in lines], export
 
 
@@ -242,6 +250,55 @@ def verify(metadata, log, reports, rendered_file):
         if (not bounds or tuple(map(int, bounds.groups()[:3])) != (last-first+1, first+1, last+1)
                 or int(bounds[4]) <= last+1):
             raise ValueError("Contradictory source frame range")
+    def job_line(kind):
+        return next(line for line in lines if line.startswith("[BATCH] " + kind + " "))
+
+    # The outer START uses the command-line names. RENDER_START uses
+    # FFmpeg's codec and container names and an absolute output path.
+    def same_argument(arg, absolute):
+        value = posixpath.normpath(source_path(arg))
+        goal = source_path(absolute)
+        path_type = PurePosixPath if posix else PureWindowsPath
+        if value == goal:
+            return True
+        if path_type(value).is_absolute():
+            return False
+        # The launch directory is not recorded. Compare all known components.
+        while value.startswith("../"):
+            value = value[3:]
+        return bool(value) and goal.endswith("/" + value)
+
+    def matches_invocation(line):
+        codec_name = "h265" if interval[1] == "hevc" else interval[1]
+        container_name = "mkv" if interval[2] == "matroska" else interval[2]
+        suffix = (f" export-format=rendered-video rendered-codec={codec_name}"
+                  f" rendered-container={container_name} ffmpeg=")
+        prefix = "[BATCH] START input="
+        if not line.startswith(prefix):
+            return False
+        # A filename can contain either of the field separators.
+        for boundary in re.finditer(re.escape(suffix), line):
+            if boundary.end() == len(line):
+                continue
+            paths = line[len(prefix):boundary.start()]
+            for sep in re.finditer(" output=", paths):
+                if (same_argument(paths[:sep.start()], clip_text)
+                        and same_argument(paths[sep.end():], export["output"])):
+                    return True
+        return False
+
+    if not matches_invocation(job_line("START")):
+        raise ValueError("Batch invocation disagrees with the single-file export")
+    file_record = re.fullmatch(r"\[BATCH\] FILE " + re.escape(clip.stem) + r" frames=([1-9][0-9]*)",
+                               job_line("FILE"))
+    done = re.fullmatch(r"\[BATCH\] DONE " + re.escape(clip.stem)
+                        + r" exported=([1-9][0-9]*) skipped=0 elapsed=[0-9]+[.][0-9]", job_line("DONE"))
+    complete = re.fullmatch(r"\[BATCH\] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=[0-9]+[.][0-9]",
+                            job_line("COMPLETE"))
+    original_end = int(bounds[4]) if caps else last + 1
+    if (not file_record or int(file_record[1]) < original_end
+            or not done or int(done[1]) != export["decoded_frames"] or not complete):
+        raise ValueError("Missing or contradictory batch completion")
     receipt = ET.fromstring(metadata["look_assist_receipt_xml"])
     # The native reader matches local names. Accept only the flat, unqualified
     # XML written by this profile so another element cannot shadow a slider.
@@ -258,7 +315,6 @@ def verify(metadata, log, reports, rendered_file):
 
     # A max-frames export truncates the tail only. Match the original GUI cut
     # against the uncapped interval, not just the individual sampled frames.
-    original_end = int(bounds[4]) if caps else last + 1
     if scalar("cutIn") != str(first + 1) or scalar("cutOut") != str(original_end):
         raise ValueError("GUI cut differs from the batch export interval")
 

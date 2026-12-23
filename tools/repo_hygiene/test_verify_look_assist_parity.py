@@ -10,10 +10,55 @@ from tools.testing.verify_look_assist_parity import verify
 
 class LookAssistParityTest(unittest.TestCase):
     @staticmethod
-    def check_export(gui, log, reports, rendered_file=None):
+    def capture(gui, body, dest=None):
+        source = gui["input_clip"]
+        stem = source.rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        if dest is None:
+            dest = "C:/out/" + stem + ".mp4"
+        return (f"[BATCH] START input={source} output={dest} export-format=rendered-video "
+                "rendered-codec=h264 rendered-container=mp4 ffmpeg=/bin/ffmpeg\n"
+                f"[BATCH] FILE {stem} frames=150\n" + body
+                + f"\n[BATCH] DONE {stem} exported=120 skipped=0 elapsed=2.5\n"
+                + "[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=2.5\n")
+
+    def test_requires_exactly_one_complete_success(self):
+        log = self.capture(self.gui, self.log)
+        self.check_export(self.gui, log, [self.report], complete=True)
+        for bad in (log.split("[BATCH] DONE")[0], log.split("[BATCH] COMPLETE")[0],
+                    log.replace("exported=120", "exported=119"), log.replace("skipped=0", "skipped=1"),
+                    log.replace("files=1 succeeded=1 failed=0", "files=2 succeeded=1 failed=1"),
+                    log.replace("FILE sample frames=150", "FILE sample frames=99"),
+                    log.replace("input=C:/Day/sample.MLV", "input=C:/Night/sample.MLV"),
+                    log.replace("output=C:/out/sample.mp4", "output=elsewhere.mp4"),
+                    log.replace("rendered-codec=h264", "rendered-codec=h265"),
+                    log.replace("rendered-container=mp4", "rendered-container=mov"),
+                    log + "[BATCH] FAIL other error=rendered export exit 3 exported=0 skipped=0 elapsed=0.1\n",
+                    log + "[BATCH] COMPLETE files=1 succeeded=1 failed=0 total_elapsed=2.5\n",
+                    log.split("[BATCH] COMPLETE")[0] + "[BATCH] START input=b output=c\n"
+                    "[BATCH] FAIL b error=rendered export exit 3 exported=0 skipped=0 elapsed=0.1\n"
+                    "[BATCH] COMPLETE files=2 succeeded=1 failed=1 total_elapsed=2.6\n"):
+            with self.subTest(tail=bad[-70:]), self.assertRaises(ValueError):
+                self.check_export(self.gui, bad, [self.report], complete=True)
+
+    def test_multiline_destination_in_outer_start(self):
+        gui = dict(self.gui, input_clip="/tmp/sample.MLV")
+        report = dict(self.report, clip=gui["input_clip"])
+        for marker in ("RENDER_START", "COMPLETE", "FAIL", "LOOK_ASSIST render", " output=/alternate"):
+            dest = "/tmp/out\n[BATCH] " + marker + " archive/sample.mp4"
+            controls, start, verified, export = self.log.replace("C:/Day/", "/tmp/").split("\n")
+            start = start.replace("C:/out/sample.mp4", dest)
+            record = json.loads(export.split(" render ", 1)[1])
+            record.update(start_record=start, output=dest)
+            body = "\n".join([controls, start, verified, "[BATCH] LOOK_ASSIST render " + json.dumps(record)])
+            self.check_export(gui, self.capture(gui, body, dest), [report], complete=True)
+
+    @staticmethod
+    def check_export(gui, log, reports, rendered_file=None, complete=False):
         if rendered_file is None:
             rendered_file = Mock(spec=Path)
             rendered_file.open.return_value = io.BytesIO(b"video")
+        if not complete:
+            log = LookAssistParityTest.capture(gui, log)
         return verify(gui, log, reports, rendered_file)
 
     def test_needs_rendered_bytes(self):
@@ -368,12 +413,10 @@ class LookAssistParityTest(unittest.TestCase):
                           start_record=renamed(start), verified_record=renamed(verified))
             log = "\n".join([controls.replace("C:/Day/sample.MLV", json.dumps(source)[1:-1]),
                              renamed(start), renamed(verified), "[BATCH] LOOK_ASSIST render " + json.dumps(record)])
-            log = ("File " + source + " opened\nFile " + source[:-3] + "M00 opened\n"
-                   + "[BATCH] FILE " + name + " frames=120\n" + log
-                   + "\n[BATCH] DONE " + name + " exported=120 skipped=0 elapsed=2.5\n")
+            log = "File " + source + " opened\nFile " + source[:-3] + "M00 opened\n" + log
             gui = dict(self.gui, input_clip=source)
             with self.subTest(name=name):
-                self.check_export(gui, log, [dict(self.report, clip=source)])
+                self.check_export(gui, self.capture(gui, log, dest), [dict(self.report, clip=source)], complete=True)
 
     def test_mismatched_duration_and_out_of_order_export(self):
         controls, start, verified, export = self.log.split("\n")

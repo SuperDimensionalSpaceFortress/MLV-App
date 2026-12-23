@@ -492,3 +492,24 @@ and the unavailable probe fields. It expects a complete, single-export
 capture. The trainer rejects non-boolean ignored flags. The private
 model was unchanged. Both platform partitions covered 10,194 tests in
 934 classes. The focused suites passed 388 native and 228 Python tests.
+
+### Model changes and complete batch captures
+
+A safety fallback evicts the previous decision for that receipt without
+caching the fallback. Returning to the shot runs recovery with the current
+model, including when the model was just installed, replaced or removed.
+Successful non-fallback decisions still use the normal cache.
+
+Use the dedicated single-file invocation described above. Supply absolute
+input, output and FFmpeg paths and preserve the complete stdout capture
+for one invocation, including START, FILE, DONE and COMPLETE. The verifier
+uses the output path recorded by the exporter to frame multiline paths.
+It checks the invocation, available frame count, exported count and final
+success. A missing completion, failed job or second export invalidates the
+comparison. Relative path components are only a consistency check because
+the capture omits the working directory. The structured absolute names
+and file hashes still have to agree. These checks assume genuine records
+from the controlled run. They cannot authenticate edited logs.
+
+The focused run passed 389 native and 230 Python tests. Both platform
+partitions accounted for 10,196 tests in 934 classes.

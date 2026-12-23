@@ -288,6 +288,30 @@ TEST(LookAssistScene, RecoveryReplayIncludesProbeInputs)
     ASSERT_TRUE( !store.contains( entry.key ) );
 }
 
+TEST(LookAssistScene, ModelChangesCannotReplaySafetyFallback)
+{
+    LookAssistAnalysisCache cache;
+    LookAssistAnalysisCacheEntry entry;
+    entry.key.receiptIdentity = &entry;
+    entry.temperature = 6000;
+    cache.insert( entry );
+    ASSERT_TRUE( cache.contains( entry.key ) );
+    // An installation, removal or replacement of the optional model can
+    // change the next fallback without changing any receipt fields.
+    entry.safetyFallback = true;
+    cache.insert( entry );
+    LookAssistAnalysisCacheEntry result;
+    ASSERT_TRUE( !cache.contains( entry.key ) );
+    ASSERT_TRUE( !cache.lookup( entry.key, &result ) );
+    entry.temperature = 4000;
+    cache.insert( entry );
+    ASSERT_TRUE( !cache.lookup( entry.key, &result ) );
+    entry.safetyFallback = false;
+    cache.insert( entry );
+    ASSERT_TRUE( cache.lookup( entry.key, &result ) );
+    ASSERT_EQ( 4000, result.temperature );
+}
+
 TEST(LookAssistScene, RecoveryInstallsExportExrMode)
 {
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
