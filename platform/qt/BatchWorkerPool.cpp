@@ -144,10 +144,7 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         /* Gone means the job counts no active process and every census handle is signaled (BatchManager cleans scratch
          * folders after this returns), inside what is left of the same waitMs. */
         const auto probe = [&child]( const std::function<bool()> &spent ) {
-            const bool active = treeAlive( child );
-            /* r8 (adversary 5e4e1ad5 A1/A2): owed pids are checked again, also with no active process */
-            if( ( active || !child.owedPids.isEmpty() ) && !spent() ) trackMembers( child, spent );
-            return !spent() && treeGone( child.censusLost, !child.owedPids.isEmpty(), active, child.members, spent );
+            return lookAgain( child.census, treeAlive( child ), [&]() { trackMembers( child, spent ); }, child.members, spent );
         };
         const bool treeConfirmed = waitForTree( waitMs, std::cref( elapsedMs ), std::cref( probe ), &sleepForMs );
         closeTree( child );
@@ -178,7 +175,7 @@ void BatchWorkerPool::killTree( Child &child, const std::function<bool()> &spent
      * that did not end whole may have left a member out, so the tree is never confirmed gone (treeGone). The kill
      * itself is never skipped. r8 (adversary f75cc0e5 A2): only a kill census before any whole one can lose the tree. */
     const bool whole = trackMembers( child, spent );
-    child.censusLost = killCensusLatch( child.censusLost, child.killCensusWhole, whole );
+    child.census.lost = killCensusLatch( child.census.lost, child.killCensusWhole, whole );
     if( whole ) child.killCensusWhole = true;
     /* 0xf291 is the exit code QProcess::kill uses, which QProcess reports as a crash exit */
     if( child.job ) TerminateJobObject( static_cast<HANDLE>( child.job ), 0xf291 );
@@ -359,16 +356,24 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
      * ended whole (r7, adversary 1159b71c A2). */
     if( !child.job ) return true;
     HANDLE job = static_cast<HANDLE>( child.job );
-    const auto read = [job, &spent]( quint32 capacity, QVector<quint32> &pids, quint32 &assigned ) {
-        std::vector<char> buffer( offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) + capacity * sizeof( ULONG_PTR ), 0 );
-        if( spent() ) return CensusRead::Failed; /* pids has room for capacity (takeCensus), so collecting never allocates */ /* r7 (adversary 2354944c A2): no query after a buffer that took the wait */
-        auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( buffer.data() );
+    const auto query = [job, &spent]( quint32 capacity, CensusState &tree, unsigned long &error, quint32 &assigned ) {
+        /* r15: into the tree's own list (CensusState), after the list's header, which fills whole elements */
+        const size_t header = offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList );
+        static_assert( sizeof( ULONG_PTR ) == sizeof( quintptr )
+                       && offsetof( JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList ) % sizeof( quintptr ) == 0,
+                       "a job's pid list is read in place as quintptr" );
+        const int first = static_cast<int>( header / sizeof( quintptr ) );
+        tree.listed = QVector<quintptr>( first + static_cast<int>( capacity ) );
+        if( spent() ) return false; /* r7 (adversary 2354944c A2): no query after a buffer that took the wait */
+        auto list = reinterpret_cast<JOBOBJECT_BASIC_PROCESS_ID_LIST *>( tree.listed.data() );
         const bool whole = QueryInformationJobObject( job, JobObjectBasicProcessIdList, list,
-                                                      static_cast<DWORD>( buffer.size() ), nullptr ) != FALSE;
-        const unsigned long error = whole ? 0 : GetLastError();
-        /* r12 (adversary ab7a74ac A1): through listedPids, which asks spent() before each append */
-        return listedPids( whole, error, list->NumberOfProcessIdsInList, reinterpret_cast<const quintptr *>( list->ProcessIdList ),
-                           list->NumberOfAssignedProcesses, capacity, pids, assigned, spent );
+                                                      static_cast<DWORD>( header + capacity * sizeof( ULONG_PTR ) ), nullptr ) != FALSE;
+        error = whole ? 0 : GetLastError();
+        if( !whole && error != ERROR_MORE_DATA ) return false; /* it listed nothing */
+        assigned = list->NumberOfAssignedProcesses;
+        tree.nextUnread = first;
+        tree.unreadEnd = first + static_cast<int>( qMin<quint32>( list->NumberOfProcessIdsInList, capacity ) );
+        return whole;
     };
     const auto hold = [&child, job, &spent]( quint32 pid ) {
         return holdPid(
@@ -391,7 +396,7 @@ bool BatchWorkerPool::trackMembers( Child &child, const std::function<bool()> &s
             },
             spent );
     };
-    return censusOf( read, hold, spent, child.owedPids, child.censusLost );
+    return runCensus( child.census, query, hold, spent );
 #else
     Q_UNUSED( child );
     Q_UNUSED( spent );
@@ -498,11 +503,12 @@ bool BatchWorkerPool::killCensusLatch( bool censusLost, bool earlierWhole, bool 
     return censusLost || ( !thisWhole && !earlierWhole );
 }
 
-bool BatchWorkerPool::treeGone( bool censusLost, bool pidsOwed, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+bool BatchWorkerPool::treeGone( bool censusLost, bool censusOpen, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                                 const std::function<bool()> &spent )
 {
-    /* r7 (adversary 1159b71c A2): a lost census; r8 (adversary 5e4e1ad5 A1/A2): a listed pid not yet decided */
-    return !censusLost && !pidsOwed && treeSettled( jobHasActiveProcesses, memberHandles, spent );
+    /* r7 (adversary 1159b71c A2): a lost census; r8 (adversary 5e4e1ad5 A1/A2): a listed pid not yet decided; r15: a last
+     * census that was incomplete */
+    return !censusLost && !censusOpen && treeSettled( jobHasActiveProcesses, memberHandles, spent );
 }
 
 bool BatchWorkerPool::membersSignaled( int count, const std::function<bool( int i )> &signaled,
@@ -590,6 +596,24 @@ BatchWorkerPool::CensusRead BatchWorkerPool::listedPids( bool queried, unsigned 
     return queried ? CensusRead::Whole : CensusRead::Short;
 }
 
+BatchWorkerPool::CensusRead BatchWorkerPool::readList( CensusState &tree, const CensusQuery &query, quint32 capacity,
+                                                       QVector<quint32> &pids, quint32 &assigned, const std::function<bool()> &spent )
+{
+    bool whole = false;
+    unsigned long error = 234; /* ERROR_MORE_DATA: the rest of an earlier list is never the job's whole list */
+    quint32 assignedNow = static_cast<quint32>( tree.unreadEnd - tree.nextUnread );
+    if( assignedNow == 0 )
+    {
+        error = 0; /* nothing listed, until the query says otherwise */
+        tree.nextUnread = tree.unreadEnd = 0;
+        whole = query( capacity, tree, error, assignedNow );
+    }
+    const CensusRead answer = listedPids( whole, error, static_cast<quint32>( tree.unreadEnd - tree.nextUnread ),
+                                          tree.listed.constData() + tree.nextUnread, assignedNow, capacity, pids, assigned, spent );
+    tree.nextUnread += static_cast<int>( pids.size() ); /* each attempt's pids start empty (takeCensus) */
+    return answer;
+}
+
 void BatchWorkerPool::handOver( QVector<quint32> &owed, const QVector<quint32> &pids )
 {
     /* r13 (adversary ba7e2e4d A1): the list as it is, with no lookup, so nothing searches owed once the wait is spent. A pid
@@ -632,9 +656,8 @@ void BatchWorkerPool::closeTree( Child &child )
 #endif
     child.members.clear();
     child.memberPids.clear();
-    child.censusLost = false;
+    child.census = CensusState();
     child.killCensusWhole = false;
-    child.owedPids.clear();
     child.job = nullptr;
     child.pid = 0;
 }
@@ -937,10 +960,8 @@ void BatchWorkerPool::settle( const QString &jobId )
     tick.start();
     const auto tickSpent = [&tick]() { return settleTickSpent( ( tick.nsecsElapsed() + 999999 ) / 1000000 ); };
     const std::function<bool()> spent = std::cref( tickSpent );
-    const bool active = treeAlive( it.value() );
-    if( ( active || !it.value().owedPids.isEmpty() ) && !spent() ) trackMembers( it.value(), spent ); /* r8 (5e4e1ad5 A1/A2) */
-    if( !treeGone( it.value().censusLost, !it.value().owedPids.isEmpty(), active, it.value().members,
-                   spent ) ) /* r7 (adversary 1159b71c A2); r8 (adversary 5e4e1ad5 A1/A2) */
+    Child &look = it.value();
+    if( !lookAgain( look.census, treeAlive( look ), [&]() { trackMembers( look, spent ); }, look.members, spent ) )
     {
         QTimer::singleShot( 20, this, [this, jobId]() { settle( jobId ); } );
         return;

@@ -728,11 +728,16 @@ TEST(BatchWorkerPool, StoppingAJobEndsItsEncoderBeforeTheSlotIsFree)
     DWORD encoderPid = 0;
     bool finished = false;
     bool stoppedFlag = false;
+    HANDLE encoder = nullptr;
+    DWORD atRelease = WAIT_FAILED;
     QObject::connect(&pool, &BatchWorkerPool::jobEvent, [&](const QString &, const QJsonObject &event) {
         if (event.value(QStringLiteral("event")).toString() == QStringLiteral("encoder"))
             encoderPid = static_cast<DWORD>(event.value(QStringLiteral("pid")).toDouble());
     });
     QObject::connect(&pool, &BatchWorkerPool::jobFinished, [&](const QString &, int, bool stopped) {
+        /* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 r15 (sol key r14): sampled inside the release itself, since the
+         * encoder may be signaled between this signal and the check after the loop below */
+        if (encoder) atRelease = WaitForSingleObject(encoder, 0);
         finished = true;
         stoppedFlag = stopped;
     });
@@ -746,7 +751,7 @@ TEST(BatchWorkerPool, StoppingAJobEndsItsEncoderBeforeTheSlotIsFree)
     while (!encoderPid && !finished && timer.elapsed() < 60000)
         QCoreApplication::processEvents(QEventLoop::WaitForMoreEvents | QEventLoop::AllEvents, 100);
     ASSERT_TRUE(encoderPid != 0);
-    HANDLE encoder = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, encoderPid);
+    encoder = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, encoderPid);
     ASSERT_TRUE(encoder != nullptr);
 
     pool.stop(QStringLiteral("tree"));
@@ -758,6 +763,7 @@ TEST(BatchWorkerPool, StoppingAJobEndsItsEncoderBeforeTheSlotIsFree)
     ASSERT_TRUE(finished);
     ASSERT_TRUE(stoppedFlag);
     ASSERT_TRUE(waited == WAIT_OBJECT_0);
+    ASSERT_TRUE(atRelease == WAIT_OBJECT_0);
     ASSERT_TRUE(pool.hasFreeSlot());
 }
 
@@ -2795,8 +2801,9 @@ TEST(BatchWorkerPool, ACutCensusNeverGrowsOwedPastItsDistinctPidsPlusOneList)
 
 namespace {
 
-/* r15 (sol key r14 on PR #1096): one tree's censuses and its release decision, as trackMembers, killTree and settle() of
- * 5b141d83 run them (transcribed: that head has no function for the decision). */
+/* r15 (sol key r14 on PR #1096): one tree's censuses and its release decision, through the functions trackMembers
+ * (runCensus), killTree (killCensusLatch), settle() and the shutdown wait (lookAgain) use. The RED commit before this one
+ * drove 5b141d83's product code with the same tests; only this rig differs. */
 struct CensusRig
 {
     /* The job's query: fills ids with at most capacity pids, answers whether the list is whole, else sets error */
@@ -2804,32 +2811,30 @@ struct CensusRig
     typedef std::function<bool(quint32 pid)> Hold;
     typedef std::function<bool()> Spent;
 
-    QVector<quint32> owed;
-    bool lost = false;
+    BatchWorkerPool::CensusState state;
     bool killWhole = false;
 
     bool census(const Query &query, const Hold &hold, const Spent &spent)
     {
-        const auto read = [&](quint32 capacity, QVector<quint32> &pids, quint32 &assigned) {
+        const auto ask = [&](quint32 capacity, BatchWorkerPool::CensusState &tree, unsigned long &error, quint32 &assigned) {
             QVector<quintptr> ids;
-            unsigned long error = 0;
-            quint32 assignedNow = 0;
-            const bool queried = query(capacity, ids, error, assignedNow);
-            return BatchWorkerPool::listedPids(queried, error, quint32(ids.size()), ids.constData(), assignedNow, capacity,
-                                               pids, assigned, spent);
+            const bool whole = query(capacity, ids, error, assigned);
+            tree.listed = QVector<quintptr>() << 0u << ids; /* the pids start after a header, as in the job's own list */
+            tree.nextUnread = 1;
+            tree.unreadEnd = 1 + int(ids.size());
+            return whole;
         };
-        return BatchWorkerPool::censusOf(read, hold, spent, owed, lost);
+        return BatchWorkerPool::runCensus(state, ask, hold, spent);
     }
     void kill(const Query &query, const Hold &hold)
     {
         const bool whole = census(query, hold, []() { return false; });
-        lost = BatchWorkerPool::killCensusLatch(lost, killWhole, whole);
+        state.lost = BatchWorkerPool::killCensusLatch(state.lost, killWhole, whole);
         if (whole) killWhole = true;
     }
     bool gone(bool active, const Query &query, const Hold &hold, const Spent &spent)
     {
-        if ((active || !owed.isEmpty()) && !spent()) census(query, hold, spent);
-        return BatchWorkerPool::treeGone(lost, !owed.isEmpty(), active, QVector<void*>(), spent);
+        return BatchWorkerPool::lookAgain(state, active, [&]() { census(query, hold, spent); }, QVector<void*>(), spent);
     }
 };
 

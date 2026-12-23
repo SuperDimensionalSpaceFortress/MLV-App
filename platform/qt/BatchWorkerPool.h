@@ -65,9 +65,10 @@ public:
     static bool membersSignaled( int count, const std::function<bool( int i )> &signaled, const std::function<bool()> &spent );
     /* r7 (adversary 1159b71c A2): the release rule. A tree whose kill census did not end whole (censusLost) is never
      * gone: a member it left out may still run. It is held, like a tree whose accounting cannot be read (treeAlive), and
-     * stopAndWaitAll reports it not exited. r8 (adversary 5e4e1ad5 A1/A2): nor is a tree that owes a pid (pidsOwed): one
-     * a census listed but could not decide (takeCensus owed). Otherwise treeSettled decides (public for tests). */
-    static bool treeGone( bool censusLost, bool pidsOwed, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
+     * stopAndWaitAll reports it not exited. r8 (adversary 5e4e1ad5 A1/A2): nor is a tree that owes a pid: one
+     * a census listed but could not decide (takeCensus owed). r15: nor one whose last census was incomplete, so censusOpen is
+     * either of the two (CensusState open). Otherwise treeSettled decides (public for tests). */
+    static bool treeGone( bool censusLost, bool censusOpen, bool jobHasActiveProcesses, const QVector<void*> &memberHandles,
                           const std::function<bool()> &spent );
     /* r8 (adversary f75cc0e5 A2): the kill-census latch. Returns the tree's censusLost after one more kill census that
      * ended whole or not (thisWhole), given censusLost so far and whether an earlier kill census of the tree ended whole
@@ -199,7 +200,8 @@ public:
      * NumberOfAssignedProcesses. At most capacity pids are appended to pids, and spent() is asked before each append and
      * once after the last: a query that ended after the wait collects nothing (Failed), and no append starts once the wait
      * is spent. r12 (adversary b321b1b4 A2): a list cut after its first append answers Short and keeps what it collected,
-     * which takeCensus then hands to owed, so a collected pid is never dropped (public for tests). */
+     * which takeCensus then hands to owed, so a collected pid is never dropped. r15: nor is one it did not
+     * collect, which stays unread in the tree's list (CensusState) (public for tests). */
     static CensusRead listedPids( bool queried, unsigned long error, quint32 count, const quintptr *ids, quint32 assignedNow,
                                   quint32 capacity, QVector<quint32> &pids, quint32 &assigned,
                                   const std::function<bool()> &spent );
@@ -216,6 +218,49 @@ public:
      * long as it was and holding every pid it held. It never allocates. Answers whether it ran to the end (public for
      * tests). */
     static bool dedupOwed( QVector<quint32> &owed, const std::function<bool()> &spent );
+    /* r15 (sol key r14): what a tree's censuses have left open, one per child (public for tests). listed is the list the
+     * last query wrote, its pids at nextUnread to unreadEnd not yet read. A deadline met while a list is being read
+     * therefore drops nothing and copies nothing after it: the rest is still there, and the next census reads it before it
+     * asks the job again. That matters because a process that has left the job's active count is in no later list, while it
+     * may still be unsignaled. incomplete: the last census, whoever took it, did not end whole. */
+    struct CensusState
+    {
+        bool lost = false; /* r7 (adversary 1159b71c A2): a kill census did not end whole; never confirmed gone */
+        bool incomplete = false;
+        QVector<quint32> owed; /* r8 (adversary 5e4e1ad5 A1/A2): listed by a census, not yet decided (takeCensus) */
+        QVector<quintptr> listed;
+        int nextUnread = 0;
+        int unreadEnd = 0;
+        bool open() const { return incomplete || !owed.isEmpty(); }
+    };
+    /* r15: asks the job for its list, with room for capacity pids: writes it into tree.listed and sets nextUnread and
+     * unreadEnd to it, and assigned. Answers whether the list is whole; else error is its GetLastError(). */
+    typedef std::function<bool( quint32 capacity, CensusState &tree, unsigned long &error, quint32 &assigned )> CensusQuery;
+    /* r15: takeCensus's read. Asks the job only when no pid of an earlier list is unread; that rest is read as a Short list,
+     * so the job is then asked again and only its own answer can end the census whole (public for tests). */
+    static CensusRead readList( CensusState &tree, const CensusQuery &query, quint32 capacity, QVector<quint32> &pids,
+                                quint32 &assigned, const std::function<bool()> &spent );
+    /* r15: one census of a tree (trackMembers), through censusOf. It alone sets incomplete, so a census cut short or failed
+     * counts the same for the kill, the shutdown wait and settle(). Returns whether it ended whole (public for tests). */
+    template <typename Query, typename Hold>
+    static bool runCensus( CensusState &tree, const Query &query, const Hold &hold, const std::function<bool()> &spent )
+    {
+        const auto read = [&]( quint32 capacity, QVector<quint32> &pids, quint32 &assigned ) {
+            return readList( tree, std::cref( query ), capacity, pids, assigned, spent );
+        };
+        tree.incomplete = !censusOf( read, hold, spent, tree.owed, tree.lost );
+        return !tree.incomplete;
+    }
+    /* r15: one look at a killed tree, the same for settle() and the shutdown wait. track (trackMembers) takes a census while
+     * the job counts an active process, a pid is owed, or the last census was incomplete; then treeGone decides, and a tree
+     * whose last census is incomplete is not gone, as one that owes a pid is not (public for tests). */
+    template <typename Track>
+    static bool lookAgain( const CensusState &tree, bool jobHasActiveProcesses, const Track &track,
+                           const QVector<void*> &memberHandles, const std::function<bool()> &spent )
+    {
+        if( ( jobHasActiveProcesses || tree.open() ) && !spent() ) track();
+        return treeGone( tree.lost, tree.open(), jobHasActiveProcesses, memberHandles, spent );
+    }
 
     /* Start the job's child. r5 A2: on Windows the child is created inside a kill-on-close job object, so it never
      * outlives this process (a crash or a killed window included); when that cannot be set up, it is not started.
@@ -272,9 +317,8 @@ private:
          * their pids, from the census (trackMembers). The slot waits for each handle to be signaled. */
         QVector<void*> members;
         QVector<quint32> memberPids;
-        bool censusLost = false; /* r7 (adversary 1159b71c A2): a kill census did not end whole; never confirmed gone */
+        CensusState census;
         bool killCensusWhole = false; /* r8 (adversary f75cc0e5 A2): a kill census of this tree ended whole */
-        QVector<quint32> owedPids; /* r8 (adversary 5e4e1ad5 A1/A2): listed by a census, not yet decided (takeCensus) */
         /* The child's own process ended; the job's slot is given back once the rest of its tree has ended too. */
         bool exited = false;
         int exitCode = -1;
@@ -285,9 +329,9 @@ private:
      * settle()/stopAndWaitAll probe while the job still counts an active process, trackMembers takes a census of the
      * job (JobObjectBasicProcessIdList) and holds a SYNCHRONIZE handle to each listed pid that OpenProcess opens and
      * IsProcessInJob confirms. The slot is given back only when the job counts no active process AND every held handle
-     * is signaled, the first kill census ended whole (treeGone, killCensusLatch), and no listed pid is still undecided
-     * (owedPids; each census, also one taken once the job counts no active process, checks them again); stopAndWaitAll
-     * does the same inside
+     * is signaled, the first kill census ended whole (treeGone, killCensusLatch), the last census ended whole (r15,
+     * CensusState incomplete), and no listed pid is still undecided (owed; each census, also one taken once the job counts
+     * no active process, checks them again); stopAndWaitAll does the same inside
      * its one waitMs per child, and starts no census step and no handle wait once that wait is spent (takeCensus,
      * membersSignaled).
      * ACCEPTED RESIDUALS (documented, not defects of this rule; card BATCH-WORKER-POOL-HANDLE-MEMBERSHIP-1 closes them by
