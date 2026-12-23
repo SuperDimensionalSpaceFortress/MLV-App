@@ -19,6 +19,74 @@
 
 using namespace lookassist;
 
+TEST(LookAssistDynamic, SparseNeutralFallbackCannotSetWhiteBalance)
+{
+    std::vector<unsigned char> rgb(100 * 100 * 3, 45);
+    const auto neutral = analyzeLookAssistThumbnail(rgb.data(), 100, 100);
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    for (int count : {32, 99})
+    {
+        for (int i = 0; i < 10000; ++i)
+        {
+            rgb[3 * i] = rgb[3 * i + 1] = i < count ? 45 : 60;
+            rgb[3 * i + 2] = i < count ? 45 : 200;
+        }
+        const auto sparse = analyzeLookAssistThumbnail(rgb.data(), 100, 100);
+        ASSERT_EQ(count, sparse.balanceSamples);
+        for (bool sparseAnchor : {true, false})
+        {
+            int temperature = 0, tint = 0;
+            lookAssistResolveDynamicSampleWhiteBalance(sparseAnchor ? neutral : sparse, {}, false, 0, 0,
+                anchor, {}, &temperature, &tint, sparseAnchor ? sparse : neutral);
+            ASSERT_EQ(anchor.temperature, temperature);
+            ASSERT_EQ(anchor.tint, tint);
+        }
+    }
+}
+
+TEST(LookAssistDynamic, BrightnessAlonePreservesNeutralChromaticity)
+{
+    const LookAssistKeyframe anchor{0, 0, 6000, 0};
+    const auto uniform = [](int r, int g, int b) {
+        std::vector<unsigned char> rgb;
+        for (int i = 0; i < 256; ++i)
+        {
+            rgb.push_back(r);
+            rgb.push_back(g);
+            rgb.push_back(b);
+        }
+        return analyzeLookAssistThumbnail(rgb.data(), 16, 16);
+    };
+    for (int green : {77, 80, 83})
+    {
+        const auto dim = uniform(84, green, 76);
+        const auto bright = uniform(168, green * 2, 152);
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(dim, 256));
+        ASSERT_TRUE(lookAssistPreferDynamicNeutralBalance(bright, 256));
+        for (bool rising : {true, false})
+        {
+            int temperature = 0, tint = 0;
+            lookAssistResolveDynamicSampleWhiteBalance(rising ? bright : dim, {}, false, 0, 0,
+                anchor, {}, &temperature, &tint, rising ? dim : bright);
+            ASSERT_EQ(anchor.temperature, temperature);
+            ASSERT_EQ(anchor.tint, tint);
+        }
+    }
+}
+
+TEST(LookAssistDynamic, VeryLargeSampleSpacingPreservesOnlyEndpoints)
+{
+    LookAssistDynamicConfig cfg;
+    cfg.sampleIntervalSeconds = 134217728.0;
+    for (double fps : {32.0, 1.0e308})
+    {
+        const auto frames = lookAssistDynamicSampleFrames(0, 10, fps, cfg);
+        ASSERT_EQ(size_t(2), frames.size());
+        ASSERT_EQ(0, frames.front());
+        ASSERT_EQ(10, frames.back());
+    }
+}
+
 TEST(LookAssistDynamic, SampleScheduleRespectsIntervalEndpointsAndCap)
 {
     LookAssistDynamicConfig cfg;

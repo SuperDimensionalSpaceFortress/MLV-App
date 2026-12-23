@@ -20,6 +20,28 @@ def frame(mean=50, dark=0.1, bright=0.02, aspect=2.4, rgb=(180, 185, 177)):
 
 
 class LookAssistFrames(unittest.TestCase):
+    def test_equal_loss_limits_pass_and_an_extra_pixel_fails(self):
+        ref = frame(dark=0.15, bright=0.06)
+        self.assertEqual([], failures(ref, frame(dark=0.20, bright=0.07)))
+        self.assertEqual(["shadow loss", "highlight loss"], failures(ref, frame(dark=0.21, bright=0.08)))
+
+    @unittest.skipIf(Image is None, "install Pillow for the PNG integration check")
+    def test_exact_png_loss_boundaries(self):
+        from io import BytesIO
+
+        def pixels(dark, bright):
+            data = BytesIO()
+            image = Image.new("RGB", (10, 10))
+            image.putdata([(0, 0, 0)] * dark + [(255, 255, 255)] * bright
+                          + [(110, 110, 110)] * (100 - dark - bright))
+            image.save(data, format="PNG")
+            with Image.open(data) as png:
+                return measure(png)
+
+        ref = pixels(15, 6)
+        self.assertEqual([], failures(ref, pixels(20, 7)))
+        self.assertEqual(["shadow loss", "highlight loss"], failures(ref, pixels(21, 8)))
+
     @unittest.skipIf(Image is None, "install Pillow for the PNG integration check")
     def test_crops_letterboxing_and_reads_absolute_neutral_box(self):
         from io import BytesIO

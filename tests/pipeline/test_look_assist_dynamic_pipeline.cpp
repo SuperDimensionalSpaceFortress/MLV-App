@@ -87,7 +87,22 @@ TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandl
     ASSERT_TRUE(parallel.success);
     // A failed second open or clone can silently run the serial path.
     ASSERT_EQ(2, parallel.workersStarted);
+    ASSERT_EQ(2, parallel.workersSampled);
     ASSERT_EQ(serial.serialize().toStdString(), parallel.curve.serialize().toStdString());
+
+    // External validation can change between two private opens. Even when the
+    // first open falls back to no correction, never try a second validation.
+    QTemporaryDir empty;
+    ASSERT_TRUE(empty.isValid());
+    job.receipt.setDarkFrameEnabled(1);
+    job.receipt.setDarkFrameFileName(empty.filePath(QStringLiteral("! Dark.mlv")));
+    DynamicLookAssistSampler::Result external;
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { external = r; });
+    ASSERT_TRUE(sampler.waitForIdle(90000));
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(external.success);
+    ASSERT_EQ(1, external.workersStarted);
+    ASSERT_EQ(1, external.workersSampled);
 }
 
 TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)

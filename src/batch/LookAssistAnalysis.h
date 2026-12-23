@@ -93,6 +93,9 @@ struct LookAssistStats
     bool hasAsShotWb = false;
     int asShotTemperature = 6000;
     int asShotTint = 0;
+    // The thumbnail used whole-image medians because the neutral histogram
+    // had too little support. Keep those medians for scene analysis only.
+    bool balanceFromWholeImage = false;
 };
 
 struct LookAssistPreset

@@ -32,7 +32,15 @@ This preserves intentional warmth or coolness under constant light and avoids a 
 decode for a single patch. Dark frames, strong casts and sparse neutral evidence retain the
 isolated RAW patch solve and its stability checks. If the patch is missing or rejected,
 the fallback measures color relative to the graded anchor even below the midtone
-threshold. If either frame lacks usable neutral samples, it keeps the anchor balance.
+threshold. Both neutral colors are scaled to the dimmer one's intensity before
+comparison. A change in brightness alone therefore preserves the anchor balance.
+If either thumbnail used whole-image medians because its neutral histogram was
+too small, the fallback keeps the anchor balance.
+
+Sampling with an external dark frame uses one private clip. A second open could
+validate a different file or silently lose the correction. For parallel sampling
+with other settings, check how many workers returned valid non-anchor samples
+as well as how many threads started.
 
 For regression checks, compare the same frame, clip, receipt, anchor, flavor and display
 scale before and after sampling. Strict log comparisons require matching RAW levels,
@@ -51,7 +59,10 @@ matches logged sampling inputs, keyframe summaries, refresh and Play positions.
 The dynamic interval includes result delivery and GPU configuration prewarming.
 Use separate instrumentation to isolate sampling compute time. It rejects
 Play before completion and the corresponding frame refresh request. The request alone
-does not prove presentation. A stable clip may legitimately have one keyframe.
+does not prove presentation. Disabling Dynamic clears the earlier refresh.
+Strict replay requires an unambiguous Play on the loaded clip with matching
+cut bounds. A backward clock step invalidates the affected timing intervals
+while event order still follows the log. A stable clip may legitimately have one keyframe.
 The log check establishes ordering. Check rendered images separately for color and clipping.
 
 ### Preventing a repeat

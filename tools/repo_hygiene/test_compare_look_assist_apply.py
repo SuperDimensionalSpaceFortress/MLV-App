@@ -282,10 +282,70 @@ class DynamicCompletionTests(unittest.TestCase):
                 "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64)
     refresh = line("10.951", "0x1", "frame_refresh.request",
                    "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 position=0")
-    play = line("11.000", "0x1", "play.toggled.begin", "checked=1 position=0")
+    play = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
 
     def trace(self, *events):
         return "\n".join((arm().rsplit("\n", 2)[0],) + events)
+
+    def test_dynamic_off_invalidates_the_refresh_until_a_new_curve_lands(self):
+        off = line("10.952", "0x1", "look_assist.dynamic.toggle", "checked=0 look_assist_enabled=1 frame=0")
+        cleared = self.refresh.replace("dynamic-ready", "dynamic-off")
+        for change in ((off,), (cleared,), (off, cleared)):
+            with self.subTest(change=change):
+                trace = self.trace(self.start, self.done, self.refresh, *change, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        replay = self.trace(self.start, self.done, self.refresh, off, cleared,
+                            self.start, self.done, self.refresh, self.play)
+        self.assertEqual("identical", compare.run(replay, replay, require_dynamic=True)["verdict"])
+
+    def test_invalid_event_selectors_cannot_hide_play_or_refresh(self):
+        for extra in (self.play + " checked=0", self.play.replace("checked=1", "checked=true"),
+                      self.play.replace("event=play", "event=other event=play"),
+                      self.play.replace("checked=1", ""), self.refresh + " reason=other",
+                      self.refresh.replace("reason=look-assist-dynamic-ready", "reason=")):
+            with self.subTest(extra=extra):
+                trace = self.trace(self.start, extra, self.done, self.refresh, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_invalid_ranges_and_unloaded_play_fail_even_if_identical(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for src, dst in (("dual_iso_fullres=1", "dual_iso_fullres=2"), ("dual_iso_interp=0", "dual_iso_interp=-1"),
+                         ("dual_iso_mode=1", "dual_iso_mode=3"), ("scale_request=1", "scale_request=3"),
+                         ("anchor=30", "anchor=-1"), ("anchor=30", "anchor=91"), ("cut_out=90", "cut_out=-1"),
+                         ("keyframes=4", "keyframes=49"), ("position=0", "position=2147483648"),
+                         ("position=0", "position=91"), ("checked=1 file_loaded=1", "checked=1 file_loaded=0"),
+                         ("checked=1 file_loaded=1", "checked=1"), ("cut_out=91", "cut_out=90")):
+            with self.subTest(dst=dst):
+                trace = good.replace(src, dst)
+                self.assertNotEqual(trace, good)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_clock_rollback_inside_each_interval_discards_only_affected_times(self):
+        step = line("08.900", "0x1", "frame_refresh.request", "reason=other reset_current=1 file_loaded=1 position=0")
+        trace = self.trace(self.start, step, self.done, self.refresh, self.play)
+        report = compare.run(trace, trace, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertIsNone(report["control"]["dynamic_ms"])
+        self.assertIsNotNone(report["control"]["result_gap_ms"])
+        rows = compare.parse_log(arm())
+        at = next(i for i,row in enumerate(rows) if row[2] == "look_assist.apply.result")
+        rows.insert(at, (0, "2026-11-05T10:39:00.000Z", "other", {}))
+        self.assertIsNone(compare.measures(rows)["result_gap_ms"])
+        self.assertIsNone(compare.measures(rows)["toggle_gap_ms"])
+
+    def test_anchor_and_trim_must_both_describe_slider_values(self):
+        for key, initial, limit in (("exp", "0", 400), ("temp", "6000", 10000), ("tint", "0", 100)):
+            start = self.start.replace(f"{key}={initial}", f"{key}={limit}")
+            for delta in (0, 1):
+                done = self.done.replace(f"trim_{key}=0", f"trim_{key}={delta}")
+                trace = self.trace(start, done, self.refresh, self.play)
+                with self.subTest(key=key, delta=delta):
+                    failures = compare.run(trace, trace, require_dynamic=True)["failures"]
+                    self.assertEqual(bool(delta), bool(failures))
+            start = self.start.replace(f"{key}={initial}", f"{key}={limit + 1}")
+            done = self.done.replace(f"trim_{key}=0", f"trim_{key}=-1")
+            trace = self.trace(start, done, self.refresh, self.play)
+            self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
 
     def test_clock_rollback_invalidates_timing_without_changing_log_order(self):
         trace = self.trace(self.start, self.done.replace("10.950", "07.100"), self.refresh, self.play)

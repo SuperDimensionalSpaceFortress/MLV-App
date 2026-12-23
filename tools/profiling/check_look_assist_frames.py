@@ -6,6 +6,7 @@ Boxes are left, top, right (exclusive), bottom (exclusive) in each original PNG.
 When comparing an intentional lighting change, use a reference from that same instant.
 """
 import argparse
+from fractions import Fraction
 import json
 import sys
 
@@ -31,14 +32,24 @@ def measure(image, content=None, neutral=None):
     y = frame.convert("L", (0.2126, 0.7152, 0.0722, 0))
     hist = y.histogram()
     pixels = sum(hist)
+    dark, bright = sum(hist[:10]), sum(hist[246:])
     values = dict(aspect=frame.width / frame.height, mean=ImageStat.Stat(y).mean[0],
-                  dark=sum(hist[:10]) / pixels, bright=sum(hist[246:]) / pixels)
+                  dark=dark / pixels, bright=bright / pixels,
+                  counts=dict(dark=dark, bright=bright, pixels=pixels))
     if neutral is not None:
         left, top = (content or (0, 0))[:2]
         patch = region(frame, (neutral[0] - left, neutral[1] - top,
                                neutral[2] - left, neutral[3] - top))
         values["rgb"] = ImageStat.Stat(patch).mean
     return values
+
+
+def _fraction(stats, key):
+    # Compare the integer counts even when the two crops have different sizes.
+    if "counts" in stats:
+        counts = stats["counts"]
+        return Fraction(counts[key], counts["pixels"])
+    return Fraction(str(stats[key]))
 
 
 def failures(reference, candidate):
@@ -50,9 +61,9 @@ def failures(reference, candidate):
         errors.append("reference too dark or bright to judge")
     if abs(candidate["mean"] - reference["mean"]) > 0.20 * reference["mean"]:
         errors.append("mean luma drift")
-    if candidate["dark"] - reference["dark"] > 0.05:
+    if _fraction(candidate, "dark") - _fraction(reference, "dark") > Fraction(5, 100):
         errors.append("shadow loss")
-    if candidate["bright"] - reference["bright"] > 0.01:
+    if _fraction(candidate, "bright") - _fraction(reference, "bright") > Fraction(1, 100):
         errors.append("highlight loss")
     if ("rgb" in reference) != ("rgb" in candidate):
         errors.append("neutral comparison requires both patches")
@@ -82,6 +93,8 @@ def main(argv=None):
         with Image.open(args[arm]) as image:
             report[arm] = measure(image, args[arm + "_content"], args[arm + "_neutral"])
     report["failures"] = failures(**report)
+    for arm in ("reference", "candidate"):
+        del report[arm]["counts"]
     print(json.dumps(report, sort_keys=True))
     return int(bool(report["failures"]))
 

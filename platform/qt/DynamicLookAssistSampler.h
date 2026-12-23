@@ -60,6 +60,7 @@ public:
         bool cancelled = false;
         lookassist::LookAssistKeyframeCurve curve;
         int workersStarted = 0;
+        int workersSampled = 0;
     };
 
     using CompletionCallback = std::function<void( const Result & )>;
@@ -337,7 +338,12 @@ private:
                     Qt::QueuedConnection );
             };
             lookassist::LookAssistKeyframeCurve curve;
-            const int parallelWorkerCount = qBound( 1, task.job.workerCount, 4 );
+            // An external dark frame may disappear or change between private
+            // opens. Validate it once on the primary handle, even if that
+            // validation fell back to disabled correction.
+            ReceiptSettings requested = task.job.receipt;
+            const int parallelWorkerCount = requested.darkFrameEnabled() == 1
+                ? 1 : qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
             for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
             {
@@ -360,7 +366,8 @@ private:
                 isCancelled,
                 forwardProgress,
                 extraMlvObjects,
-                &result.workersStarted );
+                &result.workersStarted,
+                &result.workersSampled );
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );

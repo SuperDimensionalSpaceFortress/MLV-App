@@ -143,6 +143,7 @@ LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width,
     }
     else
     {
+        stats.balanceFromWholeImage = true;
         stats.balanceR = stats.medianR;
         stats.balanceG = stats.medianG;
         stats.balanceB = stats.medianB;
@@ -6249,9 +6250,12 @@ std::vector<int> lookAssistDynamicSampleFrames(
                              ? cfg.sampleIntervalSeconds
                              : 1.25;
     const int maxCount = qBound( 2, cfg.maxKeyframes, kLookAssistDynamicMaxSerializedKeyframes );
-    const int step = qMax( 1, static_cast<int>( std::llround( safeFps * intervalSec ) ) );
-    const int64_t step64 = static_cast<int64_t>( step );
     const int64_t span64 = static_cast<int64_t>( cutOut0 ) - static_cast<int64_t>( start );
+    // A step longer than the clip needs just the endpoints. Bound the product
+    // before rounding, including when two finite inputs overflow to infinity.
+    const double spacing = safeFps * intervalSec;
+    if( spacing >= static_cast<double>( span64 ) ) return { start, cutOut0 };
+    const int64_t step64 = qMax<int64_t>( 1, std::llround( spacing ) );
 
     // Determine whether natural stepping stays within maxCount (including the cutOut0 endpoint).
     const int64_t naturalCount = ( span64 / step64 ) + 1 + ( ( span64 % step64 ) != 0 ? 1 : 0 );
@@ -6532,7 +6536,7 @@ bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pi
     // A moving foreground can change the chosen patch every sample. Prefer the
     // existing median residual if at least a quarter of the image supports it.
     // Keep the full RAW solve for dim scenes, sparse neutrals or strong casts.
-    return pixelCount > 0 && stats.median >= 64.0
+    return pixelCount > 0 && stats.median >= 64.0 && !stats.balanceFromWholeImage
         && stats.balanceSamples >= 128 && stats.balanceSamples <= pixelCount
         && int64_t( stats.balanceSamples ) * 4 >= pixelCount
         && lookAssistHasNeutralBalanceSamples( stats )
@@ -6571,15 +6575,22 @@ void lookAssistResolveDynamicSampleWhiteBalance(
             wbSolved = true;
         }
     }
-    if( !wbSolved && lookAssistHasNeutralBalanceSamples( sampleStats )
+    if( !wbSolved && !sampleStats.balanceFromWholeImage && !neutralReference.balanceFromWholeImage
+        && lookAssistHasNeutralBalanceSamples( sampleStats )
         && lookAssistHasNeutralBalanceSamples( neutralReference ) )
     {
-        double ba = sampleStats.balanceB - sampleStats.balanceR;
-        double ga = sampleStats.balanceG - ( ( sampleStats.balanceR + sampleStats.balanceB ) * 0.5 );
-        // Both thumbnails carry the same grade. Remove its residual on both
-        // axes so constant lighting reproduces the anchor, including Film warmth.
-        ba -= neutralReference.balanceB - neutralReference.balanceR;
-        ga -= neutralReference.balanceG - ( neutralReference.balanceR + neutralReference.balanceB ) * 0.5;
+        // Compare chromaticity at the dimmer neutral's intensity. Equal RGB
+        // ratios then cancel without amplifying noise in the darker sample.
+        const double sampleSum = sampleStats.balanceR + sampleStats.balanceG + sampleStats.balanceB;
+        const double anchorSum = neutralReference.balanceR + neutralReference.balanceG + neutralReference.balanceB;
+        const double common = qMin( sampleSum, anchorSum );
+        const double s = common / sampleSum;
+        const double a = common / anchorSum;
+        const double r = s * sampleStats.balanceR - a * neutralReference.balanceR;
+        const double g = s * sampleStats.balanceG - a * neutralReference.balanceG;
+        const double b = s * sampleStats.balanceB - a * neutralReference.balanceB;
+        const double ba = b - r;
+        const double ga = g - ( r + b ) * 0.5;
         const double anchorMired = kelvinToMired( static_cast<double>( anchorKeyframe.temperature ) );
         const double dMired = qBound( -80.0, -ba * 1.6, 80.0 );
         const double targetMired = qBound( 100.0, anchorMired + dMired, 500.0 );

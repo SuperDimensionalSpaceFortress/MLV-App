@@ -64,6 +64,15 @@ DYNAMIC_INPUT_FIELDS = (
     "raw_black", "raw_white", "chroma_smooth", "dual_iso_mode", "dual_iso_interp",
     "dual_iso_alias_map", "dual_iso_fullres", "scale_request", "quality_mode", "receipt_supplied",
 )
+_INPUT_CHOICES = {
+    "chroma_smooth": range(4), "dual_iso_mode": range(3), "dual_iso_interp": (0, 1),
+    "dual_iso_alias_map": (0, 1), "dual_iso_fullres": (0, 1), "receipt_supplied": (0, 1),
+    "scale_request": (1, 2, 4, 8), "quality_mode": range(5),
+}
+_DYNAMIC_EVENTS = ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
+                   "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
+                   "frame_refresh.request", "play.toggled.begin")
+_SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 
 
 def parse_log(text, *, strict_inputs=False):
@@ -79,8 +88,7 @@ def parse_log(text, *, strict_inputs=False):
             if strict_inputs and key in fields:
                 if match.group("event") == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS:
                     value = None
-                elif match.group("event") in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
-                                               "frame_refresh.request", "play.toggled.begin"):
+                elif match.group("event") in _DYNAMIC_EVENTS:
                     value = None
             fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
@@ -228,22 +236,46 @@ def dynamic_replay(rows, arm):
     """
     events = []
     refresh_position = None
+    cut_in = cut_out = None
+    launch = {}
     state = "idle"
     for number, _stamp, event, fields in rows:
+        # Reject ambiguous selectors BEFORE filtering for Play or a ready refresh.
+        if "event" in fields or (event in _DYNAMIC_EVENTS and None in fields.values()):
+            return events, f"{arm}: ambiguous {event} at line {number}"
+        if event in ("play.toggled.begin", "look_assist.dynamic.toggle",
+                     "look_assist.toggle.begin", "look_assist.toggle.end"):
+            if fields.get("checked") not in ("0", "1"):
+                return events, f"{arm}: invalid {event}.checked at line {number}"
+            if event != "play.toggled.begin" and fields["checked"] == "0":
+                state = "idle"
+        if event == "frame_refresh.request":
+            if not fields.get("reason"):
+                return events, f"{arm}: invalid refresh reason at line {number}"
+            if fields["reason"] == "look-assist-dynamic-off":
+                state = "idle"
         if event in ANALYSIS_START_EVENTS:
             state = "idle"
             continue
         if event == VISUAL_STATE_EVENT:
             keys = DYNAMIC_INPUT_FIELDS
+            for key, choices in _INPUT_CHOICES.items():
+                if _int_or_none(fields.get(key)) not in choices:
+                    return events, f"{arm}: invalid {event}.{key} at line {number}"
         elif event == "look_assist.dynamic.sample_start":
             keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
             if fields.get("raw_fixes_enabled") not in ("0", "1"):
                 return events, f"{arm}: missing or invalid RAW correction status at line {number}"
+            cut_in, anchor, cut_out = (_int_or_none(fields.get(k)) for k in ("cut_in", "anchor", "cut_out"))
+            if None in (cut_in, anchor, cut_out) or not 0 <= cut_in <= anchor <= cut_out < 2147483647:
+                return events, f"{arm}: invalid sample schedule at line {number}"
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
             keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256")
             count = _int_or_none(fields.get("keyframes"))
-            if state != "sampling" or not count or count < 1 or fields.get("dynamic") != str(int(count > 1)):
+            # GUI jobs use the default LookAssistDynamicConfig cap of 48.
+            if (state != "sampling" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
+                    or fields.get("dynamic") != str(int(count > 1))):
                 return events, f"{arm}: invalid dynamic completion at line {number}"
             state = "completed"
         elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
@@ -251,7 +283,7 @@ def dynamic_replay(rows, arm):
             if state != "completed" or fields.get("reset_current") != "1" or fields.get("file_loaded") != "1":
                 return events, f"{arm}: invalid dynamic refresh request at line {number}"
             refresh_position = _int_or_none(fields.get("position"))
-            if refresh_position is None or refresh_position < 0:
+            if refresh_position is None or not cut_in <= refresh_position <= cut_out:
                 return events, f"{arm}: invalid refresh position at line {number}"
             state = "refreshed"
         elif event == "play.toggled.begin" and fields.get("checked") == "1":
@@ -259,7 +291,10 @@ def dynamic_replay(rows, arm):
             if state not in ("refreshed", "played"):
                 return events, f"{arm}: Play at line {number} preceded dynamic completion or refresh request"
             position = _int_or_none(fields.get("position"))
-            if position is None or position < 0:
+            if (fields.get("file_loaded") != "1" or fields.get("cut_in") != str(cut_in + 1)
+                    or fields.get("cut_out") != str(cut_out + 1)):
+                return events, f"{arm}: missing clip or changed Play range at line {number}"
+            if position is None or not cut_in <= position <= cut_out:
                 return events, f"{arm}: invalid Play position at line {number}"
             # A subsequent resume can start later. Only the first Play after each
             # completed refresh is evidence that playback began on that frame.
@@ -272,8 +307,17 @@ def dynamic_replay(rows, arm):
             if key in ("inputs_sha256", "curve_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
                     return events, f"{arm}: missing or invalid {event}.{key} at line {number}"
-            elif not re.fullmatch(r"-?[0-9]+", fields.get(key) or "") or _int_or_none(fields[key]) is None:
+            elif (not re.fullmatch(r"0|-?[1-9][0-9]{0,9}", fields.get(key) or "")
+                  or not -2147483648 <= int(fields[key]) <= 2147483647):
                 return events, f"{arm}: invalid {event}.{key} at line {number}"
+        if event == "look_assist.dynamic.sample_start":
+            launch = {k: int(fields[k]) for k in _SLIDER_LIMITS}
+        if event in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete"):
+            # MainWindow records each manual offset as current slider minus launch.
+            for key, (low, high) in _SLIDER_LIMITS.items():
+                offset = int(fields["trim_" + key]) if state == "completed" else 0
+                if not low <= launch[key] + offset <= high:
+                    return events, f"{arm}: invalid slider {key} at line {number}"
         events.append((event, {key: fields[key] for key in keys}))
     if state != "played":
         return events, f"{arm}: missing completed dynamic sampling, refresh request or playback"
@@ -285,11 +329,20 @@ def measures(rows):
     out = {}
     apply_stamp = None
     dynamic_stamp = None
+    previous = None
+    apply_clock_ok = dynamic_clock_ok = True
     for _number, stamp, event, fields in rows:
+        if previous is not None and _gap_ms(previous, stamp) is None:
+            if apply_stamp is not None:
+                apply_clock_ok = False
+            if dynamic_stamp is not None:
+                dynamic_clock_ok = False
+        previous = stamp
         if event == "look_assist.dynamic.sample_start":
             dynamic_stamp = stamp
+            dynamic_clock_ok = True
         elif event == "look_assist.dynamic.sample_complete" and dynamic_stamp is not None:
-            out["dynamic_ms"] = _gap_ms(dynamic_stamp, stamp)
+            out["dynamic_ms"] = _gap_ms(dynamic_stamp, stamp) if dynamic_clock_ok else None
             dynamic_stamp = None
         if event == "gui_smoke.look_assist_settle" and "wait_ms" not in out:
             out["wait_ms"] = _int_or_none(fields.get("wait_ms"))
@@ -298,9 +351,9 @@ def measures(rows):
         elif event in ("look_assist.toggle.frame_ready_apply", "look_assist.setSliders.frame_ready_apply") and apply_stamp is None:
             apply_stamp = stamp
         elif event == "look_assist.apply.result" and apply_stamp is not None and "result_gap_ms" not in out:
-            out["result_gap_ms"] = _gap_ms(apply_stamp, stamp)
+            out["result_gap_ms"] = _gap_ms(apply_stamp, stamp) if apply_clock_ok else None
         elif event == "look_assist.toggle.end" and apply_stamp is not None and "toggle_gap_ms" not in out:
-            out["toggle_gap_ms"] = _gap_ms(apply_stamp, stamp)
+            out["toggle_gap_ms"] = _gap_ms(apply_stamp, stamp) if apply_clock_ok else None
     return out
 
 

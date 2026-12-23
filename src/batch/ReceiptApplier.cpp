@@ -1985,9 +1985,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const std::function<bool()> &isCancelled,
                                                   const std::function<void(int completed, int total)> &progressCallback,
                                                   const std::vector<mlvObject_t *> &parallelMlvObjects,
-                                                  int *workersStarted)
+                                                  int *workersStarted,
+                                                  int *workersSampled)
 {
     if( workersStarted ) *workersStarted = 0;
+    if( workersSampled ) *workersSampled = 0;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
 
@@ -2168,12 +2170,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                 progressCallback( static_cast<int>( idx + 1 ), totalSamples );
             }
             orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
+            if( workersSampled && sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid )
+                *workersSampled = 1;
         }
     }
     else
     {
         const int perWorkerCores = qMax( 1, cores / static_cast<int>( workerMlvs.size() ) );
-        std::atomic<size_t> nextIdx{ 0 };
         std::atomic<int> completedCount{ 0 };
         std::vector<processingObject_t *> extraClones( workerMlvs.size(), nullptr );
         extraClones[0] = clone;
@@ -2181,6 +2184,17 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         {
             extraClones[w] = processingCloneForAnalysis( baseProcessing );
         }
+        // Assign one real frame to each live clone before the shared queue.
+        // Hold the copy-only anchor until last and retain original output order.
+        std::vector<size_t> order;
+        for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
+            if( sampleFrames[idx] != anchorFrame ) order.push_back( idx );
+        for( size_t idx = 0; idx < sampleFrames.size(); ++idx )
+            if( sampleFrames[idx] == anchorFrame ) order.push_back( idx );
+        const size_t liveCount = std::count_if( extraClones.begin(), extraClones.end(),
+                                               []( const auto *p ) { return p != nullptr; } );
+        std::atomic<size_t> nextIdx{ liveCount };
+        std::vector<unsigned char> metered( workerMlvs.size(), 0 );
         std::vector<std::thread> threads;
         threads.reserve( workerMlvs.size() );
         for( size_t w = 0; w < workerMlvs.size(); ++w )
@@ -2190,20 +2204,23 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             // The remaining workers drain the same atomic queue.
             processingObject_t *wProc = extraClones[w];
             if( !wProc ) continue;
-            threads.emplace_back( [&, wMlv, wProc]()
+            const size_t first = threads.size();
+            threads.emplace_back( [&, wMlv, wProc, w, first]()
             {
                 const int wPrevRo = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
                 std::vector<unsigned char> wThumb( static_cast<size_t>( width ) * static_cast<size_t>( height ) * 3u, 0 );
-                while( !cancelled.load( std::memory_order_acquire ) )
+                size_t cursor = first;
+                while( cursor < order.size() && !cancelled.load( std::memory_order_acquire ) )
                 {
                     if( isCancelled && isCancelled() )
                     {
                         cancelled.store( true, std::memory_order_release );
                         break;
                     }
-                    const size_t idx = nextIdx.fetch_add( 1, std::memory_order_relaxed );
-                    if( idx >= sampleFrames.size() ) break;
+                    const size_t idx = order[cursor];
                     orderedSamples[idx] = sampleSingleFrame( wMlv, wProc, wThumb, perWorkerCores, sampleFrames[idx] );
+                    if( sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid ) metered[w] = 1;
+                    cursor = nextIdx.fetch_add( 1, std::memory_order_relaxed );
                     const int done = completedCount.fetch_add( 1, std::memory_order_relaxed ) + 1;
                     if( progressCallback )
                     {
@@ -2218,6 +2235,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             if( t.joinable() ) t.join();
         }
         if( workersStarted ) *workersStarted = static_cast<int>( threads.size() );
+        if( workersSampled ) *workersSampled = static_cast<int>( std::count( metered.begin(), metered.end(), 1 ) );
         for( size_t w = 1; w < workerMlvs.size(); ++w )
         {
             if( extraClones[w] ) processingFreeClone( extraClones[w] );
