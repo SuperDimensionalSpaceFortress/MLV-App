@@ -19,9 +19,63 @@ def trace():
         prefix + "playback_smoke.start session=1 position=0 cut_in=1 cut_out=937 scale_request=1"]
 
 
-def check(rows):
+def check(rows, **kwargs):
     raw = "\r\n".join(rows).encode()
-    return verify(raw, hashlib.sha256(raw).hexdigest())
+    return verify(raw, hashlib.sha256(raw).hexdigest(), **kwargs)
+
+
+def measured_trace():
+    rows = trace()
+    prefix = rows[0].split("look_assist.", 1)[0]
+    rows[0] += " raw_fixes_enabled=1 inputs_sha256=" + "1" * 64
+    rows[1] += (" trim_exp=0 trim_temp=0 trim_tint=0 measured=1 open_generation=7"
+                " curve_sha256=" + "2" * 64 + " binding_sha256=" + "3" * 64)
+    rows.insert(1, prefix + "look_assist.dynamic.sampler mode=child fallback=none elapsed_ms=8750 curve_sha256=" + "2" * 64)
+    cut = " checked=1 file_loaded=1 position=0 cut_in=1 cut_out=937"
+    rows.insert(-1, prefix + "play.toggled.begin" + cut)
+    return rows + [
+        prefix + "play.toggled.end checked=1 position=0",
+        prefix + "play.triggered.begin action_checked=1" + cut,
+        prefix + "play.triggered.end checked=1 action_checked=1 position=0 open_generation=7 play_raw=1"
+        " play_iso=1 play_interp=1 play_alias=0 play_fullres=1 play_force_mean=0 play_disable_alias=0"
+        " binding_sha256=" + "3" * 64,
+        prefix + "play.toggled.begin checked=0 position=599",
+        prefix + "play.toggled.end checked=0 position=599",
+    ]
+
+
+class MeasuredGrade(unittest.TestCase):
+    def test_grade_survives_play(self):
+        rows = measured_trace()
+        result = check(rows, require_measured=True)
+        self.assertEqual(("child", 8750, "2" * 64),
+                         (result["sampler"], result["sampling_ms"], result["curve_sha256"]))
+        rows[1] = rows[1].replace("mode=child fallback=none", "mode=inprocess fallback=child_exit_15")
+        self.assertEqual("child_exit_15", check(rows, require_measured=True)["fallback"])
+
+    def test_no_measurement_credit_for_precheck_alone(self):
+        with self.assertRaises(ValueError):
+            check(trace(), require_measured=True)
+
+    def test_rejects_partial_stale_changed_or_repeated_grade(self):
+        for index, old, new in [
+                (1, "fallback=none", "fallback=child_exit_15"), (1, "2" * 64, "5" * 64),
+                (2, "measured=1", "measured=0"), (2, "trim_exp=0", "trim_exp=1"),
+                (2, "open_generation=7", "open_generation=18446744073709551616"),
+                (7, "position=0", "position=99"), (9, "checked=1", "checked=0"),
+                (10, "cut_out=937", "cut_out=42"), (11, "open_generation=7", "open_generation=8"),
+                (11, "3" * 64, "4" * 64), (11, "play_raw=1", "play_raw=0"),
+                (11, "play_iso=1", "play_iso=3"), (11, "position=0", "position=0 position=4"),
+                (11, "action_checked=1", "action_checked=0"), (12, "checked=0", "checked=1")]:
+            rows = measured_trace()
+            self.assertIn(old, rows[index])
+            rows[index] = rows[index].replace(old, new)
+            with self.subTest(index=index, change=new), self.assertRaises(ValueError):
+                check(rows, require_measured=True)
+        for i in (1, 7, 8, 9, 10, 11):
+            rows = measured_trace()
+            with self.subTest(duplicate=i), self.assertRaises(ValueError):
+                check(rows[:i+1] + rows[i:], require_measured=True)
 
 
 class Preparation(unittest.TestCase):
