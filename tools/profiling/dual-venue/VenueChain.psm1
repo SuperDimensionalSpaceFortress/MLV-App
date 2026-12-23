@@ -1681,16 +1681,23 @@ function Test-VenueJobLivenessReadback {
     # r3 (Dot B1 on 46768a21): a hash or read that throws after Test-Path succeeded (the script locked or vanished) is a not-live answer like any other. It never
     # reaches the runner as an exception, which the runner's cleanup would read as a sent open.
     try {
+        # (r7, adversary-096b6195.json A8: the end is asked before each file step of this setup too: the agent script can be on a share. The agent's own reader, once started, may still make
+        # its one retry 200 ms later: its text is the agent's.)
+        $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc.ToUniversalTime() }
+        $over = { $ends.ContainsKey('EndUtc') -and [DateTime]::UtcNow -ge $ends.EndUtc }
+        $overWhy = 'read-back: the caller''s end had passed before the agent script was read; nothing was started'
         if (-not $AgentScript) { $AgentScript = Join-Path $PSScriptRoot '..\bachelor\ultra-magnus-agent.ps1' }
+        if (& $over) { return & $no $overWhy }
         if (-not (Test-Path -LiteralPath $AgentScript -PathType Leaf)) { return & $no "the agent script is not at $AgentScript" }
+        if (& $over) { return & $no $overWhy }
         $sha = (Get-FileHash -LiteralPath $AgentScript -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (& $over) { return & $no $overWhy }
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($AgentScript, [ref]$null, [ref]$null)
         $fns = @(foreach ($n in 'Get-JobNotAfterVerdict', 'Read-JobNotAfterSidecar') {
             $f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true)
             if ($null -ne $f) { $f.Extent.Text }
         })
         if ($fns.Count -ne 2) { return & $no 'the agent script does not define both Get-JobNotAfterVerdict and Read-JobNotAfterSidecar' }
-        $ends = @{}; if ($PSBoundParameters.ContainsKey('EndUtc')) { $ends.EndUtc = $EndUtc.ToUniversalTime() }
         $arg = [pscustomobject]@{ functions = $fns; dir = ($AgentShare.TrimEnd('\') + '\notafter'); jobId = $JobId; notAfterUtc = $NotAfterUtc; endUtcTicks = $(if ($ends.ContainsKey('EndUtc')) { $ends.EndUtc.Ticks } else { 0L }) }
         $r = Invoke-VenueBoundedRead -ScriptText $script:LivenessReadbackText -Argument $arg -TimeoutSec $TimeoutSec @ends
         if (-not $r.answered) { return & $no "read-back: $($r.error)" }
@@ -1771,7 +1778,9 @@ function Read-VenueLeaseBatchReceipt {
     #>
     param([Parameter(Mandatory)][string]$AgentShare, [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{12}$')][string]$Token, [string]$LeaseId = '', [ValidateRange(1, 600)][int]$TimeoutSec = 30)
     $path = $AgentShare.TrimEnd('\') + '\logs\lease-batch-' + $Token + '.jsonl'
-    $r = Invoke-VenueBoundedRead -ScriptText 'if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllLines($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r7 (adversary-096b6195.json A4): 'Stop', so a read that throws (another process holds the file) is UNKNOWN, as documented; without it the worker
+    # answered with no lines and the locked receipt read ABSENT
+    $r = Invoke-VenueBoundedRead -ScriptText '$ErrorActionPreference = "Stop"; if (Test-Path -LiteralPath $args[0] -PathType Leaf) { [IO.File]::ReadAllLines($args[0]) } else { "<ABSENT>" }' -Argument $path -TimeoutSec $TimeoutSec
     if (-not $r.answered) { return [pscustomobject]@{ state = 'UNKNOWN'; record = $null; error = $r.error } }
     $lines = @($r.value | ForEach-Object { [string]$_ } | Where-Object { $_ })
     if ($lines.Count -eq 1 -and $lines[0] -ceq '<ABSENT>') { return [pscustomobject]@{ state = 'ABSENT'; record = $null; error = $null } }
