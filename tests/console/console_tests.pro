@@ -96,6 +96,11 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_contact_sheet_capture_wiring.cpp \
     $$REPO_ROOT/tests/console/test_playback_achieved_scale_policy.cpp \
     $$REPO_ROOT/tests/console/test_gpu_texture_present_availability_policy.cpp \
+    $$REPO_ROOT/tests/console/test_gl_compute_amaze.cpp \
+    $$REPO_ROOT/tests/console/test_gl_compute_recon.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeContext.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.cpp \
+    $$REPO_ROOT/platform/qt/GpuGlComputeRecon.cpp \
     $$REPO_ROOT/tests/console/test_playback_frame_population_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_lookahead_loop_position_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_drop_frame_advance_policy.cpp \
@@ -138,6 +143,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_recon_warm_run_policy.cpp \
     $$REPO_ROOT/tests/console/test_resize_still_drawing_wait.cpp \
     $$REPO_ROOT/tests/console/test_resize_playback_policy.cpp \
+    $$REPO_ROOT/tests/console/test_playback_lookahead_published_ready.cpp \
     $$REPO_ROOT/tests/console/test_smoke_window_toggle_schedule.cpp \
     $$REPO_ROOT/tests/console/test_playback_gpu_clock_kick_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_warm_output_reuse_policy.cpp \
@@ -270,7 +276,10 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/MainWindowGpuPreviewPolicy.h \
     $$REPO_ROOT/platform/qt/GpuImageUploadPolicy.h \
     $$REPO_ROOT/src/processing/cube_lut.h \
-    $$REPO_ROOT/src/batch/DebayerAdvisor.h
+    $$REPO_ROOT/src/batch/DebayerAdvisor.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeContext.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeAmaze.h \
+    $$REPO_ROOT/platform/qt/GpuGlComputeRecon.h
 
 win32 {
     QMAKE_CFLAGS += -fopenmp

@@ -11,7 +11,9 @@
 #include "DecodeWorker.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "GpuDebayer.h"
+#include "GpuDisplayWindow.h"
 #include "Phase3Breadcrumbs.h"
+#include "PlaybackBackend.h"
 #include "PlaybackFrameRange.h"
 #include "GpuPreviewHostRoute.h"
 #include "PlaybackQualityPolicy.h"
@@ -187,47 +189,7 @@ qint64 stagePixelCount( int width, int height )
     return static_cast<qint64>( width ) * static_cast<qint64>( height );
 }
 
-bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
-                                         int activePlaybackTarget,
-                                         int cutInFrame,
-                                         int cutOutFrame,
-                                         int lookaheadDepth,
-                                         bool loopEnabled )
-{
-    if( activePlaybackTarget < 0 || lookaheadDepth < 0 ) return true;
-
-    const int frame = static_cast<int>( frameNumber );
-    const int depth = std::max( 0, lookaheadDepth );
-    if( frame == activePlaybackTarget ) return true;
-
-    if( cutOutFrame < cutInFrame )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    const int cutIn = std::max( 0, cutInFrame );
-    const int cutOut = std::max( cutIn, cutOutFrame );
-    if( activePlaybackTarget < cutIn || activePlaybackTarget > cutOut
-     || frame < cutIn || frame > cutOut )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    if( !loopEnabled )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= std::min( cutOut, activePlaybackTarget + depth );
-    }
-
-    const int loopSpan = cutOut - cutIn + 1;
-    if( loopSpan <= 0 ) return frame == activePlaybackTarget;
-
-    int distance = frame - activePlaybackTarget;
-    if( distance < 0 ) distance += loopSpan;
-    return distance >= 0 && distance <= depth;
-}
+// playbackFrameWithinLookaheadWindow lives in PlaybackSlotRelease.h (EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1 r2).
 
 bool isGpuPlaybackReconTimingTelemetryKey( const QString &key )
 {
@@ -1719,11 +1681,13 @@ bool RenderFrameThread::hasReadyPlaybackLookaheadFrame( uint32_t frameNumber,
     {
         const FrameSlot &slot = m_frameSlots[i];
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
-        if( slot.frameNumber == frameNumber
-         && slot.presentationContext.playbackLookaheadRequest
-         && slot.presentationContext.presentationGeneration == activeGeneration )
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: published is slot.ready alone; Phase 3 off leaves the state Idle
+        if( playbackLookaheadSlotPublishedFor( slot.ready,
+                                               slot.presentationContext.playbackLookaheadRequest,
+                                               slot.presentationContext.presentationGeneration,
+                                               activeGeneration,
+                                               slot.frameNumber,
+                                               frameNumber ) )
         {
             return true;
         }
@@ -1790,9 +1754,9 @@ int RenderFrameThread::prunePlaybackLookaheadOutsideForwardWindow(
     for( int i = 0; i < static_cast<int>( m_frameSlots.size() ); ++i )
     {
         FrameSlot &slot = m_frameSlots[i];
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: a published slot is slot.ready alone (Phase 3 off leaves it Idle);
+        // acquireReadySlotLocked clears ready, so a presenting slot never passes this test
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
         if( !slot.presentationContext.playbackLookaheadRequest
          || slot.presentationContext.presentationGeneration != activeGeneration )
         {
@@ -2689,6 +2653,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 QStringLiteral("GPU playback recon no-readback request was not armed");
         }
         stampReconStage( "phase3_recon_before_scope_setup_stage_time" );
+        const playback_backend::OpenGlReconScope glReconScope(
+            allowGpuPlaybackReconTexturePrepareOnly && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() );
         const GpuPlaybackReconScope gpuPlaybackReconScope(
             entry.request.presentationContext.playbackActive );
         const GpuPlaybackReconTexturePresentScope gpuPlaybackReconTexturePresentScope(
@@ -3139,6 +3105,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             stampReconStage( "phase3_recon_after_prepared_state_snapshot_stage_time" );
             stampReconStage( "phase3_recon_before_candidate_validation_stage_time" );
             if( gpuPlaybackReconTextureInputAvailable
+             && ( !playback_backend::openGlComputeRequested() || prepareOnlyUsed )
              && gpuPlaybackReconTextureStateSnapshotOk
              && gpuPlaybackReconTextureBayerSnapshotCopied )
             {
@@ -5629,8 +5596,22 @@ bad_frame_redraw:
                             getMlvBlackLevel( m_pMlvObject ) );
                 if ( useGpuAmazeTexturePresent )
                 {
-                    const GpuAmazeDebayerBackendAvailability availability =
-                        gpuAmazeDebayerProbeBackend();
+                    const bool openGlComputeAvailable = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
+                    GpuAmazeDebayerBackendAvailability availability;
+                    if ( openGlComputeAvailable )
+                    {
+                        availability.available = true;
+                        availability.rendererDescription = QStringLiteral("OpenGL 4.3+ Compute");
+                    }
+                    else if ( playback_backend::openGlComputeRequested() )
+                    {
+                        availability.available = false;
+                        availability.reason = QStringLiteral("OpenGL compute AMaZE unavailable");
+                    }
+                    else
+                    {
+                        availability = gpuAmazeDebayerProbeBackend();
+                    }
                     slot.stageTimingTelemetry.insert(
                         QStringLiteral("gpu_amaze_texture_present_preflight_available"),
                         availability.available );
@@ -5649,7 +5630,8 @@ bad_frame_redraw:
                         slot.gpuAmazeTextureBlackLevel = getMlvBlackLevel( m_pMlvObject );
                         slot.gpuAmazeTextureWbMultipliers = normalizedWbMultipliers6500();
                         rendererDescription =
-                            QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
+                            openGlComputeAvailable ? QStringLiteral("pending OpenGL compute AMaZE texture present")
+                                                   : QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
                         usedGpuAmazeDebayer = true;
                         slot.stageTimingTelemetry.insert(
                             QStringLiteral("gpu_amaze_texture_present_candidate"),
@@ -5670,8 +5652,8 @@ bad_frame_redraw:
                 }
                 else
                 {
-                    usedGpuAmazeDebayer =
-                        gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
+                    usedGpuAmazeDebayer = !playback_backend::openGlComputeRequested()
+                        && gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
                                                           slot.rawImage16.data(),
                                                           width,
                                                           height,
@@ -6358,13 +6340,16 @@ bad_frame_redraw:
             postReconBadPixelMapReady );
         if( slot.gpuPlaybackReconTexturePresentCandidate )
         {
+            const bool glComputeReconBackend = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
             slot.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_source"),
                 noReadbackCandidate
                     && slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
                     ? QStringLiteral("cuda_retained_device_bayer16_pending")
                 : noReadbackCandidate
-                    ? QStringLiteral("cuda_gl_r16_pending")
+                    ? ( glComputeReconBackend
+                            ? QStringLiteral("gl_compute_r16_pending")
+                            : QStringLiteral("cuda_gl_r16_pending") )
                     : QStringLiteral("cpu16_reconstructed_bayer") );
         }
     }

@@ -1031,20 +1031,22 @@ def loader_wedged_branches_that_tear_down(llrawproc: str):
     loaded (llrawproc_gpu_export_backend_abandon: no destroy, no error drain, no FreeLibrary) instead of releasing it. A late
     load used to be released (FreeLibrary runs the DLL's process detach) and a late NULL create went to create_failed (error
     drain and FreeLibrary). Returns each wedged branch that tears down, plus a count problem when fewer than the six abandons
-    (seam create, late load, exports resolved late, before create, late create, late ABI call) remain."""
+    (seam create, late load, exports resolved late, before create, late create, late ABI call) remain.
+    PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 (adversary 301908d5:A1): an export lookup refused past the deadline sets
+    lookup_refused (only a deadline read sets it), and its branch is a wedged branch too: seven abandons."""
     code = blank_if0(blank_comments(llrawproc))
     at = code.index("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)\n{")
     body = code[at: code.index("\n}\n", at)]
     problems = []
     abandons = 0
-    for m in re.finditer(r"if\(\s*llrpGpuPlaybackReconWedged\(\)\s*\)\s*\{([^{}]*)\}", body):
+    for m in re.finditer(r"if\(\s*(?:llrpGpuPlaybackReconWedged\(\)|lookup_refused)\s*\)\s*\{([^{}]*)\}", body):
         block = m.group(1)
         if LOADER_TEARDOWN_RE.search(block):
             problems.append("wedged branch tears down: " + " ".join(block.split()))
         if re.search(r"\bllrawproc_gpu_export_backend_abandon\(g\);", block):
             abandons += 1
-    if abandons < 6:
-        problems.append(f"{abandons} wedged abandons in the loader, 6 expected")
+    if abandons < 7:
+        problems.append(f"{abandons} wedged abandons in the loader, 7 expected")
     helper = re.search(r"static void llrawproc_gpu_export_backend_abandon\(llrawprocGpuExportBackend_t \* g\)\s*\{([^{}]*)\}", code)
     if not helper:
         problems.append("the abandon helper (gone)")

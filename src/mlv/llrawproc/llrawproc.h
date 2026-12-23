@@ -72,6 +72,11 @@ int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_de
 void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePresentPreferredForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled);
+/* Thread-scoped OpenGL routing for Qt's prepare-only path. Negative means
+ * explicitly selected but unavailable, zero leaves native CUDA policy alone.
+ * The setter returns the previous value for nested planning scopes. */
+int llrpSetOpenGlReconRouteForCurrentThread(int route);
+int llrpOpenGlReconRouteForCurrentThread(void);
 int llrpResetGpuPlaybackReconRunForTesting(void);
 int llrpGpuPlaybackReconLastRunAttemptedForTesting(void);
 int llrpGpuPlaybackReconLastRunRcForTesting(void);
@@ -465,7 +470,33 @@ void llrpSetGpuReconEventLogger(llrpGpuReconEventLogger_t logger);
  * "recon:preupload" on the preupload's own thread, failure only; its "no free
  * slot" back-pressure return is not reported unless a CUDA code was noted.
  * NULL uninstalls; with no sink the cost is one pointer test per call, and with
- * a sink one relaxed load per call while no code is pending. */
+ * a sink one relaxed load per call while no code is pending.
+ * PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4/r5: when the CUDA probe's
+ * availability check (llrpGpuPlaybackReconProbeBackend) is refused, the codes
+ * kept from before its own create (a released backend's, the destroy of the
+ * backend this check replaced included) are emitted first, as
+ * "recon:uncaptured" orphans. The codes noted from its create on (its create's,
+ * and the cleanup of the backend it failed to make) follow as orphans of stage
+ * LLRP_GPU_STAGE_PROBE_CREATE, so a listener can tell the probe's own code from
+ * an older one by the record alone. r5: the check makes no drain call of its
+ * own; a loaded backend's pending codes stay for the next captured call.
+ * r8: a DLL with no sequence word but with its pending words (r5, r6) splits
+ * each channel at its pending count read at the mark: a code is sent as the
+ * probe's only when it was queued behind every code pending then.
+ * r11 (sol r10 B1, B2): a code is the probe's only by its identity, never by
+ * its place alone: it lies provably after the mark AND its site is a "create:"
+ * site (only igpu_recon_create notes those, and it runs only under the backend
+ * mutex the probe holds). r14: or one of the exact sites a DLL built before
+ * r11 noted inside igpu_recon_create ("cudaSetDevice(dev)",
+ * "cudaGetDeviceProperties(&prop, dev)", "stream_rc", "const_rc"; no version
+ * notes them anywhere else). A code whose owner the record cannot prove goes out as
+ * LLRP_GPU_STAGE_PROBE_UNATTRIBUTED: one provably after the mark at any other
+ * site (another operation's), one the pending split cannot place because the
+ * ring dropped notes after the mark, and every appended code of a DLL that gave
+ * the mark no count. A listener books no key for it (neither the open clip nor
+ * the startup key) and never sets safe start from it. */
+#define LLRP_GPU_STAGE_PROBE_CREATE "recon:probe_create"
+#define LLRP_GPU_STAGE_PROBE_UNATTRIBUTED "recon:probe_unattributed"
 typedef void (*llrpGpuStageTelemetrySink_t)(const char * stage, int rc, double ms,
                                             int cuda_code, const char * cuda_name,
                                             const char * site, const char * role,

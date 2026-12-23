@@ -302,16 +302,35 @@ void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled)
     g_llrawproc_gpu_playback_texture_prepare_only_allowed = enabled != 0;
 }
 
+static MLV_THREAD_LOCAL int g_open_gl_recon_route = 0;
+
+int llrpSetOpenGlReconRouteForCurrentThread(int route)
+{
+    const int previous = g_open_gl_recon_route;
+    g_open_gl_recon_route = route;
+    return previous;
+}
+
+int llrpOpenGlReconRouteForCurrentThread(void)
+{
+    return g_open_gl_recon_route;
+}
+
 static int llrawproc_gpu_playback_recon_enabled(void)
 {
     if(llrpGpuCudaSuppressed()) return 0;
+    if (g_open_gl_recon_route)
+        return g_open_gl_recon_route > 0
+            && g_llrawproc_gpu_playback_recon_allowed
+            && g_llrawproc_gpu_playback_texture_prepare_only_allowed
+            && g_llrawproc_gpu_playback_texture_present_preferred;
     return g_llrawproc_gpu_playback_recon_allowed
         && llrawproc_env_truthy_value(getenv("MLVAPP_GPU_PLAYBACK_RECON"));
 }
 
 static int llrawproc_gpu_playback_retain_device_output_enabled(void)
 {
-    return llrawproc_env_truthy_value(
+    return !g_open_gl_recon_route && llrawproc_env_truthy_value(
         getenv("MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT"));
 }
 
@@ -785,6 +804,7 @@ static int llrawproc_gpu_playback_recon_state_matches_validated_config(
     if(state->use_alias_map != 0 && state->use_alias_map != 1) return 0;
     if(state->use_fullres != 1) return 0;
     if(state->chroma_smooth_method < 0 || state->chroma_smooth_method > 1) return 0;
+    if(g_open_gl_recon_route && state->chroma_smooth_method != 0) return 0;
 
     /* Within the HQ-config class, admit by DEFAULT for arbitrary
      * is_bright / ev_correction / black_delta. These vary per clip
@@ -924,6 +944,7 @@ typedef int (*llrawproc_gpu_set_amaze_frame_fn)(igpu_recon_backend*, const igpu_
 typedef int (*llrawproc_gpu_take_cuda_error_fn)(int, igpu_cuda_error_t*);
 typedef int (*llrawproc_gpu_drain_cuda_errors_fn)(int, igpu_cuda_error_t*, int, unsigned long long*);
 typedef const volatile long * (*llrawproc_gpu_cuda_error_pending_word_fn)(int);
+typedef const volatile unsigned long long * (*llrawproc_gpu_cuda_error_sequence_word_fn)(void);
 
 typedef struct
 {
@@ -979,6 +1000,11 @@ typedef struct
      * with one relaxed load at each captured call's entry (NULL: no check). */
     llrawproc_gpu_drain_cuda_errors_fn drain_cuda_errors;
     const volatile long * cuda_error_pending[2];
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 (adversary 4b0306a5:A1): optional igpu_recon_cuda_error_sequence_word,
+     * the address of the DLL's newest note sequence number (every queued note carries its own). Fetched with the pending
+     * words; read with one atomic load at a probe's mark only (llrawproc_gpu_probe_boundary_mark), so the mark makes no call
+     * into the DLL and takes none of its locks. r6 read igpu_recon_last_cuda_error there, under the slot's untimed mutex. */
+    const volatile unsigned long long * cuda_error_sequence;
     int clip_configured;
     igpu_recon_clip_t configured_clip;
     int luts_configured;
@@ -1688,7 +1714,10 @@ typedef struct
 } llrawprocFakeGpuCudaErrorRing_t;
 static llrawprocFakeGpuCudaErrorRing_t g_llrawproc_fake_gpu_backend_cuda_errors[2];
 static volatile long g_llrawproc_fake_gpu_backend_cuda_error_pending[2];
-static unsigned long long g_llrawproc_fake_gpu_backend_cuda_error_count = 0;
+static volatile unsigned long long g_llrawproc_fake_gpu_backend_cuda_error_count = 0;   /* r7: also the fake's sequence word */
+/* r7 test-only (adversary 4b0306a5:A1): calls into the fake's error exports that a real DLL serves under its error slot's
+ * mutex (take, drain), counted so a test can show what a probe calls before its create. */
+static volatile LONG g_llrawproc_fake_gpu_backend_locked_error_calls = 0;
 /* r5: notes a test arms to be noted INSIDE the fake's next call on a channel
  * (run for render, preupload_frame for preupload), before its injected
  * failure's own note: what a failing map and then its cleanup do. */
@@ -2290,6 +2319,7 @@ static int llrawproc_fake_gpu_backend_last_timing(igpu_recon_backend * b,
 static int llrawproc_fake_gpu_backend_take_cuda_error(int channel, igpu_cuda_error_t * out)
 {
     llrawprocFakeGpuCudaErrorRing_t * r;
+    InterlockedIncrement(&g_llrawproc_fake_gpu_backend_locked_error_calls);
     if(!out || channel < 0 || channel > 1) return -1;
     r = &g_llrawproc_fake_gpu_backend_cuda_errors[channel];
     memset(out, 0, sizeof(*out));
@@ -2309,6 +2339,7 @@ static int llrawproc_fake_gpu_backend_drain_cuda_errors(int channel,
 {
     llrawprocFakeGpuCudaErrorRing_t * r;
     int i, n;
+    InterlockedIncrement(&g_llrawproc_fake_gpu_backend_locked_error_calls);
     if(!out || capacity < LLRAWPROC_FAKE_GPU_CUDA_ERROR_PENDING || channel < 0 || channel > 1) return -1;
     r = &g_llrawproc_fake_gpu_backend_cuda_errors[channel];
     n = r->size;
@@ -2326,6 +2357,20 @@ static const volatile long * llrawproc_fake_gpu_backend_cuda_error_pending_word(
 {
     if(channel < 0 || channel > 1) return NULL;
     return &g_llrawproc_fake_gpu_backend_cuda_error_pending[channel];
+}
+
+/* r7: as igpu_cuda_error_slot.h's sequence_word(): the sequence number of the newest note (0 = none yet), no lock. */
+static const volatile unsigned long long * llrawproc_fake_gpu_backend_cuda_error_sequence_word(void)
+{
+    return &g_llrawproc_fake_gpu_backend_cuda_error_count;
+}
+
+/* r7 test-only: the fake's locked error-export calls so far; reset (non-zero) zeroes the count after reading it. */
+long llrpFakeGpuBackendLockedErrorCallsForTesting(int reset);
+long llrpFakeGpuBackendLockedErrorCallsForTesting(int reset)
+{
+    return reset ? InterlockedExchange(&g_llrawproc_fake_gpu_backend_locked_error_calls, 0)
+                 : InterlockedCompareExchange(&g_llrawproc_fake_gpu_backend_locked_error_calls, 0, 0);
 }
 
 /* Test-only: the fake's next run returns rc (non-zero) and, when cuda_code is
@@ -2462,12 +2507,24 @@ static int llrawproc_fake_gpu_backend_reset_gl_texture_resources(igpu_recon_back
     return 0;
 }
 
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 test-only (adversary faf16828:A1): called by the fake's destroy, which the
+ * create-for-testing route also uses, as igpu_recon_destroy's GL cache reset on a backend that holds a cached GL resource
+ * notes gl_cache:unregister while a backend replacement releases it. NULL in the app. */
+typedef void (*llrawproc_gpu_destroy_for_testing_fn)(void * backend);
+static llrawproc_gpu_destroy_for_testing_fn g_llrawproc_gpu_destroy_for_testing = NULL;
+int llrpSetGpuReconDestroyForTesting(void (*destroy)(void * backend));
+int llrpSetGpuReconDestroyForTesting(void (*destroy)(void * backend))
+{
+    g_llrawproc_gpu_destroy_for_testing = destroy;
+    return 1;
+}
+
 /* r6: as igpu_recon_destroy, whose GL cache reset can note gl_cache:unregister
  * just before the DLL is freed: it notes what the test armed. */
 static void llrawproc_fake_gpu_backend_destroy(igpu_recon_backend * b)
 {
-    (void)b;
     llrawproc_fake_gpu_backend_note_armed(IGPU_CUDA_ERROR_CHANNEL_RENDER);
+    if(g_llrawproc_gpu_destroy_for_testing) g_llrawproc_gpu_destroy_for_testing((void *)b);
 }
 
 /* Test-only hook: install (1) or remove (0) the fake backend above in place
@@ -2802,10 +2859,36 @@ int llrpGpuExportBackendUnavailableForTesting(void)
     return g_llrawproc_gpu_export_backend.unavailable;
 }
 
-static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name)
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 (adversary 301908d5:A1): every export lookup of the loader goes through here,
+ * so each GetProcAddress (it takes the loader lock) starts only after a fresh probe deadline read of its own, never on an
+ * earlier lookup's or callback's. Past the deadline it looks nothing up, returns NULL and sets *refused (it stays set, and
+ * every later lookup refuses too), and the loader abandons the module once the lookups end: a refused lookup is never read
+ * as a missing export of a live backend. Test-only: a hook called with each name just before the lookup's deadline read
+ * (the fake clock of PlaybackBackendApply.EveryLoaderLookupStartsBeforeTheDeadlineAcrossEveryLookupPosition), and the count of
+ * the lookups made. */
+static void (*g_llrawproc_gpu_export_lookup_hook_for_testing)(const char * name) = NULL;
+static volatile LONG g_llrawproc_gpu_export_lookups_made = 0;
+void llrpSetGpuExportLookupHookForTesting(void (*hook)(const char * name));
+void llrpSetGpuExportLookupHookForTesting(void (*hook)(const char * name)) { g_llrawproc_gpu_export_lookup_hook_for_testing = hook; }
+long llrpGpuExportLookupsMadeForTesting(int reset);
+long llrpGpuExportLookupsMadeForTesting(int reset)
 {
-    FARPROC proc = GetProcAddress(dll, name);
-    if(!proc)
+    return reset ? InterlockedExchange(&g_llrawproc_gpu_export_lookups_made, 0)
+                 : InterlockedCompareExchange(&g_llrawproc_gpu_export_lookups_made, 0, 0);
+}
+
+static FARPROC llrawproc_gpu_export_lookup(HMODULE dll, const char * name, int * refused)
+{
+    if(g_llrawproc_gpu_export_lookup_hook_for_testing) g_llrawproc_gpu_export_lookup_hook_for_testing(name);
+    if(*refused || llrpGpuPlaybackReconWedged()) { *refused = 1; return NULL; }
+    InterlockedIncrement(&g_llrawproc_gpu_export_lookups_made);
+    return GetProcAddress(dll, name);
+}
+
+static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name, int * refused)
+{
+    FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);
+    if(!proc && !*refused)
     {
 #ifndef STDOUT_SILENT
         printf("MLVAPP_GPU_EXPORT: missing backend symbol %s\n", name);
@@ -2823,6 +2906,22 @@ int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
 int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
 {
     g_llrawproc_gpu_create_for_testing = create;
+    return 1;
+}
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 pass 1 test-only (adversary c32d2535:A3): with 1, the create-for-testing route
+ * also takes the in-process fake's error exports (take, drain, pending word), so the DLL's own notes, pending before the
+ * create included, are drained by the release as a real DLL's are. r5 pass 2 (69460492:A2): with 2, the same without the
+ * pending word, as a DLL that predates it. 0 (the default) keeps the route as it was. r6 (adversary 11788aac:A1): modes 1
+ * and 2 also take the fake's note count for the mark; with 3, take and drain alone, so the mark reads no note count. r7
+ * (adversary 4b0306a5:A1): that count is the fake's sequence word (igpu_recon_cuda_error_sequence_word), read with one
+ * atomic load; mode 3 stands for every DLL built before it (r6 read igpu_recon_last_cuda_error, a locked call). r8 (adversary
+ * 301908d5:A2): mode 3 is now a DLL with neither word (built before r5); mode 4, the pending words and no sequence word,
+ * stands for an r5 or r6 DLL, whose mark reads the pending counts (LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING). */
+static volatile LONG g_llrawproc_gpu_create_for_testing_fake_errors = 0;
+int llrpSetGpuReconCreateForTestingFakeErrors(int mode);
+int llrpSetGpuReconCreateForTestingFakeErrors(int mode)
+{
+    InterlockedExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, (mode >= 1 && mode <= 4) ? mode : 0);
     return 1;
 }
 static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); return present; }   /* r19: the default-absence pin is NOT lifted here (a render worker could load between this check and the label) */ void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, pinned ? 1 : 0); } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0, 0) != 0; }   /* r19 (4dd9315f:A1): see llrawproc.h */ void llrpGpuPlaybackReconPinOff(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, pinned ? 1 : 0); } int llrpGpuPlaybackReconPinnedOff(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_pinned_off, 0, 0) != 0; }   /* r19 (6a14e44d:A6): see llrawproc.h */
@@ -2844,6 +2943,53 @@ int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap)
     if(cap > (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]))) cap = (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]));
     return llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)cap);
 }
+
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 (adversary faf16828:A1): where the CUDA probe's own work starts in the released
+ * notes. The probe's guarded check (llrawproc_gpu_recon_backend_available_guarded, the one caller that names its backend)
+ * lends the loader its record through g_llrawproc_gpu_probe_boundary for the length of its check, under the backend mutex;
+ * every other check leaves it NULL. The loader marks each channel's released-notes count and drops immediately before the
+ * probe's own create (the test seam and the DLL route), so the release of a backend this check replaced (its destroy's
+ * gl_cache:unregister, kept by keep_released) and of a cached miss lie before the mark, and only what the create and its
+ * failure's cleanup noted lies after it. No mark (refused before any create): nothing is the probe's own.
+ * r5 pass 1 (adversary c32d2535:A3): a freshly loaded DLL can already hold notes on its channels before the create. The
+ * release after a failed create drains them ahead of the create's own, so they are older too.
+ * r6 (adversary 11788aac:A1): r5 counted them from the pending word, less the ring's evictions bounded by the drops drained
+ * after the mark; a ring that had already dropped notes before the mark over-counted the evictions and labelled an older
+ * note the probe's. Every note the DLL queues carries its sequence number (igpu_cuda_error_t.count, counted on both
+ * channels since the DLL loaded), so the mark reads the newest one. A note drained after the mark is the probe's exactly
+ * when its count is past that: no eviction or drop can move it. older_rule says how the appended notes split.
+ * r7 (adversary 4b0306a5:A1): r6 read that number with igpu_recon_last_cuda_error, a call that takes the DLL's error-slot
+ * mutex (untimed) between the loader's last deadline read and the create. The mark now reads the DLL's sequence word
+ * (igpu_recon_cuda_error_sequence_word, fetched with the pending words) with one atomic load: no call, no lock. */
+#define LLRAWPROC_GPU_PROBE_OLDER_NONE 0   /* the backend has no note queue (no take, no drain): nothing drained after the mark predates it */
+#define LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ 1 /* a note with count <= seq is older, one past it is the probe's */
+#define LLRAWPROC_GPU_PROBE_OLDER_ALL 2    /* a note queue but no count at the mark (no sequence word and, r8, no pending
+                                            * words: a DLL built before r5, or the deadline passed before they were
+                                            * fetched): no note is proven the
+                                            * probe's; r11 (sol r10 B2 sibling): nor
+                                            * older, so every appended note goes out
+                                            * unattributed, never charged to a clip */
+/* r8 (adversary 301908d5:A2): a DLL built before r7 (no sequence word) that has its pending words: the mark reads each
+ * channel's pending note count with one atomic load (no call, no lock, as the sequence word). A drain hands a channel's notes
+ * out oldest first, and the probe's create can only queue notes behind those pending at the mark, so on each channel the first
+ * pending[channel] notes drained after the mark are older and the rest are the probe's. A ring eviction after the mark
+ * removes older notes first, so the count can only call a probe's note older, never an older note the probe's: exact when
+ * the ring evicts nothing after the mark, and short of the probe's own (never past them) otherwise. r6's last-error read
+ * gave such a DLL the exact split with a locked call before the create (4b0306a5:A1); r7 sent all its notes out as older.
+ * r11 (sol r10 B2): "short of the probe's own" sent a probe's evicting note out as older, which charges the open clip. Only
+ * pending - (drops drained after the mark) notes are now older; the rest of the pending count goes out unattributed. */
+#define LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING 3
+typedef struct
+{
+    int marked;
+    int count[2];
+    unsigned long long dropped[2];
+    int older_rule;
+    unsigned long long seq;
+    long pending[2];   /* r8: LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING only, each channel's pending note count at the mark */
+} llrawprocGpuProbeBoundary_t;
+static llrawprocGpuProbeBoundary_t * g_llrawproc_gpu_probe_boundary = NULL;   /* guarded by the backend mutex */
+static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t * g);
 
 /* backend_name_override: NULL resolves the name from the environment (llrawproc_gpu_recon_backend_name). */
 static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)
@@ -2899,6 +3045,20 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         g->run = llrawproc_fake_gpu_backend_run;
         g->last_timing = llrawproc_fake_gpu_backend_last_timing;
         g->destroy = llrawproc_fake_gpu_backend_destroy;
+        if(InterlockedCompareExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, 0, 0) != 0)
+        {
+            g->take_cuda_error = llrawproc_fake_gpu_backend_take_cuda_error;
+            g->drain_cuda_errors = llrawproc_fake_gpu_backend_drain_cuda_errors;
+            const LONG fake_errors = InterlockedCompareExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, 0, 0);
+            if(fake_errors == 1 || fake_errors == 2)
+                g->cuda_error_sequence = llrawproc_fake_gpu_backend_cuda_error_sequence_word();
+            if(fake_errors == 1 || fake_errors == 4)   /* r8 (301908d5:A2): 4, the pending words and no sequence word */
+            {
+                g->cuda_error_pending[0] = llrawproc_fake_gpu_backend_cuda_error_pending_word(0);
+                g->cuda_error_pending[1] = llrawproc_fake_gpu_backend_cuda_error_pending_word(1);
+            }
+        }
+        llrawproc_gpu_probe_boundary_mark(g);   /* r5 (faf16828:A1): the probe's own codes start here */
         g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): as the DLL route below: a late create is never used; r23 (25cc9c1e:A1): a late NULL is abandoned too, never torn down */
         if(!g->backend)
         {
@@ -2944,10 +3104,12 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
                  dll_path);
     }
 
+    int lookup_refused = 0;   /* r8 (adversary 301908d5:A1): set by the first lookup refused past the deadline */
+#define LLRAWPROC_GPU_LOOKUP(symbol) llrawproc_gpu_export_lookup(g->dll, symbol, &lookup_refused)
 #define LLRAWPROC_GPU_RESOLVE_TYPED(member, type, symbol) \
     do { \
         union { FARPROC raw; type typed; } resolved; \
-        resolved.raw = llrawproc_gpu_export_resolve(g->dll, symbol); \
+        resolved.raw = llrawproc_gpu_export_resolve(g->dll, symbol, &lookup_refused); \
         g->member = resolved.typed; \
     } while(0)
 
@@ -2961,86 +3123,95 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
     LLRAWPROC_GPU_RESOLVE_TYPED(last_timing, llrawproc_gpu_last_timing_fn, "igpu_recon_last_timing");
     {
         union { FARPROC raw; llrawproc_gpu_preupload_frame_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_preupload_frame");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_preupload_frame");
         g->preupload_frame = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_run_preuploaded_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_run_preuploaded");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_run_preuploaded");
         g->run_preuploaded = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_last_preupload_status_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_last_preupload_status");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_last_preupload_status");
         g->last_preupload_status = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_last_device_output_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_last_device_output");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_last_device_output");
         g->last_device_output = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_retain_last_device_output_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_retain_last_device_output");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_retain_last_device_output");
         g->retain_last_device_output = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_release_retained_device_output_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_release_retained_device_output");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_release_retained_device_output");
         g->release_retained_device_output = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_copy_last_device_output_to_gl_texture_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_copy_last_device_output_to_gl_texture");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_copy_last_device_output_to_gl_texture");
         g->copy_last_device_output_to_gl_texture = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_allocated_bytes_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_allocated_bytes");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_allocated_bytes");
         g->allocated_bytes = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_reset_gl_texture_resources_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_reset_gl_texture_resources");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_reset_gl_texture_resources");
         g->reset_gl_texture_resources = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_set_reduced_iso_notch_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_set_reduced_iso_notch");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_set_reduced_iso_notch");
         g->set_reduced_iso_notch = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_set_iso_pattern_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_set_iso_pattern");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_set_iso_pattern");
         g->set_iso_pattern = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_set_amaze_frame_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_set_amaze_frame");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_set_amaze_frame");
         g->set_amaze_frame = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_take_cuda_error_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_take_cuda_error");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_take_cuda_error");
         g->take_cuda_error = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_drain_cuda_errors_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_drain_cuda_errors");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_drain_cuda_errors");
         g->drain_cuda_errors = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_cuda_error_pending_word_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_cuda_error_pending_word");
+        union { FARPROC raw; llrawproc_gpu_cuda_error_sequence_word_fn typed; } sequence;
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_cuda_error_pending_word");
+        /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 (4b0306a5:A1): the sequence word's address, for the probe's mark. Its
+         * symbol is looked up with the others, before any callback (r7 pass 1, b6832e0f:A1: a lookup placed after the
+         * pending-word callbacks started with no deadline read before it); its callback, a lock-free address read, starts
+         * only after a fresh deadline read, as the pending words' do, and those stay the last step before the final gate. */
+        sequence.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_cuda_error_sequence_word");
+        if(sequence.typed && (g->drain_cuda_errors || g->take_cuda_error) && !llrpGpuPlaybackReconWedged())
+            g->cuda_error_sequence = sequence.typed();
         if(resolved.typed && g->drain_cuda_errors && !llrpGpuPlaybackReconWedged())   /* r19 (6a14e44d:A3): no pending-word callback after the deadline */
-        {
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] =
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_RENDER);
+        if(resolved.typed && g->drain_cuda_errors && g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] && !llrpGpuPlaybackReconWedged())   /* r8 (301908d5:A3): each callback reads the deadline itself, never on the one before it */
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD] =
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);
-        }
     }
 
+#undef LLRAWPROC_GPU_LOOKUP
+    if(lookup_refused) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r8 (301908d5:A1): a lookup refused past the deadline; the module is left loaded and unused, as every late stage leaves it (r23, 25cc9c1e:A1) */
 #undef LLRAWPROC_GPU_RESOLVE_TYPED
 
     if(!g->create || !g->destroy || !g->abi_version || !g->describe ||
@@ -3049,7 +3220,7 @@ static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll,
         if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);   /* r23 (25cc9c1e:A1 sibling): the deadline passed while the exports were resolved: no unload */
         return 0;
     }
-    if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge; r23 (25cc9c1e:A1 sibling): and no unload either */
+    llrawproc_gpu_probe_boundary_mark(g); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge; r23 (25cc9c1e:A1 sibling): and no unload either; r5 (faf16828:A1): the probe's own codes start at this create; r7 (4b0306a5:A1): the mark is one atomic load of the sequence word, with no DLL call, and this read follows it */
     g->backend = g->create(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): a create that returned after the deadline gets no ABI call, no destroy and no unload (each runs DLL code): the backend and its module are left as a stuck driver leaves them, never used; r23 (25cc9c1e:A1): a NULL it returned as well (create_failed drained and unloaded it) */
     if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION || llrpGpuPlaybackReconWedged())   /* r23 (25cc9c1e:A1 sibling): an ABI call that returned after the deadline */
     {
@@ -3128,6 +3299,11 @@ typedef struct
     double ms;
     llrawprocGpuCudaNotes_t orphans; /* pending at the call's entry: not this call's */
     llrawprocGpuCudaNotes_t noted;   /* noted during this failed call: [0] primary */
+    int probe_own_from; /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5: set by take_probe_refused only; orphans[probe_own_from,
+                         * count) are the refused probe's own, [0, probe_own_from) older (emit_checked) */
+    int probe_after_mark_from; /* r11 (sol r10 B1, B2): orphans[probe_own_from, probe_after_mark_from) cannot be placed on either
+                                * side of the mark (unattributed); from it on they lie provably after the mark, and each is the
+                                * probe's only by its create: site (llrawproc_gpu_note_is_the_creates) */
 } llrawprocGpuStageTelemetryEvent_t;
 
 /* GPU-LOSS-EMIT-BEFORE-UNLOCK-1: see llrpSetGpuDeviceLossClassifier in llrawproc.h.
@@ -3316,6 +3492,19 @@ int llrpNoteReleasedCudaErrorForTesting(int channel, int code)
     return 1;
 }
 
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 pass 1 test-only (adversary c32d2535:A2): `dropped` notes a channel lost with
+ * no note kept (a full ring, or a failed append), as a release's drain reports them. Under the backend mutex, as above. */
+int llrpNoteReleasedCudaDropsForTesting(int channel, unsigned long long dropped);
+int llrpNoteReleasedCudaDropsForTesting(int channel, unsigned long long dropped)
+{
+    llrawprocGpuCudaNotes_t none;
+    if(channel < 0 || channel > 1) return 0;
+    memset(&none, 0, sizeof(none));
+    none.dropped = dropped;
+    llrawproc_gpu_cuda_notes_append(&g_llrawproc_gpu_released_notes[channel], &none);
+    return 1;
+}
+
 /* r5: at the entry of a captured call (sink installed). Codes still pending on
  * the call's channel were noted by a call nothing captured (GL copy, GL reset,
  * a retain after a successful run, ...): they are taken now, so they are
@@ -3368,6 +3557,11 @@ static void llrawproc_gpu_stage_telemetry_emit(llrpGpuStageTelemetrySink_t sink,
         sink("recon:uncaptured", 0, -1.0, e->code, e->name, e->site, "orphan",
              i == 0 ? ev->orphans.dropped : 0, e->utc_ms);
     }
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r6 (adversary 91a3d27e:A2 sibling): drops with no surviving note (a drain that
+     * returned none, after takes emptied a ring that had overflowed) go out on one code-0 record, as a failed call's drops
+     * with no noted code do ("primary" below), never discarded with an empty buffer. */
+    if(ev->orphans.count == 0 && ev->orphans.dropped != 0)
+        sink("recon:uncaptured", 0, -1.0, 0, NULL, NULL, "orphan", ev->orphans.dropped, 0.0);
     if(emit_call)
     {
         if(ev->rc == 0)
@@ -3428,7 +3622,9 @@ static void llrawproc_gpu_stage_telemetry_take_leftovers(llrawprocGpuExportBacke
 static int llrawproc_gpu_stage_telemetry_emit_leftovers(llrpGpuStageTelemetrySink_t sink,
                                                         llrawprocGpuStageTelemetryEvent_t ev[2])
 {
-    const int emitted = ev[0].orphans.count + ev[1].orphans.count;
+    /* r6 (91a3d27e:A2 sibling): a drop-only channel is one record */
+    const int emitted = (ev[0].orphans.count != 0 ? ev[0].orphans.count : (ev[0].orphans.dropped != 0 ? 1 : 0))
+                      + (ev[1].orphans.count != 0 ? ev[1].orphans.count : (ev[1].orphans.dropped != 0 ? 1 : 0));
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[0], 0);
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[1], 0);
     return emitted;
@@ -3450,6 +3646,128 @@ static void llrawproc_gpu_stage_telemetry_take_refused(llrawprocGpuStageTelemetr
     }
 }
 
+/* r5 (adversary faf16828:A1): see g_llrawproc_gpu_probe_boundary. Caller holds the backend mutex; reads llrawproc's own
+ * released notes. Outside a probe's check it does nothing. r6 (adversary 11788aac:A1): a backend with a note queue also has
+ * its newest note sequence number read. r7 (adversary 4b0306a5:A1): with one atomic load of the DLL's sequence word, so the
+ * mark calls nothing in the DLL and waits on none of its locks; the loader's wedge check follows the mark before the create,
+ * as before. The load acquires: the DLL stores the word after it queues the note, so every note it numbers is queued. */
+static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t * g)
+{
+    llrawprocGpuProbeBoundary_t * const b = g_llrawproc_gpu_probe_boundary;
+    int channel;
+    if(!b) return;
+    for(channel = 0; channel < 2; ++channel)
+    {
+        b->count[channel] = g_llrawproc_gpu_released_notes[channel].count;
+        b->dropped[channel] = g_llrawproc_gpu_released_notes[channel].dropped;
+        b->pending[channel] = 0;
+    }
+    b->seq = 0;
+    b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_NONE;
+    if(g->drain_cuda_errors || g->take_cuda_error)
+    {
+        b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_ALL;
+        if(g->cuda_error_sequence)
+        {
+            b->seq = __atomic_load_n(g->cuda_error_sequence, __ATOMIC_ACQUIRE);
+            b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ;
+        }
+        else if(g->drain_cuda_errors && g->cuda_error_pending[0] && g->cuda_error_pending[1])
+        {
+            /* r8 (adversary 301908d5:A2): see LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING; one atomic load per channel, no call */
+            for(channel = 0; channel < 2; ++channel)
+            {
+                const long pending = __atomic_load_n(g->cuda_error_pending[channel], __ATOMIC_ACQUIRE);
+                b->pending[channel] = pending < 0 ? 0 : pending;
+            }
+            b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING;
+        }
+    }
+    b->marked = 1;
+}
+
+/* r5 (adversary faf16828:A1, A2): a refused probe check's take, split at the probe's mark. Each channel's released notes
+ * go, whole and in order, to ev[channel]; ev[channel].probe_own_from is where the probe's own start. Notes before it are
+ * older (a backend the check replaced, a released backend's kept codes); from it on they are the probe's (its create and
+ * its failure's cleanup). With no mark (refused before any create) every note is older. Caller holds the backend mutex.
+ * Makes no DLL call: what a loaded backend still holds pending stays on its channel for the next captured call (r4's
+ * pre-take drained it here with no deadline read).
+ * r5 pass 1/2 (adversary c32d2535, 69460492): one buffer per channel and an index, so the split allocates nothing and loses
+ * nothing (c32:A1), labels a known own note as the probe's (69460492:A3), and the channel's drops ride on its first emitted
+ * note as the base reported them (c32:A2; the drops a drain reports are the oldest notes the ring evicted). The DLL's notes
+ * pending at the mark (c32:A3) are older too. r6 (adversary 11788aac:A1): which appended notes those are is read from each
+ * note's own sequence number against the one the mark read (LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ), never from the pending count
+ * and the drops: a drain hands a channel's notes out oldest first, so the older ones are a prefix, and the probe's own
+ * start after the last note at or before the mark (a stray older count later in the run moves the start past it: unproven
+ * notes are never the probe's). A note queue with no count at the mark (LLRAWPROC_GPU_PROBE_OLDER_ALL) cannot show which
+ * notes its create made, so all its notes are older (69460492:A2): the startup key is booked only on proof. A backend with
+ * no note queue (LLRAWPROC_GPU_PROBE_OLDER_NONE) drains nothing, so what was appended after the mark is the probe's. */
+static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTelemetryEvent_t ev[4],
+                                                             const llrawprocGpuProbeBoundary_t * b)
+{
+    int channel;
+    memset(ev, 0, 4 * sizeof(*ev));
+    for(channel = 0; channel < 2; ++channel)
+    {
+        llrawprocGpuCudaNotes_t * const notes = &ev[channel].orphans;
+        int at;
+        int after;
+        int i;
+        *notes = g_llrawproc_gpu_released_notes[channel];
+        memset(&g_llrawproc_gpu_released_notes[channel], 0, sizeof(g_llrawproc_gpu_released_notes[channel]));
+        at = notes->count;
+        after = notes->count;
+        if(b->marked)
+        {
+            const int kept = b->count[channel] < 0 ? 0 : (b->count[channel] > notes->count ? notes->count : b->count[channel]);
+            at = kept;
+            after = kept;
+            if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_ALL)
+                after = notes->count;   /* r11 (sol r10 B2 sibling): no count at the mark, so no appended note is placed */
+            else if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ)
+            {
+                for(i = kept; i < notes->count; ++i)
+                    if(notes->notes[i].count <= b->seq) at = i + 1;
+                after = at;
+            }
+            else if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING)   /* r8 (301908d5:A2) */
+            {
+                /* r11 (sol r10 B2): an eviction after the mark removes the oldest notes, so of the first `pending` appended
+                 * notes only pending - (drops drained after the mark) are surely older; the rest of them may be the create's
+                 * (unattributed), and every note past them was queued after the mark. A drop reported after the mark that
+                 * predates it only widens the unattributed share: it never sends a note out as older or as the probe's. */
+                const long pending = b->pending[channel] < 0 ? 0 : b->pending[channel];
+                const unsigned long long drops = notes->dropped > b->dropped[channel] ? notes->dropped - b->dropped[channel] : 0ULL;
+                const long sure = drops >= (unsigned long long)pending ? 0 : pending - (long)drops;
+                at = (long)(notes->count - kept) <= sure ? notes->count : kept + (int)sure;
+                after = (long)(notes->count - kept) <= pending ? notes->count : kept + (int)pending;
+            }
+        }
+        ev[channel].probe_own_from = at;
+        ev[channel].probe_after_mark_from = after < at ? at : after;
+    }
+}
+
+/* r11 (sol r10 B1; prior 4b0306a5:A2, b6832e0f:A2): the identity half of "the probe's own". Only igpu_recon_create notes a
+ * create: site (create:device_count, create:set_device, ...), and the loader calls it only under the backend mutex the probe
+ * holds, so a note of another operation queued after the mark never carries one.
+ * r14 (adversary 09272715:A1): a DLL built before r11 (which the loader still serves: the pending-word split is for it)
+ * notes create's CKN failures at the stringized call, as its CKN took no site. Those exact sites are the create's too: every
+ * fork/master igpu_recon_cuda.cu version notes them only inside igpu_recon_create (the r14 run's create-sites history scan),
+ * so its proven create loss books the startup key instead of going out unattributed. Matched whole, never as a prefix. */
+static int llrawproc_gpu_note_is_the_creates(const igpu_cuda_error_t * e)
+{
+    static const char * const legacy_create_sites[] = {
+        "cudaSetDevice(dev)", "cudaGetDeviceProperties(&prop, dev)", "stream_rc", "const_rc"
+    };
+    size_t i;
+    if(!e) return 0;
+    if(strncmp(e->site, "create:", 7) == 0) return 1;
+    for(i = 0; i < sizeof(legacy_create_sites) / sizeof(legacy_create_sites[0]); ++i)
+        if(strcmp(e->site, legacy_create_sites[i]) == 0) return 1;
+    return 0;
+}
+
 /* After the unlock: emitted as orphans, or freed when no sink is installed. */
 static void llrawproc_gpu_stage_telemetry_emit_refused(llrpGpuStageTelemetrySink_t sink,
                                                        llrawprocGpuStageTelemetryEvent_t ev[2])
@@ -3463,6 +3781,55 @@ static void llrawproc_gpu_stage_telemetry_emit_refused(llrpGpuStageTelemetrySink
     free(ev[1].orphans.notes);
 }
 
+/* The guarded availability check's emit, after the unlock. For a refused probe with a sink, ev[0..1] hold each channel's
+ * codes split at ev[channel].probe_own_from (llrawproc_gpu_stage_telemetry_take_probe_refused, r5); otherwise ev[2..3]
+ * hold the refused check's codes. PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1, bd22b3c0:A2): the
+ * older codes go first, both channels, as "recon:uncaptured"; a probe's own then go as LLRP_GPU_STAGE_PROBE_CREATE, so
+ * GpuDeviceLossBreaker books only those on the startup key, whatever thread delivers them and whatever their note times
+ * say. A channel's drops ride on its first emitted note. A check that is not the probe's emits as before. */
+static void llrawproc_gpu_stage_telemetry_emit_checked(llrpGpuStageTelemetrySink_t sink,
+                                                       llrawprocGpuStageTelemetryEvent_t ev[4],
+                                                       int probe)
+{
+    int channel;
+    int i;
+    if(!sink || !probe)
+    {
+        llrawproc_gpu_stage_telemetry_emit_refused(sink, ev);
+        llrawproc_gpu_stage_telemetry_emit_refused(sink, ev + 2);
+        return;
+    }
+    for(channel = 0; channel < 2; ++channel)
+    {
+        const llrawprocGpuCudaNotes_t * const n = &ev[channel].orphans;
+        for(i = 0; i < ev[channel].probe_own_from && i < n->count; ++i)
+            sink("recon:uncaptured", 0, -1.0, n->notes[i].code, n->notes[i].name, n->notes[i].site, "orphan",
+                 i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+        /* r6 (adversary 91a3d27e:A2): drops with no surviving note on the channel go out on one code-0 older record (no note
+         * proves them the probe's), never discarded with the empty share */
+        if(n->count == 0 && n->dropped != 0)
+            sink("recon:uncaptured", 0, -1.0, 0, NULL, NULL, "orphan", n->dropped, 0.0);
+    }
+    /* r11 (sol r10 B1, B2): what follows the older share goes out in order, each note as the probe's only when it lies provably
+     * after the mark and carries a create: site; any other (a note the split cannot place, or another operation's) goes out
+     * as LLRP_GPU_STAGE_PROBE_UNATTRIBUTED, which books no key and sets no safe start (GpuDeviceLossBreaker) */
+    for(channel = 0; channel < 2; ++channel)
+    {
+        const llrawprocGpuCudaNotes_t * const n = &ev[channel].orphans;
+        for(i = ev[channel].probe_own_from < 0 ? 0 : ev[channel].probe_own_from; i < n->count; ++i)
+        {
+            const int own = i >= ev[channel].probe_after_mark_from && llrawproc_gpu_note_is_the_creates(&n->notes[i]);
+            sink(own ? LLRP_GPU_STAGE_PROBE_CREATE : LLRP_GPU_STAGE_PROBE_UNATTRIBUTED, 0, -1.0, n->notes[i].code,
+                 n->notes[i].name, n->notes[i].site, "orphan", i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+        }
+    }
+    for(channel = 0; channel < 4; ++channel)
+    {
+        free(ev[channel].orphans.notes);
+        ev[channel].orphans.notes = NULL;
+    }
+}
+
 /* backend_name: NULL resolves the name from the environment. PLAYBACK-BACKEND-SETTING-UI-1 r3: the name is a parameter
  * of this one body, not a second unlocking body. It captures (a refused check's released notes), scans them just before
  * the unlock and emits after it, so the device-loss guard discovers it as a capturing section
@@ -3471,25 +3838,39 @@ static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll
 {
     int available = 0;
     const llrpGpuStageTelemetrySink_t sink = g_llrawproc_gpu_stage_telemetry_sink;
-    llrawprocGpuStageTelemetryEvent_t refused[2];
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: only the CUDA probe (llrpGpuPlaybackReconProbeBackend) names its backend */
+    const int probe = backend_name != NULL;
+    /* [0..1] a refused probe's codes kept from before its own create, [2..3] the probe's own from that create on (a refused
+     * check that is not the probe's: all of them, emitted as before) */
+    llrawprocGpuStageTelemetryEvent_t refused[4];
+    llrawprocGpuProbeBoundary_t boundary;   /* r5 (faf16828:A1): marked by the loader right before the probe's create */
     memset(refused, 0, sizeof(refused));
+    memset(&boundary, 0, sizeof(boundary));
     /* r10 adversary A1: a wedged session (a startup probe stuck holding the mutex) has no backend: no wait */
     if(llrpGpuPlaybackReconWedged()) return 0;
     /* r13 (adversary pass 22 A2 on 864085d3): a render worker that passed the check above and then met a probe stuck in
      * create no longer waits here for good: wedged while it waits, it refuses (the dialog's wait for render idle ends). */
     if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;
     llrawproc_gpu_recon_drain_deferred_releases_locked();
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 (adversary faf16828:A1, A2): a probe lends the loader its boundary record,
+     * which the loader marks right before the probe's own create, and its refused take splits the released notes there.
+     * r4's pre-take (take_leftovers before the check) is gone: it drained the loaded backend's channels, a DLL call with no
+     * read of the probe's deadline (A2), and a backend the check then replaced kept its destroy's codes after it, inside the
+     * probe's own share (A1). Without a sink nothing is split (nothing would be emitted). */
+    if(probe && sink) g_llrawproc_gpu_probe_boundary = &boundary;
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
      * call), so a suppressed session reads it as unavailable, under the lock. */
     if(!llrpGpuCudaSuppressed())
     {
         available = llrawproc_gpu_export_backend_available_named(prefer_playback_dll, backend_name);
-        if(!available) llrawproc_gpu_stage_telemetry_take_refused(refused);
+        if(!available && probe && sink) llrawproc_gpu_stage_telemetry_take_probe_refused(refused, &boundary);
+        else if(!available) llrawproc_gpu_stage_telemetry_take_refused(refused + 2);
     }
-    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
+    g_llrawproc_gpu_probe_boundary = NULL;
+    llrawproc_gpu_suppress_on_device_loss_locked(refused, 4);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
     llrawproc_gpu_recon_wake_waiters();
-    llrawproc_gpu_stage_telemetry_emit_refused(sink, refused);
+    llrawproc_gpu_stage_telemetry_emit_checked(sink, refused, probe);
     return available;
 }
 
@@ -7249,10 +7630,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                          * the backend deliberately rejects different bytes even
                          * when the frame token matches. The call copies into its
                          * pinned slot before this worker can reuse the buffer. */
-                        (void)llrpGpuPlaybackReconPreuploadFrame(
-                            gpu_playback_current_frame_index,
-                            gpu_playback_input,
-                            raw_image_size);
+                        if (!g_open_gl_recon_route)
+                            (void)llrpGpuPlaybackReconPreuploadFrame(
+                                gpu_playback_current_frame_index,
+                                gpu_playback_input,
+                                raw_image_size);
                         if (llrawproc_gpu_playback_retain_device_output_enabled())
                         {
                             llrpGpuPlaybackReconState_t public_gpu_playback_state;
@@ -7459,6 +7841,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
              && !gpu_playback_prepare_only_used
              && dual_iso_recon_ok
              && gpu_playback_input
+             && !g_open_gl_recon_route
              && g_llrawproc_gpu_playback_texture_present_preferred
              && capture_gpu_recon_state)
             {
@@ -8079,7 +8462,15 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     }
     gpu_playback_state.reduced_iso_notch = 1;
 
-    if (llrawproc_gpu_playback_retain_device_output_enabled())
+    if (g_open_gl_recon_route)
+    {
+        // The GL shader consumes the host Bayer directly and applies its own
+        // reduced notch. No CUDA DLL, preupload or retained device pointer.
+        if (g_open_gl_recon_route < 0 || llrpGpuCudaSuppressed()) return 0;
+        memset(&g_llrawproc_gpu_playback_last_retained_device_bayer16, 0,
+               sizeof(g_llrawproc_gpu_playback_last_retained_device_bayer16));
+    }
+    else if (llrawproc_gpu_playback_retain_device_output_enabled())
     {
         const double preupload_start = mlv_stage_timing_now();
         (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);

@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -101,6 +102,89 @@ TEST(GpuDeviceLossBreaker, ProfileKeySanitizesEveryPart)
     ASSERT_TRUE(core::profileKey("a\"b\\c", "d", 1, 1, 12, false).find('\\') == std::string::npos);
 }
 
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r19 (sol r18 B1): the startup-probe key is one no profile key can form, and its row
+// keeps the stored form ("utcMs|key", the key whole) an older build parses. Property over generated parts: every byte 0..255 as
+// a one-byte renderer and driver, "startup" spellings, slashes, and every clip shape the key takes; the oracle is the rule itself
+// (a sanitized part holds no '/', and the startup key holds one).
+TEST(GpuDeviceLossBreaker, NoProfileKeyIsTheStartupLossKeyAndItsRowParsesWhole)
+{
+    const std::string startup = core::kStartupLossKey;
+    ASSERT_EQ(std::string("startup/unknown;unknown;unknown"), startup);
+    ASSERT_EQ(std::string("unknown;unknown;unknown"), core::blankProfileKey());
+    std::vector<std::string> parts = {"", "startup", "startup/unknown", "startup/unknown;unknown;unknown", "/", "\\", "a/b",
+                                      "unknown", "unknown;unknown", "NVIDIA GeForce RTX 3060/PCIe/SSE2", "610.74"};
+    // r19 (adversary 70a02243:A4): the NUL byte too, and both clip encodings
+    for (int b = 0; b < 256; ++b) parts.push_back(std::string(1, static_cast<char>(b)));
+    int points = 0;
+    for (const std::string & renderer : parts)
+    for (const std::string & driver : {std::string(), std::string("610.74"), std::string("startup/"), renderer})
+    for (const int w : {0, 1920})
+    for (const bool compressed : {false, true})
+    {
+        const std::string key = core::profileKey(renderer, driver, w, w ? 1080 : 0, 14, compressed);
+        ASSERT_TRUE(key.find('/') == std::string::npos);
+        ASSERT_TRUE(key != startup);
+        const std::string handled = core::handledLossKey(false, renderer, driver, w, w ? 1080 : 0, 14, compressed);
+        ASSERT_TRUE(handled != startup);
+        ASSERT_EQ(key == core::blankProfileKey() ? std::string() : key, handled);
+        ++points;
+    }
+    ASSERT_TRUE(points > 1000);
+    ASSERT_EQ(startup, core::handledLossKey(true, "NVIDIA GeForce RTX 3060", "610.74", 1920, 1080, 14, false));
+    core::Loss parsed;
+    ASSERT_TRUE(core::parse(core::serialize({1760000000000LL, startup}), &parsed));
+    ASSERT_EQ(1760000000000LL, parsed.utcMs);
+    ASSERT_EQ(startup, parsed.key);
+}
+
+// r19 (sol r18 B1) in the core: a row on the blank profile key is never a repeat, whatever the loss's key; it stays stored. A
+// startup-key row is a startup loss's repeat within the window. Differential over generated histories (each of 0..4 rows a blank,
+// a startup or a clip row, at 0, 1 ms, kWindowMs and kWindowMs + 1 before the loss) against a naive count oracle that skips blank
+// rows and the window's far side.
+TEST(GpuDeviceLossBreaker, ABlankKeyRowIsNeverARepeatAcrossGeneratedHistories)
+{
+    const std::string blank = core::blankProfileKey();
+    const std::string startup = core::kStartupLossKey;
+    const std::string clip = "NVIDIA GeForce RTX 3060;610.74;1920x1080x14u";
+    const std::string keys[] = {blank, startup, clip};
+    const long long ages[] = {0, 1, core::kWindowMs, core::kWindowMs + 1};
+    int points = 0;
+    for (int n = 0; n <= 4; ++n)
+    {
+        int combos = 1;
+        for (int i = 0; i < n; ++i) combos *= 12;
+        for (int c = 0; c < combos; ++c)
+        for (const std::string & lossKey : keys)
+        {
+            std::vector<core::Loss> recent;
+            int code = c;
+            for (int i = 0; i < n; ++i, code /= 12) recent.push_back({kT0 - ages[(code % 12) / 3], keys[code % 3]});
+            std::size_t oracle = 1;
+            for (const core::Loss & e : recent)
+                if (e.key == lossKey && lossKey != blank && kT0 - e.utcMs <= core::kWindowMs) ++oracle;
+            const std::size_t storedBlank = std::count_if(recent.begin(), recent.end(), [&](const core::Loss & e) {
+                return e.key == blank && kT0 - e.utcMs <= core::kWindowMs;
+            });
+            const core::RecordResult r = core::recordLoss(recent, {kT0, lossKey}, kT0);
+            const std::string tag = "n=" + std::to_string(n) + " c=" + std::to_string(c) + " key=" + lossKey + " ";
+            ASSERT_EQ(tag + "count=" + std::to_string(oracle), tag + "count=" + std::to_string(r.sameProfileInWindow));
+            ASSERT_EQ(tag + "set=" + std::to_string(oracle >= 2 ? 1 : 0), tag + "set=" + std::to_string(r.setSafeStart ? 1 : 0));
+            const std::size_t keptBlank = std::count_if(recent.begin(), recent.end() - 1, [&](const core::Loss & e) { return e.key == blank; });
+            ASSERT_EQ(tag + "blank rows kept=" + std::to_string(storedBlank), tag + "blank rows kept=" + std::to_string(keptBlank));
+            ++points;
+        }
+    }
+    ASSERT_EQ(3 * (1 + 12 + 144 + 1728 + 20736), points);
+    // sol's input in the core: the legacy ordinary row 60 s before a startup loss counts nothing.
+    std::vector<core::Loss> legacy = {{kT0 - 60000, blank}};
+    const core::RecordResult b1 = core::recordHandledLoss(legacy, {kT0, startup}, kT0);
+    ASSERT_EQ(1, b1.sameProfileInWindow);
+    ASSERT_FALSE(b1.setSafeStart);
+    ASSERT_EQ(2, (int)legacy.size());
+    ASSERT_EQ(kT0 - 60000, legacy.front().utcMs);
+    ASSERT_EQ(blank, legacy.front().key);
+}
+
 TEST(GpuDeviceLossBreaker, OneLossSetsNoFlag)
 {
     std::vector<core::Loss> recent;
@@ -146,6 +230,416 @@ TEST(GpuDeviceLossBreaker, AtMostEightRecentLossesAreKept)
     ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
     ASSERT_EQ(std::string("p12"), recent.front().key); // the newest eight
     ASSERT_EQ(std::string("p19"), recent.back().key);
+}
+
+// PLAYBACK-BACKEND-R5-A1-CARRY-1 (#962 adversary a25d662a:A9 = 115f56f4:A8 = 73f48105:A11): a stored entry stamped later than
+// the present (a clock step back, a restored or hand-edited store) has a negative age. It is dropped, never counted, so one
+// real loss sets no safe start.
+TEST(GpuDeviceLossBreaker, AStoredLossLaterThanTheNewLossDoesNotCount)
+{
+    std::vector<core::Loss> recent = {{kT0 + 900000, "k"}};
+    const core::RecordResult r = core::recordLoss(recent, {kT0, "k"});
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0, recent[0].utcMs);
+}
+
+TEST(GpuDeviceLossBreaker, AFarFutureStoredLossDoesNotCountAndIsDropped)
+{
+    std::vector<core::Loss> recent = {{32503680000000LL, "k"}}; // the year 3000; parse accepts up to 18 digits
+    const core::RecordResult r = core::recordLoss(recent, {kT0, "k"});
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0, recent[0].utcMs);
+}
+
+// The 3-argument form: the present is the later of nowMs and the loss's time. A loss handled after its fault (a startup probe)
+// still counts an entry stored in (loss, now]; one later than now is dropped. RED on the base: no such overload (no compile).
+TEST(GpuDeviceLossBreaker, AStoredLossBetweenTheLossAndNowCountsAndOneAfterNowIsDropped)
+{
+    std::vector<core::Loss> recent = {{kT0 + 60000, "k"}};
+    const core::RecordResult counted = core::recordLoss(recent, {kT0, "k"}, kT0 + 120000);
+    ASSERT_EQ(2, counted.sameProfileInWindow);
+    ASSERT_TRUE(counted.setSafeStart);
+    ASSERT_EQ(2, (int)recent.size());
+
+    recent = {{kT0 + 60000, "k"}};
+    const core::RecordResult dropped = core::recordLoss(recent, {kT0, "k"}, kT0 + 30000);
+    ASSERT_EQ(1, dropped.sameProfileInWindow);
+    ASSERT_FALSE(dropped.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0, recent[0].utcMs);
+
+    // A nowMs earlier than the loss never moves the present before it: an entry at the loss's own time still counts.
+    recent = {{kT0, "k"}};
+    ASSERT_TRUE(core::recordLoss(recent, {kT0, "k"}, kT0 - 5000).setSafeStart);
+}
+
+// Adversary 37b4ee7a:A5: two counted losses are within kWindowMs of each other on either side. An entry up to the present but
+// more than kWindowMs after the loss is not counted; exactly kWindowMs after it still counts. Adversary 4ba63ef8:A2: the
+// uncounted entry is a real loss (not later than the present), so it is kept.
+TEST(GpuDeviceLossBreaker, AStoredLossMoreThanTheWindowAfterTheLossDoesNotCount)
+{
+    std::vector<core::Loss> recent = {{kT0 + core::kWindowMs + 1, "k"}};
+    const core::RecordResult r = core::recordLoss(recent, {kT0, "k"}, kT0 + core::kWindowMs + 1);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(2, (int)recent.size());
+
+    recent = {{kT0 + core::kWindowMs, "k"}};
+    ASSERT_TRUE(core::recordLoss(recent, {kT0, "k"}, kT0 + core::kWindowMs + 1).setSafeStart);
+}
+
+// Adversary 4ba63ef8:A2: a loss handled late on another profile keeps a real loss stored after it, and the next loss on that
+// entry's profile within the window still counts it.
+TEST(GpuDeviceLossBreaker, ALateLossOnAnotherProfileKeepsARealLossStoredAfterIt)
+{
+    const std::string nv = "NVIDIA GeForce RTX 3060;610.74;1920x1080x14c";
+    std::vector<core::Loss> recent = {{kT0 + 610000, nv}};
+    const core::RecordResult late = core::recordLoss(recent, {kT0, "unknown;unknown;unknown"}, kT0 + 611000);
+    ASSERT_FALSE(late.setSafeStart);
+    ASSERT_EQ(2, (int)recent.size());
+    const core::RecordResult next = core::recordLoss(recent, {kT0 + 620000, nv}, kT0 + 620000);
+    ASSERT_EQ(2, next.sameProfileInWindow);
+    ASSERT_TRUE(next.setSafeStart);
+}
+
+// Adversary 4ba63ef8:A3 (and 37b4ee7a:A6): the window compares never overflow, whatever values the caller passes.
+TEST(GpuDeviceLossBreaker, TheWindowComparesHoldAtTheExtremesOfTheTimestampRange)
+{
+    const long long kMax = std::numeric_limits<long long>::max();
+    std::vector<core::Loss> recent = {{kMax, "k"}};   // later than the loss by 2^63 ms
+    core::RecordResult r = core::recordLoss(recent, {-1, "k"}, kMax);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+
+    recent = {{-1, "k"}};   // earlier than the loss by 2^63 ms: pruned
+    r = core::recordLoss(recent, {kMax, "k"}, kMax);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+}
+
+// r2 (adversary 99c885e3:A1, A7): the handler's fault-time check, core::lossTimeFor(fault, clock). A fault within kWindowMs
+// before the clock reading keeps its time; one at or after the reading, or more than kWindowMs before it, counts at the reading.
+// The compiler evaluates these, and it rejects a signed overflow in a constant expression: `clock - kWindowMs` at the bottom of
+// the range (the old check) does not compile here. RED on 99c885e3: no core::lossTimeFor (no compile).
+namespace
+{
+constexpr long long kLlMin = std::numeric_limits<long long>::min();
+constexpr long long kLlMax = std::numeric_limits<long long>::max();
+static_assert(core::lossTimeFor(kT0, kLlMin) == kLlMin, "a clock at the bottom of the range");
+static_assert(core::lossTimeFor(kLlMin, kLlMax) == kLlMax, "2^64 - 1 ms apart");
+static_assert(core::lossTimeFor(kLlMax - 1, kLlMax) == kLlMax - 1, "1 ms before the top of the range");
+static_assert(core::lossTimeFor(kLlMin, kLlMin + 1) == kLlMin, "1 ms after the bottom of the range");
+static_assert(core::lossTimeFor(kLlMax, kLlMin) == kLlMin, "a fault at the top, a clock at the bottom");
+
+__extension__ typedef __int128 Wide;
+
+// The exact oracle: the 128-bit difference never overflows.
+long long lossTimeOracle(long long fault, long long clock)
+{
+    const Wide d = static_cast<Wide>(clock) - static_cast<Wide>(fault);
+    return d >= 1 && d <= core::kWindowMs ? fault : clock;
+}
+} // namespace
+
+TEST(GpuDeviceLossBreaker, TheFaultTimeIsKeptOnlyWithinTheWindowBeforeTheClock)
+{
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0, kT0 + core::kWindowMs));            // the 99c885e3:A1 reading before the store
+    ASSERT_EQ(kT0 + 600001, core::lossTimeFor(kT0, kT0 + 600001));           // one past the window counts at the reading
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0, kT0 + 1));
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0, kT0));                             // at the reading: the reading (the same time)
+    ASSERT_EQ(kT0, core::lossTimeFor(kT0 + 1, kT0));                         // ahead of the reading: not a time yet
+    ASSERT_EQ(kT0, core::lossTimeFor(0, kT0));                               // no fault time given
+    ASSERT_EQ(kLlMin, core::lossTimeFor(kT0, kLlMin));
+
+    // Property against the exact oracle: the range's edges and the window's edges, crossed with each other and with offsets
+    // around them, and pseudo-random 64-bit pairs.
+    std::vector<long long> anchors = {kLlMin, kLlMin + 1, -core::kWindowMs - 1, -1, 0, 1, core::kWindowMs, core::kWindowMs + 1,
+                                      kT0, kLlMax - core::kWindowMs - 1, kLlMax - 1, kLlMax};
+    int checked = 0;
+    for (const long long fault : anchors)
+    {
+        for (const long long clock : anchors)
+        {
+            ASSERT_EQ(lossTimeOracle(fault, clock), core::lossTimeFor(fault, clock));
+            ++checked;
+        }
+        for (const long long d : {-2LL, -1LL, 0LL, 1LL, 2LL, core::kWindowMs - 1, core::kWindowMs, core::kWindowMs + 1})
+        {
+            const long long clock = static_cast<long long>(static_cast<unsigned long long>(fault) + static_cast<unsigned long long>(d));
+            ASSERT_EQ(lossTimeOracle(fault, clock), core::lossTimeFor(fault, clock));
+            ++checked;
+        }
+    }
+    unsigned long long x = 0x9E3779B97F4A7C15ULL;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    for (int i = 0; i < 20000; ++i)
+    {
+        const long long fault = static_cast<long long>(next());
+        const long long clock = (i & 1) ? static_cast<long long>(next())
+                                        : static_cast<long long>(static_cast<unsigned long long>(fault)
+                                                                 + next() % static_cast<unsigned long long>(2 * core::kWindowMs + 5)
+                                                                 - 2);
+        ASSERT_EQ(lossTimeOracle(fault, clock), core::lossTimeFor(fault, clock));
+        ++checked;
+    }
+    ASSERT_EQ(12 * 12 + 12 * 8 + 20000, checked);
+}
+
+// r2 (adversary d6aac082:A1): the handler's form drops every stored entry later than nowMs whatever the loss's own time. After a
+// clock step back the loss (checked against an earlier reading) is later than nowMs; it keeps its time and lifts no bound.
+// RED on d6aac082: no core::recordHandledLoss (no compile); the pipeline rows show the handler's behaviour.
+TEST(GpuDeviceLossBreaker, TheHandlersFormDropsEveryStoredLossLaterThanItsClock)
+{
+    std::vector<core::Loss> recent = {{kT0 + 4000, "k"}};
+    core::RecordResult r = core::recordHandledLoss(recent, {kT0 + 4500, "k"}, kT0 + 2000);
+    ASSERT_EQ(1, r.sameProfileInWindow);
+    ASSERT_FALSE(r.setSafeStart);
+    ASSERT_EQ(1, (int)recent.size());
+    ASSERT_EQ(kT0 + 4500, recent[0].utcMs);
+
+    recent = {{kT0 + 2000, "k"}};   // at the clock: counts
+    ASSERT_TRUE(core::recordHandledLoss(recent, {kT0 + 4500, "k"}, kT0 + 2000).setSafeStart);
+
+    // Differential against an exact oracle: up to six stored entries (under the kMaxRecent cap) around a loss and a clock drawn
+    // across the window's edges. An entry counts when it is on the loss's profile, not later than the clock, and within
+    // kWindowMs of the loss on either side (128-bit differences); the result is the 2-argument count with nothing later kept.
+    unsigned long long x = 0xD1B54A32D192ED03ULL;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    const long long offsets[] = {-core::kWindowMs - 1, -core::kWindowMs, -1, 0, 1, core::kWindowMs, core::kWindowMs + 1, -4000,
+                                 2500, 300000};
+    int checked = 0;
+    for (int i = 0; i < 20000; ++i)
+    {
+        const long long lossMs = kT0 + static_cast<long long>(next() % 5000);
+        const long long nowMs = lossMs + offsets[next() % 10];
+        std::vector<core::Loss> stored;
+        const int n = static_cast<int>(next() % 7);
+        for (int j = 0; j < n; ++j)
+            stored.push_back({lossMs + offsets[next() % 10] + static_cast<long long>(next() % 3) - 1, (next() & 1) ? "k" : "p"});
+        int want = 1;
+        for (const core::Loss & e : stored)
+        {
+            const Wide d = static_cast<Wide>(e.utcMs) - static_cast<Wide>(lossMs);
+            if (e.key == "k" && e.utcMs <= nowMs && d >= -core::kWindowMs && d <= core::kWindowMs) ++want;
+        }
+        std::vector<core::Loss> recent = stored;
+        const core::RecordResult got = core::recordHandledLoss(recent, {lossMs, "k"}, nowMs);
+        ASSERT_EQ(want, got.sameProfileInWindow);
+        ASSERT_EQ(want >= core::kThreshold, got.setSafeStart);
+        for (const core::Loss & e : recent) ASSERT_TRUE(e.utcMs <= nowMs || (e.utcMs == lossMs && e.key == "k"));
+        ++checked;
+    }
+    ASSERT_EQ(20000, checked);
+}
+
+// r2 (adversary 30ef1b44:A1 = 99c885e3:A3): the count comes before the kMaxRecent cap. The 30ef1b44:A1 input: the loss keeps its
+// fault time T (first reading T+599999, after the store T+600001), so the T-1 row stays in its window; with the K repeat stored
+// first and six other profiles after, nine entries reach the cap. Counted after the cap, the K repeat was already evicted and the
+// loss counted one. RED on 30ef1b44: sameProfileInWindow 1. r3 (adversary 27c55f81:A2): the cap itself is the base's, by stored
+// position (the first stored entries go, the new loss is always kept), so what is stored has no delta from the base.
+TEST(GpuDeviceLossBreaker, TheCapNeverEvictsARepeatBeforeItIsCountedAndEvictsByStoredPosition)
+{
+    const std::string k = "NVIDIA GeForce RTX 3060;610.74;1920x1080x14u";
+    std::vector<core::Loss> recent = {{kT0 + 100, k}, {kT0 - 1, "unknown;unknown;unknown"}};
+    for (int i = 0; i < 6; ++i)
+        recent.push_back({kT0 + 200 + 100 * i, "NVIDIA GeForce RTX 3060;610.74;" + std::to_string(1280 + i) + "x720x14u"});
+    const core::RecordResult r = core::recordHandledLoss(recent, {kT0, k}, kT0 + 600001);
+    ASSERT_EQ(2, r.sameProfileInWindow);
+    ASSERT_TRUE(r.setSafeStart);
+    ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
+    ASSERT_EQ(kT0 - 1, recent.front().utcMs);     // the first stored entry, the counted K repeat, went (as in the base)
+    ASSERT_EQ(std::string("unknown;unknown;unknown"), recent.front().key);
+    ASSERT_EQ(kT0, recent.back().utcMs);          // the new loss is always kept
+    for (const core::Loss & e : recent) ASSERT_TRUE(e.utcMs != kT0 + 100);
+
+    // An older entry stored after newer ones: still counted (before the cap), and the first stored entry is the one dropped.
+    recent.clear();
+    for (int i = 0; i < 7; ++i) recent.push_back({kT0 + 500 + 100 * i, "p" + std::to_string(i)});
+    recent.push_back({kT0 - 100, "k"});
+    const core::RecordResult late = core::recordLoss(recent, {kT0, "k"}, kT0 + 2000);
+    ASSERT_EQ(2, late.sameProfileInWindow);
+    ASSERT_TRUE(late.setSafeStart);
+    ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
+    ASSERT_EQ(std::string("p1"), recent.front().key);
+    ASSERT_EQ(kT0 - 100, recent[recent.size() - 2].utcMs);
+    ASSERT_EQ(std::string("k"), recent.back().key);
+    ASSERT_EQ(kT0, recent.back().utcMs);
+
+    // A loss older than every stored entry is still kept (and counted once).
+    recent.clear();
+    for (int i = 0; i < 8; ++i) recent.push_back({kT0 + 100 + i, "p" + std::to_string(i)});
+    const core::RecordResult oldest = core::recordLoss(recent, {kT0, "k"}, kT0 + 1000);
+    ASSERT_EQ(1, oldest.sameProfileInWindow);
+    ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
+    ASSERT_EQ(std::string("p1"), recent.front().key);
+    ASSERT_EQ(kT0, recent.back().utcMs);
+}
+
+// r3 (adversary 27c55f81:A2): the cap evicts by stored position, as the base did. The 27c55f81:A2 input: eight rows in stored
+// order (615000/P0, 610000/K, 620000/P1 .. 645000/P6 ms past T), a distinct-profile loss at T (first reading T+599999) handled at
+// T+660000, so nine entries reach the cap; then a K loss at T+660010 handled at T+660011. The cap drops P0, the first stored, and
+// keeps K, which the next K loss counts. A cap by time dropped K (the oldest) and the next K loss counted one. RED on 27c55f81.
+TEST(GpuDeviceLossBreaker, TheCapEvictsByStoredPositionSoALaterRepeatStillCountsAnOlderStoredLoss)
+{
+    std::vector<core::Loss> recent = {{kT0 + 615000, "P0"}, {kT0 + 610000, "K"}};
+    for (int i = 1; i <= 6; ++i) recent.push_back({kT0 + 615000 + 5000 * i, "P" + std::to_string(i)});
+    const core::RecordResult first = core::recordHandledLoss(recent, {core::lossTimeFor(kT0, kT0 + 599999), "Q"}, kT0 + 660000);
+    ASSERT_EQ(1, first.sameProfileInWindow);
+    ASSERT_FALSE(first.setSafeStart);
+    ASSERT_EQ((int)core::kMaxRecent, (int)recent.size());
+    ASSERT_EQ(std::string("K"), recent.front().key);   // P0, the first stored, went
+    ASSERT_EQ(kT0 + 610000, recent.front().utcMs);
+    ASSERT_EQ(std::string("Q"), recent.back().key);
+    ASSERT_EQ(kT0, recent.back().utcMs);
+    const core::RecordResult next =
+        core::recordHandledLoss(recent, {core::lossTimeFor(kT0 + 660010, kT0 + 660011), "K"}, kT0 + 660011);
+    ASSERT_EQ(2, next.sameProfileInWindow);
+    ASSERT_TRUE(next.setSafeStart);
+}
+
+// r3 (adversary 27c55f81:A2, 30ef1b44:A1; FIX-ROUND-CLASS-SWEEP-1 item 4): differential against an exact oracle of the ruled
+// contract, over generated inputs that reach the cap. Up to twelve stored entries around a loss and a clock drawn across the
+// window's edges, through the handler's form and the 3-argument form. The oracle (128-bit differences): the handler's form drops
+// every entry later than the clock; both drop entries later than the present (the later of the clock and the loss) or more than
+// kWindowMs before the loss; the loss is appended; the count is every entry on the loss's profile within kWindowMs of it on either
+// side, taken BEFORE the cap; the cap then erases the first stored entries until kMaxRecent remain (the base's positional cap).
+TEST(GpuDeviceLossBreaker, TheCountComesBeforeAPositionalCapAgainstAnExactOracle)
+{
+    unsigned long long x = 0x2545F4914F6CDD1DULL;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    const long long offsets[] = {-core::kWindowMs - 1, -core::kWindowMs, -1, 0, 1, core::kWindowMs, core::kWindowMs + 1, -4000,
+                                 2500, 300000, -300000, 60000};
+    int checked = 0, capped = 0;
+    for (int i = 0; i < 20000; ++i)
+    {
+        const bool handler = (i & 1) == 0;
+        const long long lossMs = kT0 + static_cast<long long>(next() % 5000);
+        const long long nowMs = lossMs + offsets[next() % 12];
+        std::vector<core::Loss> stored;
+        const int n = static_cast<int>((i % 4 == 3) ? next() % 13 : 8 + next() % 5);   // mostly at or past the cap
+        for (int j = 0; j < n; ++j)
+            stored.push_back({lossMs + offsets[next() % 12] + static_cast<long long>(next() % 3) - 1,
+                              (next() % 3 == 0) ? "k" : "p" + std::to_string(j)});
+        const long long present = handler ? nowMs : (nowMs > lossMs ? nowMs : lossMs);
+        std::vector<core::Loss> want;
+        for (const core::Loss & e : stored)
+        {
+            const Wide d = static_cast<Wide>(e.utcMs) - static_cast<Wide>(lossMs);
+            if (e.utcMs <= present && d >= -core::kWindowMs) want.push_back(e);
+        }
+        want.push_back({lossMs, "k"});
+        int wantCount = 0;
+        for (const core::Loss & e : want)
+        {
+            const Wide d = static_cast<Wide>(e.utcMs) - static_cast<Wide>(lossMs);
+            if (e.key == "k" && d >= -core::kWindowMs && d <= core::kWindowMs) ++wantCount;
+        }
+        if (want.size() > core::kMaxRecent)
+        {
+            want.erase(want.begin(), want.end() - static_cast<std::ptrdiff_t>(core::kMaxRecent));
+            ++capped;
+        }
+        std::vector<core::Loss> recent = stored;
+        const core::RecordResult got = handler ? core::recordHandledLoss(recent, {lossMs, "k"}, nowMs)
+                                               : core::recordLoss(recent, {lossMs, "k"}, nowMs);
+        ASSERT_EQ(wantCount, got.sameProfileInWindow);
+        ASSERT_EQ(wantCount >= core::kThreshold, got.setSafeStart);
+        ASSERT_EQ((int)want.size(), (int)recent.size());
+        for (std::size_t j = 0; j < want.size(); ++j)
+        {
+            ASSERT_EQ(want[j].utcMs, recent[j].utcMs);
+            ASSERT_EQ(want[j].key, recent[j].key);
+        }
+        ++checked;
+    }
+    ASSERT_EQ(20000, checked);
+    ASSERT_TRUE(capped > 100);
+}
+
+// r4 (sol r3c B1; class sweep): a loss that is a row of the history is recorded exactly as a copy of that row. Every form
+// (the handler's, the 3-argument and the 2-argument) over generated histories of up to twelve rows, at and past the cap, with
+// the loss taken from each row in turn and a clock drawn across the window's edges: the aliased call and the call with a copy
+// give the same count, the same safe-start decision and the same stored list. Before r4 the handler's form pruned first and read
+// the moved or erased row (sol's input: recent={{T,K},{T-1,P}}, loss recent[0], clock T-1 stored P,P and set the safe start).
+TEST(GpuDeviceLossBreaker, ALossThatIsARowOfTheHistoryIsRecordedAsACopyOfThatRow)
+{
+    unsigned long long x = 0x9E3779B97F4A7C15ULL;
+    const auto next = [&x]() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    const long long offsets[] = {-core::kWindowMs - 1, -core::kWindowMs, -1, 0, 1, core::kWindowMs, core::kWindowMs + 1, -4000,
+                                 2500, 300000, -300000, 60000};
+    int checked = 0, pruned = 0;
+    for (int i = 0; i < 6000; ++i)
+    {
+        const int form = i % 3;   // 0 handler, 1 three-argument, 2 two-argument
+        const long long base = kT0 + static_cast<long long>(next() % 5000);
+        std::vector<core::Loss> stored;
+        const int n = 1 + static_cast<int>(next() % 12);
+        for (int j = 0; j < n; ++j)
+            stored.push_back({base + offsets[next() % 12] + static_cast<long long>(next() % 3) - 1,
+                              (next() % 3 == 0) ? "k" : "p" + std::to_string(next() % 3)});
+        const long long nowMs = base + offsets[next() % 12];
+        for (int j = 0; j < n; ++j)
+        {
+            std::vector<core::Loss> aliased = stored;
+            std::vector<core::Loss> copied = stored;
+            const core::Loss copy = stored[j];
+            core::RecordResult a, c;
+            if (form == 0)
+            {
+                a = core::recordHandledLoss(aliased, aliased[j], nowMs);
+                c = core::recordHandledLoss(copied, copy, nowMs);
+            }
+            else if (form == 1)
+            {
+                a = core::recordLoss(aliased, aliased[j], nowMs);
+                c = core::recordLoss(copied, copy, nowMs);
+            }
+            else
+            {
+                a = core::recordLoss(aliased, aliased[j]);
+                c = core::recordLoss(copied, copy);
+            }
+            ASSERT_EQ(c.sameProfileInWindow, a.sameProfileInWindow);
+            ASSERT_EQ(c.setSafeStart, a.setSafeStart);
+            ASSERT_EQ((int)copied.size(), (int)aliased.size());
+            for (std::size_t m = 0; m < copied.size(); ++m)
+            {
+                ASSERT_EQ(copied[m].utcMs, aliased[m].utcMs);
+                ASSERT_EQ(copied[m].key, aliased[m].key);
+            }
+            ASSERT_EQ(copy.utcMs, aliased.back().utcMs);   // the supplied loss is the one appended
+            ASSERT_EQ(copy.key, aliased.back().key);
+            if (form == 0 && copy.utcMs > nowMs) ++pruned;   // the supplied row itself is one the handler's prune drops
+            ++checked;
+        }
+    }
+    ASSERT_TRUE(checked > 6000);
+    ASSERT_TRUE(pruned > 100);
 }
 
 TEST(GpuDeviceLossBreaker, SerializeParseRoundTrip)
@@ -1075,6 +1569,39 @@ TEST(GpuDeviceLossBreaker, MainDeliversAPendingStartupLossRightAfterTheApplicati
     ASSERT_TRUE(breaker.contains(QStringLiteral("    g_sessionLossUnqueued.store(true);\n    queuePendingSessionLoss();\n}")));
 }
 
+// PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r17 (adversary f01eafe4:A2): in handleSessionLoss the first clock reading comes
+// before any profile key is formatted (PLAYBACK-BACKEND-R5-A1-CARRY-1 r3: after the captured GL identity and clip, before the
+// key). f01eafe4 formatted the key for its startup-key check above that reading, so a clock moving during the formatting
+// gave a later first reading and pruned a stored repeat. RED on f01eafe4.
+TEST(GpuDeviceLossBreaker, TheFirstClockReadingInTheHandlerPrecedesEveryProfileKey)
+{
+    const QString breaker = readRepoFile(QStringLiteral("platform/qt/GpuDeviceLossBreaker.cpp"));
+    const int start = breaker.indexOf(QStringLiteral("\nvoid handleSessionLoss()\n{\n"));
+    ASSERT_TRUE(start > 0);
+    const int end = breaker.indexOf(QStringLiteral("\n}\n"), start);
+    ASSERT_TRUE(end > start);
+    const QString body = breaker.mid(start, end - start);
+    // r19 (adversary 70a02243:A1): the live statement, so a comment that names currentUtcMs() is not taken for the reading.
+    const int clock = body.indexOf(QStringLiteral("const long long beforeStore = currentUtcMs();"));
+    // r17 (adversary 07ec20c4:A5): a spaced call (`profileKey (`) is seen too, and so is a key held in a variable formed by one.
+    // r19 (sol r18 B1, adversary ea70fe00:A3, 70a02243:A1): any key-forming call, core::profileKey, core::blankProfileKey or
+    // core::handledLossKey, by its call (a name and an opening bracket), so renaming a variable to one ending in LossKey forms
+    // no key.
+    const QRegularExpressionMatch call =
+        QRegularExpression(QStringLiteral("\\w*(?:[Pp]rofile[Kk]ey|[Ll]oss[Kk]ey)\\s*\\(")).match(body);
+    const int key = call.hasMatch() ? call.capturedStart() : -1;
+    ASSERT_TRUE(clock > 0);
+    ASSERT_TRUE(key > 0);
+    ASSERT_EQ(std::string("first clock reading before the first profile key"),
+              std::string(clock < key ? "first clock reading before the first profile key"
+                                      : "a profile key before the first clock reading"));
+    // The captured identity and clip are read before that clock reading (and are there: a missing spelling is no pass).
+    const int gl = body.indexOf(QStringLiteral("g_lossCapture.gl"));
+    const int clip = body.indexOf(QStringLiteral("unpackClip(g_lossCapture.clip)"));
+    ASSERT_TRUE(gl > 0 && gl < clock);
+    ASSERT_TRUE(clip > 0 && clip < clock);
+}
+
 namespace
 {
 // GPU-LOSS-EMIT-BEFORE-UNLOCK-1: each llrawproc section that captures CUDA codes under the backend mutex and
@@ -1388,8 +1915,9 @@ TEST(GpuDeviceLossBreaker, EveryCapturingUnlockSuppressesOnADeviceLossBeforeRele
                               "    if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);\n",
                               "    llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);\n",
                               "    if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);\n",
-                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan
-                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
+                              // PLAYBACK-BACKEND-SETTING-UI-1 r3: the guarded availability check's scan.
+                              // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: 4 events (a probe's older codes, then its own)
+                              "    llrawproc_gpu_suppress_on_device_loss_locked(refused, 4);\n",
                               // PLAYBACK-BACKEND-SETTING-UI-1 r3: run_backend's refused-availability scan (8 spaces)
                               "        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);\n",
                               // DUALISO-GPU-AMAZE-RECON-CUDA-1 r4: the device-to-GL copy's scan.
@@ -1530,7 +2058,8 @@ TEST(GpuDeviceLossBreaker, SuppressedSessionTurnsOffGpuPreviewProcessingAtEveryP
     const QString gated = QStringLiteral(
         "gpuPreviewProcessingEnvironmentRequested =\n"
         "        mainWindowGpuPreviewProcessingRequestedForSession(\n"
-        "            gpuPreviewProcessingRequestedByEnvironment(), llrpGpuCudaSuppressed() != 0 );");
+        "            gpuPreviewProcessingRequestedByEnvironment() || openGlComputePlaybackActive(),\n"
+        "            llrpGpuCudaSuppressed() != 0 );");
     int builders = 0;
     int forced = 0;
     for (int at = source.indexOf(assign); at >= 0; at = source.indexOf(assign, at + 1))

@@ -687,6 +687,23 @@ TEST(PlaybackTexturePresentSplit, MainWindowWiring)
     ASSERT_NE( mw.find( "playback_texture_split::formatSlipFields( r.textureKnown, r.texture )" ), std::string::npos );
 }
 
+TEST(PlaybackTexturePresentSplit, OpenGlComputeIsDistinctFromInline)
+{
+    PathAggregator agg;
+    Sample sample = makeSample( 7.0, 0.3, 8.0, Path::Window );
+    sample.amazeRoute = playback_texture_split::amazeRouteFromName( "gl_compute" );
+    ASSERT_FALSE( agg.note( sample ) );
+    ASSERT_TRUE( agg.note( sample ) );
+    const auto line = playback_texture_split::formatLine( 1, Path::Window, agg, PartSums(), PartSums() );
+    ASSERT_EQ( std::string( "gl_compute" ), field( line, "amaze_route" ) );
+    ASSERT_EQ( std::string( "1" ), field( line, "amaze_route_gl_compute" ) );
+    ASSERT_EQ( std::string( "0" ), field( line, "amaze_route_inline" ) );
+    ASSERT_EQ( std::string( "gl_compute" ), field( playback_texture_split::formatSlipFields( true, sample ), "amaze_route" ) );
+    sample.amazeRoute = playback_texture_split::AmazeRoute::Inline;
+    ASSERT_TRUE( agg.note( sample ) );
+    ASSERT_EQ( std::string( "mixed" ), std::string( agg.amazeRouteSummary() ) );
+}
+
 TEST(PlaybackTexturePresentSplit, AmazeRouteSummaryAndSlipField)
 {
     PathAggregator agg;
