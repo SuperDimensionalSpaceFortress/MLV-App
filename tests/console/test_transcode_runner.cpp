@@ -9,6 +9,7 @@
 #include <QThread>
 #include <QTimer>
 #include <QVector>
+#include <functional>
 
 namespace {
 
@@ -50,16 +51,6 @@ static QStringList termIgnoringArgs(int seconds, const QString &readyFile)
 #endif
 }
 
-static bool waitForChildReady(const QString &readyFile)
-{
-#ifdef Q_OS_WIN
-    Q_UNUSED(readyFile);
-    return true;
-#else
-    return pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); });
-#endif
-}
-
 static bool pumpUntilDone(int timeoutMs, const std::function<bool()> &pred)
 {
     if (pred()) {
@@ -80,6 +71,16 @@ static bool pumpUntilDone(int timeoutMs, const std::function<bool()> &pred)
     poll.start(5);
     loop.exec();
     return pred();
+}
+
+static bool waitForChildReady(const QString &readyFile)
+{
+#ifdef Q_OS_WIN
+    Q_UNUSED(readyFile);
+    return true;
+#else
+    return pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); });
+#endif
 }
 
 } // namespace
