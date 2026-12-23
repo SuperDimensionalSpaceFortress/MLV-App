@@ -841,6 +841,25 @@ TEST(LookAssistSamplerProcess, AClipThatAnotherProgramCanWriteStartsNoChild)
     assertFellBackOnce(runArm(job, open), reference, "clip_in_use", 0);
 }
 
+namespace {
+
+struct Junction
+{
+    const QString name;
+    Junction(const QString &link, const QString &folder) : name(QDir::toNativeSeparators(link))
+    {
+        QProcess mklink;
+        mklink.setProgram(QStringLiteral("cmd.exe"));
+        mklink.setNativeArguments(QStringLiteral("/c mklink /J \"%1\" \"%2\"").arg(name, QDir::toNativeSeparators(folder)));
+        mklink.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+        mklink.start();
+        mklink.waitForFinished(20000);
+    }
+    ~Junction() { RemoveDirectoryW(reinterpret_cast<LPCWSTR>(name.utf16())); }   // the link only, not what it leads to
+};
+
+} // namespace
+
 /* The child opens the clip by name. Where a folder on the way is a junction, that name can lead to another clip for a moment
  * and back again, and no check by handle or by stamp sees it. Such a clip is sampled in the player. */
 TEST(LookAssistSamplerProcess, AClipReachedThroughAJunctionStartsNoChild)
@@ -851,20 +870,7 @@ TEST(LookAssistSamplerProcess, AClipReachedThroughAJunctionStartsNoChild)
     ASSERT_TRUE(dir.isValid() && QDir(dir.path()).mkdir(QStringLiteral("real")));
     const QString target = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("real/shot"))));
     ASSERT_TRUE(QFile::copy(fixture, target));
-    struct Junction
-    {
-        const QString name;
-        Junction(const QString &link, const QString &folder) : name(QDir::toNativeSeparators(link))
-        {
-            QProcess mklink;
-            mklink.setProgram(QStringLiteral("cmd.exe"));
-            mklink.setNativeArguments(QStringLiteral("/c mklink /J \"%1\" \"%2\"").arg(name, QDir::toNativeSeparators(folder)));
-            mklink.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
-            mklink.start();
-            mklink.waitForFinished(20000);
-        }
-        ~Junction() { RemoveDirectoryW(reinterpret_cast<LPCWSTR>(name.utf16())); }   // the link only, not what it leads to
-    } junction(dir.filePath(QStringLiteral("link")), dir.filePath(QStringLiteral("real")));
+    const Junction junction(dir.filePath(QStringLiteral("link")), dir.filePath(QStringLiteral("real")));
     const QString path = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("link/shot"))));
     ASSERT_TRUE(QFile::exists(path));
 
@@ -1083,10 +1089,12 @@ TEST(LookAssistSamplerProcess, ARelativeOutputPathIsThePlayersOwn)
     const auto outcome = outcomeOf(child, clipJob(path, 2, 1));
     ASSERT_EQ(std::string(), outcome.fallback.toStdString());
     ASSERT_FALSE(outcome.curve.isEmpty());
-    const bool shots = !QDir(dir.filePath(QStringLiteral("shots"))).entryList({QStringLiteral("*.bin")}, QDir::Files).isEmpty();
+    const QStringList shots = QDir(dir.filePath(QStringLiteral("shots"))).entryList({QStringLiteral("*.bin")}, QDir::Files);
     const bool timed = QFileInfo(dir.filePath(QStringLiteral("times.txt"))).size() > 0;
-    std::fprintf(stderr, "in the player's folder: shots=%d times=%d\n", int(shots), int(timed));
-    ASSERT_TRUE(shots && timed);
+    std::fprintf(stderr, "in the player's folder: shots=%d times=%d\n", int(shots.size()), int(timed));
+    ASSERT_TRUE(!shots.isEmpty() && timed);
+    // The player may save the same stage of the same frame at that moment, so the child's files have names of their own.
+    ASSERT_EQ(shots.size(), shots.filter(QStringLiteral("sampler_run_")).size());
 }
 
 /* The child's folder is made in the temporary one. On a share that could take long, and neither closing the player nor the limits
@@ -1096,11 +1104,27 @@ TEST(LookAssistSamplerProcess, ATemporaryFolderOnAShareStartsNoChild)
     const QString path = tinyClip();
     if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
     const auto child = childFor(path);
-    const ScopedEnv temp("TEMP", "\\\\localhost\\no such share\\temp");
-    const ScopedEnv tmp("TMP", "\\\\localhost\\no such share\\temp");
-    const auto outcome = outcomeOf(child, clipJob(path, 2, 1));
-    ASSERT_TRUE(outcome.curve.isEmpty());
-    ASSERT_EQ(std::string("temp_not_local"), outcome.fallback.toStdString());   // no_settings_dir: it did look there
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid() && QDir(dir.path()).mkpath(QStringLiteral("real/temp")));
+    const Junction junction(dir.filePath(QStringLiteral("link")), dir.filePath(QStringLiteral("real")));
+    ASSERT_TRUE(QDir(dir.filePath(QStringLiteral("link/temp"))).exists());
+    const auto outcomeWithTemp = [&](const QByteArray &folder) {
+        const ScopedEnv temp("TEMP", folder);
+        const ScopedEnv tmp("TMP", folder);
+        return outcomeOf(child, clipJob(path, 2, 1));
+    };
+    // The share itself, and a local name that leads through a link: that one could lead to a share too.
+    for (const QByteArray &folder : {QByteArray("\\\\localhost\\no such share\\temp"),
+                                     QDir::toNativeSeparators(dir.filePath(QStringLiteral("link/temp"))).toLocal8Bit()})
+    {
+        const auto outcome = outcomeWithTemp(folder);
+        ASSERT_TRUE(outcome.curve.isEmpty());
+        ASSERT_EQ(std::string("temp_not_local"), outcome.fallback.toStdString());   // no_settings_dir: it did look there
+    }
+    // The same folder by its own name is a temporary folder like any other.
+    const auto local = outcomeWithTemp(QDir::toNativeSeparators(dir.filePath(QStringLiteral("real/temp"))).toLocal8Bit());
+    ASSERT_EQ(std::string(), local.fallback.toStdString());
+    ASSERT_FALSE(local.curve.isEmpty());
 }
 
 TEST(LookAssistSamplerProcess, AReceiptWithAnExternalDarkFrameStartsNoChild)
@@ -1347,7 +1371,7 @@ QByteArray abortsWhileSampling(const QString &) { std::abort(); }
 
 QByteArray faultsWhileSampling(const QString &)
 {
-    int *volatile nowhere = nullptr;
+    volatile int *volatile nowhere = nullptr;   // both, or the compiler may drop the write
     *nowhere = 1;
     return {};
 }

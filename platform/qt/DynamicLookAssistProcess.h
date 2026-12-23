@@ -27,6 +27,7 @@
 
 #include <cstdio>
 #include <functional>
+#include <memory>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -102,7 +103,7 @@ public:
         if (qgetenv(modeSwitchName()) == "inprocess") return {};
         OpenClip clip;
         clip.stamp = openStamp;
-        clip.index = Sampler::clipIndex(openClip);
+        clip.read = std::make_shared<const ClipCopy>(*openClip);
         clip.pixelMap = QString::asprintf("%x_%ix%i", openClip->IDNT.cameraModel, openClip->RAWI.raw_info.width,
                                           openClip->RAWI.raw_info.height);
         return [clip, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
@@ -160,11 +161,30 @@ public:
     }
 
 private:
+    // What Sampler::clipIndex() reads of an open clip. The copy is quick, also for a clip with millions of frames; the digest of it
+    // is not, so the sampler thread computes that.
+    struct ClipCopy
+    {
+        mlvObject_t clip;
+        std::vector<frame_index_t> frames;
+        std::vector<uint16_t> table;
+
+        explicit ClipCopy(const mlvObject_t &open) : clip(open)
+        {
+            if (open.video_index) frames.assign(open.video_index, open.video_index + open.frames);
+            if (open.linearise_lut) table.assign(open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES);
+            clip.video_index = open.video_index ? frames.data() : nullptr;
+            clip.linearise_lut = open.linearise_lut ? table.data() : nullptr;
+        }
+        ClipCopy(const ClipCopy &) = delete;
+        ClipCopy &operator=(const ClipCopy &) = delete;
+    };
+
     // The clip as the player has it open.
     struct OpenClip
     {
         QByteArray stamp;
-        QByteArray index;     // Sampler::clipIndex()
+        std::shared_ptr<const ClipCopy> read;
         QString pixelMap;     // the name, without its suffix, by which the decoder looks for a pixel map (pixelproc.c)
     };
 
@@ -199,6 +219,7 @@ private:
             return fallback(QStringLiteral("external_dark_frame"));
         if (QFileInfo::exists(open.pixelMap + QStringLiteral(".fpm")) || QFileInfo::exists(open.pixelMap + QStringLiteral(".bpm")))
             return fallback(QStringLiteral("pixel_map_file"));
+        const QByteArray openIndex = Sampler::clipIndex(&open.read->clip);
 
         Request request;
         request.job = job;
@@ -208,20 +229,21 @@ private:
         const auto packet = request.encode(parts, writer);
         if (packet.isEmpty()) return fallback(QStringLiteral("request_rejected"));
 
-        // The child's folder is made in the temporary one. On a share that could block for long, so that is asked by name only:
+        // The child's folder is made in the temporary one. On a share that could block for long, so the name is asked for here:
         // QDir::tempPath() would already look the folder up.
         wchar_t temp[MAX_PATH + 1];
         const DWORD tempLength = GetTempPathW(MAX_PATH + 1, temp);
         if (!tempLength || tempLength > MAX_PATH
-            || !Source::onLocalDrive(QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)))))
+            || !Source::localFolder(QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)))))
             return fallback(QStringLiteral("temp_not_local"));
 
         // Declared in this order so the child is gone before its settings folder is removed.
         QTemporaryDir settings;
         if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
-        QProcess child;
+        auto process = std::make_unique<QProcess>();
+        QProcess &child = *process;
         JobObject jobObject;
-        const Teardown teardown{jobObject, child};
+        const Teardown teardown{jobObject, process};
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
         // Its current folder is another one, so a relative output path must be named in full.
@@ -230,6 +252,9 @@ private:
             const QString name = QString::fromLatin1(output), path = env.value(name);
             if (!path.isEmpty()) env.insert(name, QDir(path).absolutePath());
         }
+        // A capture is two files, and only the writers of one process wait for each other. So the child's have their own names.
+        const QString label = QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL");
+        env.insert(label, QStringLiteral("sampler_") + env.value(label, QStringLiteral("run")));
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settings.path());
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
@@ -264,11 +289,11 @@ private:
         if (child.exitCode() != 0) return fallback(QStringLiteral("child_exit_%1").arg(child.exitCode()));
         if (!frames.complete()) return fallback(QStringLiteral("bad_reply"));
         // Neither the held segments, nor what the child found by name next to them: another segment, another .MAPP.
-        if (!clip.unchanged() || Delivery::clipIndexOf(frames.replyBytes()) != open.index)
+        if (!clip.unchanged() || Delivery::clipIndexOf(frames.replyBytes()) != openIndex)
             return fallback(QStringLiteral("clip_changed"));
 
         Outcome outcome;
-        Delivery delivery(packet, pid, open.index);
+        Delivery delivery(packet, pid, openIndex);
         if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve))
             return fallback(QStringLiteral("bad_reply"));
         if (cancelled()) return {};
@@ -366,15 +391,18 @@ private:
         }
     };
 
-    // Every way out of run() ends the child and waits for it.
+    /* Every way out of run() ends the child and waits for it, but not without a limit: a child that Windows cannot end yet is
+     * left to it, because ~QProcess() would wait for ever (as in BatchWorkerPool). */
     struct Teardown
     {
         JobObject &job;
-        QProcess &child;
+        std::unique_ptr<QProcess> &child;
         ~Teardown()
         {
             job.close();
-            if (child.state() != QProcess::NotRunning) child.waitForFinished(5000);
+            if (child->state() != QProcess::NotRunning && !child->waitForFinished(5000)
+                && child->state() != QProcess::NotRunning)
+                (void)child.release();
         }
     };
 };

@@ -43,6 +43,7 @@
 #include <QtDebug>
 #include <algorithm>
 #include <atomic>
+#include <utility>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -57,6 +58,8 @@ namespace
 std::atomic<GpuDisplayWindow *> g_activeWindow{nullptr};
 QPointer<GpuDisplayWindow> g_installedWindow;
 QMutex g_activeMutex;
+// PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the blur upload of a present that ended the active window, for the one read after it.
+GpuPresentSetupTiming g_lostWindowBlurUpload;
 
 // Swap-telemetry session identity: file scope, not a GpuDisplayWindow member, so it
 // survives the window being inactive when a session begins or being destroyed and
@@ -630,6 +633,7 @@ bool GpuDisplayWindow::presentRgb16IfActive(const uint16_t *imageData,
                                             const QSize &displaySize)
 {
     QMutexLocker lock(&g_activeMutex);
+    g_lostWindowBlurUpload = GpuPresentSetupTiming();
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
     if ( !win || QThread::currentThread() != win->thread() ) return false;
     if ( win->shouldFailClosedToCpuView() )
@@ -642,6 +646,7 @@ bool GpuDisplayWindow::presentRgb16IfActive(const uint16_t *imageData,
     const bool ok = win->setPresentedRgb16(imageData, width, height, options, displaySize);
     if ( !ok && win->shouldFailClosedToCpuView() )
     {
+        g_lostWindowBlurUpload = win->m_lastBlurUploadTiming;
         g_activeWindow.store(nullptr, std::memory_order_release);
         lock.unlock();
         win->restoreReplacedView();
@@ -1344,7 +1349,7 @@ GpuPresentSetupTiming GpuDisplayWindow::lastBlurUploadTimingIfActive()
 {
     QMutexLocker lock(&g_activeMutex);
     GpuDisplayWindow *win = g_activeWindow.load(std::memory_order_acquire);
-    return win ? win->m_lastBlurUploadTiming : GpuPresentSetupTiming();
+    return win ? win->m_lastBlurUploadTiming : std::exchange(g_lostWindowBlurUpload, GpuPresentSetupTiming());
 }
 
 GpuPresentTailTiming GpuDisplayWindow::lastPresentTailTimingIfActive()

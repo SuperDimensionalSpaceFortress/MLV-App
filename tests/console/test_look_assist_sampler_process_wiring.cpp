@@ -285,6 +285,13 @@ TEST(LookAssistSamplerProcessWiring, EveryPresenterRouteTimesItsBlurUpload)
         const int firstReturn = body.indexOf(QStringLiteral("return false;"));
         ASSERT_TRUE(cleared > 0 && firstReturn > cleared && body.indexOf(call) > cleared);
     }
+    // A present that ends the window after its upload leaves the timing for the one read that follows.
+    const QString lost = samplerWiringBody(window, QStringLiteral("bool GpuDisplayWindow::presentRgb16IfActive(")).simplified();
+    ASSERT_TRUE(lost.contains(QStringLiteral("if ( !ok && win->shouldFailClosedToCpuView() ) { "
+        "g_lostWindowBlurUpload = win->m_lastBlurUploadTiming; g_activeWindow.store(nullptr")));
+    ASSERT_TRUE(lost.indexOf(QStringLiteral("g_lostWindowBlurUpload = GpuPresentSetupTiming();")) < lost.indexOf(QStringLiteral("return")));
+    ASSERT_TRUE(window.contains(QStringLiteral(
+        "return win ? win->m_lastBlurUploadTiming : std::exchange(g_lostWindowBlurUpload, GpuPresentSetupTiming());")));
     const QString source = samplerWiringSource(QStringLiteral("platform/qt/MainWindow.cpp"));
     const QString present = samplerWiringBody(source, QStringLiteral("void MainWindow::presentPlaybackPreparedFrame(")).simplified();
     const QString note = QStringLiteral(

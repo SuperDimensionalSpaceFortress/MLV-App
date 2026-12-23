@@ -47,6 +47,19 @@ public:
         return type != DRIVE_REMOTE && type != DRIVE_UNKNOWN && type != DRIVE_NO_ROOT_DIR;
     }
 
+    /* Whether a folder is on the local drive its name starts with: no folder on the way is a link, which could lead to a share.
+     * Each one is looked up only after all those above it, so nothing beyond a link is touched. */
+    static bool localFolder(const QString &name)
+    {
+        if (!onLocalDrive(name)) return false;
+        for (int end = name.indexOf(QLatin1Char('/'), 3);; end = name.indexOf(QLatin1Char('/'), end + 1))
+        {
+            const DWORD flags = GetFileAttributesW(reinterpret_cast<LPCWSTR>((end < 0 ? name : name.left(end)).utf16()));
+            if (flags == INVALID_FILE_ATTRIBUTES || (flags & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+            if (end < 0 || end + 1 == name.size()) return true;
+        }
+    }
+
     /* The stamp of the clip's segments as they are on disk now, equal to the clip-open stamp while the clip is unchanged.
      * Empty when the path is unsupported or a segment cannot be read. */
     static QByteArray stamp(const QString &path)
