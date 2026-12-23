@@ -2772,6 +2772,8 @@ class ModuleMutationMixin:
         path.parent.mkdir(parents=True)
         path.write_text(text, encoding="utf-8")
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1", path.parent.parent / "gui-smoke-display-identity.ps1")
+        for name in ("VenueChain.psm1", "VenueRawJson.psm1"):   # the strict leg-spec reader it loads from beside itself (VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3)
+            shutil.copyfile(DV / name, path.parent / name)
         return path
 
 

@@ -93,6 +93,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A7): ValidateSet binds -Backend CPU as it was typed; everything below reads the one spelling the specs and receipts use
+if ($Backend) { $Backend = $Backend.ToLowerInvariant() }
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -316,12 +318,16 @@ if ($ExpectSpecSha256) {
 # copy is CRLF and the committed blob is LF, and a raw-byte hash would refuse every committed spec as LEG_SPEC_NOT_COMMITTED (fable r1 B2).
 $legSpecSha256 = Get-DvLegSpecSha256 $specBytes
 # (-NoEnumerate, r6 fable r5 key hardening / adversary r5 A4: a one-element array root is an array, never its inner object)
-$spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumerate
+$specText = [Text.Encoding]::UTF8.GetString($specBytes)
+$spec = $specText | ConvertFrom-Json -NoEnumerate
 # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5 (sol r4 B1) / r6 (adversary r5 A1): the root, every control container this runner (and its module) reads
 # members of, and look.pairedSeekFrames are checked by Get-DvLegSpecShapeRefusal -- the predicate the lease batch's preflight calls too -- and a spec it
 # refuses is refused here, typed and naming the field, before anything is generated or submitted.
 $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
 if ($null -ne $shapeRefusal) { throw "DVE_LEG_SPEC_INVALID $shapeRefusal" }
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A9): a repeated member is refused here as the batch and the chain refuse it, by the same strict reader
+$specTextRefusal = Get-DvLegSpecTextRefusal -SpecText $specText
+if ($null -ne $specTextRefusal) { throw "DVE_LEG_SPEC_INVALID $specTextRefusal" }
 # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 adversary A7: the schema is ONE string; a collection on the left of -ne filters instead of comparing)
 if ($spec.schema -isnot [string] -or $spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
 if ([string]::IsNullOrWhiteSpace($Backend)) { $Backend = [string]@($spec.backends)[0] }
@@ -1282,8 +1288,8 @@ if ($outcome -in @('PASS', 'FAIL') -and $teamPartitionVerdict.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but TEAM_PARTITION_NOT_HONOURED: $($teamPartitionVerdict.reason). A run whose OpenMP team partition is not the one its leg names (r+p when it asks, otherwise off) is no measurement of that arm"
     $outcome = 'INVALID'
 }
-# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1, FAIL CLOSED: a leg that names a debayer counts only when the app's own run log says it was forced, is the one asked for, and every
-# measured frame ran it at full resolution on the leg's route (Get-DvPlaybackDebayerEvidence, one typed reason per refusal). A leg that names none is unchanged.
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1, FAIL CLOSED: a leg that names a debayer counts only when the app's own run log says it was forced, is the one asked for, and that every
+# measured frame took the leg's route at full resolution with no trace of another debayer (Get-DvPlaybackDebayerEvidence: what the log can and cannot prove, one typed reason per refusal). A leg that names none is unchanged.
 $debayerVerdict = Get-DvPlaybackDebayerEvidence -Spec $spec -Backend $Backend -LogText $runLogText -NotStrictUtf8:(-not $runLogStrictUtf8)
 if ($debayerVerdict.named) { $receipt['playbackDebayer'] = [ordered]@{ requested = $debayerVerdict.requested; forced = $debayerVerdict.forced; effective = $debayerVerdict.effective; engineMode = $debayerVerdict.engineMode; reducedFrames = $debayerVerdict.reducedFrames; verdict = $debayerVerdict.verdict; reasonCode = $debayerVerdict.reasonCode } }
 if ($outcome -in @('PASS', 'FAIL') -and $debayerVerdict.blocks) {
