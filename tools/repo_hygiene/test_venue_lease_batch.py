@@ -250,6 +250,14 @@ switch ($mode) {
     # cutoff to submit a probe at all, and um-run giving up on a wait that was only cut to fit it (time for another probe may still be left)
     'CUTOFF' { "GATE_CUTOFF quiet-probe bachelor waitedSec=0 phase=um-run-waits job=venue-quiet-probe-x (written, not submitted): under 245 s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; exit 3 }
     'CUTWAIT' { 'GATE_CUTOFF quiet-probe bachelor waitedSec=1 phase=um-run-waits job=venue-quiet-probe-x (submitted, given up by um-run on a wait cut to fit the cutoff): UNRESOLVED: held in the heavy-slot admission gate'; exit 3 }
+    # LEASE-BATCH-TRANSITION-LOG-BEST-EFFORT-1 r7 (sol key B2): a clear queue and a 2 s probe under Wait-VenueQuiet's own room rule (floor(left) - 4 < 241 before -HardCutoffUtc: no
+    # probe is submitted, exit 3)
+    'ROOM' {
+        $hi = [Array]::IndexOf($args, '-HardCutoffUtc')
+        $hl = $(if ($hi -ge 0) { ([DateTime]::Parse([string]$args[$hi + 1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) - [DateTime]::UtcNow).TotalSeconds } else { 1e6 })
+        if ([Math]::Floor($hl) - 4 -lt 241) { "GATE_CUTOFF quiet-probe bachelor waitedSec=0 phase=um-run-waits job=venue-quiet-probe-x (written, not submitted): under 245 s left before the caller's -HardCutoffUtc/-HardCutoffTs, too little for um-run's waits, no probe submitted"; exit 3 }
+        Start-Sleep -Seconds 2; "QUIET mean=5.0% threshold=$ThresholdPercent% waitedSec=2"; exit 0
+    }
     'PASTDEADLINE' {
         # LEASE-BATCH-IDLE-END-UNSEEN-1 A1: a probe that returns QUIET only after the run's deadline (FAKE_DEADLINE_UTC): the time the runner spends between the probe and the leg's launch
         $until = [DateTime]::Parse($env:FAKE_DEADLINE_UTC, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal).AddSeconds(1)
@@ -6970,6 +6978,261 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         self.assertGreater(got["points"], 4 * 2 * 7 * 6 * 6, got)
         self.assertGreater(got["sleeps"], 500, "the sweep must reach the sleeps it bounds (the case under test)")
         self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    # ---------------------------------------------------------------- r7: sol key on 24c1bc72 (B1, B2, B3), adversary-24c1bc72.json A1, A3, A4, A5, A7, A8, A9
+    def _r7_block(self, start: str, stop: str, limit: int = 9000) -> str:
+        """The runner's own text from `start` up to (not including) `stop`; both are lines this card's rounds do not rewrite, so the same cut runs on the head under test and on 24c1bc72."""
+        text = RUNNER.read_text(encoding="utf-8").replace("\r\n", "\n")
+        self.assertEqual(text.count(start), 1, "the runner line moved: update this fixture: " + start)
+        i = text.index(start)
+        j = text.index(stop, i)
+        self.assertLess(j - i, limit, "the block grew past the statement it should stop at: " + start)
+        return text[i:j]
+
+    def test_transition_log_best_effort_r7_sol_b1_timing_sweep_an_open_whose_receipt_is_due_before_the_deadline_is_taken(self) -> None:
+        # sol key r6 B1 (and adversary-24c1bc72.json A3): the open's admission wait is cut so that it and the queue wait fit the deadline together, so um-run can stop while the agent still holds the
+        # open; the by-name loop after it then gave up at once when one whole -ClaimPollSec did not fit (500 s left, waits 300 + 194, -ClaimPollSec 3600, the receipt due at +210 s: the
+        # open was cancelled at +194 s). The runner's OWN sizing text and by-name loop run on a fake clock against a model of um-run (the agent holds the open from its first
+        # poll; the receipt lands at `due`): swept over the time left, -OpenAdmissionWaitSec, -ClaimPollSec and the receipt's instant. A receipt due a second before the deadline is
+        # always taken, at most one 5 s poll (plus the read) after it landed; no read starts, and no answer is taken, at or past the deadline; and the number of reads stays bounded.
+        sizing = self._r5_cut("    $admitSec = $WaitSec\n    if ($Open -and $NotAfterUtc) {", "@bound 6>$null)").replace("[DateTimeOffset]::UtcNow", "$script:now")
+        loop = self._r7_block("            while ($true) {\n                # r2 (adversary-5d9357dc.json A5): the deadline is asked BEFORE each by-name read", "\n        }\n        $adm = $(if ($null -ne $op.result)")
+        loop = loop.replace("[DateTime]::UtcNow", "$script:now.UtcDateTime")
+        got = self._r5_ps("timing-sweep-r7-b1.ps1", [
+            "$ErrorActionPreference = 'Stop'",
+            "function Start-Sleep { param([double]$Seconds) if ($Seconds -le 0) { throw 'a sleep of no length' }; $script:now = $script:now.AddSeconds($Seconds) }",
+            "$UmRunScript = { param($ScriptPath, $JobId, $AgentShare, $TimeoutSec, $MaxQueueWaitSec, $MaxClaimedWaitSec, $MaxAdmissionWaitSec, $NotAfterUtc, $PollSeconds = 3)",
+            "  $t = 0.0; while ($true) { if ($t -ge $script:due) { $script:direct = $true; break }; if ($t -ge $MaxAdmissionWaitSec) { break }; $t += $PollSeconds }; $script:now = $script:now.AddSeconds($t) }",
+            "function Get-VenueJobResult { param([string]$AgentShare, [string]$JobId, [int]$TimeoutSec = 30, $EndUtc, $Clock, $EndSec)",
+            "  $script:reads++; if ($script:reads -gt 100000) { throw 'the loop spins' }",
+            "  if ($script:now.UtcDateTime -ge $deadline) { $bad.Add(\"${tag}: a read started past the deadline\") }",
+            "  $there = ($script:now - $t0).TotalSeconds -ge $script:due; $script:now = $script:now.AddSeconds(0.1)",
+            "  [pscustomobject]@{ state = $(if ($there -and $script:now.UtcDateTime -lt $deadline) { 'FOUND' } else { 'ABSENT' }); result = [pscustomobject]@{ ok = 1 } } }",
+            "$t0 = [DateTimeOffset]::new(2026, 12, 23, 12, 0, 0, [TimeSpan]::Zero); $bad = [Collections.Generic.List[string]]::new(); $points = 0; $byName = 0; $exact = $null; $variant = $null",
+            "$Open = $true; $f = 'x'; $JobId = 'j'; $AgentShare = 's'; $TimeoutSec = 120; $script:umRunCalled = @{}; $b = @{ openJobId = 'lease-batch-open-x' }",
+            "foreach ($left in 20.0, 45.0, 120.2, 500.0, 3000.0) { foreach ($want in 60, 300) { foreach ($ClaimPollSec in 1, 5, 30, 3600) {",
+            "  foreach ($due in @(210.0, 58.0) + @(foreach ($p in 0.1, 0.42, 0.6, 0.9, 0.97) { $p * $left }) + @($left - 1.0)) { if ($due -gt $left - 1.0) { continue }",
+            "    $tag = \"left=$left want=$want poll=$ClaimPollSec due=$due\"; $script:due = $due; $script:now = $t0; $script:direct = $false; $script:reads = 0",
+            "    $NotAfterUtc = $t0.AddSeconds($left).ToString('o'); $deadline = $t0.AddSeconds($left).UtcDateTime; $WaitSec = $want; $bound = @{ NotAfterUtc = $NotAfterUtc }; $op = $null; $openResultTs = $null",
+            "    & {\n" + sizing.replace("    try {\n", "    . {\n", 1) + "\n    }\n    }",
+            "    if (-not $script:direct) { $byName++\n" + loop + "\n    }",
+            "    $points++; $at = ($script:now - $t0).TotalSeconds; $taken = $script:direct -or $null -ne $op",
+            "    if ($left -eq 500 -and $want -eq 300 -and $ClaimPollSec -eq 3600 -and $due -eq 210) { $exact = [pscustomobject]@{ taken = $taken; at = $at } }",
+            "    if ($left -eq 120.2 -and $want -eq 60 -and $ClaimPollSec -eq 3600 -and $due -eq 58) { $variant = [pscustomobject]@{ taken = $taken; at = $at } }",
+            "    if (-not $taken) { $bad.Add(\"${tag}: given up $at s in, the receipt never taken\") } elseif ($at -gt $due + 5.3) { $bad.Add(\"${tag}: taken $($at - $due) s after it landed\") }",
+            "    if ($at -ge $left) { $bad.Add(\"${tag}: ended $($at - $left) s past the deadline\") }",
+            "    if ($script:reads -gt $left / [Math]::Min($ClaimPollSec, 5) + 12) { $bad.Add(\"${tag}: $($script:reads) reads\") }",
+            "  } } } }",
+            "[pscustomobject]@{ points = $points; byName = $byName; exact = $exact; variant = $variant; bad = @($bad | Select-Object -First 12); nBad = $bad.Count } | ConvertTo-Json -Compress -Depth 4"])
+        self.assertGreater(got["points"], 250, got)
+        self.assertGreater(got["byName"], 60, "the sweep must reach opens um-run gave up on (the case under test)")
+        self.assertTrue(got["exact"]["taken"], f"500 s left, waits of 300 s, -ClaimPollSec 3600, the receipt due at +210 s: {got}")
+        self.assertLessEqual(got["exact"]["at"], 216, "the leg keeps its time")
+        self.assertTrue(got["variant"]["taken"], f"120.2 s left, waits of 60 s, the receipt due at +58 s: {got}")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r7_sol_b1_an_open_that_lands_after_um_run_gave_up_still_runs_its_leg_on_a_long_claim_poll(self) -> None:
+        # sol key r6 B1, end to end (the close variant): um-run gave up on an open the agent still holds, -ClaimPollSec 3600 is longer than the time left, and the open's result lands 3 s later.
+        landed = threading.Event()
+
+        def land() -> None:
+            until = time.monotonic() + 90
+            state = self.share / "fake-agent-state.json"
+            while time.monotonic() < until and not landed.is_set():
+                opens = [ln.split()[2] for ln in (self.events.read_text(encoding="utf-8").splitlines() if self.events.exists() else []) if " UMRUN lease-batch-open-" in ln]
+                if opens and state.exists():
+                    time.sleep(3)
+                    job = opens[0]
+                    epoch = int(time.time())
+                    res = {"jobId": job, "exitCode": 0, "endedUtc": utc_iso(datetime.now(timezone.utc)), "stdout": "LEASE_BATCH_OPEN",
+                           "admission": {"gate": "fake", "mode": "lease", "label": "clear", "heavySlotHeld": "1:1001", "slot": "C:\\t\\.heavy-slots\\1", "leaseMinutes": 45, "waitedSec": 7,
+                                         "leaseRequests": 1, "leaseRefusals": [], "leaseBatch": {"token": job[-12:], "leaseId": "lease-1", "seq": 1, "reused": False, "untilEpoch": epoch + 2700, "remainingSec": 2700}}}
+                    out = self.share / "outbox"
+                    out.mkdir(exist_ok=True)
+                    tmp = out / "landing.tmp"
+                    tmp.write_text(json.dumps(res), encoding="utf-8")
+                    os.replace(tmp, out / f"{job}.result.json")
+                    landed.set()
+                    return
+                time.sleep(0.1)
+        t = threading.Thread(target=land, daemon=True)
+        t.start()
+        dl = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=150))
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", dl, "-ClaimPollSec", "3600", "-CancelReconcileSec", "2", FAKE_OPEN_MODES="gatehold")
+        landed.set()
+        t.join(timeout=10)
+        self.assertIn(" BATCH_OPEN_STILL_WAITING ", r.stdout, "um-run gave up on the open (the case under test)\n" + r.stdout + r.stderr)
+        [b] = self.batches()
+        self.assertEqual((r.returncode, b["openOutcome"], b["endReason"], batch_result(r.stdout)["ran"]), (0, "RECEIPT_BY_NAME", "ALL_LEGS_DONE", 1), r.stdout + r.stderr)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def _r7_probe_lines(self) -> list[str]:
+        """PowerShell that lifts the runner's own Invoke-QuietProbe (stubs for what it calls; the child is a scriptblock that keeps its arguments in $script:got and answers QUIET)."""
+        run_dir = self.case / "probe-run"
+        run_dir.mkdir()
+        return [
+            "$ErrorActionPreference = 'Stop'",
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{psq(RUNNER)}', [ref]$null, [ref]$null)",
+            ". ([scriptblock]::Create($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Invoke-QuietProbe' }, $true).Extent.Text))",
+            "function Test-RunDirWrite { $true }; function L { }; function LogBest { }; function Get-ProbeLaunchVerdict($m) { [pscustomobject]@{ verdict = $null; maxWait = $m } }",
+            "function ConvertFrom-VenueProbeHeatLine { [pscustomobject]@{ heat = 'clear'; text = 'x'; thresholdsSource = 'x'; reason = $null } }",
+            f"$RunDir = '{psq(run_dir)}'; $QuietScript = '{psq(RUNNER)}'; $Venue = 'bachelor'; $ThresholdPercent = 15; $RecheckSec = 1; $ThermalWaitCapSec = 0; $ThermalPollSec = 1",
+            "$pwshExe = { $script:got = @($args); $script:gotAt = [DateTime]::UtcNow; $script:gotTs = [Diagnostics.Stopwatch]::GetTimestamp(); $global:LASTEXITCODE = 0; 'QUIET mean=5.0% threshold=15% waitedSec=1' }",
+            "function Get-Arg([string]$Name) { $i = [Array]::IndexOf($script:got, $Name); if ($i -lt 0) { $null } else { [string]$script:got[$i + 1] } }",
+        ]
+
+    def test_transition_log_best_effort_r7_sol_b2_timing_sweep_a_probe_is_submitted_exactly_while_the_deadline_has_not_passed(self) -> None:
+        # sol key r6 B2: a probe outside a thermal wait carried -DeadlineUtc itself as its hard cutoff, and Wait-VenueQuiet submits nothing with under 245 s left before that (um-run's uncut run,
+        # grace, a queue second and the slack), so with 200 s left, a clear queue and an 84 s probe the leg was dropped (DEADLINE). The runner's own Invoke-QuietProbe is run for each time left, and
+        # the arguments it hands over are judged by the REAL Wait-VenueQuiet.ps1's own room rule (Get-UmRunProbeWaits and its constants, lifted), `startup` seconds after the dispatch
+        # (the child's start). Submitted exactly while the deadline has not passed (r3 A4 holds: never after it), on both clocks; and the probe's soft wait never outlives the deadline.
+        got = self._r5_ps("timing-sweep-r7-b2.ps1", self._r7_probe_lines() + [
+            f"$qa = [System.Management.Automation.Language.Parser]::ParseFile('{psq(DV / 'Wait-VenueQuiet.ps1')}', [ref]$null, [ref]$null)",
+            ". ([scriptblock]::Create($qa.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-UmRunProbeWaits' }, $true).Extent.Text))",
+            "$consts = @($qa.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -cmatch '^\\$UmRun(SlackSec|ProbeMinSec|ProbeRunSec|ProbeGraceSec)$' }, $true))",
+            "foreach ($c in $consts) { . ([scriptblock]::Create($c.Extent.Text)) }",
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; $sent = 0; $held = 0; $exact = $null",
+            "foreach ($left in 3, 30, 84, 120, 200, 240, 244, 246, 250, 300, 600, 3600) {",
+            "  $deadline = [DateTime]::UtcNow.AddSeconds($left); $script:got = $null; $q = Invoke-QuietProbe 'leg' \"p$left\" 600",
+            "  if ($null -eq $script:got) { $bad.Add(\"left=${left}: no probe was started\"); continue }",
+            "  $hcUtc = [DateTime]::Parse((Get-Arg '-HardCutoffUtc'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)",
+            "  $wall = ($hcUtc - $script:gotAt).TotalSeconds; $mono = ([long](Get-Arg '-HardCutoffTs') - $script:gotTs) / [double][Diagnostics.Stopwatch]::Frequency",
+            "  if ([Math]::Abs($wall - $mono) -gt 0.5) { $bad.Add(\"left=${left}: the cutoff is $wall s away on the wall clock and $mono s on the counter\") }",
+            "  if ([int](Get-Arg '-MaxWaitSec') -gt $left) { $bad.Add(\"left=${left}: a soft wait of $(Get-Arg '-MaxWaitSec') s outlives the deadline\") }",
+            "  $soft = ([DateTime]::Parse((Get-Arg '-WaitUntilUtc'), [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal) - $deadline).TotalSeconds",
+            "  if ($soft -gt 0.05) { $bad.Add(\"left=${left}: -WaitUntilUtc is $soft s past the deadline\") }",
+            "  foreach ($startup in 0, 1, 5, 40, 90, 244, 300) { if ([Math]::Abs($left - $startup) -lt 1.5) { continue }",
+            "    $points++; $w = Get-UmRunProbeWaits ($mono - $startup) 120",
+            "    if ($null -ne $w) { $sent++ } else { $held++ }",
+            "    if ($left -eq 200 -and $startup -eq 0) { $exact = [pscustomobject]@{ sent = ($null -ne $w); runSec = $(if ($null -ne $w) { $w.TimeoutSec + $w.MaxClaimedWaitSec } else { 0 }) } }",
+            "    if (($left -gt $startup) -ne ($null -ne $w)) { $bad.Add(\"left=$left startup=${startup}: $(if ($null -ne $w) { 'a probe was submitted past the deadline' } else { 'a probe was refused before the deadline' })\") }",
+            "  } }",
+            "[pscustomobject]@{ consts = $consts.Count; points = $points; sent = $sent; held = $held; exact = $exact; bad = @($bad | Select-Object -First 12); nBad = $bad.Count } | ConvertTo-Json -Compress -Depth 4"])
+        self.assertEqual(got["consts"], 4, "Wait-VenueQuiet's own constants were not all lifted")
+        self.assertGreater(got["points"], 75, got)
+        self.assertGreater(min(got["sent"], got["held"]), 15, "the sweep must reach both sides of the deadline (the case under test)")
+        self.assertTrue(got["exact"]["sent"], f"200 s left, a clear queue: the 84 s probe and the 60 s leg fit, and the probe was refused: {got}")
+        self.assertGreaterEqual(got["exact"]["runSec"], 84, "the probe gets its whole run")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r7_sol_b2_a_probe_and_leg_that_fit_two_hundred_seconds_run(self) -> None:
+        # sol key r6 B2, end to end: 200 s left, a clear queue, -ThermalWaitCapSec 0, -LegBudgetSec 60, -LeaseMarginSec 0 and a short probe that keeps Wait-VenueQuiet's own room rule (FAKE_QUIET ROOM)
+        dl = utc_iso(datetime.now(timezone.utc) + timedelta(seconds=200))
+        r = self.run_batch(self.specs[:1], "-DeadlineUtc", dl, "-ThermalWaitCapSec", "0", FAKE_QUIET_MODES="ROOM")
+        [b] = self.batches()
+        self.assertEqual((r.returncode, b["endReason"], batch_result(r.stdout)["ran"]), (0, "ALL_LEGS_DONE", 1), r.stdout + r.stderr)
+        self.assertLess(datetime.now(timezone.utc), datetime.fromisoformat(dl.replace("Z", "+00:00")), "the probe and the leg ran inside the 200 s")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r7_adv_a9_a_caller_s_pass_thru_default_never_joins_the_probe_result(self) -> None:
+        # adversary-24c1bc72.json A9: the probe's evidence write was a bare statement in a function whose output IS the result, so a caller's Set-Content:PassThru default put its text ahead of the verdict
+        got = self._r5_ps("r7-a9.ps1", self._r7_probe_lines() + [
+            "$deadline = [DateTime]::UtcNow.AddSeconds(900); $PSDefaultParameterValues['Set-Content:PassThru'] = $true",
+            "$all = @(Invoke-QuietProbe 'leg' 'a9' 600)",
+            "[pscustomobject]@{ n = $all.Count; verdict = [string]$all[-1].verdict; wrote = (Test-Path -LiteralPath (Join-Path $RunDir 'quiet-leg-a9.out.txt')) } | ConvertTo-Json -Compress"])
+        self.assertEqual(got, {"n": 1, "verdict": "QUIET", "wrote": True})
+
+    def test_transition_log_best_effort_r7_sol_b3_timing_sweep_the_cancel_reconcile_starts_and_uses_nothing_past_its_window(self) -> None:
+        # sol key r6 B3 (and adversary-24c1bc72.json A5, A3): the reconcile window had two clock starts, so a pause between them gave the reads a window that ended later than the loop's own (window
+        # 1 s, a 1.5 s pause: a read started 1.5 s in), and an answer in hand was used without asking the window again. The runner's OWN loop runs on a fake clock that is held for `pause` right
+        # after its k-th clock operation (every k but the last), against a model of the bounded read (`lat`, then the caller held for `tail`), the result landing at `due`. Counted from the FIRST
+        # clock start: no read starts, and no answer is used, past the window. And with no pause a result that lands two seconds before the window's end is taken, whatever -ClaimPollSec is.
+        loop = self._r7_block("            # r9 (Grok G14 prevention, mixed-clock lint): the reconcile window is timed on the MONOTONIC clock", "            $ca = $(if ($cr.state -ceq 'FOUND')")
+        loop = (loop.replace("[Diagnostics.Stopwatch]::GetTimestamp()", "(Read-Ts)").replace("[double][Diagnostics.Stopwatch]::Frequency", "1.0")
+                .replace("[Diagnostics.Stopwatch]::StartNew()", "(New-FakeClock)"))
+        got = self._r5_ps("timing-sweep-r7-b3.ps1", [
+            "$ErrorActionPreference = 'Stop'",
+            "function Read-Ts { $n = $script:sec; if ($null -eq $script:firstAt) { $script:firstAt = $n }; $script:ops++; if ($script:ops -eq $script:pauseAt) { $script:sec += $script:pause }; $n }",
+            "function New-FakeClock { $c = [pscustomobject]@{ start = (Read-Ts) }; $c | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [pscustomobject]@{ TotalSeconds = (Read-Ts) - $this.start } }; $c }",
+            "function Start-Sleep { param([double]$Seconds) if ($Seconds -le 0) { throw 'a sleep of no length' }; $script:sec += $Seconds }",
+            "function Get-VenueJobResult { param([string]$AgentShare, [string]$JobId, [int]$TimeoutSec = 30, $EndUtc, $Clock, $EndSec)",
+            "  $script:reads++; if ($script:reads -gt 100000) { throw 'the loop spins' }",
+            "  $no = [pscustomobject]@{ state = 'UNKNOWN'; result = $null; error = 'late' }",
+            "  if ($null -ne $Clock -and $script:sec - $Clock.start -ge $EndSec) { return $no }",
+            "  $in = $script:sec - $script:firstAt; if ($in -ge $CancelReconcileSec) { $bad.Add(\"${tag}: a read started $in s into the window\") }",
+            "  $there = $script:sec -ge $script:due; $script:sec += $script:lat; $inTime = $null -eq $Clock -or $script:sec - $Clock.start -le $EndSec; $script:sec += $script:tail",
+            "  if (-not $inTime) { return $no }; [pscustomobject]@{ state = $(if ($there) { 'FOUND' } else { 'ABSENT' }); result = [pscustomobject]@{ ok = 1 }; error = $null } }",
+            "$bad = [Collections.Generic.List[string]]::new(); $points = 0; $found = 0; $exact = $null; $AgentShare = 's'; $b = @{ openJobId = 'x' }; $token = 't'",
+            "foreach ($CancelReconcileSec in 1, 2, 5, 30) { foreach ($ClaimPollSec in 1, 5, 30) { foreach ($script:lat in 0.0, 0.3, 0.9) { foreach ($script:tail in 0.0, 1.5) { foreach ($dueAt in 0.0, 0.5, 1.0) {",
+            "  $script:due = $dueAt * [Math]::Max(0, $CancelReconcileSec - 2)",
+            "  $nOps = 1; for ($k = 0; $k -lt $nOps; $k++) { foreach ($script:pause in 0.4, 1.5, 6.0) {",
+            "    $tag = \"window=$CancelReconcileSec poll=$ClaimPollSec lat=$($script:lat) tail=$($script:tail) due=$($script:due) pause=$($script:pause) after op $k\"",
+            "    $script:sec = 0.0; $script:firstAt = $null; $script:ops = 0; $script:reads = 0; $script:pauseAt = $k; $cr = $null",
+            loop,
+            "    if ($k -eq 0) { $nOps = $script:ops }",   # k = 0 pauses nowhere: it counts the clock operations of this point, and k then runs over all but the last
+            "    $points++; $end = $script:sec - $script:firstAt",
+            "    if ($CancelReconcileSec -eq 1 -and $k -eq 1 -and $script:pause -eq 1.5 -and $ClaimPollSec -eq 1 -and $script:lat -eq 0 -and $script:tail -eq 0 -and $null -eq $exact) { $exact = [string]$cr.state }",
+            "    if ($cr.state -ceq 'FOUND') { $found++; if ($end -gt $CancelReconcileSec -and $script:ops -gt $k) { $bad.Add(\"${tag}: an answer was used $end s into the window\") } }",
+            "    elseif ($k -eq 0 -and $script:tail -eq 0 -and $script:lat -le 0.3 -and $CancelReconcileSec -gt 2) { $bad.Add(\"${tag}: a result that landed in time was never read ($($script:reads) reads, given up $end s in)\") }",
+            "  } } } } } } }",
+            "[pscustomobject]@{ points = $points; found = $found; exact = $exact; bad = @($bad | Select-Object -First 12); nBad = $bad.Count } | ConvertTo-Json -Compress -Depth 4"])
+        self.assertGreater(got["points"], 1500, got)
+        self.assertGreater(got["found"], 300, "the sweep must reach answers the loop takes (the case under test)")
+        self.assertEqual(got["exact"], "UNKNOWN", f"-CancelReconcileSec 1 and a 1.5 s pause right after the first clock start: {got}")
+        self.assertEqual((got["nBad"], got["bad"]), (0, []), got)
+
+    def test_transition_log_best_effort_r7_sol_b3_a_reconcile_paused_past_its_window_is_unreconciled(self) -> None:
+        # sol key r6 B3, end to end: um-run failed after the open's result landed, -CancelReconcileSec 1, and the runner is held for a real 1.5 s right after the window's first clock start. The result
+        # is there, but the window is over: nothing is read or used, and the open is UNRECONCILED (exit 11), as every reconcile that ran out of its window.
+        clock = "$tcClock = [Diagnostics.Stopwatch]::StartNew()"
+        pause = "[Threading.Thread]::Sleep(1500)"
+        two_starts = "$tcTs = [Diagnostics.Stopwatch]::GetTimestamp()" in RUNNER.read_text(encoding="utf-8")   # (24c1bc72: the window's first start is the line before this one)
+        runner = self._patched_runner(clock, f"{pause}; {clock}" if two_starts else f"{clock}; {pause}")
+        args, e = self.batch_cmd(self.specs[:1], "-CancelReconcileSec", "1", FAKE_OPEN_MODES="errlanded")
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        [b] = self.batches()
+        self.assertEqual((b["openCancel"]["state"], r.returncode, batch_result(r.stdout)["stopReason"]), ("UNRECONCILED", 11, "OPEN_CANCEL_UNRECONCILED"), r.stdout + r.stderr)
+        self.assertGreaterEqual(b["openCancel"]["waitedSec"], 1, "the receipt counts the wait from the window's one clock start")
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r7_adv_a1_no_leg_is_sent_on_a_lease_the_agent_released_while_its_run_line_stalled(self) -> None:
+        # adversary-24c1bc72.json A1: the LEG RUN append stalls past the agent's idle bound and then fails. Before this card that failure ended the batch; now it is counted and the leg follows it,
+        # onto a lease the agent has released as idle (its receipt line is there). The lease is read again after the line: no leg is launched, the batch ends LEASE_IDLE_ENDED, and the
+        # leg runs in the next batch on a lease of its own. The failed append is still counted once and ends nothing.
+        idle = ("if ($Message -like 'LEG * RUN batch=*' -and -not $script:tlbIdle) { $script:tlbIdle = $true; $lg = Join-Path $AgentShare 'logs'; $null = New-Item -ItemType Directory -Force -Path $lg; "
+                "[IO.File]::AppendAllText((Join-Path $lg \"lease-batch-$token.jsonl\"), (([ordered]@{ schema = 'mlv-agent-lease-batch.v1'; token = $token; leaseId = [string]$b.leaseId; "
+                "endedUtc = [DateTimeOffset]::UtcNow.ToString('o'); heldSec = 301; endReason = 'idle'; why = 'no job for 300 s' } | ConvertTo-Json -Compress) + \"`n\")); "
+                "throw [IO.IOException]::new('simulated: share stalled, then failed') }; ")
+        runner = self._patched_runner(self._TLB_APPEND, idle + self._TLB_APPEND)
+        args, e = self.batch_cmd(self.specs[:1])
+        args[args.index("-File") + 1] = str(runner)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=240, env=e)
+        rows = self.batches()
+        self.assertEqual((rows[0]["endReason"], rows[0]["legsAttempted"]), ("LEASE_IDLE_ENDED", 0), f"a leg was sent on a released lease\n{r.stdout}{r.stderr}")
+        self.assertEqual([k for k in self.kinds() if k.startswith("LEG:") and k.endswith(rows[0]["token"])], [], "no leg may run under the released lease's token")
+        res = batch_result(r.stdout)
+        self.assertEqual((r.returncode, len(rows), rows[-1]["endReason"], res["ran"], res["notRun"], res["logWriteFailures"]), (0, 2, "ALL_LEGS_DONE", 1, 0, 1), r.stdout + r.stderr)
+        self.assertFalse(self.claim_path.exists(), "the claim was left behind")
+
+    def test_transition_log_best_effort_r7_adv_a4_a_worker_that_starts_or_stalls_past_its_end_reads_nothing(self) -> None:
+        # adversary-24c1bc72.json A4: the caller's end was asked before the worker was started and never inside it, so a worker scheduled late (or held in its first share step) still read the share
+        # past the end. The module's own worker text is run `late` (the bounded read is stubbed to hold it back, as a busy thread pool does): each share step asks the end first. A7: an end
+        # of Kind Local is the same instant. A8: the read-back's own fourth position is still -AgentScript.
+        (self.share / "outbox").mkdir()
+        (self.share / "outbox" / "j1.result.json").write_text('{"jobId":"j1"}', encoding="utf-8")
+        got = self._r5_ps("r7-a4.ps1", [
+            "$ErrorActionPreference = 'Stop'", f"Import-Module '{psq(MODULE)}' -Force -DisableNameChecking; $vc = Get-Module VenueChain; $s = '{psq(self.share)}'; $o = [ordered]@{{}}",
+            "$o.local = (Get-VenueJobResult -AgentShare $s -JobId 'j1' -EndUtc ([DateTime]::Now.AddSeconds(25))).state",
+            "$o.localPast = (Get-VenueJobResult -AgentShare $s -JobId 'j1' -EndUtc ([DateTime]::Now.AddSeconds(-1))).state",
+            "$o.fourth = $(try { (Test-VenueJobLivenessReadback $s 'j1' '' (Join-Path $s 'no-such-agent.ps1')).why } catch { 'threw: ' + $_.Exception.Message })",
+            "& $vc { function script:Invoke-VenueBoundedRead { param($ScriptText, $Argument, $TimeoutSec, $Clock, $EndSec, $EndUtc)",
+            "  if ($script:holdMs -gt 0) { [Threading.Thread]::Sleep($script:holdMs) }",
+            "  try { [pscustomobject]@{ answered = $true; value = @(& ([scriptblock]::Create($ScriptText)) $Argument); error = $null } } catch { [pscustomobject]@{ answered = $false; value = @(); error = $_.Exception.Message } } } }",
+            "foreach ($holdMs in 0, 400) { & $vc { param($h) $script:holdMs = $h } $holdMs",
+            "  $o[\"utc$holdMs\"] = (Get-VenueJobResult -AgentShare $s -JobId 'j1' -EndUtc ([DateTime]::UtcNow.AddMilliseconds($(if ($holdMs) { 100 } else { 20000 })))).state",
+            "  $o[\"clock$holdMs\"] = (Get-VenueJobResult -AgentShare $s -JobId 'j1' -Clock ([Diagnostics.Stopwatch]::StartNew()) -EndSec $(if ($holdMs) { 0.1 } else { 20 })).state",
+            "  $o[\"none$holdMs\"] = (Get-VenueJobResult -AgentShare $s -JobId 'j1').state",
+            "  $o[\"readback$holdMs\"] = [string](Test-VenueJobLivenessReadback -AgentShare $s -JobId 'j1' -EndUtc ([DateTime]::UtcNow.AddSeconds($(if ($holdMs) { 0.1 } else { 20 })))).why }",
+            "& $vc { $script:holdMs = 0; function script:Test-Path { [Threading.Thread]::Sleep(400); $true } }",
+            "$o.stalled = (Get-VenueJobResult -AgentShare $s -JobId 'j1' -Clock ([Diagnostics.Stopwatch]::StartNew()) -EndSec 0.1).state",
+            "[pscustomobject]$o | ConvertTo-Json -Compress"])
+        self.assertEqual({k: got[k] for k in ("local", "localPast", "utc0", "clock0", "none0", "none400")},
+                         {"local": "FOUND", "localPast": "UNKNOWN", "utc0": "FOUND", "clock0": "FOUND", "none0": "FOUND", "none400": "FOUND"}, got)
+        self.assertEqual({k: got[k] for k in ("utc400", "clock400", "stalled")}, {"utc400": "UNKNOWN", "clock400": "UNKNOWN", "stalled": "UNKNOWN"}, f"a share read ran past its end: {got}")
+        self.assertIn("the agent script is not at", got["fourth"])
+        self.assertNotIn("end had passed", got["readback0"], got)
+        self.assertIn("end had passed", got["readback400"], f"the sidecar was read past the caller's end: {got}")
 
     def test_transition_log_best_effort_r3_adv_a9_a_log_append_error_a_caller_default_would_silence_is_still_counted(self) -> None:
         # adversary-2584b479.json A9: with $PSDefaultParameterValues['Add-Content:ErrorAction'] = 'SilentlyContinue' (a caller's default), a read-only batch.log at CLAIM_TAKEN
