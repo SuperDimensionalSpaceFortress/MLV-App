@@ -23600,7 +23600,9 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         return [this, render]( double exposureStops, int renderTemperature, int renderTint, LookAssistRenderedPicture *picture ) -> bool
         {
             bool rendered = false;
-            m_lookAssistPump.call( [&]() { rendered = render( exposureStops, renderTemperature, renderTint, picture ); } );
+            m_lookAssistPump.call( guardedLookAssistSolve( rendered, [&]() {
+                rendered = render( exposureStops, renderTemperature, renderTint, picture );
+            } ) );
             return rendered;
         };
     };

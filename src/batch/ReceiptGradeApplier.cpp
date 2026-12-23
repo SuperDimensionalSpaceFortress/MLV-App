@@ -312,7 +312,8 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
         for( int channel = 0; channel < gradationLines.size(); channel++ )
         {
             splitPoints( gradationLines.at( channel ), &xs, &ys );
-            if( !splineTakesLine( xs, ys ) ) invalid << QStringLiteral("gradation-curve-invalid:%1").arg( channel );
+            if( !ReceiptSettings::validGradationChannel( receipt->gradationCurve().section( QLatin1Char('?'), channel, channel ) )
+             || !splineTakesLine( xs, ys ) ) invalid << QStringLiteral("gradation-curve-invalid:%1").arg( channel );
         }
         if( invalid.isEmpty() ) applyGradationCurve( processing, receipt->gradationCurve() );
         else result.unsupported << invalid;

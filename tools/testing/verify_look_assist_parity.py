@@ -11,6 +11,8 @@ import hashlib
 import json
 import posixpath
 import re
+import math
+import struct
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import xml.etree.ElementTree as ET
 
@@ -51,9 +53,20 @@ def keyframe_count(curve):
     return len(entries)
 
 
+def gradation_coordinate(token):
+    # Both Curves and ReceiptGradeApplier use QString::toFloat. Reject range
+    # errors instead of letting distinct numbers collapse to infinity or zero.
+    try:
+        value, = struct.unpack("!f", struct.pack("!f", float(token)))
+        if not math.isfinite(value) or (value == 0 and Decimal(token) != 0):
+            raise ValueError("Gradation coordinate out of range")
+        return value
+    except (InvalidOperation, OverflowError, struct.error) as exc:
+        raise ValueError("Invalid gradation number") from exc
+
+
 def gradation_channels(value):
-    # Qt pads the exponent in the XML (1e-05) while the batch default uses
-    # 1e-5. Preserve channel and point order and compare exact decimal values.
+    # Preserve channel and point order at the renderer's binary32 precision.
     if not isinstance(value, str):
         raise ValueError("Missing gradation")
     channels = []
@@ -70,10 +83,7 @@ def gradation_channels(value):
                 r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", n)
                 for n in tokens)):
             raise ValueError("Invalid gradation coordinates")
-        try:
-            channels.append(tuple(map(Decimal, tokens)))
-        except InvalidOperation as exc:
-            raise ValueError("Invalid gradation number") from exc
+        channels.append(tuple(map(gradation_coordinate, tokens)))
     if len(channels) != 4:
         raise ValueError("Expected four gradation channels")
     return channels

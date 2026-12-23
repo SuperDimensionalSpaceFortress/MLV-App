@@ -312,6 +312,46 @@ TEST(LookAssistScene, LegacyGradationCanEndAtChannelBoundary)
     ASSERT_TRUE( !ReceiptApplier::applyLookAssistGradeToProcessing( &receipt, processing.get() ) );
 }
 
+TEST(LookAssistScene, LegacyBlueRequiresCompleteFiniteCoordinates)
+{
+    ReceiptSettings receipt;
+    for( const auto &tail : { QStringLiteral("1"), QStringLiteral("1;"),
+                              QStringLiteral("1;nan"), QStringLiteral("oops;1") } )
+    {
+        const auto broken = QStringLiteral("0;0;1;1?0;0;1;1?0;0;") + tail + QStringLiteral("?");
+        receipt.setGradationCurve( broken );
+        ASSERT_TRUE( receipt.gradationCurve() == broken );
+    }
+}
+
+TEST(LookAssistScene, ThrowingProbeLeavesMixedLightFallbackAvailable)
+{
+    LookAssistWhiteBalanceRequest request{};
+    LookAssistStats raw{}, meter{};
+    request.stats = &raw;
+    request.patch.valid = false;
+    request.renderTungstenBalance = []( double, int, int, LookAssistRenderedPicture * ) -> bool {
+        throw std::bad_alloc();
+    };
+    bool threw = false, accepted = false;
+    try { accepted = ReceiptApplier::checkMixedLight( request, meter ); }
+    catch(...) { threw = true; }
+    ASSERT_FALSE( threw || accepted );
+    ASSERT_TRUE( bool( request.renderTungstenBalance ) );
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("guardedLookAssistSolve( rendered,") ) );
+}
+
+TEST(LookAssistScene, MissingFrameDigestBlocksEvidencePublication)
+{
+    const uint16_t sample = 1;
+    ASSERT_TRUE( ReceiptApplier::frameDigest( &sample, size_t( INT_MAX ) / 2 + 1 ).isEmpty() );
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    const int check = batch.indexOf( QStringLiteral("frameHash.size() != 64") );
+    ASSERT_TRUE( check >= 0 && check < batch.indexOf( QStringLiteral("decodedRgb.append(") ) );
+    ASSERT_TRUE( batch.contains( QStringLiteral("decodedRgb.size() != framesToExport") ) );
+}
+
 TEST(LookAssistScene, EmptyBlueChannelSurvivesWidgetRoundTrip)
 {
     std::unique_ptr<processingObject_t> processing( new processingObject_t{} );

@@ -606,3 +606,23 @@ The trainer rejects invalid output target containers. The private replay
 gave the same model hash. The focused suites passed 396 native and 246
 Python tests. Each platform partition accounted for 10,212 tests across
 934 classes. An isolated Qt widget replay covered direct baseline loading.
+
+### Curve precision, probe failure and complete frame evidence
+
+A legacy empty blue channel is made explicit only after the preceding
+channels pass validation. The widget checks all coordinates before
+replacing a line. The batch grade rejects unmatched or invalid coordinates.
+The verifier compares coordinates at the binary32 precision used by both
+readers and still requires identical installed table digests.
+
+The optional white balance renderer now reports failure on exceptions
+inside the worker and during a direct batch probe. Evidence exports stop
+when a frame digest is missing and check frame counts before publication.
+The digest limit test uses the size guard without allocating a large frame.
+The publication order is checked in source.
+
+Three native regressions and a Python regression failed on the prior
+revision. After correction, 399 native and 247 Python tests passed. Both
+platform partitions counted 10,213 tests in 934 classes. The Qt widget
+probe covered eight empty or single-point cases and a truncated green
+channel that must leave the prior curve intact.

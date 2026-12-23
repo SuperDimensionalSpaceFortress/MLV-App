@@ -1440,8 +1440,16 @@ int BatchRunner::exportRenderedVideoFile(
         // already have warmed the batch pipeline, unlike a fresh GUI receipt.
         if( evidenceMode )
         {
-            decodedRaw.append( ReceiptApplier::rawFingerprint( mlvObject ) );
-            decodedRgb.append( ReceiptApplier::frameDigest( frameBuffer, sourcePixels ) );
+            const QString rawHash = ReceiptApplier::rawFingerprint( mlvObject );
+            const QString frameHash = ReceiptApplier::frameDigest( frameBuffer, sourcePixels );
+            if( frameHash.size() != 64 || rawHash.isEmpty() )
+            {
+                BatchLogger::err( QStringLiteral("[BATCH] Missing frame evidence at %1\n").arg( frameIndex ) );
+                writeFailed = true;
+                break;
+            }
+            decodedRaw.append( rawHash );
+            decodedRgb.append( frameHash );
         }
 
         if( scaled )
@@ -1697,7 +1705,8 @@ int BatchRunner::exportRenderedVideoFile(
     if( evidenceMode && failures.isEmpty() )
     {
         if( exportDigest.isEmpty() || exportDigest != beforeDecodeDigest
-            || sourceDigest.isEmpty() || gradationDigest.isEmpty() )
+            || sourceDigest.isEmpty() || gradationDigest.isEmpty()
+            || decodedRgb.size() != framesToExport || decodedRaw.size() != framesToExport )
             failures << QStringLiteral("verification evidence missing or output changed during decode");
     }
 

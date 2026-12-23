@@ -6,6 +6,7 @@
  */
 
 #include "Curves.h"
+#include "ReceiptSettings.h"
 #include <QPainter>
 #include <QDebug>
 #include <QMouseEvent>
@@ -162,8 +163,7 @@ void Curves::setConfiguration(QString config)
 {
     // A saved Look Assist baseline can be restored directly to the
     // widget without first passing through ReceiptSettings.
-    if( config.endsWith( QLatin1Char('?') ) && config.count( QLatin1Char('?') ) == 3 )
-        config.append( QLatin1Char('?') );
+    if( !ReceiptSettings::normalizeGradation( config ) ) return;
     for( int i = 0; i < 4; i++ )
     {
         if( config.size() <= 0 ) return;

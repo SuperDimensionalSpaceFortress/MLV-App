@@ -9,6 +9,7 @@
 #define RECEIPTSETTINGS_H
 
 #include <QObject>
+#include <QStringList>
 
 class ReceiptSettings
 {
@@ -33,13 +34,46 @@ public:
     void setLightening( int value ) {m_lightening = value;}
     void setShadows( int value )    {m_shadows = value;}
     void setHighlights( int value ) {m_highlights = value;}
-    void setGradationCurve( QString curve )
+    static bool validGradationChannel( QString channel )
     {
+        if( channel.isEmpty() ) return true;
+        if( channel.endsWith( QLatin1Char(';') ) ) channel.chop( 1 );
+        const auto tokens = channel.split( QLatin1Char(';') );
+        if( tokens.size() % 2 ) return false;
+        float last = 0;
+        for( int i = 0; i < tokens.size(); ++i )
+        {
+            bool ok = false;
+            float v = tokens.at( i ).toFloat( &ok );
+            if( !ok || !qIsFinite( v ) ) return false;
+            if( i % 2 == 0 )
+            {
+                // The spline nudges duplicate x coordinates in float precision.
+                if( i && last >= v ) v = last + 0.000001;
+                if( i && !( last < v ) ) return false;
+                last = v;
+            }
+        }
+        return true;
+    }
+    static bool normalizeGradation( QString &curve )
+    {
+        const auto channels = curve.split( QLatin1Char('?') );
+        if( channels.size() != 4 && !( channels.size() == 5 && channels.last().isEmpty() ) )
+            return false;
+        for( const auto &channel : channels )
+            if( !validGradationChannel( channel ) ) return false;
         // Older widgets separated the four channels with three question
         // marks. An empty last channel needs its own explicit terminator
         // for the native readers to distinguish it from a truncated curve.
         if( curve.endsWith( QLatin1Char('?') ) && curve.count( QLatin1Char('?') ) == 3 )
             curve.append( QLatin1Char('?') );
+        return true;
+    }
+    void setGradationCurve( QString curve )
+    {
+        if( curve.endsWith( QLatin1Char('?') ) && curve.count( QLatin1Char('?') ) == 3 )
+            normalizeGradation( curve );
         m_gradationCurve = curve;
     }
     void setHueVsHue( QString curve ){m_hueVsHue = curve;}

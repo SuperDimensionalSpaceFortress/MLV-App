@@ -276,6 +276,16 @@ class LookAssistParityTest(unittest.TestCase):
             with self.subTest(ratio=ratio), self.assertRaises(ValueError):
                 self.check_export(self.gui, log.replace("dar=2:2", "dar=" + ratio), [self.report])
 
+    def test_same_gradation_at_renderer_precision(self):
+        xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "0;0;0.5;0.5;1;1;?")
+        log = self.log.replace("0;0;1;1;?", "0;0;0.500000001;0.5;1;1;?")
+        report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        gui = dict(self.gui, look_assist_receipt_xml=xml)
+        self.assertEqual(self.check_export(gui, log, [report])["samples"], 12)
+        for changed in ("0.500001", "1e999", "1e39", "1e-99"):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                self.check_export(gui, log.replace("0.500000001", changed, 1), [report])
+
     def test_same_gradation_with_qt_exponent_padding(self):
         xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "1e-05;1e-05;1;1;?")
         log = self.log.replace("0;0;1;1;?", "1e-5;1e-5;1;1;?")

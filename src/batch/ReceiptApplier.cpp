@@ -928,6 +928,7 @@ bool ReceiptApplier::manualDaytime(mlvObject_t *video, const LookAssistStats &ra
 }
 
 bool ReceiptApplier::checkMixedLight(LookAssistWhiteBalanceRequest &request, const LookAssistStats &meter)
+try
 {
     if( !request.stats || request.patch.valid || meter.median != 0.0 || !request.renderTungstenBalance )
         return false;
@@ -939,6 +940,7 @@ bool ReceiptApplier::checkMixedLight(LookAssistWhiteBalanceRequest &request, con
     request.renderTungstenBalance = LookAssistRenderBalanceFn();
     return true;
 }
+catch( ... ) { return false; }
 
 static RecoveryModel readRecoveryModel()
 {
@@ -1315,6 +1317,7 @@ LookAssistRenderBalanceFn ReceiptApplier::lookAssistBalanceRenderer(mlvObject_t 
                                                               int cpuCores,
                                                               bool isolated,
                                                               bool displayLevels)
+try
 {
     struct PreparedIsolatedSourceCache
     {
@@ -1339,7 +1342,7 @@ LookAssistRenderBalanceFn ReceiptApplier::lookAssistBalanceRenderer(mlvObject_t 
     const auto preparedCache = isolated ? std::make_shared<PreparedIsolatedSourceCache>()
                                         : std::shared_ptr<PreparedIsolatedSourceCache>();
 
-    return [=]( double exposureStops, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
+    const auto render = [=]( double exposureStops, int temperature, int tint, LookAssistRenderedPicture *out ) -> bool
     {
         if( !out || thumbWidth <= 0 || thumbHeight <= 0 ) return false;
         out->rgb.assign( static_cast<size_t>( thumbWidth ) * static_cast<size_t>( thumbHeight ) * 3u, 0 );
@@ -1450,7 +1453,12 @@ LookAssistRenderBalanceFn ReceiptApplier::lookAssistBalanceRenderer(mlvObject_t 
         out->stats = analyzeLookAssistThumbnail( out->rgb.data(), thumbWidth, thumbHeight );
         return out->stats.median > 0.0;
     };
+    return [render]( double stops, int kelvin, int tint, LookAssistRenderedPicture *out ) noexcept -> bool {
+        try { return render( stops, kelvin, tint, out ); }
+        catch( ... ) { return false; }
+    };
 }
+catch( ... ) { return {}; }
 
 bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              mlvObject_t *mlvObject,
