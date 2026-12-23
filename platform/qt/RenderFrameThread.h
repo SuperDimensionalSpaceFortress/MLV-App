@@ -457,19 +457,21 @@ public:
      * request or warm start can begin while it runs. Returns whether onIdleLocked ran. */
     bool runIfIdleNoWait( bool exceptPlaybackLookahead, int activePlaybackTarget, uint64_t activeGeneration,
                           uint64_t epoch, const std::function<void()> &onIdleLocked );
-    void resetPipelineOverlapMeter( void );
-    playback_overlap::OverlapSnapshot pipelineOverlapSnapshot( void );
+    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the caller's own start and end stamps (mlv_stage_timing_now()), so the overlap
+     * window is the window the caller reports. Neither reads the clock again. */
+    void resetPipelineOverlapMeter( double startStageTime );
+    playback_overlap::OverlapSnapshot pipelineOverlapSnapshot( double endStageTime );
     /* CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build span (that thread only). No lock at all: not
      * m_mutex and not the meter's own, which renderEnd takes before a frame is published. */
     void notePlaybackPrepBegin( void )
     {
         m_overlapMeter.announcePrepStamp();
-        m_overlapMeter.prepBegin( mlv_stage_timing_now() * 1000.0 );
+        m_overlapMeter.prepBegin( overlapClockMs() );
     }
     void notePlaybackPrepEnd( void )
     {
         m_overlapMeter.announcePrepStamp();
-        m_overlapMeter.prepEnd( mlv_stage_timing_now() * 1000.0 );
+        m_overlapMeter.prepEnd( overlapClockMs() );
     }
     /* HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: lock-free, no clock read (the GUI samples it around one
      * texture present). r2 (adversary A1/A2 on 639d7cfc): no retained-slot count is kept beside the slot tokens. */
@@ -824,12 +826,8 @@ private:
     std::deque<DecodeQueueEntry> m_decodeRequests;
     std::atomic<uint64_t> m_decodeRequestsIssuedCount{ 0 };
     playback_overlap::OverlapMeter m_overlapMeter;
-    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the stamp of the upstream or render call it is an argument of. Under m_mutex. */
-    double overlapStageStampMsLocked( void )
-    {
-        m_overlapMeter.announceStageStamp();
-        return mlv_stage_timing_now() * 1000.0;
-    }
+    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the clock of every span the prep overlaps use. */
+    static double overlapClockMs( void ) { return mlv_stage_timing_now() * 1000.0; }
     bool downstreamFrameInFlightLocked( int excludeSlotIndex ) const;
     bool upstreamWorkInFlightLocked( int excludeSlotIndex ) const;
     std::deque<ReconQueueEntry> m_reconRequests;

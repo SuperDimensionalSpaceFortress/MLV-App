@@ -4628,10 +4628,11 @@
       "anchor": "ASSERT_NEAR ( s . prepUpstreamOverlapMs , 0.0 , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: OverlapMeter is driven with literal injected times where no decode or recon span touches the prep span, so the shared time must be exactly 0. The same tests pin prepBusyMs to 10 and 16 ms and require prepMeasured, so the 0 is a computed result, not that any stage ran.",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: OverlapMeter is driven with literal injected times where no decode or recon work touches the prep span (one case has only a lock wait beside it), so the shared time must be exactly 0. The same tests pin prepBusyMs to 10 and 16 ms and require prepMeasured, so the 0 is a computed result, not that any stage ran.",
       "lines": [
-        467,
-        510
+        489,
+        532,
+        766
       ]
     },
     {
@@ -4639,10 +4640,11 @@
       "anchor": "ASSERT_NEAR ( s . prepRenderOverlapMs , 0.0 , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",
       "clock": "other",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the same injected-time OverlapMeter arithmetic as the prepUpstreamOverlapMs row above, with no render span touching the prep span. No stage runs.",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the same injected-time OverlapMeter arithmetic as the prepUpstreamOverlapMs row above, with no render work touching the prep span. No stage runs.",
       "lines": [
-        468,
-        511
+        490,
+        533,
+        767
       ]
     }
   ]

@@ -1355,8 +1355,11 @@ TEST(CriticalHopSummaryWiring, NewLineFollowsGuiPresentSummaryWithEveryFieldInOr
         last = at;
     }
     ASSERT_EQ(fields.size(), static_cast<int>(format.count(QLatin1Char('='))));
-    // S is decode + recon + render busy per render start, from the overlap_summary's own snapshot.
-    ASSERT_TRUE(finish.contains(QStringLiteral("hopOverlap = overlap;")));
+    // S is decode + recon + render busy per render start, from the overlap meter as it stands when the summary is written.
+    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary now stops at the measured end, so this line takes its own snapshot.
+    ASSERT_TRUE(finish.contains(QStringLiteral(
+        "    const playback_overlap::OverlapSnapshot hopOverlap =\n"
+        "        m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot( mlv_stage_timing_now() )\n")));
     ASSERT_TRUE(finish.contains(QStringLiteral(
         "( hopOverlap.decodeBusyMs + hopOverlap.reconBusyMs + hopOverlap.renderBusyMs )\n"
         "                      / static_cast<double>( hopOverlap.renderStarts )")));

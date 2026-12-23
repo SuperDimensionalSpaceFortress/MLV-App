@@ -34518,7 +34518,6 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
 
     m_playbackLookaheadRequestsIssued = 0;
     m_playbackLookaheadCoveredRequests = 0;
-    if( m_pRenderThread ) m_pRenderThread->resetPipelineOverlapMeter();
     m_playbackSmokeActive = true;
     // HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1: the GUI thread's sleep trace runs only inside a smoke session
     if( m_playbackDueWake ) m_playbackDueWake->setGuiTraceActive( true );
@@ -34626,6 +34625,8 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
     m_playbackSmokeStartTime = mlv_stage_timing_now();
+    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window starts at the stamp elapsed_ms starts at
+    if( m_pRenderThread ) m_pRenderThread->resetPipelineOverlapMeter( m_playbackSmokeStartTime );
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
     m_playbackTextureSplit.reset();   // K1 (texture-present split)
@@ -38308,6 +38309,10 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     if( !m_playbackSmokeActive ) return;
 
     const double now = mlv_stage_timing_now();
+    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window ends at the stamp elapsed_ms ends at. Read here, before the
+    // lines below take their time: a decode, recon or render call later than `now` would move the totals past it.
+    const playback_overlap::OverlapSnapshot overlap =
+        m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot( now ) : playback_overlap::OverlapSnapshot();
     const double elapsedMs = ( now - m_playbackSmokeStartTime ) * 1000.0;
     const double elapsedSeconds = elapsedMs > 0.0 ? elapsedMs / 1000.0 : 0.0;
     const int currentPosition = ui->horizontalSliderPosition->value();
@@ -38750,12 +38755,11 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
 
     // PLAYBACK-DECODE-RENDER-OVERLAP-1: the engagement counter. overlap_fraction_of_render is the share of
     // render-busy time some decode/recon ran under (0 = one frame in flight, stages in series).
-    playback_overlap::OverlapSnapshot hopOverlap;   // CPU-S1-PRESENT-INTERVAL-BOUND-1: critical_hop_summary reads this one
+    // CPU-S1-PRESENT-INTERVAL-BOUND-1: critical_hop_summary reads this one, taken now as it always was
+    const playback_overlap::OverlapSnapshot hopOverlap =
+        m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot( mlv_stage_timing_now() )
+                        : playback_overlap::OverlapSnapshot();
     {
-        const playback_overlap::OverlapSnapshot overlap =
-            m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot()
-                            : playback_overlap::OverlapSnapshot();
-        hopOverlap = overlap;
         // PLAYBACK-LJ92-DECODE-THROUGHPUT-1: the raw-uint16 prefetch counters are object-scoped (any thread decodes),
         // so they reach this line on every route. Appended at the end; no tools/ parser anchors on the line's end.
         mlvRawUint16PrefetchStats_t raw = {};
