@@ -33,6 +33,7 @@
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
+#include "LookAssistLifecyclePolicy.h"
 #include "DynamicLookAssistSampler.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
@@ -1319,6 +1320,10 @@ private:
     lookassist::LookAssistKeyframeCurve m_activeDynamicLookCurve;
     const void *m_activeDynamicLookReceipt = nullptr;
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
+    uint64_t m_failedAutomatedLookGeneration = 0;
+    bool m_waitingForAutomatedLook = false;
+    look_assist_lifecycle::AutomatedLook automatedLookState();
+    bool waitForAutomatedLookAssist( const char *site, int *waitMs = nullptr );
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;

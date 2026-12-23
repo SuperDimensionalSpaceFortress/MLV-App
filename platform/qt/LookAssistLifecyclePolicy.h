@@ -6,6 +6,36 @@
 namespace look_assist_lifecycle
 {
 
+// A valid initial analysis can precede the keyframe delivery by seconds.
+// A previous curve is not usable while a replacement is being computed.
+struct AutomatedLook
+{
+    bool enabled = false;
+    bool gradeLanded = false;
+    bool busy = false;
+    bool needsCurve = false;
+    bool curveApplied = false;
+    bool safetyFallback = false;
+    bool failed = false;
+
+    bool ready() const
+    {
+        return !enabled || ( gradeLanded && !busy && !failed
+                              && ( !needsCurve || safetyFallback || curveApplied ) );
+    }
+
+    // Only used after an enabled look was requested. Match the existing
+    // twelve 15-second Auto Play Next checks. A deadline never grants Play.
+    const char *refusal( bool sameTarget, qint64 elapsedMs, bool alreadyPlaying ) const
+    {
+        if( failed ) return "LOOK_ASSIST_FAILED";
+        if( !enabled || !sameTarget ) return "LOOK_ASSIST_TARGET_CHANGED";
+        if( elapsedMs >= 180000 ) return "LOOK_ASSIST_TIMEOUT";
+        if( alreadyPlaying && !ready() ) return "LOOK_ASSIST_ALREADY_PLAYING";
+        return nullptr;
+    }
+};
+
 /*! True when Look Assist analysis / async landing must skip rather than mutating
  *  live processing or reading m_pMlvObject concurrently with active playback. */
 inline bool shouldSkipDueToPlayback( bool isPlaying )

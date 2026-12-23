@@ -6072,6 +6072,61 @@ TEST(LookAssistScene, P0HeadlessWindowLitAppliesNonClassicFlavorDeltas)
     }
 }
 
+TEST(LookAssistScene, AutomatedPlaybackWaitsForTheAppliedCurve)
+{
+    using namespace look_assist_lifecycle;
+    AutomatedLook look;
+    ASSERT_TRUE( look.ready() ); // disabled
+    look.enabled = true;
+    ASSERT_FALSE( look.ready() );
+    look.gradeLanded = true;
+    ASSERT_TRUE( look.ready() ); // static
+    look.needsCurve = true;
+    ASSERT_FALSE( look.ready() ); // diagnostics alone are not a completed look
+    ASSERT_TRUE( look.refusal( true, 179999, false ) == nullptr );
+    ASSERT_TRUE( look.refusal( true, 180000, false ) != nullptr );
+    ASSERT_TRUE( look.refusal( true, 10, true ) != nullptr );
+    look.busy = true;
+    look.curveApplied = true;
+    ASSERT_FALSE( look.ready() ); // old curve while resampling
+    look.busy = false;
+    ASSERT_TRUE( look.ready() ); // delivered or restored from cache
+    ASSERT_TRUE( look.refusal( true, 6000, false ) == nullptr );
+    ASSERT_TRUE( look.refusal( false, 6000, false ) != nullptr );
+    ASSERT_TRUE( look.refusal( true, 180001, false ) != nullptr );
+    look.failed = true;
+    ASSERT_TRUE( look.refusal( true, 0, false ) != nullptr );
+    ASSERT_FALSE( look.ready() );
+    look.failed = false;
+    look.curveApplied = false;
+    look.safetyFallback = true;
+    ASSERT_TRUE( look.ready() ); // intentional static safety grade
+    look.busy = true;
+    ASSERT_FALSE( look.ready() );
+    look.enabled = false;
+    ASSERT_TRUE( look.ready() );
+    ASSERT_TRUE( look.refusal( true, 100, false ) != nullptr ); // toggled off mid-wait
+}
+
+TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
+{
+    const QString source = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int smoke = source.indexOf( QStringLiteral("int MainWindow::runGuiPlaybackSmoke(") );
+    const int wait = source.indexOf( QStringLiteral("waitForAutomatedLookAssist( \"gui-smoke\""), smoke );
+    const int settle = source.indexOf( QStringLiteral("gui_smoke.look_assist_settle"), smoke );
+    const int play = source.indexOf( QStringLiteral("programmaticPlay( \"gui-smoke-measured\""), smoke );
+    const int clock = source.indexOf( QStringLiteral("playbackClock.restart()"), play );
+    ASSERT_TRUE( smoke > 0 && smoke < wait && wait < settle && settle < play && play < clock );
+    const int gate = source.indexOf( QStringLiteral("bool MainWindow::programmaticPlay(") );
+    const int check = source.indexOf( QStringLiteral("waitForAutomatedLookAssist( site"), gate );
+    const int admit = source.indexOf( QStringLiteral("m_programmaticPlayLedger.admit( verdict )"), gate );
+    ASSERT_TRUE( gate > 0 && gate < check && check < admit );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( lookBusy || !automatedLookState().ready() ) return;") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("m_activeDynamicLookReceipt == receipt && !m_activeDynamicLookCurve.isEmpty()") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("m_dynamicLookAssistSampler.isSamplingInFlight()") ) );
+    ASSERT_FALSE( source.contains( QStringLiteral("warmup_during_measured_pass=1") ) );
+}
+
 TEST(LookAssistScene, P1LifecyclePlayRaceDrainTimeoutAndEarlyDisconnect)
 {
     // P0-6: Playback skip, post-play resume, & drainUntil timeout abort predicates.

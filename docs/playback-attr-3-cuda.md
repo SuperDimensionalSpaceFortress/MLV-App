@@ -1,5 +1,23 @@
 # PLAYBACK-ATTR-3-CUDA runbook
 
+## Look Assist preparation
+
+For automated playback with Look Assist on, let the player prepare the look
+on the paused clip. In Keyframed mode the initial grade can appear before
+the curve is ready. A saved curve can be used without resampling. A deliberate
+static safety fallback is reported separately and must not be counted as a
+Keyframed comparison.
+
+Check that `automation.look_assist_ready site=gui-smoke ready=1` precedes
+`playback_smoke.start`. For a newly sampled curve,
+`look_assist.dynamic.sample_complete` must also precede Play. Use
+`gui_smoke.look_assist_settle wait_ms` for preparation and the measured
+session for sustained cadence. The player rechecks readiness before admission.
+The automated wait allows up to 180 seconds and refuses a failed, changed
+or unfinished look. Do not substitute an earlier build that started Play
+while sampling or repeat a one-shot comparison after an uncertain launch.
+Manual Play remains available without this wait.
+
 Within-run refresh-period + prep-region attribution for the CUDA playback path on Bachelor.
 Bachelor cannot resolve a timing A/B below about 2x (A/A noise), so this measurement is judged
 **within one run**: the share of presented frames landing on 1, 2, or 3+ display refreshes,
