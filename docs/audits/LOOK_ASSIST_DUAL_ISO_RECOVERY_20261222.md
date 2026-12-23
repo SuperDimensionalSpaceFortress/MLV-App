@@ -437,3 +437,18 @@ rejects malformed containers, missing IDs and conflicting measurements
 for the same canonical clip. The original private dataset produced
 the same recovery model after the validation change. The focused
 regression runs passed 379 native tests and 218 Python tests.
+
+### Source changes and export bounds
+
+Look Assist now checks the identity, size and modification time of each
+open chunk and the ordered frame index before replaying a cached grade.
+It skips replay when identity is unavailable. A custom transfer function
+or an adjustment outside the emergency exposure probe disables that
+recovery. The normal grade and the selected Look Assist profile remain
+available.
+
+The comparison checks the original GUI cut against the batch interval
+before a frame cap. An explicit resize can run even when its dimensions
+match the source. The command line reader preserves carriage returns in
+POSIX names. The regression run passed 381 native and 221 Python tests.
+Both platform partitions covered 10,187 tests in 934 classes.

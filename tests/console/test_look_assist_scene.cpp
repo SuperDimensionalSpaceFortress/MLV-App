@@ -264,6 +264,44 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
                  < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
 }
 
+TEST(LookAssistScene, CacheBindsTheOpenClipAndIndex)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const auto cache = readRepoFile( QStringLiteral("platform/qt/LookAssistAnalysisCache.h") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("key.sourceIdentity = lookAssistOpenIdentity( m_pMlvObject )") ) );
+    ASSERT_TRUE( cache.contains( QStringLiteral("sourceIdentity == other.sourceIdentity") ) );
+    LookAssistAnalysisCacheEntry entry;
+    entry.key.receiptIdentity = &entry;
+    entry.key.sourceIdentity = QStringLiteral("index-a:volume:take-a");
+    LookAssistAnalysisCache store;
+    store.insert( entry );
+    auto next = entry.key;
+    ASSERT_TRUE( store.contains( next ) );
+    next.sourceIdentity = QStringLiteral("index-a:volume:take-b");
+    ASSERT_TRUE( !store.contains( next ) );
+    next.sourceIdentity = QStringLiteral("index-b:volume:take-a");
+    ASSERT_TRUE( !store.contains( next ) );
+}
+
+TEST(LookAssistScene, RecoveryRequiresRepresentedTransferAndTone)
+{
+    ReceiptSettings grade;
+    ASSERT_TRUE( !ReceiptApplier::floorRecoveryBlocked( grade ) );
+    const auto profiles = readRepoFile( QStringLiteral("src/processing/image_profiles.c") );
+    const QString standard = QStringLiteral("(x < 0.0) ? 0 : pow(x / (1.0 + x), 1/3.15)");
+    ASSERT_TRUE( profiles.contains( standard ) );
+    grade.setTransferFunction( standard );
+    ASSERT_TRUE( !ReceiptApplier::floorRecoveryBlocked( grade ) );
+    grade.setTransferFunction( QStringLiteral("1") );
+    ASSERT_TRUE( ReceiptApplier::floorRecoveryBlocked( grade ) );
+    grade.setTransferFunction( QString() );
+    grade.setGamma( 1 );
+    ASSERT_TRUE( ReceiptApplier::floorRecoveryBlocked( grade ) );
+    grade.setGamma( 315 );
+    grade.setSaturation( 100 );
+    ASSERT_TRUE( ReceiptApplier::floorRecoveryBlocked( grade ) );
+}
+
 TEST(LookAssistScene, CacheDoesNotReplayRecoveryAcrossAdjustmentChanges)
 {
     LookAssistAnalysisCacheKey key;

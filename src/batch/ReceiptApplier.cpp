@@ -428,8 +428,27 @@ QString ReceiptApplier::rawFingerprint( mlvObject_t *clip )
 
 bool ReceiptApplier::floorRecoveryBlocked(ReceiptSettings &grade)
 {
+    // The emergency exposure probe starts on the normal tonemapped pipeline.
+    // It can only certify a grade whose remaining stages match that pipeline.
+    // An empty transfer means the default. The GUI also saves it explicitly.
+    const QString transfer = grade.transferFunction();
+    const QString flat = QStringLiteral("0;0;1;0;");
     return grade.lutEnabled() || grade.filterEnabled()
-        || grade.isGradientEnabled() || grade.vignetteStrength() != 0;
+        || grade.isGradientEnabled() || grade.vignetteStrength() != 0
+        || ( !transfer.isEmpty() && transfer != QStringLiteral("(x < 0.0) ? 0 : pow(x / (1.0 + x), 1/3.15)") )
+        || ( grade.profile() != 0 && grade.profile() != 2 )
+        || ( grade.tonemap() != -1 && grade.tonemap() != 1 )
+        || ( grade.gamut() != -1 && grade.gamut() != 0 ) || grade.gamma() != 315
+        || !grade.allowCreativeAdjustments() || grade.exrMode() || !grade.agx()
+        || ( grade.camMatrixUsed() != -1 && grade.camMatrixUsed() != 1 )
+        || grade.saturation() || grade.clarity() || grade.lightening()
+        || grade.ds() != 20 || grade.dr() != 70 || grade.ls() != 0 || grade.lr() != 50
+        || grade.hueVsHue() != flat || grade.hueVsSaturation() != flat
+        || grade.hueVsLuminance() != flat || grade.lumaVsSaturation() != flat
+        || grade.sharpen() || grade.chromaBlur() || grade.isHighlightReconstruction()
+        || grade.isChromaSeparation() || grade.denoiserStrength() || grade.rbfDenoiserLuma()
+        || grade.rbfDenoiserChroma() || grade.grainStrength() || grade.caRed() || grade.caBlue()
+        || grade.caDesaturate() || grade.vidStabEnabled();
 }
 
 QString ReceiptApplier::lookAssistVideoIndexDigest(const frame_index_t *index, size_t count)

@@ -46,7 +46,7 @@ class LookAssistParityTest(unittest.TestCase):
         self.gui.update(input_clip="C:/Day/sample.MLV", look_assist_enabled=True,
                         look_assist_diagnostics_valid=True, look_assist_settle_smoke_ran=True,
                         look_assist_settle_smoke_stable=True, look_assist_receipt_xml=(
-                            '<receipt version="4"><lookAssistEnabled>1</lookAssistEnabled>'+"<exposure>292</exposure><temperature>5970</temperature>"
+                            '<receipt version="4"><lookAssistEnabled>1</lookAssistEnabled><cutIn>1</cutIn><cutOut>120</cutOut>'+"<exposure>292</exposure><temperature>5970</temperature>"
                             "<tint>16</tint><contrast>14</contrast><pivot>46</pivot>"
                             "<shadows>32</shadows><highlights>-34</highlights><vibrance>3</vibrance>"
                             "<rawBlack>20470</rawBlack><rawWhite>5525</rawWhite>"
@@ -223,8 +223,13 @@ class LookAssistParityTest(unittest.TestCase):
         name = "sample cutIn=2 cutOut=3 take"
         prefix = "C:/Day/"+name+".MLV"
         cap = "[BATCH] MAX_FRAMES "+name+" max=120 cutIn=1 cutOut=120 originalCutOut=150\n"
-        gui = dict(self.gui, input_clip=prefix)
-        self.check_export(gui, cap+self.log.replace("sample", name), [dict(self.report, clip=prefix)])
+        xml = self.gui["look_assist_receipt_xml"].replace("<cutOut>120", "<cutOut>150")
+        gui = dict(self.gui, input_clip=prefix, look_assist_receipt_xml=xml)
+        report = dict(self.report, clip=prefix, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        log = self.log.replace("sample", name)
+        self.check_export(gui, cap+log, [report])
+        with self.assertRaises(ValueError):
+            self.check_export(gui, cap.replace("originalCutOut=150", "originalCutOut=151")+log, [report])
 
     def test_calibration_is_compared_after_the_corresponding_decode(self):
         prefix, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
@@ -327,12 +332,29 @@ class LookAssistParityTest(unittest.TestCase):
         for old, new in (("bytes=5 ", "bytes=0 "), ("bytes=5 ", "bytes=6 "),
                          ("decoded_frame_bytes=12", "decoded_frame_bytes=13"),
                          ("dimensions=2x2", "dimensions=4x4"), ("output=2x2", "output=4x4"),
-                         ("source=2x2", "source=4x4"), ("scaled=false", "scaled=true"),
+                         ("source=2x2", "source=4x4"),
                          ("decoded_duration=5.0", "decoded_duration=0.0")):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 self.check_export(self.gui, self.log.replace(old, new), [self.report])
         with self.assertRaises(ValueError):
             self.check_export(self.gui, self.log, [dict(self.report, width=1, height=4)])
+
+    def test_equal_size_explicit_resize_is_valid(self):
+        self.check_export(self.gui, self.log.replace("scaled=false", "scaled=true"), [self.report])
+
+    def test_gui_cut_must_include_rendered_interval(self):
+        for start, end in ((1, 1), (2, 120), (0, 120), (10, 5)):
+            xml = self.gui["look_assist_receipt_xml"].replace("<cutIn>1", f"<cutIn>{start}")
+            xml = xml.replace("<cutOut>120", f"<cutOut>{end}")
+            report = dict(self.report, frame=59, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+            with self.subTest(start=start, end=end), self.assertRaises(ValueError):
+                self.check_export(dict(self.gui, look_assist_receipt_xml=xml), self.log, [report])
+
+    def test_cli_reads_literal_carriage_returns(self):
+        from tools.testing.verify_look_assist_parity import read_batch_log
+        path = Mock(spec=Path)
+        path.read_bytes.return_value = b"[BATCH] RENDER_START day\ra codec=h264\r\n"
+        self.assertEqual(read_batch_log(path), "[BATCH] RENDER_START day\ra codec=h264\r\n")
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(self.check_export(self.gui, self.log, [self.report])["samples"], 12)

@@ -9562,12 +9562,15 @@ static QString lookAssistOpenIdentity( mlvObject_t *clip )
         BY_HANDLE_FILE_INFORMATION info{};
         if( handle == -1 || !GetFileInformationByHandle( reinterpret_cast<HANDLE>(handle), &info ) )
             return {};
-        identity += QStringLiteral("%1:%2:%3;").arg( info.dwVolumeSerialNumber )
-                .arg( info.nFileIndexHigh ).arg( info.nFileIndexLow );
+        identity += QStringLiteral("%1:%2:%3:%4:%5:%6:%7;").arg( info.dwVolumeSerialNumber )
+                .arg( info.nFileIndexHigh ).arg( info.nFileIndexLow )
+                .arg( info.nFileSizeHigh ).arg( info.nFileSizeLow )
+                .arg( info.ftLastWriteTime.dwHighDateTime ).arg( info.ftLastWriteTime.dwLowDateTime );
 #else
         struct stat info{};
         if( fstat( fileno( file ), &info ) != 0 ) return {};
-        identity += QStringLiteral("%1:%2;").arg( qulonglong(info.st_dev) ).arg( qulonglong(info.st_ino) );
+        identity += QStringLiteral("%1:%2:%3:%4;").arg( qulonglong(info.st_dev) ).arg( qulonglong(info.st_ino) )
+                .arg( qlonglong(info.st_size) ).arg( qlonglong(info.st_mtime) );
 #endif
     }
     return identity;
@@ -21055,7 +21058,9 @@ bool MainWindow::drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs )
 lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheKey( ReceiptSettings *receipt, int analysisFrame )
 {
     lookassist::LookAssistAnalysisCacheKey key;
-    key.receiptIdentity = receipt;
+    key.sourceIdentity = lookAssistOpenIdentity( m_pMlvObject );
+    // Without a stable source and index, solve normally but never replay.
+    key.receiptIdentity = key.sourceIdentity.isEmpty() ? nullptr : receipt;
     key.clipFileName = ACTIVE_CLIP ? ACTIVE_CLIP->getName() : QString();
     key.analysisFrame = analysisFrame;
     key.dualIsoMode = m_pMlvObject ? llrpGetDualIsoMode( m_pMlvObject ) : 0;

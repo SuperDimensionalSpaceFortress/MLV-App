@@ -12,6 +12,7 @@ struct LookAssistAnalysisCacheKey
 {
     const void *receiptIdentity = nullptr;
     QString clipFileName;
+    QString sourceIdentity;
     int analysisFrame = 0;
     int dualIsoMode = 0;
     int flavorId = 0;
@@ -41,6 +42,7 @@ struct LookAssistAnalysisCacheKey
     {
         return receiptIdentity == other.receiptIdentity
             && clipFileName == other.clipFileName
+            && sourceIdentity == other.sourceIdentity
             && analysisFrame == other.analysisFrame
             && dualIsoMode == other.dualIsoMode
             && flavorId == other.flavorId

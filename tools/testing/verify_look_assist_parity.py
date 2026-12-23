@@ -156,7 +156,7 @@ def verify(metadata, log, reports, rendered_file):
     output_dims = int(interval[3]), int(interval[4])
     if ((int(match[4]), int(match[5])) != output_dims
             or int(match[3]) != output_dims[0] * output_dims[1] * 3
-            or (interval[5] == "true") != (source_dims != output_dims)
+            or (interval[5] == "false" and source_dims != output_dims)
             or Decimal(interval[6]) <= 0 or Decimal(match[2]) <= 0):
         raise ValueError("Render geometry or decoded size disagrees with the export")
     caps = [line for line in lines if line.startswith("[BATCH] MAX_FRAMES ")]
@@ -180,6 +180,12 @@ def verify(metadata, log, reports, rendered_file):
         if len(nodes) != 1 or len(nodes[0]):
             raise ValueError(f"Missing, repeated or nested receipt field {tag}")
         return nodes[0].text or ""
+
+    # A max-frames export truncates the tail only. Match the original GUI cut
+    # against the uncapped interval, not just the individual sampled frames.
+    original_end = int(bounds[4]) if caps else last + 1
+    if scalar("cutIn") != str(first + 1) or scalar("cutOut") != str(original_end):
+        raise ValueError("GUI cut differs from the batch export interval")
 
     if gradation_channels(scalar("gradationCurve")) != gradation_channels(batch.get("gradation")):
         raise ValueError("Receipt gradation differs from batch")
@@ -248,6 +254,11 @@ def verify(metadata, log, reports, rendered_file):
     return {"controls": batch, "export": export, "frames": frames, "samples": sum(r["samples"] for r in reports)}
 
 
+def read_batch_log(path):
+    # Preserve literal carriage returns inside POSIX names. verify handles CRLF.
+    return path.read_bytes().decode("utf-8", errors="replace")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("profile", type=Path)
@@ -256,5 +267,5 @@ if __name__ == "__main__":
     parser.add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args()
     print(json.dumps(verify(load_record(args.profile.read_bytes())["metadata"],
-                            args.batch_log.read_text(encoding="utf-8", errors="replace"),
+                            read_batch_log(args.batch_log),
                             [load_record(p.read_bytes()) for p in args.reports], args.rendered)))
