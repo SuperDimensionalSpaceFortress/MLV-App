@@ -1709,103 +1709,14 @@ function Add-DispatchLedgerRow([string]$Path, $Row, [int]$WaitTimeoutMs = 30000,
     }
 }
 
-if (-not ('MlvBoundedFileWrite' -as [type])) {
-    Add-Type -TypeDefinition @'
-using System;
-using System.IO;
-using System.Text;
-using System.Threading;
-public static class MlvBoundedFileWrite {
-    public static void WriteUtf8NoBom(string path, string content, int timeoutMs) {
-        if (timeoutMs <= 0) throw new TimeoutException("agy final-answer write budget exhausted before temp write");
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        Exception failure = null;
-        int state = 0; // 0 = running, 1 = timed out (worker deletes temp), 2 = finished in time (caller owns temp)
-        var done = new ManualResetEventSlim(false);
-        string payload = content ?? string.Empty;
-        var worker = new Thread(() => {
-            try {
-                // Encode inside the bounded worker so large payloads never overrun the caller's deadline budget.
-                var bytes = new UTF8Encoding(false).GetBytes(payload);
-                if (Volatile.Read(ref state) == 1) return;
-                using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Delete)) {
-                    const int chunk = 65536;
-                    for (int offset = 0; offset < bytes.Length; offset += chunk) {
-                        if (Volatile.Read(ref state) == 1) break;
-                        int count = Math.Min(chunk, bytes.Length - offset);
-                        fs.Write(bytes, offset, count);
-                    }
-                    if (Volatile.Read(ref state) == 0) fs.Flush();
-                }
-            } catch (Exception ex) {
-                failure = ex;
-            } finally {
-                if (Interlocked.CompareExchange(ref state, 2, 0) == 1) {
-                    try { if (File.Exists(path)) File.Delete(path); } catch {}
-                }
-                done.Set();
-            }
-        });
-        worker.IsBackground = true;
-        worker.Start();
-        int remMs = Math.Max(0, timeoutMs - (int)Math.Min(int.MaxValue, sw.ElapsedMilliseconds));
-        if (!done.Wait(remMs)) {
-            if (Interlocked.CompareExchange(ref state, 1, 0) != 2) {
-                throw new TimeoutException("agy final-answer temp write exceeded deadline");
-            }
-        }
-        if (failure != null) throw failure;
-    }
-
-    public static void MoveReplace(string sourcePath, string destPath, int timeoutMs) {
-        if (timeoutMs <= 0) throw new TimeoutException("agy final-answer write budget exhausted before move");
-        Exception failure = null;
-        int state = 0; // 0 = running, 1 = timed out, 2 = finished in time
-        var done = new ManualResetEventSlim(false);
-        var worker = new Thread(() => {
-            try {
-                if (Volatile.Read(ref state) == 1) return;
-                File.Move(sourcePath, destPath, true);
-            }
-            catch (Exception ex) { failure = ex; }
-            finally {
-                if (Interlocked.CompareExchange(ref state, 2, 0) == 1) {
-                    try { if (File.Exists(sourcePath)) File.Delete(sourcePath); } catch {}
-                    try { if (File.Exists(destPath)) File.Delete(destPath); } catch {}
-                }
-                done.Set();
-            }
-        });
-        worker.IsBackground = true;
-        worker.Start();
-        if (!done.Wait(timeoutMs)) {
-            if (Interlocked.CompareExchange(ref state, 1, 0) != 2) {
-                throw new TimeoutException("agy final-answer move exceeded deadline");
-            }
-        }
-        if (failure != null) throw failure;
-    }
-}
-'@
-}
-
 function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQpc = 0) {
     # PR1145 r43 (luna r96 A1): remove shadowed duplicate above and honor optional DeadlineQpc inside Move retry loop.
-    # PR1145 r46 (luna r99 A1): bound the temp-file WriteAllText call with MlvBoundedFileWrite when DeadlineQpc > 0,
-    # and skip the finally cleanup if the temp write itself timed out (avoid blocking on a stalled share).
     if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
         throw [TimeoutException]::new('agy final-answer write budget exhausted before temp write')
     }
     $tmp = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
-    $tempWriteTimedOut = $false
     try {
-        if ($DeadlineQpc -gt 0) {
-            $writeRemMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
-            try { [MlvBoundedFileWrite]::WriteUtf8NoBom($tmp, $Content, $writeRemMs) }
-            catch [TimeoutException] { $tempWriteTimedOut = $true; throw }
-        } else {
-            [IO.File]::WriteAllText($tmp, $Content, [Text.UTF8Encoding]::new($false))
-        }
+        [IO.File]::WriteAllText($tmp, $Content, [Text.UTF8Encoding]::new($false))
         # CI-FLAKE-LANE-CONTAINMENT-OWNER-LOSS-MOVE-1: replacing a file that another process holds open
         # without FILE_SHARE_DELETE (a polling reader such as Python's open(), an AV scan, the indexer)
         # throws "Access to the path is denied" for as long as that handle lives. The lock is transient, and
@@ -1816,19 +1727,7 @@ function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQ
             if ($DeadlineQpc -gt 0 -and (Get-AgyRemainingMs $DeadlineQpc) -le 0) {
                 throw [TimeoutException]::new('agy final-answer write budget exhausted before move')
             }
-            try {
-                if ($DeadlineQpc -gt 0) {
-                    $moveRemMs = [int][math]::Min(2147483647.0, [math]::Floor((Get-AgyRemainingMs $DeadlineQpc)))
-                    try { [MlvBoundedFileWrite]::MoveReplace($tmp, $Path, $moveRemMs) }
-                    catch [TimeoutException] { $tempWriteTimedOut = $true; throw }
-                    if ((Get-AgyRemainingMs $DeadlineQpc) -le 0) {
-                        throw [TimeoutException]::new('agy final-answer write budget exhausted after move')
-                    }
-                } else {
-                    [IO.File]::Move($tmp, $Path, $true)
-                }
-                break
-            }
+            try { [IO.File]::Move($tmp, $Path, $true); break }
             catch [UnauthorizedAccessException], [IO.IOException] {
                 if ($retry.ElapsedMilliseconds -ge 2000) { throw }
                 $sleepMs = $delayMs
@@ -1841,9 +1740,7 @@ function Write-Utf8NoBomAtomic([string]$Path, [string]$Content, [long]$DeadlineQ
             }
         }
     } finally {
-        if (-not $tempWriteTimedOut) {
-            try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
-        }
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch {}
     }
 }
 
