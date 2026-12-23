@@ -168,6 +168,19 @@ class TrainingTest(unittest.TestCase):
         self.assertTrue(model["useRidge"])
         self.assertLess(audit["ridgeMAE"], audit["medianMAE"])
 
+    def test_only_measured_shoots_count_for_full_and_held_out_fits(self):
+        targets = [["jpg", "a", 2.4]]
+        model, audit = train(self.db, targets, {"four"})
+        self.assertEqual(audit["unavailableFolds"], 3)
+        self.assertFalse(model["useRidge"])
+        with self.assertRaises(ValueError):
+            train(self.db, targets, {"three", "four"})
+        for row in self.db["clips"].values():
+            if row["projectId"] == "three":
+                row["gw_b"] = 0
+        with self.assertRaises(ValueError):
+            train(self.db, targets, {"four"})
+
     def test_delivered_only_projects_train_the_cast_gate_without_fabricating_wb(self):
         model, _ = train(self.db, [], set())
         other, _ = train(self.db, [["jpg", "a", 2.4]] * 10, set())

@@ -89,6 +89,32 @@ def gradation_channels(value):
     return channels
 
 
+RAW_FIELDS = ("fix iso valid pattern correction ev delta interp chroma black white "
+              "mean23 debayer alias blend avg disableAlias").split()
+
+
+def valid_calibration(state):
+    # ReceiptApplier::rawFingerprint emits decimal integers except for the
+    # floating-point EV adjustment. Validate every entry, even off sample.
+    if not isinstance(state, str):
+        return False
+    fields = state.split(" ")
+    if len(fields) != len(RAW_FIELDS):
+        return False
+    for key, field in zip(RAW_FIELDS, fields):
+        name, _, token = field.partition("=")
+        if key != name:
+            return False
+        if key == "ev":
+            if (not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?", token)
+                    or not math.isfinite(float(token))):
+                return False
+        elif (not re.fullmatch(r"(?:0|-?[1-9][0-9]{0,9})", token)
+              or not -(2**31) <= int(token) < 2**31):
+            return False
+    return True
+
+
 def batch_records(log, stem, source_name, dark_frame):
     # FILE, progress and DONE repeat the input path or basename verbatim.
     # A physical LF in one of them can introduce a false record marker.
@@ -113,6 +139,12 @@ def batch_records(log, stem, source_name, dark_frame):
             if "\n" in name and name.lower().endswith(".mlv"):
                 path = "File " + name[:-2]
                 text = text.replace(path, path.replace("\n", "\0"))
+        # darkframe.c also prints the calibration path on a separate
+        # line. Protect just that field and leave any real FAIL intact.
+        if "\n" in dark_frame:
+            text = re.sub(r"(?m)(^DF: [^\n]*:\n\n|^DF: could not read frame: )"
+                          + re.escape(dark_frame) + r"(?=\n|$)",
+                          lambda match: match[1] + dark_frame.replace("\n", "\0"), text)
         if "\n" in stem:
             masked = stem.replace("\n", "\0")
             for kind in ("FILE", "MAX_FRAMES", "RENDER_AUDIO_DROPPED", "RENDER_START",
@@ -282,7 +314,7 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Missing full-resolution RGB evidence")
     raw_frames = export.get("raw_frames")
     if (not isinstance(raw_frames, list) or len(raw_frames) != export["decoded_frames"]
-            or any(not isinstance(state, str) or not state.strip() for state in raw_frames)):
+            or any(not valid_calibration(state) for state in raw_frames)):
         raise ValueError("Missing per-frame RAW calibration")
     source = metadata.get("look_assist_source_sha256")
     gradation = export.get("gradation_sha256")
@@ -462,6 +494,7 @@ def verify(metadata, log, reports, rendered_file):
                 or report.get("guiDecoded") is not True or report.get("headlessDecoded") is not True
                 or any(not isinstance(report.get("gui"+key), str) or not report["gui"+key].strip()
                        or report["gui"+key] != report.get("headless"+key) for key in ("Grade", "RawBefore", "Raw"))
+                or not valid_calibration(report.get("guiRawBefore"))
                 or report["pass"] is not True or report["gradeFingerprintsMatch"] is not True
                 or any(type(report[k]) is not int or report[k] != 0
                        for k in ("mismatchedSamples", "maxAbsDiff"))

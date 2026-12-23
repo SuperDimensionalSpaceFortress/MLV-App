@@ -626,3 +626,24 @@ revision. After correction, 399 native and 247 Python tests passed. Both
 platform partitions counted 10,213 tests in 934 classes. The Qt widget
 probe covered eight empty or single-point cases and a truncated green
 channel that must leave the prior curve intact.
+
+### CinemaDNG resume, measured shoots and calibration evidence
+
+Look Assist resume records now include the exposure slider and all three
+white balance multipliers in addition to the existing dynamic curve and
+RAW information. Old Look Assist records without the grade cannot vouch
+for a prefix. A changed grade restarts the requested range. In an isolated
+one-frame prefix test, enabling the private model changed the solve from
+6000 K to 4000 K. Resuming to two frames rewrote the first frame. Both
+DNGs carried equal AsShotNeutral and BaselineExposure values. A third run
+with the same model credited both files unchanged.
+
+Only shoots with usable indoor features qualify a full or held-out fit.
+Delivered-only targets still inform the warmth limit. Retraining on the
+private corpus yielded the same model hash and validation scores.
+
+The final grader rejects extra channels before installing a curve.
+Verification checks every native RAW record and recognizes the multiline
+external dark-frame warning. A readable published output with changed
+length reports a mismatch. Native tests passed 402 cases and Python
+passed 250. Both partitions accounted for 10,216 tests in 934 classes.

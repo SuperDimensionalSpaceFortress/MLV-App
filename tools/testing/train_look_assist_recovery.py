@@ -33,8 +33,10 @@ def features(row):
     return tuple(map(math.log, ratios))
 
 
-def fit(rows, projects):
-    if projects < 3:
+def fit(rows):
+    # Only shoots contributing usable white balance features can qualify
+    # this fit. Delivered images vote on warmth independently.
+    if len({shoot for shoot, x, _ in rows if x is not None}) < 3:
         raise ValueError("too few projects")
     # Two-feature ridge in standard deviation units, with an unpenalized intercept.
     samples = [(x, t) for _, x, t in rows if x is not None]
@@ -193,12 +195,12 @@ def train(db, outputs, excluded, aliases=None):
              else next(iter(values.values())) for values in groups.values()]
     ceiling = min(2.5, max(1.25, stats.mean(upper)))
     indoor = [indoor_by_clip[key] for key in sorted(indoor_by_clip)]
-    model = fit(indoor, len(groups))
+    model = fit(indoor)
     unavailable = 0
     errors = []
-    for project in sorted(set(key for key, _, _ in indoor)):
+    for project in sorted({key for key, x, _ in indoor if x is not None}):
         try:
-            fold = fit([row for row in indoor if row[0] != project], len(groups.keys() - {project}))
+            fold = fit([row for row in indoor if row[0] != project])
         except ValueError:
             # With no loadable model both runtime paths retain the 6000 K input.
             unavailable += 1

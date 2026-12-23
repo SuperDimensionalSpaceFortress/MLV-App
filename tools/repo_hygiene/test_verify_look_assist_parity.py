@@ -83,6 +83,8 @@ class LookAssistParityTest(unittest.TestCase):
             self.check_export(self.gui, self.log, [dict(self.report, clip=other)])
 
     def setUp(self):
+        self.raw = ("fix=1 iso=1 valid=2 pattern=-4 correction=-1 ev=-4 delta=15 interp=0 chroma=1 "
+                    "black=2047 white=5525 mean23=0 debayer=1 alias=0 blend=1 avg=0 disableAlias=0")
         controls = dict(exposure=292, temperature=5970, tint=16, pivot=46, contrast=14,
                         shadows=32, highlights=-34, vibrance=3, raw_black=20470,
                         raw_white=5525, chroma_smooth=1, analysis_frame=0, scene="shade",
@@ -108,14 +110,14 @@ class LookAssistParityTest(unittest.TestCase):
                         stretch_x=1, stretch_y=1, resize_width=0, resize_height=0,
                         start_record=start, verified_record=verified,
                         run_id="a"*32, input_clip=self.gui["input_clip"], output="C:/out/sample.mp4",
-                        source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw_frames=["raw"]*120,
+                        source_sha256="b"*64, gradation_sha256="c"*64, dynamic_active=True, grade="grade", raw_frames=[self.raw]*120,
                         rgb_sha256=["d"*64]*120,
                         sha256=hashlib.sha256(b"video").hexdigest(), decoded_frames=120, first_frame=0, last_frame=119)))
         digest = hashlib.sha256(self.gui["look_assist_receipt_xml"].encode()).hexdigest()
         self.report = {"schema": "mlvapp.receipt-parity/1", "guiGrade": "grade", "headlessGrade": "grade",
                        "dynamicExport": True, "exportRgbSha256": "d"*64,
-                       "guiRawBefore": "auto", "headlessRawBefore": "auto",
-                       "guiRaw": "raw", "headlessRaw": "raw", "headlessUnsupported": "",
+                       "guiRawBefore": self.raw, "headlessRawBefore": self.raw,
+                       "guiRaw": self.raw, "headlessRaw": self.raw, "headlessUnsupported": "",
                        "guiDecoded": True, "headlessDecoded": True, "hasSignal": True, "sameGeometry": True, "width": 2, "height": 2,
                        "sourceSha256": "b"*64, "headlessSourceSha256": "b"*64,
                        "guiGradationSha256": "c"*64, "headlessGradationSha256": "c"*64,
@@ -347,6 +349,14 @@ class LookAssistParityTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check_export(gui, cap.replace("originalCutOut=150", "originalCutOut=151")+log, [report])
 
+    def test_unsampled_raw_must_be_a_native_record(self):
+        prefix, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
+        export = json.loads(end)
+        for bad in ("garbage", self.raw.replace("ev=-4", "ev=nan"), self.raw[:-1], self.raw + " extra"):
+            export["raw_frames"][1] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.check_export(self.gui, prefix + "\n[BATCH] LOOK_ASSIST render " + json.dumps(export), [self.report])
+
     def test_calibration_is_compared_after_the_corresponding_decode(self):
         prefix, end = self.log.split("\n[BATCH] LOOK_ASSIST render ")
         export = json.loads(end)
@@ -354,13 +364,14 @@ class LookAssistParityTest(unittest.TestCase):
         def with_raw(states):
             return prefix + "\n[BATCH] LOOK_ASSIST render " + json.dumps(dict(export, raw_frames=states))
 
-        states = ["raw"] * 119 + ["changed"]
+        changed = self.raw.replace("ev=-4", "ev=-3.5")
+        states = [self.raw] * 119 + [changed]
         frame = dict(self.report, frame=119)
         for rows in (states, states[:-1], None, [""] * 120):
             with self.subTest(rows=type(rows)), self.assertRaises(ValueError):
                 self.check_export(self.gui, with_raw(rows), [frame])
         self.check_export(self.gui, with_raw(states),
-                          [self.report, dict(frame, guiRaw="changed", headlessRaw="changed")])
+                          [self.report, dict(frame, guiRaw=changed, headlessRaw=changed)])
         with self.assertRaises(ValueError):
             self.check_export(self.gui, self.log, [dict(self.report, guiRawBefore="manual")])
 
@@ -572,6 +583,17 @@ class LookAssistParityTest(unittest.TestCase):
         self.check_export(gui, log, [report], complete=True)
         with self.assertRaises(ValueError):
             self.check_export(gui, log + "[BATCH] DONE archive/sample.MLV\n", [report], complete=True)
+
+    def test_multiframe_dark_warning_with_multiline_path(self):
+        path = "/tmp/cal\n[BATCH] FAIL calibration.MLV"
+        xml = self.gui["look_assist_receipt_xml"].replace("</receipt>",
+            f"<darkFrameFileName>{path}</darkFrameFileName><darkFrameEnabled>1</darkFrameEnabled></receipt>")
+        gui = dict(self.gui, look_assist_receipt_xml=xml)
+        report = dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        log = "DF: For proper use as a dark frame all frames of this MLV have to be averaged first:\n\n" + path + "\n" + self.log
+        self.check_export(gui, log, [report])
+        with self.assertRaises(ValueError):
+            self.check_export(gui, log + "\n[BATCH] FAIL calibration.MLV", [report])
 
     def test_external_dark_frame_diagnostics_are_not_batch_events(self):
         path = "/private/cal\n[BATCH] FAIL dark.MLV"

@@ -315,6 +315,11 @@ ReceiptGradeResult ReceiptGradeApplier::applyGrade(ReceiptSettings *receipt,
             if( !ReceiptSettings::validGradationChannel( receipt->gradationCurve().section( QLatin1Char('?'), channel, channel ) )
              || !splineTakesLine( xs, ys ) ) invalid << QStringLiteral("gradation-curve-invalid:%1").arg( channel );
         }
+        // Parsing stops after four channels. Reject trailing data just as the
+        // widget does, without losing a more specific invalid-channel reason.
+        QString curve = receipt->gradationCurve();
+        if( invalid.isEmpty() && !ReceiptSettings::normalizeGradation( curve ) )
+            invalid << QStringLiteral("gradation-curve-invalid:structure");
         if( invalid.isEmpty() ) applyGradationCurve( processing, receipt->gradationCurve() );
         else result.unsupported << invalid;
     }

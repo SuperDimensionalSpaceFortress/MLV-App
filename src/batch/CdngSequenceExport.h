@@ -15,6 +15,17 @@ namespace lookassist { struct LookAssistKeyframeCurve; }
 class CdngSequenceExport
 {
 public:
+    // Static DNG overrides use the receipt exposure and the actual pipeline
+    // multipliers. A model, a fallback or a manual choice can change either
+    // without changing the raw levels. Preserve round-trip double precision.
+    static QString lookAssistResumeGrade( int exposure, const double *wb )
+    {
+        QString key = QStringLiteral(" laGrade=") + QString::number( exposure );
+        for( int i = 0; i < 3; ++i )
+            key += QLatin1Char(',') + QString::number( wb[i], 'g', 17 );
+        return key;
+    }
+
     // framesDone counts exported plus skipped frames. Return false to abort.
     // Error decisions remain in BatchPrompts; this callback reports progress.
     using ProgressCallback = std::function<bool(int framesDone, int totalFrames)>;

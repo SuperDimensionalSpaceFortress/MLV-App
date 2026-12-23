@@ -1568,12 +1568,19 @@ int BatchRunner::exportRenderedVideoFile(
     if( outputBytes < static_cast<qint64>( plan.outputVerificationPlan.nonEmptyMinimumBytes ) )
         failures << QStringLiteral("output-bytes=%1").arg(outputBytes);
 
+    bool sizeChanged = false;
     auto verifiedDigest = [&]( const QString &path ) -> QString {
+        sizeChanged = false;
         QFile file( path );
         QCryptographicHash digest( QCryptographicHash::Sha256 );
-        if( !file.open( QIODevice::ReadOnly ) || file.size() != outputBytes
-            || !digest.addData( &file ) || file.error() != QFileDevice::NoError
-            || file.pos() != outputBytes || file.size() != outputBytes ) return {};
+        if( !file.open( QIODevice::ReadOnly ) ) return {};
+        const auto differentSize = [&]() {
+            const qint64 size = file.size();
+            sizeChanged = size >= 0 && size != outputBytes;
+            return size != outputBytes;
+        };
+        if( differentSize() || !digest.addData( &file ) || file.error() != QFileDevice::NoError
+            || differentSize() || file.pos() != outputBytes ) return {};
         return QString::fromLatin1( digest.result().toHex() );
     };
     const QString beforeDecodeDigest = evidenceMode && failures.isEmpty() ? verifiedDigest( partialPath ) : QString();
@@ -1740,7 +1747,7 @@ int BatchRunner::exportRenderedVideoFile(
     if( evidenceMode )
     {
         const QString publishedDigest = verifiedDigest( finalPath );
-        if( publishedDigest.isEmpty() )
+        if( publishedDigest.isEmpty() && !sizeChanged )
         {
             BatchLogger::err( QStringLiteral("[BATCH] ERROR: published=true verification=inconclusive. Could not read back the expected output. clip=%1 path=%2\n")
                 .arg( baseName, finalPath ) );
@@ -2834,6 +2841,11 @@ ProcessResult BatchRunner::exportSingleFile(const QString &mlvPath,
             static_cast<int>( getMlvBlackLevel( mlvObject ) ), static_cast<int>( getMlvWhiteLevel( mlvObject ) ),
             receipt->rawLevelsSource(), receipt->rawFixesEnabled(), llrpGetDualIsoMode( mlvObject ), cdngCodecProfile,
             propertiesAtPublish, lookAssistApplied );
+        if( lookAssistApplied )
+        {
+            levelsRecord += CdngSequenceExport::lookAssistResumeGrade(
+                receipt->exposure(), mlvObject->processing->wb_multipliers ).toStdString();
+        }
         if( cdngDynamicActive )
         {
             levelsRecord += " dyn=" + lookassist::lookAssistDynamicCurveDigest( cdngDynamicCurve ).toStdString();

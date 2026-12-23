@@ -18,6 +18,7 @@
 
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/LookAssistRecoveryModel.h"
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../platform/qt/ExportReceiptClone.h"
@@ -350,6 +351,40 @@ TEST(LookAssistScene, MissingFrameDigestBlocksEvidencePublication)
     const int check = batch.indexOf( QStringLiteral("frameHash.size() != 64") );
     ASSERT_TRUE( check >= 0 && check < batch.indexOf( QStringLiteral("decodedRgb.append(") ) );
     ASSERT_TRUE( batch.contains( QStringLiteral("decodedRgb.size() != framesToExport") ) );
+}
+
+TEST(LookAssistScene, ExtraGradationChannelsRefusedBeforeInstallation)
+{
+    auto curve = QStringLiteral("0;0;1;0.2;?0;0;1;1;?0;0;1;1;?0;0;1;1;?0;0;1;1;");
+    ASSERT_FALSE( ReceiptSettings::normalizeGradation( curve ) );
+    const auto finalGrade = readRepoFile( QStringLiteral("src/batch/ReceiptGradeApplier.cpp") );
+    const int check = finalGrade.indexOf( QStringLiteral("ReceiptSettings::normalizeGradation(") );
+    ASSERT_TRUE( check >= 0 && check < finalGrade.indexOf( QStringLiteral("applyGradationCurve( processing, receipt->") ) );
+}
+
+TEST(LookAssistScene, ResumedCdngBindsExposureAndBalance)
+{
+    double wb[3] = { 1.1, 1.0, 1.4 };
+    const QString original = CdngSequenceExport::lookAssistResumeGrade( 295, wb );
+    ASSERT_TRUE( original == CdngSequenceExport::lookAssistResumeGrade( 295, wb ) );
+    ASSERT_TRUE( original != CdngSequenceExport::lookAssistResumeGrade( 296, wb ) );
+    for( double &value : wb )
+    {
+        const double saved = value;
+        value += 0.000001;
+        ASSERT_TRUE( original != CdngSequenceExport::lookAssistResumeGrade( 295, wb ) );
+        value = saved;
+    }
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    const int record = batch.indexOf( QStringLiteral("std::string levelsRecord = batch_resume::rawLevelsRecord(") );
+    const int grade = batch.indexOf( QStringLiteral("CdngSequenceExport::lookAssistResumeGrade("), record );
+    ASSERT_TRUE( record >= 0 && grade > record && grade < batch.indexOf( QStringLiteral("std::string priorRecord;"), record ) );
+}
+
+TEST(LookAssistScene, ReadableFileOfDifferentSizeIsAMismatch)
+{
+    const auto batch = readRepoFile( QStringLiteral("src/batch/BatchRunner.cpp") );
+    ASSERT_TRUE( batch.contains( QStringLiteral("publishedDigest.isEmpty() && !sizeChanged") ) );
 }
 
 TEST(LookAssistScene, EmptyBlueChannelSurvivesWidgetRoundTrip)
