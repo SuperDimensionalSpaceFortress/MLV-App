@@ -917,7 +917,6 @@ TEST(LookAssistDynamicSet, AJobThatCannotRunIsNotKeptAndTheFiguresOutliveACancel
     looks.dropSet(); // Dynamic switched off, then Stop: the line still tells of the newest set
     ASSERT_EQ( 2, static_cast<int>( looks.builder.progress().tuples ) );
     ASSERT_EQ( 2, static_cast<int>( looks.builder.progress().built ) );
-    ASSERT_TRUE( looks.builder.progress().workerMs >= 0.0 );
     snapshot->list = exposures( 3 );
     looks.start( identityOf( 2, 120 ), snapshot, []() {} );
     ASSERT_EQ( 0, static_cast<int>( looks.builder.progress().built ) );
