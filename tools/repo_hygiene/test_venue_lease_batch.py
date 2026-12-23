@@ -4396,7 +4396,11 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         defaults = {"-LegBudgetSec": "60", "-LeaseMarginSec": "0", "-ClaimPollSec": "1", "-RecheckSec": "1",
                     "-DeadlineUtc": utc_iso(datetime.now(timezone.utc) + timedelta(seconds=240)), "-LeaseCooldownSec": "0"}
         # plan_runner: a case that runs a patched mirror of the runner (_mirror_with_bad_sidecar) names it here; unset, it is the runner under test
-        args = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(getattr(self, "plan_runner", RUNNER)), "-LegPlan", str(plan),
+        runner = Path(getattr(self, "plan_runner", RUNNER))
+        # VENUE-LEG-LAUNCH-IDLE-GAP-1: as in batch_cmd, a case that is not about preparing legs prepares none (fake-leg-args.ps1 records every call as a leg)
+        if "$PrepareTimeoutSec" in runner.read_text(encoding="utf-8"):
+            defaults["-PrepareTimeoutSec"] = "0"
+        args = [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner), "-LegPlan", str(plan),
                 "-RunDir", str(self.run_dir), "-ClaimDir", str(self.claims),
                 "-QuietScript", str(self.tmp / "fake-quiet.ps1"), "-LegScript", str(self.tmp / "fake-leg-args.ps1"), "-UmRunScript", str(self.tmp / "fake-umrun.ps1"),
                 "-AgentShare", str(self.share), *[x for k, v in defaults.items() if k not in extra for x in (k, v)], *extra]
