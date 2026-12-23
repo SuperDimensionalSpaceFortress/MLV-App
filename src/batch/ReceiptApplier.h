@@ -29,6 +29,8 @@ public:
     // Shared only by the opt-in, single-export parity diagnostic.
     static QString sourceDigest(mlvObject_t *video);
     static QString rawFingerprint(mlvObject_t *clip);
+    static bool floorRecoveryBlocked(ReceiptSettings &grade);
+    static QString lookAssistVideoIndexDigest(const frame_index_t *index, size_t count);
     static QString frameDigest(const uint16_t *rgb, size_t samples);
     static QString gradationDigest(const processingObject_t *processing);
 

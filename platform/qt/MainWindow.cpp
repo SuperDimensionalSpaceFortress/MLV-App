@@ -9549,7 +9549,10 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
 static QString lookAssistOpenIdentity( mlvObject_t *clip )
 {
     if( !clip || !clip->file || clip->filenum <= 0 ) return {};
-    QString identity;
+    // The same file handles can have different frame order if a sidecar
+    // arrived between opening the clip and running the private solve.
+    QString identity = ReceiptApplier::lookAssistVideoIndexDigest( clip->video_index, getMlvFrames( clip ) );
+    if( identity.isEmpty() ) return {};
     for( int i = 0; i < clip->filenum; ++i )
     {
         FILE *file = clip->file[i];
@@ -21060,6 +21063,7 @@ lookassist::LookAssistAnalysisCacheKey MainWindow::buildLookAssistAnalysisCacheK
     if( receipt )
     {
         key.dynamicEnabled = receipt->lookAssistDynamic();
+        key.recoveryBlocked = ReceiptApplier::floorRecoveryBlocked( *receipt );
         key.rawLevelsSource = receipt->rawLevelsSource();
         const rawlevels::LevelsOwnership keyOwned = rawlevels::levelsOwnership( receipt );
         lookassist::resolveAnalysisCacheKeyRawLevels(

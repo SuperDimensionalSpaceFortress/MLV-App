@@ -16,6 +16,7 @@ struct LookAssistAnalysisCacheKey
     int dualIsoMode = 0;
     int flavorId = 0;
     bool dynamicEnabled = false;
+    bool recoveryBlocked = false;
     int rawLevelsSource = 0;
     int rawBlack = -1;
     int rawWhite = -1;
@@ -44,6 +45,7 @@ struct LookAssistAnalysisCacheKey
             && dualIsoMode == other.dualIsoMode
             && flavorId == other.flavorId
             && dynamicEnabled == other.dynamicEnabled
+            && recoveryBlocked == other.recoveryBlocked
             && rawLevelsSource == other.rawLevelsSource
             && rawBlack == other.rawBlack
             && rawWhite == other.rawWhite

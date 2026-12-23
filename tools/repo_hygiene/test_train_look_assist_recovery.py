@@ -87,6 +87,19 @@ class TrainingTest(unittest.TestCase):
     def test_underflow_is_not_a_measurement(self):
         self.assertIsNone(features(dict(gw_r=5e-324, gw_b=7.9, wp_r=1, wp_b=1)))
 
+    def test_delivered_and_alias_containers_are_validated(self):
+        for bad in ({"abc": ["one", "clip0", 2.4]}, ["abc"], [["", "a", 1.3]],
+                    [[3, "clip0", 1.2]], [["one", "clip0", "bad"]], None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                train(self.db, bad, set())
+        for bad in ([], "abc", {"one": ""}, {3: "one"}, {"one": []}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                train(self.db, [], set(), bad)
+        for rows in ([["mirror", "clip0", 1.8], ["one", "clip0", 1.7]],
+                     [["one", "CLIP0", 1.7], ["mirror", "clip0", 1.8]]):
+            with self.assertRaises(ValueError):
+                train(self.db, rows, set(), {"mirror": "one"})
+
     def test_boolean_is_not_a_measurement(self):
         model, _ = train(self.db, [["extra", "clip", True]], set())
         self.assertEqual(model["targets"], 80)

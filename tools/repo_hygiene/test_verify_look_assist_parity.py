@@ -46,7 +46,7 @@ class LookAssistParityTest(unittest.TestCase):
         self.gui.update(input_clip="C:/Day/sample.MLV", look_assist_enabled=True,
                         look_assist_diagnostics_valid=True, look_assist_settle_smoke_ran=True,
                         look_assist_settle_smoke_stable=True, look_assist_receipt_xml=(
-                            '<receipt version="4">'+"<exposure>292</exposure><temperature>5970</temperature>"
+                            '<receipt version="4"><lookAssistEnabled>1</lookAssistEnabled>'+"<exposure>292</exposure><temperature>5970</temperature>"
                             "<tint>16</tint><contrast>14</contrast><pivot>46</pivot>"
                             "<shadows>32</shadows><highlights>-34</highlights><vibrance>3</vibrance>"
                             "<rawBlack>20470</rawBlack><rawWhite>5525</rawWhite>"
@@ -304,6 +304,35 @@ class LookAssistParityTest(unittest.TestCase):
         self.check_export(gui, log, [dict(self.report, clip=path)])
         with self.assertRaises(ValueError):
             self.check_export(gui, log, [dict(self.report, clip=path.replace("\\", "/"))])
+
+    def test_static_receipt_omits_dynamic_tags(self):
+        curve = self.gui["look_assist_curve"]
+        xml = self.gui["look_assist_receipt_xml"].replace("<lookAssistDynamic>1</lookAssistDynamic>", "")
+        xml = xml.replace("<lookAssistKeyframes>"+curve+"</lookAssistKeyframes>", "")
+        log = self.log.replace(curve, "").replace('"dynamic_active": true', '"dynamic_active": false')
+        log = log.replace('"dynamic_enabled": true', '"dynamic_enabled": false')
+        gui = dict(self.gui, look_assist_curve="", look_assist_receipt_xml=xml)
+        report = dict(self.report, dynamicExport=False, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())
+        self.assertEqual(self.check_export(gui, log, [report])["samples"], 12)
+
+    def test_enabled_flag_required_in_receipt(self):
+        for value in ("0", "true", ""):
+            xml = self.gui["look_assist_receipt_xml"].replace("<lookAssistEnabled>1</lookAssistEnabled>",
+                        "<lookAssistEnabled>"+value+"</lookAssistEnabled>" if value else "")
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.check_export(dict(self.gui, look_assist_receipt_xml=xml), self.log,
+                        [dict(self.report, receiptSha256=hashlib.sha256(xml.encode()).hexdigest())])
+
+    def test_compare_geometry_and_verified_byte_counts(self):
+        for old, new in (("bytes=5 ", "bytes=0 "), ("bytes=5 ", "bytes=6 "),
+                         ("decoded_frame_bytes=12", "decoded_frame_bytes=13"),
+                         ("dimensions=2x2", "dimensions=4x4"), ("output=2x2", "output=4x4"),
+                         ("source=2x2", "source=4x4"), ("scaled=false", "scaled=true"),
+                         ("decoded_duration=5.0", "decoded_duration=0.0")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.check_export(self.gui, self.log.replace(old, new), [self.report])
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, self.log, [dict(self.report, width=1, height=4)])
 
     def test_matching_controls_and_frame(self):
         self.assertEqual(self.check_export(self.gui, self.log, [self.report])["samples"], 12)

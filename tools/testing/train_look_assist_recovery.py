@@ -57,7 +57,15 @@ def predict(model, x):
 
 def train(db, outputs, excluded, aliases=None):
     # Resolve every mirror chain before eligibility, grouping or fold assignment.
-    mapping = aliases or {}
+    def valid_id(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if not isinstance(outputs, list):
+        raise ValueError("expected a list of delivered targets")
+    mapping = {} if aliases is None else aliases
+    if not isinstance(mapping, dict) or any(not valid_id(key) or not valid_id(value)
+                                            for key, value in mapping.items()):
+        raise ValueError("expected project aliases mapping nonempty IDs to shoot IDs")
     aliases = {}
     for name in mapping:
         project = name
@@ -111,9 +119,20 @@ def train(db, outputs, excluded, aliases=None):
         target(project, clip, (row.get("outputTarget") or {}).get("rbRatio"))
     # The caller maps duplicate exports to a common project/clip. A delivered
     # sequence supersedes an XMP approximation. Never infer temperature from a JPEG.
-    for project, clip, ratio in outputs:
-        if eligible(project):
-            target(project, clip.casefold(), ratio)
+    delivered = {}
+    for row in outputs:
+        if (not isinstance(row, (list, tuple)) or len(row) != 3
+                or not valid_id(row[0]) or not valid_id(row[1])
+                or not isinstance(row[2], (int, float)) or not math.isfinite(row[2])):
+            raise ValueError("expected delivered [project ID, clip ID, finite ratio]")
+        project, clip, ratio = row
+        if not eligible(project) or type(ratio) is bool or not 0.2 < ratio < 8:
+            continue
+        key = aliases.get(project, project), clip.casefold()
+        if key in delivered and delivered[key] != ratio:
+            raise ValueError("conflicting delivered ratios for a canonical clip")
+        delivered[key] = ratio
+        target(project, clip.casefold(), ratio)
     if len(groups) < 3:
         raise ValueError("too few projects")
     # Each shoot gets one vote even if one has hundreds of clips.
@@ -149,10 +168,13 @@ if __name__ == "__main__":
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    aliases = json.loads(args.aliases.read_text(encoding="utf-8-sig")) if args.aliases else {}
+    if not isinstance(aliases, dict):
+        parser.error("--aliases must be a JSON object")
     model, report = train(json.loads(args.store.read_text(encoding="utf-8-sig")),
                           json.loads(args.targets.read_text(encoding="utf-8-sig")) if args.targets else [],
                           set(args.exclude),
-                          json.loads(args.aliases.read_text(encoding="utf-8-sig")) if args.aliases else {})
+                          aliases)
     # One new file, never replace a previous generation or write the source store.
     with args.output.open("x", encoding="utf-8") as out:
         print(json.dumps(model, allow_nan=False, indent=2), file=out)

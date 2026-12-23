@@ -90,8 +90,8 @@ def verify(metadata, log, reports, rendered_file):
     lines = log.replace("\r\n", "\n").split("\n")
     rendered = [line for line in lines if line.startswith("[BATCH] RENDER_VERIFIED ")]
     match = (re.match(r"\[BATCH\] RENDER_VERIFIED " + re.escape(clip.stem)
-                      + r" decoded_frames=([1-9][0-9]*) decoded_duration=\S+ decoded_frame_bytes=[0-9]+"
-                      + r" dimensions=[0-9]+x[0-9]+ bytes=[0-9]+ container_probe=.+"
+                      + r" decoded_frames=([1-9][0-9]*) decoded_duration=([0-9]+(?:\.[0-9]+)?) decoded_frame_bytes=([1-9][0-9]*)"
+                      + r" dimensions=([1-9][0-9]*)x([1-9][0-9]*) bytes=([1-9][0-9]*) container_probe=.+"
                       + r" probe_source=\S+ codec=\S+ container=\S+ sar=\S+ dar=\S+$", rendered[0])
              if len(rendered) == 1 else None)
     if not match:
@@ -117,11 +117,13 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Wrong run, clip or output in export record")
     if rendered_file is None:
         raise ValueError("Missing rendered file")
+    byte_count = 0
     digest = hashlib.sha256()
     with rendered_file.open("rb") as stream:
         for block in iter(lambda: stream.read(1024*1024), b""):
+            byte_count += len(block)
             digest.update(block)
-    if digest.hexdigest() != export["sha256"]:
+    if byte_count != int(match[6]) or digest.hexdigest() != export["sha256"]:
         raise ValueError("Rendered file differs from the verified export")
     first, last = export.get("first_frame"), export.get("last_frame")
     if (type(first) is not int or type(last) is not int or first < 0
@@ -143,13 +145,20 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Missing or inconsistent source or gradation digest")
     starts = [line for line in lines if line.startswith("[BATCH] RENDER_START ")]
     interval = (re.match(r"\[BATCH\] RENDER_START " + re.escape(clip.stem)
-                         + r" codec=\S+ container=\S+ source=[0-9]+x[0-9]+ output=[0-9]+x[0-9]+"
-                         + r" scaled=(?:true|false) fps=\S+ frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)$",
+                         + r" codec=\S+ container=\S+ source=([1-9][0-9]*)x([1-9][0-9]*) output=([1-9][0-9]*)x([1-9][0-9]*)"
+                         + r" scaled=(true|false) fps=([0-9]+(?:\.[0-9]+)?) frames=([0-9]+) cutIn=([0-9]+) cutOut=([0-9]+) out=(.+)$",
                          starts[0]) if len(starts) == 1 else None)
-    if (not interval or starts[0] != export.get("start_record") or interval[4] != export["output"]
+    if (not interval or starts[0] != export.get("start_record") or interval[10] != export["output"]
             or lines.index(starts[0]) >= lines.index(rendered[0])
-            or tuple(map(int, interval.groups()[:3])) != (last-first+1, first+1, last+1)):
+            or tuple(map(int, interval.groups()[6:9])) != (last-first+1, first+1, last+1)):
         raise ValueError("Render start disagrees with verified source frame range")
+    source_dims = int(interval[1]), int(interval[2])
+    output_dims = int(interval[3]), int(interval[4])
+    if ((int(match[4]), int(match[5])) != output_dims
+            or int(match[3]) != output_dims[0] * output_dims[1] * 3
+            or (interval[5] == "true") != (source_dims != output_dims)
+            or Decimal(interval[6]) <= 0 or Decimal(match[2]) <= 0):
+        raise ValueError("Render geometry or decoded size disagrees with the export")
     caps = [line for line in lines if line.startswith("[BATCH] MAX_FRAMES ")]
     if caps:
         bounds = (re.fullmatch(r"\[BATCH\] MAX_FRAMES " + re.escape(clip.stem)
@@ -176,7 +185,10 @@ def verify(metadata, log, reports, rendered_file):
         raise ValueError("Receipt gradation differs from batch")
     # The GUI omits an empty keyframe list even in dynamic mode.
     curve = scalar("lookAssistKeyframes") if receipt.findall("lookAssistKeyframes") else ""
-    dynamic = scalar("lookAssistDynamic")
+    if scalar("lookAssistEnabled") != "1":
+        raise ValueError("Look Assist must be enabled in the GUI receipt")
+    # Version 4 omits the switch and all keys in Static mode.
+    dynamic = scalar("lookAssistDynamic") if receipt.findall("lookAssistDynamic") else "0"
     if (curve != batch["curve"] or dynamic not in ("0", "1")
             or batch.get("dynamic_enabled") is not (dynamic == "1")
             or (curve and (dynamic != "1" or batch.get("fallback") is not False))
@@ -229,6 +241,7 @@ def verify(metadata, log, reports, rendered_file):
                 or report.get("hasSignal") is not True or report.get("sameGeometry") is not True
                 or any(type(report[k]) is not int or report[k] <= 0
                        for k in ("samples", "width", "height"))
+                or (report["width"], report["height"]) != source_dims
                 or report["samples"] != report["width"] * report["height"] * 3):
             raise ValueError(f"Failed or repeated comparison for frame {frame}")
         frames.append(frame)

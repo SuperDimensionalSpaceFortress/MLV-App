@@ -416,3 +416,24 @@ and averaging. The applied grade digest includes sharpening mask and bias.
 The verifier also requires one or more frame reports, counts one-shot
 iterators once, retains native POSIX backslashes and rejects contradictory
 render records and keyframes on a reverted grade.
+
+### Index, cache and receipt consistency
+
+The private solver compares both source chunk handles and a digest of
+the ordered video index. A newly arrived sidecar that changes frame
+offsets or frame order invalidates the private result. The cache key
+and recovery check share the same predicate for active gradients,
+vignettes, filters and LUTs. A change in eligibility forces a new solve.
+
+The Static GUI writer omits the Dynamic switch. The verifier accepts
+that representation, requires Look Assist enabled in the receipt and
+checks the source dimensions, scaled flag, decoded dimensions, decoded
+frame size and measured output bytes. Run this check on genuine records
+from the controlled export directory. It checks consistency between
+the supplied artifacts and does not authenticate third-party records.
+
+Pass a list of delivered triplets and a mapping of aliases. The trainer
+rejects malformed containers, missing IDs and conflicting measurements
+for the same canonical clip. The original private dataset produced
+the same recovery model after the validation change. The focused
+regression runs passed 379 native tests and 218 Python tests.

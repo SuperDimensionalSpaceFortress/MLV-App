@@ -264,6 +264,47 @@ TEST(LookAssistScene, EvidenceDoesNotUseOrReplaceOwnerMaps)
                  < batch.indexOf( QStringLiteral("BatchRunner::publishRenderedOutput( partialPath, finalPath )"), refuse ) );
 }
 
+TEST(LookAssistScene, CacheDoesNotReplayRecoveryAcrossAdjustmentChanges)
+{
+    LookAssistAnalysisCacheKey key;
+    key.receiptIdentity = &key;
+    LookAssistAnalysisCacheEntry entry;
+    entry.key = key;
+    LookAssistAnalysisCache cache;
+    cache.insert( entry );
+    ASSERT_TRUE( cache.lookup( key, &entry ) );
+    ReceiptSettings grade;
+    ASSERT_TRUE( !ReceiptApplier::floorRecoveryBlocked( grade ) );
+    for( int i = 0; i < 4; ++i )
+    {
+        grade.setGradientEnabled( i == 0 );
+        grade.setVignetteStrength( i == 1 ? 10 : 0 );
+        grade.setFilterEnabled( i == 2 );
+        grade.setLutEnabled( i == 3 );
+        key.recoveryBlocked = ReceiptApplier::floorRecoveryBlocked( grade );
+        ASSERT_TRUE( key.recoveryBlocked && !cache.lookup( key, &entry ) );
+    }
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    ASSERT_TRUE( gui.contains( QStringLiteral("key.recoveryBlocked =") ) );
+}
+
+TEST(LookAssistScene, PrivateReopenChecksTheOrderedFrameIndex)
+{
+    const auto gui = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    frame_index_t frames[2]{};
+    frames[1].frame_offset = 128;
+    const QString original = ReceiptApplier::lookAssistVideoIndexDigest( frames, 2 );
+    ASSERT_TRUE( !original.isEmpty() );
+    std::swap( frames[0], frames[1] );
+    ASSERT_TRUE( original != ReceiptApplier::lookAssistVideoIndexDigest( frames, 2 ) );
+    frames[1].chunk_num = 1;
+    std::swap( frames[0], frames[1] );
+    ASSERT_TRUE( original != ReceiptApplier::lookAssistVideoIndexDigest( frames, 2 ) );
+    const int identity = gui.indexOf( QStringLiteral("static QString lookAssistOpenIdentity(") );
+    const auto body = gui.mid( identity, gui.indexOf( QStringLiteral("return identity;"), identity ) - identity );
+    ASSERT_TRUE( identity > 0 && body.contains( QStringLiteral("lookAssistVideoIndexDigest(") ) );
+}
+
 TEST(LookAssistScene, ExportTrimRetainsSingleKeyAndClampsDynamicKeys)
 {
     const auto trim = export_receipt::computeDynamicPendingTrimDelta(250, 6300, 8, 200, 6000, 3);
@@ -348,9 +389,7 @@ TEST(LookAssistScene, RecoveryCannotCertifyAnUnrepresentedLutOrFilter)
 {
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
     const int floor = applier.indexOf( QStringLiteral("bool ReceiptApplier::recoverLookAssistFloor(") );
-    const int guard = applier.indexOf( QStringLiteral("if( grade.lutEnabled() || grade.filterEnabled()"), floor );
-    const int masks = applier.indexOf( QStringLiteral("grade.isGradientEnabled() || grade.vignetteStrength() != 0 ) return false;"), guard );
-    ASSERT_TRUE( masks > guard && masks < applier.indexOf( QStringLiteral("auto render ="), floor ) );
+    const int guard = applier.indexOf( QStringLiteral("if( floorRecoveryBlocked( grade ) ) return false;"), floor );
     ASSERT_TRUE( floor > 0 && guard > floor && guard < applier.indexOf( QStringLiteral("auto render ="), floor ) );
 }
 

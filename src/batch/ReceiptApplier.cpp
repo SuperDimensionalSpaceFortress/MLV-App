@@ -426,6 +426,27 @@ QString ReceiptApplier::rawFingerprint( mlvObject_t *clip )
         .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( clip ) );
 }
 
+bool ReceiptApplier::floorRecoveryBlocked(ReceiptSettings &grade)
+{
+    return grade.lutEnabled() || grade.filterEnabled()
+        || grade.isGradientEnabled() || grade.vignetteStrength() != 0;
+}
+
+QString ReceiptApplier::lookAssistVideoIndexDigest(const frame_index_t *index, size_t count)
+{
+    if( !index || !count ) return {};
+    QCryptographicHash hash( QCryptographicHash::Sha256 );
+    for( size_t i = 0; i < count; ++i )
+    {
+        // Hash fields in decode order. Struct padding can differ across opens.
+        const auto &frame = index[i];
+        const quint64 fields[] = { frame.frame_type, frame.chunk_num, frame.frame_number,
+                                   frame.frame_size, frame.frame_offset, frame.frame_time, frame.block_offset };
+        hash.addData( QByteArray::fromRawData( reinterpret_cast<const char *>( fields ), sizeof(fields) ) );
+    }
+    return QString::fromLatin1( hash.result().toHex() );
+}
+
 QString ReceiptApplier::frameDigest(const uint16_t *rgb, size_t samples)
 {
     if( !rgb || !samples || samples > size_t( INT_MAX ) / sizeof(*rgb) ) return {};
@@ -897,8 +918,7 @@ bool ReceiptApplier::recoverLookAssistFloor(
      || qint64( width ) * height > INT_MAX / 3 ) return false;
     // The export installs these authored stages after the probe. Never
     // promote an exposure on evidence that cannot include their clipping.
-    if( grade.lutEnabled() || grade.filterEnabled()
-     || grade.isGradientEnabled() || grade.vignetteStrength() != 0 ) return false;
+    if( floorRecoveryBlocked( grade ) ) return false;
     const int minSamples = qMax( 32, width * height / 100 );
     const int originalK = grade.temperature() == -1 ? input.baseTemperature : grade.temperature();
     auto render = [&]( ReceiptSettings candidate, LookAssistStats *shown ) {
