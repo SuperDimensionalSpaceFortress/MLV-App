@@ -508,10 +508,14 @@ class UmSshKeyFallbackTests(unittest.TestCase):
         script must take no drive census at all: no Drive.* intrinsic and no Get-PSDrive.
 
         A source pin: a drive mapped after PowerShell starts, onto a stalled share, cannot be built in a test
-        without changing the host's drive map."""
+        without changing the host's drive map.
+
+        'PSDriveInfo' alone is let through: it is the type of an out parameter of the bounded session lookup (which
+        names the provider of the one path asked about), not a listing. [System.IO.DriveInfo] is still refused."""
         code = [l.split("#", 1)[0] for l in UM_SSH.read_text(encoding="utf-8").splitlines()]
         offenders = [l.strip() for l in code
-                     if ".Drive." in l or "Get-PSDrive" in l or "GetAllForProvider" in l or "DriveInfo" in l]
+                     if ".Drive." in l or "Get-PSDrive" in l or "GetAllForProvider" in l
+                     or "DriveInfo" in l.replace("PSDriveInfo", "")]
         self.assertEqual(offenders, [], "um-ssh.ps1 takes a drive census")
 
     def test_R3P1A1_a_drive_relative_key_on_the_current_drive_resolves_against_the_location(self):
@@ -1155,6 +1159,51 @@ $nt = [System.Threading.Tasks.Task]::Run($newer.Write)
             rc, out, text, _ = self._under_alias("-Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath 'UmAlias:\\um_r4_alias_key'")
             self.assertEqual((rc, out), (0, str(alias_key)), text)
 
+    def test_R11_a_non_filesystem_drive_is_refused_however_its_path_is_spelled(self):
+        """Key review on 00ddae27: 'Env:.\\C:\\Windows\\win.ini' was accepted. The session folds the leading '.\\', so
+        its answer no longer equalled the text after 'Env:' and was taken for a file. Grid over drives x the spellings
+        between 'Name:' and the path, on both engines, against the exact rule: a key iff the drive's provider is
+        FileSystem. Q: is a caller-made single-letter drive, which takes the drive-relative route."""
+        key = self._place(self.tmp / "um_r11_key")
+        leads = ["", ".\\", "./", "..\\", "../", ".\\.\\", "..\\..\\", "\\", "\\\\", "/", "\\.\\"]
+        refused = ["Env", "Variable", "Function", "Alias", "HKLM", "HKCU", "Cert", "WSMan", "UmEnv", "Q"]
+        spellings = [drive + ":" + lead + str(key) for drive in refused for lead in leads]
+        fs_key = self._place(self.tmp / "alias" / "um_r11_alias_key")
+        accepted = ["UmAlias:" + lead + "um_r11_alias_key" for lead in ("", "\\", ".\\", "./")]
+        listing = self.tmp / "um-r11-spellings.txt"
+        listing.write_text("".join(s + "\n" for s in spellings + accepted), encoding="ascii")
+        quote = lambda p: str(p).replace("'", "''")
+        inner = ("New-PSDrive -Name UmEnv -PSProvider Environment -Root '' | Out-Null; "
+                 "New-PSDrive -Name Q -PSProvider Environment -Root '' | Out-Null; "
+                 "New-PSDrive -Name UmAlias -PSProvider FileSystem -Root '%s' | Out-Null; "
+                 "foreach ($k in [System.IO.File]::ReadAllLines('%s')) { "
+                 "$o = & '%s' -Command x -ResolveKeyOnly -SshPath 'none.exe' -KeyPath $k; "
+                 "'R|{0}|{1}|{2}' -f $k, $LASTEXITCODE, $o }; 'END'; exit 0") % (
+            quote(self.tmp / "alias"), quote(listing), quote(self.script))
+        for label, shell in (("pwsh", None), ("powershell 5.1", shutil.which("powershell"))):
+            if label != "pwsh" and not shell:
+                continue
+            with self.subTest(shell=label):
+                rc, out, text, _ = self._run_inner(inner, shell=shell)
+                lines = out.splitlines()
+                self.assertEqual((rc, lines[-1:]), (0, ["END"]), text[-3000:])
+                got = {p[1]: (p[2], p[3]) for p in (l.split("|") for l in lines if l.startswith("R|"))}
+                want = {s: ("1", "") for s in spellings}
+                want.update({s: ("0", str(fs_key)) for s in accepted})
+                bad = [(s, want[s], got.get(s)) for s in want if got.get(s) != want[s]]
+                self.assertEqual(bad[:12], [], "%d of %d spellings disagree" % (len(bad), len(want)))
+
+    def test_R11_a_dot_spelled_non_filesystem_drive_is_never_a_receipt(self):
+        """The receipt destination takes the same resolution as the key, so the same spelling must write nothing."""
+        self._place(self.explicit_key)
+        for drive, lead in (("Env", ".\\"), ("Variable", "..\\")):
+            with self.subTest(case=drive + ":" + lead):
+                receipt = self.tmp / ("um-r11-%s-receipt.json" % drive)
+                rc, out, text, _ = self._run_inner(self._receipt_inner(drive + ":" + lead + str(receipt), 2))
+                self.assertEqual(rc, 124, text)
+                self.assertIn("not a filesystem path", text)
+                self.assertFalse(receipt.exists(), text)
+
     def test_R4_extended_paths_refuse_exactly_the_reserved_device_names(self):
         """Adversary pass on d6654262 A3/A4: the device test matched COM0 and LPT0 (ordinary names) and missed a space
         before the dot or stream colon ('NUL .txt', 'COM1 :s'), which Win32 still treats as the device. Differential
@@ -1570,7 +1619,7 @@ foreach ($name in @('Format-UmSshOneLine', 'Test-UmSshExpired', 'Invoke-UmSshSes
     if (-not $fn) { 'MISSING ' + $name; exit 3 }
     . ([scriptblock]::Create($fn.Extent.Text))
 }
-foreach ($v in @('existsMethod', 'fullPathMethod', 'sessionPathMethod', 'firstMethod', 'receiptGraceMs', 'receiptOpenMethod', 'casMethod')) {
+foreach ($v in @('existsMethod', 'fullPathMethod', 'sessionPathMethod', 'receiptGraceMs', 'receiptOpenMethod', 'casMethod')) {
     $as = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.AssignmentStatementAst] -and
         $a.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $a.Left.VariablePath.UserPath -ceq $v }, $true)
     if (-not $as) { 'MISSING $' + $v; exit 3 }

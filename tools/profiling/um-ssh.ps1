@@ -83,16 +83,26 @@ function Exit-UmSshEarlyTimeout([string]$Where) {
 # shadows no native drive (New-PSDrive Q -Root C:\x) is not honoured; seeing it needs a drive lookup.
 $existsMethod = [System.IO.File].GetMethod('Exists', [Type[]]@([string]))
 $fullPathMethod = [System.IO.Path].GetMethod('GetFullPath', [Type[]]@([string]))
-# The session API's one-argument lookup, run on a worker thread: bound to the session's path intrinsics and
-# fed its one argument through Enumerable.Select + First, so no script block runs off the pipeline thread.
-$sessionPathMethod = [System.Management.Automation.PathIntrinsics].GetMethod('GetUnresolvedProviderPathFromPSPath', [Type[]]@([string]))
-$firstMethod = ([System.Linq.Enumerable].GetMethods() | Where-Object { [string]::Equals($_.Name, 'First', [System.StringComparison]::Ordinal) -and $_.GetParameters().Count -eq 1 } | Select-Object -First 1).MakeGenericMethod([string])
+# The session API's lookup that also names the provider of the path, run on a worker thread: compiled with
+# System.Linq.Expressions (its two out parameters fit no Func delegate), so no script block runs off the pipeline thread.
+$sessionPathMethod = [System.Management.Automation.PathIntrinsics].GetMethod('GetUnresolvedProviderPathFromPSPath',
+    [Type[]]@([string], [System.Management.Automation.ProviderInfo].MakeByRefType(), [System.Management.Automation.PSDriveInfo].MakeByRefType()))
 function Invoke-UmSshSessionPath([string]$Path, [long]$DeadlineMs) {
-    # The provider path the session gives $Path, waited for until $DeadlineMs. Throws TimeoutException when the
-    # deadline came first, and the lookup's own error when it failed.
-    $lookup = [Delegate]::CreateDelegate([Func[string, string]], $ExecutionContext.SessionState.Path, $sessionPathMethod)
-    $one = [System.Linq.Enumerable]::Select([string[]]@($Path), $lookup)
-    $work = [System.Threading.Tasks.Task]::Run([Delegate]::CreateDelegate([Func[string]], $one, $firstMethod))
+    # The path the session gives $Path when its provider is FileSystem, '' for any other provider, waited for until
+    # $DeadlineMs. Throws TimeoutException when the deadline came first, and the lookup's own error when it failed.
+    # The provider is the one the lookup names, never guessed from the answer's text: 'Env:.\C:\x' answers 'C:\x',
+    # which no longer equals what followed 'Env:' (key review on 00ddae27). No drive census is taken for it.
+    $X = [System.Linq.Expressions.Expression]
+    $provider = $X::Variable([System.Management.Automation.ProviderInfo], 'provider')
+    $drive = $X::Variable([System.Management.Automation.PSDriveInfo], 'drive')
+    $full = $X::Variable([string], 'full')
+    $lookup = $X::Assign($full, $X::Call($X::Constant($ExecutionContext.SessionState.Path), $sessionPathMethod,
+        [System.Linq.Expressions.Expression[]]@($X::Constant($Path), $provider, $drive)))
+    $isFileSystem = $X::Call([string].GetMethod('Equals', [Type[]]@([string], [string], [System.StringComparison])),
+        [System.Linq.Expressions.Expression[]]@($X::Property($provider, 'Name'), $X::Constant('FileSystem'), $X::Constant([System.StringComparison]::Ordinal)))
+    $body = $X::Block([string], [System.Linq.Expressions.ParameterExpression[]]@($provider, $drive, $full),
+        [System.Linq.Expressions.Expression[]]@($lookup, $X::Condition($isFileSystem, $full, $X::Constant(''))))
+    $work = [System.Threading.Tasks.Task]::Run($X::Lambda([Func[string]], $body, [System.Linq.Expressions.ParameterExpression[]]@()).Compile())
     if (-not (Wait-UmSshTask $work 'session-path' $DeadlineMs)) { throw [System.TimeoutException]::new('session path lookup') }
     return [string]$work.Result
 }
@@ -168,9 +178,8 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
     }
     # Provider-qualified ('FileSystem::x') and named-PSDrive ('Temp:\x') spellings: only the session knows what
     # they mean, and its lookup can block on a stalled share, so it runs on the bounded worker too (adversary r2
-    # pass on 1920987d A2). No drive census is taken to learn the provider (R3P1A1): a 'FileSystem::' prefix says
-    # it by its text, and for a PSDrive name only a fully rooted answer (C:\x or \\srv\share\x) is a file path;
-    # a non-FileSystem provider's answer (Env: FOO, Cert: \CurrentUser\My, HKEY_...) is never rooted that way.
+    # pass on 1920987d A2). No drive census is taken to learn the provider (R3P1A1): the lookup itself names it, and
+    # any provider but FileSystem answers '' (every spelling of Env:, Variable:, HKLM:, a caller-made drive, ...).
     # A provider-qualified spelling of any other provider ('Environment::x', 'Registry::x') is not a path at all:
     # the lookup would hand back its payload as if it were a file (pass on 443781c4 A1).
     # The provider name is compared as PowerShell looks providers up (ordinal, ignoring case), never through a
@@ -181,13 +190,6 @@ function Resolve-UmSshKeyPath([string]$Path, [long]$DeadlineMs = $budgetMs) {
     if ($providerName -and -not $providerDirect) { return '' }
     $full = Invoke-UmSshSessionPath $Path $DeadlineMs
     if (-not $full) { return '' }
-    if (-not $providerDirect) {
-        # A non-FileSystem provider's path IS the item name it was given ('Env:C:\x' answers 'C:\x'; so do Variable:,
-        # Function: and Alias:), while a file system drive's answer always has the drive's root put in front. An
-        # answer equal to what follows the 'Name:' is therefore not a file path (pass on d6654262 A2).
-        $itemName = ($Path -creplace '^[^\\/:]+:', '').TrimStart('\', '/').Replace('/', '\')
-        if ([string]::Equals($full.TrimStart('\', '/').Replace('/', '\'), $itemName, [System.StringComparison]::OrdinalIgnoreCase)) { return '' }
-    }
     if ($full -cmatch '^([\\/]{2}|[A-Za-z]:[\\/])') { return $full }
     if (-not $providerDirect) { return '' }
     # 'FileSystem::C:rel\id' comes back drive-relative: anchor it like a bare C:rel\id (r4 pass on beeba7e6 A3).
