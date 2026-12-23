@@ -45666,7 +45666,11 @@ void MainWindow::updateCheck(void)
 
     if( m_lookAssistPump.pumping() )
     {
-        m_lookAssistPump.hold( [this]() { updateCheck(); } );
+        const quint64 gen = m_updateCheckGeneration;
+        m_lookAssistPump.hold( [this, gen]() {
+            if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
+            updateCheck();
+        } );
         return;
     }
 
