@@ -527,6 +527,17 @@ function Invoke-DvCollect([string]$Step, [string]$Path, [scriptblock]$Action) {
     }
 }
 
+function Read-DvCollectedJson([string]$Path) {
+    # VENUE-LEG-EVIDENCE-READ-GUARD-1: one collected JSON record. Text that is not one whole JSON object (cut part-way, empty, a bare null) is a file that did not
+    # arrive whole: a failed 'parse' step of the collection, never a RUNNER_ERROR and never read as a file the job did not publish.
+    $text = Invoke-DvCollect 'read' $Path { [IO.File]::ReadAllText($Path) }
+    Invoke-DvCollect 'parse' $Path {
+        $doc = ConvertFrom-Json -InputObject $text -NoEnumerate -ErrorAction Stop
+        if ($doc -isnot [System.Management.Automation.PSCustomObject]) { throw 'the file is not one whole JSON object' }
+        $doc
+    }
+}
+
 $workDirResolved = if ([string]::IsNullOrWhiteSpace($WorkDir)) { Join-Path ([IO.Path]::GetTempPath()) "dve-$runStamp-$([guid]::NewGuid().ToString('N').Substring(0,8))" } else { $WorkDir }
 New-Item -ItemType Directory -Force -Path $workDirResolved | Out-Null
 $jobStem = "dve-$($spec.legId)-$Venue-$Backend-$runStamp$(if ($LeaseBatch) { "-lb$LeaseBatch" })"
@@ -931,13 +942,11 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     $logLocal = Join-Path $evidenceDir 'logs\smoke-run.log'
     if (Test-Path -LiteralPath $summaryLocal) {
         $receipt.evidence.summaryJsonSha256 = Invoke-DvCollect 'hash' $summaryLocal { Get-DvSha256OfFile $summaryLocal }
-        $summaryText = Invoke-DvCollect 'read' $summaryLocal { [IO.File]::ReadAllText($summaryLocal) }
-        $summary = $summaryText | ConvertFrom-Json
+        $summary = Read-DvCollectedJson $summaryLocal
     }
     if (Test-Path -LiteralPath $manifestLocal) {
         $receipt.evidence.evidenceManifestSha256 = Invoke-DvCollect 'hash' $manifestLocal { Get-DvSha256OfFile $manifestLocal }
-        $manifestText = Invoke-DvCollect 'read' $manifestLocal { [IO.File]::ReadAllText($manifestLocal) }
-        $manifest = $manifestText | ConvertFrom-Json
+        $manifest = Read-DvCollectedJson $manifestLocal
     }
     $receipt.evidence.artifactIndexPath = $artifactsShare.TrimEnd('\') + '\artifact-index.json'
     $receipt.evidence.localEvidenceDir = $evidenceDir
@@ -953,8 +962,7 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     # the proof is re-derived from).
     if (Test-Path -LiteralPath $resultLocal -PathType Leaf) {
         $receipt.evidence.resultJsonSha256 = Invoke-DvCollect 'hash' $resultLocal { Get-DvSha256OfFile $resultLocal }
-        $resultText = Invoke-DvCollect 'read' $resultLocal { [IO.File]::ReadAllText($resultLocal) }
-        try { $resultJson = $resultText | ConvertFrom-Json } catch { $resultJson = $null }
+        $resultJson = Read-DvCollectedJson $resultLocal
     }
     if (Test-Path -LiteralPath $logLocal -PathType Leaf) {
         # (the comma keeps the byte[] one object: a pipeline would unroll it byte by byte)
@@ -1395,7 +1403,8 @@ if ($outcome -in @('PASS', 'FAIL') -and $selfHealLaunches.Count -gt 0) {
     $message = [string]$_.Exception.Message
     if ($message.StartsWith('DVE_COLLECTION|')) {
         $parts = $message.Split('|', 4)
-        Complete-Receipt 'UNRESOLVED' "collection-failed: $($parts[1]) $($parts[2]) $($parts[3])"
+        # (the job's own result stays readable: a leg whose smoke run failed and left a half-written result.json still says so)
+        Complete-Receipt 'UNRESOLVED' "collection-failed: $($parts[1]) $($parts[2]) $($parts[3]) (the job result was $(if ($token) { $token } else { 'no RESULT line' }))"
     }
     Complete-Receipt 'UNRESOLVED' "RUNNER_ERROR: $message"
 }

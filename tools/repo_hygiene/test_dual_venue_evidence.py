@@ -3472,6 +3472,118 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         _, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type="look"), extra=["-Backend", "cpu"], dv=mutated)
         self.assertEqual(receipt["outcome"], "FAIL")
 
+    # -- VENUE-LEG-EVIDENCE-READ-GUARD-1: a half-written evidence file is a failed collection -----------------------------
+    def run_leg_with_evidence_fault(self, name: str, fault: str, token: str | None = None, dv: Path = DV) -> tuple[subprocess.CompletedProcess, dict]:
+        """One leg whose published `name` carries `fault`, applied after the harness's own last write of it (stamp_identity)."""
+        if token is None:
+            self.write_artifacts()
+        elif token == "SMOKE_RUN_FAILED":
+            self.write_artifacts(source_frames=False, summary={"result": token, "smokeExitCode": 1})
+        else:
+            self.write_artifacts(source_frames=False, exact_summary=real_failure_summary(token))
+        stamp, path = self.stamp_identity, self.artifacts / name
+
+        def stamp_then_break(venue: str, build_sha: str) -> None:
+            stamp(venue, build_sha)
+            if fault == "missing":
+                path.unlink()
+            elif fault == "locked":
+                from tools.repo_hygiene.test_dual_venue_paired_seek import hold_exclusive   # (that module imports this one)
+                hold_exclusive(self, path)
+            elif fault == "cut":
+                path.write_bytes(path.read_bytes()[:path.stat().st_size // 2])
+            elif fault != "whole":
+                path.write_bytes({"empty": b"", "null": b"null", "nul-filled": b"\0" * 64}[fault])
+
+        codes = {"GPU_RECON_FRAMES_ZERO": 13, "SMOKE_RUN_FAILED": 18}
+        with unittest.mock.patch.object(self, "stamp_identity", stamp_then_break):
+            proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(), token=(token, codes[token]) if token else None, dv=dv)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIsNotNone(receipt, "a leg that ran always ends in a receipt:\n" + proc.stdout + proc.stderr)
+        return proc, receipt
+
+    def assert_unreadable_evidence_is_a_failed_collection(self, name: str) -> None:
+        """Before the fix: a cut summary.json / evidence-manifest.json was UNRESOLVED RUNNER_ERROR; a cut result.json and every empty file read as an absent
+        file, so an empty evidence-manifest.json beside a product-failure terminal was still counted as a FAIL, and the receipt never named the file."""
+        for fault, token in (("cut", None), ("cut", "GPU_RECON_FRAMES_ZERO"), ("cut", "SMOKE_RUN_FAILED"), ("empty", None), ("empty", "GPU_RECON_FRAMES_ZERO"),
+                             ("null", "GPU_RECON_FRAMES_ZERO"), ("nul-filled", "GPU_RECON_FRAMES_ZERO")):
+            with self.subTest(file=name, fault=fault, token=token):
+                proc, receipt = self.run_leg_with_evidence_fault(name, fault, token)
+                detail = receipt["outcomeDetail"]
+                self.assertEqual(receipt["outcome"], "UNRESOLVED", detail)
+                self.assertIn("DVE_OUTCOME=UNRESOLVED", proc.stdout)
+                self.assertRegex(detail, r"\Acollection-failed: parse \S.*[\\/]" + re.escape(name) + r" \S", "the step, the file and the reason")
+                self.assertNotIn("RUNNER_ERROR", detail)
+                self.assertTrue(detail.endswith(f"(the job result was {token or 'MEASUREMENT_CAPTURED'})"), detail)
+                self.assertIsNone(receipt["metrics"], "nothing is counted from a leg whose evidence did not arrive whole")
+        with self.subTest(file=name, fault="whole on the retry"):
+            _, receipt = self.run_leg_with_evidence_fault(name, "whole")
+            self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+
+    def test_an_unreadable_summary_json_is_a_failed_collection(self) -> None:
+        self.assert_unreadable_evidence_is_a_failed_collection("summary.json")
+
+    def test_an_unreadable_evidence_manifest_is_a_failed_collection(self) -> None:
+        self.assert_unreadable_evidence_is_a_failed_collection("evidence-manifest.json")
+
+    def test_an_unreadable_result_json_is_a_failed_collection(self) -> None:
+        self.assert_unreadable_evidence_is_a_failed_collection("result.json")
+
+    def test_a_missing_or_locked_evidence_file_keeps_its_typed_outcome(self) -> None:
+        # Typed before the fix too: an unpublished file is judged by the receipt oracle (INVALID for a capture), and a held one is a failed copy, or a
+        # failed hash when the local copy is the one held. The holder keeps the handle until the case ends; nothing waits for it.
+        anchor = "    if (Test-Path -LiteralPath $summaryLocal) {\n"
+        for name in ("summary.json", "evidence-manifest.json", "result.json"):
+            with self.subTest(file=name, fault="missing"):
+                _, receipt = self.run_leg_with_evidence_fault(name, "missing")
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+            hold = f"    $script:dvTestHold = [IO.File]::Open((Join-Path $evidenceDir '{name}'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)\n"
+            for fault, step in (("locked", "copy"), ("whole", "hash")):
+                with self.subTest(file=name, held="published" if step == "copy" else "local copy"):
+                    self.doCleanups()
+                    self.make_harness()
+                    dv = DV if step == "copy" else self.mutated_runner([("Invoke-VenueLeg.ps1", anchor, hold + anchor)])
+                    _, receipt = self.run_leg_with_evidence_fault(name, fault, dv=dv)
+                    self.assertEqual(receipt["outcome"], "UNRESOLVED", receipt["outcomeDetail"])
+                    self.assertRegex(receipt["outcomeDetail"], rf"\Acollection-failed: {step} \S.*[\\/]" + re.escape(name) + r" \S")
+            self.doCleanups()
+            self.make_harness()
+
+    def test_evidence_json_cut_at_any_byte_is_refused_and_a_whole_one_is_read(self) -> None:
+        # The runner's own reader, taken from the script by its AST, over every proper prefix of one document (a cut can land anywhere, not only mid-string).
+        whole = '{"a":"x","b":[1,{"c":null}],"d":-12.5e3,"e":{"f":true}}'
+        cases = [whole[:n] for n in range(len(whole))] + ["null", "[]", "[{}]", "7", '"x"', whole + "{", "\0" * 8, " \r\n"]
+        (self.tmp / "cases.json").write_text(json.dumps({"bad": cases, "good": [whole, whole + "\n", "\ufeff" + whole, "{}"]}), encoding="utf-8")
+        probe = self.tmp / "reader-probe.ps1"
+        probe.write_text("""param([string]$Runner, [string]$Cases, [string]$Scratch)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$null, [ref]$null)
+foreach ($name in 'Invoke-DvCollect', 'Read-DvCollectedJson') {
+    $fn = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true))
+    if ($fn.Count -ne 1) { throw "$name is defined $($fn.Count) times" }
+    . ([scriptblock]::Create($fn[0].Extent.Text))
+}
+$set = [IO.File]::ReadAllText($Cases) | ConvertFrom-Json
+foreach ($kind in 'bad', 'good') {
+    $i = 0
+    foreach ($text in $set.$kind) {
+        [IO.File]::WriteAllText($Scratch, $text, [Text.UTF8Encoding]::new($false))
+        $said = try { "READ $((Read-DvCollectedJson $Scratch).GetType().Name)" } catch { [string]$_.Exception.Message }
+        "$kind $i $said"
+        $i++
+    }
+}
+""", encoding="utf-8")
+        scratch = self.tmp / "evidence.json"
+        proc = run_pwsh(["-File", str(probe), "-Runner", str(DV / "Invoke-VenueLeg.ps1"), "-Cases", str(self.tmp / "cases.json"), "-Scratch", str(scratch)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        lines = proc.stdout.splitlines()
+        self.assertEqual(len(lines), len(cases) + 4, proc.stdout)
+        for i, text in enumerate(cases):
+            self.assertTrue(lines[i].startswith(f"bad {i} DVE_COLLECTION|parse|{scratch}|"), f"{text!r}: {lines[i]}")
+        for i in range(4):
+            self.assertEqual(lines[len(cases) + i], f"good {i} READ PSCustomObject")
+
 # ---------------------------------------------------------------------------------------------------
 # DUAL-VENUE-EVIDENCE-2 round 1 (successor of PR #207; sol r2 BLOCKER: Test-DvReceiptValid validated a hand-built production PASS).
 # CLASS: a receipt is valid ONLY when EVERY claim is re-derived from a COMMITTED blob or a HASHED artifact; no self-asserted field
