@@ -77,6 +77,13 @@ $lift = @('Resolve-HeavySlotPython', 'Get-ProcessIdentity', 'Test-EpochMillisClo
     # BACHELOR-THERMAL-GATE-AGENT-THRESHOLD-PARITY-1 r2: Invoke-QueuedJob calls it for the heat rule it publishes
     'Get-AgentHeatRule')
 foreach ($name in $lift) { $fn = Find-Function $name; Assert-True ($null -ne $fn) "agent defines $name"; . ([scriptblock]::Create($fn.Extent.Text)) }
+# HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r2 (pass 3 notes): Complete-HeavySlotCli bounds its wait on this helper, read through the function drive.
+# Lifted when present (r2 pass 1 A2), so a base agent, which waits on Get-Date and lacks it, still reaches every behavioural case.
+$monoTicksFn = Find-Function 'Get-AgentMonotonicTicks'
+if ($null -ne $monoTicksFn) { . ([scriptblock]::Create($monoTicksFn.Extent.Text)) }
+# r4 (luna r3 hardening): the bound's frequency is read through its own helper, the same way; lifted when present for the same reason.
+$monoFreqFn = Find-Function 'Get-AgentMonotonicFrequency'
+if ($null -ne $monoFreqFn) { . ([scriptblock]::Create($monoFreqFn.Extent.Text)) }
 # The function under change: lifted when present, so a base agent runs every behavioural case and fails each on behaviour.
 $classifyFn = Find-Function 'Get-GateExemptClass'
 if ($null -ne $classifyFn) { . ([scriptblock]::Create($classifyFn.Extent.Text)) }
