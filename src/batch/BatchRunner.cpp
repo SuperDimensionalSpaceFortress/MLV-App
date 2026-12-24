@@ -1427,12 +1427,24 @@ int BatchRunner::exportRenderedVideoFile(
             /* A prior Look Assist sample or cached result cannot attest to this frame. */
             if( requireForcedHq ) llrpResetLastRunTimingForCurrentThread();
             getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
-            if( requireForcedHq && llrpGetLastDualIsoOutcome() != LLRP_DUAL_ISO_OUTCOME_APPLIED )
+            if( requireForcedHq )
             {
-                BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
-                    .arg(baseName, QString::number(frameIndex)));
-                reconstructionFailed = true;
-                break;
+                const int dualIsoOutcome = llrpGetLastDualIsoOutcome();
+                const int frameBad = mlvFrameIsKnownBad( mlvObject, frameIndex );
+                const ForcedHqFrameAction action =
+                    receiptClassifyForcedHqFrameOutcome( dualIsoOutcome, frameBad );
+                if( action == FORCED_HQ_FRAME_WARN_UNREADABLE )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] WARNING: RENDER_DUAL_ISO_UNREADABLE_FRAME clip=%1 frame=%2 outcome=UNKNOWN written=as-master\n")
+                        .arg(baseName, QString::number(frameIndex)));
+                }
+                else if( action == FORCED_HQ_FRAME_STOP )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
+                        .arg(baseName, QString::number(frameIndex)));
+                    reconstructionFailed = true;
+                    break;
+                }
             }
         }
 

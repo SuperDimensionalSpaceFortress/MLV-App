@@ -7178,3 +7178,98 @@ TEST(ReceiptApplier, IndoorTungstenRefineWiringParityAcrossGuiAndHeadless)
     ASSERT_TRUE(applierSrc.contains(QStringLiteral("const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =\n        ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;")));
     ASSERT_TRUE(applierSrc.contains(QStringLiteral("[BATCH] LOOK_ASSIST tungsten_refine frame=%1")));
 }
+
+TEST(ReceiptApplier, ForcedHqFrameOutcomeClassifiesKnownBadUnknownAsWarningOnly)
+{
+    ASSERT_EQ(FORCED_HQ_FRAME_OK,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_APPLIED, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_OK,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_APPLIED, 1));
+    ASSERT_EQ(FORCED_HQ_FRAME_WARN_UNREADABLE,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_UNKNOWN, 1));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_UNKNOWN, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED, 1));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED, 1));
+}
+
+TEST(ReceiptApplier, ForcedHqAutoEvXmlRejectsOverflowAndMalformedBlackDelta)
+{
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE(tmpDir.isValid());
+    auto loadAndPrepare = [&](const QByteArray &xml, ReceiptSettings *receipt, mlvObject_t *clip, llrawprocObject_t *raw, bool *loadedOut) {
+        const QString path = tmpDir.filePath(QStringLiteral("forced-hq-check.mrp"));
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return false;
+        if (f.write(xml) != xml.size()) return false;
+        f.close();
+        QString err;
+        *clip = {};
+        *raw = {};
+        clip->llrawproc = raw;
+        raw->fix_raw = 1;
+        raw->diso_validity = DISO_FORCED;
+        raw->dual_iso = DISO_20BIT;
+        const bool loaded = ReceiptLoader::loadFromFile(path, receipt, &err);
+        if (loadedOut) *loadedOut = loaded;
+        return loaded && receiptPrepareForcedHqRender(receipt, clip);
+    };
+
+    // Blocker A1: automatic EV with overflowing/malformed black delta must fail before encoding.
+    const char *const rejectedXml[] = {
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>2147483648</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>-2147483649</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>bad</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta></dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>2147483647</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>-2</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>101</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoForced>true</dualIsoForced></receipt>",
+    };
+    for (const char *xml : rejectedXml)
+    {
+        ReceiptSettings receipt;
+        mlvObject_t clip = {};
+        llrawprocObject_t raw = {};
+        bool loaded = false;
+        ASSERT_FALSE(loadAndPrepare(QByteArray(xml), &receipt, &clip, &raw, &loaded));
+        ASSERT_EQ(0, raw.diso_auto_correction);
+    }
+
+    // Omitted black delta stays -1 (histogram auto), explicit 0 stays 0 (manual).
+    {
+        ReceiptSettings receipt;
+        mlvObject_t clip = {};
+        llrawprocObject_t raw = {};
+        bool loaded = false;
+        ASSERT_TRUE(loadAndPrepare(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso></receipt>"),
+            &receipt, &clip, &raw, &loaded));
+        ASSERT_TRUE(loaded);
+        ASSERT_EQ(-1, receipt.dualIsoBlackDelta());
+        ASSERT_EQ(-2, raw.diso_auto_correction);
+        ASSERT_NEAR(1.0, raw.diso_ev_correction, 1e-9);
+        ASSERT_EQ(-1, raw.diso_black_delta);
+    }
+    {
+        ReceiptSettings receipt;
+        mlvObject_t clip = {};
+        llrawprocObject_t raw = {};
+        bool loaded = false;
+        ASSERT_TRUE(loadAndPrepare(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"),
+            &receipt, &clip, &raw, &loaded));
+        ASSERT_TRUE(loaded);
+        ASSERT_EQ(0, receipt.dualIsoBlackDelta());
+        ASSERT_EQ(-2, raw.diso_auto_correction);
+        ASSERT_NEAR(1.0, raw.diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw.diso_black_delta);
+    }
+}

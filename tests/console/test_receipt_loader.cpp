@@ -1898,3 +1898,112 @@ TEST(ReceiptLoader, LoadsLookAssistBaselineChromaSmooth)
         ASSERT_EQ(15000, receipt.lookAssistBaselineRawWhite());
     }
 }
+
+TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSentinels)
+{
+    // Omitted black delta stays -1 (auto), omitted EV stays 1 (auto), omitted forced stays DISO_FORCED (1).
+    {
+        ReceiptSettings omitted;
+        omitted.setDualIsoBlackDelta(55);
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso></receipt>"), &omitted));
+        ASSERT_EQ(-1, omitted.dualIsoBlackDelta());
+        ASSERT_EQ(1, omitted.dualIsoEvCorrection());
+        ASSERT_EQ(1, omitted.dualIsoForced());
+    }
+
+    // Explicit valid black deltas survive unchanged, including 0 (distinct from omitted -1).
+    const struct { const char *text; int expected; } validBlack[] = {
+        { "0", 0 },
+        { " 0 ", 0 },
+        { "-1", -1 },
+        { "100", 100 },
+        { "-2", -2 },
+        { "101", 101 },
+        { "2147483647", 2147483647 },
+    };
+    for (const auto &c : validBlack)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoBlackDelta(55);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>") + c.text + QByteArrayLiteral("</dualIsoBlackDelta></receipt>");
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(c.expected, receipt.dualIsoBlackDelta());
+    }
+
+    // Malformed or overflowing black delta fails with XML parse error and leaves caller state untouched.
+    const char *const badBlack[] = {
+        "<dualIsoBlackDelta>2147483648</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>-2147483649</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>bad</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta></dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>   </dualIsoBlackDelta>",
+        "<dualIsoBlackDelta/>",
+        "<dualIsoBlackDelta>1.5</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>0x1</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>0<x/></dualIsoBlackDelta>",
+    };
+    for (const char *element : badBlack)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoBlackDelta(55);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>")
+            + element + QByteArrayLiteral("</receipt>");
+        ASSERT_TRUE(loadReceiptTextStoppedByError(xml, &receipt));
+        ASSERT_EQ(55, receipt.dualIsoBlackDelta());
+    }
+
+    // First-receipt semantics remain intact.
+    {
+        ReceiptSettings firstValid;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<root><receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>2147483648</dualIsoBlackDelta></receipt></root>"), &firstValid));
+        ASSERT_EQ(0, firstValid.dualIsoBlackDelta());
+
+        ReceiptSettings firstBad;
+        firstBad.setDualIsoBlackDelta(55);
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArrayLiteral(
+            "<root><receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>2147483648</dualIsoBlackDelta></receipt>"
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta></receipt></root>"), &firstBad));
+        ASSERT_EQ(55, firstBad.dualIsoBlackDelta());
+    }
+
+    // A3: malformed dualIsoForced fails with XML parse error instead of silently becoming 0 (non-forced).
+    const char *const badForced[] = {
+        "<dualIsoForced>true</dualIsoForced>",
+        "<dualIsoForced>false</dualIsoForced>",
+        "<dualIsoForced>bad</dualIsoForced>",
+        "<dualIsoForced></dualIsoForced>",
+        "<dualIsoForced>   </dualIsoForced>",
+        "<dualIsoForced/>",
+        "<dualIsoForced>2147483648</dualIsoForced>",
+        "<dualIsoForced>-2147483649</dualIsoForced>",
+    };
+    for (const char *element : badForced)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoForced(2);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>")
+            + element + QByteArrayLiteral("</receipt>");
+        ASSERT_TRUE(loadReceiptTextStoppedByError(xml, &receipt));
+        ASSERT_EQ(2, receipt.dualIsoForced());
+    }
+    for (int validForced : { -1, 0, 1, 2 })
+    {
+        ReceiptSettings receipt;
+        const QByteArray xml = QStringLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoForced>%1</dualIsoForced></receipt>").arg(validForced).toUtf8();
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(validForced, receipt.dualIsoForced());
+    }
+}

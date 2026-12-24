@@ -117,13 +117,16 @@ TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachP
     const int loop = body.indexOf(QStringLiteral("for(uint32_tframeIndex=cutIn-1;"));
     const int reset = body.indexOf(QStringLiteral("if(requireForcedHq)llrpResetLastRunTimingForCurrentThread();"));
     const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16("));
-    const int check = body.indexOf(QStringLiteral("if(requireForcedHq&&llrpGetLastDualIsoOutcome()!=LLRP_DUAL_ISO_OUTCOME_APPLIED)"));
+    const int check = body.indexOf(QStringLiteral("constForcedHqFrameActionaction=receiptClassifyForcedHqFrameOutcome(dualIsoOutcome,frameBad);"));
+    const int warn = body.indexOf(QStringLiteral("if(action==FORCED_HQ_FRAME_WARN_UNREADABLE){BatchLogger::err(QStringLiteral(\"[BATCH]WARNING:RENDER_DUAL_ISO_UNREADABLE_FRAME"));
+    const int stopCheck = body.indexOf(QStringLiteral("elseif(action==FORCED_HQ_FRAME_STOP)"));
     const int stop = body.indexOf(QStringLiteral("reconstructionFailed=true;break;"));
     const int pipe = body.indexOf(QStringLiteral("pipeline.writeAll("));
     const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)pipeline.cancel();"));
     ASSERT_TRUE(request >= 0 && request < apply && apply < prepare && prepare < look);
     ASSERT_TRUE(look < loop && loop < reset && reset < render && render < check);
-    ASSERT_TRUE(check < stop && stop < pipe && pipe < cancel);
+    ASSERT_TRUE(check < warn && warn < stopCheck && stopCheck < stop && stop < pipe && pipe < cancel);
+    ASSERT_TRUE(body.contains(QStringLiteral("constintframeBad=mlvFrameIsKnownBad(mlvObject,frameIndex);")));
     ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);")) > cancel);
     ASSERT_FALSE(cdngBody().contains(QStringLiteral("receiptPrepareForcedHqRender(")));
 }

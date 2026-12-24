@@ -126,4 +126,26 @@ static inline bool receiptPrepareForcedHqRender( ReceiptSettings *receipt, mlvOb
     return true;
 }
 
+enum ForcedHqFrameAction
+{
+    FORCED_HQ_FRAME_OK = 0,
+    FORCED_HQ_FRAME_WARN_UNREADABLE = 1,
+    FORCED_HQ_FRAME_STOP = 2
+};
+
+/* After getMlvProcessedFrame16 on a forced-HQ frame: a known-bad (placeholder,
+ * truncated, or corrupt) frame never reaches llrawproc, so its outcome stays
+ * UNKNOWN. Retain master behavior (write the frame with a warning) instead of
+ * deleting the whole render. Any real merge failure or healthy-frame UNKNOWN
+ * still stops before encoding. */
+static inline ForcedHqFrameAction receiptClassifyForcedHqFrameOutcome( int outcome,
+                                                                       int frameIsKnownBad )
+{
+    if( outcome == LLRP_DUAL_ISO_OUTCOME_APPLIED )
+        return FORCED_HQ_FRAME_OK;
+    if( outcome == LLRP_DUAL_ISO_OUTCOME_UNKNOWN && frameIsKnownBad )
+        return FORCED_HQ_FRAME_WARN_UNREADABLE;
+    return FORCED_HQ_FRAME_STOP;
+}
+
 #endif // RECEIPTSAFETY_H

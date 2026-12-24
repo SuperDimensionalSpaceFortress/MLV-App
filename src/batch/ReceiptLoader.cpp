@@ -193,6 +193,23 @@ static bool readRawLevelsElement( QXmlStreamReader *Rxml, ReceiptSettings *recei
     return true;
 }
 
+/* Read a Dual ISO integer element strictly: invalid or overflowing text raises
+ * an XML error so loadFromFile refuses the receipt instead of substituting 0
+ * (which mimics an explicit black delta of 0 or a non-forced clip). */
+static bool readCheckedDualIsoIntElement( QXmlStreamReader *Rxml, int *value )
+{
+    const QString name = Rxml->name().toString();
+    bool ok = false;
+    const int parsed = Rxml->readElementText().trimmed().toInt( &ok );
+    if( !ok )
+    {
+        Rxml->raiseError( QStringLiteral( "<%1> is not an integer" ).arg( name ) );
+        return false;
+    }
+    *value = parsed;
+    return true;
+}
+
 bool ReceiptLoader::readXmlRawLevelsElement(QXmlStreamReader *Rxml,
                                             ReceiptSettings *receipt,
                                             int version)
@@ -572,7 +589,9 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoForced" ) )
         {
-            receipt->setDualIsoForced( Rxml->readElementText().toInt() );
+            int value = 0;
+            if( readCheckedDualIsoIntElement( Rxml, &value ) )
+                receipt->setDualIsoForced( value );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIso" ) )
@@ -597,7 +616,9 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoBlackDelta" ) )
         {
-            receipt->setDualIsoBlackDelta( Rxml->readElementText().toInt() );
+            int value = 0;
+            if( readCheckedDualIsoIntElement( Rxml, &value ) )
+                receipt->setDualIsoBlackDelta( value );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoInterpolation" ) )
