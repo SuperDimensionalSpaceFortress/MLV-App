@@ -340,6 +340,111 @@ TEST(LookAssistAnalysisPump, QueuedWorkReturnsAtDeadlineAndNeverTouchesExpiredSt
     pump.endSession();
 }
 
+TEST(LookAssistAnalysisPump, PostStartExpirySkipsHeavyAndDrainUntilZeroBoundProbesOnce)
+{
+    using Clock = std::chrono::steady_clock;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+
+    // sol r24 A1: simulate worker setting started=true at T-1ms, pausing during
+    // OpenMP setup until T+1ms, and resuming past `until`. heavy() must not run.
+    const auto deadline = Clock::now() + std::chrono::milliseconds( 20 );
+    pump.setBeforeHeavyHookForTest( [deadline]()
+    {
+        while( Clock::now() < deadline + std::chrono::milliseconds( 5 ) )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    } );
+    std::atomic<int> heavyRan{ 0 };
+    const bool ok = pump.call( deadline, [&]()
+    {
+        heavyRan.fetch_add( 1, std::memory_order_relaxed );
+    } );
+    pump.setBeforeHeavyHookForTest( nullptr );
+    ASSERT_FALSE( ok );
+    ASSERT_EQ( 0, heavyRan.load( std::memory_order_relaxed ) );
+
+    // sol/fable r24 A2: drainUntil probes idle() once before the bound loop.
+    int waited = -1;
+    ASSERT_TRUE( pump.drainUntil( []() { return true; }, 0, &waited ) );
+    ASSERT_FALSE( pump.drainUntil( []() { return false; }, 0, &waited ) );
+    pump.endSession();
+}
+
+TEST(LookAssistAnalysisPump, DeadlineAndTurnSliceSweepHoldsInvariants)
+{
+    using Clock = std::chrono::steady_clock;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+
+    // fable r24 TB-01 sweep 1: worker blocker finishes at T; deadline swept T-10ms..T+10ms in 1ms steps.
+    for( int deltaMs = -10; deltaMs <= 10; ++deltaMs )
+    {
+        const auto releaseAt = Clock::now() + std::chrono::milliseconds( 18 );
+        const auto deadline = releaseAt + std::chrono::milliseconds( deltaMs );
+        worker.post( [releaseAt]()
+        {
+            while( Clock::now() < releaseAt )
+                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        } );
+        std::atomic<int> ran{ 0 };
+        std::atomic<bool> finished{ false };
+        int localSentinel = 0;
+        const bool ok = pump.call( deadline, [&]()
+        {
+            localSentinel = 77 + deltaMs;
+            ran.fetch_add( 1, std::memory_order_relaxed );
+            finished.store( true, std::memory_order_release );
+        } );
+        const bool ranNow = ran.load( std::memory_order_relaxed ) != 0;
+        if( !ranNow )
+        {
+            ASSERT_FALSE( ok );
+            // Drain cancelled queued job before next iteration.
+            ASSERT_TRUE( pump.call( Clock::time_point::max(), []() {} ) );
+            ASSERT_EQ( 0, ran.load( std::memory_order_relaxed ) );
+        }
+        else
+        {
+            ASSERT_TRUE( finished.load( std::memory_order_acquire ) );
+            ASSERT_EQ( 77 + deltaMs, localSentinel );
+        }
+    }
+
+    // fable r24 TB-01 sweep 2: until - now swept 0..8ms across kTurnWaitMs = 4ms.
+    for( int budgetMs = 0; budgetMs <= 8; ++budgetMs )
+    {
+        std::atomic<int> ran{ 0 };
+        std::atomic<bool> finished{ false };
+        int localSentinel = 0;
+        const auto until = Clock::now() + std::chrono::milliseconds( budgetMs );
+        const bool ok = pump.call( until, [&]()
+        {
+            localSentinel = 100 + budgetMs;
+            ran.fetch_add( 1, std::memory_order_relaxed );
+            finished.store( true, std::memory_order_release );
+        } );
+        if( !budgetMs )
+        {
+            ASSERT_FALSE( ok );
+            ASSERT_EQ( 0, ran.load( std::memory_order_relaxed ) );
+        }
+        else if( ran.load( std::memory_order_relaxed ) == 0 )
+        {
+            ASSERT_FALSE( ok );
+            ASSERT_TRUE( pump.call( Clock::time_point::max(), []() {} ) );
+            ASSERT_EQ( 0, ran.load( std::memory_order_relaxed ) );
+        }
+        else
+        {
+            ASSERT_TRUE( finished.load( std::memory_order_acquire ) );
+            ASSERT_EQ( 100 + budgetMs, localSentinel );
+        }
+    }
+    pump.endSession();
+}
+
 TEST(LookAssistAnalysisPump, LateIdleIsNeverAccepted)
 {
     AnalysisWorker worker;
