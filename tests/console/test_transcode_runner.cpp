@@ -3465,49 +3465,83 @@ TEST(TranscodeRunner, LinuxMountCaseSensitivityHandlesVfatCheckOptionsAndUnknown
     using Id = TranscodeJobRunner::OutputFileId;
     using CsState = TranscodeJobRunner::FallbackCaseSensitivityState;
 
-    const QByteArray sampleMounts =
-        "/dev/sda1 / ext4 rw,relatime 0 0\n"
-        "/dev/sdb1 /mnt/sd vfat rw,relatime,fmask=0022,check=s 0 0\n"
-        "/dev/sdc1 /mnt/sd_default vfat rw,relatime,fmask=0022 0 0\n"
-        "/dev/sdd1 /mnt/sd_relaxed vfat rw,relatime,check=r 0 0\n"
-        "/dev/sde1 /mnt/sd_override vfat rw,check=s,check=n 0 0\n"
-        "/dev/sdf1 /mnt/sd_strict_last vfat rw,check=n,check=strict 0 0\n"
-        "/dev/sdg1 /mnt/sd_bogus vfat rw,check=weird 0 0\n"
-        "/dev/sdh1 /mnt/My\\040Card exfat rw,relatime 0 0\n"
-        "/dev/sdi1 /mnt/sd_default/sub ext4 rw,relatime 0 0\n"
-        "/dev/sdj1 /mnt/stacked vfat rw,check=n 0 0\n"
-        "/dev/sdk1 /mnt/stacked vfat rw,check=s 0 0\n";
+    const QByteArray sampleMountInfo =
+        "1 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+        "2 1 8:16 / /mnt/sd rw,relatime - vfat /dev/sdb1 rw,fmask=0022,check=s\n"
+        "3 1 8:32 / /mnt/sd_default rw,relatime - vfat /dev/sdc1 rw,fmask=0022\n"
+        "4 1 8:48 / /mnt/sd_relaxed rw,relatime - vfat /dev/sdd1 rw,check=r\n"
+        "5 1 8:64 / /mnt/sd_override rw,relatime - vfat /dev/sde1 rw,check=s,check=n\n"
+        "6 1 8:80 / /mnt/sd_strict_last rw,relatime - vfat /dev/sdf1 rw,check=n,check=strict\n"
+        "7 1 8:96 / /mnt/sd_bogus rw,relatime - vfat /dev/sdg1 rw,check=weird\n"
+        "8 1 8:112 / /mnt/My\\040Card rw,relatime - exfat /dev/sdh1 rw\n"
+        "9 3 8:128 / /mnt/sd_default/sub rw,relatime - ext4 /dev/sdi1 rw\n"
+        "10 1 8:144 / /mnt/stacked rw,relatime - vfat /dev/sdj1 rw,check=n\n"
+        "11 10 8:160 / /mnt/stacked rw,relatime - vfat /dev/sdk1 rw,check=s\n"
+        "12 1 8:176 / /mnt/same_parent rw,relatime - vfat /dev/sdl1 rw,check=n\n"
+        "13 1 8:192 / /mnt/same_parent rw,relatime - vfat /dev/sdm1 rw,check=s\n"
+        "14 1 8:208 / /mnt/obscured rw,relatime - vfat /dev/sdn1 rw,check=n\n"
+        "15 14 8:224 / /mnt/obscured/sub rw,relatime - exfat /dev/sdo1 rw\n"
+        "16 14 8:240 / /mnt/obscured rw,relatime - vfat /dev/sdp1 rw,check=s\n";
 
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"), sampleMountInfo)
                 == CsState::CaseSensitive);
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/clip.mlv"), sampleMountInfo)
                 == CsState::CaseInsensitive);
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_relaxed/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_relaxed/clip.mlv"), sampleMountInfo)
                 == CsState::CaseInsensitive);
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_override/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_override/clip.mlv"), sampleMountInfo)
                 == CsState::CaseInsensitive);
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_strict_last/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_strict_last/clip.mlv"), sampleMountInfo)
                 == CsState::CaseSensitive);
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_bogus/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_bogus/clip.mlv"), sampleMountInfo)
                 == CsState::Unknown);
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/My Card/DCIM/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/My Card/DCIM/clip.mlv"), sampleMountInfo)
                 == CsState::CaseInsensitive);
     // Prefix boundary (/mnt/sd must NOT match /mnt/sd_default) and nested non-FAT submount.
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/sub/clip.mlv"), sampleMounts)
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/sub/clip.mlv"), sampleMountInfo)
                 == CsState::Unknown);
-    // Stacked overmount picks the later entry (check=s overrides check=n).
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/stacked/clip.mlv"), sampleMounts)
+    // Kernel stacked overmount (child with identical mount_point) hides lower mount.
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/stacked/clip.mlv"), sampleMountInfo)
+                == CsState::CaseSensitive);
+    // Same (parent_id, mount_point) keeps the latest entry in file order.
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/same_parent/clip.mlv"), sampleMountInfo)
+                == CsState::CaseSensitive);
+    // Child mount attached to an obscured lower mount must NOT be chosen over the visible overmount.
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/obscured/sub/clip.mlv"), sampleMountInfo)
                 == CsState::CaseSensitive);
     // Later parent overmount hides an earlier longer-prefix exfat child mount.
     const QByteArray coveredChildMounts =
-        "/dev/sda1 / ext4 rw,relatime 0 0\n"
-        "/dev/sdb1 /mnt/parent/child exfat rw,relatime 0 0\n"
-        "/dev/sdc1 /mnt/parent vfat rw,relatime,check=s 0 0\n";
+        "1 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        "2 1 8:16 / /mnt/parent/child rw,relatime - exfat /dev/sdb1 rw\n"
+        "3 1 8:32 / /mnt/parent rw,relatime - vfat /dev/sdc1 rw,check=s\n";
     ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/parent/child/clip.mlv"), coveredChildMounts)
                 == CsState::CaseSensitive);
-    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/other/clip.mlv"), sampleMounts)
+    // Older strict vfat check=s child moved beneath a newer exfat parent (child appears earlier
+    // in mountinfo, but its parent_id points to the visible exfat parent).
+    const QByteArray movedStrictChild =
+        "1 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n"
+        "2 3 8:16 / /mnt/moved/child rw,relatime - vfat /dev/sdb1 rw,check=s\n"
+        "3 1 8:32 / /mnt/moved rw,relatime - exfat /dev/sdc1 rw\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/moved/child/clip.mlv"), movedStrictChild)
+                == CsState::CaseSensitive);
+    // Relative path, empty, malformed, duplicate mount_id, and cycle return Unknown.
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("mnt/sd/clip.mlv"), sampleMountInfo)
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/other/clip.mlv"), sampleMountInfo)
                 == CsState::Unknown);
     ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/clip.mlv"), QByteArray())
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"),
+                "bad line without separator\n")
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"),
+                "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                "1 1 8:2 / /mnt/sd rw - exfat /dev/sdb1 rw\n")
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"),
+                "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                "2 3 8:2 / /mnt/sd rw - exfat /dev/sdb1 rw\n"
+                "3 2 8:3 / /mnt/sd rw - vfat /dev/sdc1 rw,check=s\n")
                 == CsState::Unknown);
 
     // Runner-level confirmation: volatileInode + Unknown (unverified VFAT/check=s) treats

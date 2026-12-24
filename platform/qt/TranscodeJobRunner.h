@@ -19,6 +19,8 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -206,16 +208,21 @@ public:
         CaseSensitive
     };
 
-    // Pure parser for Linux /proc/self/mounts content. Selects the last matching entry
-    // in mount order (handling child mounts, stacked overmounts, and later parent
-    // overmounts hiding earlier child mounts) for an existing resolved directory path;
-    // reports CaseSensitive when vfat/msdos sets check=s/check=strict, CaseInsensitive
-    // for exfat or vfat/msdos with default check=n or check=r, and Unknown otherwise
-    // (callers treat Unknown as CaseSensitive).
+    // Pure parser for Linux /proc/self/mountinfo content. Walks the actual mount tree
+    // from the visible root mount (following same-path overmounts before descending into
+    // children, selecting the shortest matching child prefix to ignore covered mounts,
+    // and keeping the latest entry on equal (parent_id, mount_point) ties). Reports
+    // CaseSensitive when vfat/msdos sets check=s/check=strict, CaseInsensitive for exfat
+    // or vfat/msdos with default check=n or check=r, and Unknown on parse errors,
+    // ambiguity, cycles, or other filesystems (callers treat Unknown as CaseSensitive).
     static FallbackCaseSensitivityState classifyLinuxMountCaseSensitivity(const QString &resolvedDirPath,
-                                                                          const QByteArray &mountsContent)
+                                                                          const QByteArray &mountInfoContent)
     {
-        if (resolvedDirPath.isEmpty() || mountsContent.isEmpty()) {
+        if (resolvedDirPath.isEmpty() || mountInfoContent.isEmpty()) {
+            return FallbackCaseSensitivityState::Unknown;
+        }
+        const QString normalizedDir = QDir::cleanPath(resolvedDirPath);
+        if (!normalizedDir.startsWith(QLatin1Char('/'))) {
             return FallbackCaseSensitivityState::Unknown;
         }
         const auto unescapeOctal = [](const QByteArray &raw) -> QByteArray {
@@ -238,20 +245,34 @@ public:
             }
             return out;
         };
+        const auto pathMatchesMount = [](const QString &dir, const QString &mountPoint) -> bool {
+            if (mountPoint == QLatin1String("/")) {
+                return dir.startsWith(QLatin1Char('/'));
+            }
+            return dir == mountPoint || dir.startsWith(mountPoint + QLatin1Char('/'));
+        };
 
-        const QString normalizedDir = QDir::cleanPath(resolvedDirPath);
-        bool haveBest = false;
-        QByteArray bestFsType;
-        QByteArray bestOptions;
-        const QList<QByteArray> lines = mountsContent.split('\n');
+        struct MountInfoEntry
+        {
+            quint64 mountId = 0;
+            quint64 parentId = 0;
+            QString mountPoint;
+            QByteArray fsType;
+            QByteArray superOptions;
+            size_t order = 0;
+        };
+
+        std::vector<MountInfoEntry> entries;
+        std::unordered_map<quint64, size_t> idToIndex;
+        const QList<QByteArray> lines = mountInfoContent.split('\n');
         for (const QByteArray &line : lines) {
             const QByteArray trimmed = line.trimmed();
             if (trimmed.isEmpty()) {
                 continue;
             }
-            QList<QByteArray> fields;
+            QList<QByteArray> tokens;
             int pos = 0;
-            while (pos < trimmed.size() && fields.size() < 4) {
+            while (pos < trimmed.size()) {
                 while (pos < trimmed.size() && (trimmed.at(pos) == ' ' || trimmed.at(pos) == '\t')) {
                     ++pos;
                 }
@@ -260,39 +281,137 @@ public:
                     ++pos;
                 }
                 if (pos > start) {
-                    fields.append(trimmed.mid(start, pos - start));
+                    tokens.append(trimmed.mid(start, pos - start));
                 }
             }
-            if (fields.size() < 4) {
-                continue;
+            int sepIdx = -1;
+            for (int i = 0; i < tokens.size(); ++i) {
+                if (tokens.at(i) == "-") {
+                    sepIdx = i;
+                    break;
+                }
             }
-            const QString mountPoint = QDir::cleanPath(QFile::decodeName(unescapeOctal(fields.at(1))));
+            if (sepIdx < 6 || tokens.size() < sepIdx + 4) {
+                return FallbackCaseSensitivityState::Unknown;
+            }
+            bool okMount = false;
+            bool okParent = false;
+            const quint64 mountId = tokens.at(0).toULongLong(&okMount);
+            const quint64 parentId = tokens.at(1).toULongLong(&okParent);
+            if (!okMount || !okParent || idToIndex.count(mountId) != 0) {
+                return FallbackCaseSensitivityState::Unknown;
+            }
+            const QString mountPoint = QDir::cleanPath(QFile::decodeName(unescapeOctal(tokens.at(4))));
             if (mountPoint.isEmpty() || !mountPoint.startsWith(QLatin1Char('/'))) {
-                continue;
+                return FallbackCaseSensitivityState::Unknown;
             }
-            const bool isRoot = (mountPoint == QLatin1String("/"));
-            const bool matches = (normalizedDir == mountPoint)
-                || (isRoot && normalizedDir.startsWith(QLatin1Char('/')))
-                || (!isRoot && normalizedDir.startsWith(mountPoint + QLatin1Char('/')));
-            if (!matches) {
-                continue;
-            }
-            haveBest = true;
-            bestFsType = fields.at(2);
-            bestOptions = fields.at(3);
+            MountInfoEntry entry;
+            entry.mountId = mountId;
+            entry.parentId = parentId;
+            entry.mountPoint = mountPoint;
+            entry.fsType = tokens.at(sepIdx + 1);
+            entry.superOptions = tokens.at(sepIdx + 3);
+            entry.order = entries.size();
+            idToIndex.emplace(mountId, entries.size());
+            entries.push_back(std::move(entry));
         }
-        if (!haveBest) {
+        if (entries.empty()) {
             return FallbackCaseSensitivityState::Unknown;
         }
-        if (bestFsType == "exfat") {
+
+        bool haveRoot = false;
+        size_t rootIdx = 0;
+        quint64 rootParentId = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const MountInfoEntry &e = entries[i];
+            if (e.mountPoint != QLatin1String("/")) {
+                continue;
+            }
+            if (e.parentId == e.mountId || idToIndex.count(e.parentId) == 0) {
+                if (!haveRoot) {
+                    haveRoot = true;
+                    rootIdx = i;
+                    rootParentId = e.parentId;
+                } else if (e.parentId == rootParentId) {
+                    if (e.order >= entries[rootIdx].order) {
+                        rootIdx = i;
+                    }
+                } else {
+                    return FallbackCaseSensitivityState::Unknown;
+                }
+            }
+        }
+        if (!haveRoot) {
+            return FallbackCaseSensitivityState::Unknown;
+        }
+
+        size_t current = rootIdx;
+        std::unordered_set<quint64> visited;
+        for (;;) {
+            const MountInfoEntry &cur = entries[current];
+            if (!visited.insert(cur.mountId).second) {
+                return FallbackCaseSensitivityState::Unknown;
+            }
+            // Climb any same-path overmount stacked on top of cur before inspecting children,
+            // so children attached to an obscured lower mount are never selected.
+            bool haveOvermount = false;
+            size_t overmountIdx = 0;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const MountInfoEntry &c = entries[i];
+                if (c.parentId == cur.mountId
+                    && c.mountId != cur.mountId
+                    && c.mountPoint == cur.mountPoint) {
+                    if (!haveOvermount || c.order >= entries[overmountIdx].order) {
+                        haveOvermount = true;
+                        overmountIdx = i;
+                    }
+                }
+            }
+            if (haveOvermount) {
+                current = overmountIdx;
+                continue;
+            }
+            if (cur.mountPoint == normalizedDir) {
+                break;
+            }
+            // Among visible matching children of cur, pick the shortest prefix first (so a
+            // parent mount covering an earlier child mount on cur wins) and break exact
+            // (parent_id, mount_point) ties in favor of the latest entry in file order.
+            bool haveChild = false;
+            size_t childIdx = 0;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const MountInfoEntry &c = entries[i];
+                if (c.parentId != cur.mountId || c.mountId == cur.mountId) {
+                    continue;
+                }
+                if (c.mountPoint.size() <= cur.mountPoint.size()
+                    || !pathMatchesMount(normalizedDir, c.mountPoint)) {
+                    continue;
+                }
+                if (!haveChild
+                    || c.mountPoint.size() < entries[childIdx].mountPoint.size()
+                    || (c.mountPoint.size() == entries[childIdx].mountPoint.size()
+                        && c.order >= entries[childIdx].order)) {
+                    haveChild = true;
+                    childIdx = i;
+                }
+            }
+            if (!haveChild) {
+                break;
+            }
+            current = childIdx;
+        }
+
+        const MountInfoEntry &visible = entries[current];
+        if (visible.fsType == "exfat") {
             return FallbackCaseSensitivityState::CaseInsensitive;
         }
-        if (bestFsType == "vfat" || bestFsType == "msdos") {
+        if (visible.fsType == "vfat" || visible.fsType == "msdos") {
             // Linux fat_show_options omits default check=n (case-insensitive) and emits
-            // check=s (strict/case-sensitive) or check=r (relaxed/case-insensitive).
-            // Honor the last check= option; return Unknown for unrecognized values.
+            // check=s (strict/case-sensitive) or check=r (relaxed/case-insensitive) in
+            // mountinfo super_options. Honor the last check= option; return Unknown otherwise.
             FallbackCaseSensitivityState state = FallbackCaseSensitivityState::CaseInsensitive;
-            const QList<QByteArray> opts = bestOptions.split(',');
+            const QList<QByteArray> opts = visible.superOptions.split(',');
             for (const QByteArray &opt : opts) {
                 if (!opt.startsWith("check=")) {
                     continue;
@@ -1240,8 +1359,8 @@ private:
         return FallbackCaseSensitivityState::Unknown;
 #elif defined(Q_OS_LINUX)
         // Linux vfat/msdos supports case-sensitive check=s; never infer CaseInsensitive
-        // from statfs magic alone. Consult /proc/self/mounts when statfs confirms vfat/exFAT,
-        // and return Unknown (treated conservatively as CaseSensitive) if unverified.
+        // from statfs magic alone. Consult /proc/self/mountinfo mount topology when statfs
+        // confirms vfat/exFAT, and return Unknown (conservatively CaseSensitive) if unverified.
         if (!isLinuxVolatileInodeFs(path)) {
             return FallbackCaseSensitivityState::CaseSensitive;
         }
@@ -1249,15 +1368,18 @@ private:
         if (resolved.isEmpty()) {
             return FallbackCaseSensitivityState::Unknown;
         }
-        QFile mounts(QStringLiteral("/proc/self/mounts"));
-        if (!mounts.open(QIODevice::ReadOnly)) {
+        QFile mountInfo(QStringLiteral("/proc/self/mountinfo"));
+        if (!mountInfo.open(QIODevice::ReadOnly)) {
             return FallbackCaseSensitivityState::Unknown;
         }
         QByteArray content;
         char buf[4096];
         qint64 n = 0;
-        while ((n = mounts.read(buf, sizeof(buf))) > 0) {
+        while ((n = mountInfo.read(buf, sizeof(buf))) > 0) {
             content.append(buf, static_cast<int>(n));
+        }
+        if (n < 0) {
+            return FallbackCaseSensitivityState::Unknown;
         }
         return classifyLinuxMountCaseSensitivity(resolved, content);
 #else
