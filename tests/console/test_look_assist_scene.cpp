@@ -6361,6 +6361,35 @@ TEST(LookAssistScene, ManualCutEditRetainsKeysWithoutCertifyingAnotherCut)
     ASSERT_FALSE( savedCurveFitsClip( curve, 719 ) );
 }
 
+TEST(LookAssistScene, AutoNextRetainsClampedSliderHistoryWithoutReapplyingTheDelta)
+{
+    using namespace look_assist_lifecycle;
+    using Curve = lookassist::LookAssistKeyframeCurve;
+    Curve saved, measured;
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:390:9990:90;599:-390:2010:-90"), &saved ) );
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:70:5600:0;599:80:5600:0"), &measured ) );
+    for( int sign : { -1, 1 } )
+    {
+        Curve edited = saved;
+        const int step = sign * 20;
+        edited.applyManualOffset( step, step, step );
+        edited.applyManualOffset( -step, -step, -step );
+        ASSERT_FALSE( edited.serialize() == saved.serialize() );
+        auto landed = deliveryCurve( measured, saved, true, 600, 0, 599, 0, 0, 0, &edited );
+        ASSERT_TRUE( landed.serialize() == edited.serialize() );
+        edited.applyManualOffset( sign, sign, sign );
+        landed = deliveryCurve( measured, saved, true, 600, 0, 599, sign, sign, sign, &edited );
+        ASSERT_TRUE( landed.serialize() == edited.serialize() );
+        auto expected = measured;
+        expected.applyManualOffset( sign, sign, sign );
+        landed = deliveryCurve( measured, saved, false, 600, 0, 599, sign, sign, sign, &edited );
+        ASSERT_TRUE( landed.serialize() == expected.serialize() );
+        edited.keyframes.back().frameIndex = 598;
+        landed = deliveryCurve( measured, saved, true, 600, 0, 599, sign, sign, sign, &edited );
+        ASSERT_TRUE( landed.serialize() == expected.serialize() );
+    }
+}
+
 TEST(LookAssistScene, AutoNextKeepsSavedTrimsOnlyForTheSampledTicket)
 {
     using namespace look_assist_lifecycle;
@@ -6370,7 +6399,12 @@ TEST(LookAssistScene, AutoNextKeepsSavedTrimsOnlyForTheSampledTicket)
     ASSERT_TRUE( Curve::parse( QStringLiteral("0:120:5700:-1;599:40:5700:-1"), &saved ) );
     NextClipAdmission next;
     const auto ticket = next.begin();
-    auto landed = deliveryCurve( measured, saved, next.current( ticket ), 600, 0, 599 );
+    auto deliver = [&]( bool current, int frames, int first, int last ) {
+        return deliveryCurve( measured, saved, current, frames, first, last, 0, 0, 0, &saved );
+    };
+    auto landed = deliver( next.current( ticket ), 600, 0, 599 );
+    const Curve *missing = nullptr;
+    ASSERT_TRUE( deliveryCurve( measured, saved, true, 600, 0, 599, 0, 0, 0, missing ).serialize() == measured.serialize() );
     ASSERT_TRUE( landed.serialize() == saved.serialize() );
     landed.applyManualOffset( 10, 100, -1 );
     ASSERT_TRUE( landed.serialize() == QStringLiteral("0:130:5800:-2;599:50:5800:-2") );
@@ -6379,11 +6413,11 @@ TEST(LookAssistScene, AutoNextKeepsSavedTrimsOnlyForTheSampledTicket)
     ASSERT_TRUE( proof.matches( visit, 5, landed, 600, 0, 599 ) );
     ASSERT_FALSE( proof.matches( visit, 5, measured, 600, 0, 599 ) );
     next.begin();
-    ASSERT_TRUE( deliveryCurve( measured, saved, next.current( ticket ), 600, 0, 599 ).serialize() == measured.serialize() );
-    ASSERT_TRUE( deliveryCurve( measured, saved, true, 900, 600, 899 ).serialize() == measured.serialize() );
-    ASSERT_TRUE( deliveryCurve( measured, saved, true, 599, 0, 598 ).serialize() == measured.serialize() );
+    ASSERT_TRUE( deliver( next.current( ticket ), 600, 0, 599 ).serialize() == measured.serialize() );
+    ASSERT_TRUE( deliver( true, 900, 600, 899 ).serialize() == measured.serialize() );
+    ASSERT_TRUE( deliver( true, 599, 0, 598 ).serialize() == measured.serialize() );
     saved.keyframes.pop_back();
-    ASSERT_TRUE( deliveryCurve( measured, saved, true, 600, 0, 599 ).serialize() == measured.serialize() );
+    ASSERT_TRUE( deliver( true, 600, 0, 599 ).serialize() == measured.serialize() );
 }
 
 TEST(LookAssistScene, AutomatedPlaybackWaitsForTheAppliedCurve)

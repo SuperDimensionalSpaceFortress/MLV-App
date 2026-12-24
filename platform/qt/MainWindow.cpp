@@ -27301,8 +27301,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto sampledDeadline = job.deadline;
     const int sampledAnchor = job.anchorKeyframe.frameIndex;
     const auto sampledTarget = automatedLookTarget();
-    // Snapshot before sampling. Slider changes made during the job are
-    // applied once below, even when they have already updated the receipt.
+    // Keep the original key positions to identify edits during sampling.
     const auto sampledTicket = m_nextClipAdmission.pending() ? m_nextClipAdmission.ticket() : 0;
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
@@ -27356,17 +27355,15 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
 
             clearDynamicPendingTrim();
-            auto landedCurve = look_assist_lifecycle::deliveryCurve(
-                result.curve, savedCurve, m_nextClipAdmission.current( sampledTicket ),
-                totalFrames, cutIn0, cutOut0 );
-            // Preserve any manual exposure / WB trims made by the user while sampling was in flight.
             const int dExp = ui->horizontalSliderExposure->value() - launchExp;
             const int dTemp = ui->horizontalSliderTemperature->value() - launchTemp;
             const int dTint = ui->horizontalSliderTint->value() - launchTint;
-            if( dExp != 0 || dTemp != 0 || dTint != 0 )
-            {
-                landedCurve.applyManualOffset( dExp, dTemp, dTint );
-            }
+            const auto *editedCurve = sampledTicket && m_activeDynamicLookReceipt == ACTIVE_RECEIPT
+                && m_activeDynamicLookCurve.serialize() == ACTIVE_RECEIPT->lookAssistKeyframes()
+                ? &m_activeDynamicLookCurve : nullptr;
+            const auto landedCurve = look_assist_lifecycle::deliveryCurve(
+                result.curve, savedCurve, m_nextClipAdmission.current( sampledTicket ),
+                totalFrames, cutIn0, cutOut0, dExp, dTemp, dTint, editedCurve );
 
             ACTIVE_RECEIPT->setLookAssistKeyframes( landedCurve.serialize() );
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );

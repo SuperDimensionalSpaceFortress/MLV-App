@@ -3502,10 +3502,14 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
         begin = code.index("m_dynamicLookAssistSampler.start(", launch)
         self.assertIn("receipt->lookAssistKeyframes()", code[launch:begin])
         self.assertIn("m_nextClipAdmission.pending()", code[launch:begin])
-        apply = code.index("landedCurve.applyManualOffset(", begin)
-        self.assertIn("m_nextClipAdmission.current( sampledTicket )", code[begin:apply])
-        self.assertIn("look_assist_lifecycle::deliveryCurve(", code[begin:apply])
-        proof = code.index("m_completedLookSample = { sampledTarget", apply)
+        apply = code.index("look_assist_lifecycle::deliveryCurve(", begin)
+        store = code.index("ACTIVE_RECEIPT->setLookAssistKeyframes(", apply)
+        self.assertIn("m_nextClipAdmission.current( sampledTicket )", code[apply:store])
+        self.assertIn("m_activeDynamicLookReceipt == ACTIVE_RECEIPT", code[begin:apply])
+        self.assertIn("m_activeDynamicLookCurve.serialize() == ACTIVE_RECEIPT->lookAssistKeyframes()", code[begin:apply])
+        self.assertIn("dExp, dTemp, dTint, editedCurve", code[apply:store])
+        self.assertNotIn("landedCurve.applyManualOffset(", code[apply:store])
+        proof = code.index("m_completedLookSample = { sampledTarget", store)
         self.assertIn("sampledAnchor, landedCurve.serialize()", code[proof:proof+200])
 
     def test_the_real_sources_are_clean(self) -> None:

@@ -84,14 +84,32 @@ inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint
         && curve.keyframes.front().frameIndex < last && curve.keyframes.back().frameIndex > first;
 }
 
-// Auto Play Next needs fresh measurements, but the saved keys carry
-// the user's grade. Only the original ticket can restore those keys.
+// A slider can hit a limit, then return to its starting point. The
+// edited keys already include every clamped step, even for zero net
+// movement. Only the same ticket and original key positions qualify.
 template<class Curve>
 inline Curve deliveryCurve( const Curve &measured, const Curve &saved, bool sameNextTicket,
-                            qint64 frames, int first, int last )
+                            qint64 frames, int first, int last, int dExp,
+                            int dTemp, int dTint, const Curve *edited )
 {
-    if( sameNextTicket && curveSpansCut( saved, frames, first, last ) ) return saved;
-    return measured;
+    const bool keep = sameNextTicket && curveSpansCut( saved, frames, first, last );
+    if( keep && edited && edited->keyframes.size() == saved.keyframes.size() )
+    {
+        bool sameKeys = true;
+        for( size_t i = 0; i < saved.keyframes.size(); ++i )
+        {
+            if( edited->keyframes[i].frameIndex != saved.keyframes[i].frameIndex )
+            {
+                sameKeys = false;
+                break;
+            }
+        }
+        if( sameKeys ) return *edited;
+    }
+    // An invalid or replaced receipt must not resurrect the launch snapshot.
+    Curve result = measured;
+    if( dExp || dTemp || dTint ) result.applyManualOffset( dExp, dTemp, dTint );
+    return result;
 }
 
 // A successful sample can collapse to its anchor when lighting stays
