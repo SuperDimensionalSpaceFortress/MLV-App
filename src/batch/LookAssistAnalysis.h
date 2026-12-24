@@ -1520,12 +1520,11 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
 
 // Only a measured exposure target and every requested sample qualify for replay.
-// An external dark frame can be reopened between decodes. Its identity and
-// successful subtraction are not observable from the returned RGB alone.
-inline bool lookAssistDynamicMeasurementComplete( double anchorMedian, bool externalDarkFrame,
+// RGB alone cannot establish whether a requested dark frame was applied.
+inline bool lookAssistDynamicMeasurementComplete( double anchorMedian, bool unverifiedDarkFrame,
                                                   bool allFramesMeasured )
 {
-    return anchorMedian >= 8.0 && !externalDarkFrame && allFramesMeasured;
+    return anchorMedian >= 8.0 && !unverifiedDarkFrame && allFramesMeasured;
 }
 
 // Two neutral histograms measured over the same thumbnail coordinates.

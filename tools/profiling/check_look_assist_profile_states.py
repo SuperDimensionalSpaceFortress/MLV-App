@@ -218,6 +218,9 @@ def parse_log_text(text):
     (which the fallback / dispatch / result events below replace) and stamped back on at the end, so no later
     event -- a master fallback, an async dispatch, a complete application -- can clear it (sol, PR #224 r1).
     """
+    # Only LF and CRLF delimit records. Never merge a refusal into the previous line.
+    if re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+        return {"arm_defect": "unsupported log record separator"}
     receipt = None
     skipped = None
     pending_dump = None      # the picture_dump line the NEXT result will own (it precedes its own result line)

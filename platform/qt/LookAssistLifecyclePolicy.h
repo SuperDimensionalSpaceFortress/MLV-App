@@ -6,6 +6,21 @@
 namespace look_assist_lifecycle
 {
 
+// Manual sampling stays useful after a trim. Keep the source bounds and
+// ordering strict, including a singleton produced by a constant scene.
+template<class Curve>
+inline bool curveFitsSource( const Curve &curve, int frames )
+{
+    if( curve.keyframes.empty() ) return false;
+    int previous = -1;
+    for( const auto &key : curve.keyframes )
+    {
+        if( key.frameIndex <= previous || key.frameIndex >= frames ) return false;
+        previous = key.frameIndex;
+    }
+    return true;
+}
+
 /*! True when Look Assist analysis / async landing must skip rather than mutating
  *  live processing or reading m_pMlvObject concurrently with active playback. */
 inline bool shouldSkipDueToPlayback( bool isPlaying )

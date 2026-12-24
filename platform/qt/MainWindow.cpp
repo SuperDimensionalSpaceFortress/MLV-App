@@ -24572,7 +24572,8 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                                                                                  colorDownscaleFactor,
                                                                                  1,
                                                                                  LookAssistDynamicConfig(),
-                                                                                 &sampledCurve )
+                                                                                 &sampledCurve, nullptr, nullptr, {},
+                                                                                 nullptr, nullptr, nullptr, receipt )
                                    && !sampledCurve.isEmpty();
             export_receipt::DynamicPendingTrimDelta pendingTrim;
             const auto pendingTrimIt = m_exportPendingDynamicTrims.find( receipt );
@@ -26775,6 +26776,10 @@ QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot
     live.setExposure( 0 );
     live.setTemperature( 6000 );
     live.setTint( 0 );
+    // A manual recut does not change the source pixels already sampled.
+    // The original cut and the current controls remain in the replay proof.
+    live.setCutIn( 0 );
+    live.setCutOut( 0 );
     live.setLastPlaybackPosition( 0 );
     QByteArray bytes;
     QXmlStreamWriter writer( &bytes );
@@ -26787,8 +26792,6 @@ QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot
     writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1(
         DynamicLookAssistSampler::linearisationId( m_pMlvObject ) ) );
     writer.writeAttribute( QStringLiteral("generation"), QString::number( m_clipOpenGeneration ) );
-    writer.writeAttribute( QStringLiteral("scale"), QString::number( effectivePlaybackScaleFactorForRequest() ) );
-    writer.writeAttribute( QStringLiteral("quality"), QString::number( m_playbackQualityMode ) );
     writer.writeAttribute( QStringLiteral("flavor"), lookAssistFlavorName( currentLookAssistFlavor() ) );
     writeXmlElementsToFile( &writer, &live );
     writer.writeEndElement();
@@ -26953,7 +26956,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint, launchGrade, launchCalibration, rawMatches]( const DynamicLookAssistSampler::Result &result )
+        [this, launchExp, launchTemp, launchTint, launchGrade, launchCalibration, rawMatches, totalFrames]( const DynamicLookAssistSampler::Result &result )
         {
             const auto resumeIfWaiting = [this]( const void *identity )
             {
@@ -26987,7 +26990,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
 
             clearDynamicPendingTrim();
-            if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade() )
+            if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade()
+                || !look_assist_lifecycle::curveFitsSource( result.curve, totalFrames ) )
             {
                 logInteractionEvent( QStringLiteral("look_assist.dynamic.sample_rejected"),
                                      QStringLiteral("reason=grade_changed") );
@@ -33907,7 +33911,8 @@ void MainWindow::exportHandler( void )
                                                                                      ds,
                                                                                      1,
                                                                                      lookassist::LookAssistDynamicConfig(),
-                                                                                     &exportCurve )
+                                                                                     &exportCurve, nullptr, nullptr, {},
+                                                                                     nullptr, nullptr, nullptr, m_exportQueue.first() )
                                        && !exportCurve.isEmpty();
                 export_receipt::DynamicPendingTrimDelta pendingTrim;
                 const auto pendingTrimIt = m_exportPendingDynamicTrims.find( m_exportQueue.first() );

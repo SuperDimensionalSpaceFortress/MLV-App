@@ -308,6 +308,61 @@ class DynamicCompletionTests(unittest.TestCase):
             self.assertNotEqual(trace, broken)
             self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
 
+    def _grade_bindings(self):
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            source = stream.read()
+        grade, rest = source.split("QByteArray MainWindow::dynamicSamplingGrade(", 1)[1].split(
+            "QString MainWindow::dynamicReplayBinding(", 1)
+        replay, delivery = rest.split("void MainWindow::startDynamicLookAssistSamplingForReceipt(", 1)
+        return grade, replay, delivery.split("ACTIVE_RECEIPT->setLookAssistKeyframes(", 1)[0]
+
+    def test_playback_scale_is_only_part_of_replay_identity(self):
+        grade, replay, _ = self._grade_bindings()
+        for setting in ("effectivePlaybackScaleFactorForRequest()", "m_playbackQualityMode"):
+            self.assertNotIn(setting, grade)
+            self.assertIn(setting, replay)
+
+    def test_manual_recuts_keep_in_clip_keys_without_weakening_replay(self):
+        grade, replay, delivery = self._grade_bindings()
+        for control in ("CutIn", "CutOut"):
+            reset = "live.set" + control + "( 0 );"
+            self.assertIn(reset, grade)
+            self.assertLess(grade.index("captureReceiptControls"), grade.index(reset))
+            self.assertLess(grade.index(reset), grade.index("writeXmlElementsToFile"))
+            self.assertNotIn(reset, replay)
+        self.assertIn("curveFitsSource( result.curve, totalFrames )", delivery)
+
+    def test_each_play_matches_its_selected_dual_iso_settings(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for selected in range(3):
+            for runtime in range(3):
+                if runtime == selected:
+                    continue
+                bad = good.replace("dual_iso_mode=1", f"dual_iso_mode={selected}").replace(
+                    "play_iso=1", f"play_iso={runtime}")
+                with self.subTest(selected=selected, runtime=runtime):
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        for token in ("play_interp", "play_alias", "play_fullres"):
+            bad = good.replace(token + "=1", token + "=0") if token == "play_fullres" else good.replace(token + "=0", token + "=1")
+            self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        # A later valid Play cannot repair a contradictory first one.
+        bad = good.replace("play_iso=1", "play_iso=0") + "\n" + self.play
+        self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        preview = good.replace("dual_iso_mode=1", "dual_iso_mode=2").replace(
+            "play_iso=1 play_interp=0", "play_iso=2 play_interp=1").replace(
+            "play_fullres=1 play_force_mean=1", "play_fullres=0 play_force_mean=0")
+        self.assertFalse(compare.run(preview, preview, require_dynamic=True)["failures"])
+        rescued = good.replace("dual_iso_alias_map=0", "dual_iso_alias_map=1")
+        self.assertFalse(compare.run(rescued, rescued, require_dynamic=True)["failures"])
+
+    def test_record_separator_cannot_hide_a_complete_dynamic_off(self):
+        first = "[2026-11-05T10:39:10.951Z] [INFO] [0x1] ordinary message"
+        off = line("10.952", "0x1", "look_assist.dynamic.toggle", "checked=0 look_assist_enabled=1 frame=0")
+        for sep in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=sep):
+                trace = self.trace(self.start, self.done, self.refresh, first + sep + off, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
     def test_refresh_fields_use_physical_log_records(self):
         for sep in ("\v", "\f", "\x85", "\u2028", "\u2029", "\r"):
             broken = self.trace(self.start, self.done, self.refresh + sep + "reason=look-assist-dynamic-off", self.play)

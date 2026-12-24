@@ -207,7 +207,8 @@ public:
                                              const std::vector<mlvObject_t *> &parallelMlvObjects = {},
                                              int *workersStarted = nullptr,
                                              int *workersSampled = nullptr,
-                                             bool *allSamplesMeasured = nullptr);
+                                             bool *allSamplesMeasured = nullptr,
+                                             ReceiptSettings *requestedReceipt = nullptr);
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff

@@ -401,6 +401,74 @@ TEST(LookAssistDynamicPipeline, LiveDualIsoOffSurvivesPrivateSetupAndMissingInte
     processingFreeClone(proc);
 }
 
+TEST(LookAssistDynamicPipeline, FastPatternSurvivesDisabledHqSliders)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    auto *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    raw->diso1 = 100;
+    raw->diso2 = 800;
+    ReceiptSettings live;
+    live.setRawFixesEnabled(true);
+    live.setDualIso(2);
+    live.setDualIsoPattern(1);
+    live.setDualIsoEvCorrection(0);
+    live.setDualIsoBlackDelta(0);
+    live.setDarkFrameEnabled(0);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    const int pattern = raw->diso_pattern;
+    const int privatePattern = llrawproc_analysis_seed(raw).diso_pattern;
+    raw->diso_pattern = 3; // Direct GUI export samples the current live clip.
+    const int exportPattern = llrawproc_analysis_seed(raw).diso_pattern;
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+    ASSERT_EQ(1, pattern);
+    ASSERT_EQ(1, privatePattern);
+    ASSERT_EQ(3, exportPattern);
+}
+
+TEST(LookAssistDynamicPipeline, MissingSampleCannotPublishAnAnchorOnlyCurve)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    auto *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    ReceiptSettings live;
+    live.setRawFixesEnabled(false);
+    ReceiptApplier::applyToMlv(&live, clip, proc);
+    processingSetExposureStops(proc, receipt_grade::exposureStops(140));
+    processingSetWhiteBalance(proc, 5600, 0.0);
+    LookAssistDynamicConfig config;
+    config.sampleIntervalSeconds = 0.01;
+    LookAssistKeyframeCurve curve;
+    bool measured = false;
+    auto sample = [&] {
+        return ReceiptApplier::sampleDynamicLookAssistCurve(
+            clip, proc, 0, 1, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+            8, 1, config, &curve, nullptr, nullptr, {}, nullptr, nullptr, &measured);
+    };
+    ASSERT_TRUE(sample());
+    ASSERT_TRUE(measured);
+    // Change only the in-memory index of this private handle.
+    clip->video_index[1].frame_offset = uint64_t(1) << 40;
+    const bool ok = sample();
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+    ASSERT_FALSE(ok);
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+}
+
 TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandle)
 {
     DynamicLookAssistSampler::Job job;
@@ -464,9 +532,9 @@ TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandl
     sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { external = r; });
     ASSERT_TRUE(sampler.waitForIdle(90000));
     QCoreApplication::processEvents();
-    ASSERT_TRUE(external.success);
-    ASSERT_EQ(1, external.workersStarted);
-    ASSERT_EQ(1, external.workersSampled);
+    ASSERT_FALSE(external.success);
+    ASSERT_FALSE(external.allSamplesMeasured);
+    ASSERT_TRUE(external.curve.isEmpty());
 }
 
 TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)

@@ -648,6 +648,12 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
     if( selection == DualIsoSelection::LiveControls && liveDualIsoMode >= 0 && liveDualIsoMode <= 2 )
         receipt->setDualIso( liveDualIsoMode );
     llrpSetDualIsoMode( mlvObject, receipt->dualIso() );
+    if( selection == DualIsoSelection::LiveControls && liveDualIsoMode == 2 )
+    {
+        // The disabled HQ controls do not describe the Fast row pattern.
+        receipt->setDualIsoPattern( livePattern );
+        mlvObject->llrawproc->diso_pattern = dualIsoCorePatternFromUiIndex( livePattern );
+    }
     if( liveCalibration )
     {
         auto *raw = mlvObject->llrawproc;
@@ -1949,7 +1955,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                               colorDownscaleFactor,
                                               1,
                                               LookAssistDynamicConfig(),
-                                              &dynamicCurve )
+                                              &dynamicCurve, nullptr, nullptr, {},
+                                              nullptr, nullptr, nullptr, receipt )
                 && !dynamicCurve.isEmpty() )
             {
                 receipt->setLookAssistKeyframes( dynamicCurve.serialize() );
@@ -2047,7 +2054,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   const std::vector<mlvObject_t *> &parallelMlvObjects,
                                                   int *workersStarted,
                                                   int *workersSampled,
-                                                  bool *allSamplesMeasured)
+                                                  bool *allSamplesMeasured,
+                                                  ReceiptSettings *requestedReceipt)
 {
     if( allSamplesMeasured ) *allSamplesMeasured = false;
     if( workersStarted ) *workersStarted = 0;
@@ -2078,18 +2086,34 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     const std::vector<int> sampleFrames =
         lookAssistDynamicSampleFrames( clampedCutIn, clampedCutOut, getMlvFramerate( mlvObject ), cfg );
-    if( sampleFrames.empty() ) return false;
-    if( sampleFrames.size() == 1 )
+    // A copied anchor alone is not a newly measured curve.
+    if( sampleFrames.size() < 2 ) return false;
+
+    const bool rawEnabled = llrpGetFixRawMode( mlvObject );
+    const int darkMode = rawEnabled ? llrpGetDarkFrameMode( mlvObject ) : 0;
+    const int isoMode = rawEnabled && llrpGetDualIsoValidity( mlvObject ) ? llrpGetDualIsoMode( mlvObject ) : 0;
+    QByteArray externalFile;
+    if( requestedReceipt && requestedReceipt->rawFixesEnabled() )
     {
-        std::vector<LookAssistDynamicSample> single( 1 );
-        single[0].frameIndex = anchorKeyframe.frameIndex;
-        single[0].valid = true;
-        single[0].exposure = anchorKeyframe.exposure;
-        single[0].temperature = anchorKeyframe.temperature;
-        single[0].tint = anchorKeyframe.tint;
-        *outCurve = buildLookAssistKeyframeCurve( single, anchorKeyframe, wbBounds, cfg );
-        return !outCurve->isEmpty();
+        const int requestedDark = requestedReceipt->darkFrameEnabled();
+        if( requestedDark > 0 && requestedDark != darkMode ) return false;
+        if( requestedReceipt->dualIso() == 2 && isoMode != 2 ) return false;
+        if( isoMode == 2 && requestedReceipt->dualIsoPattern() > 0
+            && requestedReceipt->dualIsoPattern() != llrawproc_analysis_seed( mlvObject->llrawproc ).diso_pattern )
+            return false;
+        if( requestedDark == 1 )
+        {
+            const QString filename = requestedReceipt->darkFrameFileName();
+#ifdef Q_OS_UNIX
+            externalFile = filename.toUtf8();
+#else
+            externalFile = filename.toLatin1();
+            if( QString::fromLatin1( externalFile ) != filename ) return false;
+#endif
+        }
     }
+    // Do not combine external corrections from separately opened files.
+    if( darkMode == 1 && ( externalFile.isEmpty() || !parallelMlvObjects.empty() ) ) return false;
 
     processingObject_t *clone = processingCloneForAnalysis( baseProcessing );
     if( !clone ) return false;
@@ -2101,15 +2125,24 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     const bool rotated180 = ( baseProcessing->transformation == TR_ROT180 );
     const int prevReadOnly = llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread( 1 );
 
-    // RGB output can succeed after a failed DARK read or HQ reconstruction.
-    // Verify each actual decode on its own thread, before another can replace
-    // its status. Never combine corrected frames with uncorrected ones.
-    const bool needInternalDark = llrpGetFixRawMode( mlvObject ) && llrpGetDarkFrameMode( mlvObject ) == 2;
-    const bool needHq = llrpGetFixRawMode( mlvObject ) && llrpHQDualIso( mlvObject );
+    // RGB can be returned after a correction failed. Verify the mode and
+    // outcome on each decoder thread, including Fast and the patch solve.
     std::atomic<bool> missingCorrection{ false };
+    uint32_t externalVersion = 0; // external calibration is serial above
     const auto checkCorrections = [&]( mlvObject_t *clip ) {
-        if( ( !needInternalDark || llrpDarkFrameAppliedForCurrentThread( clip ) )
-            && ( !needHq || llrpGetLastDualIsoOutcome() == LLRP_DUAL_ISO_OUTCOME_APPLIED ) ) return true;
+        bool ok = !darkMode || ( llrpGetDarkFrameMode( clip ) == darkMode && llrpDarkFrameAppliedForCurrentThread( clip ) );
+        if( ok && darkMode == 1 )
+        {
+            pthread_mutex_lock( &clip->llrawproc_mutex );
+            const auto *raw = clip->llrawproc;
+            ok = raw->dark_frame_loaded_mode == 1 && raw->dark_frame_loaded_filename
+                && externalFile == raw->dark_frame_loaded_filename && raw->dark_frame_version
+                && ( !externalVersion || externalVersion == raw->dark_frame_version );
+            externalVersion = raw->dark_frame_version;
+            pthread_mutex_unlock( &clip->llrawproc_mutex );
+        }
+        if( ok && ( !isoMode || ( llrpGetDualIsoMode( clip ) == isoMode
+                                && llrpGetLastDualIsoOutcome() == LLRP_DUAL_ISO_OUTCOME_APPLIED ) ) ) return true;
         missingCorrection.store( true, std::memory_order_relaxed );
         return false;
     };
@@ -2340,12 +2373,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
         if( s.valid ) samples.push_back( s );
     }
 
-    // Keep the existing best-effort curve for interactive use. Strict replay
-    // must distinguish a complete stable pass from a copied anchor or dropout.
-    if( allSamplesMeasured )
-        *allSamplesMeasured = lookAssistDynamicMeasurementComplete(
-            anchorStats.median, llrpGetFixRawMode( mlvObject ) && llrpGetDarkFrameMode( mlvObject ) == 1,
-            samples.size() == sampleFrames.size() );
+    // All callers, including exports without an optional status pointer,
+    // must reject a partial run before they can persist a curve.
+    if( !lookAssistDynamicMeasurementComplete( anchorStats.median, darkMode == 1 && !externalVersion,
+                                               samples.size() == sampleFrames.size() ) ) return false;
+    if( allSamplesMeasured ) *allSamplesMeasured = true;
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
     return !outCurve->isEmpty();
 }

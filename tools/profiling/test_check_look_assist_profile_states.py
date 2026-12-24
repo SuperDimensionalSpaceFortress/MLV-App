@@ -105,6 +105,14 @@ def make_full_set(root, trace=None, sha=SHA, applied=(132, 132, 134), master=(14
 
 
 class DecisionGate(unittest.TestCase):
+    def test_complete_skip_cannot_hide_after_an_ordinary_record(self):
+        first = sync_trace() + PREFIX + "gui_smoke.visual_state loaded=1"
+        skipped = PREFIX + "look_assist.apply.skip reason=frame_unavailable\n"
+        for sep in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=sep):
+                receipt = chk.parse_log_text(first + sep + skipped)
+                self.assertTrue(receipt.get("arm_defect") or receipt.get("skipped"))
+
     def test_duplicate_temperature_cannot_hide_after_a_non_lf_separator(self):
         for sep in ("\v", "\f", "\x85", "\u2028", "\u2029", "\r"):
             trace = sync_trace().rstrip() + sep + "final_temp=4700\n"

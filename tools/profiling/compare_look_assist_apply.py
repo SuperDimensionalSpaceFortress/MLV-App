@@ -238,6 +238,22 @@ def _gap_ms(start, end):
         return None
 
 
+def _runtime_matches_selection(selected, runtime):
+    """Mirror DualIsoPlaybackPolicy for the selected settings of this Play."""
+    if not selected or selected["dual_iso_mode"] != runtime["play_iso"]:
+        return False
+    mode = runtime["play_iso"]
+    if mode != "1" or runtime["play_raw"] == "0":
+        if runtime["play_force_mean"] != "0" or runtime["play_disable_alias"] != "0":
+            return False
+    actual = runtime["play_interp"], runtime["play_alias"], runtime["play_fullres"]
+    if mode == "2":  # Explicit preview overrides all three controls.
+        return actual == ("1", "0", "0")
+    authored = selected["dual_iso_interp"], selected["dual_iso_alias_map"], selected["dual_iso_fullres"]
+    # Automatic HQ rescue may relax the alias map but cannot turn it on.
+    return actual == authored or (mode == "1" and actual == (authored[0], "0", authored[2]))
+
+
 def dynamic_replay(rows, arm):
     """Validate the sampling -> refresh request -> Play chain and return its comparable fields.
 
@@ -247,6 +263,7 @@ def dynamic_replay(rows, arm):
     refresh_position = play_position = None
     binding = generation = None
     cut_in = cut_out = None
+    selected = play_selection = None
     launch_raw = None
     launch = {}
     state = "idle"
@@ -277,8 +294,12 @@ def dynamic_replay(rows, arm):
                 state = "idle"
         if event in ANALYSIS_START_EVENTS or event in ("look_assist.setSliders.begin", "look_assist.setSliders.end"):
             state = "idle"
+            selected = None
             continue
         if event == VISUAL_STATE_EVENT:
+            if state in ("starting", "toggled", "triggering"):
+                return events, f"{arm}: ambiguous selection during Play at line {number}"
+            selected = fields
             keys = DYNAMIC_INPUT_FIELDS
             for key, choices in _INPUT_CHOICES.items():
                 if _int_or_none(fields.get(key)) not in choices:
@@ -336,6 +357,7 @@ def dynamic_replay(rows, arm):
             # completed refresh is evidence that playback began on that frame.
             if state == "refreshed" and position != refresh_position:
                 return events, f"{arm}: Play at line {number} started at {position}, refreshed {refresh_position}"
+            play_selection = selected
             play_position = position
             state = "starting"
         elif event == "play.toggled.end":
@@ -357,6 +379,8 @@ def dynamic_replay(rows, arm):
                 valid = ("0", "1", "2") if key == "play_iso" else ("0", "1")
                 if fields.get(key) not in valid:
                     return events, f"{arm}: invalid runtime {key} at line {number}"
+            if not _runtime_matches_selection(play_selection, fields):
+                return events, f"{arm}: runtime Dual ISO contradicts selected controls at line {number}"
             if (state != "triggering" or fields.get("play_raw") != launch_raw
                     or fields.get("binding_sha256") != binding or fields.get("open_generation") != generation
                     or _int_or_none(fields.get("position")) != play_position):
@@ -427,6 +451,10 @@ def run(control_text, treatment_text, require_walk=False, require_surface_search
     treatment = parse_log(treatment_text, strict_inputs=require_dynamic)
     failures = []
     replays = {}
+    if require_dynamic:
+        for role, text in (("control", control_text), ("treatment", treatment_text)):
+            if re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+                failures.append(f"{role}: unsupported log record separator")
     for rows, arm in ((control, "control"), (treatment, "treatment")):
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
         if require_dynamic:

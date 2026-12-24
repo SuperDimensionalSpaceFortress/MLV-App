@@ -193,6 +193,14 @@ typedef struct
 
 static inline llrawproc_runtime_state_t llrawproc_analysis_seed(const llrawprocObject_t *shared)
 {
+    /* Fast reconstruction uses the selected row pattern even when the HQ
+     * sliders are disabled. A negative pattern is an earlier auto detection. */
+    if (shared->dual_iso == 2)
+    {
+        const int fixed = shared->diso_pattern > 0 ? shared->diso_pattern : 0;
+        const llrawproc_runtime_state_t fast = { fixed, -1, 1.0, -1, 0, 0, 0 };
+        return fast;
+    }
     if (shared->analysis_calibration.diso_auto_correction)
         return shared->analysis_calibration;
     const llrawproc_runtime_state_t automatic = { 0, -1, 1.0, -1, 0, 0, 0 };

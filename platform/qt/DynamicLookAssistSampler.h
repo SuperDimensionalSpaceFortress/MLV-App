@@ -341,7 +341,7 @@ private:
         setMlvCpuCores( clip, cores );
         ReceiptSettings receipt = job.receipt;
         const int requestedDualIso = receipt.dualIso();
-        const bool checkCalibration = ReceiptApplier::hasLiveDualIsoCalibration( receipt );
+        const bool checkCalibration = requestedDualIso == 1 && ReceiptApplier::hasLiveDualIsoCalibration( receipt );
         const int requestedPattern = receipt.dualIsoPattern();
         const int requestedEv = receipt.dualIsoEvCorrection();
         const int requestedBlackDelta = receipt.dualIsoBlackDelta();
@@ -367,7 +367,9 @@ private:
             }
         }
         if( receipt.rawFixesEnabled() && ( ( requestedDualIso >= 0 && llrpGetDualIsoMode( clip ) != requestedDualIso )
-                                       || ( requestedDark == 2 && llrpGetDarkFrameMode( clip ) != 2 ) ) )
+                                       || ( requestedDualIso == 2 && requestedPattern > 0
+                                            && llrawproc_analysis_seed( clip->llrawproc ).diso_pattern != requestedPattern )
+                                       || ( requestedDark > 0 && llrpGetDarkFrameMode( clip ) != requestedDark ) ) )
         {
             closeConfiguredClip( clip );
             return nullptr;
@@ -474,11 +476,7 @@ private:
                 extraMlvObjects,
                 &result.workersStarted,
                 &result.workersSampled,
-                &result.allSamplesMeasured );
-            // A failed external calibration open may have disabled correction
-            // on this private clip. Check the original request as well.
-            if( requested.rawFixesEnabled() && requested.darkFrameEnabled() == 1 )
-                result.allSamplesMeasured = false;
+                &result.allSamplesMeasured, &requested );
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );
@@ -487,7 +485,7 @@ private:
             {
                 result.cancelled = true;
             }
-            else if( ok && !curve.isEmpty() )
+            else if( ok && result.allSamplesMeasured && !curve.isEmpty() )
             {
                 result.success = true;
                 result.curve = std::move( curve );

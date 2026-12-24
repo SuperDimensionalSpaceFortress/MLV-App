@@ -3,6 +3,7 @@
 
 #include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/ReceiptSettings.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
@@ -115,6 +116,21 @@ TEST(LookAssistDynamic, DimSharedNeutralsCanCorrectARejectedPatchWithoutSkipping
     ASSERT_EQ(anchor.tint, tint);
 }
 
+TEST(LookAssistDynamic, ManualRecutKeepsOnlyOrderedSourceKeys)
+{
+    LookAssistKeyframeCurve curve;
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    curve.keyframes.push_back({0, 120, 6000, 0});
+    ASSERT_TRUE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    curve.keyframes.push_back({599, 40, 6000, 0});
+    ASSERT_TRUE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 599));
+    curve.keyframes.back().frameIndex = 0;
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 600));
+    curve.keyframes.front().frameIndex = -1;
+    ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 600));
+}
+
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
 {
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
@@ -147,7 +163,7 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
         ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("job.receipt.%1() ==").arg(input)));
     for (const auto &input : {"effectivePlaybackScaleFactorForRequest()", "m_playbackQualityMode"})
     {
-        ASSERT_TRUE(inputs.contains(input));
+        ASSERT_FALSE(inputs.contains(input));
         ASSERT_TRUE(src.mid(replay, copy - replay).contains(input));
     }
     ASSERT_TRUE(src.contains(QStringLiteral("rawMatches && result.allSamplesMeasured")));
