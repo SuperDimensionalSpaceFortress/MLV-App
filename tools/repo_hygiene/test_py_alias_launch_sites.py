@@ -261,7 +261,8 @@ class ResolverTests(unittest.TestCase):
         (python / "pythoncore-3.18-64").mkdir()  # no python.exe in it
         (python / "pythoncore-3.99-64").mkdir()
         (python / "pythoncore-3.99-64" / "python.exe").write_bytes(b"")  # an unfinished install
-        want = str(python / "pythoncore-3.14-64" / "python.exe")
+        # Windows CI may spell TEMP with an 8.3 alias. The resolver returns the full path.
+        want = str((python / "pythoncore-3.14-64" / "python.exe").resolve(strict=True))
         self.assertEqual(self.resolve(str(self.tmp)), {"Exe": want, "Lead": [], "Fallback": False, "Path": want})
 
     def test_without_a_runtime_the_answer_is_py_3(self) -> None:
