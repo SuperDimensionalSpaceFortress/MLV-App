@@ -1,0 +1,142 @@
+{
+  "schema": "mlv-app/dual-venue-leg/v1",
+  "legId": "m16-1243-hybrid-um-t16-unpinned-unpaced-fullscreen-s1",
+  "card": "PLAYBACK-CPU-HYBRID-PCORE-TEAM-UM-1",
+  "legType": "speed",
+  "clipId": "M16-1243",
+  "playSeconds": 20,
+  "backends": [
+    "cpu"
+  ],
+  "scaleFactor": 1,
+  "displayMode": "fullscreen",
+  "generatorArgs": {
+    "telemetryArm": "LIGHT",
+    "cpuQuiescenceThresholdPercent": 95,
+    "forceLookAssist": true,
+    "lookFlavor": "cinematic",
+    "swapInterval": 0,
+    "unpaced": true,
+    "presentTrace": true,
+    "playbackMaxThreads": 16,
+    "corePartitionTelemetry": true,
+    "corePartitionHelperMask": "0xC0000"
+  },
+  "visualCapture": false,
+  "visualCaptureOptOutReason": "unpaced throughput/stage leg: the untimed capture tail keeps playing unpaced past the measured window, so its presents count against the header-frame loop check and blur the measured rate",
+  "presentTearingExpectedReason": "unpaced headroom leg at swap interval 0: every present goes out with SyncInterval 0, so PresentMon reports AllowsTearing=1 on its Independent Flip presents by design; a measurement-only mode (MLVAPP_PLAYBACK_UNPACED is honoured only in an automation run) that no user playback path reaches",
+  "timeouts": {
+    "queueWaitSec": 900,
+    "extraClaimedWaitSec": 600
+  },
+  "criteria": {
+    "acceptance": {
+      "cpu": [
+        {
+          "metric": "lookAssistForced",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "lookFlavorReported",
+          "op": "eq",
+          "value": "cinematic"
+        },
+        {
+          "metric": "corePartitionTopologyOk",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "appAffinityObserved",
+          "op": "eq",
+          "value": "0xFFFFFFFF"
+        },
+        {
+          "metric": "helperAffinityApplied",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "corePartitionPMask",
+          "op": "eq",
+          "value": "0x0FFFF"
+        },
+        {
+          "metric": "corePartitionEMask",
+          "op": "eq",
+          "value": "0xFFFF0000"
+        },
+        {
+          "metric": "corePartitionLogicalCpus",
+          "op": "eq",
+          "value": 32
+        },
+        {
+          "metric": "corePartitionPCores",
+          "op": "eq",
+          "value": 8
+        },
+        {
+          "metric": "corePartitionECores",
+          "op": "eq",
+          "value": 16
+        }
+      ]
+    },
+    "supplementary": {
+      "cpu": [
+        {
+          "metric": "lookAssistForced",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "lookFlavorReported",
+          "op": "eq",
+          "value": "cinematic"
+        },
+        {
+          "metric": "corePartitionTopologyOk",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "appAffinityObserved",
+          "op": "eq",
+          "value": "0xFFFFFFFF"
+        },
+        {
+          "metric": "helperAffinityApplied",
+          "op": "eq",
+          "value": true
+        },
+        {
+          "metric": "corePartitionPMask",
+          "op": "eq",
+          "value": "0x0FFFF"
+        },
+        {
+          "metric": "corePartitionEMask",
+          "op": "eq",
+          "value": "0xFFFF0000"
+        },
+        {
+          "metric": "corePartitionLogicalCpus",
+          "op": "eq",
+          "value": 32
+        },
+        {
+          "metric": "corePartitionPCores",
+          "op": "eq",
+          "value": 8
+        },
+        {
+          "metric": "corePartitionECores",
+          "op": "eq",
+          "value": 16
+        }
+      ]
+    }
+  }
+}
