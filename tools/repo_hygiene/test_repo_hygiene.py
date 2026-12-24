@@ -4635,7 +4635,7 @@ class RepoHygieneTests(unittest.TestCase):
                         fx["apply"]()
                 message = str(raised.exception)
                 self.assertIn(cause, message)
-                self.assertIn(f"already created and left in place: branch {fx['branch']}", message)
+                self.assertIn(f"this apply created and did not remove: branch {fx['branch']}", message)
                 self.assertEqual(f"worktree {fx['wt'].resolve()}" in message, left_worktree)
                 self.assertEqual(fx["wt"].exists(), left_worktree)
 
@@ -4699,7 +4699,7 @@ class RepoHygieneTests(unittest.TestCase):
                     fx["apply"]()
             # A failed add does not prove who made the directory, so it is named as left in place, not as created.
             self.assertIn(f"not proven to be from this apply: worktree {fx['wt'].resolve()}", str(raised.exception))
-            self.assertNotIn("already created", str(raised.exception))
+            self.assertNotIn("this apply created", str(raised.exception))
 
         with self.subTest(case="unicode_line_separator_inside_a_worktree_path"):
             listing = "worktree C:/x/reports\u2028daily\nHEAD " + "a" * 40 + "\nbranch refs/heads/b\n\n"
@@ -4786,10 +4786,10 @@ class RepoHygieneTests(unittest.TestCase):
                         fx["apply"]()
                 message = str(raised.exception)
                 self.assertIn(f"not proven to be from this apply: worktree {fx['wt'].resolve()}", message)
-                claim = f"already created and left in place: branch {fx['branch']}"
+                claim = f"this apply created and did not remove: branch {fx['branch']}"
                 self.assertEqual(claim in message, not branch_exists)
-                self.assertEqual("already created" in message, not branch_exists)
-                self.assertNotIn("already created and left in place: worktree", message)
+                self.assertEqual("this apply created" in message, not branch_exists)
+                self.assertNotIn("this apply created and did not remove: worktree", message)
                 self.assertEqual((fx["wt"] / "keep.txt").read_text(encoding="utf-8"), "mine\n")
 
     def make_case_sensitive(self, directory: Path) -> None:
@@ -4847,6 +4847,94 @@ class RepoHygieneTests(unittest.TestCase):
             for right in names:
                 self.assertEqual(hygiene_core.same_file(holder / left, holder / right), left == right, (left, right))
             self.assertFalse(hygiene_core.same_file(holder / left, holder / "missing"), left)
+
+    def test_stash_promote_last_read_is_one_look_inside_the_checkout(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def branch_moves(fx: dict) -> None:
+            git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+
+        def checkout_switches(fx: dict) -> None:
+            git(fx["wt"], "checkout", "--detach", fx["b"])
+
+        def pointer_gains_a_leading_space(fx: dict) -> None:
+            content = (fx["wt"] / ".git").read_bytes()
+            (fx["wt"] / ".git").unlink()
+            (fx["wt"] / ".git").write_bytes(b" " + content)
+
+        for locked in (True, False):
+            for change in (branch_moves, checkout_switches, pointer_gains_a_leading_space):
+                for created in (True, False):
+                    with self.subTest(locked=locked, change=change.__name__, created=created):
+                        if created and locked:
+                            continue  # a new checkout cannot have been locked beforehand
+                        fx = self.renumbered_stash_fixture()
+                        if not created:
+                            fx["apply"]()
+                            if locked:
+                                git(fx["repo"], "worktree", "lock", "--reason", "portable", str(fx["wt"]))
+                        state = {"armed": False, "done": False}
+
+                        def wrapped(root: Path, args: list, check: bool = False) -> object:
+                            if list(args) == ["rev-parse", "--git-dir"]:
+                                state["armed"] = True
+                            result = real_run_git(root, args, check)
+                            if state["armed"] and not state["done"] and list(args[:2]) == ["worktree", "list"]:
+                                state["done"] = True
+                                change(fx)
+                            return result
+
+                        with patch.object(hygiene_core, "run_git", wrapped):
+                            with self.assertRaises(HygieneError):
+                                fx["apply"]()
+                        self.assertTrue(state["done"], "the fixture changed the checkout after the list was read")
+
+    def test_same_file_matches_nothing_for_a_path_the_system_cannot_take(self) -> None:
+        self.assertFalse(hygiene_core.same_file(self.tempdir / "nul\x00name", self.tempdir))
+
+    def test_stash_promote_failure_does_not_say_where_a_created_worktree_is_now(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+
+        def moved_away_and_replaced(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[:2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                fx["wt"].mkdir()
+                (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
+            return result
+
+        with patch.object(hygiene_core, "run_git", moved_away_and_replaced):
+            with self.assertRaises(HygieneError) as raised:
+                fx["apply"]()
+        message = str(raised.exception)
+        claim = f"this apply created and did not remove: branch {fx['branch']}, worktree {fx['wt'].resolve()}"
+        self.assertIn(claim, message)
+        self.assertNotIn("left in place", message)
+
+    def test_worktree_scan_from_a_directory_differing_only_by_case_is_not_inside_it(self) -> None:
+        repo = self.init_repo()
+        holder = self.tempdir / "cased"
+        holder.mkdir()
+        self.make_case_sensitive(holder)
+        lane = holder / "lane"
+        git(repo, "worktree", "add", "--detach", str(lane), "HEAD")
+        (holder / "Lane" / "sub").mkdir(parents=True)
+        (lane / ".git-free-subdir").mkdir()
+
+        def scanned_from(cwd: Path) -> bool:
+            previous = Path.cwd()
+            os.chdir(cwd)
+            try:
+                plan = run_scan(repo, trust_local_base=True)["plan"]
+            finally:
+                os.chdir(previous)
+            found = [c for c in plan["candidates"] if c["kind"] == "worktree" and c["path"] == str(lane.resolve())]
+            return found[0]["evidence"]["cwd_inside_worktree"]
+
+        self.assertFalse(scanned_from(holder / "Lane" / "sub"))
+        self.assertTrue(scanned_from(lane / ".git-free-subdir"))
+        self.assertTrue(scanned_from(lane))
 
     def test_stash_promote_reports_created_or_reused_and_never_resets_a_dirty_worktree(self) -> None:
         fx = self.renumbered_stash_fixture()

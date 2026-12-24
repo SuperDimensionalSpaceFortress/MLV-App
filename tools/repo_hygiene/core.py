@@ -1135,7 +1135,8 @@ def build_worktree_candidates(
         if path.resolve() == repo_root.resolve():
             continue
         status = parse_status(repo_root, path)
-        cwd_inside = real_under(current_cwd, path)
+        # By identity, not by folded strings: one NTFS directory can hold `lane` and `Lane`.
+        cwd_inside = any(same_file(folder, path) for folder in (current_cwd, *current_cwd.parents))
         evidence = {
             "worktree": wt,
             "relative_path": relpath(repo_root, path),
@@ -1678,7 +1679,7 @@ def same_file(left: Path, right: Path) -> bool:
     """
     try:
         return os.path.samefile(left, right)
-    except OSError:
+    except (OSError, ValueError):  # ValueError: a NUL in a path read out of a git admin file
         return False
 
 
@@ -1752,14 +1753,18 @@ def verify_stash_recovery_worktree(
                 f"existing recovery worktree {wt_path} is registered at {head} on {branch or 'detached HEAD'}, "
                 f"expected stash {sha} on {ref}"
             )
-    # Git lists a worktree from its admin entry, and does not call a locked one, or a `.git` file that names a
-    # missing place, prunable. So the checkout's own pointer is read last, after the list.
-    try:
-        pointer = (wt_path / ".git").read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise HygieneError(unregistered) from exc
-    if not pointer.startswith("gitdir: ") or not same_file(wt_path / pointer[len("gitdir: ") :], admin_dir):
+    # Last, one git process inside the checkout: what git can use there now, and where its HEAD is now. The list
+    # above can be stale by this point, and it calls neither a locked worktree nor a `.git` file that names a
+    # missing place prunable. Nothing is read after this.
+    last = run_git(wt_path, ["rev-parse", "--git-dir", "HEAD^{commit}", "--symbolic-full-name", "HEAD"])
+    commands.append(command_record(last, mutates=False))
+    seen = last.stdout.split("\n")
+    if last.returncode != 0 or len(seen) < 3 or not same_file(wt_path / seen[0], admin_dir):
         raise HygieneError(unregistered)
+    if seen[1].lower() != sha.lower() or seen[2] != ref:
+        raise HygieneError(
+            f"existing recovery worktree {wt_path} is now at {seen[1]} on {seen[2]}, expected stash {sha} on {ref}"
+        )
 
 
 def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
@@ -1815,9 +1820,10 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
                 (created if proven else unproven).append(f"worktree {wt_path}")
             notes = []
             if created:
-                notes.append(f"this apply already created and left in place: {', '.join(created)}")
+                # What this call made and never removes; another process may since have moved or deleted it.
+                notes.append(f"this apply created and did not remove: {', '.join(created)}")
             if unproven:
-                notes.append(f"left in place, not proven to be from this apply: {', '.join(unproven)}")
+                notes.append(f"present, not proven to be from this apply: {', '.join(unproven)}")
             if not notes:
                 raise
             # A refused apply writes no receipt, so the error carries what this call did and what it found.
