@@ -1416,31 +1416,36 @@ TEST(LookAssistSamplerProcess, APixelMapThatTheReceiptCannotUseIsNotLookedFor)
     const QString path = tinyClip();
     if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
     int detected = 0;
+    QString map;
     {
         const PlayerClip open(path);
         detected = llrpDetectFocusDotFixMode(open.clip);
+        map = QString::asprintf("%x_%ix%i", open.clip->IDNT.cameraModel, open.clip->RAWI.raw_info.width,
+                                open.clip->RAWI.raw_info.height);
     }
     Process::Options missing;   // the lookup comes before the launch, so none is needed
     missing.program = QDir::tempPath() + QStringLiteral("/no such sampler.exe");
     const auto child = childFor(path, missing);
-    std::atomic<int> focusMaps{0}, badMaps{0};
-    const LookupWatch watch([&](const QString &name) {
-        if (name.endsWith(QStringLiteral(".fpm"))) ++focusMaps;
-        if (name.endsWith(QStringLiteral(".bpm"))) ++badMaps;
-    });
-    for (const bool rawFixes : {false, true})
-        for (const int focus : {-1, 0, 1, 2})
-            for (const int bad : {0, 1, 2, 3})
-            {
-                Sampler::Job job = clipJob(path, 2, 1);
-                job.receipt.setRawFixesEnabled(rawFixes);
-                job.receipt.setFocusPixels(focus);
-                job.receipt.setBadPixels(bad);
-                focusMaps = badMaps = 0;
-                ASSERT_EQ(std::string("launch_failed"), outcomeOf(child, job).fallback.toStdString());
-                ASSERT_EQ(int(rawFixes && (focus == -1 ? detected : focus) != 0), focusMaps.load());
-                ASSERT_EQ(int(rawFixes && bad == 3), badMaps.load());
-            }
+    for (const bool checkFocus : {true, false})
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const ScopedCurrentDir here(dir.path());
+        const QString mapFile = map + (checkFocus ? QStringLiteral(".fpm") : QStringLiteral(".bpm"));
+        ASSERT_TRUE(writeFile(mapFile, "8 8\n"));
+        for (const bool rawFixes : {false, true})
+            for (const int focus : {-1, 0, 1, 2})
+                for (const int bad : {0, 1, 2, 3})
+                {
+                    Sampler::Job job = clipJob(path, 2, 1);
+                    job.receipt.setRawFixesEnabled(rawFixes);
+                    job.receipt.setFocusPixels(focus);
+                    job.receipt.setBadPixels(bad);
+                    const bool used = rawFixes && (checkFocus ? (focus == -1 ? detected : focus) != 0 : bad == 3);
+                    ASSERT_EQ(std::string(used ? "pixel_map_file" : "launch_failed"),
+                              outcomeOf(child, job).fallback.toStdString());
+                }
+    }
 }
 
 /* Every time input of the wait, on a fake clock: the first sample and the exit come from 300 ms before to 300 ms after their
@@ -2087,6 +2092,52 @@ TEST(LookAssistSamplerProcess, JobObjectFailsClosedWhenHandleListAttributeUpdate
     ASSERT_TRUE(args.inheritHandles);
     ASSERT_TRUE(okInherited[0] == base.hStdInput && okInherited[1] == base.hStdOutput && okInherited[2] == base.hStdError);
     DeleteProcThreadAttributeList(list);
+}
+
+TEST(LookAssistSamplerProcess, APixelMapJunctionOrReparseCwdFailsClosedWithoutTraversing)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QString map;
+    {
+        const PlayerClip open(path);
+        map = QString::asprintf("%x_%ix%i", open.clip->IDNT.cameraModel, open.clip->RAWI.raw_info.width,
+                                open.clip->RAWI.raw_info.height);
+    }
+    Process::Options missing;   // if preflight fails to stop, launch returns launch_failed without spawning
+    missing.program = QDir::tempPath() + QStringLiteral("/no such sampler.exe");
+    const auto child = childFor(path, missing);
+
+    // 1. Dangling .fpm and .bpm junctions: QFileInfo::exists follows the junction and returns false (launch_failed),
+    //    whereas GetFileAttributesW sees FILE_ATTRIBUTE_REPARSE_POINT without traversing and fails closed (pixel_map_file).
+    for (const bool checkFocus : {true, false})
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString target = dir.filePath(QStringLiteral("gone"));
+        ASSERT_TRUE(QDir().mkdir(target));
+        const QString linkPath = dir.filePath(map + (checkFocus ? QStringLiteral(".fpm") : QStringLiteral(".bpm")));
+        const Junction junction(linkPath, target);
+        ASSERT_TRUE(QDir().rmdir(target));
+
+        const ScopedCurrentDir here(dir.path());
+        Sampler::Job job = clipJob(path, 2, 1);
+        job.receipt.setRawFixesEnabled(true);
+        job.receipt.setFocusPixels(checkFocus ? FP_ON : 0);
+        job.receipt.setBadPixels(checkFocus ? 0 : 3);
+        ASSERT_EQ(std::string("pixel_map_file"), outcomeOf(child, job).fallback.toStdString());
+    }
+
+    // 2. Reparse-point current directory: Source::localFolder rejects the junction ancestor before probing the map.
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid() && QDir(dir.path()).mkpath(QStringLiteral("real/work")));
+    const Junction cwdLink(dir.filePath(QStringLiteral("link")), dir.filePath(QStringLiteral("real")));
+    const ScopedCurrentDir here(dir.filePath(QStringLiteral("link/work")));
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.receipt.setRawFixesEnabled(true);
+    job.receipt.setFocusPixels(FP_ON);
+    job.receipt.setBadPixels(0);
+    ASSERT_EQ(std::string("pixel_map_file"), outcomeOf(child, job).fallback.toStdString());
 }
 
 int lookAssistSamplerTestChild(int argc, char **argv)

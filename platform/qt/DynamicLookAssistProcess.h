@@ -655,6 +655,28 @@ private:
         return outcome;
     }
 
+    // Checks whether a pixel map may exist in the player's current folder without traversing junctions, symlinks,
+    // or network shares (before the child's silence timer starts). Any non-local cwd, reparse point, or non-absence
+    // error fails closed so the caller falls back in-process without blocking.
+    static bool pixelMapMayExist(const QString &fileName)
+    {
+        const DWORD needed = GetCurrentDirectoryW(0, nullptr);
+        if (!needed) return true;
+        std::vector<wchar_t> cwdBuf(needed);
+        const DWORD len = GetCurrentDirectoryW(needed, cwdBuf.data());
+        if (!len || len >= needed) return true;
+        const QString cwd = QDir::fromNativeSeparators(QString::fromWCharArray(cwdBuf.data(), int(len)));
+        if (!Source::localFolder(cwd)) return true;
+        const QString fullPath = (cwd.endsWith(QLatin1Char('/')) ? cwd : cwd + QLatin1Char('/')) + fileName;
+        const DWORD attrs = GetFileAttributesW(TempFolder::extendedNativePath(fullPath).c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES)
+        {
+            const DWORD err = GetLastError();
+            return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+        }
+        return true;
+    }
+
     // On the sampler thread. A cancelled run returns an outcome with neither a curve nor a reason.
     static Outcome run(const Sampler::Job &job, const OpenClip &open, Request::Writer writer, const Options &options,
                        const std::function<bool()> &cancelled, const Sampler::ProgressCallback &progress)
@@ -681,8 +703,8 @@ private:
             return fallback(QStringLiteral("external_dark_frame"));
         const int focusPixels = receipt.focusPixels() == -1 ? open.focusPixels : receipt.focusPixels();
         if (receipt.rawFixesEnabled()
-            && ((focusPixels != 0 && QFileInfo::exists(open.pixelMap + QStringLiteral(".fpm")))
-                || (receipt.badPixels() == 3 && QFileInfo::exists(open.pixelMap + QStringLiteral(".bpm")))))
+            && ((focusPixels != 0 && pixelMapMayExist(open.pixelMap + QStringLiteral(".fpm")))
+                || (receipt.badPixels() == 3 && pixelMapMayExist(open.pixelMap + QStringLiteral(".bpm")))))
             return fallback(QStringLiteral("pixel_map_file"));
         const QByteArray openIndex = Sampler::clipIndex(&open.read->clip);
 
