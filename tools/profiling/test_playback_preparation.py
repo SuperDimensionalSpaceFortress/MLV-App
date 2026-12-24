@@ -57,6 +57,33 @@ class MeasuredGrade(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(trace(), require_measured=True)
 
+    def test_rejects_conflicting_effective_scale_even_when_request_is_full(self):
+        for value in ("0", "2", "4", "8", "01", "bad", "", '"1"', "1 play_scale=1"):
+            rows = measured_trace()
+            rows[11] += " play_scale=" + value
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                check(rows, require_measured=True)
+        rows = measured_trace()
+        rows[11] = rows[11].replace("play_disable_alias=0", "play_disable_alias=1 play_scale=1")
+        with self.assertRaises(ValueError):
+            check(rows, require_measured=True)
+
+    def test_full_resolution_evidence_must_come_from_the_start_trigger(self):
+        rows = measured_trace()
+        self.assertNotIn("scale", check(rows, require_measured=True)["runtime"])
+        with self.assertRaises(ValueError):
+            check(rows, require_play_scale=True)
+        for i in (0, 8, 9, 10, 12, 13):
+            misplaced = rows.copy()
+            misplaced[i] += " play_scale=1"
+            with self.subTest(index=i), self.assertRaises(ValueError):
+                check(misplaced, require_play_scale=True)
+        rows[11] += " play_scale=1"
+        self.assertEqual(1, check(rows, require_play_scale=True)["runtime"]["scale"])
+        rows[2] = rows[2].replace("measured=1", "measured=0")
+        with self.assertRaises(ValueError):
+            check(rows, require_play_scale=True)
+
     def test_rejects_partial_stale_changed_or_repeated_grade(self):
         for index, old, new in [
                 (1, "fallback=none", "fallback=child_exit_15"), (1, "2" * 64, "5" * 64),

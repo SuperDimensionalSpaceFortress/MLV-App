@@ -4,7 +4,10 @@ Use the launch receipt's log digest. Requires fresh sampling. Cached or static
 looks and ambiguous traces are ineligible for this diagnostic. Use
 --require-measured for integrated logs with sampler and Play evidence.
 It requires the untrimmed curve to match and the grade binding to survive
-Play in this run. Compare the returned curve digest across legs separately.
+Play in this run. Use --require-play-scale for new full-resolution comparisons.
+It includes the measured checks and requires the effective scale at Play.
+Older logs without that field can still describe preparation and the grade.
+Compare the returned curve digest across legs separately.
 The binding includes live controls and can differ across debayer choices. No launch,
 writes, performance credit or inference of the actual rendering backend.
 """
@@ -39,7 +42,7 @@ EVENT = re.compile(BASE + r")\b")
 MEASURED_EVENT = re.compile(BASE + r"|look_assist\.dynamic\.sampler|play\.(?:toggled|triggered)\.\w+)\b")
 
 
-def measured_grade(rows):
+def measured_grade(rows, *, require_play_scale=False):
     sampling, sampler, done, _, _, _, _, toggle, play, toggled, trigger, triggered = rows
     for fields, key in ((sampling, "inputs_sha256"), (done, "curve_sha256"), (done, "binding_sha256")):
         require(re.fullmatch("[0-9a-f]{64}", fields.get(key, "")), "missing or invalid grade digest")
@@ -62,12 +65,20 @@ def measured_grade(rows):
             and triggered.get("play_raw") == sampling.get("raw_fixes_enabled"), "Play settings changed")
     runtime = {key: number(triggered.get("play_" + key, ""), 2 if key == "iso" else 1)
                for key in ("raw", "iso", "interp", "alias", "fullres", "force_mean", "disable_alias")}
+    # The requested scale alone cannot attest to the setting used when
+    # applying DualIsoPlaybackPolicy. Its alias override requires x4 or x8.
+    if require_play_scale or "play_scale" in triggered:
+        require(triggered.get("play_scale") == play.get("scale_request") == "1",
+                "missing or inconsistent full-resolution Play scale")
+        require(runtime["disable_alias"] == 0, "alias override at full resolution")
+        runtime["scale"] = 1
     return dict(sampler=mode, fallback=fallback, sampling_ms=number(sampler.get("elapsed_ms", "")),
                 inputs_sha256=sampling["inputs_sha256"], curve_sha256=done["curve_sha256"],
                 binding_sha256=done["binding_sha256"], runtime=runtime)
 
 
-def verify(raw, digest, *, require_measured=False):
+def verify(raw, digest, *, require_measured=False, require_play_scale=False):
+    require_measured = require_measured or require_play_scale
     require(0 < len(raw) <= LIMIT and b"\0" not in raw, "invalid log size or encoding")
     require(hashlib.sha256(raw).hexdigest() == digest.lower(), "receipt log digest mismatch")
     rows = []
@@ -125,7 +136,7 @@ def verify(raw, digest, *, require_measured=False):
     require(done.get("dynamic") == "1" and 2 <= keys <= last - first + 1, "missing dynamic curve")
     result = dict(keyframes=keys, preparation_ms=wait, final_precheck_ms=final, position=pos)
     if require_measured:
-        result.update(measured_grade(rows))
+        result.update(measured_grade(rows, require_play_scale=require_play_scale))
     return result
 
 
@@ -134,9 +145,13 @@ if __name__ == "__main__":
     parser.add_argument("log", type=Path)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--require-measured", action="store_true")
+    parser.add_argument("--require-play-scale", action="store_true",
+                        help="require a measured grade and full effective scale at Play")
     args = parser.parse_args()
     try:
         with args.log.open("rb") as stream:
-            print(json.dumps(verify(stream.read(LIMIT + 1), args.sha256, require_measured=args.require_measured)))
+            print(json.dumps(verify(stream.read(LIMIT + 1), args.sha256,
+                                    require_measured=args.require_measured,
+                                    require_play_scale=args.require_play_scale)))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
