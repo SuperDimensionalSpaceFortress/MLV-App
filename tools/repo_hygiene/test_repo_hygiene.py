@@ -4548,7 +4548,7 @@ class RepoHygieneTests(unittest.TestCase):
         for wrapper, message, tip in (
             (branch_appears_before_create, "reference already exists", "b"),
             (branch_moves_before_worktree_add, "points to {b}, expected stash {a}", "b"),
-            (worktree_list_fails, "is not a registered worktree of this repository", "a"),
+            (worktree_list_fails, "git worktree list could not be read: simulated list failure", "a"),
         ):
             with self.subTest(case=wrapper.__name__):
                 fx = self.renumbered_stash_fixture()
@@ -4563,6 +4563,93 @@ class RepoHygieneTests(unittest.TestCase):
                 after = self.recovery_destination_state(fx)
                 self.assertEqual(after[0], fx[tip])
                 self.assertEqual(after[2], stashes)
+
+    def test_stash_promote_refuses_a_stale_read_or_a_borrowed_registration(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def copy_over_stale_entry(fx: dict, stale_branch: str, stale_sha: str) -> None:
+            """A stale admin entry still names the recovery path; the directory there is a copy of another worktree."""
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+            if stale_branch != fx["branch"]:
+                git(fx["repo"], "update-ref", f"refs/heads/{stale_branch}", stale_sha)
+            git(fx["repo"], "worktree", "add", "--force", str(fx["wt"]), stale_branch)
+            shutil.rmtree(fx["wt"])
+            elsewhere = self.tempdir / f"elsewhere-{fx['a'][:12]}"
+            git(fx["repo"], "worktree", "add", "--force", str(elsewhere), fx["branch"])
+            shutil.copytree(elsewhere, fx["wt"])
+
+        for case in ("stale_entry_on_another_branch", "stale_entry_on_the_recovery_branch"):
+            with self.subTest(case=case):
+                fx = self.renumbered_stash_fixture()
+                if case == "stale_entry_on_another_branch":
+                    copy_over_stale_entry(fx, "other", fx["b"])
+                else:
+                    copy_over_stale_entry(fx, fx["branch"], fx["a"])
+                before = self.recovery_destination_state(fx)
+                with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                    fx["apply"]()
+                self.assertEqual(self.recovery_destination_state(fx), before)
+
+        for case in ("advances_during_reuse", "advances_during_create"):
+            with self.subTest(case=case):
+                fx = self.renumbered_stash_fixture()
+                if case == "advances_during_reuse":
+                    fx["apply"]()
+
+                def advance_after_head_read(root: Path, args: list, check: bool = False) -> object:
+                    result = real_run_git(root, args)
+                    if list(args) == ["rev-parse", "--verify", "HEAD^{commit}"] and root.resolve() == fx["wt"].resolve():
+                        git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+                    return result
+
+                with patch.object(hygiene_core, "run_git", advance_after_head_read):
+                    with self.assertRaisesRegex(HygieneError, f"is registered at {fx['b']}"):
+                        fx["apply"]()
+
+    def test_stash_promote_failure_after_a_mutation_names_what_was_left(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def failed_list_with_plausible_output(fx: dict, root: Path, args: list) -> object:
+            result = real_run_git(root, args)
+            if args == ["worktree", "list", "--porcelain"] and fx["wt"].exists():
+                return hygiene_core.CommandResult(result.args, 1, result.stdout, "simulated list failure")
+            return result
+
+        def failed_worktree_add(fx: dict, root: Path, args: list) -> object:
+            if args[:2] == ["worktree", "add"]:
+                return hygiene_core.CommandResult(["git", *args], 1, "", "simulated add failure")
+            return real_run_git(root, args)
+
+        for wrapper, cause, left_worktree in (
+            (failed_list_with_plausible_output, "worktree list could not be read", True),
+            (failed_worktree_add, "simulated add failure", False),
+        ):
+            with self.subTest(case=wrapper.__name__):
+                fx = self.renumbered_stash_fixture()
+
+                def wrapped(root: Path, args: list, check: bool = False) -> object:
+                    return wrapper(fx, root, list(args))
+
+                with patch.object(hygiene_core, "run_git", wrapped):
+                    with self.assertRaises(HygieneError) as raised:
+                        fx["apply"]()
+                message = str(raised.exception)
+                self.assertIn(cause, message)
+                self.assertIn(f"already created and left in place: branch {fx['branch']}", message)
+                self.assertEqual(f"worktree {fx['wt'].resolve()}" in message, left_worktree)
+                self.assertEqual(fx["wt"].exists(), left_worktree)
+
+        with self.subTest(case="scan_refuses_an_unreadable_worktree_list"):
+            repo = self.init_repo()
+
+            def list_fails(root: Path, args: list, check: bool = False) -> object:
+                if list(args) == ["worktree", "list", "--porcelain"]:
+                    return hygiene_core.CommandResult(["git", *args], 1, "", "simulated list failure")
+                return real_run_git(root, args, check)
+
+            with patch.object(hygiene_core, "run_git", list_fails):
+                with self.assertRaisesRegex(HygieneError, "worktree list could not be read"):
+                    run_scan(repo, trust_local_base=True)
 
     def test_stash_promote_reports_created_or_reused_and_never_resets_a_dirty_worktree(self) -> None:
         fx = self.renumbered_stash_fixture()

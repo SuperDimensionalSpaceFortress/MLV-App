@@ -734,6 +734,9 @@ def resolve_integration_base(repo_root: Path, config: Dict[str, Any], trust_loca
 
 def parse_worktrees(repo_root: Path) -> List[Dict[str, Any]]:
     result = run_git(repo_root, ["worktree", "list", "--porcelain"])
+    if result.returncode != 0:
+        # A partial or empty list would read as "not a worktree", which lets a registered one pass as an orphan.
+        raise HygieneError("git worktree list could not be read: %s" % (result.stderr.strip() or result.returncode))
     blocks: List[List[str]] = []
     current: List[str] = []
     for line in result.stdout.splitlines():
@@ -1712,9 +1715,30 @@ def verify_stash_recovery_worktree(
         repo_common_dir = repo_root / repo_common_dir
     if os.path.normcase(str(wt_common_dir.resolve())) != os.path.normcase(str(repo_common_dir.resolve())):
         raise HygieneError(f"existing recovery worktree {wt_path} does not belong to this repository")
-    # A copied directory passes every check above; only the repository's own list says where its worktrees are.
-    if not any(os.path.normcase(item["path"]) == wt_key for item in parse_worktrees(repo_root)):
-        raise HygieneError(f"existing recovery directory {wt_path} is not a registered worktree of this repository")
+    # A copied directory passes every check above. Its .git file leads to an admin entry that names another path.
+    unregistered = f"existing recovery directory {wt_path} is not a registered worktree of this repository"
+    wt_git_dir = run_git(wt_path, ["rev-parse", "--git-dir"])
+    commands.append(command_record(wt_git_dir, mutates=False))
+    if wt_git_dir.returncode != 0 or not wt_git_dir.stdout.strip():
+        raise HygieneError(unregistered)
+    admin_dir = wt_path / wt_git_dir.stdout.strip()
+    try:
+        back_link = (admin_dir / "gitdir").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HygieneError(unregistered) from exc
+    if os.path.normcase(str((admin_dir / back_link).resolve())) != os.path.normcase(str((wt_path / ".git").resolve())):
+        raise HygieneError(unregistered)
+    # Read last: the branch can advance after the HEAD probe above, and a stale entry can name the same path.
+    entries = [item for item in parse_worktrees(repo_root) if os.path.normcase(item["path"]) == wt_key]
+    if not entries:
+        raise HygieneError(unregistered)
+    for entry in entries:
+        head, branch = str(entry.get("head", "")), str(entry.get("branch", ""))
+        if head.lower() != sha.lower() or f"refs/heads/{branch}" != ref:
+            raise HygieneError(
+                f"existing recovery worktree {wt_path} is registered at {head} on {branch or 'detached HEAD'}, "
+                f"expected stash {sha} on {ref}"
+            )
 
 
 def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
@@ -1746,13 +1770,21 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
         if update.returncode != 0:
             raise HygieneError(update.stderr.strip() or update.stdout.strip())
     if not wt_exists:
-        wt_root.mkdir(parents=True, exist_ok=True)
-        added = run_git(repo_root, ["worktree", "add", str(wt_path), branch])
-        commands.append(command_record(added, mutates=True))
-        if added.returncode != 0:
-            raise HygieneError(added.stderr.strip() or added.stdout.strip())
-        # The branch can move between the check and the checkout, so success is read from the new worktree.
-        verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
+        created = [f"branch {branch}"] if branch_created else []
+        try:
+            wt_root.mkdir(parents=True, exist_ok=True)
+            added = run_git(repo_root, ["worktree", "add", str(wt_path), branch])
+            commands.append(command_record(added, mutates=True))
+            if added.returncode != 0:
+                raise HygieneError(added.stderr.strip() or added.stdout.strip())
+            created.append(f"worktree {wt_path}")
+            # The branch can move between the check and the checkout, so success is read from the new worktree.
+            verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
+        except (HygieneError, OSError) as exc:
+            if not created:
+                raise
+            # A refused apply writes no receipt, so the error carries what this call did.
+            raise HygieneError(f"{exc} (this apply already created and left in place: {', '.join(created)})") from exc
     return {
         "changed": branch_created or not wt_exists,
         "message": (
