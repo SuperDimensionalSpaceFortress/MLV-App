@@ -744,6 +744,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=''),
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out='not-launched'),
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=r'C:\synthetic\dispatch-OTHER-CARD.log'),
+                dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=rf"C:\synthetic\dispatch-{orig_rows[0]['id']}0.log"),
                 dict(status='fired', pid=None, fired=None, out=None),
                 dict(status='fired', pid=0, fired='no', out='not-launched'),
             ):

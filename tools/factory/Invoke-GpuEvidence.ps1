@@ -88,7 +88,7 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
     }
     $validOut = {
         param($val, $actionId)
-        return ($val -is [string] -and $val.Trim() -ne '' -and $val.Contains($actionId, [System.StringComparison]::OrdinalIgnoreCase))
+        return ($val -is [string] -and $val.Trim() -ne '' -and $val -match ('(?<![A-Za-z0-9_])' + [regex]::Escape($actionId) + '(?![A-Za-z0-9_-])'))
     }
     $isAdmittedTerminal = ($existing.Count -eq 1 -and
         $existing[0].status -eq 'done' -and
