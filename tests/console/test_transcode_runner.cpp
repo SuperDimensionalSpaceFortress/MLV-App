@@ -2198,6 +2198,202 @@ TEST(TranscodeRunner, CancelledStalledPreLaunchAllowsImmediateReplacementBatch)
     ASSERT_TRUE(gate->waitForAllExited(5000));
 }
 
+TEST(TranscodeRunner, NoPostExitSnapshotRepairAndRepeatedCancelAlignment)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+
+    // 1. Cached success, primary replaced (ID 8) AND deleted (notFound), alias B intact (ID 7):
+    //    B exits 0, cancelAndWait(0) during post-exit probe -> [B] (never stale/deleted [A]).
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool deletePrimary = (mode == 1);
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R28_C1_A.MLV")));
+        const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R28_C1_B.MLV")));
+        TranscodeTask tAOk, tBOk, tBWriteAgain;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c1_a"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c1_b"), bPath, QByteArrayLiteral("B1"), 0, &tBOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c1_b2"), bPath, QByteArrayLiteral("B2"), 0, &tBWriteAgain));
+
+        auto gate = std::make_shared<BlockingProbeGate>();
+        std::atomic<bool> primaryAltered{false};
+        TranscodeJobRunner runner;
+        ChildStartLatch startLatch;
+        startLatch.onStarted = [gate](int count) {
+            if (count == 3) {
+                gate->blockNext.store(true);
+            }
+        };
+        startLatch.attach(runner);
+        runner.setOutputFileIdProbeForTest([gate, aPath, deletePrimary, &primaryAltered](const QString &p) {
+            if (gate->blockNext.load()) {
+                return gate->run(0x71, 7);
+            }
+            if (p == aPath && primaryAltered.load()) {
+                if (deletePrimary) {
+                    Id missing;
+                    missing.notFound = true;
+                    return missing;
+                }
+                return Id::fromRawIds(true, 0x71, 8, false, 0, 0, 0);
+            }
+            return Id::fromRawIds(true, 0x71, 7, false, 0, 0, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 2) {
+                primaryAltered.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tBWriteAgain}));
+        ASSERT_TRUE(startLatch.waitForCount(3));
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return gate->enteredCount.load() >= 1; }));
+        runner.cancelAndWait(0);
+        gate->releaseAll();
+        ASSERT_TRUE(gate->waitForAllExited(5000));
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == bPath);
+    }
+
+    // 2. Cached success, primary A intact (ID 7), alias B deleted pre-launch (notFound):
+    //    distinct new B exits 0, cancelAndWait(0) during post-exit probe -> [A, B].
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R28_C2_A.MLV")));
+        const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R28_C2_B.MLV")));
+        TranscodeTask tAOk, tBOk, tBNew;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c2_a"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c2_b"), bPath, QByteArrayLiteral("B1"), 0, &tBOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c2_b2"), bPath, QByteArrayLiteral("B_NEW"), 0, &tBNew));
+
+        auto gate = std::make_shared<BlockingProbeGate>();
+        std::atomic<bool> aliasDeleted{false};
+        TranscodeJobRunner runner;
+        ChildStartLatch startLatch;
+        startLatch.onStarted = [gate](int count) {
+            if (count == 3) {
+                gate->blockNext.store(true);
+            }
+        };
+        startLatch.attach(runner);
+        runner.setOutputFileIdProbeForTest([gate, bPath, &aliasDeleted](const QString &p) {
+            if (gate->blockNext.load()) {
+                return gate->run(0x72, 9);
+            }
+            if (p == bPath && aliasDeleted.load()) {
+                Id missing;
+                missing.notFound = true;
+                return missing;
+            }
+            return Id::fromRawIds(true, 0x72, 7, false, 0, 0, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 2) {
+                aliasDeleted.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tBNew}));
+        ASSERT_TRUE(startLatch.waitForCount(3));
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return gate->enteredCount.load() >= 1; }));
+        runner.cancelAndWait(0);
+        gate->releaseAll();
+        ASSERT_TRUE(gate->waitForAllExited(5000));
+        ASSERT_EQ(2, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().contains(aPath));
+        ASSERT_TRUE(runner.succeededOutputs().contains(bPath));
+    }
+
+    // 3. Cached failure, primary A deleted pre-launch (notFound), dangling symlink B -> A (notFound)
+    //    written and hung (both recorded-alias 3-task and unrecorded-alias 2-task variants) -> [].
+    for (int recordedAlias = 0; recordedAlias < 2; ++recordedAlias) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R28_C3_A.MLV")));
+        const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R28_C3_B.MLV")));
+        const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("r28_c3.ready")));
+        QFile::remove(readyFile);
+        TranscodeTask tAOk, tBOk, tBHang;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c3_a"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c3_b"), bPath, QByteArrayLiteral("B1"), 0, &tBOk));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("r28_c3_bh"), bPath, readyFile, &tBHang));
+
+        std::atomic<bool> primaryDeleted{false};
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([&primaryDeleted](const QString &) {
+            if (primaryDeleted.load()) {
+                Id missing;
+                missing.notFound = true;
+                return missing;
+            }
+            return Id::fromRawIds(true, 0x73, 7, false, 0, 0, 0);
+        });
+        const int targetHangIdx = recordedAlias ? 2 : 1;
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == targetHangIdx) {
+                primaryDeleted.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        const QList<TranscodeTask> batch = recordedAlias
+            ? QList<TranscodeTask>{tAOk, tBOk, tBHang}
+            : QList<TranscodeTask>{tAOk, tBHang};
+        ASSERT_TRUE(runner.start(batch));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= targetHangIdx + 1; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    }
+
+    // 4. [IMG_1 ok, IMG_2 ok, IMG_1 live]: repeated cancelAndWait(0) AND cancelAndWait(0)+cancelAndWait(2000)
+    //    must keep IMG_2 intact (never shift snapshot indices onto IMG_2).
+    for (int followWithWait = 0; followWithWait < 2; ++followWithWait) {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString img1 = QDir::toNativeSeparators(dir.filePath(QStringLiteral("IMG_1.MLV")));
+        const QString img2 = QDir::toNativeSeparators(dir.filePath(QStringLiteral("IMG_2.MLV")));
+        const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("r28_c4.ready")));
+        QFile::remove(readyFile);
+        TranscodeTask t1Ok, t2Ok, t1Hang;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c4_1"), img1, QByteArrayLiteral("ONE"), 0, &t1Ok));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r28_c4_2"), img2, QByteArrayLiteral("TWO"), 0, &t2Ok));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("r28_c4_1h"), img1, readyFile, &t1Hang));
+
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([img1](const QString &p) {
+            return Id::fromRawIds(true, 0x74, p == img1 ? 101 : 102, false, 0, 0, 0);
+        });
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+            ++started;
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({t1Ok, t2Ok, t1Hang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 3; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == img2);
+        if (followWithWait) {
+            runner.cancelAndWait(2000);
+        } else {
+            runner.cancelAndWait(0);
+        }
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == img2);
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == img2);
+    }
+}
+
 TEST(TranscodeRunner, UnavailableIdsPreserveCaseTwinsWhenFallbackIsCaseSensitive)
 {
     using Id = TranscodeJobRunner::OutputFileId;
