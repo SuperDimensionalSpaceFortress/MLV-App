@@ -321,6 +321,26 @@ class PlaybackHandoffTests(unittest.TestCase):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 inspect(sample.replace(old, new, 1))
 
+    def test_match_play_to_the_plan_even_if_the_recorded_settings_agree(self):
+        sample = log().replace("frame_telemetry=1", "frame_telemetry=1 position=0 drop_frame=1")
+        sample = sample.replace("wrapped=0", "wrapped=0 start_position=0 source_start_frame=0")
+        plan = ("0", "23.976", "1")
+        self.assertEqual(inspect(sample, expect_play=plan)["play_settings"],
+                         dict(start_frame=0, native_fps="23.976", drop_frame=True))
+        self.assertNotIn("play_settings", inspect(log()))
+        for old, new in ((" drop_frame=1", ""), ("drop_frame=1", "drop_frame=0"),
+                         ("drop_frame=1", "drop_frame=2"), ("fps_override=0", "fps_override=1"),
+                         ("23.976", "25.000"), ("pace_fps=23.976", "pace_fps=60.000"),
+                         ("position=0", "position=6"), (" position=0", " position=1"),
+                         (" start_position=0", ""), ("source_start_frame=0", "source_start_frame=1"),
+                         ("14,0,0,0,", "14,0,0,1,")):
+            self.assertIn(old, sample)
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                inspect(sample.replace(old, new), expect_play=plan)
+        for bad in (("00", "23.976", "1"), ("0", "23.9760", "1"), ("0", "23.976", "on")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                inspect(sample, expect_play=bad)
+
     def test_unpaced_needs_its_own_nonce_pacing_and_matching_timing_rows(self):
         base = log(2)
         prefix = base.split("start session=", 1)[0]
@@ -333,6 +353,12 @@ class PlaybackHandoffTests(unittest.TestCase):
         for i in range(2):
             sample += prefix + f"present_trace session=1 row={i},{i},2" + ",0"*19 + "\r\n"
         self.assertTrue(inspect(sample, pace="unpaced")["timing_ids_checked"])
+        pinned = sample.replace("frame_telemetry=1", "frame_telemetry=1 position=0")
+        pinned = pinned.replace("wrapped=0", "wrapped=0 start_position=0 source_start_frame=0")
+        result = inspect(pinned, pace="unpaced", expect_play=("0", "23.976", "0"))
+        self.assertFalse(result["play_settings"]["drop_frame"])
+        with self.assertRaises(ValueError):
+            inspect(pinned, pace="unpaced", expect_play=("0", "23.976", "1"))
         self.assertTrue(inspect(verbose(sample), pace="unpaced", require_swap_trace=True)["timing_ids_checked"])
         with self.assertRaises(ValueError):
             inspect(sample, pace="paced")

@@ -19,6 +19,12 @@ arm's logging settings for this check, as synchronous logging affects cadence.
 For new GPU runs use --require-swap-trace --require-stop-clock. The nested
 playback_window measures first swap through Play stop, including a genuine
 terminal pause. The original gate-based metrics also include summary overhead.
+
+For matched comparisons pass --expect-play START NATIVE_FPS DROP_FRAME using
+the planned frame, three-decimal source rate and intended drop mode (0 or 1).
+This checks the settings at Play and first delivered source, including in
+unpaced runs where the nominal source rate is not a throughput measurement.
+Independently verify the clip, preparation, segment duration and log binding.
 """
 import argparse
 import collections
@@ -225,8 +231,22 @@ def swap_trace(events, totals, serials, sources, compact, clock):
                 before_source=sources[idx], after_source=sources[idx + 1], **extra)
 
 
+def check_play_settings(start, summary, first_source, expected):
+    frame, fps, drop = expected
+    source = number(frame)
+    require(thousandths(fps) > 0 and drop in ("0", "1"), "invalid expected Play settings")
+    require(start.get("position") == summary.get("start_position") ==
+            summary.get("source_start_frame") == summary.get("first_presented_frame") == frame
+            and first_source == source, "unexpected initial frame")
+    require(summary.get("native_fps") == summary.get("pace_fps") == fps
+            and summary.get("fps_override") == "0", "unexpected native pace or override")
+    require(start.get("drop_frame") == drop, "unexpected drop mode at Play")
+    return dict(start_frame=source, native_fps=fps, drop_frame=drop == "1")
+
+
 def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
-          require_swap_trace=False, require_stop_clock=False, require_cpu_observations=False):
+          require_swap_trace=False, require_stop_clock=False, require_cpu_observations=False,
+          expect_play=None):
     require(0 < len(raw) <= LIMIT and b"\0" not in raw, "empty, oversized or binary log")
     require(hashlib.sha256(raw).hexdigest() == sha256.lower(), "log digest mismatch")
     require(re.fullmatch("[0-9a-fA-F]{32}", nonce), "invalid launcher nonce")
@@ -373,6 +393,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                     "timing trace and handoffs disagree")
         tag, trace = next(stream, (None, None))
     extra = {"presentation_window": presentation_window(summary, timing_summary, n)}
+    if expect_play is not None:
+        extra["play_settings"] = check_play_settings(start, summary, sources[0], expect_play)
     if require_swap_trace:
         compact = tag == "swap_ring"
         if compact:
@@ -398,6 +420,8 @@ def main():
     parser.add_argument("--require-swap-trace", action="store_true")
     parser.add_argument("--require-stop-clock", action="store_true")
     parser.add_argument("--require-cpu-observations", action="store_true")
+    parser.add_argument("--expect-play", nargs=3, metavar=("START", "NATIVE_FPS", "DROP_FRAME"),
+                        help="check initial source, native rate and drop mode, e.g. 0 23.976 1")
     for key in ("sha256", "nonce"):
         parser.add_argument("--" + key, required=True)
     for key in ("width", "height", "engine-mode"):
