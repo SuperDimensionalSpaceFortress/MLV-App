@@ -3575,6 +3575,34 @@ TEST(TranscodeRunner, LinuxMountCaseSensitivityHandlesVfatCheckOptionsAndUnknown
                 "2 3 8:2 / /mnt/sd rw - exfat /dev/sdb1 rw\n"
                 "3 2 8:3 / /mnt/sd rw - vfat /dev/sdc1 rw,check=s\n")
                 == CsState::Unknown);
+    // Case alias on a case-insensitive parent (exFAT) must still find a strict vfat check=s
+    // child mount; ambiguous distinct-spelling case-folded children fail closed to Unknown.
+    const QByteArray exfatParentStrictChild =
+        "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "2 1 8:16 / /mnt/exfat rw - exfat /dev/sdb1 rw\n"
+        "3 2 8:32 / /mnt/exfat/Strict rw - vfat /dev/sdc1 rw,check=s\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/exfat/strict/clip.mlv"), exfatParentStrictChild)
+                == CsState::CaseSensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/exfat/strict"), exfatParentStrictChild)
+                == CsState::CaseSensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/exfat/strict2/clip.mlv"), exfatParentStrictChild)
+                == CsState::CaseInsensitive);
+    // Under the strict vfat child, case-mismatched grandchild must NOT match.
+    const QByteArray exfatStrictGrandchild =
+        "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "2 1 8:16 / /mnt/exfat rw - exfat /dev/sdb1 rw\n"
+        "3 2 8:32 / /mnt/exfat/Strict rw - vfat /dev/sdc1 rw,check=s\n"
+        "4 3 8:48 / /mnt/exfat/Strict/Lower rw - exfat /dev/sdd1 rw\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/exfat/strict/lower/clip.mlv"), exfatStrictGrandchild)
+                == CsState::CaseSensitive);
+    // Distinct-spelling case collision among children of a CaseInsensitive parent -> Unknown.
+    const QByteArray exfatCaseCollision =
+        "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "2 1 8:16 / /mnt/exfat rw - exfat /dev/sdb1 rw\n"
+        "3 2 8:32 / /mnt/exfat/Strict rw - vfat /dev/sdc1 rw,check=s\n"
+        "4 2 8:48 / /mnt/exfat/strict rw - exfat /dev/sdd1 rw\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/exfat/strict/clip.mlv"), exfatCaseCollision)
+                == CsState::Unknown);
 
     // Runner-level confirmation: volatileInode + Unknown (unverified VFAT/check=s) treats
     // case twins conservatively as CaseSensitive and keeps the intact twin when the other fails.
