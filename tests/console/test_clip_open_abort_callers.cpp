@@ -590,9 +590,10 @@ TEST(ClipOpenAbortR4Wiring, ExportCurrentFrameHoldsTheClipAgainstDeferredReopens
     const QString frame = bodyBetween(source, QStringLiteral("void MainWindow::on_actionExportCurrentFrame_triggered()"),
                                       QStringLiteral("void MainWindow::on_checkBoxHighLightReconstruction_toggled(bool checked)"));
     ASSERT_FALSE(frame.isEmpty());
-    const int hold = frame.indexOf(QStringLiteral("m_exportInProgress = true;"));
+    // ASYNC-SINGLEFRAME-1141-1 r13: DialogHold sets and restores the flag and the pump's hold (test_export_clip_hold.cpp).
+    const int hold = frame.indexOf(QStringLiteral("export_clip_hold::DialogHold clipHold( m_lookAssistPump, m_exportInProgress );"));
     const int exec = frame.indexOf(QStringLiteral("exportDialog->exec();"));
-    const int release = frame.indexOf(QStringLiteral("m_exportInProgress = exportWasInProgress;"));
+    const int release = frame.indexOf(QStringLiteral("clipHold.release();"));
     ASSERT_TRUE(hold >= 0);
     ASSERT_TRUE(exec > hold);
     ASSERT_TRUE(release > exec);
@@ -609,11 +610,8 @@ TEST(ClipOpenAbortR4Wiring, ExportCurrentFrameHoldsTheClipAgainstDeferredReopens
     ASSERT_TRUE(rDropLocked > rLock);
     ASSERT_TRUE(rUnlock > rDropLocked);
     ASSERT_FALSE(frame.contains(QStringLiteral("m_pRenderThread->dropQueuedPlaybackReconWarms();")));
-    const int rHoldGuard = frame.indexOf(QStringLiteral("if( !exportWasInProgress )"));
-    const int rSetHold = frame.indexOf(QStringLiteral("m_lookAssistPump.setExternalHold( true );"));
-    ASSERT_TRUE(rHoldGuard >= 0);
-    ASSERT_TRUE(rSetHold > rHoldGuard);
-    ASSERT_TRUE(exec > rSetHold);
+    ASSERT_TRUE(rLock > hold);
+    ASSERT_TRUE(exec > rUnlock);
 }
 
 // adversary 0e65f0cc A2: every site that replaces the loaded clip with an empty object detaches the sliders
