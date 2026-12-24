@@ -23,15 +23,12 @@
  *    (decode or recon worker), render busy, and both at once, and counts how many
  *    upstream starts began while a downstream frame was still rendering or awaiting
  *    its present. Frames counted are not proof of overlap; this is.
- *    CPU-AMAZE-FULL-RES-OVERLAP-1 adds a window from Play to Stop (openPlayWindow(),
- *    playWindow()) and, for that window, the playback prep thread's build time and how
- *    much of it was beside a decode or recon and beside a render. The window is worked
- *    out by stamp when its row is printed. The prep numbers come from
- *    recorded spans (SpanLog), not from the running totals: the prep thread never takes
- *    the meter's lock, and the order in which events arrive cannot change them. The
- *    decode, recon and render spans they use leave out the wait for RenderFrameThread's
- *    lock (StageWorkSpan) but not a wait inside the engine, so a shared time is the most
- *    the overlap can be.
+ *    CPU-AMAZE-FULL-RES-OVERLAP-1 adds prepOverlap(): how long the playback prep thread built
+ *    between Play and Stop, and how much of that was beside a decode or recon and beside a
+ *    render. It works from recorded spans (SpanLog) and shares nothing with the counter above:
+ *    no lock, and no number. The decode, recon and render spans it uses leave out the wait for
+ *    RenderFrameThread's lock (StageWorkSpan) but not a wait inside the engine, so a shared
+ *    time is the most the overlap can be.
  */
 
 #ifndef PLAYBACKDECODERENDEROVERLAP_H
@@ -118,14 +115,6 @@ struct OverlapSnapshot
     double renderBusyMs = 0.0;             //!< wall time with the render thread busy
     double overlapMs = 0.0;                //!< wall time with both busy at once
     double windowMs = 0.0;                 //!< wall time since reset
-    bool prepMeasured = false;             //!< false: none of the prep fields below is available (never read them as 0)
-    double prepBusyMs = 0.0;               //!< wall time with the playback prep thread building a frame
-    /* Inside a stage's calls the engine may wait for one of its locks or for another thread's decode, and nothing tells
-     * the meter. So time shared with a stage is the most the overlap can be; it is the overlap only when it is none. */
-    double prepUpstreamOverlapMaxMs = 0.0; //!< ...while a decode or recon worker was in a stage's calls
-    double prepRenderOverlapMaxMs = 0.0;   //!< ...while the render thread was
-    bool prepUpstreamOverlapExact = false; //!< the line above is the overlap itself
-    bool prepRenderOverlapExact = false;
 
     /*! Share of render-busy time that some decode/recon ran under: 0 = strictly serial. */
     double overlapFractionOfRender() const
@@ -355,43 +344,44 @@ enum class WorkStage
     Render
 };
 
-/*! One stage call that feeds the totals, as it was made. */
-struct StageCall
+/*! What prepOverlap() found between Play and Stop. */
+struct PrepOverlap
 {
-    double ms = 0.0;
-    WorkStage stage = WorkStage::Decode;
-    bool begin = false;
-    bool flag = false;            //!< downstreamFrameInFlight or upstreamWorkInFlight of a begin
-    bool heldForRender = false;   //!< a recon begin that noteReconHeldForRender() came before
+    bool prepMeasured = false;             //!< false: none of the fields below is available (never read them as 0)
+    double prepBusyMs = 0.0;               //!< wall time with the playback prep thread building a frame
+    /* Inside a stage's calls the engine may wait for one of its locks or for another thread's decode, and nothing tells
+     * the meter. So time shared with a stage is the most the overlap can be; it is the overlap only when it is none. */
+    double prepUpstreamOverlapMaxMs = 0.0; //!< ...while a decode or recon worker was in a stage's calls
+    double prepRenderOverlapMaxMs = 0.0;   //!< ...while the render thread was
+    bool prepUpstreamOverlapExact = false; //!< the time shared with upstream is the overlap itself
+    bool prepRenderOverlapExact = false;
 };
-
-/*! How many stage calls may land after a play window's own stamps are read and before the meter hears of them, the start
- *  stamp in openPlayWindow() and the end stamp in playWindow(). A frame makes at most six, and after either stamp the GUI
- *  asks for no more than the lookahead before it gets here. */
-inline constexpr size_t kLateStageCalls = 256;
 
 /*! Thread-safe: the decode worker, the recon worker and the render thread each
  *  report their own spans. Times are milliseconds on one monotonic clock.
- *  CPU-AMAZE-FULL-RES-OVERLAP-1: two sets of totals hear every call. One runs from reset() to snapshot(). The other covers
- *  the window from Play to Stop and goes by the calls' own stamps: a call that lands late, on either side of either stamp,
- *  is still counted where its stamp puts it. reset() does not touch it. The playback prep thread reports its builds too, and
- *  each stage the span of its own work beside the call that feeds the totals; neither takes this class's lock.
- *  A caller of those announces its clock read first (announceWorkStamp / announcePrepStamp). Then a play window that
- *  finds no announcement open knows every stamp up to its own time is recorded. */
+ *  CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread reports its builds too, and each stage the span of its own work
+ *  beside the call that feeds the counter. Those go to the span logs and never take this class's lock. A caller announces
+ *  its clock read first (announceWorkStamp / announcePrepStamp), so a reader that finds no announcement open knows that
+ *  every stamp up to its own time is recorded. */
 class OverlapMeter
 {
 public:
     explicit OverlapMeter( size_t spanCapacity = kOverlapSpanCapacity )
         : m_prepWork( spanCapacity ), m_decodeWork( spanCapacity ), m_reconWork( spanCapacity ), m_renderWork( spanCapacity )
     {
-        m_play.start( 0.0 );   // it keeps count of what is running from the first call on
     }
 
     void reset( double nowMs )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
-        m_totals = Totals();
-        m_totals.start( nowMs );
+        m_snapshot = OverlapSnapshot();
+        m_upstreamActive = 0;
+        m_decodeActive = 0;
+        m_reconActive = 0;
+        m_renderActive = 0;
+        m_resetMs = nowMs;
+        m_lastMs = nowMs;
+        m_armed = true;
     }
 
     void upstreamBegin( double nowMs, bool downstreamFrameInFlight,
@@ -399,45 +389,54 @@ public:
     {
         std::lock_guard<std::mutex> lock( m_mutex );
         if( stage == UpstreamStage::Recon ) noteReconActivityLocked( true );
-        m_totals.upstreamBegin( nowMs, downstreamFrameInFlight, stage );
-        StageCall c{ nowMs, WorkStage::Decode, true, downstreamFrameInFlight, false };
-        if( stage == UpstreamStage::Recon )
-        {
-            c.stage = WorkStage::Recon;
-            c.heldForRender = m_reconHeldForRender;
-            m_reconHeldForRender = false;
-        }
-        keepForPlayLocked( c );
+        if( !m_armed ) return;
+        advanceLocked( nowMs );
+        ++m_upstreamActive;
+        ++( stage == UpstreamStage::Decode ? m_decodeActive : m_reconActive );
+        ++m_snapshot.upstreamStarts;
+        if( downstreamFrameInFlight ) ++m_snapshot.upstreamStartsOverlapped;
     }
 
     void upstreamEnd( double nowMs, UpstreamStage stage = UpstreamStage::Recon )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
         if( stage == UpstreamStage::Recon ) noteReconActivityLocked( false );
-        m_totals.upstreamEnd( nowMs, stage );
-        const WorkStage ended = stage == UpstreamStage::Recon ? WorkStage::Recon : WorkStage::Decode;
-        keepForPlayLocked( StageCall{ nowMs, ended, false, false, false } );
+        if( !m_armed ) return;
+        advanceLocked( nowMs );
+        if( m_upstreamActive > 0 ) --m_upstreamActive;
+        int &active = stage == UpstreamStage::Decode ? m_decodeActive : m_reconActive;
+        if( active > 0 ) --active;
     }
 
     void noteReconHeldForRender()
     {
         std::lock_guard<std::mutex> lock( m_mutex );
-        if( m_totals.armed ) ++m_totals.sums.reconStartsHeldForRender;
-        m_reconHeldForRender = true;   // this call has no stamp: in the play window it goes with the start it announces
+        if( m_armed ) ++m_snapshot.reconStartsHeldForRender;
     }
 
     void renderBegin( double nowMs, bool upstreamWorkInFlight )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
-        m_totals.renderBegin( nowMs, upstreamWorkInFlight );
-        keepForPlayLocked( StageCall{ nowMs, WorkStage::Render, true, upstreamWorkInFlight, false } );
+        if( !m_armed ) return;
+        advanceLocked( nowMs );
+        ++m_renderActive;
+        ++m_snapshot.renderStarts;
+        if( upstreamWorkInFlight ) ++m_snapshot.renderStartsWithUpstreamInFlight;
     }
 
     void renderEnd( double nowMs )
     {
         std::lock_guard<std::mutex> lock( m_mutex );
-        m_totals.renderEnd( nowMs );
-        keepForPlayLocked( StageCall{ nowMs, WorkStage::Render, false, false, false } );
+        if( !m_armed ) return;
+        advanceLocked( nowMs );
+        if( m_renderActive > 0 ) --m_renderActive;
+    }
+
+    OverlapSnapshot snapshot( double nowMs )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        if( m_armed ) advanceLocked( nowMs );
+        return m_snapshot;
     }
 
     /*! CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build of one frame. That one thread only, and no lock:
@@ -447,44 +446,36 @@ public:
     void prepEnd( double nowMs ) { m_prepWork.end( nowMs ); }
 
     /*! The stage's own work, without the waits for a lock around it. Each stage's one thread only, and no lock, as for
-     *  prep. Used through StageWorkSpan. Only the prep overlaps read these; the totals never do. */
+     *  prep. Used through StageWorkSpan. Only prepOverlap() reads these. */
     void announceWorkStamp( WorkStage stage ) { workOf( stage ).announce(); }
     void workBegin( WorkStage stage, double nowMs ) { workOf( stage ).begin( nowMs ); }
     void workEnd( WorkStage stage, double nowMs ) { workOf( stage ).end( nowMs ); }
 
-    /*! Everything since reset(). The prep fields belong to the play window and are never given here. */
-    OverlapSnapshot snapshot( double nowMs )
+    /*! The prep thread's build time between playMs and stopMs, and the parts of it beside the other stages. Call it at any
+     *  time after stopMs was read. It takes no lock and allocates nothing: it waits for nobody and cannot fail. When the
+     *  logs cannot answer (a stamp is on its way, or a log no longer holds the whole window) nothing is measured. */
+    PrepOverlap prepOverlap( double playMs, double stopMs ) const
     {
-        std::lock_guard<std::mutex> lock( m_mutex );
-        return m_totals.upTo( nowMs );
-    }
-
-    /*! Play began at startMs. The window's counts start from zero; a stage that is running then runs on in it. */
-    void openPlayWindow( double startMs )
-    {
-        std::lock_guard<std::mutex> lock( m_mutex );
-        m_play.sums = OverlapSnapshot();
-        m_play.start( startMs );
-        m_playOpen = true;
-    }
-
-    /*! The window from Play to stopMs, read when its row is printed. Whatever was stamped after stopMs is left out, and the
-     *  other totals do not notice. The caller sees to it that every stage call stamped up to stopMs has been made. */
-    OverlapSnapshot playWindow( double stopMs )
-    {
-        Totals play;
-        {
-            std::lock_guard<std::mutex> lock( m_mutex );
-            if( !m_playOpen ) return OverlapSnapshot();
-            play = m_play;
-            for( size_t i = 0; i < m_keptCalls; ++i )
-            {
-                const StageCall &c = m_lateCalls[( m_oldestKept + i ) % kLateStageCalls];
-                if( c.ms <= stopMs ) play.takeInWindow( c );
-            }
-        }
-        OverlapSnapshot s = play.upTo( stopMs );
-        measurePrep( BusySpan{ play.resetMs, stopMs }, &s );
+        PrepOverlap s;
+        const BusySpan window{ playMs, stopMs };
+        const WorkLog *const logs[] = { &m_prepWork, &m_decodeWork, &m_reconWork, &m_renderWork };
+        SpanLog::View views[4];
+        // First: a stamp being taken now may be older than the window's end and is not in a log yet.
+        for( const WorkLog *log : logs ) if( log->stampPending.load() ) return s;
+        for( int i = 0; i < 4; ++i ) if( !logs[i]->spans.viewOf( window, &views[i] ) ) return s;
+        const SpanLog::View &prep = views[0];
+        const std::array<BusySpan, 1> whole = { { window } };
+        const double busyMs = sharedBusyMs( prep, whole, window );
+        const double upstreamMaxMs = sharedBusyMs( prep, views[1], window ) + sharedBusyMs( prep, views[2], window )
+                                   - sharedBusyMs( prep, views[1], views[2], window );   // decode or recon, not twice
+        const double renderMaxMs = sharedBusyMs( prep, views[3], window );
+        for( int i = 0; i < 4; ++i ) if( !logs[i]->spans.stillHolds( views[i] ) ) return s;
+        s.prepBusyMs = busyMs;
+        s.prepUpstreamOverlapMaxMs = upstreamMaxMs;
+        s.prepRenderOverlapMaxMs = renderMaxMs;
+        s.prepUpstreamOverlapExact = !( upstreamMaxMs > 0.0 );
+        s.prepRenderOverlapExact = !( renderMaxMs > 0.0 );
+        s.prepMeasured = true;
         return s;
     }
 
@@ -511,8 +502,8 @@ private:
         }
     }
 
-    /* What one thread was doing and when. Recorded armed or not and never cleared, so work running across a reset keeps
-     * its true begin and end; reset() drops a stage running across it from the totals, as it always did. */
+    /* What one thread was doing and when. Recorded armed or not and never cleared, so work running across a reset() keeps
+     * its true begin and end. */
     struct WorkLog
     {
         explicit WorkLog( size_t capacity ) : spans( capacity ) {}
@@ -536,137 +527,28 @@ private:
         return stage == WorkStage::Decode ? m_decodeWork : stage == WorkStage::Recon ? m_reconWork : m_renderWork;
     }
 
-    /* The newest calls wait here, so that the window's edges can still be put between them. */
-    void keepForPlayLocked( const StageCall &c )
+    void advanceLocked( double nowMs )
     {
-        if( m_keptCalls == kLateStageCalls )
-        {
-            m_play.takeInWindow( m_lateCalls[m_oldestKept] );
-            m_oldestKept = ( m_oldestKept + 1 ) % kLateStageCalls;
-            --m_keptCalls;
-        }
-        m_lateCalls[( m_oldestKept + m_keptCalls ) % kLateStageCalls] = c;
-        ++m_keptCalls;
+        if( nowMs <= m_lastMs ) return;
+        const double dt = nowMs - m_lastMs;
+        if( m_upstreamActive > 0 ) m_snapshot.upstreamBusyMs += dt;
+        if( m_decodeActive > 0 ) m_snapshot.decodeBusyMs += dt;
+        if( m_reconActive > 0 ) m_snapshot.reconBusyMs += dt;
+        if( m_renderActive > 0 ) m_snapshot.renderBusyMs += dt;
+        if( m_upstreamActive > 0 && m_renderActive > 0 ) m_snapshot.overlapMs += dt;
+        m_lastMs = nowMs;
+        m_snapshot.windowMs = nowMs - m_resetMs;
     }
-
-    /* Without the lock, so a long window's arithmetic holds up no stage; and without an allocation, so it cannot fail. */
-    void measurePrep( const BusySpan &window, OverlapSnapshot *s ) const
-    {
-        const WorkLog *const logs[] = { &m_prepWork, &m_decodeWork, &m_reconWork, &m_renderWork };
-        SpanLog::View views[4];
-        // First: a stamp being taken now may be older than the window's end and is not in a log yet.
-        for( const WorkLog *log : logs ) if( log->stampPending.load() ) return;
-        for( int i = 0; i < 4; ++i ) if( !logs[i]->spans.viewOf( window, &views[i] ) ) return;
-        const SpanLog::View &prep = views[0];
-        const std::array<BusySpan, 1> whole = { { window } };
-        const double busyMs = sharedBusyMs( prep, whole, window );
-        const double upstreamMaxMs = sharedBusyMs( prep, views[1], window ) + sharedBusyMs( prep, views[2], window )
-                                   - sharedBusyMs( prep, views[1], views[2], window );   // decode or recon, not twice
-        const double renderMaxMs = sharedBusyMs( prep, views[3], window );
-        for( int i = 0; i < 4; ++i ) if( !logs[i]->spans.stillHolds( views[i] ) ) return;
-        s->prepBusyMs = busyMs;
-        s->prepUpstreamOverlapMaxMs = upstreamMaxMs;
-        s->prepRenderOverlapMaxMs = renderMaxMs;
-        s->prepUpstreamOverlapExact = !( upstreamMaxMs > 0.0 );
-        s->prepRenderOverlapExact = !( renderMaxMs > 0.0 );
-        s->prepMeasured = true;
-    }
-
-    /* One set of running totals. Guarded by m_mutex. */
-    struct Totals
-    {
-        void start( double nowMs )
-        {
-            resetMs = nowMs;
-            lastMs = nowMs;
-            armed = true;
-        }
-
-        void upstreamBegin( double nowMs, bool downstreamFrameInFlight, UpstreamStage stage )
-        {
-            if( !armed ) return;
-            advance( nowMs );
-            ++upstreamActive;
-            ++( stage == UpstreamStage::Decode ? decodeActive : reconActive );
-            ++sums.upstreamStarts;
-            if( downstreamFrameInFlight ) ++sums.upstreamStartsOverlapped;
-        }
-
-        void upstreamEnd( double nowMs, UpstreamStage stage )
-        {
-            if( !armed ) return;
-            advance( nowMs );
-            if( upstreamActive > 0 ) --upstreamActive;
-            int &active = stage == UpstreamStage::Decode ? decodeActive : reconActive;
-            if( active > 0 ) --active;
-        }
-
-        void renderBegin( double nowMs, bool upstreamWorkInFlight )
-        {
-            if( !armed ) return;
-            advance( nowMs );
-            ++renderActive;
-            ++sums.renderStarts;
-            if( upstreamWorkInFlight ) ++sums.renderStartsWithUpstreamInFlight;
-        }
-
-        void renderEnd( double nowMs )
-        {
-            if( !armed ) return;
-            advance( nowMs );
-            if( renderActive > 0 ) --renderActive;
-        }
-
-        /* The play window's rule: a call stamped before the start only tells what is running at the start. */
-        void takeInWindow( const StageCall &c )
-        {
-            const OverlapSnapshot before = sums;
-            const UpstreamStage upstream = c.stage == WorkStage::Decode ? UpstreamStage::Decode : UpstreamStage::Recon;
-            if( c.stage == WorkStage::Render && c.begin ) renderBegin( c.ms, c.flag );
-            else if( c.stage == WorkStage::Render ) renderEnd( c.ms );
-            else if( c.begin ) upstreamBegin( c.ms, c.flag, upstream );
-            else upstreamEnd( c.ms, upstream );
-            if( c.heldForRender ) ++sums.reconStartsHeldForRender;
-            if( c.ms < resetMs ) sums = before;
-        }
-
-        OverlapSnapshot upTo( double nowMs )
-        {
-            if( armed ) advance( nowMs );
-            return sums;
-        }
-
-        void advance( double nowMs )
-        {
-            if( nowMs <= lastMs ) return;
-            const double dt = nowMs - lastMs;
-            if( upstreamActive > 0 ) sums.upstreamBusyMs += dt;
-            if( decodeActive > 0 ) sums.decodeBusyMs += dt;
-            if( reconActive > 0 ) sums.reconBusyMs += dt;
-            if( renderActive > 0 ) sums.renderBusyMs += dt;
-            if( upstreamActive > 0 && renderActive > 0 ) sums.overlapMs += dt;
-            lastMs = nowMs;
-            sums.windowMs = nowMs - resetMs;
-        }
-
-        OverlapSnapshot sums;
-        int upstreamActive = 0;
-        int decodeActive = 0;
-        int reconActive = 0;
-        int renderActive = 0;
-        double resetMs = 0.0;
-        double lastMs = 0.0;
-        bool armed = false;
-    };
 
     std::mutex m_mutex;
-    Totals m_totals;                   // reset() to snapshot()
-    Totals m_play;                     // the play window up to the oldest call in m_lateCalls
-    bool m_playOpen = false;
-    bool m_reconHeldForRender = false;
-    std::array<StageCall, kLateStageCalls> m_lateCalls;   // a ring: m_keptCalls of them from m_oldestKept on
-    size_t m_oldestKept = 0;
-    size_t m_keptCalls = 0;
+    OverlapSnapshot m_snapshot;
+    int m_upstreamActive = 0;
+    int m_decodeActive = 0;
+    int m_reconActive = 0;
+    int m_renderActive = 0;
+    double m_resetMs = 0.0;
+    double m_lastMs = 0.0;
+    bool m_armed = false;
     std::atomic<uint64_t> m_reconActivityWord{ 0 };   // packReconActivity( starts, active )
     WorkLog m_prepWork;                // each written by its one thread, without m_mutex
     WorkLog m_decodeWork;

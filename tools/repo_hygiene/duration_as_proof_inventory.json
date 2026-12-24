@@ -4625,22 +4625,22 @@
     },
     {
       "path": "platform/qt/PlaybackDecodeRenderOverlap.h",
-      "anchor": "s -> prepUpstreamOverlapExact = ! ( upstreamMaxMs > 0.0 ) ;",
+      "anchor": "s . prepUpstreamOverlapExact = ! ( upstreamMaxMs > 0.0 ) ;",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
-      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1: OverlapMeter::measurePrep(). The time shared by the prep builds and the decode/recon spans is an upper bound of their overlap, so only a bound of 0 is also the value; anything else is logged as unavailable. It picks what playback_smoke.overlap_summary prints, says nothing about whether a stage ran, and decides nothing.",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1: OverlapMeter::prepOverlap(). The time shared by the prep builds and the decode/recon spans is an upper bound of their overlap, so only a bound of 0 is also the value; anything else is logged as unavailable. It picks what playback_smoke.overlap_summary prints, says nothing about whether a stage ran, and decides nothing.",
       "lines": [
-        570
+        476
       ]
     },
     {
       "path": "platform/qt/PlaybackDecodeRenderOverlap.h",
-      "anchor": "s -> prepRenderOverlapExact = ! ( renderMaxMs > 0.0 ) ;",
+      "anchor": "s . prepRenderOverlapExact = ! ( renderMaxMs > 0.0 ) ;",
       "class": "value_fallback_select",
       "clock": "qpc_stage_clock",
       "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1: the same choice as the prepUpstreamOverlapExact row above, for the render spans.",
       "lines": [
-        571
+        477
       ]
     },
     {
@@ -4650,8 +4650,8 @@
       "clock": "other",
       "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: OverlapMeter is driven with literal injected times where no decode or recon work touches the prep span (one case has only a lock wait beside it), so the shared time must be exactly 0. The same tests pin prepBusyMs to 10 and 16 ms and require prepMeasured, so the 0 is a computed result, not that any stage ran.",
       "lines": [
-        494,
-        538,
+        495,
+        537,
         773
       ]
     },
@@ -4662,8 +4662,8 @@
       "clock": "other",
       "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the same injected-time OverlapMeter arithmetic as the prepUpstreamOverlapMaxMs row above, with no render work touching the prep span. No stage runs.",
       "lines": [
-        495,
-        539,
+        496,
+        538,
         774
       ]
     }

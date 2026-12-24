@@ -459,11 +459,12 @@ public:
                           uint64_t epoch, const std::function<void()> &onIdleLocked );
     void resetPipelineOverlapMeter( void );
     playback_overlap::OverlapSnapshot pipelineOverlapSnapshot( void );
-    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the window from Play to Stop, beside the two above. Its stamps are the caller's own
-     * (mlv_stage_timing_now()), read before either call: nothing here can hold them up. The second is made when the row
-     * is printed. */
-    void openPipelineOverlapPlayWindow( double startStageTime ) { m_overlapMeter.openPlayWindow( startStageTime * 1000.0 ); }
-    playback_overlap::OverlapSnapshot pipelineOverlapPlayWindow( double startStageTime, double endStageTime );
+    /* CPU-AMAZE-FULL-RES-OVERLAP-1: the prep builds between two stamps the caller has read (mlv_stage_timing_now()). No
+     * lock, unlike the two above. */
+    playback_overlap::PrepOverlap pipelinePrepOverlap( double playStageTime, double stopStageTime ) const
+    {
+        return m_overlapMeter.prepOverlap( playStageTime * 1000.0, stopStageTime * 1000.0 );
+    }
     /* CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build span (that thread only). No lock at all: not
      * m_mutex and not the meter's own, which renderEnd takes before a frame is published. */
     void notePlaybackPrepBegin( void )
