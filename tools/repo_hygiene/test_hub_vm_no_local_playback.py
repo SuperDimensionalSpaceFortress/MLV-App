@@ -2681,6 +2681,9 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
             problems.append("a kVenueLabels row is repeated or unreadable")
         if re.search(r"^\s*#", body, re.MULTILINE):
             problems.append("a preprocessor line inside kVenueLabels")
+        declared = len(re.findall(r"\bkVenueLabels\s*\[", header_text))
+        if declared != 1:
+            problems.append(f"kVenueLabels is declared {declared} times")
         return problems
 
     def test_the_host_label_table_equals_venues_json(self):
@@ -2707,6 +2710,11 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         disabled = text.replace(bachelor, "#if 0\n" + bachelor + "#endif\n")
         self.assertNotEqual(text, disabled)
         self.assertEqual(["a preprocessor line inside kVenueLabels"], self._venue_label_problems(disabled, venues))
+        # nor is a whole table under #if 0 with another one, spelled differently, under #else (adversary 09a0f686:A4)
+        table = re.search(r"inline constexpr VenueLabel kVenueLabels\[\].*?\n\};\n", text, re.DOTALL).group(0)
+        other = table.replace("kVenueLabels[]", "kVenueLabels [ ]").replace('"bachelor"', '"shadow"')
+        shadowed = text.replace(table, "#if 0\n" + table + "#else\n" + other + "#endif\n")
+        self.assertEqual(["kVenueLabels is declared 2 times"], self._venue_label_problems(shadowed, venues))
 
     def test_every_launcher_guard_equals_the_file(self):
         cfg = _config()

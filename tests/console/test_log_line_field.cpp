@@ -288,7 +288,15 @@ TEST(LogLineField, ASessionKeepsItsOwnSizesWhenAClipOpenClearsThem)
     RunSizes kept = sessionRunSizes(600, RunSizes(), playing);
     kept = sessionRunSizes(600, kept, cleared);
     ASSERT_TRUE(is(sessionRunSizes(600, kept, cleared), playing.render, playing.source));
-    ASSERT_TRUE(is(sessionRunSizes(601, kept, next), playing.render, playing.source));
+    // r3 (adversary 09a0f686:A1): a rename during Play reopens the same clip and Play goes on. A frame presented after the open is the last
+    // one, so its sizes win over the kept ones: 3616x2268, rename, 2x playback scale, one more frame, Stop. The same for another clip's frame.
+    const RunSizes reduced = { QSize(1808, 1134), QSize(3616, 2268) };
+    const RunSizes full = { QSize(3616, 2268), QSize(3616, 2268) };
+    const RunSizes keptFull = sessionRunSizes(600, RunSizes(), full);
+    ASSERT_TRUE(is(sessionRunSizes(601, keptFull, reduced), reduced.render, reduced.source));
+    ASSERT_TRUE(is(sessionRunSizes(601, kept, next), next.render, next.source));
+    // a second open after that frame keeps the newer sizes, not the first open's
+    ASSERT_TRUE(is(sessionRunSizes(601, sessionRunSizes(601, keptFull, reduced), cleared), reduced.render, reduced.source));
     // with no frame presented the facts are an earlier session's
     const RunSizes none = sessionRunSizes(0, playing, playing);
     ASSERT_TRUE(none.render.isEmpty() && none.source.isEmpty());

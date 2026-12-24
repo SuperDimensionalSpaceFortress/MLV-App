@@ -197,8 +197,9 @@ inline QSize presentedRenderSize( int renderedWidth, int renderedHeight, bool pr
 }
 
 // The sizes of one session's last presented frame. Opening another clip during Play clears the stored facts before Play stops for it,
-// so the opener keeps them first: `kept` wins over `current`, however often a clip is opened. With no frame presented the stored
-// facts are an earlier session's, so both sizes stay empty.
+// so the opener keeps them first: `kept` stands in for `current` until a later frame fills the cleared facts again (r3, adversary
+// 09a0f686:A1: a rename during Play reopens the clip and Play goes on). With no frame presented the stored facts are an earlier
+// session's, so both sizes stay empty.
 struct RunSizes
 {
     QSize render;
@@ -207,7 +208,7 @@ struct RunSizes
 inline RunSizes sessionRunSizes( qint64 presentedFrames, const RunSizes &kept, const RunSizes &current )
 {
     if( presentedFrames <= 0 ) return RunSizes();
-    return kept.source.isEmpty() ? current : kept;
+    return current.source.isEmpty() ? kept : current;
 }
 
 // What one playback session measured. A Look Assist value is 1, 0, or -1 when it could not be read ("na", never 0).
