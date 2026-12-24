@@ -4651,6 +4651,61 @@ class RepoHygieneTests(unittest.TestCase):
                 with self.assertRaisesRegex(HygieneError, "worktree list could not be read"):
                     run_scan(repo, trust_local_base=True)
 
+    def test_stash_promote_refuses_prunable_symbolic_and_half_added_destinations(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        with self.subTest(case="registration_turns_prunable_before_the_last_read"):
+            fx = self.renumbered_stash_fixture()
+            fx["apply"]()
+
+            def remove_dot_git_before_list(root: Path, args: list, check: bool = False) -> object:
+                if list(args) == ["worktree", "list", "--porcelain"] and (fx["wt"] / ".git").exists():
+                    if root.resolve() == fx["repo"].resolve() and remove_dot_git_before_list.armed:
+                        (fx["wt"] / ".git").unlink()
+                return real_run_git(root, args)
+
+            remove_dot_git_before_list.armed = False
+
+            def arm_after_git_dir(root: Path, args: list, check: bool = False) -> object:
+                if list(args) == ["rev-parse", "--git-dir"]:
+                    remove_dot_git_before_list.armed = True
+                return remove_dot_git_before_list(root, args)
+
+            with patch.object(hygiene_core, "run_git", arm_after_git_dir):
+                with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                    fx["apply"]()
+
+        with self.subTest(case="recovery_ref_is_a_dangling_symbolic_ref"):
+            fx = self.renumbered_stash_fixture()
+            git(fx["repo"], "symbolic-ref", fx["ref"], "refs/heads/topic")
+            with self.assertRaisesRegex(HygieneError, "is a symbolic ref or could not be read"):
+                fx["apply"]()
+            self.assertNotEqual(git(fx["repo"], "rev-parse", "--verify", "refs/heads/topic", check=False).returncode, 0)
+            self.assertEqual(git(fx["repo"], "symbolic-ref", fx["ref"]).stdout.strip(), "refs/heads/topic")
+            self.assertFalse(fx["wt"].exists())
+
+        with self.subTest(case="worktree_add_fails_after_populating_the_directory"):
+            fx = self.renumbered_stash_fixture()
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+
+            def add_then_fail(root: Path, args: list, check: bool = False) -> object:
+                result = real_run_git(root, args)
+                if list(args[:2]) == ["worktree", "add"]:
+                    return hygiene_core.CommandResult(result.args, 1, result.stdout, "post-checkout hook failed")
+                return result
+
+            with patch.object(hygiene_core, "run_git", add_then_fail):
+                with self.assertRaises(HygieneError) as raised:
+                    fx["apply"]()
+            self.assertIn(f"already created and left in place: worktree {fx['wt'].resolve()}", str(raised.exception))
+
+        with self.subTest(case="unicode_line_separator_inside_a_worktree_path"):
+            listing = "worktree C:/x/reports\u2028daily\nHEAD " + "a" * 40 + "\nbranch refs/heads/b\n\n"
+            answer = hygiene_core.CommandResult(["git"], 0, listing, "")
+            with patch.object(hygiene_core, "run_git", lambda root, args, check=False: answer):
+                parsed = hygiene_core.parse_worktrees(self.tempdir)
+            self.assertEqual(parsed[0]["path"], str(Path("C:/x/reports\u2028daily").resolve()))
+
     def test_stash_promote_reports_created_or_reused_and_never_resets_a_dirty_worktree(self) -> None:
         fx = self.renumbered_stash_fixture()
 

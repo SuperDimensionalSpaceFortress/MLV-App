@@ -739,7 +739,8 @@ def parse_worktrees(repo_root: Path) -> List[Dict[str, Any]]:
         raise HygieneError("git worktree list could not be read: %s" % (result.stderr.strip() or result.returncode))
     blocks: List[List[str]] = []
     current: List[str] = []
-    for line in result.stdout.splitlines():
+    # Only a newline ends a porcelain line; splitlines() would also cut a path at U+2028.
+    for line in result.stdout.split("\n"):
         if not line.strip():
             if current:
                 blocks.append(current)
@@ -763,6 +764,8 @@ def parse_worktrees(repo_root: Path) -> List[Dict[str, Any]]:
                 item["detached"] = True
             elif line == "bare":
                 item["bare"] = True
+            elif line.startswith("prunable"):
+                item["prunable"] = True
             elif line.startswith("locked"):
                 item["locked"] = True
                 item["lock_reason"] = line.partition(" ")[2]
@@ -1730,7 +1733,7 @@ def verify_stash_recovery_worktree(
         raise HygieneError(unregistered)
     # Read last: the branch can advance after the HEAD probe above, and a stale entry can name the same path.
     entries = [item for item in parse_worktrees(repo_root) if os.path.normcase(item["path"]) == wt_key]
-    if not entries:
+    if not entries or any(entry.get("prunable") for entry in entries):
         raise HygieneError(unregistered)
     for entry in entries:
         head, branch = str(entry.get("head", "")), str(entry.get("branch", ""))
@@ -1764,23 +1767,30 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
         verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
     branch_created = existing.returncode != 0
     if branch_created:
+        # A dangling symbolic ref reads as absent, and writing it would create whatever it points at.
+        symbolic = run_git(repo_root, ["symbolic-ref", "--quiet", ref])
+        commands.append(command_record(symbolic, mutates=False))
+        if symbolic.returncode != 1:
+            raise HygieneError(f"recovery branch {branch} is a symbolic ref or could not be read; nothing was changed")
         # An all-zero old value means "must not exist": a branch that appeared since the read is not overwritten.
-        update = run_git(repo_root, ["update-ref", ref, sha, "0" * len(sha)])
+        update = run_git(repo_root, ["update-ref", "--no-deref", ref, sha, "0" * len(sha)])
         commands.append(command_record(update, mutates=True))
         if update.returncode != 0:
             raise HygieneError(update.stderr.strip() or update.stdout.strip())
     if not wt_exists:
-        created = [f"branch {branch}"] if branch_created else []
         try:
             wt_root.mkdir(parents=True, exist_ok=True)
             added = run_git(repo_root, ["worktree", "add", str(wt_path), branch])
             commands.append(command_record(added, mutates=True))
             if added.returncode != 0:
                 raise HygieneError(added.stderr.strip() or added.stdout.strip())
-            created.append(f"worktree {wt_path}")
             # The branch can move between the check and the checkout, so success is read from the new worktree.
             verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
         except (HygieneError, OSError) as exc:
+            # `git worktree add` can fail after it has made the directory (a post-checkout hook), so look.
+            created = [f"branch {branch}"] if branch_created else []
+            if os.path.lexists(wt_path):
+                created.append(f"worktree {wt_path}")
             if not created:
                 raise
             # A refused apply writes no receipt, so the error carries what this call did.
