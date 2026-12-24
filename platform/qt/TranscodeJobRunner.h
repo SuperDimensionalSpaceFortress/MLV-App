@@ -203,7 +203,7 @@ public:
         m_activeOutputId = OutputFileId{};
         m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
         m_activeRecordStates.clear();
-        m_activeNoPostExitApplied = false;
+        m_activeNoPostExitApplied = NoPostExitApplied::None;
         // Detach any prior QProcess so synchronous FailedToStart/finished replacement
         // leaves Qt's unwinding callbacks isolated on the retired instance.
         detachProcess();
@@ -233,7 +233,7 @@ public:
             m_activeOutputId = OutputFileId{};
             m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
             m_activeRecordStates.clear();
-            m_activeNoPostExitApplied = false;
+            m_activeNoPostExitApplied = NoPostExitApplied::None;
             m_slotBusy = false;
             queueEmitFinished();
             return;
@@ -301,7 +301,7 @@ public:
             m_activeOutputId = OutputFileId{};
             m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
             m_activeRecordStates.clear();
-            m_activeNoPostExitApplied = false;
+            m_activeNoPostExitApplied = NoPostExitApplied::None;
             m_slotBusy = false;
             return;
         }
@@ -352,11 +352,17 @@ public:
                 const OutputFileId preLaunchId = m_activeOutputId;
                 const Qt::CaseSensitivity preLaunchCs = m_activeOutputCaseSensitivity;
                 // Never run synchronous filesystem probes on the GUI thread inside cancelAndWait.
-                // Guard with m_activeNoPostExitApplied and mutate m_activeRecordStates in lockstep
-                // so repeated cancelAndWait(0) / later PendingPostExit cancels never shift indices.
-                if (!m_activeNoPostExitApplied) {
-                    m_activeNoPostExitApplied = true;
-                    applyNoPostExitOutcome(hasProcessExitedZero(proc.data()),
+                // Allow upgrading a provisional live-child failure to a confirmed zero exit,
+                // while keeping m_activeRecordStates in lockstep with m_succeededRecords.
+                const bool exitedZero = hasProcessExitedZero(proc.data());
+                const bool shouldApply =
+                    (m_activeNoPostExitApplied == NoPostExitApplied::None)
+                    || (exitedZero && m_activeNoPostExitApplied == NoPostExitApplied::ProvisionalFailure);
+                if (shouldApply) {
+                    m_activeNoPostExitApplied = exitedZero
+                        ? NoPostExitApplied::ConfirmedZero
+                        : NoPostExitApplied::ProvisionalFailure;
+                    applyNoPostExitOutcome(exitedZero,
                                            completedPath,
                                            preLaunchId,
                                            preLaunchCs,
@@ -370,7 +376,7 @@ public:
                 m_activeOutputId = OutputFileId{};
                 m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
                 m_activeRecordStates.clear();
-                m_activeNoPostExitApplied = false;
+                m_activeNoPostExitApplied = NoPostExitApplied::None;
                 m_slotBusy = false;
             } else {
                 m_cancelBudgetSpent = true;
@@ -416,6 +422,8 @@ private:
         QList<ProbedAliasInfo> aliases;
     };
 
+    enum class NoPostExitApplied { None, ProvisionalFailure, ConfirmedZero };
+
     struct PendingPostExit
     {
         bool active = false;
@@ -426,7 +434,7 @@ private:
         OutputFileId preLaunchId;
         Qt::CaseSensitivity caseSensitivity = defaultPlatformCaseSensitivity();
         QList<ProbedRecordState> preLaunchRecordStates;
-        bool noPostExitApplied = false;
+        NoPostExitApplied noPostExitApplied = NoPostExitApplied::None;
     };
 
     struct ProbeRequest
@@ -776,8 +784,11 @@ private:
         m_activeOutputId = OutputFileId{};
         m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
         m_activeRecordStates.clear();
-        m_activeNoPostExitApplied = false;
-        if (!done.active || done.noPostExitApplied) {
+        m_activeNoPostExitApplied = NoPostExitApplied::None;
+        const bool shouldApply =
+            (done.noPostExitApplied == NoPostExitApplied::None)
+            || (done.ok && done.noPostExitApplied == NoPostExitApplied::ProvisionalFailure);
+        if (!done.active || !shouldApply) {
             return;
         }
         QList<ProbedRecordState> mutableStates = done.preLaunchRecordStates;
@@ -1215,7 +1226,11 @@ private:
                         *rstate = ProbedRecordState{};
                         return;
                     }
-                    removeMatchingAliasesAndState(existing, rstate, path, cs);
+                    // Primary was proven replaced or deleted pre-launch with no verified intact
+                    // alias; drop the stale record so unrelated fresh successes do not import it.
+                    m_succeededRecords.removeAt(i);
+                    preLaunchRecordStates.removeAt(i);
+                    --i;
                     continue;
                 }
                 if (existing.id.valid && preLaunchId.valid && !existing.id.sameFileAs(preLaunchId)) {
@@ -1288,7 +1303,7 @@ private:
                 const bool primaryMovedOrMissing = rstate && isPrimaryMovedOrMissing(existing, *rstate);
                 const bool primaryPointsToCandidate =
                     primaryMovedOrMissing && rstate->currentId.valid && rstate->currentId.sameFileAs(preLaunchId);
-                if (samePathSpelling(existing.path, path, cs) || primaryPointsToCandidate) {
+                if (samePathSpelling(existing.path, path, cs) || primaryPointsToCandidate || primaryMovedOrMissing) {
                     // Only promote an alias whose pre-launch probe verified it still resolves
                     // to existing.id and NOT to the replacement preLaunchId being truncated.
                     ProbedRecordState updatedState;
@@ -1339,7 +1354,7 @@ private:
     void recordSucceededOutput(const QString &path,
                                const OutputFileId &postExitId,
                                Qt::CaseSensitivity candidateCs,
-                               const QList<ProbedRecordState> &recordStates)
+                               QList<ProbedRecordState> recordStates)
     {
         for (int i = 0; i < m_succeededRecords.size(); ++i) {
             OutputRecord &existing = m_succeededRecords[i];
@@ -1404,6 +1419,12 @@ private:
                     appendAliasIfDistinct(existing, path);
                     return;
                 }
+                // Primary was proven replaced or deleted with no intact alias and does not
+                // match the new successful output; drop it instead of importing the stale path.
+                m_succeededRecords.removeAt(i);
+                recordStates.removeAt(i);
+                --i;
+                continue;
             }
         }
         m_succeededRecords.append(OutputRecord{path, {}, postExitId, candidateCs});
@@ -1574,11 +1595,11 @@ private:
                     const OutputFileId preLaunchId = m_activeOutputId;
                     const Qt::CaseSensitivity preLaunchCs = m_activeOutputCaseSensitivity;
                     QList<ProbedRecordState> preLaunchRecordStates = std::move(m_activeRecordStates);
-                    const bool noPostExitApplied = m_activeNoPostExitApplied;
+                    const NoPostExitApplied noPostExitApplied = m_activeNoPostExitApplied;
                     m_activeOutputId = OutputFileId{};
                     m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
                     m_activeRecordStates.clear();
-                    m_activeNoPostExitApplied = false;
+                    m_activeNoPostExitApplied = NoPostExitApplied::None;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
 
@@ -1599,7 +1620,10 @@ private:
                         // Synchronous completion delivered during cancelAndWait: finalize using
                         // cached pre-launch identity (never probing the filesystem synchronously)
                         // so direct finished listeners observe completion before cancelAndWait returns.
-                        if (!noPostExitApplied) {
+                        const bool shouldApply =
+                            (noPostExitApplied == NoPostExitApplied::None)
+                            || (ok && noPostExitApplied == NoPostExitApplied::ProvisionalFailure);
+                        if (shouldApply) {
                             applyNoPostExitOutcome(ok, task.outputPath, preLaunchId, preLaunchCs, preLaunchRecordStates);
                         }
                         if (!ok && !m_cancelled) {
@@ -1648,7 +1672,7 @@ private:
                     m_activeOutputId = OutputFileId{};
                     m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
                     m_activeRecordStates.clear();
-                    m_activeNoPostExitApplied = false;
+                    m_activeNoPostExitApplied = NoPostExitApplied::None;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
                     const QString err = m_cancelled
@@ -1728,7 +1752,7 @@ private:
         m_activeOutputId = OutputFileId{};
         m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
         m_activeRecordStates.clear();
-        m_activeNoPostExitApplied = false;
+        m_activeNoPostExitApplied = NoPostExitApplied::None;
         m_probingPreLaunch = true;
         dispatchProbe(ProbeRequest::Kind::PreLaunch,
                       batchGen,
@@ -1763,7 +1787,7 @@ private:
     bool m_probingPreLaunch = false;
     bool m_probingPostExit = false;
     bool m_inCancelAndWait = false;
-    bool m_activeNoPostExitApplied = false;
+    NoPostExitApplied m_activeNoPostExitApplied = NoPostExitApplied::None;
     bool m_cancelled = false;
     bool m_cancelBudgetSpent = false;
 };
