@@ -22,8 +22,19 @@
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
+$script:VenueCensusNative = $null   # (r15 pass 33 A2: the type the census runs on, Get-VenueCensusNativeType)
+
+function Test-VenueCensusNativeType($Type) {
+    # r16 (adversary pass 35 A4 on 28423e01): a census type is a [Type] whose CollectWithin exists; any other cached value (a DateTime a caller's alias answered) is none
+    $Type -is [type] -and $null -ne $Type.GetMethod('CollectWithin')
+}
+
 function Initialize-VenueLegSpecNative {
-    if ('VenueLegSpecNative' -as [type]) { return }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 35 A4 on 28423e01): every helper here is called through this module's own function object (${function:...}),
+    # never by name, so a caller's global alias of a helper's name (Get-VenueCensusNativeType -> Get-Date) cannot answer it; a cached value that is no census type is
+    # selected again.
+    if (& ${function:Test-VenueCensusNativeType} $script:VenueCensusNative) { return }
+    if (-not ('VenueLegSpecNative' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -35,6 +46,9 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 public static class VenueLegSpecNative {
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 34 A1 on 199609cb): the sha256 prefix of the source this type was compiled from, set by the module that compiled
+    // it (Get-VenueCensusNativeType); a type another revision compiled carries another value or none, and its census is never reused.
+    public static string Revision;
     // 0 OK (bytes), 1 FAILED (error), 2 TIMEOUT (no answer within timeoutMs, no bound at all, or the absolute end notAfterTicks reached before the read could start or
     // before its answer was taken). delayMs is an offline test seam (0 in production). notAfterTicks <= 0 means no absolute end.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) {
@@ -44,6 +58,24 @@ public static class VenueLegSpecNative {
     // r2 adversary pass 2 A4: the read also answers the file identity of the handle it read through, so the caller protects the identity whose bytes it judged (a file renamed
     // aside and replaced between the read and the census is still protected).
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
+        return ReadWithinFrom(path, delayMs, timeoutMs, notAfterTicks, 0L, out bytes, out error, out identity);
+    }
+    public static int ReadWithinFrom(string path, int delayMs, int timeoutMs, long notAfterTicks, long originTimestamp, out byte[] bytes, out string error) {
+        string identity;
+        return ReadWithinFrom(path, delayMs, timeoutMs, notAfterTicks, originTimestamp, out bytes, out error, out identity);
+    }
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 41 A3 on a3b3227f): a caller's own finalizer counts from the SAME origin it hands the native pass
+    // (ClockFrom), never from a second stopwatch started after it (a 2 s pause before that stopwatch read 29 s for an answer given at +31 s)
+    public sealed class CallClock {
+        readonly long origin;
+        public CallClock(long originTimestamp) { origin = originTimestamp; }
+        public long ElapsedMilliseconds { get { long d = System.Diagnostics.Stopwatch.GetTimestamp() - origin; return d <= 0L ? 0L : (long)Math.Floor(d * 1000.0 / System.Diagnostics.Stopwatch.Frequency); } }
+    }
+    public static CallClock ClockFrom(long originTimestamp) { return new CallClock(originTimestamp); }
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 40 A1 on 795ed40d): the relative cap is counted from originTimestamp (a Stopwatch.GetTimestamp() the CALLER
+    // took at its own entry; 0 = now), so a caller paused between computing its bound and this entry can never start a read after its cap (a remainder handed over at
+    // +29.9 s and a 200 ms pause before the call admitted the read at +30.1 s).
+    public static int ReadWithinFrom(string path, int delayMs, int timeoutMs, long notAfterTicks, long originTimestamp, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
         if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
@@ -53,6 +85,7 @@ public static class VenueLegSpecNative {
         // r2 adversary pass 2 A5: the relative cap is counted on the MONOTONIC clock (a wall-clock step cannot stretch it), the absolute end on the wall clock, and both are checked
         // again after the wait, so a result that completed before a suspended caller resumed past the end is still TIMEOUT.
         Bound b = new Bound(timeoutMs, notAfterTicks);
+        b.CountFrom(originTimestamp);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
@@ -83,21 +116,88 @@ public static class VenueLegSpecNative {
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
     // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
     sealed class Bound {
+        // r18 (adversary pass 40 A1 on 795ed40d): the cap may be counted from an EARLIER origin a caller took at its own entry (CountFrom, called before the worker
+        // starts): the time from that origin to the moment this bound's stopwatch started (rounded UP to whole ms) is taken off the cap, never added to it.
+        // r18 (adversary pass 41 A2 on a3b3227f): that start is derived from the stopwatch itself (now minus its elapsed ticks, the elapsed read FIRST so the start is
+        // never placed later than it was), never from a timestamp read beside it: a pause between that read and StartNew under-counted the time already spent.
         readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-        readonly long capMs; readonly long notAfter;
+        public void CountFrom(long originTimestamp) {
+            if (originTimestamp == 0L) { return; }
+            long elapsedTicks = sw.ElapsedTicks;
+            long started = System.Diagnostics.Stopwatch.GetTimestamp() - elapsedTicks;
+            if (originTimestamp >= started) { return; }
+            double spentMs = Math.Ceiling((started - originTimestamp) * 1000.0 / System.Diagnostics.Stopwatch.Frequency);
+            capMs = spentMs >= capMs ? 0L : capMs - (long)spentMs;
+        }
+        long capMs; readonly long notAfter;
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
-        public bool Over() {
-            if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
+        // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 35 A2 on 28423e01): Over() is OverAt's rule (the cap tested again after the wall sample), so a read or a
+        // worker step decides by the same samples a census answer does
+        public bool Over() { long ignored; return OverAt(out ignored); }
+        // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A3 on 7bfc885b): Over() that hands back the ONE wall-clock sample it decided by, so a census answer's time
+        // is the sample that made its state (a clock read before Over() and a step between the two gave a TIMEOUT the time of a sample with 60 s left).
+        // r15 (pass 34 A2 on 199609cb): the monotonic tests come FIRST and the one wall sample LAST, so a TIMEOUT the cap (or an earlier expiry) decided is never timed
+        // before it was decided (a wall sample read first and a pause before the stopwatch test timed a cap TIMEOUT with 60.12 s left when 59.92 s were).
+        // r16 (adversary pass 35 A2 on 28423e01): the cap is tested AGAIN after the wall sample, so a pause between the first cap test and the wall sample can never accept
+        // an answer timed after the cap (cap test at +29.999 s, wall sample at +30.199 s: a REFUSED kept where the TIMEOUT retry was owed). A cap seen only by that second
+        // test is TIMEOUT, timed by a wall sample taken after it was seen, never by the earlier one.
+        // r16 (adversary pass 37 A1 on 55661dc9): the expiry is STAMPED ONCE, with the sample that decided it (Expire): an expiry seen later (sticky, by the caller after the
+        // worker's Check, or after WaitFor gave up at the absolute end) answers that stamp, never a fresh wall sample, which a clock corrected back after the end read with
+        // 89 s left (the deadline-cut TIMEOUT was retried and the Bachelor probe started).
+        // r17 (adversary pass 39 A2 on 7b5ccb49): stamped once was not enough across threads. The worker read a wall sample AT the end and paused before stamping it,
+        // the waiter gave up at the cap on a clock corrected back (17:58:30Z) and stamped first, and the census answered 90 s before the end. Every wall sample is now
+        // read through Wall(), which publishes it as the latest one, and Expire stamps the latest sample any thread has published (never lowered), so an end one
+        // thread saw cannot be lost to another thread's earlier sample.
+        // r18 (adversary pass 40 A2 on 795ed40d): that lock let a worker descheduled inside Wall() hold the waiter past its slice (+34.9 s under a 30 s cap). Wall() and
+        // Expire() are now lock-free: a sample is published by a compare-and-swap maximum, so no thread ever waits for another.
+        // r18 (adversary pass 40 A3 on 795ed40d): and Wall() answers the HIGHEST sample any thread of the bound has published, not its own raw one: an end the waiter saw
+        // (published, not yet stamped) is over for the worker's next check too, though the clock was corrected back in between (the worker opened the file). The
+        // bound's wall clock never runs backward; a clock corrected back only ever leaves less room.
+        long latest;
+        long Wall() {
+            long w = DateTime.UtcNow.Ticks;
+            long seen = System.Threading.Interlocked.Read(ref latest);
+            while (w > seen) { long prior = System.Threading.Interlocked.CompareExchange(ref latest, w, seen); if (prior == seen) { return w; } seen = prior; }
+            return seen;
+        }
+        long decided;
+        // r18 (adversary pass 41 A1 on a3b3227f): one snapshot of latest was not enough: the waiter read it (17:58:30Z), the worker then published the end (18:00:00Z)
+        // and paused before its own stamp, and the waiter stamped its snapshot and returned it. Expire now marks the bound expired and stamps again until the stamp
+        // covers every sample published before it returns (latest only grows, so this ends), so no end published before the answer is given is ever lost.
+        void Expire(long atTicks) {
+            while (true) {
+                long s = Math.Max(atTicks, System.Threading.Interlocked.Read(ref latest));
+                long d = System.Threading.Interlocked.Read(ref decided);
+                while (s > d) { long prior = System.Threading.Interlocked.CompareExchange(ref decided, s, d); if (prior == d) { break; } d = prior; }
+                expired = true;
+                if (System.Threading.Interlocked.Read(ref latest) <= System.Threading.Interlocked.Read(ref decided)) { return; }
+            }
+        }
+        public long DecidedTicks() { long d = System.Threading.Interlocked.Read(ref decided); return d != 0L ? d : Wall(); }
+        // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r17 (adversary pass 38 A1 on 13e3dc84): a wall sample that already reached the absolute end decides ALONE and is the stamp: the cap
+        // is re-tested only when neither the first cap test nor that sample is over (stopwatch 29999 then 30000 ms, wall 18:00:00Z then a clock corrected back to 17:58:30Z
+        // re-stamped the deadline-cut TIMEOUT 90 s early, and the chain retried it). A cap seen only by the re-test is stamped by the later of the two wall samples, so a
+        // stamp never moves back past a sample already read.
+        public bool OverAt(out long nowTicks) {
+            if (expired) { nowTicks = DecidedTicks(); return true; }
+            bool capped = sw.ElapsedMilliseconds >= capMs;
+            nowTicks = Wall();
+            bool atEnd = (notAfter > 0 && nowTicks >= notAfter);
+            if (!capped && !atEnd && sw.ElapsedMilliseconds >= capMs) { capped = true; nowTicks = Math.Max(nowTicks, Wall()); }
+            if (capped || atEnd) { Expire(nowTicks); nowTicks = DecidedTicks(); return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
-        public int LeftMs() {
+        public int LeftMs() { long ignored; return LeftMsAt(out ignored); }
+        // (r16 pass 37 A1: the wall sample the remaining time was computed from, so a wait given up at the absolute end is stamped with it)
+        int LeftMsAt(out long wallTicks) {
             long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            wallTicks = 0L;
+            // (r15 pass 33 A3: rounded UP to whole ms, so the wait is given up only once the absolute end is reached, never in its last sub-millisecond)
+            if (notAfter > 0) { wallTicks = Wall(); left = Math.Min(left, (notAfter - wallTicks + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -106,8 +206,10 @@ public static class VenueLegSpecNative {
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left = expired ? 0 : LeftMs();
-                if (left <= 0) { expired = true; return false; }
+                if (expired) { return false; }
+                long wall; int left = LeftMsAt(out wall);
+                // (r16 pass 37 A1: given up at the absolute end, the stamp is the wall sample that reached it; given up at the cap, a wall sample taken after it, never earlier than the one LeftMsAt read: r17 pass 38 A1 sibling, a stamp never moves back past a sample already read, whichever bound gave the wait up)
+                if (left <= 0) { Expire(notAfter > 0 && wall >= notAfter ? wall : Math.Max(wall, Wall())); return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }
@@ -330,14 +432,25 @@ public static class VenueLegSpecNative {
     // (topPatterns[i] belongs to topDirs[i]; r2 adversary pass 2 A1: a pattern never applies to another dir), and of every file under each deep dir (recursively; a junction is
     // followed). A matching top-level entry that is a DIRECTORY is an output too (r2 adversary pass 2 A2: a copy aimed at an existing directory writes inside it), so every file
     // under it is identified. 0 OK, 1 FAILED (error: a name that exists but cannot be opened, a listing denied), 2 TIMEOUT.
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): answerTicks is the UTC time the pass gave its answer, so a caller judges a deadline at the
+    // answer itself, never by a clock sample after the call returned (a step or a pause there moved the decision). r15 (pass 33 A3 on 7bfc885b): it is the SAME sample
+    // that decided the state (the entry test, Bound.OverAt after the wait), never one read before a later decision could turn the answer into a TIMEOUT; a wait given up
+    // (or a worker that saw its bound) is timed when the caller saw it, after the decision.
     public static int CollectWithin(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
-                                    out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error) {
-        specKeys = null; outPaths = null; outKeys = null; error = null;
-        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+                                    out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error, out long answerTicks) {
+        return CollectWithinFrom(specs, files, topDirs, topPatterns, deepDirs, timeoutMs, notAfterTicks, 0L, out specKeys, out outPaths, out outKeys, out error, out answerTicks);
+    }
+    // VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 40 A1 on 795ed40d): the cap counted from the caller's own entry (originTimestamp, as ReadWithinFrom), so a
+    // caller paused before this call starts no census step after its cap
+    public static int CollectWithinFrom(string[] specs, string[] files, string[] topDirs, string[] topPatterns, string[] deepDirs, int timeoutMs, long notAfterTicks,
+                                        long originTimestamp, out string[] specKeys, out string[] outPaths, out string[] outKeys, out string error, out long answerTicks) {
+        specKeys = null; outPaths = null; outKeys = null; error = null; answerTicks = DateTime.UtcNow.Ticks;
+        if (timeoutMs <= 0 || (notAfterTicks > 0 && answerTicks >= notAfterTicks)) { return 2; }
         // r2 adversary A4 / pass 2 A5, A6: the same entry-fixed bound as ReadWithin (monotonic cap + absolute end); the worker checks it before EVERY metadata call, listing step
         // and identity read and after the pass, so it starts no new filesystem work after its bound and hands back no answer that came after it. r2 adversary A11: an omitted list
         // is an empty one.
         Bound cutoff = new Bound(timeoutMs, notAfterTicks);
+        cutoff.CountFrom(originTimestamp);
         specs = specs ?? new string[0]; files = files ?? new string[0]; topDirs = topDirs ?? new string[0]; topPatterns = topPatterns ?? new string[0]; deepDirs = deepDirs ?? new string[0];
         if (topPatterns.Length != topDirs.Length) { error = "each output folder needs its own leaf pattern"; return 1; }
         System.Threading.Tasks.Task<string[][]> t = System.Threading.Tasks.Task.Run(() => {
@@ -364,14 +477,49 @@ public static class VenueLegSpecNative {
             cutoff.Check("the identity pass answered after its bound");
             return new string[][] { sk.ToArray(), op.ToArray(), ok.ToArray() };
         });
-        try { if (!cutoff.WaitFor(t)) { return 2; } }
-        catch (AggregateException e) { if (cutoff.Over() || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
-        if (cutoff.Over()) { return 2; }
+        try { if (!cutoff.WaitFor(t)) { answerTicks = cutoff.DecidedTicks(); return 2; } }   // (r16 pass 37 A1: the stamp of the sample that decided it)
+        catch (AggregateException e) { if (cutoff.OverAt(out answerTicks) || e.InnerException is TimeoutException) { return 2; } error = e.InnerException != null ? e.InnerException.Message : e.Message; return 1; }
+        if (cutoff.OverAt(out answerTicks)) { return 2; }
         specKeys = t.Result[0]; outPaths = t.Result[1]; outKeys = t.Result[2];
         return 0;
     }
 }
 '@
+        [VenueLegSpecNative]::Revision = (& ${function:Get-VenueLegSpecNativeSource}).revision
+    }
+    $t = & ${function:Get-VenueCensusNativeType}
+    if (-not (& ${function:Test-VenueCensusNativeType} $t)) { throw "VENUE_CENSUS_NATIVE_TYPE_INVALID the identity pass's type could not be selected (got '$t')" }
+    $script:VenueCensusNative = $t
+}
+
+function Get-VenueLegSpecNativeSource {
+    # (r15 pass 33 A2 / pass 34 A1) the identity pass's C# source exactly as Initialize-VenueLegSpecNative compiles it (its single-quoted here-string, read from the function's
+    # own AST, never from the file on disk), and the first 16 hex digits of its sha256: the revision a compiled type is tagged with.
+    $src = $null
+    foreach ($s in ${function:Initialize-VenueLegSpecNative}.Ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.StringConstantExpressionAst] -and $n.StringConstantType -eq 'SingleQuotedHereString' }, $true)) { $src = [string]$s.Value; break }
+    if (-not $src) { throw "VENUE_CENSUS_NATIVE_SOURCE_MISSING the identity pass's source cannot be read from Initialize-VenueLegSpecNative" }
+    $hex = [System.Text.StringBuilder]::new()
+    foreach ($b in [System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($src))[0..7]) { [void]$hex.Append($b.ToString('x2')) }
+    [pscustomobject]@{ source = $src; revision = $hex.ToString() }
+}
+
+function Get-VenueCensusNativeType {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 33 A2 on 7bfc885b): a compiled type outlives Remove-Module, so a process that imported an older revision of this
+    # module keeps ITS VenueLegSpecNative (Initialize returned at the type name, and the census call then had no overload: no typed answer at all). r15 (pass 34 A1 on
+    # 199609cb): nor is a type reused because its CollectWithin merely TAKES an answer time (7bfc885b's did, with the split timestamp and the truncated wait). The census
+    # runs on the loaded VenueLegSpecNative only when it is tagged with THIS source's revision (the module that compiled it set Revision); otherwise this module's own source
+    # is compiled once under a name derived from it (VenueLegSpecNativeR<revision>), so every revision of the source gets its own type.
+    $own = & ${function:Get-VenueLegSpecNativeSource}   # (r16 pass 35 A4: the function object, never the name)
+    $t = 'VenueLegSpecNative' -as [type]
+    $f = $(if ($null -ne $t) { $t.GetField('Revision') } else { $null })
+    if ($null -ne $f -and [string]$f.GetValue($null) -ceq $own.revision) { return $t }
+    $name = "VenueLegSpecNativeR$($own.revision)"
+    if (-not ($name -as [type])) {
+        Add-Type -TypeDefinition ($own.source.Replace('public static class VenueLegSpecNative {', "public static class $name {"))
+        $nt = $name -as [type]
+        $nt::Revision = $own.revision
+    }
+    $name -as [type]
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -407,12 +555,16 @@ function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
-    Initialize-VenueLegSpecNative
-    $ms = ConvertTo-VenueBoundMs $BoundSec
+    # r18 (adversary pass 39 A1 on 7b5ccb49, sibling; pass 40 A1 on 795ed40d): the bound is counted from THIS call's entry: the native read gets the cap and this origin
+    $callOrigin = [System.Diagnostics.Stopwatch]::GetTimestamp()
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling: this module's helpers through their function objects, never by name)
+    $ms = & ${function:ConvertTo-VenueBoundMs} $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
+    # r16 (adversary pass 36 A2 on 96066a55): on the type selected for THIS source ($script:VenueCensusNative), as the census runs: the process-wide VenueLegSpecNative
+    # may be an older revision's (one whose Bound has no cap re-test)
+    $rc = $script:VenueCensusNative::ReadWithinFrom($full, $DelayMs, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc), [long]$callOrigin, [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
@@ -567,21 +719,54 @@ function Get-VenueChainOutputRefusal {
     #>
     param([Parameter(Mandatory)][string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), [string[]]$OutputDeepDirs = @(),
           [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
-    Initialize-VenueLegSpecNative
-    $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r15 (adversary pass 32 A1 on 8033238f): every answer carries answerUtc, the UTC time it was given (the native pass's own answer time;
+    # a path refused before the pass answers when it is refused), so the caller judges a deadline at the answer, never by a clock sample after this call returned.
+    # r16 (adversary pass 35 A4 on 28423e01): the helpers are called through this module's function objects, and a census type that cannot be selected is a typed FAILED
+    # r17 (adversary pass 38 A2 on 13e3dc84): the census's relative bound is counted from THIS call's entry, on the monotonic clock, so an answer this wrapper gives after
+    # its keyed comparison is judged against -BoundSec as well as -NotAfterUtc ($given below)
+    $callOrigin = [System.Diagnostics.Stopwatch]::GetTimestamp()   # (r18 pass 40 A1: the native pass counts its cap from here)
+    try { & ${function:Initialize-VenueLegSpecNative} } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "the identity pass is unavailable ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    # (r18 pass 41 A3: the finalizer's clock counts from that same origin, never from a stopwatch started after it)
+    $callClock = $script:VenueCensusNative::ClockFrom([long]$callOrigin)
+    $full ={ param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
-    try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
+    try { $specs = [string[]]@(& $full $SpecPaths) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
     $files = [string[]]::new(0); $tops = [string[]]::new(0); $deeps = [string[]]::new(0)   # (r2 adversary A11: assigned inside the try, so an omitted list stays an empty array)
-    try { $files = [string[]]@(& $full $OutputFiles) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
-    $ms = ConvertTo-VenueBoundMs $BoundSec
-    $sk = $null; $op = $null; $ok = $null; $err = $null
-    $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
-        [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
-    if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
-    if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
+    try { $files = [string[]]@(& $full $OutputFiles) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output path cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    try { $tops = [string[]]@(& $full $OutputTopDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))"; answerUtc = [DateTime]::UtcNow } }
+    $ms = & ${function:ConvertTo-VenueBoundMs} $BoundSec
+    $sk = $null; $op = $null; $ok = $null; $err = $null; $at = [long]0
+    # r18 (adversary pass 39 A1 on 7b5ccb49): the native pass counts the cap from this call's ENTRY, never a fresh -BoundSec (a 29 s pause before the dispatch and a
+    # stalled output listing returned at about +59 s under a 30 s cap). Pass 40 A1 on 795ed40d: a remainder computed here still let a pause between it and the native
+    # entry admit work after the cap, so the native pass is handed the cap and the entry's own monotonic origin ($callOrigin) and counts from that.
+    $rc = $script:VenueCensusNative::CollectWithinFrom([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (& ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc),
+        [long]$callOrigin, [ref]$sk, [ref]$op, [ref]$ok, [ref]$err, [ref]$at)
+    $answerUtc = [DateTime]::new([long]$at, [DateTimeKind]::Utc)
+    if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s"; answerUtc = $answerUtc } }
+    # r16 (adversary pass 37 A2 on 55661dc9): an OK or a REFUSED is GIVEN when this wrapper returns it, after the keyed comparison below: a pause there (the native pass
+    # answered with 60.05 s left, the comparison ended with 59.8 s) kept the earlier time, so the chain read room and let a supplementary-only refusal end it (exit 2).
+    # Its time is the later of the native answer and a wall sample once the comparison is done (a clock stepped back in between never adds room), and an answer given
+    # at or after -NotAfterUtc is TIMEOUT, as the native pass answers one.
+    # r17 (adversary pass 38 A2 on 13e3dc84): and an answer given at or after the RELATIVE bound ($ms, counted from this call's entry) is TIMEOUT too: a native answer at
+    # +29.9 s whose comparison ended at +30.1 s (end at +120 s) published REFUSED and the chain ended exit 2 where the TIMEOUT retry without ultra-magnus was owed. As in
+    # Bound.OverAt: the cap is tested first, then the one wall sample (an end it reached decides alone and is the time), then the cap again; a cap seen only by that
+    # re-test is timed by the later of two wall samples. The FAILED answer goes through the same finalizer, as the native pass turns a late fault into TIMEOUT.
+    $endTicks = & ${function:ConvertTo-VenueNotAfterTicks} $NotAfterUtc
+    $given = {
+        param($Answer)
+        $capped = $callClock.ElapsedMilliseconds -ge $ms
+        $t2 = [DateTime]::UtcNow
+        $atEnd = ($endTicks -gt 0 -and $t2.Ticks -ge $endTicks)
+        if (-not $capped -and -not $atEnd -and $callClock.ElapsedMilliseconds -ge $ms) { $capped = $true; $t3 = [DateTime]::UtcNow; if ($t3 -gt $t2) { $t2 = $t3 } }
+        if ($atEnd) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs were compared after the absolute end"; answerUtc = $t2 } }
+        if ($t2 -lt $Answer.answerUtc) { $t2 = $Answer.answerUtc }
+        if ($capped) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs were compared after their $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s bound"; answerUtc = $t2 } }
+        $Answer.answerUtc = $t2
+        $Answer
+    }
+    if ($rc -eq 1) { return (& $given ([pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes"; answerUtc = $answerUtc })) }
     # (r2 adversary pass 2 A6: one keyed lookup per output, never a specs x outputs scan after the bounded pass)
     $names = [System.Collections.Generic.List[string]]::new(); $keys = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $specs.Count; $i++) { $names.Add($specs[$i]); $keys.Add([string]$sk[$i]) }
@@ -596,11 +781,12 @@ function Get-VenueChainOutputRefusal {
     for ($j = 0; $j -lt @($op).Count; $j++) {
         $i = 0
         if ($specByKey.TryGetValue([string]$ok[$j], [ref]$i)) {
-            return [pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($names[$i])' is the chain output '$($op[$j])' (the same file identity $($keys[$i])): the chain would write into, or delete, the judged bytes" }
+            return (& $given ([pscustomobject]@{ state = 'REFUSED'; reason = "the leg spec '$($names[$i])' is the chain output '$($op[$j])' (the same file identity $($keys[$i])): the chain would write into, or delete, the judged bytes"; answerUtc = $answerUtc }))
         }
     }
     # r2 adversary A1: the specs' identities go back to the caller, which checks every later write of its own against them on the handle it writes through (Write-VenueChainOutput)
-    [pscustomobject]@{ state = 'OK'; reason = ''; specKeys = [string[]]@($keys | Sort-Object -Unique) }
+    $okKeys = [string[]]@($keys | Sort-Object -Unique)
+    & $given ([pscustomobject]@{ state = 'OK'; reason = ''; specKeys = $okKeys; answerUtc = $answerUtc })
 }
 
 function Resolve-VenueFileSystemPath {
@@ -627,9 +813,9 @@ function Write-VenueChainOutput {
     the write would go through, so no byte of the spec changes. Returns state WRITTEN | REFUSED | FAILED and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Append, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
+    $rc = $script:VenueCensusNative::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)   # (r16 pass 36 A2 sibling: the selected type)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
 }
 
@@ -640,9 +826,9 @@ function Open-VenueChainOutput {
     identity-checked against -SpecKeys and truncated now. Returns state OPEN (stream set; the caller writes with Write-VenueChainOpenOutput and disposes it) | REFUSED | FAILED, and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $s = $null; $e = $null
-    $rc = [VenueLegSpecNative]::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
+    $rc = $script:VenueCensusNative::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)   # (r16 pass 36 A2 sibling: the selected type)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'OPEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; stream = $s }
 }
 
@@ -650,7 +836,8 @@ function Write-VenueChainOpenOutput {
     <# .SYNOPSIS Writes -Text (UTF-8, no BOM) through a stream Open-VenueChainOutput returned. Returns state WRITTEN | FAILED and reason; the caller disposes the stream. #>
     param([Parameter(Mandatory)][IO.FileStream]$Stream, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteOpen($Stream, $Text, [ref]$e)
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 36 A2 sibling: the selected type, as Open-VenueChainOutput opened the stream with)
+    $rc = $script:VenueCensusNative::WriteOpen($Stream, $Text, [ref]$e)
     [pscustomobject]@{ state = $(if ($rc -eq 0) { 'WRITTEN' } else { 'FAILED' }); reason = [string]$e }
 }
 
@@ -665,9 +852,9 @@ function Lock-VenueChainOutputName {
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } }
-    Initialize-VenueLegSpecNative
+    & ${function:Initialize-VenueLegSpecNative}   # (r16 pass 35 A4 sibling)
     $h = $null; $e = $null
-    $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
+    $rc = $script:VenueCensusNative::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)   # (r16 pass 36 A2 sibling: the selected type)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
@@ -707,5 +894,6 @@ function Get-VenueLegDefaultStripDir {
 }
 
 # The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
-Initialize-VenueLegSpecNative
+# (r16 pass 35 A4: through the function object, so a caller's alias of the name set before the import is never called)
+& ${function:Initialize-VenueLegSpecNative}
 Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir

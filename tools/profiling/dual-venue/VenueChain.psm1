@@ -45,6 +45,8 @@
 Import-Module (Join-Path $PSScriptRoot 'VenueRawJson.psm1') -DisableNameChecking
 
 $script:ClaimSchema = 'mlv-app/venue-claim/v1'
+# r6 (adversary pass 12 A1): set once Get-VenueSupplementarySpecSkip has imported DualVenueRunner.psm1's Test-DvLegSpecBackend into this module's scope
+$script:VenueDvMembershipImported = $false
 $script:UnreadableGraceSec = 30
 $script:PidStartToleranceSec = 2
 
@@ -899,6 +901,38 @@ function Select-VenueQuietWindow {
 # SUPPLEMENTARY LEGS (VENUE-UM-SUPPLEMENTARY-WHEN-BACHELOR-HELD-1). A Bachelor chain may offer the same leg on ultra-magnus as a SUPPLEMENTARY run (Invoke-VenueChain.ps1).
 # These helpers only READ (the spec, the venue's claim and line, the venue's staged-build cache) or run one bounded child; none of them claims, stages, builds or submits.
 
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r11 (adversary pass 24 A1 on 5ac93861): the cmdlets the offer decision runs are CmdletInfo objects built from their implementing types and
+# invoked as objects (& $obj), so no command lookup happens at all. r10 module-qualified them, but a qualified name is itself a command name a caller can alias (an alias
+# NAMED 'Microsoft.PowerShell.Utility\ConvertFrom-Json' outranks the cmdlet in PowerShell's command lookup), and that alias parsed the offer's spec: criteria.supplementary {}
+# read as a usable cpu block, the census listed ultra-magnus's claim file and the chain refused LEG_SPEC_IS_CHAIN_OUTPUT. (Where-Object and Join-Path are not run at all:
+# a foreach loop and [IO.Path]::Combine.)
+# (r12: ConvertFrom-Json's type lives in Microsoft.PowerShell.Commands.Utility, which pwsh loads lazily: a type LITERAL read before that assembly is loaded is $null, and
+# every offer then read SPEC_UNREADABLE. The assembly is loaded by its name first. Get-Module / Import-Module / Remove-Module are in System.Management.Automation.)
+$script:VenueCmdletConvertFromJson = [System.Management.Automation.CmdletInfo]::new('ConvertFrom-Json', [System.Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility').GetType('Microsoft.PowerShell.Commands.ConvertFromJsonCommand', $true))
+$script:VenueCmdletGetModule = [System.Management.Automation.CmdletInfo]::new('Get-Module', [Microsoft.PowerShell.Commands.GetModuleCommand])
+$script:VenueCmdletImportModule = [System.Management.Automation.CmdletInfo]::new('Import-Module', [Microsoft.PowerShell.Commands.ImportModuleCommand])
+$script:VenueCmdletRemoveModule = [System.Management.Automation.CmdletInfo]::new('Remove-Module', [Microsoft.PowerShell.Commands.RemoveModuleCommand])
+
+function ConvertFrom-VenueLegSpecText {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A2 on 91cbc8d2): a JSON string stays a [string]. ConvertFrom-Json reads a date-shaped string ("2026-11-01T01:30:00-05:00")
+    # as a [DateTime] unless -DateKind String is given, which exists from PowerShell 7.5; an older host reads it as before, and its readers treat that [DateTime] as the JSON
+    # string it came from (JSON has no date type).
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    # r10 (adversary pass 22 A1 on ee3ab711): never a caller's alias of ConvertFrom-Json or Get-Command. r11 (pass 24 A1): the cmdlet OBJECT, whose own parameter
+    # metadata says whether -DateKind exists (no Get-Command lookup)
+    if ($script:VenueCmdletConvertFromJson.Parameters.ContainsKey('DateKind')) { return ($Text | & $script:VenueCmdletConvertFromJson -DateKind String -ErrorAction Stop) }
+    $Text | & $script:VenueCmdletConvertFromJson -ErrorAction Stop
+}
+
+function Test-VenueSupplementaryRoom {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r12 (adversary pass 26 A4 on 7979cc29): the offer's admission floor as one rule. Invoke-VenueChain.ps1's run-time offer skips
+    # DEADLINE_NEAR when [int][Math]::Floor((deadline - now).TotalSeconds) -lt 60; this is its negation, so the census (which judges offers only when this holds at plan
+    # time) never lists an ultra-magnus output that no offer of the invocation can reach. Pure: reads only its two arguments.
+    param([Parameter(Mandatory)][datetime]$DeadlineUtc, [Parameter(Mandatory)][datetime]$NowUtc)
+    # (no [int] cast: a far deadline must not overflow here, before CHAIN_START; for every value an [int] holds the two agree)
+    return ([Math]::Floor(($DeadlineUtc - $NowUtc).TotalSeconds) -ge 60)
+}
+
 function Get-VenueSupplementarySpecSkip {
     <#
     .SYNOPSIS
@@ -907,14 +941,132 @@ function Get-VenueSupplementarySpecSkip {
     #>
     param([Parameter(Mandatory)][string]$SpecPath, [string]$Backend = '', [AllowNull()][string]$SpecText = $null)
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5): -SpecText is the text the caller planned the leg from (the bytes its child is bound to); given, the file is never read again
+    # r10 (adversary pass 22 A1 on ee3ab711): every command this offer decision resolves is this module's function OBJECT (${function:...}: functions only, this module's
+    # scope first) or a module-qualified cmdlet. A caller's global alias outranks every function and cmdlet in PowerShell's command lookup, module scope included, so an
+    # alias of Get-VenueSupplementaryBlockSkip answering $null made an unusable block (criteria.supplementary.cpu = null) an offer and the chain's census then listed
+    # ultra-magnus's claim file. (The membership helper is already the proved object, r8 pass 17 A4.)
     $spec = $null
-    try { $spec = $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) }) | ConvertFrom-Json -ErrorAction Stop } catch { return 'SPEC_UNREADABLE' }
-    $backends = @($spec.backends | Where-Object { $_ })
+    # r12 (adversary pass 25 A1 on e05110b3): the spec is ALSO read the way the leg grades it. The leg's readers (Invoke-VenueLeg.ps1, the receipt validator) use plain
+    # ConvertFrom-Json, which reads a date-shaped string as a [DateTime], and Test-DvCriteria looks a metric up by [string]$c.metric (a culture-formatted date), so a metric
+    # NAMED "2026-11-01T01:30:00-05:00" is never found there ('metric absent'). Such a criterion is no criteria list for the offer (below): it could only FAIL on ultra-magnus.
+    $gradeSpec = $null
+    try {
+        $specRead = $(if ($PSBoundParameters.ContainsKey('SpecText')) { [string]$SpecText } else { [IO.File]::ReadAllText($SpecPath) })
+        $spec = & ${function:ConvertFrom-VenueLegSpecText} -Text $specRead
+        $gradeSpec = $specRead | & $script:VenueCmdletConvertFromJson -ErrorAction Stop
+    } catch { return 'SPEC_UNREADABLE' }
+    # (r11 pass 24 A1: a foreach loop, never Where-Object by any name; it unrolls one level and drops falsy members exactly as the pipeline did)
+    $backends = [System.Collections.Generic.List[object]]::new()
+    foreach ($bm in @($spec.backends)) { if ($bm) { $backends.Add($bm) } }
     $b = $(if ($Backend) { $Backend } elseif ($backends.Count -gt 0) { [string]$backends[0] } else { '' })
-    if ($backends.Count -gt 0 -and $backends -cnotcontains $b) { return 'BACKEND_NOT_IN_SPEC' }
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 (PR #1000 pass-6 A8; r1 adversary A2 on d3a2d9e5): membership is the RECEIPT's. The leg writes the backend it is handed into its receipt
+    # verbatim and the receipt validator binds it to the committed spec's backends case-sensitively (DualVenueRunner.psm1 LEG_SPEC_MISMATCH), so a backend that matches only
+    # when letter case is ignored (cpu against a spec's ["CPU"]) can never yield valid evidence and takes no claim or probe. The chain hands this helper the canonical spelling
+    # (Invoke-VenueChain.ps1 maps -Backend CPU to cpu before planning), which is what closed A8: a CPU chain is offered exactly where a cpu chain is.
+    # r1 continuation (adversary A1 on 671d374b): `-cnotcontains` converted the backend to each element's type, so backends:[true] held 'cpu' (the validator's [string] reads "True").
+    # r3 (adversary pass 5 A1 on 91cbc8d2): the r1 ordinal rule then refused what the validator binds (backends:["c" + U+00AD + "pu"] with cpu). The test is now the validator's
+    # own function, DualVenueRunner.psm1 Test-DvLegSpecBackend (one function, never a copy), so the offer and the binding can never disagree.
+    # No backend to judge (no -Backend and no listed one) is no block for any backend, as before.
+    if (-not $b) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    # r12 (adversary pass 26 A2 on 7979cc29): with no -Backend the leg runs the spec's FIRST member verbatim (Invoke-VenueLeg.ps1) and writes it into its receipt, while the
+    # job's summary names the canonical backend; the receipt validator compares the two ordinally (BACKEND_MISMATCH), so a derived member that is not exactly 'cuda' or
+    # 'cpu' (backends ["CPU"]) can never yield a valid receipt and is never offered.
+    # r13 (adversary pass 27 A2 on d37fe89a): whatever its source. An explicit -Backend is not always the chain's canonical spelling: the -LegSet planner hands each entry
+    # the spec's own member (-Backend CPU for ["CPU"]) when no -Backend was given, and the receipt validator refuses that spelling exactly as it refuses a derived one.
+    # "Exactly" is ORDINAL, byte for byte (r13 pass 28 A1/A3 on 800dc433, which reversed pass 27 A1's -ceq): the receipt's BACKEND_MISMATCH test (-ceq) ignores U+00AD,
+    # U+200D and NUL, but the leg grades `$spec.criteria.$role.$Backend` with the RAW spelling (Invoke-VenueLeg.ps1) while the validator re-grades the block of the
+    # derived cuda/cpu (DualVenueRunner.psm1 `$criteria = ... $derivedBackend`), so "c<U+00AD>pu" grades one block on the leg and another in the validator
+    # (OUTCOME_NOT_DERIVED), and "c<NUL>pu" cannot even name the leg's job file. Only a byte-exact cuda or cpu reads the same block on both sides.
+    if ([Array]::IndexOf([string[]]@('cuda', 'cpu'), [string]$b) -lt 0) { return 'BACKEND_NOT_IN_SPEC' }
     $block = $null
-    if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary -and $b) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
-    if ($null -eq $block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    if ($null -ne $spec.criteria -and $null -ne $spec.criteria.supplementary) { $block = $spec.criteria.supplementary.PSObject.Properties[$b] }
+    # r8 (pass 16 advisory A5): membership is judged for every backend, never only when the spec lists a truthy member: the `$backends.Count -gt 0` gate dropped falsy
+    # members first, so backends [false], [null], [] or no backends at all skipped the check the receipt binder (which lists nothing for each) applies; a scalar backends
+    # ("cpu") lists nothing there either (A3).
+    # r8 (adversary pass 16 A1 on cf9a7d16): membership needs the shared helper, and a missing helper throws. For a spec with NO supplementary block that throw made the leg
+    # census-eligible (Invoke-VenueChain.ps1's per-entry decision table, $suppDecision, fails closed), so ultra-magnus's claim was listed as an output of a Bachelor-only chain and a spec
+    # at that path ended the chain LEG_SPEC_IS_CHAIN_OUTPUT. Such a spec is a skip whatever membership says (membership only names the reason), so with no block a helper
+    # failure is the block's skip, NO_SUPPLEMENTARY_CRITERIA, as on base; with a block it still throws (the caller's typed SUPPLEMENTARY_ERROR).
+    # r8 (adversary pass 17 A2 on 40b35857): "a block" is a USABLE criteria list. The block's verdict (Get-VenueSupplementaryBlockSkip, no helper needed) is judged first, so a
+    # present but unusable block (criteria.supplementary.cpu = null) is a skip a missing helper cannot turn into a throw. BACKEND_NOT_IN_SPEC keeps its precedence.
+    $blockSkip = & ${function:Get-VenueSupplementaryBlockSkip} -Block $block
+    # (r12 pass 25 A1: a usable block is usable only when the grader's reading of each criterion's metric is that same JSON string; the same block, read without -DateKind)
+    if ($null -eq $blockSkip -and $null -ne $gradeSpec.criteria -and $null -ne $gradeSpec.criteria.supplementary) {
+        $gradeBlock = $gradeSpec.criteria.supplementary.PSObject.Properties[$b]
+        if ($null -ne $gradeBlock) { foreach ($gc in @($gradeBlock.Value)) { if ($null -eq $gc -or $gc.PSObject.Properties['metric'].Value -isnot [string]) { $blockSkip = 'NO_SUPPLEMENTARY_CRITERIA' } } }
+    }
+    $listed = $null
+    try {
+        # r6 (adversary pass 12 A1 on 8693e430): imported into THIS module's scope once, by a module flag, never "when Get-Command finds no command of that name": a caller's
+        # global function of the same name satisfied that test and answered for the validator's rule. The module-scope import is what the name resolves to here.
+        if (-not $script:VenueDvMembershipImported -or $null -eq $script:VenueDvMembershipCommand) {
+            # (pass 13 A2: -ErrorAction Stop, so a failed import throws and never sets the flag; a later call imports again)
+            # r7 (adversary pass 14 A2 on aa2f71e2): an import that RETURNS has not necessarily brought the helper: a sibling without it (an older DualVenueRunner.psm1 beside
+            # this file) imports silently, so the flag was set, the call failed and every later call skipped the import, even once the sibling was corrected. The flag is set
+            # only when the imported module exports the helper. Otherwise the call throws VENUE_HELPER_MISSING with the flag unset, and a module THIS import loaded is removed
+            # again, so the next call reads the file afresh. A copy the caller loaded is left alone: a -Force re-import would remove the caller's own import of it too.
+            $dvLoaded = [System.Collections.Generic.HashSet[object]]::new()
+            foreach ($dvM in @(& $script:VenueCmdletGetModule -All)) { [void]$dvLoaded.Add($dvM) }
+            # (r10 pass 22 A1 sweep: a caller's alias of Join-Path would choose which module is imported and proved. r11 pass 24 A1: a qualified name is aliasable too, so
+            # the path is [IO.Path]::Combine and Get-Module / Import-Module / Remove-Module are this module's cmdlet objects)
+            $dvMods = @(& $script:VenueCmdletImportModule ([IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')) -Function Test-DvLegSpecBackend -DisableNameChecking -ErrorAction Stop -PassThru -AsCustomObject:$false)
+            # (pass 15 A1 on 0c3164f1: a module the caller loaded with -Prefix lists its exports under the PREFIXED names while this filtered import still installs the
+            # unprefixed helper here, so a name lookup in ExportedFunctions refused an intact sibling. The proof is the command itself: the helper this module's scope
+            # resolves is a function OF the imported module, never a caller's function of the same name.)
+            $dvCmd = $ExecutionContext.InvokeCommand.GetCommand('Test-DvLegSpecBackend', [System.Management.Automation.CommandTypes]::Function)
+            $dvHas = $false
+            if ($null -ne $dvCmd -and $null -ne $dvCmd.Module) { foreach ($dvM in $dvMods) { if ([object]::ReferenceEquals($dvCmd.Module, $dvM)) { $dvHas = $true } } }
+            if (-not $dvHas) {
+                foreach ($dvM in $dvMods) { if ($null -ne $dvM -and -not $dvLoaded.Contains($dvM)) { & $script:VenueCmdletRemoveModule -ModuleInfo $dvM -Force -ErrorAction SilentlyContinue } }
+                throw "VENUE_HELPER_MISSING $([IO.Path]::Combine($PSScriptRoot, 'DualVenueRunner.psm1')) exports no Test-DvLegSpecBackend (a sibling from another revision?); the offer's backend membership cannot be judged, so no spec is offered"
+            }
+            $script:VenueDvMembershipImported = $true
+            # r8 (adversary pass 17 A4 on 40b35857): the PROVED command is the one called. A caller's alias of the helper's name outranks every function in PowerShell's
+            # command lookup, so a by-name call ran the caller's command while the proof above read the module's function.
+            $script:VenueDvMembershipCommand = $dvCmd
+        }
+        $listed = [bool](& $script:VenueDvMembershipCommand -Spec $spec -Backend $b)
+    } catch { if ($null -eq $blockSkip) { throw } }
+    if ($false -eq $listed) { return 'BACKEND_NOT_IN_SPEC' }
+    return $blockSkip
+}
+
+function Get-VenueSupplementaryBlockSkip {
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r8 (adversary pass 17 A2 on 40b35857): the block's own verdict, judged BEFORE membership (which needs the shared helper): $null for a
+    # usable criteria list, else NO_SUPPLEMENTARY_CRITERIA. A present but unusable block (criteria.supplementary.cpu = null) used to count as a block, so a missing helper
+    # still threw for a leg that can never be offered. Pure: reads only the property it is handed.
+    param([AllowNull()]$Block)
+    if ($null -eq $Block) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    # r1 (adversary A3 on a08e84db): the block is a JSON LIST of criterion objects ([] is the informational list). null, a scalar, an object or a list holding a non-object
+    # ([null]) is no criteria list: Test-DvCriteria drops the nulls and would grade such a leg informational, so it is never offered (and takes no claim or probe)
+    # (r10 pass 22 A1: never a caller's alias of Where-Object. r11 pass 24 A1: a qualified name is aliasable too, so the members are walked by a foreach loop)
+    if ($Block.Value -isnot [array]) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    foreach ($bv in $Block.Value) { if ($bv -isnot [System.Management.Automation.PSCustomObject]) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+    # r1 continuation (adversary A2 on 671d374b): each object must be a well-formed criterion. A missing value read as 0 and passed `gt`; an object value threw in
+    # Test-DvCriteria's [double] conversion after the claim and probe. A criterion is {metric: non-blank string, op: eq|ne|gt|ge|lt|le, value: present}, where value is a
+    # number for gt|ge|lt|le and any JSON scalar for eq|ne. Anything else is no criteria list. This checks the SPEC's side only: whether the captured metric is a number is
+    # runtime data the grader owns (an ordered op on a metric the job writes as text fails there exactly as it did on base, and as an acceptance criterion does).
+    # Pass 4 (adversary A1 on 0aa9073e): ConvertFrom-Json reads a date-shaped string as [DateTime], so eq|ne refuse only a non-scalar (null, an object, a list) and
+    # never list the scalar types.
+    # r3 (adversary pass 5 A2 on 91cbc8d2): likewise a date-shaped METRIC name ("2026-11-01T01:30:00-05:00") is a JSON string. ConvertFrom-VenueLegSpecText keeps it a [string]
+    # where the host can, and a [DateTime] / [DateTimeOffset] read on an older host is the JSON string it came from (DualVenueRunner.psm1 reads both as a JSON string the same way).
+    # r12 (adversary pass 25 A1 on e05110b3): for the TYPE check only. The grader's metric LOOKUP is by [string]$c.metric, which a [DateTime] does not round-trip, so
+    # Get-VenueSupplementarySpecSkip also refuses a block whose metric names the grader's reader (no -DateKind) does not keep as strings.
+    foreach ($c in @($Block.Value)) {
+        $m = $c.PSObject.Properties['metric']; $o = $c.PSObject.Properties['op']; $v = $c.PSObject.Properties['value']
+        $mIsString = ($null -ne $m -and ($m.Value -is [string] -or $m.Value -is [datetime] -or $m.Value -is [datetimeoffset]))
+        # r3 (adversary pass 6 A2 on 3b9c3a5c): a PRESENT null value is the JSON scalar null, which eq|ne grade (`$actual -ne $null`); only an absent value, or a null under an
+        # ordered op (below: not a number), is no criterion
+        if (-not $mIsString -or [string]::IsNullOrWhiteSpace([string]$m.Value) -or $null -eq $o -or $o.Value -isnot [string] -or $null -eq $v) { return 'NO_SUPPLEMENTARY_CRITERIA' }
+        $num = ($v.Value -is [int] -or $v.Value -is [long] -or $v.Value -is [double] -or $v.Value -is [decimal] -or $v.Value -is [System.Numerics.BigInteger])
+        # r13 (class sweep of adversary pass 27 A1 on acaa53cd): the op is matched the way the GRADER matches it, with its own construct, Test-DvCriteria's
+        # `switch ([string]$c.op)` (case-insensitive and culture-aware: 'GT' and 'g<U+00AD>t' are graded as gt). The ordinal [Array]::IndexOf refused criteria the grader
+        # grades and base offered; with the same switch the offer can neither refuse a gradable op nor admit one the grader calls 'unknown op'.
+        $opKind = switch ([string]$o.Value) { 'eq' { 'scalar' } 'ne' { 'scalar' } 'gt' { 'ordered' } 'ge' { 'ordered' } 'lt' { 'ordered' } 'le' { 'ordered' } default { '' } }
+        if ($opKind -ceq 'ordered') { if (-not $num) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+        elseif ($opKind -ceq 'scalar') { if ($v.Value -is [System.Management.Automation.PSCustomObject] -or ($v.Value -is [System.Collections.IEnumerable] -and $v.Value -isnot [string])) { return 'NO_SUPPLEMENTARY_CRITERIA' } }
+        else { return 'NO_SUPPLEMENTARY_CRITERIA' }
+    }
     $null
 }
 
@@ -2825,7 +2977,7 @@ function Initialize-VenueBoundedJobType {
         $path = Join-Path $PSScriptRoot 'DualVenueRunner.psm1'
         try {
             $held = @(Get-Module -Name DualVenueRunner | Where-Object { $_.Path -ieq $path }) | Select-Object -First 1
-            if ($null -eq $held) { $held = Import-Module -Name $path -PassThru -DisableNameChecking -ErrorAction Stop }
+            if ($null -eq $held) { $held = Import-Module -Name $path -PassThru -AsCustomObject:$false -DisableNameChecking -ErrorAction Stop }
             $script:VenueDvRunner = $held
         } catch { $script:VenueBoundedJobType = $false; return $false }
     }

@@ -293,7 +293,11 @@ Import-Module (Join-Path $here 'VenueThermalGate.psm1') -Force
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force -DisableNameChecking   # LEASE-BATCH-RECEIPT-ROOT-1: Test-DvUnderClaudeState, the leg's own receipt-root rule
 # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the leg-spec preflight shared with Invoke-VenueChain.ps1 (the bounded spec read and the leg's own refusals: Read-SpecBytesWithin, Get-BytesSha256,
 # Get-LegSpecRefusal and Get-ScalarLegShapeRefusal below call it; the claim-guard worker imports it too)
-Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
+$venuePreflightModule = @(Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking -PassThru -AsCustomObject:$false)[0]
+# VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 36 A2): the native type the module selected for its own source, which Read-SpecBytesWithin reads through
+# r17 (adversary pass 38 A3 on 13e3dc84): read from the module object THIS import returned, never through `Get-Module VenueLegSpecPreflight` by name, which an in-process
+# caller's Get-Module wrapper could answer with nothing (the script then stopped on a BadExpression before its typed preflight) or with another copy of the module
+$VenueSpecReadType = & $venuePreflightModule { $script:VenueCensusNative }
 # VENUE-LEASE-BATCH-TIMEDOUT-KILLCONFIRMED-1 r1 fix 1 (adversary A2): the bounded child's job type compiles on a background runspace from here, long before the first leg (non-blocking).
 # r2: after the DualVenueRunner import, so the warm-up holds that module (its Start-DvGitInJob starts each leg suspended in its job) instead of importing a second copy.
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
@@ -1103,7 +1107,8 @@ function Invoke-InputGuard {
         stagedBuildProbe = $stagedBuildProbe; artifactProbe = $artifactProbe; RunDir = $RunDir; Venue = $Venue; ClaimDir = $ClaimDir; here = $here; ClaimDirPath = $script:ClaimDirPath
         RunDirOutputLeafPatterns = $script:RunDirOutputLeafPatterns; RunDirOutputDirs = $script:RunDirOutputDirs; ClaimDirOutputLeafPatterns = $script:ClaimDirOutputLeafPatterns; ClaimDirOutputDirs = $script:ClaimDirOutputDirs
         SheetCopyDirPath = $script:SheetCopyDirPath; SheetCopyDirOutputLeafPatterns = $script:SheetCopyDirOutputLeafPatterns
-        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns }
+        DefaultStripDirPath = $script:DefaultStripDirPath; DefaultStripDirOutputLeafPatterns = $script:DefaultStripDirOutputLeafPatterns
+        VenueSpecReadType = $VenueSpecReadType }   # (r16 pass 36 A2: the selected native type, for Read-SpecBytesWithin in the worker)
     $ps = $null; $abandoned = $false
     try {
         $iss = [initialsessionstate]::CreateDefault()
@@ -1574,6 +1579,9 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1: the reader is VenueLegSpecPreflight.psm1's (Read-VenueLegSpecBytesWithin, the one Invoke-VenueChain.ps1 reads its plan through). This body
     # calls its process-wide native type directly, because the claim-guard worker receives this function's body by name ($script:GuardWorkerFunctions) and imports no module on the
     # scalar routes; the module compiled the type at import, in this process.
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r18 (adversary pass 39 A1 on 7b5ccb49, sibling): the bound is counted from THIS call's entry (an import below can take seconds); the
+    # native read counts it from this origin (pass 40 A1 on 795ed40d: a remainder computed here let a pause before the native entry admit the read after the cap)
+    $callOrigin = [System.Diagnostics.Stopwatch]::GetTimestamp()
     if (-not ('VenueLegSpecNative' -as [type])) { Import-Module (Join-Path @(Get-Module VenueChain)[0].ModuleBase 'VenueLegSpecPreflight.psm1') -DisableNameChecking -Global }   # a body lifted alone (a worker, an offline probe): the module beside VenueChain.psm1
     # (r7, adversary c329548b A10 sibling: a NaN bound is no room at all, 0 ms and TIMEOUT, never an [int] cast that throws; inline, because this body travels alone to the worker)
     if ([double]::IsNaN($BoundSec)) { $BoundSec = 0.0 }
@@ -1583,7 +1591,19 @@ function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 
     # (r1 adversary A8 sibling: the run's -DeadlineUtc, when this scope has one, is the absolute end: no read starts at or after it and no answer is taken after it; a guard worker,
     # which has no deadline in scope, keeps its budget's relative bound)
     $notAfterTicks = $(if ($script:deadline -is [datetime]) { [long]$script:deadline.ToUniversalTime().Ticks } else { [long]0 })
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, $notAfterTicks, [ref]$b, [ref]$e)
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r16 (adversary pass 36 A2 on 96066a55): the read runs on the type the preflight module selected for its own source
+    # ($VenueSpecReadType: set after the module import below the header, and handed to the claim-guard worker as a global), never on a process-wide VenueLegSpecNative
+    # an older revision compiled; with none handed (a body lifted alone), the process-wide type, as before
+    # (r16 pass 37 A3: read through the session-state API, never the Get-Variable cmdlet, whose $PSDefaultParameterValues (-Exclude) a caller can set to hide it)
+    $rt = $ExecutionContext.SessionState.PSVariable.GetValue('VenueSpecReadType')
+    if (-not ($rt -is [type] -and $null -ne $rt.GetMethod('ReadWithin', [type[]]@([string], [int], [int], [long], [byte[]].MakeByRefType(), [string].MakeByRefType())))) { $rt = [VenueLegSpecNative] }
+    # (a type compiled before r18 has no ReadWithinFrom: it is handed what is left of the cap counted from the same origin (r18 pass 41 A3 sibling), the closest it can count)
+    $rc = $(if ($null -ne $rt.GetMethod('ReadWithinFrom', [type[]]@([string], [int], [int], [long], [long], [byte[]].MakeByRefType(), [string].MakeByRefType()))) {
+            $rt::ReadWithinFrom($full, $DelayMs, $ms, $notAfterTicks, [long]$callOrigin, [ref]$b, [ref]$e)
+        } else {
+            $spentMs = [long][Math]::Ceiling(([System.Diagnostics.Stopwatch]::GetTimestamp() - [long]$callOrigin) * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
+            $rt::ReadWithin($full, $DelayMs, [int][Math]::Max(0L, [long]$ms - $spentMs), $notAfterTicks, [ref]$b, [ref]$e)
+        })
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e }
 }
 
@@ -2309,7 +2329,9 @@ function Test-LegUnpacedCpu($Leg) {
     $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$Leg.backend)) { [string]$Leg.backend } elseif ($script:SpecFirstBackend.ContainsKey($k)) { $script:SpecFirstBackend[$k] } else { '' })
     # adversary-b51c2634.json A1: the runner's own backend checks (ValidateSet, -notin the spec's backends) compare with PowerShell's culture-aware -eq, so a spelling with an ignorable
     # character ('c' + U+00AD + 'pu') runs as CPU; the class is decided on the canonical name that comparison resolves to, so the leg that RUNS on cpu is the leg that is gated
-    $beCanon = @('cuda', 'cpu') | Where-Object { $_ -eq $be } | Select-Object -First 1
+    # VENUE-CHAIN-SUPP-BACKEND-CASE-1 r3 (adversary pass 5 A3 sibling): a plain foreach, never a pipeline a caller's $PSDefaultParameterValues ('Select-Object:Skip') can empty
+    $beCanon = $null
+    foreach ($cb in @('cuda', 'cpu')) { if ($cb -eq $be) { $beCanon = $cb; break } }
     if ($null -ne $beCanon) { $be = [string]$beCanon }
     Test-VenueUnpacedCpuLeg -Backend $be -Unpaced $(if ($script:SpecUnpaced.ContainsKey($k)) { $script:SpecUnpaced[$k] } else { $null })
 }
