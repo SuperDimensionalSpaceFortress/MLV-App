@@ -34625,13 +34625,9 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
-    {
-        // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window opens at this stamp, the one elapsed_ms starts at
-        const playback_overlap::OverlapMeter::Hold overlapHold =
-            m_pRenderThread ? m_pRenderThread->holdPipelineOverlapMeter() : playback_overlap::OverlapMeter::Hold();
-        m_playbackSmokeStartTime = mlv_stage_timing_now();
-        if( m_pRenderThread ) m_pRenderThread->openPipelineOverlapPlayWindow( overlapHold, m_playbackSmokeStartTime );
-    }
+    m_playbackSmokeStartTime = mlv_stage_timing_now();
+    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window opens at that stamp, the one elapsed_ms starts at
+    if( m_pRenderThread ) m_pRenderThread->openPipelineOverlapPlayWindow( m_playbackSmokeStartTime );
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
     m_playbackTextureSplit.reset();   // K1 (texture-present split)
@@ -38313,13 +38309,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
 {
     if( !m_playbackSmokeActive ) return;
 
-    // CPU-AMAZE-FULL-RES-OVERLAP-1: overlap_summary's window closes at `now`, the stamp elapsed_ms ends at
-    playback_overlap::OverlapMeter::Hold overlapHold =
-        m_pRenderThread ? m_pRenderThread->holdPipelineOverlapMeter() : playback_overlap::OverlapMeter::Hold();
     const double now = mlv_stage_timing_now();
-    const playback_overlap::OverlapSnapshot playOverlap =
-        m_pRenderThread ? m_pRenderThread->pipelineOverlapPlayWindow( std::move( overlapHold ), m_playbackSmokeStartTime, now )
-                        : playback_overlap::OverlapSnapshot();
     const double elapsedMs = ( now - m_playbackSmokeStartTime ) * 1000.0;
     const double elapsedSeconds = elapsedMs > 0.0 ? elapsedMs / 1000.0 : 0.0;
     const int currentPosition = ui->horizontalSliderPosition->value();
@@ -38768,7 +38758,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
             m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot()
                             : playback_overlap::OverlapSnapshot();
         hopOverlap = overlap;
-        overlap = playOverlap;   // CPU-AMAZE-FULL-RES-OVERLAP-1: this line is about the window from Play to Stop
+        // CPU-AMAZE-FULL-RES-OVERLAP-1: this line is about the window from Play to Stop, elapsed_ms's two stamps
+        if( m_pRenderThread ) overlap = m_pRenderThread->pipelineOverlapPlayWindow( m_playbackSmokeStartTime, now );
         // PLAYBACK-LJ92-DECODE-THROUGHPUT-1: the raw-uint16 prefetch counters are object-scoped (any thread decodes),
         // so they reach this line on every route. Appended at the end; no tools/ parser anchors on the line's end.
         mlvRawUint16PrefetchStats_t raw = {};

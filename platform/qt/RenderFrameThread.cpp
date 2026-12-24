@@ -1446,6 +1446,18 @@ playback_overlap::OverlapSnapshot RenderFrameThread::pipelineOverlapSnapshot( vo
     return m_overlapMeter.snapshot( mlv_stage_timing_now() * 1000.0 );
 }
 
+playback_overlap::OverlapSnapshot RenderFrameThread::pipelineOverlapPlayWindow( double startStageTime, double endStageTime )
+{
+    {
+        // Every stage reads its stamp and reports it inside one hold of m_mutex. After this thread has had m_mutex once,
+        // each stamp up to the end is in the meter.
+        QMutexLocker locker( &m_mutex );
+    }
+    playback_overlap::OverlapSnapshot s = m_overlapMeter.playWindow( endStageTime * 1000.0 );
+    s.windowMs = ( endStageTime - startStageTime ) * 1000.0;   // as elapsed_ms is computed: the same digits
+    return s;
+}
+
 bool RenderFrameThread::downstreamFrameInFlightLocked( int excludeSlotIndex ) const
 {
     if( m_renderingFrame && m_renderingSlotIndex != excludeSlotIndex ) return true;
