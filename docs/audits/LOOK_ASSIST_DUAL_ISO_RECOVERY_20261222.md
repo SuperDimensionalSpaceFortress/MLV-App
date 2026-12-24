@@ -690,3 +690,22 @@ The console regression covers both checkbox states, ordinary receipt
 application, candidate selection and restoration. The console suite
 passed 404 cases. The Python suite passed 252 and both platform
 partitions accounted for 10,218 tests across 934 classes.
+
+### End recovery metering before copying the pipeline
+
+The thumbnail, dynamic sampler and fallback solve now receive the
+original EXR mode. The meter restores it immediately after the measurement
+and relinquishes ownership, so subsequent changes survive scope exit.
+The destructor still restores it on early exit. The console regression
+checks the two copy sites, both switch states and the second restoration.
+
+The shared fitting function checks both eligible warmth targets and
+shoots with measured indoor features for the full model and every
+held-out fold. Retraining gave the same model hash. The parity check
+trims whitespace around each curve coordinate like the native reader.
+All 405 console and 254 Python tests passed. The Windows and Ubuntu
+partition checks each covered 10,220 tests across 934 classes.
+
+The allocation test covers optional analysis, where the caller checks
+for a missing processing object. Older unconditional batch initialization
+still assumes success. That separate limitation predates this change.

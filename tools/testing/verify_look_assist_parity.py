@@ -78,7 +78,8 @@ def gradation_channels(value):
         if not channel:
             channels.append(())
             continue
-        tokens = channel.removesuffix(";").split(";")
+        # QString::toFloat ignores outer whitespace on each coordinate.
+        tokens = [token.strip() for token in channel.removesuffix(";").split(";")]
         if (len(tokens) % 2 or any(not re.fullmatch(
                 r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", n)
                 for n in tokens)):

@@ -1601,7 +1601,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         const bool hasAsShot = asShotWhiteBalanceControls( mlvObject, &asShotTemperature, &asShotTint );
         lookAssistSetAsShotWhiteBalance( &stats, hasAsShot, asShotTemperature, asShotTint );
     }
-    const RecoveryMeterExr meterExr( processingObject, manualDaytime( mlvObject, stats ), receipt->exrMode() );
+    RecoveryMeterExr meterExr( processingObject, manualDaytime( mlvObject, stats ), receipt->exrMode() );
     // Colour comes from the rendered picture whenever the RAW thumbnail is a flat floor. The same
     // rendered picture also decides whether the recorded exposure may call the scene daylight.
     const int colorDownscaleFactor = lookAssistIsFlatFloorRawThumbnail( stats )
@@ -1886,6 +1886,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         // debayers its own.
         const int cachedFrameBefore = mlvObject->current_cached_frame_active;
         resetMlvCachedFrame( mlvObject );
+        meterExr.restore();
         // What master's pass starts from, read back from the object (the tests pin it against the entry state).
         BatchLogger::out( QStringLiteral(
             "[BATCH] LOOK_ASSIST daylight_fallback_state kelvin=%1 renderTint=%2 cachedFrameBefore=%3 cachedFrameAfter=%4\n" )
@@ -2216,6 +2217,9 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                 .arg( autoWhiteBalanceDecision ) );
         }
     }
+    // Dynamic sampling clones the processing state. Finish metering before
+    // building that clone. Early returns restore through the destructor.
+    meterExr.restore();
     // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
     // in it.
     QString filmGradeLogTail = lookAssistFlavorLaysGradationCurve( flavor ) ? QStringLiteral(" grade=") + filmGrade : QString();

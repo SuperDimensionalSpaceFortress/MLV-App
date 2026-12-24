@@ -176,6 +176,16 @@ class TrainingTest(unittest.TestCase):
             with self.subTest(suffix=suffix), self.assertRaises(ValueError):
                 train(self.db, [], set())
 
+    def test_folds_also_need_enough_warmth_targets_to_publish(self):
+        for row in self.db["clips"].values():
+            if row["projectId"] == "four":
+                row["outputTarget"] = None
+        _, audit = train(self.db, [], set())
+        self.assertEqual(audit["unavailableFolds"], 3)
+        for excluded in ("one", "two", "three"):
+            with self.assertRaises(ValueError):
+                train(self.db, [], {excluded})
+
     def test_only_measured_shoots_count_for_full_and_held_out_fits(self):
         targets = [["jpg", "a", 2.4]]
         model, audit = train(self.db, targets, {"four"})

@@ -105,6 +105,13 @@ TEST(ReceiptApplier, PrivateAnalysisStartsWithTheReceiptExrMode)
             ASSERT_EQ(1 - initial, processing->exr_mode);
         }
         ASSERT_EQ(initial, processing->exr_mode);
+        {
+            ReceiptApplier::RecoveryMeterExr recovery(processing.get(), true, receipt.exrMode());
+            recovery.restore();
+            ASSERT_EQ(initial, processing->exr_mode);
+            processing->exr_mode = 1 - initial;
+        }
+        ASSERT_EQ(1 - initial, processing->exr_mode);
     }
 }
 

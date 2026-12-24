@@ -278,6 +278,12 @@ class LookAssistParityTest(unittest.TestCase):
             with self.subTest(ratio=ratio), self.assertRaises(ValueError):
                 self.check_export(self.gui, log.replace("dar=2:2", "dar=" + ratio), [self.report])
 
+    def test_qt_accepts_whitespace_around_curve_numbers(self):
+        log = self.log.replace("0;0;1;1;?", " 0 ; 0 ; 1 ; 1 ;?")
+        self.check_export(self.gui, log, [self.report])
+        with self.assertRaises(ValueError):
+            self.check_export(self.gui, log.replace(" 0 ", "  ", 1), [self.report])
+
     def test_same_gradation_at_renderer_precision(self):
         xml = self.gui["look_assist_receipt_xml"].replace("0;0;1;1;?", "0;0;0.5;0.5;1;1;?")
         log = self.log.replace("0;0;1;1;?", "0;0;0.500000001;0.5;1;1;?")

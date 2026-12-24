@@ -471,6 +471,16 @@ TEST(LookAssistScene, OptionalProcessingAllocationCanFailBeforeDefaultSetters)
                  && guard < source.indexOf( QStringLiteral("processing->exr_mode ="), init ) );
 }
 
+TEST(LookAssistScene, MeterExrEndsBeforeDynamicAndThumbnailClones)
+{
+    const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );
+    const auto worker = readRepoFile( QStringLiteral("platform/qt/SessionThumbnailLookAssistWorker.h") );
+    const int restored = applier.lastIndexOf( QStringLiteral("meterExr.restore();") );
+    const int thumb = worker.indexOf( QStringLiteral("meterExr.restore();") );
+    ASSERT_TRUE( restored > 0 && restored < applier.indexOf( QStringLiteral("if( !headlessSafetyFallback && receipt->lookAssistDynamic() )") ) );
+    ASSERT_TRUE( thumb > 0 && thumb < worker.indexOf( QStringLiteral("processingObject_t *thumbClone = processingCloneForAnalysis(proc)") ) );
+}
+
 TEST(LookAssistScene, RecoveryInstallsExportExrMode)
 {
     const auto applier = readRepoFile( QStringLiteral("src/batch/ReceiptApplier.cpp") );

@@ -33,7 +33,9 @@ def features(row):
     return tuple(map(math.log, ratios))
 
 
-def fit(rows):
+def fit(rows, target_shoots):
+    if len(target_shoots) < 3:
+        raise ValueError("too few projects")
     # Only shoots contributing usable white balance features can qualify
     # this fit. Delivered images vote on warmth independently.
     if len({shoot for shoot, x, _ in rows if x is not None}) < 3:
@@ -188,19 +190,17 @@ def train(db, outputs, excluded, aliases=None):
             raise ValueError("conflicting delivered ratios for a canonical clip")
         delivered[key] = ratio
         target(project, clip.casefold(), ratio)
-    if len(groups) < 3:
-        raise ValueError("too few projects")
+    indoor = [indoor_by_clip[key] for key in sorted(indoor_by_clip)]
+    model = fit(indoor, groups.keys())
     # Each shoot gets one vote even if one has hundreds of clips.
     upper = [stats.quantiles(values.values(), n=10, method="inclusive")[8] if len(values) > 1
              else next(iter(values.values())) for values in groups.values()]
     ceiling = min(2.5, max(1.25, stats.mean(upper)))
-    indoor = [indoor_by_clip[key] for key in sorted(indoor_by_clip)]
-    model = fit(indoor)
     unavailable = 0
     errors = []
     for project in sorted({key for key, x, _ in indoor if x is not None}):
         try:
-            fold = fit([row for row in indoor if row[0] != project])
+            fold = fit([row for row in indoor if row[0] != project], groups.keys() - {project})
         except ValueError:
             # With no loadable model both runtime paths retain the 6000 K input.
             unavailable += 1

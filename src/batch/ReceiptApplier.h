@@ -43,7 +43,12 @@ public:
         {
             if( stage ) applyReceiptExrMode( checked, stage );
         }
-        ~RecoveryMeterExr() { if( stage ) stage->exr_mode = previous; }
+        void restore()
+        {
+            if( stage ) stage->exr_mode = previous;
+            stage = nullptr;
+        }
+        ~RecoveryMeterExr() { restore(); }
         RecoveryMeterExr( const RecoveryMeterExr & ) = delete;
         RecoveryMeterExr &operator=( const RecoveryMeterExr & ) = delete;
     private:
