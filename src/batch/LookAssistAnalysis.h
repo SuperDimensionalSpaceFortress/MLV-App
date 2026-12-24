@@ -93,6 +93,12 @@ struct LookAssistStats
     bool hasAsShotWb = false;
     int asShotTemperature = 6000;
     int asShotTint = 0;
+    // The thumbnail used whole-image medians because the neutral histogram
+    // had too little support. Keep those medians for scene analysis only.
+    bool balanceFromWholeImage = false;
+    int neutralMidtoneSamples = 0;
+    // An independently filtered subset cannot be compared to another frame.
+    bool independentNeutralSubset = false;
 };
 
 struct LookAssistPreset
@@ -105,6 +111,8 @@ struct LookAssistPreset
     int vibrance = 0;
     int temperatureDelta = 0;
     int tintDelta = 0;
+    // Keep the metering decision when the GUI overlays a flavor after its WB pass.
+    bool protectNightShadows = false;
 };
 
 struct LookAssistAutoWhiteBalancePatch
@@ -126,6 +134,8 @@ QString lookAssistSceneName( LookAssistScene scene );
 
 /* rgb = interleaved 8-bit RGB thumbnail of width*height pixels. */
 LookAssistStats analyzeLookAssistThumbnail( const unsigned char *rgb, int width, int height );
+// Dynamic sampling uses the same midtone support for its cast gate and residual.
+LookAssistStats analyzeDynamicLookAssistThumbnail( const unsigned char *rgb, int width, int height );
 
 /* EV at ISO 100 = log2( N^2 / t ) - log2( ISO / 100 ), from the MLV EXPO/LENS blocks
  * (iso, shutter in microseconds, f-number * 100). False when any value is missing/zero. */
@@ -1337,6 +1347,12 @@ LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostS
                                                            int appliedExposure,
                                                            int baselineExposure );
 
+// Try the original temperature and tint on a fresh clone at the SAME exposure and grade.
+// Replace the measured input only when that image clears the full safety check.
+bool lookAssistTryBaselineWhiteBalance(
+    LookAssistPostSafetyInput &input, int appliedExposure, int baselineExposure, int minSamples,
+    const std::function<bool( int temperature, int tint, LookAssistStats *stats )> &render );
+
 struct LookAssistPostSafetyOutcome
 {
     LookAssistPostSafetyDecision initial;
@@ -1525,8 +1541,32 @@ LookAssistKeyframeCurve buildLookAssistKeyframeCurve(
     const LookAssistWhiteBalanceBounds &wbBounds,
     const LookAssistDynamicConfig &cfg = LookAssistDynamicConfig() );
 
+// Only a measured exposure target and every requested sample qualify for replay.
+// RGB alone cannot establish whether a requested dark frame was applied.
+inline bool lookAssistDynamicMeasurementComplete( double anchorMedian, bool unverifiedDarkFrame,
+                                                  bool allFramesMeasured )
+{
+    return anchorMedian >= 8.0 && !unverifiedDarkFrame && allFramesMeasured;
+}
+
+// Two neutral histograms measured over the same thumbnail coordinates.
+// Match intensity within each pair. Count shared midtones separately so a
+// dim fallback cannot by itself displace the full RAW patch solve.
+// Only median and balance fields are populated. The caller owns both RGB buffers.
+struct LookAssistDynamicNeutralPair
+{
+    LookAssistStats anchor;
+    LookAssistStats sample;
+};
+LookAssistDynamicNeutralPair lookAssistDynamicNeutralPair(
+    const unsigned char *anchorRgb, const unsigned char *sampleRgb, int pixels,
+    double anchorMedian, double sampleMedian );
+
+// A broad field of low-chroma midtones can guide WB without another full RAW decode.
+bool lookAssistPreferDynamicNeutralBalance( const LookAssistStats &stats, int pixelCount );
+
 /* Resolves one dynamic sample's white balance from an optional neutral-patch solve
- * (stability-checked against the anchor) with neutral-balance residual fallback,
+ * (stability-checked against the anchor) with anchor-relative residual fallback,
  * clamped to wbBounds. Lives in LookAssistAnalysis so consumers share one stability gate. */
 void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistStats &sampleStats,
@@ -1537,7 +1577,8 @@ void lookAssistResolveDynamicSampleWhiteBalance(
     const LookAssistKeyframe &anchorKeyframe,
     const LookAssistWhiteBalanceBounds &wbBounds,
     int *outTemperature,
-    int *outTint );
+    int *outTint,
+    const LookAssistStats &neutralReference );
 
 /* Strict XML boundary parser for <lookAssistDynamic>: accepts only "1"/"true" (true)
  * and "0"/"false" (false), case-insensitively after trimming; rejects garbage as false. */

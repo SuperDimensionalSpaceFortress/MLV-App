@@ -9,6 +9,125 @@
 namespace look_assist_lifecycle
 {
 
+inline bool shouldClearLookAssistStatusMessage( const QString &currentMessage,
+                                                const QString &ownedMessage )
+{
+    return !ownedMessage.isEmpty() && currentMessage == ownedMessage;
+}
+
+// setReceipt publishes derived processing levels while the worker is away.
+// Clear them only on the landing comparison's copy. The RAW controls and
+// calibration remain part of the grade and the saved receipt stays intact.
+template<class Receipt>
+inline void clearDerivedDualIsoLevels( Receipt &snapshot )
+{
+    snapshot.setDualIsoWhite( 0 );
+    snapshot.setDualIsoBlack( 0 );
+}
+
+// Match drawFrameReady()'s integer conversion for horizontalSliderDualIsoEvCorrection.
+inline int dualIsoEvSliderValueFromCore( double evCorrection, int minValue, int maxValue )
+{
+    const int raw = static_cast<int>( ( evCorrection * 200.0 ) - 0.5 );
+    if( raw < minValue ) return minValue;
+    if( raw > maxValue ) return maxValue;
+    return raw;
+}
+
+// Negative matching method with sentinel EV (1.0) or black delta (-1) means
+// llrawproc has not yet resolved and published automatic HQ Dual ISO matching.
+inline bool dualIsoAutoCalibrationPending( bool rawFixesEnabled,
+                                           int dualIsoMode,
+                                           int autoCorrection,
+                                           double evCorrection,
+                                           int blackDelta )
+{
+    return rawFixesEnabled
+        && dualIsoMode == 1
+        && autoCorrection < 0
+        && ( evCorrection == 1.0 || blackDelta == -1 );
+}
+
+// True when Dynamic Look Assist can lock launchGrade without racing either an
+// unresolved automatic match or a resolved decoder write that drawFrameReady()
+// has not yet mirrored onto the receipt and Dual ISO controls.
+inline bool dualIsoAutoCalibrationSettledForSampling( bool rawFixesEnabled,
+                                                      int dualIsoMode,
+                                                      int corePattern,
+                                                      int autoCorrection,
+                                                      double evCorrection,
+                                                      int blackDelta,
+                                                      bool receiptAutoCorrected,
+                                                      int receiptPatternUi,
+                                                      int expectedPatternUi,
+                                                      int patternComboIndex,
+                                                      int evSliderValue,
+                                                      int expectedEvSliderValue,
+                                                      int blackDeltaSliderValue,
+                                                      int expectedBlackDeltaSliderValue )
+{
+    if( !rawFixesEnabled || dualIsoMode != 1 || autoCorrection >= 0 ) return true;
+    if( evCorrection == 1.0 || blackDelta == -1 ) return false;
+    if( !receiptAutoCorrected ) return false;
+    if( corePattern < 0 && ( receiptPatternUi != expectedPatternUi || patternComboIndex != expectedPatternUi ) )
+        return false;
+    if( evSliderValue != expectedEvSliderValue ) return false;
+    if( blackDeltaSliderValue != expectedBlackDeltaSliderValue ) return false;
+    return true;
+}
+
+// m_lookAssistWorkersInFlight tracks thread lifetime for safe teardown, so an
+// invalidated worker remains counted until its thread exits without owning progress.
+inline int activeAsyncLookAssistWorkersForProgress( int workersInFlight,
+                                                    bool hasActiveAsyncTarget )
+{
+    return hasActiveAsyncTarget ? workersInFlight : 0;
+}
+
+inline bool shouldClearDynamicWaitProgressOnCancel( bool hadWait,
+                                                    bool samplerInFlight,
+                                                    bool lookAssistPumpOpen,
+                                                    int lookAssistWorkersInFlight )
+{
+    return hadWait
+        && !samplerInFlight
+        && !lookAssistPumpOpen
+        && lookAssistWorkersInFlight == 0;
+}
+
+inline bool shouldClearLookAssistProgressWhenIdle( bool waitActive,
+                                                   bool samplerInFlight,
+                                                   bool lookAssistPumpOpen,
+                                                   int activeAsyncWorkers )
+{
+    return !waitActive
+        && !samplerInFlight
+        && !lookAssistPumpOpen
+        && activeAsyncWorkers == 0;
+}
+
+inline const char *dualIsoAutoCalibrationTimeoutReason( int previewsSeen,
+                                                        bool calibrationPending )
+{
+    if( previewsSeen <= 0 ) return "no_preview";
+    return calibrationPending ? "still_pending" : "ui_unsynced";
+}
+
+// Manual sampling stays useful after a trim. Keep the source bounds and
+// ordering strict, including a singleton produced by a constant scene.
+template<class Curve>
+inline bool curveFitsSource( const Curve &curve, int frames )
+{
+    if( curve.keyframes.empty() ) return false;
+    int previous = -1;
+    for( const auto &key : curve.keyframes )
+    {
+        if( key.frameIndex <= previous || key.frameIndex >= frames ) return false;
+        previous = key.frameIndex;
+    }
+    return true;
+}
+
 inline constexpr int automatedLookTimeoutMs = 180000;
 
 // The status bar is shared with decoder and GPU warnings. Never displace an
@@ -61,7 +180,7 @@ public:
         QString previous;
         previous.swap( m_text );
         if( !bar ) return;
-        if( !previous.isEmpty() && bar->currentMessage() == previous )
+        if( shouldClearLookAssistStatusMessage( bar->currentMessage(), previous ) )
             bar->clearMessage();
         const QString persistent = persistentNotice();
         if( !persistent.isEmpty() && bar->currentMessage().isEmpty() )
@@ -398,6 +517,15 @@ struct AutomatedLook
     bool curveApplied = false;
     bool safetyFallback = false;
     bool failed = false;
+
+    // Sampling and the Dual ISO calibration wait ahead of it both hold the
+    // gate. A request refused at the current sampler generation closes it.
+    // Set needsCurve and safetyFallback first.
+    void setDynamicWork( bool sampling, bool calibrating, quint64 refused, quint64 generation )
+    {
+        busy = busy || sampling || calibrating;
+        failed = needsCurve && !safetyFallback && refused != 0 && refused == generation;
+    }
 
     bool ready() const
     {

@@ -448,6 +448,7 @@ HEADERS += MainWindow.h \
            ViewerIdlePolicy.h \
            ViewerCursorSurfaces.h \
            ViewerMouseRetrievalHook.h \
+           PlaybackQualityStatusLabel.h \
            LookLabelOverlay.h \
            LookAssistFlavorUiLabels.h \
            PlaybackScopesDuringPlayback.h \

@@ -1,6 +1,7 @@
 """LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: the comparator that proves the analysis landed on the same look."""
 import importlib.util
 import os
+import re
 import unittest
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -31,6 +32,8 @@ def visual(enabled="1", temperature="5808", gpu="1"):
     return (
         "look_assist_enabled=%s look_assist_diagnostics_valid=1 look_assist_scene=night exposure=0 contrast=34 pivot=43 "
         "shadows=22 highlights=-28 vibrance=7 temperature=%s tint=8 raw_black=20470 raw_white=16200 chroma_smooth=0 "
+        "dual_iso_mode=1 dual_iso_interp=0 dual_iso_alias_map=0 dual_iso_fullres=1 "
+        "scale_request=1 quality_mode=4 receipt_supplied=0 "
         "gpu16_preview_active=%s look_assist_flavor=cinematic"
     ) % (enabled, temperature, gpu)
 
@@ -271,6 +274,443 @@ class CompareLookAssistApply(unittest.TestCase):
         self.assertNotIn("timing", got)
         timed = arm() + line("30.000", "0x1", "look_assist.apply.timing", "total_ms=12.0 gui_block_max_ms=4.0 route=worker") + "\n"
         self.assertEqual(compare.measures(compare.parse_log(timed))["timing"]["gui_block_max_ms"], "4.0")
+
+
+class DynamicCompletionTests(unittest.TestCase):
+    start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
+                 "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0 raw_fixes_enabled=1 inputs_sha256=" + "a" * 64)
+    done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
+                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64
+                + " measured=1 binding_sha256=" + "c" * 64 + " open_generation=3")
+    refresh = line("10.951", "0x1", "frame_refresh.request",
+                   "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 play_checked=0 position=0")
+    toggle = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
+    toggled = line("11.000", "0x1", "play.toggled.end", "checked=1 position=0")
+    trigger = line("11.001", "0x1", "play.triggered.begin",
+                   "checked=1 action_checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
+    triggered = line("11.001", "0x1", "play.triggered.end", "checked=1 reason=no_audio action_checked=1 position=0"
+                     + " play_raw=1 play_iso=1 play_interp=0 play_alias=0 play_fullres=1"
+                     + " play_force_mean=1 play_disable_alias=0 play_scale=1"
+                     + " binding_sha256=" + "c" * 64 + " open_generation=3")
+    play = "\n".join((toggle, toggled, trigger, triggered))
+
+    def test_rejected_pass_cannot_supply_a_completion_or_duration(self):
+        rejection = line("10.949", "0x1", "look_assist.dynamic.sample_rejected", "reason=grade_changed")
+        trace = self.trace(self.start, rejection, self.done, self.refresh, self.play)
+        report = compare.run(trace, trace, require_dynamic=True)
+        self.assertTrue(report["failures"])
+        self.assertIsNone(report["control"].get("dynamic_ms"))
+
+    def test_identical_arms_cannot_excuse_contradictory_raw_settings(self):
+        trace = self.trace(self.start, self.done, self.refresh, self.play)
+        for before, after in (("play_raw=1", "play_raw=0"), ("raw_white=16200", "raw_white=2047"),
+                              ("raw_black=20470", "raw_black=162000")):
+            broken = trace.replace(before, after)
+            self.assertNotEqual(trace, broken)
+            self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
+
+    def _grade_bindings(self):
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            source = stream.read()
+        grade, rest = source.split("QByteArray MainWindow::dynamicSamplingGrade(", 1)[1].split(
+            "QString MainWindow::dynamicReplayBinding(", 1)
+        replay, delivery = rest.split("void MainWindow::startDynamicLookAssistSamplingForReceipt(", 1)
+        return grade, replay, delivery.split("ACTIVE_RECEIPT->setLookAssistKeyframes(", 1)[0]
+
+    def test_playback_scale_is_only_part_of_replay_identity(self):
+        grade, replay, _ = self._grade_bindings()
+        for setting in ("effectivePlaybackScaleFactorForRequest()", "m_playbackQualityMode"):
+            self.assertNotIn(setting, grade)
+            self.assertIn(setting, replay)
+
+    def test_manual_recuts_keep_in_clip_keys_without_weakening_replay(self):
+        grade, replay, delivery = self._grade_bindings()
+        for control in ("CutIn", "CutOut"):
+            reset = "live.set" + control + "( 0 );"
+            self.assertIn(reset, grade)
+            self.assertLess(grade.index("captureReceiptControls"), grade.index(reset))
+            self.assertLess(grade.index(reset), grade.index("writeXmlElementsToFile"))
+            self.assertNotIn(reset, replay)
+        self.assertIn("curveFitsSource( result.curve, totalFrames )", delivery)
+
+    def test_each_play_matches_its_selected_dual_iso_settings(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for selected in range(3):
+            for runtime in range(3):
+                if runtime == selected:
+                    continue
+                bad = good.replace("dual_iso_mode=1", f"dual_iso_mode={selected}").replace(
+                    "play_iso=1", f"play_iso={runtime}")
+                with self.subTest(selected=selected, runtime=runtime):
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        for token in ("play_interp", "play_alias", "play_fullres"):
+            bad = good.replace(token + "=1", token + "=0") if token == "play_fullres" else good.replace(token + "=0", token + "=1")
+            self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        # A later valid Play cannot repair a contradictory first one.
+        bad = good.replace("play_iso=1", "play_iso=0") + "\n" + self.play
+        self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        preview = good.replace("dual_iso_mode=1", "dual_iso_mode=2").replace(
+            "play_iso=1 play_interp=0", "play_iso=2 play_interp=1").replace(
+            "play_fullres=1 play_force_mean=1", "play_fullres=0 play_force_mean=0")
+        self.assertFalse(compare.run(preview, preview, require_dynamic=True)["failures"])
+        rescued = good.replace("dual_iso_alias_map=0", "dual_iso_alias_map=1")
+        self.assertFalse(compare.run(rescued, rescued, require_dynamic=True)["failures"])
+
+    def test_alias_controls_follow_the_scale_at_each_play(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for scale in (1, 2, 4, 8):
+            fixed = good.replace("scale_request=1", f"scale_request={scale}").replace(
+                "play_scale=1", f"play_scale={scale}")
+            for authored in (0, 1):
+                for alias in (0, 1):
+                    for disabled in (0, 1):
+                        trace = fixed.replace("dual_iso_alias_map=0", f"dual_iso_alias_map={authored}").replace(
+                            "play_alias=0", f"play_alias={alias}").replace(
+                            "play_disable_alias=0", f"play_disable_alias={disabled}")
+                        expected = (alias == authored or (not alias and scale != 2)) and (not disabled or scale >= 4)
+                        with self.subTest(scale=scale, authored=authored, alias=alias, disabled=disabled):
+                            report = compare.run(trace, trace, require_dynamic=True)
+                            self.assertEqual(expected, not report["failures"])
+        # A second Play with an impossible downgrade must fail even after a good first Play.
+        bad = good + "\n" + self.play.replace("play_disable_alias=0", "play_disable_alias=1")
+        self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_play_scale_is_required_and_compared_in_strict_replay(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for replacement in ("", "play_scale=0", "play_scale=3", "play_scale=01", "play_scale=1 play_scale=1"):
+            bad = good.replace("play_scale=1", replacement)
+            with self.subTest(value=replacement):
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        changed = good.replace("play_scale=1", "play_scale=2")
+        self.assertTrue(compare.run(changed, changed, require_dynamic=True)["failures"])
+        self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+
+    def test_play_scale_comes_from_the_applied_dual_iso_policy(self):
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            source = stream.read()
+        evidence, policy = source.split("const auto replayEvidence =", 1)[1].split(
+            "void MainWindow::applyEffectiveDualIsoPlaybackSettings(", 1)
+        policy = policy.split("const bool changed =", 1)[0]
+        self.assertIn(" play_scale=%10", evidence)
+        self.assertIn(".arg( m_dualIsoPlaybackPolicyScale )", evidence)
+        self.assertIn("const int effectiveScale = effectivePlaybackScaleFactorForRequest();", policy)
+        self.assertIn("m_dualIsoPlaybackPolicyScale = effectiveScale;", policy)
+        self.assertIn("effectiveScale );", policy)
+        self.assertIn("scaleGate = ( effectiveScale >= 4 )", policy)
+
+    def test_default_comparison_cannot_hide_early_play_with_a_separator(self):
+        ordinary = line("00.000", "0x1", "ordinary", "ok=1")
+        for sep in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=sep):
+                early = ordinary + sep + arm(play_first=True)
+                self.assertTrue(compare.run(early, early)["failures"])
+                normal = ordinary + sep + arm()
+                self.assertEqual(sep in ("\n", "\r\n"), not compare.run(normal, normal)["failures"])
+
+    def test_record_separator_cannot_hide_a_complete_dynamic_off(self):
+        first = "[2026-11-05T10:39:10.951Z] [INFO] [0x1] ordinary message"
+        off = line("10.952", "0x1", "look_assist.dynamic.toggle", "checked=0 look_assist_enabled=1 frame=0")
+        for sep in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=sep):
+                trace = self.trace(self.start, self.done, self.refresh, first + sep + off, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_refresh_fields_use_physical_log_records(self):
+        for sep in ("\v", "\f", "\x85", "\u2028", "\u2029", "\r"):
+            broken = self.trace(self.start, self.done, self.refresh + sep + "reason=look-assist-dynamic-off", self.play)
+            self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
+        good = self.trace(self.start, self.done, self.refresh, self.play).replace("\n", "\r\n")
+        self.assertFalse(compare.run(good, good, require_dynamic=True)["failures"])
+
+    def test_playback_changes_require_a_fresh_sample(self):
+        for reason in ("playback-scale-factor-change", "playback-quality-mode-change"):
+            change = self.refresh.replace("look-assist-dynamic-ready", reason)
+            self.assertIn(reason, change)
+            for parts in ((self.start, change, self.done, self.refresh),
+                          (self.start, self.done, self.refresh, change)):
+                trace = self.trace(*parts, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_open_generation_fits_unsigned_64_bits(self):
+        trace = self.trace(self.start, self.done, self.refresh, self.play)
+        for value in (2**64 - 1, 2**64):
+            changed = trace.replace("open_generation=3", f"open_generation={value}")
+            result = compare.run(changed, changed, require_dynamic=True)
+            self.assertEqual(bool(result["failures"]), value == 2**64)
+
+    def test_strict_completion_needs_a_non_anchor_sample(self):
+        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        for last in (0, 1):
+            start = self.start.replace("anchor=30", "anchor=0").replace("cut_out=90", f"cut_out={last}")
+            trace = self.trace(start, done, self.refresh, self.play.replace("cut_out=91", f"cut_out={last + 1}"))
+            self.assertEqual(bool(compare.run(trace, trace, require_dynamic=True)["failures"]), last == 0)
+
+    def test_runtime_iso_setting_overrides_must_match_even_when_selected_controls_match(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for token in ("play_raw=1", "play_iso=1", "play_interp=0", "play_alias=0",
+                      "play_fullres=1", "play_force_mean=1", "play_disable_alias=0"):
+            key = token.split("=")[0]
+            with self.subTest(key=key):
+                changed = good.replace(token, key + ("=1" if token.endswith("0") else "=0"))
+                self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+                for value in ("", key + "=3", token + " " + token):
+                    bad = good.replace(token, value)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_reject_active_refresh_or_interrupted_play(self):
+        parts = self.toggle, self.toggled, self.trigger, self.triggered
+        for refresh in (self.refresh.replace("play_checked=0", value)
+                        for value in ("", "play_checked=1", "play_checked=0 play_checked=1")):
+            trace = self.trace(self.start, self.done, refresh, self.play)
+            self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        for event in parts:
+            stop = event.replace("checked=1", "checked=0")
+            for i in range(1, 4):
+                with self.subTest(event=event, i=i):
+                    trace = self.trace(self.start, self.done, self.refresh, *parts[:i], stop, *parts[i:])
+                    self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+            for broken in ((event, self.done, self.refresh, self.play),
+                           (self.done, self.refresh, *(part for part in parts if part != event))):
+                trace = self.trace(self.start, *broken)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        trace = self.trace(self.start, self.done, self.refresh, *parts, *(
+            event.replace("checked=1", "checked=0") for event in parts), *parts)
+        self.assertFalse(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def trace(self, *events):
+        return "\n".join((arm().rsplit("\n", 2)[0],) + events)
+
+    def test_play_must_finish_on_the_refreshed_position(self):
+        for play in (self.toggle, self.triggered, self.play.replace("action_checked=1", "action_checked=0"),
+                     self.play + " checked=1", self.play.replace("reason=no_audio", "reason=no_audio position=0"),
+                     self.toggle + "\n" + self.triggered.replace("position=0", "position=1")):
+            with self.subTest(play=play):
+                trace = self.trace(self.start, self.done, self.refresh, play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        wrapped = self.trace(self.start, self.done, self.refresh.replace("position=0", "position=90"),
+                             self.toggle.replace("position=0", "position=90"), self.triggered)
+        self.assertTrue(compare.run(wrapped, wrapped, require_dynamic=True)["failures"])
+
+    def test_receipt_reload_cancels_a_previous_refresh(self):
+        for event in ("look_assist.setSliders.begin", "look_assist.setSliders.end"):
+            change = line("10.952", "0x1", event, "enabled=0 baseline_valid=0 frame=0")
+            trace = self.trace(self.start, self.done, self.refresh, change, self.play)
+            self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_other_log_lines_invalidate_only_affected_clock_intervals(self):
+        for stamp, expected in (("07.500", None), ("09.500", 1850)):
+            other = f"[2026-11-05T10:39:{stamp}Z] [INFO] [0x1] other-message"
+            trace = self.trace(self.start, other, self.done, self.refresh, self.play)
+            report = compare.run(trace, trace, require_dynamic=True)
+            self.assertEqual("identical", report["verdict"])
+            self.assertEqual(expected, report["control"]["dynamic_ms"])
+            self.assertIsNotNone(report["control"]["result_gap_ms"])
+
+    def test_dynamic_off_invalidates_the_refresh_until_a_new_curve_lands(self):
+        off = line("10.952", "0x1", "look_assist.dynamic.toggle", "checked=0 look_assist_enabled=1 frame=0")
+        cleared = self.refresh.replace("dynamic-ready", "dynamic-off")
+        for change in ((off,), (cleared,), (off, cleared)):
+            with self.subTest(change=change):
+                trace = self.trace(self.start, self.done, self.refresh, *change, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        replay = self.trace(self.start, self.done, self.refresh, off, cleared,
+                            self.start, self.done, self.refresh, self.play)
+        self.assertEqual("identical", compare.run(replay, replay, require_dynamic=True)["verdict"])
+
+    def test_invalid_event_selectors_cannot_hide_play_or_refresh(self):
+        for extra in (self.play + " checked=0", self.play.replace("checked=1", "checked=true"),
+                      self.play.replace("event=play", "event=other event=play"),
+                      self.play.replace("checked=1", ""), self.refresh + " reason=other",
+                      self.refresh.replace("reason=look-assist-dynamic-ready", "reason=")):
+            with self.subTest(extra=extra):
+                trace = self.trace(self.start, extra, self.done, self.refresh, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_invalid_ranges_and_unloaded_play_fail_even_if_identical(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for src, dst in (("dual_iso_fullres=1", "dual_iso_fullres=2"), ("dual_iso_interp=0", "dual_iso_interp=-1"),
+                         ("dual_iso_mode=1", "dual_iso_mode=3"), ("scale_request=1", "scale_request=3"),
+                         ("anchor=30", "anchor=-1"), ("anchor=30", "anchor=91"), ("cut_out=90", "cut_out=-1"),
+                         ("keyframes=4", "keyframes=49"), ("position=0", "position=2147483648"),
+                         ("position=0", "position=91"), ("checked=1 file_loaded=1", "checked=1 file_loaded=0"),
+                         ("checked=1 file_loaded=1", "checked=1"), ("cut_out=91", "cut_out=90")):
+            with self.subTest(dst=dst):
+                trace = good.replace(src, dst)
+                self.assertNotEqual(trace, good)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_clock_rollback_inside_each_interval_discards_only_affected_times(self):
+        step = line("08.900", "0x1", "frame_refresh.request", "reason=other reset_current=1 file_loaded=1 position=0")
+        trace = self.trace(self.start, step, self.done, self.refresh, self.play)
+        report = compare.run(trace, trace, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertIsNone(report["control"]["dynamic_ms"])
+        self.assertIsNotNone(report["control"]["result_gap_ms"])
+        rows = compare.parse_log(arm())
+        at = next(i for i,row in enumerate(rows) if row[2] == "look_assist.apply.result")
+        rows.insert(at, (0, "2026-11-05T10:39:00.000Z", "other", {}))
+        self.assertIsNone(compare.measures(rows)["result_gap_ms"])
+        self.assertIsNone(compare.measures(rows)["toggle_gap_ms"])
+
+    def test_anchor_and_trim_must_both_describe_slider_values(self):
+        for key, initial, limit in (("exp", "0", 400), ("temp", "6000", 10000), ("tint", "0", 100)):
+            start = self.start.replace(f"{key}={initial}", f"{key}={limit}")
+            for delta in (0, 1):
+                done = self.done.replace(f"trim_{key}=0", f"trim_{key}={delta}")
+                trace = self.trace(start, done, self.refresh, self.play)
+                with self.subTest(key=key, delta=delta):
+                    failures = compare.run(trace, trace, require_dynamic=True)["failures"]
+                    self.assertEqual(bool(delta), bool(failures))
+            start = self.start.replace(f"{key}={initial}", f"{key}={limit + 1}")
+            done = self.done.replace(f"trim_{key}=0", f"trim_{key}=-1")
+            trace = self.trace(start, done, self.refresh, self.play)
+            self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_clock_rollback_invalidates_timing_without_changing_log_order(self):
+        trace = self.trace(self.start, self.done.replace("10.950", "07.100"), self.refresh, self.play)
+        report = compare.run(trace, trace, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertIsNone(report["control"]["dynamic_ms"])
+        self.assertIsNone(compare._gap_ms("2026-12-13T10:00:05.000-06:00", "2026-12-13T10:00:03.000-06:00"))
+        self.assertEqual(0, compare._gap_ms("2026-12-13T10:00:05.000-06:00", "2026-12-13T16:00:05.000Z"))
+
+    def test_dynamic_must_finish_before_play(self):
+        start, done, refresh, play = self.start, self.done, self.refresh, self.play
+        good = self.trace(start, done, refresh, play)
+        report = compare.run(good, good, require_dynamic=True)
+        self.assertEqual("identical", report["verdict"])
+        self.assertEqual(1850, compare.measures(compare.parse_log(good))["dynamic_ms"])
+        restart = line("11.100", "0x1", "look_assist.setSliders.frame_ready_apply", "analysis_frame=0")
+        for events in ((start, done, refresh, play, restart), (start, done, refresh, play, start, done, refresh),
+                       (play,), (start, play), (done, refresh, play), (start, play, done),
+                       (start, done, refresh, start, play), (start, done), (start, done, refresh, play, start),
+                       (start, done.replace("keyframes=4", "keyframes=0"), refresh, play),
+                       (start, done.replace("dynamic=1", "dynamic=0"), refresh, play),
+                       (start, done, refresh.replace("file_loaded=1", "file_loaded=0"), play),
+                       (start, done, play), (start, refresh, done, play), (start, done, play, refresh),
+                       (start, done, refresh.replace("dynamic-ready", "other"), play),
+                       (start, done, refresh.replace("reset_current=1", "reset_current=0"), play),
+                       (start.replace("anchor=30", ""), done, refresh, play),
+                       (start, done.replace("trim_temp=0", ""), refresh, play)):
+            with self.subTest(events=events):
+                trace = self.trace(*events)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_strict_replays_match_sampling_inputs_and_results(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for field in ("anchor=30", "cut_out=90", "temp=6000", "keyframes=4", "trim_tint=0", "position=0"):
+            with self.subTest(field=field):
+                other = good.replace(field, field + "1")
+                self.assertEqual("identical", compare.run(good, other)["verdict"])
+                self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+
+    def test_strict_replay_binds_first_play_to_refresh_in_each_arm(self):
+        for refresh, play in ((120, 45), (0, 1), (-1, -1)):
+            with self.subTest(refresh=refresh, play=play):
+                trace = self.trace(self.start, self.done,
+                                   self.refresh.replace("position=0", f"position={refresh}"),
+                                   self.play.replace("position=0", f"position={play}"))
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        trace = self.trace(self.start, self.done, self.refresh, self.play).replace("position=0", "position=45")
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+
+    def test_strict_replay_binds_private_job_receipt_and_landed_curve(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for key, before, after in (("raw_fixes_enabled", "1", "0"),
+                                   ("inputs_sha256", "a" * 64, "c" * 64),
+                                   ("curve_sha256", "b" * 64, "d" * 64)):
+            field = key + "=" + before
+            with self.subTest(key=key):
+                other = good.replace(field, key + "=" + after)
+                self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+                for replacement in ("", key + "=2", field + " " + field):
+                    bad = good.replace(field, replacement)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_strict_replay_only_accepts_whole_field_names(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for key, value in (("dual_iso_mode", "1"), ("position", "0"), ("anchor", "30")):
+            for malformed in (value + "_0", "+" + value, value + " " + key + "=" + value):
+                with self.subTest(key=key, malformed=malformed):
+                    bad = good.replace(key + "=" + value, key + "=" + malformed)
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        for prefix in ("x", "0", "other.", "-", "!"):
+            for key in ("dual_iso_mode", "inputs_sha256", "curve_sha256", "raw_fixes_enabled"):
+                with self.subTest(prefix=prefix, key=key):
+                    bad = good.replace(key + "=", prefix + key + "=")
+                    self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_strict_replay_requires_matching_raw_inputs(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for field in ("dual_iso_mode=1", "dual_iso_interp=0", "dual_iso_alias_map=0",
+                      "dual_iso_fullres=1", "scale_request=1", "quality_mode=4", "receipt_supplied=0"):
+            key = field.split("=")[0]
+            with self.subTest(field=field):
+                changed = good.replace(field, key + ("=2" if field.endswith("1") else "=1"))
+                self.assertEqual("identical", compare.run(good, changed)["verdict"])
+                self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+                for replacement in ("", key + "=bad", key + "=0 " + field):
+                    broken = good.replace(field, replacement)
+                    self.assertTrue(compare.run(broken, broken, require_dynamic=True)["failures"])
+        gpu = good.replace("gpu16_preview_active=1", "gpu16_preview_active=0")
+        self.assertEqual("identical", compare.run(good, gpu, require_dynamic=True)["verdict"])
+
+    def test_partial_pass_or_changed_play_binding_is_not_a_completed_replay(self):
+        for done in (self.done, self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")):
+            for before, after in (("measured=1", ""), ("measured=1", "measured=0"),
+                                  ("binding_sha256=" + "c"*64, "binding_sha256=" + "d"*64),
+                                  ("open_generation=3", "open_generation=4"), ("open_generation=3", "")):
+                with self.subTest(before=before, after=after, done=done):
+                    trace = self.trace(self.start, done.replace(before, after), self.refresh, self.play)
+                    self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        reopened = good.replace("open_generation=3", "open_generation=7")
+        self.assertEqual("identical", compare.run(good, reopened, require_dynamic=True)["verdict"])
+        edited = good.replace("binding_sha256=" + "c"*64, "binding_sha256=" + "d"*64)
+        self.assertEqual("differs", compare.run(good, edited, require_dynamic=True)["verdict"])
+
+    def test_strict_rejects_impossible_raw_levels_and_overwritten_look_fields(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for before, after in (("raw_white=16200", "raw_white=-2147483648"), ("raw_black=20470", "raw_black=655351"),
+                              ("final_temp=5808", "final_temp=4700 final_temp=5808"),
+                              ("contrast=34", "contrast=99 contrast=34")):
+            with self.subTest(after=after):
+                trace = good.replace(before, after)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_the_line_the_player_writes_is_read_whole(self):
+        # The format comes from the source, so a renamed, reordered or miscounted field fails here.
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as handle:
+            source = handle.read()
+        call = source.split('QStringLiteral("look_assist.dynamic.sample_complete"),', 1)[1].split(" );\n", 1)[0]
+        form = "".join(re.findall(r'"([^"]*%\d[^"]*)"', call))
+        keys = "0:10:6000:0;90:-20:5800:-3"
+        values = {"keyframes": "2", "dynamic": "1", "curve_source": "measured", "measured_keyframes": "2",
+                  "measured_dynamic": "1", "trim_exp": "0", "trim_temp": "0", "trim_tint": "0", "keys": keys,
+                  "measured_keys": keys, "curve_sha256": "b" * 64, "measured": "1", "binding_sha256": "c" * 64,
+                  "open_generation": "3"}
+        fields = re.findall(r"(\S+)=%(\d+)", form)
+        self.assertEqual([(key, str(at)) for at, key in enumerate(values, 1)], fields)
+        self.assertEqual(len(values), len(re.findall(r"(?m)^\s*\.arg\(", call)))
+
+        def done(**changed):
+            text = " ".join(f"{key}={value}" for key, value in {**values, **changed}.items())
+            return self.trace(self.start, line("10.950", "0x1", "look_assist.dynamic.sample_complete", text),
+                              self.refresh, self.play)
+
+        good = done()
+        self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+        trimmed = done(curve_source="live_trim", trim_exp="5")
+        self.assertEqual("differs", compare.run(good, trimmed, require_dynamic=True)["verdict"])
+        for changed in ({"measured": "0"}, {"curve_source": "saved_edit"}):
+            with self.subTest(changed=changed):
+                bad = done(**changed)
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_stable_clip_can_finish_with_one_keyframe(self):
+        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        trace = self.trace(self.start, done, self.refresh, self.play)
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
 
 
 if __name__ == "__main__":

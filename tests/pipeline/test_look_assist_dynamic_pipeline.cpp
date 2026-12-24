@@ -2,6 +2,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/DynamicLookAssistSampler.h"
+#include "../../platform/qt/DualIsoPatternMapping.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/LookAssistAnalysis.h"
@@ -16,12 +17,525 @@
 #include <QTemporaryDir>
 
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <vector>
 
 using namespace lookassist;
+
+TEST(LookAssistDynamicPipeline, DynamicMeterPreservesColorForNeutralPatchSelection)
+{
+    const LookAssistKeyframe anchor{89, 380, 6330, -12};
+    const auto meter = ReceiptApplier::dynamicLookAssistMeterSettings(anchor);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_APPLY_WHITE_BALANCE);
+    ASSERT_EQ(6330, meter.white_balance_kelvin);
+    ASSERT_TRUE(std::abs(meter.white_balance_tint + 1.2) < 1e-6);
+    ASSERT_TRUE(meter.flags & MLV_PROCESSED_THUMBNAIL_APPLY_VIBRANCE);
+    // Zero in processing space destroys the chroma needed to reject colored patches.
+    ASSERT_EQ(1.0, meter.vibrance);
+}
+
+TEST(LookAssistDynamicPipeline, PrivateDecoderRejectsDifferentLinearisation)
+{
+    auto mock = std::make_unique<mlvObject_t>();
+    const auto absent = DynamicLookAssistSampler::linearisationId(mock.get());
+    ASSERT_FALSE(absent.isEmpty());
+    std::vector<uint16_t> table(MLV_LINEARISE_LUT_ENTRIES, 0);
+    mock->linearise_lut = table.data();
+    const auto zero = DynamicLookAssistSampler::linearisationId(mock.get());
+    ASSERT_TRUE(absent != zero);
+    table.back() = 123;
+    const auto changed = DynamicLookAssistSampler::linearisationId(mock.get());
+    ASSERT_TRUE(zero != changed);
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    ASSERT_TRUE(QFile::exists(job.clipPath));
+    job.liveLinearisation = changed;
+    job.cutOut0 = 1;
+    job.receiptIdentity = &job.receipt;
+    DynamicLookAssistSampler sampler;
+    QObject receiver;
+    int replies = 0;
+    DynamicLookAssistSampler::Result result;
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { result = r; ++replies; });
+    ASSERT_TRUE(sampler.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(1, replies);
+    ASSERT_FALSE(result.success);
+    ASSERT_EQ(0, result.workersStarted);
+    ASSERT_FALSE(result.allSamplesMeasured);
+
+    // With matching decoder state, a malformed fourth channel must still
+    // stop the job before any frame is metered.
+    job.liveLinearisation = absent;
+    job.receipt.setGradationCurve(QStringLiteral("1e-5;1e-5;0.5;0.62;1;1;?1e-5;1e-5;1;1;?1e-5;1e-5;1;1;?0.5;"));
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { result = r; ++replies; });
+    ASSERT_TRUE(sampler.waitForIdle(30000));
+    QCoreApplication::processEvents();
+    ASSERT_EQ(2, replies);
+    ASSERT_FALSE(result.success);
+    ASSERT_EQ(0, result.workersStarted);
+    ASSERT_FALSE(result.allSamplesMeasured);
+}
+
+TEST(LookAssistDynamicPipeline, LiveDualIsoCalibrationSurvivesIsolatedWorkerReset)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    auto *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    raw->diso1 = 100;
+    raw->diso2 = 800;
+    ReceiptSettings live;
+    live.setRawFixesEnabled(true);
+    live.setDualIso(1);
+    live.setDualIsoAutoCorrected(1);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoForced(DISO_VALID);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoPattern(4);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoEvCorrection(-99);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoEvCorrection(-100);
+    ASSERT_TRUE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    live.setDualIsoEvCorrection(-400);
+    live.setDualIsoBlackDelta(64);
+    live.setDarkFrameEnabled(0);
+    ReceiptSettings imported = live;
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    ASSERT_EQ(1, llrpGetDualIsoMode(clip));
+    ASSERT_EQ(1, int(live.dualIsoAutoCorrected()));
+    ASSERT_EQ(4, raw->diso_pattern);
+    ASSERT_EQ(-2.0, raw->diso_ev_correction);
+    ASSERT_EQ(64, raw->diso_black_delta);
+    raw->diso_pattern = 2;
+    raw->diso_ev_correction = -3.0;
+    raw->diso_black_delta = 8;
+    const auto seed = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(4, seed.diso_pattern);
+    ASSERT_EQ(-2.0, seed.diso_ev_correction);
+    ASSERT_EQ(64, seed.diso_black_delta);
+    ASSERT_EQ(0, seed.dng_black_level);
+    // An unsaved edit before the first display may have only one manual
+    // correction. Neither automatic sentinel should reuse a previous frame.
+    live.setDualIsoAutoCorrected(0);
+    live.setDualIsoEvCorrection(1);
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    const auto autoEv = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(1.0, autoEv.diso_ev_correction);
+    ASSERT_EQ(64, autoEv.diso_black_delta);
+    ASSERT_EQ(4, autoEv.diso_pattern);
+    ASSERT_EQ(-1, autoEv.diso_auto_correction);
+    raw->diso_validity = DISO_INVALID;
+    live.setDualIsoForced(DISO_FORCED);
+    live.setDualIsoEvCorrection(-400);
+    live.setDualIsoBlackDelta(-1);
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    const auto forced = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(DISO_FORCED, llrpGetDualIsoValidity(clip));
+    ASSERT_EQ(-2, forced.diso_auto_correction);
+    ASSERT_EQ(-2.0, forced.diso_ev_correction);
+    ASSERT_EQ(-1, forced.diso_black_delta);
+    raw->diso_validity = DISO_VALID;
+    ReceiptApplier::applyToMlv(&imported, clip, proc);
+    ASSERT_EQ(0, int(imported.dualIsoAutoCorrected()));
+    const auto reset = llrawproc_analysis_seed(raw);
+    ASSERT_EQ(0, reset.diso_pattern);
+    ASSERT_EQ(1.0, reset.diso_ev_correction);
+    ASSERT_EQ(-1, reset.diso_black_delta);
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+}
+
+TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStaleSliders)
+{
+    using Sampler = DynamicLookAssistSampler;
+    const auto path = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    auto *clip = Sampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    raw->diso1 = 100;
+    raw->diso2 = 800;
+    ReceiptSettings sliders;
+    sliders.setRawFixesEnabled(true);
+    sliders.setDualIsoForced(DISO_VALID);
+    sliders.setDualIso(1);
+    sliders.setDualIsoAutoCorrected(1);
+    sliders.setDualIsoPattern(1);
+    sliders.setDualIsoEvCorrection(0);
+    sliders.setDualIsoBlackDelta(0);
+    sliders.setDarkFrameEnabled(0);
+    sliders.setFocusPixels(0);
+    sliders.setBadPixels(0);
+    sliders.setVerticalStripes(0);
+    sliders.setPatternNoise(0);
+    sliders.setDualIsoInterpolation(1);
+    auto controls = sliders;
+    ReceiptApplier::applyToMlv(&controls, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    raw->diso_pattern = 1;
+    raw->diso_auto_correction = -1;
+    raw->diso_ev_correction = 1.0;
+    raw->diso_black_delta = -1;
+    llrpSetDualIsoMode(clip, 2);
+    llrpSetDualIsoMode(clip, 1);
+    llrawproc_runtime_state_t automatic{};
+    ASSERT_TRUE(Sampler::captureCalibration(clip, sliders, automatic));
+    ASSERT_EQ(1, automatic.diso_pattern);
+    ASSERT_EQ(-1, automatic.diso_auto_correction);
+    ASSERT_EQ(1.0, automatic.diso_ev_correction);
+    ASSERT_EQ(-1, automatic.diso_black_delta);
+    std::vector<uint16_t> original(size_t(getMlvWidth(clip)) * getMlvHeight(clip));
+    ASSERT_EQ(0, getMlvRawFrameUint16(clip, 0, original.data()));
+    auto decoded = original;
+    auto reconstruct = [&] {
+        llrpResetLastRunTimingForCurrentThread();
+        ASSERT_EQ(0, getMlvRawFrameProcessedUint16Direct(clip, 0, decoded.data(), nullptr));
+        return llrpGetLastDualIsoOutcome();
+    };
+    // Reproduce the old false positive. Direct reading succeeds even with no reconstruction.
+    raw->analysis_calibration = {1, -1, 0.0, 0, 0, 0, 0};
+    ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED), reconstruct());
+    LookAssistDynamicConfig cfg;
+    cfg.sampleIntervalSeconds = 0.01;
+    LookAssistKeyframeCurve curve;
+    bool measured = true;
+    auto sample = [&] {
+        return ReceiptApplier::sampleDynamicLookAssistCurve(
+            clip, proc, 0, 1, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+            4, 1, cfg, &curve, nullptr, nullptr, {}, nullptr, nullptr, &measured);
+    };
+    ASSERT_FALSE(sample());
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+    ASSERT_TRUE(Sampler::installCalibration(clip, automatic));
+    ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+    ASSERT_FALSE(decoded == original);
+    ASSERT_TRUE(sample());
+    ASSERT_FALSE(curve.isEmpty());
+    sliders.setDualIsoEvCorrection(-400);
+    sliders.setDualIsoBlackDelta(64);
+    for (const auto &expected : std::vector<llrawproc_runtime_state_t>{
+             {1,-1,1.0,-1,0,0,0}, {1,-2,1.0,-1,0,0,0}, {-2,-1,1.0,64,0,0,0},
+             {1,-1,-2.0,-1,0,0,0}, {1,-2,-2.013,64,0,0,0},
+             {1,1,-3.0,0,0,0,0}, {1,2,-3.0,64,0,0,0}})
+    {
+        raw->diso_pattern = expected.diso_pattern;
+        raw->diso_auto_correction = expected.diso_auto_correction;
+        raw->diso_ev_correction = expected.diso_ev_correction;
+        raw->diso_black_delta = expected.diso_black_delta;
+        llrawproc_runtime_state_t snapshot{};
+        ASSERT_TRUE(Sampler::captureCalibration(clip, sliders, snapshot));
+        ASSERT_TRUE(llrpSharedRuntimeStateEqual(&expected, &snapshot));
+        ASSERT_TRUE(Sampler::installCalibration(clip, snapshot));
+        const auto seed = llrawproc_analysis_seed(raw);
+        ASSERT_TRUE(llrpSharedRuntimeStateEqual(&expected, &seed));
+        ASSERT_EQ(bool(llrpSharedRuntimeStateEqual(&automatic, &expected)),
+                  Sampler::calibrationId(automatic) == Sampler::calibrationId(snapshot));
+    }
+    // A second edit can arrive before the decoder consumes the first reset.
+    llrawproc_runtime_state_t modeChange{1,-1,1.0,15,0,0,0};
+    dualIsoResetForDarkFrame( modeChange );
+    ASSERT_EQ(-1, modeChange.diso_auto_correction);
+    ASSERT_EQ(-1, modeChange.diso_black_delta);
+    ASSERT_EQ(1.0, modeChange.diso_ev_correction);
+    llrawproc_runtime_state_t patternChange{2,-2,-3.0,-1,0,0,0};
+    dualIsoResetForPattern( patternChange, false );
+    ASSERT_EQ(-2, patternChange.diso_auto_correction);
+    ASSERT_EQ(1.0, patternChange.diso_ev_correction);
+    ASSERT_EQ(-1, patternChange.diso_black_delta);
+    llrawproc_runtime_state_t manual{1,1,-3.0,64,0,0,0};
+    dualIsoResetForPattern( manual, false );
+    ASSERT_EQ(64, manual.diso_black_delta);
+    dualIsoResetForDarkFrame( manual );
+    ASSERT_EQ(-3.0, manual.diso_ev_correction);
+    ASSERT_EQ(-1, manual.diso_black_delta);
+    dualIsoResetForPattern( manual, true );
+    ASSERT_EQ(-2, manual.diso_auto_correction);
+    ASSERT_EQ(1.0, manual.diso_ev_correction);
+    // The selected method must be armed exactly once even if the user
+    // resets both controls before the next render. A stale positive method
+    // would otherwise silently apply zero black or skip HQ reconstruction.
+    raw->diso2 = 1600;
+    for (int method : {1, 2})
+    {
+        ASSERT_EQ(-method, dualIsoMethodForReset(method));
+        ASSERT_EQ(-method, dualIsoMethodForReset(-method));
+        for (const auto &bad : std::vector<llrawproc_runtime_state_t>{
+                 {1,method,-3.0,-1,0,0,0}, {1,method,1.0,64,0,0,0}, {1,method,1.0,-1,0,0,0}})
+        {
+            raw->diso_auto_correction = method;
+            raw->diso_ev_correction = bad.diso_ev_correction;
+            raw->diso_black_delta = bad.diso_black_delta;
+            llrawproc_runtime_state_t refused{};
+            ASSERT_FALSE(Sampler::captureCalibration(clip, sliders, refused));
+            ASSERT_FALSE(Sampler::installCalibration(clip, bad));
+        }
+    }
+    // ISO 100/1600, no dark frame. Automatic EV is four stops and the
+    // matching black correction is 15 in 14-bit units. Compare real decodes.
+    for (const auto &pending : std::vector<llrawproc_runtime_state_t>{
+             {1,-1,-3.0,-1,0,0,0}, {1,-1,1.0,64,0,0,0}, {1,-1,1.0,-1,0,0,0}})
+    {
+        raw->diso_auto_correction = dualIsoMethodForReset(pending.diso_auto_correction);
+        raw->diso_ev_correction = pending.diso_ev_correction;
+        raw->diso_black_delta = pending.diso_black_delta;
+        llrawproc_runtime_state_t captured{};
+        ASSERT_TRUE(Sampler::captureCalibration(clip, sliders, captured));
+        ASSERT_TRUE(Sampler::installCalibration(clip, captured));
+        ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+        const auto actual = decoded;
+        auto explicitSeed = pending;
+        if (explicitSeed.diso_ev_correction == 1.0) explicitSeed.diso_ev_correction = -4.0;
+        if (explicitSeed.diso_black_delta == -1) explicitSeed.diso_black_delta = 15;
+        ASSERT_TRUE(Sampler::installCalibration(clip, explicitSeed));
+        ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+        ASSERT_TRUE(decoded == actual);
+        explicitSeed.diso_black_delta = 0;
+        ASSERT_TRUE(Sampler::installCalibration(clip, explicitSeed));
+        ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+        ASSERT_FALSE(decoded == actual);
+    }
+    raw->diso_ev_correction = 0.0;
+    ASSERT_FALSE(Sampler::captureCalibration(clip, sliders, automatic));
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+}
+
+TEST(LookAssistDynamicPipeline, LiveDualIsoOffSurvivesPrivateSetupAndMissingInternalDarkFails)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    setMlvCpuCores(clip, 2);
+    clip->llrawproc->diso_validity = DISO_VALID;
+    clip->llrawproc->diso1 = 100;
+    clip->llrawproc->diso2 = 800;
+    ReceiptSettings live;
+    live.setRawFixesEnabled(true);
+    live.setDualIso(0);
+    live.setDarkFrameEnabled(0);
+    ReceiptSettings imported = live;
+    ReceiptApplier::applyToMlv(&imported, clip, proc);
+    ASSERT_EQ(1, llrpGetDualIsoMode(clip));
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    ASSERT_EQ(0, llrpGetDualIsoMode(clip));
+    ASSERT_EQ(0, int(live.dualIso()));
+
+    // A neutral internal calibration first succeeds. Then point its read
+    // past EOF while keeping the video frames intact. No fixture is edited.
+    llrpSetDarkFrameMode(clip, 2);
+    auto *raw = clip->llrawproc;
+    raw->dark_frame_size = uint32_t(clip->RAWI.xRes) * clip->RAWI.yRes * sizeof(uint16_t);
+    raw->dark_frame_data = static_cast<uint16_t *>(calloc(raw->dark_frame_size + 4, 1));
+    ASSERT_TRUE(raw->dark_frame_data != nullptr);
+    raw->dark_frame_loaded_mode = 2;
+    raw->dark_frame_hdr.black_level = 0;
+    LookAssistDynamicConfig config;
+    config.maxKeyframes = 5;
+    config.sampleIntervalSeconds = 0.06;
+    const int last = int(getMlvFrames(clip)) - 1;
+    ASSERT_TRUE(lookAssistDynamicSampleFrames(0, last, getMlvFramerate(clip), config).size() >= 4);
+    LookAssistKeyframeCurve curve;
+    bool measured = false;
+    auto sample = [&]() {
+        return ReceiptApplier::sampleDynamicLookAssistCurve(
+            clip, proc, 0, last, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+            8, 2, config, &curve, nullptr, nullptr, {}, nullptr, nullptr, &measured);
+    };
+    ASSERT_TRUE(sample());
+    ASSERT_TRUE(llrpDarkFrameAppliedForCurrentThread(clip));
+
+    // One bad private worker must invalidate the whole pass, even when
+    // the anchor and the first worker both decoded correctly.
+    auto *extra = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(extra != nullptr);
+    auto *extraProc = initProcessingObject();
+    ASSERT_TRUE(extraProc != nullptr);
+    setMlvProcessing(extra, extraProc);
+    ReceiptApplier::applyToMlv(&live, extra, extraProc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    memcpy(extra->DARK.blockType, "DARK", 4);
+    extra->DARK.blockSize = sizeof(extra->DARK) + 16;
+    extra->dark_frame_offset = uint64_t(1) << 34;
+    llrpSetDarkFrameMode(extra, 2);
+    int started = 0;
+    measured = true;
+    const bool mixed = ReceiptApplier::sampleDynamicLookAssistCurve(
+        clip, proc, 0, last, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+        8, 2, config, &curve, nullptr, nullptr, {extra}, &started, nullptr, &measured);
+    freeMlvObject(extra);
+    processingFreeClone(extraProc);
+    ASSERT_EQ(2, started);
+    ASSERT_FALSE(mixed);
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+
+    llrpSetDarkFrameMode(clip, 0);
+    llrpSetDarkFrameMode(clip, 2);
+    memcpy(clip->DARK.blockType, "DARK", 4);
+    clip->DARK.blockSize = sizeof(clip->DARK) + 16;
+    clip->dark_frame_offset = uint64_t(1) << 34;
+    measured = true;
+    ASSERT_FALSE(sample());
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+    ASSERT_FALSE(llrpDarkFrameAppliedForCurrentThread(clip));
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+}
+
+TEST(LookAssistDynamicPipeline, FastPatternSurvivesDisabledHqSliders)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    auto *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    auto *raw = clip->llrawproc;
+    raw->diso_validity = DISO_VALID;
+    raw->diso1 = 100;
+    raw->diso2 = 800;
+    ReceiptSettings live;
+    live.setRawFixesEnabled(true);
+    live.setDualIso(2);
+    live.setDualIsoPattern(1);
+    live.setDualIsoEvCorrection(0);
+    live.setDualIsoBlackDelta(0);
+    live.setDarkFrameEnabled(0);
+    ASSERT_FALSE(ReceiptApplier::hasLiveDualIsoCalibration(live));
+    ReceiptApplier::applyToMlv(&live, clip, proc, nullptr, ReceiptApplier::DualIsoSelection::LiveControls);
+    const int pattern = raw->diso_pattern;
+    const int privatePattern = llrawproc_analysis_seed(raw).diso_pattern;
+    raw->diso_pattern = 3; // Direct GUI export samples the current live clip.
+    const int exportPattern = llrawproc_analysis_seed(raw).diso_pattern;
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+    ASSERT_EQ(1, pattern);
+    ASSERT_EQ(1, privatePattern);
+    ASSERT_EQ(3, exportPattern);
+}
+
+TEST(LookAssistDynamicPipeline, MissingSampleCannotPublishAnAnchorOnlyCurve)
+{
+    const QString path = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(path)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    auto *clip = DynamicLookAssistSampler::openPrivateClipForSampling(path);
+    ASSERT_TRUE(clip != nullptr);
+    auto *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    ReceiptSettings live;
+    live.setRawFixesEnabled(false);
+    ReceiptApplier::applyToMlv(&live, clip, proc);
+    processingSetExposureStops(proc, receipt_grade::exposureStops(140));
+    processingSetWhiteBalance(proc, 5600, 0.0);
+    LookAssistDynamicConfig config;
+    config.sampleIntervalSeconds = 0.01;
+    LookAssistKeyframeCurve curve;
+    bool measured = false;
+    auto sample = [&] {
+        return ReceiptApplier::sampleDynamicLookAssistCurve(
+            clip, proc, 0, 1, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+            8, 1, config, &curve, nullptr, nullptr, {}, nullptr, nullptr, &measured);
+    };
+    ASSERT_TRUE(sample());
+    ASSERT_TRUE(measured);
+    // Change only the in-memory index of this private handle.
+    clip->video_index[1].frame_offset = uint64_t(1) << 40;
+    const bool ok = sample();
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+    ASSERT_FALSE(ok);
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
+}
+
+TEST(LookAssistDynamicPipeline, ParallelDualIsoCurveMatchesSingleConfiguredHandle)
+{
+    DynamicLookAssistSampler::Job job;
+    job.clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/large_dual_iso.mlv"));
+    if (!QFile::exists(job.clipPath)) SKIP_TEST("large_dual_iso.mlv fixture not available");
+    job.receipt.setLookAssistEnabled(true);
+    job.receipt.setLookAssistDynamic(true);
+    job.receipt.setRawFixesEnabled(true);
+    job.receipt.setDualIso(1);
+    job.receipt.setDualIsoAutoCorrected(1);
+    job.receipt.setChromaSmooth(1);
+    job.receiptIdentity = &job.receipt;
+    job.anchorKeyframe = LookAssistKeyframe{0, 140, 5600, 0};
+    job.workerCount = 2; // Exercise parallel sampling even on small CI runners.
+    job.config.maxKeyframes = 5;
+    job.config.sampleIntervalSeconds = 0.06;
+    job.downscaleFactor = 8;
+
+    mlvObject_t *clip = DynamicLookAssistSampler::openPrivateClipForSampling(job.clipPath);
+    ASSERT_TRUE(clip != nullptr);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(clip, proc);
+    setMlvCpuCores(clip, 2);
+    job.cutOut0 = static_cast<int>(getMlvFrames(clip)) - 1;
+    ASSERT_TRUE(lookAssistDynamicSampleFrames(0, job.cutOut0, getMlvFramerate(clip), job.config).size() >= 4);
+    ReceiptSettings receipt = job.receipt;
+    ReceiptApplier::applyToMlv(&receipt, clip, proc);
+    ReceiptApplier::applyLookAssistGradeToProcessing(&receipt, proc);
+    processingSetExposureStops(proc, receipt_grade::exposureStops(job.anchorKeyframe.exposure));
+    processingSetWhiteBalance(proc, job.anchorKeyframe.temperature, 0.0);
+    LookAssistKeyframeCurve serial;
+    int serialWorkers = 0;
+    const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+        clip, proc, 0, job.cutOut0, job.anchorKeyframe, job.wbBounds,
+        job.downscaleFactor, 2, job.config, &serial, nullptr, nullptr, {}, &serialWorkers);
+    freeMlvObject(clip);
+    processingFreeClone(proc);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(1, serialWorkers);
+
+    DynamicLookAssistSampler sampler;
+    DynamicLookAssistSampler::Result parallel;
+    QObject receiver;
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { parallel = r; });
+    ASSERT_TRUE(sampler.waitForIdle(90000));
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(parallel.success);
+    // A failed second open or clone can silently run the serial path.
+    ASSERT_EQ(2, parallel.workersStarted);
+    ASSERT_EQ(2, parallel.workersSampled);
+    ASSERT_EQ(serial.serialize().toStdString(), parallel.curve.serialize().toStdString());
+
+    // External validation can change between two private opens. Even when the
+    // first open falls back to no correction, never try a second validation.
+    QTemporaryDir empty;
+    ASSERT_TRUE(empty.isValid());
+    job.receipt.setDarkFrameEnabled(1);
+    job.receipt.setDarkFrameFileName(empty.filePath(QStringLiteral("! Dark.mlv")));
+    DynamicLookAssistSampler::Result external;
+    sampler.start(job, &receiver, [&](const DynamicLookAssistSampler::Result &r) { external = r; });
+    ASSERT_TRUE(sampler.waitForIdle(90000));
+    QCoreApplication::processEvents();
+    ASSERT_FALSE(external.success);
+    ASSERT_FALSE(external.allSamplesMeasured);
+    ASSERT_TRUE(external.curve.isEmpty());
+}
 
 TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJoin)
 {

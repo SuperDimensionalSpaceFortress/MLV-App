@@ -110,6 +110,7 @@ public:
         clip.pixelMap = QString::asprintf("%x_%ix%i", openClip->IDNT.cameraModel, openClip->RAWI.raw_info.width,
                                           openClip->RAWI.raw_info.height);
         clip.focusPixels = llrpDetectFocusDotFixMode(const_cast<mlvObject_t *>(openClip));   // it only reads the clip's headers
+        clip.frameRate = getMlvFramerate(openClip);
         return [clip, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
                                        const Sampler::ProgressCallback &progress) {
             return run(job, clip, writer, options, cancelled, progress);
@@ -217,6 +218,7 @@ private:
         std::shared_ptr<const ClipCopy> read;
         QString pixelMap;     // the name, without its suffix, by which the decoder looks for a pixel map (pixelproc.c)
         int focusPixels = 0;  // the mode that a receipt with -1 gets for this clip, as in ReceiptApplier::applyToMlv
+        double frameRate = 0.0;
     };
 
     // One line of a launch on the player's stderr. Its tag is not the player's, so that no reader of the player's records counts it.
@@ -699,7 +701,8 @@ private:
          * .bpm only when the bad pixels come from a map. The folder can be on a share that hangs. The child has another current
          * folder, an empty one, so none that comes later reaches it. */
         ReceiptSettings receipt = job.receipt;
-        if (receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
+        if (receipt.darkFrameEnabled() == 1
+            || receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
             return fallback(QStringLiteral("external_dark_frame"));
         const int focusPixels = receipt.focusPixels() == -1 ? open.focusPixels : receipt.focusPixels();
         if (receipt.rawFixesEnabled()
@@ -783,10 +786,31 @@ private:
             return fallback(QStringLiteral("clip_changed"));
 
         Outcome outcome;
+        Delivery::Measurement measurement;
         Delivery delivery(packet, pid, openIndex);
-        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, &outcome.allSamplesMeasured))
+        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, measurement))
+            return fallback(QStringLiteral("bad_reply"));
+        const int totalFrames = int(open.read->clip.frames);
+        if (totalFrames <= 0) return fallback(QStringLiteral("bad_reply"));
+        const int clampedCutIn = qBound(0, job.cutIn0, totalFrames - 1);
+        const int clampedCutOut = qBound(clampedCutIn, job.cutOut0, totalFrames - 1);
+        const int anchorFrame = qBound(0, job.anchorKeyframe.frameIndex, totalFrames - 1);
+        const std::vector<int> sampleFrames =
+            lookassist::lookAssistDynamicSampleFrames(clampedCutIn, clampedCutOut, open.frameRate, job.config);
+        int64_t nonAnchorCount = 0;
+        for (int f : sampleFrames)
+            if (f != anchorFrame) ++nonAnchorCount;
+        if (!Sampler::validMeasurementCounts(job,
+                                             measurement.workersStarted,
+                                             measurement.workersSampled,
+                                             measurement.allSamplesMeasured,
+                                             int64_t(sampleFrames.size()),
+                                             nonAnchorCount))
             return fallback(QStringLiteral("bad_reply"));
         if (cancelled()) return {};
+        outcome.workersStarted = measurement.workersStarted;
+        outcome.workersSampled = measurement.workersSampled;
+        outcome.allSamplesMeasured = measurement.allSamplesMeasured;
         return outcome;
     }
 

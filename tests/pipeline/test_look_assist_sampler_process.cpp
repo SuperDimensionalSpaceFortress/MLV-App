@@ -13,6 +13,7 @@
 #include "../../src/batch/ReceiptLoader.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
@@ -233,26 +234,45 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     const auto packet = request.encode(parts, sampleXml);
     const auto curve = sampleCurve();
     const QByteArray index(64, 'c');
-    const auto reply = Delivery::reply(packet, 47, 3, index, curve);
+    const auto reply = Delivery::reply(packet, 47, 3, 2, 2, true, index, curve);
     ASSERT_FALSE(reply.isEmpty());
     ASSERT_TRUE(Delivery::clipIndexOf(reply) == index && Delivery::clipIndexOf("abc").isEmpty());
     LookAssistKeyframeCurve output;
+    Delivery::Measurement measurement;
     Delivery delivery(packet, 47, index);
-    ASSERT_TRUE(delivery.take(reply, request, parts, sampleXml, output));
+    ASSERT_TRUE(delivery.take(reply, request, parts, sampleXml, output, measurement));
     ASSERT_TRUE(output.keyframes == curve.keyframes);
-    ASSERT_FALSE(delivery.take(reply, request, parts, sampleXml, output));
+    ASSERT_EQ(2, measurement.workersStarted);
+    ASSERT_EQ(2, measurement.workersSampled);
+    ASSERT_TRUE(measurement.allSamplesMeasured);
+    ASSERT_FALSE(delivery.take(reply, request, parts, sampleXml, output, measurement));
+    ASSERT_EQ(0, measurement.workersStarted);
+    ASSERT_EQ(0, measurement.workersSampled);
+    ASSERT_FALSE(measurement.allSamplesMeasured);
 
     output.keyframes.clear();
     const auto rejects = [&](const QByteArray &bytes) {
         Delivery fresh(packet, 47, index);
-        return !fresh.take(bytes, request, parts, sampleXml, output) && output.isEmpty();
+        Delivery::Measurement m;
+        return !fresh.take(bytes, request, parts, sampleXml, output, m)
+            && output.isEmpty()
+            && m.workersStarted == 0
+            && m.workersSampled == 0
+            && !m.allSamplesMeasured;
     };
-    ASSERT_TRUE(rejects(Delivery::reply(packet, 48, 3, index, curve)));   // another process
-    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 2, index, curve)));   // fewer private clips than asked
-    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, QByteArray(64, 'd'), curve)));   // sampled by another index
-    ASSERT_TRUE(Delivery::reply(packet, 47, 3, QByteArray(), curve).isEmpty());         // its private clips differed
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 48, 3, 2, 2, true, index, curve)));   // another process
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 2, 2, 2, true, index, curve)));   // fewer private clips than asked
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, 2, 2, true, QByteArray(64, 'd'), curve)));   // sampled by another index
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 2, true, QByteArray(), curve).isEmpty());         // its private clips differed
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, 0, 0, true, index, curve).isEmpty());                // zero workers started
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, 4, 2, true, index, curve).isEmpty());                // more started than clips
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 0, true, index, curve).isEmpty());                // zero workers sampled
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 3, true, index, curve).isEmpty());                // more sampled than started
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 2, false, index, curve).isEmpty());               // incomplete measurement
+    // Legacy curve1| format must fail closed under curve2|.
+    ASSERT_TRUE(rejects(QByteArray(64, '0') + "|curve1|47|3|" + index + '|' + QByteArray(64, '1') + '|' + curve.serialize().toLatin1()));
     Delivery noOpenIndex(packet, 47, QByteArray());
-    ASSERT_FALSE(noOpenIndex.take(reply, request, parts, sampleXml, output));
+    ASSERT_FALSE(noOpenIndex.take(reply, request, parts, sampleXml, output, measurement));
     ASSERT_TRUE(rejects(reply + reply));
     ASSERT_TRUE(rejects(reply.chopped(1)));
     for (int i = 0; i < reply.size(); ++i)
@@ -263,16 +283,42 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     }
     auto changed = curve;
     changed.keyframes.back().frameIndex++;                          // outside the cut
-    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, index, changed)));
+    ASSERT_TRUE(rejects(Delivery::reply(packet, 47, 3, 2, 2, true, index, changed)));
     changed = curve;
     changed.keyframes.front().tint = 101;                           // would not survive serialize()
-    ASSERT_TRUE(Delivery::reply(packet, 47, 3, index, changed).isEmpty());
+    ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 2, true, index, changed).isEmpty());
+
+    // A 3-frame cut runs serially (sampleFrames.size() < 4), so Delivery::take must reject 2/2.
+    Request shortCut = sampleRequest();
+    shortCut.job.cutIn0 = 0;
+    shortCut.job.cutOut0 = 2;
+    shortCut.job.anchorKeyframe = {0, 0, 6000, 0};
+    shortCut.job.workerCount = 2;
+    const auto shortPacket = shortCut.encode(parts, sampleXml);
+    ASSERT_FALSE(shortPacket.isEmpty());
+    LookAssistKeyframeCurve shortCurve;
+    shortCurve.keyframes = {{0, 0, 6000, 0}, {2, 20, 6000, 0}};
+    const auto shortBad = Delivery::reply(shortPacket, 47, 2, 2, 2, true, index, shortCurve);
+    ASSERT_FALSE(shortBad.isEmpty());
+    LookAssistKeyframeCurve shortOutput;
+    Delivery shortCheckBad(shortPacket, 47, index);
+    ASSERT_FALSE(shortCheckBad.take(shortBad, shortCut, parts, sampleXml, shortOutput, measurement));
+    ASSERT_TRUE(shortOutput.isEmpty());
+    const auto shortGood = Delivery::reply(shortPacket, 47, 2, 1, 1, true, index, shortCurve);
+    ASSERT_FALSE(shortGood.isEmpty());
+    Delivery shortCheckGood(shortPacket, 47, index);
+    ASSERT_TRUE(shortCheckGood.take(shortGood, shortCut, parts, sampleXml, shortOutput, measurement));
+    ASSERT_EQ(1, measurement.workersStarted);
+    ASSERT_EQ(1, measurement.workersSampled);
+    ASSERT_TRUE(measurement.allSamplesMeasured);
 
     request.job.receipt.setTint(2);                                 // the grade moved on
     ASSERT_TRUE(rejects(reply));
 }
 
-// B2 (sol + opus + fable r26 LR-01): pin the curve1/curve2 allSamplesMeasured tag end-to-end.
+// B2 (sol + opus + fable r26 LR-01) on the one reply format of PR 1089: "curve2" names the format, and the measured fact is its
+// own field. PR 1168 had used the same tag for "measured" in a shorter reply. Every changed reply here gets a correct outer
+// digest again, so each is refused for what it says and not only for a broken digest.
 TEST(LookAssistSamplerProcess, MeasuredFlagRoundTripsAndTamperedTagIsRefused)
 {
     auto request = sampleRequest();
@@ -280,55 +326,44 @@ TEST(LookAssistSamplerProcess, MeasuredFlagRoundTripsAndTamperedTagIsRefused)
     const auto packet = request.encode(parts, sampleXml);
     const auto curve = sampleCurve();
     const QByteArray index(64, 'c');
+    const auto digest = [](const QByteArray &data) {
+        return QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex();
+    };
+    const auto sealed = [&](const QByteArray &data) { return digest(data) + '|' + data; };
+    const auto taken = [&](const QByteArray &reply) {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        Delivery::Measurement measurement{1, 1, true};
+        const bool ok = delivery.take(reply, request, parts, sampleXml, output, measurement);
+        ASSERT_EQ(ok, measurement.allSamplesMeasured);   // a refusal never leaves a measured fact behind
+        ASSERT_EQ(ok, output.keyframes == curve.keyframes);
+        ASSERT_TRUE(ok || output.isEmpty());
+        return ok;
+    };
 
-    // (a) Valid legacy curve1 reply parses as unmeasured (allSamplesMeasured == false).
-    const auto legacyReply = Delivery::reply(packet, 47, 3, index, curve);
-    ASSERT_TRUE(legacyReply.contains("|curve1|"));
-    {
-        Delivery delivery(packet, 47, index);
-        LookAssistKeyframeCurve output;
-        bool measured = true;
-        ASSERT_TRUE(delivery.take(legacyReply, request, parts, sampleXml, output, &measured));
-        ASSERT_TRUE(output.keyframes == curve.keyframes);
-        ASSERT_FALSE(measured);
-    }
+    const auto good = Delivery::reply(packet, 47, 3, 2, 2, true, index, curve);
+    const auto fields = good.split('|');
+    ASSERT_EQ(10, static_cast<int>(fields.size()));
+    ASSERT_TRUE(fields.at(1) == "curve2" && fields.at(6) == "1");
+    ASSERT_TRUE(sealed(good.mid(65)) == good);           // so the seal below is the real one
+    ASSERT_TRUE(taken(good));
 
-    // (b) Flipping only curve1 -> curve2 in an otherwise valid legacy reply is refused with allSamplesMeasured == false.
-    auto tamperedToMeasured = legacyReply;
-    const int tagPos = tamperedToMeasured.indexOf("|curve1|");
-    ASSERT_TRUE(tagPos > 0);
-    tamperedToMeasured.replace(tagPos, 8, "|curve2|");
-    {
-        Delivery delivery(packet, 47, index);
-        LookAssistKeyframeCurve output;
-        bool measured = true;
-        ASSERT_FALSE(delivery.take(tamperedToMeasured, request, parts, sampleXml, output, &measured));
-        ASSERT_TRUE(output.isEmpty());
-        ASSERT_FALSE(measured);
-    }
+    const auto with = [&](int at, const QByteArray &value) {
+        auto changed = fields;
+        changed[at] = value;
+        return sealed(changed.mid(1).join('|'));
+    };
+    ASSERT_TRUE(taken(with(6, "1")));
+    for (const char *flag : {"0", "", "2", "01", "true", " 1"}) ASSERT_FALSE(taken(with(6, flag)));
+    for (const char *tag : {"curve1", "curve3", "curve", ""}) ASSERT_FALSE(taken(with(1, tag)));
 
-    // (c) Complete measured curve2 reply round-trips with allSamplesMeasured == true; flipping curve2 -> curve1 is refused.
-    const auto measuredReply = Delivery::reply(packet, 47, 3, index, curve, true);
-    ASSERT_TRUE(measuredReply.contains("|curve2|"));
+    // The replies of PR 1168, exactly as it wrote them: unmeasured ("curve1") and measured ("curve2"), without counts.
+    const QByteArray tail = "|47|3|" + index + '|' + digest(packet) + '|' + curve.serialize().toLatin1();
+    for (const char *tag : {"curve1", "curve2"})
     {
-        Delivery delivery(packet, 47, index);
-        LookAssistKeyframeCurve output;
-        bool measured = false;
-        ASSERT_TRUE(delivery.take(measuredReply, request, parts, sampleXml, output, &measured));
-        ASSERT_TRUE(output.keyframes == curve.keyframes);
-        ASSERT_TRUE(measured);
-    }
-    auto tamperedToLegacy = measuredReply;
-    const int tag2Pos = tamperedToLegacy.indexOf("|curve2|");
-    ASSERT_TRUE(tag2Pos > 0);
-    tamperedToLegacy.replace(tag2Pos, 8, "|curve1|");
-    {
-        Delivery delivery(packet, 47, index);
-        LookAssistKeyframeCurve output;
-        bool measured = true;
-        ASSERT_FALSE(delivery.take(tamperedToLegacy, request, parts, sampleXml, output, &measured));
-        ASSERT_TRUE(output.isEmpty());
-        ASSERT_FALSE(measured);
+        const auto old = sealed(tag + tail);
+        ASSERT_FALSE(taken(old));
+        ASSERT_TRUE(Delivery::clipIndexOf(old).isEmpty());
     }
 }
 
@@ -344,17 +379,59 @@ TEST(LookAssistSamplerProcess, ReplyAcceptsAConstantCurveOnlyAtTheBuiltAnchor)
     ASSERT_EQ(size_t(1), built.keyframes.size());
     ASSERT_FALSE(built.keyframes.front() == request.job.anchorKeyframe);
     LookAssistKeyframeCurve output;
+    Delivery::Measurement measurement;
     const QByteArray index(64, 'c');
     Delivery good(packet, 47, index);
-    ASSERT_TRUE(good.take(Delivery::reply(packet, 47, 3, index, built), request, parts, sampleXml, output));
+    ASSERT_TRUE(good.take(Delivery::reply(packet, 47, 3, 1, 1, true, index, built), request, parts, sampleXml, output, measurement));
     ASSERT_TRUE(output.keyframes == built.keyframes);
+    ASSERT_EQ(1, measurement.workersStarted);
+    ASSERT_EQ(1, measurement.workersSampled);
+    ASSERT_TRUE(measurement.allSamplesMeasured);
 
     output.keyframes.clear();
     LookAssistKeyframeCurve other;
     other.keyframes = {sampleCurve().keyframes.front()};
     Delivery bad(packet, 47, index);
-    ASSERT_FALSE(bad.take(Delivery::reply(packet, 47, 3, index, other), request, parts, sampleXml, output));
+    ASSERT_FALSE(bad.take(Delivery::reply(packet, 47, 3, 1, 1, true, index, other), request, parts, sampleXml, output, measurement));
     ASSERT_TRUE(output.isEmpty());
+}
+
+TEST(LookAssistSamplerProcess, RequestCarriesCalibrationAndLinearisation)
+{
+    const QByteArray parts(64, 'b');
+    for (const QByteArray &lin : {QByteArray(), QByteArrayLiteral("none"), QByteArray(64, 'e')})
+    {
+        auto req = sampleRequest();
+        req.job.liveLinearisation = lin;
+        req.job.calibration = {-1, -1, -2.5, 12, 0, 0, 0};
+        const auto packet = req.encode(parts, sampleXml);
+        ASSERT_FALSE(packet.isEmpty());
+        Request decoded;
+        ASSERT_TRUE(Request::decode(packet, req.job.clipPath, parts, sampleXml, decoded));
+        ASSERT_TRUE(decoded.job.liveLinearisation == lin);
+        ASSERT_EQ(-1, decoded.job.calibration.diso_pattern);
+        ASSERT_EQ(-1, decoded.job.calibration.diso_auto_correction);
+        ASSERT_TRUE(decoded.job.calibration.diso_ev_correction == -2.5);
+        ASSERT_EQ(12, decoded.job.calibration.diso_black_delta);
+        ASSERT_TRUE(decoded.encode(parts, sampleXml) == packet);
+    }
+
+    // Invalid linearisation or calibration fails closed.
+    auto bad = sampleRequest();
+    bad.job.liveLinearisation = QByteArrayLiteral("invalid");
+    ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
+    bad = sampleRequest();
+    bad.job.liveLinearisation = QByteArray(64, 'E'); // uppercase hex rejected
+    ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
+    bad = sampleRequest();
+    bad.job.calibration = {0, 1, 1.0, 10, 0, 0, 0}; // positive method with sentinel EV
+    ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
+    bad = sampleRequest();
+    bad.job.calibration = {0, 0, -2.0, 0, 0, 0, 0}; // non-zero EV when auto_correction == 0
+    ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
+    bad = sampleRequest();
+    bad.job.calibration = {-1, -1, -2.0, 10, 14, 0, 0}; // mutable DNG field rejected
+    ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
 }
 
 TEST(LookAssistSamplerProcess, FramesReadProgressThenOneReply)
@@ -745,20 +822,26 @@ TEST(LookAssistSamplerProcess, EveryWorkerCountGivesTheSameCurve)
 {
     const QString path = largeClip();
     if (!QFile::exists(path)) SKIP_TEST("the large clip fixture is not available");
-    const Arm one = runArm(clipJob(path, 6, 1), {});
+    Sampler::Job job = clipJob(path, 6, 1);
+    job.receipt.setDualIso(DISO_20BIT);   // DISO_FAST collapses to the anchor under #1089's neutral-pair lock
+    const Arm one = runArm(job, {});
     ASSERT_TRUE(one.result.success && one.result.curve.isDynamic());
     ASSERT_TRUE(one.progress.size() >= 4);            // enough samples for the sampler to use its extra clips
     const std::string expected = one.result.curve.serialize().toStdString();
-    Sampler::Job other = clipJob(path, 6, 1);
+    Sampler::Job other = job;
     other.receipt.setChromaSmooth(0);
     ASSERT_TRUE(expected != runArm(other, {}).result.curve.serialize().toStdString());   // so a clip without it would show
     for (int run = 0; run < 4; ++run)
     {
-        const Arm four = runArm(clipJob(path, 6, 4), {});
+        Sampler::Job fourJob = job;
+        fourJob.workerCount = 4;
+        const Arm four = runArm(fourJob, {});
         ASSERT_EQ(4, four.result.openedSamplerClips);
         ASSERT_EQ(expected, four.result.curve.serialize().toStdString());
     }
-    const Arm child = runArm(clipJob(path, 6, 4), childFor(path));
+    Sampler::Job childJob = job;
+    childJob.workerCount = 4;
+    const Arm child = runArm(childJob, childFor(path));
     ASSERT_TRUE(child.result.sampledInChild);
     ASSERT_EQ(expected, child.result.curve.serialize().toStdString());
 }
@@ -799,6 +882,9 @@ TEST(LookAssistSamplerProcess, ChildCurveEqualsTheInProcessCurve)
     const Arm here = runArm(job, {});
     const Arm child = runArm(job, childFor(path));
     ASSERT_TRUE(here.result.success && child.result.success);
+    ASSERT_TRUE(here.result.allSamplesMeasured && child.result.allSamplesMeasured);
+    ASSERT_TRUE(here.result.workersStarted > 0 && child.result.workersStarted == here.result.workersStarted);
+    ASSERT_TRUE(here.result.workersSampled > 0 && child.result.workersSampled == here.result.workersSampled);
     ASSERT_EQ(1, here.deliveries);
     ASSERT_EQ(1, child.deliveries);
     ASSERT_EQ(size_t(0), here.childPids.size());
@@ -827,6 +913,107 @@ TEST(LookAssistSamplerProcess, AChildWithFourWorkerClipsIsAccepted)
     ASSERT_EQ(std::string("none"), child.result.fallback.toStdString());
     ASSERT_TRUE(child.result.success && child.result.sampledInChild);
     ASSERT_EQ(size_t(1), child.childPids.size());
+}
+
+// PR 1168 + PR 1089: the one measured fact. The gate and the log both read it from the delivered result, so a RAW state that did
+// not match the screen at launch takes it away in both arms, while the curve stays usable for manual editing.
+TEST(LookAssistSamplerProcess, MeasuredFactNeedsTheRawStateOfTheScreenInBothArms)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    for (const bool matches : {true, false})
+    {
+        Sampler::Job job = clipJob(path, 2, 1);
+        job.rawStateMatches = matches;
+        const Arm here = runArm(job, {});
+        const Arm child = runArm(job, childFor(path));
+        ASSERT_TRUE(child.result.sampledInChild && !here.result.sampledInChild);
+        for (const Arm *arm : {&here, &child})
+        {
+            ASSERT_TRUE(arm->result.success && !arm->result.curve.isEmpty());
+            ASSERT_TRUE(arm->result.workersSampled > 0);
+            ASSERT_EQ(matches, arm->result.allSamplesMeasured);
+        }
+    }
+    // A sample that failed is never measured, whatever its parts said.
+    Sampler::Job missing = clipJob(path + QStringLiteral(".missing"), 2, 1);
+    const Arm failed = runArm(missing, {});
+    ASSERT_FALSE(failed.result.success || failed.result.allSamplesMeasured);
+}
+
+TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const Sampler::Job job = clipJob(path, 2, 1);
+    const Arm reference = runArm(job, {});
+    ASSERT_TRUE(reference.result.success && reference.result.allSamplesMeasured && reference.result.workersSampled > 0);
+
+    // Incomplete or impossible child outcome must fall back instead of publishing sampledInChild=true.
+    const auto runChild = [&](const Sampler::Job &targetJob, int started, int sampled, bool measured) {
+        return runArm(targetJob, [=](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+            return Sampler::IsolatedOutcome{reference.result.curve, QString(), started, sampled, measured};
+        });
+    };
+    for (const auto &bad : {
+             runChild(job, 0, 0, false),
+             runChild(job, 1, 0, true),
+             runChild(job, 1, 1, false),
+             runChild(job, 0, 1, true),
+             runChild(job, 2, 2, true),
+             runChild(job, 2, 1, true),
+             runChild(job, 1, 2, true)})
+    {
+        ASSERT_FALSE(bad.result.sampledInChild);
+        ASSERT_EQ(std::string("incomplete_child_measurement"), bad.result.fallback.toStdString());
+        ASSERT_TRUE(bad.result.success && bad.result.allSamplesMeasured && bad.result.workersSampled > 0);
+    }
+
+    // Valid child outcome within workerCount=1 preserves measurement counts on sampledInChild=true.
+    const Arm verified1 = runChild(job, 1, 1, true);
+    ASSERT_TRUE(verified1.result.success && verified1.result.sampledInChild);
+    ASSERT_EQ(1, verified1.result.workersStarted);
+    ASSERT_EQ(1, verified1.result.workersSampled);
+    ASSERT_TRUE(verified1.result.allSamplesMeasured);
+
+    // A 3-frame cut runs serially (sampleFrames.size() < 4), so 2/2 must be rejected even with workerCount=2.
+    const Sampler::Job shortTwoWorkerJob = clipJob(path, 2, 2);
+    const Arm badShortTwo = runChild(shortTwoWorkerJob, 2, 2, true);
+    ASSERT_FALSE(badShortTwo.result.sampledInChild);
+    ASSERT_EQ(std::string("incomplete_child_measurement"), badShortTwo.result.fallback.toStdString());
+    const Arm validShortTwo = runChild(shortTwoWorkerJob, 1, 1, true);
+    ASSERT_TRUE(validShortTwo.result.success && validShortTwo.result.sampledInChild);
+    ASSERT_EQ(1, validShortTwo.result.workersStarted);
+    ASSERT_EQ(1, validShortTwo.result.workersSampled);
+    ASSERT_TRUE(validShortTwo.result.allSamplesMeasured);
+
+    // Valid multi-worker outcome on a cut with >= 4 samples succeeds; exceeding bounds or dark-frame cap fails closed.
+    const QString longPath = largeClip();
+    if (!QFile::exists(longPath)) SKIP_TEST("the large clip fixture is not available");
+    Sampler::Job twoWorkerJob = clipJob(longPath, 6, 2);
+    twoWorkerJob.receipt.setDualIso(DISO_20BIT);
+    const Arm longRef = runArm(twoWorkerJob, {});
+    ASSERT_TRUE(longRef.result.success && longRef.progress.size() >= 4);
+    const auto runLongChild = [&](const Sampler::Job &targetJob, int started, int sampled, bool measured) {
+        return runArm(targetJob, [=](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+            return Sampler::IsolatedOutcome{longRef.result.curve, QString(), started, sampled, measured};
+        });
+    };
+    const Arm verified2 = runLongChild(twoWorkerJob, 2, 2, true);
+    ASSERT_TRUE(verified2.result.success && verified2.result.sampledInChild);
+    ASSERT_EQ(2, verified2.result.workersStarted);
+    ASSERT_EQ(2, verified2.result.workersSampled);
+    ASSERT_TRUE(verified2.result.allSamplesMeasured);
+    for (const auto &bad : {runLongChild(twoWorkerJob, 3, 2, true), runLongChild(twoWorkerJob, 2, 3, true)})
+    {
+        ASSERT_FALSE(bad.result.sampledInChild);
+        ASSERT_EQ(std::string("incomplete_child_measurement"), bad.result.fallback.toStdString());
+    }
+    Sampler::Job darkJob = twoWorkerJob;
+    darkJob.receipt.setDarkFrameEnabled(1);
+    const Arm badDarkCount = runLongChild(darkJob, 2, 2, true);
+    ASSERT_FALSE(badDarkCount.result.sampledInChild);
+    ASSERT_EQ(std::string("incomplete_child_measurement"), badDarkCount.result.fallback.toStdString());
 }
 
 TEST(LookAssistSamplerProcess, DecoderOutputDoesNotReachTheReply)
@@ -1156,8 +1343,18 @@ TEST(LookAssistSamplerProcess, AGradeThatIsNotLaidOnWholeGivesNoReply)
     ASSERT_EQ(std::string("none"), whole.result.fallback.toStdString());
     ASSERT_TRUE(whole.result.sampledInChild);
     job.receipt.setGradationCurve(QStringLiteral("1e-5;1e-5;0.5;0.62;1;1;"));   // one line of the four
+    // #1089 refuses to meter a partial grade in either process (openConfiguredClip returns nullptr).
     const Arm reference = runArm(job, {});
-    assertFellBackOnce(runArm(job, childFor(path)), reference, "child_exit_15", 1, int(reference.progress.size()));
+    ASSERT_FALSE(reference.result.success);
+    ASSERT_TRUE(reference.result.curve.isEmpty());
+    const Arm partial = runArm(job, childFor(path));
+    ASSERT_EQ(1, partial.deliveries);
+    ASSERT_FALSE(partial.result.success);
+    ASSERT_FALSE(partial.result.sampledInChild);
+    ASSERT_EQ(std::string("child_exit_15"), partial.result.fallback.toStdString());
+    ASSERT_TRUE(partial.result.curve.isEmpty());
+    ASSERT_EQ(size_t(1), partial.childPids.size());
+    ASSERT_TRUE(partial.childrenGone());
 }
 
 namespace {
@@ -1434,8 +1631,31 @@ TEST(LookAssistSamplerProcess, AReceiptWithAnExternalDarkFrameStartsNoChild)
     ASSERT_EQ(std::string("No file selected"), job.receipt.darkFrameFileName().toStdString());
     job.receipt.setDarkFrameFileName(copiedClip(dir));
     job.receipt.setDarkFrameEnabled(1);
+    // copiedClip() is lossless MLV, so llrawproc rejects it as a dark frame; #1089 refuses to sample without it.
     const Arm reference = runArm(job, {});
-    assertFellBackOnce(runArm(job, childFor(tinyClip())), reference, "external_dark_frame", 0);
+    ASSERT_FALSE(reference.result.success);
+    ASSERT_TRUE(reference.result.curve.isEmpty());
+    const Arm arm = runArm(job, childFor(tinyClip()));
+    ASSERT_EQ(1, arm.deliveries);
+    ASSERT_FALSE(arm.result.success);
+    ASSERT_FALSE(arm.result.sampledInChild);
+    ASSERT_EQ(std::string("external_dark_frame"), arm.result.fallback.toStdString());
+    ASSERT_TRUE(arm.result.curve.isEmpty());
+    ASSERT_EQ(size_t(0), arm.childPids.size());
+    ASSERT_TRUE(arm.childrenGone());
+
+    // Mode gate alone: filename does NOT end with "mlv", yet darkFrameEnabled() == 1 still blocks child spawn.
+    Sampler::Job modeOnly = clipJob(tinyClip(), 2, 1);
+    ASSERT_FALSE(modeOnly.receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive));
+    modeOnly.receipt.setDarkFrameEnabled(1);
+    const Arm modeOnlyArm = runArm(modeOnly, childFor(tinyClip()));
+    ASSERT_EQ(1, modeOnlyArm.deliveries);
+    ASSERT_FALSE(modeOnlyArm.result.success);
+    ASSERT_FALSE(modeOnlyArm.result.sampledInChild);
+    ASSERT_EQ(std::string("external_dark_frame"), modeOnlyArm.result.fallback.toStdString());
+    ASSERT_TRUE(modeOnlyArm.result.curve.isEmpty());
+    ASSERT_EQ(size_t(0), modeOnlyArm.childPids.size());
+    ASSERT_TRUE(modeOnlyArm.childrenGone());
 }
 
 /* The decoder takes a pixel map for the clip's camera and size from the current folder. Such a clip is sampled in the player.

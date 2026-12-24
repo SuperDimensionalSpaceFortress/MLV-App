@@ -4797,6 +4797,16 @@
       ]
     },
     {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "if ( waiting && t % previewMs == 0 && t >= settleMs )",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r30 timing sweep: fake-clock model of a preview tick that sees the Dual ISO calibration settle. The numbers are loop inputs, no stage runs, and the assertions read the resulting play, refusal and end time.",
+      "lines": [
+        6276
+      ]
+    },
+    {
       "path": "tests/console/test_playback_decode_render_overlap.cpp",
       "anchor": "ASSERT_NEAR ( s . prepUpstreamOverlapMaxMs , 0.0 , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",

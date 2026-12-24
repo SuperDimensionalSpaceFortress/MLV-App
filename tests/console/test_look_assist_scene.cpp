@@ -6236,6 +6236,102 @@ TEST(LookAssistScene, AutoNextDefersWorkerTailAndBlocksSessionRetry)
     ASSERT_TRUE( admission.current( next ) && !admission.refused() );
 }
 
+// PR 1168 + PR 1089: a Dual ISO calibration wait (5 s bound) runs inside the 180 s preparation. For every combination of
+// settle time, preview interval, bound, sampling time and time left, Play starts only on a delivered curve, and both kinds
+// of automated wait end at the first of: delivery, refusal, deadline. Never earlier and never later. Fake clock only.
+TEST(LookAssistScene, CalibrationWaitSweepNeverPlaysEarlyAndNeverOutlivesItsEnd)
+{
+    using namespace look_assist_lifecycle;
+    using Ms = std::chrono::milliseconds;
+    constexpr int stepMs = 50, never = 1000000;
+    std::vector<int> settles{ never };
+    for( int ms = 0; ms <= 6000; ms += 500 ) settles.push_back( ms );
+    int played = 0, failed = 0, timedOut = 0;
+
+    const auto run = [&]( int settleMs, int previewMs, int boundMs, int sampleMs, int leftMs, bool oldCurve )
+    {
+        NextClipAdmission::Clock::time_point now{};
+        NextClipAdmission admission( [&]() { return now; } );
+        look_assist_pump::AnalysisPump pump;
+        const auto ticket = admission.begin();
+        now += Ms( automatedLookTimeoutMs - leftMs );
+        const auto begun = now;
+
+        bool waiting = true, sampling = false, applied = false;
+        quint64 generation = 7, refused = 0;
+        int sampledAt = never, plays = 0, refusals = 0, nextEnd = -1, smokeEnd = -1;
+        const char *smokeReason = nullptr;
+        const auto state = [&]()
+        {
+            AutomatedLook look;
+            look.enabled = look.gradeLanded = look.needsCurve = true;
+            look.curveApplied = applied || ( oldCurve && ( waiting || sampling ) );
+            look.setDynamicWork( sampling, waiting, refused, generation );
+            return look;
+        };
+        for( int t = 0; t <= leftMs && ( nextEnd < 0 || smokeEnd < 0 ); t += stepMs )
+        {
+            now = begun + Ms( t );
+            const bool inTime = t < leftMs;
+            if( waiting && t % previewMs == 0 && t >= settleMs )
+            {
+                waiting = false;      // the restart: a new sampler generation
+                ++generation;
+                sampling = true;
+                sampledAt = t + sampleMs;
+            }
+            else if( waiting && t >= boundMs )
+            {
+                waiting = false;      // noteDynamicLookSampleRefused()
+                refused = generation;
+            }
+            if( sampling && t >= sampledAt )
+            {
+                sampling = false;
+                applied = inTime;
+                if( !inTime ) refused = generation;
+            }
+            // Any worker tail may ask Auto Next to resume at any moment.
+            const auto look = state();
+            if( nextEnd < 0 && !admission.deferWhileBusy( true, look.busy, look.failed ) )
+            {
+                nextEnd = t;
+                admission.complete( pump, ticket, [&]() { return state().ready(); },
+                                    [&]() { ++plays; }, [&]() { ++refusals; } );
+            }
+            if( smokeEnd < 0 )
+            {
+                smokeReason = look.refusal( true, automatedLookTimeoutMs - leftMs + t, false );
+                if( smokeReason || look.ready() ) smokeEnd = t;
+            }
+        }
+
+        const int seen = settleMs == never ? never : ( ( settleMs + previewMs - 1 ) / previewMs ) * previewMs;
+        const bool settled = seen <= boundMs;
+        const int workEnd = settled ? seen + sampleMs : boundMs;
+        const bool delivered = settled && workEnd < leftMs;
+        // Work that ends on the deadline tick itself is refused, never applied.
+        const bool refusedFirst = !delivered && workEnd <= leftMs;
+        const int end = std::min( workEnd, leftMs );
+        ASSERT_EQ( delivered ? 1 : 0, plays );
+        ASSERT_EQ( delivered ? 0 : 1, refusals );
+        ASSERT_EQ( end, nextEnd );
+        ASSERT_EQ( end, smokeEnd );
+        ASSERT_EQ( std::string( delivered ? "" : refusedFirst ? "LOOK_ASSIST_FAILED" : "LOOK_ASSIST_TIMEOUT" ),
+                   std::string( smokeReason ? smokeReason : "" ) );
+        ++( delivered ? played : refusedFirst ? failed : timedOut );
+    };
+
+    for( int settleMs : settles )
+        for( int previewMs : { 50, 250, 1000 } )
+            for( int boundMs : { 4000, 5000, 6000 } )
+                for( int sampleMs : { 0, 500, 2000 } )
+                    for( int leftMs = 250; leftMs <= 9000; leftMs += 250 )
+                        for( bool oldCurve : { false, true } )
+                            run( settleMs, previewMs, boundMs, sampleMs, leftMs, oldCurve );
+    ASSERT_TRUE( played > 1000 && failed > 1000 && timedOut > 1000 );   // the sweep crosses every bound on both sides
+}
+
 TEST(LookAssistScene, AutomatedLookChargesSetupAndRemeasuresAfterEachPump)
 {
     using namespace look_assist_lifecycle;
@@ -8116,6 +8212,42 @@ TEST(LookAssistScene, IndoorTungstenRejectsDarkSilhouetteAlreadyNeutralAndDaylig
         ASSERT_FALSE( wb.tungstenRefined );
         ASSERT_EQ( 0, room.displayRenders );
     }
+}
+
+TEST(LookAssistScene, IndoorTungstenRetriesOvercoolingOnlyWithVerifiedWarmerPicture)
+{
+    const LookAssistStats raw = flatFloorNightRawStats();
+    LookAssistWhiteBalanceRequest req;
+    req.stats = &raw;
+    req.scene = LookAssistScene::Night;
+    req.baseTemperature = 6000;
+    req.rawWidth = 320;
+    req.rawHeight = 240;
+    // An amber room with a reliable neutral patch. The first solve leaves
+    // a weak blue cast that passes the patch test but fails the room check.
+    req.renderTungstenBalance = []( double, int temperature, int, LookAssistRenderedPicture *out )
+    {
+        out->width = 80;
+        out->height = 60;
+        out->downscaleFactor = 4;
+        out->rgb.resize( 80 * 60 * 3 );
+        for( int i = 0; i < 80 * 60; ++i )
+        {
+            const bool base = temperature >= 5000;
+            const bool blue = temperature <= 2950;
+            out->rgb[i * 3]     = base ? 185 : ( blue ? 128 : 132 );
+            out->rgb[i * 3 + 1] = base ? 130 : 132;
+            out->rgb[i * 3 + 2] = base ? 62 : ( blue ? 136 : 132 );
+        }
+        out->stats = analyzeLookAssistThumbnail( out->rgb.data(), 80, 60 );
+        return true;
+    };
+    LookAssistPreset preset = presetForLookAssistScene( req.scene, raw );
+    const auto wb = resolveLookAssistWhiteBalance(
+        req, []( int, int, int *t, int *tint ) { *t = 2950; *tint = 0; }, &preset );
+    ASSERT_TRUE( wb.tungstenRefined );
+    ASSERT_TRUE( wb.temperature > 2950 && wb.temperature < 3500 );
+    ASSERT_EQ( 0.0, wb.tungstenVerifyBalBA );
 }
 
 TEST(LookAssistScene, IndoorTungstenRejectsUnverifiableOrOverCooledSolverAnswers)
@@ -10532,11 +10664,16 @@ TEST(LookAssistScene, RawPatchClippedHighlightRejectedAndGlobalBlueCastGuardPres
         // Sync GUI display-level parity (HQ Dual-ISO) + post-walk needsPostBalanceVerification freshness
         // + mutex-synchronized shared DNG level read in mlvSetAnalysisProcessingDisplayLevels.
         {
-            const int syncAnalyzeAt = window.indexOf( QStringLiteral("auto analyzePostAppliedLook = [&]() -> bool") );
+            const int syncAnalyzeAt = window.indexOf( QStringLiteral("auto measurePostLook =") );
             ASSERT_TRUE( syncAnalyzeAt > 0 );
             const int syncAnalyzeEnd = window.indexOf( QStringLiteral("\n    if( canAnalyzeProcessedColor )"), syncAnalyzeAt );
             ASSERT_TRUE( syncAnalyzeEnd > syncAnalyzeAt );
             const QString syncAnalyzeBody = window.mid( syncAnalyzeAt, syncAnalyzeEnd - syncAnalyzeAt );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("lastPostRendered = measurePostLook( 0, 0, &postColorStats );") ) );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("if( !postRendered )") ) );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );") ) );
+            ASSERT_EQ( 2, window.count( QStringLiteral("lookAssistTryBaselineWhiteBalance(") ) );
+            ASSERT_EQ( 1, applier.count( QStringLiteral("lookAssistTryBaselineWhiteBalance(") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("postSettings.flags = MLV_PROCESSED_THUMBNAIL_DISPLAY_LEVELS;") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("get_area_average_downscale_thumnail_with_processing_cachefree(") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("processingFreeClone( postClone );") ) );
@@ -11410,6 +11547,74 @@ TEST(LookAssistScene, DarkAtZeroEvIndoorTungstenAndResidualAmberRefinement)
             ASSERT_EQ( std::string("processed-neutral-patch"), wb.source.toStdString() );
             ASSERT_EQ( 5370, wb.temperature );
         }
+    }
+}
+
+TEST(LookAssistScene, WhiteBalanceRetreatKeepsGradeOnlyOnFreshCleanMeasurement)
+{
+    LookAssistPostSafetyInput risk;
+    risk.floorLiftedNight = risk.useProcessedColorStats = risk.canAnalyzeProcessedColor = true;
+    risk.autoWhiteBalanceValid = risk.postStatsRendered = risk.postStatsValid = true;
+    risk.baseTemperature = 6000;
+    risk.baseTint = 5;
+    risk.finalTemperature = 4200;
+    risk.finalTint = -25;
+    risk.postStats.balanceSamples = risk.postStats.visibleSamples = 200;
+    risk.postStats.balanceR = risk.postStats.balanceG = risk.postStats.balanceB = 70.0;
+    risk.postStats.visibleMeanR = risk.postStats.visibleMeanG = risk.postStats.visibleMeanB = 70.0;
+    risk.postStats.median = 25.0;
+    LookAssistStats clean = risk.postStats;
+    clean.median = 70.0;
+    LookAssistPostSafetyInput green = risk;
+    green.floorLiftedNight = false;
+    green.finalTemperature = green.baseTemperature;
+    green.postStats = clean;
+    green.postStats.visibleMeanG = 88.0;
+    green.postStats.greenArtifactRatio = 0.30;
+    green.postStats.greenArtifactMeanAxis = 45.0;
+    LookAssistPostSafetyInput cast = green;
+    cast.postStats.balanceG = 90.0;
+    for( auto in : { risk, green, cast } )
+    {
+        const auto before = evaluateLookAssistPostSafety( in, 240, 0 );
+        ASSERT_TRUE( before.action != LookAssistSafetyAction::Keep );
+        int calls = 0;
+        const bool recovered = lookAssistTryBaselineWhiteBalance( in, 240, 0, 100,
+            [&]( int temperature, int tint, LookAssistStats *out ) {
+                ++calls;
+                *out = clean;
+                return temperature == 6000 && tint == 5;
+            } );
+        ASSERT_TRUE( recovered );
+        ASSERT_EQ( 1, calls );
+        ASSERT_EQ( 6000, in.finalTemperature );
+        ASSERT_EQ( 5, in.finalTint );
+        ASSERT_TRUE( !in.autoWhiteBalanceValid );
+        const auto kept = lookAssistResolvePostSafety( in, 240, 0, {}, {} );
+        ASSERT_TRUE( kept.finalAction == LookAssistSafetyAction::Keep && !kept.retreated );
+        ASSERT_EQ( 240, kept.finalExposure );
+    }
+    for( int failure = 0; failure < 7; ++failure )
+    {
+        auto in = risk;
+        if( failure == 5 ) in.postStatsRendered = false;
+        if( failure == 6 ) in.autoWhiteBalanceValid = false;
+        int calls = 0;
+        const bool recovered = lookAssistTryBaselineWhiteBalance( in, 240, 0, 100,
+            [&]( int, int, LookAssistStats *out ) {
+                ++calls;
+                *out = clean;
+                if( failure == 1 ) out->balanceSamples = 99;
+                if( failure == 2 ) out->visibleSamples = 31;
+                if( failure == 3 ) *out = cast.postStats;
+                if( failure == 4 ) out->balanceG = 45.0;
+                return failure != 0;
+            } );
+        ASSERT_TRUE( !recovered );
+        ASSERT_EQ( failure >= 5 ? 0 : 1, calls );
+        ASSERT_EQ( 4200, in.finalTemperature );
+        ASSERT_EQ( -25, in.finalTint );
+        ASSERT_EQ( 25, static_cast<int>( in.postStats.median ) );
     }
 }
 

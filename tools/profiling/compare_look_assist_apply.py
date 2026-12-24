@@ -54,20 +54,52 @@ EXCLUDED_FIELDS = frozenset(("last_serial", "next_serial"))
 ANALYSIS_START_EVENTS = ("look_assist.toggle.frame_ready_apply", "look_assist.setSliders.frame_ready_apply")
 REQUIRED_RESULT_FIELDS = ("analysis", "scene", "final_temp", "final_tint")
 
+_STAMP_RX = re.compile(r"^\[([^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]")
 _LINE_RX = re.compile(
     r"^\[(?P<stamp>[^\]]+)\]\s+\[[^\]]+\]\s+\[[^\]]+\]\s+interaction_trace\s+event=(?P<event>\S+)\s*(?P<body>.*)$"
 )
-_FIELD_RX = re.compile(r"(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
+_FIELD_RX = re.compile(r"(?<!\S)(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S*)")
 
 
-def parse_log(text):
-    """Returns [(line number, stamp, event, {field: value})] for every interaction_trace line."""
+DYNAMIC_INPUT_FIELDS = (
+    "raw_black", "raw_white", "chroma_smooth", "dual_iso_mode", "dual_iso_interp",
+    "dual_iso_alias_map", "dual_iso_fullres", "scale_request", "quality_mode", "receipt_supplied",
+)
+_INPUT_CHOICES = {
+    "chroma_smooth": range(4), "dual_iso_mode": range(3), "dual_iso_interp": (0, 1),
+    "dual_iso_alias_map": (0, 1), "dual_iso_fullres": (0, 1), "receipt_supplied": (0, 1),
+    "scale_request": (1, 2, 4, 8), "quality_mode": range(5),
+    # RAW sliders cover at most 16 bits. The black slider stores tenths.
+    "raw_black": range(655351), "raw_white": range(65536),
+}
+_PLAY_RUNTIME = ("play_raw", "play_iso", "play_interp", "play_alias",
+                 "play_fullres", "play_force_mean", "play_disable_alias", "play_scale")
+_PLAY_EVENTS = ("play.toggled.begin", "play.toggled.end", "play.triggered.begin", "play.triggered.end")
+_DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
+                   "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
+                   "frame_refresh.request") + _PLAY_EVENTS
+_SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
+
+
+def parse_log(text, *, strict_inputs=False):
+    """Keep trace fields and clock-only rows from the same timestamped log."""
     rows = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(text.split("\n"), 1):
         match = _LINE_RX.match(line)
         if not match:
+            stamp = _STAMP_RX.match(line)
+            if stamp:
+                rows.append((number, stamp.group(1), "", {}))
             continue
-        fields = {m.group("key"): m.group("value") for m in _FIELD_RX.finditer(match.group("body"))}
+        fields = {}
+        for key, value in _FIELD_RX.findall(match.group("body")):
+            # A duplicate cannot establish which RAW setting was applied.
+            if strict_inputs and key in fields:
+                event = match.group("event")
+                if (event in _DYNAMIC_EVENTS or event in COMPARED_EVENTS
+                        or (event == VISUAL_STATE_EVENT and key in DYNAMIC_INPUT_FIELDS + LOOK_STATE_FIELDS)):
+                    value = None
+            fields[key] = value
         rows.append((number, match.group("stamp"), match.group("event"), fields))
     return rows
 
@@ -199,16 +231,218 @@ def _int_or_none(text):
 
 def _gap_ms(start, end):
     try:
-        return round(_stamp_ms(end) - _stamp_ms(start), 1)
-    except ValueError:
+        # Event order is still valid if the machine clock steps backwards.
+        delta = _stamp_ms(end) - _stamp_ms(start)
+        return round(delta, 1) if delta >= 0 else None
+    except (ValueError, OverflowError, OSError):
         return None
+
+
+def _runtime_matches_selection(selected, runtime):
+    """Mirror DualIsoPlaybackPolicy for the selected settings of this Play."""
+    if not selected or selected["dual_iso_mode"] != runtime["play_iso"]:
+        return False
+    # gui_smoke.visual_state also reports the resolved scale. A different
+    # scale at Play cannot establish replay of that fixed selection.
+    scale = runtime["play_scale"]
+    if selected["scale_request"] != scale:
+        return False
+    if runtime["play_disable_alias"] == "1" and scale not in ("4", "8"):
+        return False
+    mode = runtime["play_iso"]
+    if mode != "1" or runtime["play_raw"] == "0":
+        if runtime["play_force_mean"] != "0" or runtime["play_disable_alias"] != "0":
+            return False
+    actual = runtime["play_interp"], runtime["play_alias"], runtime["play_fullres"]
+    if mode == "2":  # Explicit preview overrides all three controls.
+        return actual == ("1", "0", "0")
+    authored = selected["dual_iso_interp"], selected["dual_iso_alias_map"], selected["dual_iso_fullres"]
+    # DualIsoPlaybackPolicy suppresses automatic alias relaxation at x2.
+    return actual == authored or (mode == "1" and scale != "2" and actual == (authored[0], "0", authored[2]))
+
+
+def dynamic_replay(rows, arm):
+    """Validate the sampling -> refresh request -> Play chain and return its comparable fields.
+
+    A refresh request is not evidence of presented pixels. Check the captured output separately.
+    """
+    events = []
+    refresh_position = play_position = None
+    binding = generation = None
+    cut_in = cut_out = None
+    selected = play_selection = None
+    launch_raw = None
+    launch = {}
+    state = "idle"
+    for number, _stamp, event, fields in rows:
+        # Reject ambiguous selectors BEFORE filtering for Play or a ready refresh.
+        if "event" in fields or (event in _DYNAMIC_EVENTS + COMPARED_EVENTS + (VISUAL_STATE_EVENT,)
+                                 and None in fields.values()):
+            return events, f"{arm}: ambiguous {event} at line {number}"
+        if event in _PLAY_EVENTS:
+            if fields.get("checked") not in ("0", "1"):
+                return events, f"{arm}: invalid {event}.checked at line {number}"
+            if event.startswith("play.triggered.") and fields.get("action_checked") != fields["checked"]:
+                return events, f"{arm}: mismatched Play action at line {number}"
+            if fields["checked"] == "0":
+                if state in ("starting", "toggled", "triggering"):
+                    return events, f"{arm}: interrupted Play at line {number}"
+                continue
+        if event in ("look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end"):
+            if fields.get("checked") not in ("0", "1"):
+                return events, f"{arm}: invalid {event}.checked at line {number}"
+            if fields["checked"] == "0":
+                state = "idle"
+        if event == "frame_refresh.request":
+            if not fields.get("reason"):
+                return events, f"{arm}: invalid refresh reason at line {number}"
+            if fields["reason"] in ("look-assist-dynamic-off", "playback-scale-factor-change",
+                                     "playback-quality-mode-change"):
+                state = "idle"
+        if event in ANALYSIS_START_EVENTS or event in ("look_assist.setSliders.begin", "look_assist.setSliders.end"):
+            state = "idle"
+            selected = None
+            continue
+        if event == VISUAL_STATE_EVENT:
+            if state in ("starting", "toggled", "triggering"):
+                return events, f"{arm}: ambiguous selection during Play at line {number}"
+            selected = fields
+            keys = DYNAMIC_INPUT_FIELDS
+            for key, choices in _INPUT_CHOICES.items():
+                if _int_or_none(fields.get(key)) not in choices:
+                    return events, f"{arm}: invalid {event}.{key} at line {number}"
+            # Black is recorded in tenths of a RAW unit. White uses whole units.
+            if int(fields["raw_black"]) >= 10 * int(fields["raw_white"]):
+                return events, f"{arm}: invalid RAW level order at line {number}"
+        elif event == "look_assist.dynamic.sample_rejected":
+            state = "idle"
+            continue
+        elif event == "look_assist.dynamic.sample_start":
+            launch_raw = fields.get("raw_fixes_enabled")
+            keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
+            if fields.get("raw_fixes_enabled") not in ("0", "1"):
+                return events, f"{arm}: missing or invalid RAW correction status at line {number}"
+            cut_in, anchor, cut_out = (_int_or_none(fields.get(k)) for k in ("cut_in", "anchor", "cut_out"))
+            # A one-frame cut returns the anchor copy without sampling another frame.
+            if (None in (cut_in, anchor, cut_out) or not 0 <= cut_in <= anchor <= cut_out < 2147483647
+                    or cut_in == cut_out):
+                return events, f"{arm}: invalid sample schedule at line {number}"
+            state = "sampling"
+        elif event == "look_assist.dynamic.sample_complete":
+            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256", "binding_sha256")
+            binding = fields.get("binding_sha256")
+            generation = fields.get("open_generation")
+            if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
+                    or int(generation) >= 2**64):
+                return events, f"{arm}: incomplete sampling or missing clip generation at line {number}"
+            # Auto Next kept a saved curve over this measurement, so its keys are not the sampler's.
+            if fields.get("curve_source") == "saved_edit":
+                return events, f"{arm}: the delivered curve is a saved edit at line {number}"
+            count = _int_or_none(fields.get("keyframes"))
+            # GUI jobs use the default LookAssistDynamicConfig cap of 48.
+            if (state != "sampling" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
+                    or fields.get("dynamic") != str(int(count > 1))):
+                return events, f"{arm}: invalid dynamic completion at line {number}"
+            state = "completed"
+        elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
+            keys = ("position",)
+            if (state != "completed" or fields.get("reset_current") != "1"
+                    or fields.get("file_loaded") != "1" or fields.get("play_checked") != "0"):
+                return events, f"{arm}: invalid dynamic refresh request at line {number}"
+            refresh_position = _int_or_none(fields.get("position"))
+            if refresh_position is None or not cut_in <= refresh_position <= cut_out:
+                return events, f"{arm}: invalid refresh position at line {number}"
+            state = "refreshed"
+        elif event == "play.toggled.begin" and fields.get("checked") == "1":
+            keys = ("position",)
+            if state not in ("refreshed", "played"):
+                return events, f"{arm}: Play at line {number} preceded dynamic completion or refresh request"
+            position = _int_or_none(fields.get("position"))
+            if (fields.get("file_loaded") != "1" or fields.get("cut_in") != str(cut_in + 1)
+                    or fields.get("cut_out") != str(cut_out + 1)):
+                return events, f"{arm}: missing clip or changed Play range at line {number}"
+            if position is None or not cut_in <= position <= cut_out:
+                return events, f"{arm}: invalid Play position at line {number}"
+            # A subsequent resume can start later. Only the first Play after each
+            # completed refresh is evidence that playback began on that frame.
+            if state == "refreshed" and position != refresh_position:
+                return events, f"{arm}: Play at line {number} started at {position}, refreshed {refresh_position}"
+            play_selection = selected
+            play_position = position
+            state = "starting"
+        elif event == "play.toggled.end":
+            keys = ("position",)
+            if state != "starting" or _int_or_none(fields.get("position")) != play_position:
+                return events, f"{arm}: missing or changed Play toggle at line {number}"
+            state = "toggled"
+        elif event == "play.triggered.begin":
+            keys = ("position",)
+            if (state != "toggled" or fields.get("file_loaded") != "1"
+                    or fields.get("cut_in") != str(cut_in + 1) or fields.get("cut_out") != str(cut_out + 1)
+                    or _int_or_none(fields.get("position")) != play_position):
+                return events, f"{arm}: missing or changed Play trigger at line {number}"
+            state = "triggering"
+        elif event == "play.triggered.end":
+            # The triggered handler can wrap to the first frame after the toggle.
+            keys = ("position",) + _PLAY_RUNTIME
+            for key in _PLAY_RUNTIME:
+                valid = {"play_iso": ("0", "1", "2"), "play_scale": ("1", "2", "4", "8")}.get(key, ("0", "1"))
+                if fields.get(key) not in valid:
+                    return events, f"{arm}: invalid runtime {key} at line {number}"
+            if not _runtime_matches_selection(play_selection, fields):
+                return events, f"{arm}: runtime Dual ISO contradicts selected controls at line {number}"
+            if (state != "triggering" or fields.get("play_raw") != launch_raw
+                    or fields.get("binding_sha256") != binding or fields.get("open_generation") != generation
+                    or _int_or_none(fields.get("position")) != play_position):
+                return events, f"{arm}: missing or changed Play start at line {number}"
+            state = "played"
+        else:
+            continue
+        for key in keys:
+            if key in ("inputs_sha256", "curve_sha256", "binding_sha256"):
+                if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
+                    return events, f"{arm}: missing or invalid {event}.{key} at line {number}"
+            elif (not re.fullmatch(r"0|-?[1-9][0-9]{0,9}", fields.get(key) or "")
+                  or not -2147483648 <= int(fields[key]) <= 2147483647):
+                return events, f"{arm}: invalid {event}.{key} at line {number}"
+        if event == "look_assist.dynamic.sample_start":
+            launch = {k: int(fields[k]) for k in _SLIDER_LIMITS}
+        if event in ("look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete"):
+            # MainWindow records each manual offset as current slider minus launch.
+            for key, (low, high) in _SLIDER_LIMITS.items():
+                offset = int(fields["trim_" + key]) if state == "completed" else 0
+                if not low <= launch[key] + offset <= high:
+                    return events, f"{arm}: invalid slider {key} at line {number}"
+        events.append((event, {key: fields[key] for key in keys}))
+    if state != "played":
+        return events, f"{arm}: missing completed dynamic sampling, refresh request or playback"
+    return events, None
 
 
 def measures(rows):
     """The numbers a table needs: wait_ms, the apply.timing fields, and the control block gap (None when unreadable)."""
     out = {}
     apply_stamp = None
+    dynamic_stamp = None
+    previous = None
+    apply_clock_ok = dynamic_clock_ok = True
     for _number, stamp, event, fields in rows:
+        if previous is not None and _gap_ms(previous, stamp) is None:
+            if apply_stamp is not None:
+                apply_clock_ok = False
+            if dynamic_stamp is not None:
+                dynamic_clock_ok = False
+        previous = stamp
+        if event == "look_assist.dynamic.sample_start":
+            out.pop("dynamic_ms", None)
+            dynamic_stamp = stamp
+            dynamic_clock_ok = True
+        elif event == "look_assist.dynamic.sample_rejected":
+            dynamic_stamp = None
+            out.pop("dynamic_ms", None)
+        elif event == "look_assist.dynamic.sample_complete" and dynamic_stamp is not None:
+            out["dynamic_ms"] = _gap_ms(dynamic_stamp, stamp) if dynamic_clock_ok else None
+            dynamic_stamp = None
         if event == "gui_smoke.look_assist_settle" and "wait_ms" not in out:
             out["wait_ms"] = _int_or_none(fields.get("wait_ms"))
         elif event == "look_assist.apply.timing" and "timing" not in out:
@@ -216,22 +450,32 @@ def measures(rows):
         elif event in ("look_assist.toggle.frame_ready_apply", "look_assist.setSliders.frame_ready_apply") and apply_stamp is None:
             apply_stamp = stamp
         elif event == "look_assist.apply.result" and apply_stamp is not None and "result_gap_ms" not in out:
-            out["result_gap_ms"] = _gap_ms(apply_stamp, stamp)
+            out["result_gap_ms"] = _gap_ms(apply_stamp, stamp) if apply_clock_ok else None
         elif event == "look_assist.toggle.end" and apply_stamp is not None and "toggle_gap_ms" not in out:
-            out["toggle_gap_ms"] = _gap_ms(apply_stamp, stamp)
+            out["toggle_gap_ms"] = _gap_ms(apply_stamp, stamp) if apply_clock_ok else None
     return out
 
 
-def run(control_text, treatment_text, require_walk=False, require_surface_search=False):
-    control = parse_log(control_text)
-    treatment = parse_log(treatment_text)
+def run(control_text, treatment_text, require_walk=False, require_surface_search=False, require_dynamic=False):
+    control = parse_log(control_text, strict_inputs=require_dynamic)
+    treatment = parse_log(treatment_text, strict_inputs=require_dynamic)
     failures = []
+    replays = {}
+    for role, text in (("control", control_text), ("treatment", treatment_text)):
+        if re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+            failures.append(f"{role}: unsupported log record separator")
     for rows, arm in ((control, "control"), (treatment, "treatment")):
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
+        if require_dynamic:
+            replays[arm], dynamic = dynamic_replay(rows, arm)
+            if dynamic:
+                failures.append(dynamic)
         play = play_after_landing_failure(rows, arm)
         if play:
             failures.append(play)
     differences = compare_rows(control, treatment)
+    if require_dynamic and replays["control"] != replays["treatment"]:
+        differences.append("dynamic sampling, refresh or playback differs: %s" % replays)
     return {
         "verdict": "identical" if not failures and not differences else "differs",
         "failures": failures,
@@ -247,17 +491,18 @@ def main(argv=None):
     parser.add_argument("treatment", help="treatment arm smoke-run.log")
     parser.add_argument("--require-walk", action="store_true", help="fail if either arm has post_walk_ran=0")
     parser.add_argument("--require-surface-search", action="store_true", help="fail unless both arms have surface_search=converged")
+    parser.add_argument("--require-dynamic", action="store_true", help="compare sampling inputs, keyframe summaries and positions, require a refresh request before Play")
     parser.add_argument("--json", action="store_true", help="print the whole report as JSON")
     args = parser.parse_args(argv)
     try:
-        with open(args.control, encoding="utf-8", errors="replace") as handle:
+        with open(args.control, encoding="utf-8", errors="replace", newline="") as handle:
             control_text = handle.read()
-        with open(args.treatment, encoding="utf-8", errors="replace") as handle:
+        with open(args.treatment, encoding="utf-8", errors="replace", newline="") as handle:
             treatment_text = handle.read()
     except OSError as error:
         print("UNREADABLE %s" % error, file=sys.stderr)
         return 2
-    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search)
+    report = run(control_text, treatment_text, args.require_walk, args.require_surface_search, args.require_dynamic)
     if args.json:
         print(json.dumps(report, indent=1, sort_keys=True))
     else:
