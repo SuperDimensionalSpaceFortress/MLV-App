@@ -432,6 +432,7 @@ TEST(TranscodeRunner, CancelWaitsForChildExitBeforeFreeingSlot)
 
     ASSERT_TRUE(runner.start(tasks));
     ASSERT_TRUE(runner.isRunning());
+    ASSERT_TRUE(waitForChildStarted(runner));
     runner.cancel();
     ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
     ASSERT_TRUE(cancelledOut);
@@ -468,6 +469,7 @@ TEST(TranscodeRunner, CancelledRunTimerDoesNotKillReusedSecondRun)
     const QStringList fastExitArgs = {QStringLiteral("-c"), QStringLiteral("sleep 0.2")};
 #endif
     ASSERT_TRUE(runner.start({{shellExe(), fastExitArgs, QStringLiteral("cancel_me.mlv")}}));
+    ASSERT_TRUE(waitForChildStarted(runner));
     runner.cancel();
     ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
     ASSERT_TRUE(cancelledOut);
@@ -1699,6 +1701,259 @@ TEST(TranscodeRunner, HardlinkPrimaryReplacedExternallyThenAliasWrittenPromotesA
         QFile fb(bPath);
         ASSERT_TRUE(fb.open(QIODevice::ReadOnly));
         ASSERT_TRUE(fb.readAll() == QByteArrayLiteral("GOOD_B"));
+    }
+}
+
+TEST(TranscodeRunner, ZeroWaitCancelDropsExternallyReplacedSamePath)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("ZWC_REPL_A.MLV")));
+    const QString tmpPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("ZWC_REPL_TMP.MLV")));
+    const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("zwc_repl.ready")));
+    auto replaceFileAtomically = [](const QString &src, const QString &dst) -> bool {
+#ifdef Q_OS_WIN
+        return MoveFileExW(src.toStdWString().c_str(),
+                           dst.toStdWString().c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+#else
+        return ::rename(QFile::encodeName(src).constData(), QFile::encodeName(dst).constData()) == 0;
+#endif
+    };
+
+    TranscodeTask tAOk, tAHang;
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("zwcr_ok"), aPath, QByteArrayLiteral("GOOD_A"), 0, &tAOk));
+    ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("zwcr_hang"), aPath, readyFile, &tAHang));
+
+    // 1. Live-child cancelAndWait(0) after external replacement (ID 7 -> 8) drops A.
+    {
+        QFile::remove(readyFile);
+        QFile::remove(aPath);
+        TranscodeJobRunner runner;
+        bool replaced = false;
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 1 && !replaced) {
+                replaced = true;
+                ASSERT_TRUE(writeHelperFile(tmpPath, QByteArrayLiteral("EXT_A")));
+                ASSERT_TRUE(replaceFileAtomically(tmpPath, aPath));
+            }
+        }, Qt::DirectConnection);
+        ASSERT_TRUE(runner.start({tAOk, tAHang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 2; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(replaced);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    }
+
+    // 2. Synchronous finished inside cancelAndWait(2000) after external replacement also drops A.
+    {
+        QFile::remove(readyFile);
+        QFile::remove(aPath);
+        TranscodeJobRunner runner;
+        bool replaced = false;
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 1 && !replaced) {
+                replaced = true;
+                ASSERT_TRUE(writeHelperFile(tmpPath, QByteArrayLiteral("EXT_A2")));
+                ASSERT_TRUE(replaceFileAtomically(tmpPath, aPath));
+            }
+        }, Qt::DirectConnection);
+        ASSERT_TRUE(runner.start({tAOk, tAHang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 2; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(2000);
+        ASSERT_TRUE(replaced);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    }
+}
+
+TEST(TranscodeRunner, ZeroWaitCancelOnReplacedHardlinkPrimaryPreservesIntactAlias)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("ZWC_HL_A.MLV")));
+    const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("ZWC_HL_B.MLV")));
+    const QString tmpPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("ZWC_HL_TMP.MLV")));
+    const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("zwc_hl.ready")));
+    auto makeHardLink = [](const QString &existing, const QString &linkPath) -> bool {
+#ifdef Q_OS_WIN
+        return CreateHardLinkW(linkPath.toStdWString().c_str(), existing.toStdWString().c_str(), nullptr) != FALSE;
+#else
+        return ::link(QFile::encodeName(existing).constData(), QFile::encodeName(linkPath).constData()) == 0;
+#endif
+    };
+    auto replaceFileAtomically = [](const QString &src, const QString &dst) -> bool {
+#ifdef Q_OS_WIN
+        return MoveFileExW(src.toStdWString().c_str(),
+                           dst.toStdWString().c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+#else
+        return ::rename(QFile::encodeName(src).constData(), QFile::encodeName(dst).constData()) == 0;
+#endif
+    };
+
+    ASSERT_TRUE(writeHelperFile(aPath, QByteArrayLiteral("SEED")));
+    if (!makeHardLink(aPath, bPath)) {
+        SKIP_TEST("Filesystem forbids hard links");
+    }
+
+    TranscodeTask tAOk, tBOk, tAHang;
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("zwchl_a_ok"), aPath, QByteArrayLiteral("GOOD_A"), 0, &tAOk));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("zwchl_b_ok"), bPath, QByteArrayLiteral("GOOD_B"), 0, &tBOk));
+    ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("zwchl_a_hang"), aPath, readyFile, &tAHang));
+
+    // 1. Live-child cancelAndWait(0): {A, [B], 7}, A replaced with 8, task 3 truncates A and hangs -> [B], zero sync probes.
+    {
+        QFile::remove(readyFile);
+        auto gate = std::make_shared<BlockingProbeGate>();
+        std::atomic<bool> aReplaced{false};
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([gate, aPath, bPath, &aReplaced](const QString &p) {
+            if (gate->blockNext.load()) {
+                return gate->run(0x55, 999);
+            }
+            if (p == aPath) {
+                QFileInfo fi(aPath);
+                if (!fi.exists()) {
+                    TranscodeJobRunner::OutputFileId m;
+                    m.notFound = true;
+                    return m;
+                }
+                return TranscodeJobRunner::OutputFileId::fromRawIds(
+                    true, 0x55, aReplaced.load() ? 8 : 7, false, 0, 0, 0);
+            }
+            if (p == bPath) {
+                return TranscodeJobRunner::OutputFileId::fromRawIds(
+                    true, 0x55, 7, false, 0, 0, 0);
+            }
+            TranscodeJobRunner::OutputFileId missing;
+            missing.notFound = true;
+            return missing;
+        });
+
+        bool replaced = false;
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 2 && !replaced) {
+                replaced = true;
+                ASSERT_TRUE(writeHelperFile(tmpPath, QByteArrayLiteral("EXT_A")));
+                ASSERT_TRUE(replaceFileAtomically(tmpPath, aPath));
+                aReplaced.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tAHang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 3; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+
+        gate->blockNext.store(true);
+        QElapsedTimer cancelTimer;
+        cancelTimer.start();
+        runner.cancelAndWait(0);
+        const qint64 cancelElapsed = cancelTimer.elapsed();
+        gate->releaseAll();
+        gate->blockNext.store(false);
+        ASSERT_TRUE(gate->waitForAllExited(5000));
+        ASSERT_EQ(0, gate->enteredCount.load());
+        ASSERT_TRUE(cancelElapsed < 100);
+        ASSERT_TRUE(replaced);
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == bPath);
+        ASSERT_FALSE(runner.succeededOutputs().contains(aPath));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == bPath);
+        QFile fb(bPath);
+        ASSERT_TRUE(fb.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(fb.readAll() == QByteArrayLiteral("GOOD_B"));
+    }
+
+    // 2. Cancel during pending post-exit probe for a successful write on replaced primary A (ID 8 != 7) -> [B, A].
+    ASSERT_TRUE(QFile::remove(aPath));
+    ASSERT_TRUE(QFile::remove(bPath));
+    ASSERT_TRUE(writeHelperFile(aPath, QByteArrayLiteral("SEED2")));
+    ASSERT_TRUE(makeHardLink(aPath, bPath));
+    {
+        TranscodeTask tAReplaceOk;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("zwchl_a_newok"), aPath, QByteArrayLiteral("NEW_A"), 0, &tAReplaceOk));
+        auto gate = std::make_shared<BlockingProbeGate>();
+        TranscodeJobRunner runner;
+        std::atomic<bool> isTask3Replaced{false};
+        runner.setOutputFileIdProbeForTest([gate, aPath, bPath, &isTask3Replaced](const QString &p) {
+            if (gate->blockNext.load()) {
+                return gate->run(0x55, 8);
+            }
+            if (p == aPath) {
+                return TranscodeJobRunner::OutputFileId::fromRawIds(
+                    true, 0x55, isTask3Replaced.load() ? 8 : 7, false, 0, 0, 0);
+            }
+            return TranscodeJobRunner::OutputFileId::fromRawIds(
+                true, 0x55, 7, false, 0, 0, 0);
+        });
+
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 2) {
+                isTask3Replaced.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tAReplaceOk}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 3; }));
+        ASSERT_TRUE(waitForChildStarted(runner));
+        gate->blockNext.store(true);
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return gate->enteredCount.load() >= 1; }));
+        QElapsedTimer cancelTimer;
+        cancelTimer.start();
+        runner.cancelAndWait(0);
+        const qint64 cancelElapsed = cancelTimer.elapsed();
+        gate->releaseAll();
+        ASSERT_TRUE(gate->waitForAllExited(5000));
+        ASSERT_TRUE(cancelElapsed < 100);
+        ASSERT_EQ(2, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().contains(bPath));
+        ASSERT_TRUE(runner.succeededOutputs().contains(aPath));
+    }
+
+    // 3. Externally deleted alias B fails with exit 7 while primary A stays intact -> [A] survives.
+    ASSERT_TRUE(QFile::remove(aPath));
+    ASSERT_TRUE(QFile::remove(bPath));
+    ASSERT_TRUE(writeHelperFile(aPath, QByteArrayLiteral("SEED3")));
+    ASSERT_TRUE(makeHardLink(aPath, bPath));
+    {
+        TranscodeTask tBBad;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("zwchl_b_bad"), bPath, QByteArrayLiteral("PART_B"), 7, &tBBad));
+        TranscodeJobRunner runner;
+        bool deletedAlias = false;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 2 && !deletedAlias) {
+                deletedAlias = true;
+                ASSERT_TRUE(QFile::remove(bPath));
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tBBad}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(deletedAlias);
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == aPath);
     }
 }
 

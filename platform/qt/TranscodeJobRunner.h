@@ -342,11 +342,10 @@ public:
                 const OutputFileId preLaunchId = m_activeOutputId;
                 const Qt::CaseSensitivity preLaunchCs = m_activeOutputCaseSensitivity;
                 // Never run synchronous filesystem probes on the GUI thread inside cancelAndWait.
-                if (hasProcessExitedZero(proc.data())) {
-                    recordSucceededOutput(completedPath, OutputFileId{}, preLaunchCs, {}, false);
-                } else {
-                    removeSucceededOutput(completedPath, preLaunchId, OutputFileId{}, preLaunchCs, {}, false);
-                }
+                applyNoPostExitOutcome(hasProcessExitedZero(proc.data()),
+                                       completedPath,
+                                       preLaunchId,
+                                       preLaunchCs);
             }
             if (alreadyNotRunning) {
                 m_killTimer.stop();
@@ -648,15 +647,13 @@ private:
             recordSucceededOutput(done.outputPath,
                                   result.outputId,
                                   result.caseSensitivity,
-                                  result.recordStates,
-                                  true);
+                                  result.recordStates);
         } else {
             removeSucceededOutput(done.outputPath,
                                   done.preLaunchId,
                                   result.outputId,
                                   result.caseSensitivity,
-                                  result.recordStates,
-                                  true);
+                                  result.recordStates);
             if (!m_cancelled) {
                 m_errors.append(done.error);
             }
@@ -688,11 +685,7 @@ private:
         if (!done.active) {
             return;
         }
-        if (done.ok) {
-            recordSucceededOutput(done.outputPath, OutputFileId{}, done.caseSensitivity, {}, false);
-        } else {
-            removeSucceededOutput(done.outputPath, done.preLaunchId, OutputFileId{}, done.caseSensitivity, {}, false);
-        }
+        applyNoPostExitOutcome(done.ok, done.outputPath, done.preLaunchId, done.caseSensitivity);
     }
 
 #ifdef Q_OS_WIN
@@ -903,6 +896,18 @@ private:
 #endif
     }
 
+    static Qt::CaseSensitivity effectiveCaseSensitivity(Qt::CaseSensitivity a, Qt::CaseSensitivity b)
+    {
+        return (a == Qt::CaseSensitive || b == Qt::CaseSensitive)
+            ? Qt::CaseSensitive
+            : Qt::CaseInsensitive;
+    }
+
+    static bool samePathSpelling(const QString &p1, const QString &p2, Qt::CaseSensitivity cs)
+    {
+        return normalizedOutputPath(p1).compare(normalizedOutputPath(p2), cs) == 0;
+    }
+
     static bool sameOutputIdentityWith(const QString &existingPath,
                                        const OutputFileId &existingId,
                                        Qt::CaseSensitivity existingCs,
@@ -913,19 +918,15 @@ private:
         if (existingId.valid && candidateId.valid) {
             return existingId.sameFileAs(candidateId);
         }
-        const QString a = normalizedOutputPath(existingPath);
-        const QString b = normalizedOutputPath(candidatePath);
         // When the recorded file exists with a valid ID and the candidate path is absent,
         // the candidate cannot be an alias (case twin, symlink, or 8.3 short name) of that
         // existing file; only an exact spelling match should drop it (e.g. external delete).
         if (existingId.valid && candidateId.notFound) {
-            return a.compare(b, Qt::CaseSensitive) == 0;
+            return samePathSpelling(existingPath, candidatePath, Qt::CaseSensitive);
         }
-        const Qt::CaseSensitivity effectiveCs =
-            (existingCs == Qt::CaseSensitive || candidateCs == Qt::CaseSensitive)
-                ? Qt::CaseSensitive
-                : Qt::CaseInsensitive;
-        return a.compare(b, effectiveCs) == 0;
+        return samePathSpelling(existingPath,
+                                candidatePath,
+                                effectiveCaseSensitivity(existingCs, candidateCs));
     }
 
     static bool sameOutputIdentity(const OutputRecord &existing,
@@ -991,19 +992,121 @@ private:
                 || rstate.currentId.notFound);
     }
 
+    static void removeMatchingAliases(OutputRecord &existing,
+                                      const QString &candidatePath,
+                                      Qt::CaseSensitivity cs)
+    {
+        for (int i = existing.aliasPaths.size() - 1; i >= 0; --i) {
+            if (samePathSpelling(existing.aliasPaths.at(i), candidatePath, cs)) {
+                existing.aliasPaths.removeAt(i);
+            }
+        }
+    }
+
+    static bool promoteDistinctAliasForNoPostExit(OutputRecord &existing,
+                                                  const QString &candidatePath,
+                                                  Qt::CaseSensitivity cs)
+    {
+        QStringList remaining;
+        remaining.reserve(existing.aliasPaths.size());
+        for (const QString &aliasPath : existing.aliasPaths) {
+            if (!samePathSpelling(aliasPath, candidatePath, cs)) {
+                remaining.append(aliasPath);
+            }
+        }
+        if (remaining.isEmpty()) {
+            return false;
+        }
+        existing.path = remaining.at(0);
+        existing.aliasPaths = remaining.mid(1);
+        return true;
+    }
+
+    // Shared non-blocking handler for cancelAndWait(0), cancel during an in-flight post-exit
+    // probe, and synchronous QProcess::finished inside cancelAndWait(>0). Never calls the
+    // filesystem; uses cached pre-launch identity plus path spelling only.
+    void applyNoPostExitOutcome(bool ok,
+                                const QString &path,
+                                const OutputFileId &preLaunchId,
+                                Qt::CaseSensitivity preLaunchCs)
+    {
+        if (ok) {
+            for (int i = 0; i < m_succeededRecords.size(); ++i) {
+                OutputRecord &existing = m_succeededRecords[i];
+                if (existing.id.valid && preLaunchId.valid && !existing.id.sameFileAs(preLaunchId)) {
+                    const Qt::CaseSensitivity cs = effectiveCaseSensitivity(existing.caseSensitivity, preLaunchCs);
+                    if (samePathSpelling(existing.path, path, cs)) {
+                        // Primary path was replaced before launch; promote any distinct alias
+                        // so the old record retains existing.id while the new write is appended.
+                        if (promoteDistinctAliasForNoPostExit(existing, path, cs)) {
+                            continue;
+                        }
+                        existing.id = OutputFileId{};
+                        existing.caseSensitivity = preLaunchCs;
+                        existing.aliasPaths.clear();
+                        return;
+                    }
+                    removeMatchingAliases(existing, path, cs);
+                    continue;
+                }
+                if (sameOutputIdentity(existing, path, OutputFileId{}, preLaunchCs)) {
+                    appendAliasIfDistinct(existing, path);
+                    return;
+                }
+            }
+            m_succeededRecords.append(OutputRecord{path, {}, OutputFileId{}, preLaunchCs});
+            return;
+        }
+
+        for (int i = m_succeededRecords.size() - 1; i >= 0; --i) {
+            OutputRecord &existing = m_succeededRecords[i];
+            if (existing.id.valid && preLaunchId.valid) {
+                if (existing.id.sameFileAs(preLaunchId)) {
+                    m_succeededRecords.removeAt(i);
+                    continue;
+                }
+                // Without blocking the GUI thread to re-probe aliases, a pre-launch ID mismatch
+                // on the recorded primary path proves the primary was replaced before truncation.
+                // Promote a distinct previously-verified alias for existing.id (skipping spellings
+                // colliding with the damaged candidate path) rather than keeping the damaged
+                // replacement; if none remain, drop the record.
+                const Qt::CaseSensitivity cs = effectiveCaseSensitivity(existing.caseSensitivity, preLaunchCs);
+                if (samePathSpelling(existing.path, path, cs)) {
+                    if (!promoteDistinctAliasForNoPostExit(existing, path, cs)) {
+                        m_succeededRecords.removeAt(i);
+                    }
+                } else {
+                    removeMatchingAliases(existing, path, cs);
+                }
+                continue;
+            }
+            if (sameOutputIdentity(existing, path, preLaunchId, preLaunchCs)) {
+                if (existing.id.valid && preLaunchId.notFound) {
+                    if (samePathSpelling(existing.path, path, Qt::CaseSensitive)) {
+                        if (!promoteDistinctAliasForNoPostExit(existing, path, Qt::CaseSensitive)) {
+                            m_succeededRecords.removeAt(i);
+                        }
+                    } else {
+                        removeMatchingAliases(existing, path, Qt::CaseSensitive);
+                    }
+                    continue;
+                }
+                m_succeededRecords.removeAt(i);
+            }
+        }
+    }
+
     void recordSucceededOutput(const QString &path,
                                const OutputFileId &postExitId,
                                Qt::CaseSensitivity candidateCs,
-                               const QList<ProbedRecordState> &recordStates,
-                               bool hasPostExit)
+                               const QList<ProbedRecordState> &recordStates)
     {
-        const OutputFileId matchId = hasPostExit ? postExitId : OutputFileId{};
         for (int i = 0; i < m_succeededRecords.size(); ++i) {
             OutputRecord &existing = m_succeededRecords[i];
             const bool primaryMovedOrMissing =
-                hasPostExit && existing.id.valid && i < recordStates.size()
+                existing.id.valid && i < recordStates.size()
                 && isPrimaryMovedOrMissing(existing, recordStates.at(i));
-            if (sameOutputIdentity(existing, path, matchId, candidateCs)) {
+            if (sameOutputIdentity(existing, path, postExitId, candidateCs)) {
                 if (primaryMovedOrMissing) {
                     const ProbedRecordState &rstate = recordStates.at(i);
                     const bool candidateMatchesOriginalId =
@@ -1037,7 +1140,7 @@ private:
                     }
                     continue;
                 }
-                if (hasPostExit && postExitId.valid) {
+                if (postExitId.valid) {
                     existing.id = postExitId;
                     existing.caseSensitivity = candidateCs;
                 }
@@ -1063,21 +1166,20 @@ private:
                 }
             }
         }
-        m_succeededRecords.append(OutputRecord{path, {}, matchId, candidateCs});
+        m_succeededRecords.append(OutputRecord{path, {}, postExitId, candidateCs});
     }
 
     void removeSucceededOutput(const QString &path,
                                const OutputFileId &preLaunchId,
                                const OutputFileId &postExitId,
                                Qt::CaseSensitivity candidateCs,
-                               const QList<ProbedRecordState> &recordStates,
-                               bool hasPostExit)
+                               const QList<ProbedRecordState> &recordStates)
     {
         for (int i = m_succeededRecords.size() - 1; i >= 0; --i) {
             OutputRecord &existing = m_succeededRecords[i];
             bool matched = sameOutputIdentity(existing, path, preLaunchId, candidateCs)
-                || (hasPostExit && sameOutputIdentity(existing, path, postExitId, candidateCs));
-            if (hasPostExit && existing.id.valid && i < recordStates.size()) {
+                || sameOutputIdentity(existing, path, postExitId, candidateCs);
+            if (existing.id.valid && i < recordStates.size()) {
                 const ProbedRecordState &rstate = recordStates.at(i);
                 if (isPrimaryMovedOrMissing(existing, rstate)) {
                     const bool candidateMatchesOriginalId =
@@ -1100,6 +1202,13 @@ private:
                                                       postExitId,
                                                       candidateCs);
                     }
+                } else if (rstate.checked
+                           && preLaunchId.notFound
+                           && !(postExitId.valid && postExitId.sameFileAs(existing.id))) {
+                    // Primary path was re-probed intact while the candidate alias did not exist
+                    // before launch; remove only the deleted alias entry instead of the record.
+                    removeMatchingAliases(existing, path, Qt::CaseSensitive);
+                    continue;
                 }
             }
             if (matched) {
@@ -1246,13 +1355,9 @@ private:
                         // Synchronous completion delivered during cancelAndWait: finalize using
                         // cached pre-launch identity (never probing the filesystem synchronously)
                         // so direct finished listeners observe completion before cancelAndWait returns.
-                        if (ok) {
-                            recordSucceededOutput(task.outputPath, OutputFileId{}, preLaunchCs, {}, false);
-                        } else {
-                            removeSucceededOutput(task.outputPath, preLaunchId, OutputFileId{}, preLaunchCs, {}, false);
-                            if (!m_cancelled) {
-                                m_errors.append(err);
-                            }
+                        applyNoPostExitOutcome(ok, task.outputPath, preLaunchId, preLaunchCs);
+                        if (!ok && !m_cancelled) {
+                            m_errors.append(err);
                         }
                         const quint64 batchGen = m_batchGeneration;
                         QPointer<TranscodeJobRunner> self(this);
