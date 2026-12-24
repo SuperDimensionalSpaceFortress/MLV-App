@@ -150,6 +150,15 @@ struct QueueCounters
     quint64 pipeEmptyFrames = 0; // frames after the first that found the queue empty
     qint64 peakQueuedBytes = 0;
     qint64 limitBytes = 0;
+
+    // For a frame that did not fit when it came: the time until it did, and whether the first look at the pipe, which
+    // only notes writes that are already complete, was not enough.
+    void noteWait( double ms, bool stillFull )
+    {
+        if( !stillFull ) return;
+        ++framesWaited;
+        waitedMs += ms;
+    }
 };
 
 class StreamingPipeline
@@ -298,7 +307,6 @@ private:
 
         if( queued > 0 && queued + size > m_counters.limitBytes )
         {
-            ++m_counters.framesWaited;
             QElapsedTimer waited;
             waited.start();
             // The question comes first, so it is also asked after the wait that made room: a cancel wins over room.
@@ -314,7 +322,7 @@ private:
                 // Counted in slices, never by the clock alone: a host that slept is not an encoder that stalled.
                 m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), m_slice.elapsed(), qint64( sliceMs ) );
             }
-            m_counters.waitedMs += static_cast<double>( waited.nsecsElapsed() ) / 1.0e6;
+            m_counters.noteWait( static_cast<double>( waited.nsecsElapsed() ) / 1.0e6, true );
         }
         m_waiting = false;
         captureDiagnostics();

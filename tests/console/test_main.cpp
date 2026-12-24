@@ -68,7 +68,8 @@ static int run_pipeline_match_helper()
  * reads nothing until <dir>/gate exists. A gate that holds "die" ends it with code 7, nothing read; "close" makes it
  * close its input and stay alive; "noise" makes it write to stderr without a pause for 10 s, nothing read; any other
  * gate makes it copy stdin to <dir>/out. <dir>/alive.lock is held while it runs, so a test can see that it started and
- * that it ended. It never waits longer than 120 s, so it cannot outlive a test run that was killed. */
+ * that it ended. Its waits for the gate and after "close" last at most 120 s each, and its reads and writes end when
+ * the test's side of the pipe goes away, so it cannot outlive a test run that was killed for long. */
 static int run_pipeline_gated_reader(const QString & dir)
 {
 #ifdef _WIN32

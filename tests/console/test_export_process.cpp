@@ -289,6 +289,7 @@ TEST( ExportProcess, QueueLimitHoldsFramesBackAndKeepsTheirOrder )
     bool gateOpened = false;
     encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
         mostQueued = qMax( mostQueued, encoder.pipeline.queuedBytes() );
+        QThread::msleep( 20 ); // a known part of the wait, for waitedMs below
         if( ++calls == 3 ) gateOpened = encoder.openGate( "read" );
         return false;
     } );
@@ -310,7 +311,7 @@ TEST( ExportProcess, QueueLimitHoldsFramesBackAndKeepsTheirOrder )
     const export_process::QueueCounters counters = encoder.pipeline.queueCounters();
     ASSERT_TRUE( counters.frames == kFrames );
     ASSERT_TRUE( counters.framesWaited >= 1 );
-    ASSERT_TRUE( counters.waitedMs > 0.0 );
+    ASSERT_TRUE( counters.waitedMs >= 40.0 ); // at least three calls of 20 ms, less the timer's grain
     ASSERT_TRUE( counters.peakQueuedBytes > 0 );
     ASSERT_TRUE( counters.peakQueuedBytes <= kQueueLimit );
     ASSERT_TRUE( counters.limitBytes == kQueueLimit );
@@ -365,6 +366,54 @@ TEST( ExportProcess, QueueLimitCancelWinsOverRoomFromTheSameWait )
     ASSERT_EQ( 2, calls );
     encoder.pipeline.cancel();
     ASSERT_TRUE( encoder.readerEnded() );
+}
+
+// Adversary f89cfd70 A1: the queue is full when the frame comes, and the first look at the pipe finds that the encoder
+// has made room since. The cancel that came before it still wins.
+TEST( ExportProcess, QueueLimitCancelWinsOverRoomFoundByTheFirstLook )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    bool cancelled = false;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() { return cancelled; } );
+    int sent = 0;
+    while( sent < kFrames && encoder.pipeline.queuedBytes() + kFrameBytes <= kQueueLimit )
+    {
+        const QByteArray frame = numberedFrame( sent );
+        ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+        ++sent;
+    }
+    ASSERT_TRUE( sent >= 2 && sent < kFrames );
+
+    ASSERT_TRUE( encoder.openGate( "read" ) );
+    const QString out = encoder.path( "out" );
+    QElapsedTimer timer;
+    timer.start();
+    while( QFile( out ).size() < ( sent - 1 ) * kFrameBytes && timer.elapsed() < kHangGuardMs ) QThread::msleep( 5 );
+    ASSERT_TRUE( QFile( out ).size() >= ( sent - 1 ) * kFrameBytes );
+    QThread::msleep( 50 ); // for the system to report the write as complete; without it the frame waits and asks anyway
+    ASSERT_TRUE( encoder.pipeline.queuedBytes() + kFrameBytes > kQueueLimit ); // nothing has looked at the pipe yet
+
+    cancelled = true;
+    const QByteArray late = numberedFrame( sent );
+    ASSERT_FALSE( encoder.pipeline.writeAll( late.constData(), late.size() ) );
+    ASSERT_TRUE( encoder.pipeline.queueCounters().frames == static_cast<quint64>( sent ) );
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
+}
+
+// Adversary f89cfd70 A2: the first look itself can take long (output that keeps coming), and that is a wait too.
+TEST( ExportProcess, QueueCountersCountALongFirstLookAsAWait )
+{
+    export_process::QueueCounters counters;
+    counters.noteWait( 0.02, false ); // the write was already complete: no wait
+    ASSERT_TRUE( counters.framesWaited == 0 );
+    counters.noteWait( 50.0, false );
+    ASSERT_TRUE( counters.framesWaited == 1 );
+    ASSERT_NEAR( counters.waitedMs, 50.0, 1e-9 );
+    counters.noteWait( 0.5, true );
+    ASSERT_TRUE( counters.framesWaited == 2 );
+    ASSERT_NEAR( counters.waitedMs, 50.5, 1e-9 );
 }
 
 // Adversary 984a939c A3: the encoder closes its input and goes on running.
