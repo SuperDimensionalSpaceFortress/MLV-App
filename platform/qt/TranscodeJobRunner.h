@@ -93,7 +93,7 @@ public:
         if( !m_process || m_stopping ) return;
 
         //It may have ended by itself already. This collects its real result without waiting.
-        m_process->waitForFinished( 0 );
+        waitForChild( 0 );
         if( !m_process ) return;
 
         m_stopping = true;
@@ -108,11 +108,12 @@ public:
         if( !m_running ) return true;
         const QDeadlineTimer deadline( qMax( 0, timeoutMs ) );
         cancel();
-        if( m_process ) m_process->waitForFinished( qMin( int( kTerminateGraceMs ), qMax( 0, timeoutMs ) / 2 ) );
+        //cancel() can have used up some of the bound, so every wait is measured against what is left
+        if( m_process ) waitForChild( qMin( int( kTerminateGraceMs ), int( deadline.remainingTime() ) / 2 ) );
         if( m_process && !deadline.hasExpired() )
         {
             m_process->kill();
-            m_process->waitForFinished( int( deadline.remainingTime() ) );
+            waitForChild( int( deadline.remainingTime() ) );
         }
         if( m_process ) return false;
         advance();
@@ -123,6 +124,10 @@ signals:
     void progress( int completed, int total );
     void taskCompleted( bool success );
     void finished( const QStringList &outputs, const QStringList &errors );
+
+protected:
+    //Every wait for the running child goes through here (a test reads how long it is asked to be)
+    virtual void waitForChild( int timeoutMs ) { m_process->waitForFinished( timeoutMs ); }
 
 private:
     static constexpr int kKillAfterMs = 1500;

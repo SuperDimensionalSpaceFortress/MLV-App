@@ -314,6 +314,47 @@ TEST(TranscodeRunner, R4_CancelAndWaitEndsAChildThatIgnoresTerminate)
     ASSERT_FALSE(bench.ready(QStringLiteral("b")));
 }
 
+// Adversary ab3e38b2 A1: whatever cancel() itself used up comes off the bound. The first wait (the collecting one, 0 ms) uses
+// up most or all of it here; the test reads how long the waits after it are asked to be, so it does not time anything.
+TEST(TranscodeRunner, R4_EveryWaitFitsInWhatIsLeftOfTheBound)
+{
+    class SlowCancel : public TranscodeJobRunner
+    {
+    public:
+        int useUpMs = 0;
+        QList<int> asked;
+
+    protected:
+        void waitForChild(int timeoutMs) override
+        {
+            asked.append(timeoutMs);
+            if (asked.size() == 1) {
+                const QDeadlineTimer until(useUpMs);
+                blockUntil([&]() { return until.hasExpired(); });
+            }
+            TranscodeJobRunner::waitForChild(timeoutMs);
+        }
+    };
+
+    const int boundMs = 2000;
+    for (const int useUpMs : {1800, 2100}) {
+        Bench bench;
+        SlowCancel runner;
+        Heard heard(runner);
+        ASSERT_TRUE(runner.start({bench.heldTask(QStringLiteral("a"), 0)}));
+        ASSERT_TRUE(pumpUntil([&]() { return bench.ready(QStringLiteral("a")); }));
+        runner.useUpMs = useUpMs;
+        runner.cancelAndWait(boundMs);
+        ASSERT_TRUE(runner.asked.size() >= 2);
+        ASSERT_EQ(0, runner.asked.at(0));
+        for (const int askedMs : runner.asked) ASSERT_TRUE(askedMs <= qMax(0, boundMs - useUpMs));
+
+        ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; })); // the kill timer covers what the bound did not
+        ASSERT_FALSE(processRuns(bench.pid(QStringLiteral("a"))));
+        ASSERT_TRUE(heard.completed == QStringLiteral("-"));
+    }
+}
+
 // A task that was still running when it was cancelled is not an output, whatever it returns afterwards.
 TEST(TranscodeRunner, R5_AChildThatEndsAfterTheCancelIsNotAnOutput)
 {
