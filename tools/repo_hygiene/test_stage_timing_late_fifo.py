@@ -163,9 +163,10 @@ class StageTimingLateFifoTests(unittest.TestCase):
 
     def _reader_steps(self) -> "tuple[str, str]":
         """Step 1 makes the FIFO with a reader that is open before the step ends (3<> opens without waiting, and the sleep
-        keeps that descriptor). Step 2 ends the reader."""
+        keeps that descriptor). Step 2 ends the reader. The sleep outlives the child, which is killed at its limit."""
         pid = shlex.quote(str(self.scratch / "reader.pid"))
-        return ("%s && { sleep 30 & echo $! > %s; } 3<> %s" % (self.make_fifo, pid, shlex.quote(str(self.log))),
+        return ("%s && { sleep %d & echo $! > %s; } 3<> %s" % (self.make_fifo, 2 * KILL_AFTER_SECONDS, pid,
+                                                               shlex.quote(str(self.log))),
                 "kill $(cat %s)" % pid)
 
     def test_a_log_that_becomes_a_fifo_with_a_reader_is_not_taken(self) -> None:
