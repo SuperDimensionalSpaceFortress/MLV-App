@@ -3111,7 +3111,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                                 .arg( autoplaySeconds ) );
                         m_automationVerdict.fail();
                         if( autoplayExit )
-                            QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
+                            QTimer::singleShot( 400, this, [this](){ export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress,
+                                [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } ); } );
                         return;
                     }
                     logInteractionEvent( QStringLiteral("autoplay.play"),
@@ -3149,7 +3150,9 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                         if( autoplayExit )
                         {
                             const int autoplayExitCode = autoplayState == playback_frame_range::PlayStopState::Reached ? 0 : 14;
-                            QTimer::singleShot( 400, this, [autoplayExitCode](){ qApp->exit( autoplayExitCode ); } );
+                            // An exit under an export ends its dialog before it shows how the export ended, so it waits.
+                            QTimer::singleShot( 400, this, [this, autoplayExitCode](){ export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress,
+                                [autoplayExitCode](){ qApp->exit( autoplayExitCode ); } ); } );
                         }
                     } );
                     autoplayPoll->start();
@@ -20494,7 +20497,8 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
         };
         export_clip_hold::armBaselineRetry(
             m_lookAssistPump,
-            [this]( int ms, std::function<void()> work ) { QTimer::singleShot( ms, this, std::move( work ) ); },
+            m_exportInProgress,
+            export_clip_hold::preciseSingleShot( this ),
             retryBaselineFrame,
             [applied, readyConnection]()
             {
@@ -32131,7 +32135,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
     const QString flavor = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_FLAVOR", QStringLiteral( "cinematic" ) ).trimmed();
     const QString saveThumbsDir = qEnvironmentVariable( "MLVAPP_AUTO_SESSION_SMOKE_SAVE_THUMBS_DIR" ).trimmed();
 
-    QTimer::singleShot( 1000, this, [this, smokeDir, targetClips, importLimit, playSec, flavor, saveThumbsDir]()
+    const auto startSmoke = [this, smokeDir, targetClips, importLimit, playSec, flavor, saveThumbsDir]()
     {
         // Enforce Full Scale (1x) Full Quality playback even inside an isolated QSettings store.
         applyPlaybackPreviewResolution( static_cast<int>( PlaybackPreviewResolution::Full ), false, false );
@@ -32217,6 +32221,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
         poll->setInterval( 500 );
         connect( poll, &QTimer::timeout, this, [this, poll, st, targetClips, playSec, maxSmokeMs, saveThumbsDir]()
         {
+            // The smoke moves the playhead, starts Play and ends the app: none of it while an export reads the clip.
+            if( m_exportInProgress ) return;
             auto countSessionProgress = [this]( int *outLanded, int *outGradedThumbs )
             {
                 int landed = 0;
@@ -32308,7 +32314,8 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 poll->stop();
                 if( isFullScreen() && ui->actionFullscreen ) ui->actionFullscreen->trigger();
                 const int exitCode = autoSessionSmokeSummaryExitCode( st->zeroSourceFrameCount );
-                QTimer::singleShot( 500, this, [exitCode]() { qApp->exit( exitCode ); } );
+                QTimer::singleShot( 500, this, [this, exitCode]() { export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress,
+                    [exitCode]() { qApp->exit( exitCode ); } ); } );
                 return;
             }
             if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT )
@@ -32414,6 +32421,10 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             }
         } );
         poll->start();
+    };
+    QTimer::singleShot( 1000, this, [this, startSmoke]()
+    {
+        export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, startSmoke );
     } );
 }
 
@@ -42117,7 +42128,8 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
         };
         export_clip_hold::armBaselineRetry(
             m_lookAssistPump,
-            [this]( int ms, std::function<void()> work ) { QTimer::singleShot( ms, this, std::move( work ) ); },
+            m_exportInProgress,
+            export_clip_hold::preciseSingleShot( this ),
             retryBaselineFrame,
             [applied, readyConnection]()
             {

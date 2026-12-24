@@ -8,6 +8,8 @@
 #include "ClipLifecycleBarrier.h"
 #include "LookAssistAnalysisPump.h"
 
+#include <QObject>
+#include <QTimer>
 #include <QVector>
 
 #include <cstdint>
@@ -103,34 +105,63 @@ constexpr int kBaselineRetryMs = 3000;
 // Look Assist waits for a settled baseline frame. If none came after kBaselineRetryMs, `retry` asks for one more render (it
 // returns false when nothing is left to wait for); kBaselineRetryMs later `abandon` gives the grade up. An export draws no
 // preview: a retry that comes due during one runs after it, and a give-up whose wait met one, wherever in the wait it
-// began or ended, waits kBaselineRetryMs again after it.
-inline void armBaselineRetry( look_assist_pump::AnalysisPump &pump,
+// began or ended, waits kBaselineRetryMs again after it. That holds for a batch export too, which sets only the flag. Work
+// that an analysis session held asks all of this again when it comes back.
+inline void armBaselineRetry( look_assist_pump::AnalysisPump &pump, const bool &exportInProgress,
                               const std::function<void( int, std::function<void()> )> &schedule,
                               std::function<bool()> retry, std::function<void()> abandon )
 {
-    struct GiveUp
+    struct Wait
     {
         look_assist_pump::AnalysisPump &pump;
+        const bool &exportInProgress;
         std::function<void( int, std::function<void()> )> schedule;
+        std::function<bool()> retry;
         std::function<void()> abandon;
 
-        void arm() const
+        void retryDue() const
         {
-            const GiveUp self = *this;
+            const Wait self = *this;
+            if( exportInProgress || pump.sessionOpen() ) pump.hold( [self]() { self.retryDue(); } );
+            else if( retry() ) self.armGiveUp();
+        }
+
+        void armGiveUp() const
+        {
+            const Wait self = *this;
             const unsigned long long exportsEnded = pump.externalHoldsEnded();
-            schedule( kBaselineRetryMs, [self, exportsEnded]()
-            {
-                if( self.pump.externalHold() ) self.pump.hold( [self]() { self.arm(); } );
-                else if( self.pump.externalHoldsEnded() != exportsEnded ) self.arm();
-                else self.pump.runOrHold( self.abandon );
-            } );
+            schedule( kBaselineRetryMs, [self, exportsEnded]() { self.giveUpDue( exportsEnded ); } );
+        }
+
+        void giveUpDue( unsigned long long exportsEnded ) const
+        {
+            const Wait self = *this;
+            if( exportInProgress ) pump.hold( [self]() { self.armGiveUp(); } );
+            else if( pump.externalHoldsEnded() != exportsEnded ) self.armGiveUp();
+            else if( pump.sessionOpen() ) pump.hold( [self, exportsEnded]() { self.giveUpDue( exportsEnded ); } );
+            else abandon();
         }
     };
-    const GiveUp giveUp{ pump, schedule, std::move( abandon ) };
-    schedule( kBaselineRetryMs, [&pump, retry, giveUp]()
+    const Wait wait{ pump, exportInProgress, schedule, std::move( retry ), std::move( abandon ) };
+    schedule( kBaselineRetryMs, [wait]() { wait.retryDue(); } );
+}
+
+// The schedule MainWindow gives armBaselineRetry. Qt's default coarse timer may fire up to 5% early, 150 ms of the 3 s, and
+// a give-up that early drops a frame that was in time. A precise timer never fires early.
+inline std::function<void( int, std::function<void()> )> preciseSingleShot( QObject *context )
+{
+    return [context]( int ms, std::function<void()> work )
     {
-        pump.runOrHold( [retry, giveUp]() { if( retry() ) giveUp.arm(); } );
-    } );
+        QTimer *const timer = new QTimer( context );
+        timer->setTimerType( Qt::PreciseTimer );
+        timer->setSingleShot( true );
+        QObject::connect( timer, &QTimer::timeout, context, [timer, work]()
+        {
+            timer->deleteLater();
+            work();
+        } );
+        timer->start( ms );
+    };
 }
 
 // The export job with its own borrow of the clip, as every other background reader takes. The worker gives it back when the
