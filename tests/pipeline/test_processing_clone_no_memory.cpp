@@ -8,10 +8,13 @@ extern "C" {
 #include "../../src/processing/raw_processing.h"
 }
 #include "../../platform/qt/DynamicLookSet.h"
+#include "../../platform/qt/GpuPreviewProcessing.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <memory>
 #include <thread>
 
 extern "C" {
@@ -194,35 +197,172 @@ TEST(LookAssistClone, ASourceThatGotNoTransferFunctionHasNoClone)
     freeProcessingObject(src);
 }
 
-TEST(LookAssistClone, TheEstimateOfAGradeCoversItsCloneTwiceWithMasksAndEitherKindOfLut)
+namespace {
+
+// What startDynamicLookSet asks the worker's room for: the clone, and the config the builder made of the same settings.
+uint64_t gradeEstimate(const processingObject_t & clone, const processingObject_t * settings)
 {
-    // Twice: the config of a grade copies the tables, the vignette and the LUT again. The film nets (half a megabyte) are left out of the
-    // estimate: that is what the two megabytes are for. Without the LUT it is short by more than that.
-    for( const int is3d : { 0, 1 } )
+    return dynamic_look::bytesOfAClone(clone) + gpuPreviewProcessingConfigBytes(gpuPreviewProcessingBuildConfig(settings));
+}
+
+bool roomAt(uint64_t freeBytes, uint64_t estimate)
+{
+    return dynamic_look::roomForAnotherGrade(freeBytes, estimate, dynamic_look::kFreeMemoryFloor);
+}
+
+void putLut(processingObject_t * src, std::size_t side, bool is3d)
+{
+    src->lut_on = 1;
+    src->lut->dimension = static_cast<uint16_t>(side);
+    src->lut->is3d = is3d;
+    src->lut->cube = static_cast<float *>(std::calloc((is3d ? side * side * side : side) * 3, sizeof(float)));
+    ASSERT_TRUE(src->lut->cube != nullptr);
+}
+
+// Every stage of the preview config that has a table of its own.
+void switchEveryTableOn(processingObject_t * src, std::size_t pixels)
+{
+    src->allow_creative_adjustments = 1;
+    src->contrast = 0.5;
+    src->hue_vs_hue_used = 1;
+    src->shadows_highlights.shadows = 0.5;
+    src->vignette_strength = 10;
+    src->vignette_mask_pixels = pixels;
+    src->vignette_mask = static_cast<float *>(std::calloc(pixels, sizeof(float)));
+    src->vignette_end = src->vignette_mask + pixels;
+    src->gradient_enable = 1;
+    src->gradient_exposure_stops = 1.0;
+    src->gradient_contrast = 0.5;
+    src->gradient_mask_pixels = pixels;
+    src->gradient_mask = static_cast<uint16_t *>(std::calloc(pixels, sizeof(uint16_t)));
+    ASSERT_TRUE(src->vignette_mask && src->gradient_mask);
+}
+
+// Grain 1 (the config builder refuses it) and an enabled 3D LUT, no masks: the grade fits into freeBytes. With Grain off the config is
+// built and copies the LUT again: fitsWithConfig.
+void aGradeWithGrainFits(std::size_t side, uint64_t freeBytes, bool fitsWithConfig)
+{
+    processingObject_t * src = initProcessingObject();
+    ASSERT_TRUE(src != nullptr);
+    putLut(src, side, true);
+    src->grainStrength = 1;
+    processingObject_t * clone = cloneWithFailureAt(src, 0);
+    ASSERT_TRUE(clone != nullptr);
+    const uint64_t needed = g_seam.bytes;
+    const uint64_t withGrain = gradeEstimate(*clone, src);
+    src->grainStrength = 0;
+    const uint64_t withoutGrain = gradeEstimate(*clone, src);
+    std::printf("[grade-bytes] lut=%d needed=%llu estimate=%llu without_grain=%llu above_the_floor=%llu\n", static_cast<int>(side),
+                static_cast<unsigned long long>(needed), static_cast<unsigned long long>(withGrain),
+                static_cast<unsigned long long>(withoutGrain), static_cast<unsigned long long>(freeBytes - dynamic_look::kFreeMemoryFloor));
+    ASSERT_TRUE(roomAt(freeBytes, withGrain));
+    ASSERT_FALSE(roomAt(dynamic_look::kFreeMemoryFloor + needed - 1, withGrain));
+    ASSERT_EQ(fitsWithConfig, roomAt(freeBytes, withoutGrain));
+    processingFreeClone(clone);
+    freeProcessingObject(src);
+}
+
+} // namespace
+
+// Sol's two inputs.
+TEST(LookAssistClone, AGradeWithA33CubeThatFitsIsNotRefusedForAConfigThatIsNotBuilt)
+{
+    aGradeWithGrainFits(33, dynamic_look::kFreeMemoryFloor + (uint64_t(20) << 20), true);
+}
+
+TEST(LookAssistClone, AGradeWithA129CubeThatFitsIsNotRefusedForAConfigThatIsNotBuilt)
+{
+    aGradeWithGrainFits(129, 1124073472, false);
+}
+
+TEST(LookAssistClone, TheEstimateOfAGradeCoversWhatItsBuildAllocatesAndLittleMore)
+{
+    // The clone and its two setters are measured (malloc and calloc); the tables of the config are added up from what the stages copy.
+    // With no LUT, a 1D and a 3D one, each on and off, with the plain settings and with every table, with and without a config.
+    const uint64_t table16 = 65536 * sizeof(uint16_t);
+    const uint64_t table32 = 65536 * sizeof(float);
+    const std::size_t pixels = 1920 * 1080;
+    int cases = 0;
+    for( const int lut : { 0, 1, 2, 3, 4 } ) // none, 1D, 3D, 1D off, 3D off
     {
-        processingObject_t * src = initProcessingObject();
-        ASSERT_TRUE(src != nullptr);
-        const std::size_t side = is3d ? 64 : 65535;
-        const std::size_t pixels = 1920 * 1080;
-        src->lut->dimension = static_cast<uint16_t>(side);
-        src->lut->is3d = is3d;
-        src->lut->cube = static_cast<float *>(std::calloc((is3d ? side * side * side : side) * 3, sizeof(float)));
-        src->vignette_strength = 10;
-        src->vignette_mask_pixels = pixels;
-        src->vignette_mask = static_cast<float *>(std::calloc(pixels, sizeof(float)));
-        src->vignette_end = src->vignette_mask + pixels;
-        src->gradient_enable = 1;
-        src->gradient_mask_pixels = pixels;
-        src->gradient_mask = static_cast<uint16_t *>(std::calloc(pixels, sizeof(uint16_t)));
-        ASSERT_TRUE(src->lut->cube && src->vignette_mask && src->gradient_mask);
-        processingObject_t * clone = cloneWithFailureAt(src, 0);
-        ASSERT_TRUE(clone != nullptr);
-        const uint64_t estimate = dynamic_look::bytesOfAGrade(*clone);
-        std::printf("[clone-bytes] is3d=%d clone=%llu estimate=%llu\n", is3d, static_cast<unsigned long long>(g_seam.bytes),
-                    static_cast<unsigned long long>(estimate));
-        ASSERT_TRUE(2 * g_seam.bytes <= estimate + (2u << 20));
-        ASSERT_TRUE(estimate <= 2 * g_seam.bytes);
-        processingFreeClone(clone);
-        freeProcessingObject(src);
+        for( const bool every : { false, true } )
+        {
+            for( const bool grain : { false, true } )
+            {
+                processingObject_t * src = initProcessingObject();
+                ASSERT_TRUE(src != nullptr);
+                src->allow_creative_adjustments = 0;
+                const bool is3d = lut == 2 || lut == 4;
+                const uint64_t side = is3d ? 64 : 65535;
+                const uint64_t lutBytes = lut ? (is3d ? side * side * side : side) * 3 * sizeof(float) : 0;
+                if( lut ) putLut(src, side, is3d);
+                if( lut > 2 ) src->lut_on = 0;
+                if( every ) switchEveryTableOn(src, pixels);
+                src->grainStrength = grain ? 1 : 0;
+
+                // Levels, matrix, gamma; and curves, hue curves, two floats, the vignette, and the gradient's own six.
+                uint64_t config = 5 * table16 + 3 * table32;
+                if( every ) config += 5 * table16 + 4 * 36000 * sizeof(float) + 2 * table32 + pixels * sizeof(float) + 4 * table16 + table32;
+                if( lut == 1 || lut == 2 ) config += lutBytes;
+                if( grain ) config = 0;
+
+                const uint64_t configEstimate = gpuPreviewProcessingConfigBytes(gpuPreviewProcessingBuildConfig(src));
+                for( const double stops : { -4.0, 0.0, 4.0 } )
+                {
+                    processingObject_t * clone = madeWithFailureAt(0, [src, stops]() {
+                        processingObject_t * c = processingCloneForRenderOverride(src);
+                        if( !c ) return c;
+                        processingSetExposureStops(c, stops);
+                        processingSetWhiteBalance(c, 6000.0 + 1000.0 * stops, stops);
+                        return c;
+                    });
+                    ASSERT_TRUE(clone != nullptr);
+                    // No grade of the job changes whether the builder makes a config, or how large it is.
+                    const GpuPreviewProcessingConfig built = gpuPreviewProcessingBuildConfig(clone);
+                    ASSERT_EQ(!grain, built.enabled);
+                    ASSERT_EQ(configEstimate, gpuPreviewProcessingConfigBytes(built));
+                    const uint64_t estimate = gradeEstimate(*clone, src);
+                    const uint64_t needed = g_seam.bytes + config;
+                    ASSERT_TRUE(estimate >= needed);
+                    // At most 1 MiB over the clone, and what resize() rounds up in the tables that are filled in place.
+                    ASSERT_TRUE(dynamic_look::bytesOfAClone(*clone) <= g_seam.bytes + (1u << 20));
+                    ASSERT_TRUE(configEstimate >= config && configEstimate <= config + (config ? 3u << 20 : 0u));
+                    if( stops == 0.0 )
+                    {
+                        std::printf("[grade-bytes] lut=%d every=%d grain=%d clone=%llu config=%llu/%llu estimate=%llu\n", lut, every, grain,
+                                    static_cast<unsigned long long>(g_seam.bytes), static_cast<unsigned long long>(config),
+                                    static_cast<unsigned long long>(configEstimate), static_cast<unsigned long long>(estimate));
+                    }
+                    processingFreeClone(clone);
+                    ++cases;
+                }
+                freeProcessingObject(src);
+            }
+        }
     }
+    ASSERT_EQ(5 * 2 * 2 * 3, cases);
+}
+
+TEST(LookAssistClone, EverySettingTheBuilderRefusesChargesNoConfig)
+{
+    processingObject_t * src = initProcessingObject();
+    ASSERT_TRUE(src != nullptr);
+    ASSERT_TRUE(gpuPreviewProcessingConfigBytes(gpuPreviewProcessingBuildConfig(src)) > 0);
+    const auto refuses = [src](const char * name, const std::function<void(processingObject_t *)> & set) {
+        const auto before = std::make_unique<processingObject_t>(*src); // some megabytes: not on the stack
+        set(src);
+        std::printf("[no-config] %s\n", name);
+        ASSERT_FALSE(gpuPreviewProcessingIsSupported(src));
+        ASSERT_EQ(uint64_t(0), gpuPreviewProcessingConfigBytes(gpuPreviewProcessingBuildConfig(src)));
+        *src = *before;
+    };
+    refuses("grain", [](processingObject_t * p) { p->grainStrength = 1; });
+    refuses("film filter", [](processingObject_t * p) { p->filter_on = 1; });
+    refuses("clarity", [](processingObject_t * p) { p->clarity = 0.5; });
+    refuses("rbf denoiser", [](processingObject_t * p) { p->rbfDenoiserLuma = 1; });
+    refuses("ca correction", [](processingObject_t * p) { p->ca_desaturate = 1; });
+    refuses("upside down", [](processingObject_t * p) { p->transformation = TR_ROT180; });
+    refuses("LUT without a cube", [](processingObject_t * p) { p->lut_on = 1; });
+    refuses("gradient without a mask", [](processingObject_t * p) { p->gradient_enable = 1; });
+    freeProcessingObject(src);
 }

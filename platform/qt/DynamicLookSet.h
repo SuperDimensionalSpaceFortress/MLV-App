@@ -164,14 +164,15 @@ inline bool roomForAnotherGrade( uint64_t freeBytes, uint64_t bytesPerGrade, uin
     return freeBytes == kFreeMemoryUnknown || ( freeBytes >= floor && freeBytes - floor >= bytesPerGrade );
 }
 
-// About what a grade takes: its clone (the object, 29 tables, the masks, the LUT) and a config that copies most of it again.
+// What the clone of a grade takes: the object, 29 tables, the masks, the LUT (copied when it is off too), and 1 MiB for the film nets (half
+// of that), the transfer function and the small blocks. The config of a grade comes on top: gpuPreviewProcessingConfigBytes().
 template <typename Processing>
-uint64_t bytesOfAGrade( const Processing &clone )
+uint64_t bytesOfAClone( const Processing &clone )
 {
     const uint64_t side = clone.lut && clone.lut->cube ? clone.lut->dimension : 0;
-    return 2 * ( sizeof( Processing ) + 29 * 65536 * sizeof( int32_t ) + clone.vignette_mask_pixels * sizeof( float )
-                 + clone.gradient_mask_pixels * sizeof( uint16_t )
-                 + ( side && clone.lut->is3d ? side * side * side : side ) * 3 * sizeof( float ) );
+    return sizeof( Processing ) + 29 * 65536 * sizeof( int32_t ) + clone.vignette_mask_pixels * sizeof( float )
+         + clone.gradient_mask_pixels * sizeof( uint16_t )
+         + ( side && clone.lut->is3d ? side * side * side : side ) * 3 * sizeof( float ) + ( uint64_t( 1 ) << 20 );
 }
 
 // What a set is built from: the digest of the base settings and the curve itself, kept whole and compared field by field.
@@ -337,7 +338,7 @@ public:
         ++m_serial;
         m_taken = 0;
         m_ranOut = false;
-        m_noRoom = false;
+        m_refusedInPlay = 0;
         m_retired.splice( m_retired.end(), m_pending );
         m_retired.splice( m_retired.end(), m_outbox );
         m_wake.notify_one();
@@ -392,8 +393,14 @@ public:
     }
     // The job got no memory to begin with: it built nothing and may be started again. No lock: every playing tick and lookup asks.
     bool ranOut( void ) const { return m_ranOut; }
-    // The job ended before its last grade because there was no room for another one. Its set is served as it is.
-    bool noRoom( void ) const { return m_noRoom; }
+    void beginPlay( void ) { ++m_play; }
+    // The job ended before its last grade because there was no room for another one, and the worker asked for it before this Play began,
+    // however late the answer came. Of a question asked in this Play the set is served as it is. No lock, like ranOut().
+    bool refusedBeforeThisPlay( void ) const
+    {
+        const uint64_t play = m_refusedInPlay;
+        return play != 0 && play != m_play;
+    }
     void runPending( void ) { while( runOnce( false ) ) {} }
 
 private:
@@ -463,6 +470,7 @@ private:
         size_t level = 0;
         for( size_t tried = 0; tried < order.indices.size() && m_serial == serial; )
         {
+            const uint64_t play = m_play; // read before the question: a Play that begins after this line may ask again
             const bool room = !job.room || job.room();
             const size_t index = order.indices[tried];
             const auto begun = std::chrono::steady_clock::now();
@@ -492,7 +500,7 @@ private:
                 if( m_serial != serial ) return;
                 m_progress = { set.tupleTotal, set.built, set.failed, set.workerMs };
                 if( due ) m_outbox.swap( published ); // m_taken still says what the GUI thread has seen
-                m_noRoom = !room;
+                if( !room ) m_refusedInPlay = play;
             }
             // Without memory for the call the set stays in the outbox, and the owner's next poll takes it.
             try { if( due && job.post ) job.post(); } catch( const std::bad_alloc & ) {}
@@ -511,7 +519,8 @@ private:
     Progress m_progress;
     size_t m_taken = 0;
     std::atomic<bool> m_ranOut{ false }; // written under the mutex
-    std::atomic<bool> m_noRoom{ false }; // written under the mutex
+    std::atomic<uint64_t> m_play{ 1 };          // the last Play begun, written by the owner
+    std::atomic<uint64_t> m_refusedInPlay{ 0 }; // the Play of the question that got no room, 0: none; written under the mutex
     bool m_busy = false;
     std::atomic<bool> m_stopped{ false };
     Thread m_thread;
@@ -523,9 +532,10 @@ struct LookState
 {
     explicit LookState( bool ownThread = true ) : builder( ownThread ) {}
 
-    // A job is there and did not run out of memory before its first build.
-    bool jobStands( void ) const { return hasJob && !builder.ranOut(); }
-    // Lets go of a job and set of other settings or another curve, or of a job that ran out, and of a fixed look of other settings.
+    // A job is there, did not run out of memory before its first build, and was not refused room in an earlier Play. The job that replaces
+    // a refused one asks in this Play, so a refused set is tried again once a Play and not at every tick.
+    bool jobStands( void ) const { return hasJob && !builder.ranOut() && !builder.refusedBeforeThisPlay(); }
+    // Lets go of a job and set of other settings or another curve, or of a job that does not stand, and of a fixed look of other settings.
     void keepOnly( const Identity &wanted )
     {
         if( hasJob && !( jobStands() && identity == wanted ) ) dropSet();
@@ -538,11 +548,10 @@ struct LookState
         hasJob = builder.start( { wanted, std::move( snapshot ), std::move( post ), std::move( room ) } );
         if( hasJob ) ++sets;
     }
-    // A set that ended without room is let go, so the first lookup of this Play tries again: once a Play, not at every tick.
     void beginPlay( void )
     {
         sets = 0;
-        if( builder.noRoom() ) dropSet();
+        builder.beginPlay();
     }
     Served<Entry> lookup( const Tuple &wanted ) const { return serve( set.get(), fixed, wanted ); }
     void applyFixed( uint64_t baseGen, const Tuple &tuple, const std::shared_ptr<Entry> &entry )

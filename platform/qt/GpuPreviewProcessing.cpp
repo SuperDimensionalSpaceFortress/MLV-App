@@ -4167,6 +4167,25 @@ GpuPreviewProcessingConfig gpuPreviewProcessingBuildConfig(
     return config;
 }
 
+uint64_t gpuPreviewProcessingConfigBytes(const GpuPreviewProcessingConfig & config)
+{
+    uint64_t bytes = 0;
+    /* capacity, not size: resize() may take more than it was asked for */
+    for ( const QByteArray * table : {
+              &config.levelsLut, &config.matrixLutR, &config.matrixLutG, &config.matrixLutB,
+              &config.matrixLutRawR, &config.matrixLutRawG, &config.matrixLutRawB, &config.gammaLut,
+              &config.vignetteMask, &config.shadowsHighlightsBlur, &config.shadowsHighlightsCurve, &config.lutCube,
+              &config.gradientMatrixLutR, &config.gradientMatrixLutG, &config.gradientMatrixLutB,
+              &config.gradientGammaLut, &config.gradientContrastCurve, &config.inLoopContrastCurve,
+              &config.contrastCurveLut, &config.gradationLutY, &config.gradationLutR, &config.gradationLutG,
+              &config.gradationLutB, &config.hueVsHueCurve, &config.hueVsSaturationCurve,
+              &config.hueVsLumaCurve, &config.lumaVsSaturationCurve } )
+    {
+        bytes += static_cast<uint64_t>(table->capacity());
+    }
+    return bytes;
+}
+
 uint64_t gpuPreviewProcessingRawLutSignature(const GpuPreviewProcessingConfig & config)
 {
     uint64_t hash = 1469598103934665603ull;

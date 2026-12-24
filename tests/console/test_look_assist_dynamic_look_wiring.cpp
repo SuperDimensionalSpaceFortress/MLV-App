@@ -546,7 +546,11 @@ TEST(LookAssistDynamicSetWiring, WhatAPlayingTickAsksOfTheBuilderNeverWaitsForIt
     ASSERT_TRUE(take.contains(QRegularExpression(QStringLiteral(
         "std::unique_lock<std::mutex> lock\\( m_mutex, std::try_to_lock \\);\\s*if\\( !lock \\) return \\{\\};"))));
     ASSERT_EQ(1, static_cast<int>(take.count(QStringLiteral("m_mutex"))));
-    ASSERT_FALSE(functionCode(header, QStringLiteral("bool ranOut( void ) const")).contains(QStringLiteral("m_mutex")));
+    for (const char * asked : {"bool ranOut( void ) const", "bool refusedBeforeThisPlay( void ) const", "void beginPlay( void ) { ++m_play; }"}) {
+        const QString code = functionCode(header, QString::fromLatin1(asked));
+        ASSERT_FALSE(code.isEmpty());
+        ASSERT_FALSE(code.contains(QStringLiteral("m_mutex")));
+    }
     const QString install = functionCode(header, QStringLiteral("bool install( const PrepareNew &prepareNew )"));
     ASSERT_EQ(1, static_cast<int>(install.count(QStringLiteral("builder."))));
     ASSERT_TRUE(install.contains(QStringLiteral("builder.take();")));
@@ -583,8 +587,11 @@ TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBef
     ASSERT_TRUE(trim > clone && trim < job);
     ASSERT_EQ(1, static_cast<int>(start.count(QStringLiteral("trimDynamicLookPausedCache("))));
     // The worker asks for the free memory before each build; the GUI thread never does.
+    // A grade is its clone and the tables of the config that the builder made of the same settings (none when it refuses them).
     ASSERT_TRUE(start.contains(QRegularExpression(QStringLiteral(
-        "const auto room = \\[gradeBytes = dynamic_look::bytesOfAGrade\\( \\*clone \\)\\]\\(\\) \\{\\s*return dynamic_look::roomForAnotherGrade\\( getFreeCommitBytes\\(\\), gradeBytes, "
+        "const uint64_t gradeBytes = dynamic_look::bytesOfAClone\\( \\*clone \\)\\s*"
+        "\\+ gpuPreviewProcessingConfigBytes\\( gpuPreviewProcessingConfigForCurrentSettings\\( nullptr \\) \\);\\s*"
+        "const auto room = \\[gradeBytes\\]\\(\\) \\{\\s*return dynamic_look::roomForAnotherGrade\\( getFreeCommitBytes\\(\\), gradeBytes, "
         "dynamic_look::kFreeMemoryFloor \\);\\s*\\};\\s*m_dynamicLook\\.start\\( identity, std::move\\( snapshot \\), post, room \\);"))));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("getFreeCommitBytes("))));
     const QString room = functionCode(source, QStringLiteral("size_t MainWindow::dynamicLookPausedCapacity( void ) const"));
@@ -592,6 +599,22 @@ TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBef
         "if\\( !m_dynamicLook\\.hasJob \\) return dynamic_look::kMaxKeptEntries;\\s*return dynamic_look::kMaxKeptEntries\\s*- \\( m_dynamicLook\\.set \\? "
         "std::min\\( m_dynamicLook\\.set->tupleTotal, dynamic_look::kMaxSetEntries \\) : dynamic_look::kMaxSetEntries \\);"));
     ASSERT_TRUE(left.match(room).hasMatch());
+}
+
+TEST(LookAssistDynamicSetWiring, TheSizeOfAConfigCountsEveryTableItHas)
+{
+    const QString config = functionCode(readSource(QStringLiteral("platform/qt/GpuPreviewProcessing.h"), true), QStringLiteral("struct GpuPreviewProcessingConfig\n"));
+    const QString bytes = functionCode(readSource(QStringLiteral("platform/qt/GpuPreviewProcessing.cpp"), true),
+        QStringLiteral("uint64_t gpuPreviewProcessingConfigBytes("));
+    int tables = 0;
+    static const QRegularExpression table(QStringLiteral("QByteArray (\\w+);"));
+    for (auto it = table.globalMatch(config); it.hasNext(); ++tables) {
+        const QString name = it.next().captured(1);
+        ASSERT_EQ(1, static_cast<int>(bytes.count(QRegularExpression(QStringLiteral("&config\\.") + name + QStringLiteral("\\b")))));
+    }
+    ASSERT_EQ(27, tables);
+    ASSERT_EQ(tables, static_cast<int>(bytes.count(QStringLiteral("&config."))));
+    ASSERT_EQ(tables, static_cast<int>(config.count(QStringLiteral("QByteArray"))));
 }
 
 TEST(LookAssistDynamicSetWiring, ALookupMakesRoomBeforeItClonesAndEveryGradeIsCounted)

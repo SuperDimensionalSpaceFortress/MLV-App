@@ -26778,7 +26778,11 @@ try
     const auto post = [this]() {
         QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );
     };
-    const auto room = [gradeBytes = dynamic_look::bytesOfAGrade( *clone )]() {
+    // A grade is a clone and the config the builder makes of it. The base config is what the same builder made of these settings: empty
+    // where it refuses them, else the same tables. Exposure and white balance decide neither, so one answer holds for every grade.
+    const uint64_t gradeBytes = dynamic_look::bytesOfAClone( *clone )
+                              + gpuPreviewProcessingConfigBytes( gpuPreviewProcessingConfigForCurrentSettings( nullptr ) );
+    const auto room = [gradeBytes]() {
         return dynamic_look::roomForAnotherGrade( getFreeCommitBytes(), gradeBytes, dynamic_look::kFreeMemoryFloor );
     };
     m_dynamicLook.start( identity, std::move( snapshot ), post, room );
@@ -26818,8 +26822,8 @@ void MainWindow::installDynamicLookSet( void )
 }
 
 // Every playing tick, and never a wait for the worker. Takes a publication whose queued call got no memory or met the worker's lock. And
-// while the curve has no job (no memory for its start, or none for its list), one more draw even of a held frame: its lookup starts the
-// job again.
+// while the curve has no job (no memory for its start, or none for its list, or an earlier Play's was refused room), one more draw even of
+// a held frame: its lookup starts the job again.
 void MainWindow::pollDynamicLookSet( void )
 {
     if( m_lookAssistPump.sessionOpen() || !dynamicLookCurveActive() ) return;

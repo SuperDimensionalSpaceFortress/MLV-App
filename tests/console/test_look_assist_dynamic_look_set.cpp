@@ -1297,6 +1297,154 @@ TEST(LookAssistDynamicSet, ASetEndsBeforeTheFloorServesWhatItBuiltAndTheNextPlay
     }
 }
 
+namespace
+{
+
+// Sol's curve: 0:-400:6000:0;16:400:6000:0, 17 grades. The first publication has 16 of them, and frame 8 (exposure 0) is the one left.
+Tuple lateGrade( int frame )
+{
+    return { -400 + 50 * frame, 6000, 0 };
+}
+
+// A clip of 17 frames under Play, as MainWindow asks (pollDynamicLookSet, then the lookup of the draw).
+struct LatePlay
+{
+    FakeLooks looks;
+    std::atomic<int> room{ 17 }; // how many more grades fit
+    std::function<void()> onTuples = []() {}, onBuilt = []() {}, onAsk = []() {}, onAnswer = []() {}, onPost = []() {};
+    int redrawsAsked = 0; // by the poll
+
+    explicit LatePlay( bool ownThread ) : looks( ownThread ) {}
+    std::vector<Tuple> curve( void ) const { return distinctTuples( 17, []( int f ) { return quantize( lateGrade( f ) ); }, neverCancelled ); }
+    void tick( void )
+    {
+        looks.install( []( FakeEntry & ) {} );
+        if( !looks.jobStands() ) ++redrawsAsked;
+        const Identity id = identityOf( 1, 17 );
+        looks.keepOnly( id );
+        if( looks.hasJob ) return;
+        auto snapshot = std::make_shared<FakeSnapshot>();
+        snapshot->onTuples = [this]( const std::function<bool()> & ) { onTuples(); return curve(); };
+        snapshot->onBuild = [this]( const Tuple &t ) { --room; auto e = entryOf( t ); onBuilt(); return e; };
+        looks.start( id, snapshot, [this]() { onPost(); }, [this]() {
+            onAsk();
+            const bool answer = room > 0;
+            onAnswer(); // the worker is held here, between the question and the record
+            return answer;
+        } );
+    }
+    bool everyFrameIsExact( void ) const
+    {
+        for( const Tuple &t : curve() ) if( looks.lookup( t ).source != Source::Exact ) return false;
+        return true;
+    }
+};
+
+} // namespace
+
+TEST(LookAssistDynamicSet, ARefusalBelongsToThePlayInWhichTheWorkerAsked)
+{
+    // Play 1 builds `fit` of 17 grades and is refused the next one. Play 2 begins at each step of the worker around that question. Memory
+    // is back when it begins, or (stillShort) only for Play 3. No Play starts more than one job, and the first one with memory is exact.
+    enum Step { AfterTheBuildBefore, BeforeTheQuestion, WhileItIsAnswered, AfterTheRecord, Steps };
+    int cases = 0;
+    for( int fit = 0; fit < 17; ++fit )
+    {
+        for( int step = 0; step < Steps; ++step )
+        {
+            for( const bool stillShort : { false, true } )
+            {
+                int asked = 0;
+                int built = 0;
+                bool begun = false;
+                LatePlay p( false );
+                p.room = fit;
+                const auto secondPlay = [&]() {
+                    if( begun ) return;
+                    begun = true;
+                    if( !stillShort ) p.room = 1000;
+                    p.looks.beginPlay();
+                };
+                p.onTuples = [&]() { if( step == AfterTheBuildBefore && fit == 0 ) secondPlay(); };
+                p.onBuilt = [&]() { if( ++built == fit && step == AfterTheBuildBefore ) secondPlay(); };
+                p.onAsk = [&]() { if( asked++ == fit && step == BeforeTheQuestion ) secondPlay(); };
+                p.onAnswer = [&]() { if( asked == fit + 1 && step == WhileItIsAnswered ) secondPlay(); };
+                p.looks.beginPlay();
+                p.tick();
+                ASSERT_EQ( 1, p.looks.sets );
+                p.looks.builder.runPending();
+                if( step == AfterTheRecord ) secondPlay();
+                ASSERT_TRUE( begun );
+
+                // Play 2. A refusal is its own only when the worker saw it begin before it turned to the question.
+                p.redrawsAsked = 0;
+                const auto play = [&]() { for( int i = 0; i < 6; ++i ) { p.tick(); p.looks.builder.runPending(); } };
+                play();
+                const bool wentOn = !stillShort && step <= BeforeTheQuestion; // the question of Play 1's job found the memory
+                const int retries = wentOn || ( stillShort && step == AfterTheBuildBefore ) ? 0 : 1;
+                ASSERT_EQ( retries, p.looks.sets );
+                ASSERT_EQ( retries, p.redrawsAsked ); // the poll saw it at the same tick as the lookup
+                if( !stillShort )
+                {
+                    ASSERT_TRUE( p.everyFrameIsExact() );
+                    ASSERT_EQ( 0, p.looks.lookup( lateGrade( 8 ) ).tuple.exposure );
+                }
+                else ASSERT_FALSE( p.everyFrameIsExact() );
+
+                // Play 3, with memory: a set that is whole stays, a refused one is built once more.
+                p.room = 1000;
+                p.redrawsAsked = 0;
+                p.looks.beginPlay();
+                play();
+                ASSERT_EQ( stillShort ? 1 : 0, p.looks.sets );
+                ASSERT_EQ( stillShort ? 1 : 0, p.redrawsAsked );
+                ASSERT_TRUE( p.everyFrameIsExact() );
+                ++cases;
+            }
+        }
+    }
+    std::printf( "[late-refusal] cases=%d\n", cases );
+    ASSERT_EQ( 17 * 4 * 2, cases );
+}
+
+TEST(LookAssistDynamicSet, ALateRefusalOnTheWorkersOwnThreadIsTriedAgainInTheNextPlay)
+{
+    // Sol's order of events with the real thread: 16 grades out, the answer "no" given and not recorded, Stop, memory, Play 2, record.
+    std::promise<void> answered;
+    std::promise<void> goOn;
+    std::atomic<bool> held{ false };
+    LatePlay p( true );
+    p.room = 16;
+    p.onAnswer = [&]() {
+        if( p.room > 0 || held.exchange( true ) ) return;
+        answered.set_value();
+        goOn.get_future().wait();
+    };
+    p.looks.beginPlay();
+    p.tick();
+    answered.get_future().wait();
+    p.tick();
+    ASSERT_EQ( -50, p.looks.lookup( lateGrade( 8 ) ).tuple.exposure );
+    p.room = 1000;
+    p.looks.beginPlay();
+    p.tick();
+    ASSERT_EQ( 0, p.looks.sets ); // nothing is refused yet, and the published set is on screen
+    ASSERT_TRUE( p.looks.lookup( lateGrade( 8 ) ).source == Source::Nearest );
+    goOn.set_value();
+    // The limit ends the test only for a Play that stays short.
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds( 20 );
+    while( !p.everyFrameIsExact() && std::chrono::steady_clock::now() < limit )
+    {
+        p.tick();
+        std::this_thread::yield();
+    }
+    const bool exact = p.everyFrameIsExact();
+    const int sets = p.looks.sets;
+    p.looks.builder.stopAndJoin();
+    ASSERT_TRUE( exact );
+    ASSERT_EQ( 1, sets );
+}
+
 TEST(LookAssistDynamicSet, AJobThatCannotRunIsNotKeptAndTheFiguresOutliveACancel)
 {
     FakeLooks looks( false );

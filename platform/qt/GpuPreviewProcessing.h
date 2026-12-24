@@ -203,6 +203,9 @@ struct GpuPreviewProcessingConfig
     uint64_t lutGroupDigests[GpuPreviewLutGroupCount] = { 0 };
 };
 
+/* The memory of the config's tables. 0 for a config the builder left disabled. */
+uint64_t gpuPreviewProcessingConfigBytes(const GpuPreviewProcessingConfig & config);
+
 /* Hash of the three unclamped matrix LUTs, always (not gated like `signature`). */
 uint64_t gpuPreviewProcessingRawLutSignature(const GpuPreviewProcessingConfig & config);
 
