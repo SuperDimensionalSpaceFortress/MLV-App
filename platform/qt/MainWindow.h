@@ -1385,11 +1385,13 @@ private:
     QLabel *m_autoPlayNextFullscreenLabel = nullptr;
     QProgressBar *m_autoPlayNextFullscreenProgressBar = nullptr;
     QProgressBar *m_lookAssistProgressBar = nullptr;
+    QString m_lookAssistStatusBarMessage;
     void showAutoPlayNextFullscreenOverlay( const QString &text );
     void hideAutoPlayNextFullscreenOverlay( void );
     void scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, int attemptsLeft = 4 );
     void maybeStartAutoSessionSmokeFromEnv( void );
     void updateLookAssistProgress( int percent, const QString &message );
+    void clearLookAssistStatusBarMessage( void );
     void clearLookAssistProgress( void );
     void clearDynamicPendingTrim()
     {

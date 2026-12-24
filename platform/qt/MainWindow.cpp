@@ -21314,7 +21314,14 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     prepareBaselineBeforeApply( receipt );
     applyLookAssistToReceipt( receipt, analysisFrame );
 
-    if( statusBar()->currentMessage() == analyzingMessage ) statusBar()->clearMessage();
+    if( statusBar() && statusBar()->currentMessage() == analyzingMessage )
+    {
+        statusBar()->clearMessage();
+        if( m_lookAssistStatusBarMessage == analyzingMessage )
+        {
+            m_lookAssistStatusBarMessage.clear();
+        }
+    }
     const QVector<std::function<void()>> held = m_lookAssistPump.endSession();
     if( !held.isEmpty() )
     {
@@ -32372,8 +32379,21 @@ void MainWindow::updateLookAssistProgress( int percent, const QString &message )
     }
     else if( statusBar() && !message.isEmpty() )
     {
+        m_lookAssistStatusBarMessage = message;
         statusBar()->showMessage( message, 0 );
     }
+}
+
+void MainWindow::clearLookAssistStatusBarMessage( void )
+{
+    if( statusBar()
+        && look_assist_lifecycle::shouldClearLookAssistStatusMessage(
+            statusBar()->currentMessage(),
+            m_lookAssistStatusBarMessage ) )
+    {
+        statusBar()->clearMessage();
+    }
+    m_lookAssistStatusBarMessage.clear();
 }
 
 void MainWindow::clearLookAssistProgress( void )
@@ -32383,10 +32403,7 @@ void MainWindow::clearLookAssistProgress( void )
         m_lookAssistProgressBar->hide();
         m_lookAssistProgressBar->setValue( 0 );
     }
-    if( statusBar() )
-    {
-        statusBar()->clearMessage();
-    }
+    clearLookAssistStatusBarMessage();
 }
 
 void MainWindow::showAutoPlayNextFullscreenOverlay( const QString &text )
@@ -32460,7 +32477,7 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
     m_autoPlayNextWaitingForLookAssist = false;
     m_autoPlayNextPendingReceipt = nullptr;
     hideAutoPlayNextFullscreenOverlay();
-    if( statusBar() ) statusBar()->clearMessage();
+    clearLookAssistStatusBarMessage();
     if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0 ) return;
     if( ACTIVE_RECEIPT != receipt ) return;
     if( !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return;
@@ -32814,6 +32831,7 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             }
             else if( statusBar() )
             {
+                m_lookAssistStatusBarMessage = msg;
                 statusBar()->showMessage( msg, 0 );
             }
             scheduleAutoPlayNextSafetyTimeout( pendingReceipt, 12 );

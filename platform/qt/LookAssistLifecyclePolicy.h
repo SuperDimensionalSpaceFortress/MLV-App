@@ -97,6 +97,12 @@ inline bool shouldClearLookAssistProgressWhenIdle( bool waitActive,
         && activeAsyncWorkers == 0;
 }
 
+inline bool shouldClearLookAssistStatusMessage( const QString &currentMessage,
+                                                const QString &ownedMessage )
+{
+    return !ownedMessage.isEmpty() && currentMessage == ownedMessage;
+}
+
 inline const char *dualIsoAutoCalibrationTimeoutReason( int previewsSeen,
                                                         bool calibrationPending )
 {

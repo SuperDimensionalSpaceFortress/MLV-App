@@ -276,6 +276,7 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     using look_assist_lifecycle::activeAsyncLookAssistWorkersForProgress;
     using look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel;
     using look_assist_lifecycle::shouldClearLookAssistProgressWhenIdle;
+    using look_assist_lifecycle::shouldClearLookAssistStatusMessage;
     ASSERT_TRUE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(false, false, false, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, true, false, 0));
@@ -297,6 +298,14 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, true, false, 0));
     ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, false, true, 0));
     ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, false, false, 1));
+    // Idle progress cleanup may clear only a status bar message owned by Look Assist.
+    ASSERT_TRUE(shouldClearLookAssistStatusMessage(
+        QStringLiteral("Analyzing Look Assist..."), QStringLiteral("Analyzing Look Assist...")));
+    ASSERT_FALSE(shouldClearLookAssistStatusMessage(
+        QStringLiteral("GPU safe-start notice"), QStringLiteral("Analyzing Look Assist...")));
+    ASSERT_FALSE(shouldClearLookAssistStatusMessage(
+        QStringLiteral("Playback backend set to CUDA; takes effect at next start"), QString()));
+    ASSERT_FALSE(shouldClearLookAssistStatusMessage(QString(), QString()));
 
     QFile header(repo_file_path(QStringLiteral("platform/qt/MainWindow.h")));
     ASSERT_TRUE(header.open(QIODevice::ReadOnly | QIODevice::Text));
@@ -333,6 +342,18 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     ASSERT_TRUE(disable > 0 && src.mid(disable, 700).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
     const int manualEdit = src.indexOf(QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnManualEdit("));
     ASSERT_TRUE(manualEdit > 0 && src.mid(manualEdit, 1200).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
+    const int updateProgress = src.indexOf(QStringLiteral("void MainWindow::updateLookAssistProgress("));
+    const int clearStatus = src.indexOf(QStringLiteral("void MainWindow::clearLookAssistStatusBarMessage("));
+    const int clearProgress = src.indexOf(QStringLiteral("void MainWindow::clearLookAssistProgress("));
+    ASSERT_TRUE(updateProgress > 0 && clearStatus > updateProgress && clearProgress > clearStatus);
+    ASSERT_TRUE(src.mid(updateProgress, clearStatus - updateProgress).contains(QStringLiteral("m_lookAssistStatusBarMessage = message;")));
+    ASSERT_TRUE(src.mid(clearStatus, clearProgress - clearStatus).contains(QStringLiteral("shouldClearLookAssistStatusMessage(")));
+    ASSERT_TRUE(src.mid(clearStatus, clearProgress - clearStatus).contains(QStringLiteral("m_lookAssistStatusBarMessage.clear();")));
+    ASSERT_TRUE(src.mid(clearProgress, 300).contains(QStringLiteral("clearLookAssistStatusBarMessage();")));
+    const int resumeAutoPlay = src.indexOf(QStringLiteral("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist("));
+    ASSERT_TRUE(resumeAutoPlay > 0 && src.mid(resumeAutoPlay, 500).contains(QStringLiteral("clearLookAssistStatusBarMessage();")));
+    const int scheduleAutoPlay = src.indexOf(QStringLiteral("void MainWindow::scheduleAutoPlayNextClip("));
+    ASSERT_TRUE(scheduleAutoPlay > 0 && src.mid(scheduleAutoPlay, 1400).contains(QStringLiteral("m_lookAssistStatusBarMessage = msg;")));
 }
 
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
