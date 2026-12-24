@@ -1438,6 +1438,8 @@ if ($outcome -in @('PASS', 'FAIL') -and $selfHealLaunches.Count -gt 0) {
     $message = [string]$_.Exception.Message
     if ($message.StartsWith('DVE_COLLECTION|')) {
         $parts = $message.Split('|', 4)
+        # r4 (adversary A2 on cc0a3e42): a LOOK leg's frames and sheet are collected after result.json was bound; a failed collection counts for nothing, whichever step failed.
+        $receipt.evidence.resultJsonSha256 = $null
         # (the job's own result stays readable: a leg whose smoke run failed and left a half-written result.json still says so)
         Complete-Receipt 'UNRESOLVED' "collection-failed: $($parts[1]) $($parts[2]) $($parts[3]) (the job result was $(if ($token) { $token } else { 'no RESULT line' })$(Get-SmokeFailureNote $token $summary $receipt.evidence $stdout))"
     }

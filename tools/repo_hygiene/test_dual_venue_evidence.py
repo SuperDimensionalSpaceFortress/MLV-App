@@ -3473,7 +3473,7 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(receipt["outcome"], "FAIL")
 
     # -- VENUE-LEG-EVIDENCE-READ-GUARD-1: a half-written evidence file is a failed collection -----------------------------
-    def run_leg_with_evidence_fault(self, name: str, fault: str, token: str | None = None, dv: Path = DV, **capture) -> tuple[subprocess.CompletedProcess, dict]:
+    def run_leg_with_evidence_fault(self, name: str, fault: str, token: str | None = None, dv: Path = DV, leg_type: str = "speed", **capture) -> tuple[subprocess.CompletedProcess, dict]:
         """One leg whose published `name` carries `fault`, applied after the harness's own last write of it (stamp_identity)."""
         if token is None:
             self.write_artifacts(**capture)
@@ -3501,7 +3501,8 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         # (the job prints the smoke's exit code after this token, as playback-attr-3-cuda-job.ps1 does)
         codes = {"GPU_RECON_FRAMES_ZERO": ("GPU_RECON_FRAMES_ZERO", 13), "SMOKE_RUN_FAILED": ("SMOKE_RUN_FAILED EXIT=1", 18)}
         with unittest.mock.patch.object(self, "stamp_identity", stamp_then_break):
-            proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(), token=codes[token] if token else None, dv=dv)
+            proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type=leg_type), token=codes[token] if token else None, dv=dv,
+                                            extra=["-Backend", "cpu"] if leg_type == "look" else None)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIsNotNone(receipt, "a leg that ran always ends in a receipt:\n" + proc.stdout + proc.stderr)
         return proc, receipt
@@ -3788,13 +3789,13 @@ foreach ($b64 in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
     AFTER_THE_COPIES = "    $summaryBytes = $null; $manifestBytes = $null;"
     SIZE_LIMIT = "$script:EvidenceRecordMaxBytes = 16MB"
 
-    def assert_a_failed_collection_is_not_counted(self, rows: list[tuple[str, str, str, Path, dict[str, str]]], reason: str) -> None:
+    def assert_a_failed_collection_is_not_counted(self, rows: list[tuple[str, str, str, Path, dict[str, str]]], reason: str, **capture) -> None:
         """Each row (what, file, step, runner copy, environment) is a quiet, otherwise whole leg. The first row is the control and is counted; every other row ends
         UNRESOLVED at that step and file, binds no result.json and is counted by neither the chain nor the lease batch."""
         legs, wrong = [], []
         for i, (what, name, step, dv, env) in enumerate(rows):
             with unittest.mock.patch.dict("os.environ", env):
-                proc, receipt = self.run_leg_with_evidence_fault("summary.json", "whole", dv=dv, summary={"cpuQuiescence": {"timeMeanPercent": 5}}, host_load=self.QUIET_HOST)
+                proc, receipt = self.run_leg_with_evidence_fault("summary.json", "whole", dv=dv, summary={"cpuQuiescence": {"timeMeanPercent": 5}}, host_load=self.QUIET_HOST, **capture)
             legs.append(proc.stdout)
             detail, bound = receipt["outcomeDetail"], receipt["evidence"]["resultJsonSha256"]
             typed = re.search(rf"\Acollection-failed: {step} \S.*[\\/]{re.escape(Path(name).name)} .*{reason}", detail)
@@ -3837,6 +3838,16 @@ foreach ($b64 in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
         rows += [(f"the hash of {name} fails", name, "hash", dv, {"DVE_TEST_HASH_OF": str(self.artifacts / name)}) for name, _ in self.COLLECTED]
         rows += [("the hash of um-run.json fails", "um-run.json", "hash", dv, {"DVE_TEST_HASH_OF": str(um_run)})]
         self.assert_a_failed_collection_is_not_counted(rows, "unit hash provider failure")
+
+    def test_a_collection_step_that_fails_after_result_json_was_bound_is_not_counted(self) -> None:
+        """Adversary A2 on cc0a3e42: a LOOK leg copies, lists and hashes its frames and its sheet after result.json is bound. A step that threw there ended UNRESOLVED
+        with result.json still bound, and the quiet leg was counted."""
+        rows = [("whole LOOK leg", "", "", DV, {})]
+        for name, step, target in (("raw", "copy", "$rawShare"), ("raw", "hash", "$rawLocal"), ("contact-frames.json", "write", "$framesLocal"),
+                                   ("contact-frames.json", "hash", "$framesLocal"), ("sheet.png", "copy", "$sheetShare"), ("sheet.png", "hash", "$sheetLocal")):
+            action = f"Invoke-DvCollect '{step}' {target} {{ "
+            rows.append((f"the {step} of {name} fails", name, step, self.mutated_runner([("Invoke-VenueLeg.ps1", action, action + "throw 'unit late fault'; ")]), {}))
+        self.assert_a_failed_collection_is_not_counted(rows, "unit late fault", leg_type="look", sheet=True, raw_frames=True)
 
     def test_every_hash_and_whole_file_read_of_step_7_is_a_typed_collection_step(self) -> None:
         """The class of sol r3 B2 and B3, read from the script: in step 7 every hash and every whole-file read is inside an Invoke-DvCollect action, and only the reads named
