@@ -287,6 +287,30 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     changed.keyframes.front().tint = 101;                           // would not survive serialize()
     ASSERT_TRUE(Delivery::reply(packet, 47, 3, 2, 2, true, index, changed).isEmpty());
 
+    // A 3-frame cut runs serially (sampleFrames.size() < 4), so Delivery::take must reject 2/2.
+    Request shortCut = sampleRequest();
+    shortCut.job.cutIn0 = 0;
+    shortCut.job.cutOut0 = 2;
+    shortCut.job.anchorKeyframe = {0, 0, 6000, 0};
+    shortCut.job.workerCount = 2;
+    const auto shortPacket = shortCut.encode(parts, sampleXml);
+    ASSERT_FALSE(shortPacket.isEmpty());
+    LookAssistKeyframeCurve shortCurve;
+    shortCurve.keyframes = {{0, 0, 6000, 0}, {2, 20, 6000, 0}};
+    const auto shortBad = Delivery::reply(shortPacket, 47, 2, 2, 2, true, index, shortCurve);
+    ASSERT_FALSE(shortBad.isEmpty());
+    LookAssistKeyframeCurve shortOutput;
+    Delivery shortCheckBad(shortPacket, 47, index);
+    ASSERT_FALSE(shortCheckBad.take(shortBad, shortCut, parts, sampleXml, shortOutput, measurement));
+    ASSERT_TRUE(shortOutput.isEmpty());
+    const auto shortGood = Delivery::reply(shortPacket, 47, 2, 1, 1, true, index, shortCurve);
+    ASSERT_FALSE(shortGood.isEmpty());
+    Delivery shortCheckGood(shortPacket, 47, index);
+    ASSERT_TRUE(shortCheckGood.take(shortGood, shortCut, parts, sampleXml, shortOutput, measurement));
+    ASSERT_EQ(1, measurement.workersStarted);
+    ASSERT_EQ(1, measurement.workersSampled);
+    ASSERT_TRUE(measurement.allSamplesMeasured);
+
     request.job.receipt.setTint(2);                                 // the grade moved on
     ASSERT_TRUE(rejects(reply));
 }
@@ -873,21 +897,42 @@ TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
     ASSERT_EQ(1, verified1.result.workersSampled);
     ASSERT_TRUE(verified1.result.allSamplesMeasured);
 
-    // Valid multi-worker outcome within workerCount=2 succeeds; exceeding bounds or dark-frame cap fails closed.
-    const Sampler::Job twoWorkerJob = clipJob(path, 2, 2);
-    const Arm verified2 = runChild(twoWorkerJob, 2, 2, true);
+    // A 3-frame cut runs serially (sampleFrames.size() < 4), so 2/2 must be rejected even with workerCount=2.
+    const Sampler::Job shortTwoWorkerJob = clipJob(path, 2, 2);
+    const Arm badShortTwo = runChild(shortTwoWorkerJob, 2, 2, true);
+    ASSERT_FALSE(badShortTwo.result.sampledInChild);
+    ASSERT_EQ(std::string("incomplete_child_measurement"), badShortTwo.result.fallback.toStdString());
+    const Arm validShortTwo = runChild(shortTwoWorkerJob, 1, 1, true);
+    ASSERT_TRUE(validShortTwo.result.success && validShortTwo.result.sampledInChild);
+    ASSERT_EQ(1, validShortTwo.result.workersStarted);
+    ASSERT_EQ(1, validShortTwo.result.workersSampled);
+    ASSERT_TRUE(validShortTwo.result.allSamplesMeasured);
+
+    // Valid multi-worker outcome on a cut with >= 4 samples succeeds; exceeding bounds or dark-frame cap fails closed.
+    const QString longPath = largeClip();
+    if (!QFile::exists(longPath)) SKIP_TEST("the large clip fixture is not available");
+    Sampler::Job twoWorkerJob = clipJob(longPath, 6, 2);
+    twoWorkerJob.receipt.setDualIso(DISO_20BIT);
+    const Arm longRef = runArm(twoWorkerJob, {});
+    ASSERT_TRUE(longRef.result.success && longRef.progress.size() >= 4);
+    const auto runLongChild = [&](const Sampler::Job &targetJob, int started, int sampled, bool measured) {
+        return runArm(targetJob, [=](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+            return Sampler::IsolatedOutcome{longRef.result.curve, QString(), started, sampled, measured};
+        });
+    };
+    const Arm verified2 = runLongChild(twoWorkerJob, 2, 2, true);
     ASSERT_TRUE(verified2.result.success && verified2.result.sampledInChild);
     ASSERT_EQ(2, verified2.result.workersStarted);
     ASSERT_EQ(2, verified2.result.workersSampled);
     ASSERT_TRUE(verified2.result.allSamplesMeasured);
-    for (const auto &bad : {runChild(twoWorkerJob, 3, 2, true), runChild(twoWorkerJob, 2, 3, true)})
+    for (const auto &bad : {runLongChild(twoWorkerJob, 3, 2, true), runLongChild(twoWorkerJob, 2, 3, true)})
     {
         ASSERT_FALSE(bad.result.sampledInChild);
         ASSERT_EQ(std::string("incomplete_child_measurement"), bad.result.fallback.toStdString());
     }
     Sampler::Job darkJob = twoWorkerJob;
     darkJob.receipt.setDarkFrameEnabled(1);
-    const Arm badDarkCount = runChild(darkJob, 2, 2, true);
+    const Arm badDarkCount = runLongChild(darkJob, 2, 2, true);
     ASSERT_FALSE(badDarkCount.result.sampledInChild);
     ASSERT_EQ(std::string("incomplete_child_measurement"), badDarkCount.result.fallback.toStdString());
 }

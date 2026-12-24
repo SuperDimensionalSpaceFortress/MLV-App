@@ -151,6 +151,40 @@ public:
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
 
+    // Match ReceiptApplier::sampleDynamicLookAssistCurve(): fewer than 4 scheduled
+    // samples always run serially on one worker, and external dark frames cap at 1.
+    static int maxWorkersForSchedule( const Job &job, int64_t sampleCount = -1 )
+    {
+        ReceiptSettings requested = job.receipt;
+        const int configuredMax = requested.darkFrameEnabled() == 1
+            ? 1 : qBound( 1, job.workerCount, 4 );
+        const int64_t start = qMax( 0, job.cutIn0 );
+        const int64_t cutFrames = int64_t( job.cutOut0 ) - start + 1;
+        const int64_t maxConfigSamples = qBound(
+            2, job.config.maxKeyframes, lookassist::kLookAssistDynamicMaxSerializedKeyframes );
+        const int64_t possibleSamples = sampleCount >= 0
+            ? sampleCount : qMin<int64_t>( cutFrames, maxConfigSamples );
+        if( possibleSamples < 2 ) return 0;
+        if( possibleSamples < 4 ) return 1;
+        return configuredMax;
+    }
+
+    static bool validMeasurementCounts( const Job &job,
+                                        int workersStarted,
+                                        int workersSampled,
+                                        bool allSamplesMeasured,
+                                        int64_t sampleCount = -1,
+                                        int64_t nonAnchorSamples = -1 )
+    {
+        if( !allSamplesMeasured ) return false;
+        const int maxWorkers = maxWorkersForSchedule( job, sampleCount );
+        if( workersStarted < 1 || workersStarted > maxWorkers ) return false;
+        const int64_t maxSampled = nonAnchorSamples >= 0
+            ? qMin<int64_t>( workersStarted, nonAnchorSamples )
+            : workersStarted;
+        return workersSampled >= 1 && workersSampled <= maxSampled;
+    }
+
     // What an isolated sampler returns: a curve with verified measurement counts, or the reason there is none. Neither: it was cancelled.
     struct IsolatedOutcome
     {
@@ -540,12 +574,10 @@ private:
             if( isCancelled() ) return;
             if( !outcome.curve.isEmpty() )
             {
-                ReceiptSettings requested = task.job.receipt;
-                const int maxWorkers = requested.darkFrameEnabled() == 1
-                    ? 1 : qBound( 1, task.job.workerCount, 4 );
-                if( outcome.allSamplesMeasured
-                    && outcome.workersStarted >= 1 && outcome.workersStarted <= maxWorkers
-                    && outcome.workersSampled >= 1 && outcome.workersSampled <= outcome.workersStarted )
+                if( validMeasurementCounts( task.job,
+                                            outcome.workersStarted,
+                                            outcome.workersSampled,
+                                            outcome.allSamplesMeasured ) )
                 {
                     result.success = true;
                     result.sampledInChild = true;

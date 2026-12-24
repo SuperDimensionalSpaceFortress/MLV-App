@@ -91,8 +91,8 @@ public:
         const bool allSamplesMeasured = measuredField == "1";
         const auto &job = current.job;
         if (!startedOk || !sampledOk || measuredField != "1"
-            || workersStarted < 1 || workersStarted > job.workerCount
-            || workersSampled < 1 || workersSampled > workersStarted)
+            || !DynamicLookAssistSampler::validMeasurementCounts(
+                   job, workersStarted, workersSampled, allSamplesMeasured))
             return false;
         Curve curve;
         if (!Curve::parse(QString::fromLatin1(fields.last()), &curve) || curve.isEmpty())
@@ -245,7 +245,10 @@ public:
             if (++deliveries != 1 || !result.success || result.cancelled
                 || result.generation != generation || result.receiptIdentity != &receiver
                 || result.openedSamplerClips != request.job.workerCount
-                || !result.allSamplesMeasured || result.workersStarted < 1 || result.workersSampled < 1) {
+                || !Sampler::validMeasurementCounts(request.job,
+                                                    result.workersStarted,
+                                                    result.workersSampled,
+                                                    result.allSamplesMeasured)) {
                 QCoreApplication::exit(1);
                 return;
             }
