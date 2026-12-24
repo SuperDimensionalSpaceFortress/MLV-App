@@ -9967,13 +9967,24 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         m_headlessPlaybackProfileUsePlaybackPolicy = true;
     }
     selectDebayerAlgorithm();
+    // Only pre-Play work draws on this clock. The subsequent sample loop
+    // has its own timing and must never be counted as preparation.
+    const auto profileSlice = [this]( int maximum ) {
+        if( !m_automatedLookWaitTimer.isValid() || !automatedLookTarget().enabled ) return maximum;
+        return qMin( maximum, look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) );
+    };
     if( playbackDebayerLabel() == QStringLiteral("amaze-cached") )
     {
         // Let cache workers come up before we snapshot playback metadata or start timing.
         for( int attempt = 0; attempt < 200 && !isMlvObjectCaching( m_pMlvObject ); ++attempt )
         {
-            QCoreApplication::processEvents();
-            sleepGuiThreadForSmokeRunner( 10 );
+            const int pumpMs = profileSlice( 10 );
+            if( !pumpMs ) break;
+            QCoreApplication::processEvents( QEventLoop::AllEvents, pumpMs );
+            if( isMlvObjectCaching( m_pMlvObject ) ) break;
+            const int sleepMs = profileSlice( 10 );
+            if( !sleepMs ) break;
+            sleepGuiThreadForSmokeRunner( sleepMs );
         }
     }
     applyEffectiveDualIsoPlaybackSettings();
@@ -10043,12 +10054,6 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         paintProbeInstall.install( ui->graphicsView->viewport(), &paintProbe );
     }
 
-    // Only pre-Play work draws on this clock. The subsequent sample loop
-    // has its own timing and must never be counted as preparation.
-    const auto profileSlice = [this]( int maximum ) {
-        if( !m_automatedLookWaitTimer.isValid() || !automatedLookTarget().enabled ) return maximum;
-        return qMin( maximum, look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) );
-    };
     const auto profileReady = [&]( QString *error ) {
         const bool same = profileVisit.sameVisit( automatedLookTarget() );
         if( same && profileSlice( 1 ) ) return true;
@@ -10736,7 +10741,9 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             if( sleepMs ) sleepGuiThreadForSmokeRunner( sleepMs );
         }
 
-        qApp->processEvents( QEventLoop::AllEvents );
+        if( !profileReady( &lookAssistSettleSmokeFailure ) ) return false;
+        const int finalPumpMs = profileSlice( 10 );
+        if( finalPumpMs ) qApp->processEvents( QEventLoop::AllEvents, finalPumpMs );
         if( !profileReady( &lookAssistSettleSmokeFailure ) ) return false;
         lookAssistSettleSmokeStable =
             !ui->checkBoxLookAssistEnable->isChecked()
@@ -20881,15 +20888,18 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 applyAfterBaselineFrame();
             } );
 
-        QTimer::singleShot( 3000, this, [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection, baselineAllowed]()
+        auto retry = std::make_shared<std::function<void()>>();
+        auto firstRetry = std::make_shared<bool>( true );
+        *retry = [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection, baselineAllowed, retry, firstRetry]()
         {
-            if( *applied ) return;
-            if( !baselineAllowed() )
+            auto finish = [applied, readyConnection, retry]()
             {
                 *applied = true;
-                disconnect( *readyConnection );
-                return;
-            }
+                if( readyConnection ) disconnect( *readyConnection );
+                *retry = nullptr;
+            };
+            if( *applied ) { *retry = nullptr; return; }
+            if( !baselineAllowed() ) { finish(); return; }
             const bool activeReceiptValid =
                 SESSION_CLIP_COUNT > 0
                 && SESSION_ACTIVE_CLIP_ROW >= 0
@@ -20901,41 +20911,55 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                     activeReceiptValid,
                     activeReceiptValid && ACTIVE_RECEIPT->lookAssistEnabled() ) )
             {
-                *applied = true;
-                if( readyConnection )
-                {
-                    disconnect( *readyConnection );
-                }
+                finish();
                 return;
             }
-
-            logInteractionEvent(
-                QStringLiteral("look_assist.setSliders.frame_ready_wait_retry"),
-                QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
-                    .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
-                    .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
-                    .arg( baselineFrame )
-                    .arg( ui->horizontalSliderPosition->value() )
-                    .arg( m_lastPresentedRequestContextValid
-                          ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
-                          : -1 )
-                    .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
-            if( !baselineAllowed() )
+            const bool isFirstRetry = *firstRetry;
+            *firstRetry = false;
+            const auto remainingAutomatedMs = [this]() -> int
             {
-                disconnect( *readyConnection );
+                int remaining = -1;
+                const auto clock = currentLookTimer();
+                if( clock.isValid() )
+                    remaining = look_assist_lifecycle::wholeLookBudgetMs( clock.nsecsElapsed() );
+                if( m_nextClipAdmission.pending() )
+                {
+                    const int nextRemaining = m_nextClipAdmission.remainingMs();
+                    remaining = ( remaining < 0 ) ? nextRemaining : qMin( remaining, nextRemaining );
+                }
+                return remaining < 0 ? 0 : remaining;
+            };
+            const bool automatedWait = currentLookTimer().isValid() || m_nextClipAdmission.pending();
+            if( isFirstRetry )
+            {
+                logInteractionEvent(
+                    QStringLiteral("look_assist.setSliders.frame_ready_wait_retry"),
+                    QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
+                        .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
+                        .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
+                        .arg( baselineFrame )
+                        .arg( ui->horizontalSliderPosition->value() )
+                        .arg( m_lastPresentedRequestContextValid
+                              ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
+                              : -1 )
+                        .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
+                if( !baselineAllowed() ) { finish(); return; }
+                if( automatedWait && remainingAutomatedMs() <= 0 ) { finish(); return; }
+            }
+            else if( look_assist_lifecycle::deferredBaselineRetryDelayMs( automatedWait, remainingAutomatedMs() ) == 0 )
+            {
+                finish();
                 return;
             }
             requestFrameRefresh( true, "look-assist-baseline-load-retry" );
-            QTimer::singleShot( 3000, this, [applied, readyConnection]()
-            {
-                if( *applied ) return;
-                *applied = true;
-                if( readyConnection )
-                {
-                    disconnect( *readyConnection );
-                }
-            } );
-        } );
+            if( *applied ) { *retry = nullptr; return; }
+            const int nextDelayMs = automatedWait
+                ? look_assist_lifecycle::deferredBaselineRetryDelayMs( true, remainingAutomatedMs() )
+                : 3000;
+            if( nextDelayMs == 0 ) { finish(); return; }
+            QTimer::singleShot( nextDelayMs, this, [retry]() { if( *retry ) (*retry)(); } );
+        };
+        QTimer::singleShot( 3000, this, [retry]() { if( *retry ) (*retry)(); } );
         requestFrameRefresh( true, "look-assist-baseline-load" );
     }
     else
@@ -27288,6 +27312,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.anchorKeyframe.tint = ui->horizontalSliderTint->value();
     job.wbBounds = wbBounds;
     job.downscaleFactor = ds;
+    job.expectedSourceStamp =
+        ( m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )
+          && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
+        ? m_clipOpenSourceStamp
+        : visual_capture_source_difference::SourceWriteGuard::openStamp( m_pMlvObject->file, m_pMlvObject->filenum );
 
     logInteractionEvent(
         QStringLiteral("look_assist.dynamic.sample_start"),
@@ -27323,12 +27352,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     lookassist::LookAssistKeyframeCurve savedCurve;
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
+    const auto sampledSourceStamp = job.expectedSourceStamp;
     m_completedLookSample = {};
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
         [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
-         sampledTicket, savedCurve, totalFrames]( const DynamicLookAssistSampler::Result &result )
+         sampledTicket, savedCurve, totalFrames, sampledSourceStamp]( const DynamicLookAssistSampler::Result &result )
         {
             const auto resumeIfWaiting = [this]( const void *identity )
             {
@@ -27339,7 +27369,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             // never certify a measured Play, even if Play is requested later.
             const bool preparing = sampledDeadline != std::chrono::steady_clock::time_point::max()
                 || currentLookTimer().isValid() || m_nextClipAdmission.pending();
-            if( result.cancelled || !result.success
+            const bool sourceMismatch =
+                ( !sampledSourceStamp.isEmpty() && ( !result.sourceIdentityMatched
+                    || ( !m_clipOpenSourceStamp.isEmpty() && sampledSourceStamp != m_clipOpenSourceStamp ) ) )
+                || ( preparing && !result.sourceIdentityMatched );
+            if( result.cancelled || !result.success || sourceMismatch
                 || std::chrono::steady_clock::now() >= sampledDeadline
                 || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
                 || ( preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )
@@ -27387,7 +27421,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
             if( !result.allSamplesMeasured ) m_failedAutomatedLookGeneration = result.generation;
-            if( result.allSamplesMeasured )
+            if( result.allSamplesMeasured && result.sourceIdentityMatched )
                 m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
                                           sampledAnchor, landedCurve.serialize() };
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
@@ -33562,6 +33596,7 @@ void MainWindow::markClipOpenSucceeded( quint64 nextTicket )
 {
     m_slidersDetachedFromReceipt = false;
     ++m_clipOpenGeneration;
+    m_lookAssistApplied.clear();
     // Synchronous rejection is essential here. The pump may hold a
     // completion until after setSliders has captured the new baseline.
     if( m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket ) )
@@ -42773,15 +42808,18 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
                 applyAfterBaselineFrame();
             } );
 
-        QTimer::singleShot( 3000, this, [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection, baselineAllowed]()
+        auto retry = std::make_shared<std::function<void()>>();
+        auto firstRetry = std::make_shared<bool>( true );
+        *retry = [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection, baselineAllowed, retry, firstRetry]()
         {
-            if( *applied ) return;
-            if( !baselineAllowed() )
+            auto finish = [applied, readyConnection, retry]()
             {
                 *applied = true;
-                disconnect( *readyConnection );
-                return;
-            }
+                if( readyConnection ) disconnect( *readyConnection );
+                *retry = nullptr;
+            };
+            if( *applied ) { *retry = nullptr; return; }
+            if( !baselineAllowed() ) { finish(); return; }
             const bool activeReceiptValid =
                 SESSION_CLIP_COUNT > 0
                 && SESSION_ACTIVE_CLIP_ROW >= 0
@@ -42793,41 +42831,55 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
                     activeReceiptValid,
                     activeReceiptValid && ACTIVE_RECEIPT->lookAssistEnabled() ) )
             {
-                *applied = true;
-                if( readyConnection )
-                {
-                    disconnect( *readyConnection );
-                }
+                finish();
                 return;
             }
-
-            logInteractionEvent(
-                QStringLiteral("look_assist.toggle.frame_ready_wait_retry"),
-                QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
-                    .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
-                    .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
-                    .arg( baselineFrame )
-                    .arg( ui->horizontalSliderPosition->value() )
-                    .arg( m_lastPresentedRequestContextValid
-                          ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
-                          : -1 )
-                    .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
-            if( !baselineAllowed() )
+            const bool isFirstRetry = *firstRetry;
+            *firstRetry = false;
+            const auto remainingAutomatedMs = [this]() -> int
             {
-                disconnect( *readyConnection );
+                int remaining = -1;
+                const auto clock = currentLookTimer();
+                if( clock.isValid() )
+                    remaining = look_assist_lifecycle::wholeLookBudgetMs( clock.nsecsElapsed() );
+                if( m_nextClipAdmission.pending() )
+                {
+                    const int nextRemaining = m_nextClipAdmission.remainingMs();
+                    remaining = ( remaining < 0 ) ? nextRemaining : qMin( remaining, nextRemaining );
+                }
+                return remaining < 0 ? 0 : remaining;
+            };
+            const bool automatedWait = currentLookTimer().isValid() || m_nextClipAdmission.pending();
+            if( isFirstRetry )
+            {
+                logInteractionEvent(
+                    QStringLiteral("look_assist.toggle.frame_ready_wait_retry"),
+                    QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
+                        .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
+                        .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
+                        .arg( baselineFrame )
+                        .arg( ui->horizontalSliderPosition->value() )
+                        .arg( m_lastPresentedRequestContextValid
+                              ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
+                              : -1 )
+                        .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
+                if( !baselineAllowed() ) { finish(); return; }
+                if( automatedWait && remainingAutomatedMs() <= 0 ) { finish(); return; }
+            }
+            else if( look_assist_lifecycle::deferredBaselineRetryDelayMs( automatedWait, remainingAutomatedMs() ) == 0 )
+            {
+                finish();
                 return;
             }
             requestFrameRefresh( true, "look-assist-toggle-baseline-retry" );
-            QTimer::singleShot( 3000, this, [applied, readyConnection]()
-            {
-                if( *applied ) return;
-                *applied = true;
-                if( readyConnection )
-                {
-                    disconnect( *readyConnection );
-                }
-            } );
-        } );
+            if( *applied ) { *retry = nullptr; return; }
+            const int nextDelayMs = automatedWait
+                ? look_assist_lifecycle::deferredBaselineRetryDelayMs( true, remainingAutomatedMs() )
+                : 3000;
+            if( nextDelayMs == 0 ) { finish(); return; }
+            QTimer::singleShot( nextDelayMs, this, [retry]() { if( *retry ) (*retry)(); } );
+        };
+        QTimer::singleShot( 3000, this, [retry]() { if( *retry ) (*retry)(); } );
         requestFrameRefresh( true, "look-assist-toggle-baseline" );
         return;
     }

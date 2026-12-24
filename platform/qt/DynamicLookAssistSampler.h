@@ -15,7 +15,9 @@
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/mlv_include.h"
+#include "LookAssistLifecyclePolicy.h"
 #include "ReceiptSettings.h"
+#include "VisualCaptureSourceGuard.h"
 
 #include <QFileInfo>
 #include <QMetaObject>
@@ -50,6 +52,7 @@ public:
         lookassist::LookAssistWhiteBalanceBounds wbBounds;
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
+        QByteArray expectedSourceStamp;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     };
 
@@ -60,6 +63,7 @@ public:
         bool success = false;
         bool cancelled = false;
         bool allSamplesMeasured = false;
+        bool sourceIdentityMatched = false;
         lookassist::LookAssistKeyframeCurve curve;
     };
 
@@ -285,9 +289,24 @@ private:
             return;
         }
 
+        const auto matchesExpectedSource = [&]( const mlvObject_t *obj ) -> bool
+        {
+            if( !obj || task.job.expectedSourceStamp.isEmpty() ) return false;
+            const QByteArray actual = visual_capture_source_difference::SourceWriteGuard::openStamp(
+                obj->file, obj->filenum );
+            return look_assist_lifecycle::sampleMatchesExpectedSource( task.job.expectedSourceStamp, actual );
+        };
+        const bool checkSourceIdentity = !task.job.expectedSourceStamp.isEmpty();
+
         mlvObject_t *privateMlv = openPrivateClipForSampling( task.job.clipPath );
         if( !privateMlv )
         {
+            deliver( task, std::move( result ) );
+            return;
+        }
+        if( checkSourceIdentity && !matchesExpectedSource( privateMlv ) )
+        {
+            freeMlvObject( privateMlv );
             deliver( task, std::move( result ) );
             return;
         }
@@ -345,15 +364,22 @@ private:
             lookassist::LookAssistKeyframeCurve curve;
             const int parallelWorkerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
-            for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
+            bool sourceMatched = !checkSourceIdentity || matchesExpectedSource( privateMlv );
+            for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
             {
                 if( mlvObject_t *extra = openPrivateClipForSampling( task.job.clipPath ) )
                 {
+                    if( checkSourceIdentity && !matchesExpectedSource( extra ) )
+                    {
+                        freeMlvObject( extra );
+                        sourceMatched = false;
+                        break;
+                    }
                     setMlvCpuCores( extra, qMax( 1, samplerCores / parallelWorkerCount ) );
                     extraMlvObjects.push_back( extra );
                 }
             }
-            const bool ok = !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
+            const bool ok = sourceMatched && !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateProc,
                 task.job.cutIn0,
@@ -368,6 +394,15 @@ private:
                 forwardProgress,
                 extraMlvObjects,
                 &result.allSamplesMeasured );
+            if( ok && checkSourceIdentity )
+            {
+                sourceMatched = matchesExpectedSource( privateMlv );
+                for( const mlvObject_t *extra : extraMlvObjects )
+                {
+                    if( !sourceMatched ) break;
+                    sourceMatched = matchesExpectedSource( extra );
+                }
+            }
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 freeMlvObject( extra );
@@ -376,9 +411,15 @@ private:
             {
                 result.cancelled = true;
             }
+            else if( !sourceMatched )
+            {
+                result.allSamplesMeasured = false;
+                result.sourceIdentityMatched = false;
+            }
             else if( ok && !curve.isEmpty() )
             {
                 result.success = true;
+                result.sourceIdentityMatched = checkSourceIdentity;
                 result.curve = std::move( curve );
             }
         }

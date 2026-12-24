@@ -22,11 +22,13 @@
 #include "../../platform/qt/LookAssistAnalysisCache.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/LookAssistAnalysisPump.h"
+#include "../../platform/qt/VisualCaptureSourceGuard.h"
 
 #include <QFile>
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QTextStream>
 #include <QVector>
 
@@ -6676,7 +6678,7 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_TRUE( source.contains( QStringLiteral("look.curveApplied = m_activeDynamicLookReceipt == receipt") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("&& hasMeasuredLookCurve( m_activeDynamicLookCurve )") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("return hasMeasuredLookCurve( curve );") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("if( result.allSamplesMeasured )\n                m_completedLookSample =") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( result.allSamplesMeasured && result.sourceIdentityMatched )\n                m_completedLookSample =") ) );
     const int captureAnchor = source.indexOf( QStringLiteral("const int sampledAnchor = job.anchorKeyframe.frameIndex;") );
     const int validateCut = source.indexOf( QStringLiteral("curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0,"), captureAnchor );
     const int requireMeasurement = source.indexOf( QStringLiteral("!result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() )"), captureAnchor );
@@ -6882,6 +6884,120 @@ TEST(LookAssistLifecycle, StartupProfileAndPlacementSharePreparationTime)
     ASSERT_TRUE( src.contains( QStringLiteral("automatedLookBudgetAvailable( autoplaySettleMs )") ) );
     ASSERT_EQ( 2, src.count( QStringLiteral("if( !automatedLookBudgetAvailable( 5 ) ) return false;") ) );
     ASSERT_EQ( 2, src.count( QStringLiteral("if( smokeExpired() ) return 14;\n    forcePlaybackSmokeWindowForeground();") ) );
+}
+
+TEST(LookAssistLifecycle, R17SamplerBindsSourceIdentityAndRejectsReplacement)
+{
+    QTemporaryDir tempDir;
+    ASSERT_TRUE( tempDir.isValid() );
+    const QString pathA = tempDir.filePath( QStringLiteral("take_a.mlv") );
+    const QString pathB = tempDir.filePath( QStringLiteral("take_b.mlv") );
+    const QByteArray payload( 1024, 'M' );
+    {
+        QFile a( pathA );
+        ASSERT_TRUE( a.open( QIODevice::WriteOnly ) );
+        ASSERT_EQ( payload.size(), a.write( payload ) );
+        QFile b( pathB );
+        ASSERT_TRUE( b.open( QIODevice::WriteOnly ) );
+        ASSERT_EQ( payload.size(), b.write( payload ) );
+    }
+    FILE *fa1 = std::fopen( pathA.toLocal8Bit().constData(), "rb" );
+    FILE *fa2 = std::fopen( pathA.toLocal8Bit().constData(), "rb" );
+    FILE *fb = std::fopen( pathB.toLocal8Bit().constData(), "rb" );
+    ASSERT_TRUE( fa1 && fa2 && fb );
+    const QByteArray stampA1 = visual_capture_source_difference::SourceWriteGuard::openStamp( &fa1, 1 );
+    const QByteArray stampA2 = visual_capture_source_difference::SourceWriteGuard::openStamp( &fa2, 1 );
+    const QByteArray stampB = visual_capture_source_difference::SourceWriteGuard::openStamp( &fb, 1 );
+    std::fclose( fa1 );
+    std::fclose( fa2 );
+    std::fclose( fb );
+    ASSERT_TRUE( look_assist_lifecycle::sampleMatchesExpectedSource( stampA1, stampA2 ) );
+    ASSERT_FALSE( look_assist_lifecycle::sampleMatchesExpectedSource( stampA1, stampB ) );
+    ASSERT_FALSE( look_assist_lifecycle::sampleMatchesExpectedSource( QByteArray(), stampA1 ) );
+    ASSERT_FALSE( look_assist_lifecycle::sampleMatchesExpectedSource( stampA1, QByteArray() ) );
+
+    const QString sampler = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") );
+    ASSERT_TRUE( sampler.contains( QStringLiteral("QByteArray expectedSourceStamp;") ) );
+    ASSERT_TRUE( sampler.contains( QStringLiteral("bool sourceIdentityMatched = false;") ) );
+    ASSERT_TRUE( sampler.contains( QStringLiteral("SourceWriteGuard::openStamp(") ) );
+    ASSERT_TRUE( sampler.contains( QStringLiteral("sampleMatchesExpectedSource(") ) );
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int startAt = src.indexOf( QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt(") );
+    const int endAt = src.indexOf( QStringLiteral("\nvoid MainWindow::applyDynamicLookAssistManualOffset("), startAt );
+    ASSERT_TRUE( startAt > 0 && endAt > startAt );
+    const QString body = src.mid( startAt, endAt - startAt );
+    ASSERT_TRUE( body.contains( QStringLiteral("job.expectedSourceStamp =") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("!result.sourceIdentityMatched") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("if( result.allSamplesMeasured && result.sourceIdentityMatched )") ) );
+}
+
+TEST(LookAssistLifecycle, R17ClipOpenClearsStaleAppliedMarkerForAutoNextRevisit)
+{
+    // Simulate B graded -> disabled A (marker still holds B) -> reopen B:
+    // markClipOpenSucceeded must clear the prior visit's marker before setSliders runs.
+    lookassist::LookAssistAppliedMarker marker;
+    int receiptB = 0;
+    marker.markApplied( &receiptB );
+    ASSERT_TRUE( marker.isApplied( &receiptB ) );
+    marker.clear();
+    ASSERT_FALSE( marker.isApplied( &receiptB ) );
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int markStart = src.indexOf( QStringLiteral("void MainWindow::markClipOpenSucceeded( quint64 nextTicket )") );
+    const int markEnd = src.indexOf( QStringLiteral("\nvoid MainWindow::clearRefusedAutoNext("), markStart );
+    ASSERT_TRUE( markStart > 0 && markEnd > markStart );
+    const QString markBody = src.mid( markStart, markEnd - markStart );
+    const int genAt = markBody.indexOf( QStringLiteral("++m_clipOpenGeneration;") );
+    const int clearAt = markBody.indexOf( QStringLiteral("m_lookAssistApplied.clear();") );
+    const int rejectAt = markBody.indexOf( QStringLiteral("m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket )") );
+    ASSERT_TRUE( genAt > 0 && clearAt > genAt && rejectAt > clearAt );
+}
+
+TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int sliceAt = src.indexOf( QStringLiteral("const auto profileSlice = [this]( int maximum )") );
+    const int cacheStart = src.indexOf( QStringLiteral("if( playbackDebayerLabel() == QStringLiteral(\"amaze-cached\") )") );
+    const int cacheEnd = src.indexOf( QStringLiteral("applyEffectiveDualIsoPlaybackSettings();"), cacheStart );
+    ASSERT_TRUE( sliceAt > 0 && cacheStart > sliceAt && cacheEnd > cacheStart );
+    const QString cacheLoop = src.mid( cacheStart, cacheEnd - cacheStart );
+    ASSERT_TRUE( cacheLoop.contains( QStringLiteral("const int pumpMs = profileSlice( 10 );") ) );
+    ASSERT_TRUE( cacheLoop.contains( QStringLiteral("if( !pumpMs ) break;") ) );
+    ASSERT_TRUE( cacheLoop.contains( QStringLiteral("const int sleepMs = profileSlice( 10 );") ) );
+    ASSERT_TRUE( cacheLoop.contains( QStringLiteral("if( !sleepMs ) break;") ) );
+    ASSERT_FALSE( cacheLoop.contains( QStringLiteral("sleepGuiThreadForSmokeRunner( 10 );") ) );
+
+    const int settleWhile = src.indexOf( QStringLiteral("while( lookAssistClock.elapsed() < 8000") );
+    const int settleComplete = src.indexOf( QStringLiteral("lookAssistSettleSmokeStable ="), settleWhile );
+    ASSERT_TRUE( settleWhile > 0 && settleComplete > settleWhile );
+    const QString settleTail = src.mid( settleWhile, settleComplete - settleWhile );
+    ASSERT_FALSE( settleTail.contains( QStringLiteral("qApp->processEvents( QEventLoop::AllEvents );") ) );
+    ASSERT_TRUE( settleTail.contains( QStringLiteral("const int finalPumpMs = profileSlice( 10 );") ) );
+    ASSERT_TRUE( settleTail.contains( QStringLiteral("if( finalPumpMs ) qApp->processEvents( QEventLoop::AllEvents, finalPumpMs );") ) );
+}
+
+TEST(LookAssistLifecycle, R17AutomatedBaselineObserverSurvivesPastSixSecondsWithinBudget)
+{
+    using look_assist_lifecycle::deferredBaselineRetryDelayMs;
+    ASSERT_EQ( 0, deferredBaselineRetryDelayMs( false, 174000 ) );
+    ASSERT_EQ( 0, deferredBaselineRetryDelayMs( true, 0 ) );
+    ASSERT_EQ( 0, deferredBaselineRetryDelayMs( true, -5 ) );
+    ASSERT_EQ( 3000, deferredBaselineRetryDelayMs( true, 174000 ) );
+    ASSERT_EQ( 250, deferredBaselineRetryDelayMs( true, 250 ) );
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int loadStart = src.indexOf( QStringLiteral("look_assist.setSliders.frame_ready_wait_retry") );
+    const int loadEnd = src.indexOf( QStringLiteral("requestFrameRefresh( true, \"look-assist-baseline-load\" );"), loadStart );
+    ASSERT_TRUE( loadStart > 0 && loadEnd > loadStart );
+    const QString loadRetry = src.mid( loadStart, loadEnd - loadStart );
+    ASSERT_TRUE( loadRetry.contains( QStringLiteral("deferredBaselineRetryDelayMs(") ) );
+
+    const int toggleStart = src.indexOf( QStringLiteral("look_assist.toggle.frame_ready_wait_retry") );
+    const int toggleEnd = src.indexOf( QStringLiteral("requestFrameRefresh( true, \"look-assist-toggle-baseline\" );"), toggleStart );
+    ASSERT_TRUE( toggleStart > 0 && toggleEnd > toggleStart );
+    const QString toggleRetry = src.mid( toggleStart, toggleEnd - toggleStart );
+    ASSERT_TRUE( toggleRetry.contains( QStringLiteral("deferredBaselineRetryDelayMs(") ) );
 }
 
 TEST(LookAssistScene, PreparationNeverBorrowsFractionalMilliseconds)

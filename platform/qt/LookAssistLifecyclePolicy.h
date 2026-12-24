@@ -241,6 +241,23 @@ struct SessionPlayOrigin
     }
 };
 
+// A private reopen must prove it opened the exact file(s) the clip visit
+// loaded. An empty expected stamp never proves identity when proof is required.
+inline bool sampleMatchesExpectedSource( const QByteArray &expectedStamp,
+                                         const QByteArray &actualStamp )
+{
+    return !expectedStamp.isEmpty() && actualStamp == expectedStamp;
+}
+
+// Normal interactive baseline waits stop retrying after the 6s fallback timer.
+// An automated preparation keeps its frame-ready observer alive until either a
+// valid frame lands, its target/generation changes, or its remaining budget ends.
+inline int deferredBaselineRetryDelayMs( bool automatedWaitActive, int remainingBudgetMs )
+{
+    if( !automatedWaitActive || remainingBudgetMs <= 0 ) return 0;
+    return qMin( 3000, remainingBudgetMs );
+}
+
 // Transient evidence only. Never restore this from a saved or cached receipt.
 struct CompletedLookSample
 {
