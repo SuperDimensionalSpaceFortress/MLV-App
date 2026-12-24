@@ -20452,46 +20452,52 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
 
         QTimer::singleShot( 3000, this, [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection]()
         {
-            if( *applied ) return;
-            const bool activeReceiptValid =
-                SESSION_CLIP_COUNT > 0
-                && SESSION_ACTIVE_CLIP_ROW >= 0
-                && ACTIVE_RECEIPT != nullptr
-                && ACTIVE_RECEIPT == activeReceiptAtLoad;
-            if( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly(
-                    m_fileLoaded,
-                    m_lookAssistDeferredGeneration == expectedDeferredGen,
-                    activeReceiptValid,
-                    activeReceiptValid && ACTIVE_RECEIPT->lookAssistEnabled() ) )
-            {
-                *applied = true;
-                if( readyConnection )
-                {
-                    disconnect( *readyConnection );
-                }
-                return;
-            }
-
-            logInteractionEvent(
-                QStringLiteral("look_assist.setSliders.frame_ready_wait_retry"),
-                QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
-                    .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
-                    .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
-                    .arg( baselineFrame )
-                    .arg( ui->horizontalSliderPosition->value() )
-                    .arg( m_lastPresentedRequestContextValid
-                          ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
-                          : -1 )
-                    .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
-            requestFrameRefresh( true, "look-assist-baseline-load-retry" );
-            QTimer::singleShot( 3000, this, [applied, readyConnection]()
+            m_lookAssistPump.runOrHold( [this, activeReceiptAtLoad, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection]()
             {
                 if( *applied ) return;
-                *applied = true;
-                if( readyConnection )
+                const bool activeReceiptValid =
+                    SESSION_CLIP_COUNT > 0
+                    && SESSION_ACTIVE_CLIP_ROW >= 0
+                    && ACTIVE_RECEIPT != nullptr
+                    && ACTIVE_RECEIPT == activeReceiptAtLoad;
+                if( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly(
+                        m_fileLoaded,
+                        m_lookAssistDeferredGeneration == expectedDeferredGen,
+                        activeReceiptValid,
+                        activeReceiptValid && ACTIVE_RECEIPT->lookAssistEnabled() ) )
                 {
-                    disconnect( *readyConnection );
+                    *applied = true;
+                    if( readyConnection )
+                    {
+                        disconnect( *readyConnection );
+                    }
+                    return;
                 }
+
+                logInteractionEvent(
+                    QStringLiteral("look_assist.setSliders.frame_ready_wait_retry"),
+                    QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
+                        .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
+                        .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
+                        .arg( baselineFrame )
+                        .arg( ui->horizontalSliderPosition->value() )
+                        .arg( m_lastPresentedRequestContextValid
+                              ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
+                              : -1 )
+                        .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
+                requestFrameRefresh( true, "look-assist-baseline-load-retry" );
+                QTimer::singleShot( 3000, this, [this, applied, readyConnection]()
+                {
+                    m_lookAssistPump.runOrHold( [applied, readyConnection]()
+                    {
+                        if( *applied ) return;
+                        *applied = true;
+                        if( readyConnection )
+                        {
+                            disconnect( *readyConnection );
+                        }
+                    } );
+                } );
             } );
         } );
         requestFrameRefresh( true, "look-assist-baseline-load" );
@@ -32104,6 +32110,13 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
 {
     if( !m_autoPlayNextWaitingForLookAssist || !receipt || m_autoPlayNextPendingReceipt != receipt )
         return;
+    if( m_exportInProgress )
+    {
+        m_lookAssistPump.hold( [this, receipt]() {
+            maybeResumeAutoPlayNextAfterLookAssist( receipt );
+        } );
+        return;
+    }
     m_autoPlayNextWaitingForLookAssist = false;
     m_autoPlayNextPendingReceipt = nullptr;
     hideAutoPlayNextFullscreenOverlay();
@@ -42069,46 +42082,52 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
 
         QTimer::singleShot( 3000, this, [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection]()
         {
-            if( *applied ) return;
-            const bool activeReceiptValid =
-                SESSION_CLIP_COUNT > 0
-                && SESSION_ACTIVE_CLIP_ROW >= 0
-                && ACTIVE_RECEIPT != nullptr
-                && ACTIVE_RECEIPT == activeReceiptAtToggle;
-            if( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly(
-                    m_fileLoaded,
-                    m_lookAssistDeferredGeneration == expectedDeferredGen,
-                    activeReceiptValid,
-                    activeReceiptValid && ACTIVE_RECEIPT->lookAssistEnabled() ) )
-            {
-                *applied = true;
-                if( readyConnection )
-                {
-                    disconnect( *readyConnection );
-                }
-                return;
-            }
-
-            logInteractionEvent(
-                QStringLiteral("look_assist.toggle.frame_ready_wait_retry"),
-                QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
-                    .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
-                    .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
-                    .arg( baselineFrame )
-                    .arg( ui->horizontalSliderPosition->value() )
-                    .arg( m_lastPresentedRequestContextValid
-                          ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
-                          : -1 )
-                    .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
-            requestFrameRefresh( true, "look-assist-toggle-baseline-retry" );
-            QTimer::singleShot( 3000, this, [applied, readyConnection]()
+            m_lookAssistPump.runOrHold( [this, activeReceiptAtToggle, baselineFrame, baselineRequestFloor, expectedDeferredGen, applied, readyConnection]()
             {
                 if( *applied ) return;
-                *applied = true;
-                if( readyConnection )
+                const bool activeReceiptValid =
+                    SESSION_CLIP_COUNT > 0
+                    && SESSION_ACTIVE_CLIP_ROW >= 0
+                    && ACTIVE_RECEIPT != nullptr
+                    && ACTIVE_RECEIPT == activeReceiptAtToggle;
+                if( look_assist_lifecycle::shouldDisconnectDeferredFrameReadyEarly(
+                        m_fileLoaded,
+                        m_lookAssistDeferredGeneration == expectedDeferredGen,
+                        activeReceiptValid,
+                        activeReceiptValid && ACTIVE_RECEIPT->lookAssistEnabled() ) )
                 {
-                    disconnect( *readyConnection );
+                    *applied = true;
+                    if( readyConnection )
+                    {
+                        disconnect( *readyConnection );
+                    }
+                    return;
                 }
+
+                logInteractionEvent(
+                    QStringLiteral("look_assist.toggle.frame_ready_wait_retry"),
+                    QStringLiteral("last_serial=%1 next_serial=%2 target_frame=%3 current_frame=%4 last_frame=%5 serial_floor=%6")
+                        .arg( static_cast<qulonglong>( m_lastPresentedRequestSerial ) )
+                        .arg( static_cast<qulonglong>( m_nextRenderRequestSerial ) )
+                        .arg( baselineFrame )
+                        .arg( ui->horizontalSliderPosition->value() )
+                        .arg( m_lastPresentedRequestContextValid
+                              ? static_cast<int>( m_lastPresentedRequestContext.frameNumber )
+                              : -1 )
+                        .arg( static_cast<qulonglong>( baselineRequestFloor ) ) );
+                requestFrameRefresh( true, "look-assist-toggle-baseline-retry" );
+                QTimer::singleShot( 3000, this, [this, applied, readyConnection]()
+                {
+                    m_lookAssistPump.runOrHold( [applied, readyConnection]()
+                    {
+                        if( *applied ) return;
+                        *applied = true;
+                        if( readyConnection )
+                        {
+                            disconnect( *readyConnection );
+                        }
+                    } );
+                } );
             } );
         } );
         requestFrameRefresh( true, "look-assist-toggle-baseline" );
