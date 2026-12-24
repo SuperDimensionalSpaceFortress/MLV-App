@@ -34625,7 +34625,8 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
-    m_playbackSmokeStartTime = mlv_stage_timing_now();
+    m_playbackSmokeStartSample = mlv_stage_timing_sample();
+    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
     m_playbackSlipHistogram.reset( m_playbackSmokeStartPosition, getPlaybackFramerate() );
     m_playbackTextureSplit.reset();   // K1 (texture-present split)
@@ -38307,7 +38308,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
 {
     if( !m_playbackSmokeActive ) return;
 
-    const double now = mlv_stage_timing_now();
+    const mlv_stage_timing_sample_t stopSample = mlv_stage_timing_sample();
+    const double now = stopSample.seconds;
     const double elapsedMs = ( now - m_playbackSmokeStartTime ) * 1000.0;
     const double elapsedSeconds = elapsedMs > 0.0 ? elapsedMs / 1000.0 : 0.0;
     const int currentPosition = ui->horizontalSliderPosition->value();
@@ -38789,20 +38791,16 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         // render. These five cover elapsed_ms's window, from its Play stamp to its Stop stamp; window_ms and the stage fields
         // before them run from the meter's reset to its read above. An inline GUI-thread build is not in it
         // (playback_prep_inline_present_frames counts those), and upstream is the decode and recon workers, not the raw
-        // prefetch threads. "unavailable" is not a zero: either the spans of this window could not all be read (then all five
-        // say so), or a stage was beside a build and may have been waiting inside the engine. Then only the most the overlap
-        // can be is known: the _max_ms fields. The read takes no lock.
+        // prefetch threads. With phase 3 disabled, decode and recon run inside drawFrame and count as render.
+        // "unavailable" is not a zero: either the spans of this window could not all be read (then all five say so), or a
+        // stage was beside a build and may have been waiting inside the engine. Then only the most the overlap can be is
+        // known: the _max_ms fields, rounded up. The read takes no lock.
         const playback_overlap::PrepOverlap prep =
-            m_pRenderThread ? m_pRenderThread->pipelinePrepOverlap( m_playbackSmokeStartTime, now )
+            m_pRenderThread ? m_pRenderThread->pipelinePrepOverlap( m_playbackSmokeStartSample, stopSample )
                             : playback_overlap::PrepOverlap();
         const auto knownMs = []( bool known, double ms )
         {
             return known ? QString::number( ms, 'f', 3 ) : QStringLiteral( "unavailable" );
-        };
-        // Rounded up: a limit must not print below what it limits.
-        const auto atMostMs = [&knownMs]( bool known, double ms )
-        {
-            return knownMs( known, playback_overlap::roundedUpToThousandths( ms ) );
         };
         const QString prepOverlapFields =
             QStringLiteral( " prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3 "
@@ -38810,8 +38808,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                 .arg( knownMs( prep.prepMeasured, prep.prepBusyMs ),
                       knownMs( prep.prepUpstreamOverlapExact, prep.prepUpstreamOverlapMaxMs ),
                       knownMs( prep.prepRenderOverlapExact, prep.prepRenderOverlapMaxMs ),
-                      atMostMs( prep.prepMeasured, prep.prepUpstreamOverlapMaxMs ),
-                      atMostMs( prep.prepMeasured, prep.prepRenderOverlapMaxMs ) );
+                      knownMs( prep.prepMeasured, prep.prepUpstreamOverlapMaxMs ),
+                      knownMs( prep.prepMeasured, prep.prepRenderOverlapMaxMs ) );
         qInfo().noquote()
             << QStringLiteral(
                    "playback_smoke.overlap_summary session=%1 lookahead_depth=%2 "

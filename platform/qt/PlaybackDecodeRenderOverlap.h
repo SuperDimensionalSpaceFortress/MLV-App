@@ -36,7 +36,6 @@
 
 #include <array>
 #include <atomic>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -165,42 +164,50 @@ inline ReconActivity unpackReconActivity( uint64_t word )
     return a;
 }
 
-/*! One stretch of wall time, milliseconds. */
+/*! One read of the clock as its own counter gives it: whole counts, so differences and sums of them are exact.
+ *  ticksPerSecond is 0 when the counter could not be read; no other clock's time may stand in for it. */
+struct ClockStamp
+{
+    int64_t ticks = 0;
+    int64_t ticksPerSecond = 0;
+};
+
+/*! One stretch of wall time, in ticks. */
 struct BusySpan
 {
-    double beginMs = 0.0;
-    double endMs = 0.0;
+    int64_t begin = 0;
+    int64_t end = 0;
 };
 
 /*! Pure: the wall time shared by two lists of spans inside \a window. Each list is in time order and its own
  *  spans do not overlap one another. A list is anything with size() and operator[] giving a BusySpan. */
 template <typename ListA, typename ListB>
-double sharedBusyMs( const ListA &a, const ListB &b, const BusySpan &window )
+int64_t sharedBusyTicks( const ListA &a, const ListB &b, const BusySpan &window )
 {
-    double sum = 0.0;
+    int64_t sum = 0;
     size_t i = 0;
     size_t j = 0;
     while( i < a.size() && j < b.size() )
     {
         const BusySpan sa = a[i];
         const BusySpan sb = b[j];
-        double from = window.beginMs;
-        if( sa.beginMs > from ) from = sa.beginMs;
-        if( sb.beginMs > from ) from = sb.beginMs;
-        double to = window.endMs;
-        if( sa.endMs < to ) to = sa.endMs;
-        if( sb.endMs < to ) to = sb.endMs;
+        int64_t from = window.begin;
+        if( sa.begin > from ) from = sa.begin;
+        if( sb.begin > from ) from = sb.begin;
+        int64_t to = window.end;
+        if( sa.end < to ) to = sa.end;
+        if( sb.end < to ) to = sb.end;
         if( to > from ) sum += to - from;
-        if( sa.endMs < sb.endMs ) ++i; else ++j;
+        if( sa.end < sb.end ) ++i; else ++j;
     }
     return sum;
 }
 
 /*! Pure: the same for three lists: the wall time when all three are busy. */
 template <typename ListA, typename ListB, typename ListC>
-double sharedBusyMs( const ListA &a, const ListB &b, const ListC &c, const BusySpan &window )
+int64_t sharedBusyTicks( const ListA &a, const ListB &b, const ListC &c, const BusySpan &window )
 {
-    double sum = 0.0;
+    int64_t sum = 0;
     size_t i = 0;
     size_t j = 0;
     size_t k = 0;
@@ -210,12 +217,12 @@ double sharedBusyMs( const ListA &a, const ListB &b, const ListC &c, const BusyS
         BusySpan shared = window;
         for( const BusySpan &s : spans )
         {
-            if( s.beginMs > shared.beginMs ) shared.beginMs = s.beginMs;
-            if( s.endMs < shared.endMs ) shared.endMs = s.endMs;
+            if( s.begin > shared.begin ) shared.begin = s.begin;
+            if( s.end < shared.end ) shared.end = s.end;
         }
-        if( shared.endMs > shared.beginMs ) sum += shared.endMs - shared.beginMs;
-        if( spans[0].endMs <= spans[1].endMs && spans[0].endMs <= spans[2].endMs ) ++i;
-        else if( spans[1].endMs <= spans[2].endMs ) ++j;
+        if( shared.end > shared.begin ) sum += shared.end - shared.begin;
+        if( spans[0].end <= spans[1].end && spans[0].end <= spans[2].end ) ++i;
+        else if( spans[1].end <= spans[2].end ) ++j;
         else ++k;
     }
     return sum;
@@ -234,22 +241,22 @@ public:
     }
 
     /*! A begin while a span is open, or an end while none is, changes nothing. */
-    void begin( double ms )
+    void begin( int64_t ticks )
     {
         const uint64_t step = m_step.load();
         if( step & 1 ) return;
         const uint64_t index = step >> 1;
         Slot &slot = m_slots[index % m_capacity];
-        if( index > 0 ) slot.previousEndMs.store( m_slots[( index - 1 ) % m_capacity].endMs.load() );
-        slot.beginMs.store( ms );
+        if( index > 0 ) slot.previousEnd.store( m_slots[( index - 1 ) % m_capacity].end.load() );
+        slot.begin.store( ticks );
         m_step.store( step + 1 );
     }
 
-    void end( double ms )
+    void end( int64_t ticks )
     {
         const uint64_t step = m_step.load();
         if( !( step & 1 ) ) return;
-        m_slots[( step >> 1 ) % m_capacity].endMs.store( ms );
+        m_slots[( step >> 1 ) % m_capacity].end.store( ticks );
         m_step.store( step + 1 );
     }
 
@@ -258,7 +265,7 @@ public:
     {
     public:
         size_t size() const { return static_cast<size_t>( m_recorded - m_first ); }
-        BusySpan operator[]( size_t i ) const { return m_log->spanAt( m_first + i, m_openIndex, m_openEndMs ); }
+        BusySpan operator[]( size_t i ) const { return m_log->spanAt( m_first + i, m_openIndex, m_openEnd ); }
 
     private:
         friend class SpanLog;
@@ -267,10 +274,10 @@ public:
         uint64_t m_oldestRead = 0;   // the oldest slot looked at to find it
         uint64_t m_recorded = 0;     // one past the newest span
         uint64_t m_openIndex = 0;    // the span still running, or m_recorded when none is
-        double m_openEndMs = 0.0;
+        int64_t m_openEnd = 0;
     };
 
-    /*! Every span that ends after \a window.beginMs; one still running is taken to run to window.endMs. False when the
+    /*! Every span that ends after \a window.begin; one still running is taken to run to window.end. False when the
      *  ring no longer holds them all. */
     bool viewOf( const BusySpan &window, View *view ) const
     {
@@ -279,7 +286,7 @@ public:
         v.m_log = this;
         v.m_recorded = ( step + 1 ) >> 1;
         v.m_openIndex = step >> 1;
-        v.m_openEndMs = window.endMs;
+        v.m_openEnd = window.end;
         v.m_first = v.m_recorded;
         v.m_oldestRead = v.m_recorded;
         if( v.m_recorded > 0 )
@@ -287,14 +294,14 @@ public:
             // From the newest span back. Each slot also tells when the span before it ended, so the search stops at the
             // window's edge without reading an older span: one that a full ring may have dropped, and nobody needs.
             v.m_oldestRead = v.m_recorded - 1;
-            double endMs = spanAt( v.m_oldestRead, v.m_openIndex, v.m_openEndMs ).endMs;
-            while( v.m_first > 0 && endMs > window.beginMs )
+            int64_t end = spanAt( v.m_oldestRead, v.m_openIndex, v.m_openEnd ).end;
+            while( v.m_first > 0 && end > window.begin )
             {
                 const uint64_t index = v.m_first - 1;
                 if( lapped( index, v.m_recorded ) ) return false;
                 v.m_first = index;
                 v.m_oldestRead = index;
-                endMs = m_slots[index % m_capacity].previousEndMs.load();
+                end = m_slots[index % m_capacity].previousEnd.load();
             }
         }
         *view = v;
@@ -310,21 +317,21 @@ public:
 private:
     struct Slot
     {
-        std::atomic<double> previousEndMs{ 0.0 };   // of the span before this one; unused in the very first
-        std::atomic<double> beginMs{ 0.0 };
-        std::atomic<double> endMs{ 0.0 };
+        std::atomic<int64_t> previousEnd{ 0 };   // of the span before this one; unused in the very first
+        std::atomic<int64_t> begin{ 0 };
+        std::atomic<int64_t> end{ 0 };
     };
 
     /* The writer may be storing span `next` now, over span next - capacity; the step count tells of it only afterwards.
      * So a ring of N slots answers for its newest N - 1 spans. */
     bool lapped( uint64_t index, uint64_t next ) const { return next - index >= m_capacity; }
 
-    BusySpan spanAt( uint64_t index, uint64_t openIndex, double openEndMs ) const
+    BusySpan spanAt( uint64_t index, uint64_t openIndex, int64_t openEnd ) const
     {
         const Slot &slot = m_slots[index % m_capacity];
         BusySpan span;
-        span.beginMs = slot.beginMs.load();
-        span.endMs = index == openIndex ? openEndMs : slot.endMs.load();
+        span.begin = slot.begin.load();
+        span.end = index == openIndex ? openEnd : slot.end.load();
         return span;
     }
 
@@ -352,23 +359,27 @@ struct PrepOverlap
     /* Wall time from just before a build to just after it, whether or not the thread had a CPU: as every busy time here. */
     double prepBusyMs = 0.0;
     /* Inside a stage's calls the engine may wait for one of its locks or for another thread's decode, and nothing tells
-     * the meter. So time shared with a stage is the most the overlap can be; it is the overlap only when it is none. */
+     * the meter. So time shared with a stage is the most the overlap can be; it is the overlap only when it is none.
+     * Which way they are rounded: these two up to a whole 0.001 ms (msRoundedUp), prepBusyMs to the nearest, and an exact
+     * overlap not at all, for it is 0. */
     double prepUpstreamOverlapMaxMs = 0.0; //!< ...while a decode or recon worker was in a stage's calls
     double prepRenderOverlapMaxMs = 0.0;   //!< ...while the render thread was
     bool prepUpstreamOverlapExact = false; //!< the time shared with upstream is the overlap itself
     bool prepRenderOverlapExact = false;
 };
 
-/*! A limit as the log prints it, with three decimals: never below \a ms, which plain rounding and ceil() alone can be. */
-inline double roundedUpToThousandths( double ms )
+/*! \a ticks (not negative) in ms, rounded up to a whole 0.001 ms for a limit: printed with three decimals it is never below
+ *  the ticks and less than 0.001 ms above them. Whole numbers up to the last step, in which a double holds the three
+ *  decimals of any uptime; seconds and rest apart, so that nothing overflows. */
+inline double msRoundedUp( int64_t ticks, int64_t ticksPerSecond )
 {
-    const double thousandths = std::ceil( ms * 1000.0 );
-    const double rounded = thousandths / 1000.0;
-    return rounded < ms ? ( thousandths + 1.0 ) / 1000.0 : rounded;
+    const int64_t rest = ( ticks % ticksPerSecond ) * 1000000;
+    const int64_t thousandths = ticks / ticksPerSecond * 1000000 + rest / ticksPerSecond + ( rest % ticksPerSecond != 0 ? 1 : 0 );
+    return static_cast<double>( thousandths ) / 1000.0;
 }
 
 /*! Thread-safe: the decode worker, the recon worker and the render thread each
- *  report their own spans. Times are milliseconds on one monotonic clock.
+ *  report their own spans. Times are milliseconds on one monotonic clock; the span logs take its ClockStamp instead.
  *  CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread reports its builds too, and each stage the span of its own work
  *  beside the call that feeds the counter. Those go to the span logs and never take this class's lock. A caller announces
  *  its clock read first (announceWorkStamp / announcePrepStamp), so a reader that finds no announcement open knows that
@@ -452,39 +463,43 @@ public:
     /*! CPU-AMAZE-FULL-RES-OVERLAP-1: the playback prep thread's build of one frame. That one thread only, and no lock:
      *  whatever stops it in here holds up nobody. announcePrepStamp() comes before its clock read. */
     void announcePrepStamp() { m_prepWork.announce(); }
-    void prepBegin( double nowMs ) { m_prepWork.begin( nowMs ); }
-    void prepEnd( double nowMs ) { m_prepWork.end( nowMs ); }
+    void prepBegin( const ClockStamp &now ) { m_prepWork.begin( now ); }
+    void prepEnd( const ClockStamp &now ) { m_prepWork.end( now ); }
 
     /*! The stage's own work, without the waits for a lock around it. Each stage's one thread only, and no lock, as for
      *  prep. Used through StageWorkSpan. Only prepOverlap() reads these. */
     void announceWorkStamp( WorkStage stage ) { workOf( stage ).announce(); }
-    void workBegin( WorkStage stage, double nowMs ) { workOf( stage ).begin( nowMs ); }
-    void workEnd( WorkStage stage, double nowMs ) { workOf( stage ).end( nowMs ); }
+    void workBegin( WorkStage stage, const ClockStamp &now ) { workOf( stage ).begin( now ); }
+    void workEnd( WorkStage stage, const ClockStamp &now ) { workOf( stage ).end( now ); }
 
-    /*! The prep thread's build time between playMs and stopMs, and the parts of it beside the other stages. Call it at any
-     *  time after stopMs was read. It takes no lock and allocates nothing: it waits for nobody and cannot fail. When the
-     *  logs cannot answer (a stamp is on its way, or a log no longer holds the whole window) nothing is measured. */
-    PrepOverlap prepOverlap( double playMs, double stopMs ) const
+    /*! The prep thread's build time between \a play and \a stop, and the parts of it beside the other stages. Call it at any
+     *  time after \a stop was read. It takes no lock and allocates nothing: it waits for nobody and cannot fail. When the
+     *  logs cannot answer (a stamp is on its way, a log no longer holds the whole window, or the counter could not be read
+     *  for one of the stamps) nothing is measured. */
+    PrepOverlap prepOverlap( const ClockStamp &play, const ClockStamp &stop ) const
     {
         PrepOverlap s;
-        const BusySpan window{ playMs, stopMs };
+        const int64_t perSecond = play.ticksPerSecond;
+        if( perSecond <= 0 || stop.ticksPerSecond != perSecond ) return s;
+        const BusySpan window{ play.ticks, stop.ticks };
         const WorkLog *const logs[] = { &m_prepWork, &m_decodeWork, &m_reconWork, &m_renderWork };
         SpanLog::View views[4];
         // First: a stamp being taken now may be older than the window's end and is not in a log yet.
         for( const WorkLog *log : logs ) if( log->stampPending.load() ) return s;
+        for( const WorkLog *log : logs ) if( !log->isOnClock( perSecond ) ) return s;
         for( int i = 0; i < 4; ++i ) if( !logs[i]->spans.viewOf( window, &views[i] ) ) return s;
         const SpanLog::View &prep = views[0];
         const std::array<BusySpan, 1> whole = { { window } };
-        const double busyMs = sharedBusyMs( prep, whole, window );
-        const double upstreamMaxMs = sharedBusyMs( prep, views[1], window ) + sharedBusyMs( prep, views[2], window )
-                                   - sharedBusyMs( prep, views[1], views[2], window );   // decode or recon, not twice
-        const double renderMaxMs = sharedBusyMs( prep, views[3], window );
+        const int64_t busy = sharedBusyTicks( prep, whole, window );
+        const int64_t upstreamMax = sharedBusyTicks( prep, views[1], window ) + sharedBusyTicks( prep, views[2], window )
+                                  - sharedBusyTicks( prep, views[1], views[2], window );   // decode or recon, not twice
+        const int64_t renderMax = sharedBusyTicks( prep, views[3], window );
         for( int i = 0; i < 4; ++i ) if( !logs[i]->spans.stillHolds( views[i] ) ) return s;
-        s.prepBusyMs = busyMs;
-        s.prepUpstreamOverlapMaxMs = upstreamMaxMs;
-        s.prepRenderOverlapMaxMs = renderMaxMs;
-        s.prepUpstreamOverlapExact = !( upstreamMaxMs > 0.0 );
-        s.prepRenderOverlapExact = !( renderMaxMs > 0.0 );
+        s.prepBusyMs = static_cast<double>( busy ) * 1000.0 / static_cast<double>( perSecond );
+        s.prepUpstreamOverlapMaxMs = msRoundedUp( upstreamMax, perSecond );
+        s.prepRenderOverlapMaxMs = msRoundedUp( renderMax, perSecond );
+        s.prepUpstreamOverlapExact = upstreamMax == 0;
+        s.prepRenderOverlapExact = renderMax == 0;
         s.prepMeasured = true;
         return s;
     }
@@ -518,18 +533,36 @@ private:
     {
         explicit WorkLog( size_t capacity ) : spans( capacity ) {}
         void announce() { stampPending.store( true ); }
-        void begin( double ms )
+        void begin( const ClockStamp &at )
         {
-            spans.begin( ms );
+            if( noteClock( at ) ) spans.begin( at.ticks );
             stampPending.store( false );
         }
-        void end( double ms )
+        void end( const ClockStamp &at )
         {
-            spans.end( ms );
+            if( noteClock( at ) ) spans.end( at.ticks );
             stampPending.store( false );
+        }
+        /* True while every stamp so far was read from the counter of that rate. */
+        bool isOnClock( int64_t perSecond ) const
+        {
+            const int64_t mine = ticksPerSecond.load();
+            return mine == 0 || mine == perSecond;
         }
         SpanLog spans;
         std::atomic<bool> stampPending{ false };
+
+    private:
+        /* One stamp without the counter, or of another one, leaves a hole in the log: from then on it answers for nothing. */
+        bool noteClock( const ClockStamp &at )
+        {
+            const int64_t mine = ticksPerSecond.load();
+            if( at.ticksPerSecond > 0 && mine == at.ticksPerSecond ) return true;
+            const bool first = mine == 0 && at.ticksPerSecond > 0;
+            ticksPerSecond.store( first ? at.ticksPerSecond : -1 );
+            return first;
+        }
+        std::atomic<int64_t> ticksPerSecond{ 0 };   // 0 before the first stamp, -1 once one was lost
     };
 
     WorkLog &workOf( WorkStage stage )
@@ -568,7 +601,7 @@ private:
 
 /*! CPU-AMAZE-FULL-RES-OVERLAP-1: times one stage's own work from here to end() or the end of the scope. Keep every wait
  *  the caller can see outside it: end() before the wait, and begin() after one in the middle. A wait inside the engine's
- *  calls stays in it (see prepUpstreamOverlapMaxMs). \a clock gives milliseconds. */
+ *  calls stays in it (see prepUpstreamOverlapMaxMs). \a clock gives a ClockStamp. */
 template <typename Clock>
 class StageWorkSpan
 {

@@ -13,6 +13,7 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
+#include "../../src/debug/StageTiming.h"
 #include "../../platform/qt/PlaybackDecodeRenderOverlap.h"
 #include "../../platform/qt/PlaybackNativePaceGuard.h"
 
@@ -34,6 +35,7 @@
 #include <vector>
 
 using playback_native_pace::NativePaceGuard;
+using playback_overlap::ClockStamp;
 using playback_overlap::OverlapMeter;
 using playback_overlap::OverlapSnapshot;
 using playback_overlap::PrepOverlap;
@@ -338,6 +340,20 @@ TEST(PlaybackDecodeRenderOverlapMeter, NextFrameUpstreamUnderTheRenderIsCountedA
 namespace
 {
 
+// A stamp of a 10 MHz counter, written in milliseconds, and the meter that takes its prep and stage stamps so.
+ClockStamp at( double ms ) { return ClockStamp{ static_cast<int64_t>( std::llround( ms * 10000.0 ) ), 10000000 }; }
+
+class MsMeter : public OverlapMeter
+{
+public:
+    using OverlapMeter::OverlapMeter;
+    void prepBegin( double ms ) { OverlapMeter::prepBegin( at( ms ) ); }
+    void prepEnd( double ms ) { OverlapMeter::prepEnd( at( ms ) ); }
+    void workBegin( WorkStage stage, double ms ) { OverlapMeter::workBegin( stage, at( ms ) ); }
+    void workEnd( WorkStage stage, double ms ) { OverlapMeter::workEnd( stage, at( ms ) ); }
+    PrepOverlap prepOverlap( double playMs, double stopMs ) const { return OverlapMeter::prepOverlap( at( playMs ), at( stopMs ) ); }
+};
+
 // The meter as it is on master (764a1ff0), without the recon activity word: the reference for "the older fields do not
 // change". Do not keep it in step with the header; it is a frozen copy on purpose.
 class MasterMeter
@@ -455,12 +471,12 @@ void totalsEnd( Meter &meter, Stage stage, double ms )
 }
 
 // A stage with no wait around its work: both of its calls carry one stamp.
-void stageBegin( OverlapMeter &meter, Stage stage, double ms )
+void stageBegin( MsMeter &meter, Stage stage, double ms )
 {
     totalsBegin( meter, stage, ms );
     meter.workBegin( workStage( stage ), ms );
 }
-void stageEnd( OverlapMeter &meter, Stage stage, double ms )
+void stageEnd( MsMeter &meter, Stage stage, double ms )
 {
     meter.workEnd( workStage( stage ), ms );
     totalsEnd( meter, stage, ms );
@@ -476,7 +492,7 @@ double stageBusyMs( const OverlapSnapshot &s, Stage stage )
 // Input 1: a prep end read at 20 arrives after a whole 30-40 stage span.
 void checkALatePrepEnd( Stage stage )
 {
-    OverlapMeter meter;
+    MsMeter meter;
     meter.reset( 0.0 );
     meter.prepBegin( 10.0 );
     stageBegin( meter, stage, 30.0 );
@@ -494,7 +510,7 @@ void checkALatePrepEnd( Stage stage )
 // Input 2: a stage end read at 10 arrives after a prep begin at 20.
 void checkALateStageEnd( Stage stage )
 {
-    OverlapMeter meter;
+    MsMeter meter;
     MasterMeter master;
     meter.reset( 0.0 );
     master.reset( 0.0 );
@@ -521,7 +537,7 @@ TEST(PlaybackPrepOverlapMeter, ALateRenderEndIsNotStretchedByAPrepBegin) { check
 
 TEST(PlaybackPrepOverlapMeter, PrepAloneIsBusyWithNoOverlap)
 {
-    OverlapMeter meter;
+    MsMeter meter;
     meter.prepBegin( 12.0 );
     meter.prepEnd( 28.0 );
     const PrepOverlap s = meter.prepOverlap( 10.0, 40.0 );
@@ -551,12 +567,12 @@ TEST(PlaybackPrepOverlapMeter, TheReviewersHandCasesComeOutAsWorkedByHand)
         { 10, 25, { { 4, 30 } }, {}, {}, { { 20, 28 } }, 15, 0, 5 },
         { 0, 100, { { 0, 100 } }, { { 10, 20 } }, { { 15, 40 } }, {}, 100, 30, 0 },
         { 0, 50, { { 10, 20 } }, { { 20, 30 } }, {}, {}, 10, 0, 0 },
-        { 0, 20, { { 9, 10.0004 } }, {}, {}, { { 10, 11 } }, 1.0004, 0, 0.0004 },
+        { 0, 20, { { 9, 10.0004 } }, {}, {}, { { 10, 11 } }, 1.0004, 0, 0.001 },   // 0.0004 ms shared: a limit is rounded up
         { 1000, 1020, { { 1010, 1025 } }, { { 1005, 1030 }, { 1035, -1 } }, {}, {}, 10, 10, 0 },
     };
     for( const Case &c : cases )
     {
-        OverlapMeter meter;
+        MsMeter meter;
         for( const auto &p : c.prep )
         {
             meter.prepBegin( p.first );
@@ -585,7 +601,7 @@ TEST(PlaybackPrepOverlapMeter, OneMeterAnswersForEachPlayInTurn)
 {
     // The first play stops while a build and a recon run; both end before the next Play. Another build ends just before the
     // third Play.
-    OverlapMeter meter;
+    MsMeter meter;
     meter.workBegin( WorkStage::Recon, 8.0 );
     meter.prepBegin( 10.0 );
     const PrepOverlap first = meter.prepOverlap( 0.0, 25.0 );
@@ -607,7 +623,7 @@ TEST(PlaybackPrepOverlapMeter, OneMeterAnswersForEachPlayInTurn)
 
 TEST(PlaybackPrepOverlapMeter, AnUnpairedCallChangesNothing)
 {
-    OverlapMeter meter;
+    MsMeter meter;
     meter.prepEnd( 5.0 );
     meter.prepBegin( 10.0 );
     meter.prepBegin( 11.0 );
@@ -619,7 +635,7 @@ TEST(PlaybackPrepOverlapMeter, AnUnpairedCallChangesNothing)
 TEST(PlaybackPrepOverlapMeter, AStampStillOnItsWayAtTheReadMakesThePrepFieldsUnavailable)
 {
     // Prep end read, not yet recorded: counting to the stop would be too long, leaving it out too short.
-    OverlapMeter meter;
+    MsMeter meter;
     meter.prepBegin( 10.0 );
     meter.announcePrepStamp();
     ASSERT_FALSE( meter.prepOverlap( 0.0, 50.0 ).prepMeasured );
@@ -645,7 +661,7 @@ TEST(PlaybackPrepOverlapMeter, AFullLogSaysUnavailableNeverAShortCount)
     // Eight slots answer for seven spans. Fill one log at a time: prep, decode, recon, render.
     for( int filled = 0; filled < 4; ++filled )
     {
-        OverlapMeter meter( 8 );
+        MsMeter meter( 8 );
         MasterMeter master;
         meter.reset( 0.0 );
         master.reset( 0.0 );
@@ -680,7 +696,7 @@ TEST(PlaybackPrepOverlapMeter, AFullLogSaysUnavailableNeverAShortCount)
         ASSERT_NEAR( 3.0, next.prepBusyMs, 1e-9 );
     }
     // The size the app uses.
-    OverlapMeter meter;
+    MsMeter meter;
     const int spans = static_cast<int>( playback_overlap::kOverlapSpanCapacity ) - 1;
     for( int i = 0; i < spans; ++i )
     {
@@ -699,7 +715,7 @@ TEST(PlaybackPrepOverlapMeter, EarlierPlaysTakeNoRoomInTheLog)
     // Two slots: one span of an earlier play and one of this play. One log at a time: prep, decode, recon, render.
     for( int filled = 0; filled < 4; ++filled )
     {
-        OverlapMeter meter( 2 );
+        MsMeter meter( 2 );
         const auto addSpan = [&]( double from, double to )
         {
             if( filled == 0 )
@@ -724,7 +740,7 @@ TEST(PlaybackPrepOverlapMeter, EarlierPlaysTakeNoRoomInTheLog)
         ASSERT_FALSE( meter.prepOverlap( 50.0, 55.0 ).prepMeasured );
     }
     // The size the app uses, filled to its limit after one older build.
-    OverlapMeter meter;
+    MsMeter meter;
     meter.prepBegin( 1.0 );
     meter.prepEnd( 2.0 );
     const int spans = static_cast<int>( playback_overlap::kOverlapSpanCapacity ) - 1;
@@ -744,7 +760,7 @@ namespace
 // The work ends at 20, the lock is free at 40, and prep builds from 25 to 35: beside the wait, not beside the work.
 void checkALockWaitAfterTheWork( Stage stage )
 {
-    OverlapMeter meter;
+    MsMeter meter;
     MasterMeter master;
     double now = 0.0;
     meter.reset( now );
@@ -752,7 +768,7 @@ void checkALockWaitAfterTheWork( Stage stage )
     totalsBegin( meter, stage, now );
     totalsBegin( master, stage, now );
     {
-        StageWorkSpan span( meter, workStage( stage ), [&now]() { return now; } );
+        StageWorkSpan span( meter, workStage( stage ), [&now]() { return at( now ); } );
         now = 20.0;
     }
     meter.prepBegin( 25.0 );
@@ -782,11 +798,11 @@ TEST(PlaybackPrepOverlapMeter, ALockWaitBeforeOrInsideTheWorkIsNotCountedEither)
     // Recon waits for the lock before its work (the retained-Bayer drain) and, on one fallback, in the middle of it.
     for( Stage stage : { Stage::Decode, Stage::Recon, Stage::Render } )
     {
-        OverlapMeter meter;
+        MsMeter meter;
         double now = 0.0;
         meter.prepBegin( 2.0 );
         now = 10.0;
-        StageWorkSpan span( meter, workStage( stage ), [&now]() { return now; } );
+        StageWorkSpan span( meter, workStage( stage ), [&now]() { return at( now ); } );
         now = 15.0;
         span.end();
         now = 22.0;
@@ -808,10 +824,10 @@ TEST(PlaybackPrepOverlapMeter, AWaitInsideAStagesCallsMakesTheOverlapUnknownNotT
     // cannot see the wait, so it must not give a number for the overlap, only the most it can be.
     for( Stage stage : { Stage::Decode, Stage::Recon, Stage::Render } )
     {
-        OverlapMeter meter;
+        MsMeter meter;
         double now = 1015.0;
         {
-            StageWorkSpan span( meter, workStage( stage ), [&now]() { return now; } );
+            StageWorkSpan span( meter, workStage( stage ), [&now]() { return at( now ); } );
             meter.prepBegin( 1025.0 );
             meter.prepEnd( 1035.0 );
             now = 1045.0;
@@ -831,7 +847,7 @@ TEST(PlaybackPrepOverlapMeter, AnEndOfOneUpstreamStageLeavesTheOtherRunning)
 {
     for( Stage running : { Stage::Decode, Stage::Recon } )
     {
-        OverlapMeter meter;
+        MsMeter meter;
         stageBegin( meter, running, 1.0 );
         meter.prepBegin( 3.0 );
         stageEnd( meter, running == Stage::Decode ? Stage::Recon : Stage::Decode, 4.0 );   // never began
@@ -847,7 +863,7 @@ TEST(PlaybackPrepOverlapMeter, AStageRunningAcrossTheMetersResetCountsForThePrep
     // and prep builds from 1002 to 1010. The older fields drop such a stage, on master too.
     for( Stage stage : { Stage::Recon, Stage::Decode, Stage::Render } )
     {
-        OverlapMeter meter;
+        MsMeter meter;
         MasterMeter master;
         meter.reset( 900.0 );
         master.reset( 900.0 );
@@ -888,7 +904,7 @@ TEST(PlaybackPrepOverlapMeter, NothingOfThePrepFieldsWaitsForAWorkerHeldInsideTh
     // Neither that read nor a prep or stage span may wait. A span that never takes the lock can hold up nobody with it either:
     // a frame is published through it. The clock moves on only when the worker does. The 20 s is only how long a hang is
     // waited for; a pass never waits it.
-    OverlapMeter meter;
+    MsMeter meter;
     meter.reset( 980.0 );
     std::atomic<double> clock{ 1000.0 };
     std::promise<void> inside;
@@ -909,7 +925,7 @@ TEST(PlaybackPrepOverlapMeter, NothingOfThePrepFieldsWaitsForAWorkerHeldInsideTh
         meter.prepBegin( 985.0 );
         for( WorkStage stage : { WorkStage::Decode, WorkStage::Recon, WorkStage::Render } )
         {
-            StageWorkSpan span( meter, stage, []() { return 990.0; } );
+            StageWorkSpan span( meter, stage, []() { return at( 990.0 ); } );
         }
         s = meter.prepOverlap( 1000.0, 1000.0 );
         meter.announcePrepStamp();
@@ -928,7 +944,7 @@ TEST(PlaybackPrepOverlapMeter, NothingOfThePrepFieldsWaitsForAWorkerHeldInsideTh
 TEST(PlaybackPrepOverlapMeter, TheOlderFieldsKeepMastersValues)
 {
     // Reset 980, render 990 to 1007, Play 1000, Stop 1020, the row read at 1030: 17 ms, 1 start and a 50 ms window.
-    OverlapMeter meter;
+    MsMeter meter;
     MasterMeter master;
     meter.reset( 980.0 );
     master.reset( 980.0 );
@@ -948,29 +964,255 @@ TEST(PlaybackPrepOverlapMeter, TheOlderFieldsKeepMastersValues)
     ASSERT_NEAR( 3.0, prep.prepRenderOverlapMaxMs, 1e-9 );
 }
 
+namespace
+{
+
+// From one read of the app's clock to what overlap_summary prints, as RenderFrameThread.h and MainWindow.cpp do it.
+ClockStamp stampOf( const mlv_stage_timing_sample_t &sample ) { return ClockStamp{ sample.ticks, sample.ticks_per_second }; }
+
+// A counter of any rate; a rate of 1e9 is the POSIX clock, which gives seconds and nanoseconds.
+mlv_stage_timing_sample_t sampleAt( int64_t ticks, int64_t perSecond )
+{
+    return perSecond == 1000000000 ? mlv_stage_timing_sample_of_timespec( ticks / perSecond, ticks % perSecond )
+                                   : mlv_stage_timing_sample_of_counter( ticks, perSecond );
+}
+
+std::string printed( double ms ) { return QString::number( ms, 'f', 3 ).toStdString(); }
+
+// "12.345" as 12345: the printed text itself, in whole thousandths of a millisecond.
+int64_t printedThousandths( double ms )
+{
+    std::string digits = printed( ms );
+    digits.erase( digits.size() - 4, 1 );
+    return std::stoll( digits );
+}
+
+struct CounterSpan
+{
+    int64_t begin = 0;
+    int64_t end = 0;
+};
+using CounterSpans = std::vector<CounterSpan>;
+
+struct CounterPlay
+{
+    int64_t perSecond = 0;
+    CounterSpan window;
+    CounterSpans log[4];   // prep, decode, recon, render
+};
+
+PrepOverlap measured( const CounterPlay &play )
+{
+    const auto stamp = [&play]( int64_t ticks ) { return stampOf( sampleAt( ticks, play.perSecond ) ); };
+    OverlapMeter meter;
+    for( const CounterSpan &s : play.log[0] )
+    {
+        meter.prepBegin( stamp( s.begin ) );
+        meter.prepEnd( stamp( s.end ) );
+    }
+    const WorkStage stages[] = { WorkStage::Decode, WorkStage::Recon, WorkStage::Render };
+    for( int i = 0; i < 3; ++i )
+    {
+        for( const CounterSpan &s : play.log[i + 1] )
+        {
+            meter.workBegin( stages[i], stamp( s.begin ) );
+            meter.workEnd( stages[i], stamp( s.end ) );
+        }
+    }
+    return meter.prepOverlap( stamp( play.window.begin ), stamp( play.window.end ) );
+}
+
+// The oracle, in whole counts and with none of the meter's code: cut the window at every edge and look at each piece.
+struct SharedCounts
+{
+    int64_t busy = 0;
+    int64_t upstream = 0;
+    int64_t render = 0;
+};
+
+SharedCounts countPieces( const CounterPlay &play )
+{
+    std::vector<int64_t> cuts = { play.window.begin, play.window.end };
+    for( const CounterSpans &log : play.log )
+    {
+        for( const CounterSpan &s : log )
+        {
+            for( int64_t edge : { s.begin, s.end } ) if( edge > play.window.begin && edge < play.window.end ) cuts.push_back( edge );
+        }
+    }
+    std::sort( cuts.begin(), cuts.end() );
+    SharedCounts out;
+    size_t next[4] = {};
+    for( size_t i = 0; i + 1 < cuts.size(); ++i )
+    {
+        bool busy[4];
+        for( int log = 0; log < 4; ++log )
+        {
+            const CounterSpans &spans = play.log[log];
+            while( next[log] < spans.size() && spans[next[log]].end <= cuts[i] ) ++next[log];
+            busy[log] = next[log] < spans.size() && spans[next[log]].begin <= cuts[i];
+        }
+        if( !busy[0] ) continue;
+        const int64_t piece = cuts[i + 1] - cuts[i];
+        out.busy += piece;
+        if( busy[1] || busy[2] ) out.upstream += piece;
+        if( busy[3] ) out.render += piece;
+    }
+    return out;
+}
+
+// The two claims of a printed limit against the exact counts: never below them, and less than 0.001 ms above, however many
+// spans were added up. thousandths / 1e6 s against counts / perSecond s, multiplied out in whole numbers.
+bool limitHolds( double limitMs, int64_t counts, int64_t perSecond )
+{
+    const int64_t thousandths = printedThousandths( limitMs );
+    return thousandths * perSecond >= counts * 1000000 && ( thousandths - 1 ) * perSecond < counts * 1000000;
+}
+
+} // namespace
+
 TEST(PlaybackPrepOverlapMeter, APrintedLimitIsNeverBelowTheTimeItLimits)
 {
-    // Adversary pass 6, A2: ceil( ms * 1000 ) / 1000 prints 524.411 for these stamps of a 10 MHz clock, and that is less.
-    const double shared = 605244111 / 10000000.0 * 1000.0 - 600000001 / 10000000.0 * 1000.0;
-    ASSERT_TRUE( std::ceil( shared * 1000.0 ) / 1000.0 < shared );
-    std::mt19937_64 rng( 6 );
-    double sum = 0.0;
-    for( int i = 0; i < 200000; ++i )
+    // PR #1164 r8 review by sol, A2. A 10 MHz counter after 11.6 days: 10,000 stage spans inside 10,000 builds, together
+    // 100010.0001 ms. As doubles of milliseconds since the counter's zero they came to 100009.999.
+    for( int log = 1; log < 4; ++log )
     {
-        const int64_t from = static_cast<int64_t>( rng() % 100000000000ull );
-        const double span = static_cast<double>( from + static_cast<int64_t>( rng() % 20000000 ) ) / 10000000.0 * 1000.0
-                          - static_cast<double>( from ) / 10000000.0 * 1000.0;
-        sum += span;
-        for( const double ms : { i == 0 ? shared : span, sum } )
+        CounterPlay play;
+        play.perSecond = 10000000;
+        play.window = { 9999999999055, 10012498851066 };
+        for( int64_t i = 0; i < 10000; ++i )
         {
-            const double printed = QString::number( playback_overlap::roundedUpToThousandths( ms ), 'f', 3 ).toDouble();
-            ASSERT_TRUE( printed >= ms );
-            ASSERT_TRUE( printed - ms < 0.0021 );
+            const int64_t from = 10000000000055 + 1250000 * i;
+            const int64_t to = from + 100010 + ( i == 9999 ? 1 : 0 );
+            play.log[log].push_back( { from, to } );
+            play.log[0].push_back( { from - 10, to + 10 } );
         }
-        // Exact oracle: whole 1/1024 ms need no rounding, so the answer is an integer division rounded up.
-        const int64_t parts = static_cast<int64_t>( rng() % 1000000000000ull );
-        const double limit = playback_overlap::roundedUpToThousandths( static_cast<double>( parts ) / 1024.0 );
-        ASSERT_TRUE( limit == static_cast<double>( ( parts * 1000 + 1023 ) / 1024 ) / 1000.0 );
+        const SharedCounts exact = countPieces( play );
+        ASSERT_TRUE( ( log == 3 ? exact.render : exact.upstream ) == 1000100001 );
+        const PrepOverlap s = measured( play );
+        ASSERT_TRUE( s.prepMeasured );
+        ASSERT_EQ( std::string( "100010.001" ), printed( log == 3 ? s.prepRenderOverlapMaxMs : s.prepUpstreamOverlapMaxMs ) );
+        ASSERT_FALSE( log == 3 ? s.prepRenderOverlapExact : s.prepUpstreamOverlapExact );
+        ASSERT_EQ( std::string( "0.000" ), printed( log == 3 ? s.prepUpstreamOverlapMaxMs : s.prepRenderOverlapMaxMs ) );
+    }
+    // The POSIX clock after 5,000,000 s: one span from 10 to 10000011 ns is 10.000001 ms, and printed 10.000.
+    const int64_t uptime = 5000000 * int64_t( 1000000000 );
+    for( int log = 1; log < 4; ++log )
+    {
+        CounterPlay play;
+        play.perSecond = 1000000000;
+        play.window = { uptime, uptime + 20000000 };
+        play.log[0] = { { uptime + 5, uptime + 10000020 } };
+        play.log[log] = { { uptime + 10, uptime + 10000011 } };
+        const PrepOverlap s = measured( play );
+        ASSERT_TRUE( s.prepMeasured );
+        ASSERT_EQ( std::string( "10.001" ), printed( log == 3 ? s.prepRenderOverlapMaxMs : s.prepUpstreamOverlapMaxMs ) );
+    }
+}
+
+TEST(PlaybackPrepOverlapMeter, GeneratedPlaysAtAnyUptimeMatchAnExactCount)
+{
+    std::mt19937_64 rng( 9 );
+    const auto below = [&rng]( int64_t n ) { return static_cast<int64_t>( rng() % static_cast<uint64_t>( n ) ); };
+    int wrong = 0;
+    int plays = 0;
+    int limitsAboveZero = 0;
+    // 3579545 does not divide a second into whole nanoseconds or thousandths of a millisecond, nor do the last two.
+    for( const int64_t perSecond : { int64_t( 10000000 ), int64_t( 1000000000 ), int64_t( 3579545 ), int64_t( 2441407 ), int64_t( 3312000017 ) } )
+    {
+        for( const int64_t days : { 1, 12, 400 } )
+        {
+            for( int n = 0; n < 60; ++n )
+            {
+                CounterPlay play;
+                play.perSecond = perSecond;
+                const int64_t start = days * 86400 * perSecond + below( perSecond );
+                const int frames = 1 + static_cast<int>( below( n % 10 == 0 ? 3000 : 60 ) );
+                const int64_t period = perSecond / 24;
+                for( CounterSpans &log : play.log )
+                {
+                    // One plain rhythm in three, so that rounding errors of one sign would add up.
+                    const bool even = below( 3 ) == 0;
+                    const int64_t evenBegin = below( period / 2 );
+                    const int64_t evenLength = below( period / 2 );
+                    for( int f = 0; f < frames; ++f )
+                    {
+                        const int64_t from = start + f * period + ( even ? evenBegin : below( period / 2 ) );
+                        log.push_back( { from, from + ( even ? evenLength : below( period / 2 ) ) } );
+                    }
+                }
+                // Mostly the whole play; now and then edges that cut through it.
+                play.window = { start - 1, start + frames * period + 1 };
+                if( n % 3 == 0 ) play.window = { start + below( period ), start + frames * period - below( period / 2 ) };
+                const SharedCounts exact = countPieces( play );
+                const PrepOverlap s = measured( play );
+                ++plays;
+                if( exact.upstream > 0 && exact.render > 0 ) ++limitsAboveZero;
+                const double busyError = static_cast<double>( printedThousandths( s.prepBusyMs ) )
+                                       - static_cast<double>( exact.busy ) * 1000000.0 / static_cast<double>( perSecond );
+                if( !s.prepMeasured || !limitHolds( s.prepUpstreamOverlapMaxMs, exact.upstream, perSecond )
+                 || !limitHolds( s.prepRenderOverlapMaxMs, exact.render, perSecond )
+                 || s.prepUpstreamOverlapExact != ( exact.upstream == 0 ) || s.prepRenderOverlapExact != ( exact.render == 0 )
+                 || std::fabs( busyError ) > 0.501 )
+                {
+                    ++wrong;
+                }
+            }
+        }
+    }
+    std::cout << "[INFO] prep limits against exact counts: plays=" << plays << " both_limits_above_zero=" << limitsAboveZero
+              << " wrong=" << wrong << "\n";
+    ASSERT_EQ( 0, wrong );
+    ASSERT_TRUE( limitsAboveZero > plays / 2 );
+}
+
+TEST(PlaybackPrepOverlapMeter, AStampWithoutTheCounterMakesAllFivePrepFieldsUnavailable)
+{
+    const ClockStamp lost;   // what a sample of the fallback clock gives
+    // Sites 0 to 9: Play, Stop, then begin and end of prep, decode, recon and render. 10: none of them is lost.
+    for( const ClockStamp &bad : { lost, ClockStamp{ 10, 1000 } } )   // ...or a stamp of another counter
+    {
+        for( int site = 0; site <= 10; ++site )
+        {
+            OverlapMeter meter;
+            const auto stamp = [&]( int here, double ms ) { return here == site ? bad : at( ms ); };
+            meter.announcePrepStamp();
+            meter.prepBegin( stamp( 2, 10.0 ) );
+            for( int i = 0; i < 3; ++i )
+            {
+                const WorkStage stage = i == 0 ? WorkStage::Decode : i == 1 ? WorkStage::Recon : WorkStage::Render;
+                meter.announceWorkStamp( stage );
+                meter.workBegin( stage, stamp( 4 + 2 * i, 12.0 ) );
+                meter.announceWorkStamp( stage );
+                meter.workEnd( stage, stamp( 5 + 2 * i, 14.0 ) );
+            }
+            meter.announcePrepStamp();
+            meter.prepEnd( stamp( 3, 20.0 ) );
+            const PrepOverlap s = meter.prepOverlap( stamp( 0, 0.0 ), stamp( 1, 30.0 ) );
+            ASSERT_TRUE( s.prepMeasured == ( site == 10 ) );
+            ASSERT_FALSE( s.prepUpstreamOverlapExact || s.prepRenderOverlapExact );
+            // A lost Play or Stop is that play's alone. A lost span edge leaves a hole, so it stays.
+            meter.prepBegin( at( 40.0 ) );
+            meter.prepEnd( at( 41.0 ) );
+            ASSERT_TRUE( meter.prepOverlap( at( 35.0 ), at( 50.0 ) ).prepMeasured == ( site < 2 || site == 10 ) );
+        }
+    }
+}
+
+TEST(PlaybackPrepOverlapMeter, OneClockSampleIsOneReadInBothForms)
+{
+    // seconds is the very number mlv_stage_timing_now() makes of the same read, so elapsed_ms is unchanged.
+    ASSERT_TRUE( mlv_stage_timing_sample_of_counter( 9999999999055, 10000000 ).seconds == 9999999999055.0 / 10000000.0 );
+    ASSERT_TRUE( mlv_stage_timing_sample_of_timespec( 5000000, 10000011 ).seconds == 5000000.0 + 10000011.0 * 1e-9 );
+    ASSERT_TRUE( mlv_stage_timing_sample_of_timespec( 5000000, 10000011 ).ticks == 5000000010000011 );
+    for( int i = 0; i < 1000; ++i )
+    {
+        const double before = mlv_stage_timing_now();
+        const mlv_stage_timing_sample_t sample = mlv_stage_timing_sample();
+        const double after = mlv_stage_timing_now();
+        ASSERT_TRUE( before <= sample.seconds && sample.seconds <= after );
+        ASSERT_TRUE( sample.ticks_per_second > 0 );
+        ASSERT_NEAR( static_cast<double>( sample.ticks ) / static_cast<double>( sample.ticks_per_second ), sample.seconds, 1e-6 );
     }
 }
 
@@ -1068,7 +1310,7 @@ public:
             }
         }
 
-        OverlapMeter meter( m_capacity );
+        MsMeter meter( m_capacity );
         MasterMeter master;
         size_t next[6] = {};
         bool announced[6] = {};
@@ -1325,7 +1567,7 @@ TEST(PlaybackPrepOverlapMeter, LiveThreadsNeverGiveAWrongPrepNumber)
     // Real threads on one shared counter as the clock: prep, decode, recon and render, with the pipeline's lock around
     // the calls that feed the totals. Every window the meter calls measured must be exact, and the ring is small enough
     // for the writers to lap the reader.
-    OverlapMeter meter( 64 );
+    MsMeter meter( 64 );
     std::atomic<int> clock{ 0 };
     std::atomic<bool> stop{ false };
     std::mutex pipelineMutex;
@@ -1363,7 +1605,7 @@ TEST(PlaybackPrepOverlapMeter, LiveThreadsNeverGiveAWrongPrepNumber)
                 TickSpan s;
                 int last = 0;
                 {
-                    StageWorkSpan span( meter, workStage( stage ), [&]() { last = stamp(); return static_cast<double>( last ); } );
+                    StageWorkSpan span( meter, workStage( stage ), [&]() { last = stamp(); return at( last ); } );
                     s.begin = last;
                     pause( 400 );
                     span.end();
@@ -1579,10 +1821,8 @@ TEST(PlaybackPrepOverlapWiring, OnlyTheWorkerBuildIsTimedAndThePrepFieldsEndTheS
         "                .arg( knownMs( prep.prepMeasured, prep.prepBusyMs ),\n"
         "                      knownMs( prep.prepUpstreamOverlapExact, prep.prepUpstreamOverlapMaxMs ),\n"
         "                      knownMs( prep.prepRenderOverlapExact, prep.prepRenderOverlapMaxMs ),\n"
-        "                      atMostMs( prep.prepMeasured, prep.prepUpstreamOverlapMaxMs ),\n"
-        "                      atMostMs( prep.prepMeasured, prep.prepRenderOverlapMaxMs ) );") ) );
-    // A limit is rounded up: 0.0004 ms of shared time must not print as 0.000.
-    ASSERT_TRUE( mw.contains( QStringLiteral( "            return knownMs( known, playback_overlap::roundedUpToThousandths( ms ) );\n") ) );
+        "                      knownMs( prep.prepMeasured, prep.prepUpstreamOverlapMaxMs ),\n"
+        "                      knownMs( prep.prepMeasured, prep.prepRenderOverlapMaxMs ) );") ) );   // rounded up by the meter
     ASSERT_TRUE( mw.contains( QStringLiteral("            + rawPrefetchFields + prepOverlapFields;\n") ) );
 }
 
@@ -1608,11 +1848,14 @@ TEST(PlaybackPrepOverlapWiring, ThePrepFieldsTakeTheTwoStampsAndTheOlderFieldsTa
 
     // The GUI goes from the Play stamp straight on to the next line of master: nothing in between can wait.
     ASSERT_TRUE( begin.contains( QStringLiteral(
-        "    m_playbackSmokeStartTime = mlv_stage_timing_now();\n    m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );") ) );
+        "    m_playbackSmokeStartSample = mlv_stage_timing_sample();\n    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;\n"
+        "    m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );") ) );
     ASSERT_EQ( mw.count( QStringLiteral("m_playbackSmokeStartTime = ") ), 1 );
+    ASSERT_EQ( mw.count( QStringLiteral("mlv_stage_timing_sample()") ), 2 );   // Play and Stop, each read once
     // Nothing at all comes before the stop stamp: a wait there would make the play look longer.
     ASSERT_TRUE( finish.contains( QStringLiteral(
-        "\n{\n    if( !m_playbackSmokeActive ) return;\n\n    const double now = mlv_stage_timing_now();\n"
+        "\n{\n    if( !m_playbackSmokeActive ) return;\n\n    const mlv_stage_timing_sample_t stopSample = mlv_stage_timing_sample();\n"
+        "    const double now = stopSample.seconds;\n"
         "    const double elapsedMs = ( now - m_playbackSmokeStartTime ) * 1000.0;\n") ) );
 
     // The older fields: one reset and one read, where master has them, each with its own clock read. The row prints that
@@ -1629,12 +1872,12 @@ TEST(PlaybackPrepOverlapWiring, ThePrepFieldsTakeTheTwoStampsAndTheOlderFieldsTa
         "        hopOverlap = overlap;\n") ) );
     ASSERT_TRUE( finish.contains( QStringLiteral(".arg( overlap.windowMs, 0, 'f', 3 )") ) );
 
-    // The prep fields: the two stamps of elapsed_ms, as they are, and no lock on the way to the meter.
+    // The prep fields: the two clock reads of elapsed_ms, as counts, and no lock on the way to the meter.
     ASSERT_EQ( mw.count( QStringLiteral("pipelinePrepOverlap(") ), 1 );
-    ASSERT_TRUE( finish.contains( QStringLiteral("m_pRenderThread->pipelinePrepOverlap( m_playbackSmokeStartTime, now )\n") ) );
+    ASSERT_TRUE( finish.contains( QStringLiteral("m_pRenderThread->pipelinePrepOverlap( m_playbackSmokeStartSample, stopSample )\n") ) );
     ASSERT_TRUE( rfh.contains( QStringLiteral(
-        "double playStageTime, double stopStageTime ) const\n    {\n"
-        "        return m_overlapMeter.prepOverlap( playStageTime * 1000.0, stopStageTime * 1000.0 );\n    }\n") ) );
+        "const mlv_stage_timing_sample_t &stop ) const\n    {\n"
+        "        return m_overlapMeter.prepOverlap( overlapStampOf( play ), overlapStampOf( stop ) );\n    }\n") ) );
 }
 
 TEST(PlaybackPrepOverlapWiring, NoStageSpanHoldsAWaitForTheRenderThreadsLock)
@@ -1644,12 +1887,12 @@ TEST(PlaybackPrepOverlapWiring, NoStageSpanHoldsAWaitForTheRenderThreadsLock)
     ASSERT_EQ( rft.count( QStringLiteral("playback_overlap::StageWorkSpan overlapWork(") ), 4 );
 
     const QString decode = functionBody( rft, "void RenderFrameThread::decodeFrameForWorker(" );
-    ASSERT_TRUE( decode.contains( QStringLiteral("overlapWork( m_overlapMeter, playback_overlap::WorkStage::Decode, &overlapClockMs );") ) );
+    ASSERT_TRUE( decode.contains( QStringLiteral("overlapWork( m_overlapMeter, playback_overlap::WorkStage::Decode, &overlapClock );") ) );
     ASSERT_TRUE( decode.contains( QStringLiteral("    overlapWork.end();\n    const double decodeEndStageTime =") ) );
     ASSERT_FALSE( decode.contains( lock ) );
 
     const QString recon = functionBody( rft, "void RenderFrameThread::reconFrameForWorker(" );
-    const int reconFrom = recon.indexOf( QStringLiteral("overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );") );
+    const int reconFrom = recon.indexOf( QStringLiteral("overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );") );
     ASSERT_TRUE( reconFrom > recon.indexOf( QStringLiteral("drainPendingRetainedBayerReleasesLocked( locker );") ) );
     QString reconWork = recon.mid( reconFrom );
     const QString outside = QStringLiteral(
@@ -1670,7 +1913,7 @@ TEST(PlaybackPrepOverlapWiring, NoStageSpanHoldsAWaitForTheRenderThreadsLock)
         "Reason::CudaSuppressed;\n    }\n    else\n    {\n"
         "        // CPU-AMAZE-FULL-RES-OVERLAP-1: only here, so a warm that is skipped is no recon work\n" );
     const int warmFrom = warm.indexOf( notSkipped + QStringLiteral(
-        "        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );\n"
+        "        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );\n"
         "        done.outcome = playback_recon_warm_run::run( m_pMlvObject,") );
     ASSERT_TRUE( warmFrom > 0 );
     const int workFrom = warmFrom + static_cast<int>( notSkipped.size() );
@@ -1679,7 +1922,7 @@ TEST(PlaybackPrepOverlapWiring, NoStageSpanHoldsAWaitForTheRenderThreadsLock)
 
     const QString render = functionBody( rft, "void RenderFrameThread::renderDecodedSlot(" );
     ASSERT_TRUE( render.contains( QStringLiteral(
-        "overlapWork( m_overlapMeter, playback_overlap::WorkStage::Render, &overlapClockMs );\n    drawFrame( slotIndex,") ) );
+        "overlapWork( m_overlapMeter, playback_overlap::WorkStage::Render, &overlapClock );\n    drawFrame( slotIndex,") ) );
     ASSERT_TRUE( render.contains( QStringLiteral("               consumeReconnedRaw );\n    overlapWork.end();\n") ) );
     ASSERT_FALSE( render.contains( lock ) );
     ASSERT_FALSE( functionBody( rft, "void RenderFrameThread::drawFrame(" ).contains( lock ) );
@@ -1696,12 +1939,14 @@ TEST(PlaybackPrepOverlapWiring, EveryLiveSpanStampIsAnnouncedAndTakesNoLock)
     const QString rfh = readRepoText( "platform/qt/RenderFrameThread.h" );
     ASSERT_TRUE( rfh.contains( QStringLiteral(
         "        m_overlapMeter.announcePrepStamp();\n"
-        "        m_overlapMeter.prepBegin( overlapClockMs() );\n") ) );
+        "        m_overlapMeter.prepBegin( overlapClock() );\n") ) );
     ASSERT_TRUE( rfh.contains( QStringLiteral(
         "        m_overlapMeter.announcePrepStamp();\n"
-        "        m_overlapMeter.prepEnd( overlapClockMs() );\n") ) );
+        "        m_overlapMeter.prepEnd( overlapClock() );\n") ) );
     ASSERT_TRUE( rfh.contains( QStringLiteral(
-        "    static double overlapClockMs( void ) { return mlv_stage_timing_now() * 1000.0; }\n") ) );
+        "    static playback_overlap::ClockStamp overlapStampOf( const mlv_stage_timing_sample_t &sample )\n    {\n"
+        "        return playback_overlap::ClockStamp{ sample.ticks, sample.ticks_per_second };\n    }\n"
+        "    static playback_overlap::ClockStamp overlapClock( void ) { return overlapStampOf( mlv_stage_timing_sample() ); }\n") ) );
     const QString meter = readRepoText( "platform/qt/PlaybackDecodeRenderOverlap.h" );
     ASSERT_TRUE( meter.contains( QStringLiteral(
         "        m_meter.announceWorkStamp( m_stage );\n"
@@ -1719,6 +1964,7 @@ TEST(PlaybackPrepOverlapWiring, EveryLiveSpanStampIsAnnouncedAndTakesNoLock)
     };
     const QString parts[] = {
         part( "template <typename ListA, typename ListB>", "class SpanLog" ),
+        part( "inline double msRoundedUp(", "/*! Thread-safe:" ),
         part( "    /*! A begin while a span is open", "    const size_t m_capacity;" ),
         part( "    void announcePrepStamp()", "    PrepOverlap prepOverlap(" ),
         part( "    PrepOverlap prepOverlap(", "    ReconActivity reconActivity() const" ),

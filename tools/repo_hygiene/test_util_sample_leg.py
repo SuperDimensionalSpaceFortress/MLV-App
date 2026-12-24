@@ -1752,7 +1752,7 @@ def play_anchor_source_breaks(text: str) -> list[str]:
         breaks.append("the logInteractionEvent signature lost `bool traceOnly = false`")
     if text.count("beginPlaybackSmokeTelemetry();") != 1:
         breaks.append("beginPlaybackSmokeTelemetry(); is not called exactly once")
-    if text.count("m_playbackSmokeStartTime = mlv_stage_timing_now();") != 1:
+    if text.count("m_playbackSmokeStartSample = mlv_stage_timing_sample();\n    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;") != 1:
         breaks.append("the Play clock is not read exactly once")
     finish_at = text.find("void MainWindow::finishPlaybackSmokeTelemetry(")
     finish_end = text.find("\n}\n", finish_at)
@@ -1808,7 +1808,7 @@ class UtilSamplePlayAnchorSourceTests(unittest.TestCase):
 
     def test_sol_r9_b1_the_source_pin_is_red_on_each_mutation(self) -> None:
         begin_call = 'beginPlaybackSmokeTelemetry();'
-        clock = "m_playbackSmokeStartTime = mlv_stage_timing_now();"
+        clock = "m_playbackSmokeStartSample = mlv_stage_timing_sample();\n    m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;"
         elapsed = "const double elapsedMs = ( now - m_playbackSmokeStartTime ) * 1000.0;"
         toggled = self.text[self.text.index("void MainWindow::on_actionPlay_toggled(bool checked)"):]
         args_at = toggled.index('QStringLiteral("play.toggled.begin")')

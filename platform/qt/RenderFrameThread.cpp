@@ -2303,7 +2303,7 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
                          entry.request.requestSerial,
                          "phase3-3b-decoding" );
 
-    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Decode, &overlapClockMs );
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Decode, &overlapClock );
     FrameSlot &slot = m_frameSlots[entry.slotIndex];
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
@@ -2522,7 +2522,7 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
     else
     {
         // CPU-AMAZE-FULL-RES-OVERLAP-1: only here, so a warm that is skipped is no recon work
-        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );
+        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );
         done.outcome = playback_recon_warm_run::run( m_pMlvObject,
                                                      sourceFrameFor( entry.request.frameNumber ),
                                                      entry.warmScale,
@@ -2618,7 +2618,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                          entry.request.frameNumber,
                          entry.request.requestSerial,
                          "phase3-3c-recon" );
-    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );
     stampReconStage( "phase3_recon_after_state_transitions_stage_time" );
 
     const size_t rawPixelCount =
@@ -3423,7 +3423,7 @@ void RenderFrameThread::renderDecodedSlot( int slotIndex,
             mlv_stage_timing_now();
         m_activeRenderRequest = instrumentedRequest;
     }
-    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Render, &overlapClockMs );
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Render, &overlapClock );
     drawFrame( slotIndex,
                ( consumeDecodedRaw || consumeReconnedRaw )
                    ? m_frameSlots[slotIndex].rawImage16.data()
