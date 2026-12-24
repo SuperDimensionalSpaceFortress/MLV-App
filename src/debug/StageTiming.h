@@ -28,11 +28,19 @@
 #    undef MLV_STAGE_TIMING_DEFINED_NOMINMAX
 #  endif
 #else
+#  include <fcntl.h>
 #  include <time.h>
+#  include <unistd.h>
 #endif
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#if !defined(_WIN32) && !defined(__cplusplus) && defined(__STRICT_ANSI__)
+/* -std=c99 hides the POSIX fdopen() that mlv_stage_timing_open_log() calls. An undeclared call would cut its pointer to an
+ * int, so it is declared here; where <stdio.h> does show it, this only repeats the declaration. */
+extern FILE * fdopen(int fd, const char * mode);
 #endif
 
 #if defined(_MSC_VER)
@@ -124,6 +132,24 @@ static inline FILE * mlv_stage_timing_published_stream(void)
 #endif
 }
 
+/* fopen(path, "a") whose open does not wait. A named log that does not open is tried again on every record, so the open runs
+ * on a frame's thread, and on POSIX fopen() of a FIFO that no process reads waits for a reader. O_NONBLOCK makes that open
+ * fail at once (ENXIO). It is cleared before the first write, so the stream then writes as one from fopen() does. */
+static inline FILE * mlv_stage_timing_open_log(const char * path)
+{
+#if defined(_WIN32)
+    return fopen(path, "a");
+#else
+    const int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0666);
+    if (fd < 0) return NULL;
+    const int flags = fcntl(fd, F_GETFL);
+    FILE * log = NULL;
+    if (flags != -1 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != -1) log = fdopen(fd, "a");
+    if (!log) close(fd);
+    return log;
+#endif
+}
+
 /* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named. Threads that find no stream open each open one; the
  * first to publish its own wins, and the others close theirs unused and take the winner's. A named log that does not open
  * publishes nothing: this record goes to stderr and the next one tries the log again, so one failed open in one place does
@@ -135,7 +161,7 @@ static inline FILE * mlv_stage_timing_stream(void)
 
     MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
     const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
-    FILE * opened = (path && path[0] != '\0') ? fopen(path, "a") : stderr;
+    FILE * opened = (path && path[0] != '\0') ? mlv_stage_timing_open_log(path) : stderr;
     if (!opened)
     {
         stream = mlv_stage_timing_published_stream();   /* another thread may have opened it meanwhile */
