@@ -846,27 +846,50 @@ TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
     const Arm reference = runArm(job, {});
     ASSERT_TRUE(reference.result.success && reference.result.allSamplesMeasured && reference.result.workersSampled > 0);
 
-    // Incomplete child outcome (default 0/0/false) must fall back instead of publishing sampledInChild=true.
-    const auto incomplete = [&](int started, int sampled, bool measured) {
-        return runArm(job, [=](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+    // Incomplete or impossible child outcome must fall back instead of publishing sampledInChild=true.
+    const auto runChild = [&](const Sampler::Job &targetJob, int started, int sampled, bool measured) {
+        return runArm(targetJob, [=](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
             return Sampler::IsolatedOutcome{reference.result.curve, QString(), started, sampled, measured};
         });
     };
-    for (const auto &bad : {incomplete(0, 0, false), incomplete(1, 0, true), incomplete(1, 1, false), incomplete(0, 1, true)})
+    for (const auto &bad : {
+             runChild(job, 0, 0, false),
+             runChild(job, 1, 0, true),
+             runChild(job, 1, 1, false),
+             runChild(job, 0, 1, true),
+             runChild(job, 2, 2, true),
+             runChild(job, 2, 1, true),
+             runChild(job, 1, 2, true)})
     {
         ASSERT_FALSE(bad.result.sampledInChild);
         ASSERT_EQ(std::string("incomplete_child_measurement"), bad.result.fallback.toStdString());
         ASSERT_TRUE(bad.result.success && bad.result.allSamplesMeasured && bad.result.workersSampled > 0);
     }
 
-    // Verified child outcome preserves all measurement counts on sampledInChild=true.
-    const Arm verified = runArm(job, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
-        return Sampler::IsolatedOutcome{reference.result.curve, QString(), 2, 2, true};
-    });
-    ASSERT_TRUE(verified.result.success && verified.result.sampledInChild);
-    ASSERT_EQ(2, verified.result.workersStarted);
-    ASSERT_EQ(2, verified.result.workersSampled);
-    ASSERT_TRUE(verified.result.allSamplesMeasured);
+    // Valid child outcome within workerCount=1 preserves measurement counts on sampledInChild=true.
+    const Arm verified1 = runChild(job, 1, 1, true);
+    ASSERT_TRUE(verified1.result.success && verified1.result.sampledInChild);
+    ASSERT_EQ(1, verified1.result.workersStarted);
+    ASSERT_EQ(1, verified1.result.workersSampled);
+    ASSERT_TRUE(verified1.result.allSamplesMeasured);
+
+    // Valid multi-worker outcome within workerCount=2 succeeds; exceeding bounds or dark-frame cap fails closed.
+    const Sampler::Job twoWorkerJob = clipJob(path, 2, 2);
+    const Arm verified2 = runChild(twoWorkerJob, 2, 2, true);
+    ASSERT_TRUE(verified2.result.success && verified2.result.sampledInChild);
+    ASSERT_EQ(2, verified2.result.workersStarted);
+    ASSERT_EQ(2, verified2.result.workersSampled);
+    ASSERT_TRUE(verified2.result.allSamplesMeasured);
+    for (const auto &bad : {runChild(twoWorkerJob, 3, 2, true), runChild(twoWorkerJob, 2, 3, true)})
+    {
+        ASSERT_FALSE(bad.result.sampledInChild);
+        ASSERT_EQ(std::string("incomplete_child_measurement"), bad.result.fallback.toStdString());
+    }
+    Sampler::Job darkJob = twoWorkerJob;
+    darkJob.receipt.setDarkFrameEnabled(1);
+    const Arm badDarkCount = runChild(darkJob, 2, 2, true);
+    ASSERT_FALSE(badDarkCount.result.sampledInChild);
+    ASSERT_EQ(std::string("incomplete_child_measurement"), badDarkCount.result.fallback.toStdString());
 }
 
 TEST(LookAssistSamplerProcess, DecoderOutputDoesNotReachTheReply)
@@ -1496,6 +1519,19 @@ TEST(LookAssistSamplerProcess, AReceiptWithAnExternalDarkFrameStartsNoChild)
     ASSERT_TRUE(arm.result.curve.isEmpty());
     ASSERT_EQ(size_t(0), arm.childPids.size());
     ASSERT_TRUE(arm.childrenGone());
+
+    // Mode gate alone: filename does NOT end with "mlv", yet darkFrameEnabled() == 1 still blocks child spawn.
+    Sampler::Job modeOnly = clipJob(tinyClip(), 2, 1);
+    ASSERT_FALSE(modeOnly.receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive));
+    modeOnly.receipt.setDarkFrameEnabled(1);
+    const Arm modeOnlyArm = runArm(modeOnly, childFor(tinyClip()));
+    ASSERT_EQ(1, modeOnlyArm.deliveries);
+    ASSERT_FALSE(modeOnlyArm.result.success);
+    ASSERT_FALSE(modeOnlyArm.result.sampledInChild);
+    ASSERT_EQ(std::string("external_dark_frame"), modeOnlyArm.result.fallback.toStdString());
+    ASSERT_TRUE(modeOnlyArm.result.curve.isEmpty());
+    ASSERT_EQ(size_t(0), modeOnlyArm.childPids.size());
+    ASSERT_TRUE(modeOnlyArm.childrenGone());
 }
 
 /* The decoder takes a pixel map for the clip's camera and size from the current folder. Such a clip is sampled in the player.

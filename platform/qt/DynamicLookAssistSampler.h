@@ -540,7 +540,12 @@ private:
             if( isCancelled() ) return;
             if( !outcome.curve.isEmpty() )
             {
-                if( outcome.allSamplesMeasured && outcome.workersStarted > 0 && outcome.workersSampled > 0 )
+                ReceiptSettings requested = task.job.receipt;
+                const int maxWorkers = requested.darkFrameEnabled() == 1
+                    ? 1 : qBound( 1, task.job.workerCount, 4 );
+                if( outcome.allSamplesMeasured
+                    && outcome.workersStarted >= 1 && outcome.workersStarted <= maxWorkers
+                    && outcome.workersSampled >= 1 && outcome.workersSampled <= outcome.workersStarted )
                 {
                     result.success = true;
                     result.sampledInChild = true;
