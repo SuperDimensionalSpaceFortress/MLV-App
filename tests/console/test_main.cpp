@@ -249,26 +249,29 @@ std::string console_helper_mode(int argc, char ** argv)
 
 int main(int argc, char ** argv)
 {
+    // Read before QCoreApplication: it removes its own options (-qmljsdebugger=...) from argv, which moves a later argument to the front.
+    const std::string helper = console_helper_mode(argc, argv);
+    const bool helper_has_value = argc > 2;
+    const std::string helper_value = helper_has_value ? argv[2] : "";
+
     test_runtime::force_single_threaded_pipeline();
     QCoreApplication app(argc, argv);
 
-    const std::string helper = console_helper_mode(argc, argv);
     if (helper == "--pipeline-noisy-helper") {
         return run_noisy_pipeline_helper();
     }
     if (helper == "--pipeline-match-helper") {
         return run_pipeline_match_helper();
     }
-    if (helper == "--batch-pool-holder" && argc > 2) {
-        return run_batch_pool_holder(QString::fromLocal8Bit(argv[2]));
+    if (helper == "--batch-pool-holder" && helper_has_value) {
+        return run_batch_pool_holder(QString::fromLocal8Bit(helper_value.c_str()));
     }
     if (helper == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
         return run_batch_sleeper();
     }
     if (helper == "--rgb16to8-child") {
-        const std::string mode = argc > 2 ? argv[2] : "";
-        const int code = run_playback_rgb16_to_rgb8_child(mode);
-        std::cout << "RGB16TO8_CHILD mode=" << mode << " exit=" << code
+        const int code = run_playback_rgb16_to_rgb8_child(helper_value);
+        std::cout << "RGB16TO8_CHILD mode=" << helper_value << " exit=" << code
                   << " settings_snapshots=" << PlaybackSettingsSnapshot::constructed() << std::endl;
         return code;
     }

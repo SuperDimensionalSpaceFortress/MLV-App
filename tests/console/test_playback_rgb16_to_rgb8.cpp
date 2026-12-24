@@ -274,6 +274,32 @@ TEST(PlaybackRgb16ToRgb8, AHelperModeIsOnlyTheFirstArgument)
     ASSERT_EQ(std::string(), modeOf({}));
 }
 
+// Adversary r10 A1: QCoreApplication removes its own options from argv, so a mode read after it can be a later argument moved to the
+// front (-qmljsdebugger=port:3768 --rgb16to8-child bad). main() must read the mode and its value first.
+TEST(PlaybackRgb16ToRgb8, TheHelperModeIsReadBeforeQtEditsTheArguments)
+{
+    const auto readBeforeQt = [](const QString & source) {
+        const auto mainAt = source.indexOf(QStringLiteral("int main("));
+        const auto appAt = source.indexOf(QStringLiteral("QCoreApplication app(argc, argv)"), mainAt);
+        const auto modeAt = source.indexOf(QStringLiteral("= console_helper_mode(argc, argv);"), mainAt);
+        const auto valueAt = source.indexOf(QStringLiteral("argv[2]"), mainAt);
+        return mainAt >= 0 && modeAt > mainAt && modeAt < appAt && valueAt > mainAt && valueAt < appAt
+            && source.indexOf(QStringLiteral("argv[2]"), appAt) < 0 && source.count(QStringLiteral("console_helper_mode(argc, argv)")) == 1;
+    };
+    const QString open = QStringLiteral("int main(int argc, char ** argv) {\n");
+    const QString mode = QStringLiteral("helper = console_helper_mode(argc, argv);\n");
+    const QString value = QStringLiteral("value = argv[2];\n");
+    const QString app = QStringLiteral("QCoreApplication app(argc, argv);\n");
+    ASSERT_TRUE(readBeforeQt(open + mode + value + app));
+    ASSERT_FALSE(readBeforeQt(open + app + mode + value));
+    ASSERT_FALSE(readBeforeQt(open + mode + app + value));
+    ASSERT_FALSE(readBeforeQt(open + value + app + mode));
+    ASSERT_FALSE(readBeforeQt(open + mode + value + app + mode));
+    ASSERT_FALSE(readBeforeQt(open + mode + value + app + value));
+
+    ASSERT_TRUE(readBeforeQt(readRepoText(QStringLiteral("tests/console/test_main.cpp"))));
+}
+
 // Class pin: a relaunch with a test filter runs main() past the snapshot, so only test_main.cpp may spell that option.
 TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
 {
