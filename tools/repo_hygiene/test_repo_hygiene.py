@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -5085,6 +5086,52 @@ class RepoHygieneTests(unittest.TestCase):
                 gone = git(fx["repo"], "rev-parse", "--verify", fx["ref"], check=False).returncode != 0
                 self.assertTrue(gone, "git made the branch again")
 
+    def test_stash_promote_refuses_a_recovery_branch_name_that_another_ref_would_answer_for(self) -> None:
+        real_run_git = hygiene_core.run_git
+        # `worktree add` takes the short name, so these are what git would check out with the branch gone.
+        shadows = ("refs/{}", "refs/tags/{}", "refs/remotes/{}", "refs/remotes/{}/HEAD")
+        for shadow, had_branch in [(shadow, True) for shadow in shadows] + [("refs/remotes/{}", False)]:
+            with self.subTest(shadow=shadow, had_branch=had_branch):
+                fx = self.renumbered_stash_fixture()
+                if had_branch:
+                    git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+                git(fx["repo"], "update-ref", shadow.format(fx["branch"]), fx["b"])
+                registered = git(fx["repo"], "worktree", "list", "--porcelain").stdout
+
+                def delete_before_the_add(root: Path, args: list, check: bool = False) -> object:
+                    if list(args[-4:-2]) == ["worktree", "add"]:
+                        git(fx["repo"], "update-ref", "-d", fx["ref"])
+                    return real_run_git(root, args, check)
+
+                with patch.object(hygiene_core, "run_git", delete_before_the_add):
+                    with self.assertRaisesRegex(HygieneError, "also names"):
+                        fx["apply"]()
+                self.assertFalse(os.path.lexists(fx["wt"]), "another ref was checked out")
+                self.assertEqual(git(fx["repo"], "worktree", "list", "--porcelain").stdout, registered)
+                kept = git(fx["repo"], "show-ref", "--verify", "--quiet", fx["ref"], check=False).returncode == 0
+                self.assertEqual(kept, had_branch, "nothing was changed")
+
+    @unittest.skipUnless(os.name == "nt", "junctions are an NTFS feature")
+    def test_inventory_sees_a_retargeted_junction_without_walking_into_it(self) -> None:
+        import _winapi
+
+        outside = self.tempdir / "junction-targets"
+        for name in ("a", "b"):
+            (outside / name).mkdir(parents=True)
+            (outside / name / "f.bin").write_bytes(b"four")
+        run = self.tempdir / "junction-run"
+        (run / "sub").mkdir(parents=True)
+        (run / "sub" / "own.bin").write_bytes(b"ab")
+        link = run / "sub" / "cache"
+        _winapi.CreateJunction(str(outside / "a"), str(link))
+        first = hygiene_core.path_inventory(run)
+        self.assertEqual(hygiene_core.path_inventory(run), first)
+        os.rmdir(link)  # removes the junction, not what it names
+        _winapi.CreateJunction(str(outside / "b"), str(link))
+        later = hygiene_core.path_inventory(run)
+        self.assertNotEqual(later["entries_digest"], first["entries_digest"])
+        self.assertEqual((later["file_count"], later["bytes"]), (1, 2), "nothing behind the junction is counted")
+
     def test_stash_promote_leaves_alone_a_worktree_moved_into_the_recovery_path_after_the_add(self) -> None:
         real_run_git = hygiene_core.run_git
         fx = self.renumbered_stash_fixture()
@@ -5110,7 +5157,7 @@ class RepoHygieneTests(unittest.TestCase):
         hooks.mkdir()
         log = self.tempdir / f"hook-{fx['repo'].name}.log"
         hook = hooks / "post-checkout"
-        hook.write_text(f"#!/bin/sh\necho ran >> '{log.as_posix()}'\n", encoding="utf-8", newline="\n")
+        hook.write_text(f"#!/bin/sh\necho ran >> {shlex.quote(log.as_posix())}\n", encoding="utf-8", newline="\n")
         hook.chmod(0o755)
         git(fx["repo"], "config", "core.hooksPath", hooks.as_posix())
         fx["apply"]()

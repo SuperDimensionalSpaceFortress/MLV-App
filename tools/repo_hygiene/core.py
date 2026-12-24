@@ -569,8 +569,19 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
         dir_links = [name for name in dirs if (root_path / name).is_symlink()]
         dirs[:] = [name for name in dirs if name not in dir_links]
         files = sorted(files + dir_links)
-        entries.extend(canonical_json([normalize_rel(str((root_path / name).relative_to(path))), "dir"]) for name in dirs)
-        dirs[:] = [name for name in dirs if not is_reparse_point(root_path / name)]
+        walked: List[str] = []
+        for name in dirs:
+            child = root_path / name
+            entry = [normalize_rel(str(child.relative_to(path))), "dir"]
+            if not is_reparse_point(child):
+                walked.append(name)
+            else:
+                try:
+                    entry.append(os.readlink(child))  # a junction is never walked; its own target text is a fact
+                except (OSError, ValueError):  # a reparse point that is not a link, such as a cloud placeholder
+                    pass
+            entries.append(canonical_json(entry))
+        dirs[:] = walked
         if ".git" in dirs:
             contains_git = True
         dir_count += len(dirs)
@@ -606,8 +617,8 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
         "contains_git": contains_git,
         "source_like_sample": source_like,
         "sample": sample,
-        # Name, size and mtime of every entry walked (a link: name and link text): a same-size rewrite moves neither
-        # `bytes` nor the root's mtime.
+        # Name, size and mtime of every entry walked (a link or junction: name and link text): a same-size rewrite
+        # moves neither `bytes` nor the root's mtime.
         "entries_digest": sha256_text("\n".join(sorted(entries)), 32),
         "truncated": stopped,
     }
@@ -1819,6 +1830,16 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
     wt_exists = os.path.lexists(wt_path)
     if wt_exists:
         verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
+    if not wt_exists:
+        # `worktree add` takes the short name: with the branch gone, git would check out another ref it also names.
+        for other in (f"refs/{branch}", f"refs/tags/{branch}", f"refs/remotes/{branch}", f"refs/remotes/{branch}/HEAD"):
+            shadow = run_git(repo_root, ["show-ref", "--verify", "--quiet", other])
+            commands.append(command_record(shadow, mutates=False))
+            if shadow.returncode != 1:
+                raise HygieneError(
+                    f"{other} also names {branch}, or could not be read, so it could be checked out instead of the "
+                    "recovery branch; nothing was changed"
+                )
     branch_created = existing.returncode != 0
     if branch_created:
         # An all-zero old value means "must not exist": a branch that appeared since the read is not overwritten.
