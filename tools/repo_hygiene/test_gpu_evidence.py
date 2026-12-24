@@ -745,6 +745,8 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out='not-launched'),
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=r'C:\synthetic\dispatch-OTHER-CARD.log'),
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=rf"C:\synthetic\dispatch-{orig_rows[0]['id']}0.log"),
+                dict(status='done', pid=None, fired=None, note='not ADMITTED-TERMINAL: admission failed'),
+                dict(status='done', pid=None, fired=None, note='DONE OTHER-ID (ADMITTED-TERMINAL: wrong action)'),
                 dict(status='fired', pid=None, fired=None, out=None),
                 dict(status='fired', pid=0, fired='no', out='not-launched'),
             ):
@@ -785,7 +787,7 @@ Add-Content "$PSScriptRoot/calls" $Id
                 status='done',
                 pid=None,
                 fired=None,
-                note='ADMITTED-TERMINAL: same-run admission proven',
+                note='ADMITTED-TERMINAL by the fire-time gate: same-run admission proven',
             )
             gate.publish(pending, [admitted_row])
             admitted_rec = subprocess.run(command, capture_output=True, timeout=30)

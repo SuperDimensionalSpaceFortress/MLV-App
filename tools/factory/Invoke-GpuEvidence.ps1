@@ -95,7 +95,8 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         $null -eq $existing[0].pid -and
         $null -eq $existing[0].fired -and
         $existing[0].note -is [string] -and
-        $existing[0].note -match '\bADMITTED-TERMINAL\b')
+        ($existing[0].note -cmatch '^ADMITTED-TERMINAL by the fire-time gate: ' -or
+         $existing[0].note -cmatch ('^DONE ' + [regex]::Escape($id) + ' \(ADMITTED-TERMINAL: ')))
     $isProvenDone = ($existing.Count -eq 1 -and
         $existing[0].status -eq 'done' -and
         ($existing[0].pid -is [int] -or $existing[0].pid -is [long]) -and $existing[0].pid -gt 0 -and
