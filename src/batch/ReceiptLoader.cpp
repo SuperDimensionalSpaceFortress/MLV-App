@@ -68,6 +68,11 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
     ReceiptSettings loaded = *receipt;
     const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
     {
+        if( !Rxml.namespaceUri().isEmpty() )
+        {
+            Rxml.raiseError( QStringLiteral( "<receipt> element must not use an XML namespace" ) );
+            return;
+        }
         int versionReceipt = 0;
         if( Rxml.attributes().size() != 0 )
             versionReceipt = Rxml.attributes().at(0).value().toInt();

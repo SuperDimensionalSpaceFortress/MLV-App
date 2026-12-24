@@ -2068,4 +2068,53 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
         ASSERT_EQ(-200, receipt.dualIsoEvCorrection());
         ASSERT_EQ(0, receipt.dualIsoBlackDelta());
     }
+
+    // r6 (sol r5 / luna r5 A1): a namespaced <receipt> root must fail atomically instead of silently dropping
+    // namespace-guarded Dual ISO fields while keeping unguarded fields like dualIsoEvCorrection.
+    const char *const nsRoots[] = {
+        "<receipt xmlns=\"urn:receipt\" version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+        "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+        "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>",
+        "<root xmlns=\"urn:receipt\"><receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+        "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+        "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt></root>",
+        "<r:receipt xmlns:r=\"urn:receipt\" version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+        "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+        "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></r:receipt>",
+    };
+    for (const char *xml : nsRoots)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIso(2);
+        receipt.setDualIsoEvCorrection(77);
+        receipt.setDualIsoBlackDelta(55);
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(xml), &receipt));
+        ASSERT_EQ(2, receipt.dualIso());
+        ASSERT_EQ(77, receipt.dualIsoEvCorrection());
+        ASSERT_EQ(55, receipt.dualIsoBlackDelta());
+    }
+
+    // Plain root with explicit empty xmlns="" still loads; a child in a foreign default xmlns is skipped (#1008 R17bA4).
+    {
+        ReceiptSettings emptyNsRoot;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt xmlns=\"\" version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+            "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"),
+            &emptyNsRoot));
+        ASSERT_EQ(1, emptyNsRoot.dualIsoForced());
+        ASSERT_EQ(1, emptyNsRoot.dualIso());
+        ASSERT_EQ(-200, emptyNsRoot.dualIsoEvCorrection());
+        ASSERT_EQ(0, emptyNsRoot.dualIsoBlackDelta());
+
+        ReceiptSettings foreignChild;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta xmlns=\"urn:other\">0</dualIsoBlackDelta></receipt>"),
+            &foreignChild));
+        ASSERT_EQ(1, foreignChild.dualIsoForced());
+        ASSERT_EQ(1, foreignChild.dualIso());
+        ASSERT_EQ(-1, foreignChild.dualIsoBlackDelta());
+    }
 }
