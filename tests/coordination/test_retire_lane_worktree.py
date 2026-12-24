@@ -4457,6 +4457,16 @@ UNRESOLVED_EXECUTED_SITES = {
          "$captureCommand is `& '<bundle capture script>' -Exe .. -Clip .. -OutDir ..` plus an exit-code suffix (:585, :588): quoted paths and "
          "numbers, a synchronous venue-side capture"),
     ],
+    "tools/profiling/dual-venue/Invoke-VenueChain.ps1": [
+        ("[void]$ps.AddScript($script:transcriptKindScript.ToString()).AddArgument([string[]]$Paths)",
+         "VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r1 (adversary A7): Get-TranscriptRefusalsWithin reads the kind of each transcript name on a worker runspace bounded by the "
+         "room before -DeadlineUtc. $script:transcriptKindScript is a { } literal of this file (its only writer), which the AST scans as code: it calls "
+         "[IO.File]::GetAttributes on each path and launches nothing"),
+        ("[void]$ps.AddScript($script:transcriptPinScript.ToString()).AddArgument($Path)",
+         "VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A1/A2): Lock-TranscriptName pins a transcript name on a worker runspace bounded by the room before "
+         "-DeadlineUtc. $script:transcriptPinScript is a { } literal of this file (its only writer), which the AST scans as code: it checks its grant, then calls "
+         "[VenueLegSpecNative]::PinFinal on the path and launches nothing"),
+    ],
     "tools/profiling/dual-venue/Invoke-VenueBaseline.ps1": [
         ("[void]$ps.AddScript($Script.ToString())",
          "Invoke-Bounded runs its caller's [scriptblock] on a worker runspace; both callers in this file pass a { } literal (a Test-Path / "

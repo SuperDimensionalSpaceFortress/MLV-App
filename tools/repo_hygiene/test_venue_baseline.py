@@ -63,6 +63,8 @@ FAKE_CHAIN = r"""
 param([string]$Venue, [string]$LegSpec, [string]$Backend = '', [string]$RunDir, [string]$SourceCommit, [string]$BuildManifestSha256, [switch]$PreferQuietWindows,
       [int]$QuietMaxWaitSec = 0, [string]$DeadlineUtc = '', [string]$Purpose = '')
 $mode = $(if ($env:FAKE_CHAIN_MODE) { $env:FAKE_CHAIN_MODE } else { 'ok' })
+# legfailtranscript (r5, adversary pass 8 A1): the cuda chain's leg fails (exit 7), then the cpu chain stops TRANSCRIPT_PATH_REFUSED (exit 2)
+if ($mode -ceq 'legfailtranscript') { $mode = $(if ($Backend -ceq 'cuda') { 'legfail' } else { 'transcript' }) }
 Add-Content -LiteralPath $env:FAKE_CHAIN_LOG -Value ("CALL backend=$Backend venue=$Venue commit=$SourceCommit manifest=$BuildManifestSha256 prefer=$($PreferQuietWindows.IsPresent) deadline=$DeadlineUtc legspec=$LegSpec pid=$PID")
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $specs = @($LegSpec -split ',' | Where-Object { $_ })
@@ -120,6 +122,8 @@ $legs = foreach ($s in $specs) {
             if ($env:FAKE_CHAIN_HL_REFUSED -ceq '1') { $row['class'] = 'HOSTLOAD_PROVISIONAL'; $row['hostLoadState'] = 'unknown'; $row['hostLoadProvisional'] = $true }
             [pscustomobject]$row
         }
+        # transcript (VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r5, adversary pass 7 A8): the row the real chain writes when it stops TRANSCRIPT_PATH_REFUSED (its gate.log is a directory)
+        { $_ -ceq 'transcript' } { [pscustomobject]@{ name = $name; spec = $s; backend = $Backend; status = 'NOT_RUN'; verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = "path=$(Join-Path $RunDir 'gate.log') kind=directory" } }
         { $_ -ceq 'legfail' -or ($_ -ceq 'ranfail' -and $n -gt 1) } { [pscustomobject]@{ name = $name; spec = $s; backend = $Backend; status = 'LEG_FAILED'; verdict = 'QUIET'; outcome = 'INVALID'; printedOutcome = 'PASS'; legExit = 5; receipt = $null } }
         default { [pscustomobject]@{ name = $name; spec = $s; backend = $Backend; status = 'NOT_RUN'; verdict = 'DEADLINE'; reason = 'deadline-before-leg' } }
     }
@@ -135,6 +139,9 @@ switch ($mode) {
     'emptyok' { Emit $legs 0 $null }
     'deadline' { Emit $legs 3 'DEADLINE' }
     'gate' { Emit $legs 4 'GATE_UNREADABLE' }
+    'transcript' { Emit $legs 2 'TRANSCRIPT_PATH_REFUSED' }
+    # transcriptskipped (r5, adversary pass 8 A7): exit 2 TRANSCRIPT_PATH_REFUSED whose only refusal-shaped row is no NOT_RUN row (a SKIPPED row naming another run's path)
+    'transcriptskipped' { Emit @([pscustomobject]@{ name = 'x'; spec = 'x'; backend = $Backend; status = 'SKIPPED'; verdict = 'TRANSCRIPT_PATH_REFUSED'; reason = 'path=D:\other-run\gate.log kind=directory' }) 2 'TRANSCRIPT_PATH_REFUSED' }
     'noresult' { 'the chain died'; exit 0 }
     'sleep' { Start-Sleep -Seconds 300; exit 0 }
 }
@@ -264,6 +271,327 @@ class VenueBaselineTests(unittest.TestCase):
         self.assertFalse(self.run_dir.exists())
         self.assertEqual(self.chain_calls(), [])
         self.assertFalse((self.case / "hub-count.txt").exists())
+
+    def test_tdr1_a_chain_transcript_name_that_is_a_directory_is_refused_before_any_chain(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 (the chain's PR #1000 pass-7 A10 sibling here): <RunDir>\\chain-<backend>.out.txt was written by a throwing WriteAllText AFTER the
+        chain ran, so a directory at that name lost every row and BASELINE_RESULT. It is a typed USAGE refusal before any chain, hub-load sample or venue read."""
+        for b in ("cuda", "cpu"):
+            with self.subTest(b):
+                self.setUp()
+                (self.run_dir / f"chain-{b}.out.txt").mkdir(parents=True)
+                p = self.run_baseline()
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertRegex(p.stdout, r"BASELINE_EXIT code=2 reason=USAGE detail=TRANSCRIPT_PATH_REFUSED path=.*chain-" + b + r"\.out\.txt kind=directory")
+                self.assertEqual(self.chain_calls(), [], "a chain started")
+                self.assertFalse((self.case / "hub-count.txt").exists(), "the hub load was sampled")
+                self.assertEqual(json.loads((self.run_dir / "baseline-result.json").read_text(encoding="utf-8"))["reason"], "USAGE")
+                self.assertTrue((self.run_dir / f"chain-{b}.out.txt").is_dir())
+
+    def test_tdr5_p7_a8_a_chains_own_transcript_refusal_keeps_its_cause_and_its_path(self) -> None:
+        """r5 (adversary pass 7 on 30283798, A8): a chain that stopped TRANSCRIPT_PATH_REFUSED (exit 2, an agreeing CHAIN_RESULT) was labelled 'refused its arguments (CHAIN_USAGE)'
+        and the refused name was dropped. It keeps reason USAGE (exit 2, as the baseline's own transcript refusal) with the chain's TRANSCRIPT_PATH_REFUSED record and path."""
+        p = self.run_baseline(mode="transcript")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual((res["exitCode"], res["reason"]), (2, "USAGE"), res)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], "old: 'the cuda chain refused its arguments (CHAIN_USAGE)'\n" + p.stdout)
+        self.assertIn("gate.log kind=directory", res["detail"])
+        self.assertNotIn("CHAIN_USAGE", res["detail"])
+        self.assertRegex(p.stdout, r"BASELINE_EXIT code=2 reason=USAGE rows=0 detail=TRANSCRIPT_PATH_REFUSED path=.*gate\.log kind=directory")
+        self.assertEqual([c["stopReason"] for c in res["chains"]], ["TRANSCRIPT_PATH_REFUSED"], res)
+
+    def test_tdr5_p8_a1_a_later_chains_transcript_refusal_after_a_failed_leg_keeps_its_cause_and_path(self) -> None:
+        """r5 (adversary pass 8 on e25ce2c2, A1): the r5 branch ran only while nothing was typed, so a cpu chain's TRANSCRIPT_PATH_REFUSED after the cuda chain's LEG_FAILED
+        (which lets the next backend run) was dropped with its path. The first cause still decides the exit (LEG_FAILED, 25); the later refusal and its path are kept in the detail."""
+        p = self.run_baseline(mode="legfailtranscript")
+        self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(res["reason"], "LEG_FAILED", res)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], "old: the cpu chain's refusal and its path were dropped\n" + p.stdout)
+        self.assertRegex(res["detail"], r"chain-cpu[\\/]+gate\.log kind=directory")
+        self.assertEqual([c["stopReason"] for c in res["chains"]], [None, "TRANSCRIPT_PATH_REFUSED"], res)
+
+    def test_tdr5_p8_a7_only_a_not_run_row_names_the_refused_path(self) -> None:
+        """r5 (adversary pass 8 on e25ce2c2, A7, minor): the path was taken from ANY row with the verdict (a SKIPPED row naming another run's folder). Only a NOT_RUN refusal row counts."""
+        p = self.run_baseline(mode="transcriptskipped")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=unknown", res["detail"], res)
+        self.assertNotIn("other-run", res["detail"], "old: a SKIPPED row's path was published as this chain's refusal\n" + p.stdout)
+
+    def test_r7_p11_a5_a_result_or_rows_file_that_cannot_be_written_never_costs_the_typed_result(self) -> None:
+        """r7 (r6 pass 11 A5, = pass 10 A4): the chain's TRANSCRIPT_PATH_REFUSED handoff reached the run's end, and there WriteAllText of baseline-result.json (a directory at that
+        name) threw before BASELINE_EXIT, BASELINE_RESULT and the typed exit 2; with baseline-rows.jsonl a directory, WriteAllBytes threw before the preserved exit 25 and the
+        appended cpu refusal reached stdout. Both writes are best effort now: the failure is reported on stderr and the typed result and exit stand."""
+        cases = (
+            # (blocked name, fake chain mode, the typed exit, its reason)
+            ("baseline-result.json", "transcript", 2, "USAGE"),
+            ("baseline-rows.jsonl", "legfailtranscript", 25, "LEG_FAILED"),
+        )
+        for blocked, mode, code, reason in cases:
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                (self.run_dir / blocked).mkdir(parents=True)
+                p = self.run_baseline(mode=mode)
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                res = self.result(p.stdout)
+                self.assertEqual((res["exitCode"], res["reason"]), (code, reason), res)
+                self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], res)
+                self.assertRegex(p.stdout, rf"BASELINE_EXIT code={code} reason={reason} ")
+                self.assertIn(blocked, p.stderr, "the failed write is reported, not silent")
+                self.assertTrue((self.run_dir / blocked).is_dir(), "the blocking directory was touched")
+
+    def test_r7_p11_a5_sibling_a_trend_folder_that_cannot_be_made_never_costs_the_typed_result(self) -> None:
+        """r7 (pass 11 A5 sibling sweep, same sink class): a FILE where the trend folder should be. Checked RED-first and it was already green on 79783990 (red-a5-2.txt: the
+        folder step does not throw past the typed result), so no code changed for it; this test pins that the run still ends with the typed cause (the cuda LEG_FAILED, exit 25,
+        with the cpu chain's transcript refusal in its detail), BASELINE_EXIT on stdout and the run-dir rows copy kept, whatever the trend folder is.
+        r12 (pass 19 A1): master refuses a -TrendFile with a file for an ancestor at admission, so the file is made while the cuda chain runs."""
+        self.trend = self.state / "blocked" / "baseline-trend.jsonl"
+        self._chain_that_first(f"if (-not [IO.File]::Exists('{self.state / 'blocked'}')) {{ [IO.File]::WriteAllText('{self.state / 'blocked'}', 'a file where the trend folder should be') }}")
+        p = self.run_baseline(mode="legfailtranscript")
+        self.assertTrue((self.state / "blocked").is_file(), "the fixture did not block the trend folder")
+        self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual((res["exitCode"], res["reason"]), (25, "LEG_FAILED"), res)
+        self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], res)
+        self.assertRegex(p.stdout, r"BASELINE_EXIT code=25 reason=LEG_FAILED ")
+        self.assertTrue((self.run_dir / "baseline-rows.jsonl").is_file(), "the run-dir rows copy was not kept")
+
+    def _chain_that_first(self, ps: str) -> None:
+        # the fake chain behind a wrapper that runs `ps` first: a path that goes bad AFTER the baseline admitted it, while a chain runs
+        wrap = self.case / "wrapped-chain.ps1"
+        wrap.write_text(f"{ps}\n& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.chain}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        self.chain = wrap
+
+    def test_r8_p12_a4_rows_appended_counts_only_rows_the_trend_file_kept(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r8 (pass 12 A4): with a LEG_FAILED already typed, a failed trend append was dropped silently and rowsAppended still said
+        rows.Count, so a run whose rows reached neither sink (the run-dir copy and the trend file both directories) published rowsAppended=1. rowsAppended now counts the rows
+        the trend file took, and the typed detail names the failed append and whether the run-dir copy holds the rows. The first cause still decides the exit (LEG_FAILED, 25).
+        r12 (pass 19 A1): master refuses a -TrendFile that is a directory at admission, so the directory is made while the cuda chain runs."""
+        cases = (
+            # (rows copy blocked, trend blocked, rowsAppended is the produced count, text the detail must carry)
+            (True, True, False, "no copy of the rows is on disk"),
+            (False, True, False, "baseline-rows.jsonl"),
+            (False, False, True, None),   # control: both sinks fine, every row counted, no append failure named
+        )
+        for rows_blocked, trend_blocked, counted, needle in cases:
+            with self.subTest(rows_blocked=rows_blocked, trend_blocked=trend_blocked):
+                self.setUp()
+                if rows_blocked:
+                    (self.run_dir / "baseline-rows.jsonl").mkdir(parents=True)
+                if trend_blocked:
+                    self._chain_that_first(f"[void][IO.Directory]::CreateDirectory('{self.trend}')")
+                p = self.run_baseline(mode="legfailtranscript")
+                self.assertEqual(p.returncode, 25, p.stdout + p.stderr)
+                res = self.result(p.stdout)
+                self.assertEqual(res["reason"], "LEG_FAILED", res)
+                produced = int(re.search(r"BASELINE_EXIT code=25 reason=LEG_FAILED rows=(\d+)", p.stdout).group(1))
+                self.assertGreater(produced, 0, p.stdout)
+                if counted:
+                    self.assertEqual(res["rowsAppended"], produced, res)
+                    self.assertEqual(len(self.trend_rows()), produced)
+                    self.assertNotIn("TREND_APPEND_FAILED", res["detail"], res)
+                else:
+                    self.assertEqual(res["rowsAppended"], 0, "old: rowsAppended counted rows no trend file took\n" + json.dumps(res))
+                    self.assertIn("TREND_APPEND_FAILED", res["detail"], "old: the failed append was dropped under the earlier LEG_FAILED\n" + json.dumps(res))
+                    self.assertIn(needle, res["detail"], res)
+                    self.assertTrue(res["detail"].startswith("a leg process of the cuda chain"), "the first cause must lead the detail\n" + res["detail"])
+                self.assertIn("TRANSCRIPT_PATH_REFUSED path=", res["detail"], res)
+
+    def test_r8_p12_a9_sibling_a_venue_in_another_case_is_the_canonical_venue(self) -> None:
+        """r8 (pass 12 A9 sibling, Invoke-VenueBaseline.ps1): ValidateSet('bachelor', 'ultra-magnus') accepts -Venue Ultra-Magnus and kept that spelling for the chain call, the
+        claim status read and the ordinal receipt venue check. The venue is the canonical lower-case word after binding."""
+        p = self.run_baseline("-Venue", "Ultra-Magnus")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = self.chain_calls()
+        self.assertTrue(calls, p.stdout)
+        for c in calls:
+            self.assertIn(" venue=ultra-magnus ", c, "old: the chain got the caller's spelling\n" + c)
+        self.assertEqual(self.result(p.stdout)["venue"], "ultra-magnus")
+
+    def test_tdr2_a7_a_pre_chain_refusal_prints_its_baseline_result_line_even_when_the_json_cannot_be_written(self) -> None:
+        """r1 pass 3 A7: Stop-Baseline (every refusal before a chain) printed BASELINE_EXIT and wrote baseline-result.json, but no BASELINE_RESULT line, so a caller reading stdout
+        (the run's own contract) got no typed result, and with baseline-result.json blocked (a directory there) no result at all. The line is on stdout now, the json's content."""
+        for blocked in (False, True):
+            with self.subTest(blocked=blocked):
+                self.setUp()
+                (self.run_dir / "chain-cuda.out.txt").mkdir(parents=True)
+                if blocked:
+                    (self.run_dir / "baseline-result.json").mkdir()
+                p = self.run_baseline()
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                res = self.result(p.stdout)
+                self.assertEqual((res["exitCode"], res["reason"]), (2, "USAGE"), res)
+                self.assertIn("TRANSCRIPT_PATH_REFUSED", res["detail"])
+                self.assertIn("chain-cuda.out.txt kind=directory", res["detail"])
+                self.assertEqual(self.chain_calls(), [], "a chain started")
+                if not blocked:
+                    self.assertEqual(json.loads((self.run_dir / "baseline-result.json").read_text(encoding="utf-8")), res)
+
+    def test_tdr2_a2_a_link_put_at_a_chain_transcript_during_the_run_is_never_written_through(self) -> None:
+        """r1 pass 3 A2 (this script's sibling): the copy chain-<backend>.out.txt was written by name with WriteAllText, which follows a link, so a link put there while the
+        chain ran (to an operator file) truncated its target. The name is pinned for the write now: the link is refused, the target keeps its bytes, and only the copy is lost."""
+        operator = self.case / "operator.txt"
+        operator.write_text("keep", encoding="utf-8")
+        wrap = self.case / "late-link-chain.ps1"
+        wrap.write_text("$i = [Array]::IndexOf([string[]]$args, '-RunDir')\n"
+                        "$t = Join-Path (Split-Path -Parent ([string]$args[$i + 1])) 'chain-cuda.out.txt'\n"
+                        f"if (-not (Test-Path -LiteralPath $t)) {{ try {{ New-Item -ItemType SymbolicLink -Path $t -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }} }}\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.chain}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        self.chain = wrap
+        p = self.run_baseline()
+        if not (self.run_dir / "chain-cuda.out.txt").is_symlink():
+            self.skipTest("this host cannot make a file symlink")
+        self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the transcript copy was written through the link\n" + p.stdout + p.stderr)
+        self.assertIn("chain transcript write failed for cuda", p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+        self.assertEqual(len(self.chain_calls()), 2, "the cpu chain did not run")
+
+    def test_tdr3_a1_a_junctioned_run_dir_copy_is_pinned_at_its_final_path_and_never_written_through_a_leaf_link(self) -> None:
+        """VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r3 (r2 pass 5 A1, this script's sibling): under a junctioned -RunDir the copy's pin refused the link on the way and the copy was
+        written BY NAME, unpinned, so a leaf replaced by a link (to an operator file) between the kind check and the write was written through. The pin is taken at the
+        folder's FINAL path now and only that path is written. The link is injected right before the write (a mutated copy of the script beside the original)."""
+        probe = self.case / "symlink-probe"
+        try:
+            os.symlink(self.case / "nothing", probe)
+            probe.unlink()
+        except OSError as e:
+            self.skipTest(f"this host cannot make a file symlink: {e}")
+        # r7 (hosted CI on c799638d): the junction's target is under the case's own .claude-state, so its FINAL path still passes the -RunDir rule (a LOCAL path under a
+        # .claude-state directory); outside it the run was a USAGE refusal on a host whose TEMP is not under .claude-state (it passed only where TEMP is)
+        real = self.state / "real-run"
+        real.mkdir(parents=True)
+        if self.run_dir.exists():
+            shutil.rmtree(self.run_dir)
+        self.run_dir.parent.mkdir(parents=True, exist_ok=True)
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(self.run_dir), str(real)], capture_output=True, text=True)
+        if mk.returncode != 0:
+            self.skipTest(f"no junction: {mk.stdout}{mk.stderr}")
+        operator = self.case / "operator.txt"
+        operator.write_text("keep", encoding="utf-8")
+        text = BASELINE.read_text(encoding="utf-8")
+        anchors = re.findall(r"(?m)^[ \t]*\[IO\.File\]::WriteAllText\(\$(?:P|pp), \$Text\)\r?\n", text)
+        self.assertEqual(len(anchors), 1, "mutation anchor changed")
+        # (a refused pin had already CREATED the leaf through the junction, OPEN_ALWAYS: the race removes it and puts the link there, as pass 5 A1 describes)
+        inject = (f"            try {{ Remove-Item -LiteralPath $P -Force -ErrorAction Stop }} catch {{ }}\n"
+                  f"            try {{ New-Item -ItemType SymbolicLink -Path $P -Target '{operator}' -ErrorAction Stop | Out-Null }} catch {{ }}\n")
+        mut = DV / f"Invoke-VenueBaseline.mut-tdr3-{os.getpid()}.ps1"
+        mut.write_text(text.replace(anchors[0], inject + anchors[0]), encoding="utf-8")
+        self.addCleanup(lambda: mut.unlink(missing_ok=True))
+        a = self.args()
+        a[a.index(str(BASELINE))] = str(mut)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=240, env=self.env(FAKE_CHAIN_MODE="ok", FAKE_VALIDATOR_MODE="advisory", FAKE_RECEIPT_OUTCOME="PASS"), stdin=subprocess.DEVNULL)
+        self.assertEqual(operator.read_text(encoding="utf-8"), "keep", "the transcript copy was written through a link at its leaf\n" + p.stdout + p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+        for b in ("cuda", "cpu"):
+            t = real / f"chain-{b}.out.txt"
+            self.assertFalse(t.is_symlink(), f"{b}: the leaf was replaced while it was pinned")
+            self.assertTrue(t.is_file(), f"{b}: the copy was not written at the pinned path\n" + p.stdout + p.stderr)
+
+    def test_tdr3_a2_invoke_bounded_ends_at_its_not_after_time_in_slices(self) -> None:
+        """r2 pass 5 A2 (this script's sibling): Invoke-Bounded waited ONE WaitOne of its whole grant, sampled before the wait, and its transcript-kind preflight had no deadline
+        of its own. It takes -NotAfterUtc now and slices the wait, so a worker that hangs past it is given up within a slice of that instant (a 30 s grant, a 1 s end)."""
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{BASELINE}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-Bounded' }, $true); . ([scriptblock]::Create($f.Extent.Text)); "
+            "$sw = [Diagnostics.Stopwatch]::StartNew(); $r = Invoke-Bounded { Start-Sleep -Seconds 20; 'late' } @() 30 ([DateTime]::UtcNow.AddSeconds(1)); "
+            "$t = $sw.Elapsed.TotalSeconds; $c = Invoke-Bounded { 'fast' } @() 30 ([DateTime]::UtcNow.AddSeconds(10)); "
+            "\"timedOut=$($r.timedOut) under3=$($t -lt 3.0) over09=$($t -ge 0.9) control=$($c.ok):$($c.value)\""],
+            capture_output=True, text=True, timeout=120)
+        self.assertIn("timedOut=True under3=True over09=True control=True:fast", out.stdout, out.stdout + out.stderr)
+
+    def test_r9_p14_a1_invoke_bounded_names_the_deadline_cut_it_saw(self) -> None:
+        """r9 (the chain's adversary pass 14 A1, this script's siblings :305/:315): Invoke-Bounded's wait that ended on -NotAfterUtc returned the same answer as one its
+        $Sec cap ended, so the caller judged it by reading the wall clock AGAIN, and a clock stepped back made a deadline cut a USAGE refusal. It now says which end it saw
+        (deadlineCut, from the clock reading that ended the wait). Control: a cut by $Sec with the deadline far away is not the deadline's."""
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{BASELINE}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-Bounded' }, $true); . ([scriptblock]::Create($f.Extent.Text)); "
+            "$d = Invoke-Bounded { Start-Sleep -Seconds 20; 'late' } @() 30 ([DateTime]::UtcNow.AddSeconds(1)); "
+            "$c = Invoke-Bounded { Start-Sleep -Seconds 20; 'late' } @() 1 ([DateTime]::UtcNow.AddMinutes(10)); "
+            "\"d=$($d.timedOut):$($d.deadlineCut) c=$($c.timedOut):$($c.deadlineCut)\""],
+            capture_output=True, text=True, timeout=120)
+        self.assertIn("d=True:True c=True:False", out.stdout, "old: d=True: (no cause)\n" + out.stdout + out.stderr)
+
+    def test_r10_p16_a1_invoke_bounded_keeps_a_late_answer_for_its_caller(self) -> None:
+        """r10 (the chain's adversary pass 16 A1, this script's siblings :136/:143/:313/:327): an answer that came after $Sec (the caller descheduled past its grant) was
+        disposed unread, so the kind worker's '#DEADLINE' (a forward step it saw, undone before the caller looked) was lost and a full 30 s grant read USAGE
+        (TRANSCRIPT_PATH_REFUSED kind=unanswered) instead of BASELINE_CAP_EXCEEDED (exit 24). A worker that completed after the wait loop's last slice was abandoned unread
+        the same way. Both are still refused as late (ok=false, timedOut), and the value they carried is now handed back. The caller's pause is a fixture: 1.5 s injected
+        after the wait loop of the production function. Control: an answer within $Sec is ok, and a worker still running when the caller looks is abandoned (no value)."""
+        text = BASELINE.read_text(encoding="utf-8")
+        tok = "# VENUE-CHAIN-TRANSCRIPT-DIR-REFUSE-1 r2 (r1 pass 3 A4 sibling): an answer is used only when"   # the first line after the wait loop
+        self.assertEqual(text.count(tok), 1, "seam anchor changed")
+        out = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            f"Import-Module '{DV / 'VenueChain.psm1'}' -Force -DisableNameChecking; "
+            f"$tok = $null; $perr = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{BASELINE}', [ref]$tok, [ref]$perr); "
+            "$f = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq 'Invoke-Bounded' }, $true); "
+            f". ([scriptblock]::Create($f.Extent.Text.Replace('{tok}', 'Start-Sleep -Milliseconds 1500 {tok}'))); "
+            "$late = Invoke-Bounded { '#DEADLINE' } @() 1 ([DateTime]::UtcNow.AddMinutes(10)); "
+            "$after = Invoke-Bounded { Start-Sleep -Milliseconds 400; '#DEADLINE' } @() 30 ([DateTime]::UtcNow.AddMilliseconds(200)); "
+            "$hung = Invoke-Bounded { Start-Sleep -Seconds 20; 'x' } @() 1 ([DateTime]::UtcNow.AddMinutes(10)); "
+            ". ([scriptblock]::Create($f.Extent.Text)); $ok = Invoke-Bounded { 'fast' } @() 30 ([DateTime]::UtcNow.AddMinutes(10)); "
+            "\"late=$($late.ok):$($late.timedOut):$($late.value) after=$($after.ok):$($after.deadlineCut):$($after.value) hung=$($hung.ok):$($null -eq $hung.value) ok=$($ok.ok):$($ok.value)\""],
+            capture_output=True, text=True, timeout=120)
+        self.assertIn("late=False:True:#DEADLINE after=False:True:#DEADLINE hung=False:True ok=True:fast", out.stdout,
+                      "old: late=False:True: (the value dropped), after=False:True: (abandoned unread)\n" + out.stdout + out.stderr)
+
+    def test_r9_p12_a5_a_kind_check_its_floored_allowance_ended_is_the_cap_stop(self) -> None:
+        """r9 (adversary pass 12 A5, and pass 14 A1's sibling :318): the transcript-kind grant is the whole seconds left before the deadline (30 s cap). A worker that did not
+        answer within a grant SHORTER than the cap was cut by the deadline's room, yet with the fraction of a second the floor left the caller read UtcNow < deadline and
+        refused it as USAGE (TRANSCRIPT_PATH_REFUSED kind=unanswered, exit 2). It is the cap's stop now: BASELINE_CAP_EXCEEDED, exit 24, and no chain runs."""
+        text = BASELINE.read_text(encoding="utf-8")
+        anchors = re.findall(r"(?m)^[ \t]*\$tp = Join-Path \$Dir \"chain-\$b\.out\.txt\"\r?\n", text)
+        self.assertEqual(len(anchors), 1, "mutation anchor changed")
+        mut = DV / f"Invoke-VenueBaseline.mut-r9p12a5-{os.getpid()}.ps1"
+        mut.write_text(text.replace(anchors[0], "        Start-Sleep -Seconds 60   # TEST FIXTURE: the -RunDir share stalls\n" + anchors[0]), encoding="utf-8")
+        self.addCleanup(lambda: mut.unlink(missing_ok=True))
+        a = self.args("-MaxTotalSec", "12", "-KillGraceSec", "0")
+        a[a.index(str(BASELINE))] = str(mut)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=180, env=self.env(FAKE_CHAIN_MODE="ok", FAKE_VALIDATOR_MODE="advisory", FAKE_RECEIPT_OUTCOME="PASS"), stdin=subprocess.DEVNULL)
+        self.assertEqual(p.returncode, EXIT["BASELINE_CAP_EXCEEDED"], "old: USAGE (2), TRANSCRIPT_PATH_REFUSED kind=unanswered\n" + p.stdout + p.stderr)
+        self.assertNotIn("TRANSCRIPT_PATH_REFUSED", p.stdout)
+        self.assertEqual(self.chain_calls(), [])
+
+    def test_r10_p15_a3_a_stalled_transcript_copy_never_spends_the_next_chains_budget(self) -> None:
+        """r10 (adversary pass 15 A3, introduced): the cuda chain's transcript copy ran on a fresh 30 s grant BEFORE the cpu chain started, whose -DeadlineUtc is the run's
+        one deadline, so a copy whose folder lookup stalled spent the cpu chain's budget: cpu skipped, BASELINE_CAP_EXCEEDED. The copies are written after the LAST chain
+        now, each on a grant of -ProbeTimeoutSec: both chains run and a stalled copy costs only itself (one stderr line). The stall is a fixture (40 s before the pin)."""
+        text = BASELINE.read_text(encoding="utf-8")
+        anchor = "        $rc = [VenueLegSpecNative]::PinFinalBy($P, [string[]]@(), $QpcEnd, $UtcEnd, [ref]$h, [ref]$pp, [ref]$e)\n"
+        self.assertEqual(text.count(anchor), 1, "mutation anchor changed")
+        mut = DV / f"Invoke-VenueBaseline.mut-r10p15a3-{os.getpid()}.ps1"
+        mut.write_text(text.replace(anchor, "        Start-Sleep -Seconds 40   # TEST FIXTURE: the copy's folder lookup stalls\n" + anchor), encoding="utf-8")
+        self.addCleanup(lambda: mut.unlink(missing_ok=True))
+        a = self.args("-MaxTotalSec", "25", "-KillGraceSec", "0", "-ProbeTimeoutSec", "5")
+        a[a.index(str(BASELINE))] = str(mut)
+        p = subprocess.run(a, capture_output=True, text=True, timeout=240, env=self.env(FAKE_CHAIN_MODE="ok", FAKE_VALIDATOR_MODE="advisory", FAKE_RECEIPT_OUTCOME="PASS"), stdin=subprocess.DEVNULL)
+        self.assertNotEqual(p.returncode, EXIT["BASELINE_CAP_EXCEEDED"], "old: the cuda copy spent the cpu chain's budget\n" + p.stdout + p.stderr)
+        self.assertIn("BASELINE_CHAIN backend=cpu start", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(sum("cpu" in c for c in self.chain_calls()), 1, self.chain_calls())
+        self.assertIn("chain transcript write failed for cuda", p.stderr, "the stalled copy is reported, not silent")
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+
+    def test_tdr1_r1_a10_a_chain_transcript_directory_made_during_the_run_costs_only_the_copy(self) -> None:
+        """r1 adversary A10: the transcript was written by a throwing WriteAllText after the chain ran, so a directory made at chain-cuda.out.txt while the cuda chain ran threw
+        away that chain's rows, the cpu chain and BASELINE_RESULT. The copy is best-effort now (one stderr line); the result is read from the captured stdout."""
+        wrap = self.case / "late-dir-chain.ps1"
+        wrap.write_text("$i = [Array]::IndexOf([string[]]$args, '-RunDir')\n"
+                        "New-Item -ItemType Directory -Force -Path (Join-Path (Split-Path -Parent ([string]$args[$i + 1])) 'chain-cuda.out.txt') | Out-Null\n"
+                        f"& ([Environment]::ProcessPath) -NoProfile -NonInteractive -File '{self.chain}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+        self.chain = wrap
+        p = self.run_baseline()
+        self.assertTrue((self.run_dir / "chain-cuda.out.txt").is_dir(), p.stdout + p.stderr)
+        self.assertIn("chain transcript write failed for cuda", p.stderr)
+        res = self.result(p.stdout)
+        self.assertEqual(p.returncode, res["exitCode"], p.stdout + p.stderr)
+        self.assertEqual(len(self.chain_calls()), 2, "the cpu chain did not run after the cuda transcript was lost")
+        self.assertTrue((self.run_dir / "chain-cpu.out.txt").is_file())
 
     def test_whatif_default_venue_is_ultra_magnus(self) -> None:
         p = self.run_baseline("-WhatIf")
