@@ -171,20 +171,40 @@ public:
     }
 
 private:
-    // What Sampler::clipIndex() reads of an open clip. The copy is quick, also for a clip with millions of frames; the digest of it
-    // is not, so the sampler thread computes that.
+    // What Sampler::clipIndex() reads of an open clip. Only immutable indexed fields are copied (never live worker
+    // counters, mutable VIDF headers, or mutex state). The copy is quick, also for a clip with millions of frames; the
+    // digest is computed on the sampler thread.
     struct ClipCopy
     {
-        mlvObject_t clip;
+        mlvObject_t clip = {};
         std::vector<frame_index_t> frames;
         std::vector<uint16_t> table;
 
-        explicit ClipCopy(const mlvObject_t &open) : clip(open)
+        explicit ClipCopy(const mlvObject_t &open)
         {
-            if (open.video_index) frames.assign(open.video_index, open.video_index + open.frames);
-            if (open.linearise_lut) table.assign(open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES);
-            clip.video_index = open.video_index ? frames.data() : nullptr;
-            clip.linearise_lut = open.linearise_lut ? table.data() : nullptr;
+            clip.RAWI = open.RAWI;
+            clip.original_black_level = open.original_black_level;
+            clip.original_white_level = open.original_white_level;
+            clip.MLVI = open.MLVI;
+            clip.RAWC = open.RAWC;
+            clip.IDNT = open.IDNT;
+            clip.EXPO = open.EXPO;
+            clip.WBAL = open.WBAL;
+            clip.DISO = open.DISO;
+            clip.DARK = open.DARK;
+            clip.dark_frame_offset = open.dark_frame_offset;
+            clip.filenum = open.filenum;
+            clip.frames = open.frames;
+            if (open.video_index && open.frames > 0)
+            {
+                frames.assign(open.video_index, open.video_index + open.frames);
+                clip.video_index = frames.data();
+            }
+            if (open.linearise_lut)
+            {
+                table.assign(open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES);
+                clip.linearise_lut = table.data();
+            }
         }
         ClipCopy(const ClipCopy &) = delete;
         ClipCopy &operator=(const ClipCopy &) = delete;
@@ -516,14 +536,27 @@ private:
                     }
                     else
                     {
+                        bool clearedReadOnly = false;
                         if ((childInfo.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 && isReadOnly)
                         {
-                            FILE_BASIC_INFO basic = {};
-                            const DWORD attrs = childInfo.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
-                            basic.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
-                            SetFileInformationByHandle(child, FileBasicInfo, &basic, sizeof(basic));
+                            // Never mutate a shared attribute on a hard-linked file (or when link count is unknown).
+                            FILE_STANDARD_INFO stdInfo = {};
+                            if (GetFileInformationByHandleEx(child, FileStandardInfo, &stdInfo, sizeof(stdInfo))
+                                && stdInfo.NumberOfLinks == 1)
+                            {
+                                FILE_BASIC_INFO basic = {};
+                                const DWORD attrs = childInfo.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+                                basic.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
+                                clearedReadOnly = SetFileInformationByHandle(child, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+                            }
                         }
                         ok = markDeleteByHandle(child);
+                        if (!ok && clearedReadOnly)
+                        {
+                            FILE_BASIC_INFO restore = {};
+                            restore.FileAttributes = childInfo.dwFileAttributes;
+                            SetFileInformationByHandle(child, FileBasicInfo, &restore, sizeof(restore));
+                        }
                     }
                 }
                 CloseHandle(child);
@@ -783,6 +816,36 @@ private:
             handle = nullptr;
         }
 
+        template <typename UpdateFn>
+        static bool configureChildAttributes(LPPROC_THREAD_ATTRIBUTE_LIST list, DWORD_PTR handleListAttribute,
+                                             HANDLE (&inherited)[3], UpdateFn &&updateFn,
+                                             STARTUPINFOEXW &startup, QProcess::CreateProcessArguments *a)
+        {
+            startup.StartupInfo = *a->startupInfo;
+            startup.StartupInfo.cb = sizeof(startup);
+            startup.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
+            startup.StartupInfo.wShowWindow = SW_HIDE;
+            // Only the three standard handles: not the player's open clip, nor another process's pipes.
+            inherited[0] = startup.StartupInfo.hStdInput;
+            inherited[1] = startup.StartupInfo.hStdOutput;
+            inherited[2] = startup.StartupInfo.hStdError;
+            if (!updateFn(list, 0, handleListAttribute, inherited, sizeof(inherited), nullptr, nullptr))
+            {
+                // Fail closed so CreateProcessW cannot launch with a job-only attribute list.
+                a->inheritHandles = false;
+                a->applicationName = nullptr;
+                a->arguments = nullptr;
+                startup.lpAttributeList = nullptr;
+                a->startupInfo = &startup.StartupInfo;
+                a->flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+                return false;
+            }
+            startup.lpAttributeList = list;
+            a->startupInfo = &startup.StartupInfo;
+            a->flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+            return true;
+        }
+
         bool start(QProcess &child)
         {
             handle = CreateJobObjectW(nullptr, nullptr);
@@ -799,30 +862,21 @@ private:
             // PROC_THREAD_ATTRIBUTE_JOB_LIST and PROC_THREAD_ATTRIBUTE_HANDLE_LIST, also for older MinGW headers.
             constexpr DWORD_PTR jobListAttribute = 0x0002000D;
             constexpr DWORD_PTR handleListAttribute = 0x00020002;
-            const bool ready = UpdateProcThreadAttribute(list, 0, jobListAttribute, &handle, sizeof(handle), nullptr, nullptr);
+            const bool ready = UpdateProcThreadAttribute(list, 0, jobListAttribute, &handle, sizeof(handle), nullptr, nullptr) != FALSE;
+            bool handleListReady = false;
             if (ready)
             {
                 STARTUPINFOEXW startup = {};
                 HANDLE inherited[3] = {};
                 child.setCreateProcessArgumentsModifier([&](QProcess::CreateProcessArguments *a) {
-                    startup.StartupInfo = *a->startupInfo;
-                    startup.StartupInfo.cb = sizeof(startup);
-                    startup.StartupInfo.dwFlags |= STARTF_USESHOWWINDOW;
-                    startup.StartupInfo.wShowWindow = SW_HIDE;
-                    // Only the three standard handles: not the player's open clip, nor another process's pipes.
-                    inherited[0] = startup.StartupInfo.hStdInput;
-                    inherited[1] = startup.StartupInfo.hStdOutput;
-                    inherited[2] = startup.StartupInfo.hStdError;
-                    UpdateProcThreadAttribute(list, 0, handleListAttribute, inherited, sizeof(inherited), nullptr, nullptr);
-                    startup.lpAttributeList = list;
-                    a->startupInfo = &startup.StartupInfo;
-                    a->flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+                    handleListReady = configureChildAttributes(list, handleListAttribute, inherited,
+                                                               UpdateProcThreadAttribute, startup, a);
                 });
                 child.start();
                 child.setCreateProcessArgumentsModifier({});
             }
             DeleteProcThreadAttributeList(list);
-            return ready && child.state() == QProcess::Running && child.processId() > 0;
+            return ready && handleListReady && child.state() == QProcess::Running && child.processId() > 0;
         }
     };
 

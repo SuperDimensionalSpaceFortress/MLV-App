@@ -1767,6 +1767,8 @@ TEST(LookAssistSamplerProcess, TheChildSettingsStoreIsOnlyTheEmptyFolderItWasGiv
 struct LookAssistTempFolderTestAccess
 {
     using TempFolder = DynamicLookAssistProcess::TempFolder;
+    using ClipCopy = DynamicLookAssistProcess::ClipCopy;
+    using JobObject = DynamicLookAssistProcess::JobObject;
 };
 
 TEST(LookAssistSamplerProcess, TempFolderRejectsInvalidIdsAndHandlesPathsPastMaxPath)
@@ -1945,6 +1947,146 @@ TEST(LookAssistSamplerProcess, TempFolderPinsAndDeletesByHandleWithoutFollowingL
     ASSERT_FALSE(QFileInfo::exists(renamed + QStringLiteral("x")));
     QFile repCheck2(renamed + QStringLiteral("/keep.txt"));
     ASSERT_TRUE(repCheck2.open(QIODevice::ReadOnly) && repCheck2.readAll() == "kept");
+}
+
+TEST(LookAssistSamplerProcess, ClipCopyCopiesOnlyIndexedFieldsAndIgnoresLiveWorkerState)
+{
+    using ClipCopy = LookAssistTempFolderTestAccess::ClipCopy;
+    std::vector<frame_index_t> index(2);
+    index[0].chunk_num = 1;
+    index[0].frame_number = 0;
+    index[0].frame_size = 100;
+    index[0].frame_offset = 200;
+    index[0].frame_time = 1000;
+    index[0].block_offset = 50;
+    index[1].chunk_num = 2;
+    index[1].frame_number = 1;
+    index[1].frame_size = 120;
+    index[1].frame_offset = 400;
+    index[1].frame_time = 2000;
+    index[1].block_offset = 80;
+    std::vector<uint16_t> lut(MLV_LINEARISE_LUT_ENTRIES, 7);
+    lut[MLV_LINEARISE_LUT_ENTRIES - 1] = 42;
+
+    mlvObject_t open = {};
+    open.RAWI.raw_info.width = 1920;
+    open.RAWI.raw_info.height = 1080;
+    open.original_black_level = 2048;
+    open.original_white_level = 15000;
+    open.IDNT.cameraModel = 0x1234;
+    open.filenum = 2;
+    open.frames = 2;
+    open.dark_frame_offset = 12;
+    open.video_index = index.data();
+    open.linearise_lut = lut.data();
+    // Live worker state that concurrent prefetch threads mutate without synchronization.
+    open.raw_uint16_prefetch_worker_busy = 3;
+    open.raw_uint16_prefetch_generation = 99;
+    open.processed8_prefetch_request_scale = 4;
+
+    const QByteArray expectedDigest = Sampler::clipIndex(&open);
+    const ClipCopy copy(open);
+    ASSERT_EQ(expectedDigest.toStdString(), Sampler::clipIndex(&copy.clip).toStdString());
+    ASSERT_EQ(0, copy.clip.raw_uint16_prefetch_worker_busy);
+    ASSERT_EQ(uint32_t(0), copy.clip.raw_uint16_prefetch_generation);
+    ASSERT_EQ(0, copy.clip.processed8_prefetch_request_scale);
+
+    // Mutate source arrays after snapshot: ClipCopy's digest remains unchanged.
+    index[0].frame_size = 999;
+    lut[0] = 555;
+    ASSERT_EQ(expectedDigest.toStdString(), Sampler::clipIndex(&copy.clip).toStdString());
+}
+
+TEST(LookAssistSamplerProcess, TempFolderPreservesReadOnlyAttributeOnHardLinkedFiles)
+{
+    using TempFolder = LookAssistTempFolderTestAccess::TempFolder;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString outside = dir.filePath(QStringLiteral("keep.txt"));
+    ASSERT_TRUE(writeFile(outside, "keep"));
+    ASSERT_TRUE(SetFileAttributesW(TempFolder::extendedNativePath(outside).c_str(), FILE_ATTRIBUTE_READONLY) != FALSE);
+
+    QString created;
+    TempFolder::DirId id;
+    ASSERT_TRUE(TempFolder::createUnique(dir.path(), created, id));
+    const QString linkPath = created + QStringLiteral("/ro.txt");
+    ASSERT_TRUE(CreateHardLinkW(TempFolder::extendedNativePath(linkPath).c_str(),
+                                TempFolder::extendedNativePath(outside).c_str(), nullptr) != FALSE);
+
+    ASSERT_FALSE(TempFolder::removeIfMatches(created, id));
+    const DWORD attrs = GetFileAttributesW(TempFolder::extendedNativePath(outside).c_str());
+    ASSERT_TRUE(attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0);
+    ASSERT_EQ(std::string("keep"), contentOf(outside).toStdString());
+
+    // Clean up read-only attributes so QTemporaryDir removes everything.
+    SetFileAttributesW(TempFolder::extendedNativePath(outside).c_str(), FILE_ATTRIBUTE_NORMAL);
+    ASSERT_TRUE(TempFolder::removeIfMatches(created, id));
+}
+
+TEST(LookAssistSamplerProcess, JobObjectFailsClosedWhenHandleListAttributeUpdateFails)
+{
+    using JobObject = LookAssistTempFolderTestAccess::JobObject;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+    ASSERT_TRUE(size > 0);
+    std::vector<char> storage(size);
+    auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    ASSERT_TRUE(InitializeProcThreadAttributeList(list, 2, 0, &size) != FALSE);
+    constexpr DWORD_PTR handleListAttribute = 0x00020002;
+
+    // Failure path: modifier clears inheritHandles and lpAttributeList, and CreateProcessW refuses to spawn.
+    QProcess failing;
+    failing.setProgram(QStringLiteral("cmd.exe"));
+    failing.setArguments({QStringLiteral("/c"), QStringLiteral("exit 0")});
+    STARTUPINFOEXW startup = {};
+    HANDLE inherited[3] = {};
+    bool called = false, configured = true;
+    failing.setCreateProcessArgumentsModifier([&](QProcess::CreateProcessArguments *a) {
+        called = true;
+        configured = JobObject::configureChildAttributes(
+            list, handleListAttribute, inherited,
+            [](LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD_PTR, PVOID, SIZE_T, PVOID, PSIZE_T) -> BOOL { return FALSE; },
+            startup, a);
+        ASSERT_FALSE(a->inheritHandles);
+        ASSERT_TRUE(a->applicationName == nullptr);
+        ASSERT_TRUE(a->arguments == nullptr);
+        ASSERT_TRUE(startup.lpAttributeList == nullptr);
+        ASSERT_TRUE((a->flags & EXTENDED_STARTUPINFO_PRESENT) != 0);
+    });
+    failing.start();
+    failing.setCreateProcessArgumentsModifier({});
+    ASSERT_TRUE(called);
+    ASSERT_FALSE(configured);
+    ASSERT_TRUE(failing.state() == QProcess::NotRunning);
+    ASSERT_EQ(qint64(0), failing.processId());
+
+    // Success path: attribute list is attached and all three standard handles are captured.
+    STARTUPINFOEXW okStartup = {};
+    STARTUPINFOW base = {};
+    base.hStdInput = reinterpret_cast<HANDLE>(uintptr_t(1));
+    base.hStdOutput = reinterpret_cast<HANDLE>(uintptr_t(2));
+    base.hStdError = reinterpret_cast<HANDLE>(uintptr_t(3));
+    QProcess::CreateProcessArguments args = {};
+    args.startupInfo = &base;
+    args.inheritHandles = true;
+    HANDLE okInherited[3] = {};
+    DWORD_PTR seenAttr = 0;
+    SIZE_T seenBytes = 0;
+    const bool ok = JobObject::configureChildAttributes(
+        list, handleListAttribute, okInherited,
+        [&](LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD_PTR attr, PVOID, SIZE_T bytes, PVOID, PSIZE_T) -> BOOL {
+            seenAttr = attr;
+            seenBytes = bytes;
+            return TRUE;
+        },
+        okStartup, &args);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(handleListAttribute, seenAttr);
+    ASSERT_EQ(sizeof(okInherited), seenBytes);
+    ASSERT_TRUE(okStartup.lpAttributeList == list);
+    ASSERT_TRUE(args.inheritHandles);
+    ASSERT_TRUE(okInherited[0] == base.hStdInput && okInherited[1] == base.hStdOutput && okInherited[2] == base.hStdError);
+    DeleteProcThreadAttributeList(list);
 }
 
 int lookAssistSamplerTestChild(int argc, char **argv)
