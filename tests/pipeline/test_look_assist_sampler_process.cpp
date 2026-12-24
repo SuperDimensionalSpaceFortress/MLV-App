@@ -1222,6 +1222,36 @@ TEST(LookAssistSamplerProcess, AChildThatCannotHaveItsOwnOutputsSavesNone)
     }
 }
 
+// The names of the launch are there before the child makes them, and lead to the player's folder and to the player's file.
+TEST(LookAssistSamplerProcess, AnOutputNameThatIsAlreadyThereIsNotUsed)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid() && QDir(dir.path()).mkdir(QStringLiteral("shots")));
+    const QString shot = dir.filePath(QStringLiteral("shots/run_S0_raw_uint16_f0.bin"));
+    const QString plane = dir.filePath(QStringLiteral("shots/stage_bright_source_smooth.u32"));
+    const QString times = dir.filePath(QStringLiteral("times.log"));
+    for (const QString &name : {shot, plane, times}) ASSERT_TRUE(writeFile(name, "the player's"));
+    const ScopedEnv mode(childModeName, "taken");
+    const ScopedEnv shots("MLVAPP_PIPELINE_CAPTURE_DIR", dir.filePath(QStringLiteral("shots")).toLocal8Bit());
+    const ScopedEnv planes("DUALISO_DEBUG_SOURCE_SMOOTH_DIR", dir.filePath(QStringLiteral("shots")).toLocal8Bit());
+    const ScopedEnv label("MLVAPP_PIPELINE_CAPTURE_LABEL", "run");
+    const ScopedEnv frames("MLVAPP_PIPELINE_CAPTURE_FRAMES", "0");
+    const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", times.toLocal8Bit());
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.receipt.setDualIso(DISO_20BIT);
+    const auto outcome = outcomeOf(child, job);
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_FALSE(outcome.curve.isEmpty());
+    ASSERT_EQ(2, int(QDir(dir.path()).entryList({QStringLiteral("times.log*")}, QDir::Files).size()));   // the link was there
+    for (const QString &name : {shot, plane, times})
+        ASSERT_EQ(std::string("the player's"), contentOf(name).left(40).toStdString());
+    ASSERT_EQ(2, int(QDir(dir.filePath(QStringLiteral("shots"))).entryList(QDir::Files).size()));
+}
+
 /* The child's folder is made in the temporary one. On a share that could take long, and neither closing the player nor the limits
  * on silence would end it, so such a player samples by itself. */
 TEST(LookAssistSamplerProcess, ATemporaryFolderOnAShareStartsNoChild)
@@ -1639,6 +1669,16 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     // From here on as in MLVApp's main().
     if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
+    std::unique_ptr<Junction> taken;
+    if (mode == "taken")
+    {
+        const QString shots = qEnvironmentVariable("MLVAPP_PIPELINE_CAPTURE_DIR"), times = qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE");
+        taken = std::make_unique<Junction>(shots, QFileInfo(shots).path());
+        const QString players = times.left(times.indexOf(QStringLiteral(".sampler_")));
+        if (!QFileInfo::exists(shots) || !CreateHardLinkW(reinterpret_cast<LPCWSTR>(times.utf16()),
+                                                          reinterpret_cast<LPCWSTR>(players.utf16()), nullptr))
+            return 18;
+    }
     const auto parts = mode == "written" ? writtenDuringSampling
         : mode == "segment" ? segmentDuringSampling
         : mode == "nomap" ? fingerprintWithNoMapInReach

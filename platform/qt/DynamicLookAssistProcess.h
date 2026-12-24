@@ -139,12 +139,17 @@ public:
             return false;
         const Pipe output;
         if (!output.handle) return false;
-        // Made here, within the player's limits on silence, as it can be on a share. Where that fails the decoder saves nothing.
+        // Made here, within the player's limits on silence, as it can be on a share. A folder that cannot be made is not used, nor
+        // is a name that is there already: it is not this launch's, and could lead to the player's own files.
+        QString made;
         for (const char *folder : outputFolders())
         {
             const QString path = qEnvironmentVariable(folder);
-            if (!path.isEmpty()) QDir().mkdir(path);
+            if (path.isEmpty() || path == made) continue;
+            if (QDir().mkdir(path)) made = path;
+            else qunsetenv(folder);
         }
+        if (QFileInfo::exists(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE"))) qunsetenv("MLVAPP_STAGE_TIMING_FILE");
 
         QByteArray packet;
         char chunk[4096];
