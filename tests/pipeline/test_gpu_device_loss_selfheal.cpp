@@ -129,6 +129,15 @@ struct CaseScope
     {
         automation_settings::isolate(sharedSettingsDir.isEmpty() ? settingsDir.path() : sharedSettingsDir);
         GpuDeviceLossBreaker::resetForTesting();
+        // PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r17 (adversary f01eafe4:A1): the GL identity names a card. An ordinary loss
+        // with no GL identity and no clip is on the startup key and books nothing (sol r14 B1); these cases count real
+        // losses. Installed before the listener below, which replaces the one install sets.
+        GpuDeviceLossBreaker::installForTesting([]() { return std::vector<core::GpuIdentity>(); }, []() {
+            GpuFieldTelemetry::GlIdentity id;
+            id.renderer = QStringLiteral("NVIDIA GeForce RTX 3060|PCIe|SSE2");
+            id.driver = QStringLiteral("610.74");
+            return id;
+        });
         // As install() does: the backend suppresses under its lock on a captured device-loss code.
         llrpSetGpuDeviceLossClassifier(&GpuDeviceLossBreaker::classifyDeviceLossCodeForBackend);
         llrpInstallFakeGpuPlaybackReconBackendForTesting(1);
@@ -286,7 +295,7 @@ TEST(GpuDeviceLossSelfHeal, TwoLossesOnTheSameProfileSetThePersistedFlag)
         ASSERT_FALSE(first.safeStartEnabled());
     }
     {
-        CaseScope second(shared.path()); // launch 2, within 10 minutes, same (unknown) profile
+        CaseScope second(shared.path()); // launch 2, within 10 minutes, same profile (the CaseScope card, no clip)
         pinClock();
         second.lossThenNextFrame(700, "cudaErrorIllegalAddress");
         second.runQueuedGuiHalf();
