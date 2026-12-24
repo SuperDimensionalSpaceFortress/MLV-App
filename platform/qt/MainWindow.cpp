@@ -28914,8 +28914,10 @@ void MainWindow::on_actionExportCurrentFrame_triggered()
     if( m_pRenderThread )
     {
         m_pRenderThread->lock();
-        m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();
+        const int droppedWarms = m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();
         m_pRenderThread->unlock();
+        // A dropped warm reports nothing back, so it is posted again: held here, run after the export.
+        if( droppedWarms > 0 ) postPlaybackReconWarm( m_playbackRoutePrewarmClipGeneration );
     }
     exportDialog->exec();
     delete exportDialog;   // waits for the worker
@@ -37841,10 +37843,8 @@ void MainWindow::runPlaybackRoutePrewarm( quint64 clipGeneration )
 void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
 {
     m_playbackReconWarmRepostArmed = false;
-    // r9 (sol r8 B1): do not start a paused recon warm while modal single-frame export owns the clip.
-    if( m_exportInProgress ) return;
-    // The warm renders this clip: it waits for the analysis, without spending a post.
-    if( m_lookAssistPump.pumping() )
+    // The warm renders this clip: it waits for the analysis or the export (r9, sol r8 B1), without spending a post.
+    if( m_exportInProgress || m_lookAssistPump.pumping() )
     {
         m_lookAssistPump.hold( [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );
         return;
@@ -37885,9 +37885,8 @@ void MainWindow::postPlaybackReconWarm( quint64 clipGeneration )
 // (Play, another clip or the post budget ends it).
 void MainWindow::schedulePlaybackReconWarmRepost( playback_recon_warm_run::Reason reason, quint64 clipGeneration )
 {
-    if( m_exportInProgress ) return;
     if( m_playbackReconWarmRepostArmed
-     || !playback_recon_warm_run::repostAfterSkip( reason, m_playbackReconWarmPosts ) ) return;
+     ||!playback_recon_warm_run::repostAfterSkip( reason, m_playbackReconWarmPosts ) ) return;
     m_playbackReconWarmRepostArmed = true;
     QTimer::singleShot( playback_recon_warm_run::kRepostDelayMs, this,
                         [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );

@@ -2503,9 +2503,9 @@ void RenderFrameThread::dropQueuedPlaybackReconWarms( void )
     dropQueuedPlaybackReconWarmsLocked();
 }
 
-void RenderFrameThread::dropQueuedPlaybackReconWarmsLocked( void )
+int RenderFrameThread::dropQueuedPlaybackReconWarmsLocked( void )
 {
-    playback_recon_warm_run::dropQueuedWarms( m_reconRequests );
+    return playback_recon_warm_run::dropQueuedWarms( m_reconRequests );
 }
 
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1 Row W: the paused warm, on the recon worker that will run Play frame 0

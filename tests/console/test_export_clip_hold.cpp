@@ -735,7 +735,8 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
           "export_clip_hold::runOrHoldForExport( m_lookAssistPump, m_exportInProgress, playNextClip );", 1 },
         { "void MainWindow::requestFrameRefresh(", "if( m_lookAssistPump.arrivedWhileClipIsHeld() )", 1 },
         { "void MainWindow::closeEvent(", "if( m_lookAssistPump.clipIsHeld() )", 1 },
-        { "void MainWindow::postPlaybackReconWarm(", "if( m_exportInProgress ) return;", 1 },
+        { "void MainWindow::postPlaybackReconWarm(", "if( m_exportInProgress || m_lookAssistPump.pumping() )\n    {\n"
+          "        m_lookAssistPump.hold( [this, clipGeneration]() { postPlaybackReconWarm( clipGeneration ); } );", 1 },
         { "void MainWindow::scheduleClipReopenRetry(", "const bool clipHeld = m_exportInProgress", 1 },
     };
     for( const Site &site : sites )
@@ -749,6 +750,29 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
     ASSERT_TRUE( source.contains( QStringLiteral( "if( m_lookAssistPump.clipIsHeld() )\n                    {\n"
                                                   "                        QTimer::singleShot( 50, this, [startAutoplay]()" ) ) );
     ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "setExternalHold(" ) ) ) );
+}
+
+// Adversary 78fd1e8f A1: the paused recon warm waits for the export and is not lost. Its repost timer still runs during one, and
+// a queued warm that the export drops is posted again (and held) before the dialog opens.
+TEST(ExportClipHoldWiring, APausedReconWarmThatMeetsTheExportRunsAfterIt)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    const QString repost = functionBody( source, "void MainWindow::schedulePlaybackReconWarmRepost(" );
+    ASSERT_TRUE( repost.contains( QStringLiteral( "postPlaybackReconWarm( clipGeneration );" ) ) );
+    ASSERT_FALSE( repost.contains( QStringLiteral( "m_exportInProgress" ) ) );
+    ASSERT_FALSE( functionBody( source, "void MainWindow::postPlaybackReconWarm(" ).contains( QStringLiteral( "if( m_exportInProgress ) return;" ) ) );
+    const QString frame = functionBody( source, "void MainWindow::on_actionExportCurrentFrame_triggered(" );
+    int last = -1;
+    for( const char *step : { "export_clip_hold::DialogHold clipHold(",
+                              "const int droppedWarms = m_pRenderThread->dropQueuedPlaybackReconWarmsLocked();", "m_pRenderThread->unlock();",
+                              "if( droppedWarms > 0 ) postPlaybackReconWarm( m_playbackRoutePrewarmClipGeneration );", "exportDialog->exec();" } )
+    {
+        const int at = frame.indexOf( QString::fromLatin1( step ) );
+        ASSERT_TRUE( at > last );
+        last = at;
+    }
+    ASSERT_TRUE( readSource( "platform/qt/RenderFrameThread.cpp" ).contains( QStringLiteral(
+        "return playback_recon_warm_run::dropQueuedWarms( m_reconRequests );" ) ) );
 }
 
 // Adversary 78fd1e8f A3: the automation smoke imports clips, moves the playhead and starts Play from its own timers.
