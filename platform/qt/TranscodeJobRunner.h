@@ -289,8 +289,11 @@ private:
                         if (!m_succeededOutputs.contains(task.outputPath)) {
                             m_succeededOutputs.append(task.outputPath);
                         }
-                    } else if (!m_cancelled) {
-                        m_errors.append(err);
+                    } else {
+                        m_succeededOutputs.removeAll(task.outputPath);
+                        if (!m_cancelled) {
+                            m_errors.append(err);
+                        }
                     }
                     const quint64 batchGen = m_batchGeneration;
                     QPointer<TranscodeJobRunner> self(this);
