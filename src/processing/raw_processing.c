@@ -1100,7 +1100,8 @@ static int ensure_sharpen_mask_scratch(processingObject_t * processing, size_t p
 /* Allocation half of initProcessingObject: the object and every buffer it owns,
  * without the default setters. processingCloneForAnalysisOnce uses it alone,
  * because it overwrites all the setter output from its source anyway.
- * NULL when one of them gets no memory; the others are freed then. */
+ * NULL when one of them gets no memory; the others are freed then. A film net or a first
+ * blur image may be missing, as before: the app starts without it, a clone does not. */
 static processingObject_t * alloc_processing_object_buffers(void)
 {
     processingObject_t * processing = calloc( 1, sizeof(processingObject_t) );
@@ -1139,8 +1140,6 @@ static processingObject_t * alloc_processing_object_buffers(void)
     buffer_set_size(processing->shadows_highlights.blur_image, 2, 2); /* Fix craxh */
     buffer_set_size(processing->shadows_highlights.blur_image_half_in, 2, 2);
     buffer_set_size(processing->shadows_highlights.blur_image_half_out, 2, 2);
-    if (!get_buffer(processing->shadows_highlights.blur_image) || !get_buffer(processing->shadows_highlights.blur_image_half_in)
-        || !get_buffer(processing->shadows_highlights.blur_image_half_out)) goto no_memory;
     processing->shadows_highlights.blur_generation = 0;
 
     double rgb_to_YCbCr[7] = {  0.299000,  0.587000,  0.114000,
@@ -6125,22 +6124,29 @@ static uint64_t processing_analysis_source_fingerprint(const processingObject_t 
     return hash;
 }
 
+static int has_every_net_and_blur_image(const processingObject_t * processing)
+{
+    const filterObject_t * f = processing->filter;
+    return f->net_fj && f->net_vis3 && f->net_p400 && f->net_kodak_ektar && f->net_toyc && f->net_sepia && f->net_cine1
+        && f->net_cine2 && f->net_cine3 && get_buffer(processing->shadows_highlights.blur_image)
+        && get_buffer(processing->shadows_highlights.blur_image_half_in)
+        && get_buffer(processing->shadows_highlights.blur_image_half_out);
+}
+
 static processingObject_t * processingCloneForAnalysisOnce(const processingObject_t * src)
 {
-    if (!src)
+    /* init always installs a transfer function: a source without one got no memory for it */
+    if (!src || !src->transfer_function_string)
     {
         return NULL;
     }
 
     /* The default setters in initProcessingObject (about 15 tinyexpr gamma-table
-     * builds) are overwritten below by *clone = *src, so only allocate. Exception:
-     * a source with no transfer function string leaves the clone with the default
-     * one that init compiles, so that case keeps the full init. */
-    processingObject_t * clone = src->transfer_function_string
-                               ? alloc_processing_object_buffers()
-                               : initProcessingObject();
-    if (!clone)
+     * builds) are overwritten below by *clone = *src, so only allocate. */
+    processingObject_t * clone = alloc_processing_object_buffers();
+    if (!clone || !has_every_net_and_blur_image(clone))
     {
+        processingFreeClone(clone);
         return NULL;
     }
 

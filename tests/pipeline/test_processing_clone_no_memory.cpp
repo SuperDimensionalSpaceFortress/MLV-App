@@ -7,6 +7,7 @@
 extern "C" {
 #include "../../src/processing/raw_processing.h"
 }
+#include "../../platform/qt/DynamicLookSet.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,7 @@ struct Seam
     std::thread::id thread;
     int calls = 0;
     int failAt = 0; // 0: none
+    uint64_t bytes = 0; // asked for in all
     int lost = 0;   // more live blocks than places
     void * live[256] = {};
 };
@@ -41,9 +43,11 @@ bool counted()
     return g_seam.armed && g_seam.thread == std::this_thread::get_id();
 }
 
-bool refused()
+bool refused(uint64_t bytes)
 {
-    return counted() && ++g_seam.calls == g_seam.failAt;
+    if( !counted() ) return false;
+    g_seam.bytes += bytes;
+    return ++g_seam.calls == g_seam.failAt;
 }
 
 void * remember(void * block)
@@ -66,27 +70,33 @@ int alive()
     return n;
 }
 
-processingObject_t * cloneWithFailureAt(const processingObject_t * src, int failAt)
+template <typename Make>
+processingObject_t * madeWithFailureAt(int failAt, const Make & make)
 {
     g_seam = Seam();
     g_seam.thread = std::this_thread::get_id();
     g_seam.failAt = failAt;
     g_seam.armed = true;
-    processingObject_t * clone = processingCloneForRenderOverride(src);
+    processingObject_t * made = make();
     g_seam.armed = false;
-    return clone;
+    return made;
+}
+
+processingObject_t * cloneWithFailureAt(const processingObject_t * src, int failAt)
+{
+    return madeWithFailureAt(failAt, [src]() { return processingCloneForRenderOverride(src); });
 }
 
 } // namespace
 
 extern "C" void * __wrap_malloc(size_t bytes)
 {
-    return refused() ? nullptr : remember(__real_malloc(bytes));
+    return refused(bytes) ? nullptr : remember(__real_malloc(bytes));
 }
 
 extern "C" void * __wrap_calloc(size_t count, size_t bytes)
 {
-    return refused() ? nullptr : remember(__real_calloc(count, bytes));
+    return refused(count * bytes) ? nullptr : remember(__real_calloc(count, bytes));
 }
 
 extern "C" void __wrap_free(void * block)
@@ -151,6 +161,67 @@ TEST(LookAssistClone, ACloneWithoutMemoryAtAnyAllocationIsNullAndLeavesNothing)
         ASSERT_TRUE(clone != nullptr);
         ASSERT_EQ(0, std::strcmp(function, clone->transfer_function_string));
         ASSERT_EQ(0, std::memcmp(src->pre_calc_gamma, clone->pre_calc_gamma, sizeof(src->pre_calc_gamma)));
+        processingFreeClone(clone);
+        freeProcessingObject(src);
+    }
+}
+
+TEST(LookAssistClone, TheAppStillStartsWithoutAFilmNetOrAFirstBlurImage)
+{
+    // The order of the full init: the object, the filter, its 9 nets (3 to 11), the LUT, 18 tables, 3 buffers, their images (34 to 36).
+    for( const int n : { 3, 4, 5, 6, 7, 8, 9, 10, 11, 34, 35, 36 } )
+    {
+        processingObject_t * made = madeWithFailureAt(n, []() { return initProcessingObject(); });
+        ASSERT_TRUE(made != nullptr);
+        ASSERT_TRUE(made->transfer_function != nullptr);
+        processingObject_t * clone = processingCloneForRenderOverride(made); // has what the source is missing
+        ASSERT_TRUE(clone != nullptr);
+        processingFreeClone(clone);
+        freeProcessingObject(made);
+    }
+}
+
+TEST(LookAssistClone, ASourceThatGotNoTransferFunctionHasNoClone)
+{
+    processingObject_t * src = initProcessingObject();
+    ASSERT_TRUE(src != nullptr);
+    char * const string = src->transfer_function_string;
+    src->transfer_function_string = nullptr;
+    processingObject_t * clone = cloneWithFailureAt(src, 0);
+    ASSERT_TRUE(clone == nullptr);
+    ASSERT_EQ(0, alive());
+    src->transfer_function_string = string;
+    freeProcessingObject(src);
+}
+
+TEST(LookAssistClone, TheEstimateOfAGradeCoversItsCloneTwiceWithMasksAndEitherKindOfLut)
+{
+    // Twice: the config of a grade copies the tables, the vignette and the LUT again. The film nets (half a megabyte) are left out of the
+    // estimate: that is what the two megabytes are for. Without the LUT it is short by more than that.
+    for( const int is3d : { 0, 1 } )
+    {
+        processingObject_t * src = initProcessingObject();
+        ASSERT_TRUE(src != nullptr);
+        const std::size_t side = is3d ? 64 : 65535;
+        const std::size_t pixels = 1920 * 1080;
+        src->lut->dimension = static_cast<uint16_t>(side);
+        src->lut->is3d = is3d;
+        src->lut->cube = static_cast<float *>(std::calloc((is3d ? side * side * side : side) * 3, sizeof(float)));
+        src->vignette_strength = 10;
+        src->vignette_mask_pixels = pixels;
+        src->vignette_mask = static_cast<float *>(std::calloc(pixels, sizeof(float)));
+        src->vignette_end = src->vignette_mask + pixels;
+        src->gradient_enable = 1;
+        src->gradient_mask_pixels = pixels;
+        src->gradient_mask = static_cast<uint16_t *>(std::calloc(pixels, sizeof(uint16_t)));
+        ASSERT_TRUE(src->lut->cube && src->vignette_mask && src->gradient_mask);
+        processingObject_t * clone = cloneWithFailureAt(src, 0);
+        ASSERT_TRUE(clone != nullptr);
+        const uint64_t estimate = dynamic_look::bytesOfAGrade(*clone);
+        std::printf("[clone-bytes] is3d=%d clone=%llu estimate=%llu\n", is3d, static_cast<unsigned long long>(g_seam.bytes),
+                    static_cast<unsigned long long>(estimate));
+        ASSERT_TRUE(2 * g_seam.bytes <= estimate + (2u << 20));
+        ASSERT_TRUE(estimate <= 2 * g_seam.bytes);
         processingFreeClone(clone);
         freeProcessingObject(src);
     }

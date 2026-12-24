@@ -26778,10 +26778,7 @@ try
     const auto post = [this]() {
         QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );
     };
-    // A grade is its clone (the object, 29 tables, the masks) and a config that copies most of it again.
-    const uint64_t gradeBytes = 2 * ( sizeof( processingObject_t ) + 29 * 65536 * sizeof( int32_t )
-                                      + clone->vignette_mask_pixels * sizeof( float ) + clone->gradient_mask_pixels * sizeof( uint16_t ) );
-    const auto room = [gradeBytes]() {
+    const auto room = [gradeBytes = dynamic_look::bytesOfAGrade( *clone )]() {
         return dynamic_look::roomForAnotherGrade( getFreeCommitBytes(), gradeBytes, dynamic_look::kFreeMemoryFloor );
     };
     m_dynamicLook.start( identity, std::move( snapshot ), post, room );

@@ -164,6 +164,16 @@ inline bool roomForAnotherGrade( uint64_t freeBytes, uint64_t bytesPerGrade, uin
     return freeBytes == kFreeMemoryUnknown || ( freeBytes >= floor && freeBytes - floor >= bytesPerGrade );
 }
 
+// About what a grade takes: its clone (the object, 29 tables, the masks, the LUT) and a config that copies most of it again.
+template <typename Processing>
+uint64_t bytesOfAGrade( const Processing &clone )
+{
+    const uint64_t side = clone.lut && clone.lut->cube ? clone.lut->dimension : 0;
+    return 2 * ( sizeof( Processing ) + 29 * 65536 * sizeof( int32_t ) + clone.vignette_mask_pixels * sizeof( float )
+                 + clone.gradient_mask_pixels * sizeof( uint16_t )
+                 + ( side && clone.lut->is3d ? side * side * side : side ) * 3 * sizeof( float ) );
+}
+
 // What a set is built from: the digest of the base settings and the curve itself, kept whole and compared field by field.
 struct Identity
 {

@@ -584,7 +584,7 @@ TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBef
     ASSERT_EQ(1, static_cast<int>(start.count(QStringLiteral("trimDynamicLookPausedCache("))));
     // The worker asks for the free memory before each build; the GUI thread never does.
     ASSERT_TRUE(start.contains(QRegularExpression(QStringLiteral(
-        "const auto room = \\[gradeBytes\\]\\(\\) \\{\\s*return dynamic_look::roomForAnotherGrade\\( getFreeCommitBytes\\(\\), gradeBytes, "
+        "const auto room = \\[gradeBytes = dynamic_look::bytesOfAGrade\\( \\*clone \\)\\]\\(\\) \\{\\s*return dynamic_look::roomForAnotherGrade\\( getFreeCommitBytes\\(\\), gradeBytes, "
         "dynamic_look::kFreeMemoryFloor \\);\\s*\\};\\s*m_dynamicLook\\.start\\( identity, std::move\\( snapshot \\), post, room \\);"))));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("getFreeCommitBytes("))));
     const QString room = functionCode(source, QStringLiteral("size_t MainWindow::dynamicLookPausedCapacity( void ) const"));
