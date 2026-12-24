@@ -2363,3 +2363,40 @@ def test_r56_nonzero_exit_cannot_override_provider_refusal(tmp_path: Path):
     assert rcpt["state"] == "refused", rcpt
     assert (rcpt.get("providerRefusal") or {}).get("kind") == "provider-rate-limit", rcpt
     assert rcpt["resolvedModel"] == "unknown", rcpt
+
+
+def test_r57_nonsuccess_status_precedes_timeout_and_error_reason(tmp_path: Path):
+    """sol r56 LR-01: with no provider refusal, non-success status (including
+    lowercase 'success') must classify as agy-status-<status> ahead of
+    agy-timeout / agy-error."""
+    for status, reason in (("ERROR", "timeout"), ("ERROR", "error"), ("success", "timeout")):
+        sub = tmp_path / f"{status}_{reason}"
+        sub.mkdir()
+        fake = sub / f"fake_agy_{status}_{reason}.cmd"
+        fake.write_text(
+            "@echo off\r\n"
+            'echo {"event":"init","init":{"model":"gemini-helium-high"}}\r\n'
+            f'echo {{"event":"result","result":{{"status":"{status}","response":"partial","finished_reason":"{reason}","num_turns":1,"usage":{{"output_tokens":42,"cache_read_tokens":0}}}}}}\r\n'
+            "exit /b 0\r\n",
+            encoding="utf-8",
+        )
+        run_dir = sub / "run"
+        board_dir = sub / "board"
+        board_dir.mkdir()
+        inv = _prepare_invoke_lane(sub, fake)
+        env = os.environ.copy()
+        env["MLV_BOARD_ROOT"] = str(board_dir)
+        proc = subprocess.run(
+            [
+                "pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(inv),
+                "-Lane", "helium", "-Prompt", "Reply OK",
+                "-WorkDir", str(REPO_ROOT), "-RunDir", str(run_dir),
+                "-Card", "GEMINI-LANE-TEST-1", "-TimeoutSec", "30", "-NoWorktreeSweep",
+            ],
+            env=env, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 3, proc.stdout + proc.stderr
+        rcpt = json.loads((run_dir / "helium-001.receipt.json").read_text(encoding="utf-8"))
+        assert rcpt["state"] == "failed", rcpt
+        assert rcpt.get("failure") == f"agy-status-{status}", rcpt
