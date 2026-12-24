@@ -10,6 +10,20 @@
 #include <QTemporaryDir>
 #include <QThread>
 
+namespace export_process
+{
+
+// Qt's first look at the pipe did not linger on Windows, so a test puts the slow look in.
+struct StreamingPipelineTestAccess
+{
+    static void setFirstLookClock( StreamingPipeline &pipeline, std::function<double( const QElapsedTimer & )> clock )
+    {
+        pipeline.m_firstLookClock = std::move( clock );
+    }
+};
+
+} // namespace export_process
+
 namespace
 {
 
@@ -54,6 +68,12 @@ struct GatedEncoder
             QThread::msleep( 5 );
         }
         return true;
+    }
+
+    // For the tests that count the questions: a host that pauses this thread in the first look cannot add one.
+    void pinFirstLook( double ms )
+    {
+        export_process::StreamingPipelineTestAccess::setFirstLookClock( pipeline, [ms]( const QElapsedTimer & ) { return ms; } );
     }
 
     // Renamed into place, so the reader never sees a gate without its text.
@@ -326,6 +346,7 @@ TEST( ExportProcess, QueueLimitWaitEndsOnACancel )
 {
     GatedEncoder encoder;
     ASSERT_TRUE( encoder.start() );
+    encoder.pinFirstLook( 0.0 );
     int calls = 0;
     encoder.pipeline.setQueueLimit( kQueueLimit, [&]() { return ++calls >= 2; } );
 
@@ -344,6 +365,7 @@ TEST( ExportProcess, QueueLimitCancelWinsOverRoomFromTheSameWait )
 {
     GatedEncoder encoder;
     ASSERT_TRUE( encoder.start() );
+    encoder.pinFirstLook( 0.0 );
     int calls = 0;
     bool frameTaken = false;
     encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
@@ -414,6 +436,126 @@ TEST( ExportProcess, QueueCountersCountALongFirstLookAsAWait )
     counters.noteWait( 0.5, true );
     ASSERT_TRUE( counters.framesWaited == 2 );
     ASSERT_NEAR( counters.waitedMs, 50.5, 1e-9 );
+}
+
+// Adversary b82785d5 A1: the frame fits, but the first look at the pipe is held for 80 ms and the cancel comes 20 ms into
+// it. The look is a wait: the cancel wins, and without a cancel the frame goes through and its time is counted.
+TEST( ExportProcess, QueueLimitCancelWinsOverASlowFirstLookOfAFrameThatFits )
+{
+    for( const bool cancel : { true, false } )
+    {
+        GatedEncoder encoder;
+        ASSERT_TRUE( encoder.start() );
+        encoder.pinFirstLook( 0.0 );
+        bool cancelled = false;
+        int asked = 0;
+        encoder.pipeline.setQueueLimit( kQueueLimit, [&]() { ++asked; return cancelled; } );
+        const QByteArray first = numberedFrame( 0 );
+        ASSERT_TRUE( encoder.pipeline.writeAll( first.constData(), first.size() ) );
+        ASSERT_EQ( 0, asked );
+        ASSERT_TRUE( encoder.pipeline.queueCounters().framesWaited == 0 );
+
+        export_process::StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer &look ) {
+            QThread::msleep( 20 );
+            cancelled = cancel;
+            QThread::msleep( 60 );
+            return static_cast<double>( look.nsecsElapsed() ) / 1.0e6;
+        } );
+        ASSERT_TRUE( encoder.pipeline.queuedBytes() + kFrameBytes <= kQueueLimit ); // the second frame fits
+        const QByteArray second = numberedFrame( 1 );
+        const bool accepted = encoder.pipeline.writeAll( second.constData(), second.size() );
+        const export_process::QueueCounters counters = encoder.pipeline.queueCounters();
+        if( accepted == cancel || asked != 1 )
+            std::cerr << "cancel=" << cancel << " accepted=" << accepted << " asked=" << asked << "\n";
+        ASSERT_TRUE( accepted != cancel );
+        ASSERT_EQ( 1, asked );
+        ASSERT_TRUE( counters.frames == ( cancel ? 1u : 2u ) );
+        ASSERT_TRUE( counters.framesWaited == 1 );
+        ASSERT_TRUE( counters.waitedMs >= 40.0 ); // a known part of the 80 ms, less the timer's grain
+        encoder.pipeline.cancel();
+        ASSERT_TRUE( encoder.readerEnded() );
+    }
+}
+
+// The same rule over every time that goes into the wait, with the first look's time put in (no sleep): the look on both
+// sides of 1 ms, of the 100 ms slice and of the stall limit, against stall limits on both sides of the slice.
+TEST( ExportProcess, QueueLimitAsksAndCountsForEveryLengthOfTheFirstLook )
+{
+    GatedEncoder encoder; // its gate stays shut, so the queue never empties
+    ASSERT_TRUE( encoder.start() );
+    QByteArray big;
+    for( int index = 0; index < 3; ++index ) big += numberedFrame( index );
+    ASSERT_TRUE( encoder.pipeline.writeAll( big.constData(), big.size() ) );
+    ASSERT_TRUE( encoder.pipeline.queuedBytes() > 0 );
+    const QByteArray frame = big.left( 4096 );
+    const qint64 room = 64 * kFrameBytes;
+
+    int asked = 0;
+    bool cancelled = false;
+    // One frame: `limit` room makes it fit, 1 byte does not.
+    const auto submit = [&]( double lookMs, qint64 limit, int stallMs, bool cancel ) {
+        asked = 0;
+        cancelled = false;
+        encoder.pipeline.setQueueLimit( limit, [&]() { ++asked; return cancelled; }, stallMs );
+        export_process::StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&, lookMs, cancel]( const QElapsedTimer & ) {
+            cancelled = cancel;
+            return lookMs;
+        } );
+        return encoder.pipeline.writeAll( frame.constData(), frame.size() );
+    };
+
+    const double looksMs[] = { 0.0, 0.25, 0.5, 0.75, 0.999, 1.0, 1.001, 1.25, 2.0, 10.0, 50.0, 99.0, 100.0, 101.0,
+                               999.0, 1000.0, 1001.0, 119999.0, 120000.0, 120001.0 };
+    int points = 0;
+    int wrong = 0;
+    for( const int stallMs : { 1, 99, 100, 101, 1000, 120000 } )
+    {
+        for( const double lookMs : looksMs )
+        {
+            for( const bool cancel : { false, true } )
+            {
+                // A frame that fits: asked and counted once from 1 ms on, untouched below it, never a stall.
+                const bool slow = lookMs >= 1.0;
+                bool accepted = submit( lookMs, room, stallMs, cancel );
+                export_process::QueueCounters counters = encoder.pipeline.queueCounters();
+                const bool fits = accepted == !( slow && cancel ) && asked == ( slow ? 1 : 0 )
+                                  && counters.framesWaited == ( slow ? 1u : 0u ) && counters.pipeEmptyFrames == 0
+                                  && ( !slow || counters.waitedMs >= lookMs );
+                // A frame that does not fit: a cancel wins at the first question, however short the look was.
+                bool full = true;
+                if( cancel )
+                {
+                    accepted = submit( lookMs, 1, stallMs, true );
+                    counters = encoder.pipeline.queueCounters();
+                    full = !accepted && asked == 1 && counters.framesWaited == 1 && counters.waitedMs >= lookMs;
+                }
+                ++points;
+                if( fits && full ) continue;
+                if( ++wrong <= 5 )
+                    std::cerr << "look=" << lookMs << " stall=" << stallMs << " cancel=" << cancel << " fits=" << fits << " full=" << full << "\n";
+            }
+        }
+    }
+    std::cerr << "points=" << points << " wrong=" << wrong << "\n";
+    ASSERT_EQ( 0, wrong );
+    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("took no data") ) );
+
+    // Without a cancel the frame that does not fit ends on the stall limit, and the look before it is no part of the stall.
+    const QRegularExpression stallLine( QStringLiteral("the encoder took no data for ([0-9]+) ms") );
+    for( const int stallMs : { 1, 99, 100, 101, 150 } )
+    {
+        for( const double lookMs : { 0.0, 50.0, 120001.0 } )
+        {
+            ASSERT_FALSE( submit( lookMs, 1, stallMs, false ) );
+            ASSERT_TRUE( asked >= 2 ); // before the first slice and after the last
+            ASSERT_TRUE( encoder.pipeline.queueCounters().framesWaited == 1 );
+            const QRegularExpressionMatch match = stallLine.match( encoder.pipeline.diagnostics() );
+            ASSERT_TRUE( match.hasMatch() );
+            ASSERT_EQ( stallMs, match.captured( 1 ).toInt() );
+        }
+    }
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
 }
 
 // Adversary 984a939c A3: the encoder closes its input and goes on running.

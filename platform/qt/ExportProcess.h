@@ -294,6 +294,8 @@ public:
     QString diagnostics() const { return QString::fromUtf8( m_diagnosticTail + m_stallNote ); }
 
 private:
+    friend struct StreamingPipelineTestAccess; // defined in tests/console/test_export_process.cpp only
+
     bool waitForQueueRoom( qint64 size )
     {
         QProcess &front = *m_processes.front();
@@ -307,6 +309,7 @@ private:
         QElapsedTimer waited;
         waited.start();
         front.waitForBytesWritten( 0 ); // until a completed write is noted here, bytesToWrite() still counts it
+        if( m_firstLookClock ) m_firstLookClock( waited );
         queued = queuedBytes();
         if( queued == 0 && m_counters.frames > 0 ) ++m_counters.pipeEmptyFrames;
 
@@ -388,6 +391,8 @@ private:
     qint64 m_stalledMs = 0;
     QElapsedTimer m_slice;
     QByteArray m_stallNote;
+    // Test seam, never set in the product: runs as the end of the first look and answers how long that look took, in ms.
+    std::function<double( const QElapsedTimer & )> m_firstLookClock;
 };
 
 } // namespace export_process
