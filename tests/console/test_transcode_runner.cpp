@@ -11,7 +11,12 @@
 #include <QThread>
 #include <QTimer>
 #include <QVector>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <memory>
+#include <mutex>
 
 #ifdef Q_OS_LINUX
 #include <cerrno>
@@ -20,6 +25,9 @@
 #elif defined(Q_OS_MACOS)
 #include <cerrno>
 #include <sys/sysctl.h>
+#include <unistd.h>
+#elif !defined(Q_OS_WIN)
+#include <unistd.h>
 #endif
 
 namespace {
@@ -164,19 +172,19 @@ static bool waitForChildExitWithoutQtEvents(qint64 pid, int timeoutMs)
     while (timer.elapsed() < timeoutMs) {
         const int fd = ::open(statPath.constData(), O_RDONLY);
         if (fd < 0) {
-            return errno == ENOENT || errno == ESRCH;
+            return (errno == ENOENT || errno == ESRCH) && timer.elapsed() < timeoutMs;
         }
         char buf[1024]{};
         const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
         const int readErr = errno;
         ::close(fd);
         if (n < 0) {
-            return readErr == ENOENT || readErr == ESRCH;
+            return (readErr == ENOENT || readErr == ESRCH) && timer.elapsed() < timeoutMs;
         }
         const QByteArray line(buf, static_cast<int>(n));
         const int closeParen = line.lastIndexOf(')');
         if (closeParen >= 0 && closeParen + 2 < line.size() && line.at(closeParen + 2) == 'Z') {
-            return true;
+            return timer.elapsed() < timeoutMs;
         }
         QThread::msleep(5);
     }
@@ -189,10 +197,10 @@ static bool waitForChildExitWithoutQtEvents(qint64 pid, int timeoutMs)
         struct kinfo_proc kp{};
         size_t len = sizeof(kp);
         if (::sysctl(mib, 4, &kp, &len, nullptr, 0) != 0) {
-            return errno == ENOENT || errno == ESRCH;
+            return (errno == ENOENT || errno == ESRCH) && timer.elapsed() < timeoutMs;
         }
         if (len == 0 || kp.kp_proc.p_stat == SZOMB) {
-            return true;
+            return timer.elapsed() < timeoutMs;
         }
         QThread::msleep(5);
     }
@@ -240,6 +248,85 @@ static bool waitForReadyFileAlways(const QString &readyFile, int timeoutMs = 100
 {
     return pumpUntilDone(timeoutMs, [&]() { return QFile::exists(readyFile); });
 }
+
+static bool waitForChildStarted(TranscodeJobRunner &runner, int timeoutMs = 5000)
+{
+    return pumpUntilDone(timeoutMs, [&]() {
+        QProcess *proc = runner.findChild<QProcess *>();
+        return proc && proc->state() != QProcess::NotRunning && proc->processId() > 0;
+    });
+}
+
+static qint64 waitForChildStartedPid(TranscodeJobRunner &runner, int timeoutMs = 5000)
+{
+    QProcess *proc = runner.findChild<QProcess *>();
+    if (!proc) {
+        return 0;
+    }
+    if (proc->state() != QProcess::NotRunning && proc->processId() > 0) {
+        return proc->processId();
+    }
+    qint64 pid = 0;
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    const QMetaObject::Connection conn = QObject::connect(
+        proc, &QProcess::started, &loop, [&]() {
+            pid = proc->processId();
+            loop.quit();
+        }, Qt::DirectConnection);
+    timeout.start(timeoutMs);
+    loop.exec();
+    QObject::disconnect(conn);
+    return pid;
+}
+
+struct BlockingProbeGate
+{
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<bool> blockNext{false};
+    std::atomic<bool> released{false};
+    std::atomic<int> enteredCount{0};
+    std::atomic<int> activeCount{0};
+
+    void releaseAll()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            released.store(true);
+        }
+        cv.notify_all();
+    }
+
+    bool waitForAllExited(int timeoutMs = 5000)
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, std::chrono::milliseconds(timeoutMs), [&]() {
+            return activeCount.load() == 0;
+        });
+    }
+
+    TranscodeJobRunner::OutputFileId run(quint64 volume, quint64 index)
+    {
+        if (blockNext.load()) {
+            activeCount.fetch_add(1);
+            enteredCount.fetch_add(1);
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.notify_all();
+                cv.wait_for(lock, std::chrono::milliseconds(2000), [&]() {
+                    return released.load();
+                });
+            }
+            activeCount.fetch_sub(1);
+            cv.notify_all();
+        }
+        return TranscodeJobRunner::OutputFileId::fromRawIds(
+            true, volume, index, false, 0, 0, 0);
+    }
+};
 
 } // namespace
 
@@ -518,6 +605,7 @@ TEST(TranscodeRunner, KillTimerUsesPreciseTimerTypeAndRepeatedCancelKeepsDeadlin
     QFile::remove(readyFile);
     const QStringList longArgs = termIgnoringArgs(6, readyFile);
     ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("long_cancel.mlv")}}));
+    ASSERT_TRUE(waitForChildStarted(runner));
     ASSERT_TRUE(waitForChildReady(readyFile));
     QFile::remove(readyFile);
     QElapsedTimer timer;
@@ -815,6 +903,7 @@ TEST(TranscodeRunner, CancelAndWaitNegativeTimeoutStillKillsUnresponsiveChild)
     QFile::remove(readyFile);
     const QStringList longArgs = termIgnoringArgs(10, readyFile);
     ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("unresp.mlv")}}));
+    ASSERT_TRUE(waitForChildStarted(runner));
     ASSERT_TRUE(waitForChildReady(readyFile));
     QFile::remove(readyFile);
     QElapsedTimer timer;
@@ -854,6 +943,7 @@ TEST(TranscodeRunner, SynchronousFinishedRestartKeepsReplacementBatchRunning)
     }, Qt::DirectConnection);
 
     ASSERT_TRUE(runner.start({{shellExe(), longArgs, QStringLiteral("a_long.mlv")}}));
+    ASSERT_TRUE(waitForChildStarted(runner));
     ASSERT_TRUE(waitForChildReady(readyFile));
     QFile::remove(readyFile);
     runner.cancelAndWait(2000);
@@ -878,6 +968,7 @@ TEST(TranscodeRunner, DestructorDoesNotRewaitOrEmitAfterExhaustedCancelBudget)
             ++finishedAfterDisconnect;
         });
         ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("stuck.mlv")}}));
+        ASSERT_TRUE(waitForChildStarted(runner));
         ASSERT_TRUE(waitForChildReady(readyFile));
         QFile::remove(readyFile);
         QElapsedTimer dtorTimer;
@@ -937,6 +1028,7 @@ TEST(TranscodeRunner, CollidingOutputPathRemovedOnZeroWaitCancel)
         {shellExe(), termIgnoringArgs(10, readyFile), path2},
     }));
     ASSERT_TRUE(pumpUntilDone(10000, [&]() { return taskStartedCount >= 2; }));
+    ASSERT_TRUE(waitForChildStarted(runner));
     ASSERT_TRUE(waitForChildReady(readyFile));
     QFile::remove(readyFile);
     runner.cancelAndWait(0);
@@ -949,9 +1041,7 @@ TEST(TranscodeRunner, ZeroWaitCancelRetainsExitedZeroChild)
     TranscodeJobRunner runner;
     const QString out = QStringLiteral("/tmp/EXITED_ZERO_UNDELIVERED.MLV");
     ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), out}}));
-    QProcess *proc = runner.findChild<QProcess *>();
-    ASSERT_TRUE(proc != nullptr);
-    const qint64 pid = proc->processId();
+    const qint64 pid = waitForChildStartedPid(runner);
     ASSERT_TRUE(pid > 0);
     // Synchronize directly with OS child exit without pumping Qt's event loop so
     // QProcess::finished remains undelivered when cancelAndWait(0) runs.
@@ -975,6 +1065,7 @@ TEST(TranscodeRunner, CancelThenZeroWaitCancelKeepsDeadline)
     const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_mix_%1").arg(QCoreApplication::applicationPid()));
     QFile::remove(readyFile);
     ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(6, readyFile), QStringLiteral("mix_cancel.mlv")}}));
+    ASSERT_TRUE(waitForChildStarted(runner));
     ASSERT_TRUE(waitForChildReady(readyFile));
     QFile::remove(readyFile);
 
@@ -1279,5 +1370,327 @@ TEST(TranscodeRunner, UnsupportedFileIdsFallBackToPathText)
         ASSERT_TRUE(runner.start({tA, tAFail}));
         ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
         ASSERT_TRUE(succeeded.isEmpty());
+    }
+}
+
+TEST(TranscodeRunner, StalledLaunchProbeDoesNotBlockStartOrZeroWaitCancel)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString marker = dir.filePath(QStringLiteral("should_not_run.flag"));
+    const QString outPath = dir.filePath(QStringLiteral("STALLED_LAUNCH.MLV"));
+    QFile::remove(marker);
+
+    auto gate = std::make_shared<BlockingProbeGate>();
+    gate->blockNext.store(true);
+
+    TranscodeJobRunner runner;
+    int taskCompletedCount = 0;
+    QObject::connect(&runner, &TranscodeJobRunner::taskCompleted, &runner, [&]() {
+        ++taskCompletedCount;
+    });
+    runner.setOutputFileIdProbeForTest([gate](const QString &) {
+        return gate->run(0x77, 100);
+    });
+
+#ifdef Q_OS_WIN
+    const QStringList mkArgs = {QStringLiteral("/c"), QStringLiteral("echo x>\"%1\"").arg(QDir::toNativeSeparators(marker))};
+#else
+    const QStringList mkArgs = {QStringLiteral("-c"), QStringLiteral("touch \"$1\""), QStringLiteral("--"), marker};
+#endif
+
+    QElapsedTimer startTimer;
+    startTimer.start();
+    const bool started = runner.start({{shellExe(), mkArgs, outPath}});
+    const qint64 startElapsed = startTimer.elapsed();
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(startElapsed < 100);
+
+    ASSERT_TRUE(pumpUntilDone(1000, [&]() { return gate->enteredCount.load() >= 1; }));
+    bool timerFiredWhileBlocked = false;
+    QTimer::singleShot(10, &runner, [&]() { timerFiredWhileBlocked = true; });
+    ASSERT_TRUE(pumpUntilDone(500, [&]() { return timerFiredWhileBlocked; }));
+    ASSERT_TRUE(gate->activeCount.load() == 1);
+
+    QElapsedTimer cancelTimer;
+    cancelTimer.start();
+    runner.cancelAndWait(0);
+    const qint64 cancelElapsed = cancelTimer.elapsed();
+    ASSERT_TRUE(cancelElapsed < 100);
+    ASSERT_FALSE(runner.isRunning());
+
+    gate->releaseAll();
+    ASSERT_TRUE(gate->waitForAllExited(5000));
+    QCoreApplication::processEvents();
+    QThread::msleep(100);
+    QCoreApplication::processEvents();
+    ASSERT_EQ(taskCompletedCount, 0);
+    ASSERT_FALSE(QFile::exists(marker));
+    ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+}
+
+TEST(TranscodeRunner, StalledCancelOrCompletionProbeDoesNotBlockGuiThread)
+{
+    // 1. Stalled probe when cancelAndWait(0) runs on an active hanging child.
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString outPath = dir.filePath(QStringLiteral("STALLED_CANCEL.MLV"));
+        const QString readyFile = dir.filePath(QStringLiteral("stalled_cancel.ready"));
+        QFile::remove(readyFile);
+        TranscodeTask hangTask;
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("sc_hang"), outPath, readyFile, &hangTask));
+
+        auto gate = std::make_shared<BlockingProbeGate>();
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([gate](const QString &) {
+            return gate->run(0x88, 200);
+        });
+
+        ASSERT_TRUE(runner.start({hangTask}));
+        ASSERT_TRUE(waitForChildStarted(runner));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+
+        gate->blockNext.store(true);
+        QElapsedTimer cancelTimer;
+        cancelTimer.start();
+        runner.cancelAndWait(0);
+        const qint64 cancelElapsed = cancelTimer.elapsed();
+        gate->releaseAll();
+        ASSERT_TRUE(gate->waitForAllExited(5000));
+        ASSERT_EQ(0, gate->enteredCount.load());
+        ASSERT_TRUE(cancelElapsed < 100);
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+    }
+
+    // 2. Stalled probe during post-exit completion keeps the event loop live and Close non-blocking.
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString outPath = dir.filePath(QStringLiteral("STALLED_DONE.MLV"));
+        TranscodeTask okTask;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sd_ok"), outPath, QByteArrayLiteral("OK"), 0, &okTask));
+
+        auto gate = std::make_shared<BlockingProbeGate>();
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([gate](const QString &) {
+            return gate->run(0x88, 201);
+        });
+
+        ASSERT_TRUE(runner.start({okTask}));
+        ASSERT_TRUE(waitForChildStarted(runner));
+        gate->blockNext.store(true);
+
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return gate->enteredCount.load() >= 1; }));
+        bool timerFiredWhileBlocked = false;
+        QTimer::singleShot(10, &runner, [&]() { timerFiredWhileBlocked = true; });
+        ASSERT_TRUE(pumpUntilDone(500, [&]() { return timerFiredWhileBlocked; }));
+        ASSERT_TRUE(gate->activeCount.load() == 1);
+
+        QElapsedTimer cancelTimer;
+        cancelTimer.start();
+        runner.cancelAndWait(0);
+        const qint64 cancelElapsed = cancelTimer.elapsed();
+        ASSERT_TRUE(cancelElapsed < 100);
+        ASSERT_FALSE(runner.isRunning());
+        ASSERT_EQ(runner.succeededOutputs().size(), 1);
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == outPath);
+
+        gate->releaseAll();
+        ASSERT_TRUE(gate->waitForAllExited(5000));
+    }
+}
+
+TEST(TranscodeRunner, HardlinkBothWrittenThenPrimaryReplacedRetainsAliasAndProtectsSurvivor)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("HL2_A.MLV")));
+    const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("HL2_B.MLV")));
+    const QString tmpPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("HL2_TMP.MLV")));
+    auto makeHardLink = [](const QString &existing, const QString &linkPath) -> bool {
+#ifdef Q_OS_WIN
+        return CreateHardLinkW(linkPath.toStdWString().c_str(), existing.toStdWString().c_str(), nullptr) != FALSE;
+#else
+        return ::link(QFile::encodeName(existing).constData(), QFile::encodeName(linkPath).constData()) == 0;
+#endif
+    };
+    ASSERT_TRUE(writeHelperFile(aPath, QByteArrayLiteral("SEED")));
+    if (!makeHardLink(aPath, bPath)) {
+        SKIP_TEST("Filesystem forbids hard links");
+    }
+
+#ifdef Q_OS_WIN
+    const QString replaceScript = dir.filePath(QStringLiteral("hl2_replace.cmd"));
+    const QByteArray replaceBody = "@echo off\r\n"
+                                   "<nul set /p=\"NEW_A\" > \"%~1\"\r\n"
+                                   "move /y \"%~1\" \"%~2\" >nul\r\n"
+                                   "exit /b %ERRORLEVEL%\r\n";
+    ASSERT_TRUE(writeHelperFile(replaceScript, replaceBody));
+    const TranscodeTask tReplace = {shellExe(), {QStringLiteral("/c"), replaceScript, tmpPath, aPath}, aPath};
+#else
+    const QString replaceScript = dir.filePath(QStringLiteral("hl2_replace.sh"));
+    const QByteArray replaceBody = "#!/bin/sh\n"
+                                   "printf '%s' 'NEW_A' > \"$1\"\n"
+                                   "mv -f \"$1\" \"$2\"\n";
+    ASSERT_TRUE(writeHelperFile(replaceScript, replaceBody));
+    QFile::setPermissions(replaceScript,
+                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    const TranscodeTask tReplace = {shellExe(), {replaceScript, tmpPath, aPath}, aPath};
+#endif
+
+    TranscodeTask tAOk, tBOk, tABad;
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("hl2_a_ok"), aPath, QByteArrayLiteral("GOOD_A"), 0, &tAOk));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("hl2_b_ok"), bPath, QByteArrayLiteral("GOOD_B"), 0, &tBOk));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("hl2_a_bad"), aPath, QByteArrayLiteral("PART_A"), 7, &tABad));
+
+    // 1. A(7) ok, B(7) ok -> deduplicated to [A].
+    {
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({tAOk, tBOk}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == aPath);
+    }
+
+    // 2. A(7) ok, B(7) ok, rename tmp->A(8) ok -> [B, A].
+    {
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tReplace}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(2, succeeded.size());
+        ASSERT_TRUE(succeeded.contains(bPath));
+        ASSERT_TRUE(succeeded.contains(aPath));
+        QFile fa(aPath), fb(bPath);
+        ASSERT_TRUE(fa.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(fb.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(fa.readAll() == QByteArrayLiteral("NEW_A"));
+        ASSERT_TRUE(fb.readAll() == QByteArrayLiteral("GOOD_B"));
+    }
+
+    // 3. Reset hard link, then A(7) ok, B(7) ok, rename tmp->A(8) ok, A(8) exit 7 -> [B].
+    ASSERT_TRUE(QFile::remove(aPath));
+    ASSERT_TRUE(QFile::remove(bPath));
+    ASSERT_TRUE(writeHelperFile(aPath, QByteArrayLiteral("SEED2")));
+    ASSERT_TRUE(makeHardLink(aPath, bPath));
+    {
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tReplace, tABad}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == bPath);
+        QFile fb(bPath);
+        ASSERT_TRUE(fb.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(fb.readAll() == QByteArrayLiteral("GOOD_B"));
+    }
+}
+
+TEST(TranscodeRunner, UnavailableIdsPreserveCaseTwinsWhenFallbackIsCaseSensitive)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+    const Id invalidId = Id::fromRawIds(true, 0x1234, 0, false, 0, 0, 0);
+    const QString upper = QStringLiteral("/case_vol/TAKE.MLV");
+    const QString lower = QStringLiteral("/case_vol/take.MLV");
+
+    // 1. Case-sensitive destination with st_ino=0: two successes stay distinct; failure on lower preserves upper.
+    {
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([invalidId](const QString &) { return invalidId; });
+        runner.setFallbackCaseSensitivityProbeForTest([](const QString &) { return Qt::CaseSensitive; });
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(0), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(2, succeeded.size());
+        ASSERT_TRUE(succeeded.contains(upper));
+        ASSERT_TRUE(succeeded.contains(lower));
+
+        finishedFired = false;
+        succeeded.clear();
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(7), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == upper);
+    }
+
+    // 2. Case-insensitive destination with st_ino=0: twins still collapse and fail together.
+    {
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([invalidId](const QString &) { return invalidId; });
+        runner.setFallbackCaseSensitivityProbeForTest([](const QString &) { return Qt::CaseInsensitive; });
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(0), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == upper);
+
+        finishedFired = false;
+        succeeded.clear();
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(7), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(succeeded.isEmpty());
+    }
+
+    // 3. Mixed/uncertain case sensitivity stays conservative (distinct twins preserved).
+    {
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([invalidId](const QString &) { return invalidId; });
+        runner.setFallbackCaseSensitivityProbeForTest([upper](const QString &p) {
+            return p == upper ? Qt::CaseSensitive : Qt::CaseInsensitive;
+        });
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(0), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(2, succeeded.size());
+        ASSERT_TRUE(succeeded.contains(upper));
+        ASSERT_TRUE(succeeded.contains(lower));
     }
 }
