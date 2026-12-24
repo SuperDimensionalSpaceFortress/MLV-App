@@ -6678,7 +6678,7 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     ASSERT_TRUE( source.contains( QStringLiteral("look.curveApplied = m_activeDynamicLookReceipt == receipt") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("&& hasMeasuredLookCurve( m_activeDynamicLookCurve )") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("return hasMeasuredLookCurve( curve );") ) );
-    ASSERT_TRUE( source.contains( QStringLiteral("if( result.allSamplesMeasured && result.sourceIdentityMatched )\n                m_completedLookSample =") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( result.allSamplesMeasured && sourceVerified )\n                m_completedLookSample =") ) );
     const int captureAnchor = source.indexOf( QStringLiteral("const int sampledAnchor = job.anchorKeyframe.frameIndex;") );
     const int validateCut = source.indexOf( QStringLiteral("curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0,"), captureAnchor );
     const int requireMeasurement = source.indexOf( QStringLiteral("!result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() )"), captureAnchor );
@@ -6928,8 +6928,8 @@ TEST(LookAssistLifecycle, R17SamplerBindsSourceIdentityAndRejectsReplacement)
     ASSERT_TRUE( startAt > 0 && endAt > startAt );
     const QString body = src.mid( startAt, endAt - startAt );
     ASSERT_TRUE( body.contains( QStringLiteral("job.expectedSourceStamp =") ) );
-    ASSERT_TRUE( body.contains( QStringLiteral("!result.sourceIdentityMatched") ) );
-    ASSERT_TRUE( body.contains( QStringLiteral("if( result.allSamplesMeasured && result.sourceIdentityMatched )") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("sourceIdentityAccepted(") ) && body.contains( QStringLiteral("!sourceVerified") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("if( result.allSamplesMeasured && sourceVerified )") ) );
 }
 
 TEST(LookAssistLifecycle, R17ClipOpenClearsStaleAppliedMarkerForAutoNextRevisit)
@@ -6998,6 +6998,72 @@ TEST(LookAssistLifecycle, R17AutomatedBaselineObserverSurvivesPastSixSecondsWith
     ASSERT_TRUE( toggleStart > 0 && toggleEnd > toggleStart );
     const QString toggleRetry = src.mid( toggleStart, toggleEnd - toggleStart );
     ASSERT_TRUE( toggleRetry.contains( QStringLiteral("deferredBaselineRetryDelayMs(") ) );
+}
+
+TEST(LookAssistLifecycle, R18EmptyStampFormatsStayEligibleWhileMismatchRejects)
+{
+    using look_assist_lifecycle::sourceIdentityAccepted;
+    // MotionCam RAW (count 0) and CinemaDNG directories (null handle) yield empty openStamp.
+    ASSERT_TRUE( sourceIdentityAccepted( QByteArray(), false ) );
+    // File-backed MLV clips require a verified worker handle match.
+    ASSERT_FALSE( sourceIdentityAccepted( QByteArray("vol:idx:size:mtime;"), false ) );
+    ASSERT_TRUE( sourceIdentityAccepted( QByteArray("vol:idx:size:mtime;"), true ) );
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int startAt = src.indexOf( QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt(") );
+    const int endAt = src.indexOf( QStringLiteral("\nvoid MainWindow::applyDynamicLookAssistManualOffset("), startAt );
+    ASSERT_TRUE( startAt > 0 && endAt > startAt );
+    const QString body = src.mid( startAt, endAt - startAt );
+    ASSERT_TRUE( body.contains( QStringLiteral("sourceIdentityAccepted(") ) );
+    ASSERT_FALSE( body.contains( QStringLiteral("|| ( preparing && !result.sourceIdentityMatched )") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("if( result.allSamplesMeasured && sourceVerified )") ) );
+}
+
+TEST(LookAssistLifecycle, R18CompletedSampleProofRecordsMeasuredCurveNotSavedRamp)
+{
+    using namespace look_assist_lifecycle;
+    using Curve = lookassist::LookAssistKeyframeCurve;
+    Curve constantMeasured, savedRamp;
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:50:5600:0"), &constantMeasured ) );
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:120:5700:-1;599:40:5700:-1"), &savedRamp ) );
+    ASSERT_TRUE( constantSampleForCut( constantMeasured, 600, 0, 599, 0 ) );
+    const Curve delivered = deliveryCurve(
+        constantMeasured, savedRamp, true, 600, 0, 599, 0, 0, 0, &savedRamp );
+    ASSERT_TRUE( delivered.serialize() == savedRamp.serialize() );
+    // Proof recorded from the actual measured 1-key result must NOT certify the saved 2-key ramp.
+    const LookTarget visit{ 3, &savedRamp, true, true };
+    const CompletedLookSample proof{ visit, 7, 0, 599, 0, constantMeasured.serialize() };
+    ASSERT_TRUE( proof.matches( visit, 7, constantMeasured, 600, 0, 599 ) );
+    ASSERT_FALSE( proof.matches( visit, 7, delivered, 600, 0, 599 ) );
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int startAt = src.indexOf( QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt(") );
+    const int endAt = src.indexOf( QStringLiteral("\nvoid MainWindow::applyDynamicLookAssistManualOffset("), startAt );
+    ASSERT_TRUE( startAt > 0 && endAt > startAt );
+    const QString body = src.mid( startAt, endAt - startAt );
+    const int proofAt = body.indexOf( QStringLiteral("m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,") );
+    ASSERT_TRUE( proofAt > 0 );
+    const QString proofStmt = body.mid( proofAt, 200 );
+    ASSERT_TRUE( proofStmt.contains( QStringLiteral("result.curve.serialize()") ) );
+    ASSERT_FALSE( proofStmt.contains( QStringLiteral("landedCurve.serialize()") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("measured_keyframes=%3 measured_dynamic=%4") ) );
+}
+
+TEST(LookAssistLifecycle, R18ProfilePostWarmupSeekPumpChecksAndBoundsBudget)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int beginAt = src.indexOf( QStringLiteral("play-action-smoke-begin") );
+    const int initAt = src.indexOf( QStringLiteral("playActionSmokeInitialFrame ="), beginAt );
+    ASSERT_TRUE( beginAt > 0 && initAt > beginAt );
+    const QString seekBlock = src.mid( beginAt, initAt - beginAt );
+    const int preCheckAt = seekBlock.indexOf( QStringLiteral("if( !profileReady( &renderFailure ) ) return 14;") );
+    const int setSliderAt = seekBlock.indexOf( QStringLiteral("ui->horizontalSliderPosition->setValue( startFrame );") );
+    const int pumpSliceAt = seekBlock.indexOf( QStringLiteral("const int seekPumpMs = profileSlice( 10 );") );
+    const int pumpCallAt = seekBlock.indexOf( QStringLiteral("if( seekPumpMs ) qApp->processEvents( QEventLoop::AllEvents, seekPumpMs );") );
+    const int postCheckAt = seekBlock.lastIndexOf( QStringLiteral("if( !profileReady( &renderFailure ) ) return 14;") );
+    ASSERT_TRUE( preCheckAt > 0 && setSliderAt > preCheckAt && pumpSliceAt > setSliderAt
+                 && pumpCallAt > pumpSliceAt && postCheckAt > pumpCallAt );
+    ASSERT_FALSE( seekBlock.contains( QStringLiteral("qApp->processEvents( QEventLoop::AllEvents );") ) );
 }
 
 TEST(LookAssistScene, PreparationNeverBorrowsFractionalMilliseconds)

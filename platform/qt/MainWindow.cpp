@@ -11022,10 +11022,12 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             return 10;
         }
 
+        if( !profileReady( &renderFailure ) ) return 14;
         const bool previousDontDraw = m_dontDraw;
         m_dontDraw = true;
         ui->horizontalSliderPosition->setValue( startFrame );
-        qApp->processEvents( QEventLoop::AllEvents );
+        const int seekPumpMs = profileSlice( 10 );
+        if( seekPumpMs ) qApp->processEvents( QEventLoop::AllEvents, seekPumpMs );
         m_dontDraw = previousDontDraw;
         m_frameChanged = false;
         m_playbackFrameAdvancePending = false;
@@ -27369,10 +27371,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             // never certify a measured Play, even if Play is requested later.
             const bool preparing = sampledDeadline != std::chrono::steady_clock::time_point::max()
                 || currentLookTimer().isValid() || m_nextClipAdmission.pending();
-            const bool sourceMismatch =
-                ( !sampledSourceStamp.isEmpty() && ( !result.sourceIdentityMatched
-                    || ( !m_clipOpenSourceStamp.isEmpty() && sampledSourceStamp != m_clipOpenSourceStamp ) ) )
-                || ( preparing && !result.sourceIdentityMatched );
+            const bool sourceVerified = look_assist_lifecycle::sourceIdentityAccepted(
+                sampledSourceStamp, result.sourceIdentityMatched );
+            const bool sourceMismatch = !sourceVerified
+                || ( !sampledSourceStamp.isEmpty() && !m_clipOpenSourceStamp.isEmpty()
+                     && sampledSourceStamp != m_clipOpenSourceStamp );
             if( result.cancelled || !result.success || sourceMismatch
                 || std::chrono::steady_clock::now() >= sampledDeadline
                 || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
@@ -27421,9 +27424,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
             if( !result.allSamplesMeasured ) m_failedAutomatedLookGeneration = result.generation;
-            if( result.allSamplesMeasured && result.sourceIdentityMatched )
+            if( result.allSamplesMeasured && sourceVerified )
                 m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
-                                          sampledAnchor, landedCurve.serialize() };
+                                          sampledAnchor, result.curve.serialize() };
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )
@@ -27432,9 +27435,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
-                QStringLiteral("keyframes=%1 dynamic=%2 trim_exp=%3 trim_temp=%4 trim_tint=%5")
+                QStringLiteral("keyframes=%1 dynamic=%2 measured_keyframes=%3 measured_dynamic=%4 trim_exp=%5 trim_temp=%6 trim_tint=%7")
                     .arg( static_cast<int>( landedCurve.keyframes.size() ) )
                     .arg( bool01( landedCurve.isDynamic() ) )
+                    .arg( static_cast<int>( result.curve.keyframes.size() ) )
+                    .arg( bool01( result.curve.isDynamic() ) )
                     .arg( dExp )
                     .arg( dTemp )
                     .arg( dTint ) );

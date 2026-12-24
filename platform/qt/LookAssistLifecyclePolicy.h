@@ -249,6 +249,16 @@ inline bool sampleMatchesExpectedSource( const QByteArray &expectedStamp,
     return !expectedStamp.isEmpty() && actualStamp == expectedStamp;
 }
 
+// File-backed sources (non-empty expected stamp) must prove the reopened
+// worker handles matched. Formats without file-backed openStamp handles
+// (MotionCam RAW count 0, CinemaDNG directory null handle) rely on the
+// visit, generation, receipt and cut guards instead.
+inline bool sourceIdentityAccepted( const QByteArray &expectedStamp,
+                                    bool workerMatched )
+{
+    return expectedStamp.isEmpty() || workerMatched;
+}
+
 // Normal interactive baseline waits stop retrying after the 6s fallback timer.
 // An automated preparation keeps its frame-ready observer alive until either a
 // valid frame lands, its target/generation changes, or its remaining budget ends.
