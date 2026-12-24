@@ -1435,6 +1435,64 @@ TEST(LookAssistSamplerProcess, AFolderThatCouldNotBeRemovedIsTriedAgain)
     }
 }
 
+/* Another program renames a child's folder and makes one of its own with that name: before the first removal, before the next launch
+ * tries again, or before the sampler stops. Its folder is left alone, with what is in it, and the name is told once. */
+TEST(LookAssistSamplerProcess, AnotherFolderWithTheNameOfAChildsIsKept)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.generation = 1;
+    enum { FirstRemoval, NextLaunch, Stop };
+    std::string outcomes;   // of all three, before any is judged
+    for (const int before : {FirstRemoval, NextLaunch, Stop})
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv timing("MLVAPP_STAGE_TIMING", "0");
+        QString folder;
+        bool replaced = false;
+        const auto replace = [&] {
+            QFile kept(folder + QStringLiteral("/keep.txt"));
+            replaced = QDir().rename(folder, folder + QStringLiteral("x")) && QDir().mkdir(folder)
+                && kept.open(QIODevice::WriteOnly) && kept.write("kept") == 4;
+        };
+        const QByteArray text = stderrOf([&] {
+            onASamplerThread([&] {
+                HANDLE held = INVALID_HANDLE_VALUE;
+                QStringList old;
+                // Asked as in the test above: before the folder is made, then after that and before the child starts.
+                child(job, [&] {
+                    QStringList now = QDir(dir.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+                    if (old.isEmpty())
+                    {
+                        old = now;
+                        return false;
+                    }
+                    for (const QString &name : old) now.removeAll(name);
+                    folder = dir.filePath(now.value(0));
+                    if (before == FirstRemoval) replace();
+                    else held = CreateFileW(reinterpret_cast<LPCWSTR>((folder + QStringLiteral("/held")).utf16()), GENERIC_WRITE, 0,
+                                            nullptr, CREATE_NEW, 0, nullptr);
+                    return true;
+                }, [](int, int) {});
+                if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+                if (before != FirstRemoval) replace();
+                int asked = 0;
+                if (before == NextLaunch) child(job, [&] { return asked++ > 0; }, [](int, int) {});
+            });
+        });
+        ASSERT_TRUE(replaced);
+        ASSERT_TRUE(QFileInfo::exists(folder + QStringLiteral("x")));
+        outcomes += QFileInfo(folder + QStringLiteral("/keep.txt")).size() == 4 ? "kept" : "removed";
+        outcomes += markedLines(text) == "folder_not_removed path=" + QDir::toNativeSeparators(folder).toStdString() ? "+told " : " ";
+    }
+    ASSERT_EQ(std::string("kept+told kept+told kept+told "), outcomes);
+}
+
 /* A child that Windows cannot end yet is left to it after 5 s. Its file may still grow, so it is not read. A debugger that does
  * not answer keeps an ended process that way: here the thread on which the player waits. */
 TEST(LookAssistSamplerProcess, StageTimesOfAChildThatHasNotEndedAreNotRead)

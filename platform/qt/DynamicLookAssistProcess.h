@@ -286,7 +286,18 @@ private:
         struct Folder
         {
             QString path, launch;
+            std::array<DWORD, 3> id = idOf(path);   // of the folder that run() made; its name can be another folder's later
             int tries = 3;
+            static std::array<DWORD, 3> idOf(const QString &path)
+            {
+                BY_HANDLE_FILE_INFORMATION info = {};
+                const HANDLE folder = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+                if (folder != INVALID_HANDLE_VALUE) GetFileInformationByHandle(folder, &info), CloseHandle(folder);
+                return {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
+            }
+            // Whether nothing has that name any more. Another folder is kept.
+            bool remove() const { return idOf(path) == id ? QDir(path).removeRecursively() : !QFileInfo::exists(path); }
         };
         std::vector<Folder> folders;
 
@@ -300,7 +311,7 @@ private:
         {
             for (auto folder = folders.begin(); folder != folders.end();)
             {
-                const bool removed = folder->tries > 0 && folder->tries-- && QDir(folder->path).removeRecursively();
+                const bool removed = folder->tries > 0 && folder->tries-- && folder->remove();
                 folder = removed ? folders.erase(folder) : folder + 1;
             }
         }
@@ -308,7 +319,7 @@ private:
         ~Leftovers()
         {
             for (const Folder &folder : folders)
-                if (!QDir(folder.path).removeRecursively())
+                if (!folder.remove())
                     tell(folder.launch, "folder_not_removed path=" + QDir::toNativeSeparators(folder.path).toLocal8Bit());
         }
     };
@@ -316,11 +327,8 @@ private:
     // Removes the folder that run() made for one child, or leaves that to Leftovers.
     struct FolderRemoval
     {
-        const QString path, launch;
-        ~FolderRemoval()
-        {
-            if (!QDir(path).removeRecursively()) Leftovers::ofThisThread().folders.push_back({path, launch});
-        }
+        const Leftovers::Folder folder;
+        ~FolderRemoval() { if (!folder.remove()) Leftovers::ofThisThread().folders.push_back(folder); }
     };
 
     static Outcome fallback(const QString &reason)
@@ -383,7 +391,7 @@ private:
         if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
         settings.setAutoRemove(false);   // it does not tell when it fails
         const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(request.nonce);
-        const FolderRemoval removal{settings.path(), launch};
+        const FolderRemoval removal{{settings.path(), launch}};
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
         nameOutputs(env, launch);
