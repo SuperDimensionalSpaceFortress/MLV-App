@@ -144,7 +144,7 @@ private:
 // What the queue limit of a StreamingPipeline did. All of it stays 0 while no limit is set.
 struct QueueCounters
 {
-    quint64 frames = 0;          // frames accepted
+    quint64 frames = 0;          // frames taken into the queue; not a proof that the encoder read them
     quint64 framesWaited = 0;    // frames that had to wait for the encoder
     double waitedMs = 0.0;       // the time they waited
     quint64 pipeEmptyFrames = 0; // frames after the first that found the queue empty
@@ -174,7 +174,9 @@ public:
     // QProcess::write takes a whole frame into a buffer that grows without a limit. With a limit set, writeAll first
     // waits until its frame fits (a frame larger than the limit: until the queue is empty), and answers false when
     // shouldStop says so during that wait, when the front process ended or lost its input, and when it took no data for
-    // stallTimeoutMs. 0, the default, sets no limit. The limit is on the bytes queued in this process: the caller's buffer
+    // stallTimeoutMs. The last one holds for a frame that fits too: writeAll looks at the pipe once for every frame, output
+    // that never pauses holds that look, and only ending the encoder ends it. An encoder that takes nothing for that long
+    // counts as stuck, whatever it prints. 0, the default, sets no limit. The limit is on the bytes queued in this process: the caller's buffer
     // holds the frame that waits, and the system's pipe (1 MiB on Windows) holds more. On Windows the queue shrinks by
     // whole frames, so the stall time is per frame.
     void setQueueLimit( qint64 maxQueuedBytes, std::function<bool()> shouldStop = {}, int stallTimeoutMs = 120000 )
@@ -206,7 +208,10 @@ public:
         m_inputLost = false;
         m_stallNote.clear();
         QProcess *front = m_processes.front().get();
-        QObject::connect( front, &QProcess::bytesWritten, [this]( qint64 bytes ) { m_unsentBytes -= bytes; } );
+        QObject::connect( front, &QProcess::bytesWritten, [this]( qint64 bytes ) {
+            m_unsentBytes -= bytes;
+            m_stalledMs = 0;
+        } );
         QObject::connect( front, &QProcess::errorOccurred, [this]( QProcess::ProcessError error ) {
             if( error == QProcess::WriteError ) m_inputLost = true;
         } );
@@ -369,8 +374,10 @@ private:
     {
         if( !m_waiting || m_slice.elapsed() < kSliceMs ) return;
         m_slice.start();
-        m_stalledMs += kSliceMs;
+        // Asked before this slice is added, so a stall ends the wait one slice late: by then QProcess has looked at its
+        // writer again, and data that the encoder took in the last slice has ended the wait instead.
         if( waitIsRefused() ) m_processes.front()->kill();
+        if( queuedBytes() > 0 ) m_stalledMs += kSliceMs;
     }
 
     void captureDiagnostics()

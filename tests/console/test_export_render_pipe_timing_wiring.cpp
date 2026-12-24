@@ -182,7 +182,7 @@ TEST(ExportRenderPipeTimingWiring, EveryBatchExportNoteGoesThroughTheGuardedHelp
 
 // EXPORT-PIPELINE-OVERLAP-PROFILE-1: the rendered export sets the encoder queue limit once, 4 frames of the size it pipes,
 // after the frame buffers are checked and before the frame loop, with the cancel check as shouldStop; and it writes the
-// pipe summary once, after the drain note, only when the drain succeeded.
+// pipe summary once, after the drain note, only when finish() answers true (every process ended with exit code 0).
 TEST(ExportRenderPipeTimingWiring, TheRenderedExportBoundsTheEncoderQueueAndSummarisesItOnce)
 {
     const QString runner = readRepoFile(QStringLiteral("src/batch/BatchRunner.cpp"));
