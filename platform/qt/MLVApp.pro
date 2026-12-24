@@ -395,6 +395,11 @@ macx: SOURCES += ../cocoa/avf_lib/avf_lib.m
 
 HEADERS += MainWindow.h \
            ClipLifecycleBarrier.h \
+           DynamicLookAssistDelivery.h \
+           DynamicLookAssistProcess.h \
+           DynamicLookAssistRequest.h \
+           DynamicLookAssistSource.h \
+           PlaybackBlurUploadSplit.h \
            LookAssistAnalysisPump.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \

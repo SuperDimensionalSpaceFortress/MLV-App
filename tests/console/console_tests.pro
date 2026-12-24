@@ -127,6 +127,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_due_wake_native.cpp \
     $$REPO_ROOT/platform/qt/PlaybackDueWake.cpp \
     $$REPO_ROOT/tests/console/test_playback_slip_histogram.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_sampler_process_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_playback_blur_upload_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_texture_present_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_startup_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_start_policy.cpp \
@@ -245,6 +247,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ViewerMouseRetrievalHook.h \
     $$REPO_ROOT/platform/qt/PlaybackScopesDuringPlayback.h \
     $$REPO_ROOT/platform/qt/PlaybackSlipHistogram.h \
+    $$REPO_ROOT/platform/qt/PlaybackBlurUploadSplit.h \
     $$REPO_ROOT/platform/qt/PresentSetupSampleReader.h \
     $$REPO_ROOT/platform/qt/PlaybackTexturePresentSplit.h \
     $$REPO_ROOT/platform/qt/PlaybackStrideSampler.h \

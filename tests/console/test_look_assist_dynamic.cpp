@@ -503,7 +503,15 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("MLV_OPEN_FULL")));
     ASSERT_FALSE(samplerSource.contains(QStringLiteral("MLV_OPEN_PREVIEW")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("void stopAndJoin()")));
-    ASSERT_TRUE(samplerSource.contains(QStringLiteral("m_thread.join()")));
+    // stopAndJoin() wakes the Qt worker thread, waits for it to end and only then deletes it.
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("QThread::create(")));
+    ASSERT_TRUE(samplerSource.contains(QStringLiteral("m_thread->start();")));
+    const int stopAt = samplerSource.indexOf(QStringLiteral("void stopAndJoin()"));
+    const int wakeAt = samplerSource.indexOf(QStringLiteral("m_cv.notify_all();"), stopAt);
+    const int joinAt = samplerSource.indexOf(QStringLiteral("m_thread->wait();"), wakeAt);
+    const int deleteAt = samplerSource.indexOf(QStringLiteral("m_thread.reset();"), joinAt);
+    const int stopEnd = samplerSource.indexOf(QStringLiteral("\n    }\n"), stopAt);
+    ASSERT_TRUE(stopAt > 0 && wakeAt > stopAt && joinAt > wakeAt && deleteAt > joinAt && stopEnd > deleteAt);
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("processingFreeClone( privateProc )")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("if( stoppedPtr->load( std::memory_order_acquire ) ) return;")));
     ASSERT_TRUE(samplerSource.contains(QStringLiteral("Qt::DirectConnection")));
