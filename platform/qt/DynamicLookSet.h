@@ -153,6 +153,17 @@ inline BuildOrder buildOrder( const std::vector<Tuple> &tuples, size_t cap )
     return order;
 }
 
+// What the grades leave free of the memory the process can still get. 1 GiB: a large frame (5796x3870) in every playback slot of
+// mlv_object.h (8 of 8 bit RGB, 2 of 16 bit RGB, 4 raw: 44 bytes a pixel) takes 0.92 GiB, so Play can fill them all once more.
+static constexpr uint64_t kFreeMemoryFloor = uint64_t( 1 ) << 30;
+static constexpr uint64_t kFreeMemoryUnknown = UINT64_MAX;
+
+// One more grade may be built while the floor stays free after it. An unknown amount stops nothing.
+inline bool roomForAnotherGrade( uint64_t freeBytes, uint64_t bytesPerGrade, uint64_t floor )
+{
+    return freeBytes == kFreeMemoryUnknown || ( freeBytes >= floor && freeBytes - floor >= bytesPerGrade );
+}
+
 // What a set is built from: the digest of the base settings and the curve itself, kept whole and compared field by field.
 struct Identity
 {
@@ -277,6 +288,7 @@ public:
         Identity identity;
         std::shared_ptr<const Snapshot> snapshot;
         std::function<void()> post; // worker: a set is in the outbox
+        std::function<bool()> room = {}; // worker, before every build: false ends the job with what is built. Empty: always room
     };
     // The items with rank >= firstNew were in no publication take() gave out before.
     struct Publication
@@ -315,6 +327,7 @@ public:
         ++m_serial;
         m_taken = 0;
         m_ranOut = false;
+        m_noRoom = false;
         m_retired.splice( m_retired.end(), m_pending );
         m_retired.splice( m_retired.end(), m_outbox );
         m_wake.notify_one();
@@ -369,6 +382,8 @@ public:
     }
     // The job got no memory to begin with: it built nothing and may be started again. No lock: every playing tick and lookup asks.
     bool ranOut( void ) const { return m_ranOut; }
+    // The job ended before its last grade because there was no room for another one. Its set is served as it is.
+    bool noRoom( void ) const { return m_noRoom; }
     void runPending( void ) { while( runOnce( false ) ) {} }
 
 private:
@@ -438,16 +453,19 @@ private:
         size_t level = 0;
         for( size_t tried = 0; tried < order.indices.size() && m_serial == serial; )
         {
-            const size_t index = order.indices[tried++];
+            const bool room = !job.room || job.room();
+            const size_t index = order.indices[tried];
             const auto begun = std::chrono::steady_clock::now();
             std::shared_ptr<Payload> payload;
-            try { payload = job.snapshot->build( tuples[index] ); } catch( const std::bad_alloc & ) {}
+            try { if( room ) payload = job.snapshot->build( tuples[index] ); } catch( const std::bad_alloc & ) {}
             set.workerMs += std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begun ).count();
             if( payload ) set.items.push_back( { index, set.built++, tuples[index], std::move( payload ) } );
-            else ++set.failed;
+            else if( room ) ++set.failed;
+            if( room ) ++tried;
             freeRetired();
             Garbage published; // freed after the unlock: an untaken set this one replaces, or this one after a cancel
-            if( tried == order.publishAt[level] )
+            // Without room the next level goes out as far as it is built, if anything was tried since the last one.
+            if( room ? tried == order.publishAt[level] : tried > ( level ? order.publishAt[level - 1] : 0 ) )
             {
                 Set &copy = *copies[level++];
                 copy.items.assign( set.items.begin(), set.items.end() ); // reserved
@@ -464,9 +482,11 @@ private:
                 if( m_serial != serial ) return;
                 m_progress = { set.tupleTotal, set.built, set.failed, set.workerMs };
                 if( due ) m_outbox.swap( published ); // m_taken still says what the GUI thread has seen
+                m_noRoom = !room;
             }
             // Without memory for the call the set stays in the outbox, and the owner's next poll takes it.
             try { if( due && job.post ) job.post(); } catch( const std::bad_alloc & ) {}
+            if( !room ) return;
         }
     }
 
@@ -481,6 +501,7 @@ private:
     Progress m_progress;
     size_t m_taken = 0;
     std::atomic<bool> m_ranOut{ false }; // written under the mutex
+    std::atomic<bool> m_noRoom{ false }; // written under the mutex
     bool m_busy = false;
     std::atomic<bool> m_stopped{ false };
     Thread m_thread;
@@ -500,12 +521,18 @@ struct LookState
         if( hasJob && !( jobStands() && identity == wanted ) ) dropSet();
         if( fixedBaseGen != wanted.baseGen ) dropFixed();
     }
-    void start( const Identity &wanted, std::shared_ptr<const Snapshot> snapshot, std::function<void()> post )
+    void start( const Identity &wanted, std::shared_ptr<const Snapshot> snapshot, std::function<void()> post, std::function<bool()> room = {} )
     {
         dropSet();
         identity = wanted;
-        hasJob = builder.start( { wanted, std::move( snapshot ), std::move( post ) } );
+        hasJob = builder.start( { wanted, std::move( snapshot ), std::move( post ), std::move( room ) } );
         if( hasJob ) ++sets;
+    }
+    // A set that ended without room is let go, so the first lookup of this Play tries again: once a Play, not at every tick.
+    void beginPlay( void )
+    {
+        sets = 0;
+        if( builder.noRoom() ) dropSet();
     }
     Served<Entry> lookup( const Tuple &wanted ) const { return serve( set.get(), fixed, wanted ); }
     void applyFixed( uint64_t baseGen, const Tuple &tuple, const std::shared_ptr<Entry> &entry )
@@ -548,7 +575,7 @@ struct LookState
     std::shared_ptr<const LookSet<Entry>> set;
     Served<Entry> fixed; // written by paused lookups only
     uint64_t fixedBaseGen = 0;
-    int sets = 0; // started since the owner last set it to 0
+    int sets = 0; // started since the last beginPlay()
 };
 
 } // namespace dynamic_look

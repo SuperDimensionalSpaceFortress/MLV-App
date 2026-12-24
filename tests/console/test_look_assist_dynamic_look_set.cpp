@@ -1231,6 +1231,72 @@ TEST(LookAssistDynamicSet, ASlowWorkerNeverLetsMoreGradesLiveThanTheBound)
     ASSERT_EQ( size_t( 0 ), LivingGrade::alive() );
 }
 
+TEST(LookAssistDynamicSet, OneMoreGradeIsBuiltOnlyWhileTheFloorStaysFreeAfterIt)
+{
+    const uint64_t grade = 25000000;
+    ASSERT_TRUE( roomForAnotherGrade( 16 * kFreeMemoryFloor, grade, kFreeMemoryFloor ) );
+    ASSERT_TRUE( roomForAnotherGrade( kFreeMemoryFloor + grade, grade, kFreeMemoryFloor ) ); // exactly the floor is left
+    ASSERT_FALSE( roomForAnotherGrade( kFreeMemoryFloor + grade - 1, grade, kFreeMemoryFloor ) );
+    ASSERT_FALSE( roomForAnotherGrade( kFreeMemoryFloor - 1, grade, kFreeMemoryFloor ) );
+    ASSERT_FALSE( roomForAnotherGrade( 0, grade, kFreeMemoryFloor ) );
+    ASSERT_FALSE( roomForAnotherGrade( kFreeMemoryFloor + grade, UINT64_MAX, kFreeMemoryFloor ) ); // no sum that wraps
+    ASSERT_TRUE( roomForAnotherGrade( kFreeMemoryUnknown, grade, kFreeMemoryFloor ) );
+}
+
+TEST(LookAssistDynamicSet, ASetEndsBeforeTheFloorServesWhatItBuiltAndTheNextPlayTriesAgain)
+{
+    // The free amount falls by one grade a build, and `fit` grades fit: every number of them, for curves of one to four publications.
+    const uint64_t bytes = 25000000;
+    for( const int grades : { 1, 16, 17, 40, 121 } )
+    {
+        const std::vector<Tuple> curve = exposures( grades );
+        const BuildOrder order = buildOrder( curve, kMaxSetEntries );
+        const Identity id = identityOf( 1, grades );
+        for( int fit = 0; fit <= grades; ++fit )
+        {
+            FakeLooks looks( false );
+            uint64_t freeBytes = kFreeMemoryFloor + static_cast<uint64_t>( fit ) * bytes + bytes / 2;
+            std::vector<Tuple> builds;
+            const auto lookup = [&]() {
+                looks.keepOnly( id );
+                if( looks.hasJob ) return;
+                auto snapshot = std::make_shared<FakeSnapshot>();
+                snapshot->list = curve;
+                snapshot->onBuild = [&]( const Tuple &t ) { builds.push_back( t ); freeBytes -= bytes; return entryOf( t ); };
+                looks.start( id, snapshot, [&]() { ASSERT_TRUE( looks.install( []( FakeEntry &e ) { ++e.prepared; } ) ); },
+                             [&]() { return roomForAnotherGrade( freeBytes, bytes, kFreeMemoryFloor ); } );
+                looks.builder.runPending();
+            };
+            const auto servesTheFirst = [&]( int built ) {
+                ASSERT_EQ( built, static_cast<int>( builds.size() ) );
+                ASSERT_EQ( built, static_cast<int>( looks.set ? looks.set->items.size() : 0 ) );
+                ASSERT_EQ( built, static_cast<int>( looks.builder.progress().built ) );
+                ASSERT_EQ( 0, static_cast<int>( looks.builder.progress().failed ) );
+                for( int i = 0; i < grades; ++i )
+                {
+                    const Tuple &t = curve[order.indices[static_cast<size_t>( i )]];
+                    if( i < built ) ASSERT_TRUE( builds[static_cast<size_t>( i )] == t );
+                    ASSERT_TRUE( looks.lookup( t ).source == ( i < built ? Source::Exact : built ? Source::Nearest : Source::Base ) );
+                    if( i < built ) ASSERT_EQ( 1, looks.lookup( t ).entry->prepared );
+                }
+            };
+            looks.beginPlay();
+            for( int tick = 0; tick < 3; ++tick ) lookup(); // this Play does not try again
+            ASSERT_EQ( 1, looks.sets );
+            ASSERT_TRUE( freeBytes >= kFreeMemoryFloor );
+            servesTheFirst( fit );
+
+            // The next Play, with memory again: a set that ended early is built anew and whole, a complete one is kept.
+            freeBytes = 16 * kFreeMemoryFloor;
+            if( fit < grades ) builds.clear();
+            looks.beginPlay();
+            for( int tick = 0; tick < 3; ++tick ) lookup();
+            ASSERT_EQ( fit < grades ? 1 : 0, looks.sets );
+            servesTheFirst( grades );
+        }
+    }
+}
+
 TEST(LookAssistDynamicSet, AJobThatCannotRunIsNotKeptAndTheFiguresOutliveACancel)
 {
     FakeLooks looks( false );

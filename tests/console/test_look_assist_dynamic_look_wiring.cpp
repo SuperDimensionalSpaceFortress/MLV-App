@@ -468,7 +468,7 @@ TEST(LookAssistDynamicSetWiring, OnlyThePresentedFrameCountsAShownGradeAndOnlyAS
     ASSERT_EQ(1, static_cast<int>(literals.count(QStringLiteral("look_assist.dynamic.play_grades"))));
     const QString toggled = functionCode(literals, QStringLiteral("void MainWindow::on_actionPlay_toggled("));
     ASSERT_TRUE(toggled.contains(QRegularExpression(QStringLiteral(
-        "if\\( checked \\)\\s*\\{\\s*m_dynamicLookPlayGrades = dynamic_look::PlayGradeCounts\\(\\);\\s*m_dynamicLook\\.sets = 0;\\s*\\}\\s*"
+        "if\\( checked \\)\\s*\\{\\s*m_dynamicLookPlayGrades = dynamic_look::PlayGradeCounts\\(\\);\\s*m_dynamicLook\\.beginPlay\\(\\);\\s*\\}\\s*"
         "else if\\( m_dynamicLookPlayGrades\\.shown > 0 \\)\\s*\\{[^{}]*\"look_assist\\.dynamic\\.play_grades\""))));
     ASSERT_TRUE(toggled.contains(QStringLiteral(
         "\"shown=%1 exact=%2 nearest=%3 fixed=%4 base=%5 first_exact_at=%6 last_inexact_at=%7\"")));
@@ -582,6 +582,11 @@ TEST(LookAssistDynamicSetWiring, ASetMakesRoomInThePausedCacheAndOwnsItsCloneBef
     const int trim = start.indexOf(QStringLiteral("trimDynamicLookPausedCache( dynamic_look::kMaxKeptEntries - dynamic_look::kMaxSetEntries );"));
     ASSERT_TRUE(trim > clone && trim < job);
     ASSERT_EQ(1, static_cast<int>(start.count(QStringLiteral("trimDynamicLookPausedCache("))));
+    // The worker asks for the free memory before each build; the GUI thread never does.
+    ASSERT_TRUE(start.contains(QRegularExpression(QStringLiteral(
+        "const auto room = \\[gradeBytes\\]\\(\\) \\{\\s*return dynamic_look::roomForAnotherGrade\\( getFreeCommitBytes\\(\\), gradeBytes, "
+        "dynamic_look::kFreeMemoryFloor \\);\\s*\\};\\s*m_dynamicLook\\.start\\( identity, std::move\\( snapshot \\), post, room \\);"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("getFreeCommitBytes("))));
     const QString room = functionCode(source, QStringLiteral("size_t MainWindow::dynamicLookPausedCapacity( void ) const"));
     static const QRegularExpression left(QStringLiteral(
         "if\\( !m_dynamicLook\\.hasJob \\) return dynamic_look::kMaxKeptEntries;\\s*return dynamic_look::kMaxKeptEntries\\s*- \\( m_dynamicLook\\.set \\? "
@@ -706,7 +711,7 @@ TEST(LookAssistDynamicSetWiring, NoMemoryLeavesTheFrameItsFixedOrBaseGradeAndNoJ
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "void MainWindow::startDynamicLookSet\\( const dynamic_look::Identity &identity \\)\\s*try\\s*\\{[^}]*make_shared<DynamicLookSnapshot>"))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
-        "m_dynamicLook\\.start\\( identity, std::move\\( snapshot \\), post \\);\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
+        "m_dynamicLook\\.start\\( identity, std::move\\( snapshot \\), post, room \\);\\s*\\}\\s*catch\\( const std::bad_alloc & \\)\\s*\\{\\s*\\}"))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(
         "MainWindow::dynamicOverrideCacheEntry\\( const dynamic_look::Tuple &wanted, bool syncBuild \\)\\s*try\\s*\\{"))));
     ASSERT_TRUE(source.contains(QRegularExpression(QStringLiteral(

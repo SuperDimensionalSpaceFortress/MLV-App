@@ -15,8 +15,9 @@
 filterObject_t * initFilterObject()
 {
     filterObject_t * filter = malloc(sizeof(filterObject_t));
+    if (!filter) return NULL;
 
-    /* 
+    /*
      * """""""""Diclaimer"""""""""
      * These networks are *definitely* *not* imitating any well known plugin 
      * that claims to convert anything to film or anything like that.
@@ -57,6 +58,14 @@ filterObject_t * initFilterObject()
     /* Cinematic 3 */
     char filmprofile_cine3[] = FILM_CINE3;
     filter->net_cine3 = genann_read(filmprofile_cine3);
+
+    /* The presets are constants, so a missing net means no memory */
+    if (!filter->net_fj || !filter->net_vis3 || !filter->net_p400 || !filter->net_kodak_ektar || !filter->net_toyc
+        || !filter->net_sepia || !filter->net_cine1 || !filter->net_cine2 || !filter->net_cine3)
+    {
+        freeFilterObject(filter);
+        return NULL;
+    }
 
     filterObjectSetFilterStrength(filter, 1.0);
 
