@@ -6,6 +6,7 @@
 #include "../common/repo_paths.h"
 
 #include <QFile>
+#include <QRegularExpression>
 #include <QString>
 
 namespace
@@ -147,7 +148,7 @@ TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
              "identity.session = static_cast<qulonglong>( m_playbackSmokeSessionId );",
              "identity.build = mlvAppBuildId();",
              "identity.backend = log_line_field::runBackend(\n"
-             "            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokePreviewPresentedByGpuFrames,\n"
+             "            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuPreviewPaints.drawn,\n"
              "            m_playbackSmokeGpuStatusReconReadbackFrames, m_playbackSmokeGpuStatusTextureReadbackFrames,\n"
              "            m_playbackSmokeGpuStatusTextureNoReadbackFrames, playback_backend::openGlComputeRequested() );",
              "identity.nativeFps = m_playbackSmokeNativeFpsAtBegin;",
@@ -159,30 +160,55 @@ TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
     ASSERT_FALSE(block.contains(QStringLiteral("nonce"), Qt::CaseInsensitive));
 }
 
-TEST(PlaybackRunIdentityWiring, APreviewFrameIsCountedAsPresentedOnlyWhenAGpuPresentCallTookIt)
+TEST(PlaybackRunIdentityWiring, APreviewFrameIsCountedAsDrawnOnlyWhenAGpuPresentCallTookItAndItsPaintCame)
 {
     // r4 (adversary 5570ea60:A2): the pipeline status comes from the queued policy, so it stays gpu_preview when every GPU present call
     // refused the frame. The present's own result is stored right before the frame is counted, and the count is reset with its peer.
+    // 367bfb49:A1: taking a frame only stages it, so the frame waits for its paint's serial (GpuPreviewPaints, tested by behaviour).
     const QString source = mainWindowSource();
     const QString present = slice(source, QStringLiteral("void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result )\n"),
                                   QStringLiteral("\n}\n"));
     ASSERT_EQ(1, static_cast<int>(present.count(QStringLiteral(
         "\n    m_lastFramePresentedByGpu = framePresentedByViewport;\n    finishPresentedFrame( display_frame,"))));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_lastFramePresentedByGpu = "))));
-    // presentImage takes the RGB8 image the CPU graded: its result is another variable and never becomes this one
+    // presentImage takes the RGB8 image the CPU graded: its result is another variable and never becomes this one. Every write to this
+    // one, compound ones too (367bfb49:A3), is its declaration or the plain result of a hand-off that is not presentImage.
     ASSERT_TRUE(present.contains(QStringLiteral("imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage(")));
-    ASSERT_FALSE(present.contains(QStringLiteral("framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage(")));
-    ASSERT_FALSE(present.contains(QStringLiteral("framePresentedByViewport = true")));
+    const auto onlyGpuResults = [](const QString & body) {
+        static const QRegularExpression write(QStringLiteral("(bool |&\\s*)?\\bframePresentedByViewport\\b\\s*([|&^]?=)(?!=)([^;]*);"));
+        int results = 0;
+        for (auto it = write.globalMatch(body); it.hasNext(); )
+        {
+            const QRegularExpressionMatch m = it.next();
+            if (m.captured(1) == QStringLiteral("bool ") && m.captured(3).trimmed() == QStringLiteral("false")) continue;
+            if (m.captured(2) != QStringLiteral("=") || !m.captured(3).trimmed().startsWith(QStringLiteral("notePresentHandOff("))
+                || m.captured(3).contains(QStringLiteral("presentImage")) || m.captured(3).contains(QStringLiteral("imagePresentedByViewport")))
+                return false;
+            ++results;
+        }
+        return results > 0;
+    };
+    ASSERT_TRUE(onlyGpuResults(present));
+    const QString last = QStringLiteral("    m_lastFramePresentedByGpu = framePresentedByViewport;\n");
+    for (const char * bad : { "    framePresentedByViewport |= imagePresentedByViewport;\n", "    framePresentedByViewport = true;\n",
+                              "    framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage( view ) );\n" })
+    {
+        QString broken = present;
+        broken.replace(last, QString::fromLatin1(bad) + last);
+        ASSERT_FALSE(onlyGpuResults(broken));
+    }
 
     const QString note = slice(source, QStringLiteral("void MainWindow::notePlaybackSmokePresentedFrame(\n"), QStringLiteral("\n}\n"));
     ASSERT_EQ(1, static_cast<int>(note.count(QStringLiteral(
-        "    case GpuPlaybackPipelineStatus::GpuPreview:\n"
-        "        ++m_playbackSmokeGpuStatusPreviewFrames;\n"
-        "        if( m_lastFramePresentedByGpu ) ++m_playbackSmokePreviewPresentedByGpuFrames;\n"
-        "        break;\n"))));
-    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("++m_playbackSmokePreviewPresentedByGpuFrames;"))));
+        "    m_playbackSmokeGpuPreviewPaints.noteHandOff(\n"
+        "        readyFrame.requestSerial, m_lastFramePresentedByGpu && gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuPreview );\n"
+        "    switch( gpuPlaybackPipelineStatus )\n"))));
+    const QString painted = slice(source, QStringLiteral("void MainWindow::notePlaybackSmokePainted( uint64_t serial )\n"), QStringLiteral("\n}\n"));
+    ASSERT_EQ(1, static_cast<int>(painted.count(QStringLiteral("\n    m_playbackSmokeGpuPreviewPaints.notePainted( serial );"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackSmokeGpuPreviewPaints.noteHandOff("))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_playbackSmokeGpuPreviewPaints.notePainted("))));
     ASSERT_EQ(1, static_cast<int>(beginBody(source).count(QStringLiteral(
-        "    m_playbackSmokeGpuStatusPreviewFrames = 0;\n    m_playbackSmokePreviewPresentedByGpuFrames = 0;\n"))));
+        "    m_playbackSmokeGpuStatusPreviewFrames = 0;\n    m_playbackSmokeGpuPreviewPaints = log_line_field::GpuPreviewPaints();\n"))));
 }
 
 TEST(PlaybackRunIdentityWiring, TheHostComesFromTheOperatingSystemNotTheEnvironmentAlone)

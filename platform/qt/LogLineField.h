@@ -157,23 +157,36 @@ struct RunBackend
     const char *source = "counters";  // "request": the engine name is what the process asked for, not what was measured
 };
 
+// r4 (adversary 367bfb49:A1): a GPU surface only stages the frame it takes and draws it at its next paint, so a frame is credited when
+// that paint reports its serial. One frame waits: the next hand-off replaces it, and a frame never painted is never credited.
+struct GpuPreviewPaints
+{
+    int drawn = 0;
+    quint64 waiting = 0;
+    quint64 painted = 0;
+    void credit() { if( waiting != 0 && waiting == painted ) { ++drawn; waiting = 0; } }
+    void noteHandOff( quint64 serial, bool gpuTookPreview ) { waiting = gpuTookPreview ? serial : 0; credit(); }
+    void notePainted( quint64 serial ) { painted = serial; credit(); }
+};
+
 // The five counters of playback_smoke.gpu_summary (each presented frame is in exactly one). The recon and texture classes are one
 // compute backend, named by the engine the process asked for at start. The class with the most frames names the run; a tie is "mixed".
 // r2 (adversary 601449ce:A2): a texture-readback frame can hold a Bayer the CPU reconstructed (output validation with no working recon
 // DLL), and the counter does not say which. A session with any such frame is "recon_unverified", never an engine; an ordinary GPU play
 // has none, because it presents without readback.
 // r4 (adversary 5570ea60:A2): a frame counts as GPU preview once it was ADMITTED for it, also when the GPU present then refused it and
-// the CPU drew it. Only the frames the GPU display shader took (previewPresentedFrames) name gpu_preview; the rest are "preview_unverified".
-inline RunBackend runBackend( int cpuFrames, int previewFrames, int previewPresentedFrames, int reconReadbackFrames,
+// the CPU drew it. Only the frames a GPU surface drew (GpuPreviewPaints) name gpu_preview; the rest are "preview_unverified".
+inline RunBackend runBackend( int cpuFrames, int previewFrames, int previewDrawnFrames, int reconReadbackFrames,
                               int textureReadbackFrames, int textureNoReadbackFrames, bool openGlComputeRequested )
 {
     if( textureReadbackFrames > 0 )
         return { "recon_unverified", textureReadbackFrames,
                  static_cast<qint64>( cpuFrames ) + previewFrames + reconReadbackFrames + textureNoReadbackFrames, "counters" };
+    const int drawn = qBound( 0, previewDrawnFrames, qMax( 0, previewFrames ) );
     const RunBackend classes[] = {
         { "cpu", cpuFrames, 0, "counters" },
-        { "gpu_preview", previewPresentedFrames, 0, "counters" },
-        { "preview_unverified", static_cast<qint64>( previewFrames ) - previewPresentedFrames, 0, "counters" },
+        { "gpu_preview", drawn, 0, "counters" },
+        { "preview_unverified", static_cast<qint64>( previewFrames ) - drawn, 0, "counters" },
         { openGlComputeRequested ? "opengl" : "cuda", static_cast<qint64>( reconReadbackFrames ) + textureNoReadbackFrames, 0, "request" } };
     RunBackend winner;
     qint64 total = 0;

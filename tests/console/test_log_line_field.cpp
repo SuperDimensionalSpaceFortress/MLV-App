@@ -434,6 +434,57 @@ TEST(LogLineField, APreviewFrameTheGpuDidNotPresentNeverNamesGpuPreview)
                     }
 }
 
+TEST(LogLineField, AFrameTheGpuTookButNeverDrewIsNotNamedGpuPreview)
+{
+    // r4 (adversary 367bfb49:A1): a GPU surface takes a frame, and draws it only at its next paint
+    const auto shown = [](const log_line_field::GpuPreviewPaints & paints, int preview) {
+        return backendFieldsShown(0, preview, paints.drawn, 0, 0, 0, false).toStdString();
+    };
+    // the display program never links: 600 frames taken, no paint reports one
+    log_line_field::GpuPreviewPaints none;
+    for (quint64 serial = 1; serial <= 600; ++serial) none.noteHandOff(serial, true);
+    ASSERT_EQ(std::string("backend=preview_unverified backend_source=counters backend_frames=600 backend_other_frames=0"), shown(none, 600));
+    // two hand-offs before each paint: the first of each pair was replaced and never drawn
+    log_line_field::GpuPreviewPaints replaced;
+    for (quint64 serial = 2; serial <= 600; serial += 2)
+    {
+        replaced.noteHandOff(serial - 1, true);
+        replaced.noteHandOff(serial, true);
+        replaced.notePainted(serial);
+        replaced.notePainted(serial);   // a repaint of the same frame adds nothing
+    }
+    ASSERT_EQ(300, replaced.drawn);
+    // every frame drawn, by a later paint or by one inside the present call
+    log_line_field::GpuPreviewPaints all;
+    for (quint64 serial = 1; serial <= 600; ++serial)
+    {
+        if (serial % 2) all.notePainted(serial);
+        all.noteHandOff(serial, true);
+        if (serial % 2 == 0) all.notePainted(serial);
+    }
+    ASSERT_EQ(std::string("backend=gpu_preview backend_source=counters backend_frames=600 backend_other_frames=0"), shown(all, 600));
+    // a frame no GPU call took, a frame without a serial, and a paint of another frame are never credited
+    log_line_field::GpuPreviewPaints refused;
+    refused.noteHandOff(7, false);
+    refused.notePainted(7);
+    refused.noteHandOff(0, true);
+    refused.notePainted(0);
+    refused.noteHandOff(8, true);
+    refused.notePainted(7);
+    refused.noteHandOff(9, false);
+    refused.notePainted(8);
+    ASSERT_EQ(0, refused.drawn);
+}
+
+TEST(LogLineField, MoreDrawnThanCountedPreviewFramesNeverMakesANegativeCount)
+{
+    // r4 (adversary 367bfb49:A2): the drawn frames are a part of the preview frames, whatever a caller passes
+    ASSERT_EQ(std::string("backend=none backend_source=counters backend_frames=0 backend_other_frames=0"),
+              backendFieldsShown(0, 0, 1, 0, 0, 0, false).toStdString());
+    ASSERT_EQ(std::string("backend=gpu_preview backend_source=counters backend_frames=5 backend_other_frames=0"),
+              backendFieldsShown(0, 5, 9, 0, 0, 0, false).toStdString());
+}
+
 TEST(LogLineField, ALocationPathHoldingAnArgMarkerIsWrittenVerbatim)
 {
     // r5 (sol r4 B1 on #726): the chained `.arg(file).arg(line)` substituted the line number into a path holding `%1` and left `:%2)`, so the

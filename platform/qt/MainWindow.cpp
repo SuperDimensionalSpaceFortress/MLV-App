@@ -34869,7 +34869,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeQImagePreparedRgb8Frames = 0;
     m_playbackSmokeGpuStatusCpuFrames = 0;
     m_playbackSmokeGpuStatusPreviewFrames = 0;
-    m_playbackSmokePreviewPresentedByGpuFrames = 0;
+    m_playbackSmokeGpuPreviewPaints = log_line_field::GpuPreviewPaints();
     m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;
@@ -35061,6 +35061,7 @@ void MainWindow::notePlaybackSmokePainted( uint64_t serial )
 {
     if( !m_playbackSmokeActive || QThread::currentThread() != thread() ) return;
     m_playbackSmokePaintCredit.notePainted( serial, mlv_stage_timing_now(), m_playbackSmokeSourceAdvance );
+    m_playbackSmokeGpuPreviewPaints.notePainted( serial );
 }
 
 // r29 fix iteration 2 (adversary A1 on 07226bc0): every viewport grab (screenshots, contact-sheet frames) renders the GL viewport's FBO or
@@ -36346,6 +36347,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         ++m_playbackSmokeProcessed8PrefetchHits;
     if( telemetryBoolValue( timing, "raw_uint16_prefetch_hit" ) )
         ++m_playbackSmokeRawPrefetchHits;
+    m_playbackSmokeGpuPreviewPaints.noteHandOff(
+        readyFrame.requestSerial, m_lastFramePresentedByGpu && gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuPreview );
     switch( gpuPlaybackPipelineStatus )
     {
     case GpuPlaybackPipelineStatus::Cpu:
@@ -36353,7 +36356,6 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         break;
     case GpuPlaybackPipelineStatus::GpuPreview:
         ++m_playbackSmokeGpuStatusPreviewFrames;
-        if( m_lastFramePresentedByGpu ) ++m_playbackSmokePreviewPresentedByGpuFrames;
         break;
     case GpuPlaybackPipelineStatus::GpuReconReadback:
         ++m_playbackSmokeGpuStatusReconReadbackFrames;
@@ -38802,7 +38804,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         identity.host = hub_host_playback_guard::recordHostLabel( QSysInfo::machineHostName(), qgetenv( "COMPUTERNAME" ) );
         identity.build = mlvAppBuildId();
         identity.backend = log_line_field::runBackend(
-            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokePreviewPresentedByGpuFrames,
+            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuPreviewPaints.drawn,
             m_playbackSmokeGpuStatusReconReadbackFrames, m_playbackSmokeGpuStatusTextureReadbackFrames,
             m_playbackSmokeGpuStatusTextureNoReadbackFrames, playback_backend::openGlComputeRequested() );
         identity.nativeFps = m_playbackSmokeNativeFpsAtBegin;   // the played clip's; the clip loaded now can be another one
