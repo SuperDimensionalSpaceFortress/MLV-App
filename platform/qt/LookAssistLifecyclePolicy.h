@@ -65,6 +65,16 @@ inline bool applicableDynamicCurve( const Curve &curve, qint64 frameCount )
     return true;
 }
 
+// Manual editing may reuse a saved singleton or a curve outside the
+// current trim, but no key can refer to a frame outside the source clip.
+template<class Curve>
+inline bool savedCurveFitsClip( const Curve &curve, qint64 frames )
+{
+    if( curve.keyframes.size() == 1 )
+        return curve.keyframes.front().frameIndex >= 0 && curve.keyframes.front().frameIndex < frames;
+    return applicableDynamicCurve( curve, frames );
+}
+
 // A cut wholly before or after the curve clamps every frame to one endpoint.
 // Interior cuts can interpolate between keys even if neither key is inside.
 template<class Curve>

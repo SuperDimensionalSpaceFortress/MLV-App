@@ -3591,6 +3591,18 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                 mutated = self._mutated(anchor, "true /* mutated */", count=1)
                 self._assert_caught(mutated, "programmaticPlay must")
 
+    def test_failed_readiness_cannot_be_ignored_or_reversed(self) -> None:
+        prefix = "const bool alreadyPlaying = ui->actionPlay->isChecked();\n    "
+        header = prefix + "if( !lookReady )"
+        check = "if( alreadyPlaying && verdict.ok )"
+        for old, new in ((header, prefix + "if( !lookReady && false )"),
+                         (header, prefix + "if( false ) if( !lookReady )"),
+                         (check, "verdict.ok = true; " + check),
+                         (check, "auto &alias = verdict.ok; alias = true; " + check)):
+            with self.subTest(new=new):
+                self._assert_caught(self._mutated(old, new),
+                                    "programmaticPlay must preserve the readiness result")
+
     def test_refusal_cannot_be_cleared_before_admission(self) -> None:
         anchor = "const bool alreadyPlaying = ui->actionPlay->isChecked();"
         for write in ("lookReady = true;", "(lookReady) = true;",

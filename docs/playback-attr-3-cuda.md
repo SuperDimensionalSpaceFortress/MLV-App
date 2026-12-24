@@ -10,7 +10,14 @@ sample for the same clip visit, receipt, cut, anchor and sampler generation.
 Require a usable anchor and valid readings for every scheduled frame,
 including a frame away from the anchor. Failed metering can also return
 one key, which does not establish constant lighting.
-Record it separately from a changing curve in performance comparisons. A deliberate
+A thumbnail at median 1 uses the exposure fallback. Neither that reading
+nor an omitted sample qualifies a newly computed curve for timing, even
+when the remaining readings produce several keys. Manual editing can
+still use a partial multi-key estimate. Every saved key must fit the clip.
+A pending startup delay shares its deadline only with Look Assist work
+on the same enabled clip visit.
+
+Report constant and changing curves separately in performance comparisons. A deliberate
 static safety fallback is reported separately and must not be counted as a
 Keyframed comparison.
 

@@ -3103,9 +3103,9 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                                   autoplayClock, autoplayTarget, timedLook, settleFits]()
                 {
                     QScopedValueRollback<QElapsedTimer> resumeBudget( m_automatedLookWaitTimer, autoplayClock );
-                    const auto endPreparation = [this, &resumeBudget]() {
+                    const auto endPreparation = [this]() {
+                        m_startupLookWaitTimer.invalidate();
                         m_automatedLookWaitTimer.invalidate();
-                        resumeBudget.commit();
                     };
                     const auto refuseAutoplay = [this, autoplaySeconds, autoplayExit, &endPreparation]() {
                         endPreparation();
@@ -3118,6 +3118,12 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                             QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
                         return;
                     };
+                    if( !autoplayTarget.matches( automatedLookTarget() ) )
+                    {
+                        recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
+                        refuseAutoplay();
+                        return;
+                    }
                     // Preserve the original short-window refusal even when
                     // the requested settle delay exceeds the entire budget.
                     const auto window = checkPlayableWindow( "autoplay", autoplaySeconds );
@@ -3125,12 +3131,6 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                     {
                         m_programmaticPlayLedger.admit( window );
                         reportPlayRefusal( "autoplay", window, true );
-                        refuseAutoplay();
-                        return;
-                    }
-                    if( !autoplayTarget.matches( automatedLookTarget() ) )
-                    {
-                        recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
                         refuseAutoplay();
                         return;
                     }
@@ -3207,9 +3207,13 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                 const int delay = timedLook
                     ? qMin( autoplaySettleMs, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) )
                     : autoplaySettleMs;
-                // Deferred baseline work also runs between callbacks. Leave the
-                // pre-open clock installed until the terminal admission decision.
-                startupBudget.commit();
+                // The general timer rolls back on return. Between callbacks,
+                // only deferred work on this same enabled visit shares its clock.
+                if( timedLook )
+                {
+                    m_startupLookTarget = autoplayTarget;
+                    m_startupLookWaitTimer = autoplayClock;
+                }
                 QTimer::singleShot( delay, Qt::PreciseTimer, this, [startAutoplay]() { (*startAutoplay)(); } );
             }
         }
@@ -11567,7 +11571,7 @@ void MainWindow::recordAutomatedLookRefusal( const char *site, const QString &de
             .arg( QString::fromLatin1( site ), detail ) );
 }
 
-look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget()
+look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget() const
 {
     if( !m_fileLoaded || !m_pMlvObject || SESSION_CLIP_COUNT <= 0
         || SESSION_ACTIVE_CLIP_ROW < 0 || !ACTIVE_RECEIPT ) return {};
@@ -11577,12 +11581,22 @@ look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget()
              receipt->lookAssistDynamic() };
 }
 
+QElapsedTimer MainWindow::currentLookTimer() const
+{
+    if( !m_automatedLookWaitTimer.isValid() && m_startupLookWaitTimer.isValid()
+        && m_startupLookTarget.matches( automatedLookTarget() ) )
+        return m_startupLookWaitTimer;
+    return m_automatedLookWaitTimer;
+}
+
 bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
 {
     // A saved grade is still valid for ordinary editing and export. Only an
     // automated start needs proof that it covers this exact playback cut.
-    const bool preparing = m_automatedLookWaitTimer.isValid() || m_nextClipAdmission.pending();
-    return preparing && !m_exportInProgress ? curveMatchesPlaybackCut( curve ) : !curve.isEmpty();
+    if( m_exportInProgress ) return !curve.isEmpty();
+    if( currentLookTimer().isValid() || m_nextClipAdmission.pending() )
+        return curveMatchesPlaybackCut( curve );
+    return m_pMlvObject && look_assist_lifecycle::savedCurveFitsClip( curve, getMlvFrames( m_pMlvObject ) );
 }
 
 bool MainWindow::curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
@@ -11641,8 +11655,9 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
 // Auto Next starts its own clock before opening the next file.
 bool MainWindow::automatedLookBudgetAvailable( int requiredMs ) const
 {
-    const int play = m_automatedLookWaitTimer.isValid()
-        ? look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) : requiredMs;
+    const auto clock = currentLookTimer();
+    const int play = clock.isValid()
+        ? look_assist_lifecycle::wholeLookBudgetMs( clock.nsecsElapsed() ) : requiredMs;
     const int transition = m_nextClipAdmission.pending() ? m_nextClipAdmission.remainingMs() : requiredMs;
     return look_assist_lifecycle::mayStartLookWork( play, transition, requiredMs );
 }
@@ -11654,9 +11669,10 @@ std::chrono::steady_clock::time_point MainWindow::automatedLookWorkDeadline() co
     using Clock = std::chrono::steady_clock;
     const auto now = Clock::now();
     auto until = Clock::time_point::max();
-    if( m_automatedLookWaitTimer.isValid() )
+    const auto clock = currentLookTimer();
+    if( clock.isValid() )
         until = now + std::chrono::milliseconds(
-            look_assist_lifecycle::wholeLookBudgetMs( m_automatedLookWaitTimer.nsecsElapsed() ) );
+            look_assist_lifecycle::wholeLookBudgetMs( clock.nsecsElapsed() ) );
     if( m_nextClipAdmission.pending() )
         until = qMin( until, now + std::chrono::milliseconds( m_nextClipAdmission.remainingMs() ) );
     return until;
@@ -27290,10 +27306,14 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 clearLookAssistProgress();
                 maybeResumeAutoPlayNextAfterLookAssist( static_cast<const ReceiptSettings *>( identity ) );
             };
+            // Manual editing can keep a usable multi-key estimate. It must
+            // never certify a measured Play, even if Play is requested later.
+            const bool preparing = sampledDeadline != std::chrono::steady_clock::time_point::max()
+                || currentLookTimer().isValid() || m_nextClipAdmission.pending();
             if( result.cancelled || !result.success
                 || std::chrono::steady_clock::now() >= sampledDeadline
-                || !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0,
-                                             result.allSamplesMeasured ? sampledAnchor : -1 ) )
+                || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
+                || !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor ) )
             {
                 if( result.generation == m_dynamicLookAssistSampler.generation() )
                 {
@@ -27336,6 +27356,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
+            if( !result.allSamplesMeasured ) m_failedAutomatedLookGeneration = result.generation;
             if( result.allSamplesMeasured && landedCurve.keyframes.size() == 1 )
                 m_completedConstantLook = { sampledTarget, result.generation, cutIn0, cutOut0,
                                             sampledAnchor, landedCurve.serialize() };

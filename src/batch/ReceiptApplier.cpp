@@ -2072,6 +2072,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
+        sample.exposureFallback = !usableLookAssistExposure( sStats.median );
         int dExp = lookAssistExposureForTarget( sStats.median, anchorTargetMedian, 0 );
         if( dExp > 0 )
         {

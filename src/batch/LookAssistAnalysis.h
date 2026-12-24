@@ -1456,7 +1456,11 @@ struct LookAssistDynamicSample
     int exposure = 0;
     int temperature = 6000;
     int tint = 0;
+    bool exposureFallback = false; // Keep the editable grade without certifying a measurement.
 };
+
+// Match lookAssistExposureForTarget. Its fallback is not a measured zero.
+inline bool usableLookAssistExposure( double median ) { return median > 1.0; }
 
 // A curve can contain just the anchor both for constant lighting and for
 // failed metering. Decide from the scheduled readings before smoothing.
@@ -1469,7 +1473,8 @@ inline bool measuredLookAssistCut( double anchorMedian, int anchor,
     bool measuredAwayFromAnchor = false;
     for( std::size_t i = 0; i < frames.size(); ++i )
     {
-        if( !readings[i].valid || readings[i].frameIndex != frames[i] ) return false;
+        if( !readings[i].valid || readings[i].exposureFallback
+            || readings[i].frameIndex != frames[i] ) return false;
         if( frames[i] != anchor ) measuredAwayFromAnchor = true;
     }
     return measuredAwayFromAnchor;

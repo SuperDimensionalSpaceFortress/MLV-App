@@ -878,11 +878,19 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
         # each line separately also matches a dead branch around either check.
         entry = ("{ QScopedValueRollback<QElapsedTimer> playBudget( m_automatedLookWaitTimer ); "
                  + ordered[0] + " bool lookReady = true; " + ordered[1] + " " + ordered[2])
-        # Pin the four writes and the five reads. An extra use can take a
-        # mutable reference or overwrite through a parenthesized lvalue.
-        if (len(re.findall(r"\blookReady\b", normalised)) != 9
-                or re.findall(r"\blookReady\s*=\s*([^;]+);", normalised) != [
-                    "true", "waitForAutomatedLookAssist( site )", "false", "false"]):
+        # Match the continuous decision path. Counting assignments alone misses
+        # an unreachable refusal or a later write through an alias of verdict.ok.
+        admission = (entry
+                     + " if( lookReady && !m_preparedSmokeGrade.isEmpty()"
+                     " && m_preparedSmokeGrade != automatedGradeSnapshot() ) {"
+                     ' m_lastPlayGateRefusalMessage = QStringLiteral("LOOK_ASSIST_TARGET_CHANGED");'
+                     " lookReady = false; } if( lookReady && !automatedLookBudgetAvailable() ) {"
+                     ' m_lastPlayGateRefusalMessage = QStringLiteral("LOOK_ASSIST_TIMEOUT");'
+                     " lookReady = false; } } const bool alreadyPlaying = ui->actionPlay->isChecked();"
+                     ' if( !lookReady ) { verdict.ok = false; verdict.reason = "LOOK_ASSIST_NOT_READY"; } '
+                     + ordered[3] + ' verdict.ok = false; verdict.reason = "PLAY_ALREADY_RUNNING"; } '
+                     + ordered[4] + " {")
+        if not normalised.startswith(admission):
             problems.append("programmaticPlay must preserve the readiness result through admission")
         if not normalised.startswith(entry):
             problems.append("programmaticPlay must contain the live initial and post-wait window checks at entry")

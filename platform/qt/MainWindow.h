@@ -1331,6 +1331,9 @@ private:
     bool m_waitingForAutomatedLook = false;
     int m_profileLookStartFrame = -1;
     QElapsedTimer m_automatedLookWaitTimer;
+    QElapsedTimer m_startupLookWaitTimer;
+    look_assist_lifecycle::LookTarget m_startupLookTarget;
+    QElapsedTimer currentLookTimer() const;
     bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
     look_assist_lifecycle::AutomatedLook automatedLookState();
     bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
@@ -1358,7 +1361,7 @@ private:
     look_assist_lifecycle::NextClipAdmission m_nextClipAdmission;
     look_assist_lifecycle::LookTarget m_nextClipTarget;
     look_assist_lifecycle::SessionPlayOrigin m_sessionPlayOrigin;
-    look_assist_lifecycle::LookTarget automatedLookTarget();
+    look_assist_lifecycle::LookTarget automatedLookTarget() const;
     void recordAutomatedLookRefusal( const char *site, const QString &detail );
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QWidget *m_autoPlayNextFullscreenOverlay = nullptr;
