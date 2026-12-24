@@ -1682,6 +1682,8 @@ private:
     // is presenting (reset at its entry); notePlaybackSmokePresentedFrame reads it for that same frame.
     GpuPresentTailTiming m_lastPresentTailTiming;
     bool m_lastPresentTailTimingKnown = false;
+    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1 r4: that same frame was taken by a GPU present call (never an RGB8 image the CPU graded).
+    bool m_lastFramePresentedByGpu = false;
     // PLAYBACK-STARTUP-WAIT-PREWARM-1: where the Play -> first-present wait goes (playback_smoke.startup_split);
     // fed only while m_playbackSmokeActive, reset at every smoke session start.
     playback_startup_split::StartupSplit m_playbackStartupSplit;
@@ -2214,6 +2216,7 @@ private:
     int m_playbackSmokeRawPrefetchHits = 0;
     int m_playbackSmokeGpuStatusCpuFrames = 0;
     int m_playbackSmokeGpuStatusPreviewFrames = 0;
+    int m_playbackSmokePreviewPresentedByGpuFrames = 0;   // of those, the ones the GPU showed (playback_smoke.run_identity)
     int m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;

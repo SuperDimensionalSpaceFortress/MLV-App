@@ -142,7 +142,7 @@ log_line_field::RunIdentity sampleIdentity()
     identity.session = 3;
     identity.host = QStringLiteral("bachelor");
     identity.build = QStringLiteral("764a1ff0c53b+dirty");
-    identity.backend = log_line_field::runBackend(2, 1, 300, 0, 300, false);
+    identity.backend = log_line_field::runBackend(2, 1, 1, 300, 0, 300, false);
     identity.nativeFps = 24000.0 / 1001.0;
     identity.lookAssistStart = 0;
     identity.lookAssist = 1;
@@ -218,7 +218,7 @@ TEST(LogLineField, AChangedRunIdentityInputMovesOnlyItsOwnKeys)
     ASSERT_EQ(std::string("host"), changed([](RunIdentity & i) { i.host = QStringLiteral("other"); }));
     ASSERT_EQ(std::string("build"), changed([](RunIdentity & i) { i.build = QStringLiteral("0123456789ab"); }));
     ASSERT_EQ(std::string("backend,backend_source,backend_frames,backend_other_frames"),
-              changed([](RunIdentity & i) { i.backend = log_line_field::runBackend(9, 0, 1, 0, 0, false); }));
+              changed([](RunIdentity & i) { i.backend = log_line_field::runBackend(9, 0, 0, 1, 0, 0, false); }));
     ASSERT_EQ(std::string("native_fps"), changed([](RunIdentity & i) { i.nativeFps = 59.94; }));
     ASSERT_EQ(std::string("look_assist_start"), changed([](RunIdentity & i) { i.lookAssistStart = 1; }));
     ASSERT_EQ(std::string("look_assist"), changed([](RunIdentity & i) { i.lookAssist = 0; }));
@@ -307,7 +307,10 @@ TEST(LogLineField, TheRunBackendIsTheClassWithTheMostFrames)
     const auto is = [](const log_line_field::RunBackend & got, const char * name, qint64 frames, qint64 other) {
         return QLatin1String(got.name) == QLatin1String(name) && got.frames == frames && got.otherFrames == other;
     };
-    using log_line_field::runBackend;
+    // every preview frame of these rows was presented by the GPU; the next preview test has the rows where it was not
+    const auto runBackend = [](int cpu, int preview, int recon, int readback, int noReadback, bool openGl) {
+        return log_line_field::runBackend(cpu, preview, preview, recon, readback, noReadback, openGl);
+    };
     for (bool openGl : { false, true })
     {
         const char * compute = openGl ? "opengl" : "cuda";
@@ -336,13 +339,19 @@ TEST(LogLineField, TheRunBackendIsTheClassWithTheMostFrames)
 namespace
 {
 
-QString backendFieldsOf(int cpu, int preview, int reconReadback, int textureReadback, int textureNoReadback, bool openGl)
+QString backendFieldsShown(int cpu, int preview, int previewPresented, int reconReadback, int textureReadback, int textureNoReadback, bool openGl)
 {
     log_line_field::RunIdentity identity = sampleIdentity();
-    identity.backend = log_line_field::runBackend(cpu, preview, reconReadback, textureReadback, textureNoReadback, openGl);
+    identity.backend = log_line_field::runBackend(cpu, preview, previewPresented, reconReadback, textureReadback, textureNoReadback, openGl);
     const QString line = log_line_field::runIdentityLine(identity);
     const int from = line.indexOf(QStringLiteral("backend="));
     return line.mid(from, line.indexOf(QStringLiteral(" native_fps=")) - from);
+}
+
+// the same with every preview frame presented by the GPU
+QString backendFieldsOf(int cpu, int preview, int reconReadback, int textureReadback, int textureNoReadback, bool openGl)
+{
+    return backendFieldsShown(cpu, preview, preview, reconReadback, textureReadback, textureNoReadback, openGl);
 }
 
 } // namespace
@@ -369,7 +378,7 @@ TEST(LogLineField, TheOrdinaryCudaPlayKeepsItsEngineName)
     // Bachelor: CUDA, Look Assist on, no output validation. The GL window presents without readback, so the readback counter stays 0.
     log_line_field::RunIdentity identity = sampleIdentity();
     identity.lookAssistStart = identity.lookAssist = identity.lookAssistLanded = 1;
-    identity.backend = log_line_field::runBackend(3, 0, 0, 0, 597, false);
+    identity.backend = log_line_field::runBackend(3, 0, 0, 0, 0, 597, false);
     const QString line = log_line_field::runIdentityLine(identity);
     ASSERT_TRUE(line.contains(QStringLiteral(" host=bachelor ")));
     ASSERT_TRUE(line.contains(QStringLiteral(" backend=cuda ")));
@@ -390,6 +399,39 @@ TEST(LogLineField, TheEngineNameSaysItComesFromTheRequest)
               backendFieldsOf(0, 600, 0, 0, 1, false).toStdString());
     ASSERT_EQ(std::string("backend=mixed backend_source=counters backend_frames=300 backend_other_frames=300"),
               backendFieldsOf(300, 0, 0, 0, 300, false).toStdString());
+}
+
+TEST(LogLineField, APreviewFrameTheGpuDidNotPresentNeverNamesGpuPreview)
+{
+    for (bool openGl : { false, true })
+    {
+        // r4 (adversary 5570ea60:A2): 600 frames admitted for GPU preview, every GPU present call refused them, the CPU drew them
+        ASSERT_EQ(std::string("backend=preview_unverified backend_source=counters backend_frames=600 backend_other_frames=0"),
+                  backendFieldsShown(0, 600, 0, 0, 0, 0, openGl).toStdString());
+        // the GPU presented all of them, or most of them: the true statement stays, and the refused frames are the rest
+        ASSERT_EQ(std::string("backend=gpu_preview backend_source=counters backend_frames=600 backend_other_frames=0"),
+                  backendFieldsShown(0, 600, 600, 0, 0, 0, openGl).toStdString());
+        ASSERT_EQ(std::string("backend=gpu_preview backend_source=counters backend_frames=590 backend_other_frames=10"),
+                  backendFieldsShown(0, 600, 590, 0, 0, 0, openGl).toStdString());
+        // the GPU presented only a few, or half
+        ASSERT_EQ(std::string("backend=preview_unverified backend_source=counters backend_frames=590 backend_other_frames=10"),
+                  backendFieldsShown(0, 600, 10, 0, 0, 0, openGl).toStdString());
+        ASSERT_EQ(std::string("backend=mixed backend_source=counters backend_frames=300 backend_other_frames=300"),
+                  backendFieldsShown(0, 600, 300, 0, 0, 0, openGl).toStdString());
+    }
+    // over every split: gpu_preview is printed only for frames the GPU presented, and no frame is lost from the two counts
+    for (int cpu : { 0, 5, 300, 900 })
+        for (int preview : { 0, 1, 300, 600 })
+            for (int presented : { 0, 1, 299, 300, 600 })
+                for (int recon : { 0, 200 })
+                    for (int readback : { 0, 1 })
+                    {
+                        if (presented > preview) continue;
+                        const log_line_field::RunBackend got = log_line_field::runBackend(cpu, preview, presented, recon, readback, 150, false);
+                        ASSERT_EQ(cpu + preview + recon + readback + 150, static_cast<int>(got.frames + got.otherFrames));
+                        if (QLatin1String(got.name) == QLatin1String("gpu_preview")) ASSERT_EQ(presented, static_cast<int>(got.frames));
+                        if (QLatin1String(got.name) == QLatin1String("preview_unverified")) ASSERT_EQ(preview - presented, static_cast<int>(got.frames));
+                    }
 }
 
 TEST(LogLineField, ALocationPathHoldingAnArgMarkerIsWrittenVerbatim)

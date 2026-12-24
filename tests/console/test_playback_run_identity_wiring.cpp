@@ -147,9 +147,9 @@ TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
              "identity.session = static_cast<qulonglong>( m_playbackSmokeSessionId );",
              "identity.build = mlvAppBuildId();",
              "identity.backend = log_line_field::runBackend(\n"
-             "            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuStatusReconReadbackFrames,\n"
-             "            m_playbackSmokeGpuStatusTextureReadbackFrames, m_playbackSmokeGpuStatusTextureNoReadbackFrames,\n"
-             "            playback_backend::openGlComputeRequested() );",
+             "            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokePreviewPresentedByGpuFrames,\n"
+             "            m_playbackSmokeGpuStatusReconReadbackFrames, m_playbackSmokeGpuStatusTextureReadbackFrames,\n"
+             "            m_playbackSmokeGpuStatusTextureNoReadbackFrames, playback_backend::openGlComputeRequested() );",
              "identity.nativeFps = m_playbackSmokeNativeFpsAtBegin;",
              "identity.lookAssistStart = m_playbackSmokeLookAssistAtBegin.on;",
              "identity.viewSize = playbackSmokeViewportSize();",
@@ -157,6 +157,32 @@ TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
         ASSERT_TRUE(block.contains(QString::fromLatin1(statement)));
     // the run nonce stays on the summary line, where other pins count its text once
     ASSERT_FALSE(block.contains(QStringLiteral("nonce"), Qt::CaseInsensitive));
+}
+
+TEST(PlaybackRunIdentityWiring, APreviewFrameIsCountedAsPresentedOnlyWhenAGpuPresentCallTookIt)
+{
+    // r4 (adversary 5570ea60:A2): the pipeline status comes from the queued policy, so it stays gpu_preview when every GPU present call
+    // refused the frame. The present's own result is stored right before the frame is counted, and the count is reset with its peer.
+    const QString source = mainWindowSource();
+    const QString present = slice(source, QStringLiteral("void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result )\n"),
+                                  QStringLiteral("\n}\n"));
+    ASSERT_EQ(1, static_cast<int>(present.count(QStringLiteral(
+        "\n    m_lastFramePresentedByGpu = framePresentedByViewport;\n    finishPresentedFrame( display_frame,"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_lastFramePresentedByGpu = "))));
+    // presentImage takes the RGB8 image the CPU graded: its result is another variable and never becomes this one
+    ASSERT_TRUE(present.contains(QStringLiteral("imagePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage(")));
+    ASSERT_FALSE(present.contains(QStringLiteral("framePresentedByViewport = notePresentHandOff( GpuDisplayViewport::presentImage(")));
+    ASSERT_FALSE(present.contains(QStringLiteral("framePresentedByViewport = true")));
+
+    const QString note = slice(source, QStringLiteral("void MainWindow::notePlaybackSmokePresentedFrame(\n"), QStringLiteral("\n}\n"));
+    ASSERT_EQ(1, static_cast<int>(note.count(QStringLiteral(
+        "    case GpuPlaybackPipelineStatus::GpuPreview:\n"
+        "        ++m_playbackSmokeGpuStatusPreviewFrames;\n"
+        "        if( m_lastFramePresentedByGpu ) ++m_playbackSmokePreviewPresentedByGpuFrames;\n"
+        "        break;\n"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("++m_playbackSmokePreviewPresentedByGpuFrames;"))));
+    ASSERT_EQ(1, static_cast<int>(beginBody(source).count(QStringLiteral(
+        "    m_playbackSmokeGpuStatusPreviewFrames = 0;\n    m_playbackSmokePreviewPresentedByGpuFrames = 0;\n"))));
 }
 
 TEST(PlaybackRunIdentityWiring, TheHostComesFromTheOperatingSystemNotTheEnvironmentAlone)

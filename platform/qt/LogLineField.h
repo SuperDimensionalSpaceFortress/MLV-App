@@ -162,15 +162,18 @@ struct RunBackend
 // r2 (adversary 601449ce:A2): a texture-readback frame can hold a Bayer the CPU reconstructed (output validation with no working recon
 // DLL), and the counter does not say which. A session with any such frame is "recon_unverified", never an engine; an ordinary GPU play
 // has none, because it presents without readback.
-inline RunBackend runBackend( int cpuFrames, int previewFrames, int reconReadbackFrames, int textureReadbackFrames,
-                              int textureNoReadbackFrames, bool openGlComputeRequested )
+// r4 (adversary 5570ea60:A2): a frame counts as GPU preview once it was ADMITTED for it, also when the GPU present then refused it and
+// the CPU drew it. Only the frames the GPU display shader took (previewPresentedFrames) name gpu_preview; the rest are "preview_unverified".
+inline RunBackend runBackend( int cpuFrames, int previewFrames, int previewPresentedFrames, int reconReadbackFrames,
+                              int textureReadbackFrames, int textureNoReadbackFrames, bool openGlComputeRequested )
 {
     if( textureReadbackFrames > 0 )
         return { "recon_unverified", textureReadbackFrames,
                  static_cast<qint64>( cpuFrames ) + previewFrames + reconReadbackFrames + textureNoReadbackFrames, "counters" };
     const RunBackend classes[] = {
         { "cpu", cpuFrames, 0, "counters" },
-        { "gpu_preview", previewFrames, 0, "counters" },
+        { "gpu_preview", previewPresentedFrames, 0, "counters" },
+        { "preview_unverified", static_cast<qint64>( previewFrames ) - previewPresentedFrames, 0, "counters" },
         { openGlComputeRequested ? "opengl" : "cuda", static_cast<qint64>( reconReadbackFrames ) + textureNoReadbackFrames, 0, "request" } };
     RunBackend winner;
     qint64 total = 0;

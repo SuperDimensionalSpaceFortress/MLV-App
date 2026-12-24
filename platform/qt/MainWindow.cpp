@@ -8719,6 +8719,7 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         "drawFrameReady.present_to_finish",
         display_frame,
         ( mlv_stage_timing_now() - presentEndStageTime ) * 1000.0 );
+    m_lastFramePresentedByGpu = framePresentedByViewport;
     finishPresentedFrame( display_frame,
                           readyFrame,
                           task.requestContext,
@@ -34868,6 +34869,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeQImagePreparedRgb8Frames = 0;
     m_playbackSmokeGpuStatusCpuFrames = 0;
     m_playbackSmokeGpuStatusPreviewFrames = 0;
+    m_playbackSmokePreviewPresentedByGpuFrames = 0;
     m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;
@@ -36351,6 +36353,7 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         break;
     case GpuPlaybackPipelineStatus::GpuPreview:
         ++m_playbackSmokeGpuStatusPreviewFrames;
+        if( m_lastFramePresentedByGpu ) ++m_playbackSmokePreviewPresentedByGpuFrames;
         break;
     case GpuPlaybackPipelineStatus::GpuReconReadback:
         ++m_playbackSmokeGpuStatusReconReadbackFrames;
@@ -38799,9 +38802,9 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         identity.host = hub_host_playback_guard::recordHostLabel( QSysInfo::machineHostName(), qgetenv( "COMPUTERNAME" ) );
         identity.build = mlvAppBuildId();
         identity.backend = log_line_field::runBackend(
-            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuStatusReconReadbackFrames,
-            m_playbackSmokeGpuStatusTextureReadbackFrames, m_playbackSmokeGpuStatusTextureNoReadbackFrames,
-            playback_backend::openGlComputeRequested() );
+            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokePreviewPresentedByGpuFrames,
+            m_playbackSmokeGpuStatusReconReadbackFrames, m_playbackSmokeGpuStatusTextureReadbackFrames,
+            m_playbackSmokeGpuStatusTextureNoReadbackFrames, playback_backend::openGlComputeRequested() );
         identity.nativeFps = m_playbackSmokeNativeFpsAtBegin;   // the played clip's; the clip loaded now can be another one
         identity.lookAssistStart = m_playbackSmokeLookAssistAtBegin.on;
         // A clip dropped on the window is made active before Play is stopped for it (importNewMlv, then showFileInEditor), so the
