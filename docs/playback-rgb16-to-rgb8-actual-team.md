@@ -27,6 +27,9 @@ of the expected output and has a guard band on both sides. A test-only seam (`ML
 - Fresh child with limit 4 and an active outer team of 2, converter called once from `omp single`: actual inner team 1.
   `OMP_THREAD_LIMIT=4` equals the request and would also bound a hypothetical active nested request; the proof of the
   serialized inner region is the observed team of 1 under `max-active-levels 1`.
+- Both children use the `--rgb16to8-child <limit2|nested>` mode of `tests/console/test_main.cpp`. It returns before `main` takes
+  its snapshot of the user's `Playback` settings, so a child that outlives a stopped parent cannot undo a later save. The child
+  reports how many snapshots it took and the parent requires 0; a source-order test pins the route.
 - Without AVX2 the vector cases are skipped with a reason, not passed.
 
 ## Where the header is included, and why

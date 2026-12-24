@@ -163,6 +163,9 @@ static int run_batch_pool_holder(const QString & dir)
     return 0;
 }
 
+// test_playback_rgb16_to_rgb8.cpp
+int run_playback_rgb16_to_rgb8_child(const std::string & mode);
+
 static bool compare_against_golden(const QString & golden_path, std::string * error_message)
 {
     QFile golden_file(golden_path);
@@ -200,8 +203,15 @@ static bool compare_against_golden(const QString & golden_path, std::string * er
 class PlaybackSettingsSnapshot
 {
 public:
+    static int & constructed()
+    {
+        static int count = 0;
+        return count;
+    }
+
     PlaybackSettingsSnapshot()
     {
+        ++constructed();
         QSettings set( QSettings::UserScope,
                        PlaybackQualitySettings::kOrganization(),
                        PlaybackQualitySettings::kApplication() );
@@ -249,8 +259,16 @@ int main(int argc, char ** argv)
         if (std::string(argv[index]) == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
             return run_batch_sleeper();
         }
+        if (std::string(argv[index]) == "--rgb16to8-child") {
+            const std::string mode = (index + 1) < argc ? argv[index + 1] : "";
+            const int code = run_playback_rgb16_to_rgb8_child(mode);
+            std::cout << "RGB16TO8_CHILD mode=" << mode << " exit=" << code
+                      << " settings_snapshots=" << PlaybackSettingsSnapshot::constructed() << std::endl;
+            return code;
+        }
     }
 
+    // Every mode that starts this executable again must return above: the destructor writes the user's settings back.
     PlaybackSettingsSnapshot playback_settings_snapshot;
 
     std::string hash_output_path;

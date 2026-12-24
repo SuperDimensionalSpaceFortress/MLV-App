@@ -6,15 +6,20 @@
 // a guard band on both sides catches an overrun. The actual team is read through the test-only seam (compiled in only here).
 //
 // OMP_THREAD_LIMIT is read once, when the runtime starts, so the reduced-team cases run in a fresh child of this same executable
-// (tests/pipeline/test_prep_pointwise_fast.cpp explains the limit). The child's PASS line is required; a skipped child is a failure.
+// (tests/pipeline/test_prep_pointwise_fast.cpp explains the limit), in the --rgb16to8-child mode of test_main.cpp. That mode returns
+// before main() takes the Playback settings snapshot; the child's report line is required.
 
 #include "../common/minitest.h"
+#include "../common/repo_paths.h"
 #include "../../platform/qt/PlaybackRgb16ToRgb8.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QStringList>
 #include <omp.h>
 
@@ -185,19 +190,19 @@ void requireAvx2(const char * what)
     }
 }
 
-// Runs this executable again with the given filter and environment; returns false (with a message) unless the child printed its PASS line.
-bool runChild(const char * childTest, const char * childMode, const char * threadLimit, QString * log)
+// Runs this executable again in its child mode (test_main.cpp) and environment; returns false (with a message) unless the child
+// finished clean and reports that it never took the Playback settings snapshot.
+bool runChild(const char * mode, const char * threadLimit, QString * log)
 {
     QProcess child;
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-    env.insert(QStringLiteral("MLV_RGB16TO8_CHILD"), QString::fromLatin1(childMode));
     env.insert(QStringLiteral("OMP_THREAD_LIMIT"), QString::fromLatin1(threadLimit));
     env.insert(QStringLiteral("OMP_DYNAMIC"), QStringLiteral("FALSE"));
     env.insert(QStringLiteral("OMP_MAX_ACTIVE_LEVELS"), QStringLiteral("1"));
     child.setProcessEnvironment(env);
     child.setProcessChannelMode(QProcess::MergedChannels);
     child.start(QCoreApplication::applicationFilePath(),
-                QStringList() << QStringLiteral("--gtest_filter=") + QString::fromLatin1(childTest));
+                QStringList() << QStringLiteral("--rgb16to8-child") << QString::fromLatin1(mode));
     if (!child.waitForStarted(30000) || !child.waitForFinished(120000)) {
         *log = QStringLiteral("child did not start or finish: ") + child.errorString();
         return false;
@@ -205,16 +210,60 @@ bool runChild(const char * childTest, const char * childMode, const char * threa
     *log = QString::fromLocal8Bit(child.readAll());
     std::cout << log->toStdString() << "\n";
     return child.exitStatus() == QProcess::NormalExit && child.exitCode() == 0
-        && log->contains(QStringLiteral("[PASS] ") + QString::fromLatin1(childTest))
-        && !log->contains(QStringLiteral("[SKIP]"));
+        && log->contains(QStringLiteral("RGB16TO8_CHILD mode=%1 exit=0 settings_snapshots=0").arg(QString::fromLatin1(mode)));
 }
 
-bool childMode(const char * mode)
+QString readRepoText(const QString & relativePath)
 {
-    return qgetenv("MLV_RGB16TO8_CHILD") == QByteArray(mode);
+    QFile file(repo_file_path(relativePath));
+    return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+}
+
+// True when main() in this source returns from the child mode, on the argument alone, before its only PlaybackSettingsSnapshot.
+bool childModeReturnsBeforeSnapshot(const QString & source)
+{
+    const QRegularExpression snapshot(QStringLiteral("\\bPlaybackSettingsSnapshot\\s+\\w+\\s*[;({=]"));
+    const QRegularExpression route(QStringLiteral("\"--rgb16to8-child\"\\)\\s*\\{[^}]*\\breturn\\b"));
+    const auto mainAt = source.indexOf(QStringLiteral("int main("));
+    const auto snapshotAt = source.indexOf(snapshot);
+    const auto routeAt = source.indexOf(route);
+    return mainAt >= 0 && source.count(snapshot) == 1 && mainAt < routeAt && routeAt < snapshotAt;
 }
 
 } // namespace
+
+// The snapshot's destructor writes the user's Playback settings back. A child that outlives a stopped parent would undo a save the
+// user made in between, so the child must never take one. Source text only: no settings store is opened here.
+TEST(PlaybackRgb16ToRgb8, ChildModeReturnsBeforeThePlaybackSettingsSnapshot)
+{
+    const QString route = QStringLiteral("if (arg == \"--rgb16to8-child\") {\n return child();\n }\n");
+    const QString snapshot = QStringLiteral("PlaybackSettingsSnapshot s;\n");
+    const QString open = QStringLiteral("int main(int argc, char ** argv) {\n");
+    ASSERT_TRUE(childModeReturnsBeforeSnapshot(open + route + snapshot));
+    ASSERT_FALSE(childModeReturnsBeforeSnapshot(open + snapshot));
+    ASSERT_FALSE(childModeReturnsBeforeSnapshot(open + snapshot + route));
+    ASSERT_FALSE(childModeReturnsBeforeSnapshot(snapshot + open + route));
+    ASSERT_FALSE(childModeReturnsBeforeSnapshot(open + snapshot + route + snapshot));
+    ASSERT_FALSE(childModeReturnsBeforeSnapshot(
+        open + QStringLiteral("if (arg == \"--rgb16to8-child\") {\n child();\n }\n") + snapshot));
+    ASSERT_FALSE(childModeReturnsBeforeSnapshot(
+        open + QStringLiteral("if (arg == \"--rgb16to8-child\" && marked) {\n return child();\n }\n") + snapshot));
+
+    ASSERT_TRUE(childModeReturnsBeforeSnapshot(readRepoText(QStringLiteral("tests/console/test_main.cpp"))));
+}
+
+// Class pin: a relaunch with a test filter runs main() past the snapshot, so only test_main.cpp may spell that option.
+TEST(PlaybackRgb16ToRgb8, NoConsoleTestRelaunchesThisExecutableWithATestFilter)
+{
+    const QString option = QStringLiteral("--gtest") + QStringLiteral("_filter");
+    const QDir dir(repo_file_path(QStringLiteral("tests/console")));
+    const QStringList names = dir.entryList(QStringList() << QStringLiteral("*.cpp") << QStringLiteral("*.h"), QDir::Files);
+    QStringList users;
+    for (const QString & name : names) {
+        if (readRepoText(QStringLiteral("tests/console/") + name).contains(option)) users << name;
+    }
+    ASSERT_EQ(std::string("test_main.cpp"), users.join(QLatin1Char(',')).toStdString());
+}
 
 TEST(PlaybackRgb16ToRgb8, RequestIsFourThreadsFromTheProductionHelper)
 {
@@ -282,20 +331,19 @@ TEST(PlaybackRgb16ToRgb8, ThreadLimitTwoChildWritesEverySampleWithActualTeamTwo)
 {
     requireAvx2("AVX2 unsupported on this CPU: the OMP_THREAD_LIMIT=2 reduced-team case is NOT covered by this run");
     QString log;
-    ASSERT_TRUE(runChild("PlaybackRgb16ToRgb8Child.ThreadLimitTwo", "limit2", "2", &log));
+    ASSERT_TRUE(runChild("limit2", "2", &log));
 }
 
 TEST(PlaybackRgb16ToRgb8, NestedSingleRegionChildWritesEverySampleWithActualTeamOne)
 {
     requireAvx2("AVX2 unsupported on this CPU: the nested single-thread reduced-team case is NOT covered by this run");
     QString log;
-    ASSERT_TRUE(runChild("PlaybackRgb16ToRgb8Child.NestedSingleRegion", "nested", "4", &log));
+    ASSERT_TRUE(runChild("nested", "4", &log));
 }
 
-// Child-only tests: they run only when the parent test above re-executes this binary with the limits in its environment.
-TEST(PlaybackRgb16ToRgb8Child, ThreadLimitTwo)
+// Child bodies: not registered tests, so no filter and no inherited variable can select them. Only the child mode runs them.
+static void childThreadLimitTwo()
 {
-    if (!childMode("limit2")) SKIP_TEST("child-process only (MLV_RGB16TO8_CHILD unset)");
     ASSERT_TRUE(avx2Supported());
     FourThreadRequest request;
     OmpRuntimeScope omp;
@@ -317,9 +365,8 @@ TEST(PlaybackRgb16ToRgb8Child, ThreadLimitTwo)
     std::cout << "RGB16TO8_CHILD limit2 request=4 observed_team=" << r.observedTeam << " first_mismatch=" << r.firstMismatch << "\n";
 }
 
-TEST(PlaybackRgb16ToRgb8Child, NestedSingleRegion)
+static void childNestedSingleRegion()
 {
-    if (!childMode("nested")) SKIP_TEST("child-process only (MLV_RGB16TO8_CHILD unset)");
     ASSERT_TRUE(avx2Supported());
     FourThreadRequest request;
     OmpRuntimeScope omp;
@@ -354,4 +401,23 @@ TEST(PlaybackRgb16ToRgb8Child, NestedSingleRegion)
     ASSERT_TRUE(r.guardsIntact);
     std::cout << "RGB16TO8_CHILD nested request=4 outer_team=" << outerTeam << " observed_team=" << r.observedTeam
               << " first_mismatch=" << r.firstMismatch << "\n";
+}
+
+// Called by main() in test_main.cpp for --rgb16to8-child <mode>. 0 = every check passed.
+int run_playback_rgb16_to_rgb8_child(const std::string & mode)
+{
+    void (*body)() = nullptr;
+    if (mode == "limit2") body = &childThreadLimitTwo;
+    if (mode == "nested") body = &childNestedSingleRegion;
+    if (!body) {
+        std::cerr << "unknown --rgb16to8-child mode: " << mode << "\n";
+        return 2;
+    }
+    try {
+        body();
+    } catch (const std::exception & error) {
+        std::cerr << "[FAIL] --rgb16to8-child " << mode << " - " << error.what() << "\n";
+        return 1;
+    }
+    return 0;
 }
