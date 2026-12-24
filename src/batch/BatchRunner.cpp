@@ -1401,8 +1401,9 @@ int BatchRunner::exportRenderedVideoFile(
             baseName, framesToExport, partialPath, false, ownFile );
     }
 
-    /* EXPORT-PIPELINE-OVERLAP-PROFILE-1: at most 4 finished frames wait for the encoder; without a limit an encoder
-     * slower than the render piled up the whole clip in memory. A cancel ends that wait. */
+    /* EXPORT-PIPELINE-OVERLAP-PROFILE-1: this process holds at most 4 finished frames for the encoder (the system's pipe
+     * holds a little more); without a limit an encoder slower than the render piled up the whole clip in memory. A
+     * cancel ends that wait. */
     pipeline.setQueueLimit( 4 * static_cast<qint64>( ( scaled ? scaledPixels : sourcePixels ) * sizeof(uint16_t) ),
                             &BatchRenderCancelScope::cancelled );
 
