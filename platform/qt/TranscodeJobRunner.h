@@ -518,10 +518,14 @@ private:
         for (const OutputRecord &existing : req.recordsSnapshot) {
             ProbedRecordState rstate;
             rstate.currentCaseSensitivity = existing.caseSensitivity;
+            const bool candidateIsPrimary =
+                normalizedOutputPath(req.outputPath).compare(normalizedOutputPath(existing.path), Qt::CaseSensitive) == 0;
             const bool directMatch =
                 (req.checkPreLaunch && sameOutputIdentity(existing, req.outputPath, req.preLaunchId, result.caseSensitivity))
                 || sameOutputIdentity(existing, req.outputPath, result.outputId, result.caseSensitivity);
-            if (existing.id.valid && !directMatch && !isProbeSuperseded(state, req)) {
+            // Always verify the recorded primary path when the candidate path differs from it,
+            // even on an ID match, so an externally replaced primary never shadows an intact alias.
+            if (existing.id.valid && (!directMatch || !candidateIsPrimary) && !isProbeSuperseded(state, req)) {
                 rstate.checked = true;
                 rstate.currentId = resolveOutputFileId(req, existing.path);
                 if (isProbeSuperseded(state, req)) {
@@ -980,6 +984,13 @@ private:
         return true;
     }
 
+    static bool isPrimaryMovedOrMissing(const OutputRecord &existing, const ProbedRecordState &rstate)
+    {
+        return rstate.checked
+            && ((rstate.currentId.valid && !rstate.currentId.sameFileAs(existing.id))
+                || rstate.currentId.notFound);
+    }
+
     void recordSucceededOutput(const QString &path,
                                const OutputFileId &postExitId,
                                Qt::CaseSensitivity candidateCs,
@@ -989,23 +1000,28 @@ private:
         const OutputFileId matchId = hasPostExit ? postExitId : OutputFileId{};
         for (int i = 0; i < m_succeededRecords.size(); ++i) {
             OutputRecord &existing = m_succeededRecords[i];
+            const bool primaryMovedOrMissing =
+                hasPostExit && existing.id.valid && i < recordStates.size()
+                && isPrimaryMovedOrMissing(existing, recordStates.at(i));
             if (sameOutputIdentity(existing, path, matchId, candidateCs)) {
-                if (hasPostExit && postExitId.valid) {
-                    existing.id = postExitId;
-                    existing.caseSensitivity = candidateCs;
-                }
-                appendAliasIfDistinct(existing, path);
-                return;
-            }
-            if (hasPostExit && existing.id.valid && i < recordStates.size()) {
-                const ProbedRecordState &rstate = recordStates.at(i);
-                const bool primaryMovedOrMissing =
-                    rstate.checked
-                    && ((rstate.currentId.valid && !rstate.currentId.sameFileAs(existing.id))
-                        || rstate.currentId.notFound);
                 if (primaryMovedOrMissing) {
+                    const ProbedRecordState &rstate = recordStates.at(i);
+                    const bool candidateMatchesOriginalId =
+                        postExitId.valid && postExitId.sameFileAs(existing.id);
                     if (promoteIntactAlias(existing, rstate)) {
+                        if (candidateMatchesOriginalId) {
+                            appendAliasIfDistinct(existing, path);
+                            return;
+                        }
                         continue;
+                    }
+                    if (candidateMatchesOriginalId) {
+                        // Primary path was replaced or removed externally while this alias
+                        // still resolves to the original file ID; re-anchor to the intact alias.
+                        existing.path = path;
+                        existing.caseSensitivity = candidateCs;
+                        existing.aliasPaths.clear();
+                        return;
                     }
                     if (sameOutputIdentityWith(existing.path,
                                                rstate.currentId,
@@ -1013,14 +1029,37 @@ private:
                                                path,
                                                postExitId,
                                                candidateCs)) {
-                        if (postExitId.valid) {
-                            existing.id = postExitId;
-                        }
+                        existing.id = postExitId;
                         existing.caseSensitivity = candidateCs;
                         existing.aliasPaths.clear();
                         appendAliasIfDistinct(existing, path);
                         return;
                     }
+                    continue;
+                }
+                if (hasPostExit && postExitId.valid) {
+                    existing.id = postExitId;
+                    existing.caseSensitivity = candidateCs;
+                }
+                appendAliasIfDistinct(existing, path);
+                return;
+            }
+            if (primaryMovedOrMissing) {
+                const ProbedRecordState &rstate = recordStates.at(i);
+                if (promoteIntactAlias(existing, rstate)) {
+                    continue;
+                }
+                if (sameOutputIdentityWith(existing.path,
+                                           rstate.currentId,
+                                           rstate.currentCaseSensitivity,
+                                           path,
+                                           postExitId,
+                                           candidateCs)) {
+                    existing.id = postExitId;
+                    existing.caseSensitivity = candidateCs;
+                    existing.aliasPaths.clear();
+                    appendAliasIfDistinct(existing, path);
+                    return;
                 }
             }
         }
@@ -1038,28 +1077,29 @@ private:
             OutputRecord &existing = m_succeededRecords[i];
             bool matched = sameOutputIdentity(existing, path, preLaunchId, candidateCs)
                 || (hasPostExit && sameOutputIdentity(existing, path, postExitId, candidateCs));
-            if (!matched && hasPostExit && existing.id.valid && i < recordStates.size()) {
+            if (hasPostExit && existing.id.valid && i < recordStates.size()) {
                 const ProbedRecordState &rstate = recordStates.at(i);
-                const bool primaryMovedOrMissing =
-                    rstate.checked
-                    && ((rstate.currentId.valid && !rstate.currentId.sameFileAs(existing.id))
-                        || rstate.currentId.notFound);
-                if (primaryMovedOrMissing) {
-                    if (promoteIntactAlias(existing, rstate)) {
+                if (isPrimaryMovedOrMissing(existing, rstate)) {
+                    const bool candidateMatchesOriginalId =
+                        (preLaunchId.valid && preLaunchId.sameFileAs(existing.id))
+                        || (postExitId.valid && postExitId.sameFileAs(existing.id));
+                    if (!candidateMatchesOriginalId && promoteIntactAlias(existing, rstate)) {
                         continue;
                     }
-                    matched = sameOutputIdentityWith(existing.path,
-                                                     rstate.currentId,
-                                                     rstate.currentCaseSensitivity,
-                                                     path,
-                                                     preLaunchId,
-                                                     candidateCs)
-                        || sameOutputIdentityWith(existing.path,
-                                                  rstate.currentId,
-                                                  rstate.currentCaseSensitivity,
-                                                  path,
-                                                  postExitId,
-                                                  candidateCs);
+                    if (!matched) {
+                        matched = sameOutputIdentityWith(existing.path,
+                                                         rstate.currentId,
+                                                         rstate.currentCaseSensitivity,
+                                                         path,
+                                                         preLaunchId,
+                                                         candidateCs)
+                            || sameOutputIdentityWith(existing.path,
+                                                      rstate.currentId,
+                                                      rstate.currentCaseSensitivity,
+                                                      path,
+                                                      postExitId,
+                                                      candidateCs);
+                    }
                 }
             }
             if (matched) {
