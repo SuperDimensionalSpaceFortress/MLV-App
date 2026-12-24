@@ -475,7 +475,8 @@ struct BaselineRun
     int resetsDuringExport = 0;
     int resets = 0;
     int applied = 0;
-    int abandonedAtMs = -1;
+    bool gaveUp = false;
+    int abandonedAtMs = 0;   // only when gaveUp
 };
 
 // Look Assist's baseline wait on a fake clock. The first frame never settles, so the grade needs the frame that the retry
@@ -493,7 +494,7 @@ BaselineRun runBaselineWait( const std::vector<ExportInterval> &exports, int ren
     std::vector<Timer> timers;
     BaselineRun run;
     bool framePending = false;
-    int frameDueMs = -1;
+    int frameDueMs = 0;   // only while a frame is pending and no export is open
 
     export_clip_hold::armBaselineRetry(
         pump, exportInProgress,
@@ -503,22 +504,27 @@ BaselineRun runBaselineWait( const std::vector<ExportInterval> &exports, int ren
             ++run.resets;
             if( exportInProgress ) ++run.resetsDuringExport;
             framePending = true;
-            frameDueMs = exportInProgress ? -1 : nowMs + renderMs;
+            frameDueMs = nowMs + renderMs;
             return true;
         },
-        [&]() { if( !run.applied ) run.abandonedAtMs = nowMs; } );
+        [&]()
+        {
+            if( run.applied ) return;
+            run.gaveUp = true;
+            run.abandonedAtMs = nowMs;
+        } );
 
     std::unique_ptr<export_clip_hold::DialogHold> dialog;
     size_t nextExport = 0;
     for( int step = 0; step < 1000; ++step )
     {
         // the earliest of: the dialog opening or closing, a due timer, a drawn frame
-        int atMs = -1;
-        int kind = 0;
+        int atMs = 0;
+        int kind = 0;   // 0: nothing left to happen
         size_t timerIndex = 0;
         const auto consider = [&]( int dueMs, int what )
         {
-            if( dueMs < 0 || ( atMs >= 0 && dueMs >= atMs ) ) return false;
+            if( kind != 0 && dueMs >= atMs ) return false;
             atMs = dueMs;
             kind = what;
             return true;
@@ -528,7 +534,7 @@ BaselineRun runBaselineWait( const std::vector<ExportInterval> &exports, int ren
         if( framePending && !exportInProgress ) consider( frameDueMs, 3 );
         for( size_t i = 0; i < timers.size(); ++i )
             if( consider( timers[i].dueMs, 4 ) ) timerIndex = i;
-        if( atMs < 0 ) break;
+        if( kind == 0 ) break;
         nowMs = std::max( nowMs, atMs );
         if( kind == 1 )
         {
@@ -543,12 +549,11 @@ BaselineRun runBaselineWait( const std::vector<ExportInterval> &exports, int ren
         {
             if( exportKind == ExportKind::Dialog ) dialog = std::make_unique<export_clip_hold::DialogHold>( pump, exportInProgress );
             else exportInProgress = true;
-            frameDueMs = -1;
         }
         else if( kind == 3 )
         {
             framePending = false;
-            if( run.abandonedAtMs < 0 ) ++run.applied;
+            if( !run.gaveUp ) ++run.applied;
         }
         else
         {
@@ -591,7 +596,7 @@ static void sweepBaselineWait( ExportKind kind )
             const BaselineRun run = runBaselineWait( exports, renderMs, kind );
             ++points;
             resetsDuringExport += run.resetsDuringExport;
-            if( run.applied != 1 || run.abandonedAtMs >= 0 )
+            if( run.applied != 1 || run.gaveUp )
             {
                 if( ++gradesLost <= 5 )
                     std::fprintf( stderr, "[baseline-sweep] grade lost: first export %d..%d ms, last close %d ms, render %d ms\n",
@@ -603,7 +608,7 @@ static void sweepBaselineWait( ExportKind kind )
         const BaselineRun never = runBaselineWait( exports, 1000000, kind );
         ++points;
         resetsDuringExport += never.resetsDuringExport;
-        const bool givenUp = never.applied == 0 && never.resets == 1 && never.abandonedAtMs >= 2 * wait
+        const bool givenUp = never.applied == 0 && never.resets == 1 && never.gaveUp && never.abandonedAtMs >= 2 * wait
             && never.abandonedAtMs <= std::max( 2 * wait, lastCloseMs + 2 * wait );
         if( !givenUp && ++badGiveUps <= 5 )
             std::fprintf( stderr, "[baseline-sweep] give-up at %d ms, resets %d, last close %d ms\n",
@@ -648,6 +653,7 @@ TEST(ExportClipHold, WithoutAnExportTheBaselineWaitIsUnchanged)
     ASSERT_EQ( 1, runBaselineWait( {}, wait - 1 ).applied );
     const BaselineRun late = runBaselineWait( {}, wait + 1 );
     ASSERT_EQ( 0, late.applied );
+    ASSERT_TRUE( late.gaveUp );
     ASSERT_EQ( 2 * wait, late.abandonedAtMs );
 }
 
