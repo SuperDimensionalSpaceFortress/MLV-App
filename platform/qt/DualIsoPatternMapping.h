@@ -27,4 +27,23 @@ inline int dualIsoMethodForReset( int method )
     return method > 0 ? -method : method;
 }
 
+// A negative method means a previous reset is still pending. A new
+// dark frame changes the black reference even during that interval.
+template<class Calibration>
+inline void dualIsoResetForDarkFrame( Calibration &raw )
+{
+    if( raw.diso_auto_correction == 0 ) return;
+    raw.diso_auto_correction = dualIsoMethodForReset( raw.diso_auto_correction );
+    raw.diso_black_delta = -1;
+}
+
+template<class Calibration>
+inline void dualIsoResetForPattern( Calibration &raw, bool forced )
+{
+    if( !forced && dualIsoMethodForReset( raw.diso_auto_correction ) != -2 ) return;
+    raw.diso_auto_correction = -2;
+    raw.diso_ev_correction = 1;
+    raw.diso_black_delta = -1;
+}
+
 #endif

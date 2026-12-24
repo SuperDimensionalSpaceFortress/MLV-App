@@ -246,6 +246,26 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
         ASSERT_EQ(bool(llrpSharedRuntimeStateEqual(&automatic, &expected)),
                   Sampler::calibrationId(automatic) == Sampler::calibrationId(snapshot));
     }
+    // A second edit can arrive before the decoder consumes the first reset.
+    llrawproc_runtime_state_t modeChange{1,-1,1.0,15,0,0,0};
+    dualIsoResetForDarkFrame( modeChange );
+    ASSERT_EQ(-1, modeChange.diso_auto_correction);
+    ASSERT_EQ(-1, modeChange.diso_black_delta);
+    ASSERT_EQ(1.0, modeChange.diso_ev_correction);
+    llrawproc_runtime_state_t patternChange{2,-2,-3.0,-1,0,0,0};
+    dualIsoResetForPattern( patternChange, false );
+    ASSERT_EQ(-2, patternChange.diso_auto_correction);
+    ASSERT_EQ(1.0, patternChange.diso_ev_correction);
+    ASSERT_EQ(-1, patternChange.diso_black_delta);
+    llrawproc_runtime_state_t manual{1,1,-3.0,64,0,0,0};
+    dualIsoResetForPattern( manual, false );
+    ASSERT_EQ(64, manual.diso_black_delta);
+    dualIsoResetForDarkFrame( manual );
+    ASSERT_EQ(-3.0, manual.diso_ev_correction);
+    ASSERT_EQ(-1, manual.diso_black_delta);
+    dualIsoResetForPattern( manual, true );
+    ASSERT_EQ(-2, manual.diso_auto_correction);
+    ASSERT_EQ(1.0, manual.diso_ev_correction);
     // The selected method must be armed exactly once even if the user
     // resets both controls before the next render. A stale positive method
     // would otherwise silently apply zero black or skip HQ reconstruction.

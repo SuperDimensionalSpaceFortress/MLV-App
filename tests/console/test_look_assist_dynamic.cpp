@@ -162,6 +162,8 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject )")));
     ASSERT_EQ(2, src.count(QStringLiteral("replayEvidence()")));
     ASSERT_EQ(2, src.count(QStringLiteral("dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction )")));
+    ASSERT_EQ(1, src.count(QStringLiteral("dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc );")));
+    ASSERT_EQ(1, src.count(QStringLiteral("dualIsoResetForPattern( *m_pMlvObject->llrawproc,")));
 }
 
 TEST(LookAssistDynamic, StrictMeasurementRequiresTheActualTargetAndConsistentCorrection)

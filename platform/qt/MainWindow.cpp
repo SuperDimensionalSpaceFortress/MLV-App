@@ -41108,12 +41108,8 @@ void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
     m_pMlvObject->llrawproc->diso_pattern =
         dualIsoCorePatternFromUiIndex( index );
 
-    if( m_pMlvObject->llrawproc->diso_validity == DISO_FORCED || m_pMlvObject->llrawproc->diso_auto_correction == 2 )
-    {
-        m_pMlvObject->llrawproc->diso_auto_correction = -2;
-        m_pMlvObject->llrawproc->diso_ev_correction = 1;
-        m_pMlvObject->llrawproc->diso_black_delta = -1;
-    }
+    dualIsoResetForPattern( *m_pMlvObject->llrawproc,
+                            m_pMlvObject->llrawproc->diso_validity == DISO_FORCED );
 
     llrpResetFpmStatus(m_pMlvObject);
     llrpResetBpmStatus(m_pMlvObject);
@@ -41191,12 +41187,7 @@ void MainWindow::toolButtonDarkFrameSubtractionChanged( bool checked )
         ui->toolButtonDarkFrameSubtractionFile->setEnabled( true );
     }
 
-    // Force dual ISO black delta auto correction
-    if( m_pMlvObject->llrawproc->diso_auto_correction > 0 )
-    {
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
-        m_pMlvObject->llrawproc->diso_black_delta = -1;
-    }
+    dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc );
 
     //Force bad pixels and stripes calculation b/c dark frame processing happens before
     llrpResetBpmStatus(m_pMlvObject);
