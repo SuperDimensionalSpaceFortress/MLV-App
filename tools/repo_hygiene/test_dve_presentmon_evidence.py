@@ -20,6 +20,7 @@ Every rule has a mutation test.
 from __future__ import annotations
 
 import ast
+import datetime
 import json
 import os
 import re
@@ -78,7 +79,8 @@ STUB_EXE = "PresentMon-stub.cmd"
 # r3: that upper wait is read off a REAL CLOCK, not counted: every poll of `if exist` re-reads %time% (centiseconds, midnight-safe) and the stub leaves once STUB_BUDGET_SECONDS have been added
 # up (a poll COUNT is a different number of seconds on every machine and moves with load: a count was 14 s, then 100-300 s). One poll counts at most STUB_POLL_STEP_CAP_CS, so the lifetime is the
 # budget plus one poll while a poll takes no longer than that, and longer in proportion on a host whose polls take longer (30 s polls: 12 polls, 360 s for the 120 s budget).
-# r4/r6: so a clock step forward (DST, a resync) cannot end the stub early, and a step BACK (a difference of over half a day) counts nothing; an inherited TIME variable is cleared, because
+# r4/r6: one forward clock step (DST, a resync) adds at most STUB_POLL_STEP_CAP_CS (10 s) instead of ending a 120 s stub at once, and a step BACK (a difference of over half a day) counts
+# nothing (short calibration runs compare monotonic and local wall clock so a forward adjustment cannot fail a healthy stub); an inherited TIME variable is cleared, because
 # it hides the live %time%; the flag path is read with delayed expansion off, so a `!name!` in TEMP is kept even where the registry turns delayed expansion on.
 # The stub text holds no path (the release flag is beside the stub, `%~dp0`), so a TEMP with a non-ASCII, `&` or delay-word component cannot break the write, the launch or the delay scan;
 # every stub is written through write_stub(), which refuses a delay command in the ASSEMBLED text; and every live test asserts the probe RAN (probe_calls).
@@ -102,8 +104,13 @@ def clock_cs_lines(variable: str, source: str = "time") -> str:
     return f'set "t=!{source}: =0!"\r\nset /a "{variable}={_CLOCK_CS}"\r\n'
 
 
+def local_now() -> datetime.datetime:
+    """Naive local wall clock matching cmd.exe's %time% (including DST transitions)."""
+    return datetime.datetime.now()
+
+
 def live_stub_body(budget_seconds: float = STUB_BUDGET_SECONDS) -> str:
-    """A stub that exits the moment the release flag beside it exists, or when budget_seconds of wall clock have passed. No path and no delay command in the text."""
+    """A stub that exits the moment the release flag beside it exists (printing `released`), or when budget_seconds of wall clock have passed. No path and no delay command in the text."""
     limit_cs = max(1, round(budget_seconds * 100))
     return ("@echo off\r\n"
             "setlocal DisableDelayedExpansion\r\n"
@@ -114,7 +121,7 @@ def live_stub_body(budget_seconds: float = STUB_BUDGET_SECONDS) -> str:
             + 'set /a "el=0"\r\n'
             'set /a "n=0"\r\n'
             ":poll\r\n"
-            'if exist "!flag!" exit /b 0\r\n'
+            'if exist "!flag!" goto released\r\n'
             + clock_cs_lines("now")
             + 'set /a "d=now-last"\r\n'
             'set /a "last=now"\r\n'
@@ -125,6 +132,9 @@ def live_stub_body(budget_seconds: float = STUB_BUDGET_SECONDS) -> str:
             f"if !el! geq {limit_cs} exit /b 0\r\n"
             'set /a "n+=1"\r\n'
             f"if !n! lss {STUB_LOOP_CAP} goto poll\r\n"
+            "exit /b 0\r\n"
+            ":released\r\n"
+            "echo released\r\n"
             "exit /b 0\r\n")
 
 
@@ -162,12 +172,14 @@ def write_stub(path: Path, body: str) -> None:
 
 
 def run_stub_unreleased(budget_seconds: float) -> float:
-    """Seconds a live stub of that budget takes to leave with no release flag (the real cmd.exe loop). cwd is the stub's folder and the command is the bare name, so no path reaches cmd's parser."""
+    """Seconds a live stub of that budget takes to leave with no release flag (the real cmd.exe loop): the larger of monotonic and local wall-clock elapsed so neither a backward nor a forward
+    clock step (including DST) fails a healthy stub. cwd is the stub's folder and the command is the bare name, so no path reaches cmd's parser."""
     with tempfile.TemporaryDirectory(prefix="dve-pm-cal-") as tmp:
         write_stub(Path(tmp) / "cal.cmd", live_stub_body(budget_seconds))
         started = time.perf_counter()
+        wall_started = local_now()
         subprocess.run(["cmd", "/d", "/c", ".\\cal.cmd"], cwd=tmp, check=True, capture_output=True, timeout=600)
-        return time.perf_counter() - started
+        return max(time.perf_counter() - started, (local_now() - wall_started).total_seconds())
 
 
 def _flatten_text(node: ast.AST) -> str | None:
@@ -510,9 +522,10 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         self.assertEqual(values, [expected for _text, expected in cases])
 
     def test_the_real_stub_leaves_when_its_wall_clock_budget_has_passed(self) -> None:
-        # The real clock: budgets of 1, 2 and 4 s with no release flag. Each run leaves no earlier than its budget (to the clock's centisecond). No upper bound and no ratio of the three: each
-        # measured time includes a cmd.exe launch whose cost moves with load (the 600 s timeout of the run is the hang guard). That the lifetime follows the budget exactly is swept on a fake
-        # clock (LiveStubClockTests).
+        # The real clock: budgets of 1, 2 and 4 s with no release flag. Each run leaves no earlier than its budget (to the clock's centisecond); run_stub_unreleased takes the larger of monotonic
+        # and local wall-clock elapsed so a forward clock adjustment (which can exhaust a short budget under STUB_POLL_STEP_CAP_CS) or a backward step does not fail a healthy stub. No upper
+        # bound and no ratio of the three: each measured time includes a cmd.exe launch whose cost moves with load (the 600 s timeout of the run is the hang guard). That the lifetime follows
+        # the budget exactly is swept on a fake clock (LiveStubClockTests).
         for budget in (1, 2, 4):
             took = run_stub_unreleased(budget)
             self.assertGreaterEqual(took, budget - 0.05, (budget, took))
@@ -521,10 +534,9 @@ class PresentMonStreamsAreCapturedAtLaunchTests(SliceHarness, unittest.TestCase)
         with tempfile.TemporaryDirectory(prefix="dve-pm-rel-") as tmp:
             write_stub(Path(tmp) / "rel.cmd", live_stub_body())
             (Path(tmp) / STUB_RELEASE_NAME).write_text("1", encoding="ascii")
-            started = time.perf_counter()
-            subprocess.run(["cmd", "/d", "/c", ".\\rel.cmd"], cwd=tmp, check=True, capture_output=True, timeout=600)
-            # a stub that ignored the flag takes its whole budget on top of the launch; the margin under the budget is all launch cost
-            self.assertLess(time.perf_counter() - started, STUB_BUDGET_SECONDS - 1, "a released stub leaves by the flag, not at its budget")
+            done = subprocess.run(["cmd", "/d", "/c", ".\\rel.cmd"], cwd=tmp, check=True, capture_output=True, text=True, timeout=600)
+            # check the stub's own release signal, not wall clock (which includes launch cost and post-return parent descheduling)
+            self.assertEqual(done.stdout.split(), ["released"], "a released stub leaves by the flag, not at its budget")
 
     def test_no_stub_in_this_file_is_written_with_a_fixed_delay(self) -> None:
         # every string expression in this file that builds a stub (adjacent literals, an f-string, a `+` chain, a join), read as the ASSEMBLED text: the guard sol A4 saw pass on
@@ -597,23 +609,40 @@ class LiveStubClockTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name)
 
-    def real_launch_problems(self, test: str, launch_s: float, short_s: float = 0.0, ignores_flag: bool = False) -> list[str]:
-        """Runs one of the real-cmd.exe tests with a fake cmd.exe and a fake clock (no process, no sleep): a launch takes launch_s, then the stub runs as its own text says (none of its budget
-        when the release flag is beside it, else all of it, less short_s); past the caller's timeout it raises TimeoutExpired, as subprocess.run does. Returns the failure and error texts."""
+    def real_launch_problems(self, test: str, launch_s: float, short_s: float = 0.0, ignores_flag: bool = False,
+                             post_return_delay_s: float = 0.0, clock_jump_s: float = 0.0, poll_s: float = 0.01) -> list[str]:
+        """Runs one of the real-cmd.exe tests with a fake cmd.exe and fake monotonic + local wall clocks (no process, no sleep): a launch takes launch_s, then the stub runs as its own text
+        says (none of its budget when the release flag is beside it, else advancing by poll_s plus any clock_jump_s, credited up to STUB_POLL_STEP_CAP_CS, or 0 for a backward step), and the
+        parent may be descheduled for post_return_delay_s after subprocess.run returns; past the caller's timeout it raises TimeoutExpired, as subprocess.run does. Returns the failure and error texts."""
         now = [0.0]
+        wall = [datetime.datetime(2026, 12, 24, 12, 0, 0)]
 
         def run(args, *, cwd, timeout, **_kwargs):
             budget_s = int(re.search(r"!el! geq (\d+) ", next(Path(cwd).glob("*.cmd")).read_text(encoding="ascii")).group(1)) / 100
             released = (Path(cwd) / STUB_RELEASE_NAME).exists() and not ignores_flag
-            took = launch_s + (0.0 if released else budget_s - short_s)
+            if released:
+                work_s = 0.0
+                wall_step_s = clock_jump_s
+            elif not clock_jump_s:
+                work_s = budget_s - short_s
+                wall_step_s = 0.0
+            else:
+                raw_s = (poll_s + clock_jump_s) % 86400
+                credit_s = 0.0 if raw_s > 43200 else min(raw_s, STUB_POLL_STEP_CAP_CS / 100)
+                work_s = poll_s if credit_s >= budget_s else poll_s + max(0.0, budget_s - short_s - credit_s)
+                wall_step_s = clock_jump_s
+            took = launch_s + work_s
             if took > timeout:
                 raise subprocess.TimeoutExpired(args, timeout)
-            now[0] += took
-            return subprocess.CompletedProcess(args, 0, "", "")
+            now[0] += took + post_return_delay_s
+            wall[0] += datetime.timedelta(seconds=took + wall_step_s + post_return_delay_s)
+            return subprocess.CompletedProcess(args, 0, "released\n" if released else "", "")
 
         case = LiveStubClockTests if test == self.INHERITED_TIME_TEST else PresentMonStreamsAreCapturedAtLaunchTests
         result = unittest.TestResult()
-        with mock.patch.object(subprocess, "run", run), mock.patch.object(time, "perf_counter", lambda: now[0]):
+        with (mock.patch.object(subprocess, "run", run),
+              mock.patch.object(time, "perf_counter", lambda: now[0]),
+              mock.patch.object(sys.modules[__name__], "local_now", lambda: wall[0])):
             case(test).run(result)
         self.assertEqual((result.testsRun, result.skipped), (1, []))
         return [text for _case, text in result.failures + result.errors]
@@ -628,6 +657,15 @@ class LiveStubClockTests(unittest.TestCase):
             for test in (self.BUDGET_TEST, self.RELEASE_TEST, self.INHERITED_TIME_TEST):
                 with self.subTest(launch_s=launch_s, test=test):
                     self.assertEqual(self.real_launch_problems(test, launch_s), [])
+
+    def test_the_real_launch_tests_pass_under_post_return_delay_and_clock_steps(self) -> None:
+        # sol r6: a released stub with 115 s launch + 4 s parent descheduling, and short budget runs across forward and backward clock adjustments (including DST-sized jumps)
+        for launch_s, delay_s in ((0.05, 4.0), (115.0, 4.0), (115.0, 60.0)):
+            with self.subTest(launch_s=launch_s, post_return_delay_s=delay_s):
+                self.assertEqual(self.real_launch_problems(self.RELEASE_TEST, launch_s, post_return_delay_s=delay_s), [])
+        for jump_s in (-3600.0, -2.0, -1.01, -0.01, 1.0, 2.0, 4.0, 3600.0):
+            with self.subTest(clock_jump_s=jump_s):
+                self.assertEqual(self.real_launch_problems(self.BUDGET_TEST, 0.05, clock_jump_s=jump_s), [])
 
     def test_the_real_launch_tests_still_fail_a_broken_stub(self) -> None:
         # the reciprocal: a stub that leaves before its budget (both sides of the centisecond margin), and one that ignores its release flag, fail at every launch cost
@@ -678,7 +716,7 @@ class LiveStubClockTests(unittest.TestCase):
         write_fake_clock_stub(folder / "rel.cmd", fake_clock(0, 100), 300)
         done = subprocess.run(["cmd", "/d", "/v:on", "/c", ".\\rel.cmd"], cwd=folder, check=True, capture_output=True, text=True, timeout=120,
                               env={**os.environ, "DVE_INFIX": "Other"})
-        self.assertEqual(done.stdout.split().count("read"), 1, "the stub must leave by the flag, before it reads the clock a second time")
+        self.assertEqual(done.stdout.split(), ["read", "released"], "the stub must leave by the flag, before it reads the clock a second time")
 
     def test_a_delay_split_by_a_caret_or_spelled_by_delayed_expansion_is_refused(self) -> None:
         # A4
