@@ -460,7 +460,8 @@ class PlaybackDebayerGeneratorTests(unittest.TestCase):
     GOOD = {"cpu": (CPU, None), "cpu-empty": (CPU, ""), "cpu-bilinear": (CPU, "bilinear"), "cpu-amaze": (CPU, "amaze"), "cuda": (CUDA, None), "cuda-amaze": (CUDA, "amaze"),
             "cpu-unpaced": ([*CPU, *UNPACED], None), "cpu-unpaced-bilinear": ([*CPU, *UNPACED], "bilinear"), "cpu-unpaced-amaze": ([*CPU, *UNPACED], "amaze"),
             "cuda-unpaced": ([*CUDA, *UNPACED], None), "cuda-unpaced-amaze": ([*CUDA, *UNPACED], "amaze")}
-    BAD = {"case": (CPU, "AMaZE"), "case-2": (CPU, "Bilinear"), "auto": (CPU, "auto"), "soft-hyphen": (CPU, f"ama{SHY}ze"), "cuda-bilinear": (CUDA, "bilinear")}
+    BAD = {"case": (CPU, "AMaZE"), "case-2": (CPU, "Bilinear"), "auto": (CPU, "auto"), "soft-hyphen": (CPU, f"ama{SHY}ze"), "cuda-bilinear": (CUDA, "bilinear"),
+           "soft-hyphen-backend-bilinear": (["-Backend", f"c{SHY}pu", "-ScaleFactor", "1"], "bilinear"), "soft-hyphen-backend-amaze": (["-Backend", f"c{SHY}pu", "-ScaleFactor", "1"], "amaze")}
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -783,6 +784,33 @@ def r4b_cases() -> dict[str, tuple[dict, str, str | None]]:
     return out
 
 
+def r5_cases() -> dict[str, tuple[dict, str, str | None]]:
+    """r5, the pass on 8e6f81e2: its A1 to A5 (each read HONOURED there) with close variants."""
+    ok, cpu, gpu = [policy()], session_records(), session_records("cuda")
+    amaze, cuda = spec_for("amaze"), spec_for("amaze", "cuda")
+    unreadable, order, contradictory = ("PLAYBACK_DEBAYER_" + r for r in ("EVIDENCE_UNREADABLE", "EVIDENCE_OUT_OF_ORDER", "EVIDENCE_CONTRADICTORY"))
+    with_ = lambda name, **fields: run_log(ok, {**cpu, name: put(cpu[name], **fields)})
+    gl = put(gpu["split window"], amaze_route="gl_compute", amaze_route_slot=0, amaze_route_gl_compute=899)
+    header = meta(ENDS_BEFORE_ROUTE).split(',"command_line"')[0]
+    cut_record = {**gpu, "split window": gl.split(" amaze_route=")[0]}
+    lines = run_log(ok, cpu).splitlines()
+    bad_frames = "playback_smoke.summary_bad_frames session={} bad_frames_skipped=0 bad_frames_known=1"
+    out = {
+        "A1 a cut header naming an older build, then the real one": (cuda, run_log([header, meta("12" * 20), *ok], cut_record), unreadable),
+        "A1 a header with text after it": (cuda, run_log([meta(ENDS_BEFORE_ROUTE) + " more", *ok], cut_record), unreadable),
+        "A2 the measured session's own unlisted record inside it": (amaze, "\n".join([*lines[:2], bad_frames.format(3), *lines[2:]]) + "\n", None),
+        "A2 another session's unlisted record after the last": (amaze, "\n".join([*lines, bad_frames.format(4)]) + "\n", None),
+        "A2 another session's unlisted record before the first": (amaze, "\n".join([lines[0], bad_frames.format(4), *lines[1:]]) + "\n", None),
+        "A3 a LIGHT leg without frame telemetry": (amaze, run_log(ok, cpu).replace(" frame_telemetry=1 ", " frame_telemetry=0 "), unreadable),
+        "A5 a last reason counted zero times": (amaze, with_("prep", downscale_branch_counts="fast:0"), contradictory),
+        "A5 a zero beside a counted reason": (amaze, with_("prep", downscale_branch_counts="fast:0,other:900"), contradictory),
+    }
+    for i in range(2, len(lines)):
+        for name, record in (("bad frames", bad_frames.format(4)), ("bad frames in capitals", bad_frames.format(4).upper().replace("SESSION=", "session=")), ("an unknown record", "playback_smoke.later_record session=4 x=1")):
+            out[f"A2 another session's {name} before line {i + 1}"] = (amaze, "\n".join([*lines[:i], record, *lines[i:]]) + "\n", order)
+    return out
+
+
 def oracle(rng: random.Random) -> tuple[dict, str, str | None]:
     """One generated leg and the answer its log must give, worked out from the facts it was built from (whole numbers), never by reading the log."""
     backend, want = rng.choice((("cpu", "bilinear"), ("cpu", "amaze"), ("cuda", "amaze")))
@@ -1018,10 +1046,40 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
 
     def test_r3_every_adversary_input_and_its_variant(self) -> None:
         table = {**r3_cases(), **{"second pass, " + name: row for name, row in r3b_cases().items()}, **{"r4, " + name: row for name, row in r4_cases().items()},
-                 **{"r4 second pass, " + name: row for name, row in r4b_cases().items()}}
+                 **{"r4 second pass, " + name: row for name, row in r4b_cases().items()}, **{"r5, " + name: row for name, row in r5_cases().items()}}
         for (name, (_spec, _log, reason)), v in zip(table.items(), self.answers([row[:2] for row in table.values()])):
             with self.subTest(case=name):
                 self.assertEqual((v["verdict"], v["reasonCode"]), ("HONOURED", None) if reason is None else ("NOT_HONOURED", reason), v)
+
+    def test_r5_a_build_is_named_only_by_a_header_line_a_json_reader_accepts(self) -> None:
+        """Differential: every cut of an older build's header line, in front of that build's records, against Python's JSON reader."""
+        gpu = session_records("cuda")
+        older = {k: v.split(" amaze_route=")[0] for k, v in gpu.items()}
+        header = meta(ENDS_BEFORE_ROUTE)
+        rows, want = [], []
+        for n in range(header.index("run_metadata="), len(header) + 1):
+            line = header[:n]
+            try:
+                named = json.loads(line.split("run_metadata=", 1)[1])["build_sha"] == ENDS_BEFORE_ROUTE
+            except (ValueError, KeyError, IndexError):
+                named = False
+            rows.append((spec_for("amaze", "cuda"), run_log([line, policy()], older)))
+            want.append("HONOURED" if named else "NOT_HONOURED")
+        self.assertEqual(want.count("HONOURED"), 1, "only the whole line names its build")
+        self.assertEqual([v["verdict"] for v in self.answers(rows)], want)
+
+    def test_r5_a_wide_count_is_read_only_within_64_bits(self) -> None:
+        """Differential: the app's quint64 fields against Python's exact integers, around the limit and at random."""
+        rng = random.Random(1163)
+        top = 2 ** 64 - 1
+        values = [0, 1, top - 1, top, top + 1, 10 ** 19, 10 ** 20 - 1] + [rng.randrange(10 ** 19, 10 ** 20) for _ in range(40)] + [rng.randrange(0, 2 ** 64) for _ in range(20)]
+        ok, cpu = [policy()], session_records()
+        rows = []
+        for value in values:
+            rows.append((spec_for("amaze"), run_log(ok, {**cpu, "prep": put(cpu["prep"], handoff_owned_rgb16_bytes=value)})))
+            rows.append((spec_for("amaze"), run_log(ok, {**cpu, "gpu_recon": put(cpu["gpu_recon"], retained_outstanding=value)})))
+        want = [verdict for value in values for verdict in ["HONOURED" if value <= top else "NOT_HONOURED"] * 2]
+        self.assertEqual([v["verdict"] for v in self.answers(rows)], want)
 
     def test_r3_every_kind_of_damage_to_every_required_record_refuses(self) -> None:
         rows: list[tuple[str, dict, str, bool]] = []

@@ -2908,6 +2908,7 @@ function Get-DvDebayerPatterns {
             })
         $head = $(if ($kind -ceq 'policy') { 'interaction_trace event=' } else { '' }) + $row.marker
         $built[$kind] = @{
+            wide = @(@($row.fields) + @($row['later'] | Where-Object { $_ }) | ForEach-Object { $_.Split(' ') } | Where-Object { $_ -cmatch ':[ur]\z' } | ForEach-Object { $_.Split(':')[0] })
             lines = @(for ($i = 0; $i -lt $groups.Count; $i++) {
                     [regex]::new("\A($script:DvDebayerLinePrefix)?" + [regex]::Escape($head) + ($groups[0..$i] -join '') + '\z', [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture')
                 })
@@ -2925,17 +2926,31 @@ function Read-DvDebayerRecords {
     .SYNOPSIS
     VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r4 (adversary on 45d0200b A1 to A5): the run log parsed ONCE into its debayer records, kind -> candidates in log order, each { at (line index); whole; f (the
     value groups) }. A line that mentions a record's marker in any case, anywhere in it, is a candidate for it, so nothing that names a record is passed over. `whole` is the one line the app
-    of the log's build prints (Get-DvDebayerPatterns; the first line's run_metadata build_sha, else this tree's app), ended by a line break, whose cut-off location names none of the record's own fields (it may be that field). There is no per-field check beside it.
+    of the log's build prints (Get-DvDebayerPatterns; the build_sha of the first line's whole run_metadata JSON, else this tree's app), ended by a line break, whose cut-off location names none of the record's own fields (it may be that field), and whose quint64 values are within 64 bits. There is no per-field check beside it.
+    `sessions` lists every line that names a playback_smoke record of ANY kind, listed in the table or not, with each session= value on it: { at; session }.
     #>
     param([AllowNull()][AllowEmptyString()][string]$LogText)
     $patterns = Get-DvDebayerPatterns
     $found = @{}
     foreach ($kind in $patterns.Keys) { $found[$kind] = [System.Collections.Generic.List[object]]::new() }
+    $found['sessions'] = [System.Collections.Generic.List[object]]::new()
     $bodies = Get-DvLogRecordBodies -LogText $LogText
     $raw = @(([string]$LogText) -split $script:DvLogLineBreak)   # index for index with $bodies
-    $build = [regex]::Match($raw[0], '\A(' + $script:DvDebayerLinePrefix + ')run_metadata=\{"app_version":"[^"]*","build_sha":"(?<sha>[0-9a-f]{40})"', [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture').Groups['sha'].Value
+    # (a header cut inside its JSON names no build, even when its build_sha is whole)
+    $build = ''
+    $header = [regex]::Match($raw[0], '\A(' + $script:DvDebayerLinePrefix + ')run_metadata=(?<json>\{.*\})( \([^()]*:[0-9]+\))?\z', [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture')
+    if ($header.Success) {
+        try {
+            $document = [System.Text.Json.JsonDocument]::Parse($header.Groups['json'].Value)
+            try { $build = [string]$document.RootElement.GetProperty('build_sha').GetString() } finally { $document.Dispose() }
+        }
+        catch { $build = '' }
+    }
     $any = [regex]::new((@($script:DvDebayerRecords.Values | ForEach-Object { [regex]::Escape($_.marker) }) -join '|'), $script:DvCi)
+    $smoke = [regex]::new("(?<!$script:DvNameChar)playback_smoke\.", $script:DvCi)
+    $named = [regex]::new("(?<!$script:DvNameChar)session=(?<s>\S*)", $script:DvCi)
     for ($i = 0; $i -lt $bodies.Count; $i++) {
+        if ($smoke.IsMatch($bodies[$i])) { foreach ($s in $named.Matches($bodies[$i])) { $found['sessions'].Add([pscustomobject]@{ at = $i; session = $s.Groups['s'].Value }) } }
         if (-not $any.IsMatch($bodies[$i])) { continue }
         foreach ($kind in $patterns.Keys) {
             if (-not $patterns[$kind].mention.IsMatch($bodies[$i])) { continue }
@@ -2943,7 +2958,12 @@ function Read-DvDebayerRecords {
             $form = $(if (-not $row.ContainsKey('later')) { 0 } elseif ($row.builds.ContainsKey($build)) { $row.builds[$build] } else { $row.app })
             $m = $patterns[$kind].lines[$form].Match($bodies[$i])
             $cut = $(if ($m.Success) { Get-DvLogRecordDiscardedText -Line $raw[$i] } else { '' })
-            $found[$kind].Add([pscustomobject]@{ at = $i; whole = ($m.Success -and $i -lt $raw.Count - 1 -and -not ($cut -and $patterns[$kind].keys.IsMatch($cut))); f = $m.Groups })
+            $fits = $m.Success
+            if ($fits) {
+                $wide = [uint64]0
+                foreach ($key in $patterns[$kind].wide) { $g = $m.Groups[$key]; if ($g.Success -and $g.Value -cne 'unknown' -and -not [uint64]::TryParse($g.Value, [ref]$wide)) { $fits = $false } }
+            }
+            $found[$kind].Add([pscustomobject]@{ at = $i; whole = ($fits -and $i -lt $raw.Count - 1 -and -not ($cut -and $patterns[$kind].keys.IsMatch($cut))); f = $m.Groups })
         }
     }
     $found
@@ -3055,12 +3075,12 @@ function Get-DvPlaybackDebayerEvidence {
     if ($measured.Count -ne 1 -or -not $measured[0].whole) { return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not name exactly one readable measured session ($($measured.Count) playback_smoke.measured_session record(s))") }
     $session = $measured[0].f['id'].Value
     $own = @{}
-    $others = [System.Collections.Generic.List[int]]::new()
+    # every line that names a playback_smoke record of another session, of a kind this reader uses or not
+    $others = @($log['sessions'] | Where-Object { -not (& $same $_.session $session) } | ForEach-Object { $_.at })
     foreach ($kind in $script:DvDebayerRecords.Keys) {
         if ($kind -cin @('policy', 'measured_session')) { continue }
         # a record is another session's only when it is whole and says so
         $own[$kind] = @($log[$kind] | Where-Object { -not ($_.whole -and -not (& $same $_.f['session'].Value $session)) })
-        foreach ($record in $log[$kind]) { if ($record.whole -and -not (& $same $record.f['session'].Value $session)) { $others.Add($record.at) } }
         $broken = @($own[$kind] | Where-Object { -not $_.whole }).Count
         if ($broken -ne 0 -or ($kind -cnotin @('frame', 'split') -and $own[$kind].Count -ne 1)) {
             return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not hold exactly one whole $($script:DvDebayerRecords[$kind].marker) record, as the app prints it, for $(if ($kind -ceq 'frame') { 'each present of' } elseif ($kind -ceq 'split') { 'each present path of' } else { 'the' }) measured session $session ($($own[$kind].Count) candidate(s), $broken not whole)")
@@ -3078,7 +3098,8 @@ function Get-DvPlaybackDebayerEvidence {
     $frames = $own['frame']
     $logged = $(if (& $same $request.telemetryArm 'HEAVY') { $presented } else { 0 })
     if ($frames.Count -ne $logged) { return (& $refuse 'EVIDENCE_UNREADABLE' "a $($request.telemetryArm) leg logs $logged playback_smoke.frame record(s) for $presented presented frames, and the measured session has $($frames.Count)") }
-    if ($logged -ne 0 -and (& $v 'summary' 'frame_telemetry') -ne 1) { return (& $refuse 'EVIDENCE_UNREADABLE' 'the summary says frame_telemetry=0, and the app logs no frame record without it, so the frame records are not of this session') }
+    # (both arms turn frame telemetry on; LIGHT only switches off the per-frame records)
+    if ((& $v 'summary' 'frame_telemetry') -ne 1) { return (& $refuse 'EVIDENCE_UNREADABLE' "the summary says frame_telemetry=0, and a $($request.telemetryArm) leg's job turns it on, so this is not that leg's session") }
     for ($i = 0; $i -lt $frames.Count; $i++) {
         if ([long]$frames[$i].f['index'].Value -ne $i + 1) { return (& $refuse 'EVIDENCE_UNREADABLE' "playback_smoke.frame record $($i + 1) of the measured session names frame $($frames[$i].f['index'].Value), so a present is missing, repeated or out of order") }
     }
@@ -3166,7 +3187,7 @@ function Get-DvPlaybackDebayerEvidence {
     $total = { param([string]$kind, [string]$key, [string]$lastKey)
         $sum = [long]0; $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $text = $own[$kind][0].f[$key].Value; $last = $own[$kind][0].f[$lastKey].Value
-        foreach ($part in $text.Split(',')) { if ($part -cne 'none') { $sum += [long]$part.Split(':')[1]; if (-not $names.Add($part.Split(':')[0])) { $faults.Add("$kind $key names $($part.Split(':')[0]) twice") } } }
+        foreach ($part in $text.Split(',')) { if ($part -cne 'none') { $sum += [long]$part.Split(':')[1]; if ([long]$part.Split(':')[1] -eq 0) { $faults.Add("$kind $key names $($part.Split(':')[0]) with no frame, and the app lists only what it counted") }; if (-not $names.Add($part.Split(':')[0])) { $faults.Add("$kind $key names $($part.Split(':')[0]) twice") } } }
         if (-not $(if ($names.Count -eq 0) { & $same $last 'unset' } else { $names.Contains($last) })) { $faults.Add("$kind $lastKey=$last is not a reason $key counts") }
         $sum }
     $reconned = (& $v 'reuse' 'debayered16_recon_consumed_frames') + (& $v 'reuse' 'debayered16_own_recon_frames')

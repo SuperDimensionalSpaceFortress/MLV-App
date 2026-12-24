@@ -6660,6 +6660,10 @@ if ($PlaybackDebayer.Length -gt 0) {
     if (-not ([string]::Equals($PlaybackDebayer, 'bilinear', [StringComparison]::Ordinal) -or [string]::Equals($PlaybackDebayer, 'amaze', [StringComparison]::Ordinal))) {
         throw 'DUAL_VENUE_PLAYBACK_DEBAYER_INVALID -PlaybackDebayer must be exactly bilinear or amaze'
     }
+    if ($Backend -notmatch '\A(?:cuda|cpu)\z') {
+        # (ValidateSet and -ne take c<U+00AD>pu for cpu; the job would carry that token)
+        throw 'DUAL_VENUE_PLAYBACK_DEBAYER_BACKEND_INVALID -PlaybackDebayer needs -Backend spelled cuda or cpu'
+    }
     if ($PlaybackDebayer -ceq 'bilinear' -and $Backend -ne 'cpu') {
         throw 'DUAL_VENUE_PLAYBACK_DEBAYER_BACKEND_UNSUPPORTED -PlaybackDebayer bilinear needs -Backend cpu (the CUDA texture route always debayers with AMaZE)'
     }
