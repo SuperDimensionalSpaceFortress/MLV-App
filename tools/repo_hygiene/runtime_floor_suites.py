@@ -57,7 +57,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 
 SCHEMA = "mlv-app/runtime-floors/v1"
 DEFAULT_MANIFEST = "tools/coordination/runtime-floors.json"
 PS_RUNTIMES = ("powershell-5.1", "pwsh")
-RUNTIME_RE = re.compile(r"^(powershell-5\.1|pwsh|python-3\.\d{1,2})$")
+RUNTIME_RE = re.compile(r"^(powershell-5\.1|pwsh|python-3\.(?:\d|[1-9]\d))\Z")  # one spelling per runtime: no python-3.09
 SUITE_KINDS = ("pytest", "ps-parse", "ps-script")
 FLOORS = ("declared", "undeclared")
 PS_SUFFIXES = (".ps1", ".psm1")

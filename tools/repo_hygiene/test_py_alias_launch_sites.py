@@ -15,7 +15,7 @@ from __future__ import annotations
 import ast
 import functools
 import hashlib
-import importlib.util
+import io
 import json
 import os
 import re
@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tokenize
 import unittest
 import warnings
 from pathlib import Path
@@ -77,21 +78,24 @@ SCRIPT_PATTERNS = [re.compile(p, re.I | re.M) for p in (
     rf"(?:(?:Start-Process|Get-Command|\bgcm|\bsaps)[ \t]+|-(?:FilePath|FileName|Name|Exe)(?:[ \t]+|:[ \t]*)){AT}(?![\w.])",
 )]
 # These read the text with messages blanked: `Write-Host 'run C:\\Windows\\py.exe -3 x'` only shows a command.
-SHOWN_PATTERNS = [re.compile(p, re.I | re.M) for p in (
+SHOWN_PATTERNS = [re.compile(p, re.I) for p in (
     # a full path to the launcher
     r"[\\/](?P<at>py\.exe)\b",
+    # a command text handed to a shell: cmd /c "py -3 x", bash -c 'py -3 x', iex 'py -3 x'
+    rf"(?:(?<![\w-])(?:/[ck]|-l?c|-Command)|\biex|\bInvoke-Expression)[ \t]+(?:['\"][ \t]*)?(?:&[ \t]*)?{AT}[ \t]",
+)]
+# These read the text with messages blanked only up to their first bracket: `Write-Host (Invoke-Command { py })` runs what is in it.
+ALONE_PATTERNS = [re.compile(p, re.I | re.M) for p in (
     # alone in a block or a subexpression: `{ py }`, `"$(py)"`
     rf"(?:\{{[ \t]+|\$\([ \t]*){AT}[ \t]*[)}}]",
     # alone behind a condition: `if exist x py`
     rf"\bif[ \t]+(?:not[ \t]+)?exist[ \t]+\S+[ \t]+@?{AT}(?=[ \t]*(?:$|[&|)\"']))",
-    # a command text handed to a shell: cmd /c "py -3 x", bash -c 'py -3 x', iex 'py -3 x'
-    rf"(?:(?<![\w-])(?:/[ck]|-l?c|-Command)|\biex|\bInvoke-Expression)[ \t]+(?:['\"][ \t]*)?(?:&[ \t]*)?{AT}[ \t]",
 )]
 # And this one the text without quoted strings and trailing comments: there a bare `py -3 ...` or `py x.py` is a launch wherever it stands,
 # as in `if exist x py -3 x` or `NAME=1 py -3 x`. A `label: py -3 x` field is text.
 BARE_PATTERN = re.compile(rf"(?<![\w$.\\/:-])(?<!: )(?<!:\*\* ){AT}[ \t]+(?:-(?:[23][\d.-]*|V:|[mcuBIESsx]|-list)(?![\w-])|[^\s;|&=]+\.pyw?\b)", re.I)
-# A message ends where a subexpression starts: `Write-Host $(py)` runs it.
-MESSAGE = re.compile(r"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:'[^'\n]*'|"(?:[^"\n$]|\$(?!\())*"|[^\n|&;'"$]|\$(?!\())*""", re.I | re.M)
+MESSAGE = re.compile(r"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:'[^'\n]*'|"(?:[^"\n$]|\$(?!\())*"|[^\n|&;'"])*""", re.I | re.M)
+MESSAGE_TO_BRACKET = re.compile(r"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:'[^'\n]*'|"(?:[^"\n$`]|`.|\$(?!\())*"|[^\n|&;'"($]|\$(?!\())*""", re.I | re.M)
 QUOTED = re.compile(r"""'[^'\n]*'|"[^"\n]*\"""")
 LAUNCH_CALLS = {"run", "Popen", "call", "check_call", "check_output", "system", "popen", "getoutput", "getstatusoutput", "which",
                 "create_subprocess_exec", "create_subprocess_shell", "startfile", "execv", "execvp", "execl", "execlp", "spawnv", "spawnl"}
@@ -127,6 +131,7 @@ def script_sites(text: str) -> list[Site]:
     bare = QUOTED.sub(_blank, shown)
     found = {m.start("at") for p in SCRIPT_PATTERNS for m in p.finditer(text)}
     found |= {m.start("at") for p in SHOWN_PATTERNS for m in p.finditer(shown)}
+    found |= {m.start("at") for p in ALONE_PATTERNS for m in p.finditer(MESSAGE_TO_BRACKET.sub(_blank, text))}
     found |= {m.start("at") for m in BARE_PATTERN.finditer(bare)}
     return [(n + 1, lines[n].strip()) for n in (text.count("\n", 0, at) for at in sorted(found))]
 
@@ -218,9 +223,18 @@ def json_launches(value: object) -> int:
     return 0
 
 
+def python_text(data: bytes) -> str:
+    """A Python source as the compiler reads it: by its byte order mark or its coding line. detect_encoding of Python 3.12 refuses a
+    non-ASCII byte in the coding line itself, which the compiler accepts, so it sees only the ASCII part."""
+    ascii_only = re.sub(rb"[\x80-\xff]", b"?", data.replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+    encoding = tokenize.detect_encoding(io.BytesIO(ascii_only).readline)[0]
+    text = data.decode("utf-8-sig" if encoding == "utf-8" else encoding)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def launch_sites(rel: str, data: bytes) -> list[Site]:
     if rel.lower().endswith(".py"):
-        return python_sites(importlib.util.decode_source(data))  # by its byte order mark or coding line, as Python reads it
+        return python_sites(python_text(data))
     return script_sites(data.decode("utf-8-sig", "replace"))
 
 
@@ -298,13 +312,20 @@ class DetectorTests(unittest.TestCase):
         self.assertEqual(launch_lines("x.PY", b'subprocess.run(["\\x70y", "-3", "x"])'), [1])
 
     def test_a_python_file_is_read_in_the_encoding_it_declares(self) -> None:
-        run = f'subprocess.run(["{self.P}", "-3", "x"])\n'.encode("ascii")
-        for name in ("x.PY", "x." + self.P):
-            for head in (b"# coding: cp1252\ncaf\xe9 = 1\n", b"\xef\xbb\xbf# utf-8\ncaf\xc3\xa9 = 1\n", b"# -*- coding: latin-1 -*-\r\nx = '\xe9'\r\n"):
-                with self.subTest(name=name, head=head):
-                    compile(head, name, "exec")
-                    self.assertEqual(launch_lines(name, head), [])
-                    self.assertEqual(launch_lines(name, head + run), [3])
+        """The oracle is the compiler itself: ast.parse of the bytes."""
+        run = f'subprocess.run(["{self.P}", "-3", "x"])'
+        checked = 0
+        for encoding in ("", "utf-8", "latin-1", "cp1252", "iso-8859-15", "utf-8-sig"):
+            for coding in ("# coding: {}", "# -*- coding: {} -*-", "# vim: set fileencoding={} : caf\xe9") if encoding else ("# caf\xe9",):
+                for first in ("", "#!/usr/bin/env python\n", "\n"):
+                    for end in ("\n", "\r\n", "\r"):
+                        text = f"{first}{coding.format(encoding.removesuffix('-sig'))}\nx = 'caf\xe9'\n{run}\n".replace("\n", end)
+                        data = text.encode(encoding or "utf-8")
+                        with self.subTest(data=data):
+                            self.assertEqual(ast.dump(ast.parse(python_text(data))), ast.dump(ast.parse(data)))
+                            self.assertEqual(launch_lines("x.PY", data), [4 if first else 3])
+                            checked += 1
+        self.assertEqual(checked, 144)
 
     def test_python_text_that_launches_nothing_is_not_flagged(self) -> None:
         for sample in ('"""Run: {p} -3 x\n{p} -3 y\n"""', '# {p} -3 x', 'print("run {p} -3 x")', 'KNOWN = {{"python", "{p}"}}',
@@ -320,7 +341,8 @@ class DetectorTests(unittest.TestCase):
                        "& {p}.exe `\n  -3 x", "{p}.exe", "& {p}", "{p}.exe | more", "$x = ({p}.exe)", "Start-Process -FilePath:{p}.exe -ArgumentList '-3'", "command {p} -3 x",
                        "if exist setup.{p} {p} -3 setup.{p}", "PYTHONUTF8=1 {p} -3 x", "time {p} x.{p}", 'cmd /c "{p} -3 x"', "bash -c '{p} -3 x'",
                        "Start-Process cmd.exe -ArgumentList '/c {p} -3 x'", "if ($true) {{ {p} }}", 'Write-Host "$({p})"', 'cmd /c "if exist . {p}"',
-                       "Write-Host $({p})", "echo x $({p}) y", "Write-Host 'x'; if ($true) {{ {p} }}"):
+                       "Write-Host $({p})", "echo x $({p}) y", "Write-Host 'x'; if ($true) {{ {p} }}", "Write-Host (Invoke-Command {{ {p} }})",
+                       "Write-Host (cmd /c 'if exist . {p}')", "Write-Host 'x' @(& {{ {p} }})", 'throw "a $(if (1) {{ {p} }})"'):
             code = sample.format(p=self.P, P=self.P.upper())
             with self.subTest(code=code):
                 self.assertEqual(launch_lines("x.ps1", ("\n" + code).encode("utf-8")), [2])
@@ -330,7 +352,8 @@ class DetectorTests(unittest.TestCase):
                        "& ${p} $script", "Write-Host 'run {p} -3 x'", "echo {p} -3 x",
                        "'(?i)^(python|{p})$'", "'ps1|{p}|cmd'", "'install manager ({p})'", "Write-Host 'Run C:\\Windows\\{p}.exe -3 x'",
                        "Get-Date # then {p} -3 x", "Get-Date # example: Start-Process {p}.exe", 'Write-Host "use {p} -3 x"', "if ($n -eq '{p}.exe') {{ 1 }}", "cat <<'PY'\n1\nPY", "check: {p} -3 -m pytest x",
-                       "Write-Host '{{ {p} }}'", "Write-Host '$({p})'", "Write-Host 'if exist . {p}'", 'echo "if exist . {p}"', 'throw "use {{ {p} }}"'):
+                       "Write-Host '{{ {p} }}'", "Write-Host '$({p})'", "Write-Host 'if exist . {p}'", 'echo "if exist . {p}"', 'throw "use {{ {p} }}"',
+                       'Write-Host "example: `$({p})"', "Write-Host ('Run C:\\Windows\\{p}.exe -3 x')"):
             code = sample.format(p=self.P)
             with self.subTest(code=code):
                 self.assertEqual(script_launch_lines(code), [])

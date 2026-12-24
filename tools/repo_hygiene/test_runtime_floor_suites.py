@@ -481,6 +481,8 @@ class ValidateManifestTests(unittest.TestCase):
             "no rows": {"schema": rfs.SCHEMA, "rows": []},
             "duplicate id": manifest_of(good, dict(good)),
             "bad runtime": manifest_of(row("a", ["x"], ["powershell-7"], [])),
+            "a second spelling of python-3.9": manifest_of(row("a", ["x"], ["python-3.09"], [])),
+            "a runtime with a line end": manifest_of(row("a", ["x"], ["python-3.13\n"], [])),
             "declared without runtimes": manifest_of({**good, "runtimes": []}),
             "declared without evidence": manifest_of({k: v for k, v in good.items() if k != "evidence"}),
             "undeclared with runtimes": manifest_of({**good, "floor": "undeclared"}),

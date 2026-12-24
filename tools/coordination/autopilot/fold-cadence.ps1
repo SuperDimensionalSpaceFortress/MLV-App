@@ -174,9 +174,10 @@ function Invoke-RecallAttempt {
             $p = Start-Process -FilePath $PythonCommand -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
             $null = $p.Handle
         }
-        $left = $DeadlineSec * 1000 - $sw.Elapsed.TotalMilliseconds
-        # rounded down, so the wait never reaches past the deadline; a start that returned too late is a timeout even if the child has exited
-        if ($null -eq $p -or $left -le 0 -or -not $p.WaitForExit([int][math]::Floor($left))) {
+        $limit = $DeadlineSec * 1000
+        $left = $limit - $sw.Elapsed.TotalMilliseconds
+        # The wait is rounded down. An exit seen after the deadline (a slow start, or this process was paused) is a timeout, whatever the child did.
+        if ($null -eq $p -or $left -le 0 -or -not $p.WaitForExit([int][math]::Floor($left)) -or $sw.Elapsed.TotalMilliseconds -gt $limit) {
             try { if ($null -ne $p) { $p.Kill($true) } } catch {}
             $r.outcome = 'timeout'
         } else {

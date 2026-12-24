@@ -338,7 +338,8 @@ function Start-Process {
     $global:now += $global:c.spawn
     $global:started = $true
     [pscustomobject]@{ Handle = 0; ExitCode = 0 } | Add-Member -PassThru ScriptMethod Kill { param($tree) $global:killed = $true } |
-        Add-Member -PassThru ScriptMethod WaitForExit { param($ms) $global:waits += $ms; $global:now += [math]::Min([double]$ms, $global:c.child); $global:c.child -le $ms }
+        Add-Member -PassThru ScriptMethod WaitForExit { param($ms) $rest = [math]::Max(0.0, $global:c.child - $global:c.pause)
+            $global:waits += $ms; $global:now += $global:c.pause + [math]::Min([double]$ms, $rest); $rest -le $ms }
 }
 $cases = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'cases.json') -Raw | ConvertFrom-Json
 $rows = foreach ($case in $cases) {
@@ -364,7 +365,8 @@ ConvertTo-Json -InputObject @($rows) -Compress -Depth 4
                 for spawn in (0, step, step + 0.5, limit):
                     left = max(0, limit - resolver - spawn)
                     for child in {0, max(0, left - 1), left, left + 0.25, left + 1, limit, 2 * limit}:
-                        cases.append({'deadline': deadline, 'resolver': resolver, 'spawn': spawn, 'child': child})
+                        for pause in (0,) if spawn else (0, 0.25, step, limit):   # the host stops this process between the clock and the wait
+                            cases.append({'deadline': deadline, 'resolver': resolver, 'spawn': spawn, 'child': child, 'pause': pause})
         (self.tmp / 'cases.json').write_text(json.dumps(cases), encoding='utf-8')
         r = subprocess.run(PWSH + ['-File', str(self.tmp / 'harness.ps1')], text=True, capture_output=True)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -377,11 +379,11 @@ ConvertTo-Json -InputObject @($rows) -Compress -Depth 4
             start = case['resolver'] < limit      # nothing is left: no child is started at all
             wait = int(max(0, limit - before))    # whole milliseconds, rounded down: a wait never reaches past the deadline
             waited = start and before < limit     # a process start that returns at or after the deadline is a timeout, whatever the child did
-            done = waited and child <= wait
-            end = case['resolver'] if not start else before + (min(child, wait) if waited else 0)
+            rest = max(0, child - case['pause'])  # what the child still runs when the wait begins
+            end = case['resolver'] if not start else before + (case['pause'] + min(rest, wait) if waited else 0)
+            done = waited and rest <= wait and end <= limit   # an exit seen after the deadline is a timeout too
             want = {'outcome': 'ok' if done else 'timeout', 'elapsed': round(end / 1000, 2), 'started': start, 'killed': start and not done,
                     'waits': [wait] if waited else [], 'now': end}
-            self.assertTrue(not done or end <= limit)
             if {**row, 'elapsed': want['elapsed']} != want or abs(row['elapsed'] - end / 1000) > 0.0051:
                 wrong.append((case, row, want))
         self.assertEqual(wrong[:3], [], f'{len(wrong)} of {len(cases)} points')
