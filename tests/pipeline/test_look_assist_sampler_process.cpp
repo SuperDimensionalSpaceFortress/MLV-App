@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -642,16 +643,22 @@ Sampler::IsolatedSampler childFor(const QString &path, const Process::Options &o
     return childWithStamp(path, Source::stamp(path), options);
 }
 
-// The child alone, on a thread of its own as the sampler's: nothing samples in this process.
+// A thread like the sampler's, which stops when body returns. An assertion in body would end this process.
+void onASamplerThread(const std::function<void()> &body)
+{
+    std::unique_ptr<QThread> worker(QThread::create(body));
+    worker->start();
+    ASSERT_TRUE(worker->wait(120000));
+}
+
+// The child alone, on a thread of its own: nothing samples in this process.
 Sampler::IsolatedOutcome outcomeOf(const Sampler::IsolatedSampler &child, Sampler::Job job,
                                    const std::function<bool()> &cancelled = [] { return false; },
                                    const Sampler::ProgressCallback &progress = [](int, int) {})
 {
     job.generation = 1;
     Sampler::IsolatedOutcome outcome;
-    std::unique_ptr<QThread> worker(QThread::create([&] { outcome = child(job, cancelled, progress); }));
-    worker->start();
-    ASSERT_TRUE(worker->wait(120000));
+    onASamplerThread([&] { outcome = child(job, cancelled, progress); });
     return outcome;
 }
 
@@ -1242,43 +1249,190 @@ QByteArray stderrOf(const std::function<void()> &body)
     return text.open(QIODevice::ReadOnly | QIODevice::Text) ? text.readAll() : QByteArray("(cannot be read)");
 }
 
-// The one marked line of one launch, without its mark, or everything that is there instead.
-std::string onlyMarkedLine(const QByteArray &text)
+// The lines of one launch without their mark. A line that lacks the mark, or has another launch's, is named as such.
+std::string markedLines(const QByteArray &text)
 {
-    const auto match = QRegularExpression(QStringLiteral("^\\[look-assist-sampler-timing\\] launch=sampler_%1_[0-9a-f]{32} ([^\\n]*)\\n$")
-        .arg(QCoreApplication::applicationPid())).match(QString::fromLatin1(text));
-    return match.hasMatch() ? match.captured(1).toStdString() : text.toStdString();
+    const QRegularExpression marked(QStringLiteral("^\\[look-assist-sampler-timing\\] launch=(sampler_%1_[0-9a-f]{32}) (.*)$")
+        .arg(QCoreApplication::applicationPid()));
+    QStringList lines = QString::fromLocal8Bit(text).split(QLatin1Char('\n'));
+    if (lines.last().isEmpty()) lines.removeLast();
+    else lines.last() += QStringLiteral(" (no end of line)");
+    QString launch;
+    for (QString &line : lines)
+    {
+        const auto match = marked.match(line);
+        if (launch.isEmpty()) launch = match.captured(1);
+        line = match.hasMatch() && match.captured(1) == launch ? match.captured(2) : QStringLiteral("(not marked) ") + line;
+    }
+    return lines.join(QLatin1Char('\n')).toStdString();
 }
 
 } // namespace
 
-// Another program, a virus scanner say, can hold the file at the moment the player reads it. The look does not depend on it.
-TEST(LookAssistSamplerProcess, StageTimesThatCannotBeReadAreReportedMissing)
+// The check that the tests below rely on.
+TEST(LookAssistSamplerProcess, ALineWithoutTheMarkOfTheLaunchIsSeen)
+{
+    const QByteArray reason("not_collected reason=file_missing"), pid = QByteArray::number(QCoreApplication::applicationPid());
+    const auto mark = [&](char digit) { return "[look-assist-sampler-timing] launch=sampler_" + pid + '_' + QByteArray(32, digit) + ' '; };
+    ASSERT_EQ(reason.toStdString(), markedLines(mark('a') + reason + '\n'));
+    for (const QByteArray &bad : {reason + '\n', mark('a') + reason, "x" + mark('a') + reason + '\n', mark('g') + reason + '\n'})
+        ASSERT_FALSE(markedLines(bad) == reason.toStdString());
+    ASSERT_FALSE(markedLines(mark('a') + reason + '\n' + mark('b') + reason + '\n') == (reason + '\n' + reason).toStdString());
+}
+
+/* What the player finds when the child has ended: no file (a full disk, or a cleaner), an empty one, one that another program holds
+ * or that a disk does not give back, a cut-off record. The whole records are passed on, then one line says why some are missing. The
+ * look does not depend on it, and the folder goes when nobody holds the file any more, at the latest as the sampler stops. */
+TEST(LookAssistSamplerProcess, StageTimesThatAreNotAllThereGiveOneReason)
 {
     const QString path = tinyClip();
     if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
     const auto child = childFor(path);
-    QTemporaryDir dir;
-    ASSERT_TRUE(dir.isValid());
-    const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
-    const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
-    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", "");
-    const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
-    HANDLE held = INVALID_HANDLE_VALUE;
-    Sampler::IsolatedOutcome outcome;
-    const QByteArray text = stderrOf([&] {
-        // The player's first look at the file, when the child has ended and no longer has it open.
-        const LookupWatch watch([&](const QString &name) {
-            if (held == INVALID_HANDLE_VALUE && name.contains(QStringLiteral("/sampler_")))
-                held = CreateFileW(reinterpret_cast<LPCWSTR>(name.utf16()), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    const QByteArray tag("[mlv-stage-timing] "), record("frame=0 stage=raw_uint16 ms=1.000"), whole = tag + record + "\r\n";
+    struct Case
+    {
+        const char *reason;            // null: nothing is missing
+        QByteArray content;
+        int records;                   // passed on; -1: some of them
+        bool gone = false, shut = false;
+        qint64 unreadableFrom = -1;
+    };
+    const std::vector<Case> cases = {
+        {nullptr, whole + tag + "frame=7 stage=a.b_c ms=-0.000\n", 2},
+        {"file_missing", {}, 0, true},
+        {"file_empty", {}, 0},
+        {"file_not_readable", whole, 0, false, true},
+        {"read_error", whole, 0, false, false, 0},
+        {"read_error", whole.repeated(1000), -1, false, false, 30000},
+        {"record_cut_off", whole + whole.chopped(2), 1},
+        {"record_cut_off", whole + whole + "[mlv-stage-timing]", 2},
+        {"record_cut_off", whole + tag + "frame=0 stage=raw_" + whole + whole, 2},
+        {"record_cut_off", whole + "decoder warning\n" + whole, 2},
+        {"record_cut_off", QByteArray(511, 'x') + whole + whole, 1},   // the reader's second piece of that line is like a record
+    };
+    for (const Case &one : cases)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", "");
+        const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+        HANDLE held = INVALID_HANDLE_VALUE;
+        bool looked = false, prepared = false;
+        // The player's first look at the file, when the child no longer has it open. Qt's own file classes cannot be used in here.
+        const auto prepare = [&](const QString &name) {
+            if (looked || !name.contains(QStringLiteral("/sampler_"))) return;
+            looked = true;
+            const auto native = reinterpret_cast<LPCWSTR>(name.utf16());
+            held = CreateFileW(native, GENERIC_READ | GENERIC_WRITE, one.shut ? 0 : FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                               TRUNCATE_EXISTING, 0, nullptr);
+            DWORD written = 0;
+            prepared = held != INVALID_HANDLE_VALUE
+                && WriteFile(held, one.content.constData(), DWORD(one.content.size()), &written, nullptr)
+                && int(written) == one.content.size();
+            OVERLAPPED from = {};
+            from.Offset = DWORD(one.unreadableFrom);
+            if (one.unreadableFrom >= 0)
+                prepared = prepared && LockFileEx(held, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1 << 20, 0, &from);
+            if (one.gone)
+            {
+                CloseHandle(held);
+                held = INVALID_HANDLE_VALUE;
+                prepared = prepared && DeleteFileW(native);
+            }
+        };
+        Sampler::Job job = clipJob(path, 2, 1);
+        job.generation = 1;
+        Sampler::IsolatedOutcome outcome;
+        const QByteArray text = stderrOf([&] {
+            onASamplerThread([&] {
+                {
+                    const LookupWatch watch(prepare);
+                    outcome = child(job, [] { return false; }, [](int, int) {});
+                }
+                if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+            });
         });
-        outcome = outcomeOf(child, clipJob(path, 2, 1));
-    });
-    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
-    CloseHandle(held);
-    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
-    ASSERT_FALSE(outcome.curve.isEmpty());
-    ASSERT_EQ(std::string("not_collected reason=file_not_readable"), onlyMarkedLine(text));
+        ASSERT_TRUE(prepared);
+        ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+        ASSERT_FALSE(outcome.curve.isEmpty());
+        ASSERT_FALSE(text.contains("mlv-stage-timing"));
+        QStringList lines = QString::fromStdString(markedLines(text)).split(QLatin1Char('\n'));
+        if (one.reason)
+            ASSERT_EQ("not_collected reason=" + std::string(one.reason), lines.takeLast().toStdString());
+        ASSERT_EQ(0, int(lines.filter(QStringLiteral("not_collected")).size()));
+        if (one.records >= 0) ASSERT_EQ(one.records, int(lines.size()));
+        else ASSERT_TRUE(lines.size() > 100 && lines.size() < 1000);
+        for (const QString &line : lines)
+            ASSERT_TRUE(line == QString::fromLatin1(record) || line == QStringLiteral("frame=7 stage=a.b_c ms=-0.000"));
+        ASSERT_TRUE(QDir(dir.path()).isEmpty());
+    }
+}
+
+/* Another program holds a file in a child's folder until just before launch number `until` (none: past the last one). The folder is
+ * tried again at the next three launches and when the sampler stops. So for every such moment it is gone at the first of those, and
+ * a folder that is held even then is named once. Nothing else in the temporary folder is touched. No child is needed for this. */
+TEST(LookAssistSamplerProcess, AFolderThatCouldNotBeRemovedIsTriedAgain)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.generation = 1;
+    constexpr int launches = 6, retries = 3, atStop = launches + 1, never = launches + 2;
+    for (int until = 1; until <= never; ++until)
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+        const ScopedEnv timing("MLVAPP_STAGE_TIMING", "0");
+        QString folder;
+        HANDLE held = INVALID_HANDLE_VALUE;
+        std::vector<bool> there;       // after each launch
+        const auto release = [&] {
+            CloseHandle(held);
+            held = INVALID_HANDLE_VALUE;
+        };
+        const QByteArray text = stderrOf([&] {
+            onASamplerThread([&] {
+                for (int launch = 0; launch <= launches; ++launch)
+                {
+                    if (launch == until) release();
+                    QStringList before;
+                    // The first question comes before the folder is made, the second one after that and before the child starts.
+                    child(job, [&] {
+                        QStringList now = QDir(dir.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+                        if (before.isEmpty())   // the one of stderrOf() is there
+                        {
+                            before = now;
+                            return false;
+                        }
+                        if (launch > 0) return true;
+                        for (const QString &old : before) now.removeAll(old);
+                        folder = dir.filePath(now.value(0));
+                        QDir().mkdir(folder + QStringLiteral("x"));   // another program's, with a name like it
+                        held = CreateFileW(reinterpret_cast<LPCWSTR>((folder + QStringLiteral("/held")).utf16()), GENERIC_WRITE, 0,
+                                           nullptr, CREATE_NEW, 0, nullptr);
+                        return true;
+                    }, [](int, int) {});
+                    there.push_back(QFileInfo::exists(folder));
+                }
+                if (until == atStop) release();
+            });
+        });
+        const bool left = QFileInfo::exists(folder);
+        if (until == never) release();
+        ASSERT_EQ(size_t(launches + 1), there.size());
+        for (int launch = 0; launch <= launches; ++launch) ASSERT_EQ(launch < until || until > retries, bool(there[size_t(launch)]));
+        ASSERT_EQ(until == never, left);
+        ASSERT_EQ(until == never ? "folder_not_removed path=" + QDir::toNativeSeparators(folder).toStdString() : std::string(),
+                  markedLines(text));
+        QStringList expected{QFileInfo(folder).fileName() + QStringLiteral("x")};
+        if (left) expected.prepend(QFileInfo(folder).fileName());
+        ASSERT_TRUE(QDir(dir.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name) == expected);
+    }
 }
 
 /* A child that Windows cannot end yet is left to it after 5 s. Its file may still grow, so it is not read. A debugger that does
@@ -1311,7 +1465,9 @@ TEST(LookAssistSamplerProcess, StageTimesOfAChildThatHasNotEndedAreNotRead)
     };
     const QByteArray text = stderrOf([&] { outcomeOf(child, clipJob(path, 2, 1), cancelled); });
     ASSERT_TRUE(attached);
-    ASSERT_EQ(std::string("not_collected reason=child_still_running"), onlyMarkedLine(text));
+    // Nor can its folder go while it runs, and the sampler has stopped.
+    const std::string lines = markedLines(text), folder = "\nfolder_not_removed path=" + QDir::toNativeSeparators(dir.path()).toStdString();
+    ASSERT_EQ("not_collected reason=child_still_running" + folder, lines.substr(0, lines.rfind('\\')));
     bool gone = false;   // it ended with that thread
     if (const HANDLE process = id.open(SYNCHRONIZE, &gone))
     {
@@ -1370,7 +1526,9 @@ TEST(LookAssistSamplerProcess, StageTimesWithNoFileNamedReachThePlayersStderr)
 }
 
 /* The writer opens no file while timing is off. A name that is still set can be on a share that hangs, and a lookup there would
- * hold up the first sample. The child ends with 19 when it looks the name up, which it does do while timing is on. */
+ * hold up the first sample. With no name set the player has none made up either. The child ends with 19 when it looks a timing file
+ * up, which it does do while timing is on, and with 20 when it was given a made-up name for nothing. The player looks for a file
+ * only when it made the name up. */
 TEST(LookAssistSamplerProcess, AStageTimingFileIsNotLookedUpWhileTimingIsOff)
 {
     const QString path = tinyClip();
@@ -1379,13 +1537,25 @@ TEST(LookAssistSamplerProcess, AStageTimingFileIsNotLookedUpWhileTimingIsOff)
     ASSERT_TRUE(dir.isValid());
     const auto child = childFor(path);
     const ScopedEnv mode(childModeName, "timing lookup");
-    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", dir.filePath(QStringLiteral("times.log")).toLocal8Bit());
-    for (const char *value : {"0", "", "1"})
-    {
-        const ScopedEnv timing("MLVAPP_STAGE_TIMING", value);
-        ASSERT_EQ(std::string(qstrcmp(value, "1") == 0 ? "child_exit_19" : ""),
-                  outcomeOf(child, clipJob(path, 2, 1)).fallback.toStdString());
-    }
+    std::atomic<int> looks{0};
+    for (const QString &named : {QString(), dir.filePath(QStringLiteral("times.log"))})
+        for (const wchar_t *value : {static_cast<const wchar_t *>(nullptr), L"", L"0", L"1", L"00"})
+        {
+            const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", named.toLocal8Bit());
+            const ScopedEnv timing("MLVAPP_STAGE_TIMING", "0");
+            ASSERT_TRUE(SetEnvironmentVariableW(L"MLVAPP_STAGE_TIMING", value));   // qputenv() cannot set an empty value
+            const bool on = value && *value && std::wcscmp(value, L"0") != 0;
+            looks = 0;
+            std::string fallback;
+            stderrOf([&] {
+                const LookupWatch watch([&](const QString &name) {
+                    if (name.contains(QStringLiteral("/sampler_")) || (!named.isEmpty() && name.startsWith(named))) ++looks;
+                });
+                fallback = outcomeOf(child, clipJob(path, 2, 1)).fallback.toStdString();
+            });
+            ASSERT_EQ(std::string(on ? "child_exit_19" : ""), fallback);
+            ASSERT_EQ(on && named.isEmpty(), looks.load() > 0);
+        }
     ASSERT_TRUE(QDir(dir.path()).isEmpty());
 }
 
@@ -1907,9 +2077,14 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     }
     std::unique_ptr<LookupWatch> lookups;
     if (mode == "timing lookup")
-        lookups = std::make_unique<LookupWatch>([times = qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")](const QString &name) {
-            if (name == times) TerminateProcess(GetCurrentProcess(), 19);   // _Exit() would wait here for a lock that Qt holds
+    {
+        const QString times = qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE");
+        if (!mlv_stage_timing_enabled() && times.startsWith(QStringLiteral("sampler_"))) return 20;
+        lookups = std::make_unique<LookupWatch>([times](const QString &name) {
+            if (!times.isEmpty() && name == times)
+                TerminateProcess(GetCurrentProcess(), 19);   // _Exit() would wait here for a lock that Qt holds
         });
+    }
     std::unique_ptr<Junction> taken;
     if (mode == "taken")
     {

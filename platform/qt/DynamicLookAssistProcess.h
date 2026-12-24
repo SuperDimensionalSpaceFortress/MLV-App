@@ -22,7 +22,9 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QThreadStorage>
 #include <QUuid>
 
 #include <cstdio>
@@ -213,8 +215,7 @@ private:
     /* The decoder's debug outputs of one launch, never the player's own: the player's decoder may write the same names at that
      * moment, and only the writers of one process wait for each other. Each launch has a folder below the player's folder, and a
      * file next to the player's stage times, both called sampler_<the player's pid>_<the nonce of the request>. They are named in
-     * full, because the child has another current folder. Nothing is looked up here: serve() makes the folder. When the player
-     * names no file for the stage times, the child's go into its current folder, for StageTimes. */
+     * full, because the child has another current folder. Nothing is looked up here: serve() makes the folder. */
     static void nameOutputs(QProcessEnvironment &env, const QString &launch)
     {
         const auto rename = [&](const char *output, QLatin1Char separator) {
@@ -223,33 +224,102 @@ private:
         };
         for (const char *folder : outputFolders()) rename(folder, QLatin1Char('/'));
         rename("MLVAPP_STAGE_TIMING_FILE", QLatin1Char('.'));
-        const QString times = QStringLiteral("MLVAPP_STAGE_TIMING_FILE");
-        if (env.value(times).isEmpty()) env.insert(times, launch);
     }
 
-    /* The stage times of a child whose player names no file for them: they go to stderr then, which is NUL in the child. Once the
-     * child has ended, this copies them to the player's stderr, on the sampler thread. Their tag is not the player's, so that no
-     * reader of the player's records counts them. The file goes with the child's folder. A file that cannot be copied gives one
-     * line that says so. */
+    // One line of a launch on the player's stderr. Its tag is not the player's, so that no reader of the player's records counts it.
+    static void tell(const QString &launch, const QByteArray &text)
+    {
+        const QByteArray line = "[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ' + text + '\n';
+        std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
+        std::fflush(stderr);
+    }
+
+    /* The stage times of a child whose player names no file for them: they go to stderr then, which is NUL in the child. So the
+     * child writes them to a file in its folder, and once it has ended this copies them to the player's stderr, on the sampler
+     * thread. When some of them, or all, cannot be copied, one last line says why. With timing off there is no such object. */
     struct StageTimes
     {
         const QString folder, launch;
-        bool childEnded = true;   // Teardown knows
+        bool childStarted = false;   // run() knows
+        bool childEnded = true;      // Teardown knows
+
+        // env: the child's. Timing is on by the writer's own test, and no file is named.
+        static bool wanted(const QProcessEnvironment &env)
+        {
+            return mlv_stage_timing_value_enables(env.value(QStringLiteral("MLVAPP_STAGE_TIMING")).toLocal8Bit().constData())
+                && env.value(QStringLiteral("MLVAPP_STAGE_TIMING_FILE")).isEmpty();
+        }
 
         ~StageTimes()
         {
+            if (!childStarted) return;
+            const char *reason = childEnded ? copy() : "child_still_running";
+            if (reason) tell(launch, QByteArray("not_collected reason=") + reason);
+        }
+
+    private:
+        // Copies the whole records, a line at a time. Why some are missing, or null.
+        const char *copy() const
+        {
+            const QRegularExpression whole(QStringLiteral("^\\[mlv-stage-timing\\] (frame=\\d+ stage=[\\w.]+ ms=-?\\d+\\.\\d{3})\\r?\\n$"));
             QFile file(folder + QLatin1Char('/') + launch);
-            if (!file.exists()) return;   // the child wrote no record
-            QByteArray records = "not_collected reason=child_still_running";
-            if (childEnded) records = file.open(QIODevice::ReadOnly) ? file.readAll() : "not_collected reason=file_not_readable";
-            const QByteArray mark = "[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ';
-            for (const QByteArray &record : records.replace("[mlv-stage-timing] ", "").split('\n'))
+            if (!file.open(QIODevice::ReadOnly)) return file.exists() ? "file_not_readable" : "file_missing";
+            char line[MLV_STAGE_TIMING_GROUP_RECORD_BYTES];   // longer than any record
+            bool any = false, damaged = false, lineStarts = true;
+            for (qint64 length; (length = file.readLine(line, sizeof(line))) > 0; any = true)
             {
-                const QByteArray line = mark + record.trimmed() + '\n';
-                if (!record.trimmed().isEmpty())
-                    std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
+                const auto record = whole.match(QString::fromLatin1(line, int(length)));
+                if (lineStarts && record.hasMatch()) tell(launch, record.captured(1).toLatin1());
+                else damaged = true;
+                lineStarts = line[length - 1] == '\n';
             }
-            std::fflush(stderr);
+            if (file.error() != QFileDevice::NoError) return "read_error";
+            return !any ? "file_empty" : damaged ? "record_cut_off" : nullptr;
+        }
+    };
+
+    /* The folders of this sampler thread's children that could not be removed, as when another program held a file in one. Each is
+     * tried again when a later child gets its folder, a few times, and once more when the thread ends: the sampler stops then, and
+     * Qt deletes this object on that thread. No try waits for anything. */
+    struct Leftovers
+    {
+        struct Folder
+        {
+            QString path, launch;
+            int tries = 3;
+        };
+        std::vector<Folder> folders;
+
+        static Leftovers &ofThisThread()
+        {
+            static QThreadStorage<Leftovers> all;
+            return all.localData();
+        }
+
+        void tryAgain()
+        {
+            for (auto folder = folders.begin(); folder != folders.end();)
+            {
+                const bool removed = folder->tries > 0 && folder->tries-- && QDir(folder->path).removeRecursively();
+                folder = removed ? folders.erase(folder) : folder + 1;
+            }
+        }
+
+        ~Leftovers()
+        {
+            for (const Folder &folder : folders)
+                if (!QDir(folder.path).removeRecursively())
+                    tell(folder.launch, "folder_not_removed path=" + QDir::toNativeSeparators(folder.path).toLocal8Bit());
+        }
+    };
+
+    // Removes the folder that run() made for one child, or leaves that to Leftovers.
+    struct FolderRemoval
+    {
+        const QString path, launch;
+        ~FolderRemoval()
+        {
+            if (!QDir(path).removeRecursively()) Leftovers::ofThisThread().folders.push_back({path, launch});
         }
     };
 
@@ -308,17 +378,25 @@ private:
             return fallback(QStringLiteral("temp_not_local"));
 
         // Declared in this order so the child is gone before its stage times are read, and those before its folder is removed.
+        Leftovers::ofThisThread().tryAgain();
         QTemporaryDir settings;
         if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
-        StageTimes times{settings.path(), QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid())
-                                              + QString::fromLatin1(request.nonce)};
+        settings.setAutoRemove(false);   // it does not tell when it fails
+        const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(request.nonce);
+        const FolderRemoval removal{settings.path(), launch};
+        auto env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
+        nameOutputs(env, launch);
+        std::unique_ptr<StageTimes> times;
+        if (StageTimes::wanted(env))
+        {
+            times.reset(new StageTimes{settings.path(), launch});
+            env.insert(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"), launch);   // in the child's current folder
+        }
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
-        const Teardown teardown{jobObject, process, times};
-        auto env = QProcessEnvironment::systemEnvironment();
-        env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
-        nameOutputs(env, times.launch);
+        const Teardown teardown{jobObject, process, times.get()};
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settings.path());
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
@@ -329,6 +407,7 @@ private:
         QElapsedTimer clock;
         clock.start();
         if (!jobObject.start(child)) return fallback(QStringLiteral("launch_failed"));
+        if (times) times->childStarted = true;
         const qint64 pid = child.processId();
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
@@ -461,14 +540,14 @@ private:
     {
         JobObject &job;
         std::unique_ptr<QProcess> &child;
-        StageTimes &times;
+        StageTimes *times;   // or null
         ~Teardown()
         {
             job.close();
             if (child->state() != QProcess::NotRunning && !child->waitForFinished(5000)
                 && child->state() != QProcess::NotRunning)
             {
-                times.childEnded = false;
+                if (times) times->childEnded = false;
                 (void)child.release();
             }
         }
