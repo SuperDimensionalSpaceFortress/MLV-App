@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -33,17 +34,112 @@ inline double stallReadingMs( double readingMs, double callMs )
     return callMs + ( excess < kProbeAllowanceMs ? excess : kProbeAllowanceMs );
 }
 
-// R4 on one bad frame: the first visit costs at most one clean render (the failed decode), the second visit is no
-// decode and no cache wait, and a good frame behind it is a cache hit or one wait on a worker that may be mid-frame.
-inline bool entryBoundsHold( double refMs, double badFirstMs, double badSecondMs, double worstGoodMs )
+// CI-FLAKE-CORRUPT-FRAME-R4-THREE-TRIALS-1: the reference of a GOOD frame's wait. A correct wait is the rest of the render
+// a cache worker is in plus the render of the frame asked for: two renders. The clean reference is timed with no cache
+// worker running; the wait is timed with two workers of two threads each and the polling reader running. So on a host
+// with few CPUs the wait read 2.3 to 2.5 clean renders in every trial (jobs 159552824022 and 159352067250) and 1.1 on a
+// host with many, with the same code. The limit stays two renders plus 41.7 ms. What changes is WHEN the reference render
+// is timed: while the entry waits. A companion thread repeats the clean render on its own open of the undamaged clip for
+// as long as the good frames are visited, and a wait is measured in the renders the companion got done during it.
+//
+// marks[0] is the start of the companion's first render and marks[i] the end of its i-th, back to back, so the time
+// between two marks is one render. Returns how many renders (fractions included) fit in [startMs, endMs]. NaN: the marks
+// do not cover the interval, or are not finite and increasing; there is no reference then, never a loose one.
+inline double rendersDuring( const std::vector<double> &marks, double startMs, double endMs )
 {
-    return badFirstMs <= refMs + kSlackMs && badSecondMs <= kSlackMs && worstGoodMs <= 2.0 * refMs + kSlackMs;
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    if( marks.size() < 2 || !std::isfinite( startMs ) || !std::isfinite( endMs ) || !( startMs <= endMs ) ) return nan;
+    for( size_t i = 0; i < marks.size(); ++i )
+        if( !std::isfinite( marks[i] ) || ( i > 0 && !( marks[i - 1] < marks[i] ) ) ) return nan;
+    if( startMs < marks.front() || endMs > marks.back() ) return nan;
+    double renders = 0.0;
+    for( size_t i = 1; i < marks.size(); ++i )
+    {
+        const double from = startMs > marks[i - 1] ? startMs : marks[i - 1];
+        const double to = endMs < marks[i] ? endMs : marks[i];
+        if( to > from ) renders += ( to - from ) / ( marks[i] - marks[i - 1] );
+    }
+    return renders;
 }
 
-// R4 on a damaged span: every call into the span and the seek past it cost at most two clean renders.
-inline bool spanBoundsHold( double refMs, double worstSpanMs, double seekMs )
+// The most the load may stretch the reference, in clean renders. A stalled worker cannot slow the companion through the
+// CPU (a held thread frees it), but a stall that also blocks the companion, on a lock the whole process shares, would
+// stretch both and hide itself; the cap bounds that. Six threads run during a wait (two workers of two threads, the
+// reader, the companion), so on two CPUs a fair share is a third of one.
+const double kMaxLoad = 3.0;
+
+// The reference for one wait: the companion's mean render time during it, at least the clean reference (the companion
+// can show that a render is slower than it was, never tighten the rule) and at most kMaxLoad clean references. NaN when
+// the companion has no reading for the wait.
+inline double loadedReferenceMs( double refMs, double startMs, double endMs, const std::vector<double> &marks )
 {
-    return worstSpanMs <= 2.0 * refMs + kSlackMs && seekMs <= 2.0 * refMs + kSlackMs;
+    const double renders = rendersDuring( marks, startMs, endMs );
+    if( std::isnan( renders ) ) return renders;
+    const double cap = kMaxLoad * refMs;
+    const double loaded = renders > 0.0 ? ( endMs - startMs ) / renders : refMs;   // 0: an empty interval, no wait
+    return loaded < refMs ? refMs : loaded < cap ? loaded : cap;
+}
+
+inline bool goodVisitHolds( double loadedRefMs, double ms )
+{
+    return ms <= 2.0 * loadedRefMs + kSlackMs;
+}
+
+// R4 on one bad frame: the first visit costs at most one clean render (the failed decode), the second visit is no
+// decode and no cache wait, and a good frame behind it is a cache hit or one wait on a worker that may be mid-frame: two
+// renders of loadedRefMs, the reference timed during that wait.
+inline bool entryBoundsHold( double refMs, double badFirstMs, double badSecondMs, double worstGoodMs, double loadedRefMs )
+{
+    return badFirstMs <= refMs + kSlackMs && badSecondMs <= kSlackMs && goodVisitHolds( loadedRefMs, worstGoodMs );
+}
+inline bool entryBoundsHold( double refMs, double badFirstMs, double badSecondMs, double worstGoodMs )   // an unloaded host
+{
+    return entryBoundsHold( refMs, badFirstMs, badSecondMs, worstGoodMs, refMs );
+}
+
+// R4 on a damaged span: every call into the span costs at most two clean renders, and a good frame beside it (the one
+// before it, the seek past it) at most two renders of loadedRefMs.
+inline bool spanBoundsHold( double refMs, double worstDamagedMs, double worstGoodMs, double loadedRefMs )
+{
+    return worstDamagedMs <= 2.0 * refMs + kSlackMs && goodVisitHolds( loadedRefMs, worstGoodMs );
+}
+inline bool spanBoundsHold( double refMs, double worstSpanMs, double seekMs )   // an unloaded host
+{
+    return spanBoundsHold( refMs, worstSpanMs, seekMs, refMs );
+}
+
+// One timed good-frame visit: its reading, and when it ran on the clock of the companion's marks.
+struct GoodVisit
+{
+    uint64_t frame = 0;
+    double ms = 0.0, startMs = 0.0, endMs = 0.0;
+};
+
+// The good visit furthest past its own limit (or nearest to it): every visit holds exactly when this one does. False: a
+// visit has no reference.
+struct GoodWorst
+{
+    GoodVisit visit;
+    double loadedRefMs = 0.0;
+    double mostRenders = 0.0;        // printed only: the longest good wait in renders timed during it
+    double mostCleanRenders = 0.0;   // printed only: the longest in clean renders, what the rule before this card read
+};
+inline bool worstGoodVisit( double refMs, const std::vector<GoodVisit> &visits, const std::vector<double> &marks,
+                            GoodWorst *out )
+{
+    bool seen = false;
+    for( const GoodVisit &v : visits )
+    {
+        const double loaded = loadedReferenceMs( refMs, v.startMs, v.endMs, marks );
+        if( std::isnan( loaded ) ) return false;
+        if( v.ms > out->mostRenders * loaded ) out->mostRenders = v.ms / loaded;
+        if( v.ms > out->mostCleanRenders * refMs ) out->mostCleanRenders = v.ms / refMs;
+        if( seen && !( v.ms - 2.0 * loaded > out->visit.ms - 2.0 * out->loadedRefMs ) ) continue;
+        out->visit = v;
+        out->loadedRefMs = loaded;
+        seen = true;
+    }
+    return seen;
 }
 
 // The clean reference a trial is held to: the lowest clean render of this trial and every earlier one. A retry can only
@@ -118,8 +214,14 @@ struct VisitChain
 // between visits. With a chain the reading is (plant + call) plus the previous visit's read-back, so it is never below
 // the reader's own call and no work of the probe runs untimed between two calls. read() runs after the clock stops; its
 // time is carried to the next chained visit.
+// *at, when asked for, is when the visit ran on now()'s clock (plant and call, without the carry).
+struct VisitSpan
+{
+    double startMs = 0.0, endMs = 0.0;
+};
 template <typename Now, typename Plant, typename Call, typename Read>
-double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read, double *callMs = nullptr )
+double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read, double *callMs = nullptr,
+                   VisitSpan *at = nullptr )
 {
     const double start = now();
     plant();
@@ -127,6 +229,11 @@ double timedVisit( Now now, VisitChain *chain, Plant plant, Call call, Read read
     call();
     const double end = now();
     if( callMs != nullptr ) *callMs = end - callStart;
+    if( at != nullptr )
+    {
+        at->startMs = start;
+        at->endMs = end;
+    }
     double carried = 0.0;
     if( chain != nullptr )
     {
@@ -318,6 +425,7 @@ enum class Outcome
     SpanNotKnownBad,       // a frame of the damaged span is not known bad after the trial
     BadFrameStalled,       // a visit to a bad frame went past its bound: a stall, never retried
     CleanRenderFailed,     // the clean render failed (not counted; never enters the reference)
+    LoadReferenceFailed,   // the companion did not start, failed a render or did not cover a good visit (not counted)
     TimingNotFinite,       // a recorded visit time is NaN or infinite
     GoodFrameNoPicture,    // a visit the row expects good returned no picture: a damaged frame, never retried (pass-7 A2)
     InvalidFrames,         // the frames asked for are outside the clip, or the row has no good frame to time
@@ -329,7 +437,7 @@ enum class Outcome
 inline bool trialMayContinue( Outcome o )
 {
     return o == Outcome::Held || o == Outcome::OutOfBounds || o == Outcome::NotComparable ||
-           o == Outcome::CleanRenderFailed;
+           o == Outcome::CleanRenderFailed || o == Outcome::LoadReferenceFailed;
 }
 
 // Runs trial(0), trial(1), ... (each returns an Outcome) until one is Held (its index), one is a refusal (-2), or
@@ -359,6 +467,7 @@ inline const char *outcomeName( Outcome o )
     case Outcome::SpanNotKnownBad: return "REFUSED: a span frame is not known bad";
     case Outcome::BadFrameStalled: return "REFUSED: a bad-frame visit went past its bound (stall)";
     case Outcome::CleanRenderFailed: return "NOT COUNTED: the clean render failed";
+    case Outcome::LoadReferenceFailed: return "NOT COUNTED: no reference under load for a good frame";
     case Outcome::TimingNotFinite: return "REFUSED: a visit time is not finite";
     case Outcome::GoodFrameNoPicture: return "REFUSED: a frame expected good returned no picture (damaged)";
     case Outcome::InvalidFrames: return "REFUSED: frames outside the clip";
@@ -370,7 +479,9 @@ inline const char *outcomeName( Outcome o )
 
 struct EntrySample
 {
-    double cleanMs = 0.0, refMs = 0.0, badFirstMs = 0.0, badSecondMs = 0.0, worstGoodMs = 0.0;
+    double cleanMs = 0.0, refMs = 0.0, badFirstMs = 0.0, badSecondMs = 0.0;
+    double worstGoodMs = 0.0;   // before the verdict: the longest good visit; the judged one is in good
+    GoodWorst good;             // loadedRefMs 0: not judged
     uint64_t cachedGood = 0;   // timed good visits (k + 1 ..) that a cache worker served
     bool badFirstShortcut = false;   // the timed first visit to the bad frame took the known-bad shortcut
     bool badFirstRan = false, badSecondRan = false, goodRan = false;   // false: the time above is not a measurement
@@ -379,6 +490,7 @@ struct EntrySample
 struct SpanSample
 {
     double cleanMs = 0.0, refMs = 0.0, worstSpanMs = 0.0, worstDamagedMs = 0.0, seekMs = 0.0;
+    GoodWorst good;            // of the frame before the span and the seek target; loadedRefMs 0: not judged
     uint64_t cachedGood = 0;   // timed good visits (spanFirst - 1 and the seek target) that a cache worker served
     int shortcutVisits = 0;    // timed damaged visits that took the known-bad shortcut
     uint64_t shortcutMask = 0; // which ones: bit (frame - spanFirst), the trial's comparability key (pass-5 A2)
@@ -401,7 +513,12 @@ inline std::string visitText( bool ran, double ms )
 // served by a cache worker, read from that visit itself, never from residency afterwards: pass-3 A4); bool
 // lastVisitTookShortcut() (the visit just made returned on the known-bad check, before any decode or cache wait); bool
 // lastVisitHadPicture() (the visit just made returned a picture; a frame the row expects good that returns none is
-// damaged and refuses the row at once: pass-7 A2 on ff5d5d47); bool knownBad(uint64_t frame); uint64_t frames(). The caller prints the sample and then disables the cache.
+// damaged and refuses the row at once: pass-7 A2 on ff5d5d47); bool knownBad(uint64_t frame); uint64_t frames();
+// VisitSpan lastVisitSpan() (when the visit just made ran); bool startLoad() (the companion's first render has begun);
+// bool stopLoad(std::vector<double> *marks) (its marks, on lastVisitSpan()'s clock, the last one after every visit already
+// made; false: one of its renders failed). In the entry row the companion runs only beside the good visits, so the two
+// bad-frame visits are timed as before. A refusal returns with the companion running: Ops stops it when destroyed. The
+// caller prints the sample and then disables the cache.
 template <typename Ops>
 Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
 {
@@ -442,9 +559,13 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     // in the known-bad path is a code path and recurs in every trial, so a stall still fails the row (after kR4Trials
     // trials); a pause does not. The trial still runs its good-frame visits, so every refusal (no picture, not finite, no
     // cache-served good visit) applies before this verdict can be retried (pass-9 A1 on 6677efd9).
+    const bool loadStarted = ops.startLoad();
+    std::vector<GoodVisit> good;
     for( uint64_t i = k + 1; i < frames; ++i )
     {
         const double ms = ops.visit( i );
+        const VisitSpan at = ops.lastVisitSpan();
+        good.push_back( { i, ms, at.startMs, at.endMs } );
         const bool picture = ops.lastVisitHadPicture();
         if( ops.lastVisitServedByCache() ) ++s.cachedGood;
         if( !finite( ms ) || !finite( ops.lastVisitCallMs() ) )   // A7: a NaN never drops out of the maximum
@@ -468,8 +589,15 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     if( s.cachedGood == 0 ) return Outcome::NoCache;
     // Pass-4 A4: a trial on another path than the first is not counted, in or out of bounds.
     if( !comparable ) return Outcome::NotComparable;
-    return entryBoundsHold( s.refMs, s.badFirstMs, s.badSecondMs, s.worstGoodMs ) ? Outcome::Held
-                                                                                 : Outcome::OutOfBounds;
+    std::vector<double> marks;
+    GoodWorst worst;
+    if( !loadStarted || !ops.stopLoad( &marks ) || !worstGoodVisit( s.refMs, good, marks, &worst ) )
+        return Outcome::LoadReferenceFailed;
+    s.good = worst;
+    *out = s;
+    return entryBoundsHold( s.refMs, s.badFirstMs, s.badSecondMs, worst.visit.ms, worst.loadedRefMs )
+               ? Outcome::Held
+               : Outcome::OutOfBounds;
 }
 
 // The span row: C1 on spanFirst..spanLast, a visit to every frame from spanFirst - 1 to spanLast, then a seek past it.
@@ -491,9 +619,12 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     s.refMs = ref->admit( s.cleanMs );
     *out = s;
     if( !ops.startCache() ) return Outcome::NoCache;   // A2 sibling
+    const bool loadStarted = ops.startLoad();   // the first visit is already a good one
+    std::vector<GoodVisit> good;
     for( uint64_t i = spanFirst - 1; i <= spanLast; ++i )
     {
         const double ms = ops.visit( i );
+        const VisitSpan at = ops.lastVisitSpan();
         const double callMs = ops.lastVisitCallMs();
         const bool served = ops.lastVisitServedByCache();
         const bool shortcut = ops.lastVisitTookShortcut();
@@ -513,6 +644,7 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
                 return Outcome::GoodFrameNoPicture;
             }
             if( served ) ++s.cachedGood;
+            good.push_back( { i, ms, at.startMs, at.endMs } );
             continue;
         }
         if( shortcut )
@@ -535,6 +667,8 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
     const bool comparable = ref->comparable( s.shortcutMask );
     s.seekMs = ops.visit( seekTo );
     s.seekRan = true;
+    const VisitSpan seekAt = ops.lastVisitSpan();
+    good.push_back( { seekTo, s.seekMs, seekAt.startMs, seekAt.endMs } );
     const bool seekPicture = ops.lastVisitHadPicture();
     if( ops.lastVisitServedByCache() ) ++s.cachedGood;
     *out = s;
@@ -544,7 +678,14 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
     if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good visit was served by a cache worker
     if( !comparable ) return Outcome::NotComparable;   // pass-4 A4
-    return spanBoundsHold( s.refMs, s.worstSpanMs, s.seekMs ) ? Outcome::Held : Outcome::OutOfBounds;
+    std::vector<double> marks;
+    GoodWorst worst;
+    if( !loadStarted || !ops.stopLoad( &marks ) || !worstGoodVisit( s.refMs, good, marks, &worst ) )
+        return Outcome::LoadReferenceFailed;
+    s.good = worst;
+    *out = s;
+    return spanBoundsHold( s.refMs, s.worstDamagedMs, worst.visit.ms, worst.loadedRefMs ) ? Outcome::Held
+                                                                                          : Outcome::OutOfBounds;
 }
 
 // R4 on the draw path (R4_G7): every draw of the redraw walk, the damaged frames included, costs at most two clean draws
@@ -639,6 +780,29 @@ struct FakeOps
     bool shortcutBroken = false;   // a reader that takes another path on a known-bad frame
     bool lastVisitTookShortcut() { return lastShortcut && !shortcutBroken; }
     bool lastPicture = true;   // a damaged frame never returns a picture (pass-7 A2)
+    // The companion: each of its renders takes loadMs, or load * clean ms, back to back from startLoad(), on the fake
+    // clock the visits advance.
+    double load = 0.5;                  // under 1: an unloaded host, where the clean reference is the one that counts
+    double loadMs = 0.0;                // above 0: used instead of load, whatever this trial's clean render took
+    bool loadStarts = true, loadOk = true;
+    std::vector<double> marksOverride;  // the companion's marks as given
+    double clock = 0.0, loadStart = 0.0;
+    VisitSpan lastSpan;
+    VisitSpan lastVisitSpan() { return lastSpan; }
+    bool startLoad()
+    {
+        loadStart = clock;
+        return loadStarts;
+    }
+    bool stopLoad( std::vector<double> *marks )
+    {
+        *marks = marksOverride;
+        const double step = loadMs > 0.0 ? loadMs : load * clean > 0.0 ? load * clean : 1.0;
+        if( marks->empty() )
+            for( size_t i = 0; marks->empty() || marks->back() <= clock; ++i )
+                marks->push_back( loadStart + (double)i * step );
+        return loadOk;
+    }
     bool lastVisitHadPicture() { return lastPicture; }
     bool cleanRender( double *ms )
     {
@@ -662,6 +826,9 @@ struct FakeOps
         const double ms = visits.empty() ? 0.0 : visits[next < visits.size() ? next : visits.size() - 1];
         lastCall = calls.empty() ? ms : calls[next < calls.size() ? next : calls.size() - 1];
         ++next;
+        lastSpan.startMs = clock;
+        if( std::isfinite( ms ) && ms > 0.0 ) clock += ms;
+        lastSpan.endMs = clock;
         return ms;
     }
     double lastVisitCallMs() { return lastCall; }
