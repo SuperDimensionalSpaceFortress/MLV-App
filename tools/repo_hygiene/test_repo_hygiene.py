@@ -5017,6 +5017,59 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertTrue(scanned_from(lane / ".git-free-subdir"))
         self.assertTrue(scanned_from(lane))
 
+    def test_stash_promote_never_lets_git_recreate_the_recovery_branch_from_a_remote(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def delete_the_branch(fx: dict) -> None:
+            git(fx["repo"], "update-ref", "-d", fx["ref"])
+
+        def delete_the_checkout_pointer(fx: dict) -> None:
+            (fx["wt"] / ".git").unlink()
+
+        for change, moment in (
+            (delete_the_branch, "before_the_add"),
+            (delete_the_branch, "after_the_add"),
+            (delete_the_checkout_pointer, "after_the_add"),
+        ):
+            with self.subTest(change=change.__name__, moment=moment):
+                fx = self.renumbered_stash_fixture()
+                git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+                git(fx["repo"], "remote", "add", "origin", "https://example.invalid/origin.git")
+                git(fx["repo"], "update-ref", f"refs/remotes/origin/{fx['branch']}", fx["a"])
+                head = git(fx["repo"], "symbolic-ref", "HEAD").stdout
+
+                def wrapped(root: Path, args: list, check: bool = False) -> object:
+                    adding = list(args[:2]) == ["worktree", "add"]
+                    if adding and moment == "before_the_add":
+                        change(fx)
+                    result = real_run_git(root, args, check)
+                    if adding and moment == "after_the_add":
+                        change(fx)
+                    return result
+
+                with patch.object(hygiene_core, "run_git", wrapped):
+                    with self.assertRaises(HygieneError) as raised:
+                        fx["apply"]()
+                message = str(raised.exception)
+                self.assertNotIn("created and did not remove: branch", message)
+                if change is delete_the_branch:
+                    gone = git(fx["repo"], "rev-parse", "--verify", fx["ref"], check=False).returncode != 0
+                    self.assertTrue(gone, "git made the branch again")
+                    self.assertIn("invalid reference", message)
+                # A checkout that lost its pointer sits inside the repository: nothing may act on the repository.
+                self.assertEqual(git(fx["repo"], "symbolic-ref", "HEAD").stdout, head)
+
+    def test_stash_promote_refuses_a_recovery_branch_in_use_elsewhere_and_creates_nothing(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+        git(fx["repo"], "worktree", "add", str(self.tempdir / f"holder-{fx['repo'].name}"), fx["branch"])
+        before = self.recovery_destination_state(fx)
+        registered = git(fx["repo"], "worktree", "list", "--porcelain").stdout
+        with self.assertRaisesRegex(HygieneError, "already"):
+            fx["apply"]()
+        self.assertEqual(self.recovery_destination_state(fx), before)
+        self.assertEqual(git(fx["repo"], "worktree", "list", "--porcelain").stdout, registered)
+
     def test_stash_promote_reports_created_or_reused_and_never_resets_a_dirty_worktree(self) -> None:
         fx = self.renumbered_stash_fixture()
 
