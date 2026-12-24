@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -563,6 +564,11 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
     source_suffixes = {".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".ps1", ".pro", ".json", ".md"}
     for root, dirs, files in os.walk(path):
         root_path = Path(root)
+        # os.walk lists a symlink under dirs or files by what its target is now. Every symlink is one file entry,
+        # and the files are sorted so its position does not depend on the target either.
+        dir_links = [name for name in dirs if (root_path / name).is_symlink()]
+        dirs[:] = [name for name in dirs if name not in dir_links]
+        files = sorted(files + dir_links)
         entries.extend(canonical_json([normalize_rel(str((root_path / name).relative_to(path))), "dir"]) for name in dirs)
         dirs[:] = [name for name in dirs if not is_reparse_point(root_path / name)]
         if ".git" in dirs:
@@ -579,12 +585,12 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
             if file_path.suffix.lower() in source_suffixes and len(source_like) < 20:
                 source_like.append(rel)
             try:
-                info = file_path.stat()
-                total_bytes += info.st_size
-                if file_path.is_symlink():
-                    # The link is the entry: a rewrite of its target, possibly outside this tree, is not a change here.
+                info = file_path.lstat()  # never follows: a link is classified before anything looks past it
+                if stat.S_ISLNK(info.st_mode):
+                    # Only the link's own text: its target, possibly outside this tree, adds no bytes and no entry.
                     entries.append(canonical_json([rel, "link", os.readlink(file_path)]))
                 else:
+                    total_bytes += info.st_size
                     entries.append(canonical_json([rel, info.st_size, info.st_mtime_ns]))
             except OSError:
                 entries.append(canonical_json([rel, "unreadable"]))
@@ -600,7 +606,8 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
         "contains_git": contains_git,
         "source_like_sample": source_like,
         "sample": sample,
-        # Name, size and mtime of every entry walked: a same-size rewrite moves neither `bytes` nor the root's mtime.
+        # Name, size and mtime of every entry walked (a link: name and link text): a same-size rewrite moves neither
+        # `bytes` nor the root's mtime.
         "entries_digest": sha256_text("\n".join(sorted(entries)), 32),
         "truncated": stopped,
     }

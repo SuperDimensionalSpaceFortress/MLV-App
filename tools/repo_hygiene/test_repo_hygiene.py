@@ -4948,6 +4948,51 @@ class RepoHygieneTests(unittest.TestCase):
         os.symlink(targets[1], link)
         self.assertNotEqual(hygiene_core.path_inventory(run)["entries_digest"], first["entries_digest"])
 
+    def test_inventory_takes_nothing_from_the_target_of_a_link(self) -> None:
+        outside = self.tempdir / "outside"
+        outside.mkdir()
+
+        def resize(target: Path) -> None:
+            (target / "f.bin" if target.is_dir() else target).write_bytes(b"five!")
+
+        def remove(target: Path) -> None:
+            shutil.rmtree(target) if target.is_dir() else target.unlink()
+
+        def change_kind(target: Path) -> None:
+            was_dir = target.is_dir()
+            remove(target)
+            target.write_bytes(b"four") if was_dir else target.mkdir()
+
+        for to_directory in (False, True):
+            for change in (resize, remove, change_kind):
+                with self.subTest(to_directory=to_directory, change=change.__name__):
+                    name = f"{change.__name__}-{int(to_directory)}"
+                    run = self.tempdir / f"run-{name}"
+                    (run / "sub").mkdir(parents=True)
+                    (run / "sub" / "own.bin").write_bytes(b"ab")
+                    (run / "zz.bin").write_bytes(b"c")
+                    target = outside / name
+                    if to_directory:
+                        target.mkdir()
+                        (target / "f.bin").write_bytes(b"four")
+                    else:
+                        target.write_bytes(b"four")
+                    try:
+                        os.symlink(target, run / "a-link", target_is_directory=to_directory)
+                    except OSError as exc:
+                        self.skipTest(f"symlinks are not available: {exc}")
+                    first = hygiene_core.path_inventory(run)
+                    change(target)
+                    # The apply compares evidence_hash() of the whole evidence, inventory included.
+                    later = hygiene_core.path_inventory(run)
+                    self.assertEqual(
+                        hygiene_core.evidence_hash({"inventory": later}),
+                        hygiene_core.evidence_hash({"inventory": first}),
+                        (first, later),
+                    )
+                    self.assertEqual(first["bytes"], 3, "only the run's own two files")
+                    self.assertEqual(first["file_count"], 3, "a link is one entry, whatever it names")
+
     def test_worktree_scan_from_a_directory_differing_only_by_case_is_not_inside_it(self) -> None:
         repo = self.init_repo()
         holder = self.tempdir / "cased"
