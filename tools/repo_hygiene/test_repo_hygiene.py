@@ -4322,6 +4322,121 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn("hygiene/stash/", result["result"]["outcomes"][0]["branch"])
         self.assertIn("stash@{0}", git(repo, "stash", "list").stdout)
 
+    def test_stash_promote_after_renumber_verifies_existing_recovery_destinations(self) -> None:
+        repo = self.init_repo()
+        (repo / "code.py").write_text("print('stash A')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash A")
+        stash_a = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        scan = run_scan(repo, trust_local_base=True)
+        candidate = next(c for c in scan["plan"]["candidates"] if c["kind"] == "stash")
+        self.assertEqual(candidate["evidence"]["stash"]["sha"], stash_a)
+
+        (repo / "code.py").write_text("print('stash B')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash B")
+        stash_b = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        self.assertNotEqual(stash_a, stash_b)
+        self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_a)
+
+        branch = f"hygiene/stash/{stash_a[:12]}"
+        ref = f"refs/heads/{branch}"
+        wt_path = repo / ".claude-state" / "repo-hygiene" / "stash-worktrees" / stash_a[:12]
+
+        def apply_promote() -> dict:
+            return run_apply(
+                repo,
+                candidate_id=candidate["id"],
+                action_id="stash_promote",
+                expected_evidence_hash=candidate["evidence_hash"],
+                manual_override=True,
+                trust_local_base=True,
+            )
+
+        def reset_destination() -> None:
+            if wt_path.exists():
+                git(repo, "worktree", "remove", "--force", str(wt_path), check=False)
+                if wt_path.exists():
+                    shutil.rmtree(wt_path)
+            git(repo, "worktree", "prune", check=False)
+            if git(repo, "rev-parse", "--verify", ref, check=False).returncode == 0:
+                git(repo, "update-ref", "-d", ref)
+
+        with self.subTest(case="existing_branch_points_to_b_dir_absent"):
+            reset_destination()
+            try:
+                git(repo, "update-ref", ref, stash_b)
+                self.assertFalse(wt_path.exists())
+                with self.assertRaisesRegex(HygieneError, f"existing recovery branch {branch} points to {stash_b}"):
+                    apply_promote()
+                self.assertFalse(wt_path.exists())
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_b)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_points_to_b_branch_absent"):
+            reset_destination()
+            try:
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                git(repo, "worktree", "add", "--detach", str(wt_path), stash_b)
+                with self.assertRaisesRegex(HygieneError, f"points to {stash_b}"):
+                    apply_promote()
+                self.assertNotEqual(git(repo, "rev-parse", "--verify", ref, check=False).returncode, 0)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_b)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_plain_directory_inside_repo"):
+            reset_destination()
+            try:
+                wt_path.mkdir(parents=True, exist_ok=True)
+                with self.assertRaisesRegex(HygieneError, "inside another git worktree"):
+                    apply_promote()
+                self.assertNotEqual(git(repo, "rev-parse", "--verify", ref, check=False).returncode, 0)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_detached_at_a"):
+            reset_destination()
+            try:
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                git(repo, "worktree", "add", "--detach", str(wt_path), stash_a)
+                with self.assertRaisesRegex(HygieneError, "detached HEAD"):
+                    apply_promote()
+                self.assertNotEqual(git(repo, "rev-parse", "--verify", ref, check=False).returncode, 0)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_points_to_b_branch_points_to_a"):
+            reset_destination()
+            try:
+                git(repo, "update-ref", ref, stash_a)
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                git(repo, "worktree", "add", "--detach", str(wt_path), stash_b)
+                with self.assertRaisesRegex(HygieneError, f"points to {stash_b}"):
+                    apply_promote()
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_b)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="matching_a_creates_then_reuses_without_drop"):
+            reset_destination()
+            try:
+                first = apply_promote()
+                self.assertEqual(first["result"]["status"], "applied")
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "symbolic-ref", "--quiet", "HEAD").stdout.strip(), ref)
+                second = apply_promote()
+                self.assertEqual(second["result"]["status"], "applied")
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "symbolic-ref", "--quiet", "HEAD").stdout.strip(), ref)
+                self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_a)
+            finally:
+                reset_destination()
+
     def approved_closeout(self, repo: Path) -> tuple[dict, str]:
         (repo / "work.py").write_text("print('work')\n", encoding="utf-8")
         tx = open_transaction(repo)

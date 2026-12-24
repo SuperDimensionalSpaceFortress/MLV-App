@@ -1675,14 +1675,64 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
     ref = f"refs/heads/{branch}"
     existing = run_git(repo_root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
     commands: List[Dict[str, Any]] = [command_record(verify, mutates=False), command_record(existing, mutates=False)]
+    if existing.returncode == 0:
+        existing_sha = existing.stdout.strip()
+        if existing_sha.lower() != sha.lower():
+            raise HygieneError(
+                f"existing recovery branch {branch} points to {existing_sha}, expected stash {sha}"
+            )
+    wt_root = state_root(repo_root, config) / "stash-worktrees"
+    wt_path = wt_root / sha[:12]
+    wt_exists = os.path.lexists(wt_path)
+    if wt_exists:
+        if wt_path.is_symlink() or is_reparse_point(wt_path) or not wt_path.is_dir():
+            raise HygieneError(f"existing recovery path {wt_path} is not a worktree directory")
+        wt_top = run_git(wt_path, ["rev-parse", "--show-toplevel"])
+        commands.append(command_record(wt_top, mutates=False))
+        if wt_top.returncode != 0 or not wt_top.stdout.strip():
+            raise HygieneError(f"existing recovery directory {wt_path} could not be verified as a git worktree")
+        if os.path.normcase(str(Path(wt_top.stdout.strip()).resolve())) != os.path.normcase(str(wt_path.resolve())):
+            raise HygieneError(f"existing recovery directory {wt_path} is inside another git worktree")
+        wt_head = run_git(wt_path, ["rev-parse", "--verify", "HEAD^{commit}"])
+        commands.append(command_record(wt_head, mutates=False))
+        if wt_head.returncode != 0:
+            raise HygieneError(f"existing recovery worktree {wt_path} HEAD could not be verified")
+        wt_head_sha = wt_head.stdout.strip()
+        if wt_head_sha.lower() != sha.lower():
+            raise HygieneError(
+                f"existing recovery worktree {wt_path} points to {wt_head_sha}, expected stash {sha}"
+            )
+        wt_branch = run_git(wt_path, ["symbolic-ref", "--quiet", "HEAD"])
+        commands.append(command_record(wt_branch, mutates=False))
+        if wt_branch.returncode != 0 or wt_branch.stdout.strip() != ref:
+            actual_branch = wt_branch.stdout.strip() or "detached HEAD"
+            raise HygieneError(
+                f"existing recovery worktree {wt_path} is on {actual_branch}, expected {ref}"
+            )
+        wt_common = run_git(wt_path, ["rev-parse", "--git-common-dir"])
+        repo_common = run_git(repo_root, ["rev-parse", "--git-common-dir"])
+        commands.extend([command_record(wt_common, mutates=False), command_record(repo_common, mutates=False)])
+        if (
+            wt_common.returncode != 0
+            or repo_common.returncode != 0
+            or not wt_common.stdout.strip()
+            or not repo_common.stdout.strip()
+        ):
+            raise HygieneError(f"existing recovery worktree {wt_path} repository ownership could not be verified")
+        wt_common_dir = Path(wt_common.stdout.strip())
+        if not wt_common_dir.is_absolute():
+            wt_common_dir = wt_path / wt_common_dir
+        repo_common_dir = Path(repo_common.stdout.strip())
+        if not repo_common_dir.is_absolute():
+            repo_common_dir = repo_root / repo_common_dir
+        if os.path.normcase(str(wt_common_dir.resolve())) != os.path.normcase(str(repo_common_dir.resolve())):
+            raise HygieneError(f"existing recovery worktree {wt_path} does not belong to this repository")
     if existing.returncode != 0:
         update = run_git(repo_root, ["update-ref", ref, sha])
         commands.append(command_record(update, mutates=True))
         if update.returncode != 0:
             raise HygieneError(update.stderr.strip() or update.stdout.strip())
-    wt_root = state_root(repo_root, config) / "stash-worktrees"
-    wt_path = wt_root / sha[:12]
-    if not wt_path.exists():
+    if not wt_exists:
         wt_root.mkdir(parents=True, exist_ok=True)
         added = run_git(repo_root, ["worktree", "add", str(wt_path), branch])
         commands.append(command_record(added, mutates=True))
