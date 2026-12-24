@@ -21129,7 +21129,7 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     }
 
     syncLookAssistDerivedUiToReceipt( receipt );
-    if( !dynamicSamplingStartedAsync )
+    if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )
     {
         clearLookAssistProgress();
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
@@ -23252,7 +23252,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     m_activeDynamicLookCurve.keyframes.clear();
                     m_activeDynamicLookReceipt = nullptr;
                 }
-                if( !dynamicSamplingStartedAsync )
+                if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )
                 {
                     clearLookAssistProgress();
                     maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
@@ -24625,7 +24625,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_activeDynamicLookCurve.keyframes.clear();
         m_activeDynamicLookReceipt = nullptr;
     }
-    if( !dynamicSamplingStartedAsync )
+    if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )
     {
         clearLookAssistProgress();
         maybeResumeAutoPlayNextAfterLookAssist( receipt );
@@ -26888,6 +26888,194 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     // Unsaved RAW edits must reach every private decoder, including parallel workers.
     captureReceiptControls( &job.receipt );
     job.receiptIdentity = receipt;
+    // Wait for a pending Match Exposures calibration to resolve and mirror onto
+    // the receipt and sliders before locking launchGrade. Leave the landing check
+    // strict so genuine subsequent edits still reject publication.
+    llrawproc_runtime_state_t liveCalibration{};
+    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, job.receipt, liveCalibration ) ) return;
+    const auto isCalibrationSettled = [this]( ReceiptSettings &liveReceipt,
+                                              const llrawproc_runtime_state_t &cal,
+                                              bool *outPending ) -> bool
+    {
+        const bool pending = look_assist_lifecycle::dualIsoAutoCalibrationPending(
+            liveReceipt.rawFixesEnabled(), liveReceipt.dualIso(),
+            cal.diso_auto_correction, cal.diso_ev_correction, cal.diso_black_delta );
+        if( outPending ) *outPending = pending;
+        const int expectedPatternUi =
+            cal.diso_pattern < 0 ? dualIsoUiPatternIndexFromCorePattern( cal.diso_pattern ) : -1;
+        const int expectedEvSlider = look_assist_lifecycle::dualIsoEvSliderValueFromCore(
+            cal.diso_ev_correction,
+            ui->horizontalSliderDualIsoEvCorrection->minimum(),
+            ui->horizontalSliderDualIsoEvCorrection->maximum() );
+        const int expectedBlackDeltaSlider = qBound(
+            ui->horizontalSliderDualIsoBlackDelta->minimum(),
+            cal.diso_black_delta,
+            ui->horizontalSliderDualIsoBlackDelta->maximum() );
+        return look_assist_lifecycle::dualIsoAutoCalibrationSettledForSampling(
+            liveReceipt.rawFixesEnabled(), liveReceipt.dualIso(),
+            cal.diso_pattern, cal.diso_auto_correction, cal.diso_ev_correction, cal.diso_black_delta,
+            liveReceipt.dualIsoAutoCorrected() != 0,
+            liveReceipt.dualIsoPattern(),
+            expectedPatternUi,
+            ui->DualIsoPatternComboBox->currentIndex(),
+            ui->horizontalSliderDualIsoEvCorrection->value(),
+            expectedEvSlider,
+            ui->horizontalSliderDualIsoBlackDelta->value(),
+            expectedBlackDeltaSlider );
+    };
+    bool calibrationPending = false;
+    if( !isCalibrationSettled( job.receipt, liveCalibration, &calibrationPending ) )
+    {
+        constexpr int kAutoCalibrationWaitBoundMs = 5000;
+        clearDynamicAutoCalibrationWait();
+        const uint64_t expectedSamplerGen = m_dynamicLookAssistSampler.cancel();
+        clearDynamicPendingTrim();
+        const uint64_t waitGen = m_dynamicAutoCalibrationWaitGeneration;
+        const quint64 expectedClipOpenGen = m_clipOpenGeneration;
+        const uint64_t manualEditSerialAtDefer = m_lookAssistManualEditSerial;
+        const int expectedAutoCorrection = liveCalibration.diso_auto_correction;
+        const auto waitTimer = std::make_shared<QElapsedTimer>();
+        waitTimer->start();
+        const auto finished = std::make_shared<bool>( false );
+        const auto previewsSeen = std::make_shared<int>( 0 );
+        const auto lastPending = std::make_shared<bool>( calibrationPending );
+        m_dynamicAutoCalibrationWaitActive = true;
+        m_dynamicAutoCalibrationWaitSamplerGeneration = expectedSamplerGen;
+        updateLookAssistProgress( 70, tr( "Waiting for Dual ISO calibration..." ) );
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.auto_calibration_wait"),
+            QStringLiteral("pending=%1 bound_ms=%2 seed=%3 open_generation=%4")
+                .arg( bool01( calibrationPending ) )
+                .arg( kAutoCalibrationWaitBoundMs )
+                .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( liveCalibration ) ) )
+                .arg( expectedClipOpenGen ) );
+
+        const auto cancelWait = [this, finished, expectedSamplerGen]( const char *reason )
+        {
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            if( reason && m_dynamicLookAssistSampler.generation() == expectedSamplerGen )
+            {
+                logInteractionEvent(
+                    QStringLiteral("look_assist.dynamic.auto_calibration_wait_cancelled"),
+                    QStringLiteral("reason=%1").arg( QString::fromLatin1( reason ) ) );
+                clearLookAssistProgress();
+            }
+        };
+
+        auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,
+                             waitGen, expectedSamplerGen, expectedClipOpenGen,
+                             manualEditSerialAtDefer, expectedAutoCorrection,
+                             waitTimer, finished, previewsSeen, lastPending, cancelWait]()
+        {
+            if( *finished ) return;
+            if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
+            {
+                *finished = true;
+                return;
+            }
+            if( m_dynamicLookAssistSampler.generation() != expectedSamplerGen )
+            {
+                *finished = true;
+                clearDynamicAutoCalibrationWait();
+                return;
+            }
+            if( !m_fileLoaded || m_clipOpenGeneration != expectedClipOpenGen
+             || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0
+             || ACTIVE_RECEIPT != receipt
+             || !ACTIVE_RECEIPT->lookAssistEnabled()
+             || !ACTIVE_RECEIPT->lookAssistDynamic()
+             || !receiptOwnedByLoadedClip( "look-assist-dynamic-auto-calibration" ) )
+            {
+                cancelWait( "stale" );
+                return;
+            }
+            if( m_lookAssistManualEditSerial != manualEditSerialAtDefer )
+            {
+                cancelWait( "manual_edit" );
+                return;
+            }
+            ReceiptSettings liveCheck = *ACTIVE_RECEIPT;
+            captureReceiptControls( &liveCheck );
+            llrawproc_runtime_state_t cal{};
+            if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, liveCheck, cal ) )
+            {
+                ++(*previewsSeen);
+                return;
+            }
+            if( cal.diso_auto_correction != expectedAutoCorrection )
+            {
+                cancelWait( "calibration_mode_changed" );
+                return;
+            }
+            bool pendingNow = false;
+            if( !isCalibrationSettled( liveCheck, cal, &pendingNow ) )
+            {
+                ++(*previewsSeen);
+                *lastPending = pendingNow;
+                return;
+            }
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.auto_calibration_resolved"),
+                QStringLiteral("waited_ms=%1 previews=%2 seed=%3")
+                    .arg( static_cast<qulonglong>( waitTimer->elapsed() ) )
+                    .arg( *previewsSeen + 1 )
+                    .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( cal ) ) ) );
+            startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds );
+        };
+
+        m_dynamicAutoCalibrationReadyConnection =
+            connect( this, &MainWindow::frameReady, this, onFrameReady );
+
+        QTimer::singleShot( kAutoCalibrationWaitBoundMs, this,
+            [this, receipt, waitGen, expectedSamplerGen, expectedClipOpenGen,
+             manualEditSerialAtDefer, waitTimer, finished, previewsSeen, lastPending, cancelWait]()
+        {
+            if( *finished ) return;
+            if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
+            {
+                *finished = true;
+                return;
+            }
+            if( m_dynamicLookAssistSampler.generation() != expectedSamplerGen )
+            {
+                *finished = true;
+                clearDynamicAutoCalibrationWait();
+                return;
+            }
+            if( !m_fileLoaded || m_clipOpenGeneration != expectedClipOpenGen
+             || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0
+             || ACTIVE_RECEIPT != receipt
+             || !ACTIVE_RECEIPT->lookAssistEnabled()
+             || !ACTIVE_RECEIPT->lookAssistDynamic() )
+            {
+                cancelWait( "stale" );
+                return;
+            }
+            if( m_lookAssistManualEditSerial != manualEditSerialAtDefer )
+            {
+                cancelWait( "manual_edit" );
+                return;
+            }
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout"),
+                QStringLiteral("reason=%1 waited_ms=%2 bound_ms=%3 previews=%4")
+                    .arg( QString::fromLatin1( look_assist_lifecycle::dualIsoAutoCalibrationTimeoutReason(
+                        *previewsSeen, *lastPending ) ) )
+                    .arg( static_cast<qulonglong>( waitTimer->elapsed() ) )
+                    .arg( kAutoCalibrationWaitBoundMs )
+                    .arg( *previewsSeen ) );
+            clearLookAssistProgress();
+            maybeResumeAutoPlayNextAfterLookAssist( receipt );
+        } );
+
+        requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration" );
+        return;
+    }
     const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
     if( launchGrade.isEmpty() ) return;
     const bool rawMatches = job.receipt.rawFixesEnabled() == ui->checkBoxRawFixEnable->isChecked()

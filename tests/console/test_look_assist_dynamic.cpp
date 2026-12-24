@@ -175,6 +175,102 @@ TEST(LookAssistDynamic, PublishingProcessingLevelsDoesNotChangeTheSamplingGrade)
     }
 }
 
+TEST(LookAssistDynamic, PendingAutoCalibrationWaitsUntilResolvedBeforeSampling)
+{
+    using namespace look_assist_lifecycle;
+
+    // Pending Match Exposures seeds (-1/1/-1, -2/1/-1, partial EV or delta reset)
+    // must wait instead of locking launchGrade before the preview resolves.
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -1, 1.0, -1));
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -2, 1.0, -1));
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -1, 1.0, 15));
+    ASSERT_TRUE(dualIsoAutoCalibrationPending(true, 1, -1, -4.0, -1));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(true, 1, -1, -4.0, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(true, 1, 1, -4.0, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(true, 2, -1, 1.0, -1));
+    ASSERT_FALSE(dualIsoAutoCalibrationPending(false, 1, -1, 1.0, -1));
+
+    const int evSliderResolved = dualIsoEvSliderValueFromCore(-4.0, -1200, 0);
+    ASSERT_EQ(-800, evSliderResolved);
+    ASSERT_EQ(-1200, dualIsoEvSliderValueFromCore(-7.0, -1200, 0));
+    ASSERT_EQ(0, dualIsoEvSliderValueFromCore(1.0, -1200, 0));
+
+    // Pending seed waits even when receipt and sliders already look populated.
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, 1, -1, 1.0, -1, true, 1, -1, 1, -800, 0, 15, 0));
+    // Resolved decoder state waits while drawFrameReady() has not yet mirrored
+    // dualIsoAutoCorrected, auto-detected pattern, EV slider, or black delta.
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, false, 1, 1, 1, -800, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 0, 1, 1, -800, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 0, -800, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 1, -600, evSliderResolved, 15, 15));
+    ASSERT_FALSE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 1, -800, evSliderResolved, 0, 15));
+
+    // Once drawFrameReady() mirrors the resolved calibration, launch proceeds
+    // (including dark-frame black delta == 0).
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, -2, -1, -4.0, 15, true, 1, 1, 1, -800, evSliderResolved, 15, 15));
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, 1, -1, -4.0, 0, true, 0, -1, 0, -800, evSliderResolved, 0, 0));
+    // Non-HQ and manual calibration paths are never deferred.
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        false, 1, 1, -1, 1.0, -1, false, 0, -1, 0, 0, 0, 0, 0));
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 2, 1, -1, 1.0, -1, false, 0, -1, 0, 0, 0, 0, 0));
+    ASSERT_TRUE(dualIsoAutoCalibrationSettledForSampling(
+        true, 1, 1, 1, -4.0, 15, false, 0, -1, 0, 0, -800, 0, 15));
+
+    ASSERT_EQ(std::string("no_preview"), std::string(dualIsoAutoCalibrationTimeoutReason(0, true)));
+    ASSERT_EQ(std::string("still_pending"), std::string(dualIsoAutoCalibrationTimeoutReason(2, true)));
+    ASSERT_EQ(std::string("ui_unsynced"), std::string(dualIsoAutoCalibrationTimeoutReason(1, false)));
+
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int start = src.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int lock = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), start);
+    ASSERT_TRUE(start > 0 && lock > start);
+    const QString preLaunch = src.mid(start, lock - start);
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationSettledForSampling(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("kAutoCalibrationWaitBoundMs = 5000")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationTimeoutReason(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\" );")));
+    ASSERT_EQ(3, src.count(QStringLiteral("if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )")));
+}
+
+TEST(LookAssistDynamic, GenuineManualEditDuringOrAfterAutoCalibrationStillCancelsPublication)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int start = src.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int lock = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), start);
+    const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), lock);
+    const int install = src.indexOf(QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes("), worker);
+    ASSERT_TRUE(start > 0 && lock > start && worker > lock && install > worker);
+
+    const QString preLaunch = src.mid(start, lock - start);
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_lookAssistManualEditSerial != manualEditSerialAtDefer")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("cancelWait( \"manual_edit\" );")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("cal.diso_auto_correction != expectedAutoCorrection")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("cancelWait( \"calibration_mode_changed\" );")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_dynamicAutoCalibrationWaitGeneration != waitGen")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_dynamicLookAssistSampler.generation() != expectedSamplerGen")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("m_clipOpenGeneration != expectedClipOpenGen")));
+
+    // Landing check remains strict after auto-calibration resolves and launches.
+    const QString landing = src.mid(worker, install - worker);
+    ASSERT_TRUE(landing.contains(QStringLiteral("if( launchGrade.isEmpty() || launchGrade != dynamicSamplingGrade()")));
+    ASSERT_TRUE(landing.contains(QStringLiteral("QStringLiteral(\"reason=grade_changed\")")));
+    ASSERT_FALSE(landing.contains(QStringLiteral("dualIsoAutoCalibration")));
+}
+
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
 {
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));

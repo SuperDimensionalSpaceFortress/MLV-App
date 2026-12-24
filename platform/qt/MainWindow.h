@@ -1321,6 +1321,26 @@ private:
     lookassist::LookAssistKeyframeCurve m_activeDynamicLookCurve;
     const void *m_activeDynamicLookReceipt = nullptr;
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
+    bool m_dynamicAutoCalibrationWaitActive = false;
+    uint64_t m_dynamicAutoCalibrationWaitGeneration = 0;
+    uint64_t m_dynamicAutoCalibrationWaitSamplerGeneration = 0;
+    QMetaObject::Connection m_dynamicAutoCalibrationReadyConnection;
+    bool isDynamicAutoCalibrationWaitActive() const
+    {
+        return m_dynamicAutoCalibrationWaitActive
+            && m_dynamicAutoCalibrationWaitSamplerGeneration == m_dynamicLookAssistSampler.generation();
+    }
+    void clearDynamicAutoCalibrationWait()
+    {
+        m_dynamicAutoCalibrationWaitActive = false;
+        m_dynamicAutoCalibrationWaitSamplerGeneration = 0;
+        ++m_dynamicAutoCalibrationWaitGeneration;
+        if( m_dynamicAutoCalibrationReadyConnection )
+        {
+            QObject::disconnect( m_dynamicAutoCalibrationReadyConnection );
+            m_dynamicAutoCalibrationReadyConnection = QMetaObject::Connection();
+        }
+    }
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;

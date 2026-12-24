@@ -16,6 +16,64 @@ inline void clearDerivedDualIsoLevels( Receipt &snapshot )
     snapshot.setDualIsoBlack( 0 );
 }
 
+// Match drawFrameReady()'s integer conversion for horizontalSliderDualIsoEvCorrection.
+inline int dualIsoEvSliderValueFromCore( double evCorrection, int minValue, int maxValue )
+{
+    const int raw = static_cast<int>( ( evCorrection * 200.0 ) - 0.5 );
+    if( raw < minValue ) return minValue;
+    if( raw > maxValue ) return maxValue;
+    return raw;
+}
+
+// Negative matching method with sentinel EV (1.0) or black delta (-1) means
+// llrawproc has not yet resolved and published automatic HQ Dual ISO matching.
+inline bool dualIsoAutoCalibrationPending( bool rawFixesEnabled,
+                                           int dualIsoMode,
+                                           int autoCorrection,
+                                           double evCorrection,
+                                           int blackDelta )
+{
+    return rawFixesEnabled
+        && dualIsoMode == 1
+        && autoCorrection < 0
+        && ( evCorrection == 1.0 || blackDelta == -1 );
+}
+
+// True when Dynamic Look Assist can lock launchGrade without racing either an
+// unresolved automatic match or a resolved decoder write that drawFrameReady()
+// has not yet mirrored onto the receipt and Dual ISO controls.
+inline bool dualIsoAutoCalibrationSettledForSampling( bool rawFixesEnabled,
+                                                      int dualIsoMode,
+                                                      int corePattern,
+                                                      int autoCorrection,
+                                                      double evCorrection,
+                                                      int blackDelta,
+                                                      bool receiptAutoCorrected,
+                                                      int receiptPatternUi,
+                                                      int expectedPatternUi,
+                                                      int patternComboIndex,
+                                                      int evSliderValue,
+                                                      int expectedEvSliderValue,
+                                                      int blackDeltaSliderValue,
+                                                      int expectedBlackDeltaSliderValue )
+{
+    if( !rawFixesEnabled || dualIsoMode != 1 || autoCorrection >= 0 ) return true;
+    if( evCorrection == 1.0 || blackDelta == -1 ) return false;
+    if( !receiptAutoCorrected ) return false;
+    if( corePattern < 0 && ( receiptPatternUi != expectedPatternUi || patternComboIndex != expectedPatternUi ) )
+        return false;
+    if( evSliderValue != expectedEvSliderValue ) return false;
+    if( blackDeltaSliderValue != expectedBlackDeltaSliderValue ) return false;
+    return true;
+}
+
+inline const char *dualIsoAutoCalibrationTimeoutReason( int previewsSeen,
+                                                        bool calibrationPending )
+{
+    if( previewsSeen <= 0 ) return "no_preview";
+    return calibrationPending ? "still_pending" : "ui_unsynced";
+}
+
 // Manual sampling stays useful after a trim. Keep the source bounds and
 // ordering strict, including a singleton produced by a constant scene.
 template<class Curve>
