@@ -4537,7 +4537,7 @@ class RepoHygieneTests(unittest.TestCase):
             return result
 
         def branch_moves_before_worktree_add(fx: dict, root: Path, args: list) -> object:
-            if args[:2] == ["worktree", "add"]:
+            if args[-4:-2] == ["worktree", "add"]:
                 git(fx["repo"], "update-ref", fx["ref"], fx["b"])
             return real_run_git(root, args)
 
@@ -4617,7 +4617,7 @@ class RepoHygieneTests(unittest.TestCase):
             return result
 
         def failed_worktree_add(fx: dict, root: Path, args: list) -> object:
-            if args[:2] == ["worktree", "add"]:
+            if args[-4:-2] == ["worktree", "add"]:
                 return hygiene_core.CommandResult(["git", *args], 1, "", "simulated add failure")
             return real_run_git(root, args)
 
@@ -4691,7 +4691,7 @@ class RepoHygieneTests(unittest.TestCase):
 
             def add_then_fail(root: Path, args: list, check: bool = False) -> object:
                 result = real_run_git(root, args)
-                if list(args[:2]) == ["worktree", "add"]:
+                if list(args[-4:-2]) == ["worktree", "add"]:
                     return hygiene_core.CommandResult(result.args, 1, result.stdout, "post-checkout hook failed")
                 return result
 
@@ -4777,7 +4777,7 @@ class RepoHygieneTests(unittest.TestCase):
                     git(fx["repo"], "update-ref", fx["ref"], fx["a"])
 
                 def other_process_takes_the_directory(root: Path, args: list, check: bool = False) -> object:
-                    if list(args[:2]) == ["worktree", "add"]:
+                    if list(args[-4:-2]) == ["worktree", "add"]:
                         fx["wt"].mkdir(parents=True)
                         (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
                     return real_run_git(root, args, check)
@@ -4899,7 +4899,7 @@ class RepoHygieneTests(unittest.TestCase):
 
         def moved_away_and_replaced(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
-            if list(args[:2]) == ["worktree", "add"]:
+            if list(args[-4:-2]) == ["worktree", "add"]:
                 git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
                 fx["wt"].mkdir()
                 (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
@@ -4919,7 +4919,7 @@ class RepoHygieneTests(unittest.TestCase):
 
         def moved_away(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
-            if list(args[:2]) == ["worktree", "add"]:
+            if list(args[-4:-2]) == ["worktree", "add"]:
                 git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
             return result
 
@@ -5039,7 +5039,7 @@ class RepoHygieneTests(unittest.TestCase):
                 head = git(fx["repo"], "symbolic-ref", "HEAD").stdout
 
                 def wrapped(root: Path, args: list, check: bool = False) -> object:
-                    adding = list(args[:2]) == ["worktree", "add"]
+                    adding = list(args[-4:-2]) == ["worktree", "add"]
                     if adding and moment == "before_the_add":
                         change(fx)
                     result = real_run_git(root, args, check)
@@ -5055,9 +5055,42 @@ class RepoHygieneTests(unittest.TestCase):
                 if change is delete_the_branch:
                     gone = git(fx["repo"], "rev-parse", "--verify", fx["ref"], check=False).returncode != 0
                     self.assertTrue(gone, "git made the branch again")
-                    self.assertIn("invalid reference", message)
+                    if moment == "before_the_add":
+                        # Current git says the name matched several remotes; older git says it is no reference.
+                        self.assertRegex(message, "matched multiple|invalid reference")
                 # A checkout that lost its pointer sits inside the repository: nothing may act on the repository.
                 self.assertEqual(git(fx["repo"], "symbolic-ref", "HEAD").stdout, head)
+
+    def test_stash_promote_leaves_alone_a_worktree_moved_into_the_recovery_path_after_the_add(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+        other = self.tempdir / f"other-{fx['repo'].name}"
+        git(fx["repo"], "worktree", "add", "--detach", str(other), fx["b"])
+
+        def another_takes_the_path(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[-4:-2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
+            return result
+
+        with patch.object(hygiene_core, "run_git", another_takes_the_path):
+            with self.assertRaises(HygieneError):
+                fx["apply"]()
+        self.assertEqual(git(fx["wt"], "rev-parse", "HEAD").stdout.strip(), fx["b"])
+        self.assertNotEqual(git(fx["wt"], "symbolic-ref", "--quiet", "HEAD", check=False).returncode, 0)
+
+    def test_stash_promote_runs_the_post_checkout_hook_once(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        hooks = self.tempdir / f"hooks-{fx['repo'].name}"
+        hooks.mkdir()
+        log = self.tempdir / f"hook-{fx['repo'].name}.log"
+        hook = hooks / "post-checkout"
+        hook.write_text(f"#!/bin/sh\necho ran >> '{log.as_posix()}'\n", encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+        git(fx["repo"], "config", "core.hooksPath", hooks.as_posix())
+        fx["apply"]()
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["ran"])
 
     def test_stash_promote_refuses_a_recovery_branch_in_use_elsewhere_and_creates_nothing(self) -> None:
         fx = self.renumbered_stash_fixture()

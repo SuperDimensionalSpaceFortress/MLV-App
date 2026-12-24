@@ -1778,6 +1778,18 @@ def verify_stash_recovery_worktree(
         )
 
 
+def no_guess_config(ref: str, sha: str) -> List[str]:
+    """Git options under which `worktree add <path> <branch>` cannot make a missing branch from a remote.
+
+    Git does that only when exactly one remote tracks the name, or the configured default remote does. Two remotes
+    that exist only for this command both claim it, and the default names none. A branch that exists is unaffected.
+    """
+    options = ["-c", "checkout.defaultRemote=hygiene-no-such-remote"]
+    for remote in ("hygiene-no-guess-a", "hygiene-no-guess-b"):
+        options += ["-c", f"remote.{remote}.fetch={ref}:{sha}"]
+    return options
+
+
 def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
     stash = candidate["evidence"]["stash"]
     sha = stash["sha"]
@@ -1804,11 +1816,6 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
     wt_exists = os.path.lexists(wt_path)
     if wt_exists:
         verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
-    else:
-        # The switch below would refuse this too, but only after a detached checkout had been made.
-        holder = next((item["path"] for item in parse_worktrees(repo_root) if item.get("branch") == branch), None)
-        if holder:
-            raise HygieneError(f"recovery branch {branch} is already used by worktree at {holder}; nothing was changed")
     branch_created = existing.returncode != 0
     if branch_created:
         # An all-zero old value means "must not exist": a branch that appeared since the read is not overwritten.
@@ -1820,18 +1827,10 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
         added = None
         try:
             wt_root.mkdir(parents=True, exist_ok=True)
-            # `worktree add <path> <branch>` makes a vanished branch again from a remote-tracking one of the same
-            # name, so the checkout is made detached and `switch --no-guess`, which never creates, attaches it.
-            added = run_git(repo_root, ["worktree", "add", "--detach", str(wt_path), sha])
+            added = run_git(repo_root, [*no_guess_config(ref, sha), "worktree", "add", str(wt_path), branch])
             commands.append(command_record(added, mutates=True))
             if added.returncode != 0:
                 raise HygieneError(added.stderr.strip() or added.stdout.strip())
-            # The explicit --git-dir keeps a checkout that lost its pointer from resolving to the repository around it.
-            where = ["--git-dir", str(wt_path / ".git"), "--work-tree", str(wt_path)]
-            switched = run_git(repo_root, [*where, "switch", "--no-guess", branch])
-            commands.append(command_record(switched, mutates=True))
-            if switched.returncode != 0:
-                raise HygieneError(switched.stderr.strip() or switched.stdout.strip())
             # The branch can move between the check and the checkout, so success is read from the new worktree.
             verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
         except (HygieneError, OSError) as exc:
