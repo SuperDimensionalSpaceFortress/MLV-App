@@ -3472,6 +3472,485 @@ class JobTerminalsAndHardeningTests(RunnerHarness, unittest.TestCase):
         _, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type="look"), extra=["-Backend", "cpu"], dv=mutated)
         self.assertEqual(receipt["outcome"], "FAIL")
 
+    # -- VENUE-LEG-EVIDENCE-READ-GUARD-1: a half-written evidence file is a failed collection -----------------------------
+    def run_leg_with_evidence_fault(self, name: str, fault: str, token: str | None = None, dv: Path = DV, leg_type: str = "speed", **capture) -> tuple[subprocess.CompletedProcess, dict]:
+        """One leg whose published `name` carries `fault`, applied after the harness's own last write of it (stamp_identity)."""
+        if token is None:
+            self.write_artifacts(**capture)
+        elif token == "SMOKE_RUN_FAILED":
+            self.write_artifacts(source_frames=False, summary={"result": token, "smokeExitCode": 1, **capture.get("summary", {})})
+        else:
+            self.write_artifacts(source_frames=False, exact_summary=real_failure_summary(token))
+        stamp, path = self.stamp_identity, self.artifacts / name
+
+        def stamp_then_break(venue: str, build_sha: str) -> None:
+            stamp(venue, build_sha)
+            if fault == "missing":
+                path.unlink()
+            elif fault == "locked":
+                from tools.repo_hygiene.test_dual_venue_paired_seek import hold_exclusive   # (that module imports this one)
+                hold_exclusive(self, path)
+            elif fault == "cut":
+                path.write_bytes(path.read_bytes()[:path.stat().st_size // 2])
+            elif fault in ("nul-after", "text-after", "trailing-comma", "bom-and-newline"):   # r2 (sol A1): the whole object, and something more
+                body = path.read_bytes()
+                path.write_bytes({"nul-after": body + b"\0", "text-after": body + b"\r\n{}", "trailing-comma": body[:-1] + b",}", "bom-and-newline": b"\xef\xbb\xbf" + body + b"\r\n"}[fault])
+            elif fault != "whole":
+                path.write_bytes({"empty": b"", "null": b"null", "nul-filled": b"\0" * 64, "one-brace": b"{"}[fault])
+
+        # (the job prints the smoke's exit code after this token, as playback-attr-3-cuda-job.ps1 does)
+        codes = {"GPU_RECON_FRAMES_ZERO": ("GPU_RECON_FRAMES_ZERO", 13), "SMOKE_RUN_FAILED": ("SMOKE_RUN_FAILED EXIT=1", 18)}
+        with unittest.mock.patch.object(self, "stamp_identity", stamp_then_break):
+            proc, receipt, _ = self.run_leg("ultra-magnus", self.write_spec(leg_type=leg_type), token=codes[token] if token else None, dv=dv,
+                                            extra=["-Backend", "cpu"] if leg_type == "look" else None)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIsNotNone(receipt, "a leg that ran always ends in a receipt:\n" + proc.stdout + proc.stderr)
+        return proc, receipt
+
+    def assert_unreadable_evidence_is_a_failed_collection(self, name: str) -> None:
+        """Before the fix: a cut summary.json / evidence-manifest.json was UNRESOLVED RUNNER_ERROR; a cut result.json and every empty file read as an absent
+        file, so an empty evidence-manifest.json beside a product-failure terminal was still counted as a FAIL, and the receipt never named the file.
+        r2 (sol A1): a whole object followed by a NUL or by more text, or with a trailing comma, was read as whole. r2 (sol A2): the receipt lost the evidence
+        folder, the run log's sha256 and the smoke exit, which do not depend on the file that failed."""
+        for fault, token in (("cut", None), ("cut", "GPU_RECON_FRAMES_ZERO"), ("cut", "SMOKE_RUN_FAILED"), ("empty", None), ("empty", "GPU_RECON_FRAMES_ZERO"),
+                             ("empty", "SMOKE_RUN_FAILED"), ("null", "GPU_RECON_FRAMES_ZERO"), ("nul-filled", "GPU_RECON_FRAMES_ZERO"),
+                             ("nul-after", None), ("text-after", None), ("trailing-comma", None)):
+            with self.subTest(file=name, fault=fault, token=token):
+                proc, receipt = self.run_leg_with_evidence_fault(name, fault, token)
+                detail = receipt["outcomeDetail"]
+                self.assertEqual(receipt["outcome"], "UNRESOLVED", detail)
+                self.assertIn("DVE_OUTCOME=UNRESOLVED", proc.stdout)
+                self.assertRegex(detail, r"\Acollection-failed: parse \S.*[\\/]" + re.escape(name) + r" \S", "the step, the file and the reason")
+                self.assertNotIn("RUNNER_ERROR", detail)
+                source = " (from the RESULT line)" if name == "summary.json" else ""
+                smoke = f": smoke exit 1{source}; kept as hashed local evidence: run log" if token == "SMOKE_RUN_FAILED" else ""
+                self.assertTrue(detail.endswith(f"(the job result was {token or 'MEASUREMENT_CAPTURED'}{smoke})"), detail)
+                self.assertIsNone(receipt["metrics"], "nothing is counted from a leg whose evidence did not arrive whole")
+                kept, folder = receipt["evidence"], receipt["evidence"]["localEvidenceDir"]
+                self.assertIsNotNone(folder, "the receipt says where the evidence is")
+                self.assertIsNone(kept["resultJsonSha256"], "a receipt that binds result.json lets the chain count the leg")
+                self.assertIn(hashlib.sha256((Path(folder) / name).read_bytes()).hexdigest(), detail, "the refusal names the refused bytes")
+                for key, file in (("summaryJsonSha256", "summary.json"), ("evidenceManifestSha256", "evidence-manifest.json"), ("logSha256", "logs/smoke-run.log")):
+                    self.assertEqual(kept[key], hashlib.sha256((Path(folder) / file).read_bytes()).hexdigest(), f"evidence.{key} is the kept {file}")
+        for fault in ("bom-and-newline", "whole"):
+            with self.subTest(file=name, fault=f"{fault}: a retry that finds the file whole"):
+                _, receipt = self.run_leg_with_evidence_fault(name, fault)
+                self.assertEqual(receipt["outcome"], "PASS", receipt["outcomeDetail"])
+
+    def test_an_unreadable_summary_json_is_a_failed_collection(self) -> None:
+        self.assert_unreadable_evidence_is_a_failed_collection("summary.json")
+
+    def test_an_unreadable_evidence_manifest_is_a_failed_collection(self) -> None:
+        self.assert_unreadable_evidence_is_a_failed_collection("evidence-manifest.json")
+
+    def test_an_unreadable_result_json_is_a_failed_collection(self) -> None:
+        self.assert_unreadable_evidence_is_a_failed_collection("result.json")
+
+    def test_a_leg_whose_evidence_did_not_arrive_whole_is_never_a_counted_leg(self) -> None:
+        """Adversary A1 on 5a30d66c: the chain and the lease batch count a leg by its pre-load and host load, whatever its outcome."""
+        rows = [("summary.json", "whole")] + [(n, f) for n in ("summary.json", "evidence-manifest.json", "result.json") for f in ("cut", "nul-after", "trailing-comma")]
+        legs = []
+        for name, fault in rows:
+            proc, receipt = self.run_leg_with_evidence_fault(name, fault, summary={"cpuQuiescence": {"timeMeanPercent": 5}}, host_load=self.QUIET_HOST)
+            self.assertEqual(receipt["outcome"], "PASS" if fault == "whole" else "UNRESOLVED", receipt["outcomeDetail"])
+            legs.append(proc.stdout)
+        said = self.standings_of(legs)
+        self.assertEqual(said[0], self.COUNTED, "the control: the same leg with whole evidence is a counted leg")
+        self.assertEqual([(row, line) for row, line in zip(rows[1:], said[1:], strict=True) if not line.startswith("unknown ") or "QUIET_PRELOAD_OK" in line], [])
+
+    QUIET_HOST = {"state": "quiet", "provisional": False, "before": {"collected": True}, "after": {"collected": True}}
+    COUNTED = "quiet chain=QUIET_PRELOAD_OK batch=QUIET_PRELOAD_OK"
+
+    def standings_of(self, leg_outputs: list[str]) -> list[str]:
+        """'<host load> chain=<class> batch=<class>' of each leg, from what the leg printed: the readers are VenueChain.psm1's, and the two class statements are run
+        as they stand in Invoke-VenueChain.ps1 and Invoke-VenueLeaseBatch.ps1. Only the class QUIET_PRELOAD_OK is counted."""
+        printed = [{key: re.search(rf"(?m)^DVE_{key}=(.+?)\r?$", out)[1] for key in ("RECEIPT_PATH", "RECEIPT_SHA256", "OUTCOME")} for out in leg_outputs]
+        (self.tmp / "legs.json").write_text(json.dumps(printed), encoding="utf-8")
+        probe = self.tmp / "standing-probe.ps1"
+        probe.write_text("""param([string]$Dv, [string]$Legs)
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $Dv 'VenueChain.psm1') -DisableNameChecking
+$rules = [ordered]@{}
+foreach ($pair in @(@('chain', 'Invoke-VenueChain.ps1'), @('batch', 'Invoke-VenueLeaseBatch.ps1'))) {
+    $lines = @([IO.File]::ReadAllLines((Join-Path $Dv $pair[1])) | Where-Object { $_ -cmatch '^\\s+(\\$class = \\$\\(if .*QUIET_PRELOAD_OK|if \\(\\$class -ceq .QUIET_PRELOAD_OK. -and .*QUIET_PRELOAD_NO_VERDICT)' })
+    if ($lines.Count -ne 2) { throw "$($pair[1]) forms the class in $($lines.Count) statements, not 2" }
+    $rules[$pair[0]] = [scriptblock]::Create(($lines -join "`n") + "`n`$class")
+}
+foreach ($leg in (ConvertFrom-Json ([IO.File]::ReadAllText($Legs)))) {
+    $outcome = $leg.OUTCOME
+    $preLoadSample = Get-VenueLegPreLoadSample -ReceiptPath $leg.RECEIPT_PATH -ExpectReceiptSha256 $leg.RECEIPT_SHA256; $preLoad = $preLoadSample.mean
+    $hl = Get-VenueLegHostLoad -ReceiptPath $leg.RECEIPT_PATH -PlannedLegType 'speed' -ExpectReceiptSha256 $leg.RECEIPT_SHA256
+    $hlRefusal = Get-VenueReferenceHostLoadRefusal -LegId 'unit' -Standing $hl
+    "$($hl.state) chain=$(& $rules['chain']) batch=$(& $rules['batch'])"
+}
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(DV), "-Legs", str(self.tmp / "legs.json")])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        said = proc.stdout.splitlines()
+        self.assertEqual(len(said), len(leg_outputs), proc.stdout + proc.stderr)
+        return said
+
+    def test_a_collection_that_stops_after_result_json_was_read_binds_no_result_json(self) -> None:
+        """r3 (adversary A1 on 16d3d113): result.json was on the receipt before the run log was read, and only a parse failure took it off again, so a run log held at
+        its read left a broken leg counted. Every statement from the result.json read to the last parse is stopped here once, found in the script itself, so a step
+        added there later is covered; the shared run-log decode is stopped inside the module."""
+        text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        start = text.index("\n", text.index("$resultBytes = [byte[]](Invoke-DvCollect")) + 1
+        end = text.index("\n", text.index("$resultJson = Read-DvCollectedJson")) + 1
+        region, steps, body = text[start:end], [], []
+        for line in region.splitlines(keepends=True):
+            code = line.lstrip()
+            if code.startswith("$logBytes = "):
+                body.append("if ($env:DVE_TEST_STOP -ceq 'hold') { $script:dvTestHold = [IO.File]::Open($logLocal, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None) }\n")
+            if code.startswith(("$", "if (")):
+                steps.append(code.strip())
+                body.append(f"if ($env:DVE_TEST_STOP -ceq '{len(steps)}') {{ throw 'unit stop' }}\n")
+            body.append(line)
+        for part in ("$logBytes = ", "$runLogSha = ", "$runLogRead = ConvertFrom-DvRunLogBytes", "$summary = Read-", "$manifest = Read-", "$resultJson = Read-"):
+            self.assertTrue(any(part in s for s in steps), f"{part} is among the stopped steps: {steps}")
+        decode = "    if ($null -eq $Bytes) { return [pscustomobject]@{ text = $null; strictUtf8 = $false } }\n"
+        after = "$receipt.lookLabel = Get-DvLookLabelEvidence"
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", region, "".join(body)), ("Invoke-VenueLeg.ps1", after, "if ($env:DVE_TEST_STOP -ceq 'later') { throw 'unit stop' }\n" + after),
+                                  ("DualVenueRunner.psm1", decode, "    if ($env:DVE_TEST_STOP -ceq 'decode') { throw 'unit stop' }\n" + decode)])
+        # (stop, the manifest's fault, what the row is). The second row is A1's own input.
+        rows = [("none", "whole", "control"), ("hold", "one-brace", "run log held at its read, broken manifest"), ("hold", "whole", "run log held at its read"),
+                ("decode", "one-brace", "the shared run-log decode, broken manifest"), ("decode", "whole", "the shared run-log decode")]
+        rows += [(str(n), "whole", step) for n, step in enumerate(steps, 1)] + [("later", "whole", "a throw after the collection was complete")]
+        legs, wrong = [], []
+        for stop, fault, what in rows:
+            with unittest.mock.patch.dict("os.environ", {"DVE_TEST_STOP": stop}):
+                proc, receipt = self.run_leg_with_evidence_fault("evidence-manifest.json", fault, dv=dv, summary={"cpuQuiescence": {"timeMeanPercent": 5}}, host_load=self.QUIET_HOST)
+            legs.append(proc.stdout)
+            detail, kept = receipt["outcomeDetail"], receipt["evidence"]
+            self.assertEqual(receipt["outcome"], "PASS" if stop == "none" else "UNRESOLVED", f"{what}: {detail}")
+            self.assertIsNotNone(kept["localEvidenceDir"], what)
+            if stop == "hold":
+                self.assertRegex(detail, r"\Acollection-failed: read \S.*[\\/]smoke-run\.log \S", what)
+            elif stop != "none":
+                self.assertIn("unit stop", detail, what)
+            if (kept["resultJsonSha256"] is not None) != (stop in ("none", "later")):
+                wrong.append(("bound" if kept["resultJsonSha256"] else "not bound", stop, fault, what))
+        said = self.standings_of(legs)
+        self.assertEqual(said[0], self.COUNTED, "the control: the same leg with whole evidence is a counted leg")
+        wrong += [(line, *row) for row, line in zip(rows[1:-1], said[1:-1], strict=True) if "QUIET_PRELOAD_OK" in line]
+        self.assertFalse(wrong, "\n".join([f"{len(rows)} legs; a leg whose collection stopped binds no result.json and is not counted", *map(str, wrong)]))
+
+    def test_the_smoke_failure_note_prints_an_integer_exit_code_only(self) -> None:
+        """r3 (adversary A2 on 16d3d113): summary.smokeExitCode was printed as it stood, so a text value put a path into a note that promises tokens and counts only."""
+        path, line = "C:\\private\\owner.log", "RESULT=SMOKE_RUN_FAILED EXIT=7 EXCEPTION= ARTIFACTS=X\r\n"
+        values = [1, 0, -1073741819, 2**31, 2**63 - 1, 2**63, 1.0, 1.5, True, False, None, "7", "", path, [5], [path], [], {"a": path}]
+        cases = [[json.dumps({"smokeExitCode": v}), out] for v in values for out in (line, "")] + [["{}", line], ["{}", ""]]
+        # adversary A3 on f4604d16: the line that is read is the one Get-DvResultToken takes the token from (the first RESULT line), and its number is a process exit code
+        lines = {"started\r\n" + line: 7, "RESULT=SMOKE_RUN_FAILED EXIT= EXCEPTION=X\r\n" + line: None, line + line.replace("7", "99"): 7, "note " + line: None,
+                 line.replace("7", str(2**63)): None, line.replace("7", str(2**31)): None, line.replace("7", str(-2**31)): -2**31, line.replace("7", "7x"): None}
+        cases += [['{"smokeExitCode":null}', out] for out in lines]
+        (self.tmp / "notes.json").write_text(json.dumps(cases), encoding="utf-8")
+        probe = self.tmp / "note-probe.ps1"
+        probe.write_text("""param([string]$Dv, [string]$Cases)
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $Dv 'DualVenueRunner.psm1') -DisableNameChecking
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Dv 'Invoke-VenueLeg.ps1'), [ref]$null, [ref]$null)
+$fn = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq 'Get-SmokeFailureNote' }, $true))
+if ($fn.Count -ne 1) { throw "Get-SmokeFailureNote is defined $($fn.Count) times" }
+. ([scriptblock]::Create($fn[0].Extent.Text))
+foreach ($case in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
+    ConvertTo-Json -Compress (Get-SmokeFailureNote 'SMOKE_RUN_FAILED' (ConvertFrom-DvStrictJsonBytes -Bytes ([Text.Encoding]::UTF8.GetBytes($case[0]))) @{} $case[1])
+}
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(DV), "-Cases", str(self.tmp / "notes.json")])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        wrong = []
+        for (text, out), got in zip(cases, [json.loads(s) for s in proc.stdout.splitlines()], strict=True):
+            value = json.loads(text).get("smokeExitCode")
+            whole = isinstance(value, int) and not isinstance(value, bool) and value < 2**63
+            printed = lines.get(out, 7 if out else None)
+            said = str(value) if whole else "" if printed is None else f"{printed} (from the RESULT line)"
+            if got != f": smoke exit {said}; no stderr, stdout or run log was published":
+                wrong.append((text, out, got))
+        self.assertFalse(wrong, "\n".join([f"{len(wrong)} of {len(cases)} notes are wrong", *map(str, wrong)]))
+        # both callers, with the path as the value: the normal end of a failed smoke run, and a failed collection
+        for fault, outcome in (("whole", "INVALID"), ("one-brace", "UNRESOLVED")):
+            with self.subTest(manifest=fault):
+                _, receipt = self.run_leg_with_evidence_fault("evidence-manifest.json", fault, "SMOKE_RUN_FAILED", summary={"smokeExitCode": path})
+                self.assertEqual(receipt["outcome"], outcome, receipt["outcomeDetail"])
+                self.assertIn(": smoke exit 1 (from the RESULT line); kept as hashed local evidence: run log", receipt["outcomeDetail"])
+                self.assertNotIn("owner.log", receipt["outcomeDetail"])
+
+    def test_the_receipt_is_derived_from_the_bytes_it_hashed(self) -> None:
+        """Adversary A3 on 5a30d66c: the three local files are replaced after they were hashed. What the receipt says still comes from the hashed bytes."""
+        anchor = "        $logBytes = [byte[]](Invoke-DvCollect"
+        swap = ("        [IO.File]::WriteAllText($summaryLocal, '{\"result\":\"SMOKE_RUN_FAILED\",\"smokeExitCode\":9}')\n"
+                "        foreach ($f in $manifestLocal, $resultLocal) { [IO.File]::WriteAllText($f, '{') }\n")
+        dv = self.mutated_runner([("Invoke-VenueLeg.ps1", anchor, swap + anchor)])
+        _, receipt = self.run_leg_with_evidence_fault("summary.json", "whole", "SMOKE_RUN_FAILED", dv=dv)
+        self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+        self.assertIn("smoke exit 1; kept", receipt["outcomeDetail"])
+        for key, name in (("summaryJsonSha256", "summary.json"), ("evidenceManifestSha256", "evidence-manifest.json"), ("resultJsonSha256", "result.json")):
+            self.assertEqual(receipt["evidence"][key], hashlib.sha256((self.artifacts / name).read_bytes()).hexdigest(), key)
+
+    def test_a_missing_or_locked_evidence_file_keeps_its_typed_outcome(self) -> None:
+        # Typed before the fix too: an unpublished file is judged by the receipt oracle (INVALID for a capture), and a held one is a failed copy, or a
+        # failed hash when the local copy is the one held. The holder keeps the handle until the case ends; nothing waits for it.
+        anchor = "    if ($copied['summary.json']) {\n"
+        for name in ("summary.json", "evidence-manifest.json", "result.json"):
+            with self.subTest(file=name, fault="missing"):
+                _, receipt = self.run_leg_with_evidence_fault(name, "missing")
+                self.assertEqual(receipt["outcome"], "INVALID", receipt["outcomeDetail"])
+            hold = f"    $script:dvTestHold = [IO.File]::Open((Join-Path $evidenceDir '{name}'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)\n"
+            for fault, step in (("locked", "copy"), ("whole", "hash")):
+                with self.subTest(file=name, held="published" if step == "copy" else "local copy"):
+                    self.doCleanups()
+                    self.make_harness()
+                    dv = DV if step == "copy" else self.mutated_runner([("Invoke-VenueLeg.ps1", anchor, hold + anchor)])
+                    _, receipt = self.run_leg_with_evidence_fault(name, fault, dv=dv)
+                    self.assertEqual(receipt["outcome"], "UNRESOLVED", receipt["outcomeDetail"])
+                    self.assertRegex(receipt["outcomeDetail"], rf"\Acollection-failed: {step} \S.*[\\/]" + re.escape(name) + r" \S")
+            self.doCleanups()
+            self.make_harness()
+
+    def test_evidence_json_is_read_only_when_it_is_exactly_one_whole_object_by_collection_and_by_the_verifier(self) -> None:
+        """r2 (sol A1): the runner's own reader (taken from the script by its AST) and the receipt verifier's (Read-DvEvidenceSet) against Python's strict json, over
+        every prefix of one document, every prefix with a NUL tail, and one stray piece of text at every position. Both must say what the oracle says, and read its value."""
+        whole = '{"a":"x\\u0000y","b":[1,{"c":null}],"d":-12.5e3,"e":{"f":true}}\r\n'
+        cases = [whole[:n] for n in range(len(whole) + 1)] + [whole[:n] + "\0" * (len(whole) - n) for n in range(len(whole))]
+        cases += [whole[:n] + piece + whole[n:] for n in range(len(whole) + 1) for piece in ("\0", ",", " ", "\t", "x", "}", "{}", "/**/")]
+        cases += ["null", "[]", "[{}]", "7", '"x"', " \r\n", "{}", "{}\0", "{} \n", '{"a":1,}', '{"a":[1,]}', "{'a':1}", "{a:1}", '{"a":NaN}', '{"a":0x10}', '{"a":1,"a":2}', '{"a":1,"A":2}']
+        encoded = [c.encode("utf-8") for c in cases]
+        encoded += [b"\xef\xbb\xbf" + whole.encode("utf-8"), b"\xef\xbb\xbf{}\0", b'{"a":"\xff"}', "{}".encode("utf-16"), b"\xef\xbb\xbf" * 2 + b"{}"]
+
+        def one_object(pairs: list[tuple[str, object]]) -> dict:
+            if len({k.lower() for k, _ in pairs}) != len(pairs):
+                raise ValueError("a member is given twice")
+            return dict(pairs)
+
+        def refuse(name: str) -> None:
+            raise ValueError(name)
+
+        def oracle(data: bytes) -> dict | None:
+            try:
+                doc = json.loads(data.removeprefix(b"\xef\xbb\xbf").decode("utf-8"), object_pairs_hook=one_object, parse_constant=refuse)
+            except ValueError:
+                return None
+            return doc if isinstance(doc, dict) else None
+
+        (self.tmp / "cases.json").write_text(json.dumps([base64.b64encode(b).decode("ascii") for b in encoded]), encoding="utf-8")
+        probe, scratch = self.tmp / "reader-probe.ps1", self.tmp / "evidence-probe"
+        probe.write_text("""param([string]$Dv, [string]$Cases, [string]$Scratch)
+$ErrorActionPreference = 'Stop'
+$module = Import-Module (Join-Path $Dv 'DualVenueRunner.psm1') -DisableNameChecking -PassThru
+$ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $Dv 'Invoke-VenueLeg.ps1'), [ref]$null, [ref]$null)
+foreach ($name in 'Invoke-DvCollect', 'Read-DvCollectedJson') {
+    $fn = @($ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -ceq $name }, $true))
+    if ($fn.Count -ne 1) { throw "$name is defined $($fn.Count) times" }
+    . ([scriptblock]::Create($fn[0].Extent.Text))
+}
+[void](New-Item -ItemType Directory -Force -Path (Join-Path $Scratch 'logs'))
+$files = [ordered]@{ summaryJsonSha256 = 'summary.json'; evidenceManifestSha256 = 'evidence-manifest.json'; resultJsonSha256 = 'result.json'; umRunJsonSha256 = 'um-run.json'; logSha256 = 'logs\\smoke-run.log' }
+$fields = 'summary', 'manifest', 'result'
+$plain = [Text.Encoding]::UTF8.GetBytes('{}')
+$plainSha = Get-DvSha256OfBytes $plain
+$claims = [ordered]@{}
+foreach ($key in $files.Keys) { [IO.File]::WriteAllBytes((Join-Path $Scratch $files[$key]), $plain); $claims[$key] = $plainSha }
+$i = 0
+foreach ($b64 in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
+    $bytes = [Convert]::FromBase64String($b64)
+    $key = @($files.Keys)[$i % 3]; $path = Join-Path $Scratch $files[$key]
+    [IO.File]::WriteAllBytes($path, $bytes); $claims[$key] = Get-DvSha256OfBytes $bytes
+    $row = [ordered]@{ collected = $null; why = $null; verified = $null; reasons = @() }
+    try { $row.collected = Read-DvCollectedJson $path $bytes } catch { $row.why = [string]$_.Exception.Message }
+    $set = & $module { param($r, $d) Read-DvEvidenceSet -Receipt $r -EvidenceDir $d } ([pscustomobject]@{ evidence = [pscustomobject]$claims }) $Scratch
+    if ($set.complete) { $row.verified = $set.($fields[$i % 3]) }
+    $row.reasons = @($set.invalid) + @($set.incomplete)
+    ConvertTo-Json -InputObject $row -Compress -Depth 9
+    [IO.File]::WriteAllBytes($path, $plain); $claims[$key] = $plainSha
+    $i++
+}
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(DV), "-Cases", str(self.tmp / "cases.json"), "-Scratch", str(scratch)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = [json.loads(line) for line in proc.stdout.splitlines()]
+        self.assertEqual(len(rows), len(encoded), proc.stderr)
+        names, wrong, read = ("summary.json", "evidence-manifest.json", "result.json"), [], 0
+        for i, (data, row) in enumerate(zip(encoded, rows)):
+            want, name = oracle(data), names[i % 3]
+            read += want is not None
+            if want is None:
+                sound = (row["collected"] is None and (row["why"] or "").startswith(f"DVE_COLLECTION|parse|{scratch / name}|")
+                         and row["verified"] is None and len(row["reasons"]) == 1 and row["reasons"][0].startswith(f"EVIDENCE_UNPARSABLE: {name} "))
+            else:
+                sound = row["why"] is None and row["collected"] == want and row["verified"] == want and not row["reasons"]
+            if not sound:
+                wrong.append((data, "read" if want is not None else "refuse", row))
+        self.assertEqual(wrong, [], f"{len(wrong)} of {len(encoded)} byte strings are not judged as the oracle judges them")
+        self.assertGreater(read, 40, "whole objects (white space added between tokens, a BOM, an escaped NUL, a trailing newline) are among the cases")
+
+    # -- r4 (sol r3 B1 to B4) ----------------------------------------------------------------------------------------------
+    COLLECTED = (("summary.json", "hash"), ("evidence-manifest.json", "hash"), ("result.json", "hash"), ("logs/smoke-run.log", "read"))   # (file, the step that reads it)
+    AFTER_THE_COPIES = "    $summaryBytes = $null; $manifestBytes = $null;"
+    SIZE_LIMIT = "$script:EvidenceRecordMaxBytes = 16MB"
+
+    def assert_a_failed_collection_is_not_counted(self, rows: list[tuple[str, str, str, Path, dict[str, str]]], reason: str, **capture) -> None:
+        """Each row (what, file, step, runner copy, environment) is a quiet, otherwise whole leg. The first row is the control and is counted; every other row ends
+        UNRESOLVED at that step and file, binds no result.json and is counted by neither the chain nor the lease batch."""
+        legs, wrong = [], []
+        for i, (what, name, step, dv, env) in enumerate(rows):
+            with unittest.mock.patch.dict("os.environ", env):
+                proc, receipt = self.run_leg_with_evidence_fault("summary.json", "whole", dv=dv, summary={"cpuQuiescence": {"timeMeanPercent": 5}}, host_load=self.QUIET_HOST, **capture)
+            legs.append(proc.stdout)
+            detail, bound = receipt["outcomeDetail"], receipt["evidence"]["resultJsonSha256"]
+            typed = re.search(rf"\Acollection-failed: {step} \S.*[\\/]{re.escape(Path(name).name)} .*{reason}", detail)
+            if (receipt["outcome"], bound is not None) != ("PASS", True) if i == 0 else (receipt["outcome"] != "UNRESOLVED" or bound or not typed):
+                wrong.append((what, receipt["outcome"], "result.json bound" if bound else "result.json not bound", detail))
+        said = self.standings_of(legs)
+        wrong += [(row[0], line) for i, (row, line) in enumerate(zip(rows, said, strict=True)) if (line == self.COUNTED) != (i == 0)]
+        self.assertFalse(wrong, "\n".join([f"{len(rows)} legs, the first is the counted control", *map(str, wrong)]))
+
+    def test_a_copied_file_that_is_gone_at_its_read_is_a_failed_collection(self) -> None:
+        """sol r3 B1: the copy returned, and the local file was gone before its read. It read as a file the job never published: INVALID, bound and counted. (A file
+        that was never published: test_a_missing_or_locked_evidence_file_keeps_its_typed_outcome and test_terminals_with_no_run_log_have_no_proof_and_are_invalid.)"""
+        rows = [("whole", "", "", DV, {})]
+        for name, step in self.COLLECTED:
+            gone = f"    [IO.File]::Delete((Join-Path $evidenceDir '{name}'))\n"
+            rows.append((f"{name} is gone", name, step, self.mutated_runner([("Invoke-VenueLeg.ps1", self.AFTER_THE_COPIES, gone + self.AFTER_THE_COPIES)]), {}))
+        self.assert_a_failed_collection_is_not_counted(rows, "Could not find file")
+
+    def test_a_collected_file_over_the_size_limit_is_refused_unread(self) -> None:
+        """sol r3 B2, with a limit of 4096 bytes in place of 16 MiB: each file is padded with white space to one byte over it. The control has the
+        three JSON files at the limit (the run log is bound by its sha256 in result.json, so only its refused row is padded)."""
+        def padded(over: str) -> Path:
+            sizes = "; ".join(f"'{name}' = {4096 + (name == over)}" for name, _ in self.COLLECTED if name.endswith(".json") or name == over)
+            pad = (f"    foreach ($f in @{{ {sizes} }}.GetEnumerator()) {{ $p = Join-Path $evidenceDir $f.Key; "
+                   "[IO.File]::AppendAllText($p, (' ' * ($f.Value - [IO.FileInfo]::new($p).Length))) }\n")
+            return self.mutated_runner([("DualVenueRunner.psm1", self.SIZE_LIMIT, "$script:EvidenceRecordMaxBytes = 4096"),
+                                        ("Invoke-VenueLeg.ps1", self.AFTER_THE_COPIES, pad + self.AFTER_THE_COPIES)])
+        rows = [("the three JSON files at the limit", "", "", padded(""), {})] + [(f"{name} is one byte over", name, step, padded(name), {}) for name, step in self.COLLECTED]
+        self.assert_a_failed_collection_is_not_counted(rows, "EVIDENCE_TOO_LARGE: the file has 4097 bytes, over the 4096-byte limit")
+
+    def test_a_hash_that_throws_is_a_failed_collection(self) -> None:
+        """sol r3 B3: the hash provider throws for the bytes of one file. The leg ended RUNNER_ERROR."""
+        head = "function Get-DvSha256OfBytes([byte[]]$Bytes) {\n"
+        fail = ("    if ($env:DVE_TEST_HASH_OF -and [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)) -ceq (Get-FileHash -LiteralPath $env:DVE_TEST_HASH_OF).Hash) "
+                "{ $env:DVE_TEST_HASH_OF = ''; throw 'unit hash provider failure' }\n")
+        dv = self.mutated_runner([("DualVenueRunner.psm1", head, head + fail)])
+        um_run = self.tmp / "um-run.json"
+        um_run.write_bytes(b'{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"MEASUREMENT_CAPTURED"}\n')
+        rows = [("no hash fails", "", "", dv, {})]
+        rows += [(f"the hash of {name} fails", name, "hash", dv, {"DVE_TEST_HASH_OF": str(self.artifacts / name)}) for name, _ in self.COLLECTED]
+        rows += [("the hash of um-run.json fails", "um-run.json", "hash", dv, {"DVE_TEST_HASH_OF": str(um_run)})]
+        self.assert_a_failed_collection_is_not_counted(rows, "unit hash provider failure")
+
+    def test_a_collection_step_that_fails_after_result_json_was_bound_is_not_counted(self) -> None:
+        """Adversary A2 on cc0a3e42: a LOOK leg copies, lists and hashes its frames and its sheet after result.json is bound. A step that threw there ended UNRESOLVED
+        with result.json still bound, and the quiet leg was counted."""
+        rows = [("whole LOOK leg", "", "", DV, {})]
+        for name, step, target in (("raw", "copy", "$rawShare"), ("raw", "hash", "$rawLocal"), ("contact-frames.json", "write", "$framesLocal"),
+                                   ("contact-frames.json", "hash", "$framesLocal"), ("sheet.png", "copy", "$sheetShare"), ("sheet.png", "hash", "$sheetLocal")):
+            action = f"Invoke-DvCollect '{step}' {target} {{ "
+            rows.append((f"the {step} of {name} fails", name, step, self.mutated_runner([("Invoke-VenueLeg.ps1", action, action + "throw 'unit late fault'; ")]), {}))
+        self.assert_a_failed_collection_is_not_counted(rows, "unit late fault", leg_type="look", sheet=True, raw_frames=True)
+
+    def test_every_hash_and_whole_file_read_of_step_7_is_a_typed_collection_step(self) -> None:
+        """The class of sol r3 B2 and B3, read from the script: in step 7 every hash and every whole-file read is inside an Invoke-DvCollect action, and only the reads named
+        here have no size limit (an export's stage profile grows with its frame count, and the compose marker is read after result.json is bound)."""
+        probe = self.tmp / "step7-probe.ps1"
+        probe.write_text("""param([string]$Leg)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Leg, [ref]$null, [ref]$null)
+$step7 = $ast.Extent.Text.IndexOf('# --- 7. read the evidence')
+if ($step7 -lt 0) { throw 'step 7 was not found' }
+foreach ($n in $ast.FindAll({ param($x) $x -is [Management.Automation.Language.CommandAst] -or $x -is [Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+    if ($n.Extent.StartOffset -lt $step7) { continue }
+    $name = $(if ($n -is [Management.Automation.Language.CommandAst]) { $n.GetCommandName() } else { [string]$n.Member })
+    if ($name -cnotin 'Get-DvSha256OfBytes', 'Get-DvSha256OfFile', 'Read-DvBoundedFileBytes', 'ReadAllBytes', 'ReadAllText', 'ReadAllLines', 'Get-Content', 'Get-FileHash') { continue }
+    $guard = $n.Parent
+    while ($null -ne $guard -and -not ($guard -is [Management.Automation.Language.CommandAst] -and $guard.GetCommandName() -ceq 'Invoke-DvCollect')) { $guard = $guard.Parent }
+    "$(if ($null -eq $guard) { 'BARE' } else { 'TYPED' }) $($n.Extent.Text)"
+}
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Leg", str(DV / "Invoke-VenueLeg.ps1")])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        found = proc.stdout.splitlines()
+        self.assertEqual([f for f in found if not f.startswith("TYPED ")], [], "outside its typed step")
+        self.assertEqual([f for f in found if "::ReadAll" in f or "Get-Content" in f],
+                         ["TYPED [IO.File]::ReadAllBytes($dst)", "TYPED [IO.File]::ReadAllText($composeShare)"], "a whole-file read with no size limit")
+        self.assertEqual(sum("Read-DvBoundedFileBytes" in f for f in found), 4, found)
+
+    def test_the_bounded_read_gives_the_whole_file_or_refuses_it_around_every_limit(self) -> None:
+        """Sizes around each limit and each 65536-byte read, from a file and from a stream that reports another length than it gives (the check while reading)."""
+        probe, scratch = self.tmp / "bounded-probe.ps1", self.tmp / "record.bin"
+        probe.write_text("""param([string]$Dv, [string]$Scratch)
+$ErrorActionPreference = 'Stop'
+class ReportsStream : IO.MemoryStream {
+    [long]$Reported
+    ReportsStream([byte[]]$b, [long]$r) : base($b) { $this.Reported = $r }
+    [long] get_Length() { return $this.Reported }
+}
+$module = Import-Module (Join-Path $Dv 'DualVenueRunner.psm1') -DisableNameChecking -PassThru
+function Said([scriptblock]$Read, [byte[]]$Want) {
+    try { $got = & $Read } catch { return ([string]$_.Exception.Message).Split(':')[0] }
+    if ($got -isnot [byte[]] -or -not [Linq.Enumerable]::SequenceEqual([byte[]]$got, $Want)) { return 'OTHER_BYTES' }
+    'whole'
+}
+$random = [Random]::new(7); $n = 0
+foreach ($max in 0, 1, 100, 65535, 65536, 65537, 131072) {
+    foreach ($size in @(0, 1, ($max - 1), $max, ($max + 1), (2 * $max), 65535, 65536, 65537 | Where-Object { $_ -ge 0 } | Sort-Object -Unique)) {
+        $bytes = [byte[]]::new($size); $random.NextBytes($bytes)
+        [IO.File]::WriteAllBytes($Scratch, $bytes)
+        $want = $(if ($size -le $max) { 'whole' } else { 'EVIDENCE_TOO_LARGE' })
+        $said = [ordered]@{ file = Said { Read-DvBoundedFileBytes $Scratch $max } $bytes }
+        foreach ($reported in 0, $size, $max) { $said["stream reporting $reported"] = Said { & $module { param($s, $m) Read-DvBoundedStreamBytes $s $m } ([ReportsStream]::new($bytes, $reported)) $max } $bytes }
+        foreach ($k in $said.Keys) { $n++; if ($said[$k] -cne $want) { "WRONG max=$max size=$size $k said=$($said[$k]) want=$want" } }
+    }
+}
+"CASES=$n LIMIT=$(& $module { $script:EvidenceRecordMaxBytes })"
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(DV), "-Scratch", str(scratch)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, r"\ACASES=178 LIMIT=16777216\r?\n\Z")
+
+    def test_the_verifier_reads_um_run_and_contact_frames_as_the_base_did(self) -> None:
+        """sol r3 B4: the strict reader and the size limit are for the three files this card names. um-run.json and contact-frames.json are accepted and refused, and read, by
+        the statement that stood in Read-DvEvidenceSet before this card, which is the oracle here. The three named files keep the strict reader on the same bytes."""
+        whole = b'{"exitCode":0,"files":[1]}'
+        cases = {"whole": whole, "NUL after": whole + b"\0", "trailing comma": whole[:-1] + b",}", "a member twice": b'{"exitCode":0,"exitCode":1}', "two cases of a member": b'{"exitCode":0,"ExitCode":1}',
+                 "text after": whole + b"{}", "cut": whole[:9], "empty": b"", "null": b"null", "one-element array": b"[{}]", "a number": b"7", "not UTF-8": b'{"a":"\xff"}',
+                 "BOM": b"\xef\xbb\xbf" + whole, "comment": whole + b"/**/", "over the limit": whole + b" " * 4096}
+        (self.tmp / "cases.json").write_text(json.dumps([[what, base64.b64encode(data).decode("ascii")] for what, data in cases.items()]), encoding="utf-8")
+        dv = self.mutated_runner([("DualVenueRunner.psm1", self.SIZE_LIMIT, "$script:EvidenceRecordMaxBytes = 4096")])
+        probe = self.tmp / "verifier-probe.ps1"
+        probe.write_text("""param([string]$Dv, [string]$Cases, [string]$Scratch)
+$ErrorActionPreference = 'Stop'
+$module = Import-Module (Join-Path $Dv 'DualVenueRunner.psm1') -DisableNameChecking -PassThru
+[void](New-Item -ItemType Directory -Force -Path (Join-Path $Scratch 'logs'))
+$files = [ordered]@{ summaryJsonSha256 = 'summary.json'; evidenceManifestSha256 = 'evidence-manifest.json'; resultJsonSha256 = 'result.json'; logSha256 = 'logs\\smoke-run.log'
+                     umRunJsonSha256 = 'um-run.json'; contactFramesJsonSha256 = 'contact-frames.json' }
+$plain = [Text.Encoding]::UTF8.GetBytes('{}'); $plainSha = Get-DvSha256OfBytes $plain; $claims = [ordered]@{}
+foreach ($key in $files.Keys) { [IO.File]::WriteAllBytes((Join-Path $Scratch $files[$key]), $plain); $claims[$key] = $plainSha }
+$n = 0
+foreach ($case in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
+    $bytes = [Convert]::FromBase64String($case[1])
+    foreach ($key in $files.Keys) {
+        $name = $files[$key]; $path = Join-Path $Scratch $name; $value = $null; $why = $null
+        if ($key -cin 'umRunJsonSha256', 'contactFramesJsonSha256') {
+            try { $value = & $module { param($b) (ConvertTo-DvText $b) | ConvertFrom-Json -ErrorAction Stop } $bytes } catch { $why = "EVIDENCE_UNPARSABLE: $name is not valid JSON" }
+        } elseif ($key -cne 'logSha256') {
+            if ($bytes.Length -gt 4096) { $why = "EVIDENCE_TOO_LARGE: $name has $($bytes.Length) bytes, over the 4096-byte limit of one evidence record" }
+            elseif ($null -eq (ConvertFrom-DvStrictJsonBytes -Bytes $bytes)) { $why = "EVIDENCE_UNPARSABLE: $name is not valid JSON (one whole object, strict UTF-8)" }
+        }
+        [IO.File]::WriteAllBytes($path, $bytes); $claims[$key] = Get-DvSha256OfBytes $bytes
+        $set = & $module { param($r, $d) Read-DvEvidenceSet -Receipt $r -EvidenceDir $d } ([pscustomobject]@{ evidence = [pscustomobject]$claims }) $Scratch
+        [IO.File]::WriteAllBytes($path, $plain); $claims[$key] = $plainSha; $n++
+        $got = @($set.invalid) + @($set.incomplete) -join '; '
+        if ($got -cne [string]$why -or $set.complete -ne ($null -eq $why)) { "WRONG $($case[0]) in $($name): complete=$($set.complete) said='$got' want='$why'" }
+        elseif ($key -ceq 'umRunJsonSha256' -and $set.complete -and (ConvertTo-Json -Compress -InputObject $set.umRun) -cne (ConvertTo-Json -Compress -InputObject $value)) { "WRONG $($case[0]): um-run.json is read as another value" }
+    }
+}
+"CASES=$n"
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(dv), "-Cases", str(self.tmp / "cases.json"), "-Scratch", str(self.tmp / "verifier-probe")])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [f"CASES={6 * len(cases)}"])
+
 # ---------------------------------------------------------------------------------------------------
 # DUAL-VENUE-EVIDENCE-2 round 1 (successor of PR #207; sol r2 BLOCKER: Test-DvReceiptValid validated a hand-built production PASS).
 # CLASS: a receipt is valid ONLY when EVERY claim is re-derived from a COMMITTED blob or a HASHED artifact; no self-asserted field
