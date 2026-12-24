@@ -1465,9 +1465,11 @@ TEST(LookAssistSamplerProcess, StageTimesOfAChildThatHasNotEndedAreNotRead)
     };
     const QByteArray text = stderrOf([&] { outcomeOf(child, clipJob(path, 2, 1), cancelled); });
     ASSERT_TRUE(attached);
-    // Nor can its folder go while it runs, and the sampler has stopped.
-    const std::string lines = markedLines(text), folder = "\nfolder_not_removed path=" + QDir::toNativeSeparators(dir.path()).toStdString();
-    ASSERT_EQ("not_collected reason=child_still_running" + folder, lines.substr(0, lines.rfind('\\')));
+    // Windows may have closed its files by then, or not. Its folder is gone, or it is there and named.
+    std::string expected = "not_collected reason=child_still_running";
+    for (const QString &left : QDir(dir.path()).entryList(QDir::Dirs | QDir::NoDotAndDotDot))
+        expected += "\nfolder_not_removed path=" + QDir::toNativeSeparators(dir.filePath(left)).toStdString();
+    ASSERT_EQ(expected, markedLines(text));
     bool gone = false;   // it ended with that thread
     if (const HANDLE process = id.open(SYNCHRONIZE, &gone))
     {
@@ -1528,7 +1530,8 @@ TEST(LookAssistSamplerProcess, StageTimesWithNoFileNamedReachThePlayersStderr)
 /* The writer opens no file while timing is off. A name that is still set can be on a share that hangs, and a lookup there would
  * hold up the first sample. With no name set the player has none made up either. The child ends with 19 when it looks a timing file
  * up, which it does do while timing is on, and with 20 when it was given a made-up name for nothing. The player looks for a file
- * only when it made the name up. */
+ * only when it made the name up. A named file it only gives its full name, and Qt tells the watch of that too, though it asks no
+ * disk then: so the player may cause as many calls as that alone does, and not one more. */
 TEST(LookAssistSamplerProcess, AStageTimingFileIsNotLookedUpWhileTimingIsOff)
 {
     const QString path = tinyClip();
@@ -1546,15 +1549,18 @@ TEST(LookAssistSamplerProcess, AStageTimingFileIsNotLookedUpWhileTimingIsOff)
             ASSERT_TRUE(SetEnvironmentVariableW(L"MLVAPP_STAGE_TIMING", value));   // qputenv() cannot set an empty value
             const bool on = value && *value && std::wcscmp(value, L"0") != 0;
             looks = 0;
+            int naming = 0;
             std::string fallback;
             stderrOf([&] {
                 const LookupWatch watch([&](const QString &name) {
                     if (name.contains(QStringLiteral("/sampler_")) || (!named.isEmpty() && name.startsWith(named))) ++looks;
                 });
+                if (!named.isEmpty() && QDir(named).absolutePath() == named) naming = looks.exchange(0);
                 fallback = outcomeOf(child, clipJob(path, 2, 1)).fallback.toStdString();
             });
             ASSERT_EQ(std::string(on ? "child_exit_19" : ""), fallback);
-            ASSERT_EQ(on && named.isEmpty(), looks.load() > 0);
+            if (named.isEmpty()) ASSERT_EQ(on, looks.load() > 0);
+            else ASSERT_EQ(naming, looks.load());
         }
     ASSERT_TRUE(QDir(dir.path()).isEmpty());
 }
