@@ -69,6 +69,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_look_assist_dynamic.cpp \
     $$REPO_ROOT/tests/console/test_rendered_video_runner.cpp \
     $$REPO_ROOT/tests/console/test_single_frame_export_runner.cpp \
+    $$REPO_ROOT/tests/console/test_export_clip_hold.cpp \
     $$REPO_ROOT/tests/console/test_sync_download_waiter.cpp \
     $$REPO_ROOT/tests/console/test_download_manager.cpp \
     $$REPO_ROOT/tests/console/test_playback_gate_policy.cpp \
@@ -198,6 +199,7 @@ HEADERS += \
     $$REPO_ROOT/src/batch/BatchRunner.h \
     $$REPO_ROOT/src/batch/RawAspectStretchPolicy.h \
     $$REPO_ROOT/platform/qt/ClipLifecycleBarrier.h \
+    $$REPO_ROOT/platform/qt/ExportClipHold.h \
     $$REPO_ROOT/platform/qt/ExportDimensions.h \
     $$REPO_ROOT/platform/qt/ExportProcess.h \
     $$REPO_ROOT/platform/qt/DualIsoLevelSyncPolicy.h \

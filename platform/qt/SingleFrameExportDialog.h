@@ -10,6 +10,7 @@
 
 #include <QDialog>
 #include "SingleFrameExportRunner.h"
+#include "ClipLifecycleBarrier.h"
 #include "../../src/mlv_include.h"
 
 class QCloseEvent;
@@ -23,7 +24,7 @@ class SingleFrameExportDialog : public QDialog
     Q_OBJECT
 
 public:
-    explicit SingleFrameExportDialog(QWidget *parent = 0, mlvObject_t *pMlvObject = 0, QString fileName = QString( "" ), int frameNr = 0, double stretchX = 1.0, double stretchY = 1.0);
+    explicit SingleFrameExportDialog(QWidget *parent, mlvObject_t *pMlvObject, ClipLifecycleBarrier &clipBarrier, QString fileName, int frameNr, double stretchX, double stretchY);
     ~SingleFrameExportDialog();
 
 public slots:
@@ -39,12 +40,15 @@ private slots:
 
 private:
     void setExportBusy(bool busy);
+    bool startOnClip(std::function<SingleFrameExportResult()> work);
     void exportViaQt( void );
     void exportDng( void );
 
     Ui::SingleFrameExportDialog *ui;
     SingleFrameExportRunner m_runner;
     mlvObject_t *m_pMlvObject;
+    ClipLifecycleBarrier &m_clipBarrier;
+    const uint64_t m_clipGeneration;
     QString m_fileName;
     QString m_lastPath;
     int m_frameNr;

@@ -33,6 +33,7 @@
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
+#include "ExportClipHold.h"
 #include "DynamicLookAssistSampler.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
@@ -2540,6 +2541,7 @@ private:
     void openSession(QString fileNameSession );
     void saveSession( QString fileName );
     void applyEffectiveDualIsoPlaybackSettings( void );
+    void settleClipAfterPlayStop( void );
     /* Phase 4E: Playback Quality dial helpers. */
     void initPlaybackQualityFromSettings( void );
     void initPlaybackPreviewModeFromSettings( void );

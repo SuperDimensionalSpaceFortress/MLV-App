@@ -8,6 +8,7 @@
 #include "SingleFrameExportDialog.h"
 #include "ui_SingleFrameExportDialog.h"
 #include "StretchFactors.h"
+#include "ExportClipHold.h"
 
 #include <QCloseEvent>
 #include <QFileDialog>
@@ -29,12 +30,15 @@
 //Constructor
 SingleFrameExportDialog::SingleFrameExportDialog(QWidget *parent,
                                                  mlvObject_t *pMlvObject,
+                                                 ClipLifecycleBarrier &clipBarrier,
                                                  QString fileName,
                                                  int frameNr,
                                                  double stretchX,
                                                  double stretchY) :
     QDialog(parent),
-    ui(new Ui::SingleFrameExportDialog)
+    ui(new Ui::SingleFrameExportDialog),
+    m_clipBarrier(clipBarrier),
+    m_clipGeneration(clipBarrier.generation())
 {
     ui->setupUi(this);
     setWindowFlags( Qt::Dialog | Qt::WindowTitleHint | Qt::WindowCloseButtonHint );
@@ -84,6 +88,12 @@ void SingleFrameExportDialog::setExportBusy(bool busy)
     ui->pushButtonCancel->setEnabled( !busy );
     ui->comboBoxCodec->setEnabled( !busy );
     ui->pushButtonOk->setText( busy ? tr( "Exporting..." ) : tr( "Export" ) );
+}
+
+// The worker borrows the clip until the job ends. A clip that changed since the dialog opened is never read: no start.
+bool SingleFrameExportDialog::startOnClip(std::function<SingleFrameExportResult()> work)
+{
+    return m_runner.start( export_clip_hold::withClipBorrow<SingleFrameExportResult>( m_clipBarrier, m_clipGeneration, std::move( work ) ) );
 }
 
 void SingleFrameExportDialog::onExportFinished(const SingleFrameExportResult &result)
@@ -175,7 +185,7 @@ void SingleFrameExportDialog::exportViaQt()
     bool started = false;
     try
     {
-        started = m_runner.start( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx, errSaveTitle, errSaveMsg, errAllocMsg]() -> SingleFrameExportResult {
+        started = startOnClip( [pMlvObject, frameNr, stretchX, stretchY, fileName, codecIdx, errSaveTitle, errSaveMsg, errAllocMsg]() -> SingleFrameExportResult {
         SingleFrameExportResult res;
         //Get frame from library
         const size_t rawImageBytes = (size_t)3
@@ -337,7 +347,7 @@ void SingleFrameExportDialog::exportDng()
     bool started = false;
     try
     {
-        started = m_runner.start( [pMlvObject, codecIdx, frameNr, fileName, picARCopy,
+        started = startOnClip( [pMlvObject, codecIdx, frameNr, fileName, picARCopy,
                          errAllocTitle, errAllocMsg, warnBusyTitle, warnRawTitle, warnRawMsg]() -> SingleFrameExportResult {
         SingleFrameExportResult res;
         int32_t localPicAR[4] = { picARCopy[0], picARCopy[1], picARCopy[2], picARCopy[3] };

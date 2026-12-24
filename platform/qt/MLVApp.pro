@@ -396,6 +396,7 @@ macx: SOURCES += ../cocoa/avf_lib/avf_lib.m
 HEADERS += MainWindow.h \
            ClipLifecycleBarrier.h \
            LookAssistAnalysisPump.h \
+           ExportClipHold.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \

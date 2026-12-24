@@ -245,6 +245,11 @@ public:
     void hold( std::function<void()> work ) { m_held.push_back( std::move( work ) ); }
 
     void setExternalHold( bool held ) { m_externalHold = held; }
+    bool externalHold() const { return m_externalHold; }
+    // Something else reads the clip: an analysis session or a single-frame export. Timers and events ask this.
+    bool clipIsHeld() const { return sessionOpen() || m_externalHold; }
+    // The same for a site that the analysis's own GUI-side steps also call: those are no pump turn.
+    bool arrivedWhileClipIsHeld() const { return pumping() || m_externalHold; }
     QVector<std::function<void()>> releaseExternalHold()
     {
         m_externalHold = false;
