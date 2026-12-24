@@ -229,7 +229,8 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
     sliders.setDualIsoBlackDelta(64);
     for (const auto &expected : std::vector<llrawproc_runtime_state_t>{
              {1,-1,1.0,-1,0,0,0}, {1,-2,1.0,-1,0,0,0}, {-2,-1,1.0,64,0,0,0},
-             {1,-1,-2.0,-1,0,0,0}, {1,-2,-2.013,64,0,0,0}})
+             {1,-1,-2.0,-1,0,0,0}, {1,-2,-2.013,64,0,0,0},
+             {1,1,-3.0,-1,0,0,0}, {1,2,-3.0,-1,0,0,0}})
     {
         raw->diso_pattern = expected.diso_pattern;
         raw->diso_auto_correction = expected.diso_auto_correction;

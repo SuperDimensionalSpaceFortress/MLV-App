@@ -24616,9 +24616,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         else
         {
             startDynamicLookAssistSamplingForReceipt( receipt, analysisFrame, m_lastLookAssistWbBounds );
-            dynamicSamplingStartedAsync = !export_receipt::isLookAssistDisabledByEnv()
-                                       && m_pMlvObject
-                                       && getMlvFrames( m_pMlvObject ) > 1;
+            dynamicSamplingStartedAsync = m_dynamicLookAssistSampler.isSamplingInFlight();
         }
     }
     else
@@ -26799,7 +26797,7 @@ QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot
 
 // Snapshot at curve delivery and after Play has normalized the cut. A receipt
 // reload, a different clip, or an uncommitted slider edit invalidates the replay.
-QString MainWindow::dynamicReplayBinding()
+QString MainWindow::dynamicReplayBinding( const llrawproc_runtime_state_t *sampled )
 {
     if( m_slidersDetachedFromReceipt || !m_activeDynamicLookReceipt || !receiptOwnedByLoadedClip( "dynamic-replay" )
         || m_activeDynamicLookReceipt != ACTIVE_RECEIPT || !ACTIVE_RECEIPT->lookAssistEnabled()
@@ -26820,7 +26818,11 @@ QString MainWindow::dynamicReplayBinding()
     ReceiptSettings live = *ACTIVE_RECEIPT;
     captureReceiptControls( &live );
     llrawproc_runtime_state_t calibration{};
-    if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) )
+    // Delivery identifies the calibration actually sampled. Play reads
+    // the current decoder independently, so a late publication cannot
+    // retroactively change the identity of an already calculated curve.
+    if( sampled ) calibration = *sampled;
+    else if( !DynamicLookAssistSampler::captureCalibration( m_pMlvObject, live, calibration ) )
         return QStringLiteral("invalid");
     writer.writeAttribute( QStringLiteral("dualIsoSeed"), QString::fromLatin1(
         DynamicLookAssistSampler::calibrationId( calibration ) ) );
@@ -26947,10 +26949,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     m_dynamicPendingTrimLaunchTint = launchTint;
     updateLookAssistProgress( 70, tr( "Keyframing Look..." ) );
 
+    const auto launchCalibration = job.calibration;
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint, launchGrade, rawMatches]( const DynamicLookAssistSampler::Result &result )
+        [this, launchExp, launchTemp, launchTint, launchGrade, launchCalibration, rawMatches]( const DynamicLookAssistSampler::Result &result )
         {
             const auto resumeIfWaiting = [this]( const void *identity )
             {
@@ -27022,7 +27025,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( QString::fromLatin1( QCryptographicHash::hash(
                         ACTIVE_RECEIPT->lookAssistKeyframes().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) )
                     .arg( bool01( rawMatches && result.allSamplesMeasured && result.workersSampled > 0 ) )
-                    .arg( dynamicReplayBinding() )
+                    .arg( dynamicReplayBinding( &launchCalibration ) )
                     .arg( m_clipOpenGeneration ) );
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );

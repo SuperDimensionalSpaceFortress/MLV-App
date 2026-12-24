@@ -121,7 +121,7 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString src = QString::fromUtf8(file.readAll());
     const int snapshot = src.indexOf(QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot )"));
-    const int replay = src.indexOf(QStringLiteral("QString MainWindow::dynamicReplayBinding()"), snapshot);
+    const int replay = src.indexOf(QStringLiteral("QString MainWindow::dynamicReplayBinding( const llrawproc_runtime_state_t *sampled )"), snapshot);
     const int start = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), replay);
     const int worker = src.indexOf(QStringLiteral("m_dynamicLookAssistSampler.start("), start);
     const int check = src.indexOf(QStringLiteral("launchGrade != dynamicSamplingGrade()"), worker);
@@ -151,6 +151,11 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
         ASSERT_TRUE(src.mid(replay, copy - replay).contains(input));
     }
     ASSERT_TRUE(src.contains(QStringLiteral("rawMatches && result.allSamplesMeasured")));
+    ASSERT_TRUE(src.mid(replay, copy - replay).contains(QStringLiteral("if( sampled ) calibration = *sampled;")));
+    ASSERT_TRUE(src.mid(start, worker - start).contains(QStringLiteral("const auto launchCalibration = job.calibration;")));
+    ASSERT_TRUE(src.indexOf(QStringLiteral(".arg( dynamicReplayBinding( &launchCalibration ) )"), install) > install);
+    ASSERT_EQ(1, src.count(QStringLiteral(".arg( dynamicReplayBinding() )")));
+    ASSERT_EQ(3, src.count(QStringLiteral("dynamicSamplingStartedAsync = m_dynamicLookAssistSampler.isSamplingInFlight();")));
     const int applied = src.indexOf(QStringLiteral("const auto replayEvidence = "));
     ASSERT_TRUE(applied > 0);
     ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoAliasMapMode( m_pMlvObject )")));

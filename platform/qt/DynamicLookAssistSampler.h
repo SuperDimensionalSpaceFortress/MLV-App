@@ -81,7 +81,9 @@ public:
         if( method != -1 && method != -2 && method != 1 && method != 2 ) return false;
         if( live.diso_ev_correction != 1.0
             && !( live.diso_ev_correction <= -0.5 && live.diso_ev_correction >= -6.0 ) ) return false;
-        out = { live.diso_pattern, method > 0 ? -method : method,
+        // The sign determines whether the decoder should recompute a
+        // missing black delta. A pending reset must keep the live method.
+        out = { live.diso_pattern, method,
                 live.diso_ev_correction, live.diso_black_delta, 0, 0, 0 };
         return true;
     }

@@ -518,6 +518,12 @@ could not apply all four grade curves cannot contribute samples. An internal dar
 frame must actually be subtracted on each metered decode and successful RAW patch
 solve. A failed subtraction invalidates the curve, even when RGB decoding succeeds.
 
+For HQ Dual ISO, the private decoder keeps the signed calibration method
+and the exact exposure and black delta captured at launch. This matters
+during a black-level reset. A refused launch leaves no new task to wait
+for. The completion record identifies the calibration used for sampling.
+Play reads the live calibration again so a later change is detectable.
+
 Strict dynamic replay requires a measured anchor, every scheduled sample, and at least one
 measured non-anchor frame. A stable curve may have one key. An interrupted or partial pass
 cannot certify stability. Completion and the end of the Play action must agree on the loaded

@@ -2612,7 +2612,7 @@ private:
     void requestFrameRefresh( bool resetCurrentFrameCache, const char *reason = nullptr );
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
     void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
-    QString dynamicReplayBinding();
+    QString dynamicReplayBinding( const llrawproc_runtime_state_t *sampled = nullptr );
     QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr );
     void deleteSession( void );
     bool isFileInSession( QString fileName );
