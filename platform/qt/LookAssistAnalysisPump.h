@@ -250,9 +250,12 @@ public:
     bool clipIsHeld() const { return sessionOpen() || m_externalHold; }
     // The same for a site that the analysis's own GUI-side steps also call: those are no pump turn.
     bool arrivedWhileClipIsHeld() const { return pumping() || m_externalHold; }
+    // How many exports have ended. A wait that compares it learns that an export ran inside the wait.
+    unsigned long long externalHoldsEnded() const { return m_externalHoldsEnded; }
     QVector<std::function<void()>> releaseExternalHold()
     {
         m_externalHold = false;
+        ++m_externalHoldsEnded;
         if( sessionOpen() ) return {};
         QVector<std::function<void()>> held;
         held.swap( m_held );
@@ -407,6 +410,7 @@ private:
     int m_pumpDepth = 0;
     bool m_drainingRender = false;
     bool m_externalHold = false;
+    unsigned long long m_externalHoldsEnded = 0;
     QVector<std::function<void()>> m_held;
     InputHold m_inputHold{ this };
 };

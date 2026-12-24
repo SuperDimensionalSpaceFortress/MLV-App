@@ -102,8 +102,8 @@ constexpr int kBaselineRetryMs = 3000;
 
 // Look Assist waits for a settled baseline frame. If none came after kBaselineRetryMs, `retry` asks for one more render (it
 // returns false when nothing is left to wait for); kBaselineRetryMs later `abandon` gives the grade up. An export draws no
-// preview, so its time is not counted: a retry that comes due then runs after it, and a give-up that comes due then gets a
-// full wait of its own after it.
+// preview: a retry that comes due during one runs after it, and a give-up whose wait met one, wherever in the wait it
+// began or ended, waits kBaselineRetryMs again after it.
 inline void armBaselineRetry( look_assist_pump::AnalysisPump &pump,
                               const std::function<void( int, std::function<void()> )> &schedule,
                               std::function<bool()> retry, std::function<void()> abandon )
@@ -117,9 +117,11 @@ inline void armBaselineRetry( look_assist_pump::AnalysisPump &pump,
         void arm() const
         {
             const GiveUp self = *this;
-            schedule( kBaselineRetryMs, [self]()
+            const unsigned long long exportsEnded = pump.externalHoldsEnded();
+            schedule( kBaselineRetryMs, [self, exportsEnded]()
             {
                 if( self.pump.externalHold() ) self.pump.hold( [self]() { self.arm(); } );
+                else if( self.pump.externalHoldsEnded() != exportsEnded ) self.arm();
                 else self.pump.runOrHold( self.abandon );
             } );
         }

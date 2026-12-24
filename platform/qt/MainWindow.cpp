@@ -28873,8 +28873,8 @@ void MainWindow::on_actionExport_triggered()
     exportHandler();
 }
 
-// After Play the clip still has the playback debayer and Dual ISO settings. The first frame presented afterwards restores the
-// receipt's; a single-frame export does it first, because no frame is drawn, and the clip is not written, while it runs.
+// The Play stop restores the receipt's debayer and Dual ISO settings, and the first frame presented afterwards sets them again.
+// A single-frame export does that first, so a frame presented late, while the dialog is open, no longer writes the clip.
 void MainWindow::settleClipAfterPlayStop( void )
 {
     if( !m_playbackStopped ) return;
