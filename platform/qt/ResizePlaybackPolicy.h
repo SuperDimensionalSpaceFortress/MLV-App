@@ -34,11 +34,18 @@ inline Action decide( bool openingInProgress, bool lookAssistSessionOpen, bool p
 // timerFrameEvent's duplicate-position suppression during Play: a tick that marks the frame changed while the position
 // has not moved past the last drawn one re-presents nothing. Adversary A2 on c6993e68: a Play that holds ONE frame (a
 // collapsed looped range, e.g. cut 100..100) never advances, so after a KeepPlaying resize the picture kept its old size
-// forever. A resize during Play arms redrawAfterResize, which lets exactly the next draw through. New Look Assist grades that arrive
-// during Play arm it too: the held frame may have been drawn before its own grade was built.
+// forever. A resize during Play arms redrawAfterResize, which lets exactly the next draw through. The tick passes redrawsHeldFrame().
 inline bool suppressDuplicatePlaybackDraw( bool frameChanged, int position, int lastDrawnPosition, bool redrawAfterResize )
 {
     return frameChanged && position == lastDrawnPosition && !redrawAfterResize;
+}
+
+// Whether the frame already on screen may be drawn once more. A resize or an audio start asks for it anywhere. New Dynamic Look Assist
+// grades ask for it too (the frame may have been drawn before its own grade was built), but not while a measurement holds the timeline
+// (playback_frame_range::measuredHoldReached): there one more draw would be counted as one more presented frame. That request waits.
+inline bool redrawsHeldFrame( bool afterResize, bool forDynamicLook, bool measuredHoldReached )
+{
+    return afterResize || ( forDynamicLook && !measuredHoldReached );
 }
 
 inline const char *actionName( Action a )

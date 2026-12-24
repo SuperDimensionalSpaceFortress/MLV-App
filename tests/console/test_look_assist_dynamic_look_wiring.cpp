@@ -516,7 +516,7 @@ TEST(LookAssistDynamicSetWiring, AFrameThatPlayHoldsIsDrawnAgainForANewCurveALos
 {
     const QString source = mainWindowCode();
     ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::redrawHeldFrameForDynamicLook( void )"))
-        .contains(QStringLiteral("if( ui->actionPlay->isChecked() ) m_playbackRedrawAfterResize = true;")));
+        .contains(QStringLiteral("if( ui->actionPlay->isChecked() ) m_dynamicLookRedrawPending = true;")));
     // Every place that gives the active curve new keyframes: the landing, a receipt's curve, a manual offset.
     ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("m_activeDynamicLookCurve = "))));
     ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_activeDynamicLookCurve.applyManualOffset("))));
@@ -614,17 +614,36 @@ TEST(LookAssistDynamicSetWiring, APublicationThatGetsNoMemoryToBeHeldStaysInTheO
         .contains(QStringLiteral("QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );")));
 }
 
+TEST(LookAssistDynamicSetWiring, EveryDynamicLookRedrawOfAHeldFrameGoesThroughTheHoldDecision)
+{
+    // A census: the resize flag is set by its two users only, the Dynamic Look flag by redrawHeldFrameForDynamicLook() only, and both
+    // meet in the one draw decision, after the poll and with the hold read after this tick's advance.
+    const QString source = mainWindowCode();
+    ASSERT_EQ(2, static_cast<int>(source.count(QStringLiteral("m_playbackRedrawAfterResize = true;")))); // the resize and the audio start
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLookRedrawPending = true;"))));
+    ASSERT_EQ(8, static_cast<int>(source.count(QStringLiteral("redrawHeldFrameForDynamicLook(")))); // the definition and seven callers
+    const QString tick = functionCode(source, QStringLiteral("void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )"));
+    ASSERT_EQ(2, static_cast<int>(tick.count(QStringLiteral("m_dynamicLookRedrawPending = false;")))); // a stopped Play and a draw
+    ASSERT_EQ(4, static_cast<int>(source.count(QStringLiteral("m_dynamicLookRedrawPending")))); // set, decision, the two clears
+    const int advance = tick.indexOf(QStringLiteral("playbackHandling( timeDiff );"));
+    const int poll = tick.indexOf(QStringLiteral("pollDynamicLookSet();"));
+    const int decision = tick.indexOf(QRegularExpression(QStringLiteral(
+        "redrawsHeldFrame\\( m_playbackRedrawAfterResize, m_dynamicLookRedrawPending,\\s*"
+        "measuredPlayHold\\(\\) != playback_frame_range::MeasuredHold::None \\)")));
+    ASSERT_TRUE(advance > 0 && poll > advance && decision > poll);
+}
+
 TEST(LookAssistDynamicSetWiring, OnlyAnIsolatedAutomationRunCanHoldPlayWithoutADraw)
 {
-    // playbackHandling's two measurement holds return before the tick marks a frame changed, so redrawHeldFrameForDynamicLook() draws
-    // nothing there. Both ask m_automationPacingIsolated first (the paced one through pacedMeasuredHoldReached, whose rows are in
-    // test_playback_frame_range.cpp), and only the three automation entries set that: a user's Play never holds this way.
+    // playbackHandling's two measurement holds need m_automationPacingIsolated (the rows of measuredHoldReached are in
+    // test_resize_playback_policy.cpp), and only the three automation entries set that: a user's Play never holds this way.
     const QString source = mainWindowCode();
     const QString playback = functionCode(source, QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
     ASSERT_TRUE(playback.contains(QRegularExpression(QStringLiteral(
-        "if\\( playback_frame_range::pacedMeasuredHoldReached\\( m_automationPacingIsolated, [^{}]*\\{\\s*notePacedMeasuredHold\\(\\);\\s*return;"))));
-    ASSERT_TRUE(playback.contains(QRegularExpression(QStringLiteral(
-        "if\\( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested\\(\\) && programmaticPlayConsumed\\(\\)[^{};]*\\) return;"))));
+        "if\\( measuredHold == playback_frame_range::MeasuredHold::Paced \\)\\s*\\{\\s*notePacedMeasuredHold\\(\\);\\s*return;"))));
+    ASSERT_TRUE(playback.contains(QStringLiteral("if( measuredHold == playback_frame_range::MeasuredHold::Unpaced ) return;")));
+    ASSERT_TRUE(functionCode(source, QStringLiteral("playback_frame_range::MeasuredHold MainWindow::measuredPlayHold( void ) const"))
+        .contains(QStringLiteral("return playback_frame_range::measuredHoldReached( m_automationPacingIsolated,")));
     ASSERT_EQ(1, static_cast<int>(source.count(QRegularExpression(QStringLiteral("m_automationPacingIsolated\\s*=[^=]")))));
     ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::isolateAutomationPacing( const char *site )"))
         .contains(QStringLiteral("m_automationPacingIsolated = true;")));

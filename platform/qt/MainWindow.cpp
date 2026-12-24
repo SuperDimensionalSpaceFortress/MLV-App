@@ -3694,8 +3694,11 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     {
         lastDrawnPlaybackPosition = -1;
         m_playbackRedrawAfterResize = false;
+        m_dynamicLookRedrawPending = false;
     }
-    else if( resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, ui->horizontalSliderPosition->value(), lastDrawnPlaybackPosition, m_playbackRedrawAfterResize ) )
+    else if( resize_playback_policy::suppressDuplicatePlaybackDraw( m_frameChanged, ui->horizontalSliderPosition->value(), lastDrawnPlaybackPosition,
+                 resize_playback_policy::redrawsHeldFrame( m_playbackRedrawAfterResize, m_dynamicLookRedrawPending,
+                     measuredPlayHold() != playback_frame_range::MeasuredHold::None ) ) )
     {
         /* Fast timer polling (mlvappPlaybackTimerIntervalMs) can mark the
          * frame changed on ticks where elapsed-time pacing advanced zero
@@ -3720,6 +3723,7 @@ void MainWindow::timerFrameEvent( bool predictivePlaybackAdvance )
     {
         m_frameChanged = false; //first do this, if there are changes between rendering
         m_playbackRedrawAfterResize = false;
+        m_dynamicLookRedrawPending = false;
         if( ui->actionPlay->isChecked() )
         {
             lastDrawnPlaybackPosition = ui->horizontalSliderPosition->value();
@@ -14730,6 +14734,19 @@ int MainWindow::openMlv( QString fileName )
     return MLV_ERR_NONE;
 }
 
+// The measured loop armed the paced required-frame hold for the session that is open now.
+bool MainWindow::pacedMeasuredHoldArmed( void ) const
+{
+    return m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive && m_pacedMeasuredHoldSession == m_playbackSmokeSessionId;
+}
+
+// Asked by playbackHandling before it advances, and by timerFrameEvent when it decides whether to draw a held frame once more.
+playback_frame_range::MeasuredHold MainWindow::measuredPlayHold( void ) const
+{
+    return playback_frame_range::measuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), pacedMeasuredHoldArmed(),
+        m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames );
+}
+
 //Handles the playback and must be triggered from timer
 void MainWindow::playbackHandling(int timeDiff)
 {
@@ -14751,10 +14768,9 @@ void MainWindow::playbackHandling(int timeDiff)
         // frame (Bachelor fullscreen, present ~32 ms per 16.7 ms frame: one stall ran 1499 -> 2858). While that loop is armed
         // for this open session, an unpinned paced Play holds once the required source frames are consumed, so the loop's
         // next stop check sees Reached at the required frame; the loop disarms it on exit and the tail plays on.
-        const bool pacedHoldArmed = m_pacedMeasuredHoldSession != 0 && m_playbackSmokeActive
-                                 && m_pacedMeasuredHoldSession == m_playbackSmokeSessionId;
-        if( playback_frame_range::pacedMeasuredHoldReached( m_automationPacingIsolated, mlvappPlaybackUnpacedRequested(), pacedHoldArmed,
-                m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(), m_playRequiredSourceFrames ) )
+        const bool pacedHoldArmed = pacedMeasuredHoldArmed();
+        const playback_frame_range::MeasuredHold measuredHold = measuredPlayHold();
+        if( measuredHold == playback_frame_range::MeasuredHold::Paced )
         {
             notePacedMeasuredHold();
             return;
@@ -14769,9 +14785,7 @@ void MainWindow::playbackHandling(int timeDiff)
         // (r1 venue: Reached at 480 frames, seen at 615). Once the required source frames are consumed, hold.
         // REFERENCE-FRAME-PRESENTED-COUNT-LOOP-EXIT-1 r8 fix 1 (adversary A1): a pinned capture holds one frame later, on its
         // identity frame start + N (the counter counts the start frame, so consumed == required is the playhead on start + N - 1).
-        if( m_automationPacingIsolated && mlvappPlaybackUnpacedRequested() && programmaticPlayConsumed()
-         && playback_frame_range::pinnedUnpacedHoldReached( m_playbackSmokeTargetPresentedFrames, m_sourceAdvance.consumed(),
-                                                            m_playRequiredSourceFrames ) ) return;
+        if( measuredHold == playback_frame_range::MeasuredHold::Unpaced ) return;
 
         //when on last frame (r32 fix iteration 2, adversary A1 + A2 on 03850f7b: under conform with Drop Frame and Loop the
         //drop-frame engine owns the wrap from the last frame -- see playback_frame_range::outerLastFrameBranchHandlesTick;
@@ -26489,11 +26503,11 @@ void MainWindow::refreshActiveDynamicLookCurveFromReceipt( ReceiptSettings *rece
     }
 }
 
-// A loop that holds one frame draws it once, and only a draw looks its grade up: a new curve needs one more. The two measurement holds in
-// playbackHandling draw nothing more. Only an isolated automation run enters them, and there one more draw would be a measured frame.
+// A loop that holds one frame draws it once, and only a draw looks its grade up: a new curve needs one more. While a measurement holds the
+// timeline (measuredPlayHold, isolated automation runs only) the request waits: one more draw would be counted as a presented frame.
 void MainWindow::redrawHeldFrameForDynamicLook( void )
 {
-    if( ui->actionPlay->isChecked() ) m_playbackRedrawAfterResize = true;
+    if( ui->actionPlay->isChecked() ) m_dynamicLookRedrawPending = true;
 }
 
 static dynamic_look::Tuple dynamicLookGradeAt( const lookassist::LookAssistKeyframeCurve &curve, int frameIndex )

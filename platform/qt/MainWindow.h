@@ -1035,6 +1035,8 @@ private:
     // PLAYER-FULLSCREEN-KEEPS-PLAYING-1 (adversary A2): a resize during Play redraws the current position once, past
     // timerFrameEvent's duplicate-position suppression (a Play that holds one frame never advances to redraw it).
     bool m_playbackRedrawAfterResize = false;
+    // The same for a new Dynamic Look Assist grade, but it waits while a measurement holds the timeline (measuredPlayHold).
+    bool m_dynamicLookRedrawPending = false;
     int m_currentFrameIndex;
     double m_newPosDropMode;
     bool m_dontDraw;
@@ -2537,6 +2539,8 @@ private:
     void beginMeasuredDispatchLoop( void );
     void endMeasuredDispatchLoop( void );
     void notePacedMeasuredHold( void );
+    bool pacedMeasuredHoldArmed( void ) const;
+    playback_frame_range::MeasuredHold measuredPlayHold( void ) const;
     void finishPresentedFrame( uint64_t displayFrame,
                                RenderFrameThread::ReadyFrame &readyFrame,
                                const PresentationRequestContext &requestContext,
