@@ -650,6 +650,8 @@ _STOP_CALL = re.compile(r'programmaticStop\s*\(\s*"([^"]+)"')
 
 
 _DIGITS = "0123456789"
+# The only characters that can start a token handled specially by strip_cpp.
+_CPP_TOKEN_START = re.compile(r"""[/R0-9."']""")
 # C++14 [lex.ppnumber]: pp-number: digit | . digit | pp-number (digit | identifier-nondigit | ' digit | ' nondigit | e+ | e- | p+ | p- | .)
 _PP_NUMBER = re.compile(r"\.?[0-9](?:[eEpP][+-]|'[0-9A-Za-z_]|[0-9A-Za-z_.])*")
 
@@ -717,9 +719,14 @@ def strip_cpp(text: str) -> tuple[str, str]:
             keep.append(text[i:j])
             i = j
             continue
-        blank.append(c)
-        keep.append(c)
-        i += 1
+        # This character was ordinary. Copy up to the next possible token in
+        # one slice, retaining the original text for the preceding-character test.
+        start = _CPP_TOKEN_START.search(text, i + 1)
+        end = start.start() if start else n
+        chunk = text[i:end]
+        blank.append(chunk)
+        keep.append(chunk)
+        i = end
     return "".join(blank), "".join(keep)
 
 
@@ -993,11 +1000,13 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
     for marker in LOOP_OFF_ENTRY_MARKERS:
         if marker not in main_keep:
             problems.append(f"missing Loop-off at an automation entry: {marker}")
-    problems.extend(_scan_stop_sites(main_blank, main_keep))
-    problems.extend(_scan_counter_writes(main_blank, main_keep))
+    # Offsets belong to this exact source revision. Never reuse them across mutations.
+    spans = function_spans(main_blank)
+    problems.extend(_scan_stop_sites(main_blank, main_keep, spans))
+    problems.extend(_scan_counter_writes(main_blank, main_keep, spans))
     problems.extend(_scan_counter_macros(sources, main_blank))
-    problems.extend(_scan_budget_writes(main_blank))
-    problems.extend(_scan_verdict_latch(main_blank))
+    problems.extend(_scan_budget_writes(main_blank, spans))
+    problems.extend(_scan_verdict_latch(main_blank, spans))
     problems.extend(_scan_header_members(sources.get(HEADER_SOURCE, "")))
     problems.extend(_scan_main_pins(sources.get("platform/qt/main.cpp", "")))
     # Interactive handlers are never gated.
@@ -1009,12 +1018,11 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
     return problems
 
 
-def _scan_stop_sites(blank: str, keep: str) -> list[str]:
+def _scan_stop_sites(blank: str, keep: str, spans: list[tuple[int, int, str]]) -> list[str]:
     """ENFORCE-3: every Play stop by enclosing function, the pinned wait statements, the wait loops, the tick feeds."""
     problems: list[str] = []
     if not blank:
         return problems
-    spans = function_spans(blank)
     counts: dict[str, list[int]] = {}
     patterns = (
         re.compile(r"\bactionPlay\s*->\s*setChecked\s*\(\s*false\s*\)"),
@@ -1178,11 +1186,10 @@ def _scan_counter_macros(sources: dict[str, str], main_blank: str) -> list[str]:
     return problems
 
 
-def _scan_counter_writes(blank: str, keep: str) -> list[str]:
+def _scan_counter_writes(blank: str, keep: str, spans: list[tuple[int, int, str]]) -> list[str]:
     problems: list[str] = []
     if not blank:
         return problems
-    spans = function_spans(blank)
     found: dict[str, dict[str, int]] = {}
 
     def note(function: str, kind: str) -> None:
@@ -1260,11 +1267,10 @@ PINNED_BUDGET_WRITES = {
 _SCALAR_WRITE_AFTER = re.compile(_WRITE_OP)   # r31: the shared rule (a parenthesised budget write is a write too)
 
 
-def _scan_budget_writes(blank: str) -> list[str]:
+def _scan_budget_writes(blank: str, spans: list[tuple[int, int, str]]) -> list[str]:
     problems: list[str] = []
     if not blank:
         return problems
-    spans = function_spans(blank)
     for member, (allowed, pins) in PINNED_BUDGET_WRITES.items():
         found: dict[str, int] = {}
         for match in re.finditer(rf"\b{member}\b", blank):
@@ -1327,11 +1333,10 @@ _LATCH_READ = re.compile(r"\s*\.\s*(?:exitCode|pending|armed)\s*\(\s*\)")
 _LATCH_CALL = re.compile(r"\s*\.\s*(armPending|fail|resolve)\s*\(")
 
 
-def _scan_verdict_latch(blank: str) -> list[str]:
+def _scan_verdict_latch(blank: str, spans: list[tuple[int, int, str]]) -> list[str]:
     problems: list[str] = []
     if not blank:
         return problems
-    spans = function_spans(blank)
     for match in re.finditer(r"\bm_automationVerdictExitCode\b", blank):
         problems.append(f"platform/qt/MainWindow.cpp:{_line_of(blank, match.start())}: the retired int verdict "
                         "m_automationVerdictExitCode (set only by a timer) is back; use the fail-closed AutomationVerdictLatch")
