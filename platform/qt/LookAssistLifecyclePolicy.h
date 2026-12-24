@@ -4,23 +4,54 @@
 #include <QString>
 #include <chrono>
 #include <functional>
+#include <utility>
 
 namespace look_assist_lifecycle
 {
 
 inline constexpr int automatedLookTimeoutMs = 180000;
 
-// The status bar is shared with decoder and GPU warnings. Only remove the
-// progress text we actually displayed, even if the UI language has changed.
+// The status bar is shared with decoder and GPU warnings. Never displace an
+// active persistent GPU notice, restore it if progress cleanup leaves the bar
+// blank, and only remove the progress text we actually displayed (even if the
+// UI language has changed).
 class ProgressMessage
 {
 public:
+    void setPersistentNoticeProvider( std::function<QString()> provider )
+    {
+        m_persistentNotice = std::move( provider );
+    }
+
     template<class StatusBar>
     void show( StatusBar *bar, const QString &text )
     {
         if( !bar || text.isEmpty() ) return;
+        const QString persistent = persistentNotice();
+        if( !persistent.isEmpty() )
+        {
+            m_text.clear();
+            if( bar->currentMessage() != persistent )
+                bar->showMessage( persistent, 0 );
+            return;
+        }
         m_text = text;
         bar->showMessage( text, 0 );
+    }
+
+    template<class StatusBar>
+    void showTemporary( StatusBar *bar, const QString &text, int timeoutMs )
+    {
+        if( !bar || text.isEmpty() ) return;
+        const QString persistent = persistentNotice();
+        m_text.clear();
+        if( !persistent.isEmpty() )
+        {
+            if( bar->currentMessage() != persistent )
+                bar->showMessage( persistent, 0 );
+            return;
+        }
+        bar->showMessage( text, timeoutMs );
     }
 
     template<class StatusBar>
@@ -29,11 +60,21 @@ public:
         // Retire ownership before clearMessage emits messageChanged.
         QString previous;
         previous.swap( m_text );
-        if( bar && !previous.isEmpty() && bar->currentMessage() == previous )
+        if( !bar ) return;
+        if( !previous.isEmpty() && bar->currentMessage() == previous )
             bar->clearMessage();
+        const QString persistent = persistentNotice();
+        if( !persistent.isEmpty() && bar->currentMessage().isEmpty() )
+            bar->showMessage( persistent, 0 );
     }
 
 private:
+    QString persistentNotice() const
+    {
+        return m_persistentNotice ? m_persistentNotice() : QString();
+    }
+
+    std::function<QString()> m_persistentNotice;
     QString m_text;
 };
 

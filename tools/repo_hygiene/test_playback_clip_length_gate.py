@@ -3484,6 +3484,10 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
         for name, text in (("scheduleAutoPlayNextClip", "msg"), ("updateLookAssistProgress", "message")):
             body = code.split(f"void MainWindow::{name}(", 1)[1].split("\n}", 1)[0]
             self.assertIn(f"m_lookAssistProgressMessage.show( statusBar(), {text} );", body)
+        self.assertIn("m_lookAssistProgressMessage.setPersistentNoticeProvider(", code)
+        resume = code.split("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("m_lookAssistProgressMessage.showTemporary(", resume)
+        self.assertNotIn("statusBar()->showMessage(", resume)
 
     def test_new_visit_detaches_auto_next_before_grading_even_if_delivery_is_held(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])

@@ -6396,6 +6396,68 @@ TEST(LookAssistScene, RelinkingShorterClipPreservesEditedExposureRamp)
     ASSERT_TRUE( reopened.keyframes == curve.keyframes );
 }
 
+TEST(LookAssistScene, RelinkingShorterClipCacheHitPreservesManualOffsetEdits)
+{
+    const QString original = QStringLiteral("0:0:6000:0;119:100:6000:0");
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled( true );
+    receipt.setLookAssistDynamic( true );
+    receipt.setLookAssistKeyframes( original );
+
+    lookassist::LookAssistAnalysisCache cache;
+    lookassist::LookAssistAnalysisCacheEntry entry;
+    entry.key.receiptIdentity = &receipt;
+    entry.key.clipFileName = QStringLiteral("CLIP_A.MLV");
+    entry.key.analysisFrame = 0;
+    entry.key.dynamicEnabled = true;
+    entry.key.baselineValid = true;
+    entry.keyframesSerialized = original;
+    cache.insert( entry );
+
+    // Manual exposure (+10), temperature (+150), and tint (-5) offsets on a 60-frame relinked clip.
+    lookassist::LookAssistKeyframeCurve edited;
+    ASSERT_TRUE( lookassist::LookAssistKeyframeCurve::parse( receipt.lookAssistKeyframes(), &edited ) );
+    edited.applyManualOffset( 10, 150, -5 );
+    receipt.setLookAssistKeyframes( edited.serialize() );
+    ASSERT_EQ( 60, edited.evaluate( 59 ).exposure );
+    ASSERT_EQ( 6150, edited.evaluate( 59 ).temperature );
+    ASSERT_EQ( -5, edited.evaluate( 59 ).tint );
+    ASSERT_TRUE( cache.updateKeyframes( &receipt, receipt.lookAssistKeyframes() ) );
+
+    lookassist::LookAssistAnalysisCacheEntry hit;
+    ASSERT_TRUE( cache.lookup( entry.key, &hit ) );
+    lookassist::LookAssistKeyframeCurve cachedAfterEdit;
+    ASSERT_TRUE( lookassist::LookAssistKeyframeCurve::parse( hit.keyframesSerialized, &cachedAfterEdit ) );
+    ASSERT_EQ( 60, cachedAfterEdit.evaluate( 59 ).exposure );
+    ASSERT_EQ( 6150, cachedAfterEdit.evaluate( 59 ).temperature );
+    ASSERT_EQ( -5, cachedAfterEdit.evaluate( 59 ).tint );
+
+    // MainWindow must keep cache keyframes synced on manual offset and prefer the receipt's
+    // reusable curve over any stale cache entry on cache hit.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int offsetStart = src.indexOf( QStringLiteral("void MainWindow::applyDynamicLookAssistManualOffset(") );
+    const int offsetEnd = src.indexOf( QStringLiteral("\nGpuPreviewProcessingConfig MainWindow::"), offsetStart );
+    ASSERT_TRUE( offsetStart > 0 && offsetEnd > offsetStart );
+    const QString offsetBody = src.mid( offsetStart, offsetEnd - offsetStart );
+    const int setKfAt = offsetBody.indexOf( QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( m_activeDynamicLookCurve.serialize() );") );
+    const int syncCacheAt = offsetBody.indexOf( QStringLiteral("m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );") );
+    ASSERT_TRUE( setKfAt > 0 && syncCacheAt > setKfAt );
+
+    const int cacheStart = src.indexOf( QStringLiteral("bool MainWindow::tryApplyCachedLookAssist(") );
+    const int cacheEnd = src.indexOf( QStringLiteral("\nvoid MainWindow::applyLookAssistFromFrameReady("), cacheStart );
+    ASSERT_TRUE( cacheStart > 0 && cacheEnd > cacheStart );
+    const QString cacheBody = src.mid( cacheStart, cacheEnd - cacheStart );
+    const int receiptReuseAt = cacheBody.indexOf( QStringLiteral("canReuseLookCurve( existingCurve )") );
+    const int elseIfAt = cacheBody.indexOf( QStringLiteral("else if("), receiptReuseAt );
+    const int cachedReuseAt = cacheBody.indexOf( QStringLiteral("canReuseLookCurve( cachedCurve )") );
+    const int cachedOverwriteAt = cacheBody.indexOf( QStringLiteral("receipt->setLookAssistKeyframes( cached.keyframesSerialized );") );
+    ASSERT_TRUE( receiptReuseAt > 0 && elseIfAt > receiptReuseAt && cachedReuseAt > elseIfAt && cachedOverwriteAt > cachedReuseAt );
+    const QString receiptBranch = cacheBody.mid( receiptReuseAt, elseIfAt - receiptReuseAt );
+    ASSERT_TRUE( receiptBranch.contains( QStringLiteral("refreshActiveDynamicLookCurveFromReceipt( receipt );") ) );
+    ASSERT_TRUE( receiptBranch.contains( QStringLiteral("m_lookAssistAnalysisCache.updateKeyframes( receipt, receipt->lookAssistKeyframes() );") ) );
+    ASSERT_FALSE( receiptBranch.contains( QStringLiteral("cached.keyframesSerialized") ) );
+}
+
 TEST(LookAssistScene, AutomatedLookRequiresOrderedKeysInsideTheLoadedClip)
 {
     using look_assist_lifecycle::savedCurveFitsClip;
@@ -6843,23 +6905,84 @@ TEST(LookAssistScene, AutoNextCleanupPreservesGpuFallbackAndReplacementNotices)
     struct Bar {
         QString text;
         int clears = 0;
+        int lastTimeout = -1;
         std::function<void()> onClear;
-        void showMessage( const QString &value, int ) { text = value; }
+        void showMessage( const QString &value, int timeout ) { text = value; lastTimeout = timeout; }
         QString currentMessage() const { return text; }
         void clearMessage() { ++clears; text.clear(); if( onClear ) onClear(); }
     } bar;
+    QString activeGpuNotice;
     look_assist_lifecycle::ProgressMessage progress;
+    progress.setPersistentNoticeProvider( [&]() { return activeGpuNotice; } );
     const QString warning = QStringLiteral("GPU playback stopped. Playback continues on the CPU.");
+    const QString analyzing = QStringLiteral("Analyzing Look Assist...");
+    const QString wb = QStringLiteral("Solving white balance...");
     const QString next = QStringLiteral("Analyzing Look Assist for next clip...");
-    // A failed open can be refused before it posts any progress.
+    const QString refusal = QStringLiteral("Look Assist was not ready in time. Automatic playback stopped.");
+
+    // A2 (startup warning active): progress updates must never displace it and cleanup keeps it.
+    activeGpuNotice = warning;
     bar.showMessage( warning, 0 );
     progress.clear( &bar );
     ASSERT_TRUE( bar.text == warning );
+    progress.show( &bar, analyzing );
+    ASSERT_TRUE( bar.text == warning );
+    ASSERT_EQ( 0, bar.lastTimeout );
+    progress.show( &bar, wb );
+    ASSERT_TRUE( bar.text == warning );
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text == warning );
+
+    // A3 (Auto Next refusal while GPU warning active): persistent warning stays visible without expiry.
+    progress.showTemporary( &bar, refusal, 10000 );
+    ASSERT_TRUE( bar.text == warning );
+    ASSERT_EQ( 0, bar.lastTimeout );
+
+    // A2 (GPU fault lands between two progress updates): subsequent progress preserves warning.
+    activeGpuNotice.clear();
+    bar.clearMessage();
+    bar.clears = 0;
+    progress.show( &bar, analyzing );
+    ASSERT_TRUE( bar.text == analyzing );
+    activeGpuNotice = warning;
+    bar.showMessage( warning, 0 );
+    progress.show( &bar, wb );
+    ASSERT_TRUE( bar.text == warning );
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text == warning );
+
+    // A2 (GPU notice active before sink updates bar): cleanup clears stale progress and restores warning.
+    activeGpuNotice.clear();
+    bar.clearMessage();
+    bar.clears = 0;
+    progress.show( &bar, analyzing );
+    ASSERT_TRUE( bar.text == analyzing );
+    activeGpuNotice = warning;
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text == warning );
+    ASSERT_EQ( 0, bar.lastTimeout );
+
+    // Reentrant clear that drops the GPU notice must not resurrect the cleared warning.
+    activeGpuNotice.clear();
+    bar.clearMessage();
+    bar.clears = 0;
+    progress.show( &bar, analyzing );
+    activeGpuNotice = warning;
+    bar.onClear = [&]() { activeGpuNotice.clear(); };
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text.isEmpty() );
+    bar.onClear = {};
+
+    // A3 (no GPU warning active): temporary refusal shows for 10s and retires progress ownership.
     progress.show( &bar, next );
-    ASSERT_TRUE( bar.text == next );
-    bar.showMessage( warning, 0 );
+    bar.clears = 0;
+    progress.showTemporary( &bar, refusal, 10000 );
+    ASSERT_TRUE( bar.text == refusal );
+    ASSERT_EQ( 10000, bar.lastTimeout );
     progress.clear( &bar );
-    ASSERT_TRUE( bar.text == warning );
+    ASSERT_TRUE( bar.text == refusal );
+    ASSERT_EQ( 0, bar.clears );
+
     // Once retired, the same text posted by another owner is unrelated.
     bar.showMessage( next, 0 );
     progress.clear( &bar );
@@ -6873,6 +6996,19 @@ TEST(LookAssistScene, AutoNextCleanupPreservesGpuFallbackAndReplacementNotices)
     progress.clear( &bar );
     ASSERT_TRUE( bar.text.isEmpty() );
     ASSERT_EQ( 2, bar.clears );
+
+    // MainWindow must wire GpuDeviceLossBreaker::currentNotice() and route Auto Next refusal through showTemporary.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int providerAt = src.indexOf( QStringLiteral("m_lookAssistProgressMessage.setPersistentNoticeProvider(") );
+    const int sinkAt = src.indexOf( QStringLiteral("GpuDeviceLossBreaker::setNoticeSink(") );
+    ASSERT_TRUE( providerAt > 0 && sinkAt > providerAt );
+    ASSERT_TRUE( src.mid( providerAt, sinkAt - providerAt ).contains( QStringLiteral("GpuDeviceLossBreaker::currentNotice()") ) );
+    const int resumeStart = src.indexOf( QStringLiteral("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist(") );
+    const int resumeEnd = src.indexOf( QStringLiteral("\nvoid MainWindow::maybeStartAutoSessionSmokeFromEnv("), resumeStart );
+    ASSERT_TRUE( resumeStart > 0 && resumeEnd > resumeStart );
+    const QString resumeBody = src.mid( resumeStart, resumeEnd - resumeStart );
+    ASSERT_TRUE( resumeBody.contains( QStringLiteral("m_lookAssistProgressMessage.showTemporary(") ) );
+    ASSERT_FALSE( resumeBody.contains( QStringLiteral("statusBar()->showMessage(") ) );
 }
 
 TEST(LookAssistScene, PreparationChecksLiveControlsFirstClipAndRepeatedWork)

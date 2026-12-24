@@ -3009,6 +3009,10 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     llrpSetGpuReconEventLogger( gpuPresentEventLogReconLine );
     // GPU-DEVICE-LOSS-SELF-HEAL-1: the non-modal device-loss notice (a queued startup notice shows now) and the
     // refresh that moves the next frame onto the CPU route without a clip reload.
+    m_lookAssistProgressMessage.setPersistentNoticeProvider( []()
+    {
+        return GpuDeviceLossBreaker::currentNotice();
+    } );
     GpuDeviceLossBreaker::setNoticeSink( [this]( const QString &text )
     {
         if( text.isEmpty() )
@@ -21565,9 +21569,16 @@ bool MainWindow::tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysi
     bool dynamicSamplingStartedAsync = false;
     if( !cached.safetyFallback && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() )
     {
+        LookAssistKeyframeCurve existingCurve;
         LookAssistKeyframeCurve cachedCurve;
-        if( LookAssistKeyframeCurve::parse( cached.keyframesSerialized, &cachedCurve )
-            && canReuseLookCurve( cachedCurve ) )
+        if( LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &existingCurve )
+            && canReuseLookCurve( existingCurve ) )
+        {
+            refreshActiveDynamicLookCurveFromReceipt( receipt );
+            m_lookAssistAnalysisCache.updateKeyframes( receipt, receipt->lookAssistKeyframes() );
+        }
+        else if( LookAssistKeyframeCurve::parse( cached.keyframesSerialized, &cachedCurve )
+                 && canReuseLookCurve( cachedCurve ) )
         {
             receipt->setLookAssistKeyframes( cached.keyframesSerialized );
             refreshActiveDynamicLookCurveFromReceipt( receipt );
@@ -27419,6 +27430,7 @@ void MainWindow::applyDynamicLookAssistManualOffset( int dExp, int dTemp, int dT
 
     m_activeDynamicLookCurve.applyManualOffset( dExp, dTemp, dTint );
     ACTIVE_RECEIPT->setLookAssistKeyframes( m_activeDynamicLookCurve.serialize() );
+    m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
     invalidateGpuPreviewProcessingConfigCache();
 }
 
@@ -32668,7 +32680,10 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
             if( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
                 && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
                 && ui->actionAutoPlayNext->isChecked() && statusBar() )
-                statusBar()->showMessage( tr( "Look Assist was not ready in time. Automatic playback stopped." ), 10000 );
+                m_lookAssistProgressMessage.showTemporary(
+                    statusBar(),
+                    tr( "Look Assist was not ready in time. Automatic playback stopped." ),
+                    10000 );
         } );
 }
 
