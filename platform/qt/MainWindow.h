@@ -34,6 +34,7 @@
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
 #include "DynamicLookAssistSampler.h"
+#include "LookAssistLifecyclePolicy.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
@@ -1341,6 +1342,19 @@ private:
             m_dynamicAutoCalibrationReadyConnection = QMetaObject::Connection();
         }
     }
+    void releaseDynamicAutoCalibrationWaitProgress()
+    {
+        const bool hadWait = m_dynamicAutoCalibrationWaitActive;
+        clearDynamicAutoCalibrationWait();
+        if( look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel(
+                hadWait,
+                m_dynamicLookAssistSampler.isSamplingInFlight(),
+                m_lookAssistPump.sessionOpen(),
+                m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) )
+        {
+            clearLookAssistProgress();
+        }
+    }
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;
@@ -1381,6 +1395,7 @@ private:
     void resetDynamicLookAssistStateForReceipt( ReceiptSettings *receipt )
     {
         m_dynamicLookAssistSampler.cancel();
+        releaseDynamicAutoCalibrationWaitProgress();
         clearDynamicPendingTrim();
         if( receipt ) receipt->setLookAssistKeyframes( QString() );
         m_activeDynamicLookCurve.keyframes.clear();

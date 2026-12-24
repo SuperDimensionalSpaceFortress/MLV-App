@@ -67,6 +67,17 @@ inline bool dualIsoAutoCalibrationSettledForSampling( bool rawFixesEnabled,
     return true;
 }
 
+inline bool shouldClearDynamicWaitProgressOnCancel( bool hadWait,
+                                                    bool samplerInFlight,
+                                                    bool lookAssistPumpOpen,
+                                                    int lookAssistWorkersInFlight )
+{
+    return hadWait
+        && !samplerInFlight
+        && !lookAssistPumpOpen
+        && lookAssistWorkersInFlight == 0;
+}
+
 inline const char *dualIsoAutoCalibrationTimeoutReason( int previewsSeen,
                                                         bool calibrationPending )
 {

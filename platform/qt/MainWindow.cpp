@@ -5504,6 +5504,7 @@ bool MainWindow::freeActiveMlvObjectAfterLifecycleBarrier( const char *reason )
     // PLAYBACK-STARTUP-WAIT-S1-WARM-RECON-DETERMINISM-1 r3 (U-02): the barrier above does not count a queued recon warm
     if( m_pRenderThread ) m_pRenderThread->detachClipBeforeFree();
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     clearDynamicPendingTrim();
     m_dynamicGpuConfigCache.clear();
 
@@ -19580,6 +19581,7 @@ void MainWindow::deleteSession()
     ui->checkBoxLookAssistEnable->setChecked( false );
     ui->checkBoxLookAssistEnable->setEnabled( false );
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     m_activeDynamicLookCurve.keyframes.clear();
     m_activeDynamicLookReceipt = nullptr;
     ui->checkBoxLookAssistDynamic->setChecked( false );
@@ -20144,6 +20146,7 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
             ui->checkBoxLookAssistDynamic->setChecked( receipt->lookAssistDynamic() );
         }
         m_dynamicLookAssistSampler.cancel();
+        releaseDynamicAutoCalibrationWaitProgress();
         refreshActiveDynamicLookCurveFromReceipt( receipt );
         // r18 (adversary r17 dc21c1c9 A1): the selector now shows this receipt's switch. A relabel inside the work above (a nested
         // open in a dialog's pump) read the old selector at the same count, so this write is a regrade too.
@@ -26977,7 +26980,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             if( m_dynamicLookAssistSampler.generation() != expectedSamplerGen )
             {
                 *finished = true;
-                clearDynamicAutoCalibrationWait();
+                releaseDynamicAutoCalibrationWaitProgress();
                 return;
             }
             if( !m_fileLoaded || m_clipOpenGeneration != expectedClipOpenGen
@@ -27042,7 +27045,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             if( m_dynamicLookAssistSampler.generation() != expectedSamplerGen )
             {
                 *finished = true;
-                clearDynamicAutoCalibrationWait();
+                releaseDynamicAutoCalibrationWaitProgress();
                 return;
             }
             if( !m_fileLoaded || m_clipOpenGeneration != expectedClipOpenGen
@@ -27301,6 +27304,7 @@ GpuPreviewProcessingConfig MainWindow::gpuPreviewProcessingConfigForCurrentSetti
 void MainWindow::clearPresentationForClipOpen( const char *reason )
 {
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     m_activeDynamicLookCurve.keyframes.clear();
     m_activeDynamicLookReceipt = nullptr;
     // PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-SETUP-1 Row A: a clip close/open frees the prewarm's staged recon pair
@@ -42256,6 +42260,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "toggle_off" );   // r15 (sol r14 B1): no-op when checked
     ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     clearDynamicPendingTrim();
     m_activeDynamicLookCurve.keyframes.clear();
     m_activeDynamicLookReceipt = nullptr;
@@ -42512,6 +42517,7 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         return;
 
     m_dynamicLookAssistSampler.cancel();
+    releaseDynamicAutoCalibrationWaitProgress();
     clearDynamicPendingTrim();
     ACTIVE_RECEIPT->setLookAssistDynamic( checked );
     logInteractionEvent(

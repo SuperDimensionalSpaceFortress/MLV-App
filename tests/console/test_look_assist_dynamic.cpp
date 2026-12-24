@@ -271,6 +271,28 @@ TEST(LookAssistDynamic, GenuineManualEditDuringOrAfterAutoCalibrationStillCancel
     ASSERT_FALSE(landing.contains(QStringLiteral("dualIsoAutoCalibration")));
 }
 
+TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProgress)
+{
+    using look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel;
+    ASSERT_TRUE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(false, false, false, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, true, false, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, false, true, 0));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 1));
+
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString src = QString::fromUtf8(file.readAll());
+    const int start = src.indexOf(QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int lock = src.indexOf(QStringLiteral("const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );"), start);
+    ASSERT_TRUE(start > 0 && lock > start);
+    const QString preLaunch = src.mid(start, lock - start);
+    ASSERT_EQ(2, preLaunch.count(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
+    const int toggleDynamic = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistDynamic_clicked("));
+    ASSERT_TRUE(toggleDynamic > 0);
+    ASSERT_TRUE(src.mid(toggleDynamic, 400).contains(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
+}
+
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
 {
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
