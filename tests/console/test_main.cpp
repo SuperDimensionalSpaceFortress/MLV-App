@@ -65,9 +65,10 @@ static int run_pipeline_match_helper()
 }
 
 /* EXPORT-PIPELINE-OVERLAP-PROFILE-1: --pipeline-gated-reader <dir> plays an encoder that is slower than the render. It
- * reads nothing until <dir>/gate exists. A gate that holds "die" ends it with code 7, nothing read; any other gate makes
- * it copy stdin to <dir>/out. <dir>/alive.lock is held while it runs, so a test can see that it started and that it
- * ended. A gate that never opens ends it after 120 s, so it cannot outlive a test run that was killed. */
+ * reads nothing until <dir>/gate exists. A gate that holds "die" ends it with code 7, nothing read; "close" makes it
+ * close its input and stay alive; "noise" makes it write to stderr without a pause for 10 s, nothing read; any other
+ * gate makes it copy stdin to <dir>/out. <dir>/alive.lock is held while it runs, so a test can see that it started and
+ * that it ended. It never waits longer than 120 s, so it cannot outlive a test run that was killed. */
 static int run_pipeline_gated_reader(const QString & dir)
 {
 #ifdef _WIN32
@@ -90,8 +91,21 @@ static int run_pipeline_gated_reader(const QString & dir)
         }
         QThread::msleep(5);
     }
-    if (gate.readAll() == "die") {
+    const QByteArray order = gate.readAll();
+    if (order == "die") {
         return 7;
+    }
+    if (order == "close") {
+        std::fclose(stdin);
+        QThread::sleep(120);
+        return 16;
+    }
+    if (order == "noise") {
+        waited.start();
+        while (waited.elapsed() < 10000) {
+            std::fputs("still busy\n", stderr);
+        }
+        return 17;
     }
 
     QFile out(QDir(dir).filePath(QStringLiteral("out")));

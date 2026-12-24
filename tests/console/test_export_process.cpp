@@ -337,6 +337,77 @@ TEST( ExportProcess, QueueLimitWaitEndsOnACancel )
     ASSERT_TRUE( encoder.readerEnded() );
 }
 
+// Adversary 984a939c A2: the cancel arrives during the wait in which the encoder makes room. The first question opens the
+// gate and returns only when the reader has taken a whole frame, so that wait ends at once and with room.
+TEST( ExportProcess, QueueLimitCancelWinsOverRoomFromTheSameWait )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    int calls = 0;
+    bool frameTaken = false;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
+        if( ++calls > 1 ) return true;
+        QElapsedTimer timer;
+        timer.start();
+        if( encoder.openGate( "read" ) )
+        {
+            while( !frameTaken && timer.elapsed() < kHangGuardMs )
+            {
+                QThread::msleep( 5 );
+                frameTaken = QFile( encoder.path( "out" ) ).size() >= 2 * kFrameBytes;
+            }
+        }
+        return false;
+    } );
+
+    ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
+    ASSERT_TRUE( frameTaken );
+    ASSERT_EQ( 2, calls );
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
+}
+
+// Adversary 984a939c A3: the encoder closes its input and goes on running.
+TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderClosedItsInput )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    bool gateOpened = false;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
+        if( !gateOpened ) gateOpened = encoder.openGate( "close" );
+        return false;
+    } );
+
+    ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
+    ASSERT_TRUE( gateOpened );
+    ASSERT_FALSE( encoder.readerEnded() );
+    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("took no data") ) );
+    const QByteArray later = numberedFrame( kFrames );
+    ASSERT_FALSE( encoder.pipeline.writeAll( later.constData(), later.size() ) );
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
+}
+
+// Adversary 984a939c A4: QProcess goes on waiting past its time for as long as the process has output to read. The
+// reader writes without a pause for 10 s and then ends, so a wait that cannot see the stall reports no stall line.
+TEST( ExportProcess, QueueLimitSeesAStallBehindEndlessDiagnostics )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    bool gateOpened = false;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
+        if( !gateOpened ) gateOpened = encoder.openGate( "noise" );
+        return false;
+    }, 1000 );
+
+    ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
+    ASSERT_TRUE( gateOpened );
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("still busy") ) );
+    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nthe encoder took no data for ") ) );
+    ASSERT_TRUE( encoder.readerEnded() );
+}
+
 TEST( ExportProcess, QueueLimitReportsAnEncoderThatStopsReading )
 {
     GatedEncoder encoder;
@@ -355,13 +426,14 @@ TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderDied )
     GatedEncoder encoder;
     ASSERT_TRUE( encoder.start() );
     int calls = 0;
+    bool gateOpened = false;
     encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
-        if( ++calls == 1 ) encoder.openGate( "die" );
+        if( ++calls == 1 ) gateOpened = encoder.openGate( "die" );
         return false;
     } );
 
     ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
-    ASSERT_TRUE( calls >= 1 );
+    ASSERT_TRUE( gateOpened );
     const QByteArray later = numberedFrame( kFrames );
     for( int index = 0; index < 3; ++index )
         ASSERT_FALSE( encoder.pipeline.writeAll( later.constData(), later.size() ) );
