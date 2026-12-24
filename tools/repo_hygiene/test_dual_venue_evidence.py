@@ -3594,7 +3594,7 @@ foreach ($leg in (ConvertFrom-Json ([IO.File]::ReadAllText($Legs)))) {
         its read left a broken leg counted. Every statement from the result.json read to the last parse is stopped here once, found in the script itself, so a step
         added there later is covered; the shared run-log decode is stopped inside the module."""
         text = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
-        start = text.index("\n", text.index("[IO.File]::ReadAllBytes($resultLocal)")) + 1
+        start = text.index("\n", text.index("$resultBytes = [byte[]](Invoke-DvCollect")) + 1
         end = text.index("\n", text.index("$resultJson = Read-DvCollectedJson")) + 1
         region, steps, body = text[start:end], [], []
         for line in region.splitlines(keepends=True):
@@ -3677,7 +3677,7 @@ foreach ($case in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
 
     def test_the_receipt_is_derived_from_the_bytes_it_hashed(self) -> None:
         """Adversary A3 on 5a30d66c: the three local files are replaced after they were hashed. What the receipt says still comes from the hashed bytes."""
-        anchor = "        # (the comma keeps the byte[] one object: a pipeline would unroll it byte by byte)\n"
+        anchor = "        $logBytes = [byte[]](Invoke-DvCollect"
         swap = ("        [IO.File]::WriteAllText($summaryLocal, '{\"result\":\"SMOKE_RUN_FAILED\",\"smokeExitCode\":9}')\n"
                 "        foreach ($f in $manifestLocal, $resultLocal) { [IO.File]::WriteAllText($f, '{') }\n")
         dv = self.mutated_runner([("Invoke-VenueLeg.ps1", anchor, swap + anchor)])
@@ -3690,7 +3690,7 @@ foreach ($case in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
     def test_a_missing_or_locked_evidence_file_keeps_its_typed_outcome(self) -> None:
         # Typed before the fix too: an unpublished file is judged by the receipt oracle (INVALID for a capture), and a held one is a failed copy, or a
         # failed hash when the local copy is the one held. The holder keeps the handle until the case ends; nothing waits for it.
-        anchor = "    if (Test-Path -LiteralPath $summaryLocal) {\n"
+        anchor = "    if ($copied['summary.json']) {\n"
         for name in ("summary.json", "evidence-manifest.json", "result.json"):
             with self.subTest(file=name, fault="missing"):
                 _, receipt = self.run_leg_with_evidence_fault(name, "missing")
@@ -3782,6 +3782,163 @@ foreach ($b64 in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
                 wrong.append((data, "read" if want is not None else "refuse", row))
         self.assertEqual(wrong, [], f"{len(wrong)} of {len(encoded)} byte strings are not judged as the oracle judges them")
         self.assertGreater(read, 40, "whole objects (white space added between tokens, a BOM, an escaped NUL, a trailing newline) are among the cases")
+
+    # -- r4 (sol r3 B1 to B4) ----------------------------------------------------------------------------------------------
+    COLLECTED = (("summary.json", "hash"), ("evidence-manifest.json", "hash"), ("result.json", "hash"), ("logs/smoke-run.log", "read"))   # (file, the step that reads it)
+    AFTER_THE_COPIES = "    $summaryBytes = $null; $manifestBytes = $null;"
+    SIZE_LIMIT = "$script:EvidenceRecordMaxBytes = 16MB"
+
+    def assert_a_failed_collection_is_not_counted(self, rows: list[tuple[str, str, str, Path, dict[str, str]]], reason: str) -> None:
+        """Each row (what, file, step, runner copy, environment) is a quiet, otherwise whole leg. The first row is the control and is counted; every other row ends
+        UNRESOLVED at that step and file, binds no result.json and is counted by neither the chain nor the lease batch."""
+        legs, wrong = [], []
+        for i, (what, name, step, dv, env) in enumerate(rows):
+            with unittest.mock.patch.dict("os.environ", env):
+                proc, receipt = self.run_leg_with_evidence_fault("summary.json", "whole", dv=dv, summary={"cpuQuiescence": {"timeMeanPercent": 5}}, host_load=self.QUIET_HOST)
+            legs.append(proc.stdout)
+            detail, bound = receipt["outcomeDetail"], receipt["evidence"]["resultJsonSha256"]
+            typed = re.search(rf"\Acollection-failed: {step} \S.*[\\/]{re.escape(Path(name).name)} .*{reason}", detail)
+            if (receipt["outcome"], bound is not None) != ("PASS", True) if i == 0 else (receipt["outcome"] != "UNRESOLVED" or bound or not typed):
+                wrong.append((what, receipt["outcome"], "result.json bound" if bound else "result.json not bound", detail))
+        said = self.standings_of(legs)
+        wrong += [(row[0], line) for i, (row, line) in enumerate(zip(rows, said, strict=True)) if (line == self.COUNTED) != (i == 0)]
+        self.assertFalse(wrong, "\n".join([f"{len(rows)} legs, the first is the counted control", *map(str, wrong)]))
+
+    def test_a_copied_file_that_is_gone_at_its_read_is_a_failed_collection(self) -> None:
+        """sol r3 B1: the copy returned, and the local file was gone before its read. It read as a file the job never published: INVALID, bound and counted. (A file
+        that was never published: test_a_missing_or_locked_evidence_file_keeps_its_typed_outcome and test_terminals_with_no_run_log_have_no_proof_and_are_invalid.)"""
+        rows = [("whole", "", "", DV, {})]
+        for name, step in self.COLLECTED:
+            gone = f"    [IO.File]::Delete((Join-Path $evidenceDir '{name}'))\n"
+            rows.append((f"{name} is gone", name, step, self.mutated_runner([("Invoke-VenueLeg.ps1", self.AFTER_THE_COPIES, gone + self.AFTER_THE_COPIES)]), {}))
+        self.assert_a_failed_collection_is_not_counted(rows, "Could not find file")
+
+    def test_a_collected_file_over_the_size_limit_is_refused_unread(self) -> None:
+        """sol r3 B2, with a limit of 4096 bytes in place of 16 MiB: each file is padded with white space to one byte over it. The control has the
+        three JSON files at the limit (the run log is bound by its sha256 in result.json, so only its refused row is padded)."""
+        def padded(over: str) -> Path:
+            sizes = "; ".join(f"'{name}' = {4096 + (name == over)}" for name, _ in self.COLLECTED if name.endswith(".json") or name == over)
+            pad = (f"    foreach ($f in @{{ {sizes} }}.GetEnumerator()) {{ $p = Join-Path $evidenceDir $f.Key; "
+                   "[IO.File]::AppendAllText($p, (' ' * ($f.Value - [IO.FileInfo]::new($p).Length))) }\n")
+            return self.mutated_runner([("DualVenueRunner.psm1", self.SIZE_LIMIT, "$script:EvidenceRecordMaxBytes = 4096"),
+                                        ("Invoke-VenueLeg.ps1", self.AFTER_THE_COPIES, pad + self.AFTER_THE_COPIES)])
+        rows = [("the three JSON files at the limit", "", "", padded(""), {})] + [(f"{name} is one byte over", name, step, padded(name), {}) for name, step in self.COLLECTED]
+        self.assert_a_failed_collection_is_not_counted(rows, "EVIDENCE_TOO_LARGE: the file has 4097 bytes, over the 4096-byte limit")
+
+    def test_a_hash_that_throws_is_a_failed_collection(self) -> None:
+        """sol r3 B3: the hash provider throws for the bytes of one file. The leg ended RUNNER_ERROR."""
+        head = "function Get-DvSha256OfBytes([byte[]]$Bytes) {\n"
+        fail = ("    if ($env:DVE_TEST_HASH_OF -and [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)) -ceq (Get-FileHash -LiteralPath $env:DVE_TEST_HASH_OF).Hash) "
+                "{ $env:DVE_TEST_HASH_OF = ''; throw 'unit hash provider failure' }\n")
+        dv = self.mutated_runner([("DualVenueRunner.psm1", head, head + fail)])
+        um_run = self.tmp / "um-run.json"
+        um_run.write_bytes(b'{"schema":"mlv-app/dual-venue-um-run/v1","exitCode":0,"resultToken":"MEASUREMENT_CAPTURED"}\n')
+        rows = [("no hash fails", "", "", dv, {})]
+        rows += [(f"the hash of {name} fails", name, "hash", dv, {"DVE_TEST_HASH_OF": str(self.artifacts / name)}) for name, _ in self.COLLECTED]
+        rows += [("the hash of um-run.json fails", "um-run.json", "hash", dv, {"DVE_TEST_HASH_OF": str(um_run)})]
+        self.assert_a_failed_collection_is_not_counted(rows, "unit hash provider failure")
+
+    def test_every_hash_and_whole_file_read_of_step_7_is_a_typed_collection_step(self) -> None:
+        """The class of sol r3 B2 and B3, read from the script: in step 7 every hash and every whole-file read is inside an Invoke-DvCollect action, and only the reads named
+        here have no size limit (an export's stage profile grows with its frame count, and the compose marker is read after result.json is bound)."""
+        probe = self.tmp / "step7-probe.ps1"
+        probe.write_text("""param([string]$Leg)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Leg, [ref]$null, [ref]$null)
+$step7 = $ast.Extent.Text.IndexOf('# --- 7. read the evidence')
+if ($step7 -lt 0) { throw 'step 7 was not found' }
+foreach ($n in $ast.FindAll({ param($x) $x -is [Management.Automation.Language.CommandAst] -or $x -is [Management.Automation.Language.InvokeMemberExpressionAst] }, $true)) {
+    if ($n.Extent.StartOffset -lt $step7) { continue }
+    $name = $(if ($n -is [Management.Automation.Language.CommandAst]) { $n.GetCommandName() } else { [string]$n.Member })
+    if ($name -cnotin 'Get-DvSha256OfBytes', 'Get-DvSha256OfFile', 'Read-DvBoundedFileBytes', 'ReadAllBytes', 'ReadAllText', 'ReadAllLines', 'Get-Content', 'Get-FileHash') { continue }
+    $guard = $n.Parent
+    while ($null -ne $guard -and -not ($guard -is [Management.Automation.Language.CommandAst] -and $guard.GetCommandName() -ceq 'Invoke-DvCollect')) { $guard = $guard.Parent }
+    "$(if ($null -eq $guard) { 'BARE' } else { 'TYPED' }) $($n.Extent.Text)"
+}
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Leg", str(DV / "Invoke-VenueLeg.ps1")])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        found = proc.stdout.splitlines()
+        self.assertEqual([f for f in found if not f.startswith("TYPED ")], [], "outside its typed step")
+        self.assertEqual([f for f in found if "::ReadAll" in f or "Get-Content" in f],
+                         ["TYPED [IO.File]::ReadAllBytes($dst)", "TYPED [IO.File]::ReadAllText($composeShare)"], "a whole-file read with no size limit")
+        self.assertEqual(sum("Read-DvBoundedFileBytes" in f for f in found), 4, found)
+
+    def test_the_bounded_read_gives_the_whole_file_or_refuses_it_around_every_limit(self) -> None:
+        """Sizes around each limit and each 65536-byte read, from a file and from a stream that reports another length than it gives (the check while reading)."""
+        probe, scratch = self.tmp / "bounded-probe.ps1", self.tmp / "record.bin"
+        probe.write_text("""param([string]$Dv, [string]$Scratch)
+$ErrorActionPreference = 'Stop'
+class ReportsStream : IO.MemoryStream {
+    [long]$Reported
+    ReportsStream([byte[]]$b, [long]$r) : base($b) { $this.Reported = $r }
+    [long] get_Length() { return $this.Reported }
+}
+$module = Import-Module (Join-Path $Dv 'DualVenueRunner.psm1') -DisableNameChecking -PassThru
+function Said([scriptblock]$Read, [byte[]]$Want) {
+    try { $got = & $Read } catch { return ([string]$_.Exception.Message).Split(':')[0] }
+    if ($got -isnot [byte[]] -or -not [Linq.Enumerable]::SequenceEqual([byte[]]$got, $Want)) { return 'OTHER_BYTES' }
+    'whole'
+}
+$random = [Random]::new(7); $n = 0
+foreach ($max in 0, 1, 100, 65535, 65536, 65537, 131072) {
+    foreach ($size in @(0, 1, ($max - 1), $max, ($max + 1), (2 * $max), 65535, 65536, 65537 | Where-Object { $_ -ge 0 } | Sort-Object -Unique)) {
+        $bytes = [byte[]]::new($size); $random.NextBytes($bytes)
+        [IO.File]::WriteAllBytes($Scratch, $bytes)
+        $want = $(if ($size -le $max) { 'whole' } else { 'EVIDENCE_TOO_LARGE' })
+        $said = [ordered]@{ file = Said { Read-DvBoundedFileBytes $Scratch $max } $bytes }
+        foreach ($reported in 0, $size, $max) { $said["stream reporting $reported"] = Said { & $module { param($s, $m) Read-DvBoundedStreamBytes $s $m } ([ReportsStream]::new($bytes, $reported)) $max } $bytes }
+        foreach ($k in $said.Keys) { $n++; if ($said[$k] -cne $want) { "WRONG max=$max size=$size $k said=$($said[$k]) want=$want" } }
+    }
+}
+"CASES=$n LIMIT=$(& $module { $script:EvidenceRecordMaxBytes })"
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(DV), "-Scratch", str(scratch)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, r"\ACASES=178 LIMIT=16777216\r?\n\Z")
+
+    def test_the_verifier_reads_um_run_and_contact_frames_as_the_base_did(self) -> None:
+        """sol r3 B4: the strict reader and the size limit are for the three files this card names. um-run.json and contact-frames.json are accepted and refused, and read, by
+        the statement that stood in Read-DvEvidenceSet before this card, which is the oracle here. The three named files keep the strict reader on the same bytes."""
+        whole = b'{"exitCode":0,"files":[1]}'
+        cases = {"whole": whole, "NUL after": whole + b"\0", "trailing comma": whole[:-1] + b",}", "a member twice": b'{"exitCode":0,"exitCode":1}', "two cases of a member": b'{"exitCode":0,"ExitCode":1}',
+                 "text after": whole + b"{}", "cut": whole[:9], "empty": b"", "null": b"null", "one-element array": b"[{}]", "a number": b"7", "not UTF-8": b'{"a":"\xff"}',
+                 "BOM": b"\xef\xbb\xbf" + whole, "comment": whole + b"/**/", "over the limit": whole + b" " * 4096}
+        (self.tmp / "cases.json").write_text(json.dumps([[what, base64.b64encode(data).decode("ascii")] for what, data in cases.items()]), encoding="utf-8")
+        dv = self.mutated_runner([("DualVenueRunner.psm1", self.SIZE_LIMIT, "$script:EvidenceRecordMaxBytes = 4096")])
+        probe = self.tmp / "verifier-probe.ps1"
+        probe.write_text("""param([string]$Dv, [string]$Cases, [string]$Scratch)
+$ErrorActionPreference = 'Stop'
+$module = Import-Module (Join-Path $Dv 'DualVenueRunner.psm1') -DisableNameChecking -PassThru
+[void](New-Item -ItemType Directory -Force -Path (Join-Path $Scratch 'logs'))
+$files = [ordered]@{ summaryJsonSha256 = 'summary.json'; evidenceManifestSha256 = 'evidence-manifest.json'; resultJsonSha256 = 'result.json'; logSha256 = 'logs\\smoke-run.log'
+                     umRunJsonSha256 = 'um-run.json'; contactFramesJsonSha256 = 'contact-frames.json' }
+$plain = [Text.Encoding]::UTF8.GetBytes('{}'); $plainSha = Get-DvSha256OfBytes $plain; $claims = [ordered]@{}
+foreach ($key in $files.Keys) { [IO.File]::WriteAllBytes((Join-Path $Scratch $files[$key]), $plain); $claims[$key] = $plainSha }
+$n = 0
+foreach ($case in (ConvertFrom-Json ([IO.File]::ReadAllText($Cases)))) {
+    $bytes = [Convert]::FromBase64String($case[1])
+    foreach ($key in $files.Keys) {
+        $name = $files[$key]; $path = Join-Path $Scratch $name; $value = $null; $why = $null
+        if ($key -cin 'umRunJsonSha256', 'contactFramesJsonSha256') {
+            try { $value = & $module { param($b) (ConvertTo-DvText $b) | ConvertFrom-Json -ErrorAction Stop } $bytes } catch { $why = "EVIDENCE_UNPARSABLE: $name is not valid JSON" }
+        } elseif ($key -cne 'logSha256') {
+            if ($bytes.Length -gt 4096) { $why = "EVIDENCE_TOO_LARGE: $name has $($bytes.Length) bytes, over the 4096-byte limit of one evidence record" }
+            elseif ($null -eq (ConvertFrom-DvStrictJsonBytes -Bytes $bytes)) { $why = "EVIDENCE_UNPARSABLE: $name is not valid JSON (one whole object, strict UTF-8)" }
+        }
+        [IO.File]::WriteAllBytes($path, $bytes); $claims[$key] = Get-DvSha256OfBytes $bytes
+        $set = & $module { param($r, $d) Read-DvEvidenceSet -Receipt $r -EvidenceDir $d } ([pscustomobject]@{ evidence = [pscustomobject]$claims }) $Scratch
+        [IO.File]::WriteAllBytes($path, $plain); $claims[$key] = $plainSha; $n++
+        $got = @($set.invalid) + @($set.incomplete) -join '; '
+        if ($got -cne [string]$why -or $set.complete -ne ($null -eq $why)) { "WRONG $($case[0]) in $($name): complete=$($set.complete) said='$got' want='$why'" }
+        elseif ($key -ceq 'umRunJsonSha256' -and $set.complete -and (ConvertTo-Json -Compress -InputObject $set.umRun) -cne (ConvertTo-Json -Compress -InputObject $value)) { "WRONG $($case[0]): um-run.json is read as another value" }
+    }
+}
+"CASES=$n"
+""", encoding="utf-8")
+        proc = run_pwsh(["-File", str(probe), "-Dv", str(dv), "-Cases", str(self.tmp / "cases.json"), "-Scratch", str(self.tmp / "verifier-probe")])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), [f"CASES={6 * len(cases)}"])
 
 # ---------------------------------------------------------------------------------------------------
 # DUAL-VENUE-EVIDENCE-2 round 1 (successor of PR #207; sol r2 BLOCKER: Test-DvReceiptValid validated a hand-built production PASS).

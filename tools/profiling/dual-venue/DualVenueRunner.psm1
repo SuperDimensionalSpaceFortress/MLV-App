@@ -136,6 +136,27 @@ function Get-DvSha256OfFile([string]$Path) {
     } finally { $stream.Dispose() }
 }
 
+# VENUE-LEG-EVIDENCE-READ-GUARD-1 r4 (sol r3 B2): the most bytes one collected record may have. Collection (Invoke-VenueLeg step 7) and Read-DvEvidenceSet hold a whole
+# record in memory, so a file over this is refused, never read. The largest of 267 real evidence folders: result.json 1003224 bytes, run log 372928, evidence-manifest.json
+# 17201, summary.json 12572. The strict reader needs up to about 7 s per MiB of dense JSON, so the limit bounds the parse as well.
+$script:EvidenceRecordMaxBytes = 16MB
+function Read-DvBoundedStreamBytes([IO.Stream]$Stream, [long]$MaxBytes) {
+    # The limit is checked on the open handle first and again on what was really read. Throws 'EVIDENCE_TOO_LARGE: the file ...'.
+    if ($Stream.Length -gt $MaxBytes) { throw "EVIDENCE_TOO_LARGE: the file has $($Stream.Length) bytes, over the $MaxBytes-byte limit of one evidence record" }
+    $kept = [IO.MemoryStream]::new()
+    $buffer = [byte[]]::new(65536)
+    while (($n = $Stream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        if ($kept.Length + $n -gt $MaxBytes) { throw "EVIDENCE_TOO_LARGE: the file gave more bytes than the $($Stream.Length) it reported, over the $MaxBytes-byte limit of one evidence record" }
+        $kept.Write($buffer, 0, $n)
+    }
+    , $kept.ToArray()
+}
+function Read-DvBoundedFileBytes([string]$Path, [long]$MaxBytes = $script:EvidenceRecordMaxBytes) {
+    # (the sharing of [IO.File]::ReadAllBytes: a file somebody is still writing is refused)
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try { Read-DvBoundedStreamBytes $stream $MaxBytes } finally { $stream.Dispose() }
+}
+
 function ConvertTo-DvLfBytes {
     <#
     .SYNOPSIS
@@ -3693,6 +3714,9 @@ $script:EvidenceFileMap = [ordered]@{
     umRunJsonSha256 = 'um-run.json'
     contactFramesJsonSha256 = 'contact-frames.json'
 }
+# VENUE-LEG-EVIDENCE-READ-GUARD-1: the job's own JSON records. Collection and Read-DvEvidenceSet read these with one size limit and the strict reader; um-run.json and
+# contact-frames.json (the runner writes both itself) and the run log are read by Read-DvEvidenceSet as they were before that card.
+$script:EvidenceStrictRecords = @('summaryJsonSha256', 'evidenceManifestSha256', 'resultJsonSha256')
 $script:UmRunSchema = 'mlv-app/dual-venue-um-run/v1'
 # The receipt's playback block fields that must equal what is re-derived from the files (a stored valid / invalidReasons is not one).
 $script:PlaybackComparedFields = @('sourceAdvanced', 'requiredSourceFrames', 'nativeFps', 'paceFps', 'fpsOverride', 'wrapped', 'wrapCount',
@@ -3822,7 +3846,15 @@ function Read-DvEvidenceSet {
             if ($claim -cnotmatch '^[0-9a-f]{64}$') { $incomplete.Add("EVIDENCE_ABSENT: evidence.$claimKey is absent or not 64 lowercase hex"); continue }
             $file = Join-Path $dir $rel
             if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { $incomplete.Add("EVIDENCE_ABSENT: $($rel -replace '\\', '/') is not in the evidence directory"); continue }
-            $b = [IO.File]::ReadAllBytes($file)
+            # VENUE-LEG-EVIDENCE-READ-GUARD-1 r4 (sol r3 B2, B4): the size limit collection reads the three job records with. Every other file is read as before.
+            if ($claimKey -cin $script:EvidenceStrictRecords) {
+                try { $b = Read-DvBoundedFileBytes $file }
+                catch {
+                    if (-not ([string]$_.Exception.Message).StartsWith('EVIDENCE_TOO_LARGE: ', [StringComparison]::Ordinal)) { throw }
+                    $invalid.Add(([string]$_.Exception.Message).Replace('EVIDENCE_TOO_LARGE: the file ', "EVIDENCE_TOO_LARGE: $rel ")); continue
+                }
+            }
+            else { $b = [IO.File]::ReadAllBytes($file) }
             if ((Get-DvSha256OfBytes $b) -cne $claim) { $invalid.Add("EVIDENCE_HASH_MISMATCH: $($rel -replace '\\', '/') does not hash to the sha256 the receipt claims"); continue }
             $bytes[$claimKey] = $b
         }
@@ -3830,6 +3862,11 @@ function Read-DvEvidenceSet {
             $parsed = @{}
             foreach ($pair in @(@('summaryJsonSha256', 'summary'), @('evidenceManifestSha256', 'manifest'), @('resultJsonSha256', 'result'), @('umRunJsonSha256', 'umRun'), @('contactFramesJsonSha256', 'contactFrames'))) {
                 if (-not $bytes.ContainsKey($pair[0])) { continue }
+                if ($pair[0] -cnotin $script:EvidenceStrictRecords) {
+                    try { $parsed[$pair[1]] = (ConvertTo-DvText $bytes[$pair[0]]) | ConvertFrom-Json -ErrorAction Stop }
+                    catch { $invalid.Add("EVIDENCE_UNPARSABLE: $($script:EvidenceFileMap[$pair[0]]) is not valid JSON") }
+                    continue
+                }
                 # VENUE-LEG-EVIDENCE-READ-GUARD-1 r2 (sol A1): the strict reader collection uses (Invoke-VenueLeg's Read-DvCollectedJson), so both judge the same bytes alike
                 $parsed[$pair[1]] = ConvertFrom-DvStrictJsonBytes -Bytes $bytes[$pair[0]]
                 if ($null -eq $parsed[$pair[1]]) { $invalid.Add("EVIDENCE_UNPARSABLE: $($script:EvidenceFileMap[$pair[0]]) is not valid JSON (one whole object, strict UTF-8)") }
@@ -9856,7 +9893,7 @@ function Get-DvAcceptanceVerdict {
     }
 }
 
-Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
+Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile, Read-DvBoundedFileBytes,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,

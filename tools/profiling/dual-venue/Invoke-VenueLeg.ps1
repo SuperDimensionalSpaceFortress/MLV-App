@@ -883,13 +883,13 @@ if ($isExport) {
             $dst = Join-Path $exportDir $name
             Invoke-DvCollect 'copy' $src { Copy-Item -LiteralPath $src -Destination $dst }
             $exportBytes = [byte[]](Invoke-DvCollect 'read' $dst { , [IO.File]::ReadAllBytes($dst) })
-            $exportFiles[$name] = Get-DvSha256OfBytes $exportBytes
+            $exportFiles[$name] = Invoke-DvCollect 'hash' $dst { Get-DvSha256OfBytes $exportBytes }
             $exportTexts[$name] = [Text.UTF8Encoding]::new($false).GetString($exportBytes).TrimStart([char]0xFEFF)
         }
         $umRunLocal = Join-Path $evidenceDir 'um-run.json'
         $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token } | ConvertTo-Json -Compress) + "`n")
         Invoke-DvCollect 'write' $umRunLocal { [IO.File]::WriteAllBytes($umRunLocal, $umRunBytes) }
-        $receipt.evidence.umRunJsonSha256 = Get-DvSha256OfBytes $umRunBytes
+        $receipt.evidence.umRunJsonSha256 = Invoke-DvCollect 'hash' $umRunLocal { Get-DvSha256OfBytes $umRunBytes }
         $receipt.evidence.localEvidenceDir = $evidenceDir
         if ($exportFiles.Contains('summary.json')) { $receipt.evidence.summaryJsonSha256 = $exportFiles['summary.json'] }
         $collected = $true
@@ -930,9 +930,12 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     # The run's OWN records are copied into the LOCAL evidence directory (under .claude-state in production: they name an owner clip's
     # run and stay local), hashed THERE, and everything below is parsed from those local copies -- so the receipt's sha256 claims
     # are over the exact bytes the proof was derived from, and Test-DvReceiptValid can re-hash and re-derive it later.
+    # r4 (sol r3 B1): $copied says what the job published. A file named there is read below without asking again whether it exists: a local copy that is gone by then is a
+    # failed collection, never a file the job did not publish.
+    $copied = @{}
     foreach ($name in 'summary.json', 'evidence-manifest.json', 'artifact-index.json', 'result.json') {
         $src = Join-Path $artifactsShare $name
-        if (Test-Path -LiteralPath $src -PathType Leaf) { Invoke-DvCollect 'copy' $src { Copy-Item -LiteralPath $src -Destination (Join-Path $evidenceDir $name) } }
+        if (Test-Path -LiteralPath $src -PathType Leaf) { Invoke-DvCollect 'copy' $src { Copy-Item -LiteralPath $src -Destination (Join-Path $evidenceDir $name) }; $copied[$name] = $true }
     }
     $logShare = Join-Path $artifactsShare 'logs\smoke-run.log'
     if (Test-Path -LiteralPath $logShare -PathType Leaf) {
@@ -940,6 +943,7 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
             New-Item -ItemType Directory -Force -Path (Join-Path $evidenceDir 'logs') | Out-Null
             Copy-Item -LiteralPath $logShare -Destination (Join-Path $evidenceDir 'logs\smoke-run.log')
         }
+        $copied['logs\smoke-run.log'] = $true
     }
     # DVE-LEG-TERMINALS-1 item 3: a failed smoke run's FULL stdout and stderr (the job publishes them on SMOKE_RUN_FAILED; the typed tail in summary.json is only
     # the last 4000 chars) are kept beside the rest of the evidence and named by sha256 in the receipt, so the receipt can say why. The located app log of a run
@@ -964,19 +968,20 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     $umRunLocal = Join-Path $evidenceDir 'um-run.json'
     $umRunBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-um-run/v1'; exitCode = $exitCode; resultToken = $token } | ConvertTo-Json -Compress) + "`n")
     Invoke-DvCollect 'write' $umRunLocal { [IO.File]::WriteAllBytes($umRunLocal, $umRunBytes) }
-    $receipt.evidence.umRunJsonSha256 = Get-DvSha256OfBytes $umRunBytes
+    $receipt.evidence.umRunJsonSha256 = Invoke-DvCollect 'hash' $umRunLocal { Get-DvSha256OfBytes $umRunBytes }
     $summaryLocal = Join-Path $evidenceDir 'summary.json'
     $manifestLocal = Join-Path $evidenceDir 'evidence-manifest.json'
     $resultLocal = Join-Path $evidenceDir 'result.json'
     $logLocal = Join-Path $evidenceDir 'logs\smoke-run.log'
     $summaryBytes = $null; $manifestBytes = $null; $resultBytes = $null; $resultSha = $null   # each is read once: the sha256 and the parse below are over the same bytes
-    if (Test-Path -LiteralPath $summaryLocal) {
-        $summaryBytes = [byte[]](Invoke-DvCollect 'hash' $summaryLocal { , [IO.File]::ReadAllBytes($summaryLocal) })
-        $receipt.evidence.summaryJsonSha256 = Get-DvSha256OfBytes $summaryBytes
+    # (r4, sol r3 B2 and B3: Read-DvBoundedFileBytes refuses a file over the one size limit, and the hash itself is part of the typed step)
+    if ($copied['summary.json']) {
+        $summaryBytes = [byte[]](Invoke-DvCollect 'hash' $summaryLocal { Read-DvBoundedFileBytes $summaryLocal })
+        $receipt.evidence.summaryJsonSha256 = Invoke-DvCollect 'hash' $summaryLocal { Get-DvSha256OfBytes $summaryBytes }
     }
-    if (Test-Path -LiteralPath $manifestLocal) {
-        $manifestBytes = [byte[]](Invoke-DvCollect 'hash' $manifestLocal { , [IO.File]::ReadAllBytes($manifestLocal) })
-        $receipt.evidence.evidenceManifestSha256 = Get-DvSha256OfBytes $manifestBytes
+    if ($copied['evidence-manifest.json']) {
+        $manifestBytes = [byte[]](Invoke-DvCollect 'hash' $manifestLocal { Read-DvBoundedFileBytes $manifestLocal })
+        $receipt.evidence.evidenceManifestSha256 = Invoke-DvCollect 'hash' $manifestLocal { Get-DvSha256OfBytes $manifestBytes }
     }
     $receipt.evidence.artifactIndexPath = $artifactsShare.TrimEnd('\') + '\artifact-index.json'
     # GPU-DEVICE-LOSS-SELF-HEAL-1 r2: a leg with generatorArgs.automationSettingsDir publishes <artifacts>\self-heal (each pre-launch's result, run log, GPU field
@@ -989,14 +994,13 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
     }
     # The launcher's result.json (the nonce it generated, the sha256 of the run-log snapshot) and the app's run log (the summary line
     # the proof is re-derived from).
-    if (Test-Path -LiteralPath $resultLocal -PathType Leaf) {
-        $resultBytes = [byte[]](Invoke-DvCollect 'hash' $resultLocal { , [IO.File]::ReadAllBytes($resultLocal) })
-        $resultSha = Get-DvSha256OfBytes $resultBytes   # (not on the receipt yet: see the end of this block)
+    if ($copied['result.json']) {
+        $resultBytes = [byte[]](Invoke-DvCollect 'hash' $resultLocal { Read-DvBoundedFileBytes $resultLocal })
+        $resultSha = Invoke-DvCollect 'hash' $resultLocal { Get-DvSha256OfBytes $resultBytes }   # (not on the receipt yet: see the end of this block)
     }
-    if (Test-Path -LiteralPath $logLocal -PathType Leaf) {
-        # (the comma keeps the byte[] one object: a pipeline would unroll it byte by byte)
-        $logBytes = [byte[]](Invoke-DvCollect 'read' $logLocal { , [IO.File]::ReadAllBytes($logLocal) })
-        $runLogSha = Get-DvSha256OfBytes $logBytes
+    if ($copied['logs\smoke-run.log']) {
+        $logBytes = [byte[]](Invoke-DvCollect 'read' $logLocal { Read-DvBoundedFileBytes $logLocal })
+        $runLogSha = Invoke-DvCollect 'hash' $logLocal { Get-DvSha256OfBytes $logBytes }
         $receipt.evidence.logSha256 = $runLogSha
         # CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the one shared decode (the same text as before, plus whether the bytes are strict UTF-8)
         $runLogRead = ConvertFrom-DvRunLogBytes -Bytes $logBytes
@@ -1078,7 +1082,7 @@ if ($isLook -and $artifactsShare) {
             $framesBytes = [Text.UTF8Encoding]::new($false).GetBytes(([ordered]@{ schema = 'mlv-app/dual-venue-contact-frames/v1'; files = $listing } | ConvertTo-Json -Depth 4) + "`n")
             $framesLocal = Join-Path $evidenceDir 'contact-frames.json'
             Invoke-DvCollect 'write' $framesLocal { [IO.File]::WriteAllBytes($framesLocal, $framesBytes) }
-            $receipt.evidence.contactFramesJsonSha256 = Get-DvSha256OfBytes $framesBytes
+            $receipt.evidence.contactFramesJsonSha256 = Invoke-DvCollect 'hash' $framesLocal { Get-DvSha256OfBytes $framesBytes }
         }
     }
     # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1: a look.pairedSeek leg's paused captures (the job's paired-seek\contact-sheet\raw), copied
