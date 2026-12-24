@@ -1787,6 +1787,7 @@ private:
     uint64_t m_playbackSmokeStartAvSyncAudioResyncs = 0;
     uint64_t m_playbackSmokeStartAvSyncSuppressed = 0;
     double m_playbackSmokeStartTime = 0.0;
+    mlv_stage_timing_sample_t m_playbackSmokeStartSample = {};   // the same clock read, with the counter itself
     double m_playbackSmokeLastPresentedTime = 0.0;
     double m_playbackSmokeFirstPresentMs = 0.0;
     int m_playbackSmokeFirstPresentTimelineDeltaAbs = 0; // slider travel from Play, sampled at the first present
