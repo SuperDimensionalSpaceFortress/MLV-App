@@ -11,6 +11,7 @@
 #include "DecodeWorker.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "GpuDebayer.h"
+#include "DualIsoPreviewMask.h"
 #include "GpuDisplayWindow.h"
 #include "Phase3Breadcrumbs.h"
 #include "PlaybackBackend.h"
@@ -994,6 +995,7 @@ bool assignGpuPlaybackReconTextureState(
     destination.height = source.height;
     destination.blackLevel = source.black_level;
     destination.whiteLevel = source.white_level;
+    destination.maskWhiteLevel = source.mask_white_level;
     destination.whiteDarkened = source.white_darkened;
     destination.blackDelta = source.black_delta;
     destination.evCorrection = source.ev_correction;
@@ -1002,6 +1004,7 @@ bool assignGpuPlaybackReconTextureState(
     destination.useAliasMap = source.use_alias_map != 0;
     destination.useFullres = source.use_fullres != 0;
     destination.chromaSmoothMethod = source.chroma_smooth_method;
+    destination.playbackPreviewScaleFactor = source.playback_preview_scale_factor;
     for( size_t i = 0; i < destination.isBright.size(); ++i )
     {
         destination.isBright[i] = source.is_bright[i];
@@ -5174,45 +5177,16 @@ bad_frame_redraw:
     QString gpuTexNrFastShFrameStateReason;
     double gpuTexNrFastShDebayerMs = 0.0;
     double gpuTexNrFastShRefreshMs = 0.0;
-    /* The S/H frame state is taken from the Bayer the texture was built from:
-     * rawImage16 at x1, whose quarter-res proxy averages 4x4 blocks and so mixes
-     * both ISO row pairs. On a CUDA reduced recon the engine refuses that x1 lane
-     * and debayers the reduced prepared input at full size, where the bright and
-     * dark ISO rows still alternate: the frame state then carried the 4-row ISO
-     * pattern into the display shader (the mesh the first x4 venue legs showed).
-     * Each sample is averaged with the same-colour sample two rows away, which
-     * in a 2+2 dual-ISO row pattern is always the opposite ISO. */
-    if( gpuReducedReconSlot
-     && slot.reducedReconBayer.size()
-            >= static_cast<size_t>( gpuReconTextureWidth )
-               * static_cast<size_t>( gpuReconTextureHeight ) )
-    {
-        const int w = gpuReconTextureWidth;
-        const int h = gpuReconTextureHeight;
-        m_gpuReducedShSourceBayer.resize( static_cast<size_t>( w ) * static_cast<size_t>( h ) );
-        const uint16_t *src = slot.reducedReconBayer.data();
-        uint16_t *dst = m_gpuReducedShSourceBayer.data();
-        for( int y = 0; y < h; ++y )
-        {
-            const int pair = ( ( y & 3 ) < 2 ) ? y + 2 : y - 2;
-            const uint16_t *row = src + static_cast<size_t>( y ) * w;
-            const uint16_t *other = ( pair >= 0 && pair < h )
-                ? src + static_cast<size_t>( pair ) * w
-                : row;
-            uint16_t *out = dst + static_cast<size_t>( y ) * w;
-            for( int x = 0; x < w; ++x )
-            {
-                out[x] = static_cast<uint16_t>(
-                    ( static_cast<uint32_t>( row[x] ) + other[x] + 1u ) >> 1 );
-            }
-        }
-    }
-    std::vector<uint16_t> &gpuTexNrShSourceBayer =
-        gpuReducedReconSlot ? m_gpuReducedShSourceBayer : slot.rawImage16;
     const size_t fullResPixelCountForGpuTexNr =
         static_cast<size_t>( qMax( 0, gpuReconTextureWidth ) )
         * static_cast<size_t>( qMax( 0, gpuReconTextureHeight ) );
-    const bool gpuTexNrFastShFrameStateEligible =
+    // Only a prepared source needs exposure matching. Validation/readback
+    // slots already contain the reconstructed 16-bit Bayer in rawImage16.
+    const bool preparedMask = gpuReducedReconSlot
+        || slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16;
+    const auto &maskSource = gpuReducedReconSlot ? slot.reducedReconBayer : slot.rawImage16;
+    auto &gpuTexNrShSourceBayer = preparedMask ? m_gpuMatchedShSourceBayer : slot.rawImage16;
+    bool gpuTexNrFastShFrameStateEligible =
         gpuPlaybackReconFastShadowsHighlightsFrameStateEnabled()
         && gpuTexNrSkipNeedsPreviewFrameState
         && !gpuTexNrDisplayLutOnlyShStateBypass
@@ -5225,9 +5199,28 @@ bad_frame_redraw:
         && gpuTexNrSkipInputAvailable
         && gpuTexNrSkipStateMatches
         && fullResPixelCountForGpuTexNr > 0
-        && gpuTexNrShSourceBayer.size() >= fullResPixelCountForGpuTexNr
+        && maskSource.size() >= fullResPixelCountForGpuTexNr
         && m_pMlvObject
         && m_pMlvObject->processing;
+    if( gpuTexNrFastShFrameStateEligible && preparedMask )
+    {
+        try
+        {
+            m_gpuMatchedShSourceBayer.resize( fullResPixelCountForGpuTexNr );
+            const auto &state = slot.gpuPlaybackReconTextureState;
+            dual_iso_preview::matchMaskRows(
+                maskSource.data(), m_gpuMatchedShSourceBayer.data(),
+                gpuReconTextureWidth, gpuReconTextureHeight,
+                state.isBright, state.blackLevel, state.maskWhiteLevel, state.blackDelta, state.evCorrection,
+                gpuReducedReconSlot, workerThreads );
+        }
+        catch( const std::bad_alloc & )
+        {
+            gpuTexNrFastShFrameStateEligible = false;
+            gpuTexNrFastShFrameStateReason =
+                QStringLiteral("matched S/H Bayer allocation failed");
+        }
+    }
     bool gpuTexNrFastShQuarterFrameStateUsed = false;
     if( gpuTexNrFastShFrameStateEligible )
     {
@@ -5238,7 +5231,7 @@ bad_frame_redraw:
          * or 24.6 MB copy); the display shader upsamples it exactly. The engine
          * refuses outside that lane and the full-res path below runs instead. */
         const int bitShift =
-            llrpHQDualIso( m_pMlvObject )
+            ( preparedMask || llrpHQDualIso( m_pMlvObject ) )
                 ? 0
                 : ( 16 - m_pMlvObject->RAWI.raw_info.bits_per_pixel );
         const double quarterStart = mlv_stage_timing_now();
@@ -5304,7 +5297,7 @@ bad_frame_redraw:
         if( gpuTexNrFastShFrameStateAllocated )
         {
             const int bitShift =
-                llrpHQDualIso( m_pMlvObject )
+                ( preparedMask || llrpHQDualIso( m_pMlvObject ) )
                     ? 0
                     : ( 16 - m_pMlvObject->RAWI.raw_info.bits_per_pixel );
             const double debayerStart = mlv_stage_timing_now();

@@ -297,5 +297,6 @@ RESOURCES += \
 
 win32{
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
-    QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] -ExeName console_tests.exe $$escape_expand(\n\t)
+    # PR 1098 r3 (adversary 0f93efd6 A2 sibling): both paths are quoted, so a path with a space stays ONE argument.
+    QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$shell_quote($$WINDOWS_TEST_RUNTIME_DEPLOY) -TargetDir release -QtBinDir $$shell_quote($$[QT_INSTALL_BINS]) -ExeName console_tests.exe $$escape_expand(\n\t)
 }

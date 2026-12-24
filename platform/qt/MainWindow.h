@@ -1570,6 +1570,7 @@ private:
     int m_playbackSmokeTargetPresentedFrames = 0;
     int m_playbackSmokeFirstPresentedFrame = -1;
     int m_playbackSmokeLastPresentedFrame = -1;
+    QStringList m_playbackSmokeFrameTrace;
     // r16 (adversary A1): engine wraps the source-advance tracker has taken (presentationLoopWraps)
     int m_playbackSmokeTrackerEngineWraps = 0;
     // PLAYBACK-STALE-POSITION-FOLD-CONTRACT-1 r1: engine position corrections the tracker has taken (presentationLoopWraps)

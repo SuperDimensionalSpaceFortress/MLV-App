@@ -7,6 +7,24 @@ TARGET = pipeline_tests
 
 DEFINES += STDOUT_SILENT
 
+win32 {
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>nul, lines, MLV_SHA_RC)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>nul, lines, MLV_STATUS_RC)
+} else {
+    MLV_SHA = $$system(git -C $$shell_quote($$REPO_ROOT) rev-parse HEAD 2>/dev/null, lines, MLV_SHA_RC)
+    MLV_DIRTY_OUT = $$system(git -C $$shell_quote($$REPO_ROOT) status --porcelain 2>/dev/null, lines, MLV_STATUS_RC)
+}
+!equals(MLV_SHA_RC, 0): MLV_SHA = unknown
+isEmpty(MLV_SHA): MLV_SHA = unknown
+# PR 1098 r3 (adversary dc0923dc A2): a git status that fails is dirty-UNKNOWN, never clean, so the
+# oracle stamp says dirty=1 and build-release refuses it exactly like a dirty tree.
+equals(MLV_STATUS_RC, 0):isEmpty(MLV_DIRTY_OUT) {
+    MLV_DIRTY = 0
+} else {
+    MLV_DIRTY = 1
+}
+DEFINES += "MLVAPP_BUILD_SHA=$${MLV_SHA}" "MLVAPP_BUILD_DIRTY=$${MLV_DIRTY}"
+
 # Compile video_mlv.c's real JPEG2000 frame-read branch into the test binary so
 # the upstream-sync hardening regressions run the production lines rather than
 # the "codec not enabled" stub. The ojph_* codec entry points video_mlv.c calls
@@ -28,7 +46,8 @@ SOURCES += \
     $$files($$OPENJPH/transform/*.cpp) \
     $$files($$OPENJPH/others/*.cpp) \
     $$OPENJPH/others/ojph_mem_c.c \
-    $$REPO_ROOT/tests/pipeline/ojph_real_codec.cpp
+    $$REPO_ROOT/tests/pipeline/ojph_real_codec.cpp \
+    $$REPO_ROOT/tests/pipeline/pipeline_stamp.cpp
 SOURCES -= \
     $$OPENJPH/codestream/ojph_codestream_wasm.cpp \
     $$OPENJPH/coding/ojph_block_decoder_wasm.cpp \
@@ -260,7 +279,9 @@ win32{
     LIBS += -ldbghelp
     QMAKE_CXXFLAGS += -fopenmp -std=c++17 -ftree-vectorize
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
-    QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
+    # PR 1098 r3 (adversary 0f93efd6 A2): both paths are quoted, so a Qt kit or a source tree under a path with a space
+    # (-QtBin 'C:\Qt Kits\...', 'C:\!Layi Wkspc\...') reaches the deploy script as ONE argument.
+    QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$shell_quote($$WINDOWS_TEST_RUNTIME_DEPLOY) -TargetDir release -QtBinDir $$shell_quote($$[QT_INSTALL_BINS]) $$escape_expand(\n\t)
 }
 
 linux-g++*{

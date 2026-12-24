@@ -1679,8 +1679,7 @@ int frequencyScan(lje* self) {
         diff = rows[1][col] - Px;
         diff = diff%65536;
         diff = (int16_t)diff;
-        int ssss = 32 - __builtin_clz(abs(diff));
-        if (diff==0) ssss=0;
+        const int ssss = diff ? 32 - __builtin_clz((unsigned)abs(diff)) : 0;
         self->hist[ssss]++;
         //printf("%d %d %d %d %d %d\n",col,row,p,Px,diff,ssss);
         pixel++;
@@ -1953,8 +1952,8 @@ int writeBody(lje* self) {
     //int bitcount = 0;
     uint8_t* out = self->encoded;
     int w = self->encodedWritten;
-    uint8_t next = 0;
-    uint8_t nextbits = 8;
+    uint64_t pending = 0;
+    unsigned bits = 0;
     while (pixcount--) {
         uint16_t p = *pixel;
         if (self->delinearize) p = self->delinearize[p];
@@ -1971,70 +1970,31 @@ int writeBody(lje* self) {
         diff = rows[1][col] - Px;
         diff = diff%65536;
         diff = (int16_t)diff;
-        int ssss = 32 - __builtin_clz(abs(diff));
-        if (diff==0) ssss=0;
+        const int ssss = diff ? 32 - __builtin_clz((unsigned)abs(diff)) : 0;
         //printf("%d %d %d %d %d\n",col,row,Px,diff,ssss);
 
-        // Write the huffman code for the ssss value
-        int huffcode = self->huffsym[ssss];
-        int huffenc = self->huffenc[huffcode];
-        int huffbits = self->huffbits[huffcode];
-
-        int vt = ssss>0?(1<<(ssss-1)):0;
-        //printf("%d %d %d %d\n",rows[1][col],Px,diff,Px+diff);
-#ifdef DEBUG
-#endif
-        if (diff < vt)
-            diff += (1 << (ssss))-1;
-
-        // Write the ssss
-        while (huffbits>0) {
-            int usebits = huffbits>nextbits?nextbits:huffbits;
-            // Add top usebits from huffval to next usebits of nextbits
-            int tophuff = huffenc >> (huffbits - usebits);
-            next |= (tophuff << (nextbits-usebits));
-            nextbits -= usebits;
-            huffbits -= usebits;
-            huffenc &= (1<<huffbits)-1;
-            if (nextbits==0) {
-                if(w >= self->encodedLength - 1)
-                {
-                    free(rowcache);
-                    return LJ92_ERROR_ENCODER;
-                }
-                out[w++] = next;
-                if (next==0xff) out[w++] = 0x0;
-                next = 0;
-                nextbits = 8;
+        // Append the prefix and signed amplitude in one operation. At most
+        // 7 bits carry over, plus 16 Huffman bits and 15 amplitude bits.
+        // Category 16 represents -32768 with the prefix alone (JPEG lossless).
+        const int symbol = self->huffsym[ssss];
+        const unsigned extra = ssss == 16 ? 0u : (unsigned)ssss;
+        const unsigned count = self->huffbits[symbol] + extra;
+        const uint32_t amplitude = (uint32_t)(diff - (diff < 0)) & ((1u << extra) - 1u);
+        pending = (pending << count) | ((uint64_t)self->huffenc[symbol] << extra) | amplitude;
+        bits += count;
+        while (bits >= 8) {
+            bits -= 8;
+            const uint8_t byte = (uint8_t)(pending >> bits);
+            // Keep space for stuffing and the final two-byte EOI marker.
+            if (w >= self->encodedLength - 2 - (byte == 0xff)) {
+                free(rowcache);
+                return LJ92_ERROR_ENCODER;
             }
+            out[w++] = byte;
+            if (byte == 0xff) out[w++] = 0;
         }
-        // Write the rest of the bits for the value
-        if (ssss == 16) {
-            // Diff values (always 32678) for SSSS=16 are encoded with 0 bits
-            ssss = 0;
-        }
-        while (ssss>0) {
-            int usebits = ssss>nextbits?nextbits:ssss;
-            // Add top usebits from huffval to next usebits of nextbits
-            int tophuff = diff >> (ssss - usebits);
-            next |= (tophuff << (nextbits-usebits));
-            nextbits -= usebits;
-            ssss -= usebits;
-            diff &= (1<<ssss)-1;
-            if (nextbits==0) {
-                if(w >= self->encodedLength - 1)
-                {
-                    free(rowcache);
-                    return LJ92_ERROR_ENCODER;
-                }
-                out[w++] = next;
-                if (next==0xff) out[w++] = 0x0;
-                next = 0;
-                nextbits = 8;
-            }
-        }
+        pending &= (1ULL << bits) - 1ULL;
 
-        //printf("%d %d\n",diff,ssss);
         pixel++;
         scan--;
         col++;
@@ -2047,10 +2007,13 @@ int writeBody(lje* self) {
             row++;
         }
     }
-    // Flush the final bits
-    if (nextbits<8) {
-        out[w++] = next;
-        if (next==0xff) out[w++] = 0x0;
+    // Zero padding means the partial byte can never need stuffing.
+    if (bits) {
+        if (w >= self->encodedLength - 2) {
+            free(rowcache);
+            return LJ92_ERROR_ENCODER;
+        }
+        out[w++] = (uint8_t)(pending << (8 - bits));
     }
 #ifdef DEBUG
     int sort[18];
@@ -2058,7 +2021,7 @@ int writeBody(lje* self) {
         sort[h] = h;
         printf("%d:%d\n",h,self->hist[h]);
     }
-    printf("Total bytes: %d\n",bitcount>>3);
+    printf("Total bytes: %d\n",w);
 #endif
     free(rowcache);
     self->encodedWritten = w;

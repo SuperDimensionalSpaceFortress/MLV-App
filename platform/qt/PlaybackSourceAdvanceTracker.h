@@ -222,6 +222,7 @@ public:
     uint64_t credited() const { return m_credited; }
     uint64_t superseded() const { return m_superseded; }
     uint64_t unverified() const { return m_unverified; }
+    int lastCreditedFrame() const { return m_lastCreditedFrame; }
     /*! A submission is still waiting for its paint. */
     bool waiting() const { return m_waiting; }
 
@@ -232,6 +233,7 @@ private:
         tracker.notePresented( nowSeconds, m_frame, m_wraps, m_wrapsWidth );
         m_waiting = false;
         m_rebase = false;
+        m_lastCreditedFrame = m_frame;
         ++m_credited;
     }
     void supersede()
@@ -248,6 +250,7 @@ private:
     bool m_waiting = false;
     uint64_t m_serial = 0;
     int m_frame = 0;
+    int m_lastCreditedFrame = -1;
     int m_wraps = 0;
     int64_t m_wrapsWidth = 0;
     int m_carriedWraps = 0;
