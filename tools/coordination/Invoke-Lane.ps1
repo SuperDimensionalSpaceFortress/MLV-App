@@ -4437,20 +4437,21 @@ if ($cfg.engine -eq 'claude') {
     } else {
         $final = if (-not $agyResponseBlank) { $agyResponse } elseif (-not [string]::IsNullOrWhiteSpace($stderrText)) { $stderrText } else { $stdout }
         $ResolvedModel = 'unknown'
-        if ($exitCode -eq 0) { $exitCode = 3 }
+        $agyRawExitZero = ($exitCode -eq 0)
+        if ($agyRawExitZero) { $exitCode = 3 }
         if (-not $failure -and -not $timedOut) {
             if ($stdoutTruncated -or $stderrTruncated) { $failure = 'agy-output-truncated'; $providerRefusal = $null }
             elseif ($captureFault) { $failure = 'agy-output-capture-fault'; $providerRefusal = $null }
             elseif ($agyDuplicateKey) { $failure = 'agy-duplicate-json-key'; $providerRefusal = $null }
-            elseif (-not $agyMalformedJson -and $agyOrderValid -and $agyModelMatches -and -not $agyReasonInvalid -and [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and [string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout'; $providerRefusal = $null }
+            elseif ($agyRawExitZero -and -not $agyMalformedJson -and $agyOrderValid -and $agyModelMatches -and -not $agyReasonInvalid -and [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal) -and [string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout'; $providerRefusal = $null }
             elseif ($null -eq $providerRefusal) {
                 if (-not $agyOrderValid) { $failure = 'agy-event-order' }
                 elseif (-not $agyModelMatches) { $failure = "agy-model-mismatch: requested=$SelectedModel resolved=$agyInitModel" }
                 elseif ($agyReasonInvalid) { $failure = 'agy-malformed-reason' }
                 elseif ($agyMalformedJson) { $failure = 'agy-malformed-json' }
+                elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
                 elseif ([string]::Equals($agyReasonNorm, 'timeout', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-timeout' }
                 elseif ([string]::Equals($agyReasonNorm, 'error', [System.StringComparison]::OrdinalIgnoreCase)) { $failure = 'agy-error' }
-                elseif (-not [string]::Equals($agyStatus, 'SUCCESS', [System.StringComparison]::Ordinal)) { $failure = "agy-status-$agyStatus" }
                 elseif ($agyResponseBlank) { $failure = 'agy-empty-response' }
             }
         }
