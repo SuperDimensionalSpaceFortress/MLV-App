@@ -371,12 +371,16 @@ def detect_runtime(runtime_id: str) -> dict:
     def answers():
         asked = set()
         for program, argv in candidates():
-            file = os.path.normcase(os.path.realpath(program))
+            try:
+                info = os.stat(program)
+                file = (info.st_dev, info.st_ino)  # one file, whatever link or spelling leads to it
+            except OSError:
+                file = os.path.normcase(os.path.realpath(program))
             if file in asked:  # one python.exe under two routes
                 continue
             asked.add(file)
             mark = _mark()
-            version = _marked(_probe(argv + ["-c", "import sys;print(chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3])", mark]), mark)
+            version = _marked(_probe(argv + ["-c", "import sys;sys.stdout.buffer.write((chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3]+chr(10)).encode())", mark]), mark)
             if _version_tuple(version)[:2] == (major, minor):
                 yield {"id": runtime_id, "argv": argv, "version": version}
 

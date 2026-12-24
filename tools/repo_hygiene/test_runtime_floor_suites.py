@@ -632,6 +632,20 @@ class RunnerTests(unittest.TestCase):
                   mock.patch.object(rfs.shutil, "which", side_effect=lambda name: None if name == "py" else named)):
                 answers = [first := rfs.detect_runtime(THIS_PY), *first["more"]]
                 self.assertEqual((want, want), (len(answers), len(probed)))
+        with tempfile.TemporaryDirectory() as tmp:  # two names of one file
+            core, named, probed = Path(tmp, "core.exe"), Path(tmp, "named.exe"), []
+            core.write_bytes(b"MZ")
+            os.link(core, named)
+            with (mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv) or argv[-1] + "3.99.1"),
+                  mock.patch.object(rfs, "_installed_runtime", return_value=str(core)),
+                  mock.patch.object(rfs.shutil, "which", side_effect=lambda name: None if name == "py" else str(named))):
+                self.assertEqual([], list(rfs.detect_runtime("python-3.99")["more"]))
+            self.assertEqual([str(core)], [argv[0] for argv in probed])
+
+    def test_the_version_is_read_whatever_the_output_encoding(self):
+        for encoding in ("utf-16-le", "utf-16", "utf-32", "cp037"):
+            with self.subTest(encoding), mock.patch.dict(os.environ, {"PYTHONIOENCODING": encoding}):
+                self.assertEqual([sys.executable], rfs.detect_runtime(THIS_PY)["argv"])
 
     def test_output_that_does_not_decode_still_gives_the_version(self):
         code = "import sys; sys.stdout.buffer.write(b'\\x81\\n' + sys.argv[1].encode() + b'3.99.9\\n')"

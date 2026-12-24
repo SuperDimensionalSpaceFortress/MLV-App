@@ -46,7 +46,7 @@ EXCLUDED = {
 
 # path -> (the digest of each site, as the failure message prints it; why they stay)
 ALLOWED = {
-    "tools/Resolve-RepoPython.ps1": (("6cc532ea0a1b", "17c91390d481"), "the shared resolver itself: its fallback on a host with no installed runtime"),
+    "tools/Resolve-RepoPython.ps1": (("8527da8469cf", "17c91390d481"), "the shared resolver itself: its fallback on a host with no installed runtime"),
     "tools/dependencies/update-python-locks.ps1": (("ec03444261b8",), "asks the launcher for the exact .python-version minor; by hand or hosted, after `python`"),
     "tools/factory/capture-github-acceptance.ps1": (("6e8d66ffecd1",), "defaults to the exact 3.13 runtime through -PythonArguments; by hand, -Python overrides it"),
     "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": (("6bce5cdf837d",), "text of the emitted venue job: it runs on the venue host, where the helper does not travel"),
@@ -92,8 +92,8 @@ QUIET_PATTERNS = [re.compile(p, re.I | re.M) for p in (
 # And this one the text without quoted strings and trailing comments: there a bare `py -3 ...` or `py x.py` is a launch wherever it stands,
 # as in `if exist x py -3 x` or `NAME=1 py -3 x`. A `label: py -3 x` field is text.
 BARE_PATTERN = re.compile(rf"(?<![\w$.\\/:-])(?<!: )(?<!:\*\* ){AT}[ \t]+(?:-(?:[23][\d.-]*|V:|[mcuBIESsx]|-list)(?![\w-])|[^\s;|&=]+\.pyw?\b)", re.I)
-# `(py)` runs too, but in a string it is text.
-BRACKET_PATTERN = re.compile(rf"(?<!\w)\([ \t]*{AT}[ \t]*\)", re.I)
+# `(py)` and `... | py` run too, but in a string they are text, such as `ps1|py`.
+BRACKET_PATTERN = re.compile(rf"(?:(?<!\w)\((?=[^\n|()]*\))|\|)[ \t]*{AT}(?=[ \t]*(?:$|[|;)}}&]))", re.I | re.M)
 TEXT = r"""'[^'\n]*'|"(?:[^"\n$`]|`.|\$(?!\())*\""""
 # A variable as PowerShell spells it, with the members and indexes read from it: `$n`, `$env:OS`, `${any name}`, `$x.Name`, `$x[0]`, `$x['a']`.
 VARIABLE = rf"(?:\$(?:\w+:)?[\w?]+|\$\{{(?:[^}}\n`]|`.)*\}}|\$[$^])(?:\.\w+|\[(?:-?\$?\w+|{TEXT})\])*"
@@ -111,8 +111,9 @@ MESSAGE = _message(r"Write-\w+|echo|throw|printf")
 DISPLAY = _message(r"Write-(?!Output|Object)\w+|throw")  # a program name handed on by Write-Output or echo can still be started
 # PowerShell takes these curly quotes and long dashes for ' " and -. Other shells do not.
 POWERSHELL_ASCII = str.maketrans("\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u2013\u2014\u2015", "''''\"\"\"---")
-# The next thing that matters to powershell_spans: in code, in a "string" and in a @"here-string"@.
-STEPS = {"": re.compile(r"""`.|(?<![^\s;|&(){}\[\],=+"'])(?:<\#.*?(?:\#>|\Z)|\#[^\n]*)|@'[ \t]*\n(?:.*?\n)??'@|'[^']*'|@"[ \t]*\n|"|\(|\)""", re.S),
+# The next thing that matters to powershell_spans: in code, in a "string" and in a @"here-string"@. A `#` right behind `=`, `]` or a quote is
+# a comment in an expression and a part of the word in a command (`echo a=#b; py x`); it is taken for the word, so nothing is missed.
+STEPS = {"": re.compile(r"""`.|(?<![^\s;|&(){},])(?:<\#.*?(?:\#>|\Z)|\#[^\n]*)|@'[ \t]*\n(?:.*?\n)??'@|'[^']*'|@"[ \t]*\n|"|\(|\)""", re.S),
          '"': re.compile(r'`.|""|"|\$\(', re.S), '@"': re.compile(r'`.|(?<=\n)"@|\$\(', re.S)}
 QUOTED = re.compile(r"""'[^'\n]*'|"[^"\n]*\"""")
 LAUNCH_CALLS = {"run", "Popen", "call", "check_call", "check_output", "system", "popen", "getoutput", "getstatusoutput", "which",
@@ -179,7 +180,8 @@ def script_sites(text: str, suffix: str = "") -> list[Site]:
     not known, and a launch in either reading counts. Every step keeps the length, so a place in one reading is the same place in the other."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = text.split("\n")
-    text = re.sub(r"(?im)^[ \t]*(?:::|@?rem\b).*$", _blank, text)
+    if suffix not in (".ps1", ".psm1", ".sh"):
+        text = re.sub(r"(?im)^[ \t]*(?:::|@?rem\b).*$", _blank, text)
     for heredoc in re.findall(rf"<<-?[ \t]*['\"]?({PY})\b", text, re.I):  # `<<'PY'` and its closing line name no program
         text = re.sub(rf"<<-?[ \t]*['\"]?{re.escape(heredoc)}\b['\"]?|^[ \t]*{re.escape(heredoc)}[ \t]*$", _blank, text, flags=re.M)
     found: set[int] = set()
@@ -196,18 +198,18 @@ def script_sites(text: str, suffix: str = "") -> list[Site]:
             behind = [m.span() for m in (message[1].match(code, head) for head in heads) if m]
             return message[0].sub(_blank, _blank_spans(code, behind))
 
-        found |= _launches(code, strings, without(MESSAGE), without(DISPLAY))
+        found |= _launches(strings, without(MESSAGE), without(DISPLAY))
     if suffix not in (".ps1", ".psm1"):
-        code = re.sub(r"(?m)^[ \t]*#.*$", _blank, re.sub(r"(?s)<#.*?#>", _blank, text))
+        code = re.sub(r"(?m)^[ \t]*#.*$", _blank, text if suffix else re.sub(r"(?s)<#.*?#>", _blank, text))
         code = _blank_spans(code, [m.span() for m in re.finditer(r"(?<=[ \t])#[^\n]*", QUOTED.sub(_blank, code))])
-        found |= _launches(code, [m.span() for m in QUOTED.finditer(code)], MESSAGE[0].sub(_blank, code), code)
+        found |= _launches([m.span() for m in QUOTED.finditer(code)], MESSAGE[0].sub(_blank, code), code)
     return [(n + 1, lines[n].strip()) for n in (text.count("\n", 0, at) for at in sorted(found))]
 
 
-def _launches(code: str, strings: list[tuple[int, int]], quiet: str, named: str) -> set[int]:
-    """The places of the launcher in a text without comments. ``quiet`` is the text without its messages, ``named`` is where a quoted
-    program name counts."""
-    return {m.start("at") for patterns, where in ((SCRIPT_PATTERNS, code), (QUIET_PATTERNS, quiet), ([NAME_PATTERN], named),
+def _launches(strings: list[tuple[int, int]], quiet: str, named: str) -> set[int]:
+    """The places of the launcher in a text without comments. ``quiet`` is the text without its messages, ``named`` the text where a program
+    name counts: in PowerShell all but what only reaches the screen."""
+    return {m.start("at") for patterns, where in ((QUIET_PATTERNS, quiet), ([NAME_PATTERN, *SCRIPT_PATTERNS], named),
                                                   ([BARE_PATTERN, BRACKET_PATTERN], _blank_spans(quiet, strings)))
             for p in patterns for m in p.finditer(where)}
 
@@ -454,16 +456,19 @@ class DetectorTests(unittest.TestCase):
         for code, line in ((f'Write-Host "read `" # example"; {run}', 1), (f"Write-Host '<#'\n{run}\nWrite-Host '#>'", 2), (f"Write-Host ({self.P})", 1),
                            (f"Write-Host ({self.P}.exe) x", 1), (f"$a = \"$(\"x # y\")\"; {run}", 1), (f"$a = @'\n# don't\n'@\n{run}", 4),
                            (f"if ($a) {{ throw 'x' }} else {{ {self.P} }}", 1), (f"Write-Host ('a' + ({self.P}))", 1), (f"$a = 1; Write-Host ({self.P})", 1),
-                           (f"Write-Host (cmd /c '{self.P} -3 x')", 1), (f"$a = 'x; echo '; & '{self.P}' -3 'x'", 1), (f'$a = @"\n"@; {run}', 2), (f"a#b; {run}", 1), (f"Write-Output '{self.P}' | % {{ & $_ -3 x }}", 1)):
+                           (f"Write-Host (cmd /c '{self.P} -3 x')", 1), (f"$a = 'x; echo '; & '{self.P}' -3 'x'", 1), (f'$a = @"\n"@; {run}', 2), (f"a#b; {run}", 1), (f"Write-Host a=#b; {run}", 1), (f"echo 'a'#b; {run}", 1),
+                           (f"Write-Output 'print(1)' | {self.P}", 1), (f"rem; {run}", 1), (f"Write-Output '{self.P}' | % {{ & $_ -3 x }}", 1)):
             for encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32"):
                 for end in ("\n", "\r\n", "\r"):
                     with self.subTest(code=code, encoding=encoding, end=end):
                         self.assertEqual(launch_lines("x.ps1", code.replace("\n", end).encode(encoding)), [line])
         self.assertEqual(launch_lines("x.ps1", codecs.BOM_UTF16_BE + run.encode("utf-16-be")), [1])
         for code in (f"$n = 1; Write-Host ('{{ {self.P} }}' + $x['a'])", f"Write-Host '{self.P}'", f"Write-Host 'C:\\Windows\\{self.P}.exe'",
-                     f"Write-Host '<# '; <# {run} #>", f'$a = "x"# {run}', f"$a = @'\n# {run}\n'@"):
+                     f"Write-Host '<# '; <# {run} #>", f"$a = @'\n# {run}\n'@", f"Write-Host 'use Start-Process {self.P}.exe -ArgumentList --help'",
+                     f"$a -match 'ps1|{self.P}'"):
             with self.subTest(code=code):
                 self.assertEqual(launch_lines("x.ps1", code.encode("utf-8")), [])
+        self.assertEqual(launch_lines("x.sh", f"echo '<#'\n{self.P} -3 x\necho '#>'\n".encode("ascii")), [2])
 
     @unittest.skipUnless(PWSH, "needs pwsh")
     def test_comments_are_where_powershell_sees_them(self) -> None:
@@ -721,9 +726,12 @@ class ResolverTests(unittest.TestCase):
         exe.write_bytes(b"MZ")
         (self.tmp / "fake.py").write_text(f"import sys\ncode = sys.argv[3]\nsys.executable = {ascii(str(exe))}\ndel sys.argv[1:4]\nexec(code)\n", encoding="ascii")
         (self.tmp / f"{launcher}.cmd").write_text(f'@"{sys.executable}" "%~dp0fake.py" %*\n', encoding="ascii")
-        done = self.pwsh(f". '{HELPER}'; $env:LOCALAPPDATA = ''; $env:PATH = $env:RP_DIR; $rp = Resolve-RepoPython; $p = Get-RepoPythonPath; "
-                         "\"$($rp.Exe) $([IO.Path]::GetFileName($rp.Path)) $($p -ceq $env:RP_EXE)\"", RP_DIR=str(self.tmp), RP_EXE=str(exe), PYTHONIOENCODING="cp1252")
-        self.assertEqual(done.stdout.split(), [launcher, f"{launcher}.cmd", "True"], done.stderr)
+        for encoding in ("cp1252", "utf-16-le"):
+            with self.subTest(encoding):
+                done = self.pwsh(f". '{HELPER}'; $env:LOCALAPPDATA = ''; $env:PATH = $env:RP_DIR; $rp = Resolve-RepoPython; $p = Get-RepoPythonPath; "
+                                 "\"$($rp.Exe) $([IO.Path]::GetFileName($rp.Path)) $($p -ceq $env:RP_EXE)\"",
+                                 RP_DIR=str(self.tmp), RP_EXE=str(exe), PYTHONIOENCODING=encoding)
+                self.assertEqual(done.stdout.split(), [launcher, f"{launcher}.cmd", "True"], done.stderr)
 
     def test_path_is_empty_when_the_launcher_is_missing_too(self) -> None:
         self.assertEqual(self.resolve("", "$env:PATH = ''; ")["Path"], "")
