@@ -3543,6 +3543,38 @@ TEST(TranscodeRunner, LinuxMountCaseSensitivityHandlesVfatCheckOptionsAndUnknown
                 "2 3 8:2 / /mnt/sd rw - exfat /dev/sdb1 rw\n"
                 "3 2 8:3 / /mnt/sd rw - vfat /dev/sdc1 rw,check=s\n")
                 == CsState::Unknown);
+    // Omitted process "/" root row (e.g. chroot/mount namespace): visible exfat mount with
+    // missing parent classifies as CaseInsensitive while still honoring overmounts, moved
+    // children, and failing closed on differing missing parents or detached cycles.
+    const QByteArray omittedRootExfat =
+        "25 1 8:16 / /mnt/sd rw,relatime - exfat /dev/sdb1 rw\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"), omittedRootExfat)
+                == CsState::CaseInsensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/other/clip.mlv"), omittedRootExfat)
+                == CsState::Unknown);
+    const QByteArray omittedRootOvermount =
+        "25 1 8:16 / /mnt/sd rw,relatime - exfat /dev/sdb1 rw\n"
+        "26 25 8:32 / /mnt/sd rw,relatime - vfat /dev/sdc1 rw,check=s\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"), omittedRootOvermount)
+                == CsState::CaseSensitive);
+    const QByteArray omittedRootMovedChild =
+        "25 1 8:16 / /mnt/sd rw,relatime - exfat /dev/sdb1 rw\n"
+        "26 25 8:32 / /mnt/sd/child rw,relatime - vfat /dev/sdc1 rw,check=s\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/child/clip.mlv"), omittedRootMovedChild)
+                == CsState::CaseSensitive);
+    // Differing root parent IDs (at "/" and without "/") and detached cycle with no "/" fail closed.
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"),
+                "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n"
+                "2 99 8:2 / / rw - exfat /dev/sdb1 rw\n")
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"),
+                "25 1 8:16 / /mnt/sd rw - exfat /dev/sdb1 rw\n"
+                "26 2 8:32 / /mnt/sd rw - vfat /dev/sdc1 rw,check=s\n")
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"),
+                "2 3 8:2 / /mnt/sd rw - exfat /dev/sdb1 rw\n"
+                "3 2 8:3 / /mnt/sd rw - vfat /dev/sdc1 rw,check=s\n")
+                == CsState::Unknown);
 
     // Runner-level confirmation: volatileInode + Unknown (unverified VFAT/check=s) treats
     // case twins conservatively as CaseSensitive and keeps the intact twin when the other fails.

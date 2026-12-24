@@ -342,6 +342,34 @@ public:
             }
         }
         if (!haveRoot) {
+            // When the process "/" mount row is omitted (e.g. chroot or mount namespace),
+            // start from the matching missing-parent/self-parent ancestor mount (shortest
+            // prefix on same parent_id, latest order on exact ties; differing parent_ids
+            // fail closed to Unknown).
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const MountInfoEntry &e = entries[i];
+                if (e.parentId != e.mountId && idToIndex.count(e.parentId) != 0) {
+                    continue;
+                }
+                if (!pathMatchesMount(normalizedDir, e.mountPoint)) {
+                    continue;
+                }
+                if (!haveRoot) {
+                    haveRoot = true;
+                    rootIdx = i;
+                    rootParentId = e.parentId;
+                } else if (e.parentId == rootParentId) {
+                    if (e.mountPoint.size() < entries[rootIdx].mountPoint.size()
+                        || (e.mountPoint.size() == entries[rootIdx].mountPoint.size()
+                            && e.order >= entries[rootIdx].order)) {
+                        rootIdx = i;
+                    }
+                } else {
+                    return FallbackCaseSensitivityState::Unknown;
+                }
+            }
+        }
+        if (!haveRoot) {
             return FallbackCaseSensitivityState::Unknown;
         }
 
