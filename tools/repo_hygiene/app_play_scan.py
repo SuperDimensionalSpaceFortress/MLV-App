@@ -892,6 +892,38 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
                      + ordered[4] + " {")
         if not normalised.startswith(admission):
             problems.append("programmaticPlay must preserve the readiness result through admission")
+        # A return token anywhere before Play cannot prove either refusal
+        # exits. Pin both branches and the path between them, including the
+        # synchronous reservation trace that can consume the remaining time.
+        refusals = _normalise("""
+            if( alreadyPlaying ) programmaticStop( site );
+            reportPlayRefusal( site, verdict, lookReady );
+            return false;
+        }
+        logInteractionEvent(
+            QStringLiteral("play_gate.reserved"),
+            QStringLiteral("site=%1 clip_seconds=%2 playable_seconds=%3 required_seconds=%4 position=%5 cut_in=%6 cut_out=%7 required_source_frames=%8 playable_frames=%9 pace_fps=%10 pace_mode=%11")
+                .arg( QString::fromLatin1( site ) )
+                .arg( verdict.clipSeconds, 0, 'f', 3 )
+                .arg( verdict.playableSeconds, 0, 'f', 3 )
+                .arg( verdict.requiredSeconds, 0, 'f', 3 )
+                .arg( ui->horizontalSliderPosition->value() )
+                .arg( ui->spinBoxCutIn->value() )
+                .arg( ui->spinBoxCutOut->value() )
+                .arg( static_cast<qlonglong>( verdict.requiredFrames ) )
+                .arg( verdict.playableFrames )
+                .arg( verdict.paceFps, 0, 'f', 3 )
+                .arg( automationPlayPaceMode() == playback_frame_range::PlayPaceMode::MeasuredInformational
+                      ? QStringLiteral( "informational" ) : QStringLiteral( "gated" ) ) );
+        if( !automatedLookBudgetAvailable() )
+        {
+            --m_programmaticPlayLedger.admitted;
+            recordAutomatedLookRefusal( site, QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return false;
+        }
+        """)
+        if not normalised.startswith(admission + " " + refusals):
+            problems.append("programmaticPlay must exit both the ledger refusal and the final timeout")
         if not normalised.startswith(entry):
             problems.append("programmaticPlay must contain the live initial and post-wait window checks at entry")
         last = -1

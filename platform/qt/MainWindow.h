@@ -1327,13 +1327,14 @@ private:
     const void *m_activeDynamicLookReceipt = nullptr;
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     uint64_t m_failedAutomatedLookGeneration = 0;
-    look_assist_lifecycle::CompletedConstantLook m_completedConstantLook;
+    look_assist_lifecycle::CompletedLookSample m_completedLookSample;
     bool m_waitingForAutomatedLook = false;
     int m_profileLookStartFrame = -1;
     QElapsedTimer m_automatedLookWaitTimer;
     QElapsedTimer m_startupLookWaitTimer;
     look_assist_lifecycle::LookTarget m_startupLookTarget;
     QElapsedTimer currentLookTimer() const;
+    bool hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
     bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
     look_assist_lifecycle::AutomatedLook automatedLookState();
     bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,

@@ -3118,7 +3118,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                             QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
                         return;
                     };
-                    if( !autoplayTarget.matches( automatedLookTarget() ) )
+                    if( autoplayTarget.changedAtStartup( automatedLookTarget() ) )
                     {
                         recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
                         refuseAutoplay();
@@ -11589,13 +11589,25 @@ QElapsedTimer MainWindow::currentLookTimer() const
     return m_automatedLookWaitTimer;
 }
 
+bool MainWindow::hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
+{
+    if( !m_pMlvObject ) return false;
+    const int frames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
+    if( frames < 2 ) return false;
+    const auto cut = playback_frame_range::engineCutRangeForPlay(
+        ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
+        !f3CutRangeRepairDisabledByEnvironment() );
+    return m_completedLookSample.matches( automatedLookTarget(), m_dynamicLookAssistSampler.generation(),
+                                          curve, frames, cut.cutIn - 1, cut.cutOut - 1 );
+}
+
 bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
 {
     // A saved grade is still valid for ordinary editing and export. Only an
-    // automated start needs proof that it covers this exact playback cut.
+    // automated start needs proof of complete readings for this clip visit.
     if( m_exportInProgress ) return !curve.isEmpty();
     if( currentLookTimer().isValid() || m_nextClipAdmission.pending() )
-        return curveMatchesPlaybackCut( curve );
+        return hasMeasuredLookCurve( curve );
     return m_pMlvObject && look_assist_lifecycle::savedCurveFitsClip( curve, getMlvFrames( m_pMlvObject ) );
 }
 
@@ -11637,14 +11649,8 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
         || m_dynamicLookAssistSampler.isSamplingInFlight();
     look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1;
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
-    const int frames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
-    const auto cut = playback_frame_range::engineCutRangeForPlay(
-        ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
-        !f3CutRangeRepairDisabledByEnvironment() );
     look.curveApplied = m_activeDynamicLookReceipt == receipt
-        && ( curveMatchesPlaybackCut( m_activeDynamicLookCurve )
-             || m_completedConstantLook.matches( automatedLookTarget(), m_dynamicLookAssistSampler.generation(),
-                                                m_activeDynamicLookCurve, frames, cut.cutIn - 1, cut.cutOut - 1 ) )
+        && hasMeasuredLookCurve( m_activeDynamicLookCurve )
         && m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() );
     look.failed = look.needsCurve && !look.safetyFallback && m_failedAutomatedLookGeneration != 0
         && m_failedAutomatedLookGeneration == m_dynamicLookAssistSampler.generation();
@@ -27295,7 +27301,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto sampledDeadline = job.deadline;
     const int sampledAnchor = job.anchorKeyframe.frameIndex;
     const auto sampledTarget = automatedLookTarget();
-    m_completedConstantLook = {};
+    m_completedLookSample = {};
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
@@ -27357,9 +27363,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
             if( !result.allSamplesMeasured ) m_failedAutomatedLookGeneration = result.generation;
-            if( result.allSamplesMeasured && landedCurve.keyframes.size() == 1 )
-                m_completedConstantLook = { sampledTarget, result.generation, cutIn0, cutOut0,
-                                            sampledAnchor, landedCurve.serialize() };
+            if( result.allSamplesMeasured )
+                m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
+                                          sampledAnchor, landedCurve.serialize() };
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )

@@ -4,9 +4,11 @@
 
 For automated playback with Look Assist on, let the player prepare the look
 on the paused clip. In Keyframed mode the initial grade can appear before
-the curve is ready. Resample a saved or cached single key. Constant light
-can legitimately produce one key. Accept it only from a successful current
-sample for the same clip visit, receipt, cut, anchor and sampler generation.
+the curve is ready. A saved or cached curve records the keys but cannot
+prove that every reading succeeded. Resample it for timed playback unless
+this visit already measured those exact keys for the same receipt, cut
+and sampler generation. Constant light can legitimately produce one key
+at the measured anchor.
 Require a usable anchor and valid readings for every scheduled frame,
 including a frame away from the anchor. Failed metering can also return
 one key, which does not establish constant lighting.

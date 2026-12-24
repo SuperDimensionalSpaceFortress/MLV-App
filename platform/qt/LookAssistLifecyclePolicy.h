@@ -109,6 +109,13 @@ struct LookTarget
         return receipt && receipt == now.receipt && generation == now.generation;
     }
 
+    // With no clip at either end, report the original window error.
+    // A real visit appearing or disappearing must still refuse immediately.
+    bool changedAtStartup( const LookTarget &now ) const
+    {
+        return ( receipt || now.receipt ) && !matches( now );
+    }
+
     bool matches( const LookTarget &now ) const
     {
         return sameVisit( now ) && enabled == now.enabled && ( !enabled || dynamic == now.dynamic );
@@ -139,7 +146,7 @@ struct SessionPlayOrigin
 };
 
 // Transient evidence only. Never restore this from a saved or cached receipt.
-struct CompletedConstantLook
+struct CompletedLookSample
 {
     LookTarget target;
     quint64 generation = 0;
@@ -152,7 +159,9 @@ struct CompletedConstantLook
     {
         return generation && generation == sampler && target.enabled && target.dynamic
             && target.matches( current ) && first == cutIn && last == cutOut
-            && constantSampleForCut( curve, frames, first, last, anchor )
+            && first <= anchor && anchor <= last
+            && ( constantSampleForCut( curve, frames, first, last, anchor )
+                 || curveSpansCut( curve, frames, first, last ) )
             && !keys.isEmpty() && keys == curve.serialize();
     }
 };

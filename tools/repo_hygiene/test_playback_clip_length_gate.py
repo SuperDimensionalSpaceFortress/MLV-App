@@ -3591,6 +3591,17 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                 mutated = self._mutated(anchor, "true /* mutated */", count=1)
                 self._assert_caught(mutated, "programmaticPlay must")
 
+    def test_both_refusals_must_exit_unconditionally(self) -> None:
+        for stmt, condition in (
+            ("reportPlayRefusal( site, verdict, lookReady );", "lookReady"),
+            ('recordAutomatedLookRefusal( site, QStringLiteral("LOOK_ASSIST_TIMEOUT") );', "!lookReady"),
+        ):
+            anchor = stmt + "\n        "
+            with self.subTest(stmt=stmt):
+                self._assert_caught(self._mutated(anchor + "return false;",
+                                    anchor + f"if( {condition} ) return false;"),
+                                    "programmaticPlay must exit")
+
     def test_failed_readiness_cannot_be_ignored_or_reversed(self) -> None:
         prefix = "const bool alreadyPlaying = ui->actionPlay->isChecked();\n    "
         header = prefix + "if( !lookReady )"
