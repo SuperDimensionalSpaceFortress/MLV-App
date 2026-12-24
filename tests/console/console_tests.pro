@@ -144,6 +144,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_windows_fullscreen_border_wiring.cpp \
     $$REPO_ROOT/tests/console/test_windows_fullscreen_border_policy.cpp \
     $$REPO_ROOT/tests/console/test_log_line_field.cpp \
+    $$REPO_ROOT/tests/console/test_playback_run_identity_wiring.cpp \
     $$REPO_ROOT/tests/console/test_playback_first_present_identity.cpp \
     $$REPO_ROOT/tests/console/test_playback_route_prewarm_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_route_staged_slot_policy.cpp \
