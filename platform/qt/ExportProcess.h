@@ -6,6 +6,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 #include <memory>
 
 namespace export_process
@@ -139,9 +140,26 @@ private:
     QByteArray m_diagnosticTail;
 };
 
+// What the queue limit of a StreamingPipeline did. All of it stays 0 while no limit is set.
+struct QueueCounters
+{
+    quint64 frames = 0;          // frames accepted
+    quint64 framesWaited = 0;    // frames that had to wait for the encoder
+    double waitedMs = 0.0;       // the time they waited
+    quint64 pipeEmptyFrames = 0; // frames after the first that found the queue empty
+    qint64 peakQueuedBytes = 0;
+    qint64 limitBytes = 0;
+};
+
 class StreamingPipeline
 {
 public:
+    void setQueueLimit( qint64, std::function<bool()> = {}, int = 120000 ) {}
+
+    qint64 queuedBytes() const { return m_processes.empty() ? 0 : m_processes.front()->bytesToWrite(); }
+
+    const QueueCounters &queueCounters() const { return m_counters; }
+
     bool start( const QVector<Invocation> &invocations, int timeoutMs = 10000 )
     {
         if( invocations.isEmpty() ) return false;
@@ -246,6 +264,7 @@ private:
 
     std::vector<std::unique_ptr<QProcess>> m_processes;
     QByteArray m_diagnosticTail;
+    QueueCounters m_counters;
 };
 
 } // namespace export_process

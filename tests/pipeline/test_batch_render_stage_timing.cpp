@@ -55,7 +55,19 @@ struct ChildRun
     QString output;
 };
 
-ChildRun runChild(const QString & mode, const QString & timingFile, bool timingOn)
+// the field names of export_process::QueueCounters (platform/qt/ExportProcess.h); every value is a different one
+struct SampleQueueCounters
+{
+    uint64_t frames = 120;
+    uint64_t framesWaited = 37;
+    double waitedMs = 1234.5678;
+    uint64_t pipeEmptyFrames = 5;
+    int64_t peakQueuedBytes = 5000000001;   // past 32 bits
+    int64_t limitBytes = 6000000002;
+};
+
+ChildRun runChild(const QString & mode, const QString & timingFile, bool timingOn,
+                  const QString & childTest = QStringLiteral("BatchRenderStageTiming.ChildRunUnderTheReExec"))
 {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove(QStringLiteral("MLVAPP_STAGE_TIMING"));
@@ -68,7 +80,7 @@ ChildRun runChild(const QString & mode, const QString & timingFile, bool timingO
     child.setProcessEnvironment(env);
     child.setProcessChannelMode(QProcess::MergedChannels);
     child.start(QCoreApplication::applicationFilePath(),
-                { QStringLiteral("--gtest_filter=BatchRenderStageTiming.ChildRunUnderTheReExec") });
+                { QStringLiteral("--gtest_filter=") + childTest });
     ChildRun run;
     if (!child.waitForStarted(30000)) return run;
     run.finished = child.waitForFinished(120000);
@@ -147,4 +159,49 @@ TEST(BatchRenderStageTiming, NotesNothingWhenTimingIsOffAndTheExactRecordWhenOn)
     }
     ASSERT_EQ(4, lines.size());
     for (const char * stage : kExportStages) ASSERT_TRUE(seen.contains(QString::fromLatin1(stage)));
+}
+
+// EXPORT-PIPELINE-OVERLAP-PROFILE-1: runs only under the re-exec below, like the child test above.
+TEST(BatchRenderStageTiming, PipeSummaryChildRunUnderTheReExec)
+{
+    const QByteArray mode = qgetenv(kChildModeVar);
+    if (mode.isEmpty()) return;
+
+    mlv_stage_timing_reset_snapshot();
+    const BatchRenderStageTiming stageTiming;
+    ASSERT_TRUE(stageTiming.on == (mode == "pipe-summary-on"));
+    stageTiming.pipeSummary(SampleQueueCounters());
+    ASSERT_FALSE(mlv_stage_timing_get_snapshot()->has_frame_index);   // it is not a stage
+}
+
+TEST(BatchRenderStageTiming, PipeSummaryIsOneUntaggedLineAndNothingWhenTimingIsOff)
+{
+    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString offFile = dir.filePath(QStringLiteral("pipe-summary-off.log"));
+    const QString onFile = dir.filePath(QStringLiteral("pipe-summary-on.log"));
+    const QString childTest = QStringLiteral("BatchRenderStageTiming.PipeSummaryChildRunUnderTheReExec");
+
+    const ChildRun off = runChild(QStringLiteral("pipe-summary-off"), offFile, false, childTest);
+    if (off.exitCode != 0) std::cerr << off.output.toStdString() << "\n";
+    ASSERT_TRUE(off.finished);
+    ASSERT_EQ(0, off.exitCode);
+    ASSERT_TRUE(off.output.contains(QStringLiteral("[PASS] ") + childTest));
+    ASSERT_FALSE(QFile::exists(offFile));   // timing off: the stage-timing file is never opened
+
+    const ChildRun on = runChild(QStringLiteral("pipe-summary-on"), onFile, true, childTest);
+    if (on.exitCode != 0) std::cerr << on.output.toStdString() << "\n";
+    ASSERT_TRUE(on.finished);
+    ASSERT_EQ(0, on.exitCode);
+    ASSERT_TRUE(on.output.contains(QStringLiteral("[PASS] ") + childTest));
+
+    QFile log(onFile);
+    ASSERT_TRUE(log.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString text = QString::fromUtf8(log.readAll());
+    ASSERT_FALSE(text.contains(QStringLiteral("[mlv-stage-timing]")));   // the evidence reader reads every line with that tag
+    ASSERT_EQ(std::string("[mlv-export-pipe] frames=120 frames_waited=37 waited_ms=1234.568 pipe_empty_frames=5"
+                          " peak_queued_bytes=5000000001 limit_bytes=6000000002\n"),
+              text.toStdString());
 }

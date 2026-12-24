@@ -2,7 +2,90 @@
 #include "../../platform/qt/ExportProcess.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFile>
+#include <QLockFile>
 #include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QThread>
+
+namespace
+{
+
+const qint64 kFrameBytes = 1024 * 1024;
+const qint64 kQueueLimit = 2 * kFrameBytes;
+const int kFrames = 12;
+const int kHangGuardMs = 60000;
+
+// Every frame has its own bytes, and every byte value is in it (a text-mode pipe would change CR LF and 0x1A).
+QByteArray numberedFrame( int index )
+{
+    QByteArray frame( static_cast<int>( kFrameBytes ), Qt::Uninitialized );
+    quint32 value = 2654435761u * static_cast<quint32>( index + 1 );
+    for( char &byte : frame )
+    {
+        value = value * 1664525u + 1013904223u;
+        byte = static_cast<char>( value >> 24 );
+    }
+    return frame;
+}
+
+// A pipeline into this executable's --pipeline-gated-reader mode (test_main.cpp): an encoder that takes no data until
+// the test opens its gate. The pipeline is destroyed before the folder, and that ends a reader that still runs.
+struct GatedEncoder
+{
+    QTemporaryDir dir;
+    export_process::StreamingPipeline pipeline;
+
+    QString path( const char *name ) const { return QDir( dir.path() ).filePath( QString::fromLatin1( name ) ); }
+
+    bool start()
+    {
+        if( !dir.isValid() ) return false;
+        const export_process::Invocation reader{ QCoreApplication::applicationFilePath(),
+                                                 { QStringLiteral("--pipeline-gated-reader"), dir.path() } };
+        if( !pipeline.start( QVector<export_process::Invocation>{ reader } ) ) return false;
+        QElapsedTimer timer;
+        timer.start();
+        while( !QFile::exists( path( "alive.lock" ) ) )
+        {
+            if( timer.elapsed() > kHangGuardMs ) return false;
+            QThread::msleep( 5 );
+        }
+        return true;
+    }
+
+    // Renamed into place, so the reader never sees a gate without its text.
+    bool openGate( const QByteArray &order )
+    {
+        QFile gate( path( "gate.new" ) );
+        if( !gate.open( QIODevice::WriteOnly ) || gate.write( order ) != order.size() ) return false;
+        gate.close();
+        return gate.rename( path( "gate" ) );
+    }
+
+    // The reader holds the lock for as long as it runs.
+    bool readerEnded() const
+    {
+        QLockFile probe( path( "alive.lock" ) );
+        probe.setStaleLockTime( 0 );
+        return probe.tryLock( 0 );
+    }
+
+    // Writes the frames in order and answers the index of the first one that was refused, -1 when none was.
+    int firstRefusedFrame()
+    {
+        for( int index = 0; index < kFrames; ++index )
+        {
+            const QByteArray frame = numberedFrame( index );
+            if( !pipeline.writeAll( frame.constData(), frame.size() ) ) return index;
+        }
+        return -1;
+    }
+};
+
+} // namespace
 
 TEST( ExportProcess, RawVideoInvocationPreservesProgramAndArgumentBoundaries )
 {
@@ -193,4 +276,95 @@ TEST( ExportProcess, PipelineCancellationTerminatesAllStagesWithinBound )
     pipeline.cancel();
     ASSERT_TRUE( timer.elapsed() < 6000 );
     ASSERT_TRUE( pipeline.diagnostics().contains( QStringLiteral("CANCEL-MARKER") ) );
+}
+
+/* EXPORT-PIPELINE-OVERLAP-PROFILE-1: with a queue limit, writeAll holds a frame back until the encoder has taken
+ * enough of the ones before it. The gated reader is the slow encoder; no row depends on how fast the host is. */
+TEST( ExportProcess, QueueLimitHoldsFramesBackAndKeepsTheirOrder )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    int calls = 0;
+    qint64 mostQueued = 0;
+    bool gateOpened = false;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
+        mostQueued = qMax( mostQueued, encoder.pipeline.queuedBytes() );
+        if( ++calls == 3 ) gateOpened = encoder.openGate( "read" );
+        return false;
+    } );
+
+    QByteArray sent;
+    for( int index = 0; index < kFrames; ++index )
+    {
+        const QByteArray frame = numberedFrame( index );
+        ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+        sent += frame;
+    }
+    if( calls < 3 )
+        std::cerr << "calls=" << calls << " queued=" << encoder.pipeline.queuedBytes() << " of " << sent.size() << "\n";
+    ASSERT_TRUE( calls >= 3 ); // a writer that never waits never asks
+    ASSERT_TRUE( gateOpened );
+    ASSERT_TRUE( mostQueued > 0 );
+    ASSERT_TRUE( mostQueued <= kQueueLimit );
+
+    const export_process::QueueCounters counters = encoder.pipeline.queueCounters();
+    ASSERT_TRUE( counters.frames == kFrames );
+    ASSERT_TRUE( counters.framesWaited >= 1 );
+    ASSERT_TRUE( counters.waitedMs > 0.0 );
+    ASSERT_TRUE( counters.peakQueuedBytes > 0 );
+    ASSERT_TRUE( counters.peakQueuedBytes <= kQueueLimit );
+    ASSERT_TRUE( counters.limitBytes == kQueueLimit );
+
+    ASSERT_TRUE( encoder.pipeline.finish() );
+    QFile out( encoder.path( "out" ) );
+    ASSERT_TRUE( out.open( QIODevice::ReadOnly ) );
+    ASSERT_TRUE( out.readAll() == sent );
+}
+
+TEST( ExportProcess, QueueLimitWaitEndsOnACancel )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    int calls = 0;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() { return ++calls >= 2; } );
+
+    ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
+    ASSERT_EQ( 2, calls );
+    ASSERT_TRUE( encoder.pipeline.queuedBytes() <= kQueueLimit );
+    ASSERT_TRUE( encoder.pipeline.queuedBytes() + kFrameBytes > kQueueLimit ); // the refused frame did not fit
+    ASSERT_FALSE( encoder.readerEnded() );
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
+}
+
+TEST( ExportProcess, QueueLimitReportsAnEncoderThatStopsReading )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    encoder.pipeline.setQueueLimit( kQueueLimit, {}, 1000 );
+
+    ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
+    const QRegularExpression stallLine( QStringLiteral("(^|\\n)the encoder took no data for [0-9]{4,} ms\\n") );
+    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( stallLine ) );
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
+}
+
+TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderDied )
+{
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    int calls = 0;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
+        if( ++calls == 1 ) encoder.openGate( "die" );
+        return false;
+    } );
+
+    ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
+    ASSERT_TRUE( calls >= 1 );
+    const QByteArray later = numberedFrame( kFrames );
+    for( int index = 0; index < 3; ++index )
+        ASSERT_FALSE( encoder.pipeline.writeAll( later.constData(), later.size() ) );
+    ASSERT_FALSE( encoder.pipeline.finish() );
+    ASSERT_TRUE( encoder.readerEnded() );
 }

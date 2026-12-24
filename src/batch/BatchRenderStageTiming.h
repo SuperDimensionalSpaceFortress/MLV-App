@@ -29,6 +29,9 @@ struct BatchRenderStageTiming
         if( !on ) return;
         mlv_stage_timing_note( stage, frameIndex, startTime );
     }
+
+    template<class QueueCounters>
+    void pipeSummary( const QueueCounters & ) const {}
 };
 
 #endif
