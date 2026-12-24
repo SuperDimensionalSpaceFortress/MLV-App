@@ -2117,4 +2117,46 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
         ASSERT_EQ(1, foreignChild.dualIso());
         ASSERT_EQ(-1, foreignChild.dualIsoBlackDelta());
     }
+
+    // r7 (luna r6 A1): ALL remaining Dual ISO child handlers ignore prefixed/namespaced extensions so none can override
+    // plain Dual ISO calibration or settings (even when placed after the plain element).
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\" xmlns:m=\"urn:metadata\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso><dualIsoAutoCorrected>1</dualIsoAutoCorrected>"
+            "<dualIsoPattern>0</dualIsoPattern><dualIsoEvCorrection>-200</dualIsoEvCorrection>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta><dualIsoInterpolation>0</dualIsoInterpolation>"
+            "<dualIsoAliasMap>0</dualIsoAliasMap><dualIsoFrBlending>1</dualIsoFrBlending>"
+            "<dualIsoWhite>0</dualIsoWhite><dualIsoBlack>0</dualIsoBlack>"
+            "<m:dualIsoAutoCorrected>0</m:dualIsoAutoCorrected>"
+            "<m:dualIsoPattern>3</m:dualIsoPattern>"
+            "<m:dualIsoEvCorrection>-1200</m:dualIsoEvCorrection>"
+            "<m:dualIsoInterpolation>1</m:dualIsoInterpolation>"
+            "<m:dualIsoAliasMap>1</m:dualIsoAliasMap>"
+            "<m:dualIsoFrBlending>0</m:dualIsoFrBlending>"
+            "<m:dualIsoWhite>12345</m:dualIsoWhite>"
+            "<m:dualIsoBlack>6789</m:dualIsoBlack></receipt>"), &receipt));
+        ASSERT_EQ(1, receipt.dualIsoForced());
+        ASSERT_EQ(1, receipt.dualIso());
+        ASSERT_EQ(1, receipt.dualIsoAutoCorrected());
+        ASSERT_EQ(0, receipt.dualIsoPattern());
+        ASSERT_EQ(-200, receipt.dualIsoEvCorrection());
+        ASSERT_EQ(0, receipt.dualIsoBlackDelta());
+        ASSERT_EQ(0, receipt.dualIsoInterpolation());
+        ASSERT_EQ(0, receipt.dualIsoAliasMap());
+        ASSERT_EQ(1, receipt.dualIsoFrBlending());
+        ASSERT_EQ(0u, receipt.dualIsoWhite());
+        ASSERT_EQ(0u, receipt.dualIsoBlack());
+
+        // Exact luna r6 A1 repro: omitted EV stays 1 (auto), not -1200 from <m:dualIsoEvCorrection>.
+        ReceiptSettings evAuto;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\" xmlns:m=\"urn:metadata\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso><dualIsoAutoCorrected>1</dualIsoAutoCorrected>"
+            "<m:dualIsoEvCorrection>-1200</m:dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"),
+            &evAuto));
+        ASSERT_EQ(1, evAuto.dualIsoEvCorrection());
+        ASSERT_EQ(0, evAuto.dualIsoBlackDelta());
+    }
 }

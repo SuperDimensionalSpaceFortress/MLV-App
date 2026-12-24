@@ -616,17 +616,17 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             }
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoAutoCorrected" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoAutoCorrected" ) )
         {
             receipt->setDualIsoAutoCorrected( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoPattern" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoPattern" ) )
         {
             receipt->setDualIsoPattern( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoEvCorrection" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoEvCorrection" ) )
         {
             receipt->setDualIsoEvCorrection( Rxml->readElementText().toInt() );
             Rxml->readNext();
@@ -638,27 +638,27 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
                 receipt->setDualIsoBlackDelta( value );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoInterpolation" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoInterpolation" ) )
         {
             receipt->setDualIsoInterpolation( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoAliasMap" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoAliasMap" ) )
         {
             receipt->setDualIsoAliasMap( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoFrBlending" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoFrBlending" ) )
         {
             receipt->setDualIsoFrBlending( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoWhite" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoWhite" ) )
         {
             receipt->setDualIsoWhite( Rxml->readElementText().toUInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoBlack" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoBlack" ) )
         {
             receipt->setDualIsoBlack( Rxml->readElementText().toUInt() );
             Rxml->readNext();
