@@ -17,6 +17,7 @@
 #include <QVector>
 #include <QtGlobal>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -292,9 +293,12 @@ public:
         {
             std::mutex mutex;
             std::condition_variable done;
+            bool started = false;
+            bool cancelled = false;
             bool finished = false;
         };
-        // Shared: the worker may still be leaving the mutex when the caller wakes and returns.
+        // Shared: the worker may still be leaving the mutex or skipping a
+        // cancelled queued job after the caller has returned.
         const auto completion = std::make_shared<Completion>();
         m_worker->post( [&heavy, completion, until
 #ifdef _OPENMP
@@ -302,22 +306,52 @@ public:
 #endif
                         ]()
         {
+            {
+                std::lock_guard<std::mutex> lock( completion->mutex );
+                if( completion->cancelled || Clock::now() >= until )
+                {
+                    completion->finished = true;
+                    completion->done.notify_all();
+                    return;
+                }
+                completion->started = true;
+            }
 #ifdef _OPENMP
             if( omp_get_dynamic() != callerDynamic ) omp_set_dynamic( callerDynamic );
             if( omp_get_max_threads() != callerMaxThreads ) omp_set_num_threads( callerMaxThreads );
 #endif
-            if( Clock::now() < until ) heavy();
+            heavy();
             std::lock_guard<std::mutex> lock( completion->mutex );
             completion->finished = true;
             completion->done.notify_all();
         } );
-        pumpUntil( [&completion]( int waitMs )
+        bool timedOutQueued = false;
+        pumpUntil( [&completion, until, &timedOutQueued]( int waitMs )
         {
+            const auto now = Clock::now();
             std::unique_lock<std::mutex> lock( completion->mutex );
-            return completion->done.wait_for( lock, std::chrono::milliseconds( waitMs ),
-                                              [&completion]() { return completion->finished; } );
+            if( completion->finished ) return true;
+            if( !completion->started && now >= until )
+            {
+                completion->cancelled = true;
+                timedOutQueued = true;
+                return true;
+            }
+            const auto waitSlice = ( !completion->started && until != Clock::time_point::max() )
+                ? std::min<Clock::duration>( std::chrono::milliseconds( waitMs ), until - now )
+                : std::chrono::milliseconds( waitMs );
+            if( completion->done.wait_for( lock, waitSlice,
+                                           [&completion]() { return completion->finished; } ) )
+                return true;
+            if( !completion->started && Clock::now() >= until )
+            {
+                completion->cancelled = true;
+                timedOutQueued = true;
+                return true;
+            }
+            return false;
         } );
-        return Clock::now() < until;
+        return !timedOutQueued && Clock::now() < until;
     }
 
     // Pumps until the render is idle or the bound passes. Returns whether it went idle.

@@ -266,6 +266,80 @@ TEST(LookAssistAnalysisPump, ExpiredWorkDoesNotRunOnEitherRoute)
     pump.endSession();
 }
 
+TEST(LookAssistAnalysisPump, QueuedWorkReturnsAtDeadlineAndNeverTouchesExpiredStack)
+{
+    using Clock = std::chrono::steady_clock;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+
+    struct Gate
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        bool blockerDone = false;
+    };
+    const auto gate = std::make_shared<Gate>();
+    worker.post( [gate]()
+    {
+        std::unique_lock<std::mutex> lock( gate->mutex );
+        gate->entered = true;
+        gate->cv.notify_all();
+        // Safety bound keeps RED runs finite if call() ignores `until`.
+        gate->cv.wait_for( lock, std::chrono::milliseconds( 1500 ),
+                           [&]() { return gate->release; } );
+        gate->blockerDone = true;
+    } );
+    {
+        std::unique_lock<std::mutex> lock( gate->mutex );
+        ASSERT_TRUE( gate->cv.wait_for( lock, std::chrono::milliseconds( 1000 ),
+                                        [&]() { return gate->entered; } ) );
+    }
+
+    std::atomic<int> heavyRan{ 0 };
+    bool returnedWhileWorkerBlocked = false;
+    bool ok = true;
+    {
+        // Stack-local destination and callable destroyed immediately after call() returns.
+        int localCount = 0;
+        const std::function<void()> heavy = [&]()
+        {
+            ++localCount;
+            heavyRan.fetch_add( 1, std::memory_order_relaxed );
+        };
+        ok = pump.call( Clock::now() + std::chrono::milliseconds( 50 ), heavy );
+        std::lock_guard<std::mutex> lock( gate->mutex );
+        returnedWhileWorkerBlocked = !gate->blockerDone;
+    }
+    ASSERT_FALSE( ok );
+    ASSERT_TRUE( returnedWhileWorkerBlocked );
+
+    {
+        std::lock_guard<std::mutex> lock( gate->mutex );
+        gate->release = true;
+    }
+    gate->cv.notify_all();
+    // Drain the queued (cancelled) lambda and prove it skipped heavy().
+    ASSERT_TRUE( pump.call( Clock::time_point::max(), []() {} ) );
+    ASSERT_EQ( 0, heavyRan.load( std::memory_order_relaxed ) );
+
+    // Already-started work must finish before call() returns, keeping caller locals alive.
+    std::atomic<bool> startedJobFinished{ false };
+    int inFlightLocal = 0;
+    const bool lateOk = pump.call( Clock::now() + std::chrono::milliseconds( 30 ), [&]()
+    {
+        sleepMs( 90 );
+        inFlightLocal = 42;
+        startedJobFinished.store( true, std::memory_order_release );
+    } );
+    ASSERT_FALSE( lateOk );
+    ASSERT_TRUE( startedJobFinished.load( std::memory_order_acquire ) );
+    ASSERT_EQ( 42, inFlightLocal );
+    pump.endSession();
+}
+
 TEST(LookAssistAnalysisPump, LateIdleIsNeverAccepted)
 {
     AnalysisWorker worker;
