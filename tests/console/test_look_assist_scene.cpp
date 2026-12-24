@@ -6991,6 +6991,11 @@ TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
     ASSERT_TRUE( receiptPumpAt > receiptApplyAt );
     ASSERT_TRUE( src.mid( receiptApplyAt, receiptPumpAt - receiptApplyAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
     ASSERT_TRUE( src.mid( receiptApplyAt, receiptPumpAt - receiptApplyAt ).contains( QStringLiteral("return 14;") ) );
+    const int receiptRestoreDrawAt = src.indexOf( QStringLiteral("m_dontDraw = previousDontDraw;"), receiptPumpAt );
+    const int receiptProblemsAt = src.indexOf( QStringLiteral("if( !problems.isEmpty() )"), receiptRestoreDrawAt );
+    ASSERT_TRUE( receiptRestoreDrawAt > receiptPumpAt && receiptProblemsAt > receiptRestoreDrawAt );
+    ASSERT_TRUE( src.mid( receiptRestoreDrawAt, receiptProblemsAt - receiptRestoreDrawAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( receiptRestoreDrawAt, receiptProblemsAt - receiptRestoreDrawAt ).contains( QStringLiteral("return 14;") ) );
     const int rawCacheAt = src.indexOf( QStringLiteral("if( options.rawCacheMB > 0 )"), receiptPumpAt );
     ASSERT_TRUE( rawCacheAt > receiptPumpAt );
     ASSERT_TRUE( src.mid( receiptPumpAt, rawCacheAt - receiptPumpAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
@@ -7026,8 +7031,47 @@ TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
 
     const int startupOpen = src.indexOf( QStringLiteral("openMlvSet( startupFiles );") );
     const int startupSettle = src.indexOf( QStringLiteral("qEnvironmentVariableIntValue( \"MLVAPP_AUTOPLAY_SETTLE_MS\" )"), startupOpen );
-    ASSERT_TRUE( startupOpen > 0 && startupSettle > startupOpen );
+    const int startupSmoke = src.indexOf( QStringLiteral("maybeStartAutoSessionSmokeFromEnv();"), startupSettle );
+    ASSERT_TRUE( startupOpen > 0 && startupSettle > startupOpen && startupSmoke > startupSettle );
     ASSERT_TRUE( src.mid( startupOpen, startupSettle - startupOpen ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    // fable r22 B1: startup autoplay expiry must not early-return out of MainWindow::MainWindow
+    // before updateCheck, control hiding, and maybeStartAutoSessionSmokeFromEnv().
+    {
+        const QString ctorSpan = src.mid( startupOpen, startupSmoke - startupOpen );
+        const int expiredIfAt = ctorSpan.lastIndexOf( QStringLiteral("if( expiredOnOpen )") );
+        ASSERT_TRUE( expiredIfAt > 0 );
+        const int expiredClose = ctorSpan.indexOf( QLatin1Char('}'), expiredIfAt );
+        ASSERT_TRUE( expiredClose > expiredIfAt );
+        const QString expiredBranch = ctorSpan.mid( expiredIfAt, expiredClose - expiredIfAt + 1 );
+        ASSERT_FALSE( expiredBranch.contains( QStringLiteral("return;") ) );
+        const int nextElse = ctorSpan.indexOf( QStringLiteral("else"), expiredClose );
+        const int nextShot = ctorSpan.indexOf( QStringLiteral("QTimer::singleShot( delay"), expiredClose );
+        ASSERT_TRUE( nextElse > expiredClose && nextElse < nextShot );
+        // Walk braces tracking lambda bodies so any constructor-scope `return;` is caught.
+        QVector<bool> isLambdaStack;
+        int ctorScopeReturns = 0;
+        for( int i = 0; i < ctorSpan.size(); ++i )
+        {
+            if( ctorSpan.at( i ) == QLatin1Char('{') )
+            {
+                const QString before = ctorSpan.mid( qMax( 0, i - 160 ), qMin( 160, i ) ).trimmed();
+                const bool lambdaOpen = before.contains( QLatin1Char(']') )
+                    && ( before.endsWith( QStringLiteral("()") )
+                         || before.endsWith( QStringLiteral("mutable") ) );
+                isLambdaStack.push_back( lambdaOpen );
+            }
+            else if( ctorSpan.at( i ) == QLatin1Char('}') )
+            {
+                if( !isLambdaStack.isEmpty() ) isLambdaStack.pop_back();
+            }
+            else if( ctorSpan.mid( i, 7 ) == QStringLiteral("return;")
+                     && !isLambdaStack.contains( true ) )
+            {
+                ++ctorScopeReturns;
+            }
+        }
+        ASSERT_EQ( 0, ctorScopeReturns );
+    }
 
     const int sessionBegin = src.indexOf( QStringLiteral("auto_session_smoke.begin dir=") );
     const int sessionOpen = src.indexOf( QStringLiteral("openMlvSet( paths );"), sessionBegin );

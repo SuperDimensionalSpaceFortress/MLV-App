@@ -3177,19 +3177,21 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                 if( expiredOnOpen )
                 {
                     ( *startAutoplay )();
-                    return;
                 }
-                const int delay = timedLook
-                    ? qMin( autoplaySettleMs, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) )
-                    : autoplaySettleMs;
-                // The general timer rolls back on return. Between callbacks,
-                // only deferred work on this same enabled visit shares its clock.
-                if( timedLook )
+                else
                 {
-                    m_startupLookTarget = autoplayTarget;
-                    m_startupLookWaitTimer = autoplayClock;
+                    const int delay = timedLook
+                        ? qMin( autoplaySettleMs, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) )
+                        : autoplaySettleMs;
+                    // The general timer rolls back on return. Between callbacks,
+                    // only deferred work on this same enabled visit shares its clock.
+                    if( timedLook )
+                    {
+                        m_startupLookTarget = autoplayTarget;
+                        m_startupLookWaitTimer = autoplayClock;
+                    }
+                    QTimer::singleShot( delay, Qt::PreciseTimer, this, [startAutoplay]() { (*startAutoplay)(); } );
                 }
-                QTimer::singleShot( delay, Qt::PreciseTimer, this, [startAutoplay]() { (*startAutoplay)(); } );
             }
         }
     }
@@ -4295,10 +4297,10 @@ void MainWindow::openMlvSet( QStringList list )
         }
     }
 
-    if( SESSION_CLIP_COUNT && imports.showLastRow() && automatedLookBudgetAvailable() )
+    if( SESSION_CLIP_COUNT && imports.showLastRow() )
     {
         //Show last imported file
-        showFileInEditor( SESSION_CLIP_COUNT - 1 );
+        if( automatedLookBudgetAvailable() ) showFileInEditor( SESSION_CLIP_COUNT - 1 );
     }
 
     //Caching is in which state? Set it!
@@ -9929,6 +9931,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         m_dontDraw = true;
         qApp->processEvents( QEventLoop::AllEvents );
         m_dontDraw = previousDontDraw;
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
+        }
         if( !problems.isEmpty() )
         {
             err << "[PROFILE] ERROR: failed to apply receipt: " << problems.join( QStringLiteral("; ") ) << "\n";
