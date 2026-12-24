@@ -32,6 +32,8 @@
 #error "test_playback_rgb16_to_rgb8.cpp needs the MLV_PLAYBACK_RGB16_TO_RGB8_TEAM_SEAM define from console_tests.pro"
 #endif
 
+std::string console_helper_mode(int argc, char ** argv); // test_main.cpp
+
 namespace {
 
 struct EnvScope
@@ -250,6 +252,26 @@ TEST(PlaybackRgb16ToRgb8, ChildModeReturnsBeforeThePlaybackSettingsSnapshot)
         open + QStringLiteral("if (arg == \"--rgb16to8-child\" && marked) {\n return child();\n }\n") + snapshot));
 
     ASSERT_TRUE(childModeReturnsBeforeSnapshot(readRepoText(QStringLiteral("tests/console/test_main.cpp"))));
+}
+
+// Adversary r9 A1: a helper mode's name given as the value of a suite option stays that option's value.
+TEST(PlaybackRgb16ToRgb8, AHelperModeIsOnlyTheFirstArgument)
+{
+    const auto modeOf = [](std::vector<std::string> args) {
+        args.insert(args.begin(), "console_tests");
+        std::vector<char *> argv;
+        for (std::string & arg : args) argv.push_back(&arg[0]);
+        return console_helper_mode(static_cast<int>(argv.size()), argv.data());
+    };
+    const char * const helpers[] = { "--rgb16to8-child", "--pipeline-noisy-helper", "--pipeline-match-helper", "--batch-pool-holder",
+                                     "--batch" };
+    for (const char * helper : helpers) {
+        ASSERT_EQ(std::string(helper), modeOf({ helper, "x" }));
+        ASSERT_EQ(std::string("--gtest-filter=A.B"), modeOf({ "--gtest-filter=A.B", "--hash-output", helper }));
+        ASSERT_EQ(std::string("--hash-output"), modeOf({ "--hash-output", helper }));
+        ASSERT_EQ(std::string("--gtest-filter"), modeOf({ "--gtest-filter", helper }));
+    }
+    ASSERT_EQ(std::string(), modeOf({}));
 }
 
 // Class pin: a relaunch with a test filter runs main() past the snapshot, so only test_main.cpp may spell that option.
