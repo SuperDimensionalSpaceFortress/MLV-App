@@ -38758,12 +38758,13 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
             m_pRenderThread ? m_pRenderThread->pipelineOverlapSnapshot()
                             : playback_overlap::OverlapSnapshot();
         hopOverlap = overlap;
-        // CPU-AMAZE-FULL-RES-OVERLAP-1: this line is about the window from Play to Stop, elapsed_ms's two stamps
-        if( m_pRenderThread ) overlap = m_pRenderThread->pipelineOverlapPlayWindow( m_playbackSmokeStartTime, now );
         // PLAYBACK-LJ92-DECODE-THROUGHPUT-1: the raw-uint16 prefetch counters are object-scoped (any thread decodes),
         // so they reach this line on every route. Appended at the end; no tools/ parser anchors on the line's end.
         mlvRawUint16PrefetchStats_t raw = {};
         if( m_pMlvObject ) getMlvRawUint16PrefetchStats( m_pMlvObject, &raw );
+        // CPU-AMAZE-FULL-RES-OVERLAP-1: the rest of this line is about the window from Play to Stop, elapsed_ms's two stamps.
+        // After the raw counters: this read may wait for the render thread's lock, and they are read when master reads them.
+        if( m_pRenderThread ) overlap = m_pRenderThread->pipelineOverlapPlayWindow( m_playbackSmokeStartTime, now );
         const auto perDecode = []( double sumMs, quint64 count ) { return count ? sumMs / static_cast<double>( count ) : 0.0; };
         const QString rawPrefetchFields =
             QStringLiteral( " raw_prefetch_decoders=%1 raw_prefetch_admitted=%2 raw_prefetch_lookahead_max=%3 "
@@ -38798,14 +38799,16 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         {
             return known ? QString::number( ms, 'f', 3 ) : QStringLiteral( "unavailable" );
         };
+        // Rounded up: a limit must not print below what it limits.
+        const auto atMostMs = [&knownMs]( bool known, double ms ) { return knownMs( known, std::ceil( ms * 1000.0 ) / 1000.0 ); };
         const QString prepOverlapFields =
             QStringLiteral( " prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3 "
                             "prep_upstream_overlap_max_ms=%4 prep_render_overlap_max_ms=%5" )
                 .arg( knownMs( overlap.prepMeasured, overlap.prepBusyMs ),
                       knownMs( overlap.prepUpstreamOverlapExact, overlap.prepUpstreamOverlapMaxMs ),
                       knownMs( overlap.prepRenderOverlapExact, overlap.prepRenderOverlapMaxMs ),
-                      knownMs( overlap.prepMeasured, overlap.prepUpstreamOverlapMaxMs ),
-                      knownMs( overlap.prepMeasured, overlap.prepRenderOverlapMaxMs ) );
+                      atMostMs( overlap.prepMeasured, overlap.prepUpstreamOverlapMaxMs ),
+                      atMostMs( overlap.prepMeasured, overlap.prepRenderOverlapMaxMs ) );
         qInfo().noquote()
             << QStringLiteral(
                    "playback_smoke.overlap_summary session=%1 lookahead_depth=%2 "

@@ -1797,8 +1797,10 @@ TEST(PlaybackPrepOverlapWiring, OnlyTheWorkerBuildIsTimedAndThePrepFieldsEndTheS
         "                .arg( knownMs( overlap.prepMeasured, overlap.prepBusyMs ),\n"
         "                      knownMs( overlap.prepUpstreamOverlapExact, overlap.prepUpstreamOverlapMaxMs ),\n"
         "                      knownMs( overlap.prepRenderOverlapExact, overlap.prepRenderOverlapMaxMs ),\n"
-        "                      knownMs( overlap.prepMeasured, overlap.prepUpstreamOverlapMaxMs ),\n"
-        "                      knownMs( overlap.prepMeasured, overlap.prepRenderOverlapMaxMs ) );") ) );
+        "                      atMostMs( overlap.prepMeasured, overlap.prepUpstreamOverlapMaxMs ),\n"
+        "                      atMostMs( overlap.prepMeasured, overlap.prepRenderOverlapMaxMs ) );") ) );
+    // A limit is rounded up: 0.0004 ms of shared time must not print as 0.000.
+    ASSERT_TRUE( mw.contains( QStringLiteral( "{ return knownMs( known, std::ceil( ms * 1000.0 ) / 1000.0 ); };\n") ) );
     ASSERT_TRUE( mw.contains( QStringLiteral("            + rawPrefetchFields + prepOverlapFields;\n") ) );
 }
 
@@ -1869,6 +1871,10 @@ TEST(PlaybackPrepOverlapWiring, ThePrepWindowIsThePlayWindow)
     ASSERT_TRUE( rft.contains( QStringLiteral("    return m_overlapMeter.snapshot( mlv_stage_timing_now() * 1000.0 );\n") ) );
     ASSERT_TRUE( finish.indexOf( QStringLiteral("        hopOverlap = overlap;\n") ) > 0 );
     ASSERT_TRUE( finish.indexOf( QStringLiteral("        hopOverlap = overlap;\n") )
+                 < finish.indexOf( QStringLiteral("pipelineOverlapPlayWindow(") ) );
+    // So do the raw prefetch counters: the play window's read may wait for a lock, and they must not wait with it.
+    ASSERT_TRUE( finish.indexOf( QStringLiteral("getMlvRawUint16PrefetchStats( m_pMlvObject, &raw );\n") ) > 0 );
+    ASSERT_TRUE( finish.indexOf( QStringLiteral("getMlvRawUint16PrefetchStats( m_pMlvObject, &raw );\n") )
                  < finish.indexOf( QStringLiteral("pipelineOverlapPlayWindow(") ) );
 }
 
