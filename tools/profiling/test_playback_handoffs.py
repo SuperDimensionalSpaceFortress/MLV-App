@@ -95,7 +95,9 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertEqual(info["window_swap_trace"]["playback_window"], dict(
             play_to_first_swap_ms=14, last_new_frame_to_play_stop_ms=10,
             play_stop_to_summary_gate_ms=56, max_gap_ms=50, p95_gap_ms=50,
-            frames_per_second=33.333))
+            frames_per_second=33.333, gaps_at_least_two_native_periods=0,
+            longest_gap=dict(end="new_frame", before_request=14, after_request=15,
+                             before_source=0, after_source=1, native_periods=1.199, occurrences=1)))
         for bad in (original, sample.replace("86.000", "87.000"),
                     sample.replace("stop_qpc_ms=160.000 ", ""),
                     sample.replace("86.000", "81.000").replace("160.000", "155.000"),
@@ -120,7 +122,46 @@ class PlaybackHandoffTests(unittest.TestCase):
                    .replace("new_frame_p95_gap_ms=1.000", "new_frame_p95_gap_ms=53.000")
                    .replace("new_frame_swap_fps=1000.000", "new_frame_swap_fps=37.037"))
         info = inspect(delayed, require_swap_trace=True, require_stop_clock=True)
-        self.assertEqual(info["window_swap_trace"]["playback_window"]["max_gap_ms"], 52)
+        window = info["window_swap_trace"]["playback_window"]
+        self.assertEqual(window["max_gap_ms"], 52)
+        self.assertEqual(window["longest_gap"], dict(
+            end="play_stop", before_request=15, after_request=None,
+            before_source=1, after_source=None, native_periods=1.247, occurrences=1))
+        self.assertEqual(window["gaps_at_least_two_native_periods"], 0)
+
+    def test_count_native_period_gaps_without_counting_repaints_or_summary_time(self):
+        # Two unique frames at 100 and 150, repaints at 120 and 156.
+        # At 40 fps a 50 ms interval spans exactly two native periods.
+        for stop, count, ties in ((199, 1, 1), (200, 2, 2), (201, 2, 1)):
+            elapsed = stop - 86
+            rate = 1000 / (elapsed - 13)
+            text = (verbose(log(2)).replace("23.976", "40.000")
+                    .replace("elapsed_ms=54.000", f"elapsed_ms={elapsed}.000")
+                    .replace("paced_elapsed_ms=41.000", f"paced_elapsed_ms={elapsed-13}.000")
+                    .replace("24.390", f"{rate:.3f}")
+                    .replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 "))
+            with self.subTest(stop=stop):
+                result = inspect(text, require_swap_trace=True, require_stop_clock=True)
+                window = result["window_swap_trace"]["playback_window"]
+                self.assertEqual(window["gaps_at_least_two_native_periods"], count)
+                gap = window["longest_gap"]
+                self.assertEqual(gap["occurrences"], ties)
+                self.assertEqual(gap["end"], "new_frame" if stop <= 200 else "play_stop")
+                self.assertEqual(gap["before_request"], 14 if stop <= 200 else 15)
+                self.assertEqual(gap["native_periods"], 2 if stop <= 200 else 2.04)
+
+    def test_compare_gap_before_rounding_and_use_native_rate_even_with_override(self):
+        # A 50 ms gap at 39.999 fps rounds to 2.000 periods, but falls just short.
+        sample = (verbose(log(2)).replace("elapsed_ms=54.000", "elapsed_ms=74.000")
+                  .replace("paced_elapsed_ms=41.000", "paced_elapsed_ms=61.000")
+                  .replace("24.390", "16.393").replace("fps_override=0", "fps_override=1")
+                  .replace("pace_fps=23.976", "pace_fps=60.000")
+                  .replace("native_fps=23.976", "native_fps=39.999")
+                  .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 "))
+        result = inspect(sample, require_swap_trace=True, require_stop_clock=True)
+        window = result["window_swap_trace"]["playback_window"]
+        self.assertEqual(window["longest_gap"]["native_periods"], 2)
+        self.assertEqual(window["gaps_at_least_two_native_periods"], 0)
 
     def test_post_stop_swap_ring_has_a_hard_capacity_and_counts_repaints(self):
         for n, count in [(2, 2), (8, 8), (9, 10), (937, 937), (937, 2048)]:

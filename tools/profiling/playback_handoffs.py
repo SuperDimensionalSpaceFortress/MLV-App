@@ -19,6 +19,11 @@ arm's logging settings for this check, as synchronous logging affects cadence.
 For new GPU runs use --require-swap-trace --require-stop-clock. The nested
 playback_window measures first swap through Play stop, including a genuine
 terminal pause. The original gate-based metrics also include summary overhead.
+The outer before/after IDs describe only the largest gap between frames.
+playback_window.longest_gap identifies the first maximum through Play stop,
+with no following frame for a terminal pause. Equal maxima are counted at logged precision.
+Count intervals spanning at least two native periods separately from skipped
+source IDs. This diagnostic excludes startup and logging and has no pass threshold.
 
 For matched comparisons pass --expect-play START NATIVE_FPS DROP_FRAME using
 the planned frame, three-decimal source rate and intended drop mode (0 or 1).
@@ -157,7 +162,7 @@ def ring_events(header, take):
     return events
 
 
-def swap_trace(events, totals, serials, sources, compact, clock):
+def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
     require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
             "inactive swap telemetry")
     count = len(events)
@@ -214,11 +219,24 @@ def swap_trace(events, totals, serials, sources, compact, clock):
                 "swap events outside Play or stop after summary gate")
         play_tail = stop - frames[-1][1]
         play_gaps = intervals + [play_tail]
+        longest = max(play_gaps)
+        first = play_gaps.index(longest)
+        terminal = first == len(intervals)
+        # Microseconds times milli-fps give billionths of a native period.
+        # Compare before rounding so a displayed 2.000 need not count as two.
+        periods = [gap * native_mfps for gap in play_gaps]
         extra["playback_window"] = dict(
             play_to_first_swap_ms=(times[0] - start) / 1000,
             last_new_frame_to_play_stop_ms=play_tail / 1000,
             play_stop_to_summary_gate_ms=max(0, overhead) / 1000,
-            max_gap_ms=max(play_gaps) / 1000, p95_gap_ms=p95(play_gaps) / 1000,
+            max_gap_ms=longest / 1000, p95_gap_ms=p95(play_gaps) / 1000,
+            gaps_at_least_two_native_periods=sum(p >= 2_000_000_000 for p in periods),
+            longest_gap=dict(end="play_stop" if terminal else "new_frame",
+                             before_request=serials[first], before_source=sources[first],
+                             after_request=None if terminal else serials[first + 1],
+                             after_source=None if terminal else sources[first + 1],
+                             native_periods=round(periods[first] / 1_000_000_000, 3),
+                             occurrences=play_gaps.count(longest)),
             frames_per_second=round(len(frames) * 1_000_000 / (stop - times[0]), 3))
     return dict(swaps=count, repaints=count - len(frames), max_swap_gap_ms=maximum / 1000,
                 swap_fps=swap_rate, new_frame_fps_including_stop=gated_rate,
@@ -403,7 +421,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             tag, trace = next(stream, (None, None))
         extra["trace_source"] = "post_stop_ring" if compact else "verbose"
         require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
-        extra["window_swap_trace"] = swap_trace(events, trace, serials, sources, compact, clock)
+        extra["window_swap_trace"] = swap_trace(
+            events, trace, serials, sources, compact, clock, thousandths(summary["native_fps"]))
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     for label in PIPELINES:
