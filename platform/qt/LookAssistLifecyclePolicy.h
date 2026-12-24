@@ -84,6 +84,16 @@ inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint
         && curve.keyframes.front().frameIndex < last && curve.keyframes.back().frameIndex > first;
 }
 
+// Auto Play Next needs fresh measurements, but the saved keys carry
+// the user's grade. Only the original ticket can restore those keys.
+template<class Curve>
+inline Curve deliveryCurve( const Curve &measured, const Curve &saved, bool sameNextTicket,
+                            qint64 frames, int first, int last )
+{
+    if( sameNextTicket && curveSpansCut( saved, frames, first, last ) ) return saved;
+    return measured;
+}
+
 // A successful sample can collapse to its anchor when lighting stays
 // constant. A single key from a saved receipt has no such provenance.
 template<class Curve>

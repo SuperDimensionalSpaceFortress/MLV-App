@@ -23492,7 +23492,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     clearLookAssistProgress();
                     activeReceipt->setLookAssistGradeLanded( true );
                 refreshActiveClipLookAssistThumbnail( activeReceipt );
-                    maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
                     updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
@@ -23531,6 +23530,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     syncLookAssistDerivedUiToReceipt( activeReceipt );
                     storeLookAssistAnalysisCache( activeReceipt, r.requestedFrame, r.analysisFrame, true, r.baseTemperature, r.baseTint );
                     requestFrameRefresh( true, "look-assist-safety-fallback" );
+                    maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     return;
                 }
 
@@ -23595,7 +23595,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     clearLookAssistProgress();
                     activeReceipt->setLookAssistGradeLanded( true );
                 refreshActiveClipLookAssistThumbnail( activeReceipt );
-                    maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     clearLookAssistPendingAfterPlay();
                     activeReceipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( activeReceipt, r.flavorName ) );
                     updateLookLabel();   // L-04: the label names the applied look (the baseline), not the selected flavor
@@ -23639,6 +23638,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                     syncLookAssistDerivedUiToReceipt( activeReceipt );
                     storeLookAssistAnalysisCache( activeReceipt, r.requestedFrame, r.analysisFrame, true, r.baseTemperature, r.baseTint );
                     requestFrameRefresh( true, "look-assist-safety-fallback" );
+                    maybeResumeAutoPlayNextAfterLookAssist( activeReceipt );
                     return;
                 }
 
@@ -24948,7 +24948,6 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         m_lookAssistFlavorOutcome.landed( receipt, lookAssistFlavorName( flavor ), true );
         clearLookAssistProgress();
         receipt->setLookAssistGradeLanded( true );
-        maybeResumeAutoPlayNextAfterLookAssist( receipt );
         m_lastLookAssistSyncGradeApplied = true;
         clearLookAssistPendingAfterPlay();
         receipt->setLookAssistFlavor( m_lookAssistFlavorOutcome.receiptValue( receipt, lookAssistFlavorName( flavor ) ) );
@@ -24977,6 +24976,7 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
         storeLookAssistAnalysisCache( receipt, requestedFrame, analysisFrame, true, baseTemperature, baseTint );
         dumpFinalPicture( receipt->exposure(), QStringLiteral("revert") );   // 793-F1: the baseline look now shown
         requestFrameRefresh( true, "look-assist-safety-fallback" );
+        maybeResumeAutoPlayNextAfterLookAssist( receipt );
         return;
     }
     dumpFinalPicture( receipt->exposure(), retreatKept ? QStringLiteral("retreat") : QStringLiteral("keep") );   // 793-F1
@@ -27301,11 +27301,18 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     const auto sampledDeadline = job.deadline;
     const int sampledAnchor = job.anchorKeyframe.frameIndex;
     const auto sampledTarget = automatedLookTarget();
+    // Snapshot before sampling. Slider changes made during the job are
+    // applied once below, even when they have already updated the receipt.
+    const auto sampledTicket = m_nextClipAdmission.pending() ? m_nextClipAdmission.ticket() : 0;
+    lookassist::LookAssistKeyframeCurve savedCurve;
+    if( sampledTicket )
+        lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
     m_completedLookSample = {};
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
-        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget]( const DynamicLookAssistSampler::Result &result )
+        [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
+         sampledTicket, savedCurve, totalFrames]( const DynamicLookAssistSampler::Result &result )
         {
             const auto resumeIfWaiting = [this]( const void *identity )
             {
@@ -27319,7 +27326,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             if( result.cancelled || !result.success
                 || std::chrono::steady_clock::now() >= sampledDeadline
                 || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
-                || !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor ) )
+                || ( preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )
+                               : !look_assist_lifecycle::savedCurveFitsClip( result.curve, totalFrames ) ) )
             {
                 if( result.generation == m_dynamicLookAssistSampler.generation() )
                 {
@@ -27348,7 +27356,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
 
             clearDynamicPendingTrim();
-            lookassist::LookAssistKeyframeCurve landedCurve = result.curve;
+            auto landedCurve = look_assist_lifecycle::deliveryCurve(
+                result.curve, savedCurve, m_nextClipAdmission.current( sampledTicket ),
+                totalFrames, cutIn0, cutOut0 );
             // Preserve any manual exposure / WB trims made by the user while sampling was in flight.
             const int dExp = ui->horizontalSliderExposure->value() - launchExp;
             const int dTemp = ui->horizontalSliderTemperature->value() - launchTemp;

@@ -6348,6 +6348,44 @@ TEST(LookAssistScene, AutomatedPlayRequiresTheSameVisitAndEffectiveMode)
     ASSERT_FALSE( single.isDynamic() );
 }
 
+TEST(LookAssistScene, ManualCutEditRetainsKeysWithoutCertifyingAnotherCut)
+{
+    using namespace look_assist_lifecycle;
+    lookassist::LookAssistKeyframeCurve curve;
+    ASSERT_TRUE( lookassist::LookAssistKeyframeCurve::parse( QStringLiteral("0:70:5600:0;719:-10:5600:0"), &curve ) );
+    const LookTarget visit{ 1, &curve, true, true };
+    const CompletedLookSample proof{ visit, 5, 0, 719, 100, curve.serialize() };
+    ASSERT_TRUE( savedCurveFitsClip( curve, 720 ) );
+    ASSERT_TRUE( proof.matches( visit, 5, curve, 720, 0, 719 ) );
+    ASSERT_FALSE( proof.matches( visit, 5, curve, 720, 0, 599 ) );
+    ASSERT_FALSE( savedCurveFitsClip( curve, 719 ) );
+}
+
+TEST(LookAssistScene, AutoNextKeepsSavedTrimsOnlyForTheSampledTicket)
+{
+    using namespace look_assist_lifecycle;
+    using Curve = lookassist::LookAssistKeyframeCurve;
+    Curve measured, saved;
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:70:5600:0;599:-10:5600:0"), &measured ) );
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:120:5700:-1;599:40:5700:-1"), &saved ) );
+    NextClipAdmission next;
+    const auto ticket = next.begin();
+    auto landed = deliveryCurve( measured, saved, next.current( ticket ), 600, 0, 599 );
+    ASSERT_TRUE( landed.serialize() == saved.serialize() );
+    landed.applyManualOffset( 10, 100, -1 );
+    ASSERT_TRUE( landed.serialize() == QStringLiteral("0:130:5800:-2;599:50:5800:-2") );
+    const LookTarget visit{ 1, &saved, true, true };
+    const CompletedLookSample proof{ visit, 5, 0, 599, 10, landed.serialize() };
+    ASSERT_TRUE( proof.matches( visit, 5, landed, 600, 0, 599 ) );
+    ASSERT_FALSE( proof.matches( visit, 5, measured, 600, 0, 599 ) );
+    next.begin();
+    ASSERT_TRUE( deliveryCurve( measured, saved, next.current( ticket ), 600, 0, 599 ).serialize() == measured.serialize() );
+    ASSERT_TRUE( deliveryCurve( measured, saved, true, 900, 600, 899 ).serialize() == measured.serialize() );
+    ASSERT_TRUE( deliveryCurve( measured, saved, true, 599, 0, 598 ).serialize() == measured.serialize() );
+    saved.keyframes.pop_back();
+    ASSERT_TRUE( deliveryCurve( measured, saved, true, 600, 0, 599 ).serialize() == measured.serialize() );
+}
+
 TEST(LookAssistScene, AutomatedPlaybackWaitsForTheAppliedCurve)
 {
     using namespace look_assist_lifecycle;

@@ -3474,6 +3474,40 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.sources = _load_play_sources()
 
+    def test_manual_sampling_survives_a_changed_cut_but_automation_requires_the_sampled_cut(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        start = code.index("const bool preparing = sampledDeadline")
+        delivery = " ".join(code[start:code.index("m_failedAutomatedLookGeneration", start)].split())
+        self.assertIn("preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )"
+                      " : !look_assist_lifecycle::savedCurveFitsClip( result.curve,", delivery)
+        self.assertIn("first != sampledFirst || last != sampledLast", code)
+
+    def test_auto_next_fallback_clears_both_curves_and_syncs_before_inline_completion(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        for receipt, count in (("activeReceipt", 2), ("receipt", 1)):
+            starts = code.split(f"m_lookAssistSafetyFallbackReceipts.insert( {receipt} );")[1:]
+            branches = [s.split("return;", 1)[0] for s in starts
+                        if f"{receipt}->setLookAssistGradeLanded( true );" in s[:600]]
+            self.assertEqual(len(branches), count)
+            for branch in branches:
+                with self.subTest(receipt=receipt, site=branch[:100]):
+                    notify = branch.index(f"maybeResumeAutoPlayNextAfterLookAssist( {receipt} );")
+                    self.assertLess(branch.index("m_activeDynamicLookCurve.keyframes.clear();"), notify)
+                    self.assertLess(branch.index(f"{receipt}->setLookAssistKeyframes( QString() );"), notify)
+                    self.assertLess(branch.index(f"syncLookAssistDerivedUiToReceipt( {receipt} );"), notify)
+
+    def test_auto_next_retains_saved_keys_before_applying_new_offsets_and_recording_proof(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        launch = code.index("const auto sampledTarget = automatedLookTarget();")
+        begin = code.index("m_dynamicLookAssistSampler.start(", launch)
+        self.assertIn("receipt->lookAssistKeyframes()", code[launch:begin])
+        self.assertIn("m_nextClipAdmission.pending()", code[launch:begin])
+        apply = code.index("landedCurve.applyManualOffset(", begin)
+        self.assertIn("m_nextClipAdmission.current( sampledTicket )", code[begin:apply])
+        self.assertIn("look_assist_lifecycle::deliveryCurve(", code[begin:apply])
+        proof = code.index("m_completedLookSample = { sampledTarget", apply)
+        self.assertIn("sampledAnchor, landedCurve.serialize()", code[proof:proof+200])
+
     def test_the_real_sources_are_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
 
