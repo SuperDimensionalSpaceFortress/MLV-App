@@ -705,7 +705,7 @@ TEST(ReceiptParityWiring, NoDialogOpensOnTheUnattendedReceiptPath)
 {
     const QString source = mainWindowSource();
     const char *sites[] = { "bool MainWindow::importNewMlv(QString fileName)", "int MainWindow::openMlvForPreview(QString fileName)",
-                            "int MainWindow::openMlv( QString fileName )", "void MainWindow::deleteFileFromSession( void )",
+                            "int MainWindow::openMlv( QString fileName, quint64 nextTicket )", "void MainWindow::deleteFileFromSession( void )",
                             "void MainWindow::on_lineEditDarkFrameFile_textChanged(", "void MainWindow::on_lineEditLutName_textChanged(",
                             "void MainWindow::focusPixelCheckAndInstallation()" };
     for( const char *site : sites )

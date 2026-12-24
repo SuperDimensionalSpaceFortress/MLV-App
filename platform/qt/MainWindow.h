@@ -2548,7 +2548,7 @@ private:
     QString playbackProcessingLabel( void ) const;
     bool importNewMlv(QString fileName);
     int openMlvForPreview(QString fileName);
-    int openMlv(QString fileName);
+    int openMlv( QString fileName, quint64 nextTicket = 0 );
     void playbackHandling( int timeDiff );
     void initGui( void );
     void showPerformanceProfilingDialog( void );
@@ -2600,6 +2600,8 @@ private:
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
     void scheduleAutoPlayNextClip( void );
+    void openNextVisibleClip( quint64 nextTicket );
+    void clearRefusedAutoNext( const QString &reason );
     void maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *receipt );
     bool tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *receipt, int failedFrame );
     Phase3Mode effectivePhase3ModeForPlayback( PlaybackQualityMode mode ) const;
@@ -2647,8 +2649,8 @@ private:
     void captureReceiptControls( ReceiptSettings *receipt );
     void replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings *receiptSource , bool paste);
     void resetReceiptWithDefault( ReceiptSettings *receipt );
-    int showFileInEditor(int row);
-    void markClipOpenSucceeded( void );
+    int showFileInEditor( int row, quint64 nextTicket = 0 );
+    void markClipOpenSucceeded( quint64 nextTicket = 0 );
     bool loadedClipIsRow( int row ) const;
     void recordLoadedClipReceipt( const QString &fileName, int openerRow = -1 );
     bool receiptOwnedByLoadedClip( const char *site );

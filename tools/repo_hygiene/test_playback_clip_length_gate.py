@@ -3476,20 +3476,34 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
 
     def test_new_visit_detaches_auto_next_before_grading_even_if_delivery_is_held(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
-        opened = code.split("void MainWindow::markClipOpenSucceeded( void )", 1)[1].split("\n}", 1)[0]
-        self.assertEqual(2, code.count("markClipOpenSucceeded();"))  # Fast Open and normal open
-        self.assertIn("if( m_nextClipAdmission.rejectOnUnexpectedOpen() )", opened)
-        self.assertLess(opened.index("++m_clipOpenGeneration;"), opened.index("rejectOnUnexpectedOpen()"))
-        self.assertLess(opened.index("m_autoPlayNextWaitingForLookAssist = false;"),
-                        opened.index("hideAutoPlayNextFullscreenOverlay();"))
-        self.assertLess(opened.index("m_autoPlayNextPendingReceipt = nullptr;"),
-                        opened.index("hideAutoPlayNextFullscreenOverlay();"))
-        self.assertIn("recordAutomatedLookRefusal(", opened)
+        opened = code.split("void MainWindow::markClipOpenSucceeded( quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(1, code.count("markClipOpenSucceeded();"))  # Fast Open cannot inherit a ticket
+        self.assertEqual(1, code.count("markClipOpenSucceeded( nextTicket );"))
+        self.assertIn("if( m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket ) )", opened)
+        self.assertLess(opened.index("++m_clipOpenGeneration;"), opened.index("rejectOnUnexpectedOpen( nextTicket )"))
+        self.assertLess(opened.index("rejectOnUnexpectedOpen( nextTicket )"), opened.index("clearRefusedAutoNext("))
+        clear = code.split("void MainWindow::clearRefusedAutoNext( const QString &reason )", 1)[1].split("\n}", 1)[0]
+        self.assertLess(clear.index("m_autoPlayNextWaitingForLookAssist = false;"),
+                        clear.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertLess(clear.index("m_autoPlayNextPendingReceipt = nullptr;"),
+                        clear.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertEqual(1, clear.count("recordAutomatedLookRefusal("))
         schedule = code.split("void MainWindow::scheduleAutoPlayNextClip( void )", 1)[1].split("\n}", 1)[0]
-        self.assertIn("m_nextClipAdmission.expectNextOpen( ticket ); on_actionNext_Clip_triggered();",
-                      " ".join(schedule.split()))
-        self.assertLess(schedule.index("on_actionNext_Clip_triggered();"),
+        self.assertNotIn("expectNextOpen", code)
+        self.assertLess(schedule.index("openNextVisibleClip( ticket );"),
                         schedule.index("m_autoPlayNextWaitingForLookAssist = true;"))
+        manual = code.split("void MainWindow::on_actionNext_Clip_triggered()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("openNextVisibleClip( 0 );", manual)
+        select = code.split("void MainWindow::openNextVisibleClip( quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        self.assertIn(".data( ROLE_REALINDEX ).toInt(), nextTicket );", select)
+        editor = code.split("int MainWindow::showFileInEditor( int row, quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        call = editor.index("openMlv( GET_CLIP( row )->getPath(), nextTicket );")
+        refusal = editor.index("if( nextTicket && m_nextClipAdmission.reject( nextTicket ) )")
+        self.assertLess(call, refusal)
+        cleanup = editor.index("clearRefusedAutoNext(")
+        self.assertLess(refusal, cleanup)
+        self.assertLess(cleanup, editor.index("if( plan.reopenOld ) showFileInEditor( oldActive );"))
+        self.assertLess(cleanup, editor.index("retryClipReopenAfterPrepAbort("))
 
     def test_manual_sampling_survives_a_changed_cut_but_automation_requires_the_sampled_cut(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])

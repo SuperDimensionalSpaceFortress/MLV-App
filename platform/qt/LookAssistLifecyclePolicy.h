@@ -207,24 +207,19 @@ public:
     {
         m_until = m_now() + std::chrono::milliseconds( automatedLookTimeoutMs );
         m_pending = true;
-        m_expectOpen = false;
+        m_opened = false;
         m_refused = false;
         return ++m_ticket;
     }
 
-    // Only the open performed by the queued Next action belongs to this
-    // ticket. A later visit (even to the same receipt) must capture its
-    // own baseline callbacks before any pending timeout or held delivery.
-    void expectNextOpen( quint64 id )
-    {
-        if( current( id ) ) m_expectOpen = true;
-    }
-    bool rejectOnUnexpectedOpen()
+    // Only the scheduled invocation carries a ticket. A recursive recovery
+    // or a manual open inside an error dialog never inherits that identity.
+    bool rejectOnUnexpectedOpen( quint64 openedFor = 0 )
     {
         if( !m_pending ) return false;
-        if( m_expectOpen )
+        if( openedFor && current( openedFor ) && !m_opened )
         {
-            m_expectOpen = false;
+            m_opened = true;
             return false;
         }
         return reject( m_ticket );
@@ -276,7 +271,7 @@ private:
     Clock::time_point m_until{};
     quint64 m_ticket = 0;
     bool m_pending = false;
-    bool m_expectOpen = false;
+    bool m_opened = false;
     bool m_refused = false;
 };
 

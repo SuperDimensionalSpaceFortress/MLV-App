@@ -14788,7 +14788,7 @@ void MainWindow::on_actionFcpxmlSelectionAssistant_triggered()
 }
 
 //Open MLV procedure
-int MainWindow::openMlv( QString fileName )
+int MainWindow::openMlv( QString fileName, quint64 nextTicket )
 {
     //Select open mode
     int mlvOpenMode;
@@ -15123,7 +15123,7 @@ int MainWindow::openMlv( QString fileName )
 
     recordLoadedClipReceipt( fileName );
     m_loadedClipFileName = fileName;
-    markClipOpenSucceeded();
+    markClipOpenSucceeded( nextTicket );
     return MLV_ERR_NONE;
 }
 
@@ -25558,7 +25558,7 @@ void MainWindow::replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings 
 }
 
 //Show the file in
-int MainWindow::showFileInEditor(int row)
+int MainWindow::showFileInEditor( int row, quint64 nextTicket )
 {
     if( SESSION_CLIP_COUNT <= 0 ) return 1;
 
@@ -25571,9 +25571,13 @@ int MainWindow::showFileInEditor(int row)
     int oldActive = SESSION_ACTIVE_CLIP_ROW;
     SET_ACTIVE_CLIP_IDX( row );
     //Open new MLV
-    const int openResult = openMlv( GET_CLIP( row )->getPath() );
+    const int openResult = openMlv( GET_CLIP( row )->getPath(), nextTicket );
     if( openResult )
     {
+        // Recovery may immediately reopen the previous clip and capture
+        // its baseline. Retire only this invocation before that can happen.
+        if( nextTicket && m_nextClipAdmission.reject( nextTicket ) )
+            clearRefusedAutoNext( QStringLiteral("LOOK_ASSIST_TRANSITION_REFUSED") );
         // r3 (key3 INV-2, Dot B3): the sliders still describe oldActive, so it is the active row again
         // before anything saves a receipt; a clip a busy prep task kept loaded is not reopened.
         // r6 (adversary 7354a575 A1): openMlv's error dialog runs an event loop, and a FileOpen there can load
@@ -33066,8 +33070,7 @@ void MainWindow::scheduleAutoPlayNextClip( void )
         if( !m_nextClipAdmission.current( ticket ) ) return;
         if( !m_nextClipAdmission.remainingMs() || !origin.matches( automatedLookTarget() )
             || !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return reject();
-        m_nextClipAdmission.expectNextOpen( ticket );
-        on_actionNext_Clip_triggered();
+        openNextVisibleClip( ticket );
         if( !m_nextClipAdmission.current( ticket ) ) return;
         if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0
             || !ACTIVE_RECEIPT || m_clipOpenGeneration != origin.generation + 1
@@ -33131,6 +33134,11 @@ void MainWindow::on_actionLoop_toggled( bool checked )
 //Jump to next clip
 void MainWindow::on_actionNext_Clip_triggered()
 {
+    openNextVisibleClip( 0 );
+}
+
+void MainWindow::openNextVisibleClip( quint64 nextTicket )
+{
     //int currentRow = m_pSelectionModel->currentIndex().row();
     int currentRow = m_pProxyModel->mapFromSource( m_pModel->index( SESSION_ACTIVE_CLIP_ROW, 0, QModelIndex() ) ).row();
 
@@ -33141,7 +33149,7 @@ void MainWindow::on_actionNext_Clip_triggered()
         {
             if( !ui->listViewSession->isRowHidden( i ) )
             {
-                showFileInEditor( m_pProxyModel->index( i, 0, QModelIndex() ).data( ROLE_REALINDEX ).toInt() );
+                showFileInEditor( m_pProxyModel->index( i, 0, QModelIndex() ).data( ROLE_REALINDEX ).toInt(), nextTicket );
                 m_pSelectionModel->setCurrentIndex( m_pProxyModel->index( i, 0, QModelIndex() ), QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows );
                 return;
             }
@@ -33536,20 +33544,23 @@ void MainWindow::renameActiveClip( void )
 
 // r4: the loaded clip now matches the receipt its opener applies next, so the sliders describe a receipt again,
 // and every deferred reopen scheduled before this open is stale.
-void MainWindow::markClipOpenSucceeded( void )
+void MainWindow::markClipOpenSucceeded( quint64 nextTicket )
 {
     m_slidersDetachedFromReceipt = false;
     ++m_clipOpenGeneration;
     // Synchronous rejection is essential here. The pump may hold a
     // completion until after setSliders has captured the new baseline.
-    if( m_nextClipAdmission.rejectOnUnexpectedOpen() )
-    {
-        m_autoPlayNextWaitingForLookAssist = false;
-        m_autoPlayNextPendingReceipt = nullptr;
-        hideAutoPlayNextFullscreenOverlay();
-        if( statusBar() ) statusBar()->clearMessage();
-        recordAutomatedLookRefusal( "auto-next", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
-    }
+    if( m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket ) )
+        clearRefusedAutoNext( QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
+}
+
+void MainWindow::clearRefusedAutoNext( const QString &reason )
+{
+    m_autoPlayNextWaitingForLookAssist = false;
+    m_autoPlayNextPendingReceipt = nullptr;
+    hideAutoPlayNextFullscreenOverlay();
+    if( statusBar() ) statusBar()->clearMessage();
+    recordAutomatedLookRefusal( "auto-next", reason );
 }
 
 // r5 (Dot 29eac4d5 A1): the one ownership predicate for every write that goes straight into the active receipt

@@ -6127,8 +6127,7 @@ TEST(LookAssistScene, NewVisitDuringAutoNextKeepsItsOwnBaselineAndIgnoresHeldPla
     look_assist_pump::AnalysisPump pump;
     ASSERT_FALSE( next.rejectOnUnexpectedOpen() );
     const auto ticket = next.begin();
-    next.expectNextOpen( ticket );
-    ASSERT_FALSE( next.rejectOnUnexpectedOpen() ); // scheduled A -> B
+    ASSERT_FALSE( next.rejectOnUnexpectedOpen( ticket ) ); // scheduled A -> B
     ASSERT_TRUE( next.canContinue( ticket ) );
 
     int callbacks = 0;
@@ -6157,14 +6156,61 @@ TEST(LookAssistScene, NewVisitDuringAutoNextKeepsItsOwnBaselineAndIgnoresHeldPla
     // A manual open can also beat the scheduled action. An older ticket
     // must never be able to authorize that replacement visit.
     const auto again = next.begin();
-    next.expectNextOpen( ticket );
-    ASSERT_TRUE( next.rejectOnUnexpectedOpen() );
+    ASSERT_TRUE( next.rejectOnUnexpectedOpen( ticket ) );
     ASSERT_FALSE( next.current( again ) );
     const auto fresh = next.begin();
-    next.expectNextOpen( fresh );
-    ASSERT_FALSE( next.rejectOnUnexpectedOpen() );
+    ASSERT_FALSE( next.rejectOnUnexpectedOpen( fresh ) );
     ASSERT_TRUE( next.current( fresh ) );
 }
+
+TEST(LookAssistScene, FailedAutoNextCannotOwnRecoveryOrNestedOpens)
+{
+    using Admission = look_assist_lifecycle::NextClipAdmission;
+    const Admission::Clock::time_point now{};
+    Admission next( [&] { return now; } );
+    const auto baseline = [&next] {
+        return [&next, bound = next.pending(), id = next.ticket()] {
+            return !bound || next.canContinue( id );
+        };
+    };
+
+    // A -> missing B. The recovery A is the first successful open.
+    for( const bool deferred : {false, true} )
+    {
+        const auto missing = next.begin();
+        int refusals = 0, grades = 0;
+        if( next.reject( missing ) ) ++refusals;
+        // A deferred reopen runs after the scheduler returns. Neither path
+        // can consume another refusal or inherit the failed ticket.
+        if( deferred && next.reject( missing ) ) ++refusals;
+        if( next.rejectOnUnexpectedOpen() ) ++refusals;
+        const auto recovery = baseline();
+        if( !deferred && next.reject( missing ) ) ++refusals;
+        if( recovery() ) ++grades;
+        ASSERT_EQ( 1, refusals );
+        ASSERT_EQ( 1, grades );
+        ASSERT_FALSE( next.canContinue( missing ) );
+    }
+
+    // A manual open from B's error dialog can succeed even before B returns.
+    // Neither the old completion nor a second rejection can stop its grade.
+    const auto nested = next.begin();
+    ASSERT_TRUE( next.rejectOnUnexpectedOpen() );
+    const auto manual = baseline();
+    ASSERT_FALSE( next.reject( nested ) );
+    ASSERT_FALSE( next.canContinue( nested ) );
+    ASSERT_TRUE( manual() );
+
+    // The scheduled invocation alone may keep its ticket. A second success,
+    // including an accidental duplicate callback, cannot borrow it.
+    const auto intended = next.begin();
+    ASSERT_FALSE( next.rejectOnUnexpectedOpen( intended ) );
+    ASSERT_TRUE( next.canContinue( intended ) );
+    ASSERT_TRUE( next.rejectOnUnexpectedOpen( intended ) );
+    ASSERT_FALSE( next.canContinue( intended ) );
+    ASSERT_TRUE( manual() );
+}
+
 
 TEST(LookAssistScene, AutoNextDefersWorkerTailAndBlocksSessionRetry)
 {
