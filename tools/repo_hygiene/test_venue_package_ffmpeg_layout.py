@@ -8,8 +8,8 @@ installs ffmpeg.exe from the sha-pinned in-repo payload with tools/repo_hygiene/
 
 The fix installs the same payload, through Install-PinnedVendoredPayload (tools/release-runtime-admission.psm1), on every assemble and
 every build-release run. This guard reads the job's expectation from the job itself (never re-typed here), binds it to the manifest
-record, and checks through the PowerShell AST that each script installs into the exe's own folder, unconditionally (no if, loop, try,
-function or donor branch around the call) and before the package zip or the manifest is written. No build and no venue.
+record, and checks through the PowerShell AST that each script installs into the exe's own folder, unconditionally (no if, loop, try with a catch,
+script-scope trap, function or donor branch around the call; a catch-less try/finally body is unconditional) and before the package zip or the manifest is written. No build and no venue.
 
 The behavioural cases (Windows with py.exe) run the real helper on the real in-repo archive into a temp dir.
 """
@@ -68,9 +68,25 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:FFX_AST_FILE, [ref]$tokens, [ref]$errors)
 if ($errors.Count -gt 0) { throw "parse errors in $($env:FFX_AST_FILE): $($errors[0].Message)" }
+# PR 1098 r2: `guards` is the ancestor chain with the BODY of a catch-less try/finally renamed (TryFinallyBodyAst,
+# TryFinallyAst), because that body runs unconditionally, once, and a throw in it still propagates: nothing is made
+# conditional, repeated, deferred or swallowed. A try WITH a catch, and the finally block itself, keep their names.
+function Get-GuardChain($node) {
+    $out = [System.Collections.Generic.List[string]]::new(); $child = $node; $p = $node.Parent
+    while ($p) {
+        $name = $p.GetType().Name
+        if ($p -is [System.Management.Automation.Language.StatementBlockAst] -and $p.Parent -is [System.Management.Automation.Language.TryStatementAst] -and
+            $p.Parent.CatchClauses.Count -eq 0 -and [object]::ReferenceEquals($p.Parent.Body, $p)) { $name = 'TryFinallyBodyAst' }
+        elseif ($p -is [System.Management.Automation.Language.TryStatementAst] -and $p.CatchClauses.Count -eq 0 -and
+                [object]::ReferenceEquals($p.Body, $child)) { $name = 'TryFinallyAst' }
+        $out.Add($name); $child = $p; $p = $p.Parent
+    }
+    , $out.ToArray()
+}
 $rows = foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
     $anc = @(); $p = $c.Parent
     while ($p) { $anc += $p.GetType().Name; $p = $p.Parent }
+    $guards = Get-GuardChain $c
     $named = [ordered]@{}
     $els = $c.CommandElements
     for ($i = 1; $i -lt $els.Count; $i++) {
@@ -86,7 +102,7 @@ $rows = foreach ($c in $ast.FindAll({ param($n) $n -is [System.Management.Automa
             }
         }
     }
-    [ordered]@{ name = $c.GetCommandName(); offset = $c.Extent.StartOffset; line = $c.Extent.StartLineNumber; text = $c.Extent.Text; ancestors = $anc; named = $named }
+    [ordered]@{ name = $c.GetCommandName(); offset = $c.Extent.StartOffset; line = $c.Extent.StartLineNumber; text = $c.Extent.Text; ancestors = $anc; guards = $guards; named = $named }
 }
 $flowTypes = @([System.Management.Automation.Language.ExitStatementAst], [System.Management.Automation.Language.ReturnStatementAst],
                [System.Management.Automation.Language.ThrowStatementAst], [System.Management.Automation.Language.BreakStatementAst],
@@ -94,9 +110,15 @@ $flowTypes = @([System.Management.Automation.Language.ExitStatementAst], [System
 $flow = foreach ($s in $ast.FindAll({ param($n) $flowTypes | Where-Object { $n -is $_ } }, $true)) {
     $anc = @(); $p = $s.Parent
     while ($p) { $anc += $p.GetType().Name; $p = $p.Parent }
-    [ordered]@{ kind = $s.GetType().Name; offset = $s.Extent.StartOffset; line = $s.Extent.StartLineNumber; text = $s.Extent.Text; ancestors = $anc }
+    [ordered]@{ kind = $s.GetType().Name; offset = $s.Extent.StartOffset; line = $s.Extent.StartLineNumber; text = $s.Extent.Text; ancestors = $anc; guards = (Get-GuardChain $s) }
 }
-ConvertTo-Json -InputObject ([ordered]@{ commands = @($rows); flow = @($flow) }) -Depth 7 -Compress
+# A trap is hoisted over its WHOLE scope (it runs for an error raised above it), so no ancestor walk sees it: listed on its own.
+$traps = foreach ($t in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.TrapStatementAst] }, $true)) {
+    $anc = @(); $p = $t.Parent
+    while ($p) { $anc += $p.GetType().Name; $p = $p.Parent }
+    [ordered]@{ line = $t.Extent.StartLineNumber; text = $t.Extent.Text; ancestors = $anc }
+}
+ConvertTo-Json -InputObject ([ordered]@{ commands = @($rows); flow = @($flow); traps = @($traps) }) -Depth 7 -Compress
 """
 
 # Node types that make a statement conditional, repeated, deferred or swallowed: the install must sit under none of them.
@@ -210,12 +232,46 @@ class ScriptsInstallUnconditionallyTests(unittest.TestCase):
         self.assertEqual(named.get("archivereference", {}).get("value"), PurePosixPath(record["path"]).name, call["text"])
         self.assertEqual(named.get("outputdir", {}).get("text", ""), self.EXACT_OUTPUT_DIR[output_variable], call["text"])
         self.assertIn("reporoot", named, call["text"])
-        guarded = sorted(set(call["ancestors"]) & GUARDING_NODES)
+        # PR 1098 r2: the rule reads `guards`, where the body of a catch-less try/finally (build-release.ps1's package-lock
+        # release) is transparent: that body still runs the install once, on every build, and a throw still propagates. A try
+        # with a catch, a trap, a branch or a loop still fails the rule. The flow check reads `guards` too, so an unconditional
+        # exit inside such a try body is still an early exit (the plain StatementBlockAst of the body used to hide it).
+        guarded = sorted(set(call["guards"]) & GUARDING_NODES)
         self.assertEqual(guarded, [], f"{path.name}:{call['line']} the install sits under {guarded}: it must run on every build")
         self.assertEqual(call["ancestors"].count("ScriptBlockAst"), 1, f"{path.name}:{call['line']} the install is not a top-level statement")
-        early = [s for s in _flow(path) if s["offset"] < call["offset"] and not (set(s["ancestors"]) & CONTAINED_FLOW)]
+        early = [s for s in _flow(path) if s["offset"] < call["offset"] and not (set(s["guards"]) & CONTAINED_FLOW)]
         self.assertEqual(early, [], f"{path.name}: an unconditional {[(s['line'], s['text']) for s in early]} ends the script before the install")
+        # PR 1098 r2: a trap is hoisted over its whole scope, so no ancestor walk sees it. With no break it resumes after the error
+        # unless $ErrorActionPreference is Stop, so around the install it is either a swallow or, as in c949cb39, a cleanup that
+        # `exit` never runs (the package lock stayed held after a live session's exit 7). Neither may sit at script scope.
+        traps = [(t["line"], t["text"]) for t in _scan(path)["traps"] if t["ancestors"].count("ScriptBlockAst") == 1
+                 and not (set(t["ancestors"]) & {"FunctionDefinitionAst", "ScriptBlockExpressionAst"})]
+        self.assertEqual(traps, [], f"{path.name}: a script-scope trap makes every failure around the install resumable")
         return call
+
+    def test_the_guard_rule_admits_only_a_catch_less_try_body(self) -> None:
+        # PR 1098 r2 (CI shard 4/7 on 2867d664): the narrowed rule, pinned on synthetic scripts so it can neither widen nor regress.
+        install = f"{HELPER} -RepoRoot $SourceRoot -PayloadId 'x' -ArchiveReference 'y' -OutputDir $d"
+        cases = (
+            ("try {\n" + install + "\n} finally { 'release' }\n", [], []),
+            ("try {\n" + install + "\n} catch { 'swallowed' }\n", ["TryStatementAst"], []),
+            ("try {\n" + install + "\n} catch { 'swallowed' } finally { 'release' }\n", ["TryStatementAst"], []),
+            ("try { 'x' } finally {\n" + install + "\n}\n", ["TryStatementAst"], []),
+            ("trap { 'resume' }\n" + install + "\n", [], [1]),
+            ("try {\nexit 3\n" + install + "\n} finally { 'release' }\n", [], []),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, (source, want_guarded, want_traps) in enumerate(cases):
+                with self.subTest(case=i):
+                    path = Path(tmp) / f"case{i}.ps1"
+                    path.write_text(source, encoding="utf-8")
+                    call = _install_calls(_commands(path))[0]
+                    self.assertEqual(sorted(set(call["guards"]) & GUARDING_NODES), want_guarded, source)
+                    traps = [t["line"] for t in _scan(path)["traps"] if t["ancestors"].count("ScriptBlockAst") == 1]
+                    self.assertEqual(traps, want_traps, source)
+            # The exit inside the catch-less try body is still an early, unconditional exit.
+            flow = _flow(Path(tmp) / "case5.ps1")
+            self.assertEqual([s["text"] for s in flow if not (set(s["guards"]) & CONTAINED_FLOW)], ["exit 3"])
 
     def test_the_assembler_installs_into_the_release_dir_before_the_launch_probe_and_the_zip(self) -> None:
         commands = _commands(ASSEMBLER)
@@ -385,7 +441,7 @@ class ScriptsInstallUnconditionallyTests(unittest.TestCase):
         self.assertEqual(named.get("MemberName", {}).get("value"), "ffmpeg.exe")
         self.assertEqual(named.get("ExpectedSha256", {}).get("text"), "$ffmpegExe.sha256")
         self.assertEqual(named.get("ExpectedBytes", {}).get("text"), "$ffmpegExe.bytes")
-        self.assertEqual(sorted(set(checks[0]["ancestors"]) & GUARDING_NODES), [], "the zip check must run on every assemble")
+        self.assertEqual(sorted(set(checks[0]["guards"]) & GUARDING_NODES), [], "the zip check must run on every assemble")
         zips = [c for c in commands if (c["name"] or "") == "Compress-Archive"]
         publishes = [c for c in commands if (c["name"] or "") == "Publish-AttrCudaFileCopy"]
         self.assertTrue(zips and publishes)
@@ -406,7 +462,7 @@ class ScriptsInstallUnconditionallyTests(unittest.TestCase):
         self.assertEqual(named.get("Path", {}).get("variable"), "ffmpegExePath")
         self.assertEqual(named.get("ExpectedSha256", {}).get("text"), "$deploy.ffmpegExe.sha256")
         self.assertEqual(named.get("ExpectedBytes", {}).get("text"), "$deploy.ffmpegExe.bytes")
-        self.assertEqual(sorted(set(holds[0]["ancestors"]) & GUARDING_NODES), [])
+        self.assertEqual(sorted(set(holds[0]["guards"]) & GUARDING_NODES), [])
         probes = [c for c in commands if (c["name"] or "") == "Start-Process" and c["named"].get("FilePath", {}).get("variable") == "destExe"]
         writes = [c for c in commands if (c["name"] or "") == "Set-Content" and "build-manifest.json" in c["text"]]
         self.assertEqual(len(writes), 1)

@@ -140,6 +140,7 @@ public:
         int height = 0;
         int blackLevel = 0;
         int whiteLevel = 0;
+        int maskWhiteLevel = 0;
         int whiteDarkened = 0;
         int blackDelta = 0;
         double evCorrection = 0.0;
@@ -148,6 +149,8 @@ public:
         bool useAliasMap = false;
         bool useFullres = false;
         int chromaSmoothMethod = 0;
+        // Per-frame Dual ISO correction selection, independent of the LUT contents.
+        int playbackPreviewScaleFactor = 0;
         std::array<int, 4> isBright{{0, 0, 0, 0}};
         bool applyDither = false;
         bool reducedIsoNotch = false;
@@ -784,10 +787,8 @@ private:
     std::vector<float> m_debayered16ReconScratch;
     Debayered16ReconReuseCounters m_debayered16ReconReuseCounters;
     std::vector<uint16_t> m_gpuPlaybackReconStateRgb16;
-    /* PLAYBACK-CUDA-HONOUR-SCALE-1: the reduced prepared Bayer with each sample
-     * averaged with the same-colour sample two rows away (the opposite ISO), the
-     * source of a reduced slot's shadows/highlights frame state. */
-    std::vector<uint16_t> m_gpuReducedShSourceBayer;
+    // Exposure-matched S/H scratch. The texture presenter owns the original samples.
+    std::vector<uint16_t> m_gpuMatchedShSourceBayer;
     std::array<GpuPlaybackReconTextureState::LutCacheEntry,
                kGpuPlaybackReconTextureLutCacheSlots>
         m_gpuPlaybackReconTextureLutCache;

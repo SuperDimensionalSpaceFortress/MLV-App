@@ -3,6 +3,7 @@
 
 #include "mlv_pipeline_fixture.h"
 
+#include "../../platform/qt/DualIsoPreviewMask.h"
 #include "../../platform/qt/GpuPreviewProcessing.h"
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/rbfilter/rbf_wrapper.h"
@@ -238,6 +239,194 @@ TEST(ShFrameStateProxy, QuarterFrameStateMatchesLegacyOnSyntheticSizesAndFullRan
         record_and_assert_exact("synthetic_" + std::to_string(c.w) + "x" + std::to_string(c.h),
                                 diff_rgb16(legacy, expanded));
     }
+}
+
+TEST(ShFrameStateProxy, PreparedDualIsoSkyMatchesReconstructedGradient)
+{
+    MlvPipelineFixture fixture;
+    open_fixture(fixture);
+    auto *processing = fixture.processing();
+    constexpr int w = 1808, h = 2268, black = 2047;
+    processingSetBlackAndWhiteLevel(processing, black, 16200, 14);
+    processingSetShadows(processing, -0.27);
+    processingSetHighlights(processing, -0.735);
+    // A smooth four-stop bracket. Averaging the unscaled ISO rows crosses
+    // 8188, the 16-bit black level, even though the entire sky is lit.
+    for (int phase = 0; phase < 4; ++phase)
+    {
+        std::array<int, 4> bright{};
+        for (int k = 0; k < 4; ++k) bright[k] = ((k + phase) & 2) != 0;
+        std::vector<uint16_t> src(w * h), reference(w * h), matched(w * h);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+            {
+                const int signal = 500 + x / 5;
+                src[y * w + x] = black + (bright[y & 3] ? 16 : 1) * signal;
+                reference[y * w + x] = 4 * (black + signal);
+            }
+        const auto original = src;
+        const auto bad = quarter_blur(processing, src, w, h, 1, 0);
+        ASSERT_EQ(0, *std::min_element(bad.begin(), bad.end()));
+        ASSERT_TRUE(*std::max_element(bad.begin(), bad.end()) > 0);
+        dual_iso_preview::matchMaskRows(src.data(), matched.data(), w, h,
+                                        bright, black * 64, 16200 * 64, 0, -4.0, false, 2);
+        ASSERT_TRUE(src == original);
+        ASSERT_TRUE(matched == reference);
+        const auto fixed = quarter_blur(processing, matched, w, h, 2, 0);
+        ASSERT_TRUE(*std::min_element(fixed.begin(), fixed.end()) > 0);
+        ASSERT_TRUE(fixed == quarter_blur(processing, reference, w, h, 1, 0));
+    }
+}
+
+TEST(ShFrameStateProxy, ClippedHighRowsUseUnclippedSameColourSignal)
+{
+    MlvPipelineFixture fixture;
+    open_fixture(fixture);
+    auto *processing = fixture.processing();
+    constexpr int w = 768, h = 96, black = 2048, white = 15000;
+    processingSetBlackAndWhiteLevel(processing, black, white, 14);
+    processingSetShadows(processing, -0.27);
+    processingSetHighlights(processing, -0.735);
+    for (int phase = 0; phase < 4; ++phase)
+    {
+        std::array<int, 4> bright{};
+        for (int k = 0; k < 4; ++k) bright[k] = ((k + phase) & 2) != 0;
+        for (int ev : {2, 3})
+        for (int delta : {0, 8, -8})
+        {
+            std::vector<uint16_t> src(w * h), reference(w * h), matched(w * h);
+            const int gain = 1 << ev;
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                {
+                    // Ramp across high-ISO clipping, a saturated flat and a hard edge.
+                    const int signal = x < 512 ? x * 20 : (x < 704 ? 10000 : 500);
+                    const int low = black + signal + delta;
+                    const int high = std::min(white, black + signal * gain);
+                    src[y * w + x] = bright[y & 3] ? high : low;
+                    reference[y * w + x] = 4 * (black + signal) + 4 * delta / gain;
+                }
+            const auto original = src;
+            for (bool reduced : {false, true})
+            {
+                dual_iso_preview::matchMaskRows(src.data(), matched.data(), w, h,
+                    bright, black * 64, white * 64, delta * 64, ev, reduced, 2);
+                ASSERT_EQ(reference[600], matched[600]);
+                ASSERT_TRUE(matched == reference);
+                ASSERT_TRUE(src == original);
+            }
+            if (delta == 0 && ev == 2)
+                ASSERT_TRUE(quarter_blur(processing, matched, w, h, 2, 0) ==
+                            quarter_blur(processing, reference, w, h, 1, 0));
+        }
+    }
+}
+
+extern "C" int llrawprocMaskWhiteForTesting(struct raw_info *, int, int, int, int, int);
+
+TEST(ShFrameStateProxy, MaskWhiteFollowsThePreparedSampleDomain)
+{
+    for (int bits : {10, 12, 14})
+    {
+        struct raw_info info = {};
+        info.bits_per_pixel = bits;
+        info.black_level = 2048 >> (14 - bits);
+        info.white_level = 6144 >> (14 - bits);
+        ASSERT_EQ(15040 * 64, llrawprocMaskWhiteForTesting(&info, info.black_level,
+                                                           15040 >> (14 - bits), 0, 100, 400));
+        ASSERT_EQ(0, llrawprocMaskWhiteForTesting(&info, info.black_level, 0, 0, 100, 400));
+    }
+    struct raw_info info = {};
+    info.bits_per_pixel = 14;
+    info.black_level = 2048;
+    info.white_level = 5500;
+    // A restricted original and an edited level within the same code width
+    // both map the compression endpoint to the promoted playback white.
+    for (int iso : {400, 6400})
+        ASSERT_EQ(13808 * 64, llrawprocMaskWhiteForTesting(&info, 2048, 5500, 1, 100, iso));
+    // Increasing white across the 12/13-bit boundary changes the live affine
+    // transform. Apply it to the original 12-bit endpoint, not the slider.
+    info.white_level = 7048;
+    ASSERT_EQ(6024 * 64, llrawprocMaskWhiteForTesting(&info, 2048, 5500, 1, 100, 400));
+    // Editing raw_level below physical sensor clip clamps unclipped sites to 16383,
+    // so post-scale codes cannot distinguish physical clipping; disable substitution.
+    info.white_level = 6048;
+    ASSERT_EQ(16384 * 64, llrawprocMaskWhiteForTesting(&info, 2048, 15000, 1, 100, 400));
+}
+
+TEST(ShFrameStateProxy, SensorClippingDoesNotFollowTheEditableWhiteSlider)
+{
+    const std::array<int, 4> bright{{1, 1, 0, 0}};
+    const uint16_t src[] = {8000, 15000, 5000, 6500, 8000, 15000, 5000, 6500};
+    uint16_t dst[8]{};
+    for (int sliderWhite : {6000, 15000, 16383})
+    for (bool reduced : {false, true})
+    {
+        struct raw_info info = {};
+        info.bits_per_pixel = 14;
+        info.black_level = 2048;
+        info.white_level = sliderWhite;
+        const int sensorWhite20 = llrawprocMaskWhiteForTesting(&info, 2048, 15000, 0, 100, 400);
+        ASSERT_EQ(15000 * 64, sensorWhite20);
+        dual_iso_preview::matchMaskRows(src, dst, 1, 8, bright, 2048 * 64, sensorWhite20,
+                                        0, 2.0, reduced, 1);
+        ASSERT_EQ(reduced ? 17072 : 14144, dst[4]);
+        ASSERT_EQ(26000, dst[5]);
+    }
+}
+
+TEST(ShFrameStateProxy, ClippedMaskUsesOnlyValidSameColourNeighbours)
+{
+    const std::array<int, 4> bright{{1, 1, 0, 0}};
+    // Two present neighbours (including a zero-valued dark sample) average together;
+    // a missing neighbour at an image edge uses only the present neighbour.
+    constexpr int black = 2048, white = 15000;
+    const uint16_t src[] = {white, white, 11000, 9000, white, white, 13000, 0, white};
+    uint16_t dst[9]{};
+    dual_iso_preview::matchMaskRows(src, dst, 1, 9, bright, black * 64, white * 64,
+                                    0, 2.0, false, 1);
+    ASSERT_EQ(44000, dst[0]);
+    ASSERT_EQ(36000, dst[1]);
+    ASSERT_EQ(48000, dst[4]);
+    ASSERT_EQ(21144, dst[5]);
+    ASSERT_EQ(0, dst[7]);
+    ASSERT_EQ(52000, dst[8]);
+
+    // Neither neighbours below the high-ISO floor nor missing neighbours
+    // justify darkening a saturated highlight. Values one code below white
+    // keep their own signal even against a much brighter background.
+    const uint16_t edge[] = {white, white, 0, 2048, white, white - 1, 0, white};
+    dual_iso_preview::matchMaskRows(edge, dst, 1, 8, bright, black * 64, white * 64,
+                                    0, 2.0, false, 2);
+    ASSERT_EQ(21144, dst[0]);
+    ASSERT_EQ(21144, dst[1]);
+    ASSERT_EQ(21144, dst[4]);
+    ASSERT_EQ(21143, dst[5]);
+
+    const uint16_t validZero[] = {0, 0, 0, 0, white, 0, 10000, 0, 0};
+    uint16_t validZeroDst[9]{};
+    dual_iso_preview::matchMaskRows(validZero, validZeroDst, 1, 9, bright, black * 64, white * 64,
+                                    0, 2.0, false, 1);
+    ASSERT_EQ(21144, validZeroDst[4]);
+    // Sample 0 on a high-gain row is preserved as 0, matching kSrcPromoteMatch (`if (p != 0)`).
+    ASSERT_EQ(0, validZeroDst[2]);
+    ASSERT_EQ(0, validZeroDst[5]);
+}
+
+TEST(ShFrameStateProxy, PreparedMaskHonoursDeltaZeroSamplesAndPartialPairs)
+{
+    const std::array<int, 4> bright{{0, 1, 1, 0}};
+    const uint16_t src[] = {0, 2100, 2400, 2600, 2200, 2300};
+    uint16_t dst[6]{};
+    dual_iso_preview::matchMaskRows(src, dst, 1, 6, bright, 2000 * 64, 15000 * 64,
+                                    10 * 64, 1.0, true, 1);
+    // The first and third rows share a colour, as do the second and fourth.
+    ASSERT_EQ((0 + 8820) / 2, dst[0]);
+    ASSERT_EQ(dst[0], dst[2]);
+    ASSERT_EQ((8220 + 10380) / 2, dst[1]);
+    ASSERT_EQ(dst[1], dst[3]);
+    ASSERT_EQ((8780 + dst[2] + 1) / 2, dst[4]);
+    ASSERT_EQ((8620 + dst[3] + 1) / 2, dst[5]);
 }
 
 TEST(ShFrameStateProxy, QuarterFrameStateRefusesOutsideTheStandardX1Lane)

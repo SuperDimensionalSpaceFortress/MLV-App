@@ -357,8 +357,8 @@ __global__ void k_border_cols(const uint32_t* __restrict raw32,
         native[x + y*W] = raw32[x + y*W];
     }
     for (int x=W-3; x<W; x++) {
-        interp[x + y*W] = raw32[(x-2) + (y-2)*W];
-        native[x + y*W] = raw32[(x-2) + y*W];
+        interp[x + y*W] = raw32[x + (y-2)*W];
+        native[x + y*W] = raw32[x + y*W];
     }
 }
 

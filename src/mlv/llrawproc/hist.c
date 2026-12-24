@@ -75,7 +75,7 @@ static __attribute__((cold, noinline)) void hist_allocate_overflow(struct histog
 void hist_add(struct histogram * hist, uint16_t * data, uint32_t size, uint16_t skip)
 {
     const uint32_t step = (uint32_t)skip + 1;
-    for(uint32_t i = 0; i < size; i += step)
+    for(uint64_t i = 0; i < size; i += step)
     {
         const uint16_t bin = MIN(hist->white, data[i]);
         if(__builtin_expect(hist->data[bin] != UINT16_MAX, 1))
@@ -88,7 +88,8 @@ void hist_add(struct histogram * hist, uint16_t * data, uint32_t size, uint16_t 
             hist->overflow_data[bin]++;
         }
     }
-    hist->count += size / step;
+    /* Sampling starts at zero, so even a partial last stride contributes. */
+    hist->count += size / step + (size % step != 0);
 }
 
 /**

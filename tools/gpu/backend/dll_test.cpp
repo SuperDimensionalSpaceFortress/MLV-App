@@ -40,6 +40,17 @@
 
 #include "igpu_recon.h"
 #include "iso_pattern_alternate.h"
+
+#define MLV_STR_HELPER(x) #x
+#define MLV_STR(x) MLV_STR_HELPER(x)
+#ifndef MLVAPP_BUILD_SHA
+#  define MLVAPP_BUILD_SHA unknown
+#endif
+#ifndef MLVAPP_BUILD_DIRTY
+#  define MLVAPP_BUILD_DIRTY 0
+#endif
+extern "C" __declspec(dllexport) const char kMlvAppBuildStamp[] =
+    "MLVAPP_BUILDSTAMP_v1|sha=" MLV_STR(MLVAPP_BUILD_SHA) "|dirty=" MLV_STR(MLVAPP_BUILD_DIRTY);
 #include "dll_test_alloc.h"
 
 extern "C" {
@@ -478,6 +489,7 @@ int main(int argc, char** argv)
     bool amaze_mode = false;
     /* r5 (sol r4 B2): --geometry-floor [dll_path] runs run_geometry_floor and needs no vectors. */
     bool geometry_floor_mode = false;
+    bool factory_mesh = false;
     std::string dump_path;
     int positional = 0;
     for (int i = 1; i < argc; ++i) {
@@ -487,6 +499,8 @@ int main(int argc, char** argv)
             amaze_mode = true;
         } else if (strcmp(argv[i], "--geometry-floor") == 0) {
             geometry_floor_mode = true;
+        } else if (strcmp(argv[i], "--factory-mesh") == 0) {
+            factory_mesh = true;
         } else if (strcmp(argv[i], "--reduced-iso-notch") == 0) {
             reduced_iso_notch = true;
         } else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
@@ -504,6 +518,10 @@ int main(int argc, char** argv)
                     "       dll_test.exe --geometry-floor [dll_path]\n");
             return 2;
         }
+    }
+    if (factory_mesh && (geometry_floor_mode || amaze_mode || reduced_iso_notch || run_gl_texture)) {
+        fprintf(stderr, "[dll_test] --factory-mesh requires the normal CPU16 oracle path\n");
+        return 2;
     }
     if (geometry_floor_mode) {
         if (run_gl_texture || amaze_mode || reduced_iso_notch || !dump_path.empty()) {
@@ -648,6 +666,53 @@ int main(int argc, char** argv)
            frame.chroma_smooth_method,
            frame.apply_dither);
 
+    // The caller's oracle can legally skip the green mesh. Always exercise it
+    // with an independent textured image when this factory check is requested.
+    if (factory_mesh) {
+        igpu_recon_clip_t test_clip = clip;
+        igpu_recon_frame_t test_frame = frame;
+        test_clip.width = 1920;
+        test_clip.height = 512;
+        test_frame.interp_method = 1;
+        test_frame.use_fullres = 1;
+        test_frame.use_alias_map = 0;
+        test_frame.chroma_smooth_method = 1;
+        test_frame.apply_dither = 0;
+        const int count = test_clip.width * test_clip.height;
+        std::vector<uint16_t> pixels(count), first(count), again(count);
+        for (int y = 0; y < test_clip.height; ++y) {
+            for (int x = 0; x < test_clip.width; ++x) {
+                const int v = 1 + (x * 37u + y * 1237u + x * y * 737u) % 3600;
+                const int signal = (clip.black_level >> 6) + v * (clip.is_bright[y % 4] ? 4 : 1);
+                pixels[y * test_clip.width + x] = (uint16_t)(signal > 16383 ? 16383 : signal);
+            }
+        }
+        if (f_set_clip(b, &test_clip) || f_set_luts(b, &luts)) return 4;
+        unsigned long long hashes[3] = {};
+        for (int hint = 0; hint <= 2; ++hint) {
+            test_frame.playback_preview_scale_factor = hint;
+            if (f_run(b, &test_frame, pixels.data(), IGPU_OUT_CPU16, first.data(), 0)) return 4;
+            for (int i = 1; i <= 20; ++i) {
+                if (f_run(b, &test_frame, pixels.data(), IGPU_OUT_CPU16, again.data(), 0) ||
+                    again != first) {
+                    fprintf(stderr, "[dll_test] factory mesh hint=%d repeat=%d failed\n", hint, i);
+                    return 4;
+                }
+            }
+            unsigned long long hash = 14695981039346656037ULL;
+            for (auto pixel : first) hash = (hash ^ pixel) * 1099511628211ULL;
+            hashes[hint] = hash;
+            printf("repeat 1920 x 512 hint=%d differs=0/20 peak=0 firstVsLast neq=0 hash=%016llx\n",
+                   hint, hash);
+        }
+        if (hashes[0] != hashes[2] || hashes[0] == hashes[1]) {
+            fprintf(stderr, "[dll_test] mesh control did not isolate hint 1\n");
+            return 4;
+        }
+        if (f_set_clip(b, &clip) || f_set_luts(b, &luts)) return 4;
+        printf("[dll_test] factory mesh 20 byte-identical repeats PASS\n");
+    }
+
     uint16_t* result = dll_test_alloc_u16_zeroed(n, "result", malloc);
     if (!result) return 4;
 
@@ -737,6 +802,24 @@ int main(int argc, char** argv)
     int rc = f_run(b, &frame, h_in, IGPU_OUT_CPU16, result, 0);
     if (rc != 0) { fprintf(stderr, "[dll_test] run() returned %d\n", rc); return 4; }
     printf("[dll_test] run OK\n");
+
+    // Cells on opposite sides of a CUDA block boundary must see the same
+    // unmodified green neighbors. Use a textured x1 vector (e.g. 1920x512).
+    if (frame.playback_preview_scale_factor == 1 && frame.use_fullres &&
+        !frame.use_alias_map && frame.chroma_smooth_method == 1) {
+        uint16_t* repeat = dll_test_alloc_u16_zeroed(n, "mesh repeat", malloc);
+        if (!repeat) return 4;
+        for (int i = 1; i <= 20; ++i) {
+            const int repeat_rc = f_run(b, &frame, h_in, IGPU_OUT_CPU16, repeat, 0);
+            if (repeat_rc || memcmp(result, repeat, n * sizeof(uint16_t)) != 0) {
+                fprintf(stderr, "[dll_test] x1 mesh repeat %d failed (rc=%d)\n", i, repeat_rc);
+                free(repeat);
+                return repeat_rc ? 4 : 1;
+            }
+        }
+        free(repeat);
+        printf("[dll_test] x1 mesh 20 byte-identical repeats PASS\n");
+    }
 
     /* ---- 4. compare to oracle out.u16 ---- */
     long long maxabs = compare_to_oracle("CPU16", result, h_out, n, (size_t)clip.width);

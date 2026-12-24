@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "kind": "tracked_whole_artifact_approval",
+  "verdict": "APPROVE",
+  "artifact_path": "tests/fixtures/golden/pipeline_hashes.json",
+  "artifact_sha256": "446939711436f662d6dd53949bee2c8d4715c74a497cd162a837ccbacfb1d19b",
+  "reviewed_range": "476807dfd4d8ee0498ab1dad5ce77473a5b385e3..fe0a50dad46e557a3dcec9a98498ebe0097b4532",
+  "reviewer": "layibabalola",
+  "reviewer_role": "repository_owner",
+  "reviewed_head": "fe0a50dad46e557a3dcec9a98498ebe0097b4532",
+  "source": {
+    "kind": "github_issue_comment",
+    "repository": "SuperDimensionalSpaceFortress/MLV-App",
+    "pull_request": 1098,
+    "comment_id": 7753135342,
+    "url": "https://github.com/SuperDimensionalSpaceFortress/MLV-App/pull/1098#issuecomment-7753135342",
+    "created_at": "2026-12-15T23:19:47Z",
+    "author_association": "MEMBER",
+    "body_sha256": "a589313a5b98476fe25316e9598bedbe02eca45463a4e4dd60f7e8ebc70b3f8f"
+  },
+  "scope": {
+    "key_count": 15,
+    "provider_authority": false,
+    "automatic_launch_gate": "CLOSED"
+  }
+}

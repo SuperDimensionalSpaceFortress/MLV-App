@@ -527,6 +527,7 @@ TEST(PlaybackWarmOutputReusePolicy, EachPreparedStateFieldThatDiffersIsAStateMis
         {"use_alias_map", [](PreparedState &s) { s.useAliasMap = 1; }},
         {"use_fullres", [](PreparedState &s) { s.useFullres = 0; }},
         {"chroma_smooth_method", [](PreparedState &s) { s.chromaSmoothMethod = 0; }},
+        {"playback_preview_scale_factor", [](PreparedState &s) { s.playbackPreviewScaleFactor = 1; }},
         {"apply_dither", [](PreparedState &s) { s.applyDither = 0; }},
         {"is_bright", [](PreparedState &s) { s.isBright[0] = 0; }},
         {"is_bright", [](PreparedState &s) { s.isBright[3] = 1; }},
@@ -599,6 +600,16 @@ TEST(PlaybackWarmOutputReusePolicy, ThePreparedStateIsReadFromTheReconStateByNam
     ReconState r = {1, 1808, 2268, 2047, 16383, 8191, 23, -3.0000000000000004, 4.5, 1, 0, 1, 1, 0, {1, 1, 0, 0}, 1, 1243};
     const playback_warm_output_reuse::PreparedState s = playback_warm_output_reuse::preparedStateFrom(r);
     ASSERT_EQ(std::string(), playback_warm_output_reuse::preparedStateDiff(preparedState(), s).toStdString());
+    // Identical dimensions can still select different Dual ISO corrections.
+    r.playback_preview_scale_factor = 1;
+    Key present = presentKey();
+    present.state = playback_warm_output_reuse::preparedStateFrom(r);
+    ASSERT_EQ(std::string("playback_preview_scale_factor"),
+              playback_warm_output_reuse::preparedStateDiff(s, present.state).toStdString());
+    ASSERT_EQ(std::string("state_mismatch"), name(gate(warmKey(), present)));
+    Key warm = warmKey();
+    warm.state = present.state;
+    ASSERT_TRUE(Reason::None == gate(warm, present));
     r.valid = 0;
     ASSERT_FALSE(playback_warm_output_reuse::preparedStateFrom(r).valid);
 }
@@ -609,9 +620,9 @@ TEST(PlaybackWarmOutputReusePolicy, AMissCarriesBothStatesAndAHitOrSkipCarriesNo
     Key present = presentKey();
     present.state.whiteDarkened = 8190;
     const std::string state = stateFields(Reason::StateMismatch, warmKey(), present).toStdString();
-    ASSERT_EQ(std::string(" warm_state=wd=8191,bd=23,ev=-3.0000000000000004,dn=4.5,interp=1,alias=0,fullres=1,cs=1,"
+    ASSERT_EQ(std::string(" warm_state=wd=8191,bd=23,ev=-3.0000000000000004,dn=4.5,interp=1,alias=0,fullres=1,cs=1,preview=0,"
                           "dither=1,bright=1/1/0/0,fid=1243"
-                          " play_state=wd=8190,bd=23,ev=-3.0000000000000004,dn=4.5,interp=1,alias=0,fullres=1,cs=1,"
+                          " play_state=wd=8190,bd=23,ev=-3.0000000000000004,dn=4.5,interp=1,alias=0,fullres=1,cs=1,preview=0,"
                           "dither=1,bright=1/1/0/0,fid=1243 state_diff=white_darkened"),
               state);
     // a content miss with equal states says so: the difference is in the input, not in the constants
