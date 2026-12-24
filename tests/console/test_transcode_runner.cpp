@@ -3027,6 +3027,217 @@ TEST(TranscodeRunner, IncomparableFileIdsDoNotTreatPrimaryAsMovedOrMissing)
     ASSERT_TRUE(succeeded.contains(bPath));
 }
 
+TEST(TranscodeRunner, IncomparableIdsFallBackToPathSpellingForRewriteAndFailure)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+    using CsState = TranscodeJobRunner::FallbackCaseSensitivityState;
+
+    // 1. Successful same-path rewrite transitioning wide-only -> legacy-only ID must stay deduplicated ([A]).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R32_B1_A.MLV")));
+        TranscodeTask tA1, tA2;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_b1_a1"), aPath, QByteArrayLiteral("A1"), 0, &tA1));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_b1_a2"), aPath, QByteArrayLiteral("A2"), 0, &tA2));
+
+        std::atomic<bool> switchToLegacy{false};
+        bool finishedFired = false;
+        QStringList succeeded;
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([&switchToLegacy](const QString &) {
+            if (switchToLegacy.load()) {
+                return Id::fromRawIds(true, 0x1234, 42, false, 0, 0, 0);
+            }
+            return Id::fromRawIds(false, 0, 0, true, 0x1234, 7, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 1) {
+                switchToLegacy.store(true);
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+
+        ASSERT_TRUE(runner.start({tA1, tA2}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == aPath);
+    }
+
+    // 2. Failed same-path overwrite transitioning wide-only -> legacy-only ID must remove A ([]).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R32_B1F_A.MLV")));
+        TranscodeTask tAOk, tAFail;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_b1f_a1"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_b1f_a2"), aPath, QByteArrayLiteral("PART"), 7, &tAFail));
+
+        std::atomic<bool> switchToLegacy{false};
+        bool finishedFired = false;
+        QStringList succeeded;
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([&switchToLegacy](const QString &) {
+            if (switchToLegacy.load()) {
+                return Id::fromRawIds(true, 0x1234, 42, false, 0, 0, 0);
+            }
+            return Id::fromRawIds(false, 0, 0, true, 0x1234, 7, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 1) {
+                switchToLegacy.store(true);
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+
+        ASSERT_TRUE(runner.start({tAOk, tAFail}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(succeeded.isEmpty());
+    }
+
+    // 3. Normal post-exit failure on a case-variant overwrite with incomparable legacy post-exit ID
+    //    (and preLaunchId.notFound) on a confirmed CaseInsensitive volume must still drop A ([]).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString upper = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R32_B2_TAKE.MLV")));
+        const QString lower = QDir::toNativeSeparators(dir.filePath(QStringLiteral("r32_b2_take.MLV")));
+        TranscodeTask tUpperOk, tLowerFail;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_b2_ok"), upper, QByteArrayLiteral("A1"), 0, &tUpperOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_b2_bad"), lower, QByteArrayLiteral("PART"), 7, &tLowerFail));
+
+        std::atomic<bool> onTask2{false};
+        std::atomic<int> task2LowerCalls{0};
+        bool finishedFired = false;
+        QStringList succeeded;
+        TranscodeJobRunner runner;
+        runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) {
+            return CsState::CaseInsensitive;
+        });
+        runner.setOutputFileIdProbeForTest([lower, &onTask2, &task2LowerCalls](const QString &p) {
+            if (!onTask2.load()) {
+                return Id::fromRawIds(false, 0, 0, true, 0x1234, 7, 0);
+            }
+            if (p == lower && task2LowerCalls.fetch_add(1) == 0) {
+                Id missing;
+                missing.notFound = true;
+                return missing;
+            }
+            return Id::fromRawIds(true, 0x1234, 42, false, 0, 0, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 1) {
+                onTask2.store(true);
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+
+        ASSERT_TRUE(runner.start({tUpperOk, tLowerFail}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(succeeded.isEmpty());
+    }
+}
+
+TEST(TranscodeRunner, VolatileInodePreventsMovedPrimaryDropAndFallsBackToSpelling)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+    using CsState = TranscodeJobRunner::FallbackCaseSensitivityState;
+
+    // Direct OutputFileId contract: volatileInode IDs are incomparable and never match by inode.
+    Id v1 = Id::fromRawIds(true, 0x22, 100, false, 0, 0, 0);
+    Id v2 = Id::fromRawIds(true, 0x22, 200, false, 0, 0, 0);
+    v1.volatileInode = true;
+    v2.volatileInode = true;
+    ASSERT_FALSE(v1.hasComparableIdWith(v2));
+    ASSERT_FALSE(v1.sameFileAs(v2));
+    ASSERT_FALSE(v1.hasComparableIdWith(Id::fromRawIds(true, 0x22, 100, false, 0, 0, 0)));
+
+    // 1. Inode churn on a volatile-inode filesystem (e.g. Linux vfat/exFAT) must NOT drop A
+    //    when an unrelated B succeeds ([A, B]).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R32_FAT_A.MLV")));
+        const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R32_FAT_B.MLV")));
+        TranscodeTask tAOk, tBOk;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_fat_a"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_fat_b"), bPath, QByteArrayLiteral("B1"), 0, &tBOk));
+
+        std::atomic<bool> inodeChurned{false};
+        bool finishedFired = false;
+        QStringList succeeded;
+        TranscodeJobRunner runner;
+        runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) {
+            return CsState::CaseInsensitive;
+        });
+        runner.setOutputFileIdProbeForTest([aPath, &inodeChurned](const QString &p) {
+            quint64 ino = 300;
+            if (p == aPath) {
+                ino = inodeChurned.load() ? 200 : 100;
+            }
+            Id id = Id::fromRawIds(true, 0x22, ino, false, 0, 0, 0);
+            id.volatileInode = true;
+            return id;
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 1) {
+                inodeChurned.store(true);
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(2, succeeded.size());
+        ASSERT_TRUE(succeeded.contains(aPath));
+        ASSERT_TRUE(succeeded.contains(bPath));
+    }
+
+    // 2. Failed case-twin overwrite with churned volatile inode still drops A via spelling ([]).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString upper = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R32_FAT_TAKE.MLV")));
+        const QString lower = QDir::toNativeSeparators(dir.filePath(QStringLiteral("r32_fat_take.MLV")));
+        TranscodeTask tUpperOk, tLowerFail;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_fat_ok"), upper, QByteArrayLiteral("A1"), 0, &tUpperOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r32_fat_bad"), lower, QByteArrayLiteral("PART"), 7, &tLowerFail));
+
+        std::atomic<quint64> nextIno{500};
+        bool finishedFired = false;
+        QStringList succeeded;
+        TranscodeJobRunner runner;
+        runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) {
+            return CsState::CaseInsensitive;
+        });
+        runner.setOutputFileIdProbeForTest([&nextIno](const QString &) {
+            Id id = Id::fromRawIds(true, 0x22, nextIno.fetch_add(1), false, 0, 0, 0);
+            id.volatileInode = true;
+            return id;
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+
+        ASSERT_TRUE(runner.start({tUpperOk, tLowerFail}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(succeeded.isEmpty());
+    }
+}
+
 TEST(TranscodeRunner, UnknownCaseSensitivityPreservesCaseTwinsWhenIdsUnavailable)
 {
     using Id = TranscodeJobRunner::OutputFileId;

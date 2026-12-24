@@ -33,6 +33,9 @@
 #else
 #include <cerrno>
 #include <sys/stat.h>
+#ifdef Q_OS_LINUX
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -108,6 +111,7 @@ public:
         bool notFound = false;
         bool hasWideId = false;
         bool hasLegacyId = false;
+        bool volatileInode = false;
         quint64 legacyVolume = 0;
         quint64 legacyIndex = 0;
         quint64 wideVolume = 0;
@@ -164,6 +168,9 @@ public:
                 && volumeGuidRoot.compare(other.volumeGuidRoot, Qt::CaseInsensitive) != 0) {
                 return true;
             }
+            if (volatileInode || other.volatileInode) {
+                return false;
+            }
             return (hasWideId && other.hasWideId) || (hasLegacyId && other.hasLegacyId);
         }
 
@@ -174,6 +181,9 @@ public:
             }
             if (!volumeGuidRoot.isEmpty() && !other.volumeGuidRoot.isEmpty()
                 && volumeGuidRoot.compare(other.volumeGuidRoot, Qt::CaseInsensitive) != 0) {
+                return false;
+            }
+            if (volatileInode || other.volatileInode) {
                 return false;
             }
             if (hasWideId && other.hasWideId) {
@@ -658,9 +668,7 @@ private:
                     return result;
                 }
                 rstate.currentCaseSensitivity = resolveCaseSensitivity(req, existing.path);
-                const bool primaryMovedOrMissing =
-                    (rstate.currentId.valid && !rstate.currentId.sameFileAs(existing.id))
-                    || rstate.currentId.notFound;
+                const bool primaryMovedOrMissing = isPrimaryMovedOrMissing(existing, rstate);
                 if (primaryMovedOrMissing && !existing.aliasPaths.isEmpty()) {
                     rstate.aliases.reserve(existing.aliasPaths.size());
                     for (const QString &aliasPath : existing.aliasPaths) {
@@ -988,16 +996,31 @@ private:
         return id;
 #else
         struct stat st{};
-        if (::stat(QFile::encodeName(path).constData(), &st) == 0) {
-            return OutputFileId::fromRawIds(true,
-                                            static_cast<quint64>(st.st_dev),
-                                            static_cast<quint64>(st.st_ino),
-                                            false,
-                                            0,
-                                            0,
-                                            0,
-                                            QString(),
-                                            false);
+        const QByteArray encoded = QFile::encodeName(path);
+        if (::stat(encoded.constData(), &st) == 0) {
+            OutputFileId out = OutputFileId::fromRawIds(true,
+                                                        static_cast<quint64>(st.st_dev),
+                                                        static_cast<quint64>(st.st_ino),
+                                                        false,
+                                                        0,
+                                                        0,
+                                                        0,
+                                                        QString(),
+                                                        false);
+#ifdef Q_OS_LINUX
+            // vfat/exFAT synthesize volatile inode numbers across cache eviction; do not
+            // treat st_ino changes alone as proof of primary replacement on those mounts.
+            static constexpr unsigned long kMsdosSuperMagic = 0x4d44UL;
+            static constexpr unsigned long kExfatSuperMagic = 0x2011BAB0UL;
+            struct statfs sfs{};
+            if (::statfs(encoded.constData(), &sfs) == 0) {
+                const unsigned long magic = static_cast<unsigned long>(sfs.f_type);
+                if (magic == kMsdosSuperMagic || magic == kExfatSuperMagic) {
+                    out.volatileInode = true;
+                }
+            }
+#endif
+            return out;
         }
         if (errno == ENOENT || errno == ENOTDIR) {
             id.notFound = true;
@@ -1095,7 +1118,7 @@ private:
                                        const OutputFileId &candidateId,
                                        Qt::CaseSensitivity candidateCs)
     {
-        if (existingId.valid && candidateId.valid) {
+        if (existingId.valid && candidateId.valid && existingId.hasComparableIdWith(candidateId)) {
             return existingId.sameFileAs(candidateId);
         }
         // When the recorded file exists with a valid ID and the candidate path is absent,
@@ -1114,7 +1137,7 @@ private:
                                    const OutputFileId &candidateId,
                                    Qt::CaseSensitivity candidateCs)
     {
-        if (existing.id.valid && candidateId.valid) {
+        if (existing.id.valid && candidateId.valid && existing.id.hasComparableIdWith(candidateId)) {
             return existing.id.sameFileAs(candidateId);
         }
         if (sameOutputIdentityWith(existing.path, existing.id, existing.caseSensitivity, candidatePath, candidateId, candidateCs)) {
@@ -1174,8 +1197,8 @@ private:
             return true;
         }
         // Only treat differing IDs as moved/replaced when both representations are comparable
-        // (e.g. do not treat wide-only vs legacy-only Windows IDs on the same volume as moved).
-        // Note: volatile POSIX inodes on vfat/exFAT mounts require statfs policy outside this PR.
+        // and non-volatile (e.g. do not treat wide-only vs legacy-only Windows IDs or Linux
+        // vfat/exFAT synthetic inode churn as moved).
         return rstate.currentId.valid
             && existing.id.hasComparableIdWith(rstate.currentId)
             && !rstate.currentId.sameFileAs(existing.id);
@@ -1567,13 +1590,22 @@ private:
                     // Primary was proven replaced or deleted with no intact alias; drop it
                     // even when the failing output path is fresh/unrelated.
                     matched = true;
-                } else if (rstate.checked
-                           && preLaunchId.notFound
-                           && !(postExitId.valid && postExitId.sameFileAs(existing.id))) {
-                    // Primary path was re-probed intact while the candidate alias did not exist
-                    // before launch; remove only the deleted alias entry instead of the record.
-                    removeMatchingAliases(existing, path, Qt::CaseSensitive);
-                    continue;
+                } else {
+                    const bool primaryVerifiedIntact =
+                        rstate.checked && rstate.currentId.valid && rstate.currentId.sameFileAs(existing.id);
+                    const bool candidatePostExitIncomparable =
+                        postExitId.valid && !existing.id.hasComparableIdWith(postExitId);
+                    const Qt::CaseSensitivity cs = effectiveCaseSensitivity(existing.caseSensitivity, candidateCs);
+                    if (primaryVerifiedIntact
+                        && preLaunchId.notFound
+                        && !candidatePostExitIncomparable
+                        && !(postExitId.valid && postExitId.sameFileAs(existing.id))
+                        && !samePathSpelling(existing.path, path, cs)) {
+                        // Primary path was verified intact while a distinct deleted alias did not
+                        // exist before launch; remove only the deleted alias entry.
+                        removeMatchingAliases(existing, path, cs);
+                        continue;
+                    }
                 }
             }
             if (matched) {
