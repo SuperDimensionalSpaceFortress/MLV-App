@@ -699,7 +699,8 @@ private:
          * .bpm only when the bad pixels come from a map. The folder can be on a share that hangs. The child has another current
          * folder, an empty one, so none that comes later reaches it. */
         ReceiptSettings receipt = job.receipt;
-        if (receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
+        if (receipt.darkFrameEnabled() == 1
+            || receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
             return fallback(QStringLiteral("external_dark_frame"));
         const int focusPixels = receipt.focusPixels() == -1 ? open.focusPixels : receipt.focusPixels();
         if (receipt.rawFixesEnabled()
@@ -783,10 +784,14 @@ private:
             return fallback(QStringLiteral("clip_changed"));
 
         Outcome outcome;
+        Delivery::Measurement measurement;
         Delivery delivery(packet, pid, openIndex);
-        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve))
+        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, measurement))
             return fallback(QStringLiteral("bad_reply"));
         if (cancelled()) return {};
+        outcome.workersStarted = measurement.workersStarted;
+        outcome.workersSampled = measurement.workersSampled;
+        outcome.allSamplesMeasured = measurement.allSamplesMeasured;
         return outcome;
     }
 

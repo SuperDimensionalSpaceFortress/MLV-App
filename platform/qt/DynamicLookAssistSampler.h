@@ -151,11 +151,14 @@ public:
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
 
-    // What an isolated sampler returns: a curve, or the reason there is none. Neither: it was cancelled.
+    // What an isolated sampler returns: a curve with verified measurement counts, or the reason there is none. Neither: it was cancelled.
     struct IsolatedOutcome
     {
         lookassist::LookAssistKeyframeCurve curve;
         QString fallback;
+        int workersStarted = 0;
+        int workersSampled = 0;
+        bool allSamplesMeasured = false;
     };
     /* Called on the worker thread, which it may block. It must return soon after the cancellation query turns true, and may
      * keep neither callback. */
@@ -537,13 +540,25 @@ private:
             if( isCancelled() ) return;
             if( !outcome.curve.isEmpty() )
             {
-                result.success = true;
-                result.sampledInChild = true;
-                result.curve = std::move( outcome.curve );
-                deliver( task, std::move( result ) );
-                return;
+                if( outcome.allSamplesMeasured && outcome.workersStarted > 0 && outcome.workersSampled > 0 )
+                {
+                    result.success = true;
+                    result.sampledInChild = true;
+                    result.workersStarted = outcome.workersStarted;
+                    result.workersSampled = outcome.workersSampled;
+                    result.allSamplesMeasured = true;
+                    result.curve = std::move( outcome.curve );
+                    deliver( task, std::move( result ) );
+                    return;
+                }
+                result.fallback = outcome.fallback.isEmpty()
+                    ? QStringLiteral( "incomplete_child_measurement" )
+                    : outcome.fallback;
             }
-            result.fallback = outcome.fallback.isEmpty() ? QStringLiteral( "no_curve" ) : outcome.fallback;
+            else
+            {
+                result.fallback = outcome.fallback.isEmpty() ? QStringLiteral( "no_curve" ) : outcome.fallback;
+            }
         }
 
         const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );

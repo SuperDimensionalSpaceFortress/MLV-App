@@ -30,10 +30,23 @@ public:
     DynamicLookAssistDelivery(const DynamicLookAssistDelivery &) = delete;
     DynamicLookAssistDelivery &operator=(const DynamicLookAssistDelivery &) = delete;
 
-    static QByteArray reply(const QByteArray &request, qint64 pid, int clips, const QByteArray &clipIndex, const Curve &curve)
+    struct Measurement
+    {
+        int workersStarted = 0;
+        int workersSampled = 0;
+        bool allSamplesMeasured = false;
+    };
+
+    static QByteArray reply(const QByteArray &request, qint64 pid, int clips,
+                            int workersStarted, int workersSampled, bool allSamplesMeasured,
+                            const QByteArray &clipIndex, const Curve &curve)
     {
         if (request.isEmpty() || request.size() > Request::maxBytes || pid <= 0
-            || clips < 1 || clips > 4 || clipIndex.size() != 64 || curve.isEmpty()
+            || clips < 1 || clips > 4
+            || workersStarted < 1 || workersStarted > clips
+            || workersSampled < 1 || workersSampled > workersStarted
+            || !allSamplesMeasured
+            || clipIndex.size() != 64 || curve.isEmpty()
             || curve.keyframes.size() > size_t(lookassist::kLookAssistDynamicMaxSerializedKeyframes))
             return {};
 
@@ -42,8 +55,12 @@ public:
         Curve check;
         if (!Curve::parse(text, &check) || check.keyframes != curve.keyframes)
             return {};
-        const auto data = QByteArray("curve1|") + QByteArray::number(pid) + '|'
-            + QByteArray::number(clips) + '|' + clipIndex + '|' + digest(request) + '|' + text.toLatin1();
+        const auto data = QByteArray("curve2|") + QByteArray::number(pid) + '|'
+            + QByteArray::number(clips) + '|'
+            + QByteArray::number(workersStarted) + '|'
+            + QByteArray::number(workersSampled) + '|'
+            + QByteArray(allSamplesMeasured ? "1" : "0") + '|'
+            + clipIndex + '|' + digest(request) + '|' + text.toLatin1();
         const auto bytes = digest(data) + '|' + data;
         return bytes.size() <= maxBytes ? bytes : QByteArray();
     }
@@ -52,12 +69,13 @@ public:
     static QByteArray clipIndexOf(const QByteArray &bytes)
     {
         const auto fields = bytes.split('|');
-        return fields.size() == 7 ? fields.at(4) : QByteArray();
+        return fields.size() == 10 && fields.at(1) == "curve2" ? fields.at(7) : QByteArray();
     }
 
     bool take(const QByteArray &bytes, const Request &current, const QByteArray &parts,
-              Request::Writer writer, Curve &output)
+              Request::Writer writer, Curve &output, Measurement &measurement)
     {
+        measurement = {};
         if (m_consumed) return false;
         m_consumed = true;
         if (bytes.isEmpty() || bytes.size() > maxBytes || m_packet.isEmpty()
@@ -65,11 +83,20 @@ public:
             return false;
 
         const auto fields = bytes.split('|');
-        if (fields.size() != 7) return false;
+        if (fields.size() != 10 || fields.at(1) != "curve2") return false;
+        bool startedOk = false, sampledOk = false;
+        const int workersStarted = fields.at(4).toInt(&startedOk);
+        const int workersSampled = fields.at(5).toInt(&sampledOk);
+        const QByteArray &measuredField = fields.at(6);
+        const bool allSamplesMeasured = measuredField == "1";
+        const auto &job = current.job;
+        if (!startedOk || !sampledOk || measuredField != "1"
+            || workersStarted < 1 || workersStarted > job.workerCount
+            || workersSampled < 1 || workersSampled > workersStarted)
+            return false;
         Curve curve;
         if (!Curve::parse(QString::fromLatin1(fields.last()), &curve) || curve.isEmpty())
             return false;
-        const auto &job = current.job;
         if (curve.keyframes.size() > size_t(job.config.maxKeyframes)
             || curve.keyframes.front().frameIndex < job.cutIn0
             || curve.keyframes.back().frameIndex > job.cutOut0)
@@ -80,10 +107,13 @@ public:
                    {}, job.anchorKeyframe, job.wbBounds, job.config).keyframes)
             return false;
 
-        // Rebuild the whole reply from fields the player owns. A child that opened fewer private clips than asked, or read the
-        // clip by another index, is refused.
-        if (bytes != reply(m_packet, m_pid, job.workerCount, m_openIndex, curve)) return false;
+        // Rebuild the whole reply from fields the player owns. A child that opened fewer private clips than asked,
+        // failed to measure every sample, or read the clip by another index, is refused.
+        if (bytes != reply(m_packet, m_pid, job.workerCount, workersStarted, workersSampled,
+                           allSamplesMeasured, m_openIndex, curve))
+            return false;
         output = std::move(curve);
+        measurement = {workersStarted, workersSampled, allSamplesMeasured};
         return true;
     }
 
@@ -214,12 +244,16 @@ public:
         generation = sampler.start(request.job, &receiver, [&](const Sampler::Result &result) {
             if (++deliveries != 1 || !result.success || result.cancelled
                 || result.generation != generation || result.receiptIdentity != &receiver
-                || result.openedSamplerClips != request.job.workerCount) {
+                || result.openedSamplerClips != request.job.workerCount
+                || !result.allSamplesMeasured || result.workersStarted < 1 || result.workersSampled < 1) {
                 QCoreApplication::exit(1);
                 return;
             }
             response = DynamicLookAssistDelivery::reply(packet, QCoreApplication::applicationPid(),
-                                                        result.openedSamplerClips, result.clipIndex, result.curve);
+                                                        result.openedSamplerClips,
+                                                        result.workersStarted, result.workersSampled,
+                                                        result.allSamplesMeasured,
+                                                        result.clipIndex, result.curve);
             QCoreApplication::exit(response.isEmpty() ? 1 : 0);
         }, std::move(progress));
         const int status = QCoreApplication::exec();
