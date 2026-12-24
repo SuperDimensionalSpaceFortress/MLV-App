@@ -5061,6 +5061,30 @@ class RepoHygieneTests(unittest.TestCase):
                 # A checkout that lost its pointer sits inside the repository: nothing may act on the repository.
                 self.assertEqual(git(fx["repo"], "symbolic-ref", "HEAD").stdout, head)
 
+    def test_stash_promote_cannot_be_given_a_default_remote_that_recreates_the_recovery_branch(self) -> None:
+        real_run_git = hygiene_core.run_git
+        # The repository's own remotes and settings must not be able to decide the guess, whatever they are called.
+        names = ("origin", "hygiene-no-such-remote", "hygiene-no-guess-a", "hygiene-no-guess-b")
+        for name, configured_default in [(name, None) for name in names] + [(name, name) for name in names]:
+            with self.subTest(remote=name, configured_default=configured_default):
+                fx = self.renumbered_stash_fixture()
+                git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+                git(fx["repo"], "remote", "add", name, "https://example.invalid/remote.git")
+                git(fx["repo"], "update-ref", f"refs/remotes/{name}/{fx['branch']}", fx["a"])
+                if configured_default:
+                    git(fx["repo"], "config", "checkout.defaultRemote", configured_default)
+
+                def delete_before_the_add(root: Path, args: list, check: bool = False) -> object:
+                    if list(args[-4:-2]) == ["worktree", "add"]:
+                        git(fx["repo"], "update-ref", "-d", fx["ref"])
+                    return real_run_git(root, args, check)
+
+                with patch.object(hygiene_core, "run_git", delete_before_the_add):
+                    with self.assertRaises(HygieneError):
+                        fx["apply"]()
+                gone = git(fx["repo"], "rev-parse", "--verify", fx["ref"], check=False).returncode != 0
+                self.assertTrue(gone, "git made the branch again")
+
     def test_stash_promote_leaves_alone_a_worktree_moved_into_the_recovery_path_after_the_add(self) -> None:
         real_run_git = hygiene_core.run_git
         fx = self.renumbered_stash_fixture()

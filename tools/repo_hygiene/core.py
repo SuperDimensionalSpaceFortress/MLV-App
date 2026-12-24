@@ -1782,11 +1782,14 @@ def no_guess_config(ref: str, sha: str) -> List[str]:
     """Git options under which `worktree add <path> <branch>` cannot make a missing branch from a remote.
 
     Git does that only when exactly one remote tracks the name, or the configured default remote does. Two remotes
-    that exist only for this command both claim it, and the default names none. A branch that exists is unaffected.
+    that exist only for this command both claim it, and the default is empty, which no remote can be named. Their
+    names are new on every call, so no configured remote can merge with one and hide its claim. A branch that exists
+    is unaffected.
     """
-    options = ["-c", "checkout.defaultRemote=hygiene-no-such-remote"]
-    for remote in ("hygiene-no-guess-a", "hygiene-no-guess-b"):
-        options += ["-c", f"remote.{remote}.fetch={ref}:{sha}"]
+    options = ["-c", "checkout.defaultRemote="]
+    nonce = uuid.uuid4().hex
+    for suffix in ("a", "b"):
+        options += ["-c", f"remote.hygiene-no-guess-{nonce}-{suffix}.fetch={ref}:{sha}"]
     return options
 
 
