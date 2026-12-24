@@ -9891,6 +9891,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         return 4;
     }
     trace(QStringLiteral("open-complete"));
+    if( !automatedLookBudgetAvailable() )
+    {
+        recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+        return 14;
+    }
 
     if( !options.receiptPath.isEmpty() )
     {
@@ -9987,6 +9992,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             sleepGuiThreadForSmokeRunner( sleepMs );
         }
     }
+    if( m_automatedLookWaitTimer.isValid() && automatedLookTarget().enabled && !profileSlice( 1 ) )
+    {
+        recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+        return 14;
+    }
     applyEffectiveDualIsoPlaybackSettings();
     trace(QStringLiteral("playback-debayer-configured"));
 
@@ -10073,6 +10083,7 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
                           .arg( sampleIndex )
                           .arg( warmup ? 1 : 0 )
                           .arg( ui->horizontalSliderPosition ? ui->horizontalSliderPosition->value() : -1 ) );
+        if( warmup && !profileReady( failureReason ) ) return false;
         m_dontDraw = true;
         ui->horizontalSliderPosition->setValue( frameIndex );
         traceFrameVerbose(QStringLiteral("render-prep-slider-set frame=%1 frame_changed=%2 dont_draw=%3")
@@ -10230,8 +10241,22 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             paintProbe.arm(&paintLoop, &paintNs);
             ui->graphicsView->viewport()->update();
             paintTimeout.setTimerType( Qt::PreciseTimer );
+            if( warmup && !profileReady( failureReason ) )
+            {
+                disconnect( paintTimeoutConnection );
+                paintProbe.disarm();
+                return false;
+            }
             paintTimeout.start( warmup ? profileSlice( 3000 ) : 3000 );
-            qApp->processEvents(QEventLoop::AllEvents);
+            if( warmup )
+            {
+                const int paintPumpMs = profileSlice( 10 );
+                if( paintPumpMs ) qApp->processEvents( QEventLoop::AllEvents, paintPumpMs );
+            }
+            else
+            {
+                qApp->processEvents( QEventLoop::AllEvents );
+            }
             if( paintNs.load() < 0 && paintTimeout.isActive() && ( !warmup || profileSlice( 1 ) ) )
             {
                 paintLoop.exec();
@@ -11611,7 +11636,8 @@ bool MainWindow::hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve
         ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
         !f3CutRangeRepairDisabledByEnvironment() );
     return m_completedLookSample.matches( automatedLookTarget(), m_dynamicLookAssistSampler.generation(),
-                                          curve, frames, cut.cutIn - 1, cut.cutOut - 1 );
+                                          curve, frames, cut.cutIn - 1, cut.cutOut - 1,
+                                          m_nextClipAdmission.pending() );
 }
 
 bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
@@ -27419,14 +27445,22 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 result.curve, savedCurve, m_nextClipAdmission.current( sampledTicket ),
                 totalFrames, cutIn0, cutOut0, dExp, dTemp, dTint, editedCurve );
 
-            ACTIVE_RECEIPT->setLookAssistKeyframes( landedCurve.serialize() );
+            const QString deliveredKeys = landedCurve.serialize();
+            const QString measuredKeys = result.curve.serialize();
+            const QString curveSource = ( deliveredKeys == measuredKeys )
+                ? QStringLiteral("measured")
+                : QStringLiteral("saved_edit");
+            ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
             m_activeDynamicLookReceipt = ACTIVE_RECEIPT;
             if( !result.allSamplesMeasured ) m_failedAutomatedLookGeneration = result.generation;
+            const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )
+                ? deliveredKeys
+                : QString();
             if( result.allSamplesMeasured && sourceVerified )
                 m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
-                                          sampledAnchor, result.curve.serialize() };
+                                          sampledAnchor, measuredKeys, acceptedDeliveredKeys };
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )
@@ -27435,14 +27469,17 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
-                QStringLiteral("keyframes=%1 dynamic=%2 measured_keyframes=%3 measured_dynamic=%4 trim_exp=%5 trim_temp=%6 trim_tint=%7")
+                QStringLiteral("keyframes=%1 dynamic=%2 curve_source=%3 measured_keyframes=%4 measured_dynamic=%5 trim_exp=%6 trim_temp=%7 trim_tint=%8 keys=%9 measured_keys=%10")
                     .arg( static_cast<int>( landedCurve.keyframes.size() ) )
                     .arg( bool01( landedCurve.isDynamic() ) )
+                    .arg( curveSource )
                     .arg( static_cast<int>( result.curve.keyframes.size() ) )
                     .arg( bool01( result.curve.isDynamic() ) )
                     .arg( dExp )
                     .arg( dTemp )
-                    .arg( dTint ) );
+                    .arg( dTint )
+                    .arg( deliveredKeys )
+                    .arg( measuredKeys ) );
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
@@ -33601,7 +33638,8 @@ void MainWindow::markClipOpenSucceeded( quint64 nextTicket )
 {
     m_slidersDetachedFromReceipt = false;
     ++m_clipOpenGeneration;
-    m_lookAssistApplied.clear();
+    if( nextTicket && m_nextClipAdmission.current( nextTicket ) )
+        m_lookAssistApplied.clear();
     // Synchronous rejection is essential here. The pump may hold a
     // completion until after setSliders has captured the new baseline.
     if( m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket ) )

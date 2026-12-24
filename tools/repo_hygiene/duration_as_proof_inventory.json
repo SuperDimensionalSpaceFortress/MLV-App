@@ -4723,6 +4723,68 @@
       "lines": [
         1265
       ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "if ( ! automatedWaitActive || remainingBudgetMs <= 0 ) return 0 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17: deferredBaselineRetryDelayMs returns 0 to retire the deferred frame-ready observer when interactive or when the remaining monotonic preparation budget is exhausted; deadline control, never proof that a stage ran.",
+      "lines": [
+        267
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( automatedWait && remainingAutomatedMs ( ) <= 0 ) { finish ( ) ; return ; }",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17: retires both load and toggle deferred frame-ready baseline retry timers immediately once the remaining monotonic automated preparation budget reaches 0 ms; deadline control, never proof that a stage ran.",
+      "lines": [
+        20974,
+        42908
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( nextDelayMs == 0 ) { finish ( ) ; return ; }",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17: retires both load and toggle deferred frame-ready baseline retry timers after requestFrameRefresh if deferredBaselineRetryDelayMs reports 0 ms remaining; deadline control, never proof that a stage ran.",
+      "lines": [
+        20986,
+        42920
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , deferredBaselineRetryDelayMs ( false , 174000 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17 unit test: asserts deferredBaselineRetryDelayMs returns 0 for interactive (non-automated) baseline waits so they keep the 6-second cutoff; pure arithmetic check, no stage runs.",
+      "lines": [
+        6984
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , deferredBaselineRetryDelayMs ( true , 0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17 unit test: asserts deferredBaselineRetryDelayMs returns 0 at exact deadline expiry (remainingBudgetMs == 0); pure arithmetic check, no stage runs.",
+      "lines": [
+        6985
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , deferredBaselineRetryDelayMs ( true , - 5 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17 unit test: asserts deferredBaselineRetryDelayMs returns 0 past deadline expiry (remainingBudgetMs < 0); pure arithmetic check, no stage runs.",
+      "lines": [
+        6986
+      ]
     }
   ]
 }

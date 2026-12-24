@@ -6325,7 +6325,7 @@ TEST(LookAssistScene, OnlyCurrentSamplerCanCompleteAConstantLookForAutoNext)
     const LookTarget target{ 7, &curve, true, true };
     CompletedLookSample proof;
     ASSERT_FALSE( proof.matches( target, 11, curve, 100, 10, 40 ) );
-    proof = { target, 11, 10, 40, 25, curve.serialize() };
+    proof = { target, 11, 10, 40, 25, curve.serialize(), QString() };
     ASSERT_FALSE( proof.matches( target, 12, curve, 100, 10, 40 ) );
     ASSERT_FALSE( proof.matches( target, 11, curve, 100, 11, 40 ) );
     ASSERT_FALSE( proof.matches( {8, &curve, true, true}, 11, curve, 100, 10, 40 ) );
@@ -6355,7 +6355,7 @@ TEST(LookAssistLifecycle, ReloadedMultiKeyEstimateNeedsNewMeasurements)
     const LookTarget visit{ 4, &curve, true, true }, reload{ 5, &curve, true, true };
     CompletedLookSample proof;
     ASSERT_FALSE( proof.matches( reload, 9, curve, 600, 0, 599 ) );
-    proof = { visit, 9, 0, 599, 0, curve.serialize() };
+    proof = { visit, 9, 0, 599, 0, curve.serialize(), QString() };
     ASSERT_TRUE( proof.matches( visit, 9, curve, 600, 0, 599 ) );
     ASSERT_FALSE( proof.matches( reload, 9, curve, 600, 0, 599 ) );
     ASSERT_FALSE( proof.matches( visit, 10, curve, 600, 0, 599 ) );
@@ -6529,7 +6529,7 @@ TEST(LookAssistScene, ManualCutEditRetainsKeysWithoutCertifyingAnotherCut)
     lookassist::LookAssistKeyframeCurve curve;
     ASSERT_TRUE( lookassist::LookAssistKeyframeCurve::parse( QStringLiteral("0:70:5600:0;719:-10:5600:0"), &curve ) );
     const LookTarget visit{ 1, &curve, true, true };
-    const CompletedLookSample proof{ visit, 5, 0, 719, 100, curve.serialize() };
+    const CompletedLookSample proof{ visit, 5, 0, 719, 100, curve.serialize(), QString() };
     ASSERT_TRUE( savedCurveFitsClip( curve, 720 ) );
     ASSERT_TRUE( proof.matches( visit, 5, curve, 720, 0, 719 ) );
     ASSERT_FALSE( proof.matches( visit, 5, curve, 720, 0, 599 ) );
@@ -6584,9 +6584,10 @@ TEST(LookAssistScene, AutoNextKeepsSavedTrimsOnlyForTheSampledTicket)
     landed.applyManualOffset( 10, 100, -1 );
     ASSERT_TRUE( landed.serialize() == QStringLiteral("0:130:5800:-2;599:50:5800:-2") );
     const LookTarget visit{ 1, &saved, true, true };
-    const CompletedLookSample proof{ visit, 5, 0, 599, 10, landed.serialize() };
-    ASSERT_TRUE( proof.matches( visit, 5, landed, 600, 0, 599 ) );
-    ASSERT_FALSE( proof.matches( visit, 5, measured, 600, 0, 599 ) );
+    const CompletedLookSample proof{ visit, 5, 0, 599, 10, measured.serialize(), landed.serialize() };
+    ASSERT_TRUE( proof.matches( visit, 5, landed, 600, 0, 599, true ) );
+    ASSERT_FALSE( proof.matches( visit, 5, landed, 600, 0, 599, false ) );
+    ASSERT_TRUE( proof.matches( visit, 5, measured, 600, 0, 599, false ) );
     next.begin();
     ASSERT_TRUE( deliver( next.current( ticket ), 600, 0, 599 ).serialize() == measured.serialize() );
     ASSERT_TRUE( deliver( true, 900, 600, 899 ).serialize() == measured.serialize() );
@@ -6934,13 +6935,20 @@ TEST(LookAssistLifecycle, R17SamplerBindsSourceIdentityAndRejectsReplacement)
 
 TEST(LookAssistLifecycle, R17ClipOpenClearsStaleAppliedMarkerForAutoNextRevisit)
 {
-    // Simulate B graded -> disabled A (marker still holds B) -> reopen B:
-    // markClipOpenSucceeded must clear the prior visit's marker before setSliders runs.
+    // B3: manual same-row reopen (nextTicket == 0) must keep the applied marker so
+    // a restored manual static grade (e.g. Contrast 90 over cached 8) is preserved;
+    // only an active Auto Play Next open clears the stale previous-visit marker.
     lookassist::LookAssistAppliedMarker marker;
+    look_assist_lifecycle::NextClipAdmission admission;
+    const quint64 ticket = admission.begin();
     int receiptB = 0;
     marker.markApplied( &receiptB );
+    // Manual double-click on the same row (ticket 0) keeps marker intact.
+    const quint64 manualTicket = 0;
+    if( manualTicket && admission.current( manualTicket ) ) marker.clear();
     ASSERT_TRUE( marker.isApplied( &receiptB ) );
-    marker.clear();
+    // Intended Auto Play Next revisit clears the stale previous-visit marker.
+    if( ticket && admission.current( ticket ) ) marker.clear();
     ASSERT_FALSE( marker.isApplied( &receiptB ) );
 
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
@@ -6949,14 +6957,21 @@ TEST(LookAssistLifecycle, R17ClipOpenClearsStaleAppliedMarkerForAutoNextRevisit)
     ASSERT_TRUE( markStart > 0 && markEnd > markStart );
     const QString markBody = src.mid( markStart, markEnd - markStart );
     const int genAt = markBody.indexOf( QStringLiteral("++m_clipOpenGeneration;") );
+    const int guardAt = markBody.indexOf( QStringLiteral("if( nextTicket && m_nextClipAdmission.current( nextTicket ) )") );
     const int clearAt = markBody.indexOf( QStringLiteral("m_lookAssistApplied.clear();") );
     const int rejectAt = markBody.indexOf( QStringLiteral("m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket )") );
-    ASSERT_TRUE( genAt > 0 && clearAt > genAt && rejectAt > clearAt );
+    ASSERT_TRUE( genAt > 0 && guardAt > genAt && clearAt > guardAt && rejectAt > clearAt );
 }
 
 TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
 {
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int openCompleteAt = src.indexOf( QStringLiteral("trace(QStringLiteral(\"open-complete\"));") );
+    const int receiptBeginAt = src.indexOf( QStringLiteral("trace(QStringLiteral(\"receipt-begin\"));"), openCompleteAt );
+    ASSERT_TRUE( openCompleteAt > 0 && receiptBeginAt > openCompleteAt );
+    ASSERT_TRUE( src.mid( openCompleteAt, receiptBeginAt - openCompleteAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( openCompleteAt, receiptBeginAt - openCompleteAt ).contains( QStringLiteral("return 14;") ) );
+
     const int sliceAt = src.indexOf( QStringLiteral("const auto profileSlice = [this]( int maximum )") );
     const int cacheStart = src.indexOf( QStringLiteral("if( playbackDebayerLabel() == QStringLiteral(\"amaze-cached\") )") );
     const int cacheEnd = src.indexOf( QStringLiteral("applyEffectiveDualIsoPlaybackSettings();"), cacheStart );
@@ -6967,6 +6982,23 @@ TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
     ASSERT_TRUE( cacheLoop.contains( QStringLiteral("const int sleepMs = profileSlice( 10 );") ) );
     ASSERT_TRUE( cacheLoop.contains( QStringLiteral("if( !sleepMs ) break;") ) );
     ASSERT_FALSE( cacheLoop.contains( QStringLiteral("sleepGuiThreadForSmokeRunner( 10 );") ) );
+    ASSERT_TRUE( cacheLoop.contains( QStringLiteral("&& !profileSlice( 1 ) )") ) );
+    ASSERT_TRUE( cacheLoop.contains( QStringLiteral("return 14;") ) );
+
+    const int prepBeginAt = src.indexOf( QStringLiteral("render-prep-begin frame=") );
+    const int setSliderAt = src.indexOf( QStringLiteral("ui->horizontalSliderPosition->setValue( frameIndex );"), prepBeginAt );
+    ASSERT_TRUE( prepBeginAt > 0 && setSliderAt > prepBeginAt );
+    ASSERT_TRUE( src.mid( prepBeginAt, setSliderAt - prepBeginAt ).contains( QStringLiteral("if( warmup && !profileReady( failureReason ) ) return false;") ) );
+
+    const int paintStart = src.indexOf( QStringLiteral("if( options.waitForPaint && ui->graphicsView && ui->graphicsView->viewport() )") );
+    const int paintExec = src.indexOf( QStringLiteral("paintLoop.exec();"), paintStart );
+    ASSERT_TRUE( paintStart > 0 && paintExec > paintStart );
+    const QString paintBlock = src.mid( paintStart, paintExec - paintStart );
+    const int paintReadyAt = paintBlock.indexOf( QStringLiteral("if( warmup && !profileReady( failureReason ) )") );
+    const int paintStartAt = paintBlock.indexOf( QStringLiteral("paintTimeout.start( warmup ? profileSlice( 3000 ) : 3000 );") );
+    const int paintPumpAt = paintBlock.indexOf( QStringLiteral("const int paintPumpMs = profileSlice( 10 );") );
+    const int paintCallAt = paintBlock.indexOf( QStringLiteral("if( paintPumpMs ) qApp->processEvents( QEventLoop::AllEvents, paintPumpMs );") );
+    ASSERT_TRUE( paintReadyAt > 0 && paintStartAt > paintReadyAt && paintPumpAt > paintStartAt && paintCallAt > paintPumpAt );
 
     const int settleWhile = src.indexOf( QStringLiteral("while( lookAssistClock.elapsed() < 8000") );
     const int settleComplete = src.indexOf( QStringLiteral("lookAssistSettleSmokeStable ="), settleWhile );
@@ -7023,30 +7055,70 @@ TEST(LookAssistLifecycle, R18CompletedSampleProofRecordsMeasuredCurveNotSavedRam
 {
     using namespace look_assist_lifecycle;
     using Curve = lookassist::LookAssistKeyframeCurve;
+    // B1 (AUTO-NEXT-EDITED-CURVE-ALWAYS-REFUSED-1): Auto Play Next to a clip whose
+    // saved keys carry a user trim (all readings valid) must admit and play the
+    // delivered edited curve while preserving the raw measured curve separately.
+    Curve measured, savedTrimmed;
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:70:5600:0;599:-10:5600:0"), &measured ) );
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:80:5600:0;599:0:5600:0"), &savedTrimmed ) );
+    const Curve deliveredTrimmed = deliveryCurve(
+        measured, savedTrimmed, true, 600, 0, 599, 0, 0, 0, &savedTrimmed );
+    ASSERT_TRUE( deliveredTrimmed.serialize() == savedTrimmed.serialize() );
+    // Old r18 behavior stored only measured keys, refusing deliveredTrimmed on Auto Play Next:
+    const LookTarget visit{ 3, &savedTrimmed, true, true };
+    const CompletedLookSample r18Proof{ visit, 7, 0, 599, 0, measured.serialize(), QString() };
+    ASSERT_FALSE( r18Proof.matches( visit, 7, deliveredTrimmed, 600, 0, 599, true ) );
+    // r19 keeps measured keys in `keys` and sets `deliveredKeys` only for the current
+    // Auto Play Next ticket; ticket-less sites (allowDelivered=false) still require `keys`:
+    const CompletedLookSample r19Proof{
+        visit, 7, 0, 599, 0, measured.serialize(), deliveredTrimmed.serialize() };
+    ASSERT_TRUE( r19Proof.matches( visit, 7, deliveredTrimmed, 600, 0, 599, true ) );
+    ASSERT_FALSE( r19Proof.matches( visit, 7, deliveredTrimmed, 600, 0, 599, false ) );
+    ASSERT_TRUE( r19Proof.matches( visit, 7, measured, 600, 0, 599, false ) );
+    ASSERT_TRUE( r19Proof.keys == measured.serialize() );
+    ASSERT_FALSE( r19Proof.keys == r19Proof.deliveredKeys );
+    AutomatedLook look;
+    look.enabled = look.gradeLanded = look.needsCurve = true;
+    look.curveApplied = r19Proof.matches( visit, 7, deliveredTrimmed, 600, 0, 599, true );
+    look_assist_pump::AnalysisPump pump;
+    NextClipAdmission admission;
+    int plays = 0;
+    admission.complete( pump, admission.begin(), [&]() { return look.ready(); },
+                        [&]() { ++plays; }, [&]() { --plays; } );
+    ASSERT_EQ( 1, plays );
+
+    // Constant 1-key measurement with a saved 2-key ramp also admits delivered ramp
+    // on Auto Play Next while ticket-less sites still require the 1-key measurement.
     Curve constantMeasured, savedRamp;
     ASSERT_TRUE( Curve::parse( QStringLiteral("0:50:5600:0"), &constantMeasured ) );
     ASSERT_TRUE( Curve::parse( QStringLiteral("0:120:5700:-1;599:40:5700:-1"), &savedRamp ) );
     ASSERT_TRUE( constantSampleForCut( constantMeasured, 600, 0, 599, 0 ) );
-    const Curve delivered = deliveryCurve(
+    const Curve deliveredRamp = deliveryCurve(
         constantMeasured, savedRamp, true, 600, 0, 599, 0, 0, 0, &savedRamp );
-    ASSERT_TRUE( delivered.serialize() == savedRamp.serialize() );
-    // Proof recorded from the actual measured 1-key result must NOT certify the saved 2-key ramp.
-    const LookTarget visit{ 3, &savedRamp, true, true };
-    const CompletedLookSample proof{ visit, 7, 0, 599, 0, constantMeasured.serialize() };
-    ASSERT_TRUE( proof.matches( visit, 7, constantMeasured, 600, 0, 599 ) );
-    ASSERT_FALSE( proof.matches( visit, 7, delivered, 600, 0, 599 ) );
+    const CompletedLookSample constantProof{
+        visit, 7, 0, 599, 0, constantMeasured.serialize(), deliveredRamp.serialize() };
+    ASSERT_TRUE( constantProof.matches( visit, 7, deliveredRamp, 600, 0, 599, true ) );
+    ASSERT_FALSE( constantProof.matches( visit, 7, deliveredRamp, 600, 0, 599, false ) );
+    ASSERT_TRUE( constantProof.keys == constantMeasured.serialize() );
 
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int hasMeasuredAt = src.indexOf( QStringLiteral("bool MainWindow::hasMeasuredLookCurve(") );
+    const int canReuseAt = src.indexOf( QStringLiteral("\nbool MainWindow::canReuseLookCurve("), hasMeasuredAt );
+    ASSERT_TRUE( hasMeasuredAt > 0 && canReuseAt > hasMeasuredAt );
+    ASSERT_TRUE( src.mid( hasMeasuredAt, canReuseAt - hasMeasuredAt ).contains( QStringLiteral("m_nextClipAdmission.pending()") ) );
     const int startAt = src.indexOf( QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt(") );
     const int endAt = src.indexOf( QStringLiteral("\nvoid MainWindow::applyDynamicLookAssistManualOffset("), startAt );
     ASSERT_TRUE( startAt > 0 && endAt > startAt );
     const QString body = src.mid( startAt, endAt - startAt );
+    ASSERT_TRUE( body.contains( QStringLiteral("const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )") ) );
     const int proofAt = body.indexOf( QStringLiteral("m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,") );
     ASSERT_TRUE( proofAt > 0 );
     const QString proofStmt = body.mid( proofAt, 200 );
-    ASSERT_TRUE( proofStmt.contains( QStringLiteral("result.curve.serialize()") ) );
-    ASSERT_FALSE( proofStmt.contains( QStringLiteral("landedCurve.serialize()") ) );
-    ASSERT_TRUE( body.contains( QStringLiteral("measured_keyframes=%3 measured_dynamic=%4") ) );
+    ASSERT_TRUE( proofStmt.contains( QStringLiteral("sampledAnchor, measuredKeys, acceptedDeliveredKeys") ) );
+    ASSERT_FALSE( proofStmt.contains( QStringLiteral("sampledAnchor, result.curve.serialize()") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("curve_source=%3") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("measured_keyframes=%4 measured_dynamic=%5") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("keys=%9 measured_keys=%10") ) );
 }
 
 TEST(LookAssistLifecycle, R18ProfilePostWarmupSeekPumpChecksAndBoundsBudget)

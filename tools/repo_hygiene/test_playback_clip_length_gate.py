@@ -3556,7 +3556,9 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
         self.assertIn("dExp, dTemp, dTint, editedCurve", code[apply:store])
         self.assertNotIn("landedCurve.applyManualOffset(", code[apply:store])
         proof = code.index("m_completedLookSample = { sampledTarget", store)
-        self.assertIn("sampledAnchor, result.curve.serialize()", code[proof:proof+200])
+        self.assertIn("const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )", code[store:proof])
+        self.assertIn("sampledAnchor, measuredKeys, acceptedDeliveredKeys", code[proof:proof+200])
+        self.assertIn("curve_source=%3", code[proof:proof+1200])
 
     def test_the_real_sources_are_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])

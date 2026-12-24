@@ -269,23 +269,31 @@ inline int deferredBaselineRetryDelayMs( bool automatedWaitActive, int remaining
 }
 
 // Transient evidence only. Never restore this from a saved or cached receipt.
+// `keys` always holds the raw unedited measurement from this visit.
+// `deliveredKeys` is set only for the current Auto Play Next ticket when every
+// scheduled sample succeeded and the source was verified; ticket-less sites
+// (gui-smoke, startup autoplay, profile) still require `keys`.
 struct CompletedLookSample
 {
     LookTarget target;
     quint64 generation = 0;
     int first = -1, last = -1, anchor = -1;
     QString keys;
+    QString deliveredKeys;
 
     template<class Curve>
     bool matches( const LookTarget &current, quint64 sampler, const Curve &curve,
-                  qint64 frames, int cutIn, int cutOut ) const
+                  qint64 frames, int cutIn, int cutOut, bool allowDelivered = false ) const
     {
+        const QString serialized = curve.serialize();
+        const bool curveOk = ( !keys.isEmpty() && keys == serialized )
+            || ( allowDelivered && !deliveredKeys.isEmpty() && deliveredKeys == serialized );
         return generation && generation == sampler && target.enabled && target.dynamic
             && target.matches( current ) && first == cutIn && last == cutOut
             && first <= anchor && anchor <= last
             && ( constantSampleForCut( curve, frames, first, last, anchor )
                  || curveSpansCut( curve, frames, first, last ) )
-            && !keys.isEmpty() && keys == curve.serialize();
+            && curveOk;
     }
 };
 
