@@ -151,11 +151,11 @@ struct QueueCounters
     qint64 peakQueuedBytes = 0;
     qint64 limitBytes = 0;
 
-    // For a frame that did not fit when it came: the time until it did, and whether the first look at the pipe, which
-    // only notes writes that are already complete, was not enough.
+    // For a frame that did not fit when it came: the time until it did, and whether it still did not fit after the first
+    // look at the pipe. A short look that only notes a write that was already complete is not a wait.
     void noteWait( double ms, bool stillFull )
     {
-        if( !stillFull ) return;
+        if( !stillFull && ms < 1.0 ) return;
         ++framesWaited;
         waitedMs += ms;
     }
@@ -301,16 +301,20 @@ private:
         m_stalledMs = 0;
         m_slice.start();
         m_waiting = true;
-        front.waitForBytesWritten( 0 ); // until a completed write is noted here, bytesToWrite() still counts it
         qint64 queued = queuedBytes();
+        const auto full = [&]() { return queued > 0 && queued + size > m_counters.limitBytes; };
+        const bool fullAtFirst = full();
+        QElapsedTimer waited;
+        waited.start();
+        front.waitForBytesWritten( 0 ); // until a completed write is noted here, bytesToWrite() still counts it
+        queued = queuedBytes();
         if( queued == 0 && m_counters.frames > 0 ) ++m_counters.pipeEmptyFrames;
 
-        if( queued > 0 && queued + size > m_counters.limitBytes )
+        if( fullAtFirst )
         {
-            QElapsedTimer waited;
-            waited.start();
-            // The question comes first, so it is also asked after the wait that made room: a cancel wins over room.
-            while( !waitIsRefused() && queued > 0 && queued + size > m_counters.limitBytes )
+            const bool stillFull = full();
+            // The question comes first, so it is asked after every look that made room: a cancel wins over room.
+            while( !waitIsRefused() && full() )
             {
                 const int sliceMs = static_cast<int>( qMin<qint64>( m_stallTimeoutMs - m_stalledMs, kSliceMs ) );
                 m_slice.start();
@@ -322,7 +326,7 @@ private:
                 // Counted in slices, never by the clock alone: a host that slept is not an encoder that stalled.
                 m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), m_slice.elapsed(), qint64( sliceMs ) );
             }
-            m_counters.noteWait( static_cast<double>( waited.nsecsElapsed() ) / 1.0e6, true );
+            m_counters.noteWait( static_cast<double>( waited.nsecsElapsed() ) / 1.0e6, stillFull );
         }
         m_waiting = false;
         captureDiagnostics();
