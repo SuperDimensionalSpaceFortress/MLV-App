@@ -591,12 +591,19 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
         {
             int value = 0;
             if( readCheckedDualIsoIntElement( Rxml, &value ) )
-                receipt->setDualIsoForced( value );
+            {
+                if( value < -1 || value > DISO_VALID )
+                    Rxml->raiseError( QStringLiteral( "<dualIsoForced> out of range: %1" ).arg( value ) );
+                else
+                    receipt->setDualIsoForced( value );
+            }
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIso" ) )
         {
-            receipt->setDualIso( Rxml->readElementText().toInt() );
+            int value = 0;
+            if( readCheckedDualIsoIntElement( Rxml, &value ) )
+                receipt->setDualIso( value );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoAutoCorrected" ) )

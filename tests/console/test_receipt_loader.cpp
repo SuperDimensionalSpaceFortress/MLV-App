@@ -1088,7 +1088,9 @@ TEST(ReceiptLoader, EveryReceiptLoadsCompactAsIndented)
         for (int i = 0; i < names.size(); ++i)
         {
             const QByteArray name = names[i].toLatin1();
-            generated += "<" + name + ">" + QByteArray::number(i % 5 + 1) + "</" + name + ">";
+            // dualIsoForced enforces its documented {-1, 0, 1, 2} domain.
+            const int value = (name == "dualIsoForced") ? (i % 3) : (i % 5 + 1);
+            generated += "<" + name + ">" + QByteArray::number(value) + "</" + name + ">";
         }
         generated += QByteArrayLiteral("</receipt>");
         ReceiptSettings receipt;
@@ -1976,7 +1978,7 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
         ASSERT_EQ(55, firstBad.dualIsoBlackDelta());
     }
 
-    // A3: malformed dualIsoForced fails with XML parse error instead of silently becoming 0 (non-forced).
+    // A1 / A3: malformed or out-of-domain dualIsoForced fails with XML parse error instead of silently bypassing forced HQ.
     const char *const badForced[] = {
         "<dualIsoForced>true</dualIsoForced>",
         "<dualIsoForced>false</dualIsoForced>",
@@ -1986,6 +1988,10 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
         "<dualIsoForced/>",
         "<dualIsoForced>2147483648</dualIsoForced>",
         "<dualIsoForced>-2147483649</dualIsoForced>",
+        "<dualIsoForced>3</dualIsoForced>",
+        "<dualIsoForced>-2</dualIsoForced>",
+        "<dualIsoForced>2147483647</dualIsoForced>",
+        "<dualIsoForced>-2147483648</dualIsoForced>",
     };
     for (const char *element : badForced)
     {
@@ -2005,5 +2011,35 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
             "<dualIsoForced>%1</dualIsoForced></receipt>").arg(validForced).toUtf8();
         ASSERT_TRUE(loadReceiptText(xml, &receipt));
         ASSERT_EQ(validForced, receipt.dualIsoForced());
+    }
+
+    // A3: malformed or overflowing dualIso fails with XML parse error instead of silently becoming 0 (off).
+    const char *const badDualIso[] = {
+        "<dualIso>2147483648</dualIso>",
+        "<dualIso>-2147483649</dualIso>",
+        "<dualIso>bad</dualIso>",
+        "<dualIso></dualIso>",
+        "<dualIso>   </dualIso>",
+        "<dualIso/>",
+        "<dualIso>1.5</dualIso>",
+    };
+    for (const char *element : badDualIso)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIso(1);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced>")
+            + element + QByteArrayLiteral("</receipt>");
+        ASSERT_TRUE(loadReceiptTextStoppedByError(xml, &receipt));
+        ASSERT_EQ(1, receipt.dualIso());
+    }
+    for (int validMode : { 0, 1, 2 })
+    {
+        ReceiptSettings receipt;
+        const QByteArray xml = QStringLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced>"
+            "<dualIso>%1</dualIso></receipt>").arg(validMode).toUtf8();
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(validMode, receipt.dualIso());
     }
 }

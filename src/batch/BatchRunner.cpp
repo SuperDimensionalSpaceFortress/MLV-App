@@ -1421,6 +1421,7 @@ int BatchRunner::exportRenderedVideoFile(
                 renderedDynamicCurve, processingObject, static_cast<int>( frameIndex ), &renderedDynamicState );
         }
 
+        bool warnUnreadableFrame = false;
         {
             ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                 renderedDynamicActive, processingObject );
@@ -1435,8 +1436,7 @@ int BatchRunner::exportRenderedVideoFile(
                     receiptClassifyForcedHqFrameOutcome( dualIsoOutcome, frameBad );
                 if( action == FORCED_HQ_FRAME_WARN_UNREADABLE )
                 {
-                    BatchLogger::err(QStringLiteral("[BATCH] WARNING: RENDER_DUAL_ISO_UNREADABLE_FRAME clip=%1 frame=%2 outcome=UNKNOWN written=as-master\n")
-                        .arg(baseName, QString::number(frameIndex)));
+                    warnUnreadableFrame = true;
                 }
                 else if( action == FORCED_HQ_FRAME_STOP )
                 {
@@ -1477,6 +1477,11 @@ int BatchRunner::exportRenderedVideoFile(
         {
             writeFailed = true;
             break;
+        }
+        if( warnUnreadableFrame )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] WARNING: RENDER_DUAL_ISO_UNREADABLE_FRAME clip=%1 frame=%2 outcome=UNKNOWN written=as-master\n")
+                .arg(baseName, QString::number(frameIndex)));
         }
 
         framesWritten++;

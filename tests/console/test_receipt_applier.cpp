@@ -7231,6 +7231,8 @@ TEST(ReceiptApplier, ForcedHqAutoEvXmlRejectsOverflowAndMalformedBlackDelta)
         "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>-2</dualIsoBlackDelta></receipt>",
         "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>101</dualIsoBlackDelta></receipt>",
         "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoForced>true</dualIsoForced></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoForced>3</dualIsoForced></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced><dualIso>2147483648</dualIso></receipt>",
     };
     for (const char *xml : rejectedXml)
     {
