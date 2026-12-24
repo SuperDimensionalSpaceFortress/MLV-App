@@ -482,6 +482,8 @@ class ValidateManifestTests(unittest.TestCase):
             "duplicate id": manifest_of(good, dict(good)),
             "bad runtime": manifest_of(row("a", ["x"], ["powershell-7"], [])),
             "a second spelling of python-3.9": manifest_of(row("a", ["x"], ["python-3.09"], [])),
+            "a digit that is not ASCII": manifest_of(row("a", ["x"], ["python-3.1\u0662"], [])),
+            "one digit that is not ASCII": manifest_of(row("a", ["x"], ["python-3.\u0669"], [])),
             "a runtime with a line end": manifest_of(row("a", ["x"], ["python-3.13\n"], [])),
             "declared without runtimes": manifest_of({**good, "runtimes": []}),
             "declared without evidence": manifest_of({k: v for k, v in good.items() if k != "evidence"}),
