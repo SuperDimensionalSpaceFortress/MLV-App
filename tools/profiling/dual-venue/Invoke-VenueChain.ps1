@@ -78,6 +78,9 @@
 # deadline guard (exit 3, `LEG <n> NOT_RUN DEADLINE reason=deadline-before-leg`, CHAIN_RESULT), as an expired deadline always did. Each plan entry keeps the sha256 and text of the
 # bytes judged for it; a supplementary offer judges eligibility from that text after a bounded re-read proves the path still holds those bytes (else one typed final
 # `SUPPLEMENTARY_SKIPPED ... reason=SPEC_CHANGED_AFTER_PLAN`), and never writes the entry's digest.
+# SPEC HOLD (VENUE-CHAIN-CHILD-WRITE-IDENTITY-1): the planning read keeps its handle open (read access, FileShare.Read) until the chain exits, so no child it starts (the probe's
+# gate log, work dir and job outputs, the leg's sheet and strip copies, claim and ticket files, all written BY NAME after the census) can write, delete, rename or replace a judged
+# spec through any name or link; the chain's own identity-checked writes read the sharing violation such an open meets as the identity refusal (LEG_SPEC_IS_CHAIN_OUTPUT).
 [CmdletBinding(DefaultParameterSetName = 'Chain')]
 param(
     [ValidateSet('bachelor', 'ultra-magnus')][string]$Venue = 'bachelor',
@@ -136,7 +139,13 @@ Import-Module (Join-Path $here 'VenueLegSpecPreflight.psm1') -Force -DisableName
 # compile starts here and DualVenueRunner.psm1 is held, so the child starts suspended in its job and its lease-end kill is proved by the job, long before the first leg
 [void](& (Get-Module VenueChain) { Initialize-VenueBoundedJobType })
 
-function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); exit 2 }
+function Stop-Usage([string]$Message) { [Console]::Error.WriteLine("CHAIN_USAGE $Message"); Close-SpecHolds; exit 2 }
+# VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r1 (adversary f3d63252 A4): the judged specs' holds belong to THIS invocation: released on every exit (the usage refusal and the end), never left
+# to finalization in a host that outlives an in-process call (`& Invoke-VenueChain.ps1`)
+function Close-SpecHolds { if ($script:specHolds) { foreach ($sh in @($script:specHolds)) { try { $sh.Dispose() } catch { $null = $_ } }; $script:specHolds.Clear() } }
+# r4 (adversary ae16279d A3): the registry exists BEFORE the first Stop-Usage can run (a missing script, a stale native type, neither -LegSpec nor -LegSet): under a caller's
+# Set-StrictMode -Version Latest, Close-SpecHolds reading an undefined $script:specHolds threw VariableIsUndefined instead of the usage exit 2
+$specHolds = [System.Collections.Generic.List[object]]::new()   # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: every judged spec's held handle (Read-PlanSpec)
 
 # `pwsh -File` passes an array argument as ONE string, so -LegSpec a.json,b.json and -GateLogPath x,y are split on commas (an entry that is itself an existing
 # path is kept whole).
@@ -181,6 +190,10 @@ if ($PSCmdlet.ParameterSetName -eq 'Status') {
 if (-not $QuietScript) { $QuietScript = Join-Path $here 'Wait-VenueQuiet.ps1' }
 if (-not $LegScript) { $LegScript = Join-Path $here 'Invoke-VenueLeg.ps1' }
 foreach ($s in $QuietScript, $LegScript) { if (-not (Test-Path -LiteralPath $s -PathType Leaf)) { Stop-Usage "no script at '$s'" } }
+# VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r2 (adversary 83d736e1 A3): a host that already compiled another revision of the native reader (an older checkout's module imported first)
+# keeps it for its life; the chain refuses typed here, before any read, probe or claim, never with a raw missing-method error at the first planning read
+$nativeStale = Get-VenueLegSpecNativeStale
+if ($nativeStale) { Stop-Usage $nativeStale }
 if (($LegSpec.Count -gt 0) -eq [bool]$LegSet) { Stop-Usage 'name the legs with exactly one of -LegSpec <path>... or -LegSet <name>' }
 New-Item -ItemType Directory -Force -Path $RunDir | Out-Null
 $RunDir = (Resolve-Path -LiteralPath $RunDir).Path
@@ -229,7 +242,14 @@ function Read-PlanSpec([string]$Path) {
     if ($script:planDeadlineHit) { return [pscustomobject]@{ state = 'DEADLINE'; bytes = $null; error = $null; bound = 0.0; identity = '' } }
     $bound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $specReadCapSec
     $capBound = ($bound -ge $specReadCapSec)
-    $planRead = Read-VenueLegSpecBytesWithin -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the planning read KEEPS the handle it read through (FileShare.Read, held for the chain's life: $script:specHolds; the process exit
+    # releases it). Every child the chain starts writes by name (the probe's gate log, work dir and job outputs, the leg's sheet and strip copies, claim and ticket files), and
+    # a name that became a link to a judged spec after the census would have written into it: while it is held, any open for writing, deleting or renaming the judged file,
+    # through any name or link, fails with a sharing violation, so the judged FILE keeps its bytes until the chain ends (r1 adversary f3d63252 A1: the file, not a junction on
+    # the way to it; a re-pointed folder is still refused by the leg's own -ExpectSpecSha256). Close-SpecHolds releases them on every exit (A4).
+    # r4 (adversary ae16279d A4): the native call itself adds the hold to $script:specHolds before it returns, so a pipeline stopped after it still leaves the hold where the
+    # finally's Close-SpecHolds disposes it (no statement between the handle and its registration)
+    $planRead = Read-VenueLegSpecBytesHeld -Path $Path -BoundSec $bound -DelayMs ([int][Math]::Round($TestSpecReadDelaySec * 1000.0)) -NotAfterUtc $deadline -HoldSink $script:specHolds
     if ($planRead.state -ceq 'TIMEOUT') {
         $roomNow = ($deadline - [DateTime]::UtcNow).TotalSeconds
         return [pscustomobject]@{ state = $(if ($capBound -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }); bytes = $null; error = $null; bound = $bound; identity = '' }
@@ -251,6 +271,10 @@ function Assert-PlanSpecRunnable([string]$Path, [byte[]]$Bytes, [string]$SpecTex
     if ($rf.code) { Stop-Usage "$($rf.code) $($rf.message)$(if ($PlannedSha) { " (planned_sha256=$PlannedSha)" }); no probe or claim is taken on it" }
 }
 
+# VENUE-CHAIN-CHILD-WRITE-IDENTITY-1 r2 (adversary 83d736e1 A1): from the first planning read (the first hold) to the end, EVERY exit releases the holds: a usage refusal
+# (Stop-Usage), the normal end, and a throw (a -ChainLog that cannot be opened for append, a transcript that cannot be written, ...) or a stop of the host's pipeline, which
+# skipped both and left an in-process caller's spec locked until finalization. (A try block is no new scope: what is defined in it stays script-scoped.)
+try {
 # The planned legs: name, spec path, backend ('' = whatever the spec lists, as Invoke-VenueLeg does with no -Backend).
 $plan = [System.Collections.Generic.List[object]]::new()
 if ($LegSet) {
@@ -598,6 +622,9 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     if ($built.artifactProblem) { $ap = $built.artifactProblem -split ' ', 2; Write-SuppSkip $Leg $Trigger $ap[0] "$($ap[1])" $true; return }
     # r2 adversary A5: the bounded re-read and its digest compare are the LAST step before the claim (after the idle, share, remote-job and staged-build reads), so bytes swapped
     # while those ran are still one typed SPEC_CHANGED_AFTER_PLAN skip before ultra-magnus is claimed or probed
+    # VENUE-CHAIN-CHILD-WRITE-IDENTITY-1: the planning read still HOLDS this FILE (FileShare.Read), so no child (the supplementary probe under the claim included) can write,
+    # delete or replace it after this check. r1 (adversary f3d63252 A1): the hold pins the file, not the folders on the way: a junction on the path re-pointed after this re-read
+    # (pre-existing on the base) still reaches other bytes, which the child's -ExpectSpecSha256 refuses before it generates or submits anything (the claim and probe are spent).
     $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
     $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
     # (r1 adversary pass 3 A6: the bound that ran out names the timeout -- the full 30 s cap is SPEC_READ_TIMEOUT whatever room is left, a deadline-limited bound is DEADLINE_NEAR)
@@ -926,5 +953,8 @@ if ($chainLogSafe) {   # (r1 adversary A2: never into a -ChainLog the identity g
     elseif ($w.state -cne 'WRITTEN') { throw "the chain log '$ChainLog' could not be written: $($w.reason)" }
 }
 Write-Output $resultLine
+} finally {
+Close-SpecHolds   # (adversary f3d63252 A4) after the last write the chain makes; every child has ended. r2 (83d736e1 A1): on every exit, a throw included
+}
 Complete-VenueProcess -ExitCode $exitCode   # a share read abandoned at its timeout would otherwise keep this process alive until it ends
 exit $exitCode
