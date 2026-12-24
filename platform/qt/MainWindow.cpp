@@ -20790,6 +20790,12 @@ void MainWindow::invalidateLookAssistAsyncOnManualEdit( const char *control )
     m_lookAssistAsyncTarget = nullptr;
     m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
     m_lookAssistAnalysisCache.invalidateReceipt( ACTIVE_RECEIPT );
+    if( !m_dynamicLookAssistSampler.isSamplingInFlight()
+     && !isDynamicAutoCalibrationWaitActive()
+     && !m_lookAssistPump.sessionOpen() )
+    {
+        clearLookAssistProgress();
+    }
     logInteractionEvent( QStringLiteral("look_assist.async_invalidated"),
                          QStringLiteral("reason=manual_edit_%1 generation=%2")
                              .arg( QString::fromLatin1( control ) )
@@ -42277,6 +42283,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
 
     // Off, on, or a new flavor: an async result dispatched before this no longer describes what the user asked for.
     ++m_lookAssistAsyncGeneration;
+    m_lookAssistAsyncTarget = nullptr;
 
     if( checked )
     {

@@ -273,12 +273,31 @@ TEST(LookAssistDynamic, GenuineManualEditDuringOrAfterAutoCalibrationStillCancel
 
 TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProgress)
 {
+    using look_assist_lifecycle::activeAsyncLookAssistWorkersForProgress;
     using look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel;
     ASSERT_TRUE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(false, false, false, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, true, false, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, false, true, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 1));
+    // Invalidated async worker remains counted until thread exit, but no longer
+    // owns progress once m_lookAssistAsyncTarget is cleared.
+    ASSERT_EQ(0, activeAsyncLookAssistWorkersForProgress(1, false));
+    ASSERT_TRUE(shouldClearDynamicWaitProgressOnCancel(
+        true, false, false, activeAsyncLookAssistWorkersForProgress(1, false)));
+    // A current non-invalidated worker still owns progress until landing.
+    ASSERT_EQ(1, activeAsyncLookAssistWorkersForProgress(1, true));
+    ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(
+        true, false, false, activeAsyncLookAssistWorkersForProgress(1, true)));
+
+    QFile header(repo_file_path(QStringLiteral("platform/qt/MainWindow.h")));
+    ASSERT_TRUE(header.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString hsrc = QString::fromUtf8(header.readAll());
+    const int helper = hsrc.indexOf(QStringLiteral("void releaseDynamicAutoCalibrationWaitProgress()"));
+    ASSERT_TRUE(helper > 0);
+    const QString helperBody = hsrc.mid(helper, 600);
+    ASSERT_TRUE(helperBody.contains(QStringLiteral("activeAsyncLookAssistWorkersForProgress(")));
+    ASSERT_TRUE(helperBody.contains(QStringLiteral("m_lookAssistAsyncTarget != nullptr")));
 
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
@@ -291,6 +310,10 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     const int toggleDynamic = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistDynamic_clicked("));
     ASSERT_TRUE(toggleDynamic > 0);
     ASSERT_TRUE(src.mid(toggleDynamic, 400).contains(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
+    const int manualEdit = src.indexOf(QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnManualEdit("));
+    ASSERT_TRUE(manualEdit > 0);
+    const QString manualBody = src.mid(manualEdit, 1200);
+    ASSERT_TRUE(manualBody.contains(QStringLiteral("clearLookAssistProgress();")));
 }
 
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)

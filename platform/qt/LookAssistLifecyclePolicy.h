@@ -67,6 +67,14 @@ inline bool dualIsoAutoCalibrationSettledForSampling( bool rawFixesEnabled,
     return true;
 }
 
+// m_lookAssistWorkersInFlight tracks thread lifetime for safe teardown, so an
+// invalidated worker remains counted until its thread exits without owning progress.
+inline int activeAsyncLookAssistWorkersForProgress( int workersInFlight,
+                                                    bool hasActiveAsyncTarget )
+{
+    return hasActiveAsyncTarget ? workersInFlight : 0;
+}
+
 inline bool shouldClearDynamicWaitProgressOnCancel( bool hadWait,
                                                     bool samplerInFlight,
                                                     bool lookAssistPumpOpen,

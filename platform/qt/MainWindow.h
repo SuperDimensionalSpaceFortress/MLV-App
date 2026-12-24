@@ -1346,11 +1346,14 @@ private:
     {
         const bool hadWait = m_dynamicAutoCalibrationWaitActive;
         clearDynamicAutoCalibrationWait();
+        const int activeWorkers = look_assist_lifecycle::activeAsyncLookAssistWorkersForProgress(
+            m_lookAssistWorkersInFlight.load( std::memory_order_acquire ),
+            m_lookAssistAsyncTarget != nullptr );
         if( look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel(
                 hadWait,
                 m_dynamicLookAssistSampler.isSamplingInFlight(),
                 m_lookAssistPump.sessionOpen(),
-                m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) ) )
+                activeWorkers ) )
         {
             clearLookAssistProgress();
         }
