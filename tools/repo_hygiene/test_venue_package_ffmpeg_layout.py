@@ -475,7 +475,14 @@ class ScriptsInstallUnconditionallyTests(unittest.TestCase):
                         self._assert_one_unconditional_install(mutant, variable)
 
 
-_PYTHON = shutil.which("py") or any((Path(os.environ.get("LOCALAPPDATA") or ".") / "Python").glob("pythoncore-3.1?-64/python.exe"))
+def _runtime_found() -> bool:
+    """Does tools/Resolve-RepoPython.ps1 itself find an installed runtime here?"""
+    script = f". '{ROOT / 'tools' / 'Resolve-RepoPython.ps1'}'; (Resolve-RepoPython).Fallback"
+    proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+    return proc.stdout.strip() == "False"
+
+
+_PYTHON = shutil.which("py") or (os.name == "nt" and bool(PWSH) and _runtime_found())
 
 
 @_requires(os.name == "nt" and bool(PWSH) and bool(_PYTHON), "needs Windows, pwsh and an installed runtime or py.exe")

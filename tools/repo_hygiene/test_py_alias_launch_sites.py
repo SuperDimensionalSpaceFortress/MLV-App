@@ -5,13 +5,16 @@ about 1.44 MiB for good. Python code starts ``sys.executable``; PowerShell takes
 fallback is `py -3` on a host with no installed runtime.
 
 The guard reads every tracked .py, .ps1, .psm1, .cmd, .bat and .sh file, the extensionless git hooks and closeout.config.json. A new
-launch through `py` fails with its file and line. ALLOWED holds what remains: an exact count and a reason per file, so a removed site has
-to leave the table too. It is a spelling check, not a data-flow analysis: a program name assembled at run time is out of its reach.
+launch through `py` fails with its file and line. ALLOWED holds what remains: a digest of the text of each site and a reason per file, so a
+new launch cannot take the place of an old one and a removed site has to leave the table too. It is a spelling check, not a data-flow
+analysis: a program name assembled at run time is out of its reach.
 Text that only shows a command (a docstring, a comment, a one-line message) is not a launch.
 """
 from __future__ import annotations
 
 import ast
+import functools
+import hashlib
 import json
 import os
 import re
@@ -38,19 +41,20 @@ EXCLUDED = {
     ".claude/": "hook and session configuration, guarded by NA-10",
 }
 
-# path -> (number of launches, why they stay)
+# path -> (the digest of each site, as the failure message prints it; why they stay)
 ALLOWED = {
-    "tools/Resolve-RepoPython.ps1": (2, "the shared resolver itself: its fallback on a host with no installed runtime"),
-    "tools/dependencies/update-python-locks.ps1": (1, "asks the launcher for the exact .python-version minor; by hand or hosted, after `python`"),
-    "tools/factory/capture-github-acceptance.ps1": (1, "defaults to the exact 3.13 runtime through -PythonArguments; by hand, -Python overrides it"),
-    "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": (1, "text of the emitted venue job: it runs on the venue host, where the helper does not travel"),
-    "tools/workstation/Setup-MlvWorkstation.ps1": (7, "installs and checks the Python install manager itself; runs from C:\\ProgramData, without the helper"),
-    "tools/repo_hygiene/runtime_floor_suites.py": (2, "last resort for an exact minor that has no pythoncore directory"),
-    "tests/coordination/test_doctrine_outbox_routes.py": (1, "an argv handed to the route parser under test; never launched"),
-    "tools/repo_hygiene/test_runtime_floor_suites.py": (1, "a task record's argv_prefix; never launched"),
-    "tools/repo_hygiene/test_venue_package_ffmpeg_layout.py": (1, "a which() capability check; nothing is launched"),
-    "tools/repo_hygiene/test_mlv_never_authorized.py": (1, "a command text handed to the hook under test; never run"),
-    "tools/repo_hygiene/test_py_alias_launch_sites.py": (0, "this guard's own samples are built at run time"),
+    "tools/Resolve-RepoPython.ps1": (("7e535987542c", "17c91390d481"), "the shared resolver itself: its fallback on a host with no installed runtime"),
+    "tools/dependencies/update-python-locks.ps1": (("ec03444261b8",), "asks the launcher for the exact .python-version minor; by hand or hosted, after `python`"),
+    "tools/factory/capture-github-acceptance.ps1": (("6e8d66ffecd1",), "defaults to the exact 3.13 runtime through -PythonArguments; by hand, -Python overrides it"),
+    "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": (("6bce5cdf837d",), "text of the emitted venue job: it runs on the venue host, where the helper does not travel"),
+    "tools/workstation/Setup-MlvWorkstation.ps1": (("ea71c1bc40a7", "06f6f74cc83f", "6298c345184f", "25e73b96f9a4", "4ccb8eea5e6a", "d641587fb0ad", "fd2971c1bee6"),
+                                                   "installs and checks the Python install manager itself; runs from C:\\ProgramData, without the helper"),
+    "tools/repo_hygiene/runtime_floor_suites.py": (("dc1435b30699", "c65ebb862aae"), "last resort for an exact minor that has no pythoncore directory"),
+    "tests/coordination/test_doctrine_outbox_routes.py": (("67a76d897901",), "an argv handed to the route parser under test; never launched"),
+    "tools/repo_hygiene/test_runtime_floor_suites.py": (("27991affc90a",), "a task record's argv_prefix; never launched"),
+    "tools/repo_hygiene/test_venue_package_ffmpeg_layout.py": (("0cc429cd6e96",), "a which() capability check; nothing is launched"),
+    "tools/repo_hygiene/test_mlv_never_authorized.py": (("d413a1bf9801",), "a command text handed to the hook under test; never run"),
+    "tools/repo_hygiene/test_py_alias_launch_sites.py": ((), "this guard's own samples are built at run time"),
 }
 
 PY = r"py(?:\.exe)?"
@@ -60,8 +64,8 @@ SCRIPT_SUFFIXES = (".ps1", ".psm1", ".cmd", ".bat", ".sh")
 # Every pattern names the launcher token `at`, so one launch that two patterns see is counted once and two on one line are counted twice.
 AT = rf"(?P<at>{PY})"
 SCRIPT_PATTERNS = [re.compile(p, re.I | re.M) for p in (
-    # the launcher as a quoted program name: & 'py', Get-Command "py.exe", $exe = 'py'
-    rf"(?<![\w$])(['\"])(?:[^'\"\n]*[\\/])?{AT}\1",
+    # the launcher as a quoted program name: & 'py', Get-Command "py.exe", $exe = 'py' (but not a comparison with the name)
+    rf"(?<![\w$])(?<!-eq )(?<!-ne )(['\"])(?:[^'\"\n]*[\\/])?{AT}\1",
     # the launcher in command position: `py -3 x`, `& py $x`, `(py -3 ...)`, `= py -3`
     rf"(?:^|[;&|({{=]|\b(?:call|start|then|do|else|exec|env|command|nohup)[ \t])[ \t]*@?{AT}[ \t]+[-$@\"'%\w./\\`^]",
     # the same with no argument; after a bracket or a bar only with .exe, because `ps1|py)` in a regex is a file type
@@ -70,11 +74,24 @@ SCRIPT_PATTERNS = [re.compile(p, re.I | re.M) for p in (
     rf"^[ \t]*@?start[ \t][^\n]*[ \t]{AT}[ \t]",
     # the launcher as an unquoted parameter value
     rf"(?:(?:Start-Process|Get-Command|\bgcm|\bsaps)[ \t]+|-(?:FilePath|FileName|Name|Exe)(?:[ \t]+|:[ \t]*)){AT}(?![\w.])",
-    # a full path to it
-    r"[\\/](?P<at>py\.exe)\b",
 )]
+# These read the text with messages blanked: `Write-Host 'run C:\\Windows\\py.exe -3 x'` only shows a command.
+SHOWN_PATTERNS = [re.compile(p, re.I) for p in (
+    # a full path to the launcher
+    r"[\\/](?P<at>py\.exe)\b",
+    # a command text handed to a shell: cmd /c "py -3 x", bash -c 'py -3 x', iex 'py -3 x'
+    rf"(?:(?<![\w-])(?:/[ck]|-l?c|-Command)|\biex|\bInvoke-Expression)[ \t]+(?:['\"][ \t]*)?(?:&[ \t]*)?{AT}[ \t]",
+)]
+# And this one the text without quoted strings and trailing comments: there a bare `py -3 ...` or `py x.py` is a launch wherever it stands,
+# as in `if exist x py -3 x` or `NAME=1 py -3 x`. A `label: py -3 x` field is text.
+BARE_PATTERN = re.compile(rf"(?<![\w$.\\/:-])(?<!: )(?<!:\*\* ){AT}[ \t]+(?:-(?:[23][\d.-]*|V:|[mcuBIESsx]|-list)(?![\w-])|[^\s;|&=]+\.pyw?\b)", re.I)
+MESSAGE = re.compile(r"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:'[^'\n]*'|"(?:[^"\n$]|\$(?!\())*"|[^\n|&;'"])*""", re.I | re.M)
+QUOTED = re.compile(r"""'[^'\n]*'|"[^"\n]*\"""")
 LAUNCH_CALLS = {"run", "Popen", "call", "check_call", "check_output", "system", "popen", "getoutput", "getstatusoutput", "which",
                 "create_subprocess_exec", "create_subprocess_shell", "startfile", "execv", "execvp", "execl", "execlp", "spawnv", "spawnl"}
+# In an argv, the word after one of these is a program or a command text again.
+WRAPPERS = {"/c", "/k", "-c", "-lc", "-command", "--", "call", "start", "env", "exec", "command", "nohup", "time", "sudo", "&"}
+Site = tuple[int, str]  # the line, and the text its digest is made of
 
 
 def _const(node: ast.AST | None) -> str:
@@ -86,32 +103,78 @@ def _const(node: ast.AST | None) -> str:
     return value if isinstance(value, str) else ""
 
 
-def script_launch_lines(text: str) -> list[int]:
-    """The line of each launch or lookup of the py launcher in a PowerShell, batch or shell text (whole-line comments are skipped)."""
+def _blank(match: re.Match) -> str:
+    return " " * len(match.group(0))
+
+
+def script_sites(text: str) -> list[Site]:
+    """Each launch or lookup of the py launcher in a PowerShell, batch or shell text (comments are skipped)."""
     text = text.replace("\r\n", "\n")
     text = re.sub(r"<#.*?#>", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
     text = re.sub(r"(?im)^[ \t]*(?:#|::|@?rem\b).*$", "", text)
-    return [text.count("\n", 0, at) + 1 for at in sorted({m.start("at") for p in SCRIPT_PATTERNS for m in p.finditer(text)})]
+    for heredoc in re.findall(rf"<<-?[ \t]*['\"]?({PY})\b", text, re.I):  # `<<'PY'` and its closing line name no program
+        text = re.sub(rf"<<-?[ \t]*['\"]?{re.escape(heredoc)}\b['\"]?|^[ \t]*{re.escape(heredoc)}[ \t]*$", _blank, text, flags=re.M)
+    lines = text.split("\n")
+    for comment in re.finditer(r"(?<=[ \t])#[^\n]*", QUOTED.sub(_blank, text)):
+        text = text[:comment.start()] + _blank(comment) + text[comment.end():]
+    shown = MESSAGE.sub(_blank, text)
+    bare = QUOTED.sub(_blank, shown)
+    found = {m.start("at") for p in SCRIPT_PATTERNS for m in p.finditer(text)}
+    found |= {m.start("at") for p in SHOWN_PATTERNS for m in p.finditer(shown)}
+    found |= {m.start("at") for m in BARE_PATTERN.finditer(bare)}
+    return [(n + 1, lines[n].strip()) for n in (text.count("\n", 0, at) for at in sorted(found))]
 
 
-def python_launch_lines(text: str) -> list[int]:
-    """The line of each place in a Python source that launches, or names as a program, the py launcher."""
+def _starts_py(command: str) -> bool:
+    return bool(PY_COMMAND.match(command) or script_sites(command))
+
+
+def script_launch_lines(text: str) -> list[int]:
+    return [line for line, _ in script_sites(text)]
+
+
+def argv_hits(argv: list[str]) -> list[int]:
+    """Which items of a command line start the py launcher: the program itself, or what a wrapper such as `cmd /c` starts."""
+    hits = []
+    for i, item in enumerate(argv):
+        before = argv[i - 1].lower() if i else ""
+        wrapped = before in WRAPPERS or re.split(r"[\\/]", before)[-1] in WRAPPERS
+        versioned = re.match(r"-[23](?:\.|$)|-V:", argv[i + 1]) if i + 1 < len(argv) else None
+        if PY_NAME.match(item):
+            if i == 0 or wrapped or versioned:
+                hits.append(i)
+        elif wrapped and script_sites(item):
+            hits.append(i)
+    return hits
+
+
+def python_sites(text: str) -> list[Site]:
+    """Each place in a Python source that launches, or names as a program, the py launcher."""
+    text = text.replace("\r\n", "\n")
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SyntaxWarning)  # another file's escapes are not this guard's business
         tree = ast.parse(text)
     docstrings = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant)}
     names: dict[str, str] = {}
+    calls = set(LAUNCH_CALLS)  # and the names a file gives them: `import run as spawn`, `spawn = subprocess.run`
     for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            calls.update(a.asname for a in node.names if a.asname and a.name in LAUNCH_CALLS)
+        if isinstance(node, ast.Assign) and (getattr(node.value, "attr", "") or getattr(node.value, "id", "")) in LAUNCH_CALLS:
+            calls.update(t.id for t in node.targets if isinstance(t, ast.Name))
         if isinstance(node, ast.Assign) and _const(node.value):
-            names.update({t.id: _const(node.value) for t in node.targets if isinstance(t, ast.Name) and PY_COMMAND.match(_const(node.value))})
-    hits: set[tuple[int, int, int]] = set()  # line, column, and which line of a script text
+            names.update({t.id: _const(node.value) for t in node.targets if isinstance(t, ast.Name) and _starts_py(_const(node.value))})
+    hits: dict[tuple[int, int, int], str] = {}  # line, column and which site of a script text -> the site's text
+    lines = text.split("\n")
 
-    def hit(node: ast.expr, nth: int = 0) -> None:
-        hits.add((node.lineno, node.col_offset, nth))
+    def hit(node: ast.expr, whole: ast.AST | None = None) -> None:
+        shown = ast.get_source_segment(text, whole) if whole is not None else ""
+        hits[(node.lineno, node.col_offset, 0)] = f"{lines[node.lineno - 1].strip()}|{' '.join((shown or '').split())}"
 
     for node in ast.walk(tree):
-        if isinstance(node, (ast.List, ast.Tuple)) and node.elts and PY_NAME.match(_const(node.elts[0])):
-            hit(node.elts[0])
+        if isinstance(node, (ast.List, ast.Tuple)):
+            for i in argv_hits([_const(e) for e in node.elts]):
+                hit(node.elts[i], node)
         elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.keyword)) and PY_NAME.match(_const(node.value)):
             hit(node.value)
         elif isinstance(node, ast.Dict):
@@ -124,34 +187,52 @@ def python_launch_lines(text: str) -> list[int]:
                     hit(default)
         elif isinstance(node, ast.Call):
             func = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if func in LAUNCH_CALLS:
+            if func in calls:
                 for arg in [*node.args, *(k.value for k in node.keywords)]:
                     shown = names.get(arg.id, "") if isinstance(arg, ast.Name) else _const(arg)
-                    if PY_NAME.match(shown) or PY_COMMAND.match(shown):
+                    if PY_NAME.match(shown) or _starts_py(shown):
                         hit(arg)
         elif isinstance(node, ast.Constant) and id(node) not in docstrings and "\n" in _const(node):
             # a script written out from a string: a .cmd shim, a job body
-            for nth, line in enumerate(_const(node).replace("\r\n", "\n").split("\n")):
-                if PY_COMMAND.match(line):
-                    hit(node, nth)
-    return [line for line, _, _ in sorted(hits)]
+            for nth, (_, line) in enumerate(script_sites(_const(node))):
+                hits[(node.lineno, node.col_offset, nth)] = line
+    return [(key[0], hits[key]) for key in sorted(hits)]
+
+
+def python_launch_lines(text: str) -> list[int]:
+    return [line for line, _ in python_sites(text)]
 
 
 def json_launches(value: object) -> int:
-    """How many argv arrays in a JSON document start with the py launcher."""
+    """How many commands in the argv arrays of a JSON document start the py launcher."""
     if isinstance(value, dict):
         return sum(json_launches(v) for v in value.values())
     if isinstance(value, list):
-        own = bool(value) and isinstance(value[0], str) and bool(PY_NAME.match(value[0]))
-        return int(own) + sum(json_launches(v) for v in value)
+        return len(argv_hits([v if isinstance(v, str) else "" for v in value])) + sum(json_launches(v) for v in value)
     return 0
 
 
-def launch_lines(rel: str, data: bytes) -> list[int]:
+def launch_sites(rel: str, data: bytes) -> list[Site]:
     text = data.decode("utf-8-sig", "replace")
-    if rel.endswith(".py"):
-        return python_launch_lines(text)
-    return script_launch_lines(text)
+    return python_sites(text) if rel.endswith(".py") else script_sites(text)
+
+
+def launch_lines(rel: str, data: bytes) -> list[int]:
+    return [line for line, _ in launch_sites(rel, data)]
+
+
+def digest(site: Site) -> str:
+    return hashlib.sha256(site[1].encode("utf-8")).hexdigest()[:12]
+
+
+def census_problem(rel: str, data: bytes) -> str:
+    """What is wrong with one file's launches, or '' when they are exactly the allowed ones."""
+    sites = launch_sites(rel, data)
+    allowed = ALLOWED.get(rel, ((), ""))[0]
+    if sorted(map(digest, sites)) == sorted(allowed):
+        return ""
+    shown = ", ".join(f"line {site[0]} ({digest(site)})" for site in sites) or "none"
+    return f"{rel}: {len(sites)} py launch(es) where the table allows {len(allowed)}; seen: {shown}"
 
 
 def tracked_files() -> list[str]:
@@ -169,13 +250,20 @@ class TrackedLaunchSiteTests(unittest.TestCase):
             if rel.startswith(tuple(EXCLUDED)) or not path.is_file():
                 continue
             seen.add(rel)
-            lines = launch_lines(rel, path.read_bytes())
-            allowed = ALLOWED.get(rel, (0, ""))[0]
-            if len(lines) != allowed:
-                problems.append(f"{rel}: {len(lines)} py launch(es), {allowed} allowed; on line {', '.join(map(str, lines)) or 'none'}")
+            problems.append(census_problem(rel, path.read_bytes()))
+        problems = [p for p in problems if p]
         problems += [f"{rel}: in ALLOWED but not a tracked file" for rel in ALLOWED if rel not in seen]
         self.assertEqual(problems, [], "\nLaunch sys.executable from Python; take the interpreter from tools/Resolve-RepoPython.ps1 in "
                                        "PowerShell. A site that must stay needs a row with a reason in ALLOWED:\n" + "\n".join(problems))
+
+    def test_a_new_launch_cannot_take_the_place_of_an_allowed_one(self) -> None:
+        rel, p = "tests/coordination/test_doctrine_outbox_routes.py", "p" + "y"
+        text = (ROOT / rel).read_bytes().decode("utf-8").replace("\r\n", "\n")
+        self.assertEqual(census_problem(rel, text.encode("utf-8")), "")
+        swapped = text.replace(f'["{p}", "-3", "tools/gone.py"]', '[chr(112) + "y", "-3", "tools/gone.py"]')
+        self.assertNotEqual(swapped, text)
+        swapped += f'\n\ndef extra():\n    subprocess.run(["{p}", "-3", "-c", "print(1)"])\n'
+        self.assertNotEqual(census_problem(rel, swapped.encode("utf-8")), "")
 
     def test_no_closeout_validation_command_names_the_py_launcher(self) -> None:
         config = json.loads((ROOT / "closeout.config.json").read_text(encoding="utf-8"))
@@ -190,7 +278,11 @@ class DetectorTests(unittest.TestCase):
                        'start(python_executable="{p}")', 'c = {{"command": "{p}"}}', 'def f(exe="{p}.exe"): pass', 'os.system("{p} -3 x")',
                        'c = "{p} -3 x"\nsubprocess.run(c, shell=True)', 'subprocess.run(f"{p} -3 {{x}}", shell=True)', 'shutil.which("{p}")',
                        'shim.write_bytes(b"@echo off\\r\\n{p}.exe %*\\r\\n")', r'subprocess.run(["C:\\w\\{p}.exe", "x"])',
-                       'subprocess.run(["\\x70y", "-3", "x"])', 'subprocess.run(r\'"C:\\Program Files\\V\\{p}.exe" -3 x\')'):
+                       'subprocess.run(["\\x70y", "-3", "x"])', 'subprocess.run(r\'"C:\\Program Files\\V\\{p}.exe" -3 x\')',
+                       'from subprocess import run as spawn\nspawn("{p} -3 x", shell=True)', 'go = subprocess.run\ngo("{p} -3 x", shell=True)',
+                       'subprocess.run(["cmd.exe", "/c", "{p}", "-3", "x"])', 'shim = "@echo off\\r\\ncall {p}.exe -3 x\\r\\n"',
+                       'job = "@echo off\\nif exist a.{p} {p} -3 a.{p}\\n"', 'os.system("cd x && {p} -3 y")',
+                       'c = "cmd /c {p} -3 x"\nsubprocess.run(c)'):
             code = sample.format(p=self.P)
             with self.subTest(code=code):
                 self.assertTrue(launch_lines("x." + self.P, code.encode("utf-8")))
@@ -206,7 +298,9 @@ class DetectorTests(unittest.TestCase):
         for sample in ("& {p} -3 x", "{p} -3 x", "$x = {p} -3.13", "$x = (& {p} -3 -c 'x')", "& '{p}' x", "Get-Command {p}.exe -EA 0",
                        "Get-Command -Name '{p}'", "Start-Process {p} -Arg x", "Start-Process -FilePath {p}.exe", "[string]$Python = '{p}',",
                        "@{p} -3 %*", "call {p}.exe x", 'start "" /min {p} -3 x', "if ($a) {{ {p} $s }}", "& C:\\Windows\\{p}.exe x", "& {P} -3 x",
-                       "& {p}.exe `\n  -3 x", "{p}.exe", "& {p}", "{p}.exe | more", "$x = ({p}.exe)", "Start-Process -FilePath:{p}.exe -ArgumentList '-3'", "command {p} -3 x"):
+                       "& {p}.exe `\n  -3 x", "{p}.exe", "& {p}", "{p}.exe | more", "$x = ({p}.exe)", "Start-Process -FilePath:{p}.exe -ArgumentList '-3'", "command {p} -3 x",
+                       "if exist setup.{p} {p} -3 setup.{p}", "PYTHONUTF8=1 {p} -3 x", "time {p} x.{p}", 'cmd /c "{p} -3 x"', "bash -c '{p} -3 x'",
+                       "Start-Process cmd.exe -ArgumentList '/c {p} -3 x'"):
             code = sample.format(p=self.P, P=self.P.upper())
             with self.subTest(code=code):
                 self.assertEqual(launch_lines("x.ps1", ("\n" + code).encode("utf-8")), [2])
@@ -214,7 +308,8 @@ class DetectorTests(unittest.TestCase):
     def test_script_text_that_launches_nothing_is_not_flagged(self) -> None:
         for sample in ("# {p} -3 x", "<#\n{p} -3 x\n#>", "rem {p} -3 x", ":: {p} -3 x", "Join-Path $r 'x.{p}'", "$px -gt 1 -or ${p} -gt 2",
                        "& ${p} $script", "Write-Host 'run {p} -3 x'", "echo {p} -3 x",
-                       "'(?i)^(python|{p})$'", "'ps1|{p}|cmd'", "'install manager ({p})'"):
+                       "'(?i)^(python|{p})$'", "'ps1|{p}|cmd'", "'install manager ({p})'", "Write-Host 'Run C:\\Windows\\{p}.exe -3 x'",
+                       "Get-Date # then {p} -3 x", "Get-Date # example: Start-Process {p}.exe", 'Write-Host "use {p} -3 x"', "if ($n -eq '{p}.exe') {{ 1 }}", "cat <<'PY'\n1\nPY", "check: {p} -3 -m pytest x"):
             code = sample.format(p=self.P)
             with self.subTest(code=code):
                 self.assertEqual(script_launch_lines(code), [])
@@ -229,6 +324,9 @@ class DetectorTests(unittest.TestCase):
 
     def test_a_json_argv_is_found(self) -> None:
         self.assertEqual(json_launches({"commands": [{"argv": [self.P, "-3", "x"]}, {"argv": ["python", self.P]}]}), 1)
+        for argv in (["cmd.exe", "/c", self.P, "-3", "x"], ["cmd", "/d", "/c", f"{self.P} -3 x"], ["env", self.P, "x"], ["pwsh", "-Command", f"& {self.P} -3 x"]):
+            with self.subTest(argv=argv):
+                self.assertEqual(json_launches({"argv": argv}), 1)
 
 
 @unittest.skipUnless(os.name == "nt" and PWSH, "needs Windows and pwsh")
@@ -302,6 +400,45 @@ class ResolverTests(unittest.TestCase):
                 self.assertTrue(self.resolve(str(self.tmp / ("a" if label == "the root" else "b")))["Fallback"])
         self.assertFalse(self.resolve(str(self.tmp))["Fallback"])
 
+    def test_a_link_above_the_profile_is_never_followed(self) -> None:
+        import _winapi
+        core = self.tmp / "real" / "Local" / "Python" / "pythoncore-3.14-64"
+        core.mkdir(parents=True)
+        (core / "python.exe").write_bytes(b"MZ")
+        _winapi.CreateJunction(str(self.tmp / "real"), str(self.tmp / "profile"))
+        self.assertFalse(self.resolve(str(self.tmp / "real" / "Local"))["Fallback"])
+        self.assertTrue(self.resolve(str(self.tmp / "profile" / "Local"))["Fallback"])
+
+    def test_a_linked_python_exe_is_not_a_runtime(self) -> None:
+        core = self.tmp / "Python" / f"pythoncore-3.{sys.version_info[1]}-64"
+        core.mkdir(parents=True)
+        try:
+            os.symlink(Path(sys.base_prefix) / "python.exe", core / "python.exe")
+        except OSError as error:
+            self.skipTest(f"no right to create a symbolic link: {error}")
+        self.assertTrue(self.resolve(str(self.tmp), fake=False)["Fallback"])
+
+    def test_a_runtime_that_disappears_leaves_the_next_one(self) -> None:
+        self.fake_runtime(12)
+        self.fake_runtime(14)
+        gone = self.tmp / "Python" / "pythoncore-3.14-64"
+        prelude = "$ErrorActionPreference = 'Stop'; "
+        vanish = f"function Get-RepoPythonMinor([string]$Exe) {{ if ([IO.Directory]::Exists('{gone}')) {{ [IO.Directory]::Delete('{gone}', $true) }}; return 12 }}; "
+        done = self.pwsh(f"{prelude}. '{HELPER}'; {vanish}$env:LOCALAPPDATA = $env:RP_LAD; (Resolve-RepoPython).Exe", RP_LAD=str(self.tmp))
+        self.assertEqual((done.returncode, Path(done.stdout.strip()).parent.name), (0, "pythoncore-3.12-64"), done.stderr)
+        self.assertFalse(gone.exists())
+
+    def test_only_a_whole_python_exe_is_a_runtime(self) -> None:
+        base, minor = Path(sys.base_prefix), sys.version_info[1]
+        exe = (base / "python.exe").read_bytes()
+        core = self.tmp / "Python" / f"pythoncore-3.{minor}-64"
+        core.mkdir(parents=True)
+        for label, data, fallback in (("python.exe", exe, False), ("the DLL", (base / f"python3{minor}.dll").read_bytes(), True),
+                                      ("cut off", exe[:len(exe) // 2], True)):
+            with self.subTest(label):
+                (core / "python.exe").write_bytes(data)
+                self.assertEqual(self.resolve(str(self.tmp), fake=False)["Fallback"], fallback)
+
     def test_a_file_that_is_not_that_python_is_not_a_runtime(self) -> None:
         self.fake_runtime(14)  # two bytes, as a cut-off install leaves
         self.assertTrue(self.resolve(str(self.tmp), fake=False)["Fallback"])
@@ -312,7 +449,8 @@ class ResolverTests(unittest.TestCase):
         banner = self.tmp / "banner"
         banner.mkdir()
         (banner / "sitecustomize.py").write_text(
-            "import atexit, sys\nprint(sys.prefix + '\\\\LICENSE.txt')\nprint('Python startup complete', end='')\natexit.register(print, __file__)\n", encoding="ascii")
+            "import atexit, sys\nprint(sys.prefix + '\\\\LICENSE.txt')\nprint('REPO_PYTHON=' + __file__)\nprint('Python startup complete', end='')\n"
+            "atexit.register(print, __file__)\natexit.register(print, 'REPO_PYTHON=' + __file__)\n", encoding="ascii")
         relay = self.tmp / "relay.py"
         relay.write_text("import subprocess, sys\nsys.exit(subprocess.run([sys.executable, *sys.argv[2:]]).returncode)\n", encoding="ascii")
         shim = self.tmp / "shim.cmd"
@@ -320,6 +458,10 @@ class ResolverTests(unittest.TestCase):
         done = self.pwsh(f". '{HELPER}'; $env:LOCALAPPDATA = ''; "
                          "function Get-Command { [pscustomobject]@{ Source = $env:RP_SHIM } }; Get-RepoPythonPath", RP_SHIM=str(shim))
         self.assertEqual(done.stdout.strip().lower(), sys.executable.lower(), done.stderr)
+        shim.write_text(shim.read_text(encoding="ascii") + "exit /b 3\n", encoding="ascii")  # a launcher that failed proves nothing
+        done = self.pwsh(f". '{HELPER}'; $env:LOCALAPPDATA = ''; "
+                         "function Get-Command { [pscustomobject]@{ Source = $env:RP_SHIM } }; Get-RepoPythonPath", RP_SHIM=str(shim))
+        self.assertEqual(done.stdout.strip(), "", done.stderr)
 
     def test_path_is_empty_when_the_launcher_is_missing_too(self) -> None:
         self.assertEqual(self.resolve("", "$env:PATH = ''; ")["Path"], "")
@@ -329,8 +471,14 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout.strip()), (0, "3"), done.stderr)
 
 
-# Where the runtime is installed, the rows run without py on PATH: only a direct launch can pass there.
-RUNTIMES = [p for p in Path(os.environ.get("LOCALAPPDATA") or ".").glob("Python/pythoncore-3.1?-64/python.exe") if p.stat().st_size]
+@functools.cache
+def runtime_found() -> bool:
+    """Does the helper itself find a runtime here? Then the launcher rows run without py on PATH: only a direct launch can pass there."""
+    done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", f". '{HELPER}'; (Resolve-RepoPython).Fallback"],
+                          capture_output=True, text=True, timeout=120, creationflags=no_window_flags())
+    return done.stdout.strip() == "False"
+
+
 # What each fake target does: print its interpreter and arguments, then leave with 7.
 ECHO = "import json, sys\nprint('ECHO=' + json.dumps([sys.executable, sys.argv[1:]]))\n"
 
@@ -360,7 +508,7 @@ class ChangedLauncherTests(unittest.TestCase):
         runner = self.repo / "runner.ps1"
         runner.write_text(script, encoding="ascii")
         env = dict(os.environ)
-        if RUNTIMES:
+        if runtime_found():
             env["PATH"] = os.path.join(os.environ["SystemRoot"], "System32")
         done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(runner)], capture_output=True, text=True, timeout=120,
                               cwd=self.repo, env=env, creationflags=no_window_flags())

@@ -544,11 +544,55 @@ class RunnerTests(unittest.TestCase):
             self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
         self.assertEqual(["python3.99", "py"], probed)
 
-    def test_a_unc_profile_is_never_probed_for_a_runtime(self):
-        with (mock.patch.object(rfs, "_probe", return_value=None), mock.patch.object(rfs.shutil, "which", return_value=None),
-              mock.patch.object(rfs.Path, "is_file", side_effect=AssertionError("network read")),
-              mock.patch.dict(os.environ, {"LOCALAPPDATA": r"\\server\profiles\u\AppData\Local"})):
+    def test_a_network_profile_is_never_read_for_a_runtime(self):
+        for local in (r"\\server\profiles\u\AppData\Local", "Z:\\Profiles\\u\\AppData\\Local"):
+            with (self.subTest(local), mock.patch.object(rfs, "_probe", return_value=None), mock.patch.object(rfs.shutil, "which", return_value=None),
+                  mock.patch.object(rfs, "_is_fixed_drive", return_value=False, create=True),
+                  mock.patch.object(rfs.Path, "is_file", side_effect=AssertionError("network read")),
+                  mock.patch.object(rfs.os, "lstat", side_effect=AssertionError("network read")),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": local})):
+                self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+
+    def test_an_unreadable_profile_does_not_stop_the_other_routes(self):
+        probed = []
+        with (mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv[0])),
+              mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name),
+              mock.patch.object(rfs, "_is_fixed_drive", return_value=True, create=True),
+              mock.patch.object(rfs.Path, "is_file", side_effect=PermissionError("denied")),
+              mock.patch.object(rfs.os, "lstat", side_effect=PermissionError("denied")),
+              mock.patch.dict(os.environ, {"LOCALAPPDATA": "C:\\Profiles\\u\\AppData\\Local"})):
             self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+        self.assertEqual(["python3.99", "py"], probed)
+
+    def test_the_running_interpreter_is_asked_before_the_profile_is_read(self):
+        with (mock.patch.object(rfs, "_is_fixed_drive", side_effect=AssertionError("profile read"), create=True),
+              mock.patch.object(rfs.Path, "is_file", side_effect=AssertionError("profile read")),
+              mock.patch.dict(os.environ, {"LOCALAPPDATA": "C:\\Profiles\\u\\AppData\\Local"})):
+            self.assertEqual([sys.executable], rfs.detect_runtime(THIS_PY)["argv"])
+
+    @unittest.skipUnless(os.name == "nt", "needs Windows junctions")
+    def test_a_linked_profile_is_never_probed_for_a_runtime(self):
+        import _winapi
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            core = base / "real" / "Local" / "Python" / "pythoncore-3.99-64"
+            core.mkdir(parents=True)
+            (core / "python.exe").write_bytes(b"MZ")
+            _winapi.CreateJunction(str(base / "real"), str(base / "profile"))
+            for name, expected in (("real", [str(core / "python.exe")]), ("profile", [])):
+                probed = []
+                with (self.subTest(name), mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv[0])),
+                      mock.patch.object(rfs.shutil, "which", return_value=None),
+                      mock.patch.dict(os.environ, {"LOCALAPPDATA": str(base / name / "Local")})):
+                    self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+                    self.assertEqual(expected, probed)
+
+    def test_startup_output_is_not_taken_for_the_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "sitecustomize.py").write_text("print('3.99.9')\n", encoding="ascii")
+            with (mock.patch.object(rfs.sys, "version_info", (3, 99, 0)), mock.patch.object(rfs.shutil, "which", return_value=None),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": "", "PYTHONPATH": tmp})):
+                self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
 
     def test_absent_runtime_prints_skip_absent_and_is_not_a_pass(self):
         data = manifest_of(row("r", ["tools/a.py"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_a.py"}]))

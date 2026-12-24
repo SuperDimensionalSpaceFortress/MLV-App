@@ -40,9 +40,11 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 try:  # imported as tools.repo_hygiene.runtime_floor_suites (tests, CI) or run as a script from this directory
@@ -298,6 +300,43 @@ def _probe(argv: list[str], timeout: int = 60) -> str | None:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+def _mark() -> str:
+    """A prefix no startup hook can know: the probed runtime prints its version behind it."""
+    return f"RUNTIME_{uuid.uuid4().hex}="
+
+
+def _marked(output: str | None, mark: str) -> str:
+    """The version behind ``mark``, or "" when no line carries it; whatever else the runtime printed is ignored."""
+    return next((line[len(mark):].strip() for line in (output or "").splitlines() if line.startswith(mark)), "")
+
+
+def _is_fixed_drive(root: str) -> bool:
+    import ctypes  # Windows only
+
+    return ctypes.windll.kernel32.GetDriveTypeW(root) == 3  # DRIVE_FIXED; this asks no server about a mapped drive
+
+
+def _installed_runtime(major: int, minor: int) -> str | None:
+    """The profile's own python.exe for this minor, by the path rule of tools/Resolve-RepoPython.ps1: a fixed local drive and no link at any
+    level. Each component is looked at before anything under it is read; what cannot be read is absent."""
+    local = os.environ.get("LOCALAPPDATA") or ""
+    if not _IS_NT or not re.match(r"[A-Za-z]:[\\/]", local) or not _is_fixed_drive(local[:2] + "\\"):
+        return None
+    at = local[:2] + "\\"
+    info = None
+    for part in [p for p in re.split(r"[\\/]+", local[3:]) if p] + ["Python", f"pythoncore-{major}.{minor}-64", "python.exe"]:
+        if part in (".", ".."):
+            return None
+        at = os.path.join(at, part)
+        try:
+            info = os.lstat(at)
+        except OSError:
+            return None
+        if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            return None
+    return at if stat.S_ISREG(info.st_mode) else None
+
+
 def detect_runtime(runtime_id: str) -> dict:
     """Return {"id", "argv", "version"}; argv is None when the runtime is absent."""
     absent = {"id": runtime_id, "argv": None, "version": ""}
@@ -305,27 +344,30 @@ def detect_runtime(runtime_id: str) -> dict:
         exe = shutil.which("powershell.exe" if runtime_id == "powershell-5.1" else "pwsh")
         if not exe:
             return absent
-        version = _probe([exe, "-NoProfile", "-NonInteractive", "-Command", "$PSVersionTable.PSVersion.ToString()"])
+        mark = _mark()
+        version = _marked(_probe([exe, "-NoProfile", "-NonInteractive", "-Command", f"'{mark}' + $PSVersionTable.PSVersion.ToString()"]), mark)
         if not version:
             return absent
         wanted = _version_tuple(version)[:2] == (5, 1) if runtime_id == "powershell-5.1" else _version_tuple(version)[:1] >= (7,)
         return {"id": runtime_id, "argv": [exe], "version": version} if wanted else absent
     major, minor = (int(p) for p in runtime_id.split("-", 1)[1].split("."))
-    candidates: list[list[str]] = []
-    if sys.version_info[:2] == (major, minor):
-        candidates.append([sys.executable])
-    # The runtime itself first: a launch through the WindowsApps py alias leaks in AppXSvc (tools/Resolve-RepoPython.ps1).
-    local = os.environ.get("LOCALAPPDATA") or ""
-    core = Path(local) / "Python" / f"pythoncore-{major}.{minor}-64" / "python.exe"
-    if re.match(r"[A-Za-z]:[\\/]", local) and core.is_file():  # a drive path: a UNC profile is not probed
-        candidates.append([str(core)])
-    if shutil.which(f"python{major}.{minor}"):
-        candidates.append([f"python{major}.{minor}"])
-    if shutil.which("py"):
-        candidates.append(["py", f"-{major}.{minor}"])
-    for argv in candidates:
-        version = _probe(argv + ["-c", "import sys;print('%d.%d.%d' % sys.version_info[:3])"])
-        if version and _version_tuple(version)[:2] == (major, minor):
+
+    def candidates():  # lazy: a route is looked at only when the ones before it did not answer
+        if sys.version_info[:2] == (major, minor):
+            yield [sys.executable]
+        # The runtime itself first: a launch through the WindowsApps py alias leaks in AppXSvc (tools/Resolve-RepoPython.ps1).
+        core = _installed_runtime(major, minor)
+        if core:
+            yield [core]
+        if shutil.which(f"python{major}.{minor}"):
+            yield [f"python{major}.{minor}"]
+        if shutil.which("py"):
+            yield ["py", f"-{major}.{minor}"]
+
+    for argv in candidates():
+        mark = _mark()
+        version = _marked(_probe(argv + ["-c", "import sys;print(chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3])", mark]), mark)
+        if _version_tuple(version)[:2] == (major, minor):
             return {"id": runtime_id, "argv": argv, "version": version}
     return absent
 

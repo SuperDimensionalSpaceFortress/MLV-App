@@ -7,9 +7,11 @@
 #   $rp = Resolve-RepoPython
 #   & $rp.Exe @($rp.Lead) script.py <args>
 # The rule: the HIGHEST %LOCALAPPDATA%\Python\pythoncore-3.<N>-64\python.exe, which is the runtime `py -3` picks. Not counted: a runtime
-# below 3.10 (the floor of these tools; a caller's own chain may still find a newer python), a python.exe whose own version resource is not
-# that 3.<N> (an empty, cut-off or foreign file), anything behind a link or on a network drive (a read there can outlast a caller's
-# deadline), and Python\bin\python3.exe, a shim that sometimes hands the interpreter an invalid stdin handle. Packages are not looked at.
+# below 3.10 (the floor of these tools; a caller's own chain may still find a newer python), a python.exe that is not a whole x64 program
+# whose own version resource says python.exe 3.<N> (an empty, cut-off or foreign file, or a DLL), anything on a drive that is not a fixed
+# local one or behind a link at any level of the path (a read there can outlast a caller's deadline), a runtime that cannot be read or that
+# disappears meanwhile, and Python\bin\python3.exe, a shim that sometimes hands the interpreter an invalid stdin handle. Packages are not
+# looked at.
 # With no such runtime (hosted CI, other hosts) the answer is `py -3`, as before.
 # Properties:
 #   Exe       the program to launch: the runtime's full path, or 'py'
@@ -20,31 +22,63 @@
 
 function Get-RepoPythonDriveType([string]$Path) { return [string][IO.DriveInfo]::new($Path.Substring(0, 1)).DriveType }
 
-function Test-RepoPythonLink([string]$Dir) { return [bool]([IO.File]::GetAttributes($Dir) -band [IO.FileAttributes]::ReparsePoint) }
+# $true when no component of a local path, from below the drive root down to the path itself, is a link. Each component is looked at before
+# anything under it is read, so a redirected folder is never entered. A component that cannot be read throws.
+function Test-RepoPythonPlain([string]$Path) {
+    $at = $Path.Substring(0, 2) + '\'
+    foreach ($part in ($Path.Substring(3) -split '[\\/]+')) {
+        if ($part -eq '') { continue }
+        if ($part -eq '.' -or $part -eq '..') { return $false }
+        $at = [IO.Path]::Combine($at, $part)
+        if ([IO.File]::GetAttributes($at) -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    }
+    return $true
+}
 
-# <N> of a 3.<N> interpreter, read from the file without starting it; -1 for anything else.
+# <N> of a whole x64 python.exe of version 3.<N>, read from the file without starting it; -1 for anything else.
 function Get-RepoPythonMinor([string]$Exe) {
     if (-not [IO.File]::Exists($Exe)) { return -1 }
+    $head = [byte[]]::new(4096)
+    $file = [IO.File]::Open($Exe, 'Open', 'Read', 'ReadWrite, Delete')
+    try { $read = $file.Read($head, 0, $head.Length); $size = $file.Length } finally { $file.Dispose() }
+    if ($read -lt $head.Length -or [BitConverter]::ToUInt16($head, 0) -ne 0x5A4D) { return -1 }
+    $pe = [BitConverter]::ToInt32($head, 0x3C)
+    if ($pe -lt 64 -or $pe -gt 2048 -or [BitConverter]::ToUInt32($head, $pe) -ne 0x4550) { return -1 }
+    # x64, and an executable image that is not a DLL
+    if ([BitConverter]::ToUInt16($head, $pe + 4) -ne 0x8664 -or ([BitConverter]::ToUInt16($head, $pe + 22) -band 0x2002) -ne 2) { return -1 }
+    # every section is inside the file, so the file is not cut off
+    $at = $pe + 24 + [BitConverter]::ToUInt16($head, $pe + 20)
+    for ($left = [BitConverter]::ToUInt16($head, $pe + 6); $left -gt 0; $left--) {
+        if ($at + 40 -gt $head.Length) { return -1 }
+        if ([long][BitConverter]::ToUInt32($head, $at + 16) + [BitConverter]::ToUInt32($head, $at + 20) -gt $size) { return -1 }
+        $at += 40
+    }
     $v = [Diagnostics.FileVersionInfo]::GetVersionInfo($Exe)
-    if ($v.FileMajorPart -eq 3) { return $v.FileMinorPart }
+    if ($v.FileMajorPart -eq 3 -and $v.OriginalFilename -eq 'python.exe') { return $v.FileMinorPart }
     return -1
 }
 
 function Resolve-RepoPython {
     $localAppData = [string]$env:LOCALAPPDATA
-    if ($localAppData -match '^[A-Za-z]:[\\/]' -and (Get-RepoPythonDriveType $localAppData) -ne 'Network') {
+    if ($localAppData -match '^[A-Za-z]:[\\/]' -and (Get-RepoPythonDriveType $localAppData) -eq 'Fixed') {
         $best = $null
         $bestMinor = 9
         $runtimeDirs = @()
         $root = [IO.Path]::Combine($localAppData, 'Python')
-        try { if (-not (Test-RepoPythonLink $root)) { $runtimeDirs = @([IO.Directory]::GetDirectories($root)) } } catch { $runtimeDirs = @() }
+        try { if (Test-RepoPythonPlain $root) { $runtimeDirs = @([IO.Directory]::GetDirectories($root)) } } catch { $runtimeDirs = @() }
         foreach ($dir in $runtimeDirs) {
             $m = [regex]::Match([IO.Path]::GetFileName($dir), '^pythoncore-3\.([0-9]{1,4})-64$')
             if (-not $m.Success) { continue }
             $minor = [int]$m.Groups[1].Value
-            if ($minor -le $bestMinor -or (Test-RepoPythonLink $dir)) { continue }
-            $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($dir, 'python.exe'))
-            if ((Get-RepoPythonMinor $candidate) -eq $minor) { $best = $candidate; $bestMinor = $minor }
+            if ($minor -le $bestMinor) { continue }
+            $candidate = [IO.Path]::Combine($dir, 'python.exe')
+            # a candidate that cannot be read, or that is gone by now, is no runtime; the next one still counts
+            try {
+                if ((Test-RepoPythonPlain $candidate) -and (Get-RepoPythonMinor $candidate) -eq $minor) {
+                    $best = [IO.Path]::GetFullPath($candidate)
+                    $bestMinor = $minor
+                }
+            } catch { continue }
         }
         if ($null -ne $best) {
             return [pscustomobject]@{ Exe = $best; Lead = @(); Fallback = $false; Path = $best }
@@ -55,16 +89,18 @@ function Resolve-RepoPython {
     return [pscustomobject]@{ Exe = 'py'; Lead = @('-3'); Fallback = $true; Path = $launcherPath }
 }
 
-# The interpreter's own path, for a caller that needs python.exe itself. The fallback asks the launcher once and takes only the
-# marked line, because startup and exit hooks may print too. '' when there is no Python 3.
+# The interpreter's own path, for a caller that needs python.exe itself. The fallback asks the launcher once and takes only the line that
+# carries this call's own random mark, because startup and exit hooks may print anything. '' when there is no Python 3 or the launcher failed.
 function Get-RepoPythonPath {
     $rp = Resolve-RepoPython
     if (-not $rp.Fallback) { return $rp.Path }
     if (-not $rp.Path) { return '' }
     $lead = @($rp.Lead)
-    try { $lines = @(& $rp.Path @lead -c 'import sys; print(chr(10) + sys.argv[1] + sys.executable)' 'REPO_PYTHON=' 2>$null) } catch { return '' }
+    $mark = 'REPO_PYTHON_' + [guid]::NewGuid().ToString('N') + '='
+    try { $lines = @(& $rp.Path @lead -c 'import sys; print(chr(10) + sys.argv[1] + sys.executable)' $mark 2>$null) } catch { return '' }
+    if ($LASTEXITCODE -ne 0) { return '' }
     foreach ($line in $lines) {
-        $m = [regex]::Match([string]$line, '^REPO_PYTHON=(.+?)\s*$')
+        $m = [regex]::Match([string]$line, "^$mark(.+?)\s*$")
         if ($m.Success -and [IO.File]::Exists($m.Groups[1].Value)) { return $m.Groups[1].Value }
     }
     return ''
