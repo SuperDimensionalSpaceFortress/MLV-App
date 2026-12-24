@@ -615,6 +615,24 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual([floors[floor] for floor in order], [task["status"] for task in plan])
                     self.assertEqual(routes, probed)
 
+    def test_one_interpreter_under_several_routes_is_asked_once(self):
+        """The running interpreter, the installed runtime and python3.<N> on PATH can be one file, in any spelling."""
+        me, major, minor = sys.executable, *sys.version_info[:2]
+        other = str(Path(tempfile.gettempdir()) / "another-python.exe")
+        spelled = str(Path(me).parent / "." / ".." / Path(me).parent.name / Path(me).name)
+        for core, named, want in ((me, me, 1), (spelled, None, 1), (me, other, 2), (other, me, 2), (None, spelled, 1), (other, other, 2)):
+            probed = []
+
+            def probe(argv, *rest):
+                probed.append(argv)
+                return argv[-1] + f"{major}.{minor}.1"
+
+            with (self.subTest(core=core, named=named), mock.patch.object(rfs, "_probe", side_effect=probe),
+                  mock.patch.object(rfs, "_installed_runtime", return_value=core),
+                  mock.patch.object(rfs.shutil, "which", side_effect=lambda name: None if name == "py" else named)):
+                answers = [first := rfs.detect_runtime(THIS_PY), *first["more"]]
+                self.assertEqual((want, want), (len(answers), len(probed)))
+
     def test_output_that_does_not_decode_still_gives_the_version(self):
         code = "import sys; sys.stdout.buffer.write(b'\\x81\\n' + sys.argv[1].encode() + b'3.99.9\\n')"
         self.assertEqual("3.99.9", rfs._marked(rfs._probe([sys.executable, "-c", code, "MARK="]), "MARK="))

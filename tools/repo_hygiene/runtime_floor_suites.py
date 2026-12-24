@@ -354,20 +354,27 @@ def detect_runtime(runtime_id: str) -> dict:
         return {"id": runtime_id, "argv": [exe], "version": version} if wanted else absent
     major, minor = (int(p) for p in runtime_id.split("-", 1)[1].split("."))
 
-    def candidates():  # lazy: a route is looked at only when the ones before it did not answer
+    def candidates():  # lazy: a route is looked at only when the ones before it did not answer. Yields the program's file and the argv.
         if sys.version_info[:2] == (major, minor):
-            yield [sys.executable]
+            yield sys.executable, [sys.executable]
         # The runtime itself first: a launch through the WindowsApps py alias leaks in AppXSvc (tools/Resolve-RepoPython.ps1).
         core = _installed_runtime(major, minor)
         if core:
-            yield [core]
-        if shutil.which(f"python{major}.{minor}"):
-            yield [f"python{major}.{minor}"]
-        if shutil.which("py"):
-            yield ["py", f"-{major}.{minor}"]
+            yield core, [core]
+        named = shutil.which(f"python{major}.{minor}")
+        if named:
+            yield named, [f"python{major}.{minor}"]
+        launcher = shutil.which("py")
+        if launcher:
+            yield launcher, ["py", f"-{major}.{minor}"]
 
     def answers():
-        for argv in candidates():
+        asked = set()
+        for program, argv in candidates():
+            file = os.path.normcase(os.path.realpath(program))
+            if file in asked:  # one python.exe under two routes
+                continue
+            asked.add(file)
             mark = _mark()
             version = _marked(_probe(argv + ["-c", "import sys;print(chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3])", mark]), mark)
             if _version_tuple(version)[:2] == (major, minor):

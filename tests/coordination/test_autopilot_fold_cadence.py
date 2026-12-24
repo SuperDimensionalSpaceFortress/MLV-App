@@ -337,26 +337,40 @@ function New-FoldStopwatch {
 function Start-Process {
     $global:now += $global:c.spawn
     $global:started = $true
+    $global:gone = $global:now + $global:c.child
     [pscustomobject]@{ Handle = 0; ExitCode = 0 } | Add-Member -PassThru ScriptMethod Kill { param($tree) $global:killed = $true } |
-        Add-Member -PassThru ScriptMethod WaitForExit { param($ms) $rest = [math]::Max(0.0, $global:c.child - $global:c.pause)
-            $global:waits += $ms; $global:now += $global:c.pause + [math]::Min([double]$ms, $rest); $rest -le $ms }
+        Add-Member -PassThru ScriptMethod WaitForExit { param($ms) $global:now += $global:pause; $global:pause = 0
+            $global:longest = [math]::Max($global:longest, $ms); $rest = [math]::Max(0.0, $global:gone - $global:now)
+            $global:now += [math]::Min([double]$ms, $rest); $rest -le $ms }
 }
 $cases = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'cases.json') -Raw | ConvertFrom-Json
 $rows = foreach ($case in $cases) {
-    $global:c = $case; $global:now = 0.0; $global:waits = @(); $global:started = $false; $global:killed = $false
+    $global:c = $case; $global:now = 0.0; $global:longest = 0; $global:pause = $case.pause; $global:started = $false; $global:killed = $false
     $r = Invoke-RecallAttempt -Script 'x' -Sha 'abcd' -DeadlineSec $case.deadline -GitSec 1 -FetchSec 1
-    [ordered]@{ outcome = $r.outcome; elapsed = $r.elapsedSec; started = $global:started; killed = $global:killed; waits = @($global:waits); now = $global:now }
+    [ordered]@{ outcome = $r.outcome; elapsed = $r.elapsedSec; started = $global:started; killed = $global:killed; longest = $global:longest; now = $global:now }
 }
 ConvertTo-Json -InputObject @($rows) -Compress -Depth 4
 '''
 
-    def test_the_time_spent_finding_python_counts_against_the_deadline(self):
+    def attempts(self, cases):
         for rel, text in (('tools/coordination/autopilot/fold-cadence.ps1', SCRIPT.read_text(encoding='utf-8')),
                           ('tools/Resolve-RepoPython.ps1', "function Resolve-RepoPython { $global:now += $global:c.resolver; "
                                                            "[pscustomobject]@{ Exe = 'fake'; Lead = @() } }\n"),
                           ('harness.ps1', self.HARNESS)):
             (self.tmp / rel).parent.mkdir(parents=True, exist_ok=True)
             (self.tmp / rel).write_text(text, encoding='utf-8')
+        (self.tmp / 'cases.json').write_text(json.dumps(cases), encoding='utf-8')
+        r = subprocess.run(PWSH + ['-File', str(self.tmp / 'harness.ps1')], text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), len(cases))
+        return rows
+
+    def test_a_deadline_of_more_ms_than_an_int32_holds(self):
+        row, = self.attempts([{'deadline': 2147484, 'resolver': 0, 'spawn': 0, 'child': 600, 'pause': 0}])
+        self.assertEqual((row['outcome'], row['now'], row['killed']), ('ok', 600, False))
+
+    def test_the_time_spent_finding_python_counts_against_the_deadline(self):
         cases = []
         for deadline in (1, 2, 45, 60):   # the smallest, a small one, the retry default, the default; all other times in ms
             limit = deadline * 1000
@@ -367,25 +381,28 @@ ConvertTo-Json -InputObject @($rows) -Compress -Depth 4
                     for child in {0, max(0, left - 1), left, left + 0.25, left + 1, limit, 2 * limit}:
                         for pause in (0,) if spawn else (0, 0.25, step, limit):   # the host stops this process between the clock and the wait
                             cases.append({'deadline': deadline, 'resolver': resolver, 'spawn': spawn, 'child': child, 'pause': pause})
-        (self.tmp / 'cases.json').write_text(json.dumps(cases), encoding='utf-8')
-        r = subprocess.run(PWSH + ['-File', str(self.tmp / 'harness.ps1')], text=True, capture_output=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        rows = json.loads(r.stdout.strip().splitlines()[-1])
-        self.assertEqual(len(rows), len(cases))
+        rows = self.attempts(cases)
         self.assertGreater(len(cases), 1000)
         wrong = []
         for case, row in zip(cases, rows):
             limit, before, child = case['deadline'] * 1000, case['resolver'] + case['spawn'], case['child']
             start = case['resolver'] < limit      # nothing is left: no child is started at all
-            wait = int(max(0, limit - before))    # whole milliseconds, rounded down: a wait never reaches past the deadline
             waited = start and before < limit     # a process start that returns at or after the deadline is a timeout, whatever the child did
-            rest = max(0, child - case['pause'])  # what the child still runs when the wait begins
-            end = case['resolver'] if not start else before + (case['pause'] + min(rest, wait) if waited else 0)
-            done = waited and rest <= wait and end <= limit   # an exit seen after the deadline is a timeout too
-            want = {'outcome': 'ok' if done else 'timeout', 'elapsed': round(end / 1000, 2), 'started': start, 'killed': start and not done,
-                    'waits': [wait] if waited else [], 'now': end}
-            if {**row, 'elapsed': want['elapsed']} != want or abs(row['elapsed'] - end / 1000) > 0.0051:
-                wrong.append((case, row, want))
+            resumed = before + case['pause']
+            seen = max(before + child, resumed)   # when the exit can be seen; after the deadline it is a timeout too
+            ok = row['outcome'] == 'ok'
+            if not waited:
+                end = (case['resolver'] if not start else before,) * 2
+            elif ok:
+                end = (seen, seen)
+            else:   # killed within the last millisecond before the deadline; only a slice that a pause moved past it ends later
+                late = resumed + int(min(limit - before, 250))
+                end = (limit - 1, max(limit, late if case['pause'] else 0))
+            right = (ok == (waited and seen <= limit) or waited and limit - 1 < seen <= limit,   # whole milliseconds are waited
+                     row['outcome'] in ('ok', 'timeout'), row['started'] == start, row['killed'] == (start and not ok),
+                     row['longest'] <= 250, end[0] <= row['now'] <= end[1], abs(row['elapsed'] - row['now'] / 1000) <= 0.0051)
+            if not all(right):
+                wrong.append((case, row, right))
         self.assertEqual(wrong[:3], [], f'{len(wrong)} of {len(cases)} points')
 
 

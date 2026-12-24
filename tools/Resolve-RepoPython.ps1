@@ -88,24 +88,28 @@ function Resolve-RepoPython {
             return [pscustomobject]@{ Exe = $best; Lead = @(); Fallback = $false; Path = $best }
         }
     }
-    $launcher = Get-Command -Name 'py.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    # what `& py` starts: py.exe, or a py.cmd that stands for it
+    $launcher = Get-Command -Name 'py' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $launcherPath = if ($null -ne $launcher) { [string]$launcher.Source } else { '' }
     return [pscustomobject]@{ Exe = 'py'; Lead = @('-3'); Fallback = $true; Path = $launcherPath }
 }
 
 # The interpreter's own path, for a caller that needs python.exe itself. The fallback asks the launcher once and takes only the line that
-# carries this call's own random mark, because startup and exit hooks may print anything. '' when there is no Python 3 or the launcher failed.
+# carries this call's own random mark, because startup and exit hooks may print anything. The path comes as the hex of its UTF-8 bytes, because
+# the code page of a redirected output may lack its characters. '' when there is no Python 3 or the launcher failed.
 function Get-RepoPythonPath {
     $rp = Resolve-RepoPython
     if (-not $rp.Fallback) { return $rp.Path }
     if (-not $rp.Path) { return '' }
     $lead = @($rp.Lead)
     $mark = 'REPO_PYTHON_' + [guid]::NewGuid().ToString('N') + '='
-    try { $lines = @(& $rp.Path @lead -c 'import sys; print(chr(10) + sys.argv[1] + sys.executable)' $mark 2>$null) } catch { return '' }
+    try { $lines = @(& $rp.Path @lead -c 'import sys; print(chr(10) + sys.argv[1] + sys.executable.encode().hex())' $mark 2>$null) } catch { return '' }
     if ($LASTEXITCODE -ne 0) { return '' }
     foreach ($line in $lines) {
-        $m = [regex]::Match([string]$line, "^$mark(.+?)\s*$")
-        if ($m.Success -and [IO.File]::Exists($m.Groups[1].Value)) { return $m.Groups[1].Value }
+        $m = [regex]::Match([string]$line, "^$mark((?:[0-9a-f]{2})+)\s*$")
+        if (-not $m.Success) { continue }
+        $exe = [Text.Encoding]::UTF8.GetString([byte[]]@([regex]::Matches($m.Groups[1].Value, '..') | ForEach-Object { [Convert]::ToByte($_.Value, 16) }))
+        if ([IO.File]::Exists($exe)) { return $exe }
     }
     return ''
 }

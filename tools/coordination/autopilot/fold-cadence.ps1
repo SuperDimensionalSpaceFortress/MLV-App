@@ -150,7 +150,8 @@ function New-FoldStopwatch { [Diagnostics.Stopwatch]::StartNew() }   # the clock
 function Invoke-RecallAttempt {
     # One run of `doctrine_recall.py --fold-debt` under a hard deadline; the child tree is killed at the deadline. The clock starts before
     # Python is looked for: the child gets the time that is left, and with none left no child is started and the outcome is timeout.
-    # The lookup and the process start themselves cannot be interrupted: when one of them is slow, the timeout is returned late.
+    # The lookup and the process start themselves cannot be interrupted: when one of them is slow, the timeout is returned late. A pause of
+    # this process between the last look at the clock and the start can let a child start late; it is then killed, and the outcome is timeout.
     # outcome: ok (exit 0) | timeout (our deadline) | unknown-sha (exit 3) | git-failure (exit 4) | failed (any other exit).
     # A launcher that cannot start throws (the caller types that as 'error').
     param([string]$PythonCommand, [string]$Script, [string]$Sha, [string]$Bus, [int]$DeadlineSec, [double]$GitSec, [double]$FetchSec)
@@ -174,10 +175,17 @@ function Invoke-RecallAttempt {
             $p = Start-Process -FilePath $PythonCommand -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
             $null = $p.Handle
         }
-        $limit = $DeadlineSec * 1000
-        $left = $limit - $sw.Elapsed.TotalMilliseconds
-        # The wait is rounded down. An exit seen after the deadline (a slow start, or this process was paused) is a timeout, whatever the child did.
-        if ($null -eq $p -or $left -le 0 -or -not $p.WaitForExit([int][math]::Floor($left)) -or $sw.Elapsed.TotalMilliseconds -gt $limit) {
+        $limit = $DeadlineSec * 1000.0
+        $exited = $false
+        # The wait is taken in slices, each from a new look at the clock: when this process is paused between a look and its wait, only that
+        # slice ends late. A slice is rounded down. An exit seen after the deadline is a timeout, whatever the child did.
+        while ($null -ne $p -and -not $exited) {
+            $left = $limit - $sw.Elapsed.TotalMilliseconds
+            if ($left -le 0) { break }
+            $exited = $p.WaitForExit([int][math]::Floor([math]::Min($left, 250)))
+            if ($left -lt 1) { break }
+        }
+        if (-not $exited -or $sw.Elapsed.TotalMilliseconds -gt $limit) {
             try { if ($null -ne $p) { $p.Kill($true) } } catch {}
             $r.outcome = 'timeout'
         } else {
