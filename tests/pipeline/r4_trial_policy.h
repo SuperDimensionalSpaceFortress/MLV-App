@@ -55,10 +55,11 @@ struct LoadTrace
 };
 const double kMinUnitMs = 0.001;   // a clean unit under a microsecond was not timed
 
-// The companion's work done in [startMs, endMs], in clean ms: a unit that ran wholly inside counts its clean time. How much
-// of a unit that crosses an end of the interval was done inside is not known, so it counts as if it had run at the clean
-// speed there: the most it can have done. Time outside the interval therefore never makes the work look smaller, which
-// would loosen the bound (adversary A2 on 8374f490: a companion descheduled between the wait's end and its next mark).
+// The most work the companion can have done in [startMs, endMs], in clean ms: every unit that ran in any part of it counts
+// in full. How much of a unit that crosses an end of the interval was done inside is not known, so none of the time outside
+// is used to guess it: a pause of the companion out there would make the work look smaller and loosen the bound (adversary
+// A2 on 8374f490, a companion descheduled between the wait's end and its next mark; A1 on 084cabcf, the same with a unit
+// that ran faster than its clean time).
 // NaN: the trace does not cover the interval, or is not a finite, increasing one; there is no reference then, never a
 // loose one.
 inline double cleanWorkDuring( const LoadTrace &trace, double startMs, double endMs )
@@ -75,11 +76,7 @@ inline double cleanWorkDuring( const LoadTrace &trace, double startMs, double en
     double work = 0.0;
     for( size_t i = 1; i < marks.size(); ++i )
     {
-        const double unit = trace.cleanMs[i - 1];
-        const double from = std::max( startMs, marks[i - 1] ), to = std::min( endMs, marks[i] );
-        if( !( from < to ) ) continue;
-        const bool inside = startMs <= marks[i - 1] && marks[i] <= endMs;
-        work += inside ? unit : std::min( unit, to - from );
+        if( std::max( startMs, marks[i - 1] ) < std::min( endMs, marks[i] ) ) work += trace.cleanMs[i - 1];
     }
     return work;
 }
@@ -345,10 +342,10 @@ template <typename Hold, typename LetGo, typename Visit>
 double visitDuringHold( Hold hold, LetGo letGo, Visit visit, double holdMs, LoadLoop::Launch launch = LoadLoop::launchThread )
 {
     std::atomic<bool> visiting( false ), done( false );
+    std::chrono::steady_clock::time_point from;   // the visit's start, written before `visiting` (adversary A4 on 084cabcf)
     std::thread releaser = launch( [&]
     {
         while( !visiting && !done ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-        const auto from = std::chrono::steady_clock::now();
         while( !done && std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - from ).count() < holdMs )
             std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
         letGo();
@@ -364,6 +361,7 @@ double visitDuringHold( Hold hold, LetGo letGo, Visit visit, double holdMs, Load
         }
     } releaseOnExit{ done, releaser };
     hold();
+    from = std::chrono::steady_clock::now();
     visiting = true;
     return visit();
 }
@@ -565,6 +563,7 @@ template <typename Lock, typename Unlock, typename Visit>
 bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
 {
     std::atomic<bool> held( false ), visitStarted( false ), visitDone( false ), released( false );
+    std::chrono::steady_clock::time_point begin;   // the visit's start, written before visitStarted (A4 on 084cabcf)
     std::exception_ptr holderError;   // a lock() or unlock() that throws on the holder thread (pass-10 A9 on 80d82fd1)
     std::thread holder( [&]
     {
@@ -573,7 +572,6 @@ bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
             lock();
             held = true;
             while( !visitStarted ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
-            const auto begin = std::chrono::steady_clock::now();
             while( !visitDone &&
                    std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - begin ).count() < capMs )
                 std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
@@ -607,6 +605,7 @@ bool visitWhileHeld( Lock lock, Unlock unlock, Visit visit, int capMs )
         holder.join();
         std::rethrow_exception( holderError );
     }
+    begin = std::chrono::steady_clock::now();
     visitStarted = true;
     visit();
     const bool insideHold = !released;   // sampled at the earliest point after the visit

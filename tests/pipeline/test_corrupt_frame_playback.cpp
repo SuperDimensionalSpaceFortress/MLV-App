@@ -115,7 +115,7 @@ double r4Now()
 class LoadCompanion
 {
 public:
-    static constexpr size_t kUnits = 16;
+    static constexpr size_t kUnits = 64;   // one is about 2 ms: a wait counts up to two it only touched
     explicit LoadCompanion( const std::string &cleanPath )
     {
         MlvPipelineFixture fixture;
@@ -450,8 +450,8 @@ TEST(CorruptFramePlayback, R4_DebayeredEntryDoesNotStallOnABadFrame)
 // 6 are left out: each stall is in frame 4 or 5.
 struct StalledWorkerOps : LiveR4Ops
 {
-    // Every cache worker is held before it publishes, for longer than two renders at the most the load may stretch one,
-    // while the reader waits for frame 5.
+    // The worker that renders frame 5 is held before it publishes, for longer than two renders at the most the load may
+    // stretch one, while the reader waits for the frame.
     using LiveR4Ops::LiveR4Ops;
     double cleanMs = 0.0;
     uint64_t frames() { return 7; }
@@ -467,11 +467,15 @@ struct StalledWorkerOps : LiveR4Ops
         return r4policy::visitDuringHold(
             [&]
             {
-                mlvCacheSetWorkerBeforePublishPauseForTesting( 1 );
-                // A worker may have rendered frame 5 before the hold: then it is asked for again (adversary A4 on 8374f490).
+                // The first workers finish the window and leave; then frame 5 is asked for again of two new ones. So it
+                // is a held worker the reader waits for however far the first ones had got (adversary A4 on 8374f490, a
+                // frame 5 already published; A3 on 084cabcf, no worker left to hold).
+                if( !waitCacheIdle( video, 20000 ) ) throw std::runtime_error( "the cache workers did not go idle" );
                 pthread_mutex_lock( &video->g_mutexFind );
                 video->cached_frames[frame] = MLV_FRAME_NOT_CACHED;
                 pthread_mutex_unlock( &video->g_mutexFind );
+                mlvCacheSetWorkerBeforePublishPauseForTesting( 1 );
+                for( int i = 0; i < 2; ++i ) add_mlv_cache_thread( video );
             },
             [] { mlvCacheSetWorkerBeforePublishPauseForTesting( 0 ); },
             [&] { return LiveR4Ops::visit( frame ); },
@@ -695,6 +699,23 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedByTheLoadDuringIt)
         ASSERT_TRUE( std::abs( s.good.loadedRefMs - 100.0 ) < 1e-9 );
     }
 
+    // Adversary A1 on 084cabcf (its input): a companion unit that runs faster than its clean time (256 to 306) and whose end
+    // is stamped late. Same verdict as when it is stamped on time.
+    for( double lastMark : { 306.0, 806.0 } )
+    {
+        FakeR4Ops ops;
+        ops.clean = clean;
+        ops.frameCount = 6;
+        ops.damaged = { 4 };
+        ops.visits = { 3.0, 3.0, 300.0 };
+        ops.traceOverride = { { 6.0, 256.0, lastMark, lastMark + 100.0 }, { 150.0, 100.0, 100.0 } };
+        r4policy::Reference reference;
+        r4policy::EntrySample s;
+        check( "a fast unit stamped late", 0.0, lastMark, r4policy::runEntryTrial( ops, 4, &reference, &s ),
+               Outcome::OutOfBounds );
+        ASSERT_TRUE( std::abs( s.good.load - 1.2 ) < 1e-9 );
+    }
+
     // Adversary A8 on 8374f490 (its input): frame 5 is past its limit and frame 6 inside its own, with a larger rounded
     // margin. The visit judged is the one past its limit.
     {
@@ -762,8 +783,8 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedByTheLoadDuringIt)
         ASSERT_EQ( 1, passing );   // not counted: the next trial decides
     }
 
-    // cleanWorkDuring: the units wholly inside, found by binary search, plus each cut unit at the clean speed. Moving any
-    // mark that is outside the wait further out never makes the load read higher, and neither does cutting units finer.
+    // cleanWorkDuring: every unit from the one the wait starts in to the one it ends in, found by binary search. Moving the
+    // marks outside the wait further out does not change the load.
     std::mt19937_64 rng( 20261224 );
     auto real = [&]( double from, double to ) { return from + ( to - from ) * (double)( rng() >> 11 ) / 9007199254740992.0; };
     for( int rep = 0; rep < 4000; ++rep )
@@ -778,18 +799,11 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedByTheLoadDuringIt)
         }
         double a = real( t.marks.front(), t.marks.back() ), b = real( t.marks.front(), t.marks.back() );
         if( a > b ) std::swap( a, b );
-        const size_t first = std::lower_bound( t.marks.begin(), t.marks.end(), a ) - t.marks.begin();       // mark >= a
-        const size_t last = std::upper_bound( t.marks.begin(), t.marks.end(), b ) - t.marks.begin() - 1;    // mark <= b
+        const size_t startsIn = std::upper_bound( t.marks.begin(), t.marks.end(), a ) - t.marks.begin() - 1;
+        const size_t endsIn = std::lower_bound( t.marks.begin(), t.marks.end(), b ) - t.marks.begin() - 1;
         double want = 0.0;
-        if( first > last )
-            want = std::min( t.cleanMs[last], b - a );
-        else
-        {
-            for( size_t i = first; i < last; ++i ) want += t.cleanMs[i];
-            if( first > 0 ) want += std::min( t.cleanMs[first - 1], t.marks[first] - a );
-            if( last + 1 < t.marks.size() ) want += std::min( t.cleanMs[last], b - t.marks[last] );
-        }
-        points += 4;
+        for( size_t i = startsIn; i <= endsIn; ++i ) want += t.cleanMs[i];
+        points += 3;
         if( std::abs( r4policy::cleanWorkDuring( t, a, b ) - want ) > 1e-9 ) ++mismatches;
         LoadTrace late = t;
         const double pause = real( 0.0, 5000.0 );
@@ -798,7 +812,6 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedByTheLoadDuringIt)
             if( mark < a ) mark -= pause;
             if( mark > b ) mark += pause;
         }
-        if( r4policy::loadDuring( late, a, b ) > r4policy::loadDuring( t, a, b ) + 1e-9 ) ++mismatches;
         if( std::abs( r4policy::loadDuring( late, a, b ) - r4policy::loadDuring( t, a, b ) ) > 1e-9 ) ++mismatches;
         const double before = r4policy::cleanWorkDuring( t, t.marks.front() - 1e-3, b );
         const double after = r4policy::cleanWorkDuring( t, a, t.marks.back() + 1e-3 );
@@ -827,6 +840,7 @@ TEST(CorruptFramePlayback, R4_ZL3_ACompanionThatFailsIsNotCountedAndAHoldIsAlway
             thread_local int onThisThread = 0;
             const double cold = onThisThread++ < 4 ? 50.0 : 0.0;
             clock = clock + 10.0 + cold;
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );   // or it could fill its record (A2 on 084cabcf)
             std::lock_guard<std::mutex> lock( mutex );
             if( threads.empty() || threads.back() != std::this_thread::get_id() ) threads.push_back( std::this_thread::get_id() );
             ++calls;
