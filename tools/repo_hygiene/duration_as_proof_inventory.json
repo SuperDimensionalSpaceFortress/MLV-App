@@ -27,6 +27,26 @@
   },
   "rows": [
     {
+      "path": "platform/qt/look_assist_dynamic_prewarm.h",
+      "anchor": "return livenessCapMs > 0",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "CPU-MASTER-BASELINE-FREEZE-1 r3 (Grok G3 b): deferMissToWorker's liveness cap. A non-positive cap is the 'no deferral' config value, so the miss builds lazily (fail toward liveness). A defer-or-build decision on a config constant (kDynamicPrewarmLivenessCapMs), never whether any stage ran.",
+      "lines": [
+        122
+      ]
+    },
+    {
+      "path": "platform/qt/look_assist_dynamic_prewarm.h",
+      "anchor": "&& runElapsedMs >= 0",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "CPU-MASTER-BASELINE-FREEZE-1 r3 (Grok G3 b): deferMissToWorker refuses a negative run age (a malformed QElapsedTimer read), so the miss builds lazily instead of deferring. An input-validity decision for the defer-or-build choice, never whether any stage ran.",
+      "lines": [
+        123
+      ]
+    },
+    {
       "path": "platform/qt/GpuWindowSwapTelemetry.h",
       "anchor": "( counters . swapCount > 1 && spanMs > 0.0 )",
       "class": "division_guard",
