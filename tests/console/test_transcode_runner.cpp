@@ -3276,6 +3276,47 @@ TEST(TranscodeRunner, IncomparableAliasReplacedDoesNotMergeOrOverwritePrimary)
         ASSERT_EQ(1, succeeded.size());
         ASSERT_TRUE(succeeded.at(0) == aPath);
     }
+
+    // 4. Replaced alias B (legacy-only 42 or wide-only 42 before launch) whose failed write
+    //    leaves no file (postExitId.notFound) while intact primary A remains wide-only 7
+    //    must keep [A] and only prune stale alias B.
+    for (int variant = 0; variant < 2; ++variant) {
+        std::atomic<bool> onTask3{false};
+        std::atomic<int> task3BCalls{0};
+        bool finishedFired = false;
+        QStringList succeeded;
+        TranscodeJobRunner runner;
+        runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) {
+            return CsState::CaseInsensitive;
+        });
+        runner.setOutputFileIdProbeForTest([bPath, &onTask3, &task3BCalls, variant](const QString &p) {
+            if (p == bPath && onTask3.load()) {
+                if (task3BCalls.fetch_add(1) == 0) {
+                    return variant == 0
+                        ? Id::fromRawIds(true, 0x1234, 42, false, 0, 0, 0)
+                        : Id::fromRawIds(false, 0, 0, true, 0x1234, 42, 0);
+                }
+                Id missing;
+                missing.notFound = true;
+                return missing;
+            }
+            return Id::fromRawIds(false, 0, 0, true, 0x1234, 7, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 2) {
+                onTask3.store(true);
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tBNewFail}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == aPath);
+    }
 }
 
 TEST(TranscodeRunner, VolatileInodePreventsMovedPrimaryDropAndFallsBackToSpelling)
@@ -3456,6 +3497,13 @@ TEST(TranscodeRunner, LinuxMountCaseSensitivityHandlesVfatCheckOptionsAndUnknown
                 == CsState::Unknown);
     // Stacked overmount picks the later entry (check=s overrides check=n).
     ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/stacked/clip.mlv"), sampleMounts)
+                == CsState::CaseSensitive);
+    // Later parent overmount hides an earlier longer-prefix exfat child mount.
+    const QByteArray coveredChildMounts =
+        "/dev/sda1 / ext4 rw,relatime 0 0\n"
+        "/dev/sdb1 /mnt/parent/child exfat rw,relatime 0 0\n"
+        "/dev/sdc1 /mnt/parent vfat rw,relatime,check=s 0 0\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/parent/child/clip.mlv"), coveredChildMounts)
                 == CsState::CaseSensitive);
     ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/other/clip.mlv"), sampleMounts)
                 == CsState::Unknown);

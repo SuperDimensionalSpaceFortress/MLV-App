@@ -206,11 +206,12 @@ public:
         CaseSensitive
     };
 
-    // Pure parser for Linux /proc/self/mounts content. Selects the winning mount
-    // (longest normalized mountpoint prefix, last entry on ties for stacked mounts)
-    // for an existing resolved directory path and reports CaseSensitive when vfat/msdos
-    // sets check=s/check=strict, CaseInsensitive for exfat or vfat/msdos with default
-    // check=n or check=r, and Unknown otherwise (callers treat Unknown as CaseSensitive).
+    // Pure parser for Linux /proc/self/mounts content. Selects the last matching entry
+    // in mount order (handling child mounts, stacked overmounts, and later parent
+    // overmounts hiding earlier child mounts) for an existing resolved directory path;
+    // reports CaseSensitive when vfat/msdos sets check=s/check=strict, CaseInsensitive
+    // for exfat or vfat/msdos with default check=n or check=r, and Unknown otherwise
+    // (callers treat Unknown as CaseSensitive).
     static FallbackCaseSensitivityState classifyLinuxMountCaseSensitivity(const QString &resolvedDirPath,
                                                                           const QByteArray &mountsContent)
     {
@@ -239,7 +240,7 @@ public:
         };
 
         const QString normalizedDir = QDir::cleanPath(resolvedDirPath);
-        int bestMountLen = -1;
+        bool haveBest = false;
         QByteArray bestFsType;
         QByteArray bestOptions;
         const QList<QByteArray> lines = mountsContent.split('\n');
@@ -276,14 +277,11 @@ public:
             if (!matches) {
                 continue;
             }
-            const int len = mountPoint.size();
-            if (len >= bestMountLen) {
-                bestMountLen = len;
-                bestFsType = fields.at(2);
-                bestOptions = fields.at(3);
-            }
+            haveBest = true;
+            bestFsType = fields.at(2);
+            bestOptions = fields.at(3);
         }
-        if (bestMountLen < 0) {
+        if (!haveBest) {
             return FallbackCaseSensitivityState::Unknown;
         }
         if (bestFsType == "exfat") {
@@ -1778,14 +1776,19 @@ private:
                 } else {
                     const bool primaryVerifiedIntact =
                         rstate.checked && rstate.currentId.valid && rstate.currentId.sameFileAs(existing.id);
+                    const bool preLaunchDidNotMatchExisting =
+                        preLaunchId.notFound
+                        || (preLaunchId.valid && !preLaunchId.sameFileAs(existing.id));
+                    const bool postExitDidNotMatchExisting =
+                        !(postExitId.valid && postExitId.sameFileAs(existing.id));
                     const Qt::CaseSensitivity cs = effectiveCaseSensitivity(existing.caseSensitivity, candidateCs);
                     if (primaryVerifiedIntact
-                        && preLaunchId.notFound
-                        && !(postExitId.valid && postExitId.sameFileAs(existing.id))
+                        && preLaunchDidNotMatchExisting
+                        && postExitDidNotMatchExisting
                         && !samePathSpelling(existing.path, path, cs)) {
-                        // Primary path was verified intact while a distinct deleted alias did not
-                        // exist before launch; remove only the deleted alias entry even when the
-                        // rewritten file reports an incomparable post-exit ID.
+                        // Primary path was verified intact while the failing distinct path was absent or
+                        // replaced before launch and did not resolve to the original file after exit;
+                        // remove only the stale alias entry.
                         removeMatchingAliases(existing, path, cs);
                         continue;
                     }
