@@ -77,6 +77,30 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
     }
     $existing = @($allPending | Where-Object { $_.id -is [string] -and $_.id -eq $id })
     }
+    $validFired = {
+        param($val)
+        if ($val -is [datetime] -or $val -is [datetimeoffset]) { return $true }
+        if ($val -is [string] -and $val.Trim() -ne '') {
+            [datetimeoffset]$parsed = [datetimeoffset]::MinValue
+            return [datetimeoffset]::TryParse($val, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)
+        }
+        return $false
+    }
+    $validOut = {
+        param($val, $actionId)
+        return ($val -is [string] -and $val.Trim() -ne '' -and $val.Contains($actionId, [System.StringComparison]::OrdinalIgnoreCase))
+    }
+    $isAdmittedTerminal = ($existing.Count -eq 1 -and
+        $existing[0].status -eq 'done' -and
+        $null -eq $existing[0].pid -and
+        $null -eq $existing[0].fired -and
+        $existing[0].note -is [string] -and
+        $existing[0].note -match '\bADMITTED-TERMINAL\b')
+    $isProvenDone = ($existing.Count -eq 1 -and
+        $existing[0].status -eq 'done' -and
+        ($existing[0].pid -is [int] -or $existing[0].pid -is [long]) -and $existing[0].pid -gt 0 -and
+        (& $validFired $existing[0].fired) -and
+        (& $validOut $existing[0].out $id))
     if ($existing.Count -ne 1 -or
         $existing[0].id -isnot [string] -or $existing[0].id -ne $id -or
         $existing[0].run -isnot [string] -or $existing[0].run -ne $dispatcher -or
@@ -88,10 +112,7 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         $existing[0].runArgs -isnot [string] -or $existing[0].runArgs -cne $argsText -or
         $existing[0].status -isnot [string] -or $existing[0].status -notin 'pending','fired','done' -or
         ($existing[0].status -eq 'fired' -and -not (($existing[0].pid -is [int] -or $existing[0].pid -is [long]) -and $existing[0].pid -gt 0)) -or
-        ($existing[0].status -eq 'done' -and -not (
-            ($existing[0].pid -is [int] -or $existing[0].pid -is [long]) -and $existing[0].pid -gt 0 -and
-            (($existing[0].fired -is [datetime] -or $existing[0].fired -is [datetimeoffset]) -or ($existing[0].fired -is [string] -and $existing[0].fired.Trim() -ne '')) -and
-            $existing[0].out -is [string] -and $existing[0].out.Trim() -ne ''))) {
+        ($existing[0].status -eq 'done' -and -not ($isProvenDone -or $isAdmittedTerminal))) {
         throw "Cannot reconcile worker $id"
     }
 }

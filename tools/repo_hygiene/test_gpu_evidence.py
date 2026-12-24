@@ -739,8 +739,11 @@ Add-Content "$PSScriptRoot/calls" $Id
                 dict(status='completed'),
                 dict(status='running', pid=None, fired=None, out=None),
                 dict(status='done', pid=None, fired=None, out=None),
-                dict(status='done', pid=4312, fired='', out=r'C:\synthetic\dispatch.log'),
+                dict(status='done', pid=4312, fired='', out=r'C:\synthetic\dispatch-gpu-bench-555555555555-bachelor-1.log'),
+                dict(status='done', pid=4312, fired='no', out=r'C:\synthetic\dispatch-gpu-bench-555555555555-bachelor-1.log'),
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=''),
+                dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out='not-launched'),
+                dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=r'C:\synthetic\dispatch-OTHER-CARD.log'),
                 dict(status='fired', pid=None, fired=None, out=None),
                 dict(status='fired', pid=0, fired='no', out='not-launched'),
             ):
@@ -755,13 +758,13 @@ Add-Content "$PSScriptRoot/calls" $Id
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertFalse(list(req.parent.glob('*.sent')))
             # Crash recovery: a hub row already transitioned to proven terminal 'done'
-            # with pid/fired/out intact reconciles once without scheduling a duplicate.
+            # with pid, valid ISO-8601 fired, and action-bound out reconciles once.
             done_row = dict(
                 orig_rows[0],
                 status='done',
                 pid=4312,
                 fired='2026-12-23T23:20:00Z',
-                out=r'C:\synthetic\dispatch.log',
+                out=rf"C:\synthetic\dispatch-{orig_rows[0]['id']}.log",
             )
             gate.publish(pending, [done_row])
             recovered = subprocess.run(command, capture_output=True, timeout=30)
@@ -774,6 +777,20 @@ Add-Content "$PSScriptRoot/calls" $Id
             again = subprocess.run(command, capture_output=True, timeout=30)
             self.assertEqual(again.returncode, 0, again.stderr)
             self.assertEqual(again.stdout.count(b'QUEUED GPU-'), 0)
+            next(req.parent.glob('*.sent')).unlink()
+            # Crash recovery: ADMITTED-TERMINAL row after rearm with null pid/fired.
+            admitted_row = dict(
+                orig_rows[0],
+                status='done',
+                pid=None,
+                fired=None,
+                note='ADMITTED-TERMINAL: same-run admission proven',
+            )
+            gate.publish(pending, [admitted_row])
+            admitted_rec = subprocess.run(command, capture_output=True, timeout=30)
+            self.assertEqual(admitted_rec.returncode, 0, admitted_rec.stderr)
+            self.assertEqual(admitted_rec.stdout.count(b'QUEUED GPU-'), 1)
+            self.assertEqual(len(list(req.parent.glob('*.sent'))), 1)
             next(req.parent.glob('*.sent')).unlink()
             gate.publish(pending, orig_rows)
             queue_path = hub / 'card-queue.json'
