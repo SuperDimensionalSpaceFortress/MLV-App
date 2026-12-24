@@ -294,7 +294,7 @@ def snapshot_report(snapshot: list[tuple]) -> list[str]:
 
 def _probe(argv: list[str], timeout: int = 60) -> str | None:
     try:
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, creationflags=_NO_WINDOW)
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, creationflags=_NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return done.stdout.strip() if done.returncode == 0 else None
@@ -338,9 +338,9 @@ def _installed_runtime(major: int, minor: int) -> str | None:
     return at if stat.S_ISREG(info.st_mode) else None
 
 
-def detect_runtime(runtime_id: str, need: str = "") -> dict:
-    """Return {"id", "argv", "version"}; argv is None when the runtime is absent. A Python route older than ``need`` is passed over for the
-    next one; when every route is older, the newest of them is returned and the caller reports it."""
+def detect_runtime(runtime_id: str) -> dict:
+    """Return {"id", "argv", "version"}; argv is None when the runtime is absent. For a Python the first route that answers is returned, and
+    its "more" yields the answers of the routes after it, each asked only when the caller takes it."""
     absent = {"id": runtime_id, "argv": None, "version": ""}
     if runtime_id in PS_RUNTIMES:
         exe = shutil.which("powershell.exe" if runtime_id == "powershell-5.1" else "pwsh")
@@ -366,15 +366,16 @@ def detect_runtime(runtime_id: str, need: str = "") -> dict:
         if shutil.which("py"):
             yield ["py", f"-{major}.{minor}"]
 
-    best = absent
-    for argv in candidates():
-        mark = _mark()
-        version = _marked(_probe(argv + ["-c", "import sys;print(chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3])", mark]), mark)
-        if _version_tuple(version)[:2] == (major, minor) and _version_tuple(version) > _version_tuple(best["version"]):
-            best = {"id": runtime_id, "argv": argv, "version": version}
-            if _version_tuple(version) >= _version_tuple(need):
-                break
-    return best
+    def answers():
+        for argv in candidates():
+            mark = _mark()
+            version = _marked(_probe(argv + ["-c", "import sys;print(chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3])", mark]), mark)
+            if _version_tuple(version)[:2] == (major, minor):
+                yield {"id": runtime_id, "argv": argv, "version": version}
+
+    more = answers()
+    first = next(more, None)
+    return {**first, "more": more} if first else absent
 
 
 # --- git ----------------------------------------------------------------------------------------------------
@@ -446,12 +447,21 @@ def match_rows(manifest: dict, changed: list[str]) -> list[tuple[dict, list[str]
 def build_plan(matched: list[tuple[dict, list[str]]], worktree: Path, detect=detect_runtime,
                include_slow: bool = False) -> list[dict]:
     """One task per (suite, runtime). status: RUN | SKIP_ABSENT | SKIP_SLOW | NA. Raises Undecidable on a missing suite file."""
-    cache: dict[tuple[str, str], dict] = {}
+    asked: dict[str, list[dict]] = {}  # runtime -> the answers so far, in route order: no route is asked twice in one plan
 
     def runtime(rid: str, need: str) -> dict:
-        if (rid, need) not in cache:
-            cache[rid, need] = detect(rid, need) if need else detect(rid)
-        return cache[rid, need]
+        """The first answer that is not older than ``need``; when every route is older, the newest one, and the caller reports it."""
+        if rid not in asked:
+            asked[rid] = [detect(rid)]
+        known = asked[rid]
+        for info in known:
+            if _version_tuple(info["version"]) >= _version_tuple(need):
+                return info
+        for info in known[0].get("more", ()):
+            known.append(info)
+            if _version_tuple(info["version"]) >= _version_tuple(need):
+                return info
+        return max(known, key=lambda info: _version_tuple(info["version"]))
 
     tasks: list[dict] = []
     seen: set[tuple] = set()

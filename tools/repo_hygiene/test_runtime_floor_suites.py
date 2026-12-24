@@ -16,6 +16,7 @@ import base64
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -586,7 +587,33 @@ class RunnerTests(unittest.TestCase):
                 low, high = rfs.build_plan(rfs.match_rows(data, ["tools/a.ps1"]), Path(tmp))
                 self.assertEqual(("RUN", first), (low["status"], low["version"]))  # a row without a floor keeps the first answer
                 self.assertEqual(want, (high["status"], high.get("version") or high["note"]))
-                self.assertEqual(asked, len(probed) - 1)  # the first row asked one route
+                self.assertEqual(asked, len(probed))  # both rows together: no route is asked twice
+
+    def test_a_plan_asks_each_route_once_whatever_the_floors_and_their_order(self):
+        floors = {"3.99.1": "RUN", "3.99.2": "RUN", "3.99.9": "SKIP_ABSENT", "": "RUN"}
+        for order in itertools.permutations(floors):
+            for names in ("python3.99 py", "py"):  # the launcher has 3.99.3; python3.99, when there is one, 3.99.0
+                routes, probed = names.split(), []
+
+                def probe(argv, *rest):
+                    probed.append(argv[0])
+                    return argv[-1] + ("3.99.3" if argv[0] == "py" else "3.99.0")
+
+                data = manifest_of(*(row(f"r{floor}", ["tools/a.ps1"], ["python-3.99"], [{"kind": "pytest", "path": f"tools/test_{i}.py"}],
+                                         min_versions={"python-3.99": floor} if floor else {}) for i, floor in enumerate(order)))
+                with (self.subTest(order=order, routes=routes), tempfile.TemporaryDirectory() as tmp,
+                      mock.patch.object(rfs, "_probe", side_effect=probe), mock.patch.dict(os.environ, {"LOCALAPPDATA": ""}),
+                      mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name if name in routes else None)):
+                    (Path(tmp) / "tools").mkdir()
+                    for i in range(len(order)):
+                        (Path(tmp) / "tools" / f"test_{i}.py").write_text("", encoding="utf-8")
+                    plan = rfs.build_plan(rfs.match_rows(data, ["tools/a.ps1"]), Path(tmp))
+                    self.assertEqual([floors[floor] for floor in order], [task["status"] for task in plan])
+                    self.assertEqual(routes, probed)
+
+    def test_output_that_does_not_decode_still_gives_the_version(self):
+        code = "import sys; sys.stdout.buffer.write(b'\\x81\\n' + sys.argv[1].encode() + b'3.99.9\\n')"
+        self.assertEqual("3.99.9", rfs._marked(rfs._probe([sys.executable, "-c", code, "MARK="]), "MARK="))
 
     def test_an_unreadable_profile_does_not_stop_the_other_routes(self):
         probed = []
@@ -644,7 +671,7 @@ class RunnerTests(unittest.TestCase):
     def test_runtime_older_than_min_version_is_skip_absent(self):
         data = manifest_of(row("r", ["tools/a.ps1"], ["pwsh"], [{"kind": "ps-parse"}], min_versions={"pwsh": "7.4"}))
         repo = FixtureRepo(self, data, {"tools/a.ps1": PORTABLE}, {"tools/a.ps1": PORTABLE + "# c\n"})
-        old = lambda rid, need="": {"id": rid, "argv": ["never-run"], "version": "7.2.0"}
+        old = lambda rid: {"id": rid, "argv": ["never-run"], "version": "7.2.0"}
         code, out = repo.run(detect=old)
         self.assertEqual(0, code, out)
         self.assertIn("SKIP_ABSENT pwsh", out)

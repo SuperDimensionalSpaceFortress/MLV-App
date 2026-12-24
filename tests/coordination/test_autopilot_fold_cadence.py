@@ -338,7 +338,7 @@ function Start-Process {
     $global:now += $global:c.spawn
     $global:started = $true
     [pscustomobject]@{ Handle = 0; ExitCode = 0 } | Add-Member -PassThru ScriptMethod Kill { param($tree) $global:killed = $true } |
-        Add-Member -PassThru ScriptMethod WaitForExit { param($ms) $global:waits += $ms; $global:now += [math]::Min($ms, $global:c.child); $global:c.child -le $ms }
+        Add-Member -PassThru ScriptMethod WaitForExit { param($ms) $global:waits += $ms; $global:now += [math]::Min([double]$ms, $global:c.child); $global:c.child -le $ms }
 }
 $cases = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'cases.json') -Raw | ConvertFrom-Json
 $rows = foreach ($case in $cases) {
@@ -360,10 +360,10 @@ ConvertTo-Json -InputObject @($rows) -Compress -Depth 4
         for deadline in (1, 2, 45, 60):   # the smallest, a small one, the retry default, the default; all other times in ms
             limit = deadline * 1000
             step = limit // 20
-            for resolver in [*range(0, limit + 6 * step, step), limit - 1, limit + 1]:
-                for spawn in (0, step, limit):
-                    left = limit - resolver - spawn
-                    for child in {0, max(0, left - 1), max(0, left), max(0, left) + 1, limit, 2 * limit}:
+            for resolver in [*range(0, limit + 6 * step, step), *(limit + d for d in (-1.25, -1, -0.75, -0.25, 0.25, 1))]:
+                for spawn in (0, step, step + 0.5, limit):
+                    left = max(0, limit - resolver - spawn)
+                    for child in {0, max(0, left - 1), left, left + 0.25, left + 1, limit, 2 * limit}:
                         cases.append({'deadline': deadline, 'resolver': resolver, 'spawn': spawn, 'child': child})
         (self.tmp / 'cases.json').write_text(json.dumps(cases), encoding='utf-8')
         r = subprocess.run(PWSH + ['-File', str(self.tmp / 'harness.ps1')], text=True, capture_output=True)
@@ -375,11 +375,13 @@ ConvertTo-Json -InputObject @($rows) -Compress -Depth 4
         for case, row in zip(cases, rows):
             limit, before, child = case['deadline'] * 1000, case['resolver'] + case['spawn'], case['child']
             start = case['resolver'] < limit      # nothing is left: no child is started at all
-            left = max(0, limit - before)
-            done = start and child <= left
-            end = case['resolver'] if not start else before + min(child, left)
+            wait = int(max(0, limit - before))    # whole milliseconds, rounded down: a wait never reaches past the deadline
+            waited = start and before < limit     # a process start that returns at or after the deadline is a timeout, whatever the child did
+            done = waited and child <= wait
+            end = case['resolver'] if not start else before + (min(child, wait) if waited else 0)
             want = {'outcome': 'ok' if done else 'timeout', 'elapsed': round(end / 1000, 2), 'started': start, 'killed': start and not done,
-                    'waits': [left] if start else [], 'now': end}
+                    'waits': [wait] if waited else [], 'now': end}
+            self.assertTrue(not done or end <= limit)
             if {**row, 'elapsed': want['elapsed']} != want or abs(row['elapsed'] - end / 1000) > 0.0051:
                 wrong.append((case, row, want))
         self.assertEqual(wrong[:3], [], f'{len(wrong)} of {len(cases)} points')

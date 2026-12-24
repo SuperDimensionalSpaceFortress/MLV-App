@@ -7,14 +7,15 @@ fallback is `py -3` on a host with no installed runtime.
 The guard reads every tracked .py, .ps1, .psm1, .cmd, .bat and .sh file, the extensionless git hooks and closeout.config.json. A new
 launch through `py` fails with its file and line. ALLOWED holds what remains: a digest of the text of each site and a reason per file, so a
 new launch cannot take the place of an old one and a removed site has to leave the table too. It is a spelling check, not a data-flow
-analysis: a program name assembled at run time is out of its reach, and so is an allowed line moved unchanged to a place where it runs.
-Text that only shows a command (a docstring, a comment, a one-line message) is not a launch.
+analysis: a program name assembled at run time is out of its reach, and so are an allowed line moved unchanged to a place where it runs and
+a spelling that no pattern below names, such as `{py}` without spaces, which is also a placeholder in a text. Text that only shows a command (a docstring, a comment, a one-line message) is not a launch.
 """
 from __future__ import annotations
 
 import ast
 import functools
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -70,26 +71,27 @@ SCRIPT_PATTERNS = [re.compile(p, re.I | re.M) for p in (
     rf"(?:^|[;&|({{=]|\b(?:call|start|then|do|else|exec|env|command|nohup)[ \t])[ \t]*@?{AT}[ \t]+[-$@\"'%\w./\\`^]",
     # the same with no argument; after a bracket or a bar only with .exe, because `ps1|py)` in a regex is a file type
     rf"(?:^|[&;]|[|({{=](?=[ \t]*py\.exe))[ \t]*@?{AT}(?=[ \t]*(?:$|[|;)}}]))",
-    # alone in a block or a subexpression: `{ py }`, `"$(py)"`
-    rf"(?:\{{[ \t]+|\$\([ \t]*){AT}[ \t]*[)}}]",
-    # alone behind a condition: `if exist x py`
-    rf"\bif[ \t]+(?:not[ \t]+)?exist[ \t]+\S+[ \t]+@?{AT}(?=[ \t]*(?:$|[&|)\"']))",
     # `start "title" /min py -3 x`
     rf"^[ \t]*@?start[ \t][^\n]*[ \t]{AT}[ \t]",
     # the launcher as an unquoted parameter value
     rf"(?:(?:Start-Process|Get-Command|\bgcm|\bsaps)[ \t]+|-(?:FilePath|FileName|Name|Exe)(?:[ \t]+|:[ \t]*)){AT}(?![\w.])",
 )]
 # These read the text with messages blanked: `Write-Host 'run C:\\Windows\\py.exe -3 x'` only shows a command.
-SHOWN_PATTERNS = [re.compile(p, re.I) for p in (
+SHOWN_PATTERNS = [re.compile(p, re.I | re.M) for p in (
     # a full path to the launcher
     r"[\\/](?P<at>py\.exe)\b",
+    # alone in a block or a subexpression: `{ py }`, `"$(py)"`
+    rf"(?:\{{[ \t]+|\$\([ \t]*){AT}[ \t]*[)}}]",
+    # alone behind a condition: `if exist x py`
+    rf"\bif[ \t]+(?:not[ \t]+)?exist[ \t]+\S+[ \t]+@?{AT}(?=[ \t]*(?:$|[&|)\"']))",
     # a command text handed to a shell: cmd /c "py -3 x", bash -c 'py -3 x', iex 'py -3 x'
     rf"(?:(?<![\w-])(?:/[ck]|-l?c|-Command)|\biex|\bInvoke-Expression)[ \t]+(?:['\"][ \t]*)?(?:&[ \t]*)?{AT}[ \t]",
 )]
 # And this one the text without quoted strings and trailing comments: there a bare `py -3 ...` or `py x.py` is a launch wherever it stands,
 # as in `if exist x py -3 x` or `NAME=1 py -3 x`. A `label: py -3 x` field is text.
 BARE_PATTERN = re.compile(rf"(?<![\w$.\\/:-])(?<!: )(?<!:\*\* ){AT}[ \t]+(?:-(?:[23][\d.-]*|V:|[mcuBIESsx]|-list)(?![\w-])|[^\s;|&=]+\.pyw?\b)", re.I)
-MESSAGE = re.compile(r"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:'[^'\n]*'|"(?:[^"\n$]|\$(?!\())*"|[^\n|&;'"])*""", re.I | re.M)
+# A message ends where a subexpression starts: `Write-Host $(py)` runs it.
+MESSAGE = re.compile(r"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:'[^'\n]*'|"(?:[^"\n$]|\$(?!\())*"|[^\n|&;'"$]|\$(?!\())*""", re.I | re.M)
 QUOTED = re.compile(r"""'[^'\n]*'|"[^"\n]*\"""")
 LAUNCH_CALLS = {"run", "Popen", "call", "check_call", "check_output", "system", "popen", "getoutput", "getstatusoutput", "which",
                 "create_subprocess_exec", "create_subprocess_shell", "startfile", "execv", "execvp", "execl", "execlp", "spawnv", "spawnl"}
@@ -217,8 +219,9 @@ def json_launches(value: object) -> int:
 
 
 def launch_sites(rel: str, data: bytes) -> list[Site]:
-    text = data.decode("utf-8-sig", "replace")
-    return python_sites(text) if rel.lower().endswith(".py") else script_sites(text)
+    if rel.lower().endswith(".py"):
+        return python_sites(importlib.util.decode_source(data))  # by its byte order mark or coding line, as Python reads it
+    return script_sites(data.decode("utf-8-sig", "replace"))
 
 
 def launch_lines(rel: str, data: bytes) -> list[int]:
@@ -294,6 +297,15 @@ class DetectorTests(unittest.TestCase):
     def test_an_upper_case_suffix_is_still_python(self) -> None:
         self.assertEqual(launch_lines("x.PY", b'subprocess.run(["\\x70y", "-3", "x"])'), [1])
 
+    def test_a_python_file_is_read_in_the_encoding_it_declares(self) -> None:
+        run = f'subprocess.run(["{self.P}", "-3", "x"])\n'.encode("ascii")
+        for name in ("x.PY", "x." + self.P):
+            for head in (b"# coding: cp1252\ncaf\xe9 = 1\n", b"\xef\xbb\xbf# utf-8\ncaf\xc3\xa9 = 1\n", b"# -*- coding: latin-1 -*-\r\nx = '\xe9'\r\n"):
+                with self.subTest(name=name, head=head):
+                    compile(head, name, "exec")
+                    self.assertEqual(launch_lines(name, head), [])
+                    self.assertEqual(launch_lines(name, head + run), [3])
+
     def test_python_text_that_launches_nothing_is_not_flagged(self) -> None:
         for sample in ('"""Run: {p} -3 x\n{p} -3 y\n"""', '# {p} -3 x', 'print("run {p} -3 x")', 'KNOWN = {{"python", "{p}"}}',
                        'subprocess.run([sys.executable, "x.{p}"])', 'EXT = ("sh", "{p}")', 'parts.append("{p} -3 x")', 'x = "happy"'):
@@ -307,7 +319,8 @@ class DetectorTests(unittest.TestCase):
                        "@{p} -3 %*", "call {p}.exe x", 'start "" /min {p} -3 x', "if ($a) {{ {p} $s }}", "& C:\\Windows\\{p}.exe x", "& {P} -3 x",
                        "& {p}.exe `\n  -3 x", "{p}.exe", "& {p}", "{p}.exe | more", "$x = ({p}.exe)", "Start-Process -FilePath:{p}.exe -ArgumentList '-3'", "command {p} -3 x",
                        "if exist setup.{p} {p} -3 setup.{p}", "PYTHONUTF8=1 {p} -3 x", "time {p} x.{p}", 'cmd /c "{p} -3 x"', "bash -c '{p} -3 x'",
-                       "Start-Process cmd.exe -ArgumentList '/c {p} -3 x'", "if ($true) {{ {p} }}", 'Write-Host "$({p})"', 'cmd /c "if exist . {p}"'):
+                       "Start-Process cmd.exe -ArgumentList '/c {p} -3 x'", "if ($true) {{ {p} }}", 'Write-Host "$({p})"', 'cmd /c "if exist . {p}"',
+                       "Write-Host $({p})", "echo x $({p}) y", "Write-Host 'x'; if ($true) {{ {p} }}"):
             code = sample.format(p=self.P, P=self.P.upper())
             with self.subTest(code=code):
                 self.assertEqual(launch_lines("x.ps1", ("\n" + code).encode("utf-8")), [2])
@@ -316,7 +329,8 @@ class DetectorTests(unittest.TestCase):
         for sample in ("# {p} -3 x", "<#\n{p} -3 x\n#>", "rem {p} -3 x", ":: {p} -3 x", "Join-Path $r 'x.{p}'", "$px -gt 1 -or ${p} -gt 2",
                        "& ${p} $script", "Write-Host 'run {p} -3 x'", "echo {p} -3 x",
                        "'(?i)^(python|{p})$'", "'ps1|{p}|cmd'", "'install manager ({p})'", "Write-Host 'Run C:\\Windows\\{p}.exe -3 x'",
-                       "Get-Date # then {p} -3 x", "Get-Date # example: Start-Process {p}.exe", 'Write-Host "use {p} -3 x"', "if ($n -eq '{p}.exe') {{ 1 }}", "cat <<'PY'\n1\nPY", "check: {p} -3 -m pytest x"):
+                       "Get-Date # then {p} -3 x", "Get-Date # example: Start-Process {p}.exe", 'Write-Host "use {p} -3 x"', "if ($n -eq '{p}.exe') {{ 1 }}", "cat <<'PY'\n1\nPY", "check: {p} -3 -m pytest x",
+                       "Write-Host '{{ {p} }}'", "Write-Host '$({p})'", "Write-Host 'if exist . {p}'", 'echo "if exist . {p}"', 'throw "use {{ {p} }}"'):
             code = sample.format(p=self.P)
             with self.subTest(code=code):
                 self.assertEqual(script_launch_lines(code), [])
@@ -335,6 +349,7 @@ class DetectorTests(unittest.TestCase):
                      ["cmd.exe", "/c", f"if exist . {self.P}"]):
             with self.subTest(argv=argv):
                 self.assertEqual(json_launches({"argv": argv}), 1)
+        self.assertEqual(json_launches({"argv": ["bash", "-c", f'echo "if exist . {self.P}"']}), 0)
 
 
 @unittest.skipUnless(os.name == "nt" and PWSH, "needs Windows and pwsh")
@@ -395,6 +410,8 @@ class ResolverTests(unittest.TestCase):
             return Path(self.resolve(str(self.tmp))["Exe"]).parent.name
 
         self.assertEqual(chosen(), "pythoncore-3.14-64")
+        dll.write_bytes(b"")
+        self.assertEqual(chosen(), "pythoncore-3.12-64", "an empty DLL")
         dll.unlink()
         self.assertEqual(chosen(), "pythoncore-3.12-64", "no DLL")
         dll.mkdir()

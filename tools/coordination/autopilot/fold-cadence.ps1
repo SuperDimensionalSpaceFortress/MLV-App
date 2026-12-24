@@ -150,6 +150,7 @@ function New-FoldStopwatch { [Diagnostics.Stopwatch]::StartNew() }   # the clock
 function Invoke-RecallAttempt {
     # One run of `doctrine_recall.py --fold-debt` under a hard deadline; the child tree is killed at the deadline. The clock starts before
     # Python is looked for: the child gets the time that is left, and with none left no child is started and the outcome is timeout.
+    # The lookup and the process start themselves cannot be interrupted: when one of them is slow, the timeout is returned late.
     # outcome: ok (exit 0) | timeout (our deadline) | unknown-sha (exit 3) | git-failure (exit 4) | failed (any other exit).
     # A launcher that cannot start throws (the caller types that as 'error').
     param([string]$PythonCommand, [string]$Script, [string]$Sha, [string]$Bus, [int]$DeadlineSec, [double]$GitSec, [double]$FetchSec)
@@ -173,7 +174,9 @@ function Invoke-RecallAttempt {
             $p = Start-Process -FilePath $PythonCommand -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
             $null = $p.Handle
         }
-        if ($null -eq $p -or -not $p.WaitForExit([int][math]::Max(0, $DeadlineSec * 1000 - $sw.Elapsed.TotalMilliseconds))) {
+        $left = $DeadlineSec * 1000 - $sw.Elapsed.TotalMilliseconds
+        # rounded down, so the wait never reaches past the deadline; a start that returned too late is a timeout even if the child has exited
+        if ($null -eq $p -or $left -le 0 -or -not $p.WaitForExit([int][math]::Floor($left))) {
             try { if ($null -ne $p) { $p.Kill($true) } } catch {}
             $r.outcome = 'timeout'
         } else {
