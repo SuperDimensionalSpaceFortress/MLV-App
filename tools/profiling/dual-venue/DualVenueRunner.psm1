@@ -2827,7 +2827,7 @@ function Test-DvIsOne {
 # logs of 2026-12-23). The log's first line names its build, so a record is whole only in the one form its build writes, and a cut newer record is never taken for an older one.
 # test_playback_debayer_leg.py reads the same lists out of the app source and fails when they differ.
 $script:DvDebayerShapes = @{
-    n = '0|[1-9][0-9]{0,8}'; f = '0|[1-9][0-9]{0,8}'   # a count; f: a count of presented frames, so never above presented_frames
+    n = '0|[1-9][0-9]{0,8}'; f = '0|[1-9][0-9]{0,8}'   # a count; f: a count of presented frames
     u = '0|[1-9][0-9]{0,19}'; i = '0|-?[1-9][0-9]{0,8}'; b = '[01]'; ms = '-?(0|[1-9][0-9]*)\.[0-9]{3}'; na = 'na|-?(0|[1-9][0-9]*)\.[0-9]{3}'
     q = '"[^"\x00-\x1F]*"'; w = '[a-z0-9_-]+'; r = 'unknown|0|[1-9][0-9]{0,19}'; nonce = '[0-9a-f]{32}'
     per = 'none|[A-Za-z0-9_-]+:(0|[1-9][0-9]{0,8})(,[A-Za-z0-9_-]+:(0|[1-9][0-9]{0,8}))*'   # <reason>:<frames>, comma separated
@@ -2891,19 +2891,17 @@ $script:DvDebayerPatterns = $null
 
 function Get-DvDebayerPatterns {
     # each record kind's patterns, built once from the table above: `lines` holds, for each number of later groups, the one whole line the app prints (optional [time] [level] [thread] prefix, the
-    # marker, every field in order, one space apart, each value of its shape, nothing else; every value a named group), `mention` the marker in any case, `keys` one of the record's own fields, `presented` its f fields
+    # marker, every field in order, one space apart, each value of its shape, nothing else; every value a named group), `mention` the marker in any case, `keys` one of the record's own fields
     if ($null -ne $script:DvDebayerPatterns) { return $script:DvDebayerPatterns }
     $built = [ordered]@{}
     $edge = $script:DvNameChar
     foreach ($kind in $script:DvDebayerRecords.Keys) {
         $row = $script:DvDebayerRecords[$kind]
         $names = [System.Collections.Generic.List[string]]::new()
-        $presented = [System.Collections.Generic.List[string]]::new()
         $groups = @(foreach ($group in @($row.fields) + @($row['later'] | Where-Object { $_ })) {
                 (@($group.Split(' ')) | ForEach-Object {
                         $key, $shape = $_.Split(':', 2)
                         $names.Add($key)
-                        if ($shape -ceq 'f') { $presented.Add($key) }
                         " $key=(?<$key>$(if ($script:DvDebayerShapes.ContainsKey($shape)) { $script:DvDebayerShapes[$shape] } else { $shape }))" }) -join ''
             })
         $head = $(if ($kind -ceq 'policy') { 'interaction_trace event=' } else { '' }) + $row.marker
@@ -2914,7 +2912,6 @@ function Get-DvDebayerPatterns {
                 })
             mention = [regex]::new("(?<!$edge)$([regex]::Escape($row.marker))(?!$edge)", $script:DvCi)
             keys = [regex]::new("(?<!$edge)(?:$($names -join '|'))=", $script:DvCi)
-            presented = $presented
         }
     }
     $script:DvDebayerPatterns = $built
@@ -3032,9 +3029,11 @@ function Get-DvPlaybackDebayerEvidence {
     with it? Read ONLY from the app's own run log. The one `gui_smoke.playback_policy` record must say playback_debayer_forced=1 with this request and this effective value.
     That record is written at start, so the measured session's own records must agree too: every presented frame took the leg's backend route (gpu_summary), none came from a
     reduced reconstruction (cpu / gpu recon scale and reuse summaries) or a proxy (prep_summary, scale_active_last, every per-present frame record), and the engine is the one asked for (debayer_detail_summary).
-    WHAT THE ENGINE FIELDS PROVE (r3, adversary on 3770689d A1): the mode is the LAST frame's (0 bilinear, 1 AMaZE), and the Bilinear count covers every presented frame. So a Bilinear leg
-    is proved for every frame; a CUDA AMaZE leg is too, by its presenter's own count (texture_present_split); a CPU AMaZE leg is proved to have had no Bilinear frame and to have
-    ended on AMaZE, but the app logs no count of the other engines (2 to 8), so a switch to one of those and back during play leaves no trace in the log.
+    WHAT HONOURED CLAIMS (r6, hub ruling 20261224T0842Z): the app, as we build it, ran the requested debayer on every measured frame and did not fall back. The threat is an honest app that
+    falls back without saying so. HONOURED does NOT promise that nobody edited the log: a forged or hand-edited log is out of scope, so a rule belongs here only when the app can write the log it refuses.
+    WHAT PROVES THE ENGINE: the Bilinear count covers every presented frame, so it proves a Bilinear leg. A CUDA AMaZE leg is proved by its presenter's own count (texture_present_split). A CPU
+    AMaZE leg is proved by two counts together: no frame had Bilinear selected, and every frame was requested on the debayered-16 route with engine 0 or 1 (honour_scale_refusal_counts).
+    NOT PROVED: a CPU AMaZE frame whose kernel failed (out of memory) is presented black, never through another debayer, and the log keeps no count of those.
     FAIL CLOSED (r4): the log is parsed once into whole app records (Read-DvDebayerRecords) and the verdict comes from that list alone: HONOURED needs each of them once, in the order the app
     writes them, all agreeing on the backend, the debayer, the scale and the frame count. Anything missing, doubled, cut, out of order or contradictory blocks with its own reasonCode. A field of the block
     stays $null until it was read. A leg that does not name the key never blocks. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it.
@@ -3166,7 +3165,15 @@ function Get-DvPlaybackDebayerEvidence {
     $isAmaze = & $same $want 'amaze'
     if ($out.engineMode -ne $(if ($isAmaze) { 1 } else { 0 })) { return (& $refuse 'ENGINE_MISMATCH' "the measured session says debayer_engine_mode_last=$($out.engineMode) (0 bilinear, 1 AMaZE), not the $want the leg names") }
     if ($bilinear -ne $(if ($isAmaze) { 0 } else { $presented })) { return (& $refuse 'ENGINE_MISMATCH' "the debayer was switched during the measured session: $bilinear of $presented presented frames had Bilinear selected, and the leg names $want") }
-    if (-not $isCpu) {
+    if ($isCpu) {
+        # The mode above is the last frame's, and the Bilinear count says nothing about engines 2 to 8. The debayered-16 route does: the app names each frame's refusal of a reduced recon in a fixed order
+        # (Debayered16ReconReusePolicy.h debayered16HonourScaleRefusal), an engine that is neither 0 nor 1 just before scale 1, so "scale_unsupported" also says that the frame's engine was 0 or 1.
+        # Any other name, or a frame outside that route (a playbackProcessing "receipt" leg renders processed-8 and has no such count), leaves the frame's engine unsaid.
+        $asked = $own['reuse'][0].f['honour_scale_refusal_counts'].Value
+        if ($asked -cmatch '(\A|,)unsupported_debayer:') { return (& $refuse 'ENGINE_MISMATCH' "the debayer was switched during the measured session: honour_scale_refusal_counts=$asked names frames whose engine was neither Bilinear nor AMaZE") }
+        if ($isAmaze -and -not (& $same $asked "scale_unsupported:$presented")) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session does not say which engine each frame ran: honour_scale_refusal_counts=$asked, not scale_unsupported:$presented") }
+    }
+    else {
         # The CUDA route can present a frame through its Bilinear fallback and still count it as a texture frame. Only the AMaZE presenter writes texture_present_split: one record per
         # present path, and the first present of a path is left out of its frames (PlaybackTexturePresentSplit.h), so the frames it drew are the sum of (frames + 1).
         if ($splits.Count -eq 0) { return (& $refuse 'EVIDENCE_UNREADABLE' "the run log has no playback_smoke.texture_present_split record for the measured session $session, so nothing says the AMaZE presenter drew its frames") }
@@ -3175,46 +3182,6 @@ function Get-DvPlaybackDebayerEvidence {
         if ($drawn -ne $presented) { return (& $refuse 'ENGINE_MISMATCH' "the CUDA AMaZE presenter drew $drawn of the $presented presented frames (playback_smoke.texture_present_split)") }
     }
 
-    # ---- the counts no rule above reads: a record that contradicts itself or the session's frames is not the app's ----
-    $faults = [System.Collections.Generic.List[string]]::new()
-    $patterns = Get-DvDebayerPatterns
-    foreach ($kind in $own.Keys) {
-        foreach ($record in $own[$kind]) { foreach ($key in $patterns[$kind].presented) { if ($record.f[$key].Success -and [long]$record.f[$key].Value -gt $presented) { $faults.Add("$kind $key=$($record.f[$key].Value) is above the $presented presented frames") } } }
-    }
-    $equal = { param([string]$what, [long]$is, [long]$must) if ($is -ne $must) { $faults.Add("$what is $is, not $must") } }
-    $atMost = { param([string]$what, [long]$is, [long]$most) if ($is -gt $most) { $faults.Add("$what is $is, above $most") } }
-    # a counted reason list (joinCounts, MainWindow.cpp:39538, over a map): "none" when it counted nothing, else each name once, the last reason among them
-    $total = { param([string]$kind, [string]$key, [string]$lastKey)
-        $sum = [long]0; $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $text = $own[$kind][0].f[$key].Value; $last = $own[$kind][0].f[$lastKey].Value
-        foreach ($part in $text.Split(',')) { if ($part -cne 'none') { $sum += [long]$part.Split(':')[1]; if ([long]$part.Split(':')[1] -eq 0) { $faults.Add("$kind $key names $($part.Split(':')[0]) with no frame, and the app lists only what it counted") }; if (-not $names.Add($part.Split(':')[0])) { $faults.Add("$kind $key names $($part.Split(':')[0]) twice") } } }
-        if (-not $(if ($names.Count -eq 0) { & $same $last 'unset' } else { $names.Contains($last) })) { $faults.Add("$kind $lastKey=$last is not a reason $key counts") }
-        $sum }
-    $reconned = (& $v 'reuse' 'debayered16_recon_consumed_frames') + (& $v 'reuse' 'debayered16_own_recon_frames')
-    & $equal 'cpu_recon reduced and full frames together' ((& $v 'cpu_recon' 'reduced_recon_frames') + (& $v 'cpu_recon' 'full_recon_frames')) $presented
-    & $equal 'prep refusal_counts together' (& $total 'prep' 'refusal_counts' 'playback_prep_reduced_refusal_reason') $prepared
-    & $equal 'prep pointwise_fast_refusal_counts together' (& $total 'prep' 'pointwise_fast_refusal_counts' 'playback_prep_pointwise_fast_refusal') $prepared
-    & $equal 'reuse honour_scale_refusal_counts together' (& $total 'reuse' 'honour_scale_refusal_counts' 'honour_scale_refusal_last') $reconned
-    & $atMost 'prep downscale_branch_counts together' (& $total 'prep' 'downscale_branch_counts' 'playback_prep_downscale_branch') $presented
-    & $atMost 'reuse consumed and own recon frames together' $reconned $presented
-    # (counted only on the CPU route; counted only for a frame that ran its own recon; counted only in a session latched at a reduced scale)
-    foreach ($key in 'fused8_frames', 'playback_prep_pointwise_fast_frames', 'handoff_borrowed_rgb16_frames') { & $atMost "prep $key" (& $v 'prep' $key) $prepared }
-    $refused = [long]0; foreach ($key in 'refused_acquisition_failed', 'refused_gpu_playback_recon', 'refused_settings_changed_during_recon', 'refused_settings_changed_since_recon') { $refused += & $v 'reuse' $key }
-    & $atMost 'reuse refused frames together' $refused (& $v 'reuse' 'debayered16_own_recon_frames')
-    & $equal 'gpu_recon full_recon_frames of a session at scale 1' (& $v 'gpu_recon' 'full_recon_frames') 0
-    foreach ($split in $splits) {
-        $s = { param([string]$key) [long]$split.f[$key].Value }
-        foreach ($pair in @(@('painted', 'frames'), @('tail_window_known', 'frames'), @('recon_in_flight', 'frames'), @('any_slip_events', 'frames'), @('slip_events', 'any_slip_events'), @('slip_recon_in_flight', 'slip_events'))) {
-            & $atMost "split $($pair[0])" (& $s $pair[0]) (& $s $pair[1])
-        }
-        if (-not $split.f['amaze_route'].Success) { continue }   # (a build whose record ends before the route fields)
-        $routes = @('inline', 'slot', 'slot_fallback', 'warm_reuse', 'bridge', 'gl_compute' | Where-Object { $split.f["amaze_route_$_"].Success -and (& $s "amaze_route_$_") -gt 0 })
-        $sum = [long]0; foreach ($route in $routes) { $sum += & $s "amaze_route_$route" }
-        & $equal 'split amaze_route counts together' $sum (& $s 'frames')
-        $says = $(if ($routes.Count -eq 0) { 'inline' } elseif ($routes.Count -eq 1) { $routes[0] } else { 'mixed' })   # (PathAggregator::amazeRouteSummary)
-        if (-not (& $same $split.f['amaze_route'].Value $says)) { $faults.Add("split amaze_route=$($split.f['amaze_route'].Value), but its counts say $says") }
-    }
-    if ($faults.Count -ne 0) { return (& $refuse 'EVIDENCE_CONTRADICTORY' "the measured session's records contradict each other: $($faults -join '; ')") }
     $out.verdict = 'HONOURED'
     $out
 }

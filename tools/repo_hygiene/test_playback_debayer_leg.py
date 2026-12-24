@@ -681,8 +681,8 @@ def r4_cases() -> dict[str, tuple[dict, str, str | None]]:
     ok, cpu, gpu = [policy()], session_records(), session_records("cuda")
     amaze, cuda, heavy = spec_for("amaze"), spec_for("amaze", "cuda"), spec_for("amaze", telemetryArm="HEAVY")
     default = {"backends": ["cpu"], "scaleFactor": 1, "generatorArgs": {KEY: "amaze"}}
-    unreadable, no_policy, proxy, route, order, contradictory = ("PLAYBACK_DEBAYER_" + r for r in (
-        "EVIDENCE_UNREADABLE", "POLICY_LINE_UNREADABLE", "PROXY", "ROUTE_MISMATCH", "EVIDENCE_OUT_OF_ORDER", "EVIDENCE_CONTRADICTORY"))
+    unreadable, no_policy, proxy, route, order = ("PLAYBACK_DEBAYER_" + r for r in (
+        "EVIDENCE_UNREADABLE", "POLICY_LINE_UNREADABLE", "PROXY", "ROUTE_MISMATCH", "EVIDENCE_OUT_OF_ORDER"))
     short = "playback_smoke.texture_present_split session=3 path=window frames=899{} any_slip_avg_amaze_handoff_ms=0.000"
     one, summary = [1] * 900, SUMMARY
     with_ = lambda name, **fields: run_log(ok, {**cpu, name: put(cpu[name], **fields)})
@@ -717,14 +717,6 @@ def r4_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A3 a source that was already reduced": (amaze, with_("prep", refusal_counts="scale_1:899,source_already_reduced:1"), proxy),
         "A3 a reduced scale the recon honoured": (amaze, with_("reuse", honour_scale_refusal_counts="admitted:900"), proxy),
         "A3 a frame record that asked for half scale": (heavy, run_log(ok, cpu, frames=[put(rows[0], scale_request=2), *rows[1:]]), proxy),
-        "A3 refusal counts of other frames": (amaze, with_("prep", refusal_counts="scale_1:899"), contradictory),
-        "A3 recon frames of another run": (amaze, with_("cpu_recon", full_recon_frames=899), contradictory),
-        "A3 a count above presented no rule names": (amaze, with_("prep", fused8_frames=901), contradictory),
-        "A3 honour counts of other frames": (amaze, with_("reuse", honour_scale_refusal_counts="scale_unsupported:901"), contradictory),
-        "A3 more painted frames than drawn": (cuda, split(painted=900), contradictory),
-        "A3 slips above the frames": (cuda, split(slip_events=3), contradictory),
-        "A3 presenter routes of other frames": (cuda, split(amaze_route_slot=898), contradictory),
-        "A3 a presenter route its counts deny": (cuda, split(amaze_route="bridge"), contradictory),
         "A3 a mixed presenter route": (cuda, split(amaze_route="mixed", amaze_route_slot=898, amaze_route_inline=1), None),
         "A4 a CUDA presenter record in a CPU run": (amaze, run_log(ok, {"route": cpu["route"], "split window": gpu["split window"], **cpu}), route),
         "A4 the same at the end of the log": (amaze, run_log(ok, cpu, extra=[gpu["split window"]]), order),
@@ -744,7 +736,7 @@ def r4b_cases() -> dict[str, tuple[dict, str, str | None]]:
     """r4, the pass on 52afea8f: its A1 to A5 (each read HONOURED there) with close variants. Its A6 is not a fault: see the location cases of r3b."""
     ok, cpu, gpu = [policy()], session_records(), session_records("cuda")
     amaze, cuda, heavy = spec_for("amaze"), spec_for("amaze", "cuda"), spec_for("amaze", telemetryArm="HEAVY")
-    unreadable, order, route, proxy, contradictory = ("PLAYBACK_DEBAYER_" + r for r in ("EVIDENCE_UNREADABLE", "EVIDENCE_OUT_OF_ORDER", "ROUTE_MISMATCH", "PROXY", "EVIDENCE_CONTRADICTORY"))
+    unreadable, order, proxy = ("PLAYBACK_DEBAYER_" + r for r in ("EVIDENCE_UNREADABLE", "EVIDENCE_OUT_OF_ORDER", "PROXY"))
     with_ = lambda name, **fields: run_log(ok, {**cpu, name: put(cpu[name], **fields)})
     on_gpu = lambda name, **fields: run_log(ok, {**gpu, name: put(gpu[name], **fields)})
     gl = put(gpu["split window"], amaze_route="gl_compute", amaze_route_slot=0, amaze_route_gl_compute=899)
@@ -765,22 +757,14 @@ def r4b_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A1 a named build of this tree's form": (cuda, run_log([meta("12" * 20), *ok], gpu), None),
         "A2 the same record after the measured session's last": (amaze, "\n".join([*lines, foreign[0]]) + "\n", None),
         "A2 the same record before the measured session": (amaze, "\n".join([lines[0], foreign[0], *lines[1:]]) + "\n", None),
-        "A3 a reason that was never counted": (amaze, with_("prep", refusal_counts="foreign_reason:900"), contradictory),
-        "A3 a reason with nothing counted": (cuda, on_gpu("prep", playback_prep_reduced_refusal_reason="scale_1"), contradictory),
         "A3 two different reasons": (amaze, with_("prep", refusal_counts="other:1,scale_1:899"), None),
-        "A4 GPU recon frames in a CUDA session at scale 1": (cuda, on_gpu("gpu_recon", full_recon_frames=900), contradictory),
         "A4 a GPU recon scale without a recon": (cuda, on_gpu("gpu_recon", recon_scale_last=1), proxy),
-        "A4 refused frames that ran no recon of their own": (amaze, with_("reuse", refused_gpu_playback_recon=900), contradictory),
         "A4 refused frames that did": (amaze, with_("reuse", debayered16_recon_consumed_frames=898, debayered16_own_recon_frames=2, refused_gpu_playback_recon=1, refused_acquisition_failed=1), None),
         "A5 frame records without frame telemetry": (heavy, run_log(ok, cpu, frames=rows).replace(" frame_telemetry=1 ", " frame_telemetry=0 "), unreadable),
     }
     for i in range(2, len(lines)):
         for record in foreign:
             out[f"A2 another session's {marker_of(record)} before line {i + 1}"] = (amaze, "\n".join([*lines[:i], record, *lines[i:]]) + "\n", order)
-    for name, key, reason in (("prep", "refusal_counts", "scale_1"), ("prep", "downscale_branch_counts", "fast"), ("prep", "pointwise_fast_refusal_counts", "none"), ("reuse", "honour_scale_refusal_counts", "scale_unsupported")):
-        out[f"A3 {key} names one reason twice"] = (amaze, with_(name, **{key: f"{reason}:450,{reason}:450"}), contradictory)
-    for key in ("fused8_frames", "playback_prep_pointwise_fast_frames", "handoff_borrowed_rgb16_frames"):
-        out[f"A4 {key} without a CPU route frame"] = (cuda, on_gpu("prep", **{key: 900}), contradictory)
     return out
 
 
@@ -788,8 +772,7 @@ def r5_cases() -> dict[str, tuple[dict, str, str | None]]:
     """r5, the pass on 8e6f81e2: its A1 to A5 (each read HONOURED there) with close variants."""
     ok, cpu, gpu = [policy()], session_records(), session_records("cuda")
     amaze, cuda = spec_for("amaze"), spec_for("amaze", "cuda")
-    unreadable, order, contradictory = ("PLAYBACK_DEBAYER_" + r for r in ("EVIDENCE_UNREADABLE", "EVIDENCE_OUT_OF_ORDER", "EVIDENCE_CONTRADICTORY"))
-    with_ = lambda name, **fields: run_log(ok, {**cpu, name: put(cpu[name], **fields)})
+    unreadable, order = ("PLAYBACK_DEBAYER_" + r for r in ("EVIDENCE_UNREADABLE", "EVIDENCE_OUT_OF_ORDER"))
     gl = put(gpu["split window"], amaze_route="gl_compute", amaze_route_slot=0, amaze_route_gl_compute=899)
     header = meta(ENDS_BEFORE_ROUTE).split(',"command_line"')[0]
     cut_record = {**gpu, "split window": gl.split(" amaze_route=")[0]}
@@ -802,12 +785,39 @@ def r5_cases() -> dict[str, tuple[dict, str, str | None]]:
         "A2 another session's unlisted record after the last": (amaze, "\n".join([*lines, bad_frames.format(4)]) + "\n", None),
         "A2 another session's unlisted record before the first": (amaze, "\n".join([lines[0], bad_frames.format(4), *lines[1:]]) + "\n", None),
         "A3 a LIGHT leg without frame telemetry": (amaze, run_log(ok, cpu).replace(" frame_telemetry=1 ", " frame_telemetry=0 "), unreadable),
-        "A5 a last reason counted zero times": (amaze, with_("prep", downscale_branch_counts="fast:0"), contradictory),
-        "A5 a zero beside a counted reason": (amaze, with_("prep", downscale_branch_counts="fast:0,other:900"), contradictory),
     }
     for i in range(2, len(lines)):
         for name, record in (("bad frames", bad_frames.format(4)), ("bad frames in capitals", bad_frames.format(4).upper().replace("SESSION=", "session=")), ("an unknown record", "playback_smoke.later_record session=4 x=1")):
             out[f"A2 another session's {name} before line {i + 1}"] = (amaze, "\n".join([*lines[:i], record, *lines[i:]]) + "\n", order)
+    return out
+
+
+HONOUR_NAMES = ("admitted", "kill_switch", "not_playing", "not_cpu_preview_route", "gpu_preview_route", "gpu_debayer", "gpu_recon_texture_route", "unsupported_debayer", "scale_unsupported",
+                "prep_would_not_reduce")   # debayered16HonourScaleRefusalName, in the order debayered16HonourScaleRefusal decides
+
+
+def engine_trace(records: dict[str, str], **counts: int) -> dict[str, str]:
+    """The records of a session whose debayered-16 frames were counted under these names (the app's joinCounts prints a sorted map, and "none" for no frame at all)."""
+    counts = {k: v for k, v in counts.items() if v}
+    text = ",".join(f"{k}:{counts[k]}" for k in sorted(counts)) or "none"
+    return {**records, "reuse": put(records["reuse"], honour_scale_refusal_counts=text, honour_scale_refusal_last=max(counts, default="unset"), debayered16_recon_consumed_frames=sum(counts.values()))}
+
+
+def r6_cases() -> dict[str, tuple[dict, str, str | None]]:
+    """r6: A1 of the pass on 61c68fd3 (it read HONOURED there) with every other name the app can count, and the CPU AMaZE frames the debayered-16 route never saw."""
+    ok, cpu, bil = [policy()], session_records(), [policy(request="bilinear", effective="bilinear")]
+    amaze, engine, unreadable = spec_for("amaze"), "PLAYBACK_DEBAYER_ENGINE_MISMATCH", "PLAYBACK_DEBAYER_EVIDENCE_UNREADABLE"
+    out: dict[str, tuple[dict, str, str | None]] = {
+        "A1 one frame of another engine in an AMaZE leg": (amaze, run_log(ok, engine_trace(cpu, scale_unsupported=899, unsupported_debayer=1)), engine),
+        "A1 every frame but the last of another engine": (amaze, run_log(ok, engine_trace(cpu, scale_unsupported=1, unsupported_debayer=899)), engine),
+        "A1 one frame of another engine in a Bilinear leg": (spec_for("bilinear"), run_log(bil, engine_trace(session_records(engine="0"), scale_unsupported=899, unsupported_debayer=1)), engine),
+        "an AMaZE leg on the processed-8 route": (amaze, run_log(ok, engine_trace(session_records(prepared=0))), unreadable),
+        "an AMaZE leg with one processed-8 frame": (amaze, run_log(ok, engine_trace(cpu, scale_unsupported=899)), unreadable),
+        "a Bilinear leg on the processed-8 route": (spec_for("bilinear"), run_log(bil, engine_trace(session_records(engine="0", prepared=0))), None),
+    }
+    for name in HONOUR_NAMES:
+        if name not in ("scale_unsupported", "unsupported_debayer"):
+            out[f"A1 one frame counted as {name}"] = (amaze, run_log(ok, engine_trace(cpu, **{"scale_unsupported": 899, name: 1})), "PLAYBACK_DEBAYER_PROXY" if name == "admitted" else unreadable)
     return out
 
 
@@ -832,15 +842,15 @@ def oracle(rng: random.Random) -> tuple[dict, str, str | None]:
     build = []
     if rng.random() < 0.5:   # a build whose presenter record ends before its route fields
         records, build = {k: v.split(" amaze_route=")[0] for k, v in records.items()}, [meta(ENDS_BEFORE_ROUTE)]
-    odd = rng.choice((None,) * 12 + ("factor", "session scale", "counts", "full"))   # one more fact no other field agrees with
+    odd = rng.choice((None,) * 12 + ("factor", "session scale"))   # one more fact that names a reduced scale
+    seen = near(n) if cpu and rng.random() < 0.5 else n   # the frames the debayered-16 route saw, and how many of them ran an engine that is neither 0 nor 1
+    others = min(seen, rng.choice((1, n))) if cpu and rng.random() < 0.08 else 0
+    if cpu:
+        records = engine_trace(records, scale_unsupported=seen - others, unsupported_debayer=others)
     if odd == "factor":
         records["prep"] = put(records["prep"], playback_prep_reduced_factor=2)
     elif odd == "session scale":
         records["gpu_recon"] = put(records["gpu_recon"], session_scale=4)
-    elif odd == "counts":
-        records["prep"] = put(records["prep"], refusal_counts="scale_1:999999998", playback_prep_reduced_refusal_reason="scale_1")
-    elif odd == "full":
-        records["cpu_recon"] = put(records["cpu_recon"], full_recon_frames=n - 1)
     lines = run_log([policy(request=want, effective=want)], records, scale_active=str(scale), presented=str(n), frames=frame_records(scales)).splitlines()
     spec = spec_for(want, backend, telemetryArm=arm)
     whole_log = lambda: "\n".join([*build, *lines]) + "\n"
@@ -872,14 +882,16 @@ def oracle(rng: random.Random) -> tuple[dict, str, str | None]:
         return answer("PROXY")
     if f["available"] > n or (cpu and f["available"] != n):
         return answer("EVIDENCE_UNREADABLE")
-    if mode != want_mode or f["bilinear"] != (0 if want_mode else n):
+    if mode != want_mode or f["bilinear"] != (0 if want_mode else n) or others:
         return answer("ENGINE_MISMATCH")
+    if cpu and want_mode and seen != n:
+        return answer("EVIDENCE_UNREADABLE")
     if not cpu:
         if not splits:
             return answer("EVIDENCE_UNREADABLE")
         if sum(c for _, c in splits) != n:
             return answer("ENGINE_MISMATCH")
-    return answer("EVIDENCE_CONTRADICTORY" if odd else None)
+    return answer(None)
 
 
 # ---- the app source, read for the record formats (never a list kept here) ----
@@ -1046,10 +1058,20 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
 
     def test_r3_every_adversary_input_and_its_variant(self) -> None:
         table = {**r3_cases(), **{"second pass, " + name: row for name, row in r3b_cases().items()}, **{"r4, " + name: row for name, row in r4_cases().items()},
-                 **{"r4 second pass, " + name: row for name, row in r4b_cases().items()}, **{"r5, " + name: row for name, row in r5_cases().items()}}
+                 **{"r4 second pass, " + name: row for name, row in r4b_cases().items()}, **{"r5, " + name: row for name, row in r5_cases().items()},
+                 **{"r6, " + name: row for name, row in r6_cases().items()}}
         for (name, (_spec, _log, reason)), v in zip(table.items(), self.answers([row[:2] for row in table.values()])):
             with self.subTest(case=name):
                 self.assertEqual((v["verdict"], v["reasonCode"]), ("HONOURED", None) if reason is None else ("NOT_HONOURED", reason), v)
+
+    def test_r6_the_app_names_another_engine_just_before_scale_1(self) -> None:
+        """"scale_unsupported" says that a frame's engine was 0 or 1 only while the app decides the engine first: the names and their order, out of the app's own source."""
+        source = (ROOT / "platform" / "qt" / "Debayered16ReconReusePolicy.h").read_text(encoding="utf-8")
+        said = dict(re.findall(r'case Debayered16HonourScaleRefusal::(\w+): return "(\w+)";', source))
+        body = source.split("inline Debayered16HonourScaleRefusal debayered16HonourScaleRefusal(", 1)[1].split("\n}", 1)[0]
+        decided = [said[name] for name in re.findall(r"return Debayered16HonourScaleRefusal::(\w+);", body)]
+        self.assertEqual(decided, [*HONOUR_NAMES[1:], "admitted"])
+        self.assertIn("if( in.debayerType != 0 && in.debayerType != 1 ) return Debayered16HonourScaleRefusal::UnsupportedDebayer;", body)
 
     def test_r5_a_build_is_named_only_by_a_header_line_a_json_reader_accepts(self) -> None:
         """Differential: every cut of an older build's header line, in front of that build's records, against Python's JSON reader."""
@@ -1103,7 +1125,7 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
         rows = [oracle(rng) for _ in range(600)]
         reasons = {reason for _, _, reason in rows}
         self.assertEqual(reasons, {None, *("PLAYBACK_DEBAYER_" + r for r in ("POLICY_LINE_MISSING", "POLICY_LINE_UNREADABLE", "EVIDENCE_UNREADABLE", "ROUTE_MISMATCH", "REDUCED_RECON",
-                                                                             "PROXY", "ENGINE_MISMATCH", "EVIDENCE_OUT_OF_ORDER", "EVIDENCE_CONTRADICTORY"))}, "the generator must reach every answer")
+                                                                             "PROXY", "ENGINE_MISMATCH", "EVIDENCE_OUT_OF_ORDER"))}, "the generator must reach every answer")
         for i, ((spec, log, reason), v) in enumerate(zip(rows, self.answers([row[:2] for row in rows]))):
             with self.subTest(row=i):
                 self.assertEqual((v["verdict"], v["reasonCode"]), ("HONOURED", None) if reason is None else ("NOT_HONOURED", reason), f"{v}\n{spec}\n{log}")
@@ -1127,7 +1149,8 @@ class PlaybackDebayerEvidenceTests(unittest.TestCase):
 # what each refusal needs to be seen end to end in a receipt: one case per typed reason (a spec the leg refuses up front has no receipt)
 RECEIPT_CASES = ("policy line missing", "policy line twice", "not forced", "another request", "another effective", "engine record missing", "cpu leg with a gpu frame",
                  "cpu reduced recon", "prep proxy", "the engine switched", "A1 one Bilinear frame in an AMaZE leg", "A2 one of 900 frames", "A3 an upper-case record",
-                 "A1 a policy value that is no bit", "A3 cpu_route_frames above presented", "A3 a reduced factor of 2", "A3 refusal counts of other frames", "A4 a CUDA presenter record in a CPU run")
+                 "A1 a policy value that is no bit", "A3 cpu_route_frames above presented", "A3 a reduced factor of 2", "A4 a CUDA presenter record in a CPU run",
+                 "A1 one frame of another engine in an AMaZE leg", "an AMaZE leg with one processed-8 frame")
 FULL_SCALE = {"scale_request_last": 1, "scale_active_last": 1}
 CPU_SUMMARY = {"gpuFramesTotal": 0, "cpuFrames": 900, "backend": "cpu"}
 UNPACED_LINE = "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0 run_nonce=n1"
@@ -1220,7 +1243,7 @@ class PlaybackDebayerRunnerTests(WholeRecordLog, EvidenceFactory, unittest.TestC
                                                                   "reducedFrames": 0, "verdict": "HONOURED", "reasonCode": None})
 
     def test_each_mismatch_is_invalid_with_its_typed_reason(self) -> None:
-        table = {**cases(), **r3_cases(), **r4_cases()}
+        table = {**cases(), **r3_cases(), **r4_cases(), **r6_cases()}
         for name in RECEIPT_CASES:
             _spec, log, reason = table[name]
             with self.subTest(case=name):
