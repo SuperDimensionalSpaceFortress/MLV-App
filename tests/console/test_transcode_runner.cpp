@@ -3238,6 +3238,44 @@ TEST(TranscodeRunner, IncomparableAliasReplacedDoesNotMergeOrOverwritePrimary)
         ASSERT_EQ(1, succeeded.size());
         ASSERT_TRUE(succeeded.at(0) == aPath);
     }
+
+    // 3. Deleted alias B (preLaunchId.notFound) rewritten on failure with incomparable legacy-only 42
+    //    while intact primary A remains wide-only 7 must keep [A].
+    {
+        std::atomic<bool> onTask3{false};
+        std::atomic<int> task3BCalls{0};
+        bool finishedFired = false;
+        QStringList succeeded;
+        TranscodeJobRunner runner;
+        runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) {
+            return CsState::CaseInsensitive;
+        });
+        runner.setOutputFileIdProbeForTest([bPath, &onTask3, &task3BCalls](const QString &p) {
+            if (p == bPath && onTask3.load()) {
+                if (task3BCalls.fetch_add(1) == 0) {
+                    Id missing;
+                    missing.notFound = true;
+                    return missing;
+                }
+                return Id::fromRawIds(true, 0x1234, 42, false, 0, 0, 0);
+            }
+            return Id::fromRawIds(false, 0, 0, true, 0x1234, 7, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 2) {
+                onTask3.store(true);
+            }
+        }, Qt::DirectConnection);
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tBNewFail}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == aPath);
+    }
 }
 
 TEST(TranscodeRunner, VolatileInodePreventsMovedPrimaryDropAndFallsBackToSpelling)
@@ -3379,6 +3417,85 @@ TEST(TranscodeRunner, VolatileInodePreventsMovedPrimaryDropAndFallsBackToSpellin
         ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
         ASSERT_TRUE(runner.succeededOutputs().isEmpty());
     }
+}
+
+TEST(TranscodeRunner, LinuxMountCaseSensitivityHandlesVfatCheckOptionsAndUnknown)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+    using CsState = TranscodeJobRunner::FallbackCaseSensitivityState;
+
+    const QByteArray sampleMounts =
+        "/dev/sda1 / ext4 rw,relatime 0 0\n"
+        "/dev/sdb1 /mnt/sd vfat rw,relatime,fmask=0022,check=s 0 0\n"
+        "/dev/sdc1 /mnt/sd_default vfat rw,relatime,fmask=0022 0 0\n"
+        "/dev/sdd1 /mnt/sd_relaxed vfat rw,relatime,check=r 0 0\n"
+        "/dev/sde1 /mnt/sd_override vfat rw,check=s,check=n 0 0\n"
+        "/dev/sdf1 /mnt/sd_strict_last vfat rw,check=n,check=strict 0 0\n"
+        "/dev/sdg1 /mnt/sd_bogus vfat rw,check=weird 0 0\n"
+        "/dev/sdh1 /mnt/My\\040Card exfat rw,relatime 0 0\n"
+        "/dev/sdi1 /mnt/sd_default/sub ext4 rw,relatime 0 0\n"
+        "/dev/sdj1 /mnt/stacked vfat rw,check=n 0 0\n"
+        "/dev/sdk1 /mnt/stacked vfat rw,check=s 0 0\n";
+
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd/clip.mlv"), sampleMounts)
+                == CsState::CaseSensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/clip.mlv"), sampleMounts)
+                == CsState::CaseInsensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_relaxed/clip.mlv"), sampleMounts)
+                == CsState::CaseInsensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_override/clip.mlv"), sampleMounts)
+                == CsState::CaseInsensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_strict_last/clip.mlv"), sampleMounts)
+                == CsState::CaseSensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_bogus/clip.mlv"), sampleMounts)
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/My Card/DCIM/clip.mlv"), sampleMounts)
+                == CsState::CaseInsensitive);
+    // Prefix boundary (/mnt/sd must NOT match /mnt/sd_default) and nested non-FAT submount.
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/sub/clip.mlv"), sampleMounts)
+                == CsState::Unknown);
+    // Stacked overmount picks the later entry (check=s overrides check=n).
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/stacked/clip.mlv"), sampleMounts)
+                == CsState::CaseSensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/other/clip.mlv"), sampleMounts)
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/sd_default/clip.mlv"), QByteArray())
+                == CsState::Unknown);
+
+    // Runner-level confirmation: volatileInode + Unknown (unverified VFAT/check=s) treats
+    // case twins conservatively as CaseSensitive and keeps the intact twin when the other fails.
+    const QString upper = QStringLiteral("/mnt/sd/TAKE.MLV");
+    const QString lower = QStringLiteral("/mnt/sd/take.MLV");
+    TranscodeTask tUpperOk{QStringLiteral("cmd"), {}, upper};
+    TranscodeTask tLowerFail{QStringLiteral("cmd"), {}, lower};
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r34_vfat_uok"), QDir::toNativeSeparators(dir.filePath(QStringLiteral("R34_VFAT_U.MLV"))), QByteArrayLiteral("U"), 0, &tUpperOk));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r34_vfat_lfail"), QDir::toNativeSeparators(dir.filePath(QStringLiteral("R34_VFAT_L.MLV"))), QByteArrayLiteral("L"), 7, &tLowerFail));
+    tUpperOk.outputPath = upper;
+    tLowerFail.outputPath = lower;
+
+    std::atomic<quint64> nextIno{900};
+    bool finishedFired = false;
+    QStringList succeeded;
+    TranscodeJobRunner runner;
+    runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) {
+        return CsState::Unknown;
+    });
+    runner.setOutputFileIdProbeForTest([&nextIno](const QString &) {
+        Id id = Id::fromRawIds(true, 0x22, nextIno.fetch_add(1), false, 0, 0, 0);
+        id.volatileInode = true;
+        return id;
+    });
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+        finishedFired = true;
+        succeeded = s;
+    });
+
+    ASSERT_TRUE(runner.start({tUpperOk, tLowerFail}));
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+    ASSERT_EQ(1, succeeded.size());
+    ASSERT_TRUE(succeeded.at(0) == upper);
 }
 
 TEST(TranscodeRunner, UnknownCaseSensitivityPreservesCaseTwinsWhenIdsUnavailable)

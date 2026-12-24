@@ -206,6 +206,113 @@ public:
         CaseSensitive
     };
 
+    // Pure parser for Linux /proc/self/mounts content. Selects the winning mount
+    // (longest normalized mountpoint prefix, last entry on ties for stacked mounts)
+    // for an existing resolved directory path and reports CaseSensitive when vfat/msdos
+    // sets check=s/check=strict, CaseInsensitive for exfat or vfat/msdos with default
+    // check=n or check=r, and Unknown otherwise (callers treat Unknown as CaseSensitive).
+    static FallbackCaseSensitivityState classifyLinuxMountCaseSensitivity(const QString &resolvedDirPath,
+                                                                          const QByteArray &mountsContent)
+    {
+        if (resolvedDirPath.isEmpty() || mountsContent.isEmpty()) {
+            return FallbackCaseSensitivityState::Unknown;
+        }
+        const auto unescapeOctal = [](const QByteArray &raw) -> QByteArray {
+            QByteArray out;
+            out.reserve(raw.size());
+            for (int i = 0; i < raw.size(); ++i) {
+                if (raw.at(i) == '\\' && i + 3 < raw.size()) {
+                    const char d0 = raw.at(i + 1);
+                    const char d1 = raw.at(i + 2);
+                    const char d2 = raw.at(i + 3);
+                    if (d0 >= '0' && d0 <= '7' && d1 >= '0' && d1 <= '7' && d2 >= '0' && d2 <= '7') {
+                        const unsigned char val = static_cast<unsigned char>(
+                            ((d0 - '0') << 6) | ((d1 - '0') << 3) | (d2 - '0'));
+                        out.append(static_cast<char>(val));
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.append(raw.at(i));
+            }
+            return out;
+        };
+
+        const QString normalizedDir = QDir::cleanPath(resolvedDirPath);
+        int bestMountLen = -1;
+        QByteArray bestFsType;
+        QByteArray bestOptions;
+        const QList<QByteArray> lines = mountsContent.split('\n');
+        for (const QByteArray &line : lines) {
+            const QByteArray trimmed = line.trimmed();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            QList<QByteArray> fields;
+            int pos = 0;
+            while (pos < trimmed.size() && fields.size() < 4) {
+                while (pos < trimmed.size() && (trimmed.at(pos) == ' ' || trimmed.at(pos) == '\t')) {
+                    ++pos;
+                }
+                const int start = pos;
+                while (pos < trimmed.size() && trimmed.at(pos) != ' ' && trimmed.at(pos) != '\t') {
+                    ++pos;
+                }
+                if (pos > start) {
+                    fields.append(trimmed.mid(start, pos - start));
+                }
+            }
+            if (fields.size() < 4) {
+                continue;
+            }
+            const QString mountPoint = QDir::cleanPath(QFile::decodeName(unescapeOctal(fields.at(1))));
+            if (mountPoint.isEmpty() || !mountPoint.startsWith(QLatin1Char('/'))) {
+                continue;
+            }
+            const bool isRoot = (mountPoint == QLatin1String("/"));
+            const bool matches = (normalizedDir == mountPoint)
+                || (isRoot && normalizedDir.startsWith(QLatin1Char('/')))
+                || (!isRoot && normalizedDir.startsWith(mountPoint + QLatin1Char('/')));
+            if (!matches) {
+                continue;
+            }
+            const int len = mountPoint.size();
+            if (len >= bestMountLen) {
+                bestMountLen = len;
+                bestFsType = fields.at(2);
+                bestOptions = fields.at(3);
+            }
+        }
+        if (bestMountLen < 0) {
+            return FallbackCaseSensitivityState::Unknown;
+        }
+        if (bestFsType == "exfat") {
+            return FallbackCaseSensitivityState::CaseInsensitive;
+        }
+        if (bestFsType == "vfat" || bestFsType == "msdos") {
+            // Linux fat_show_options omits default check=n (case-insensitive) and emits
+            // check=s (strict/case-sensitive) or check=r (relaxed/case-insensitive).
+            // Honor the last check= option; return Unknown for unrecognized values.
+            FallbackCaseSensitivityState state = FallbackCaseSensitivityState::CaseInsensitive;
+            const QList<QByteArray> opts = bestOptions.split(',');
+            for (const QByteArray &opt : opts) {
+                if (!opt.startsWith("check=")) {
+                    continue;
+                }
+                const QByteArray mode = opt.mid(6);
+                if (mode == "s" || mode == "strict") {
+                    state = FallbackCaseSensitivityState::CaseSensitive;
+                } else if (mode == "n" || mode == "normal" || mode == "r" || mode == "relaxed") {
+                    state = FallbackCaseSensitivityState::CaseInsensitive;
+                } else {
+                    state = FallbackCaseSensitivityState::Unknown;
+                }
+            }
+            return state;
+        }
+        return FallbackCaseSensitivityState::Unknown;
+    }
+
     using OutputFileIdProbe = std::function<OutputFileId(const QString &)>;
     using CaseSensitivityProbe = std::function<Qt::CaseSensitivity(const QString &)>;
     using CaseSensitivityStateProbe = std::function<FallbackCaseSensitivityState(const QString &)>;
@@ -931,7 +1038,7 @@ private:
 #endif
 
 #ifdef Q_OS_LINUX
-    static bool isLinuxCaseInsensitiveVolatileFs(const QString &path)
+    static bool isLinuxVolatileInodeFs(const QString &path)
     {
         static constexpr unsigned long kMsdosSuperMagic = 0x4d44UL;
         static constexpr unsigned long kExfatSuperMagic = 0x2011BAB0UL;
@@ -962,6 +1069,27 @@ private:
             return false;
         }
         return false;
+    }
+
+    static QString existingLinuxAncestorPath(const QString &path)
+    {
+        const QFileInfo info(path);
+        if (info.exists()) {
+            const QString canonical = info.canonicalFilePath();
+            return canonical.isEmpty() ? info.absoluteFilePath() : canonical;
+        }
+        QDir dir(info.absolutePath());
+        for (int depth = 0; depth < 64; ++depth) {
+            const QFileInfo dirInfo(dir.absolutePath());
+            if (dirInfo.exists()) {
+                const QString canonical = dirInfo.canonicalFilePath();
+                return canonical.isEmpty() ? dirInfo.absolutePath() : canonical;
+            }
+            if (!dir.cdUp()) {
+                break;
+            }
+        }
+        return QString();
     }
 #endif
 
@@ -1045,7 +1173,7 @@ private:
 #ifdef Q_OS_LINUX
             // vfat/exFAT synthesize volatile inode numbers across cache eviction; do not
             // treat st_ino changes alone as proof of primary replacement on those mounts.
-            out.volatileInode = isLinuxCaseInsensitiveVolatileFs(path);
+            out.volatileInode = isLinuxVolatileInodeFs(path);
 #endif
             return out;
         }
@@ -1113,12 +1241,27 @@ private:
         }
         return FallbackCaseSensitivityState::Unknown;
 #elif defined(Q_OS_LINUX)
-        // Linux vfat/exFAT are case-insensitive; report CaseInsensitive when statfs confirms
-        // them while keeping truly unknown/other Linux filesystems conservatively CaseSensitive.
-        if (isLinuxCaseInsensitiveVolatileFs(path)) {
-            return FallbackCaseSensitivityState::CaseInsensitive;
+        // Linux vfat/msdos supports case-sensitive check=s; never infer CaseInsensitive
+        // from statfs magic alone. Consult /proc/self/mounts when statfs confirms vfat/exFAT,
+        // and return Unknown (treated conservatively as CaseSensitive) if unverified.
+        if (!isLinuxVolatileInodeFs(path)) {
+            return FallbackCaseSensitivityState::CaseSensitive;
         }
-        return FallbackCaseSensitivityState::CaseSensitive;
+        const QString resolved = existingLinuxAncestorPath(path);
+        if (resolved.isEmpty()) {
+            return FallbackCaseSensitivityState::Unknown;
+        }
+        QFile mounts(QStringLiteral("/proc/self/mounts"));
+        if (!mounts.open(QIODevice::ReadOnly)) {
+            return FallbackCaseSensitivityState::Unknown;
+        }
+        QByteArray content;
+        char buf[4096];
+        qint64 n = 0;
+        while ((n = mounts.read(buf, sizeof(buf))) > 0) {
+            content.append(buf, static_cast<int>(n));
+        }
+        return classifyLinuxMountCaseSensitivity(resolved, content);
 #else
         return FallbackCaseSensitivityState::CaseSensitive;
 #endif
@@ -1635,16 +1778,14 @@ private:
                 } else {
                     const bool primaryVerifiedIntact =
                         rstate.checked && rstate.currentId.valid && rstate.currentId.sameFileAs(existing.id);
-                    const bool candidatePostExitIncomparable =
-                        postExitId.valid && !existing.id.hasComparableIdWith(postExitId);
                     const Qt::CaseSensitivity cs = effectiveCaseSensitivity(existing.caseSensitivity, candidateCs);
                     if (primaryVerifiedIntact
                         && preLaunchId.notFound
-                        && !candidatePostExitIncomparable
                         && !(postExitId.valid && postExitId.sameFileAs(existing.id))
                         && !samePathSpelling(existing.path, path, cs)) {
                         // Primary path was verified intact while a distinct deleted alias did not
-                        // exist before launch; remove only the deleted alias entry.
+                        // exist before launch; remove only the deleted alias entry even when the
+                        // rewritten file reports an incomparable post-exit ID.
                         removeMatchingAliases(existing, path, cs);
                         continue;
                     }
