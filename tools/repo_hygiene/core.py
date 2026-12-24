@@ -1665,6 +1665,58 @@ def apply_orphan_quarantine(repo_root: Path, config: Dict[str, Any], candidate: 
     }
 
 
+def verify_stash_recovery_worktree(
+    repo_root: Path, wt_path: Path, ref: str, sha: str, commands: List[Dict[str, Any]]
+) -> None:
+    """Refuse unless wt_path is a registered worktree of this repository, on ref, with HEAD equal to sha.
+
+    Read-only. A git call that fails or answers something else is a refusal. Local changes are not looked at: the
+    stash commit is what HEAD holds, and a dirty recovery worktree is reused as it is, never reset.
+    """
+    if wt_path.is_symlink() or is_reparse_point(wt_path) or not wt_path.is_dir():
+        raise HygieneError(f"existing recovery path {wt_path} is not a worktree directory")
+    wt_top = run_git(wt_path, ["rev-parse", "--show-toplevel"])
+    commands.append(command_record(wt_top, mutates=False))
+    if wt_top.returncode != 0 or not wt_top.stdout.strip():
+        raise HygieneError(f"existing recovery directory {wt_path} could not be verified as a git worktree")
+    wt_key = os.path.normcase(str(wt_path.resolve()))
+    if os.path.normcase(str(Path(wt_top.stdout.strip()).resolve())) != wt_key:
+        raise HygieneError(f"existing recovery directory {wt_path} is inside another git worktree")
+    wt_head = run_git(wt_path, ["rev-parse", "--verify", "HEAD^{commit}"])
+    commands.append(command_record(wt_head, mutates=False))
+    if wt_head.returncode != 0:
+        raise HygieneError(f"existing recovery worktree {wt_path} HEAD could not be verified")
+    wt_head_sha = wt_head.stdout.strip()
+    if wt_head_sha.lower() != sha.lower():
+        raise HygieneError(f"existing recovery worktree {wt_path} points to {wt_head_sha}, expected stash {sha}")
+    wt_branch = run_git(wt_path, ["symbolic-ref", "--quiet", "HEAD"])
+    commands.append(command_record(wt_branch, mutates=False))
+    if wt_branch.returncode != 0 or wt_branch.stdout.strip() != ref:
+        actual_branch = wt_branch.stdout.strip() or "detached HEAD"
+        raise HygieneError(f"existing recovery worktree {wt_path} is on {actual_branch}, expected {ref}")
+    wt_common = run_git(wt_path, ["rev-parse", "--git-common-dir"])
+    repo_common = run_git(repo_root, ["rev-parse", "--git-common-dir"])
+    commands.extend([command_record(wt_common, mutates=False), command_record(repo_common, mutates=False)])
+    if (
+        wt_common.returncode != 0
+        or repo_common.returncode != 0
+        or not wt_common.stdout.strip()
+        or not repo_common.stdout.strip()
+    ):
+        raise HygieneError(f"existing recovery worktree {wt_path} repository ownership could not be verified")
+    wt_common_dir = Path(wt_common.stdout.strip())
+    if not wt_common_dir.is_absolute():
+        wt_common_dir = wt_path / wt_common_dir
+    repo_common_dir = Path(repo_common.stdout.strip())
+    if not repo_common_dir.is_absolute():
+        repo_common_dir = repo_root / repo_common_dir
+    if os.path.normcase(str(wt_common_dir.resolve())) != os.path.normcase(str(repo_common_dir.resolve())):
+        raise HygieneError(f"existing recovery worktree {wt_path} does not belong to this repository")
+    # A copied directory passes every check above; only the repository's own list says where its worktrees are.
+    if not any(os.path.normcase(item["path"]) == wt_key for item in parse_worktrees(repo_root)):
+        raise HygieneError(f"existing recovery directory {wt_path} is not a registered worktree of this repository")
+
+
 def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
     stash = candidate["evidence"]["stash"]
     sha = stash["sha"]
@@ -1685,50 +1737,11 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
     wt_path = wt_root / sha[:12]
     wt_exists = os.path.lexists(wt_path)
     if wt_exists:
-        if wt_path.is_symlink() or is_reparse_point(wt_path) or not wt_path.is_dir():
-            raise HygieneError(f"existing recovery path {wt_path} is not a worktree directory")
-        wt_top = run_git(wt_path, ["rev-parse", "--show-toplevel"])
-        commands.append(command_record(wt_top, mutates=False))
-        if wt_top.returncode != 0 or not wt_top.stdout.strip():
-            raise HygieneError(f"existing recovery directory {wt_path} could not be verified as a git worktree")
-        if os.path.normcase(str(Path(wt_top.stdout.strip()).resolve())) != os.path.normcase(str(wt_path.resolve())):
-            raise HygieneError(f"existing recovery directory {wt_path} is inside another git worktree")
-        wt_head = run_git(wt_path, ["rev-parse", "--verify", "HEAD^{commit}"])
-        commands.append(command_record(wt_head, mutates=False))
-        if wt_head.returncode != 0:
-            raise HygieneError(f"existing recovery worktree {wt_path} HEAD could not be verified")
-        wt_head_sha = wt_head.stdout.strip()
-        if wt_head_sha.lower() != sha.lower():
-            raise HygieneError(
-                f"existing recovery worktree {wt_path} points to {wt_head_sha}, expected stash {sha}"
-            )
-        wt_branch = run_git(wt_path, ["symbolic-ref", "--quiet", "HEAD"])
-        commands.append(command_record(wt_branch, mutates=False))
-        if wt_branch.returncode != 0 or wt_branch.stdout.strip() != ref:
-            actual_branch = wt_branch.stdout.strip() or "detached HEAD"
-            raise HygieneError(
-                f"existing recovery worktree {wt_path} is on {actual_branch}, expected {ref}"
-            )
-        wt_common = run_git(wt_path, ["rev-parse", "--git-common-dir"])
-        repo_common = run_git(repo_root, ["rev-parse", "--git-common-dir"])
-        commands.extend([command_record(wt_common, mutates=False), command_record(repo_common, mutates=False)])
-        if (
-            wt_common.returncode != 0
-            or repo_common.returncode != 0
-            or not wt_common.stdout.strip()
-            or not repo_common.stdout.strip()
-        ):
-            raise HygieneError(f"existing recovery worktree {wt_path} repository ownership could not be verified")
-        wt_common_dir = Path(wt_common.stdout.strip())
-        if not wt_common_dir.is_absolute():
-            wt_common_dir = wt_path / wt_common_dir
-        repo_common_dir = Path(repo_common.stdout.strip())
-        if not repo_common_dir.is_absolute():
-            repo_common_dir = repo_root / repo_common_dir
-        if os.path.normcase(str(wt_common_dir.resolve())) != os.path.normcase(str(repo_common_dir.resolve())):
-            raise HygieneError(f"existing recovery worktree {wt_path} does not belong to this repository")
-    if existing.returncode != 0:
-        update = run_git(repo_root, ["update-ref", ref, sha])
+        verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
+    branch_created = existing.returncode != 0
+    if branch_created:
+        # An all-zero old value means "must not exist": a branch that appeared since the read is not overwritten.
+        update = run_git(repo_root, ["update-ref", ref, sha, "0" * len(sha)])
         commands.append(command_record(update, mutates=True))
         if update.returncode != 0:
             raise HygieneError(update.stderr.strip() or update.stdout.strip())
@@ -1738,11 +1751,18 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
         commands.append(command_record(added, mutates=True))
         if added.returncode != 0:
             raise HygieneError(added.stderr.strip() or added.stdout.strip())
+        # The branch can move between the check and the checkout, so success is read from the new worktree.
+        verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
     return {
-        "changed": True,
-        "message": f"promoted stash {sha[:12]} to {branch}",
+        "changed": branch_created or not wt_exists,
+        "message": (
+            f"promoted stash {sha[:12]} to {branch} (branch {'created' if branch_created else 'reused'}, "
+            f"worktree {'reused' if wt_exists else 'created'})"
+        ),
         "branch": branch,
+        "branch_created": branch_created,
         "worktree": str(wt_path),
+        "worktree_created": not wt_exists,
         "recovery": f"Inspect {wt_path}; original stash was not dropped.",
         "commands_invoked": commands,
     }

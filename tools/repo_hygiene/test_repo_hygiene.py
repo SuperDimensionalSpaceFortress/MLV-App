@@ -4429,13 +4429,158 @@ class RepoHygieneTests(unittest.TestCase):
                 self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_a)
                 self.assertEqual(git(wt_path, "symbolic-ref", "--quiet", "HEAD").stdout.strip(), ref)
                 second = apply_promote()
-                self.assertEqual(second["result"]["status"], "applied")
+                self.assertEqual(second["result"]["status"], "no_change")
                 self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_a)
                 self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_a)
                 self.assertEqual(git(wt_path, "symbolic-ref", "--quiet", "HEAD").stdout.strip(), ref)
                 self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_a)
             finally:
                 reset_destination()
+
+    def renumbered_stash_fixture(self) -> dict:
+        """A real repository whose scanned stash A has moved to stash@{1} under a newer stash B."""
+        repo = self.init_repo()
+        (repo / "code.py").write_text("print('stash A')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash A")
+        stash_a = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        scan = run_scan(repo, trust_local_base=True)
+        candidate = next(c for c in scan["plan"]["candidates"] if c["kind"] == "stash")
+        (repo / "code.py").write_text("print('stash B')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash B")
+        stash_b = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_a)
+        branch = f"hygiene/stash/{stash_a[:12]}"
+        return {
+            "repo": repo,
+            "a": stash_a,
+            "b": stash_b,
+            "branch": branch,
+            "ref": f"refs/heads/{branch}",
+            "wt": repo / ".claude-state" / "repo-hygiene" / "stash-worktrees" / stash_a[:12],
+            "apply": lambda: run_apply(
+                repo,
+                candidate_id=candidate["id"],
+                action_id="stash_promote",
+                expected_evidence_hash=candidate["evidence_hash"],
+                manual_override=True,
+                trust_local_base=True,
+            ),
+        }
+
+    def recovery_destination_state(self, fx: dict) -> tuple:
+        """Branch tip, recovery directory content and stash list: what a refusal must leave alone."""
+        tip = git(fx["repo"], "rev-parse", "--verify", "--quiet", fx["ref"], check=False).stdout.strip()
+        content = None
+        if fx["wt"].exists():
+            content = sorted(
+                (path.relative_to(fx["wt"]).as_posix(), path.read_bytes() if path.is_file() else None)
+                for path in fx["wt"].rglob("*")
+            )
+        return tip, content, git(fx["repo"], "stash", "list", "--format=%H %gs").stdout
+
+    def test_stash_promote_refusals_leave_branch_directory_and_stashes_unchanged(self) -> None:
+        def branch_at_b_no_directory(fx: dict) -> str:
+            git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+            return f"existing recovery branch {fx['branch']} points to {fx['b']}, expected stash {fx['a']}"
+
+        def branch_right_directory_at_b(fx: dict) -> str:
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+            git(fx["repo"], "worktree", "add", "--detach", str(fx["wt"]), fx["b"])
+            return f"points to {fx['b']}, expected stash {fx['a']}"
+
+        def plain_folder(fx: dict) -> str:
+            fx["wt"].mkdir(parents=True)
+            (fx["wt"] / "keep.txt").write_text("keep\n", encoding="utf-8")
+            return "inside another git worktree"
+
+        def worktree_of_another_repository(fx: dict) -> str:
+            other = self.tempdir / f"foreign-{fx['a'][:12]}"
+            git(self.tempdir, "clone", str(fx["repo"]), str(other))
+            git(fx["repo"], "update-ref", "refs/tmp/a", fx["a"])
+            git(other, "fetch", str(fx["repo"]), f"refs/tmp/a:{fx['ref']}")
+            git(fx["repo"], "update-ref", "-d", "refs/tmp/a")
+            git(other, "worktree", "add", str(fx["wt"]), fx["branch"])
+            return "does not belong to this repository"
+
+        def unregistered_copy_of_a_registered_worktree(fx: dict) -> str:
+            elsewhere = self.tempdir / f"elsewhere-{fx['a'][:12]}"
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+            git(fx["repo"], "worktree", "add", str(elsewhere), fx["branch"])
+            shutil.copytree(elsewhere, fx["wt"])
+            return "is not a registered worktree of this repository"
+
+        for build in (
+            branch_at_b_no_directory,
+            branch_right_directory_at_b,
+            plain_folder,
+            worktree_of_another_repository,
+            unregistered_copy_of_a_registered_worktree,
+        ):
+            with self.subTest(case=build.__name__):
+                fx = self.renumbered_stash_fixture()
+                message = build(fx)
+                before = self.recovery_destination_state(fx)
+                with self.assertRaisesRegex(HygieneError, re.escape(message)):
+                    fx["apply"]()
+                self.assertEqual(self.recovery_destination_state(fx), before)
+
+    def test_stash_promote_refuses_what_changes_or_fails_during_apply(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def branch_appears_before_create(fx: dict, root: Path, args: list) -> object:
+            result = real_run_git(root, args)
+            if args[:2] == ["rev-parse", "--verify"] and args[2].startswith(fx["ref"]):
+                git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+            return result
+
+        def branch_moves_before_worktree_add(fx: dict, root: Path, args: list) -> object:
+            if args[:2] == ["worktree", "add"]:
+                git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+            return real_run_git(root, args)
+
+        def worktree_list_fails(fx: dict, root: Path, args: list) -> object:
+            if args[:2] == ["worktree", "list"] and "--porcelain" in args and fx["wt"].exists():
+                return hygiene_core.CommandResult(["git", *args], 1, "", "simulated list failure")
+            return real_run_git(root, args)
+
+        for wrapper, message, tip in (
+            (branch_appears_before_create, "reference already exists", "b"),
+            (branch_moves_before_worktree_add, "points to {b}, expected stash {a}", "b"),
+            (worktree_list_fails, "is not a registered worktree of this repository", "a"),
+        ):
+            with self.subTest(case=wrapper.__name__):
+                fx = self.renumbered_stash_fixture()
+                stashes = self.recovery_destination_state(fx)[2]
+
+                def wrapped(root: Path, args: list, check: bool = False) -> object:
+                    return wrapper(fx, root, list(args))
+
+                with patch.object(hygiene_core, "run_git", wrapped):
+                    with self.assertRaisesRegex(HygieneError, message.format(a=fx["a"], b=fx["b"])):
+                        fx["apply"]()
+                after = self.recovery_destination_state(fx)
+                self.assertEqual(after[0], fx[tip])
+                self.assertEqual(after[2], stashes)
+
+    def test_stash_promote_reports_created_or_reused_and_never_resets_a_dirty_worktree(self) -> None:
+        fx = self.renumbered_stash_fixture()
+
+        def reported(applied: dict) -> tuple:
+            outcome = applied["result"]["outcomes"][0]
+            return applied["result"]["status"], outcome.get("branch_created"), outcome.get("worktree_created")
+
+        self.assertEqual(reported(fx["apply"]()), ("applied", True, True))
+        (fx["wt"] / "code.py").write_text("print('local edit')\n", encoding="utf-8")
+        (fx["wt"] / "untracked.txt").write_text("mine\n", encoding="utf-8")
+        before = self.recovery_destination_state(fx)
+        self.assertEqual(reported(fx["apply"]()), ("no_change", False, False))
+        self.assertEqual(self.recovery_destination_state(fx), before)
+
+        git(fx["repo"], "worktree", "remove", "--force", str(fx["wt"]))
+        self.assertEqual(reported(fx["apply"]()), ("applied", False, True))
+        self.assertEqual(git(fx["wt"], "rev-parse", "HEAD").stdout.strip(), fx["a"])
 
     def approved_closeout(self, repo: Path) -> tuple[dict, str]:
         (repo / "work.py").write_text("print('work')\n", encoding="utf-8")
