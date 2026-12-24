@@ -761,13 +761,13 @@ Add-Content "$PSScriptRoot/calls" $Id
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertFalse(list(req.parent.glob('*.sent')))
             # Crash recovery: a hub row already transitioned to proven terminal 'done'
-            # with pid, valid ISO-8601 fired, and action-bound out reconciles once.
+            # with pid, valid UTC fired, and hub-writer action-<id>-<stamp>.log reconciles once.
             done_row = dict(
                 orig_rows[0],
                 status='done',
                 pid=4312,
                 fired='2026-12-23T23:20:00Z',
-                out=rf"C:\synthetic\dispatch-{orig_rows[0]['id']}.log",
+                out=rf"C:\!Layi Wkspc\MLV-App\.claude-state\hub-autopilot\action-{orig_rows[0]['id']}-20261223T232000Z.log",
             )
             gate.publish(pending, [done_row])
             recovered = subprocess.run(command, capture_output=True, timeout=30)
@@ -781,13 +781,26 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(again.returncode, 0, again.stderr)
             self.assertEqual(again.stdout.count(b'QUEUED GPU-'), 0)
             next(req.parent.glob('*.sent')).unlink()
-            # Crash recovery: ADMITTED-TERMINAL row after rearm with null pid/fired.
+            # Negative: parent-directory ID, suffix ID, other ID, loose fired, and foreign ADMITTED-TERMINAL note must refuse.
+            for bad_mut in (
+                dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=rf"C:\synthetic\{orig_rows[0]['id']}\action-other-id-20261223T232000Z.log"),
+                dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=rf"C:\synthetic\action-{orig_rows[0]['id']}0-20261223T232000Z.log"),
+                dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=r"C:\synthetic\action-other-id-20261223T232000Z.log"),
+                dict(status='done', pid=4312, fired='1/1', out=rf"C:\synthetic\action-{orig_rows[0]['id']}-20261223T232000Z.log"),
+                dict(status='done', pid=None, fired=None, note='ADMITTED-TERMINAL by the fire-time gate: its own dispatcher already got run dir lane-OTHER-ID-r1-20261224T0244Z admitted'),
+            ):
+                bad_row = dict(orig_rows[0], **bad_mut)
+                gate.publish(pending, [bad_row])
+                refused = subprocess.run(command, capture_output=True, timeout=30)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertFalse(list(req.parent.glob('*.sent')))
+            # Crash recovery: ADMITTED-TERMINAL row bound to this action id with null pid/fired.
             admitted_row = dict(
                 orig_rows[0],
                 status='done',
                 pid=None,
                 fired=None,
-                note='ADMITTED-TERMINAL by the fire-time gate: same-run admission proven',
+                note=f"ADMITTED-TERMINAL by the fire-time gate: {orig_rows[0]['id']} same-run admission proven",
             )
             gate.publish(pending, [admitted_row])
             admitted_rec = subprocess.run(command, capture_output=True, timeout=30)
