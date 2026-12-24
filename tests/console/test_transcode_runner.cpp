@@ -661,7 +661,7 @@ TEST(TranscodeRunner, CancelAndWaitNegativeTimeoutStillKillsUnresponsiveChild)
     QFile::remove(readyFile);
     QElapsedTimer timer;
     timer.start();
-    // With qMax(0, -3)==0, kill() fires immediately without hanging on -1; pump briefly for OS reaping.
+    // With qMax(0, -3)==0, cancelAndWait arms the 1500 ms async kill timer without hanging on -1 or waitForFinished(0).
     runner.cancelAndWait(-3);
     ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
     ASSERT_TRUE(timer.elapsed() <= 5000);

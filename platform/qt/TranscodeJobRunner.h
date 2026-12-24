@@ -9,6 +9,10 @@
 #include <QStringList>
 #include <QTimer>
 
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
+
 struct TranscodeTask
 {
     QString command;
@@ -111,7 +115,10 @@ public:
         const int halfWait = boundedMs / 2;
         QPointer<QProcess> proc(m_process);
         const quint64 batchGen = m_batchGeneration;
-        m_killTimer.stop();
+        const bool wasKillTimerActive = m_killTimer.isActive();
+        if (halfWait > 0) {
+            m_killTimer.stop();
+        }
         ++m_generation;
         m_cancelled = true;
         if (proc && proc->state() != QProcess::NotRunning) {
@@ -124,29 +131,35 @@ public:
                     }
                 }
             } else {
-                // Non-blocking cancel: arm the async kill timer so an unresponsive child is still killed
-                // without calling waitForFinished(0) (which can block in Qt's Windows pipe cleanup).
+                // Non-blocking cancel: arm the async kill timer (without restarting an already-running
+                // kill deadline on repeated calls) so an unresponsive child is still killed without
+                // calling waitForFinished(0) (which can block in Qt's Windows pipe cleanup).
                 m_killGeneration = m_generation;
-                m_killTimer.start(1500);
+                if (!wasKillTimerActive) {
+                    m_killTimer.start(1500);
+                }
             }
         }
-        if (m_batchGeneration == batchGen && (!proc || proc->state() == QProcess::NotRunning)) {
+        if (m_batchGeneration == batchGen) {
+            const bool alreadyNotRunning = (!proc || proc->state() == QProcess::NotRunning);
             if (m_hasActiveProcess
                 && m_activeProcessStarted
                 && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
                 && proc
-                && proc->exitStatus() == QProcess::NormalExit
-                && proc->exitCode() == 0) {
+                && hasProcessExitedZero(proc.data())) {
                 const QString completedPath = m_tasks.at(m_activeIndex).outputPath;
                 if (!m_succeededOutputs.contains(completedPath)) {
                     m_succeededOutputs.append(completedPath);
                 }
             }
-            m_hasActiveProcess = false;
-            m_activeProcessStarted = false;
-            m_slotBusy = false;
-        } else if (m_batchGeneration == batchGen) {
-            m_cancelBudgetSpent = true;
+            if (alreadyNotRunning) {
+                m_killTimer.stop();
+                m_hasActiveProcess = false;
+                m_activeProcessStarted = false;
+                m_slotBusy = false;
+            } else {
+                m_cancelBudgetSpent = true;
+            }
         }
     }
 
@@ -156,6 +169,32 @@ signals:
     void finished(const QStringList &succeededOutputs, const QStringList &errors, bool cancelled);
 
 private:
+    static bool hasProcessExitedZero(const QProcess *proc)
+    {
+        if (!proc) {
+            return false;
+        }
+        if (proc->state() == QProcess::NotRunning) {
+            return proc->exitStatus() == QProcess::NormalExit && proc->exitCode() == 0;
+        }
+#ifdef Q_OS_WIN
+        // Non-blocking OS exit probe: on zero-wait cancel Qt's cached state() stays Running
+        // until the event loop delivers process death; query the exit code directly without
+        // invoking waitForFinished() or Qt's pipe cleanup.
+        const qint64 pid = proc->processId();
+        if (pid > 0) {
+            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+            if (hProc) {
+                DWORD code = STILL_ACTIVE;
+                const BOOL ok = GetExitCodeProcess(hProc, &code);
+                CloseHandle(hProc);
+                return ok && code == 0;
+            }
+        }
+#endif
+        return false;
+    }
+
     void emitFinished()
     {
         // Copy by value so a direct finished listener calling start() cannot clear
@@ -273,9 +312,6 @@ private:
                 this,
                 [this, procGuard](QProcess::ProcessError error) {
                     if (!m_hasActiveProcess || error != QProcess::FailedToStart || !procGuard || m_process != procGuard) {
-                        return;
-                    }
-                    if (procGuard->state() != QProcess::NotRunning) {
                         return;
                     }
                     m_killTimer.stop();
