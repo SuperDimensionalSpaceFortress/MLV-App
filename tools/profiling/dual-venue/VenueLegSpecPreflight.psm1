@@ -22,9 +22,28 @@
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
+function Get-VenueNativeTypeOfSource([string]$Name, [string]$Source) {
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A5): THE type compiled from $Source, never one that merely has its name. A process that loaded an older
+    # checkout first (a base VenueLegSpecNative: no ReadWithIdentity, no nine-argument ReadWithin) kept that type, and Add-Type cannot replace a loaded type, so every caller
+    # threw on a missing method. The source names its class __NATIVE_TYPE__ and carries __NATIVE_SHA__; the compiled class holds the source's sha256 (SourceSha256). The
+    # plain name is used when it is free or holds THIS source; otherwise the class is compiled under <Name>_<first 16 hex of the sha256>, a name only this source takes.
+    $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Source))).ToLowerInvariant()
+    $addErr = ''
+    foreach ($n in @($Name, "${Name}_$($sha.Substring(0, 16))")) {
+        $t = $n -as [type]
+        # r10 (adversary pass 20 A1): another checkout in this process can compile the name between the lookup and the compile; its duplicate-type error is not the end:
+        # the name is looked up again and, holding another source, the versioned name is tried
+        if ($null -eq $t) { try { Add-Type -TypeDefinition ($Source.Replace('__NATIVE_TYPE__', $n).Replace('__NATIVE_SHA__', $sha)) -ErrorAction Stop } catch { $addErr = " (last compile: $($_.Exception.Message -replace '\s+', ' '))" }; $t = $n -as [type] }
+        $f = $(if ($null -ne $t) { $t.GetField('SourceSha256') } else { $null })
+        if ($null -ne $f -and [string]$f.GetValue($null) -ceq $sha) { return $t }
+    }
+    throw "the native type $Name of this source (sha256 $sha) could not be loaded: another type holds both of its names$addErr"
+}
+
 function Initialize-VenueLegSpecNative {
-    if ('VenueLegSpecNative' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    # r10 (pass 17 A5): returns the type compiled from THIS file's source (Get-VenueNativeTypeOfSource); every caller calls through what it returns, never the bare name
+    if ($script:VenueLegSpecNativeType -is [type]) { return $script:VenueLegSpecNativeType }
+    $script:VenueLegSpecNativeType = Get-VenueNativeTypeOfSource 'VenueLegSpecNative' @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -34,7 +53,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
-public static class VenueLegSpecNative {
+public static class __NATIVE_TYPE__ {
+    public const string SourceSha256 = "__NATIVE_SHA__";
     // 0 OK (bytes), 1 FAILED (error), 2 TIMEOUT (no answer within timeoutMs, no bound at all, or the absolute end notAfterTicks reached before the read could start or
     // before its answer was taken). delayMs is an offline test seam (0 in production). notAfterTicks <= 0 means no absolute end.
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) {
@@ -44,15 +64,22 @@ public static class VenueLegSpecNative {
     // r2 adversary pass 2 A4: the read also answers the file identity of the handle it read through, so the caller protects the identity whose bytes it judged (a file renamed
     // aside and replaced between the read and the census is still protected).
     public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error, out string identity) {
+        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, null, 0.0, out bytes, out error, out identity);
+    }
+    // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (pass 12 A4, pass 13 A2): a caller's MONOTONIC window, passed as its own Stopwatch and the window's end on it (clockEndSec, in
+    // seconds of clock.Elapsed; clock null = none). No open, identity query or buffer read starts at or past it and no answer is taken past it, on that clock alone: the
+    // window is never projected onto the wall clock, so a wall-clock step (NTP, a VM resume) neither stretches it nor cuts it short, and a pause between two samples of two
+    // clocks cannot manufacture an earlier end (as Get-VenueStagedBuildManifest's -CallBudgetClock/-CallBudgetEndSec do for the staged-build read).
+    public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, System.Diagnostics.Stopwatch clock, double clockEndSec, out byte[] bytes, out string error, out string identity) {
         bytes = null; error = null; identity = null;
-        if (timeoutMs <= 0 || Past(notAfterTicks)) { return 2; }
+        if (timeoutMs <= 0 || Past(notAfterTicks) || ClockPast(clock, clockEndSec)) { return 2; }
         // r1 adversary pass 3 A1: the read itself starts only before the absolute end (checked again after the seam's sleep), and the wait is the shorter of the bound and what is
         // left before the absolute end, so a caller descheduled after computing its bound never waits a stale interval past it
         // r2 adversary A4: ONE bound, fixed at entry. The worker starts no read past it and gives up an answer that arrived after it (it throws instead of returning), so a caller
         // suspended between the launch and the wait can never take an answer that came after the bound.
         // r2 adversary pass 2 A5: the relative cap is counted on the MONOTONIC clock (a wall-clock step cannot stretch it), the absolute end on the wall clock, and both are checked
         // again after the wait, so a result that completed before a suspended caller resumed past the end is still TIMEOUT.
-        Bound b = new Bound(timeoutMs, notAfterTicks);
+        Bound b = new Bound(timeoutMs, notAfterTicks, clock, clockEndSec);
         System.Threading.Tasks.Task<object[]> t = System.Threading.Tasks.Task.Run(() => {
             if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }
             b.Check("the bound passed before the read started");
@@ -80,24 +107,53 @@ public static class VenueLegSpecNative {
         bytes = (byte[])t.Result[0]; identity = (string)t.Result[1];
         return 0;
     }
+    // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5, DualVenueRunner.psm1 Get-DvLegSetPlan): File.ReadAllBytes's read (the same open: FileShare.Read), answering the
+    // file identity of the very handle the bytes came through ("" off Windows), so the leg-set planner's judgment names the file it read, not one sampled by another open.
+    // r6 (pass 10 A5): notAfterTicks is the caller's absolute end (<= 0: none). No open, identity query or buffer read starts at or past it (TimeoutException), so a first
+    // open that returned past the end starts nothing more.
+    public static byte[] ReadWithIdentity(string path, long notAfterTicks, out string identity) {
+        identity = "";
+        if (Past(notAfterTicks)) { throw new TimeoutException("the deadline passed before the read of '" + path + "' started"); }
+        using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)) {
+            if (Past(notAfterTicks)) { throw new TimeoutException("the open of '" + path + "' answered past the deadline"); }
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) { identity = HandleKey(fs.SafeFileHandle, path); }
+            MemoryStream ms = new MemoryStream();
+            byte[] buf = new byte[81920];
+            while (true) {
+                if (Past(notAfterTicks)) { throw new TimeoutException("the read of '" + path + "' reached the deadline"); }
+                int n = fs.Read(buf, 0, buf.Length);
+                if (n <= 0) { break; }
+                ms.Write(buf, 0, n);
+            }
+            // VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A2): an answer that came back at or past the end is not taken (the last read returned EOF late)
+            if (Past(notAfterTicks)) { throw new TimeoutException("the read of '" + path + "' answered past the deadline"); }
+            return ms.ToArray();
+        }
+    }
     static bool Past(long notAfterTicks) { return notAfterTicks > 0 && DateTime.UtcNow.Ticks >= notAfterTicks; }
-    // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5)
+    // r8 (pass 12 A4, pass 13 A2): the caller's monotonic window end, read on the caller's own clock (a NaN end is no room)
+    static bool ClockPast(System.Diagnostics.Stopwatch clock, double clockEndSec) { return clock != null && !(clock.Elapsed.TotalSeconds < clockEndSec); }
+    // the bound of one read or census: a relative cap on the monotonic clock plus an optional absolute end on the wall clock (r2 adversary pass 2 A5), plus an optional end
+    // on the CALLER's monotonic clock (r8: the guard's read window, never turned into a UTC instant)
     sealed class Bound {
         readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
         readonly long capMs; readonly long notAfter;
+        readonly System.Diagnostics.Stopwatch callerClock; readonly double callerEndSec;
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
-        public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
+        public Bound(int timeoutMs, long notAfterTicks) : this(timeoutMs, notAfterTicks, null, 0.0) { }
+        public Bound(int timeoutMs, long notAfterTicks, System.Diagnostics.Stopwatch clock, double clockEndSec) { capMs = timeoutMs; notAfter = notAfterTicks; callerClock = clock; callerEndSec = clockEndSec; }
         public bool Over() {
             if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { expired = true; return true; }
+            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter) || ClockPast(callerClock, callerEndSec)) { expired = true; return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
             long left = capMs - sw.ElapsedMilliseconds;
             if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            if (callerClock != null) { double c = (callerEndSec - callerClock.Elapsed.TotalSeconds) * 1000.0; left = Math.Min(left, double.IsNaN(c) ? 0L : (long)Math.Floor(Math.Max(-1.0, Math.Min((double)int.MaxValue, c)))); }
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -372,6 +428,12 @@ public static class VenueLegSpecNative {
     }
 }
 '@
+    $script:VenueLegSpecNativeType
+}
+
+function Get-VenueLegSpecNativeType {
+    # r10 (pass 17 A5): the native reader of THIS module's source, for a caller outside it (DualVenueRunner.psm1's leg-set planner, the lease batch's Read-SpecBytesWithin)
+    return (Initialize-VenueLegSpecNative)
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -407,12 +469,12 @@ function Read-VenueLegSpecBytesWithin {
     # A leg spec's bytes read on a pool thread and given up on after -BoundSec, and never started or taken at or after -NotAfterUtc. state OK (bytes), FAILED (error: the read threw)
     # or TIMEOUT (no answer in the bound, no bound left, or the absolute end reached).
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null)
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' ') } }
     $id = $null
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
+    $rc = $vlsNative::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id }
 }
@@ -567,7 +629,7 @@ function Get-VenueChainOutputRefusal {
     #>
     param([Parameter(Mandatory)][string[]]$SpecPaths, [string[]]$OutputFiles = @(), [string[]]$OutputTopDirs = @(), [string[]]$OutputTopPatterns = @(), [string[]]$OutputDeepDirs = @(),
           [Parameter(Mandatory)][double]$BoundSec, $NotAfterUtc = $null, [string[]]$JudgedKeys = @(), [string[]]$JudgedPaths = @())
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $full = { param($List) @($List | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath([string]$_) }) }
     # (assigned INSIDE the try: `$x = try { <one-element array> }` would unroll it to its one string)
     $specs = [string[]]::new(0)
@@ -578,7 +640,7 @@ function Get-VenueChainOutputRefusal {
     try { $deeps = [string[]]@(& $full $OutputDeepDirs) } catch { return [pscustomobject]@{ state = 'FAILED'; reason = "an output folder cannot be read as a file system path ($($_.Exception.Message -replace '\s+', ' '))" } }
     $ms = ConvertTo-VenueBoundMs $BoundSec
     $sk = $null; $op = $null; $ok = $null; $err = $null
-    $rc = [VenueLegSpecNative]::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
+    $rc = $vlsNative::CollectWithin([string[]]$specs, [string[]]$files, [string[]]$tops, [string[]]@($OutputTopPatterns), [string[]]$deeps, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc),
         [ref]$sk, [ref]$op, [ref]$ok, [ref]$err)
     if ($rc -eq 2) { return [pscustomobject]@{ state = 'TIMEOUT'; reason = "the identities of the leg specs and the chain's outputs did not answer within $([Math]::Round([Math]::Max(0.0, $BoundSec), 1)) s" } }
     if ($rc -eq 1) { return [pscustomobject]@{ state = 'FAILED'; reason = "a leg spec or a chain output could not be located ($($err -replace '\s+', ' ')), so a spec cannot be told apart from what the chain writes" } }
@@ -627,9 +689,9 @@ function Write-VenueChainOutput {
     the write would go through, so no byte of the spec changes. Returns state WRITTEN | REFUSED | FAILED and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][AllowEmptyString()][string]$Text, [switch]$Append, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
+    $rc = $vlsNative::WriteChecked($Path, $Text, [bool]$Append, [string[]]@($SpecKeys), [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'WRITTEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e }
 }
 
@@ -640,9 +702,9 @@ function Open-VenueChainOutput {
     identity-checked against -SpecKeys and truncated now. Returns state OPEN (stream set; the caller writes with Write-VenueChainOpenOutput and disposes it) | REFUSED | FAILED, and reason.
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $s = $null; $e = $null
-    $rc = [VenueLegSpecNative]::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
+    $rc = $vlsNative::OpenChecked($Path, [string[]]@($SpecKeys), [ref]$s, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'OPEN' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; stream = $s }
 }
 
@@ -650,7 +712,8 @@ function Write-VenueChainOpenOutput {
     <# .SYNOPSIS Writes -Text (UTF-8, no BOM) through a stream Open-VenueChainOutput returned. Returns state WRITTEN | FAILED and reason; the caller disposes the stream. #>
     param([Parameter(Mandatory)][IO.FileStream]$Stream, [Parameter(Mandatory)][AllowEmptyString()][string]$Text)
     $e = $null
-    $rc = [VenueLegSpecNative]::WriteOpen($Stream, $Text, [ref]$e)
+    $vlsNative = Initialize-VenueLegSpecNative
+    $rc = $vlsNative::WriteOpen($Stream, $Text, [ref]$e)
     [pscustomobject]@{ state = $(if ($rc -eq 0) { 'WRITTEN' } else { 'FAILED' }); reason = [string]$e }
 }
 
@@ -665,9 +728,9 @@ function Lock-VenueChainOutputName {
     #>
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyCollection()][string[]]$SpecKeys = @())
     if (-not [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)) { return [pscustomobject]@{ state = 'NOPIN'; reason = ''; pin = $null } }
-    Initialize-VenueLegSpecNative
+    $vlsNative = Initialize-VenueLegSpecNative
     $h = $null; $e = $null
-    $rc = [VenueLegSpecNative]::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
+    $rc = $vlsNative::PinChecked([IO.Path]::GetFullPath($Path), [string[]]@($SpecKeys), [ref]$h, [ref]$e)
     [pscustomobject]@{ state = $(switch ($rc) { 0 { 'PINNED' } 1 { 'REFUSED' } default { 'FAILED' } }); reason = [string]$e; pin = $h }
 }
 
@@ -706,6 +769,100 @@ function Get-VenueLegDefaultStripDir {
     } catch { '' }
 }
 
-# The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too.
-Initialize-VenueLegSpecNative
-Export-ModuleMember -Function Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir
+function Get-VenueSheetStripLeafPattern {
+    <#
+    .SYNOPSIS
+    VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1: the ONE leaf-name regex of the sheet and strip copies the planned legs CAN write into one folder, by the leg's own rules: the
+    look sheet sheet-<legId>-<venue>-<backend>-<flavor>.png only on a look leg (legType 'look') and only when the folder is -SheetCopyDir (-SheetCopy); the visual strip
+    strip-<legId>-[pre-<n>-]<venue>-<backend>-<commit8>-<stamp>.png (pre-<n> any number; the stamp any text, as the host culture's
+    calendar formats it, $script:VenueStripStampPattern) only when the leg asks for its visual capture (a legType that is neither look nor export, and no
+    visualCapture false: the runner's Get-DvVisualCaptureRequest). legId is the spec's own (plus any id the caller plans under), matched WHOLE between the prefix and the
+    venue, so one legId never claims another's names (fx never takes sheet-fx-extra-...). The venue chain and the lease batch both build their folder census from this.
+    Fail closed (refuse, never widen): an entry whose spec text is missing or is not one JSON object keeps the broad '^(sheet|strip)-.+\.png\z' ('^strip-.+\.png\z'
+    without -SheetCopy); a legType or visualCapture the leg would refuse counts as able to write; a backend or flavor that cannot be read is any. '' when no planned leg
+    can write into the folder. Each entry: specText (string), backend ('' = the spec's first listed, as the leg resolves it), ids (extra plan ids, optional), venues
+    (optional: the entry's own venues instead of -Venues).
+    #>
+    param([object[]]$Legs = @(), [Parameter(Mandatory)][string[]]$Venues, [switch]$SheetCopy)
+    $broad = $(if ($SheetCopy) { '^(sheet|strip)-.+\.png\z' } else { '^strip-.+\.png\z' })
+    $allVenueAlt = (@($Venues) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
+    $sheetAlts = [System.Collections.Generic.List[string]]::new()
+    $stripAlts = [System.Collections.Generic.List[string]]::new()
+    foreach ($leg in @($Legs)) {
+        if ($null -eq $leg) { return $broad }
+        $j = $null
+        try { $t = [string]$leg.specText; if ($t) { $j = $t.TrimStart([char]0xFEFF) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } } catch { $j = $null }
+        if ($j -isnot [System.Management.Automation.PSCustomObject]) { return $broad }
+        $ltp = $j.PSObject.Properties['legType']
+        $lt = $null
+        if ($null -ne $ltp) { $lt = $ltp.Value }   # (a direct assignment: $( ) would unroll ["look"] to 'look')
+        # (r1 adversary A5: a PRESENT legType that is not one of the schema's strings, ordinally -- null, 'Look', an array -- is one the leg refuses: it counts as able to write
+        # both; an opt-out with no reason, which the leg refuses too, still counts as able to write the strip)
+        $typeUnknown = ($null -ne $ltp -and -not ($lt -is [string] -and @(@('speed', 'look', 'export') | Where-Object { [string]::Equals($_, $lt, [StringComparison]::Ordinal) }).Count -eq 1))
+        $vcp = $j.PSObject.Properties['visualCapture']
+        $vrp = $j.PSObject.Properties['visualCaptureOptOutReason']
+        $optOut = ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value -and $null -ne $vrp -and -not [string]::IsNullOrWhiteSpace([string]$vrp.Value))
+        # (r1 adversary pass 2 A5: a visual-capture pair the leg refuses -- a non-boolean, a reason with no opt-out, an opt-out with no reason -- keeps the rule conservative too)
+        $vcOdd = ($null -ne $vcp -and $vcp.Value -isnot [bool]) -or ($null -ne $vrp -and -not $optOut) -or ($null -ne $vcp -and $vcp.Value -is [bool] -and -not $vcp.Value -and -not $optOut)
+        # (r2, r1 adversary pass 3 A5: an export leg's shape refusal refuses either visual-capture field, so an export spec that carries one is a spec the leg refuses: conservative)
+        if ($lt -is [string] -and $lt -ceq 'export' -and ($null -ne $vcp -or $null -ne $vrp)) { $vcOdd = $true }
+        $canSheet = $SheetCopy -and ($typeUnknown -or $vcOdd -or ($lt -is [string] -and $lt -ceq 'look'))
+        $canStrip = $typeUnknown -or $vcOdd -or (([string]$lt -cnotin @('look', 'export')) -and -not $optOut)
+        if (-not $canSheet -and -not $canStrip) { continue }
+        $lidp = $j.PSObject.Properties['legId']
+        $ids = @(@("$(if ($null -ne $lidp) { $lidp.Value })") + @(@($leg.ids) | Where-Object { $_ } | ForEach-Object { [string]$_ }) | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique -CaseSensitive)
+        $be = [string]$leg.backend
+        if ([string]::IsNullOrWhiteSpace($be)) { $bp = $j.PSObject.Properties['backends']; $be = $(if ($null -ne $bp) { [string]@($bp.Value)[0] } else { '' }) }
+        $beRx = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) })
+        $head = '(?:' + ($ids -join '|') + ')-'
+        # (an entry may name its OWN venues, for a caller whose supplementary venue is per entry; else -Venues)
+        $ev = @($(if ($leg -is [System.Collections.IDictionary]) { @($leg['venues']) | Where-Object { $_ } } elseif ($leg.PSObject.Properties['venues']) { @($leg.venues) | Where-Object { $_ } }))   # (r1 adversary A6: a hashtable row too)
+        $venueAlt = $(if ($ev.Count -gt 0) { ($ev | ForEach-Object { [regex]::Escape([string]$_) }) -join '|' } else { $allVenueAlt })
+        if ($canSheet) {
+            # the leg's flavor: [string]$spec.look.lookFlavor, 'classic' when blank; a look block that is not one object (the leg refuses it) is any flavor
+            $flRx = '.+'
+            $lkp = $j.PSObject.Properties['look']
+            if ($null -ne $lkp -and $lkp.Value -is [System.Management.Automation.PSCustomObject]) {
+                $lfp = $lkp.Value.PSObject.Properties['lookFlavor']
+                $lf = $(if ($null -ne $lfp) { [string]$lfp.Value } else { '' })
+                $flRx = [regex]::Escape($(if ([string]::IsNullOrWhiteSpace($lf)) { 'classic' } else { $lf }))
+            }
+            $sheetAlts.Add($head + '(?:' + $venueAlt + ')-' + $beRx + '-' + $flRx)
+        }
+        if ($canStrip) {
+            # (r1 adversary pass 2 A3: the strip carries the first 8 characters of THIS leg's -SourceCommit, and a stamp the leg formats yyyyMMddHHmmss from the clock; an entry
+            # with no usable commit keeps any 8 hex. The pre-<n> part stays any number: the leg copies every self-heal\pre-<n> folder present in its artifacts share, and a job
+            # publication folder reused under the same name (commit, clip and a venue clock stamp to the second) can hold a prior self-heal run's pre-<n>, so the spec does not
+            # bound it: r2 adversary A3, which DISTINGUISHES r1 adversary pass 3 A4. \d there is as broad as the leg's own '^pre-\d+$' folder match.)
+            $cm = [string]$(if ($leg -is [System.Collections.IDictionary]) { $leg['commit'] } elseif ($leg.PSObject.Properties['commit']) { $leg.commit })
+            $cmRx = $(if ($cm -match '^[0-9a-fA-F]{8}') { [regex]::Escape($cm.Substring(0, 8)) } else { '[0-9a-f]{8}' })
+            # r5 (pass 9 A4): but only an index the leg can WRITE: it sorts the folders by [int] of the index (Invoke-VenueLeg.ps1 Sort-Object { [int]$_.Name.Substring(4) }),
+            # which throws, under its Stop preference, for a '\d' that is no ASCII digit (U+0661) and for a value over Int32.MaxValue, before any copy: so the index is ASCII
+            # digits (leading zeros allowed) of a value 0..2147483647 ($script:VenueStripPreIndexPattern), never the broad \d+
+            $stripAlts.Add($head + '(?:pre-' + $script:VenueStripPreIndexPattern + '-)?(?:' + $venueAlt + ')-' + $beRx + '-' + $cmRx)
+        }
+    }
+    $parts = @()
+    if ($sheetAlts.Count -gt 0) { $parts += 'sheet-(?:' + ($sheetAlts -join '|') + ')' }
+    if ($stripAlts.Count -gt 0) { $parts += 'strip-(?:' + ($stripAlts -join '|') + ')-' + $script:VenueStripStampPattern }
+    if ($parts.Count -eq 0) { return '' }
+    '^(?:' + ($parts -join '|') + ')\.png\z'
+}
+
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r2: the strip's stamp is the leg's [DateTime]::UtcNow.ToString('yyyyMMddHHmmss') (Invoke-VenueLeg.ps1), formatted in the HOST's
+# current culture and so in its calendar (r2 adversary A2: ar-SA writes an Um Al-Qura year such as 1449, th-TH a Buddhist year such as 2571; a he-IL host on the Hebrew
+# calendar writes the date in Hebrew LETTERS, test_vcsse1_r2_a2_every_stamp_the_leg_can_format_is_in_the_census). No date rule holds for every culture, so the stamp is any
+# text after this leg's own commit: the names stay this leg's alone (its whole legId, venue, backend and commit8 before it), and a name that only differs in its stamp
+# is refused (the fail-closed side; r1 adversary pass 3 A2 and r2 adversary A1 are DISTINGUISHED on this evidence).
+# r2 pass 5 A1: but never a '-': no culture or calendar .NET formats writes one in yyyyMMddHHmmss (every culture x every optional calendar is formatted in
+# test_vcsse1_r2_p5_a1_no_culture_writes_a_hyphen_in_the_stamp), while '.+' read a LONGER legId's tail (fx-a vs fx-a-bachelor-cpu-aaaaaaaa) as fx-a's stamp.
+$script:VenueStripStampPattern = '[^-]+'
+# r5 (pass 9 A4): a self-heal strip's pre-<n> index the leg can write: ASCII digits whose [int] conversion succeeds (0..2147483647, any number of leading zeros). Up to 9
+# digits is always in range; a 10-digit value is bounded digit by digit at Int32.MaxValue (2147483647). Checked against the leg's own [int] conversion over generated
+# indices in test_vcsse1_r5_p9_a4_the_pre_index_is_exactly_what_the_writer_can_convert.
+$script:VenueStripPreIndexPattern = '0*(?:[0-9]{1,9}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])'
+
+# The native reader is compiled at import: the type is process-wide, so a caller's worker runspace in the same process (the lease batch's claim guard) reads through it too
+# (r10 pass 17 A5: the type of THIS source, which Get-VenueLegSpecNativeType hands to a caller outside the module).
+$null = Initialize-VenueLegSpecNative
+Export-ModuleMember -Function Get-VenueLegSpecNativeType, Get-VenueLegSpecReadBoundSec, Read-VenueLegSpecBytesWithin, Get-VenueLegSpecSha256, Get-VenueLegSpecRefusal, Get-VenueChainOutputRefusal, Write-VenueChainOutput, Open-VenueChainOutput, Write-VenueChainOpenOutput, Get-VenueCorePartitionRefusal, Resolve-VenueFileSystemPath, Lock-VenueChainOutputName, Get-VenueLegDefaultStripDir, Get-VenueSheetStripLeafPattern

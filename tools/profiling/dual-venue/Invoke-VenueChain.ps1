@@ -219,6 +219,7 @@ function Write-ChainDiag([string]$Text) { try { [Console]::Error.WriteLine($Text
 # plan then falls through to the deadline guard in the leg loop (exit 3), never to a usage refusal and never to a probe.
 $specReadCapSec = 120.0
 $planDeadlineHit = $false
+$legSetDeadlineWhy = ''   # r7 (pass 11 A2): the leg-set planner's DVE_LEGSET_DEADLINE text, when the deadline left the set unplanned
 function Read-PlanSpec([string]$Path) {
     # One bounded read of a planned spec (VenueLegSpecPreflight.psm1, the lease batch's read). state OK (bytes) | FAILED (error) | TIMEOUT (no answer within the cap while the deadline
     # was further off) | DEADLINE (the room before -DeadlineUtc, less 2 s, was the bound and it ran out)
@@ -256,13 +257,21 @@ $plan = [System.Collections.Generic.List[object]]::new()
 if ($LegSet) {
     Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
     $setPath = Join-Path $here "legsets\$LegSet.json"
-    $sp = try { Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) } catch { Stop-Usage $_.Exception.Message }
+    # (VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6, pass 10 A5: the planner's reads stop at -DeadlineUtc)
+    # r7 (pass 11 A2): the planner's DVE_LEGSET_DEADLINE is the deadline's, never a usage refusal: the plan falls through to the deadline guard (exit 3, CHAIN_RESULT with
+    # stopReason DEADLINE), as an expired -DeadlineUtc always did; every other planner refusal is still a usage refusal (exit 2)
+    $sp = try { Get-DvLegSetPlan -LegSetPath $setPath -Repeats $Repeats -Backend $(if ($Backend) { $Backend } else { '' }) -NotAfterUtc $deadline }
+    catch { if ([string]$_.Exception.Message -clike 'DVE_LEGSET_DEADLINE *') { $planDeadlineHit = $true; $legSetDeadlineWhy = [string]$_.Exception.Message; $null } else { Stop-Usage $_.Exception.Message } }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r9 (adversary pass 16 A4 sibling): a plan RECEIVED at or past -DeadlineUtc is the deadline's too, however complete: unplanned, and
+    # the plan falls through to the deadline guard (exit 3), never read or judged further
+    if ($null -ne $sp -and $deadline -is [datetime] -and [DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true; $legSetDeadlineWhy = "DVE_LEGSET_DEADLINE the leg-set plan for '$LegSet' answered at or past the run's deadline; nothing was planned"; $sp = $null }
     # r6 (adversary-de8e3799.json A3): the planned leg type is read HERE, at planning, before any leg runs; a spec replaced later never grants an exemption
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A3): no second read of the path. The type is the planner's own (Get-DvLegSetPlan judged it from the
     # bytes it hashed), and the planner's raw sha256 goes to the child as -ExpectSpecSha256, so the leg runs the planned bytes or refuses DVE_LEG_SPEC_CHANGED
     # DV-PLANNED-SPEC-HASH-BIND-CHAIN-BATCH-1 (sol r6 INV-3 sibling): each entry keeps the sha256 of the spec bytes the set planner judged (Get-DvLegSetPlan), and every leg child
     # below is bound to it with -ExpectSpecSha256, so bytes swapped in after planning (a committed visual twin's) are refused by the leg, never run in the planned speed slot
-    foreach ($e in $sp.plan) {
+    # VENUE-CHAIN-SHEET-STRIP-OPEN-INTRODUCED-1 r1 (adversary pass 19 A5): a deadline-ended set leaves $sp null; under a caller's StrictMode $null.plan threw before the deadline result
+    foreach ($e in $(if ($null -ne $sp) { @($sp.plan) } else { @() })) {
         $ePlanned = $(if ($null -ne $e.PSObject.Properties['plannedLegType']) { $e.PSObject.Properties['plannedLegType'].Value } else { $null })
         # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A8, r1 A2, as the lease batch's -LegSet route): one bounded read of the entry's path; its bytes must be the ones the planner
         # judged (SPEC_CHANGED_AFTER_PREFLIGHT otherwise), and they must pass the leg's own refusals before any probe or claim. Their text is kept for the supplementary offer (A5).
@@ -375,18 +384,16 @@ if (-not $planDeadlineHit) {
         # r8 (adversary pass 12 A1): the backend was `[^-]+`, so a -Backend cpu run refused a spec linked from sheet-<legId>-<venue>-cuda-...png, a name its leg never writes. Each plan
         # entry's ids (the plan's and the spec's own legId) now pair with THAT entry's backend as the leg resolves it (Invoke-VenueLeg.ps1: a blank -Backend is the spec's first listed
         # backend). An entry whose backend cannot be read keeps `[^-]+` (fail closed: a refusal, never a missed output).
-        $venueAlt = (@($Venue) + $(if ($suppPossible) { @('ultra-magnus') } else { @() }) | ForEach-Object { [regex]::Escape([string]$_) }) -join '|'
-        $legAlts = @($plan | ForEach-Object {
-            $j = try { ([string]$_.specText) | ConvertFrom-Json } catch { $null }
-            $ids = @(@([string]$_.legId) + $(if ($null -ne $j) { @("$($j.legId)") } else { @() }) | Where-Object { $_ } | ForEach-Object { [regex]::Escape($_) } | Sort-Object -Unique)
-            $be = $(if (-not [string]::IsNullOrWhiteSpace([string]$_.backend)) { [string]$_.backend } elseif ($null -ne $j) { [string]@($j.backends)[0] } else { '' })
-            if ($ids.Count -gt 0) { [pscustomobject]@{ ids = ($ids -join '|'); be = $(if ([string]::IsNullOrWhiteSpace($be)) { '[^-]+' } else { [regex]::Escape($be) }) } }
-        })
-        $sheetAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        $stripAlt = @($legAlts | ForEach-Object { '(?:' + $_.ids + ')-(?:pre-\d+-)?(?:' + $venueAlt + ')-' + $_.be }) -join '|'
-        if ($legAlts.Count -gt 0) {
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 (#1000 pass-6 A4, pass-7 A6): a name is this plan's output only when a planned leg CAN write it: the sheet only on a look leg, the
+        # strip only on a leg whose visual capture is requested, the legId matched whole. The rule is VenueLegSpecPreflight.psm1 Get-VenueSheetStripLeafPattern, the lease
+        # batch's too; an entry whose spec text cannot be read keeps the broad pattern (fail closed).
+        # (r1 adversary A1: ultra-magnus is a venue of an entry's names only when THAT entry can be offered there, by the predicate $suppPossible is built from above)
+        $sheetLeaf = Get-VenueSheetStripLeafPattern -Venues @($Venue) -SheetCopy:(-not $stripOnly) -Legs @($plan | ForEach-Object {
+                $um = ($suppPossible -and -not (Get-VenueSupplementarySpecSkip -SpecPath ([string]$_.spec) -Backend ([string]$_.backend) -SpecText ([string]$_.specText)))
+                [pscustomobject]@{ specText = [string]$_.specText; backend = [string]$_.backend; ids = @([string]$_.legId); venues = @(@($Venue) + $(if ($um) { @('ultra-magnus') } else { @() })); commit = [string]$SourceCommit } })
+        if ($sheetLeaf) {
             $topDirs += $sheetFs
-            $topPatterns += $(if ($stripOnly) { '^strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14}\.png\z' } else { '^(?:sheet-(?:' + $sheetAlt + ')-.+|strip-(?:' + $stripAlt + ')-[0-9a-f]{8}-\d{14})\.png\z' })
+            $topPatterns += $sheetLeaf
         }
     }
     $gBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec 30.0
@@ -701,6 +708,8 @@ if ($PreferQuietWindows) {
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 
 $legIndex = 0
+# r7 (pass 11 A2): a leg set the deadline left unplanned has no legs to mark NOT_RUN; the run is the deadline's all the same (exit 3, stopReason DEADLINE in CHAIN_RESULT)
+if ($planDeadlineHit -and $plan.Count -eq 0) { $stopReason = 'DEADLINE'; $exitCode = 3; L "LEGSET $LegSet NOT_RUN DEADLINE reason=deadline-before-plan ($($legSetDeadlineWhy -replace '\s+', ' '))" }
 foreach ($leg in $plan) {
     $legIndex++
     if ($null -ne $stopReason) { Add-Result $leg 'NOT_RUN' @{ verdict = $stopReason; reason = 'chain-stopped' }; L "LEG $($leg.name) NOT_RUN $stopReason reason=chain-stopped"; continue }

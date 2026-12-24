@@ -3000,14 +3000,48 @@ function Test-DvPathHasLinkBelow {
     point: a symlink or a junction)? A link's own leaf says nothing about the file it reads, so a twin-named target behind a neutral link name would pass a leaf check. Committed leg specs
     and legs/ are plain files and a plain directory.
     #>
-    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root)
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Root, [long]$NotAfterTicks = 0)
     $rootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
     $p = [IO.Path]::GetFullPath($Path)
     while ($p -and $p.Length -ge $rootFull.Length) {
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 12 A1): with a caller's absolute end (ticks; 0 = none), no attribute read starts at or past it
+        if ($NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the link walk read '$p'; nothing was planned" }
         if (([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
         $p = [IO.Path]::GetDirectoryName($p)
     }
     $false
+}
+
+# VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (adversary pass 14 A2): offline seams of Read-DvFileBytesNotAfter (0 in production): a pause after the open returns (an open that
+# answered late) and a count of the buffer reads it started
+$script:DvPlanReadOpenDelayMs = 0
+$script:DvPlanReadCount = 0
+
+function Read-DvFileBytesNotAfter {
+    <#
+    .SYNOPSIS
+    r8 (adversary pass 14 A2): a file's bytes read for the leg-set planner with the caller's absolute end (ticks; 0 = none) checked before the open, after the open answers,
+    before EVERY buffer read and on the answer: a whole-file call (File.ReadAllText, File.ReadAllBytes) checked only before it started read bytes after an open that answered
+    past the end. Throws DVE_LEGSET_DEADLINE at the first check past the end; the open is FileShare.Read, as File.ReadAllBytes's. Returns the bytes as ONE byte[].
+    #>
+    param([Parameter(Mandatory)][string]$Path, [long]$NotAfterTicks = 0, [string]$What = '')
+    $past = { $NotAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $NotAfterTicks }
+    if (& $past) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read $What; nothing was planned" }
+    $fs = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($script:DvPlanReadOpenDelayMs -gt 0) { [Threading.Thread]::Sleep([int]$script:DvPlanReadOpenDelayMs) }
+        if (& $past) { throw "DVE_LEGSET_DEADLINE the open of $What answered past the run's deadline; nothing was read or planned" }
+        $ms = [IO.MemoryStream]::new(); $buf = [byte[]]::new(81920)
+        while ($true) {
+            if (& $past) { throw "DVE_LEGSET_DEADLINE the leg-set planner's read of $What reached the run's deadline; nothing was planned" }
+            $script:DvPlanReadCount++
+            $n = $fs.Read($buf, 0, $buf.Length)
+            if ($n -le 0) { break }
+            $ms.Write($buf, 0, $n)
+        }
+        if (& $past) { throw "DVE_LEGSET_DEADLINE the leg-set planner's read of $What answered past the run's deadline; nothing was planned" }
+        return , $ms.ToArray()
+    } finally { $fs.Dispose() }
 }
 
 function Get-DvLegSetPlan {
@@ -3021,11 +3055,23 @@ function Get-DvLegSetPlan {
     not be one matrix), and the cell ids must be unique.
     Returns [pscustomobject]@{ legSet; card; clipId; repeats; cells (the forward list); plan (the walk, in run order) }.
     #>
-    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '')
-    if (-not (Test-Path -LiteralPath $LegSetPath -PathType Leaf)) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
-    $setDir = Split-Path -Parent (Resolve-Path -LiteralPath $LegSetPath).Path
+    param([Parameter(Mandatory)][string]$LegSetPath, [ValidateRange(1, 20)][int]$Repeats = 1, [string]$Backend = '', $NotAfterUtc = $null)
+    # r6 (pass 10 A5): -NotAfterUtc, the caller's absolute end (a [datetime]; anything else is no end): no spec read starts at or past it
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r7 (pass 11 A3): a supplied end at or before tick 0 (DateTime.MinValue) is an end long past, never the native reader's "no end" (0)
+    $notAfterTicks = $(if ($NotAfterUtc -is [datetime]) { [Math]::Max([long]1, [long]$NotAfterUtc.ToUniversalTime().Ticks) } else { [long]0 })
+    # r7 (pass 11 A3): and the deadline is checked before EVERY file-system read of the planner (the set's lookup and its bytes, each leg's lookup and link walk), not only
+    # before the spec read: a locked or stalled set file answered its own error, or held the caller, past an end that had already passed
+    $planDeadline = { param([string]$What) if ($notAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $notAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read $What; nothing was planned" } }
+    # r7 (pass 12 A2): and every planner read's ANSWER is checked too: one that came back (or failed) at or past the end is the deadline's (DVE_LEGSET_DEADLINE), never
+    # bytes the plan uses and never the read's own error (which the chain would report as a usage refusal)
+    $planIo = { param([string]$What, [scriptblock]$Io) & $planDeadline $What; $ioAnswer = try { & $Io } catch { & $planDeadline $What; throw }; & $planDeadline $What; $ioAnswer }
+    $setIsLeaf = & $planIo 'the leg set' { Test-Path -LiteralPath $LegSetPath -PathType Leaf }
+    if (-not $setIsLeaf) { throw "DVE_LEGSET_INVALID no leg set at the given path" }
+    $setDir = Split-Path -Parent (& $planIo 'the leg set' { (Resolve-Path -LiteralPath $LegSetPath).Path })
     $dvDir = Split-Path -Parent $setDir
-    $set = [IO.File]::ReadAllText($LegSetPath) | ConvertFrom-Json
+    # r8 (adversary pass 14 A2): read through Read-DvFileBytesNotAfter (the end checked after the open and before every buffer read), decoded as File.ReadAllText does
+    # (UTF-8, BOM-detected)
+    $set = (& $planIo 'the leg set' { $setBytes = Read-DvFileBytesNotAfter -Path $LegSetPath -NotAfterTicks $notAfterTicks -What 'the leg set'; $setReader = [IO.StreamReader]::new([IO.MemoryStream]::new($setBytes), [Text.Encoding]::UTF8, $true); try { $setReader.ReadToEnd() } finally { $setReader.Dispose() } }) | ConvertFrom-Json
     if ((Get-DvProp $set 'schema') -cne $script:LegSetSchema) { throw "DVE_LEGSET_INVALID schema is not $script:LegSetSchema" }
     $setName = [string](Get-DvProp $set 'legSet')
     if ($setName -cnotmatch '^[a-z0-9][a-z0-9-]{1,62}$') { throw 'DVE_LEGSET_INVALID legSet is not a leg-set name' }
@@ -3037,21 +3083,41 @@ function Get-DvLegSetPlan {
     $specs = [System.Collections.Generic.List[object]]::new()
     foreach ($ref in $legRefs) {
         $full = [IO.Path]::GetFullPath((Join-Path $dvDir ([string]$ref)))
+        & $planDeadline "'$ref'"   # r7 (pass 11 A3): before the leg's lookup
         # a leg named by a set is always one of the committed specs under legs/ (production finds the spec a receipt names ONLY there)
         # (r11, adversary r11 A1: the suffix test is ORDINAL; the culture-aware EndsWith ignored a soft hyphen, so `x.jso<U+00AD>n` passed it as `.json`)
-        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or -not (Test-Path -LiteralPath $full -PathType Leaf)) {
+        if (-not $full.StartsWith($legsDir, [StringComparison]::OrdinalIgnoreCase) -or -not $full.EndsWith('.json', [StringComparison]::Ordinal) -or -not (& $planIo "'$ref'" { Test-Path -LiteralPath $full -PathType Leaf })) {
             throw "DVE_LEGSET_INVALID '$ref' is not a leg spec under legs/"
         }
         # r10 (adversary r10 A2): a link that is already in place (the spec, or a directory on its way under legs/, legs/ itself included) is refused early, with its own message.
         # r11: this walk is an early refusal only, NOT the identity judgment: a link swapped in after it, or a hard link (no reparse bit), passes it. The judgment is made below,
         # from the bytes that were read.
-        if (Test-DvPathHasLinkBelow -Path $full -Root $legsDir) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
+        & $planDeadline "'$ref'"   # r7 (pass 11 A3): before the link walk
+        # r7 (pass 12 A1): the walk checks the deadline before EACH folder's attribute read (-NotAfterTicks), and its answer is checked as above
+        if (& $planIo "'$ref'" { Test-DvPathHasLinkBelow -Path $full -Root $legsDir -NotAfterTicks $notAfterTicks }) { throw "DVE_LEGSET_INVALID '$ref' is a link (symlink or junction); a leg named by a set is a committed spec file under legs/" }
         # r7 (sol r6 INV-3): ONE read of the file's bytes serves both the judgment below and the plan entry's specSha256 (RAW sha256, no line-ending normalisation: the hash
         # Invoke-VenueLeg's -ExpectSpecSha256 takes), so the child that runs this entry is bound to the exact bytes the planner approved
         # (decoded exactly as File.ReadAllText does, BOM-detected, so a spec the base planner could read is still readable: adversary r7 A5)
         # r11 (adversary r10 pass 3 A1, A2; hub ruling 20261123T2147Z): every identity judged here (legId, twin, the name the set reached, planned hash) comes from THESE bytes.
         # r10's second link walk after this read is gone: a path probe cannot say what was read, and a link flipped in and out between two probes passed both.
-        $specBytes = [IO.File]::ReadAllBytes($full)
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r6 (pass 9 A5): and the file identity of the handle these bytes came through (specIdentity), so a caller that guards the file
+        # (Invoke-VenueLeaseBatch.ps1's acceptance) knows WHICH file was judged here. The reader is VenueLegSpecPreflight.psm1's native type when it is loaded (both runners
+        # import it); without it (this module alone) the read is the base's and the identity is '' (unknown, never a made-up one).
+        # r6 (pass 10 A5): and no open, identity query or buffer read starts at or past -NotAfterUtc (the run's deadline): DVE_LEGSET_DEADLINE, typed, instead
+        $specIdentity = ''
+        # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r10 (adversary pass 17 A5): the reader is the type THIS checkout's preflight module compiled (its Get-VenueLegSpecNativeType,
+        # from the module file beside this one), never whatever type holds the name: a process that loaded an older checkout's preflight first kept a VenueLegSpecNative with
+        # no ReadWithIdentity, and the valid set threw on the missing method instead of planning
+        $nativeReader = $null
+        $ownPreflight = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'VenueLegSpecPreflight.psm1'))
+        $preflightMod = @(Get-Module -All -Name VenueLegSpecPreflight | Where-Object { $_.Path -and [string]::Equals([IO.Path]::GetFullPath($_.Path), $ownPreflight, [StringComparison]::OrdinalIgnoreCase) }) | Select-Object -First 1
+        if ($null -ne $preflightMod -and $preflightMod.ExportedFunctions.ContainsKey('Get-VenueLegSpecNativeType')) { $nativeReader = & $preflightMod { Get-VenueLegSpecNativeType } }
+        if ($notAfterTicks -gt 0 -and [DateTime]::UtcNow.Ticks -ge $notAfterTicks) { throw "DVE_LEGSET_DEADLINE the run's deadline passed before the leg-set planner read '$ref'; nothing was planned" }
+        if ($null -ne $nativeReader) {
+            try { $specBytes = $nativeReader::ReadWithIdentity($full, $notAfterTicks, [ref]$specIdentity) }
+            catch { if ($_.Exception.InnerException -is [TimeoutException]) { throw "DVE_LEGSET_DEADLINE the run's deadline passed while the leg-set planner read '$ref' ($($_.Exception.InnerException.Message)); nothing was planned" }; & $planDeadline "'$ref'"; throw }   # (r7 pass 12 A2: a late failure is the deadline's)
+        } else { try { $specBytes = Read-DvFileBytesNotAfter -Path $full -NotAfterTicks $notAfterTicks -What "'$ref'" } catch { & $planDeadline "'$ref'"; throw } }   # (r8 pass 14 A2: not ReadAllBytes)
+        & $planDeadline "'$ref'"   # r7 (pass 12 A2): bytes that came back at or past the end are not judged
         $specSha256 = Get-DvSha256OfBytes $specBytes
         $specReader = [IO.StreamReader]::new([IO.MemoryStream]::new($specBytes), [Text.Encoding]::UTF8, $true)
         try { $specText = $specReader.ReadToEnd() } finally { $specReader.Dispose() }
@@ -3098,7 +3164,7 @@ function Get-DvLegSetPlan {
         if ($null -ne $legTypeProp -and -not ($rawLegType -is [string] -and @($script:LegTypes | Where-Object { [string]::Equals([string]$_, $rawLegType, [StringComparison]::Ordinal) }).Count -eq 1)) {
             throw "DVE_LEGSET_INVALID leg '$($spec.legId)' has a legType that is not one string of the schema's enum ($($script:LegTypes -join ', ')); a spec whose legType is an array, an object or a look-alike spelling is never planned"
         }
-        $specs.Add([pscustomobject]@{ path = $full; spec = $spec; sha256 = $specSha256; plannedLegType = $specPlannedLegType })
+        $specs.Add([pscustomobject]@{ path = $full; spec = $spec; sha256 = $specSha256; plannedLegType = $specPlannedLegType; identity = $specIdentity })
     }
     $backends = [System.Collections.Generic.List[string]]::new()
     foreach ($s in $specs) { foreach ($b in @($s.spec.backends)) { if ($b -notin $backends) { $backends.Add([string]$b) } } }
@@ -3112,7 +3178,7 @@ function Get-DvLegSetPlan {
             $cellId = $(if ([string]::Equals([string]$s.plannedLegType, 'export', [StringComparison]::Ordinal)) { "$b-export-$([string]$s.spec.export.format)" } else { "$b-$mode-s$([int]$s.spec.scaleFactor)" })
             if ($seen.ContainsKey($cellId)) { throw "DVE_LEGSET_INVALID two legs of the set make the cell $cellId" }
             $seen[$cellId] = $true
-            $cells.Add([pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType })
+            $cells.Add([pscustomobject]@{ cellId = $cellId; legId = [string]$s.spec.legId; specPath = $s.path; specSha256 = $s.sha256; backend = $b; displayMode = $mode; scaleFactor = [int]$s.spec.scaleFactor; plannedLegType = $s.plannedLegType; specIdentity = $s.identity })
         }
     }
     $cellList = @($cells | Where-Object { [string]::IsNullOrEmpty($Backend) -or $_.backend -ceq $Backend })
@@ -3123,10 +3189,16 @@ function Get-DvLegSetPlan {
         $walk = $(if ($r % 2 -eq 1) { $cellList } else { @($cellList[($cellList.Count - 1)..0]) })
         foreach ($c in $walk) {
             $seq++
-            $plan.Add([pscustomobject]@{ seq = $seq; repeat = $r; cellId = $c.cellId; legId = $c.legId; specPath = $c.specPath; specSha256 = $c.specSha256; backend = $c.backend; displayMode = $c.displayMode; scaleFactor = $c.scaleFactor; plannedLegType = $c.plannedLegType })
+            $plan.Add([pscustomobject]@{ seq = $seq; repeat = $r; cellId = $c.cellId; legId = $c.legId; specPath = $c.specPath; specSha256 = $c.specSha256; backend = $c.backend; displayMode = $c.displayMode; scaleFactor = $c.scaleFactor; plannedLegType = $c.plannedLegType; specIdentity = $c.specIdentity })
         }
     }
-    [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan) }
+    # VENUE-CHAIN-SHEET-STRIP-ELIGIBILITY-1 r8 (adversary pass 15 A2): the plan itself is answered only before the end: decoding, validation and expansion after the last read
+    # ran past it, and a complete plan came back late (the batch then refused its shape read as usage, exit 2). A plan finished at or past the end is DVE_LEGSET_DEADLINE.
+    # r9 (adversary pass 16 A4): the answer is BUILT first and the end checked after it, so a pause between the check and the construction can no longer publish a plan
+    # built past the end; the callers (the batch's -LegSet route, the chain) check the end once more on the answer they receive
+    $setPlan = [pscustomobject]@{ legSet = $setName; card = $card; clipId = $clipId; repeats = $Repeats; cells = @($cellList); plan = @($plan) }
+    & $planDeadline 'the plan it built'
+    $setPlan
 }
 
 function Get-DvSmokeSessionLineFields {
