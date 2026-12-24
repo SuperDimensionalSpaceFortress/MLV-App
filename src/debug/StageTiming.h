@@ -128,8 +128,8 @@ static inline FILE * mlv_stage_timing_fill_slot(FILE ** slot, FILE * stream)
 }
 
 /* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named or it does not open. ONE STREAM PER UNIT: a unit
- * settles its stream once (`settled`, a static of a static inline function, is one per unit) and never opens the log again,
- * so its records never go to two streams, and a failed open in one unit leaves the log to the others. */
+ * settles its stream once (`settled`, a static of a static inline function, is one per unit), and a call that finds it
+ * settled opens nothing. So a unit's records never go to two streams, and a failed open leaves the log to the other units. */
 static inline FILE * mlv_stage_timing_stream(void)
 {
     static FILE * settled = NULL;

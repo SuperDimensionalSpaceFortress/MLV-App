@@ -52,6 +52,7 @@ static void runStageTimingHookOnce(void (*&hook)())
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <mutex>
@@ -695,17 +696,21 @@ namespace
 {
 
 // Runs `childTest` in `mode` with timing on and compares the log's whole text with the `expected` lines. The child runs
-// `childTest` alone, so it never gets back here. `stderrIsTheLog` starts it as `2>stage.log` does.
+// `childTest` alone, so it never gets back here. A `lateLog` is in a folder that is not there when the child starts.
+// `stderrIsTheLog` starts the child with `2>stage-timing.log`, a file that the child later links into that folder.
 void assertChildWritesExactly(const QString & mode, const QString & childTest, const QStringList & expected,
-                              const QString & logName = QStringLiteral("stage-timing.log"), bool stderrIsTheLog = false)
+                              bool lateLog = false, bool stderrIsTheLog = false)
 {
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
-    const QString file = dir.filePath(logName);
-    const ChildRun run = runChild(mode, file, true, childTest, stderrIsTheLog ? file : QString());
+    const QString stderrFile = dir.filePath(QStringLiteral("stage-timing.log"));
+    const QString file = lateLog ? dir.filePath(QStringLiteral("not-there-yet/stage-timing.log")) : stderrFile;
+    const ChildRun run = runChild(mode, file, true, childTest, stderrIsTheLog ? stderrFile : QString());
 
     QFile log(file);
-    const QString text = log.open(QIODevice::ReadOnly | QIODevice::Text) ? QString::fromUtf8(log.readAll()) : QString();
+    QString text = log.open(QIODevice::ReadOnly | QIODevice::Text) ? QString::fromUtf8(log.readAll()) : QString();
+    // the test program's own first line on stderr
+    if (stderrIsTheLog && text.startsWith(QStringLiteral("[RECEIVED-FILTER]"))) text.remove(0, text.indexOf(QLatin1Char('\n')) + 1);
     const QString expectedText = expected.join(QLatin1Char('\n')) + QLatin1Char('\n');
     if (run.exitCode != 0 || text != expectedText) {
         std::cerr << "mode " << mode.toStdString() << ", child output:\n" << run.output.toStdString() << "stage log:\n"
@@ -729,17 +734,12 @@ void makeTheLogsFolder()
     QDir().mkpath(QFileInfo(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")).path());
 }
 
-void setTheLogWritable(bool writable)
-{
-    const QFileDevice::Permissions read = QFileDevice::ReadOwner | QFileDevice::ReadUser;
-    const QFileDevice::Permissions write = QFileDevice::WriteOwner | QFileDevice::WriteUser;
-    ASSERT_TRUE(QFile::setPermissions(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE"), writable ? read | write : read));
-}
-
-// The log opens from here on, and another thread of this unit writes a group.
+// The log opens from here on, as a second name of stderr's file, and another thread of this unit writes a group.
 void anotherThreadWritesAGroupOnceTheLogOpens()
 {
-    setTheLogWritable(true);
+    makeTheLogsFolder();
+    const std::filesystem::path name = QFileInfo(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")).filesystemFilePath();
+    std::filesystem::create_hard_link(name.parent_path().parent_path() / name.filename(), name);
     std::thread([] {
         const mlv_stage_timing_record_t records[] = { { "llrawproc", 4.0 }, { "llrawproc_dual_iso", 2.0 },
                                                       { "llrawproc_dual_iso_applied", 0.0 } };
@@ -845,7 +845,8 @@ TEST(DualIsoAppliedStageLog, SlotKeepsOneStreamWhenTwoThreadsFillItAtOnce)
 TEST(DualIsoAppliedStageLog, ChildOpensTheLogLateUnderTheReExec)
 {
     const QByteArray mode = qgetenv(kChildModeVar);
-    if (!mode.startsWith("late_")) return;
+    const bool stopsBeforeSettle = mode == "late_before_settle";
+    if (mode != "late_unit" && mode != "late_thread" && mode != "late_after_settle" && !stopsBeforeSettle) return;
     ASSERT_TRUE(mlv_stage_timing_enabled());
 
     if (mode == "late_unit" || mode == "late_thread") {
@@ -866,12 +867,11 @@ TEST(DualIsoAppliedStageLog, ChildOpensTheLogLateUnderTheReExec)
         return;
     }
 
-    // stderr is the log's file, at an offset of its own (0). This thread's open fails; it stops there, before or after its
+    // stderr is the log's file, at an offset of its own. This thread's open fails; it stops there, before or after its
     // unit has settled, while the log starts to open and another thread writes a group; then it writes its own record.
-    setTheLogWritable(false);
-    if (mode == "late_before_settle") g_beforeStageTimingSettleHook = anotherThreadWritesAGroupOnceTheLogOpens;
+    if (stopsBeforeSettle) g_beforeStageTimingSettleHook = anotherThreadWritesAGroupOnceTheLogOpens;
     FILE * const stream = mlv_stage_timing_stream();
-    if (mode == "late_after_settle") {
+    if (!stopsBeforeSettle) {
         ASSERT_TRUE(stream == stderr);
         anotherThreadWritesAGroupOnceTheLogOpens();
     }
@@ -890,7 +890,7 @@ TEST(DualIsoAppliedStageLog, UnitThatCannotOpenTheLogKeepsStderrAndALaterUnitGet
             { QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc ms=4.000"),
               QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso ms=2.000"),
               QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_applied ms=0.000") },
-            QStringLiteral("not-there-yet/stage-timing.log"));
+            true);
     }
 }
 
@@ -905,6 +905,6 @@ TEST(DualIsoAppliedStageLog, RecordsOfOneUnitStayWholeWhenTheLogOpensLateAndStde
               QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc_dual_iso ms=2.000"),
               QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc_dual_iso_applied ms=0.000"),
               QStringLiteral("[mlv-stage-timing] frame=7 stage=raw_uint16 ms=1.000") },
-            QStringLiteral("stage-timing.log"), true);
+            true, true);
     }
 }
