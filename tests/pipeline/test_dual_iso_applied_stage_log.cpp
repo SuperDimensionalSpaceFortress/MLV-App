@@ -818,7 +818,7 @@ TEST(DualIsoAppliedStageLog, SlotKeepsOneStreamWhenTwoThreadsFillItAtOnce)
 {
     constexpr int rounds = 20000;
     char addresses[2] = {};   // stand for two streams; never read or written
-    std::vector<FILE *> slots(rounds, nullptr);
+    std::vector<FILE *> filled(rounds, nullptr);
     std::vector<FILE *> got[2] = { std::vector<FILE *>(rounds), std::vector<FILE *>(rounds) };
     std::atomic<int> arrivals{ 0 };
     const auto fill = [&](int who) {
@@ -827,7 +827,7 @@ TEST(DualIsoAppliedStageLog, SlotKeepsOneStreamWhenTwoThreadsFillItAtOnce)
             for (int spins = 1; arrivals.load() < 2 * (round + 1); ++spins) {
                 if (spins % 256 == 0) std::this_thread::yield();
             }
-            got[who][round] = mlv_stage_timing_fill_slot(&slots[round], reinterpret_cast<FILE *>(&addresses[who]));
+            got[who][round] = mlv_stage_timing_fill_slot(&filled[round], reinterpret_cast<FILE *>(&addresses[who]));
         }
     };
     std::thread other(fill, 1);
@@ -836,7 +836,7 @@ TEST(DualIsoAppliedStageLog, SlotKeepsOneStreamWhenTwoThreadsFillItAtOnce)
 
     int disagreements = 0;
     for (int round = 0; round < rounds; ++round) {
-        if (got[0][round] != got[1][round] || got[0][round] != slots[round] || !slots[round]) ++disagreements;
+        if (got[0][round] != got[1][round] || got[0][round] != filled[round] || !filled[round]) ++disagreements;
     }
     ASSERT_EQ(0, disagreements);
 }
