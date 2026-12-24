@@ -29,6 +29,7 @@
 #  endif
 #else
 #  include <fcntl.h>
+#  include <sys/stat.h>
 #  include <time.h>
 #  include <unistd.h>
 #endif
@@ -132,20 +133,32 @@ static inline FILE * mlv_stage_timing_published_stream(void)
 #endif
 }
 
-/* fopen(path, "a") whose open does not wait. A named log that does not open is tried again on every record, so the open runs
+#if !defined(_WIN32)
+/* 1 once a named log did not open in this process; merged by the linker as the stream is. */
+__attribute__((weak)) int g_mlv_stage_timing_open_failed = 0;
+#endif
+
+/* fopen(path, "a") that is safe to try again. A named log that does not open is tried again on every record, so the open runs
  * on a frame's thread, and on POSIX fopen() of a FIFO that no process reads waits for a reader. O_NONBLOCK makes that open
- * fail at once (ENXIO). It is cleared before the first write, so the stream then writes as one from fopen() does. */
+ * fail at once (ENXIO). It is cleared before the first write, so the stream then writes as one from fopen() does. After one
+ * failed open only a regular file is taken: a FIFO's reader could hold the writer, or end the process (SIGPIPE) by leaving. */
 static inline FILE * mlv_stage_timing_open_log(const char * path)
 {
 #if defined(_WIN32)
     return fopen(path, "a");
 #else
-    const int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0666);
-    if (fd < 0) return NULL;
-    const int flags = fcntl(fd, F_GETFL);
     FILE * log = NULL;
-    if (flags != -1 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != -1) log = fdopen(fd, "a");
-    if (!log) close(fd);
+    const int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0666);
+    if (fd >= 0)
+    {
+        struct stat info;
+        const int flags = fcntl(fd, F_GETFL);
+        const int usable = !__atomic_load_n(&g_mlv_stage_timing_open_failed, __ATOMIC_ACQUIRE)
+                        || (fstat(fd, &info) == 0 && S_ISREG(info.st_mode));
+        if (usable && flags != -1 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != -1) log = fdopen(fd, "a");
+        if (!log) close(fd);
+    }
+    if (!log) __atomic_store_n(&g_mlv_stage_timing_open_failed, 1, __ATOMIC_RELEASE);
     return log;
 #endif
 }

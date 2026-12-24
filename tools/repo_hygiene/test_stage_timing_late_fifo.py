@@ -161,25 +161,57 @@ class StageTimingLateFifoTests(unittest.TestCase):
                 self.assertEqual("kept\n" + RECORD % (2, "later"), self.log.read_text(encoding="utf-8"))
                 shutil.rmtree(self.folder)
 
+    def _reader_steps(self) -> "tuple[str, str]":
+        """Step 1 makes the FIFO with a reader that is open before the step ends (3<> opens without waiting, and the sleep
+        keeps that descriptor). Step 2 ends the reader."""
+        pid = shlex.quote(str(self.scratch / "reader.pid"))
+        return ("%s && { sleep 30 & echo $! > %s; } 3<> %s" % (self.make_fifo, pid, shlex.quote(str(self.log))),
+                "kill $(cat %s)" % pid)
+
+    def test_a_log_that_becomes_a_fifo_with_a_reader_is_not_taken(self) -> None:
+        """(adversary 4f1544b4:A1) After a failed open the retry must not take a FIFO: when its reader leaves, the next
+        record ends the process with SIGPIPE, and a reader that stops reading holds the writer."""
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                exe = self._build(RECORDS_DRIVER, mode)
+                code, errors = self._run(exe, *self._reader_steps())
+                self.assertEqual(0, code, errors)
+                self.assertEqual(RECORD % (0, "first") + "step 1 done\n" + RECORD % (1, "later") + "step 2 done\n"
+                                 + RECORD % (2, "later"), errors)
+                shutil.rmtree(self.folder)
+
+    def _build_mutant(self, old: str, new: str) -> Path:
+        text = HEADER.read_text(encoding="utf-8")
+        self.assertEqual(1, text.count(old))
+        (self.scratch / "debug").mkdir()
+        (self.scratch / "debug/StageTiming.h").write_text(text.replace(old, new), encoding="utf-8")
+        return self._build(RECORDS_DRIVER, "gnu99", include=self.scratch)
+
     def test_control_the_plain_fopen_of_59b8e282_waits_on_that_fifo(self) -> None:
         """The same program with the header's open put back to fopen(path, "a") is still inside record 1 when it is killed,
-        so the test above does create the state that blocks."""
-        text = HEADER.read_text(encoding="utf-8")
-        call = "? mlv_stage_timing_open_log(path) : stderr;"
-        self.assertEqual(1, text.count(call))
-        (self.scratch / "debug").mkdir()
-        (self.scratch / "debug/StageTiming.h").write_text(text.replace(call, '? fopen(path, "a") : stderr;'), encoding="utf-8")
-        exe = self._build(RECORDS_DRIVER, "gnu99", include=self.scratch)
+        so the first test does create the state that blocks."""
+        exe = self._build_mutant("? mlv_stage_timing_open_log(path) : stderr;", '? fopen(path, "a") : stderr;')
         code, errors = self._run(exe, self.make_fifo, seconds=CONTROL_KILL_AFTER_SECONDS)
         self.assertIsNone(code, errors)
         self.assertEqual(RECORD % (0, "first") + "step 1 done\n", errors)
 
-    def test_a_log_the_header_creates_has_the_mode_fopen_gives(self) -> None:
+    def test_control_a_retry_that_takes_any_file_takes_the_fifo(self) -> None:
+        """The same for the second test: without the regular-file rule, record 1 goes into the FIFO and not to stderr."""
+        exe = self._build_mutant("S_ISREG(info.st_mode)", "1")
+        make_fifo_with_reader, end_reader = self._reader_steps()
+        code, errors = self._run(exe, make_fifo_with_reader)
+        subprocess.run(["sh", "-c", end_reader], timeout=KILL_AFTER_SECONDS, check=True)
+        self.assertEqual(0, code, errors)
+        self.assertEqual(RECORD % (0, "first") + "step 1 done\n", errors)
+
+    def test_a_log_the_header_creates_has_the_mode_of_any_new_file(self) -> None:
         self.folder.mkdir()
-        code, errors = self._run(self._build(RECORDS_DRIVER, "c99"))
-        self.assertEqual((0, ""), (code, errors))
-        self.assertEqual(RECORD % (0, "first"), self.log.read_text(encoding="utf-8"))
-        self.assertEqual(0o640, stat.S_IMODE(self.log.stat().st_mode))   # 0666 under the child's umask 027
+        other = self.folder / "other"
+        code, errors = self._run(self._build(RECORDS_DRIVER, "c99"), "echo > %s" % shlex.quote(str(other)))
+        self.assertEqual((0, "step 1 done\n"), (code, errors))
+        self.assertEqual(RECORD % (0, "first") + RECORD % (1, "later"), self.log.read_text(encoding="utf-8"))
+        # the shell creates its file with 0666 too, under the same umask and folder
+        self.assertEqual(oct(stat.S_IMODE(other.stat().st_mode)), oct(stat.S_IMODE(self.log.stat().st_mode)))
 
     def test_a_failed_step_closes_the_descriptor_and_a_good_open_waits_on_writes(self) -> None:
         for mode in ("gnu99", "c++17"):
