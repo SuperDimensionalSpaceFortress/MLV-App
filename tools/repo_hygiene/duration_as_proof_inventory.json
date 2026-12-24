@@ -4624,6 +4624,16 @@
       ]
     },
     {
+      "path": "platform/qt/PlaybackBlurUploadSplit.h",
+      "anchor": "if ( ! s . known && s . totalMs <= 0.0 ) return ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: a present that reused the blur texture has a zero upload time, and it must neither take one of the startup places nor become the slowest upload. It filters a sample for a diagnostic line; 'known' is set by the upload code itself, and no gate reads this as proof that an upload ran.",
+      "lines": [
+        103
+      ]
+    },
+    {
       "path": "tests/console/test_playback_decode_render_overlap.cpp",
       "anchor": "ASSERT_NEAR ( s . prepUpstreamOverlapMaxMs , 0.0 , 1 e - 9 ) ;",
       "class": "not_run_proof_structural",
@@ -4645,6 +4655,16 @@
         506,
         548,
         784
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_process.cpp",
+      "anchor": "ASSERT_EQ ( 0 , longJob . waitMs ( now + 1 , 20 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1 unit test: waitMs() returns how long the next wait may be, and past the silence limit that is 0; integer arithmetic on a fake clock, no stage runs.",
+      "lines": [
+        1495
       ]
     }
   ]
