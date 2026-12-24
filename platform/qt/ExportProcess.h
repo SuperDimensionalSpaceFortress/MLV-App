@@ -151,11 +151,14 @@ struct QueueCounters
     qint64 peakQueuedBytes = 0;
     qint64 limitBytes = 0;
 
-    // For a frame that did not fit when it came: the time until it did, and whether it still did not fit after the first
-    // look at the pipe. A short look that only notes a write that was already complete is not a wait.
+    static constexpr double kRealWaitMs = 1.0;
+
+    // For a frame that did not fit when it came, or whose first look at the pipe took kRealWaitMs or more: the time until
+    // it could go, and whether it still did not fit after that look. A short look that only notes a write that was already
+    // complete is not a wait.
     void noteWait( double ms, bool stillFull )
     {
-        if( !stillFull && ms < 1.0 ) return;
+        if( !stillFull && ms < kRealWaitMs ) return;
         ++framesWaited;
         waitedMs += ms;
     }
@@ -171,8 +174,9 @@ public:
     // QProcess::write takes a whole frame into a buffer that grows without a limit. With a limit set, writeAll first
     // waits until its frame fits (a frame larger than the limit: until the queue is empty), and answers false when
     // shouldStop says so during that wait, when the front process ended or lost its input, and when it took no data for
-    // stallTimeoutMs. 0, the default, sets no limit. The limit is on this process's memory: the system's pipe (1 MiB on
-    // Windows) holds more. On Windows the queue shrinks by whole frames, so the stall time is per frame.
+    // stallTimeoutMs. 0, the default, sets no limit. The limit is on the bytes queued in this process: the caller's buffer
+    // holds the frame that waits, and the system's pipe (1 MiB on Windows) holds more. On Windows the queue shrinks by
+    // whole frames, so the stall time is per frame.
     void setQueueLimit( qint64 maxQueuedBytes, std::function<bool()> shouldStop = {}, int stallTimeoutMs = 120000 )
     {
         m_counters = QueueCounters();
@@ -296,6 +300,8 @@ public:
 private:
     friend struct StreamingPipelineTestAccess; // defined in tests/console/test_export_process.cpp only
 
+    static double elapsedMs( const QElapsedTimer &timer ) { return static_cast<double>( timer.nsecsElapsed() ) / 1.0e6; }
+
     bool waitForQueueRoom( qint64 size )
     {
         QProcess &front = *m_processes.front();
@@ -309,12 +315,14 @@ private:
         QElapsedTimer waited;
         waited.start();
         front.waitForBytesWritten( 0 ); // until a completed write is noted here, bytesToWrite() still counts it
-        if( m_firstLookClock ) m_firstLookClock( waited );
+        const double lookMs = m_firstLookClock ? m_firstLookClock( waited ) : elapsedMs( waited );
         queued = queuedBytes();
         if( queued == 0 && m_counters.frames > 0 ) ++m_counters.pipeEmptyFrames;
 
-        if( fullAtFirst )
+        // The look goes on for as long as the encoder has output to read, so it can be a wait of a frame that fits too.
+        if( fullAtFirst || lookMs >= QueueCounters::kRealWaitMs )
         {
+            waited.start();
             const bool stillFull = full();
             // The question comes first, so it is asked after every look that made room: a cancel wins over room.
             while( !waitIsRefused() && full() )
@@ -329,7 +337,7 @@ private:
                 // Counted in slices, never by the clock alone: a host that slept is not an encoder that stalled.
                 m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), m_slice.elapsed(), qint64( sliceMs ) );
             }
-            m_counters.noteWait( static_cast<double>( waited.nsecsElapsed() ) / 1.0e6, stillFull );
+            m_counters.noteWait( lookMs + elapsedMs( waited ), stillFull );
         }
         m_waiting = false;
         captureDiagnostics();
