@@ -110,7 +110,8 @@ QString collapseSpaces(QString text)
 TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachPipeWrite)
 {
     const QString body = collapseSpaces(renderedBody());
-    const int request = body.indexOf(QStringLiteral("requireForcedHq=receipt->dualIso()==DISO_20BIT&&receipt->dualIsoForced()==DISO_FORCED&&llrpGetDualIsoValidity(mlvObject)!=DISO_VALID;"));
+    const int request = body.indexOf(QStringLiteral("requireForcedHq=receipt->dualIso()==DISO_20BIT&&receipt->dualIsoForced()==DISO_FORCED&&!receiptHasUsableDetectedDualIsoPair(mlvObject);"));
+    const int forceEqual = body.indexOf(QStringLiteral("if(requireForcedHq&&llrpGetDualIsoValidity(mlvObject)==DISO_VALID){llrpSetDualIsoValidity(mlvObject,1);}"));
     const int apply = body.indexOf(QStringLiteral("ReceiptApplier::applyToMlv("));
     const int prepare = body.indexOf(QStringLiteral("if(requireForcedHq&&!receiptPrepareForcedHqRender("));
     const int look = body.indexOf(kLookAssistCall);
@@ -125,13 +126,30 @@ TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachP
     const int writeCheck = body.indexOf(QStringLiteral("if(!written){writeFailed=true;break;}"));
     const int warnAfterWrite = body.indexOf(QStringLiteral("if(warnUnreadableFrame){BatchLogger::err(QStringLiteral(\"[BATCH]WARNING:RENDER_DUAL_ISO_UNREADABLE_FRAME"));
     const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)pipeline.cancel();"));
-    ASSERT_TRUE(request >= 0 && request < apply && apply < prepare && prepare < look);
+    ASSERT_TRUE(request >= 0 && request < forceEqual && forceEqual < apply && apply < prepare && prepare < look);
     ASSERT_TRUE(look < loop && loop < reset && reset < render && render < check);
     ASSERT_TRUE(check < warnFlag && warnFlag < stopCheck && stopCheck < stop && stop < pipe);
     ASSERT_TRUE(pipe < writeCheck && writeCheck < warnAfterWrite && warnAfterWrite < cancel);
+    ASSERT_TRUE(body.contains(QStringLiteral("submitted=as-master")));
+    ASSERT_FALSE(body.contains(QStringLiteral("written=as-master")));
     ASSERT_TRUE(body.contains(QStringLiteral("constintframeBad=mlvFrameIsKnownBad(mlvObject,frameIndex);")));
     ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);")) > cancel);
     ASSERT_FALSE(cdngBody().contains(QStringLiteral("receiptPrepareForcedHqRender(")));
+}
+
+TEST(ExportRenderedLookAssistWiring, ImplicitDefaultReceiptParseFailureFailsClosed)
+{
+    const QString runBody = collapseSpaces(functionBody(
+        batchRunnerSource(),
+        QStringLiteral("int BatchRunner::run(const QString &inputPath, const QString &outputPath)"),
+        QStringLiteral("ProcessResult BatchRunner::exportSingleFile(")));
+    const int autoDefault = runBody.indexOf(QStringLiteral("RECEIPTsource=auto-defaultpath="));
+    ASSERT_TRUE(autoDefault >= 0);
+    const QString elseBlock = runBody.mid(autoDefault, 500);
+    ASSERT_TRUE(elseBlock.contains(QStringLiteral(
+        "else{if(!jobRun){BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:defaultreceiptfailedtoparse:%1\\n\").arg(errMsg));return5;}"
+        "jobReceiptError=QStringLiteral(\"defaultreceiptfailedtoparse:%1\").arg(errMsg);receipt=ReceiptSettings();}")));
+    ASSERT_FALSE(elseBlock.contains(QStringLiteral("defaultreceiptfailedtoparse:%1(usingdefaults)")));
 }
 
 TEST(ExportRenderedLookAssistWiring, StripCommentsDropsACommentedOutCall)

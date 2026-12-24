@@ -1088,8 +1088,8 @@ TEST(ReceiptLoader, EveryReceiptLoadsCompactAsIndented)
         for (int i = 0; i < names.size(); ++i)
         {
             const QByteArray name = names[i].toLatin1();
-            // dualIsoForced enforces its documented {-1, 0, 1, 2} domain.
-            const int value = (name == "dualIsoForced") ? (i % 3) : (i % 5 + 1);
+            // dualIsoForced and dualIso enforce their documented { -1..2 } / { 0..2 } domains.
+            const int value = (name == "dualIsoForced" || name == "dualIso") ? (i % 3) : (i % 5 + 1);
             generated += "<" + name + ">" + QByteArray::number(value) + "</" + name + ">";
         }
         generated += QByteArrayLiteral("</receipt>");
@@ -2013,7 +2013,7 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
         ASSERT_EQ(validForced, receipt.dualIsoForced());
     }
 
-    // A3: malformed or overflowing dualIso fails with XML parse error instead of silently becoming 0 (off).
+    // A3: malformed, overflowing, or out-of-domain dualIso fails with XML parse error instead of silently disabling Dual ISO.
     const char *const badDualIso[] = {
         "<dualIso>2147483648</dualIso>",
         "<dualIso>-2147483649</dualIso>",
@@ -2022,6 +2022,10 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
         "<dualIso>   </dualIso>",
         "<dualIso/>",
         "<dualIso>1.5</dualIso>",
+        "<dualIso>-1</dualIso>",
+        "<dualIso>3</dualIso>",
+        "<dualIso>2147483647</dualIso>",
+        "<dualIso>-2147483648</dualIso>",
     };
     for (const char *element : badDualIso)
     {
@@ -2041,5 +2045,27 @@ TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSe
             "<dualIso>%1</dualIso></receipt>").arg(validMode).toUtf8();
         ASSERT_TRUE(loadReceiptText(xml, &receipt));
         ASSERT_EQ(validMode, receipt.dualIso());
+    }
+
+    // A5: namespaced metadata extensions matching checked Dual ISO local names are skipped, not parsed or rejected.
+    const char *const nsExtensions[] = {
+        "<m:dualIsoForced>metadata</m:dualIsoForced>",
+        "<m:dualIso>metadata</m:dualIso>",
+        "<m:dualIsoBlackDelta>metadata</m:dualIsoBlackDelta>",
+    };
+    for (const char *ext : nsExtensions)
+    {
+        ReceiptSettings receipt;
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\" xmlns:m=\"urn:metadata\">")
+            + ext
+            + QByteArrayLiteral(
+                "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+                "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>");
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(1, receipt.dualIsoForced());
+        ASSERT_EQ(1, receipt.dualIso());
+        ASSERT_EQ(-200, receipt.dualIsoEvCorrection());
+        ASSERT_EQ(0, receipt.dualIsoBlackDelta());
     }
 }

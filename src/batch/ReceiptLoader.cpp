@@ -587,7 +587,7 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDeflickerTarget( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoForced" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoForced" ) )
         {
             int value = 0;
             if( readCheckedDualIsoIntElement( Rxml, &value ) )
@@ -599,11 +599,16 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             }
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIso" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIso" ) )
         {
             int value = 0;
             if( readCheckedDualIsoIntElement( Rxml, &value ) )
-                receipt->setDualIso( value );
+            {
+                if( value < DISO_OFF || value > DISO_FAST )
+                    Rxml->raiseError( QStringLiteral( "<dualIso> out of range: %1" ).arg( value ) );
+                else
+                    receipt->setDualIso( value );
+            }
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoAutoCorrected" ) )
@@ -621,7 +626,7 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDualIsoEvCorrection( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoBlackDelta" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoBlackDelta" ) )
         {
             int value = 0;
             if( readCheckedDualIsoIntElement( Rxml, &value ) )

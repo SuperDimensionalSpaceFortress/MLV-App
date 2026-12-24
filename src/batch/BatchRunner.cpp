@@ -1130,7 +1130,14 @@ int BatchRunner::exportRenderedVideoFile(
     const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
     const bool requireForcedHq = receipt->dualIso() == DISO_20BIT
                               && receipt->dualIsoForced() == DISO_FORCED
-                              && llrpGetDualIsoValidity( mlvObject ) != DISO_VALID;
+                              && !receiptHasUsableDetectedDualIsoPair( mlvObject );
+    if( requireForcedHq && llrpGetDualIsoValidity( mlvObject ) == DISO_VALID )
+    {
+        /* Equal-ISO DISO blocks report DISO_VALID in llrawproc.c:9538; force
+         * validity before applyToMlv so the sanitizer preserves explicit
+         * forced-HQ calibration instead of turning reconstruction off. */
+        llrpSetDualIsoValidity( mlvObject, 1 );
+    }
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
     if( requireForcedHq && !receiptPrepareForcedHqRender( receipt, mlvObject ) )
     {
@@ -1480,7 +1487,7 @@ int BatchRunner::exportRenderedVideoFile(
         }
         if( warnUnreadableFrame )
         {
-            BatchLogger::err(QStringLiteral("[BATCH] WARNING: RENDER_DUAL_ISO_UNREADABLE_FRAME clip=%1 frame=%2 outcome=UNKNOWN written=as-master\n")
+            BatchLogger::err(QStringLiteral("[BATCH] WARNING: RENDER_DUAL_ISO_UNREADABLE_FRAME clip=%1 frame=%2 outcome=UNKNOWN submitted=as-master\n")
                 .arg(baseName, QString::number(frameIndex)));
         }
 
@@ -2142,11 +2149,15 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 }
                 else
                 {
-                    BatchLogger::err(QStringLiteral("[BATCH] WARNING default receipt failed to parse: %1 (using defaults)\n").arg(errMsg));
-                    /* r2 pass 3 A6 (f89f0590): "using defaults" means the defaults: a parse that failed part-way has
-                     * already written fields (RAW provenance among them) into the receipt, so it starts over. */
+                    /* Fail closed on an existing implicit default receipt that fails
+                     * validation, matching explicit --receipt and --default-receipt. */
+                    if( !jobRun )
+                    {
+                        BatchLogger::err(QStringLiteral("[BATCH] ERROR: default receipt failed to parse: %1\n").arg(errMsg));
+                        return 5;
+                    }
+                    jobReceiptError = QStringLiteral("default receipt failed to parse: %1").arg(errMsg);
                     receipt = ReceiptSettings();
-                    BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=none (using defaults)\n"));
                 }
             }
             else

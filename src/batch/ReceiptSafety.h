@@ -104,6 +104,18 @@ static inline bool receiptSanitizeClipLocalDualIsoState( ReceiptSettings *receip
     return changed;
 }
 
+/* True when the clip reports DISO_VALID with a usable (distinct) ISO pair.
+ * An equal ISO pair (e.g. EXPO 800 / DISO 800) reports DISO_VALID in
+ * llrawproc.c:9538 but cannot drive metadata-based reconstruction. */
+static inline bool receiptHasUsableDetectedDualIsoPair( mlvObject_t *mlvObject )
+{
+    if( !mlvObject || !mlvObject->llrawproc ) return false;
+    return llrpGetDualIsoValidity( mlvObject ) == DISO_VALID
+        && mlvObject->llrawproc->diso1 >= 100
+        && mlvObject->llrawproc->diso2 >= 100
+        && mlvObject->llrawproc->diso1 != mlvObject->llrawproc->diso2;
+}
+
 /* Batch rendered video only, after applyToMlv. A receipt with no calibration
  * tags inherits the two UI auto sentinels. Toggling the correction sign twice
  * leaves EV at zero. Forced clips have no usable ISO pair, so resolve auto

@@ -7233,6 +7233,7 @@ TEST(ReceiptApplier, ForcedHqAutoEvXmlRejectsOverflowAndMalformedBlackDelta)
         "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoForced>true</dualIsoForced></receipt>",
         "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoForced>3</dualIsoForced></receipt>",
         "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced><dualIso>2147483648</dualIso></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced><dualIso>3</dualIso></receipt>",
     };
     for (const char *xml : rejectedXml)
     {
@@ -7273,5 +7274,78 @@ TEST(ReceiptApplier, ForcedHqAutoEvXmlRejectsOverflowAndMalformedBlackDelta)
         ASSERT_EQ(-2, raw.diso_auto_correction);
         ASSERT_NEAR(1.0, raw.diso_ev_correction, 1e-9);
         ASSERT_EQ(0, raw.diso_black_delta);
+    }
+}
+
+TEST(ReceiptApplier, ForcedHqEqualIsoDetectedPairAndAutoCorrectedOffPreserveCalibration)
+{
+    // A1: equal ISO pair reports DISO_VALID in llrawproc.c:9538 but is NOT usable.
+    {
+        auto video = std::make_unique<mlvObject_t>();
+        auto raw = std::make_unique<llrawprocObject_t>();
+        auto processing = std::make_unique<processingObject_t>();
+        seed_runtime_objects(video.get(), raw.get(), processing.get());
+        video->EXPO.isoValue = 800;
+        video->DISO.blockType[0] = 'D';
+        video->DISO.dualMode = 1;
+        video->DISO.isoValue = 800;
+        raw->diso_validity = DISO_VALID;
+        raw->diso1 = 800;
+        raw->diso2 = 800;
+        ASSERT_EQ(DISO_VALID, llrpGetDualIsoValidity(video.get()));
+        ASSERT_FALSE(receiptHasUsableDetectedDualIsoPair(video.get()));
+
+        ReceiptSettings receipt;
+        receipt.setRawFixesEnabled(true);
+        receipt.setDualIsoForced(DISO_FORCED);
+        receipt.setDualIso(DISO_20BIT);
+        receipt.setDualIsoAutoCorrected(1);
+        receipt.setDualIsoEvCorrection(-200);
+        receipt.setDualIsoBlackDelta(0);
+        // BatchRunner promotes equal-ISO DISO_VALID to DISO_FORCED before applyToMlv.
+        llrpSetDualIsoValidity(video.get(), 1);
+        ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+        ASSERT_EQ(DISO_FORCED, raw->diso_validity);
+        ASSERT_EQ(DISO_20BIT, raw->dual_iso);
+        ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+        ASSERT_NEAR(-1.0, raw->diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw->diso_black_delta);
+
+        // Distinct valid ISO pair remains usable.
+        raw->diso_validity = DISO_VALID;
+        raw->diso1 = 100;
+        raw->diso2 = 800;
+        ASSERT_EQ(DISO_VALID, llrpGetDualIsoValidity(video.get()));
+        ASSERT_TRUE(receiptHasUsableDetectedDualIsoPair(video.get()));
+        destroy_runtime_objects(video.get());
+    }
+
+    // A2: explicit forced HQ with dualIsoAutoCorrected=0 preserves mode and usable manual calibration.
+    {
+        auto video = std::make_unique<mlvObject_t>();
+        auto raw = std::make_unique<llrawprocObject_t>();
+        auto processing = std::make_unique<processingObject_t>();
+        seed_runtime_objects(video.get(), raw.get(), processing.get());
+        ReceiptSettings receipt;
+        receipt.setRawFixesEnabled(true);
+        receipt.setDualIsoForced(DISO_FORCED);
+        receipt.setDualIso(DISO_20BIT);
+        receipt.setDualIsoAutoCorrected(0);
+        receipt.setDualIsoEvCorrection(-200);
+        receipt.setDualIsoBlackDelta(0);
+        ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+        ASSERT_EQ(DISO_20BIT, receipt.dualIso());
+        ASSERT_EQ(DISO_20BIT, raw->dual_iso);
+        ASSERT_EQ(DISO_FORCED, raw->diso_validity);
+        ASSERT_NEAR(-1.0, raw->diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw->diso_black_delta);
+        ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+        ASSERT_NEAR(-1.0, raw->diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw->diso_black_delta);
+
+        // Invalid EV (0) with autoCorrected=0 is still rejected by receiptPrepareForcedHqRender.
+        receipt.setDualIsoEvCorrection(0);
+        ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+        destroy_runtime_objects(video.get());
     }
 }
