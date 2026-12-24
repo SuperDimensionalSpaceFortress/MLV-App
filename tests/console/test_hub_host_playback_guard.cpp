@@ -131,6 +131,19 @@ TEST(HubHostPlaybackGuard, MainRefusesBeforeTheSettingsStoreAndBeforeAnyWindow)
     const QString condition = mainBody.mid(refuseAt, 260);
     ASSERT_TRUE(condition.contains(QStringLiteral("&& hubHostPlaybackRefused())")));
     ASSERT_TRUE(condition.contains(QStringLiteral("kRefusalExitCode")));
+
+    // The Look Assist sampler child is refused by that same check: its branch comes after it, and only there does it make its
+    // settings store and its application. The one isolate() call in main() stays the player's: app_play_scan.py pins its place by
+    // the first occurrence, which a second call above it would take over.
+    const int childAt = mainBody.indexOf(QStringLiteral("== DynamicLookAssistProcess::option()"));
+    const int childStoreAt = mainBody.indexOf(QStringLiteral("|| !DynamicLookAssistProcess::useChildSettings()) return 14;"));
+    const int childAppAt = mainBody.indexOf(QStringLiteral("QCoreApplication app(argc, argv);"));
+    const int childServeAt = mainBody.indexOf(QStringLiteral("DynamicLookAssistProcess::serve("));
+    ASSERT_TRUE(childAt > refuseAt);
+    ASSERT_TRUE(childStoreAt > childAt && childAppAt > childStoreAt && childServeAt > childAppAt);
+    ASSERT_TRUE(appAt > childServeAt);
+    ASSERT_EQ(1, static_cast<int>(mainBody.count(QStringLiteral("automation_settings::isolate("))));
+    ASSERT_TRUE(isolateAt > childServeAt);
 }
 
 TEST(HubHostPlaybackGuard, EachAutomationEntryFunctionRefusesFirst)

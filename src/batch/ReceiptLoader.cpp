@@ -57,6 +57,27 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
     /* One read of the file: the Look Assist opt-out scan re-reads these bytes, never the file
      * (ReceiptXmlWalk.h; r2 adversary A3). The walk sees the same tokens as from the file. */
     QByteArray receiptBytes = file.readAll();
+    return parseReceipt(receiptBytes, receiptPath, receipt, errorMsg);
+}
+
+bool ReceiptLoader::loadFromBytes(QByteArray receiptBytes,
+                                  ReceiptSettings *receipt,
+                                  QString *errorMsg)
+{
+    return parseReceipt(receiptBytes, QStringLiteral("memory"), receipt, errorMsg);
+}
+
+bool ReceiptLoader::parseReceipt(QByteArray &receiptBytes,
+                                 const QString &receiptPath,
+                                 ReceiptSettings *receipt,
+                                 QString *errorMsg)
+{
+    if( !receipt )
+    {
+        if( errorMsg )
+            *errorMsg = QStringLiteral("No receipt to load %1 into").arg(receiptPath);
+        return false;
+    }
     QBuffer receiptBuffer( &receiptBytes );
     receiptBuffer.open( QIODevice::ReadOnly );
     QXmlStreamReader Rxml;
@@ -79,11 +100,8 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
         if( errorMsg )
             *errorMsg = QStringLiteral("XML parse error in %1: %2")
                             .arg(receiptPath, document.errorString);
-        file.close();
         return false;
     }
-
-    file.close();
 
     if( !document.found )
     {

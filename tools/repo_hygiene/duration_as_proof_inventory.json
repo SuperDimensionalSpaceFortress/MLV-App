@@ -4622,6 +4622,50 @@
       "lines": [
         1265
       ]
+    },
+    {
+      "path": "platform/qt/PlaybackBlurUploadSplit.h",
+      "anchor": "if ( ! s . known && s . totalMs <= 0.0 ) return ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: a present that reused the blur texture has a zero upload time, and it must neither take one of the startup places nor become the slowest upload. It filters a sample for a diagnostic line; 'known' is set by the upload code itself, and no gate reads this as proof that an upload ran.",
+      "lines": [
+        103
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_decode_render_overlap.cpp",
+      "anchor": "ASSERT_NEAR ( s . prepUpstreamOverlapMaxMs , 0.0 , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: OverlapMeter is driven with literal injected times where no decode or recon work touches the prep span (one case has only a lock wait beside it), so the shared time must be exactly 0. The same tests pin prepBusyMs to 10 and 16 ms and require prepMeasured, so the 0 is a computed result, not that any stage ran.",
+      "lines": [
+        505,
+        547,
+        783
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_decode_render_overlap.cpp",
+      "anchor": "ASSERT_NEAR ( s . prepRenderOverlapMaxMs , 0.0 , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the same injected-time OverlapMeter arithmetic as the prepUpstreamOverlapMaxMs row above, with no render work touching the prep span. No stage runs.",
+      "lines": [
+        506,
+        548,
+        784
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_process.cpp",
+      "anchor": "ASSERT_EQ ( 0 , longJob . waitMs ( now + 1 , 20 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1 unit test: waitMs() returns how long the next wait may be, and past the silence limit that is 0; integer arithmetic on a fake clock, no stage runs.",
+      "lines": [
+        1495
+      ]
     }
   ]
 }

@@ -605,6 +605,43 @@ TEST(LookAssistDynamicPipeline, MultiFrameBackgroundSamplerFullOpenAndCleanStopJ
     ASSERT_EQ(0, cancelledHits.load(std::memory_order_relaxed));
 }
 
+// PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1 r4: one clip, so the frames are sampled in turn. A progress count says that sample
+// has finished: the clip file has been read for it. The player's silence limit on a sampler child relies on that.
+TEST(LookAssistDynamicPipeline, ProgressIsReportedAfterTheSampleItCounts)
+{
+    const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));
+    if (!QFile::exists(clipPath))
+    {
+        SKIP_TEST("tiny_dual_iso.mlv fixture not available");
+    }
+    mlvObject_t *mlv = DynamicLookAssistSampler::openPrivateClipForSampling(clipPath);
+    ASSERT_TRUE(mlv != nullptr);
+    ASSERT_TRUE(getMlvFrames(mlv) >= 2u);
+    processingObject_t *proc = initProcessingObject();
+    ASSERT_TRUE(proc != nullptr);
+    setMlvProcessing(mlv, proc);
+
+    LookAssistDynamicConfig cfg;
+    cfg.sampleIntervalSeconds = 0.01;
+    const LookAssistKeyframe anchor{ 1, 0, 5600, 0 };   // metered first; the first sample, frame 0, is another frame
+    const LookAssistWhiteBalanceBounds bounds{ 2000, 10000, -100, 100 };
+    LookAssistKeyframeCurve curve;
+    long beforeFirst = -1;
+    std::vector<long> atProgress;
+    std::vector<int> counts;
+    const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+        mlv, proc, 0, 1, anchor, bounds, 6, 1, cfg, &curve,
+        [&]() { if (beforeFirst < 0) beforeFirst = std::ftell(mlv->file[0]); return false; },
+        [&](int completed, int) { counts.push_back(completed); atProgress.push_back(std::ftell(mlv->file[0])); });
+    freeMlvObject(mlv);
+    freeProcessingObject(proc);
+    ASSERT_TRUE(ok);
+    ASSERT_TRUE(beforeFirst >= 0);
+    ASSERT_EQ(size_t(2), counts.size());
+    for (size_t i = 0; i < counts.size(); ++i) ASSERT_EQ(static_cast<int>(i) + 1, counts[i]);
+    ASSERT_TRUE(atProgress.front() != beforeFirst);
+}
+
 TEST(LookAssistDynamicPipeline, ThreadLocalProcessingOverrideIsolatesSharedProcessing)
 {
     const QString clipPath = repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"));

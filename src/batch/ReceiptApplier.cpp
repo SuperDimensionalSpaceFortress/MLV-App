@@ -2284,13 +2284,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                 cancelled.store( true, std::memory_order_release );
                 break;
             }
-            if( progressCallback )
-            {
-                progressCallback( static_cast<int>( idx + 1 ), totalSamples );
-            }
             orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, serialThumb, cores, sampleFrames[idx] );
             if( workersSampled && sampleFrames[idx] != anchorFrame && orderedSamples[idx].valid )
                 *workersSampled = 1;
+            if( progressCallback )   // after the sample, as the parallel workers report theirs
+            {
+                progressCallback( static_cast<int>( idx + 1 ), totalSamples );
+            }
         }
     }
     else

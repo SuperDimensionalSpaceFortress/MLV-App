@@ -56,6 +56,7 @@
 #include "PlaybackScopesDuringPlayback.h"
 #include "PlaybackAutoHideEditPanelPolicy.h"
 #include "PlaybackSlipHistogram.h"
+#include "PlaybackBlurUploadSplit.h"
 #include "PlaybackStartupSplit.h"
 #include "PlaybackGpuClockKickPolicy.h"
 #include "PlaybackFirstPresentIdentity.h"
@@ -123,6 +124,9 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(int &argc, char **argv, QWidget *parent = 0);
     ~MainWindow();
+
+    // A receipt as the XML a receipt file holds, for the Keyframed Look Assist sampler child (DynamicLookAssistRequest.h).
+    static QByteArray lookAssistSamplerReceiptXml( ReceiptSettings receipt );
 
     enum class PlaybackProfileScope
     {
@@ -1708,6 +1712,13 @@ private:
     // HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: the texture-present split per path
     // (playback_smoke.texture_present_split); fed and reset exactly like m_playbackSlipHistogram.
     playback_texture_split::Aggregator m_playbackTextureSplit;
+    // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the session's slowest steady blur upload, and the present on hand's own.
+    playback_blur_split::Slowest m_playbackBlurUploadSplit;
+    playback_blur_split::Sample m_lastPresentBlurUpload;
+    // Notes the blur upload of the setup that m_playbackSlipHistogram was given last, when that was a steady one.
+    void noteSteadyBlurUpload( playback_blur_split::Sample sample, int displayFrame );
+    // Notes the one the GPU window just made on its AMaZE or RGB16 route, whose setups m_playbackSlipHistogram is never given.
+    void noteWindowBlurUpload( playback_blur_split::Sampling sampling, int displayFrame );
     // PLAYBACK-PRESENT-TAIL-TIMING-1: the GpuDisplayWindow recon present tail of the frame presentPlaybackPreparedFrame
     // is presenting (reset at its entry); notePlaybackSmokePresentedFrame reads it for that same frame.
     GpuPresentTailTiming m_lastPresentTailTiming;
@@ -1805,6 +1816,7 @@ private:
     uint64_t m_playbackSmokeStartAvSyncAudioResyncs = 0;
     uint64_t m_playbackSmokeStartAvSyncSuppressed = 0;
     double m_playbackSmokeStartTime = 0.0;
+    mlv_stage_timing_sample_t m_playbackSmokeStartSample = {};   // the same clock read, with the counter itself
     double m_playbackSmokeLastPresentedTime = 0.0;
     double m_playbackSmokeFirstPresentMs = 0.0;
     int m_playbackSmokeFirstPresentTimelineDeltaAbs = 0; // slider travel from Play, sampled at the first present
@@ -2655,7 +2667,7 @@ private:
     void clearPresentationForClipOpen( const char *reason );
     void requestFrameRefresh( bool resetCurrentFrameCache, const char *reason = nullptr );
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
-    void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
+    static void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
     QString dynamicReplayBinding( const llrawproc_runtime_state_t *sampled = nullptr );
     QByteArray dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot = nullptr );
     void deleteSession( void );
