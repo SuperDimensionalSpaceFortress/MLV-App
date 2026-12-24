@@ -565,10 +565,11 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
     for root, dirs, files in os.walk(path):
         root_path = Path(root)
         # os.walk lists a symlink under dirs or files by what its target is now. Every symlink is one file entry,
-        # and the files are sorted so its position does not depend on the target either.
+        # and the files are sorted so its position does not depend on the target either. Upcased, as NTFS orders
+        # names: the cap below takes a prefix, and a code-point sort would move lowercase names out of it.
         dir_links = [name for name in dirs if (root_path / name).is_symlink()]
         dirs[:] = [name for name in dirs if name not in dir_links]
-        files = sorted(files + dir_links)
+        files = sorted(files + dir_links, key=str.upper)
         walked: List[str] = []
         for name in dirs:
             child = root_path / name

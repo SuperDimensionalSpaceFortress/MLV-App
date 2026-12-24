@@ -5111,6 +5111,19 @@ class RepoHygieneTests(unittest.TestCase):
                 kept = git(fx["repo"], "show-ref", "--verify", "--quiet", fx["ref"], check=False).returncode == 0
                 self.assertEqual(kept, had_branch, "nothing was changed")
 
+    def test_capped_inventory_takes_files_in_the_order_ntfs_lists_them(self) -> None:
+        # NTFS compares upcased names. A code-point sort puts every capital first and pushes a.bin past the cap.
+        run = self.tempdir / "capped-run"
+        run.mkdir()
+        for name in ("a.bin", "Z000.bin", "Z001.bin"):
+            (run / name).write_bytes(b"four")
+        first = hygiene_core.path_inventory(run, max_files=2)
+        self.assertEqual(first["sample"], ["a.bin", "Z000.bin"])
+        (run / "a.bin").write_bytes(b"five!")
+        later = hygiene_core.path_inventory(run, max_files=2)
+        self.assertEqual((first["bytes"], later["bytes"]), (8, 9))
+        self.assertNotEqual(later["entries_digest"], first["entries_digest"])
+
     @unittest.skipUnless(os.name == "nt", "junctions are an NTFS feature")
     def test_inventory_sees_a_retargeted_junction_without_walking_into_it(self) -> None:
         import _winapi
