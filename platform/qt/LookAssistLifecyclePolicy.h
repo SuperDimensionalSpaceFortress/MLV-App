@@ -158,8 +158,10 @@ inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint
 template<class Curve>
 inline Curve deliveryCurve( const Curve &measured, const Curve &saved, bool sameNextTicket,
                             qint64 frames, int first, int last, int dExp,
-                            int dTemp, int dTint, const Curve *edited )
+                            int dTemp, int dTint, const Curve *edited,
+                            bool *keptSaved = nullptr )
 {
+    if( keptSaved ) *keptSaved = false;
     const bool keep = sameNextTicket && curveSpansCut( saved, frames, first, last );
     if( keep && edited && edited->keyframes.size() == saved.keyframes.size() )
     {
@@ -172,7 +174,11 @@ inline Curve deliveryCurve( const Curve &measured, const Curve &saved, bool same
                 break;
             }
         }
-        if( sameKeys ) return *edited;
+        if( sameKeys )
+        {
+            if( keptSaved ) *keptSaved = true;
+            return *edited;
+        }
     }
     // An invalid or replaced receipt must not resurrect the launch snapshot.
     Curve result = measured;

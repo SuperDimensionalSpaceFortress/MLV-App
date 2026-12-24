@@ -6975,13 +6975,18 @@ TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
     ASSERT_TRUE( src.mid( openCompleteAt, receiptBeginAt - openCompleteAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
     ASSERT_TRUE( src.mid( openCompleteAt, receiptBeginAt - openCompleteAt ).contains( QStringLiteral("return 14;") ) );
     const int receiptLoadAt = src.indexOf( QStringLiteral("ReceiptLoader::loadFromFile( options.receiptPath"), receiptBeginAt );
-    ASSERT_TRUE( receiptLoadAt > receiptBeginAt );
+    const int receiptLoadFailReturnAt = src.indexOf( QStringLiteral("return 5;"), receiptLoadAt );
+    ASSERT_TRUE( receiptLoadAt > receiptBeginAt && receiptLoadFailReturnAt > receiptLoadAt );
     ASSERT_TRUE( src.mid( receiptBeginAt, receiptLoadAt - receiptBeginAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
     ASSERT_TRUE( src.mid( receiptBeginAt, receiptLoadAt - receiptBeginAt ).contains( QStringLiteral("return 14;") ) );
+    const int receiptFailCheck = src.indexOf( QStringLiteral("if( !automatedLookBudgetAvailable() )"), receiptLoadAt );
+    const int receiptFailErr = src.indexOf( QStringLiteral("failed to load receipt:"), receiptLoadAt );
+    ASSERT_TRUE( receiptFailCheck > receiptLoadAt && receiptFailCheck < receiptFailErr && receiptFailErr < receiptLoadFailReturnAt );
+    const int receiptDeclAt = src.indexOf( QStringLiteral("receiptFileDeclaresLookAssistEnabled( options.receiptPath )"), receiptLoadAt );
     const int receiptApplyAt = src.indexOf( QStringLiteral("*ACTIVE_RECEIPT = receipt;"), receiptLoadAt );
-    ASSERT_TRUE( receiptApplyAt > receiptLoadAt );
-    ASSERT_TRUE( src.mid( receiptLoadAt, receiptApplyAt - receiptLoadAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
-    ASSERT_TRUE( src.mid( receiptLoadAt, receiptApplyAt - receiptLoadAt ).contains( QStringLiteral("return 14;") ) );
+    ASSERT_TRUE( receiptDeclAt > receiptLoadAt && receiptApplyAt > receiptDeclAt );
+    ASSERT_TRUE( src.mid( receiptDeclAt, receiptApplyAt - receiptDeclAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( receiptDeclAt, receiptApplyAt - receiptDeclAt ).contains( QStringLiteral("return 14;") ) );
     const int receiptPumpAt = src.indexOf( QStringLiteral("const bool previousDontDraw = m_dontDraw;"), receiptApplyAt );
     ASSERT_TRUE( receiptPumpAt > receiptApplyAt );
     ASSERT_TRUE( src.mid( receiptApplyAt, receiptPumpAt - receiptApplyAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
@@ -6992,24 +6997,46 @@ TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
     ASSERT_TRUE( src.mid( receiptPumpAt, rawCacheAt - receiptPumpAt ).contains( QStringLiteral("return 14;") ) );
 
     const int smokeStart = src.indexOf( QStringLiteral("int MainWindow::runGuiPlaybackSmoke(") );
+    const int smokeOpenAt = src.indexOf( QStringLiteral("openMlvSet( QStringList() << inputInfo.absoluteFilePath() );"), smokeStart );
     const int smokeLaunchOnly = src.indexOf( QStringLiteral("if( options.launchOnly )"), smokeStart );
     const int smokeReceiptIf = src.indexOf( QStringLiteral("if( !options.receiptPath.isEmpty() )"), smokeLaunchOnly );
     const int smokeReceiptLoad = src.indexOf( QStringLiteral("ReceiptLoader::loadFromFile( options.receiptPath"), smokeReceiptIf );
+    const int smokeReceiptErr = src.indexOf( QStringLiteral("failed to load receipt:"), smokeReceiptLoad );
     const int smokeReceiptApply = src.indexOf( QStringLiteral("*ACTIVE_RECEIPT = receipt;"), smokeReceiptLoad );
     const int smokeReceiptPump = src.indexOf( QStringLiteral("qApp->processEvents( QEventLoop::AllEvents );"), smokeReceiptApply );
-    ASSERT_TRUE( smokeStart > 0 && smokeLaunchOnly > smokeStart && smokeReceiptIf > smokeLaunchOnly );
-    ASSERT_TRUE( smokeReceiptLoad > smokeReceiptIf && smokeReceiptApply > smokeReceiptLoad && smokeReceiptPump > smokeReceiptApply );
+    const int smokeReceiptDone = src.indexOf( QStringLiteral("forceLookAssistOffForSmoke();"), smokeReceiptPump );
+    const int smokeStartFrame = src.indexOf( QStringLiteral("if( startFrame > 0 )"), smokeReceiptDone );
+    ASSERT_TRUE( smokeStart > 0 && smokeOpenAt > smokeStart && smokeLaunchOnly > smokeOpenAt && smokeReceiptIf > smokeLaunchOnly );
+    ASSERT_TRUE( smokeReceiptLoad > smokeReceiptIf && smokeReceiptErr > smokeReceiptLoad && smokeReceiptApply > smokeReceiptErr );
+    ASSERT_TRUE( smokeReceiptPump > smokeReceiptApply && smokeReceiptDone > smokeReceiptPump && smokeStartFrame > smokeReceiptDone );
+    ASSERT_TRUE( src.mid( smokeOpenAt, smokeLaunchOnly - smokeOpenAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
     ASSERT_TRUE( src.mid( smokeLaunchOnly, smokeReceiptIf - smokeLaunchOnly ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
-    ASSERT_TRUE( src.mid( smokeReceiptLoad, smokeReceiptApply - smokeReceiptLoad ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    const int smokeFailCheck = src.indexOf( QStringLiteral("if( !automatedLookBudgetAvailable() )"), smokeReceiptLoad );
+    ASSERT_TRUE( smokeFailCheck > smokeReceiptLoad && smokeFailCheck < smokeReceiptErr );
     ASSERT_TRUE( src.mid( smokeReceiptApply, smokeReceiptPump - smokeReceiptApply ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( smokeReceiptPump, smokeReceiptDone - smokeReceiptPump ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( smokeReceiptDone, smokeStartFrame - smokeReceiptDone ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+
+    const int openSetStart = src.indexOf( QStringLiteral("void MainWindow::openMlvSet(") );
+    const int showLastAt = src.indexOf( QStringLiteral("showFileInEditor( SESSION_CLIP_COUNT - 1 );"), openSetStart );
+    const int openSetEnd = src.indexOf( QStringLiteral("selectDebayerAlgorithm();"), showLastAt );
+    ASSERT_TRUE( openSetStart > 0 && showLastAt > openSetStart && openSetEnd > showLastAt );
+    const QString showGuardLine = src.mid( showLastAt - 120, 120 );
+    ASSERT_TRUE( showGuardLine.contains( QStringLiteral("automatedLookBudgetAvailable()") ) );
+
+    const int startupOpen = src.indexOf( QStringLiteral("openMlvSet( startupFiles );") );
+    const int startupSettle = src.indexOf( QStringLiteral("qEnvironmentVariableIntValue( \"MLVAPP_AUTOPLAY_SETTLE_MS\" )"), startupOpen );
+    ASSERT_TRUE( startupOpen > 0 && startupSettle > startupOpen );
+    ASSERT_TRUE( src.mid( startupOpen, startupSettle - startupOpen ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
 
     const int sessionBegin = src.indexOf( QStringLiteral("auto_session_smoke.begin dir=") );
     const int sessionOpen = src.indexOf( QStringLiteral("openMlvSet( paths );"), sessionBegin );
+    const int sessionEmpty = src.indexOf( QStringLiteral("if( SESSION_CLIP_COUNT <= 0 )"), sessionOpen );
     const int sessionAutoNext = src.indexOf( QStringLiteral("if( ui->actionAutoPlayNext && !ui->actionAutoPlayNext->isChecked() )"), sessionOpen );
     const int sessionActivate = src.indexOf( QStringLiteral("on_listViewSession_activated( firstIdx );"), sessionAutoNext );
-    ASSERT_TRUE( sessionBegin > 0 && sessionOpen > sessionBegin && sessionAutoNext > sessionOpen && sessionActivate > sessionAutoNext );
-    ASSERT_TRUE( src.mid( sessionOpen, sessionAutoNext - sessionOpen ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
-    ASSERT_TRUE( src.mid( sessionOpen, sessionAutoNext - sessionOpen ).contains( QStringLiteral("qApp->exit( 14 );") ) );
+    ASSERT_TRUE( sessionBegin > 0 && sessionOpen > sessionBegin && sessionEmpty > sessionOpen && sessionAutoNext > sessionEmpty && sessionActivate > sessionAutoNext );
+    ASSERT_TRUE( src.mid( sessionOpen, sessionEmpty - sessionOpen ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( sessionOpen, sessionEmpty - sessionOpen ).contains( QStringLiteral("qApp->exit( 14 );") ) );
     ASSERT_TRUE( src.mid( sessionAutoNext, sessionActivate - sessionAutoNext ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
 
     const int sliceAt = src.indexOf( QStringLiteral("const auto profileSlice = [this]( int maximum )") );
@@ -7094,6 +7121,7 @@ TEST(LookAssistLifecycle, R18EmptyStampFormatsStayEligibleWhileMismatchRejects)
     std::fclose( dummyHandle );
 
     ASSERT_TRUE( sourceIdentityAccepted( false, QByteArray(), false ) );
+    ASSERT_FALSE( sourceIdentityAccepted( false, QByteArray("s;"), false ) );
     // File-backed MLV clips with unreadable metadata (empty stamp) must fail closed,
     // even if a worker ever reported sourceIdentityMatched = true.
     ASSERT_FALSE( sourceIdentityAccepted( true, QByteArray(), false ) );
@@ -7129,9 +7157,20 @@ TEST(LookAssistLifecycle, R18CompletedSampleProofRecordsMeasuredCurveNotSavedRam
     Curve measured, savedTrimmed;
     ASSERT_TRUE( Curve::parse( QStringLiteral("0:70:5600:0;599:-10:5600:0"), &measured ) );
     ASSERT_TRUE( Curve::parse( QStringLiteral("0:80:5600:0;599:0:5600:0"), &savedTrimmed ) );
+    bool keptSaved = false;
     const Curve deliveredTrimmed = deliveryCurve(
-        measured, savedTrimmed, true, 600, 0, 599, 0, 0, 0, &savedTrimmed );
+        measured, savedTrimmed, true, 600, 0, 599, 0, 0, 0, &savedTrimmed, &keptSaved );
+    ASSERT_TRUE( keptSaved );
     ASSERT_TRUE( deliveredTrimmed.serialize() == savedTrimmed.serialize() );
+    // A saved curve that does not fit the relinked cut is discarded in favor of
+    // live-trimmed measurements, so keptSaved must be false (curve_source=live_trim).
+    Curve staleLongSaved;
+    ASSERT_TRUE( Curve::parse( QStringLiteral("0:80:5600:0;1199:0:5600:0"), &staleLongSaved ) );
+    bool keptStale = true;
+    const Curve deliveredLiveTrim = deliveryCurve(
+        measured, staleLongSaved, true, 600, 0, 599, 10, 0, 0, &staleLongSaved, &keptStale );
+    ASSERT_FALSE( keptStale );
+    ASSERT_FALSE( deliveredLiveTrim.serialize() == measured.serialize() );
     // Old r18 behavior stored only measured keys, refusing deliveredTrimmed on Auto Play Next:
     const LookTarget visit{ 3, &savedTrimmed, true, true };
     const CompletedLookSample r18Proof{ visit, 7, 0, 599, 0, measured.serialize(), QString() };
@@ -7185,6 +7224,7 @@ TEST(LookAssistLifecycle, R18CompletedSampleProofRecordsMeasuredCurveNotSavedRam
     ASSERT_TRUE( proofStmt.contains( QStringLiteral("sampledAnchor, measuredKeys, acceptedDeliveredKeys") ) );
     ASSERT_FALSE( proofStmt.contains( QStringLiteral("sampledAnchor, result.curve.serialize()") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("curve_source=%3") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("keptSavedEdit ? QStringLiteral(\"saved_edit\") : QStringLiteral(\"live_trim\")") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("measured_keyframes=%4 measured_dynamic=%5") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("keys=%9 measured_keys=%10") ) );
 }

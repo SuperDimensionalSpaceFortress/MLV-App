@@ -3050,6 +3050,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
             //   MLVAPP_AUTOPLAY_LOOP      IGNORED (loud): no venue playback may loop
             if( autoplaySeconds > 0 )
             {
+                bool expiredOnOpen = false;
+                if( !automatedLookBudgetAvailable() ) expiredOnOpen = true;
                 int autoplaySettleMs = qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_SETTLE_MS" );
                 if( autoplaySettleMs <= 0 ) autoplaySettleMs = 2500;
                 const bool autoplayExit = qEnvironmentVariableIntValue( "MLVAPP_AUTOPLAY_EXIT" ) > 0;
@@ -3062,7 +3064,7 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                 const auto startAutoplay = std::make_shared<std::function<void()>>();
                 const std::weak_ptr<std::function<void()>> pendingStart = startAutoplay;
                 *startAutoplay = [this, pendingStart, autoplaySeconds, autoplayExit, autoplayLoop,
-                                  autoplayClock, autoplayTarget, timedLook, settleFits]()
+                                  autoplayClock, autoplayTarget, timedLook, settleFits, expiredOnOpen]()
                 {
                     QScopedValueRollback<QElapsedTimer> resumeBudget( m_automatedLookWaitTimer, autoplayClock );
                     const auto endPreparation = [this]() {
@@ -3080,6 +3082,12 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                             QTimer::singleShot( 400, this, [](){ qApp->exit( playback_frame_range::AutomationVerdictLatch::kFailExitCode ); } );
                         return;
                     };
+                    if( expiredOnOpen )
+                    {
+                        recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+                        refuseAutoplay();
+                        return;
+                    }
                     if( autoplayTarget.changedAtStartup( automatedLookTarget() ) )
                     {
                         recordAutomatedLookRefusal( "autoplay", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
@@ -3166,6 +3174,11 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
                     } );
                     autoplayPoll->start();
                 };
+                if( expiredOnOpen )
+                {
+                    ( *startAutoplay )();
+                    return;
+                }
                 const int delay = timedLook
                     ? qMin( autoplaySettleMs, look_assist_lifecycle::wholeLookBudgetMs( autoplayClock.nsecsElapsed() ) )
                     : autoplaySettleMs;
@@ -4282,14 +4295,14 @@ void MainWindow::openMlvSet( QStringList list )
         }
     }
 
-    if( SESSION_CLIP_COUNT && imports.showLastRow() )
+    if( SESSION_CLIP_COUNT && imports.showLastRow() && automatedLookBudgetAvailable() )
     {
         //Show last imported file
         showFileInEditor( SESSION_CLIP_COUNT - 1 );
     }
 
     //Caching is in which state? Set it!
-    if( ui->actionCaching->isChecked() ) on_actionCaching_triggered();
+    if( ui->actionCaching->isChecked() && automatedLookBudgetAvailable() ) on_actionCaching_triggered();
 
     m_inOpeningProcess = false;
     selectDebayerAlgorithm();
@@ -9869,6 +9882,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         QString receiptError;
         if( !ReceiptLoader::loadFromFile( options.receiptPath, &receipt, &receiptError ) )
         {
+            if( !automatedLookBudgetAvailable() )
+            {
+                recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+                return 14;
+            }
             err << "[PROFILE] ERROR: failed to load receipt: " << options.receiptPath << "\n";
             if( !receiptError.isEmpty() ) err << "[PROFILE] DETAIL: " << receiptError << "\n";
             trace(QStringLiteral("receipt-failed"));
@@ -9885,6 +9903,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             // Profiling old fixture/user receipts should measure the receipt as
             // authored; GUI-created receipts can opt in explicitly.
             receipt.setLookAssistEnabled( false );
+        }
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
         }
         QStringList problems; /* r6 (adversary b5b3d699 A1 sibling): no dialog in an automation run */
         UnattendedScope unattended( m_unattendedProblems, &problems );
@@ -11899,6 +11922,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         return 14;
     }
     openMlvSet( QStringList() << inputInfo.absoluteFilePath() );
+    if( !automatedLookBudgetAvailable() )
+    {
+        recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+        return 14;
+    }
     const auto smokeVisit = automatedLookTarget();
     forceLookAssistOffForSmoke();
     if( !m_pMlvObject || !m_fileLoaded )
@@ -12007,6 +12035,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         QString receiptError;
         if( !ReceiptLoader::loadFromFile( options.receiptPath, &receipt, &receiptError ) )
         {
+            if( !automatedLookBudgetAvailable() )
+            {
+                recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+                return 14;
+            }
             err << "[GUI-SMOKE] ERROR: failed to load receipt: "
                 << options.receiptPath << "\n";
             if( !receiptError.isEmpty() )
@@ -12040,6 +12073,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             return 14;
         }
         qApp->processEvents( QEventLoop::AllEvents );
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
+        }
         if( !problems.isEmpty() )
         {
             err << "[GUI-SMOKE] ERROR: failed to apply receipt: " << problems.join( QStringLiteral("; ") ) << "\n";
@@ -12133,6 +12171,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         err << "[GUI-SMOKE] ERROR: start frame " << startFrame
             << " is outside clip length " << totalFrames << ".\n";
         return 6;
+    }
+    if( !automatedLookBudgetAvailable() )
+    {
+        recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+        return 14;
     }
     if( startFrame > 0 )
     {
@@ -27443,16 +27486,16 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             const auto *editedCurve = sampledTicket && m_activeDynamicLookReceipt == ACTIVE_RECEIPT
                 && m_activeDynamicLookCurve.serialize() == ACTIVE_RECEIPT->lookAssistKeyframes()
                 ? &m_activeDynamicLookCurve : nullptr;
+            bool keptSavedEdit = false;
             const auto landedCurve = look_assist_lifecycle::deliveryCurve(
                 result.curve, savedCurve, m_nextClipAdmission.current( sampledTicket ),
-                totalFrames, cutIn0, cutOut0, dExp, dTemp, dTint, editedCurve );
+                totalFrames, cutIn0, cutOut0, dExp, dTemp, dTint, editedCurve, &keptSavedEdit );
 
             const QString deliveredKeys = landedCurve.serialize();
             const QString measuredKeys = result.curve.serialize();
-            const bool liveTrimOnly = savedCurve.isEmpty() && ( dExp || dTemp || dTint );
             const QString curveSource = ( deliveredKeys == measuredKeys )
                 ? QStringLiteral("measured")
-                : ( liveTrimOnly ? QStringLiteral("live_trim") : QStringLiteral("saved_edit") );
+                : ( keptSavedEdit ? QStringLiteral("saved_edit") : QStringLiteral("live_trim") );
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
@@ -32805,16 +32848,16 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
         // activation to one preparation clock, including their nested pumps.
         m_automatedLookWaitTimer.start();
         openMlvSet( paths );
-        if( SESSION_CLIP_COUNT <= 0 )
-        {
-            qInfo().noquote() << QStringLiteral( "auto_session_smoke.error reason=import_empty" );
-            qApp->exit( 3 );
-            return;
-        }
         if( !automatedLookBudgetAvailable() )
         {
             recordAutomatedLookRefusal( "auto-session-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
             qApp->exit( 14 );
+            return;
+        }
+        if( SESSION_CLIP_COUNT <= 0 )
+        {
+            qInfo().noquote() << QStringLiteral( "auto_session_smoke.error reason=import_empty" );
+            qApp->exit( 3 );
             return;
         }
         if( ui->actionAutoPlayNext && !ui->actionAutoPlayNext->isChecked() )
