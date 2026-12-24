@@ -36,6 +36,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -332,8 +333,8 @@ private:
     std::atomic<uint64_t> m_step{ 0 };   // spans closed * 2, plus 1 while one is open
 };
 
-/*! Spans kept per activity (768 KiB each). At one build a frame and 23.976 fps that is 22 minutes of play; a longer
- *  window reports its prep fields as not available. */
+/*! Spans kept per activity (768 KiB each). At one build a frame and 23.976 fps that is over 22 minutes of play; a
+ *  window with more spans reports its prep fields as not available. */
 inline constexpr size_t kOverlapSpanCapacity = 32768;
 
 /*! The pipeline stages whose own work is recorded for the prep overlaps. */
@@ -348,7 +349,8 @@ enum class WorkStage
 struct PrepOverlap
 {
     bool prepMeasured = false;             //!< false: none of the fields below is available (never read them as 0)
-    double prepBusyMs = 0.0;               //!< wall time with the playback prep thread building a frame
+    /* Wall time from just before a build to just after it, whether or not the thread had a CPU: as every busy time here. */
+    double prepBusyMs = 0.0;
     /* Inside a stage's calls the engine may wait for one of its locks or for another thread's decode, and nothing tells
      * the meter. So time shared with a stage is the most the overlap can be; it is the overlap only when it is none. */
     double prepUpstreamOverlapMaxMs = 0.0; //!< ...while a decode or recon worker was in a stage's calls
@@ -356,6 +358,14 @@ struct PrepOverlap
     bool prepUpstreamOverlapExact = false; //!< the time shared with upstream is the overlap itself
     bool prepRenderOverlapExact = false;
 };
+
+/*! A limit as the log prints it, with three decimals: never below \a ms, which plain rounding and ceil() alone can be. */
+inline double roundedUpToThousandths( double ms )
+{
+    const double thousandths = std::ceil( ms * 1000.0 );
+    const double rounded = thousandths / 1000.0;
+    return rounded < ms ? ( thousandths + 1.0 ) / 1000.0 : rounded;
+}
 
 /*! Thread-safe: the decode worker, the recon worker and the render thread each
  *  report their own spans. Times are milliseconds on one monotonic clock.

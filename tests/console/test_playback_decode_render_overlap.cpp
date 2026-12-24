@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <future>
 #include <map>
@@ -31,13 +32,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 using playback_native_pace::NativePaceGuard;
 using playback_overlap::OverlapMeter;
@@ -888,13 +882,14 @@ struct Reveal
 template struct Reveal<MeterMutex, &OverlapMeter::m_mutex>;
 } // namespace
 
-TEST(PlaybackPrepOverlapMeter, AWorkerHeldInsideTheMeterHoldsUpNoPrepFieldRead)
+TEST(PlaybackPrepOverlapMeter, NothingOfThePrepFieldsWaitsForAWorkerHeldInsideTheMeter)
 {
     // A recon worker is descheduled for 80 ms while it holds the meter's lock, and the GUI goes past Play (1000) and a stop.
-    // The clock moves on only when the worker does. The 20 s is only how long a hang is waited for; a pass never waits it.
+    // Neither that read nor a prep or stage span may wait. A span that never takes the lock can hold up nobody with it either:
+    // a frame is published through it. The clock moves on only when the worker does. The 20 s is only how long a hang is
+    // waited for; a pass never waits it.
     OverlapMeter meter;
     meter.reset( 980.0 );
-    meter.prepBegin( 985.0 );
     std::atomic<double> clock{ 1000.0 };
     std::promise<void> inside;
     std::promise<void> goOn;
@@ -910,7 +905,15 @@ TEST(PlaybackPrepOverlapMeter, AWorkerHeldInsideTheMeterHoldsUpNoPrepFieldRead)
     double guiAt = 0.0;
     std::future<void> gui = std::async( std::launch::async, [&]()
     {
+        meter.announcePrepStamp();
+        meter.prepBegin( 985.0 );
+        for( WorkStage stage : { WorkStage::Decode, WorkStage::Recon, WorkStage::Render } )
+        {
+            StageWorkSpan span( meter, stage, []() { return 990.0; } );
+        }
         s = meter.prepOverlap( 1000.0, 1000.0 );
+        meter.announcePrepStamp();
+        meter.prepEnd( 1000.0 );
         guiAt = clock.load();
     } );
     const bool waited = gui.wait_for( std::chrono::seconds( 20 ) ) != std::future_status::ready;
@@ -943,6 +946,32 @@ TEST(PlaybackPrepOverlapMeter, TheOlderFieldsKeepMastersValues)
     ASSERT_TRUE( olderFieldsEqual( s, master.snapshot( 1030.0 ) ) );
     ASSERT_NEAR( 6.0, prep.prepBusyMs, 1e-9 );
     ASSERT_NEAR( 3.0, prep.prepRenderOverlapMaxMs, 1e-9 );
+}
+
+TEST(PlaybackPrepOverlapMeter, APrintedLimitIsNeverBelowTheTimeItLimits)
+{
+    // Adversary pass 6, A2: ceil( ms * 1000 ) / 1000 prints 524.411 for these stamps of a 10 MHz clock, and that is less.
+    const double shared = 605244111 / 10000000.0 * 1000.0 - 600000001 / 10000000.0 * 1000.0;
+    ASSERT_TRUE( std::ceil( shared * 1000.0 ) / 1000.0 < shared );
+    std::mt19937_64 rng( 6 );
+    double sum = 0.0;
+    for( int i = 0; i < 200000; ++i )
+    {
+        const int64_t from = static_cast<int64_t>( rng() % 100000000000ull );
+        const double span = static_cast<double>( from + static_cast<int64_t>( rng() % 20000000 ) ) / 10000000.0 * 1000.0
+                          - static_cast<double>( from ) / 10000000.0 * 1000.0;
+        sum += span;
+        for( const double ms : { i == 0 ? shared : span, sum } )
+        {
+            const double printed = QString::number( playback_overlap::roundedUpToThousandths( ms ), 'f', 3 ).toDouble();
+            ASSERT_TRUE( printed >= ms );
+            ASSERT_TRUE( printed - ms < 0.0021 );
+        }
+        // Exact oracle: whole 1/1024 ms need no rounding, so the answer is an integer division rounded up.
+        const int64_t parts = static_cast<int64_t>( rng() % 1000000000000ull );
+        const double limit = playback_overlap::roundedUpToThousandths( static_cast<double>( parts ) / 1024.0 );
+        ASSERT_TRUE( limit == static_cast<double>( ( parts * 1000 + 1023 ) / 1024 ) / 1000.0 );
+    }
 }
 
 // ---- generated: random spans of every stage, delivered in random orders the threads allow -------------------
@@ -1424,69 +1453,6 @@ TEST(PlaybackPrepOverlapMeter, LiveThreadsNeverGiveAWrongPrepNumber)
     ASSERT_TRUE( !samples.empty() );
 }
 
-#ifdef _WIN32
-TEST(PlaybackPrepOverlapMeter, APrepThreadStoppedMidRecordingHoldsUpNeitherRenderNorTheReads)
-{
-    // Stop the prep thread at arbitrary instructions inside its recording calls, as the scheduler can, and check that a
-    // render end and both reads still come back. The 20 s is only how long a hang is waited for; a pass never waits it.
-    OverlapMeter meter;
-    meter.reset( 0.0 );
-    std::atomic<bool> quit{ false };
-    std::atomic<int> builds{ 0 };
-    std::atomic<unsigned long> threadId{ 0 };
-    std::thread prepThread( [&]()
-    {
-        threadId.store( GetCurrentThreadId() );
-        for( double t = 1.0; !quit.load(); t += 2.0 )
-        {
-            meter.announcePrepStamp();
-            meter.prepBegin( t );
-            meter.announcePrepStamp();
-            meter.prepEnd( t + 1.0 );
-            builds.fetch_add( 1 );
-        }
-    } );
-    while( builds.load() < 1000 ) std::this_thread::yield();   // past every start-up lock of the runtime
-    const HANDLE handle = OpenThread( THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, threadId.load() );
-    int held = 0;
-    int stopped = 0;
-    for( int round = 0; handle && round < 300 && held == 0; ++round )
-    {
-        std::promise<void> go;
-        std::future<void> goSeen = go.get_future();
-        std::future<void> done = std::async( std::launch::async, [&]()
-        {
-            goSeen.wait();
-            meter.renderBegin( round, false );
-            meter.renderEnd( round + 0.5 );
-            meter.snapshot( round + 0.75 );
-            meter.prepOverlap( 0.0, round + 0.75 );
-        } );
-        if( SuspendThread( handle ) != static_cast<DWORD>( -1 ) )
-        {
-            CONTEXT context = {};
-            context.ContextFlags = CONTEXT_CONTROL;
-            if( GetThreadContext( handle, &context ) ) ++stopped;   // returns only once the thread has really stopped
-            go.set_value();
-            if( done.wait_for( std::chrono::seconds( 20 ) ) != std::future_status::ready ) ++held;
-            ResumeThread( handle );
-        }
-        else
-        {
-            go.set_value();
-        }
-        done.wait();
-        std::this_thread::yield();
-    }
-    quit.store( true );
-    prepThread.join();
-    if( handle ) CloseHandle( handle );
-    std::cout << "[INFO] prep thread stopped " << stopped << " times, held up the caller " << held << " times\n";
-    ASSERT_EQ( 0, held );
-    ASSERT_EQ( 300, stopped );
-}
-#endif
-
 TEST(PlaybackDecodeRenderOverlapPipeline, OneFrameInFlightReproducesTheSerialBaseline)
 {
     // depth 0 is master before this card (and the env kill switch): ~47 ms a frame, ~21 fps, no overlap.
@@ -1616,7 +1582,7 @@ TEST(PlaybackPrepOverlapWiring, OnlyTheWorkerBuildIsTimedAndThePrepFieldsEndTheS
         "                      atMostMs( prep.prepMeasured, prep.prepUpstreamOverlapMaxMs ),\n"
         "                      atMostMs( prep.prepMeasured, prep.prepRenderOverlapMaxMs ) );") ) );
     // A limit is rounded up: 0.0004 ms of shared time must not print as 0.000.
-    ASSERT_TRUE( mw.contains( QStringLiteral( "{ return knownMs( known, std::ceil( ms * 1000.0 ) / 1000.0 ); };\n") ) );
+    ASSERT_TRUE( mw.contains( QStringLiteral( "            return knownMs( known, playback_overlap::roundedUpToThousandths( ms ) );\n") ) );
     ASSERT_TRUE( mw.contains( QStringLiteral("            + rawPrefetchFields + prepOverlapFields;\n") ) );
 }
 
@@ -1699,8 +1665,16 @@ TEST(PlaybackPrepOverlapWiring, NoStageSpanHoldsAWaitForTheRenderThreadsLock)
     ASSERT_EQ( reconWork.count( QStringLiteral("overlapWork.end();") ), 1 );
 
     const QString warm = functionBody( rft, "void RenderFrameThread::warmReconForWorker(" );
-    ASSERT_TRUE( warm.contains( QStringLiteral("overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );") ) );
-    ASSERT_TRUE( warm.contains( QStringLiteral("    overlapWork.end();\n    {\n        QMutexLocker locker( &m_mutex );\n") ) );
+    // Only around the run itself: a warm that is dropped or refused before it did no recon.
+    const QString notSkipped = QStringLiteral(
+        "Reason::CudaSuppressed;\n    }\n    else\n    {\n"
+        "        // CPU-AMAZE-FULL-RES-OVERLAP-1: only here, so a warm that is skipped is no recon work\n" );
+    const int warmFrom = warm.indexOf( notSkipped + QStringLiteral(
+        "        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );\n"
+        "        done.outcome = playback_recon_warm_run::run( m_pMlvObject,") );
+    ASSERT_TRUE( warmFrom > 0 );
+    const int workFrom = warmFrom + static_cast<int>( notSkipped.size() );
+    ASSERT_FALSE( warm.mid( workFrom, warm.indexOf( QStringLiteral("\n    }\n"), workFrom ) - workFrom ).contains( lock ) );
     ASSERT_EQ( warm.count( QStringLiteral("QMutexLocker") ), 1 );
 
     const QString render = functionBody( rft, "void RenderFrameThread::renderDecodedSlot(" );

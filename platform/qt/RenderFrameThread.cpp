@@ -2505,7 +2505,6 @@ void RenderFrameThread::detachClipBeforeFree( void )
 void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
                                             llrawprocWorkerState_t *workerState )
 {
-    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );
     const double startStageTime = mlv_stage_timing_now();
     PlaybackReconWarmDone done;
     done.clipGeneration = entry.warmClipGeneration;
@@ -2522,6 +2521,8 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
     }
     else
     {
+        // CPU-AMAZE-FULL-RES-OVERLAP-1: only here, so a warm that is skipped is no recon work
+        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClockMs );
         done.outcome = playback_recon_warm_run::run( m_pMlvObject,
                                                      sourceFrameFor( entry.request.frameNumber ),
                                                      entry.warmScale,
@@ -2539,7 +2540,6 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
     done.blackLevel = ( !entry.warmRealRequestPending && m_pMlvObject ) ? getMlvBlackLevel( m_pMlvObject ) : 0;
     done.wbMultipliers = normalizedWbMultipliers6500();
     done.renderMs = ( mlv_stage_timing_now() - startStageTime ) * 1000.0;
-    overlapWork.end();
     {
         QMutexLocker locker( &m_mutex );
         // signalReconDoneFromWorker wakes lock() / isIdle() waiters next; from here on the clip may be freed, so

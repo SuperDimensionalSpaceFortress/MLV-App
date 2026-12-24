@@ -38800,7 +38800,10 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
             return known ? QString::number( ms, 'f', 3 ) : QStringLiteral( "unavailable" );
         };
         // Rounded up: a limit must not print below what it limits.
-        const auto atMostMs = [&knownMs]( bool known, double ms ) { return knownMs( known, std::ceil( ms * 1000.0 ) / 1000.0 ); };
+        const auto atMostMs = [&knownMs]( bool known, double ms )
+        {
+            return knownMs( known, playback_overlap::roundedUpToThousandths( ms ) );
+        };
         const QString prepOverlapFields =
             QStringLiteral( " prep_busy_ms=%1 prep_upstream_overlap_ms=%2 prep_render_overlap_ms=%3 "
                             "prep_upstream_overlap_max_ms=%4 prep_render_overlap_max_ms=%5" )
