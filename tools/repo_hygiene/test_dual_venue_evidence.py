@@ -367,6 +367,12 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: the debayer comparison legs (generatorArgs.playbackDebayer), new leg -> the committed leg it copies;
+# test_playback_debayer_leg pins their shape and criteria.
+DEBAYER_UNPACED_LEGS = {f"legs/m16-1243-debayer-{arm}-unpaced-fullscreen-s1.json": "legs/m16-1243-headroom-unpaced-fullscreen-s1.json"
+                        for arm in ("cpu-bilinear", "cpu-amaze", "cuda-amaze")}
+DEBAYER_LEGS = {**{rel.replace("-unpaced-", "-paced-"): "legs/m16-1243-pace-cinematic-fullscreen-s1.json" for rel in DEBAYER_UNPACED_LEGS}, **DEBAYER_UNPACED_LEGS}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *DEBAYER_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -1824,6 +1830,10 @@ class RunnerHarness:
         path.write_text(json.dumps(spec), encoding="utf-8")
         return path
 
+    def run_log_lines(self, lines: list[str]) -> list[str]:
+        """The run log's lines, as written; a class whose reader needs whole app records in the app's order overrides it (test_playback_debayer_leg.py)."""
+        return lines
+
     def write_artifacts(self, summary: dict | None = None, manifest: dict | None = None, source_frames: dict | None | bool = True,
                         nonce: str | None = NONCE, sheet: bool = False, line: dict | None = None, observed_nonce: str | None | bool = True,
                         manifest_nonce: str | None | bool = True, log: bool = True, result: bool = True, isolated: str | None = "run_scoped",
@@ -1855,7 +1865,7 @@ class RunnerHarness:
         log_lines += list(extra_log_lines or [])
         log_lines += ["playback_smoke.summary session=1 reason=warmup source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
                       "playback_smoke.measured_session id=3", summary_line]
-        log_bytes = ("\n".join(log_lines) + "\n").encode("utf-8")
+        log_bytes = ("\n".join(self.run_log_lines(log_lines)) + "\n").encode("utf-8")
         if log:
             (self.artifacts / "logs").mkdir(exist_ok=True)
             (self.artifacts / "logs" / "smoke-run.log").write_bytes(log_bytes)
@@ -2766,6 +2776,8 @@ class ModuleMutationMixin:
         path.parent.mkdir(parents=True)
         path.write_text(text, encoding="utf-8")
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1", path.parent.parent / "gui-smoke-display-identity.ps1")
+        for name in ("VenueChain.psm1", "VenueRawJson.psm1"):   # the strict leg-spec reader it loads from beside itself (VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3)
+            shutil.copyfile(DV / name, path.parent / name)
         return path
 
 
@@ -9421,7 +9433,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         TEARING flag). Every headroom leg says so in presentTearingExpectedReason; no other leg carries it, and the schema refuses it on any leg
         that is not unpaced at swap interval 0, so the exemption can never reach a paced or vsync leg."""
         tearing = (*HEADROOM_LEGS, *PARTITION_LEGS, *AGXOFF_UNPACED_LEGS, *AGXOFF_REMEASURE_LEGS, *UTIL_SAMPLE_LEGS, *UTIL_FULLSCREEN_STAGE_LEGS, *HEADROOM_UTIL_1457_LEGS, *DRIFT_LEGS,
-                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS)
+                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS, *DEBAYER_UNPACED_LEGS)
         for rel in tearing:
             spec = json.loads((DV / rel).read_text(encoding="utf-8"))
             self.jsonschema.validate(spec, self.schema)
@@ -9657,6 +9669,10 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertIn("legs/" + path.name, LA_ON_PACE_TWIN_LEGS, path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertEqual(spec["legType"], "speed", path.name)
+                self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
+            elif spec["card"] == "VENUE-LEG-PLAYBACK-DEBAYER-ARG-1":   # the debayer comparison legs, named by backend, debayer and pacing
+                self.assertIn("legs/" + path.name, DEBAYER_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
