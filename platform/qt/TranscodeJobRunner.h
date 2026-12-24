@@ -5,9 +5,11 @@
  * ASYNC-TRANSCODE-RUNNER-SPLIT-1. The rules:
  *  - One result rule: a task's path is an output when its process ended normally with exit code 0. The path is the one
  *    the task was given, and a path given twice is listed once. The result is read from the process after it has ended.
+ *    For a path given twice the last process that ran for it decides, because it writes over the file of the one before:
+ *    the path is not listed while that process runs, nor after it failed. Paths are compared as text only.
  *  - A task that was still running when the batch was cancelled is not an output, whatever its process returns after
- *    that: a program that was told to stop can leave half a file behind and still return 0. A process that had already
- *    ended by itself before the cancel keeps its real result, also when nobody had been told yet.
+ *    that: a program that was told to stop can leave half a file behind and still return 0. cancel() first looks whether
+ *    the process has already ended by itself. If so, nothing told it to stop and it keeps its real result.
  *  - Every task whose process was started, or could not be started, gives one taskCompleted. A task that a cancel kept
  *    from starting gives none.
  *  - Every batch gives one finished, after its last process has ended. start() and cancel() emit nothing themselves:
@@ -47,14 +49,14 @@ public:
         : QObject( parent )
     {
         m_killTimer.setSingleShot( true );
-        connect( &m_killTimer, &QTimer::timeout, this, [this]() { if( m_process ) m_process->kill(); } );
+        connect( &m_killTimer, &QTimer::timeout, this, [this]() { if( m_process ) killChild(); } );
     }
 
     //Ends a running child (bounded) and emits nothing
     ~TranscodeJobRunner() override
     {
         blockSignals( true );
-        if( cancelAndWait( kDestructorWaitMs ) || !m_process ) return;
+        if( cancelAndWait( destructorWaits() ? kDestructorWaitMs : 0 ) || !m_process ) return;
 
         //Killed, but the system has not let go of it yet. ~QProcess would wait up to 30 s more, so it deletes itself later.
         QProcess *process = m_process;
@@ -67,8 +69,13 @@ public:
 
     bool isRunning() const { return m_running; }
 
-    //The outputs so far, in task order
-    QStringList outputs() const { return m_outputs; }
+    //The outputs so far. The path that the running child writes to is not one of them.
+    QStringList outputs() const
+    {
+        QStringList outputs = m_outputs;
+        if( m_process ) outputs.removeAll( m_tasks.at( m_next ).outputPath );
+        return outputs;
+    }
 
     //Refused (false) while a batch is running
     bool start( const QList<TranscodeTask> &tasks )
@@ -89,12 +96,11 @@ public:
     void cancel()
     {
         if( !m_running ) return;
+        //It may have ended by itself already. This collects its real result without waiting.
+        if( m_process && !m_stopping ) waitForChild( 0 );
+
         m_cancelled = true;
         if( !m_process || m_stopping ) return;
-
-        //It may have ended by itself already. This collects its real result without waiting.
-        waitForChild( 0 );
-        if( !m_process ) return;
 
         m_stopping = true;
         m_killTimer.start( kKillAfterMs );
@@ -112,7 +118,7 @@ public:
         if( m_process ) waitForChild( qMin( int( kTerminateGraceMs ), int( deadline.remainingTime() ) / 2 ) );
         if( m_process && !deadline.hasExpired() )
         {
-            m_process->kill();
+            killChild();
             waitForChild( int( deadline.remainingTime() ) );
         }
         if( m_process ) return false;
@@ -128,11 +134,19 @@ signals:
 protected:
     //Every wait for the running child goes through here (a test reads how long it is asked to be)
     virtual void waitForChild( int timeoutMs ) { m_process->waitForFinished( timeoutMs ); }
+    //A child that was killed and is still there is not waited for a second time
+    bool destructorWaits() const { return !m_killed; }
 
 private:
     static constexpr int kKillAfterMs = 1500;
     static constexpr int kTerminateGraceMs = 500;
     static constexpr int kDestructorWaitMs = 2000;
+
+    void killChild()
+    {
+        m_killed = true;
+        m_process->kill();
+    }
 
     void queueAdvance()
     {
@@ -180,10 +194,13 @@ private:
         QProcess *process = new QProcess( this );
         m_process = process;
         m_stopping = false;
+        m_killed = false;
         process->setProcessChannelMode( QProcess::ForwardedChannels ); //as QProcess::execute
         connect( process, QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished ), this,
                  [this, process]( int exitCode, QProcess::ExitStatus status )
         {
+            if( process != m_process ) return;
+            m_outputs.removeAll( m_tasks.at( m_next ).outputPath ); //it has written over what an earlier task left there
             if( status != QProcess::NormalExit ) processEnded( process, false, QStringLiteral( "crashed or was killed" ) );
             else processEnded( process, exitCode == 0, QStringLiteral( "exit code %1" ).arg( exitCode ) );
         } );
@@ -208,7 +225,7 @@ private:
         m_ended = true;
         m_endedOk = exitedZero && !m_stopping;
         if( !m_endedOk ) m_errors.append( QStringLiteral( "%1: %2" ).arg( path, m_stopping ? QStringLiteral( "cancelled" ) : reason ) );
-        else if( !m_outputs.contains( path ) ) m_outputs.append( path );
+        else m_outputs.append( path );
         queueAdvance();
     }
 
@@ -222,6 +239,7 @@ private:
     bool m_running = false;
     bool m_cancelled = false;
     bool m_stopping = false;  //the running child was told to end
+    bool m_killed = false;    //the running child was killed
     bool m_ended = false;     //a child has ended and its taskCompleted is still owed
     bool m_endedOk = false;
 };

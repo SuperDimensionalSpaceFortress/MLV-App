@@ -422,6 +422,52 @@ TEST(TranscodeRunner, R6_APathGivenTwiceIsListedOnce)
     ASSERT_TRUE(heard.completed == QStringLiteral("++"));
 }
 
+// Adversary 3f46d3ef A1: two clips with the same target name. The second process writes over the file of the first, so when it
+// does not end well the path is no output any more, and it is none while that process still runs.
+TEST(TranscodeRunner, R6_AProcessThatFailsOnAnEarlierOutputTakesItBack)
+{
+    const auto samePath = [](const Bench &bench, TranscodeTask task) {
+        task.outputPath = bench.output(QStringLiteral("a"));
+        return task;
+    };
+    const auto startPair = [&](const Bench &bench, TranscodeJobRunner &runner, int secondExit) {
+        ASSERT_TRUE(runner.start({bench.task(QStringLiteral("a"), 0), bench.task(QStringLiteral("k"), 0),
+                                  samePath(bench, bench.heldTask(QStringLiteral("b"), secondExit))}));
+        ASSERT_TRUE(pumpUntil([&]() { return bench.ready(QStringLiteral("b")); }));
+        ASSERT_TRUE(runner.outputs() == QStringList{bench.output(QStringLiteral("k"))}); // what a close that times out imports
+    };
+    {
+        Bench bench;
+        TranscodeJobRunner runner;
+        Heard heard(runner);
+        startPair(bench, runner, 0);
+        ASSERT_TRUE(runner.cancelAndWait(20000));
+        ASSERT_TRUE(heard.outputs == QStringList{bench.output(QStringLiteral("k"))});
+        ASSERT_TRUE(heard.completed == QStringLiteral("++-"));
+    }
+    {
+        Bench bench;
+        TranscodeJobRunner runner;
+        Heard heard(runner);
+        startPair(bench, runner, 3);
+        bench.openGate(QStringLiteral("b"));
+        ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; }));
+        ASSERT_TRUE(heard.outputs == QStringList{bench.output(QStringLiteral("k"))});
+    }
+    {
+        // written again by a process that ends well, and a program that never ran wrote nothing
+        Bench bench;
+        TranscodeJobRunner runner;
+        Heard heard(runner);
+        ASSERT_TRUE(runner.start({bench.task(QStringLiteral("a"), 0), samePath(bench, bench.task(QStringLiteral("b"), 3)),
+                                  samePath(bench, bench.task(QStringLiteral("c"), 0)),
+                                  TranscodeTask{bench.path(QStringLiteral("no-such-program")), {}, bench.output(QStringLiteral("a"))}}));
+        ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; }));
+        ASSERT_TRUE(heard.outputs == QStringList{bench.output(QStringLiteral("a"))});
+        ASSERT_TRUE(heard.completed == QStringLiteral("+-+-"));
+    }
+}
+
 TEST(TranscodeRunner, R7_AMissingProgramIsOneErrorAndTheNextTaskRuns)
 {
     Bench bench;
@@ -455,6 +501,36 @@ TEST(TranscodeRunner, R8_DestroyedWhileAChildRunsLeavesNoChildAndNoSignal)
     ASSERT_TRUE(heard.completed.isEmpty());
     ASSERT_EQ(0, heard.finished);
     ASSERT_FALSE(bench.ready(QStringLiteral("b")));
+}
+
+// Adversary 3f46d3ef A4: closing the dialog waits, then the dialog is destroyed. A child that was killed and is still there
+// after the first wait is not waited for a second time.
+TEST(TranscodeRunner, R8_TheDestructorDoesNotWaitAgainForAKilledChild)
+{
+    class StuckChild : public TranscodeJobRunner
+    {
+    public:
+        using TranscodeJobRunner::destructorWaits;
+
+    protected:
+        void waitForChild(int) override {} // as if the system did not let go of it
+    };
+
+    Bench bench;
+    StuckChild *runner = new StuckChild;
+    Heard heard(*runner);
+    ASSERT_TRUE(runner->start({bench.heldTask(QStringLiteral("a"), 0)}));
+    ASSERT_TRUE(pumpUntil([&]() { return bench.ready(QStringLiteral("a")); }));
+    const qint64 child = bench.pid(QStringLiteral("a"));
+    ASSERT_TRUE(runner->destructorWaits());
+    ASSERT_FALSE(runner->cancelAndWait(2000));
+    const bool waitsAgain = runner->destructorWaits();
+    delete runner;
+    ASSERT_FALSE(waitsAgain);
+    ASSERT_TRUE(pumpUntil([&]() { return !processRuns(child); }));
+    pumpTurns(20);
+    ASSERT_TRUE(heard.completed.isEmpty());
+    ASSERT_EQ(0, heard.finished);
 }
 
 TEST(TranscodeRunner, R8_AListenerMayDestroyTheRunner)

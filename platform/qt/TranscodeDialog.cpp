@@ -260,12 +260,12 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
 //The last clip is done
 void TranscodeDialog::onTranscodeFinished(const QStringList &outputs, const QStringList &errors)
 {
-    foreach( QString error, errors ) qWarning() << "Transcode:" << error;
-
     ui->pushButtonTranscode->setEnabled( true );
     ui->pushButtonAddPics->setEnabled( true );
     ui->pushButtonAddSequence->setEnabled( true );
+    if( m_closing ) return; //reject() takes the outputs and closes
 
+    foreach( QString error, errors ) qWarning() << "Transcode:" << error;
     m_importList = outputs;
-    if( !m_closing ) close();
+    close();
 }
