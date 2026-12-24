@@ -3474,6 +3474,23 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.sources = _load_play_sources()
 
+    def test_new_visit_detaches_auto_next_before_grading_even_if_delivery_is_held(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        opened = code.split("void MainWindow::markClipOpenSucceeded( void )", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(2, code.count("markClipOpenSucceeded();"))  # Fast Open and normal open
+        self.assertIn("if( m_nextClipAdmission.rejectOnUnexpectedOpen() )", opened)
+        self.assertLess(opened.index("++m_clipOpenGeneration;"), opened.index("rejectOnUnexpectedOpen()"))
+        self.assertLess(opened.index("m_autoPlayNextWaitingForLookAssist = false;"),
+                        opened.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertLess(opened.index("m_autoPlayNextPendingReceipt = nullptr;"),
+                        opened.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertIn("recordAutomatedLookRefusal(", opened)
+        schedule = code.split("void MainWindow::scheduleAutoPlayNextClip( void )", 1)[1].split("\n}", 1)[0]
+        self.assertIn("m_nextClipAdmission.expectNextOpen( ticket ); on_actionNext_Clip_triggered();",
+                      " ".join(schedule.split()))
+        self.assertLess(schedule.index("on_actionNext_Clip_triggered();"),
+                        schedule.index("m_autoPlayNextWaitingForLookAssist = true;"))
+
     def test_manual_sampling_survives_a_changed_cut_but_automation_requires_the_sampled_cut(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
         start = code.index("const bool preparing = sampledDeadline")

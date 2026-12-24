@@ -33066,6 +33066,7 @@ void MainWindow::scheduleAutoPlayNextClip( void )
         if( !m_nextClipAdmission.current( ticket ) ) return;
         if( !m_nextClipAdmission.remainingMs() || !origin.matches( automatedLookTarget() )
             || !ui->actionAutoPlayNext || !ui->actionAutoPlayNext->isChecked() ) return reject();
+        m_nextClipAdmission.expectNextOpen( ticket );
         on_actionNext_Clip_triggered();
         if( !m_nextClipAdmission.current( ticket ) ) return;
         if( !m_fileLoaded || SESSION_CLIP_COUNT <= 0 || SESSION_ACTIVE_CLIP_ROW < 0
@@ -33539,6 +33540,16 @@ void MainWindow::markClipOpenSucceeded( void )
 {
     m_slidersDetachedFromReceipt = false;
     ++m_clipOpenGeneration;
+    // Synchronous rejection is essential here. The pump may hold a
+    // completion until after setSliders has captured the new baseline.
+    if( m_nextClipAdmission.rejectOnUnexpectedOpen() )
+    {
+        m_autoPlayNextWaitingForLookAssist = false;
+        m_autoPlayNextPendingReceipt = nullptr;
+        hideAutoPlayNextFullscreenOverlay();
+        if( statusBar() ) statusBar()->clearMessage();
+        recordAutomatedLookRefusal( "auto-next", QStringLiteral("LOOK_ASSIST_TARGET_CHANGED") );
+    }
 }
 
 // r5 (Dot 29eac4d5 A1): the one ownership predicate for every write that goes straight into the active receipt

@@ -6119,6 +6119,53 @@ TEST(LookAssistScene, AutoNextDeadlineIncludesDeferredDeliveryAndFinalAdmission)
     ASSERT_TRUE( calls == 0 && admission.current( replacement ) );
 }
 
+TEST(LookAssistScene, NewVisitDuringAutoNextKeepsItsOwnBaselineAndIgnoresHeldPlay)
+{
+    using look_assist_lifecycle::NextClipAdmission;
+    NextClipAdmission next;
+    look_assist_pump::AnalysisWorker worker;
+    look_assist_pump::AnalysisPump pump;
+    ASSERT_FALSE( next.rejectOnUnexpectedOpen() );
+    const auto ticket = next.begin();
+    next.expectNextOpen( ticket );
+    ASSERT_FALSE( next.rejectOnUnexpectedOpen() ); // scheduled A -> B
+    ASSERT_TRUE( next.canContinue( ticket ) );
+
+    int callbacks = 0;
+    pump.beginSession( &worker );
+    next.complete( pump, ticket, [&]() { ++callbacks; return true; },
+                   [&]() { ++callbacks; }, [&]() { ++callbacks; } );
+    ASSERT_TRUE( next.rejectOnUnexpectedOpen() ); // C, or a new visit to B
+    ASSERT_TRUE( next.refused() );
+    ASSERT_FALSE( next.pending() );
+    const auto baselineAllowed = [&next, bound = next.pending(), id = next.ticket()] {
+        return !bound || next.canContinue( id );
+    };
+    auto held = pump.endSession();
+    ASSERT_EQ( 1, int( held.size() ) );
+    held.front()();
+    ASSERT_EQ( 0, callbacks );
+    ASSERT_FALSE( next.canContinue( ticket ) );
+    // B's overdue timer runs after C has captured its baseline, but
+    // before C's first frame. It cannot reject twice or stop C grading.
+    ASSERT_FALSE( next.reject( ticket ) );
+    int grades = 0;
+    if( baselineAllowed() ) ++grades;
+    ASSERT_EQ( 1, grades );
+    ASSERT_FALSE( next.rejectOnUnexpectedOpen() );
+
+    // A manual open can also beat the scheduled action. An older ticket
+    // must never be able to authorize that replacement visit.
+    const auto again = next.begin();
+    next.expectNextOpen( ticket );
+    ASSERT_TRUE( next.rejectOnUnexpectedOpen() );
+    ASSERT_FALSE( next.current( again ) );
+    const auto fresh = next.begin();
+    next.expectNextOpen( fresh );
+    ASSERT_FALSE( next.rejectOnUnexpectedOpen() );
+    ASSERT_TRUE( next.current( fresh ) );
+}
+
 TEST(LookAssistScene, AutoNextDefersWorkerTailAndBlocksSessionRetry)
 {
     using Admission = look_assist_lifecycle::NextClipAdmission;

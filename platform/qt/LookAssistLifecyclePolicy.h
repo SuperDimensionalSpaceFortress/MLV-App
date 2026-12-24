@@ -207,8 +207,27 @@ public:
     {
         m_until = m_now() + std::chrono::milliseconds( automatedLookTimeoutMs );
         m_pending = true;
+        m_expectOpen = false;
         m_refused = false;
         return ++m_ticket;
+    }
+
+    // Only the open performed by the queued Next action belongs to this
+    // ticket. A later visit (even to the same receipt) must capture its
+    // own baseline callbacks before any pending timeout or held delivery.
+    void expectNextOpen( quint64 id )
+    {
+        if( current( id ) ) m_expectOpen = true;
+    }
+    bool rejectOnUnexpectedOpen()
+    {
+        if( !m_pending ) return false;
+        if( m_expectOpen )
+        {
+            m_expectOpen = false;
+            return false;
+        }
+        return reject( m_ticket );
     }
 
     bool pending() const { return m_pending; }
@@ -257,6 +276,7 @@ private:
     Clock::time_point m_until{};
     quint64 m_ticket = 0;
     bool m_pending = false;
+    bool m_expectOpen = false;
     bool m_refused = false;
 };
 
