@@ -6,10 +6,16 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
 #include <QVector>
 #include <functional>
+
+#ifdef Q_OS_MACOS
+#include <sys/sysctl.h>
+#endif
 
 namespace {
 
@@ -47,7 +53,139 @@ static QStringList termIgnoringArgs(int seconds, const QString &readyFile)
     return {QStringLiteral("/c"), QStringLiteral("ping -n %1 127.0.0.1 >nul").arg(seconds)};
 #else
     return {QStringLiteral("-c"),
-            QStringLiteral("trap '' TERM; printf ready > '%1'; sleep %2").arg(readyFile).arg(seconds)};
+            QStringLiteral("trap '' TERM; printf ready > \"$1\"; sleep \"$2\""),
+            QStringLiteral("sh"),
+            readyFile,
+            QString::number(seconds)};
+#endif
+}
+
+static bool writeHelperFile(const QString &path, const QByteArray &bytes)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return f.write(bytes) == bytes.size() && f.flush();
+}
+
+static bool makeWriteTask(const QTemporaryDir &dir,
+                          const QString &tag,
+                          const QString &outPath,
+                          const QByteArray &payload,
+                          int exitCode,
+                          TranscodeTask *outTask)
+{
+#ifdef Q_OS_WIN
+    const QString scriptPath = dir.filePath(tag + QStringLiteral(".cmd"));
+    const QByteArray script = "@echo off\r\n"
+                              "<nul set /p=\"" + payload + "\" > \"%~1\"\r\n"
+                              "exit /b " + QByteArray::number(exitCode) + "\r\n";
+    if (!writeHelperFile(scriptPath, script)) {
+        return false;
+    }
+    *outTask = TranscodeTask{shellExe(), {QStringLiteral("/c"), scriptPath, outPath}, outPath};
+    return true;
+#else
+    const QString scriptPath = dir.filePath(tag + QStringLiteral(".sh"));
+    const QByteArray script = "#!/bin/sh\n"
+                              "printf '%s' \"$1\" > \"$2\"\n"
+                              "exit " + QByteArray::number(exitCode) + "\n";
+    if (!writeHelperFile(scriptPath, script)) {
+        return false;
+    }
+    QFile::setPermissions(scriptPath,
+                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    *outTask = TranscodeTask{shellExe(), {scriptPath, QString::fromUtf8(payload), outPath}, outPath};
+    return true;
+#endif
+}
+
+static bool makeTruncateAndHangTask(const QTemporaryDir &dir,
+                                    const QString &tag,
+                                    const QString &outPath,
+                                    const QString &readyFile,
+                                    TranscodeTask *outTask)
+{
+#ifdef Q_OS_WIN
+    const QString scriptPath = dir.filePath(tag + QStringLiteral(".cmd"));
+    const QByteArray script = "@echo off\r\n"
+                              "type nul > \"%~1\"\r\n"
+                              "echo ready> \"%~2\"\r\n"
+                              "ping -n 15 127.0.0.1 >nul\r\n";
+    if (!writeHelperFile(scriptPath, script)) {
+        return false;
+    }
+    *outTask = TranscodeTask{shellExe(), {QStringLiteral("/c"), scriptPath, outPath, readyFile}, outPath};
+    return true;
+#else
+    const QString scriptPath = dir.filePath(tag + QStringLiteral(".sh"));
+    const QByteArray script = "#!/bin/sh\n"
+                              "trap '' TERM\n"
+                              ": > \"$1\"\n"
+                              "printf ready > \"$2\"\n"
+                              "sleep 15\n";
+    if (!writeHelperFile(scriptPath, script)) {
+        return false;
+    }
+    QFile::setPermissions(scriptPath,
+                          QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    *outTask = TranscodeTask{shellExe(), {scriptPath, outPath, readyFile}, outPath};
+    return true;
+#endif
+}
+
+static bool waitForChildExitWithoutQtEvents(qint64 pid, int timeoutMs)
+{
+    if (pid <= 0) {
+        return false;
+    }
+#ifdef Q_OS_WIN
+    HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                               FALSE,
+                               static_cast<DWORD>(pid));
+    if (!hProc) {
+        return false;
+    }
+    const DWORD waitResult = WaitForSingleObject(hProc, static_cast<DWORD>(timeoutMs));
+    DWORD code = STILL_ACTIVE;
+    const BOOL gotCode = (waitResult == WAIT_OBJECT_0) && GetExitCodeProcess(hProc, &code);
+    CloseHandle(hProc);
+    return gotCode && code == 0;
+#elif defined(Q_OS_LINUX)
+    QElapsedTimer timer;
+    timer.start();
+    const QString statPath = QStringLiteral("/proc/%1/stat").arg(pid);
+    while (timer.elapsed() < timeoutMs) {
+        QFile f(statPath);
+        if (!f.open(QIODevice::ReadOnly)) {
+            return true;
+        }
+        const QByteArray line = f.readAll();
+        const int closeParen = line.lastIndexOf(')');
+        if (closeParen >= 0 && closeParen + 2 < line.size() && line.at(closeParen + 2) == 'Z') {
+            return true;
+        }
+        QThread::msleep(5);
+    }
+    return false;
+#elif defined(Q_OS_MACOS)
+    QElapsedTimer timer;
+    timer.start();
+    while (timer.elapsed() < timeoutMs) {
+        int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
+        struct kinfo_proc kp{};
+        size_t len = sizeof(kp);
+        if (::sysctl(mib, 4, &kp, &len, nullptr, 0) != 0 || len == 0 || kp.kp_proc.p_stat == SZOMB) {
+            return true;
+        }
+        QThread::msleep(5);
+    }
+    return false;
+#else
+    Q_UNUSED(timeoutMs);
+    QThread::msleep(500);
+    return true;
 #endif
 }
 
@@ -81,6 +219,11 @@ static bool waitForChildReady(const QString &readyFile)
 #else
     return pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); });
 #endif
+}
+
+static bool waitForReadyFileAlways(const QString &readyFile, int timeoutMs = 10000)
+{
+    return pumpUntilDone(timeoutMs, [&]() { return QFile::exists(readyFile); });
 }
 
 } // namespace
@@ -789,17 +932,198 @@ TEST(TranscodeRunner, CollidingOutputPathRemovedOnZeroWaitCancel)
 TEST(TranscodeRunner, ZeroWaitCancelRetainsExitedZeroChild)
 {
     TranscodeJobRunner runner;
-    int started = 0;
-    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
-        ++started;
-    });
     const QString out = QStringLiteral("/tmp/EXITED_ZERO_UNDELIVERED.MLV");
     ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), out}}));
-    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return started >= 1; }));
-    // Give the child time to exit 0 without pumping Qt's event loop so finished is undelivered.
-    QThread::msleep(500);
+    QProcess *proc = runner.findChild<QProcess *>();
+    ASSERT_TRUE(proc != nullptr);
+    const qint64 pid = proc->processId();
+    ASSERT_TRUE(pid > 0);
+    // Synchronize directly with OS child exit without pumping Qt's event loop so
+    // QProcess::finished remains undelivered when cancelAndWait(0) runs.
+    ASSERT_TRUE(waitForChildExitWithoutQtEvents(pid, 10000));
     runner.cancelAndWait(0);
     ASSERT_EQ(runner.succeededOutputs().size(), 1);
     ASSERT_TRUE(runner.succeededOutputs().at(0) == out);
     ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
 }
+
+TEST(TranscodeRunner, CancelThenZeroWaitCancelKeepsDeadline)
+{
+    TranscodeJobRunner runner;
+    bool finishedFired = false;
+    bool cancelledOut = false;
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &, const QStringList &, bool c) {
+        finishedFired = true;
+        cancelledOut = c;
+    });
+
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_mix_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(6, readyFile), QStringLiteral("mix_cancel.mlv")}}));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
+
+    QElapsedTimer timer;
+    timer.start();
+    runner.cancel();
+    ASSERT_TRUE(runner.isKillTimerActive());
+    pumpUntilDone(500, [&]() { return finishedFired; });
+    ASSERT_FALSE(finishedFired);
+    ASSERT_TRUE(runner.isKillTimerActive());
+    const int beforeRem = runner.killTimerRemainingMs();
+    runner.cancelAndWait(0);
+    ASSERT_TRUE(runner.isKillTimerActive());
+    ASSERT_TRUE(runner.killTimerRemainingMs() <= beforeRem);
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+    const qint64 elapsed = timer.elapsed();
+    ASSERT_TRUE(cancelledOut);
+    ASSERT_TRUE(elapsed >= 1450);
+    ASSERT_TRUE(elapsed <= 5000);
+}
+
+TEST(TranscodeRunner, FilesystemCaseTwinBehaviorMatchesVolumeSemantics)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString probeUpper = dir.filePath(QStringLiteral("CASE_PROBE_MLV.tmp"));
+    const QString probeLower = dir.filePath(QStringLiteral("case_probe_mlv.tmp"));
+    ASSERT_TRUE(writeHelperFile(probeUpper, QByteArrayLiteral("p")));
+    const bool caseSensitiveVolume = !QFileInfo::exists(probeLower);
+    QFile::remove(probeUpper);
+
+    // 1. First succeeds creating TAKE.MLV; later case twin fails with exit 7.
+    {
+        const QString upper = dir.filePath(QStringLiteral("TAKE.MLV"));
+        const QString lower = dir.filePath(QStringLiteral("take.MLV"));
+        TranscodeTask t0, t1;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("ct_ok"), upper, QByteArrayLiteral("GOOD"), 0, &t0));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("ct_bad"), lower, QByteArrayLiteral("PART"), 7, &t1));
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({t0, t1}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        if (caseSensitiveVolume) {
+            ASSERT_EQ(succeeded.size(), 1);
+            ASSERT_TRUE(succeeded.at(0) == upper);
+        } else {
+            ASSERT_TRUE(succeeded.isEmpty());
+        }
+    }
+
+    // 2. First succeeds creating TAKE2.MLV; later case twin truncates and hangs -> cancelAndWait(0).
+    {
+        const QString upper = dir.filePath(QStringLiteral("TAKE2.MLV"));
+        const QString lower = dir.filePath(QStringLiteral("take2.MLV"));
+        const QString readyFile = dir.filePath(QStringLiteral("ct_ready.flag"));
+        QFile::remove(readyFile);
+        TranscodeTask t0, t1;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("ct2_ok"), upper, QByteArrayLiteral("GOOD"), 0, &t0));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("ct2_hang"), lower, readyFile, &t1));
+        TranscodeJobRunner runner;
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+            ++started;
+        });
+        ASSERT_TRUE(runner.start({t0, t1}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 2; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        if (caseSensitiveVolume) {
+            ASSERT_EQ(runner.succeededOutputs().size(), 1);
+            ASSERT_TRUE(runner.succeededOutputs().at(0) == upper);
+        } else {
+            ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        }
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+    }
+}
+
+#ifdef Q_OS_WIN
+TEST(TranscodeRunner, WindowsShortNameAliasRemovedOnFailureAndCancel)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString longPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("LONGCLIPNAME.MLV")));
+    ASSERT_TRUE(writeHelperFile(longPath, QByteArrayLiteral("SEED")));
+    std::wstring longW = longPath.toStdWString();
+    wchar_t shortBuf[MAX_PATH * 2]{};
+    const DWORD shortLen = GetShortPathNameW(longW.c_str(), shortBuf, static_cast<DWORD>(sizeof(shortBuf) / sizeof(shortBuf[0])));
+    ASSERT_TRUE(shortLen > 0 && shortLen < (sizeof(shortBuf) / sizeof(shortBuf[0])));
+    const QString shortPath = QString::fromWCharArray(shortBuf, static_cast<int>(shortLen));
+    QFile::remove(longPath);
+
+    if (shortPath.compare(longPath, Qt::CaseInsensitive) == 0) {
+        // Volume has 8.3 short-name generation disabled; skip filesystem alias assertions.
+        return;
+    }
+
+    // 1. Overwrite via 8.3 short name and exit 7 -> long name removed.
+    {
+        TranscodeTask t0, t1;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sn_ok"), longPath, QByteArrayLiteral("GOOD"), 0, &t0));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sn_bad"), shortPath, QByteArrayLiteral("PART"), 7, &t1));
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({t0, t1}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(succeeded.isEmpty());
+    }
+
+    // 2. Truncate via 8.3 short name and hang -> cancelAndWait(0) drops long name.
+    {
+        const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("sn_ready.flag")));
+        QFile::remove(readyFile);
+        TranscodeTask t0, t1;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sn2_ok"), longPath, QByteArrayLiteral("GOOD"), 0, &t0));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("sn2_hang"), shortPath, readyFile, &t1));
+        TranscodeJobRunner runner;
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+            ++started;
+        });
+        ASSERT_TRUE(runner.start({t0, t1}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 2; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+    }
+
+    // 3. Succeed twice via long and short alias -> deduplicated; subsequent failure drops it.
+    {
+        TranscodeTask t0, t1, t2;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sn3_ok0"), longPath, QByteArrayLiteral("GOOD1"), 0, &t0));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sn3_ok1"), shortPath, QByteArrayLiteral("GOOD2"), 0, &t1));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sn3_bad"), shortPath, QByteArrayLiteral("PART"), 7, &t2));
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({t0, t1}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(succeeded.size(), 1);
+        ASSERT_TRUE(succeeded.at(0) == longPath);
+
+        finishedFired = false;
+        succeeded.clear();
+        ASSERT_TRUE(runner.start({t0, t1, t2}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(succeeded.isEmpty());
+    }
+}
+#endif

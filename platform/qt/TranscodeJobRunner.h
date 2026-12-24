@@ -1,6 +1,9 @@
 #ifndef TRANSCODEJOBRUNNER_H
 #define TRANSCODEJOBRUNNER_H
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -17,6 +20,10 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <vector>
+#else
+#include <cerrno>
+#include <sys/stat.h>
 #endif
 
 struct TranscodeTask
@@ -65,7 +72,15 @@ public:
     Qt::TimerType killTimerType() const { return m_killTimer.timerType(); }
     bool isKillTimerActive() const { return m_killTimer.isActive(); }
     int killTimerRemainingMs() const { return m_killTimer.remainingTime(); }
-    QStringList succeededOutputs() const { return m_succeededOutputs; }
+    QStringList succeededOutputs() const
+    {
+        QStringList out;
+        out.reserve(m_succeededRecords.size());
+        for (const OutputRecord &record : m_succeededRecords) {
+            out.append(record.path);
+        }
+        return out;
+    }
     QStringList errors() const { return m_errors; }
 
     bool start(const QList<TranscodeTask> &tasks)
@@ -75,7 +90,7 @@ public:
         }
         m_tasks = tasks;
         m_nextIndex = 0;
-        m_succeededOutputs.clear();
+        m_succeededRecords.clear();
         m_errors.clear();
         m_killTimer.stop();
         ++m_batchGeneration;
@@ -83,6 +98,8 @@ public:
         m_cancelled = false;
         m_cancelBudgetSpent = false;
         m_hasActiveProcess = false;
+        m_activeProcessStarted = false;
+        m_activeOutputId = OutputFileId{};
         // Detach any prior QProcess so synchronous FailedToStart/finished replacement
         // leaves Qt's unwinding callbacks isolated on the retired instance.
         detachProcess();
@@ -149,7 +166,7 @@ public:
             } else {
                 // Non-blocking cancel: arm the async kill timer (without restarting an already-running
                 // kill deadline on repeated calls) so an unresponsive child is still killed without
-                // calling waitForFinished(0) (which can block in Qt's Windows pipe cleanup).
+                // calling waitForFinished(0) on Windows (which can block in Qt's Windows pipe cleanup).
                 m_killGeneration = m_generation;
                 if (!wasKillTimerActive) {
                     m_killTimer.start(1500);
@@ -163,18 +180,19 @@ public:
                 && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
                 && proc) {
                 const QString completedPath = m_tasks.at(m_activeIndex).outputPath;
+                const OutputFileId preLaunchId = m_activeOutputId;
+                const OutputFileId postExitId = probeOutputFileId(completedPath);
                 if (hasProcessExitedZero(proc.data())) {
-                    if (!containsSucceededOutput(completedPath)) {
-                        m_succeededOutputs.append(completedPath);
-                    }
+                    recordSucceededOutput(completedPath, preLaunchId, postExitId);
                 } else {
-                    removeSucceededOutput(completedPath);
+                    removeSucceededOutput(completedPath, preLaunchId, postExitId);
                 }
             }
             if (alreadyNotRunning) {
                 m_killTimer.stop();
                 m_hasActiveProcess = false;
                 m_activeProcessStarted = false;
+                m_activeOutputId = OutputFileId{};
                 m_slotBusy = false;
             } else {
                 m_cancelBudgetSpent = true;
@@ -188,28 +206,244 @@ signals:
     void finished(const QStringList &succeededOutputs, const QStringList &errors, bool cancelled);
 
 private:
-    static bool sameOutputPath(const QString &a, const QString &b)
+    struct OutputFileId
     {
-        // Match MainWindow::openMlvSet's case-insensitive identity so case-twin overwrites
-        // on Windows NTFS, macOS APFS, and exFAT/FAT Linux volumes never stay marked successful.
-        return a.compare(b, Qt::CaseInsensitive) == 0;
+        bool valid = false;
+        bool notFound = false;
+        bool hasWideId = false;
+        quint64 legacyVolume = 0;
+        quint64 legacyIndex = 0;
+        quint64 wideVolume = 0;
+        quint64 wideIdLow = 0;
+        quint64 wideIdHigh = 0;
+        QString volumeGuidRoot; // Windows only: \\?\Volume{GUID} when available
+
+        bool sameFileAs(const OutputFileId &other) const
+        {
+            if (!valid || !other.valid) {
+                return false;
+            }
+            if (!volumeGuidRoot.isEmpty() && !other.volumeGuidRoot.isEmpty()
+                && volumeGuidRoot.compare(other.volumeGuidRoot, Qt::CaseInsensitive) != 0) {
+                return false;
+            }
+            if (hasWideId && other.hasWideId) {
+                return wideVolume == other.wideVolume
+                    && wideIdLow == other.wideIdLow
+                    && wideIdHigh == other.wideIdHigh;
+            }
+            return legacyVolume == other.legacyVolume
+                && legacyIndex == other.legacyIndex;
+        }
+    };
+
+    struct OutputRecord
+    {
+        QString path;
+        OutputFileId id;
+    };
+
+#ifdef Q_OS_WIN
+    // FILE_ID_INFO and FileIdInfo (= 18) are declared only for _WIN32_WINNT >= 0x0602,
+    // while the app builds for 0x0601; mirror the documented layout and fall back to
+    // BY_HANDLE_FILE_INFORMATION when unsupported.
+    struct WideFileIdInfo
+    {
+        ULONGLONG VolumeSerialNumber;
+        BYTE FileId[16];
+    };
+    static constexpr int kFileIdInfoClass = 18;
+
+    static QString volumeGuidRootOf(const QString &path)
+    {
+        static const QString prefix = QStringLiteral("\\\\?\\Volume{");
+        if (!path.startsWith(prefix, Qt::CaseInsensitive)) {
+            return QString();
+        }
+        const int close = path.indexOf(QLatin1Char('}'), prefix.size());
+        if (close < 0 || (close + 1 < path.size() && path.at(close + 1) != QLatin1Char('\\'))) {
+            return QString();
+        }
+        return path.left(close + 1);
     }
 
-    bool containsSucceededOutput(const QString &path) const
+    static bool finalGuidVolumeRoot(HANDLE handle, QString *out)
     {
-        for (const QString &existing : m_succeededOutputs) {
-            if (sameOutputPath(existing, path)) {
-                return true;
+        std::vector<wchar_t> buffer(512);
+        const DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_GUID;
+        DWORD length = GetFinalPathNameByHandleW(handle, buffer.data(), static_cast<DWORD>(buffer.size()), flags);
+        if (length >= buffer.size()) {
+            buffer.resize(static_cast<size_t>(length) + 1);
+            length = GetFinalPathNameByHandleW(handle, buffer.data(), static_cast<DWORD>(buffer.size()), flags);
+        }
+        if (length == 0 || length >= buffer.size()) {
+            return false;
+        }
+        *out = volumeGuidRootOf(QString::fromWCharArray(buffer.data(), static_cast<int>(length)));
+        return !out->isEmpty();
+    }
+#endif
+
+    static OutputFileId probeOutputFileId(const QString &path)
+    {
+        OutputFileId id;
+        if (path.isEmpty()) {
+            id.notFound = true;
+            return id;
+        }
+#ifdef Q_OS_WIN
+        std::wstring native;
+        if (path.startsWith(QStringLiteral("\\\\?\\"))) {
+            native = QDir::toNativeSeparators(path).toStdWString();
+        } else {
+            native = QDir::toNativeSeparators(QFileInfo(path).absoluteFilePath()).toStdWString();
+            if (native.size() >= MAX_PATH && native.compare(0, 4, L"\\\\?\\") != 0) {
+                native = native.compare(0, 2, L"\\\\") == 0
+                    ? L"\\\\?\\UNC\\" + native.substr(2)
+                    : L"\\\\?\\" + native;
+            }
+        }
+        // Without FILE_FLAG_OPEN_REPARSE_POINT, symlinks/junctions follow to the target file,
+        // and the OS resolves 8.3 short-name aliases and case twins to the underlying file ID.
+        const HANDLE handle = CreateFileW(native.c_str(),
+                                          FILE_READ_ATTRIBUTES,
+                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                          nullptr,
+                                          OPEN_EXISTING,
+                                          FILE_FLAG_BACKUP_SEMANTICS,
+                                          nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                id.notFound = true;
+            }
+            return id;
+        }
+        BY_HANDLE_FILE_INFORMATION info{};
+        const BOOL haveBasic = GetFileInformationByHandle(handle, &info);
+        WideFileIdInfo wide{};
+        const BOOL haveWide = GetFileInformationByHandleEx(
+            handle,
+            static_cast<FILE_INFO_BY_HANDLE_CLASS>(kFileIdInfoClass),
+            &wide,
+            sizeof(wide));
+        if (haveBasic || haveWide) {
+            if (haveBasic) {
+                id.legacyVolume = info.dwVolumeSerialNumber;
+                id.legacyIndex = (static_cast<quint64>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+            }
+            if (haveWide) {
+                id.hasWideId = true;
+                id.wideVolume = wide.VolumeSerialNumber;
+                for (int i = 0; i < 8; ++i) {
+                    id.wideIdLow |= static_cast<quint64>(wide.FileId[i]) << (8 * i);
+                    id.wideIdHigh |= static_cast<quint64>(wide.FileId[8 + i]) << (8 * i);
+                }
+            }
+            finalGuidVolumeRoot(handle, &id.volumeGuidRoot);
+            id.valid = true;
+        }
+        CloseHandle(handle);
+        return id;
+#else
+        struct stat st{};
+        if (::stat(QFile::encodeName(path).constData(), &st) == 0) {
+            id.legacyVolume = static_cast<quint64>(st.st_dev);
+            id.legacyIndex = static_cast<quint64>(st.st_ino);
+            id.valid = true;
+            return id;
+        }
+        if (errno == ENOENT || errno == ENOTDIR) {
+            id.notFound = true;
+        }
+        return id;
+#endif
+    }
+
+    static QString normalizedOutputPath(const QString &path)
+    {
+#ifdef Q_OS_WIN
+        return QDir::cleanPath(QDir::fromNativeSeparators(path));
+#else
+        return QDir::cleanPath(path);
+#endif
+    }
+
+    static Qt::CaseSensitivity fallbackCaseSensitivity()
+    {
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+        return Qt::CaseInsensitive;
+#else
+        return Qt::CaseSensitive;
+#endif
+    }
+
+    static bool sameOutputIdentity(const QString &existingPath,
+                                   const OutputFileId &existingId,
+                                   const QString &candidatePath,
+                                   const OutputFileId &candidateId)
+    {
+        if (existingId.valid && candidateId.valid) {
+            return existingId.sameFileAs(candidateId);
+        }
+        const QString a = normalizedOutputPath(existingPath);
+        const QString b = normalizedOutputPath(candidatePath);
+        // When the recorded file exists with a valid ID and the candidate path is absent,
+        // the candidate cannot be an alias (case twin, symlink, or 8.3 short name) of that
+        // existing file; only an exact spelling match should drop it (e.g. external delete).
+        if (existingId.valid && candidateId.notFound) {
+            return a.compare(b, Qt::CaseSensitive) == 0;
+        }
+        return a.compare(b, fallbackCaseSensitivity()) == 0;
+    }
+
+    static bool matchesOutputRecord(const OutputRecord &existing,
+                                    const QString &candidatePath,
+                                    const OutputFileId &preLaunchId,
+                                    const OutputFileId &postExitId)
+    {
+        if (sameOutputIdentity(existing.path, existing.id, candidatePath, preLaunchId)
+            || sameOutputIdentity(existing.path, existing.id, candidatePath, postExitId)) {
+            return true;
+        }
+        // If the recorded path was externally deleted or replaced (e.g. deleted and recreated
+        // via a case-insensitive alias before the later writer ran), check its current identity.
+        if (existing.id.valid) {
+            const OutputFileId currentExistingId = probeOutputFileId(existing.path);
+            if ((currentExistingId.valid && !currentExistingId.sameFileAs(existing.id))
+                || currentExistingId.notFound) {
+                if (sameOutputIdentity(existing.path, currentExistingId, candidatePath, preLaunchId)
+                    || sameOutputIdentity(existing.path, currentExistingId, candidatePath, postExitId)) {
+                    return true;
+                }
             }
         }
         return false;
     }
 
-    void removeSucceededOutput(const QString &path)
+    void recordSucceededOutput(const QString &path,
+                               const OutputFileId &preLaunchId,
+                               const OutputFileId &postExitId)
     {
-        for (int i = m_succeededOutputs.size() - 1; i >= 0; --i) {
-            if (sameOutputPath(m_succeededOutputs.at(i), path)) {
-                m_succeededOutputs.removeAt(i);
+        const OutputFileId effectiveId = postExitId.valid ? postExitId : preLaunchId;
+        for (OutputRecord &existing : m_succeededRecords) {
+            if (matchesOutputRecord(existing, path, preLaunchId, postExitId)) {
+                if (effectiveId.valid) {
+                    existing.id = effectiveId;
+                }
+                return;
+            }
+        }
+        m_succeededRecords.append(OutputRecord{path, effectiveId});
+    }
+
+    void removeSucceededOutput(const QString &path,
+                               const OutputFileId &preLaunchId,
+                               const OutputFileId &postExitId)
+    {
+        for (int i = m_succeededRecords.size() - 1; i >= 0; --i) {
+            if (matchesOutputRecord(m_succeededRecords.at(i), path, preLaunchId, postExitId)) {
+                m_succeededRecords.removeAt(i);
             }
         }
     }
@@ -243,8 +477,8 @@ private:
     void emitFinished()
     {
         // Copy by value so a direct finished listener calling start() cannot clear
-        // m_succeededOutputs/m_errors/m_cancelled before later listeners run.
-        const QStringList succeeded = m_succeededOutputs;
+        // m_succeededRecords/m_errors/m_cancelled before later listeners run.
+        const QStringList succeeded = succeededOutputs();
         const QStringList errors = m_errors;
         const bool cancelled = m_cancelled;
         emit finished(succeeded, errors, cancelled);
@@ -314,6 +548,8 @@ private:
                     ++m_generation;
                     m_hasActiveProcess = false;
                     m_activeProcessStarted = false;
+                    const OutputFileId preLaunchId = m_activeOutputId;
+                    m_activeOutputId = OutputFileId{};
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
 
@@ -330,12 +566,11 @@ private:
                         }
                     }
 
+                    const OutputFileId postExitId = probeOutputFileId(task.outputPath);
                     if (ok) {
-                        if (!containsSucceededOutput(task.outputPath)) {
-                            m_succeededOutputs.append(task.outputPath);
-                        }
+                        recordSucceededOutput(task.outputPath, preLaunchId, postExitId);
                     } else {
-                        removeSucceededOutput(task.outputPath);
+                        removeSucceededOutput(task.outputPath, preLaunchId, postExitId);
                         if (!m_cancelled) {
                             m_errors.append(err);
                         }
@@ -366,6 +601,7 @@ private:
                     ++m_generation;
                     m_hasActiveProcess = false;
                     m_activeProcessStarted = false;
+                    m_activeOutputId = OutputFileId{};
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
                     const QString err = m_cancelled
@@ -429,12 +665,17 @@ private:
         if (m_cancelled || !m_slotBusy || m_generation != launchGen) {
             m_hasActiveProcess = false;
             m_activeProcessStarted = false;
+            m_activeOutputId = OutputFileId{};
             if (m_slotBusy) {
                 m_slotBusy = false;
                 emitFinished();
             }
             return;
         }
+        // Snapshot the destination file identity before the writer launches so aliases
+        // (case twins, symlinks, hard links, 8.3 short names) remain linked even if the
+        // writer unlinks, replaces, or deletes the destination before failing or cancelling.
+        m_activeOutputId = probeOutputFileId(outputPath);
         m_activeProcessStarted = true;
         m_process->start(task.command, task.args);
     }
@@ -445,8 +686,9 @@ private:
     quint64 m_generation = 0;
     quint64 m_killGeneration = 0;
     QList<TranscodeTask> m_tasks;
-    QStringList m_succeededOutputs;
+    QList<OutputRecord> m_succeededRecords;
     QStringList m_errors;
+    OutputFileId m_activeOutputId;
     int m_nextIndex = 0;
     int m_activeIndex = -1;
     bool m_slotBusy = false;
