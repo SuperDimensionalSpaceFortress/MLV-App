@@ -785,3 +785,21 @@ TEST(TranscodeRunner, CollidingOutputPathRemovedOnZeroWaitCancel)
     ASSERT_TRUE(runner.succeededOutputs().isEmpty());
     ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
 }
+
+TEST(TranscodeRunner, ZeroWaitCancelRetainsExitedZeroChild)
+{
+    TranscodeJobRunner runner;
+    int started = 0;
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+        ++started;
+    });
+    const QString out = QStringLiteral("/tmp/EXITED_ZERO_UNDELIVERED.MLV");
+    ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), out}}));
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return started >= 1; }));
+    // Give the child time to exit 0 without pumping Qt's event loop so finished is undelivered.
+    QThread::msleep(500);
+    runner.cancelAndWait(0);
+    ASSERT_EQ(runner.succeededOutputs().size(), 1);
+    ASSERT_TRUE(runner.succeededOutputs().at(0) == out);
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+}

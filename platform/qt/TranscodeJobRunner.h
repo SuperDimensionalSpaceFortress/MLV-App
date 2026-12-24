@@ -17,10 +17,6 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif defined(Q_OS_UNIX)
-#include <errno.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #endif
 
 struct TranscodeTask
@@ -132,6 +128,16 @@ public:
         ++m_generation;
         m_cancelled = true;
         if (proc && proc->state() != QProcess::NotRunning) {
+#ifndef Q_OS_WIN
+            // On Unix (Linux CLONE_PIDFD and macOS forkfd SIGCHLD), collect an already-exited
+            // child through Qt before signalling it; the Windows pipe-cleanup block risk does
+            // not apply here.
+            if (halfWait == 0) {
+                proc->waitForFinished(0);
+            }
+#endif
+        }
+        if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
             proc->terminate();
             if (halfWait > 0) {
                 if (!proc->waitForFinished(halfWait)) {
@@ -184,11 +190,9 @@ signals:
 private:
     static bool sameOutputPath(const QString &a, const QString &b)
     {
-#ifdef Q_OS_WIN
+        // Match MainWindow::openMlvSet's case-insensitive identity so case-twin overwrites
+        // on Windows NTFS, macOS APFS, and exFAT/FAT Linux volumes never stay marked successful.
         return a.compare(b, Qt::CaseInsensitive) == 0;
-#else
-        return a == b;
-#endif
     }
 
     bool containsSucceededOutput(const QString &path) const
@@ -230,20 +234,6 @@ private:
                 const BOOL ok = GetExitCodeProcess(hProc, &code);
                 CloseHandle(hProc);
                 return ok && code == 0;
-            }
-        }
-#elif defined(Q_OS_UNIX)
-        // Non-blocking POSIX exit probe: WNOWAIT leaves the child reapable for QProcess.
-        const qint64 pid = proc->processId();
-        if (pid > 0) {
-            siginfo_t info;
-            info.si_pid = 0;
-            int rc = -1;
-            do {
-                rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
-            } while (rc == -1 && errno == EINTR);
-            if (rc == 0 && info.si_pid == static_cast<pid_t>(pid)) {
-                return info.si_code == CLD_EXITED && info.si_status == 0;
             }
         }
 #endif
