@@ -3,6 +3,9 @@
 #include <algorithm>
 #include "../common/repo_paths.h"
 #include <QFile>
+#include <memory>
+#include <thread>
+#include "../../src/mlv_include.h"
 
 namespace {
 using playback_frame_handoff::Presenter;
@@ -16,9 +19,9 @@ TEST(PlaybackFrameHandoff, RetainsRequestedAndSelectedInputsAndBothSizes)
     Recorder trace;
     trace.begin( true );
     trace.note( held );
-    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None } );
+    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None, 3 } );
     ASSERT_EQ( 2u, trace.seen() );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1;18,52,53,-1,0,0,0,0,0,0,-1,0"), trace.batch( 0 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0;18,52,53,-1,0,0,0,0,0,0,-1,0,3"), trace.batch( 0 ) );
     ASSERT_TRUE( trace.batch( 2 ).empty() );
 }
 
@@ -52,7 +55,7 @@ TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
     const auto first = trace.batch( 0 );
     ASSERT_TRUE( first.find( "18446744073709551615," ) == 0 );
     ASSERT_EQ( 7, std::count( first.begin(), first.end(), ';' ) );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1"), trace.batch( Recorder::limit - 1 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0"), trace.batch( Recorder::limit - 1 ) );
     ASSERT_TRUE( trace.batch( Recorder::limit ).empty() );
 }
 
@@ -88,7 +91,7 @@ TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
     const int select = renderer.indexOf(QStringLiteral("slot.renderInputFrame = static_cast<int64_t>( frameNumber );"));
     ASSERT_TRUE(retry >= 0 && select > retry);
     ASSERT_TRUE(renderer.contains(QStringLiteral("frame->renderInputFrame = slot.renderInputFrame;")));
-    ASSERT_TRUE(metadata.contains(QStringLiteral("frameNumber = 0;\n            renderInputFrame = -1;\n            requestSerial = 0;")));
+    ASSERT_TRUE(metadata.contains(QStringLiteral("frameNumber = 0;\n            cpuDebayerObservation = 0;\n            renderInputFrame = -1;\n            requestSerial = 0;")));
 
     const QString gui = source(QStringLiteral("MainWindow.cpp"));
     const int reserve = gui.indexOf(QStringLiteral("m_playbackHandoffs.begin("));
@@ -100,4 +103,45 @@ TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
     ASSERT_TRUE(reserve >= 0 && reserve < start && start < count && count < note && note < stop && stop < dump);
     ASSERT_EQ(1, gui.count(QStringLiteral("m_playbackHandoffs.note(")));
     ASSERT_TRUE(gui.contains(QStringLiteral("readyFrame.requestSerial, displayFrame, readyFrame.frameNumber, readyFrame.renderInputFrame,")));
+}
+
+// The console target stubs the pixel kernels. This exercises the actual
+// dispatch and recording boundary, without inferring rendered image quality.
+TEST(PlaybackFrameHandoff, CpuObservationFollowsOneFullSizeAttemptOnThisThread)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    video->RAWI.xRes = video->RAWI.yRes = 64;
+    auto draw = [&](int method, int size, uint64_t source) {
+        std::vector<float> scratch(size * size, 0.0f);
+        std::vector<uint16_t> out(3 * size * size);
+        return get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
+            video.get(), source, size, size, scratch.data(), out.data(),
+            method, 0, 1, 0, "synthetic");
+    };
+    mlvBeginCpuDebayerObservation(video.get(), 7);
+    ASSERT_TRUE(draw(1, 64, 7));
+    ASSERT_EQ(int(MLV_CPU_AMAZE), mlvEndCpuDebayerObservation());
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), mlvEndCpuDebayerObservation());
+    mlvBeginCpuDebayerObservation(video.get(), 7);
+    ASSERT_TRUE(draw(0, 64, 7));
+    ASSERT_EQ(int(MLV_CPU_BILINEAR), mlvEndCpuDebayerObservation());
+    mlvBeginCpuDebayerObservation(video.get(), 7);
+    ASSERT_TRUE(draw(0, 32, 7));
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), mlvEndCpuDebayerObservation());
+    mlvBeginCpuDebayerObservation(video.get(), 7);
+    ASSERT_TRUE(draw(1, 64, 8));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), mlvEndCpuDebayerObservation());
+    mlvBeginCpuDebayerObservation(video.get(), 7);
+    mlvNoteCpuDebayerCacheHit(video.get(), 7);
+    ASSERT_TRUE(draw(1, 64, 7));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), mlvEndCpuDebayerObservation());
+    mlvBeginCpuDebayerObservation(video.get(), 7);
+    mlvNoteCpuDebayerCacheHit(video.get(), 7);
+    mlvBeginCpuDebayerObservation(video.get(), 8);
+    std::thread worker([&]() { mlvNoteCpuDebayerCacheHit(video.get(), 8); });
+    worker.join();
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), mlvEndCpuDebayerObservation());
+    mlvBeginCpuDebayerObservation(video.get(), 8);
+    mlvNoteCpuDebayerCacheHit(video.get(), 8);
+    ASSERT_EQ(int(MLV_CPU_CACHE), mlvEndCpuDebayerObservation());
 }

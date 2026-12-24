@@ -6,7 +6,11 @@ setting. Unpaced runs also need the timing trace and the unpaced receipt.
 Frame telemetry plus present trace or MLVAPP_PLAYBACK_FRAME_HANDOFFS=1
 is required. Never start playback to repair missing evidence. This diagnostic
 reads a bounded local file and writes only a summary to stdout. It does not
-award benchmark credit, identify an executed kernel or certify scanout.
+award benchmark credit or certify scanout. New logs count CPU kernel
+completions on the render thread separately from raw RGB cache hits.
+Use --require-cpu-observations on CPU runs to reject missing observations,
+ambiguous traces, an unexpected kernel, or a run consisting only of cache
+hits. A cache hit says nothing about the original debayer algorithm.
 --require-swap-trace joins verbose GPU window events or a complete post-stop
 swap ring to submissions. A wrapped ring or counters alone cannot establish
 this mapping. Stop-gate time includes end-of-session logging. Only interior
@@ -26,6 +30,8 @@ from pathlib import Path
 
 COLUMNS = ("serial,display,request,render_input,image_w,image_h,"
            "recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter")
+CPU_COLUMNS = COLUMNS + ",cpu_observation"
+CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
 PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown")
 EXPECTED = {"none": {0}, "cuda_amaze": {1, 2, 3}, "gl_amaze": {4}, "bilinear": {5}}
 PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
@@ -220,7 +226,7 @@ def swap_trace(events, totals, serials, sources, compact, clock):
 
 
 def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
-          require_swap_trace=False, require_stop_clock=False):
+          require_swap_trace=False, require_stop_clock=False, require_cpu_observations=False):
     require(0 < len(raw) <= LIMIT and b"\0" not in raw, "empty, oversized or binary log")
     require(hashlib.sha256(raw).hexdigest() == sha256.lower(), "log digest mismatch")
     require(re.fullmatch("[0-9a-fA-F]{32}", nonce), "invalid launcher nonce")
@@ -265,7 +271,12 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(0 <= low <= high < number(summary.get("total_frames", "")), "invalid cut")
     n = number(summary.get("presented_frames", ""), 4096)
     require(n >= 2 and str(n) == header.get("rows") == header.get("seen"), "missing or capped rows")
-    require(header.get("cols") == COLUMNS, "unknown columns")
+    require(header.get("cols") in (COLUMNS, CPU_COLUMNS), "unknown columns")
+    observed = header["cols"] == CPU_COLUMNS
+    cpu = collections.Counter()
+    expected_cpu = {0: "bilinear", 1: "amaze"}.get(engine_mode)
+    if require_cpu_observations:
+        require(observed and pipeline == "cpu" and expected_cpu, "missing CPU evidence or wrong route")
     required = {"session", "rows", "seen", "cols"}
     clock = None
     if set(header) == required | {"start_qpc_ms", "stop_qpc_ms"}:
@@ -294,7 +305,10 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         require(len(rows) == min(8, n - index), "missing or extra rows")
         for row in rows:
             parts = row.split(",")
-            require(len(parts) == 12, "row shape")
+            require(len(parts) == (13 if observed else 12), "row shape")
+            if observed:
+                observation = CPU_OBSERVATIONS[number(parts.pop(), len(CPU_OBSERVATIONS) - 1)]
+                cpu[observation] += 1
             # Only the selected input and engine setting can use -1 for unknown.
             serial, display, request, source, w, h, tw, th, scale, route, mode, selected = (
                 -1 if i in (3, 10) and token == "-1" else number(token)
@@ -323,6 +337,11 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                 "engine_setting": mode != engine_mode,
                 "presenter": selected not in EXPECTED[presenter] or (route == 4) != (selected != 0),
             }
+            if observed and pipeline == "cpu":
+                checks["cpu_observation"] = observation == "ambiguous" or (
+                    observation in ("bilinear", "amaze") and observation != expected_cpu)
+                if require_cpu_observations:
+                    checks["cpu_missing"] = observation == "unobserved"
             for name, bad in checks.items():
                 if bad:
                     first.setdefault(name, index)
@@ -335,6 +354,10 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             last_serial = max(last_serial, serial)
             index += 1
     require(index == n, "incomplete trace")
+    if require_cpu_observations:
+        require(cpu[expected_cpu] > 0, "no matching fresh CPU debayer")
+    if observed:
+        require(sum(cpu.values()) == n, "incomplete CPU observation count")
     # For unpaced legs each recorded display index must agree with the
     # corresponding timing row. The slider position can lead the display.
     tag, trace = next(stream, (None, None))
@@ -363,7 +386,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(tag is None, "extra evidence")
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
-    return dict(rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
+    return dict(cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
                 presenter_counts=dict(presenters), first_issue_index=first, skipped_input_indices=jumps,
                 repeated_inputs=repeats, backwards_inputs=backwards,
                 kernel_execution="unverified", display_swaps="unverified", **extra)
@@ -374,6 +397,7 @@ def main():
     parser.add_argument("log", type=Path)
     parser.add_argument("--require-swap-trace", action="store_true")
     parser.add_argument("--require-stop-clock", action="store_true")
+    parser.add_argument("--require-cpu-observations", action="store_true")
     for key in ("sha256", "nonce"):
         parser.add_argument("--" + key, required=True)
     for key in ("width", "height", "engine-mode"):

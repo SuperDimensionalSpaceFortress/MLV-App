@@ -51,6 +51,7 @@ struct Row
     int pipeline;
     int engineMode;
     Presenter texturePresenter;
+    int cpuObservation = 0; // MLV_CPU_* for this render attempt only
 };
 
 // Only record numeric fields. The smoke runner formats bounded batches after
@@ -83,7 +84,7 @@ public:
     // sequence of batch offsets and independently matched run/session binding.
     static const char *columns()
     {
-        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter";
+        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation";
     }
 
     std::string batch( std::size_t first ) const
@@ -99,7 +100,8 @@ public:
                   + ',' + std::to_string( r.reconTextureWidth ) + ',' + std::to_string( r.reconTextureHeight )
                   + ',' + std::to_string( r.scale ) + ',' + std::to_string( r.pipeline )
                   + ',' + std::to_string( r.engineMode )
-                  + ',' + std::to_string( static_cast<int>( r.texturePresenter ) );
+                  + ',' + std::to_string( static_cast<int>( r.texturePresenter ) )
+                  + ',' + std::to_string( r.cpuObservation );
         }
         return data;
     }

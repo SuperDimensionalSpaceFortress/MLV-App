@@ -8040,7 +8040,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             video->cache_next = frameIndex;
     }
     pthread_mutex_unlock(&video->g_mutexFind);
-    if (copied_from_cache) return 1;
+    if (copied_from_cache)
+    {
+        mlvNoteCpuDebayerCacheHit(video, frameIndex);
+        return 1;
+    }
 
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: no wait for a frame known bad (the cache never publishes it), and the
      * wait ends the moment a worker marks this frame BAD. */
@@ -8060,7 +8064,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
                 copied_from_cache = 1;
             }
             pthread_mutex_unlock(&video->g_mutexFind);
-            if (copied_from_cache) return 1;
+            if (copied_from_cache)
+            {
+                mlvNoteCpuDebayerCacheHit(video, frameIndex);
+                return 1;
+            }
             usleep(100);
         }
     }

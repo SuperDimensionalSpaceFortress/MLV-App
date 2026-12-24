@@ -3,7 +3,7 @@ import hashlib
 from pathlib import Path
 import unittest
 
-from tools.profiling.playback_handoffs import COLUMNS, PIPELINES, audit
+from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, PIPELINES, audit
 
 
 NONCE = "abc3" * 8
@@ -219,6 +219,31 @@ class PlaybackHandoffTests(unittest.TestCase):
                     self.assertEqual(info["kernel_execution"], "unverified")
                     self.assertEqual(info["display_swaps"], "unverified")
 
+    def test_cpu_observation_is_separate_from_selection_and_cache(self):
+        def cpu_log(observations, mode=1):
+            text = log(len(observations), "cpu").replace(COLUMNS, CPU_COLUMNS)
+            for i, value in enumerate(observations):
+                prefix = f"{14+i},{i},{i},{i},1808,2268,0,0,1,0,"
+                text = text.replace(prefix + "1,0", prefix + f"{mode},0,{value}")
+            return text
+
+        opts = dict(pipeline="cpu", presenter="none", require_cpu_observations=True)
+        for mode, kind in [(0, "bilinear"), (1, "amaze")]:
+            report = inspect(cpu_log([3] + [mode+1]*8, mode), engine_mode=mode, **opts)
+            self.assertEqual(report["cpu_observations"], {"cache": 1, kind: 8})
+            self.assertEqual(report["issue_counts"], {})
+        for value in (0, 1, 4):
+            report = inspect(cpu_log([2, value, 2]), **opts)
+            self.assertEqual(report["first_issue_index"],
+                             {"cpu_missing" if value == 0 else "cpu_observation": 1})
+        for bad in (log(2, "cpu"), cpu_log([3, 3]), cpu_log([1, 3]), cpu_log([2, 5]),
+                    cpu_log([2, -1]), cpu_log([2, "2,2"]), cpu_log([2, ""])):
+            with self.assertRaises(ValueError):
+                inspect(bad, **opts)
+        with self.assertRaises(ValueError):
+            inspect(log(), require_cpu_observations=True)
+        self.assertEqual(inspect(log())["cpu_observations"], {})
+
     def test_bad_binding_and_inconsistent_receipts_fail_closed(self):
         for options in (dict(sha256="0"*64), dict(nonce="a"*32), dict(nonce="invalid")):
             with self.assertRaises(ValueError):
@@ -341,7 +366,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertIn("task.gpuPresentationOptions.presentationSerial = task.requestSerial;", main)
         self.assertIn("playback_smoke.gpu_window_swaps session=%1", main)
         header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
-        self.assertIn('return "' + COLUMNS + '";', header)
+        self.assertIn('return "' + CPU_COLUMNS + '";', header)
         self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown", header)
         self.assertIn("batchSize = 8;", header)
         self.assertIn("limit = 4096;", header)

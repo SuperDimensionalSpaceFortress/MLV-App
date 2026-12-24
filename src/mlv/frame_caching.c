@@ -39,6 +39,43 @@ static MLV_DEBAYER_THREAD_LOCAL double g_mlv_last_debayer_ca_ms = 0.0;
 static MLV_DEBAYER_THREAD_LOCAL double g_mlv_last_debayer_kernel_ms = 0.0;
 static MLV_DEBAYER_THREAD_LOCAL double g_mlv_last_debayer_wb_undo_ms = 0.0;
 
+/* A worker filling the cache has its own TLS. Never lend its kernel
+ * to the render thread consuming the cached RGB data. No file I/O. */
+static MLV_DEBAYER_THREAD_LOCAL struct {
+    const mlvObject_t *video;
+    uint64_t frame;
+    int observed;
+} g_cpu_observation;
+
+void mlvBeginCpuDebayerObservation(const mlvObject_t *video, uint64_t frame)
+{
+    g_cpu_observation.video = video;
+    g_cpu_observation.frame = frame;
+    g_cpu_observation.observed = MLV_CPU_UNOBSERVED;
+}
+
+static void note_cpu_debayer(const mlvObject_t *video, uint64_t frame, int route)
+{
+    if (!g_cpu_observation.video) return;
+    if (video != g_cpu_observation.video || frame != g_cpu_observation.frame
+        || g_cpu_observation.observed != MLV_CPU_UNOBSERVED)
+        route = MLV_CPU_AMBIGUOUS;
+    g_cpu_observation.observed = route;
+}
+
+void mlvNoteCpuDebayerCacheHit(const mlvObject_t *video, uint64_t frame)
+{
+    note_cpu_debayer(video, frame, MLV_CPU_CACHE);
+}
+
+int mlvEndCpuDebayerObservation(void)
+{
+    const int result = g_cpu_observation.observed;
+    g_cpu_observation.video = NULL;
+    g_cpu_observation.observed = MLV_CPU_UNOBSERVED;
+    return result;
+}
+
 static double mlv_debayer_timing_now_seconds(void)
 {
 #if defined(_OPENMP)
@@ -1272,6 +1309,8 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
                         debayer_threads,
                         bit_shift);
         g_mlv_last_debayer_kernel_ms = (mlv_debayer_timing_now_seconds() - debayer_kernel_start) * 1000.0;
+        if (width == getMlvWidth(video) && height == getMlvHeight(video))
+            note_cpu_debayer(video, frame_index, MLV_CPU_BILINEAR);
         return 1;
     }
 
@@ -1384,6 +1423,8 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
             }
             return 0;
         }
+        if (width == getMlvWidth(video) && height == getMlvHeight(video))
+            note_cpu_debayer(video, frame_index, MLV_CPU_AMAZE);
     }
     else if(debayer_type == 2 || debayer_type == 3)
     {

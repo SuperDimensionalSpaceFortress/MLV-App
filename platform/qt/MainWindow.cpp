@@ -36313,7 +36313,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
                 readyFrame.usedGpuAmazeDebayer
                     && telemetryBoolValue( timing, "gpu_playback_recon_amaze_texture_present_active" ),
                 readyFrame.usedGpuBilinearDebayer,
-                timing.value( QStringLiteral("gpu_playback_recon_texture_present_handoff_mode") ).toString() )
+                timing.value( QStringLiteral("gpu_playback_recon_texture_present_handoff_mode") ).toString() ),
+            readyFrame.cpuDebayerObservation
         } );
     }
     switch( gpuPlaybackPipelineStatus )
