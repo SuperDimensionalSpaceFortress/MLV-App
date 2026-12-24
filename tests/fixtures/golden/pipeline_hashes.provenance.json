@@ -61,7 +61,7 @@
   },
   "generator": {
     "executable": "pipeline_tests.exe",
-    "source_state_commit": "8ac284a4d8136cea0d0fbdcca230cd0a51f31f29",
+    "source_state_commit": "82e5bd43c85655d5443ddc1ab3cdfe0e61556ad3",
     "dependency_snapshot": {
       "complete": false,
       "scope": "listed_generator_sources_and_declared_fixture_receipt_inputs_only",
@@ -111,7 +111,7 @@
       },
       {
         "path": "tests/pipeline/test_gpu_preview_processing.cpp",
-        "sha256": "9cac55367634afbe57a964859b41f686c7a5777794efb907d74a8ee21efd8456",
+        "sha256": "98d690aa88f6cd5f1a7b07af8f3b23afb3927986339c4005214d84b8d9faaf5e",
         "hash_mode": "lf_normalized_sha256"
       }
     ],

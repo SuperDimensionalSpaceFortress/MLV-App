@@ -1084,17 +1084,142 @@ TEST(LookAssistSamplerProcess, ARelativeOutputPathIsThePlayersOwn)
     const auto child = childFor(path);
     const ScopedCurrentDir here(dir.path());
     const ScopedEnv folder("MLVAPP_PIPELINE_CAPTURE_DIR", "shots");
+    const ScopedEnv label("MLVAPP_PIPELINE_CAPTURE_LABEL", "paused");
+    const ScopedEnv frames("MLVAPP_PIPELINE_CAPTURE_FRAMES", "0");
     const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
     const ScopedEnv times("MLVAPP_STAGE_TIMING_FILE", "times.txt");
     const auto outcome = outcomeOf(child, clipJob(path, 2, 1));
     ASSERT_EQ(std::string(), outcome.fallback.toStdString());
     ASSERT_FALSE(outcome.curve.isEmpty());
-    const QStringList shots = QDir(dir.filePath(QStringLiteral("shots"))).entryList({QStringLiteral("*.bin")}, QDir::Files);
-    const bool timed = QFileInfo(dir.filePath(QStringLiteral("times.txt"))).size() > 0;
-    std::fprintf(stderr, "in the player's folder: shots=%d times=%d\n", int(shots.size()), int(timed));
-    ASSERT_TRUE(!shots.isEmpty() && timed);
-    // The player may save the same stage of the same frame at that moment, so the child's files have names of their own.
-    ASSERT_EQ(shots.size(), shots.filter(QStringLiteral("sampler_run_")).size());
+    const QDir shots(dir.filePath(QStringLiteral("shots")));
+    const QStringList launches = shots.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    ASSERT_EQ(1, int(launches.size()));
+    ASSERT_FALSE(QDir(shots.filePath(launches.front())).entryList({QStringLiteral("paused_*.bin")}, QDir::Files).isEmpty());
+    const auto timed = QDir(dir.path()).entryInfoList({QStringLiteral("times.txt.*")}, QDir::Files);
+    ASSERT_EQ(1, int(timed.size()));
+    ASSERT_TRUE(timed.front().size() > 0);
+}
+
+namespace {
+
+QByteArray contentOf(const QString &name)
+{
+    QFile file(name);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("(cannot be read)");
+}
+
+/* Two launches of a player with that label, into a folder where a player with the label theirs has saved the same stage of the
+ * same frame. What that player saved must stay, and each launch must have saved its own in a folder of its own. */
+void assertLaunchesCaptureApart(const QByteArray &label, const QByteArray &theirs)
+{
+    const auto child = childFor(tinyClip());
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString stage = QStringLiteral("_S0_raw_uint16_f0");
+    const QStringList saved = {QString::fromLatin1(theirs) + stage + QStringLiteral(".bin"),
+                               QString::fromLatin1(theirs) + stage + QStringLiteral(".json")};
+    for (const QString &name : saved) ASSERT_TRUE(writeFile(dir.filePath(name), "a player's"));
+    const ScopedEnv folder("MLVAPP_PIPELINE_CAPTURE_DIR", dir.path().toLocal8Bit());
+    const ScopedEnv ownLabel("MLVAPP_PIPELINE_CAPTURE_LABEL", label);
+    const ScopedEnv frames("MLVAPP_PIPELINE_CAPTURE_FRAMES", "0");
+    for (int launch = 0; launch < 2; ++launch)
+        ASSERT_EQ(std::string(), outcomeOf(child, clipJob(tinyClip(), 2, 1)).fallback.toStdString());
+    for (const QString &name : saved)
+        ASSERT_EQ(std::string("a player's"), contentOf(dir.filePath(name)).left(10).toStdString());
+    ASSERT_EQ(saved.size(), QDir(dir.path()).entryList(QDir::Files).size());
+    const auto launches = QDir(dir.path()).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+    ASSERT_EQ(2, int(launches.size()));
+    for (const QFileInfo &launch : launches)
+        for (const char *suffix : {".bin", ".json"})
+            ASSERT_TRUE(QFileInfo(QDir(launch.filePath()).filePath(QString::fromLatin1(label) + stage + QLatin1String(suffix))).size() > 0);
+}
+
+} // namespace
+
+// Another player can have any label, so none that is made for the child keeps the two apart.
+TEST(LookAssistSamplerProcess, ACaptureNeverMeetsThatOfAPlayerWithAnotherLabel)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    assertLaunchesCaptureApart("run", "sampler_run");
+}
+
+// The decoder keeps 63 characters of a label: whatever the child's had in front of this one was cut off again at its end.
+TEST(LookAssistSamplerProcess, ACaptureNeverMeetsThatOfItsPlayerWithTheLongestLabel)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const QByteArray longest = QByteArray("sampler_").repeated(8).left(63);
+    assertLaunchesCaptureApart(longest, longest);
+}
+
+// The full Dual ISO blend can save its smoothed planes, always under the same two names.
+TEST(LookAssistSamplerProcess, SavedDualIsoPlanesStayApartToo)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(tinyClip());
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString plane = QStringLiteral("stage_bright_source_smooth.u32");
+    ASSERT_TRUE(writeFile(dir.filePath(plane), "a player's"));
+    const ScopedEnv planes("DUALISO_DEBUG_SOURCE_SMOOTH_DIR", dir.path().toLocal8Bit());
+    Sampler::Job job = clipJob(tinyClip(), 2, 1);
+    job.receipt.setDualIso(DISO_20BIT);
+    ASSERT_EQ(std::string(), outcomeOf(child, job).fallback.toStdString());
+    ASSERT_EQ(std::string("a player's"), contentOf(dir.filePath(plane)).left(10).toStdString());
+    const auto launches = QDir(dir.path()).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+    ASSERT_EQ(1, int(launches.size()));
+    ASSERT_TRUE(QFileInfo(QDir(launches.front().filePath()).filePath(plane)).size() > 0);
+}
+
+/* Two processes that append to one file can write at the same end of it, and then a record of the player is gone. So each launch
+ * has a file of its own, whose name no search for the player's kind of file finds. */
+TEST(LookAssistSamplerProcess, EachLaunchTimesItsStagesInAFileOfItsOwn)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto child = childFor(path);
+    const QString times = dir.filePath(QStringLiteral("times.log"));
+    const QByteArray record("[mlv-stage-timing] frame=0 stage=raw_uint16 ms=1.000\n");
+    ASSERT_TRUE(writeFile(times, record));
+    const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", times.toLocal8Bit());
+    for (int launch = 0; launch < 2; ++launch)
+        ASSERT_EQ(std::string(), outcomeOf(child, clipJob(path, 2, 1)).fallback.toStdString());
+    ASSERT_EQ(record.toStdString(), contentOf(times).left(200).toStdString());
+    ASSERT_EQ(1, int(QDir(dir.path()).entryList({QStringLiteral("*.log")}, QDir::Files).size()));
+    const QStringList launches = QDir(dir.path()).entryList({QStringLiteral("times.log.sampler_*")}, QDir::Files);
+    ASSERT_EQ(2, int(launches.size()));
+    for (const QString &name : launches)
+        ASSERT_TRUE(contentOf(dir.filePath(name)).startsWith("[mlv-stage-timing] frame="));
+}
+
+// The player's folder is missing, or is so deep that no file fits into one below it. The child then saves nothing, there or elsewhere.
+TEST(LookAssistSamplerProcess, AChildThatCannotHaveItsOwnOutputsSavesNone)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto child = childFor(path);
+    const QString missing = dir.filePath(QStringLiteral("missing"));
+    const QString deep = dir.filePath(QString(215 - int(dir.path().size()), QLatin1Char('d')));
+    ASSERT_TRUE(QDir().mkdir(deep));
+    ASSERT_TRUE(writeFile(deep + QStringLiteral("/run_S0_raw_uint16_f0.json"), "x"));   // the player's own files do fit
+    ASSERT_TRUE(QFile::remove(deep + QStringLiteral("/run_S0_raw_uint16_f0.json")));
+    for (const QString &folder : {missing, deep})
+    {
+        const ScopedEnv shots("MLVAPP_PIPELINE_CAPTURE_DIR", folder.toLocal8Bit());
+        const ScopedEnv label("MLVAPP_PIPELINE_CAPTURE_LABEL", "run");
+        const ScopedEnv frames("MLVAPP_PIPELINE_CAPTURE_FRAMES", "0");
+        const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+        const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", (folder + QStringLiteral("/times.log")).toLocal8Bit());
+        const auto outcome = outcomeOf(child, clipJob(path, 2, 1));
+        ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+        ASSERT_FALSE(outcome.curve.isEmpty());
+        ASSERT_EQ(folder == deep, QFileInfo::exists(folder));
+        ASSERT_TRUE(QDir(folder).entryList(QDir::Files).isEmpty());
+    }
 }
 
 /* The child's folder is made in the temporary one. On a share that could take long, and neither closing the player nor the limits

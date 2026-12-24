@@ -139,6 +139,12 @@ public:
             return false;
         const Pipe output;
         if (!output.handle) return false;
+        // Made here, within the player's limits on silence, as it can be on a share. Where that fails the decoder saves nothing.
+        for (const char *folder : outputFolders())
+        {
+            const QString path = qEnvironmentVariable(folder);
+            if (!path.isEmpty()) QDir().mkdir(path);
+        }
 
         QByteArray packet;
         char chunk[4096];
@@ -187,6 +193,27 @@ private:
         std::shared_ptr<const ClipCopy> read;
         QString pixelMap;     // the name, without its suffix, by which the decoder looks for a pixel map (pixelproc.c)
     };
+
+    // The folders in which the decoder saves pictures of its work, when these are set.
+    static std::vector<const char *> outputFolders()
+    {
+        return {"MLVAPP_PIPELINE_CAPTURE_DIR", "DUALISO_DEBUG_SOURCE_SMOOTH_DIR"};
+    }
+
+    /* The decoder's debug outputs of one launch, never the player's own: the player's decoder may write the same names at that
+     * moment, and only the writers of one process wait for each other. Each launch has a folder below the player's folder, and a
+     * file next to the player's stage times, both called sampler_<the player's pid>_<the nonce of the request>. They are named in
+     * full, because the child has another current folder. Nothing is looked up here: serve() makes the folder. */
+    static void nameOutputs(QProcessEnvironment &env, const QByteArray &nonce)
+    {
+        const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(nonce);
+        const auto rename = [&](const char *output, QLatin1Char separator) {
+            const QString name = QString::fromLatin1(output), path = env.value(name);
+            if (!path.isEmpty()) env.insert(name, QDir(path).absolutePath() + separator + launch);
+        };
+        for (const char *folder : outputFolders()) rename(folder, QLatin1Char('/'));
+        rename("MLVAPP_STAGE_TIMING_FILE", QLatin1Char('.'));
+    }
 
     static Outcome fallback(const QString &reason)
     {
@@ -246,15 +273,7 @@ private:
         const Teardown teardown{jobObject, process};
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
-        // Its current folder is another one, so a relative output path must be named in full.
-        for (const char *output : {"MLVAPP_PIPELINE_CAPTURE_DIR", "MLVAPP_STAGE_TIMING_FILE"})
-        {
-            const QString name = QString::fromLatin1(output), path = env.value(name);
-            if (!path.isEmpty()) env.insert(name, QDir(path).absolutePath());
-        }
-        // A capture is two files, and only the writers of one process wait for each other. So the child's have their own names.
-        const QString label = QStringLiteral("MLVAPP_PIPELINE_CAPTURE_LABEL");
-        env.insert(label, QStringLiteral("sampler_") + env.value(label, QStringLiteral("run")));
+        nameOutputs(env, request.nonce);
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settings.path());
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
