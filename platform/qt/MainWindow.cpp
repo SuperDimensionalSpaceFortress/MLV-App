@@ -27497,7 +27497,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
 #ifdef Q_OS_WIN
     childSampler = DynamicLookAssistProcess::childSampler(
         m_pMlvObject,
-        m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject ) ? m_clipOpenSourceStamp : QByteArray(),
+        job.expectedSourceStamp,
         &MainWindow::lookAssistSamplerReceiptXml );
 #endif
     m_dynamicLookAssistSampler.start(
@@ -33166,16 +33166,19 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     qApp->exit( 14 );
                     return;
                 }
-                const auto look = automatedLookState();
-                if( look.failed || !automatedLookBudgetAvailable() )
+                if( !running )
                 {
-                    poll->stop();
-                    recordAutomatedLookRefusal( "auto-session-smoke", look.failed
-                        ? QStringLiteral("LOOK_ASSIST_FAILED") : QStringLiteral("LOOK_ASSIST_TIMEOUT") );
-                    qApp->exit( 14 );
-                    return;
+                    const auto look = automatedLookState();
+                    if( look.failed || !automatedLookBudgetAvailable() )
+                    {
+                        poll->stop();
+                        recordAutomatedLookRefusal( "auto-session-smoke", look.failed
+                            ? QStringLiteral("LOOK_ASSIST_FAILED") : QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+                        qApp->exit( 14 );
+                        return;
+                    }
+                    if( !look.ready() ) return;
                 }
-                if( !look.ready() ) return;
                 const auto before = m_sessionPlayOrigin.starts;
                 if( !running ) startPlayForAutoSessionSmoke();
                 if( ui->actionPlay->isChecked() )

@@ -7185,6 +7185,7 @@ TEST(LookAssistLifecycle, R18EmptyStampFormatsStayEligibleWhileMismatchRejects)
     const QString body = src.mid( startAt, endAt - startAt );
     ASSERT_TRUE( body.contains( QStringLiteral("SourceWriteGuard::hasFileHandles(") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("job.requireSourceIdentity =") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("DynamicLookAssistProcess::childSampler(\n        m_pMlvObject,\n        job.expectedSourceStamp,") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("sourceIdentityAccepted(") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("sampledRequireSourceIdentity, sampledSourceStamp, result.sourceIdentityMatched") ) );
     ASSERT_FALSE( body.contains( QStringLiteral("|| ( preparing && !result.sourceIdentityMatched )") ) );
@@ -7271,6 +7272,67 @@ TEST(LookAssistLifecycle, R18CompletedSampleProofRecordsMeasuredCurveNotSavedRam
     ASSERT_TRUE( body.contains( QStringLiteral("keptSavedEdit ? QStringLiteral(\"saved_edit\") : QStringLiteral(\"live_trim\")") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("measured_keyframes=%4 measured_dynamic=%5") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("keys=%9 measured_keys=%10") ) );
+}
+
+TEST(LookAssistLifecycle, R27SessionSmokeAcceptsAdmittedAutoNextDeliveredCurve)
+{
+    using namespace look_assist_lifecycle;
+    using Curve = lookassist::LookAssistKeyframeCurve;
+    // B1 (sol + opus r26): after Auto Play Next admits a saved edit or saved ramp over
+    // a constant measurement, admission.complete() clears m_pending BEFORE triggering Play.
+    // The session-smoke observer must honor m_sessionPlayOrigin.ownsNext() instead of
+    // re-calling automatedLookState() with allowDelivered=false after the ticket cleared.
+    const auto checkCase = []( const char *measuredText, const char *savedText )
+    {
+        Curve measured, saved;
+        ASSERT_TRUE( Curve::parse( QString::fromLatin1( measuredText ), &measured ) );
+        ASSERT_TRUE( Curve::parse( QString::fromLatin1( savedText ), &saved ) );
+        bool keptSaved = false;
+        const Curve delivered = deliveryCurve(
+            measured, saved, true, 600, 0, 599, 0, 0, 0, &saved, &keptSaved );
+        ASSERT_TRUE( keptSaved );
+        const LookTarget visit{ 5, &saved, true, true };
+        const CompletedLookSample proof{
+            visit, 9, 0, 599, 0, measured.serialize(), delivered.serialize() };
+        AutomatedLook admittedLook;
+        admittedLook.enabled = admittedLook.gradeLanded = admittedLook.needsCurve = true;
+        admittedLook.curveApplied = proof.matches( visit, 9, delivered, 600, 0, 599, true );
+        ASSERT_TRUE( admittedLook.ready() );
+
+        look_assist_pump::AnalysisPump pump;
+        NextClipAdmission admission;
+        SessionPlayOrigin origin;
+        bool playing = false;
+        admission.complete( pump, admission.begin(), [&]() { return admittedLook.ready(); },
+                            [&]() {
+                                const auto before = origin.starts;
+                                playing = true;
+                                origin.started();
+                                origin.confirmNext( before, visit, playing );
+                            },
+                            [&]() { playing = false; } );
+        ASSERT_TRUE( playing );
+        ASSERT_FALSE( admission.pending() );
+        ASSERT_TRUE( origin.ownsNext( visit ) );
+        // Re-running readiness with the cleared ticket would wrongly refuse this delivered curve.
+        ASSERT_FALSE( proof.matches( visit, 9, delivered, 600, 0, 599, admission.pending() ) );
+        // An un-admitted manual Play on the same row still fails ownsNext().
+        origin.started();
+        ASSERT_FALSE( origin.ownsNext( visit ) );
+    };
+    checkCase( "0:70:5600:0;599:-10:5600:0", "0:80:5600:0;599:0:5600:0" );
+    checkCase( "0:50:5600:0", "0:120:5700:-1;599:40:5700:-1" );
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const int runningGuardAt = src.indexOf( QStringLiteral("!m_sessionPlayOrigin.ownsNext( automatedLookTarget() )") );
+    const int firstStartCheckAt = src.indexOf( QStringLiteral("if( !m_automatedLookWaitTimer.isValid() && !running )"), runningGuardAt );
+    const int startPlayAt = src.indexOf( QStringLiteral("if( !running ) startPlayForAutoSessionSmoke();"), firstStartCheckAt );
+    ASSERT_TRUE( runningGuardAt > 0 && firstStartCheckAt > runningGuardAt && startPlayAt > firstStartCheckAt );
+    const QString between = src.mid( firstStartCheckAt, startPlayAt - firstStartCheckAt );
+    const int notRunningIfAt = between.indexOf( QStringLiteral("if( !running )") );
+    const int lookStateAt = between.indexOf( QStringLiteral("const auto look = automatedLookState();") );
+    const int lookReadyAt = between.indexOf( QStringLiteral("if( !look.ready() ) return;") );
+    ASSERT_TRUE( notRunningIfAt > 0 && lookStateAt > notRunningIfAt && lookReadyAt > lookStateAt );
 }
 
 TEST(LookAssistLifecycle, R18ProfilePostWarmupSeekPumpChecksAndBoundsBudget)
