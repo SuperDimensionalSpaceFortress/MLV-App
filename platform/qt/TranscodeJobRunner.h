@@ -202,6 +202,7 @@ public:
         m_pendingPostExit = PendingPostExit{};
         m_activeOutputId = OutputFileId{};
         m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+        m_activeRecordStates.clear();
         // Detach any prior QProcess so synchronous FailedToStart/finished replacement
         // leaves Qt's unwinding callbacks isolated on the retired instance.
         detachProcess();
@@ -224,17 +225,20 @@ public:
         m_cancelled = true;
         if (m_probingPreLaunch) {
             bumpGeneration();
+            retireProbeWorkerIfBusy();
             m_probingPreLaunch = false;
             m_hasActiveProcess = false;
             m_activeProcessStarted = false;
             m_activeOutputId = OutputFileId{};
             m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+            m_activeRecordStates.clear();
             m_slotBusy = false;
             queueEmitFinished();
             return;
         }
         if (m_probingPostExit) {
             bumpGeneration();
+            retireProbeWorkerIfBusy();
             applyPendingPostExitNonBlocking();
             m_slotBusy = false;
             queueEmitFinished();
@@ -288,17 +292,20 @@ public:
         if (m_probingPreLaunch) {
             // Child has not been launched yet; abort the pending pre-launch probe without blocking.
             m_killTimer.stop();
+            retireProbeWorkerIfBusy();
             m_probingPreLaunch = false;
             m_hasActiveProcess = false;
             m_activeProcessStarted = false;
             m_activeOutputId = OutputFileId{};
             m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+            m_activeRecordStates.clear();
             m_slotBusy = false;
             return;
         }
         if (m_probingPostExit) {
             // Child already exited and post-exit probe is in flight; finalize using cached state only.
             m_killTimer.stop();
+            retireProbeWorkerIfBusy();
             applyPendingPostExitNonBlocking();
             m_slotBusy = false;
             return;
@@ -341,11 +348,13 @@ public:
                 const QString completedPath = m_tasks.at(m_activeIndex).outputPath;
                 const OutputFileId preLaunchId = m_activeOutputId;
                 const Qt::CaseSensitivity preLaunchCs = m_activeOutputCaseSensitivity;
+                const QList<ProbedRecordState> preLaunchRecordStates = m_activeRecordStates;
                 // Never run synchronous filesystem probes on the GUI thread inside cancelAndWait.
                 applyNoPostExitOutcome(hasProcessExitedZero(proc.data()),
                                        completedPath,
                                        preLaunchId,
-                                       preLaunchCs);
+                                       preLaunchCs,
+                                       preLaunchRecordStates);
             }
             if (alreadyNotRunning) {
                 m_killTimer.stop();
@@ -353,6 +362,7 @@ public:
                 m_activeProcessStarted = false;
                 m_activeOutputId = OutputFileId{};
                 m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+                m_activeRecordStates.clear();
                 m_slotBusy = false;
             } else {
                 m_cancelBudgetSpent = true;
@@ -383,17 +393,6 @@ private:
         Qt::CaseSensitivity caseSensitivity = defaultPlatformCaseSensitivity();
     };
 
-    struct PendingPostExit
-    {
-        bool active = false;
-        int index = -1;
-        bool ok = false;
-        QString outputPath;
-        QString error;
-        OutputFileId preLaunchId;
-        Qt::CaseSensitivity caseSensitivity = defaultPlatformCaseSensitivity();
-    };
-
     struct ProbedAliasInfo
     {
         QString path;
@@ -407,6 +406,18 @@ private:
         OutputFileId currentId;
         Qt::CaseSensitivity currentCaseSensitivity = defaultPlatformCaseSensitivity();
         QList<ProbedAliasInfo> aliases;
+    };
+
+    struct PendingPostExit
+    {
+        bool active = false;
+        int index = -1;
+        bool ok = false;
+        QString outputPath;
+        QString error;
+        OutputFileId preLaunchId;
+        Qt::CaseSensitivity caseSensitivity = defaultPlatformCaseSensitivity();
+        QList<ProbedRecordState> preLaunchRecordStates;
     };
 
     struct ProbeRequest
@@ -439,6 +450,7 @@ private:
         std::condition_variable cv;
         TranscodeJobRunner *owner = nullptr;
         bool workerStarted = false;
+        bool inFlight = false;
         std::atomic<bool> shutdown{false};
         std::atomic<quint64> activeBatchGen{0};
         std::atomic<quint64> activeGen{0};
@@ -450,6 +462,28 @@ private:
         if (!m_probeState) {
             m_probeState = std::make_shared<ProbeWorkerState>();
             m_probeState->owner = this;
+        }
+    }
+
+    void retireProbeWorkerIfBusy()
+    {
+        if (!m_probeState) {
+            return;
+        }
+        bool shouldRetire = false;
+        std::shared_ptr<ProbeWorkerState> oldState = m_probeState;
+        {
+            std::lock_guard<std::mutex> lock(oldState->mutex);
+            if (oldState->inFlight) {
+                oldState->owner = nullptr;
+                oldState->shutdown.store(true);
+                oldState->pending.reset();
+                shouldRetire = true;
+            }
+        }
+        if (shouldRetire) {
+            oldState->cv.notify_all();
+            m_probeState.reset();
         }
     }
 
@@ -510,10 +544,57 @@ private:
             return result;
         }
         result.caseSensitivity = resolveCaseSensitivity(req, req.outputPath);
-        if (req.kind != ProbeRequest::Kind::PostExit || isProbeSuperseded(state, req)) {
+        if (isProbeSuperseded(state, req)) {
             return result;
         }
         result.recordStates.reserve(req.recordsSnapshot.size());
+        if (req.kind == ProbeRequest::Kind::PreLaunch) {
+            // Snapshot current identities of every recorded primary and alias off the GUI thread
+            // so cancelAndWait(0) / no-post-exit handlers never guess by path spelling.
+            for (const OutputRecord &existing : req.recordsSnapshot) {
+                ProbedRecordState rstate;
+                rstate.currentCaseSensitivity = existing.caseSensitivity;
+                if (existing.id.valid) {
+                    if (isProbeSuperseded(state, req)) {
+                        return result;
+                    }
+                    rstate.checked = true;
+                    if (samePathSpelling(existing.path, req.outputPath, Qt::CaseSensitive)) {
+                        rstate.currentId = result.outputId;
+                        rstate.currentCaseSensitivity = result.caseSensitivity;
+                    } else {
+                        rstate.currentId = resolveOutputFileId(req, existing.path);
+                        if (isProbeSuperseded(state, req)) {
+                            return result;
+                        }
+                        rstate.currentCaseSensitivity = resolveCaseSensitivity(req, existing.path);
+                    }
+                    if (!existing.aliasPaths.isEmpty()) {
+                        rstate.aliases.reserve(existing.aliasPaths.size());
+                        for (const QString &aliasPath : existing.aliasPaths) {
+                            if (isProbeSuperseded(state, req)) {
+                                return result;
+                            }
+                            ProbedAliasInfo aliasInfo;
+                            aliasInfo.path = aliasPath;
+                            if (samePathSpelling(aliasPath, req.outputPath, Qt::CaseSensitive)) {
+                                aliasInfo.id = result.outputId;
+                                aliasInfo.caseSensitivity = result.caseSensitivity;
+                            } else {
+                                aliasInfo.id = resolveOutputFileId(req, aliasPath);
+                                if (isProbeSuperseded(state, req)) {
+                                    return result;
+                                }
+                                aliasInfo.caseSensitivity = resolveCaseSensitivity(req, aliasPath);
+                            }
+                            rstate.aliases.append(aliasInfo);
+                        }
+                    }
+                }
+                result.recordStates.append(rstate);
+            }
+            return result;
+        }
         for (const OutputRecord &existing : req.recordsSnapshot) {
             ProbedRecordState rstate;
             rstate.currentCaseSensitivity = existing.caseSensitivity;
@@ -570,9 +651,11 @@ private:
                 }
                 req = std::move(*state->pending);
                 state->pending.reset();
+                state->inFlight = true;
             }
             ProbeResult result = executeProbeRequest(state, req);
             std::lock_guard<std::mutex> lock(state->mutex);
+            state->inFlight = false;
             if (state->shutdown.load() || !state->owner) {
                 return;
             }
@@ -632,6 +715,7 @@ private:
             m_probingPreLaunch = false;
             m_activeOutputId = result.outputId;
             m_activeOutputCaseSensitivity = result.caseSensitivity;
+            m_activeRecordStates = std::move(result.recordStates);
             m_activeProcessStarted = true;
             const TranscodeTask task = m_tasks.at(m_activeIndex);
             m_process->start(task.command, task.args);
@@ -682,10 +766,15 @@ private:
         m_pendingPostExit = PendingPostExit{};
         m_activeOutputId = OutputFileId{};
         m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+        m_activeRecordStates.clear();
         if (!done.active) {
             return;
         }
-        applyNoPostExitOutcome(done.ok, done.outputPath, done.preLaunchId, done.caseSensitivity);
+        applyNoPostExitOutcome(done.ok,
+                               done.outputPath,
+                               done.preLaunchId,
+                               done.caseSensitivity,
+                               done.preLaunchRecordStates);
     }
 
 #ifdef Q_OS_WIN
@@ -1003,42 +1092,57 @@ private:
         }
     }
 
-    static bool promoteDistinctAliasForNoPostExit(OutputRecord &existing,
-                                                  const QString &candidatePath,
-                                                  Qt::CaseSensitivity cs)
+    static bool promoteVerifiedPreLaunchAlias(OutputRecord &existing,
+                                                const ProbedRecordState &rstate,
+                                                const OutputFileId &excludedId)
     {
-        QStringList remaining;
-        remaining.reserve(existing.aliasPaths.size());
-        for (const QString &aliasPath : existing.aliasPaths) {
-            if (!samePathSpelling(aliasPath, candidatePath, cs)) {
-                remaining.append(aliasPath);
-            }
-        }
-        if (remaining.isEmpty()) {
+        if (!existing.id.valid || !rstate.checked || rstate.aliases.isEmpty()) {
             return false;
         }
-        existing.path = remaining.at(0);
-        existing.aliasPaths = remaining.mid(1);
+        QList<ProbedAliasInfo> intact;
+        for (const ProbedAliasInfo &aliasInfo : rstate.aliases) {
+            if (aliasInfo.id.valid
+                && aliasInfo.id.sameFileAs(existing.id)
+                && !(excludedId.valid && aliasInfo.id.sameFileAs(excludedId))) {
+                intact.append(aliasInfo);
+            }
+        }
+        if (intact.isEmpty()) {
+            return false;
+        }
+        existing.path = intact.at(0).path;
+        existing.caseSensitivity = intact.at(0).caseSensitivity;
+        existing.aliasPaths.clear();
+        for (int i = 1; i < intact.size(); ++i) {
+            existing.aliasPaths.append(intact.at(i).path);
+        }
         return true;
     }
 
     // Shared non-blocking handler for cancelAndWait(0), cancel during an in-flight post-exit
     // probe, and synchronous QProcess::finished inside cancelAndWait(>0). Never calls the
-    // filesystem; uses cached pre-launch identity plus path spelling only.
+    // filesystem; relies strictly on the off-thread pre-launch identity snapshot.
     void applyNoPostExitOutcome(bool ok,
                                 const QString &path,
                                 const OutputFileId &preLaunchId,
-                                Qt::CaseSensitivity preLaunchCs)
+                                Qt::CaseSensitivity preLaunchCs,
+                                const QList<ProbedRecordState> &preLaunchRecordStates)
     {
         if (ok) {
             for (int i = 0; i < m_succeededRecords.size(); ++i) {
                 OutputRecord &existing = m_succeededRecords[i];
+                const ProbedRecordState *rstate =
+                    (i < preLaunchRecordStates.size()) ? &preLaunchRecordStates.at(i) : nullptr;
                 if (existing.id.valid && preLaunchId.valid && !existing.id.sameFileAs(preLaunchId)) {
                     const Qt::CaseSensitivity cs = effectiveCaseSensitivity(existing.caseSensitivity, preLaunchCs);
-                    if (samePathSpelling(existing.path, path, cs)) {
-                        // Primary path was replaced before launch; promote any distinct alias
-                        // so the old record retains existing.id while the new write is appended.
-                        if (promoteDistinctAliasForNoPostExit(existing, path, cs)) {
+                    const bool primaryMovedOrMissing = rstate && isPrimaryMovedOrMissing(existing, *rstate);
+                    const bool primaryPointsToCandidate =
+                        primaryMovedOrMissing && rstate->currentId.valid && rstate->currentId.sameFileAs(preLaunchId);
+                    if (samePathSpelling(existing.path, path, cs) || primaryPointsToCandidate) {
+                        // Primary path (or both primary and alias, e.g. symlink) now resolves to
+                        // preLaunchId != existing.id. Promote only an alias verified to still
+                        // point to existing.id; otherwise clear the stale ID without duplicating.
+                        if (rstate && promoteVerifiedPreLaunchAlias(existing, *rstate, preLaunchId)) {
                             continue;
                         }
                         existing.id = OutputFileId{};
@@ -1048,6 +1152,25 @@ private:
                     }
                     removeMatchingAliases(existing, path, cs);
                     continue;
+                }
+                if (existing.id.valid && preLaunchId.notFound) {
+                    const Qt::CaseSensitivity cs = (rstate && rstate->checked)
+                        ? effectiveCaseSensitivity(existing.caseSensitivity,
+                                                   effectiveCaseSensitivity(rstate->currentCaseSensitivity, preLaunchCs))
+                        : effectiveCaseSensitivity(existing.caseSensitivity, preLaunchCs);
+                    const bool primaryMatches =
+                        samePathSpelling(existing.path, path, Qt::CaseSensitive)
+                        || (samePathSpelling(existing.path, path, cs)
+                            && rstate && rstate->checked && rstate->currentId.notFound);
+                    if (primaryMatches) {
+                        if (rstate && promoteVerifiedPreLaunchAlias(existing, *rstate, OutputFileId{})) {
+                            continue;
+                        }
+                        existing.id = OutputFileId{};
+                        existing.caseSensitivity = preLaunchCs;
+                        existing.aliasPaths.clear();
+                        return;
+                    }
                 }
                 if (sameOutputIdentity(existing, path, OutputFileId{}, preLaunchCs)) {
                     appendAliasIfDistinct(existing, path);
@@ -1060,19 +1183,39 @@ private:
 
         for (int i = m_succeededRecords.size() - 1; i >= 0; --i) {
             OutputRecord &existing = m_succeededRecords[i];
+            const ProbedRecordState *rstate =
+                (i < preLaunchRecordStates.size()) ? &preLaunchRecordStates.at(i) : nullptr;
             if (existing.id.valid && preLaunchId.valid) {
                 if (existing.id.sameFileAs(preLaunchId)) {
                     m_succeededRecords.removeAt(i);
                     continue;
                 }
-                // Without blocking the GUI thread to re-probe aliases, a pre-launch ID mismatch
-                // on the recorded primary path proves the primary was replaced before truncation.
-                // Promote a distinct previously-verified alias for existing.id (skipping spellings
-                // colliding with the damaged candidate path) rather than keeping the damaged
-                // replacement; if none remain, drop the record.
                 const Qt::CaseSensitivity cs = effectiveCaseSensitivity(existing.caseSensitivity, preLaunchCs);
-                if (samePathSpelling(existing.path, path, cs)) {
-                    if (!promoteDistinctAliasForNoPostExit(existing, path, cs)) {
+                const bool primaryMovedOrMissing = rstate && isPrimaryMovedOrMissing(existing, *rstate);
+                const bool primaryPointsToCandidate =
+                    primaryMovedOrMissing && rstate->currentId.valid && rstate->currentId.sameFileAs(preLaunchId);
+                if (samePathSpelling(existing.path, path, cs) || primaryPointsToCandidate) {
+                    // Only promote an alias whose pre-launch probe verified it still resolves
+                    // to existing.id and NOT to the replacement preLaunchId being truncated.
+                    if (!rstate || !promoteVerifiedPreLaunchAlias(existing, *rstate, preLaunchId)) {
+                        m_succeededRecords.removeAt(i);
+                    }
+                } else {
+                    removeMatchingAliases(existing, path, cs);
+                }
+                continue;
+            }
+            if (existing.id.valid && preLaunchId.notFound) {
+                const Qt::CaseSensitivity cs = (rstate && rstate->checked)
+                    ? effectiveCaseSensitivity(existing.caseSensitivity,
+                                               effectiveCaseSensitivity(rstate->currentCaseSensitivity, preLaunchCs))
+                    : effectiveCaseSensitivity(existing.caseSensitivity, preLaunchCs);
+                const bool primaryMatches =
+                    samePathSpelling(existing.path, path, Qt::CaseSensitive)
+                    || (samePathSpelling(existing.path, path, cs)
+                        && rstate && rstate->checked && rstate->currentId.notFound);
+                if (primaryMatches) {
+                    if (!rstate || !promoteVerifiedPreLaunchAlias(existing, *rstate, OutputFileId{})) {
                         m_succeededRecords.removeAt(i);
                     }
                 } else {
@@ -1081,16 +1224,6 @@ private:
                 continue;
             }
             if (sameOutputIdentity(existing, path, preLaunchId, preLaunchCs)) {
-                if (existing.id.valid && preLaunchId.notFound) {
-                    if (samePathSpelling(existing.path, path, Qt::CaseSensitive)) {
-                        if (!promoteDistinctAliasForNoPostExit(existing, path, Qt::CaseSensitive)) {
-                            m_succeededRecords.removeAt(i);
-                        }
-                    } else {
-                        removeMatchingAliases(existing, path, Qt::CaseSensitive);
-                    }
-                    continue;
-                }
                 m_succeededRecords.removeAt(i);
             }
         }
@@ -1333,8 +1466,10 @@ private:
                     m_activeProcessStarted = false;
                     const OutputFileId preLaunchId = m_activeOutputId;
                     const Qt::CaseSensitivity preLaunchCs = m_activeOutputCaseSensitivity;
+                    const QList<ProbedRecordState> preLaunchRecordStates = std::move(m_activeRecordStates);
                     m_activeOutputId = OutputFileId{};
                     m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+                    m_activeRecordStates.clear();
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
 
@@ -1355,7 +1490,7 @@ private:
                         // Synchronous completion delivered during cancelAndWait: finalize using
                         // cached pre-launch identity (never probing the filesystem synchronously)
                         // so direct finished listeners observe completion before cancelAndWait returns.
-                        applyNoPostExitOutcome(ok, task.outputPath, preLaunchId, preLaunchCs);
+                        applyNoPostExitOutcome(ok, task.outputPath, preLaunchId, preLaunchCs, preLaunchRecordStates);
                         if (!ok && !m_cancelled) {
                             m_errors.append(err);
                         }
@@ -1375,7 +1510,7 @@ private:
                     }
 
                     m_probingPostExit = true;
-                    m_pendingPostExit = PendingPostExit{true, idx, ok, task.outputPath, err, preLaunchId, preLaunchCs};
+                    m_pendingPostExit = PendingPostExit{true, idx, ok, task.outputPath, err, preLaunchId, preLaunchCs, preLaunchRecordStates};
                     dispatchProbe(ProbeRequest::Kind::PostExit,
                                   m_batchGeneration,
                                   m_generation,
@@ -1401,6 +1536,7 @@ private:
                     m_pendingPostExit = PendingPostExit{};
                     m_activeOutputId = OutputFileId{};
                     m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+                    m_activeRecordStates.clear();
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
                     const QString err = m_cancelled
@@ -1467,17 +1603,19 @@ private:
             m_activeProcessStarted = false;
             m_activeOutputId = OutputFileId{};
             m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+            m_activeRecordStates.clear();
             if (m_slotBusy) {
                 m_slotBusy = false;
                 emitFinished();
             }
             return;
         }
-        // Snapshot the destination file identity off the GUI thread before the writer launches
-        // so aliases (case twins, symlinks, hard links, 8.3 short names) remain linked without
-        // freezing the event loop on stalled network shares.
+        // Snapshot the destination and recorded primary/alias identities off the GUI thread
+        // before the writer launches so cancelAndWait(0) and no-post-exit handlers never freeze
+        // the event loop or guess alias survival by spelling.
         m_activeOutputId = OutputFileId{};
         m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+        m_activeRecordStates.clear();
         m_probingPreLaunch = true;
         dispatchProbe(ProbeRequest::Kind::PreLaunch,
                       batchGen,
@@ -1485,7 +1623,7 @@ private:
                       outputPath,
                       OutputFileId{},
                       false,
-                      {});
+                      m_succeededRecords);
     }
 
     QProcess *m_process = nullptr;
@@ -1499,6 +1637,7 @@ private:
     QStringList m_errors;
     OutputFileId m_activeOutputId;
     Qt::CaseSensitivity m_activeOutputCaseSensitivity = defaultPlatformCaseSensitivity();
+    QList<ProbedRecordState> m_activeRecordStates;
     PendingPostExit m_pendingPostExit;
     OutputFileIdProbe m_outputIdProbe;
     CaseSensitivityProbe m_caseSensitivityProbe;

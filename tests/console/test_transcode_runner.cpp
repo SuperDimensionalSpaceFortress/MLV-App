@@ -251,11 +251,62 @@ static bool waitForReadyFileAlways(const QString &readyFile, int timeoutMs = 100
 
 static bool waitForChildStarted(TranscodeJobRunner &runner, int timeoutMs = 5000)
 {
-    return pumpUntilDone(timeoutMs, [&]() {
-        QProcess *proc = runner.findChild<QProcess *>();
-        return proc && proc->state() != QProcess::NotRunning && proc->processId() > 0;
-    });
+    QProcess *proc = runner.findChild<QProcess *>();
+    if (!proc) {
+        return false;
+    }
+    if (proc->state() != QProcess::NotRunning && proc->processId() > 0) {
+        return true;
+    }
+    bool started = false;
+    QEventLoop loop;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+    const QMetaObject::Connection conn = QObject::connect(
+        proc, &QProcess::started, &loop, [&]() {
+            started = true;
+            loop.quit();
+        }, Qt::DirectConnection);
+    timeout.start(timeoutMs);
+    loop.exec();
+    QObject::disconnect(conn);
+    return started || (proc->state() != QProcess::NotRunning && proc->processId() > 0);
 }
+
+struct ChildStartLatch
+{
+    std::atomic<int> startedCount{0};
+    QProcess *connectedProc = nullptr;
+    QMetaObject::Connection procConn;
+    std::function<void(int)> onStarted;
+
+    void attach(TranscodeJobRunner &runner)
+    {
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [this, &runner]() {
+            QProcess *proc = runner.findChild<QProcess *>();
+            if (proc && proc != connectedProc) {
+                if (procConn) {
+                    QObject::disconnect(procConn);
+                }
+                connectedProc = proc;
+                procConn = QObject::connect(proc, &QProcess::started, &runner, [this]() {
+                    const int count = startedCount.fetch_add(1) + 1;
+                    if (onStarted) {
+                        onStarted(count);
+                    }
+                }, Qt::DirectConnection);
+            }
+        }, Qt::DirectConnection);
+    }
+
+    bool waitForCount(int target, int timeoutMs = 5000) const
+    {
+        return pumpUntilDone(timeoutMs, [&]() {
+            return startedCount.load() >= target;
+        });
+    }
+};
 
 static qint64 waitForChildStartedPid(TranscodeJobRunner &runner, int timeoutMs = 5000)
 {
@@ -1476,13 +1527,17 @@ TEST(TranscodeRunner, StalledCancelOrCompletionProbeDoesNotBlockGuiThread)
 
         auto gate = std::make_shared<BlockingProbeGate>();
         TranscodeJobRunner runner;
+        ChildStartLatch startLatch;
+        startLatch.onStarted = [gate](int) {
+            gate->blockNext.store(true);
+        };
+        startLatch.attach(runner);
         runner.setOutputFileIdProbeForTest([gate](const QString &) {
             return gate->run(0x88, 201);
         });
 
         ASSERT_TRUE(runner.start({okTask}));
-        ASSERT_TRUE(waitForChildStarted(runner));
-        gate->blockNext.store(true);
+        ASSERT_TRUE(startLatch.waitForCount(1));
 
         ASSERT_TRUE(pumpUntilDone(5000, [&]() { return gate->enteredCount.load() >= 1; }));
         bool timerFiredWhileBlocked = false;
@@ -1903,6 +1958,13 @@ TEST(TranscodeRunner, ZeroWaitCancelOnReplacedHardlinkPrimaryPreservesIntactAlia
         });
 
         int started = 0;
+        ChildStartLatch startLatch;
+        startLatch.onStarted = [gate](int count) {
+            if (count == 3) {
+                gate->blockNext.store(true);
+            }
+        };
+        startLatch.attach(runner);
         QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
             ++started;
             if (idx == 2) {
@@ -1911,9 +1973,7 @@ TEST(TranscodeRunner, ZeroWaitCancelOnReplacedHardlinkPrimaryPreservesIntactAlia
         }, Qt::DirectConnection);
 
         ASSERT_TRUE(runner.start({tAOk, tBOk, tAReplaceOk}));
-        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 3; }));
-        ASSERT_TRUE(waitForChildStarted(runner));
-        gate->blockNext.store(true);
+        ASSERT_TRUE(startLatch.waitForCount(3));
         ASSERT_TRUE(pumpUntilDone(5000, [&]() { return gate->enteredCount.load() >= 1; }));
         QElapsedTimer cancelTimer;
         cancelTimer.start();
@@ -1955,6 +2015,187 @@ TEST(TranscodeRunner, ZeroWaitCancelOnReplacedHardlinkPrimaryPreservesIntactAlia
         ASSERT_EQ(1, succeeded.size());
         ASSERT_TRUE(succeeded.at(0) == aPath);
     }
+}
+
+TEST(TranscodeRunner, ZeroWaitCancelDoesNotPromoteSymlinkOrDeletedCaseTwinAlias)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+
+    // 1. Symlink B -> A: A(7) ok, B(7) ok, A replaced with ID 8 (so B now also resolves to ID 8),
+    //    task 3 truncates A and hangs -> cancelAndWait(0) must yield [] (never promote B).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("SYM_A.MLV")));
+        const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("SYM_B.MLV")));
+        const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("sym_cancel.ready")));
+        QFile::remove(readyFile);
+        TranscodeTask tAOk, tBOk, tAHang;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sym_a_ok"), aPath, QByteArrayLiteral("GOOD_A"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sym_b_ok"), bPath, QByteArrayLiteral("GOOD_B"), 0, &tBOk));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("sym_a_hang"), aPath, readyFile, &tAHang));
+
+        std::atomic<bool> replaced{false};
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([&replaced](const QString &) {
+            // Both A and symlink B follow to the same file: ID 7 before replacement, ID 8 after.
+            return Id::fromRawIds(true, 0x66, replaced.load() ? 8 : 7, false, 0, 0, 0);
+        });
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 2) {
+                replaced.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tAHang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 3; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    }
+
+    // 2. Cached success sibling: A(7) ok, symlink B -> A(7) ok, A replaced with ID 8 (B also ID 8),
+    //    task 3 succeeds writing A while post-exit probe stalls -> cancelAndWait(0) yields 1 entry (not [B, A]).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("SYM2_A.MLV")));
+        const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("SYM2_B.MLV")));
+        TranscodeTask tAOk, tBOk, tAReplaceOk;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sym2_a_ok"), aPath, QByteArrayLiteral("GOOD_A"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sym2_b_ok"), bPath, QByteArrayLiteral("GOOD_B"), 0, &tBOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("sym2_a_new"), aPath, QByteArrayLiteral("NEW_A"), 0, &tAReplaceOk));
+
+        auto gate = std::make_shared<BlockingProbeGate>();
+        std::atomic<bool> replaced{false};
+        TranscodeJobRunner runner;
+        ChildStartLatch startLatch;
+        startLatch.onStarted = [gate](int count) {
+            if (count == 3) {
+                gate->blockNext.store(true);
+            }
+        };
+        startLatch.attach(runner);
+        runner.setOutputFileIdProbeForTest([gate, &replaced](const QString &) {
+            if (gate->blockNext.load()) {
+                return gate->run(0x66, 8);
+            }
+            return Id::fromRawIds(true, 0x66, replaced.load() ? 8 : 7, false, 0, 0, 0);
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            if (idx == 2) {
+                replaced.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tAReplaceOk}));
+        ASSERT_TRUE(startLatch.waitForCount(3));
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return gate->enteredCount.load() >= 1; }));
+        runner.cancelAndWait(0);
+        gate->releaseAll();
+        ASSERT_TRUE(gate->waitForAllExited(5000));
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == aPath);
+    }
+
+    // 3. Case-insensitive destination: TAKE.MLV(7) ok, deleted externally, take.MLV truncates & hangs
+    //    with preLaunchId.notFound -> cancelAndWait(0) must drop TAKE.MLV ([]).
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString upper = dir.filePath(QStringLiteral("CT_DEL_TAKE.MLV"));
+        const QString lower = dir.filePath(QStringLiteral("ct_del_take.MLV"));
+        const QString readyFile = dir.filePath(QStringLiteral("ct_del.ready"));
+        QFile::remove(readyFile);
+        TranscodeTask tUpperOk, tLowerHang;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("ctdel_ok"), upper, QByteArrayLiteral("GOOD"), 0, &tUpperOk));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("ctdel_hang"), lower, readyFile, &tLowerHang));
+
+        std::atomic<bool> deleted{false};
+        TranscodeJobRunner runner;
+        runner.setFallbackCaseSensitivityProbeForTest([](const QString &) {
+            return Qt::CaseInsensitive;
+        });
+        runner.setOutputFileIdProbeForTest([&deleted](const QString &) {
+            if (deleted.load()) {
+                Id missing;
+                missing.notFound = true;
+                return missing;
+            }
+            return Id::fromRawIds(true, 0x67, 7, false, 0, 0, 0);
+        });
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 1) {
+                deleted.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tUpperOk, tLowerHang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 2; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    }
+}
+
+TEST(TranscodeRunner, CancelledStalledPreLaunchAllowsImmediateReplacementBatch)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString stalledPath = QStringLiteral("//stalled-share/TAKE.MLV");
+    const QString localPath = dir.filePath(QStringLiteral("LOCAL_OK.MLV"));
+    TranscodeTask localTask;
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("local_ok"), localPath, QByteArrayLiteral("LOCAL"), 0, &localTask));
+
+    auto gate = std::make_shared<BlockingProbeGate>();
+    gate->blockNext.store(true);
+
+    TranscodeJobRunner runner;
+    bool finishedFired = false;
+    bool cancelledOut = true;
+    QStringList succeededOut;
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+        finishedFired = true;
+        succeededOut = s;
+        cancelledOut = c;
+    });
+    runner.setOutputFileIdProbeForTest([gate, stalledPath](const QString &p) {
+        if (p == stalledPath) {
+            return gate->run(0x99, 1);
+        }
+        return TranscodeJobRunner::OutputFileId::fromRawIds(true, 0x99, 2, false, 0, 0, 0);
+    });
+
+    ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), stalledPath}}));
+    ASSERT_TRUE(pumpUntilDone(2000, [&]() { return gate->enteredCount.load() >= 1; }));
+    ASSERT_EQ(1, gate->activeCount.load());
+
+    QElapsedTimer cancelTimer;
+    cancelTimer.start();
+    runner.cancelAndWait(0);
+    ASSERT_TRUE(cancelTimer.elapsed() < 100);
+    ASSERT_FALSE(runner.isRunning());
+
+    // Replacement local batch must complete immediately while the old stalled probe is still blocked.
+    ASSERT_TRUE(runner.start({localTask}));
+    ASSERT_TRUE(pumpUntilDone(1500, [&]() { return finishedFired; }));
+    ASSERT_EQ(1, gate->activeCount.load());
+    ASSERT_FALSE(cancelledOut);
+    ASSERT_EQ(1, succeededOut.size());
+    ASSERT_TRUE(succeededOut.at(0) == localPath);
+
+    gate->releaseAll();
+    ASSERT_TRUE(gate->waitForAllExited(5000));
 }
 
 TEST(TranscodeRunner, UnavailableIdsPreserveCaseTwinsWhenFallbackIsCaseSensitive)
