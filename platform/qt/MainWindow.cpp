@@ -3035,7 +3035,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
             QScopedValueRollback<QElapsedTimer> startupBudget( m_automatedLookWaitTimer );
             if( autoplaySeconds > 0 )
             {
-                m_automatedLookWaitTimer.start();
+                if( !export_receipt::isLookAssistDisabledByEnv() )
+                    m_automatedLookWaitTimer.start();
                 isolateAutomationPacing( "autoplay" );
             }
             openMlvSet( startupFiles );
@@ -9825,7 +9826,8 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
     // the requested paused frame before import, not just at the final seek.
     QScopedValueRollback<int> profileAnchor( m_profileLookStartFrame,
         options.exercisePlayAction ? std::max( 0, options.startFrame ) : -1 );
-    if( options.exercisePlayAction || options.exerciseLookAssistSettle || options.exerciseLookAssistToggle )
+    if( !export_receipt::isLookAssistDisabledByEnv()
+        && ( options.exercisePlayAction || options.exerciseLookAssistSettle || options.exerciseLookAssistToggle ) )
         m_automatedLookWaitTimer.start();
     forceLoopOffForAutomation( "profile-entry" );
     isolateAutomationPacing( "profile-entry" );
@@ -27518,8 +27520,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 || currentLookTimer().isValid() || m_nextClipAdmission.pending();
             const bool sourceVerified = look_assist_lifecycle::sourceIdentityAccepted(
                 sampledRequireSourceIdentity, sampledSourceStamp, result.sourceIdentityMatched );
+            const bool currentStampMatchesClip =
+                m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )
+                && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() );
             const bool sourceMismatch = !sourceVerified
-                || ( !sampledSourceStamp.isEmpty() && !m_clipOpenSourceStamp.isEmpty()
+                || ( !sampledSourceStamp.isEmpty() && currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()
                      && sampledSourceStamp != m_clipOpenSourceStamp );
             if( result.cancelled || !result.success || sourceMismatch
                 || std::chrono::steady_clock::now() >= sampledDeadline
@@ -32920,7 +32925,9 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                                  .arg( smokeDir ).arg( paths.size() ).arg( targetClips ).arg( playSec ).arg( flavor );
         // The first clip has no Auto Next ticket. Charge import and initial
         // activation to one preparation clock, including their nested pumps.
-        m_automatedLookWaitTimer.start();
+        const bool lookAssistDisabled = export_receipt::isLookAssistDisabledByEnv();
+        if( !lookAssistDisabled )
+            m_automatedLookWaitTimer.start();
         openMlvSet( paths );
         if( !automatedLookBudgetAvailable() )
         {
@@ -32968,6 +32975,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             int zeroSourceFrameCount = 0;
             qint64 totalDropped = 0;
             bool clipPlayStarted = false;
+            bool firstVisitStarted = false;
             quint64 measuredPlay = 0;
             bool toggledWindowedMidClip = false;
             bool restoredFullscreenMidClip = false;
@@ -32997,7 +33005,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
         const qint64 maxSmokeMs = qMax<qint64>( 3600000LL, static_cast<qint64>( targetClips ) * ( playSec + 60LL ) * 1000LL );
         QTimer *poll = new QTimer( this );
         poll->setInterval( 500 );
-        connect( poll, &QTimer::timeout, this, [this, poll, st, targetClips, playSec, maxSmokeMs, saveThumbsDir, firstVisit]()
+        connect( poll, &QTimer::timeout, this, [this, poll, st, targetClips, playSec, maxSmokeMs, saveThumbsDir, firstVisit, lookAssistDisabled]()
         {
             auto countSessionProgress = [this]( int *outLanded, int *outGradedThumbs )
             {
@@ -33161,10 +33169,13 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                 // already started through the confirmed Auto Next path above.
                 if( !m_automatedLookWaitTimer.isValid() && !running )
                 {
-                    poll->stop();
-                    recordAutomatedLookRefusal( "auto-session-smoke", QStringLiteral("NEXT_PLAY_TARGET_CHANGED") );
-                    qApp->exit( 14 );
-                    return;
+                    if( st->firstVisitStarted || !lookAssistDisabled )
+                    {
+                        poll->stop();
+                        recordAutomatedLookRefusal( "auto-session-smoke", QStringLiteral("NEXT_PLAY_TARGET_CHANGED") );
+                        qApp->exit( 14 );
+                        return;
+                    }
                 }
                 if( !running )
                 {
@@ -33192,6 +33203,7 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
                     }
                     st->measuredPlay = m_sessionPlayOrigin.starts;
                     m_automatedLookWaitTimer.invalidate();
+                    st->firstVisitStarted = true;
                     st->clipPlayStarted = true;
                     m_autoSessionSmokeClipAdvance = playback_frame_range::SourceFrameAdvanceCounter();
                     m_autoSessionSmokeClipAdvance.begin( ui->horizontalSliderPosition->value() );

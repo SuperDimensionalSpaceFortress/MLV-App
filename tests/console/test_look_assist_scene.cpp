@@ -7186,6 +7186,14 @@ TEST(LookAssistLifecycle, R18EmptyStampFormatsStayEligibleWhileMismatchRejects)
     ASSERT_TRUE( body.contains( QStringLiteral("SourceWriteGuard::hasFileHandles(") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("job.requireSourceIdentity =") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("DynamicLookAssistProcess::childSampler(\n        m_pMlvObject,\n        job.expectedSourceStamp,") ) );
+    // fable r27 note: delivery-side stamp comparison must share the launch-side object+generation guard.
+    ASSERT_TRUE( body.contains( QStringLiteral("m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )") ) );
+    const int deliveryAt = body.indexOf( QStringLiteral("const bool sourceVerified =") );
+    ASSERT_TRUE( deliveryAt > 0 );
+    const QString delivery = body.mid( deliveryAt );
+    ASSERT_TRUE( delivery.contains( QStringLiteral("m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )") ) );
+    ASSERT_TRUE( delivery.contains( QStringLiteral("m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() )") ) );
+    ASSERT_TRUE( delivery.contains( QStringLiteral("currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("sourceIdentityAccepted(") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("sampledRequireSourceIdentity, sampledSourceStamp, result.sourceIdentityMatched") ) );
     ASSERT_FALSE( body.contains( QStringLiteral("|| ( preparing && !result.sourceIdentityMatched )") ) );
@@ -7333,6 +7341,71 @@ TEST(LookAssistLifecycle, R27SessionSmokeAcceptsAdmittedAutoNextDeliveredCurve)
     const int lookStateAt = between.indexOf( QStringLiteral("const auto look = automatedLookState();") );
     const int lookReadyAt = between.indexOf( QStringLiteral("if( !look.ready() ) return;") );
     ASSERT_TRUE( notRunningIfAt > 0 && lookStateAt > notRunningIfAt && lookReadyAt > lookStateAt );
+    // fable r27 note: confirm both look-readiness statements lie strictly inside the `if( !running ) { ... }` block.
+    const int blockOpen = between.indexOf( QLatin1Char('{'), notRunningIfAt );
+    ASSERT_TRUE( blockOpen > notRunningIfAt && blockOpen < lookStateAt );
+    int depth = 1;
+    int blockClose = -1;
+    for( int i = blockOpen + 1; i < between.size(); ++i )
+    {
+        if( between.at( i ) == QLatin1Char('{') ) ++depth;
+        else if( between.at( i ) == QLatin1Char('}') && --depth == 0 )
+        {
+            blockClose = i;
+            break;
+        }
+    }
+    ASSERT_TRUE( blockClose > lookReadyAt );
+}
+
+TEST(LookAssistLifecycle, R28NoLookAssistEnvSkipsDeadlineTimerAndPreservesImports)
+{
+    // sol r27 B1: with MLVAPP_NO_LOOK_ASSIST=1 no Look Assist preparation clock is armed,
+    // so openMlvSet continues importing B.MLV even past 180 s and no LOOK_ASSIST_TIMEOUT fires.
+    ASSERT_TRUE( look_assist_lifecycle::mayStartLookWork( 1, 1, 1 ) );
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
+    const QString needle = QStringLiteral("m_automatedLookWaitTimer.start();");
+    int count = 0;
+    int guardedCount = 0;
+    for( int pos = src.indexOf( needle ); pos >= 0; pos = src.indexOf( needle, pos + needle.size() ) )
+    {
+        ++count;
+        const QString guard = src.mid( qMax( 0, pos - 220 ), qMin( 220, pos ) );
+        const bool directEnv = guard.contains( QStringLiteral("!export_receipt::isLookAssistDisabledByEnv()") );
+        const bool cachedEnv = guard.contains( QStringLiteral("const bool lookAssistDisabled = export_receipt::isLookAssistDisabledByEnv();") )
+            && guard.contains( QStringLiteral("if( !lookAssistDisabled )") );
+        if( directEnv || cachedEnv ) ++guardedCount;
+    }
+    ASSERT_EQ( 4, count );
+    ASSERT_EQ( 4, guardedCount );
+
+    // Startup: autoplay with MLVAPP_NO_LOOK_ASSIST=1 leaves timer unarmed before openMlvSet.
+    const int startupEntry = src.indexOf( QStringLiteral("startupBudget( m_automatedLookWaitTimer )") );
+    const int startupOpen = src.indexOf( QStringLiteral("openMlvSet( startupFiles );"), startupEntry );
+    ASSERT_TRUE( startupEntry > 0 && startupOpen > startupEntry );
+    ASSERT_TRUE( src.mid( startupEntry, startupOpen - startupEntry ).contains( QStringLiteral("!export_receipt::isLookAssistDisabledByEnv()") ) );
+
+    // Profile: opt-out skips arming the preparation timer.
+    const int profileEntry = src.indexOf( QStringLiteral("profileBudget( m_automatedLookWaitTimer )") );
+    const int profileOpen = src.indexOf( QStringLiteral("importNewMlv( options.inputPath );"), profileEntry );
+    ASSERT_TRUE( profileEntry > 0 && profileOpen > profileEntry );
+    ASSERT_TRUE( src.mid( profileEntry, profileOpen - profileEntry ).contains( QStringLiteral("!export_receipt::isLookAssistDisabledByEnv()") ) );
+
+    // Session smoke: opt-out skips arming before openMlvSet, allows only the first clip start,
+    // and keeps later un-admitted non-running visits gated on NEXT_PLAY_TARGET_CHANGED.
+    const int sessionBegin = src.indexOf( QStringLiteral("auto_session_smoke.begin dir=") );
+    const int sessionOpen = src.indexOf( QStringLiteral("openMlvSet( paths );"), sessionBegin );
+    ASSERT_TRUE( sessionBegin > 0 && sessionOpen > sessionBegin );
+    const QString sessionSetup = src.mid( sessionBegin, sessionOpen - sessionBegin );
+    ASSERT_TRUE( sessionSetup.contains( QStringLiteral("const bool lookAssistDisabled = export_receipt::isLookAssistDisabledByEnv();") ) );
+    ASSERT_TRUE( sessionSetup.contains( QStringLiteral("if( !lookAssistDisabled )") ) );
+    const int firstCheck = src.indexOf( QStringLiteral("if( !m_automatedLookWaitTimer.isValid() && !running )"), sessionOpen );
+    const int startPlay = src.indexOf( QStringLiteral("if( !running ) startPlayForAutoSessionSmoke();"), firstCheck );
+    const int clipStarted = src.indexOf( QStringLiteral("st->clipPlayStarted = true;"), startPlay );
+    ASSERT_TRUE( firstCheck > sessionOpen && startPlay > firstCheck && clipStarted > startPlay );
+    const QString firstGuard = src.mid( firstCheck, startPlay - firstCheck );
+    ASSERT_TRUE( firstGuard.contains( QStringLiteral("if( st->firstVisitStarted || !lookAssistDisabled )") ) );
+    ASSERT_TRUE( src.mid( startPlay, clipStarted - startPlay + 30 ).contains( QStringLiteral("st->firstVisitStarted = true;") ) );
 }
 
 TEST(LookAssistLifecycle, R18ProfilePostWarmupSeekPumpChecksAndBoundsBudget)
