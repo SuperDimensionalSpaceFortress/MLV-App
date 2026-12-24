@@ -17,8 +17,10 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
@@ -28,8 +30,10 @@
 #include <vector>
 
 #ifdef Q_OS_WIN
+#include <QtCore/private/qabstractfileengine_p.h>
 #include <fcntl.h>
 #include <io.h>
+#include <sys/stat.h>
 #endif
 
 using namespace lookassist;
@@ -48,7 +52,9 @@ QByteArray sampleXml(ReceiptSettings receipt)
         + "</temperature><tint>" + QByteArray::number(receipt.tint())
         + "</tint><chromaSmooth>" + QByteArray::number(receipt.chromaSmooth()) + "</chromaSmooth><dualIso>"
         + QByteArray::number(receipt.dualIso()) + "</dualIso><gradationCurve>" + receipt.gradationCurve().toLatin1()
-        + "</gradationCurve></receipt>";
+        + "</gradationCurve><rawFixesEnabled>" + QByteArray::number(int(receipt.rawFixesEnabled()))
+        + "</rawFixesEnabled><focusPixels>" + QByteArray::number(receipt.focusPixels())
+        + "</focusPixels><badPixels>" + QByteArray::number(receipt.badPixels()) + "</badPixels></receipt>";
 }
 
 QString tinyClip() { return QDir::cleanPath(repo_file_path(QStringLiteral("tests/fixtures/clips/tiny_dual_iso.mlv"))); }
@@ -413,6 +419,18 @@ struct ScopedEnv
         qputenv(name, value);
     }
     ~ScopedEnv() { if (had) qputenv(name, before); else qunsetenv(name); }
+};
+
+// Tells every name that this process looks up through Qt, on whatever thread, and changes nothing.
+struct LookupWatch : QAbstractFileEngineHandler
+{
+    const std::function<void(const QString &)> seen;
+    explicit LookupWatch(std::function<void(const QString &)> tell) : seen(std::move(tell)) {}
+    std::unique_ptr<QAbstractFileEngine> create(const QString &name) const override
+    {
+        seen(name);
+        return nullptr;
+    }
 };
 
 // The child's side of each failure the player must survive. This one tries to write the clip before and after sampling it.
@@ -1194,6 +1212,96 @@ TEST(LookAssistSamplerProcess, EachLaunchTimesItsStagesInAFileOfItsOwn)
         ASSERT_TRUE(contentOf(dir.filePath(name)).startsWith("[mlv-stage-timing] frame="));
 }
 
+namespace {
+
+// What this process writes to stderr while body runs: the C stream, as the stage timing writer and the player use it.
+QByteArray stderrOf(const std::function<void()> &body)
+{
+    QTemporaryDir dir;
+    const QString name = dir.filePath(QStringLiteral("stderr.txt"));
+    std::fflush(stderr);
+    const int own = _dup(_fileno(stderr));
+    const int file = _wopen(reinterpret_cast<const wchar_t *>(name.utf16()), _O_CREAT | _O_WRONLY | _O_TEXT, _S_IREAD | _S_IWRITE);
+    _dup2(file, _fileno(stderr));
+    _close(file);
+    body();
+    std::fflush(stderr);
+    _dup2(own, _fileno(stderr));
+    _close(own);
+    QFile text(name);
+    return text.open(QIODevice::ReadOnly | QIODevice::Text) ? text.readAll() : QByteArray("(cannot be read)");
+}
+
+} // namespace
+
+/* The Bachelor HEAVY leg: stage timing is on and no file is named, so the records are on stderr, which is NUL in the child. The
+ * player passes them on when the child has ended, also when it failed, each with the launch and never as a record of its own. */
+TEST(LookAssistSamplerProcess, StageTimesWithNoFileNamedReachThePlayersStderr)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+    const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", "");
+    Sampler::Job job = clipJob(path, 2, 1);
+    Sampler::Job failing = job;
+    failing.receipt.setGradationCurve(QStringLiteral("1e-5;1e-5;0.5;0.62;1;1;"));   // child_exit_15, after it has sampled
+    std::vector<Sampler::IsolatedOutcome> outcomes;
+    QByteArray text;
+    {
+        const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+        text = stderrOf([&] { for (const auto &one : {job, failing}) outcomes.push_back(outcomeOf(child, one)); });
+    }
+    ASSERT_EQ(std::string(), outcomes[0].fallback.toStdString());
+    ASSERT_FALSE(outcomes[0].curve.isEmpty());
+    ASSERT_EQ(std::string("child_exit_15"), outcomes[1].fallback.toStdString());
+
+    const QRegularExpression record(QStringLiteral(
+        "^\\[look-assist-sampler-timing\\] launch=(sampler_%1_[0-9a-f]{32}) frame=\\d+ stage=(\\w+) ms=\\d+\\.\\d{3}$")
+        .arg(QCoreApplication::applicationPid()));
+    QStringList launches;
+    int decodes = 0;
+    ASSERT_TRUE(text.endsWith('\n'));
+    for (const QByteArray &line : text.chopped(1).split('\n'))
+    {
+        const auto match = record.match(QString::fromLatin1(line));
+        if (!match.hasMatch()) std::fprintf(stderr, "not a marked record: %s\n", line.left(200).constData());
+        ASSERT_TRUE(match.hasMatch());
+        if (!launches.contains(match.captured(1))) launches.push_back(match.captured(1));
+        if (match.captured(2) == QStringLiteral("raw_uint16")) ++decodes;
+    }
+    ASSERT_EQ(2, int(launches.size()));
+    ASSERT_TRUE(decodes >= 4);                      // two launches of at least two sampled frames
+    ASSERT_FALSE(text.contains("mlv-stage-timing"));   // DualVenueRunner.psm1 takes every line with this in it
+    ASSERT_TRUE(QDir(dir.path()).isEmpty());        // the files went with the folders of the children
+
+    const ScopedEnv timing("MLVAPP_STAGE_TIMING", "0");
+    ASSERT_EQ(std::string(), stderrOf([&] { outcomeOf(child, job); }).toStdString());
+}
+
+/* The writer opens no file while timing is off. A name that is still set can be on a share that hangs, and a lookup there would
+ * hold up the first sample. The child ends with 19 when it looks the name up, which it does do while timing is on. */
+TEST(LookAssistSamplerProcess, AStageTimingFileIsNotLookedUpWhileTimingIsOff)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto child = childFor(path);
+    const ScopedEnv mode(childModeName, "timing lookup");
+    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", dir.filePath(QStringLiteral("times.log")).toLocal8Bit());
+    for (const char *value : {"0", "", "1"})
+    {
+        const ScopedEnv timing("MLVAPP_STAGE_TIMING", value);
+        ASSERT_EQ(std::string(qstrcmp(value, "1") == 0 ? "child_exit_19" : ""),
+                  outcomeOf(child, clipJob(path, 2, 1)).fallback.toStdString());
+    }
+    ASSERT_TRUE(QDir(dir.path()).isEmpty());
+}
+
 // The player's folder is missing, or is so deep that no file fits into one below it. The child then saves nothing, there or elsewhere.
 TEST(LookAssistSamplerProcess, AChildThatCannotHaveItsOwnOutputsSavesNone)
 {
@@ -1305,7 +1413,9 @@ TEST(LookAssistSamplerProcess, APixelMapFileForTheClipStartsNoChildAndReachesNon
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     const ScopedCurrentDir here(dir.path());
-    const Sampler::Job job = clipJob(path, 2, 1);
+    Sampler::Job job = clipJob(path, 2, 1);
+    job.receipt.setFocusPixels(FP_ON);
+    job.receipt.setBadPixels(3);   // from a map
     QString map;
     {
         const PlayerClip open(path);
@@ -1324,6 +1434,40 @@ TEST(LookAssistSamplerProcess, APixelMapFileForTheClipStartsNoChildAndReachesNon
         assertFellBackOnce(runArm(job, childFor(path)), reference, "pixel_map_file", 0);
         ASSERT_TRUE(QFile::remove(name));
     }
+}
+
+/* The current folder can be on a share that hangs, and closing the player waits for the sampler. So a map is looked for only where
+ * the player's own decoder would open it: not with the raw fixes off, nor for a kind of map that the receipt does not use. */
+TEST(LookAssistSamplerProcess, APixelMapThatTheReceiptCannotUseIsNotLookedFor)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    int detected = 0;
+    {
+        const PlayerClip open(path);
+        detected = llrpDetectFocusDotFixMode(open.clip);
+    }
+    Process::Options missing;   // the lookup comes before the launch, so none is needed
+    missing.program = QDir::tempPath() + QStringLiteral("/no such sampler.exe");
+    const auto child = childFor(path, missing);
+    std::atomic<int> focusMaps{0}, badMaps{0};
+    const LookupWatch watch([&](const QString &name) {
+        if (name.endsWith(QStringLiteral(".fpm"))) ++focusMaps;
+        if (name.endsWith(QStringLiteral(".bpm"))) ++badMaps;
+    });
+    for (const bool rawFixes : {false, true})
+        for (const int focus : {-1, 0, 1, 2})
+            for (const int bad : {0, 1, 2, 3})
+            {
+                Sampler::Job job = clipJob(path, 2, 1);
+                job.receipt.setRawFixesEnabled(rawFixes);
+                job.receipt.setFocusPixels(focus);
+                job.receipt.setBadPixels(bad);
+                focusMaps = badMaps = 0;
+                ASSERT_EQ(std::string("launch_failed"), outcomeOf(child, job).fallback.toStdString());
+                ASSERT_EQ(int(rawFixes && (focus == -1 ? detected : focus) != 0), focusMaps.load());
+                ASSERT_EQ(int(rawFixes && bad == 3), badMaps.load());
+            }
 }
 
 /* Every time input of the wait, on a fake clock: the first sample and the exit come from 300 ms before to 300 ms after their
@@ -1669,6 +1813,11 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     // From here on as in MLVApp's main().
     if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
+    std::unique_ptr<LookupWatch> lookups;
+    if (mode == "timing lookup")
+        lookups = std::make_unique<LookupWatch>([times = qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")](const QString &name) {
+            if (name == times) TerminateProcess(GetCurrentProcess(), 19);   // _Exit() would wait here for a lock that Qt holds
+        });
     std::unique_ptr<Junction> taken;
     if (mode == "taken")
     {

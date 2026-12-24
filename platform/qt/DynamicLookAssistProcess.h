@@ -35,6 +35,7 @@
 #endif
 #include <windows.h>
 #include <io.h>
+#include "../../src/debug/StageTiming.h"
 
 // The limits are on silence, not on the whole job: a long clip may take as long as it needs while samples keep arriving.
 struct DynamicLookAssistProcessOptions
@@ -106,6 +107,7 @@ public:
         clip.read = std::make_shared<const ClipCopy>(*openClip);
         clip.pixelMap = QString::asprintf("%x_%ix%i", openClip->IDNT.cameraModel, openClip->RAWI.raw_info.width,
                                           openClip->RAWI.raw_info.height);
+        clip.focusPixels = llrpDetectFocusDotFixMode(const_cast<mlvObject_t *>(openClip));   // it only reads the clip's headers
         return [clip, writer, options](const Sampler::Job &job, const std::function<bool()> &cancelled,
                                        const Sampler::ProgressCallback &progress) {
             return run(job, clip, writer, options, cancelled, progress);
@@ -149,7 +151,9 @@ public:
             if (QDir().mkdir(path)) made = path;
             else qunsetenv(folder);
         }
-        if (QFileInfo::exists(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE"))) qunsetenv("MLVAPP_STAGE_TIMING_FILE");
+        // With timing off the writer never opens that file, so it is not looked up either: it can be on a share that hangs.
+        if (mlv_stage_timing_enabled() && QFileInfo::exists(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")))
+            qunsetenv("MLVAPP_STAGE_TIMING_FILE");
 
         QByteArray packet;
         char chunk[4096];
@@ -197,6 +201,7 @@ private:
         QByteArray stamp;
         std::shared_ptr<const ClipCopy> read;
         QString pixelMap;     // the name, without its suffix, by which the decoder looks for a pixel map (pixelproc.c)
+        int focusPixels = 0;  // the mode that a receipt with -1 gets for this clip, as in ReceiptApplier::applyToMlv
     };
 
     // The folders in which the decoder saves pictures of its work, when these are set.
@@ -208,17 +213,40 @@ private:
     /* The decoder's debug outputs of one launch, never the player's own: the player's decoder may write the same names at that
      * moment, and only the writers of one process wait for each other. Each launch has a folder below the player's folder, and a
      * file next to the player's stage times, both called sampler_<the player's pid>_<the nonce of the request>. They are named in
-     * full, because the child has another current folder. Nothing is looked up here: serve() makes the folder. */
-    static void nameOutputs(QProcessEnvironment &env, const QByteArray &nonce)
+     * full, because the child has another current folder. Nothing is looked up here: serve() makes the folder. When the player
+     * names no file for the stage times, the child's go into its current folder, for StageTimes. */
+    static void nameOutputs(QProcessEnvironment &env, const QString &launch)
     {
-        const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(nonce);
         const auto rename = [&](const char *output, QLatin1Char separator) {
             const QString name = QString::fromLatin1(output), path = env.value(name);
             if (!path.isEmpty()) env.insert(name, QDir(path).absolutePath() + separator + launch);
         };
         for (const char *folder : outputFolders()) rename(folder, QLatin1Char('/'));
         rename("MLVAPP_STAGE_TIMING_FILE", QLatin1Char('.'));
+        const QString times = QStringLiteral("MLVAPP_STAGE_TIMING_FILE");
+        if (env.value(times).isEmpty()) env.insert(times, launch);
     }
+
+    /* The stage times of a child whose player names no file for them: they go to stderr then, which is NUL in the child. Once the
+     * child has ended, this copies them to the player's stderr, on the sampler thread. Their tag is not the player's, so that no
+     * reader of the player's records counts them. The file goes with the child's folder. */
+    struct StageTimes
+    {
+        const QString folder, launch;
+
+        ~StageTimes()
+        {
+            QFile file(folder + QLatin1Char('/') + launch);
+            if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+            const QByteArray mark = "[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ';
+            while (!file.atEnd())
+            {
+                const QByteArray line = mark + file.readLine().replace("[mlv-stage-timing] ", "").trimmed() + '\n';
+                std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
+            }
+            std::fflush(stderr);
+        }
+    };
 
     static Outcome fallback(const QString &reason)
     {
@@ -244,12 +272,17 @@ private:
         if (!clip.isTheOpenClip()) return fallback(QStringLiteral("clip_changed"));
         if (!clip.held()) return fallback(QStringLiteral("clip_in_use"));
         /* The other files the decoder would open by name, which nothing here holds. The dark frame: any name that
-         * ReceiptApplier would try. A pixel map: one in the current folder, where the player's decoder looks. The child has
-         * another current folder, an empty one, so none that comes later reaches it. */
+         * ReceiptApplier would try. A pixel map: one in the current folder, where the player's decoder looks, and only when it
+         * would look there (llrawproc.c, pixelproc.c): with the raw fixes on, for a .fpm unless the focus pixels are off, for a
+         * .bpm only when the bad pixels come from a map. The folder can be on a share that hangs. The child has another current
+         * folder, an empty one, so none that comes later reaches it. */
         ReceiptSettings receipt = job.receipt;
         if (receipt.darkFrameFileName().endsWith(QStringLiteral("mlv"), Qt::CaseInsensitive))
             return fallback(QStringLiteral("external_dark_frame"));
-        if (QFileInfo::exists(open.pixelMap + QStringLiteral(".fpm")) || QFileInfo::exists(open.pixelMap + QStringLiteral(".bpm")))
+        const int focusPixels = receipt.focusPixels() == -1 ? open.focusPixels : receipt.focusPixels();
+        if (receipt.rawFixesEnabled()
+            && ((focusPixels != 0 && QFileInfo::exists(open.pixelMap + QStringLiteral(".fpm")))
+                || (receipt.badPixels() == 3 && QFileInfo::exists(open.pixelMap + QStringLiteral(".bpm")))))
             return fallback(QStringLiteral("pixel_map_file"));
         const QByteArray openIndex = Sampler::clipIndex(&open.read->clip);
 
@@ -269,16 +302,18 @@ private:
             || !Source::localFolder(QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)))))
             return fallback(QStringLiteral("temp_not_local"));
 
-        // Declared in this order so the child is gone before its settings folder is removed.
+        // Declared in this order so the child is gone before its stage times are read, and those before its folder is removed.
         QTemporaryDir settings;
         if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
+        const StageTimes times{settings.path(), QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid())
+                                                    + QString::fromLatin1(request.nonce)};
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
         const Teardown teardown{jobObject, process};
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
-        nameOutputs(env, request.nonce);
+        nameOutputs(env, times.launch);
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settings.path());
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);

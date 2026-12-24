@@ -1,6 +1,8 @@
 include(../common/test_defaults.pri)
 
 QT += core gui opengl
+# test_look_assist_sampler_process.cpp counts file lookups through a QAbstractFileEngineHandler
+win32:greaterThan(QT_MAJOR_VERSION, 5): QT += core-private
 
 TEMPLATE = app
 TARGET = pipeline_tests

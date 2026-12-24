@@ -6863,12 +6863,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     // copy below; the A/V anchor reads it (m_lastPlaybackPresentEndStageTime), the end-of-present time only when nothing stamped.
     double presentHandOffStageTime = 0.0;
     // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: whether the Look Assist sampler worked, read right before each presenter that
-    // uploads the blur is called and right after it returns.
+    // uploads the blur is called and, once the hand-off is stamped, right after it returned.
     uint64_t samplerActivityBefore = 0, samplerActivityAfter = 0;
     auto notePresentHandOff = [this, &presentHandOffStageTime, &samplerActivityAfter]( bool presented )
     {
-        samplerActivityAfter = m_dynamicLookAssistSampler.activity();
         if( presented ) presentHandOffStageTime = mlv_stage_timing_now();
+        samplerActivityAfter = m_dynamicLookAssistSampler.activity();
         return presented;
     };
     const size_t expectedAmazeTextureRawFloats =
@@ -6902,7 +6902,8 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         QString textureRenderer;
         GpuAmazeDebayerBackendTiming textureTiming;
         bool presentedAmazeTexture = false;
-        if( GpuDisplayWindow::isActive() )
+        const bool gpuWindowPresents = GpuDisplayWindow::isActive();
+        if( gpuWindowPresents )
         {
             samplerActivityBefore = m_dynamicLookAssistSampler.activity();
             presentedAmazeTexture = GpuDisplayWindow::presentAmazePostWbTextureIfActive(
@@ -6916,9 +6917,6 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 &textureReason,
                 &textureRenderer,
                 &textureTiming );
-            samplerActivityAfter = m_dynamicLookAssistSampler.activity();
-            noteWindowBlurUpload( playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ),
-                                  static_cast<int>( display_frame ) );
             m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
             m_lastPresentTailTimingKnown = true;
             if( presentedAmazeTexture )
@@ -6943,6 +6941,9 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 &textureTiming );
         }
         framePresentedByViewport = notePresentHandOff( presentedAmazeTexture );
+        if( gpuWindowPresents )
+            noteWindowBlurUpload( playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ),
+                                  static_cast<int>( display_frame ) );
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_amaze_texture_present_active"),
             framePresentedByViewport );

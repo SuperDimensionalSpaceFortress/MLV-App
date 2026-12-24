@@ -228,12 +228,9 @@ TEST(LookAssistSamplerProcessWiring, EveryPresenterAttemptNotesItsOwnUpload)
         if (!adjacent) std::fprintf(stderr, "no activity read right before: %s\n", presenter);
         ASSERT_TRUE(adjacent);
     }
-    // ... and first thing after its return: as notePresentHandOff begins, or, with no such wrapper, as the next statement.
+    // ... and after its return in notePresentHandOff (TheHandOffIsStampedBeforeTheActivityIsRead), before any use.
     ASSERT_TRUE(body.simplified().contains(QStringLiteral(
-        "( bool presented ) { samplerActivityAfter = m_dynamicLookAssistSampler.activity(); if( presented )")));
-    ASSERT_TRUE(body.simplified().contains(QStringLiteral(
-        "&textureRenderer, &textureTiming ); samplerActivityAfter = m_dynamicLookAssistSampler.activity(); noteWindowBlurUpload(")));
-    ASSERT_EQ(2, static_cast<int>(body.count(QStringLiteral("samplerActivityAfter = m_dynamicLookAssistSampler.activity();"))));
+        "framePresentedByViewport = notePresentHandOff( presentedAmazeTexture ); if( gpuWindowPresents ) noteWindowBlurUpload(")));
 
     const int window = body.indexOf(QStringLiteral("GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive("));
     const int firstBefore = body.lastIndexOf(before, window);
@@ -261,6 +258,25 @@ TEST(LookAssistSamplerProcessWiring, EveryPresenterAttemptNotesItsOwnUpload)
     const QString presented = samplerWiringBody(source, QStringLiteral("void MainWindow::notePlaybackSmokePresentedFrame("));
     const int reported = presented.indexOf(QStringLiteral("m_playbackSlipHistogram.notePresentSetup("));
     ASSERT_TRUE(reported > 0 && presented.indexOf(QStringLiteral("noteSteadyBlurUpload( m_lastPresentBlurUpload,")) > reported);
+}
+
+// The audio is placed by the hand-off stamp, so nothing of this card comes between a presenter's return and that stamp. RED on
+// 0491d784, where a thread held at the activity read stamped the hand-off that much too late.
+TEST(LookAssistSamplerProcessWiring, TheHandOffIsStampedBeforeTheActivityIsRead)
+{
+    const QString source = samplerWiringSource(QStringLiteral("platform/qt/MainWindow.cpp"));
+    const QString body = samplerWiringBody(source, QStringLiteral("void MainWindow::presentPlaybackPreparedFrame(")).simplified();
+    ASSERT_TRUE(body.contains(QStringLiteral(
+        "( bool presented ) { if( presented ) presentHandOffStageTime = mlv_stage_timing_now(); "
+        "samplerActivityAfter = m_dynamicLookAssistSampler.activity(); return presented; };")));
+    ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("samplerActivityAfter = "))) - 1);   // the declaration is the other
+    // The one route whose presenters are not called inside notePresentHandOff.
+    const int presenter = body.indexOf(QStringLiteral("presentedAmazeTexture = GpuDisplayWindow::presentAmazePostWbTextureIfActive("));
+    const int stamp = body.indexOf(QStringLiteral("notePresentHandOff( presentedAmazeTexture );"), presenter);
+    ASSERT_TRUE(presenter > 0 && stamp > presenter);
+    const QString between = body.mid(presenter, stamp - presenter);
+    ASSERT_FALSE(between.contains(QStringLiteral("activity()")));
+    ASSERT_FALSE(between.contains(QStringLiteral("BlurUpload")));
 }
 
 // The GPU window has two more routes that upload the blur. slip_summary does not count their setups, so each hands its upload to
