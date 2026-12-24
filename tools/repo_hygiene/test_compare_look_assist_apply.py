@@ -289,7 +289,7 @@ class DynamicCompletionTests(unittest.TestCase):
                    "checked=1 action_checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
     triggered = line("11.001", "0x1", "play.triggered.end", "checked=1 reason=no_audio action_checked=1 position=0"
                      + " play_raw=1 play_iso=1 play_interp=0 play_alias=0 play_fullres=1"
-                     + " play_force_mean=1 play_disable_alias=0"
+                     + " play_force_mean=1 play_disable_alias=0 play_scale=1"
                      + " binding_sha256=" + "c" * 64 + " open_generation=3")
     play = "\n".join((toggle, toggled, trigger, triggered))
 
@@ -354,6 +354,57 @@ class DynamicCompletionTests(unittest.TestCase):
         self.assertFalse(compare.run(preview, preview, require_dynamic=True)["failures"])
         rescued = good.replace("dual_iso_alias_map=0", "dual_iso_alias_map=1")
         self.assertFalse(compare.run(rescued, rescued, require_dynamic=True)["failures"])
+
+    def test_alias_controls_follow_the_scale_at_each_play(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for scale in (1, 2, 4, 8):
+            fixed = good.replace("scale_request=1", f"scale_request={scale}").replace(
+                "play_scale=1", f"play_scale={scale}")
+            for authored in (0, 1):
+                for alias in (0, 1):
+                    for disabled in (0, 1):
+                        trace = fixed.replace("dual_iso_alias_map=0", f"dual_iso_alias_map={authored}").replace(
+                            "play_alias=0", f"play_alias={alias}").replace(
+                            "play_disable_alias=0", f"play_disable_alias={disabled}")
+                        expected = (alias == authored or (not alias and scale != 2)) and (not disabled or scale >= 4)
+                        with self.subTest(scale=scale, authored=authored, alias=alias, disabled=disabled):
+                            report = compare.run(trace, trace, require_dynamic=True)
+                            self.assertEqual(expected, not report["failures"])
+        # A second Play with an impossible downgrade must fail even after a good first Play.
+        bad = good + "\n" + self.play.replace("play_disable_alias=0", "play_disable_alias=1")
+        self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_play_scale_is_required_and_compared_in_strict_replay(self):
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        for replacement in ("", "play_scale=0", "play_scale=3", "play_scale=01", "play_scale=1 play_scale=1"):
+            bad = good.replace("play_scale=1", replacement)
+            with self.subTest(value=replacement):
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        changed = good.replace("play_scale=1", "play_scale=2")
+        self.assertTrue(compare.run(changed, changed, require_dynamic=True)["failures"])
+        self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+
+    def test_play_scale_comes_from_the_applied_dual_iso_policy(self):
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            source = stream.read()
+        evidence, policy = source.split("const auto replayEvidence =", 1)[1].split(
+            "void MainWindow::applyEffectiveDualIsoPlaybackSettings(", 1)
+        policy = policy.split("const bool changed =", 1)[0]
+        self.assertIn(" play_scale=%10", evidence)
+        self.assertIn(".arg( m_dualIsoPlaybackPolicyScale )", evidence)
+        self.assertIn("const int effectiveScale = effectivePlaybackScaleFactorForRequest();", policy)
+        self.assertIn("m_dualIsoPlaybackPolicyScale = effectiveScale;", policy)
+        self.assertIn("effectiveScale );", policy)
+        self.assertIn("scaleGate = ( effectiveScale >= 4 )", policy)
+
+    def test_default_comparison_cannot_hide_early_play_with_a_separator(self):
+        ordinary = line("00.000", "0x1", "ordinary", "ok=1")
+        for sep in ("\n", "\r\n", "\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=sep):
+                early = ordinary + sep + arm(play_first=True)
+                self.assertTrue(compare.run(early, early)["failures"])
+                normal = ordinary + sep + arm()
+                self.assertEqual(sep in ("\n", "\r\n"), not compare.run(normal, normal)["failures"])
 
     def test_record_separator_cannot_hide_a_complete_dynamic_off(self):
         first = "[2026-11-05T10:39:10.951Z] [INFO] [0x1] ordinary message"

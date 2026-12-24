@@ -6,6 +6,16 @@
 namespace look_assist_lifecycle
 {
 
+// setReceipt publishes derived processing levels while the worker is away.
+// Clear them only on the landing comparison's copy. The RAW controls and
+// calibration remain part of the grade and the saved receipt stays intact.
+template<class Receipt>
+inline void clearDerivedDualIsoLevels( Receipt &snapshot )
+{
+    snapshot.setDualIsoWhite( 0 );
+    snapshot.setDualIsoBlack( 0 );
+}
+
 // Manual sampling stays useful after a trim. Keep the source bounds and
 // ordering strict, including a singleton produced by a constant scene.
 template<class Curve>

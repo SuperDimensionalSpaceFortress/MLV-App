@@ -26781,6 +26781,7 @@ QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot
     live.setCutIn( 0 );
     live.setCutOut( 0 );
     live.setLastPlaybackPosition( 0 );
+    look_assist_lifecycle::clearDerivedDualIsoLevels( live );
     QByteArray bytes;
     QXmlStreamWriter writer( &bytes );
     writer.writeStartElement( QStringLiteral("controls") );
@@ -34076,7 +34077,7 @@ void MainWindow::on_actionPlay_triggered(bool checked)
         // The toggle has applied the runtime policy. Keep overrides separate
         // from selected controls and from the pre-Play grade binding.
         return QStringLiteral(" binding_sha256=%1 open_generation=%2 play_raw=%3 play_iso=%4 play_interp=%5"
-                              " play_alias=%6 play_fullres=%7 play_force_mean=%8 play_disable_alias=%9")
+                              " play_alias=%6 play_fullres=%7 play_force_mean=%8 play_disable_alias=%9 play_scale=%10")
             .arg( dynamicReplayBinding() ).arg( m_clipOpenGeneration )
             .arg( llrpGetFixRawMode( m_pMlvObject ) )
             .arg( llrpGetDualIsoMode( m_pMlvObject ) )
@@ -34084,7 +34085,8 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             .arg( llrpGetDualIsoAliasMapMode( m_pMlvObject ) )
             .arg( llrpGetDualIsoFullResBlendingMode( m_pMlvObject ) )
             .arg( llrpGetDualIsoPlaybackForceMean23( m_pMlvObject ) )
-            .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject ) );
+            .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject ) )
+            .arg( m_dualIsoPlaybackPolicyScale );
     };
     //If no audio, we have nothing to do here
     if( !doesMlvHaveAudio( m_pMlvObject ) )
@@ -34135,7 +34137,13 @@ void MainWindow::on_actionPlay_triggered(bool checked)
 
 void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
 {
+    m_dualIsoPlaybackPolicyScale = 0;
     if( !m_fileLoaded ) return;
+
+    // Record the scale that chose both alias overrides, even if the flags
+    // themselves do not change. Reading it again at trigger time can differ.
+    const int effectiveScale = effectivePlaybackScaleFactorForRequest();
+    m_dualIsoPlaybackPolicyScale = effectiveScale;
 
     const DualIsoPlaybackRuntimeSettings settings = effectiveDualIsoPlaybackRuntimeSettings(
                 playbackPolicyActive(),
@@ -34146,7 +34154,7 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
                 toolButtonDualIsoAliasMapCurrentIndex(),
                 toolButtonDualIsoFullresBlendingCurrentIndex(),
                 ui->actionUseFastProcessingForPlayback->isChecked(),
-                effectivePlaybackScaleFactorForRequest() );
+                effectiveScale );
 
     const int mean23OverrideValue = settings.playbackForceMean23 ? 1 : 0;
 
@@ -34154,7 +34162,6 @@ void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )
      * / FR-blending downgrade IF the runtime scale is >= 4". We use the
      * same resolved scale as the render request so the policy decision tracks
      * the actual buffer the worker thread renders. */
-    const int effectiveScale = effectivePlaybackScaleFactorForRequest();
     const bool scaleGate = ( effectiveScale >= 4 );
     const bool dualIsoActive =
         m_fileLoaded

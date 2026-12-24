@@ -1123,6 +1123,7 @@ private:
     bool m_zoomModeChanged;
     bool m_playbackStopped;
     bool m_dualIsoPlaybackPreviewActive;
+    int m_dualIsoPlaybackPolicyScale = 0;
     /* Phase 4E: Playback Quality state. m_playbackQualityMode reflects the
      * persisted user choice; m_playbackQualityActiveScale and
      * m_playbackQualityActiveHq reflect the *effective* state for the next

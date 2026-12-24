@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <tuple>
 #include <vector>
 
 using namespace lookassist;
@@ -131,6 +132,49 @@ TEST(LookAssistDynamic, ManualRecutKeepsOnlyOrderedSourceKeys)
     ASSERT_FALSE(look_assist_lifecycle::curveFitsSource(curve, 600));
 }
 
+TEST(LookAssistDynamic, PublishingProcessingLevelsDoesNotChangeTheSamplingGrade)
+{
+    // At clip open the sanitizer has cleared both derived levels. A baseline
+    // refresh can save the decoder's processing levels before sampling ends.
+    const auto grade = [](ReceiptSettings live) {
+        look_assist_lifecycle::clearDerivedDualIsoLevels(live);
+        return std::make_tuple(live.dualIsoWhite(), live.dualIsoBlack(), live.rawWhite(),
+                               live.rawBlack(), live.dualIsoEvCorrection(), live.dualIsoBlackDelta());
+    };
+    for (bool dualIso : {false, true})
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(receipt.wasNeverLoaded());
+        ASSERT_EQ(0u, receipt.dualIsoWhite());
+        ASSERT_EQ(0u, receipt.dualIsoBlack());
+        receipt.setDualIsoForced(dualIso ? 2 : 0);
+        receipt.setDualIso(dualIso ? 1 : 0);
+        receipt.setRawWhite(15000);
+        receipt.setRawBlack(20480);
+        const auto launch = grade(receipt);
+        // setReceipt saves processing levels on *both* kinds of first open.
+        const unsigned white = dualIso ? 59580u : 15000u;
+        const unsigned black = dualIso ? 8192u : 2048u;
+        receipt.setDualIsoWhite(white);
+        receipt.setDualIsoBlack(black);
+        ASSERT_TRUE(grade(receipt) == launch);
+        ASSERT_EQ(white, receipt.dualIsoWhite());
+        ASSERT_EQ(black, receipt.dualIsoBlack());
+        auto edited = receipt;
+        edited.setRawWhite(14999);
+        ASSERT_FALSE(grade(edited) == launch);
+        edited = receipt;
+        edited.setRawBlack(20481);
+        ASSERT_FALSE(grade(edited) == launch);
+        edited = receipt;
+        edited.setDualIsoEvCorrection(-800);
+        ASSERT_FALSE(grade(edited) == launch);
+        edited = receipt;
+        edited.setDualIsoBlackDelta(23);
+        ASSERT_FALSE(grade(edited) == launch);
+    }
+}
+
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
 {
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
@@ -149,6 +193,12 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     ASSERT_TRUE(inputs.contains(QStringLiteral("live.setTemperature( 6000 );")));
     ASSERT_TRUE(inputs.contains(QStringLiteral("live.setTint( 0 );")));
     ASSERT_FALSE(inputs.contains(QStringLiteral("live.setRawBlack(")));
+    ASSERT_FALSE(inputs.contains(QStringLiteral("live.setRawWhite(")));
+    const auto clear = QStringLiteral("look_assist_lifecycle::clearDerivedDualIsoLevels( live );");
+    const int normalized = inputs.indexOf(clear);
+    ASSERT_TRUE(normalized > inputs.indexOf(QStringLiteral("captureReceiptControls( &live );")));
+    ASSERT_TRUE(normalized < inputs.indexOf(QStringLiteral("writeXmlElementsToFile( &writer, &live );")));
+    ASSERT_FALSE(src.mid(replay, start - replay).contains(clear));
     ASSERT_TRUE(src.mid(replay, start - replay).contains(QStringLiteral("writeXmlElementsToFile( &writer, &live );")));
     ASSERT_TRUE(src.contains(QStringLiteral("job.receipt.rawBlack() == ui->horizontalSliderRawBlack->value()")));
     const int copy = src.indexOf(QStringLiteral("job.receipt = *receipt;"), replay);

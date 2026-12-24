@@ -73,7 +73,7 @@ _INPUT_CHOICES = {
     "raw_black": range(655351), "raw_white": range(65536),
 }
 _PLAY_RUNTIME = ("play_raw", "play_iso", "play_interp", "play_alias",
-                 "play_fullres", "play_force_mean", "play_disable_alias")
+                 "play_fullres", "play_force_mean", "play_disable_alias", "play_scale")
 _PLAY_EVENTS = ("play.toggled.begin", "play.toggled.end", "play.triggered.begin", "play.triggered.end")
 _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
                    "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
@@ -242,6 +242,13 @@ def _runtime_matches_selection(selected, runtime):
     """Mirror DualIsoPlaybackPolicy for the selected settings of this Play."""
     if not selected or selected["dual_iso_mode"] != runtime["play_iso"]:
         return False
+    # gui_smoke.visual_state also reports the resolved scale. A different
+    # scale at Play cannot establish replay of that fixed selection.
+    scale = runtime["play_scale"]
+    if selected["scale_request"] != scale:
+        return False
+    if runtime["play_disable_alias"] == "1" and scale not in ("4", "8"):
+        return False
     mode = runtime["play_iso"]
     if mode != "1" or runtime["play_raw"] == "0":
         if runtime["play_force_mean"] != "0" or runtime["play_disable_alias"] != "0":
@@ -250,8 +257,8 @@ def _runtime_matches_selection(selected, runtime):
     if mode == "2":  # Explicit preview overrides all three controls.
         return actual == ("1", "0", "0")
     authored = selected["dual_iso_interp"], selected["dual_iso_alias_map"], selected["dual_iso_fullres"]
-    # Automatic HQ rescue may relax the alias map but cannot turn it on.
-    return actual == authored or (mode == "1" and actual == (authored[0], "0", authored[2]))
+    # DualIsoPlaybackPolicy suppresses automatic alias relaxation at x2.
+    return actual == authored or (mode == "1" and scale != "2" and actual == (authored[0], "0", authored[2]))
 
 
 def dynamic_replay(rows, arm):
@@ -376,7 +383,7 @@ def dynamic_replay(rows, arm):
             # The triggered handler can wrap to the first frame after the toggle.
             keys = ("position",) + _PLAY_RUNTIME
             for key in _PLAY_RUNTIME:
-                valid = ("0", "1", "2") if key == "play_iso" else ("0", "1")
+                valid = {"play_iso": ("0", "1", "2"), "play_scale": ("1", "2", "4", "8")}.get(key, ("0", "1"))
                 if fields.get(key) not in valid:
                     return events, f"{arm}: invalid runtime {key} at line {number}"
             if not _runtime_matches_selection(play_selection, fields):
@@ -451,10 +458,9 @@ def run(control_text, treatment_text, require_walk=False, require_surface_search
     treatment = parse_log(treatment_text, strict_inputs=require_dynamic)
     failures = []
     replays = {}
-    if require_dynamic:
-        for role, text in (("control", control_text), ("treatment", treatment_text)):
-            if re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
-                failures.append(f"{role}: unsupported log record separator")
+    for role, text in (("control", control_text), ("treatment", treatment_text)):
+        if re.search(r"\r(?!\n)|[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+            failures.append(f"{role}: unsupported log record separator")
     for rows, arm in ((control, "control"), (treatment, "treatment")):
         failures.extend(requirement_failures(rows, arm, require_walk, require_surface_search))
         if require_dynamic:
