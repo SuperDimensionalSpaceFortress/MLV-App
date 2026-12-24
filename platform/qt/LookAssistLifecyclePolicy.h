@@ -249,13 +249,16 @@ inline bool sampleMatchesExpectedSource( const QByteArray &expectedStamp,
     return !expectedStamp.isEmpty() && actualStamp == expectedStamp;
 }
 
-// File-backed sources (non-empty expected stamp) must prove the reopened
-// worker handles matched. Formats without file-backed openStamp handles
-// (MotionCam RAW count 0, CinemaDNG directory null handle) rely on the
-// visit, generation, receipt and cut guards instead.
-inline bool sourceIdentityAccepted( const QByteArray &expectedStamp,
+// File-backed sources (hasFileHandles == true) must carry a non-empty expected
+// stamp and prove the reopened worker handles matched; an unreadable metadata
+// read on a file-backed clip fails closed instead of skipping verification.
+// Formats without stampable handles (MotionCam RAW filenum == 0, CinemaDNG
+// file[0] == nullptr) rely on the visit, generation, receipt and cut guards.
+inline bool sourceIdentityAccepted( bool hasFileHandles,
+                                    const QByteArray &expectedStamp,
                                     bool workerMatched )
 {
+    if( hasFileHandles ) return !expectedStamp.isEmpty() && workerMatched;
     return expectedStamp.isEmpty() || workerMatched;
 }
 

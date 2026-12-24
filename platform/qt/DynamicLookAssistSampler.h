@@ -53,6 +53,7 @@ public:
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
         QByteArray expectedSourceStamp;
+        bool requireSourceIdentity = false;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     };
 
@@ -296,7 +297,7 @@ private:
                 obj->file, obj->filenum );
             return look_assist_lifecycle::sampleMatchesExpectedSource( task.job.expectedSourceStamp, actual );
         };
-        const bool checkSourceIdentity = !task.job.expectedSourceStamp.isEmpty();
+        const bool checkSourceIdentity = task.job.requireSourceIdentity || !task.job.expectedSourceStamp.isEmpty();
 
         mlvObject_t *privateMlv = openPrivateClipForSampling( task.job.clipPath );
         if( !privateMlv )

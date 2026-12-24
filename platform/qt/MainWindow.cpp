@@ -9860,6 +9860,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
     if( !options.receiptPath.isEmpty() )
     {
         trace(QStringLiteral("receipt-begin"));
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
+        }
         ReceiptSettings receipt;
         QString receiptError;
         if( !ReceiptLoader::loadFromFile( options.receiptPath, &receipt, &receiptError ) )
@@ -9868,6 +9873,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
             if( !receiptError.isEmpty() ) err << "[PROFILE] DETAIL: " << receiptError << "\n";
             trace(QStringLiteral("receipt-failed"));
             return 5;
+        }
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
         }
 
         if( !receiptFileDeclaresLookAssistEnabled( options.receiptPath ) )
@@ -9887,6 +9897,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         {
             setSliders( &receipt, false );
         }
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
+        }
         const bool previousDontDraw = m_dontDraw;
         m_dontDraw = true;
         qApp->processEvents( QEventLoop::AllEvents );
@@ -9901,6 +9916,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
         trace(QStringLiteral("receipt-complete"));
     }
 
+    if( !automatedLookBudgetAvailable() )
+    {
+        recordAutomatedLookRefusal( "profile-entry", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+        return 14;
+    }
     if( options.rawCacheMB > 0 )
     {
         setMlvCpuCores( m_pMlvObject, std::max( 1, options.cacheCpuCores ) );
@@ -11055,7 +11075,11 @@ int MainWindow::runHeadlessPlaybackProfile(const PlaybackProfileOptions & option
                                                           playGateMinPlayWindowSeconds() );
         playActionGateRefused = !playActionAdmitted;
         playActionSmokeStarted = playActionAdmitted && ui->actionPlay->isChecked();
-        if( playActionSmokeStarted ) playActionClock.start();
+        if( playActionSmokeStarted )
+        {
+            playActionClock = m_lastProgrammaticPlayStartClock;
+            if( !playActionClock.isValid() ) playActionClock.start();
+        }
         qApp->processEvents( QEventLoop::AllEvents );
         bool playActionEndedEarly = false;
         playback_frame_range::PlayStopState playActionState = playback_frame_range::PlayStopState::Continue;
@@ -11972,6 +11996,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         }
     }
 
+    if( !automatedLookBudgetAvailable() )
+    {
+        recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+        return 14;
+    }
     if( !options.receiptPath.isEmpty() )
     {
         ReceiptSettings receipt;
@@ -11983,6 +12012,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
             if( !receiptError.isEmpty() )
                 err << "[GUI-SMOKE] DETAIL: " << receiptError << "\n";
             return 5;
+        }
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
         }
 
         if( options.disableLookAssist )
@@ -11999,6 +12033,11 @@ int MainWindow::runGuiPlaybackSmoke(const GuiPlaybackSmokeOptions & options)
         else
         {
             setSliders( &receipt, false );
+        }
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "gui-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return 14;
         }
         qApp->processEvents( QEventLoop::AllEvents );
         if( !problems.isEmpty() )
@@ -27300,6 +27339,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.anchorKeyframe.tint = ui->horizontalSliderTint->value();
     job.wbBounds = wbBounds;
     job.downscaleFactor = ds;
+    job.requireSourceIdentity =
+        visual_capture_source_difference::SourceWriteGuard::hasFileHandles( m_pMlvObject->file, m_pMlvObject->filenum );
     job.expectedSourceStamp =
         ( m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )
           && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
@@ -27341,12 +27382,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     if( sampledTicket )
         lookassist::LookAssistKeyframeCurve::parse( receipt->lookAssistKeyframes(), &savedCurve );
     const auto sampledSourceStamp = job.expectedSourceStamp;
+    const bool sampledRequireSourceIdentity = job.requireSourceIdentity;
     m_completedLookSample = {};
     m_dynamicLookAssistSampler.start(
         std::move( job ),
         this,
         [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
-         sampledTicket, savedCurve, totalFrames, sampledSourceStamp]( const DynamicLookAssistSampler::Result &result )
+         sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity]( const DynamicLookAssistSampler::Result &result )
         {
             const auto resumeIfWaiting = [this]( const void *identity )
             {
@@ -27358,7 +27400,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             const bool preparing = sampledDeadline != std::chrono::steady_clock::time_point::max()
                 || currentLookTimer().isValid() || m_nextClipAdmission.pending();
             const bool sourceVerified = look_assist_lifecycle::sourceIdentityAccepted(
-                sampledSourceStamp, result.sourceIdentityMatched );
+                sampledRequireSourceIdentity, sampledSourceStamp, result.sourceIdentityMatched );
             const bool sourceMismatch = !sourceVerified
                 || ( !sampledSourceStamp.isEmpty() && !m_clipOpenSourceStamp.isEmpty()
                      && sampledSourceStamp != m_clipOpenSourceStamp );
@@ -27407,9 +27449,10 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
 
             const QString deliveredKeys = landedCurve.serialize();
             const QString measuredKeys = result.curve.serialize();
+            const bool liveTrimOnly = savedCurve.isEmpty() && ( dExp || dTemp || dTint );
             const QString curveSource = ( deliveredKeys == measuredKeys )
                 ? QStringLiteral("measured")
-                : QStringLiteral("saved_edit");
+                : ( liveTrimOnly ? QStringLiteral("live_trim") : QStringLiteral("saved_edit") );
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
@@ -32768,6 +32811,12 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
             qApp->exit( 3 );
             return;
         }
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "auto-session-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            qApp->exit( 14 );
+            return;
+        }
         if( ui->actionAutoPlayNext && !ui->actionAutoPlayNext->isChecked() )
         {
             ui->actionAutoPlayNext->setChecked( true );
@@ -32779,6 +32828,12 @@ void MainWindow::maybeStartAutoSessionSmokeFromEnv( void )
         }
         this->raise();
         this->activateWindow();
+        if( !automatedLookBudgetAvailable() )
+        {
+            recordAutomatedLookRefusal( "auto-session-smoke", QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            qApp->exit( 14 );
+            return;
+        }
         if( SESSION_ACTIVE_CLIP_ROW != 0 && m_pProxyModel && m_pModel )
         {
             const QModelIndex firstIdx = m_pProxyModel->mapFromSource( m_pModel->index( 0, 0, QModelIndex() ) );
@@ -41427,6 +41482,7 @@ bool MainWindow::programmaticPlay( const char *site, double requestedSeconds )
     m_playRequestedSeconds = requestedSeconds;
     m_playPaceFps = verdict.paceFps;
     m_playPaceHistory = playback_frame_range::PlayPaceHistory();
+    m_lastProgrammaticPlayStartClock.start();
     ui->actionPlay->trigger();   // allowlisted: the gate's own Play
     return true;
 }

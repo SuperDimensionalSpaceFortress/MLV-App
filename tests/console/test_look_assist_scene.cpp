@@ -6657,17 +6657,20 @@ TEST(LookAssistScene, AutomatedPlaybackChecksReadinessBeforeTheMeasurement)
     const int gate = source.indexOf( QStringLiteral("bool MainWindow::programmaticPlay(") );
     const int check = source.indexOf( QStringLiteral("waitForAutomatedLookAssist( site"), gate );
     const int admit = source.indexOf( QStringLiteral("m_programmaticPlayLedger.admit( verdict )"), gate );
+    const int playClockStart = source.indexOf( QStringLiteral("m_lastProgrammaticPlayStartClock.start();"), admit );
+    const int actionTrigger = source.indexOf( QStringLiteral("ui->actionPlay->trigger();"), admit );
     ASSERT_TRUE( gate > 0 && gate < check && check < admit );
+    ASSERT_TRUE( playClockStart > admit && actionTrigger > playClockStart );
     const int refusal = source.indexOf( QStringLiteral("verdict.reason = \"LOOK_ASSIST_NOT_READY\""), check );
     const int adopt = source.indexOf( QStringLiteral("if( alreadyPlaying && verdict.ok )"), check );
     ASSERT_TRUE( source.mid( adopt, admit - adopt ).contains( QStringLiteral("PLAY_ALREADY_RUNNING") ) );
     ASSERT_FALSE( source.mid( adopt, admit - adopt ).contains( QStringLiteral("return true;") ) );
     ASSERT_TRUE( check < refusal && refusal < adopt && adopt < admit );
     const int exercise = source.indexOf( QStringLiteral("programmaticPlay( \"profile-exercise-play-action\"") );
-    const int profileClock = source.indexOf( QStringLiteral("playActionClock.start()") );
-    const int profileElapsed = source.indexOf( QStringLiteral("playActionClock.elapsed()") );
+    const int profileClock = source.indexOf( QStringLiteral("playActionClock = m_lastProgrammaticPlayStartClock;") );
+    const int profileElapsed = source.indexOf( QStringLiteral("playActionClock.elapsed()"), exercise );
     ASSERT_TRUE( exercise > 0 && exercise < profileClock && profileClock < profileElapsed );
-    ASSERT_TRUE( source.contains( QStringLiteral("if( playActionSmokeStarted ) playActionClock.start();") ) );
+    ASSERT_TRUE( source.contains( QStringLiteral("if( playActionSmokeStarted )\n        {\n            playActionClock = m_lastProgrammaticPlayStartClock;") ) );
     ASSERT_TRUE( source.contains( QStringLiteral("if( !playActionClock.isValid() || !ui->actionPlay->isChecked() ) return;") ) );
     const int disconnect = source.indexOf( QStringLiteral("disconnect( readyConnection );"), profileClock );
     const int stop = source.indexOf( QStringLiteral("ui->actionPlay->setChecked( false )"), profileElapsed );
@@ -6971,6 +6974,43 @@ TEST(LookAssistLifecycle, R17ProfileCacheWaitAndFinalPumpRespectRemainingBudget)
     ASSERT_TRUE( openCompleteAt > 0 && receiptBeginAt > openCompleteAt );
     ASSERT_TRUE( src.mid( openCompleteAt, receiptBeginAt - openCompleteAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
     ASSERT_TRUE( src.mid( openCompleteAt, receiptBeginAt - openCompleteAt ).contains( QStringLiteral("return 14;") ) );
+    const int receiptLoadAt = src.indexOf( QStringLiteral("ReceiptLoader::loadFromFile( options.receiptPath"), receiptBeginAt );
+    ASSERT_TRUE( receiptLoadAt > receiptBeginAt );
+    ASSERT_TRUE( src.mid( receiptBeginAt, receiptLoadAt - receiptBeginAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( receiptBeginAt, receiptLoadAt - receiptBeginAt ).contains( QStringLiteral("return 14;") ) );
+    const int receiptApplyAt = src.indexOf( QStringLiteral("*ACTIVE_RECEIPT = receipt;"), receiptLoadAt );
+    ASSERT_TRUE( receiptApplyAt > receiptLoadAt );
+    ASSERT_TRUE( src.mid( receiptLoadAt, receiptApplyAt - receiptLoadAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( receiptLoadAt, receiptApplyAt - receiptLoadAt ).contains( QStringLiteral("return 14;") ) );
+    const int receiptPumpAt = src.indexOf( QStringLiteral("const bool previousDontDraw = m_dontDraw;"), receiptApplyAt );
+    ASSERT_TRUE( receiptPumpAt > receiptApplyAt );
+    ASSERT_TRUE( src.mid( receiptApplyAt, receiptPumpAt - receiptApplyAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( receiptApplyAt, receiptPumpAt - receiptApplyAt ).contains( QStringLiteral("return 14;") ) );
+    const int rawCacheAt = src.indexOf( QStringLiteral("if( options.rawCacheMB > 0 )"), receiptPumpAt );
+    ASSERT_TRUE( rawCacheAt > receiptPumpAt );
+    ASSERT_TRUE( src.mid( receiptPumpAt, rawCacheAt - receiptPumpAt ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( receiptPumpAt, rawCacheAt - receiptPumpAt ).contains( QStringLiteral("return 14;") ) );
+
+    const int smokeStart = src.indexOf( QStringLiteral("int MainWindow::runGuiPlaybackSmoke(") );
+    const int smokeLaunchOnly = src.indexOf( QStringLiteral("if( options.launchOnly )"), smokeStart );
+    const int smokeReceiptIf = src.indexOf( QStringLiteral("if( !options.receiptPath.isEmpty() )"), smokeLaunchOnly );
+    const int smokeReceiptLoad = src.indexOf( QStringLiteral("ReceiptLoader::loadFromFile( options.receiptPath"), smokeReceiptIf );
+    const int smokeReceiptApply = src.indexOf( QStringLiteral("*ACTIVE_RECEIPT = receipt;"), smokeReceiptLoad );
+    const int smokeReceiptPump = src.indexOf( QStringLiteral("qApp->processEvents( QEventLoop::AllEvents );"), smokeReceiptApply );
+    ASSERT_TRUE( smokeStart > 0 && smokeLaunchOnly > smokeStart && smokeReceiptIf > smokeLaunchOnly );
+    ASSERT_TRUE( smokeReceiptLoad > smokeReceiptIf && smokeReceiptApply > smokeReceiptLoad && smokeReceiptPump > smokeReceiptApply );
+    ASSERT_TRUE( src.mid( smokeLaunchOnly, smokeReceiptIf - smokeLaunchOnly ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( smokeReceiptLoad, smokeReceiptApply - smokeReceiptLoad ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( smokeReceiptApply, smokeReceiptPump - smokeReceiptApply ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+
+    const int sessionBegin = src.indexOf( QStringLiteral("auto_session_smoke.begin dir=") );
+    const int sessionOpen = src.indexOf( QStringLiteral("openMlvSet( paths );"), sessionBegin );
+    const int sessionAutoNext = src.indexOf( QStringLiteral("if( ui->actionAutoPlayNext && !ui->actionAutoPlayNext->isChecked() )"), sessionOpen );
+    const int sessionActivate = src.indexOf( QStringLiteral("on_listViewSession_activated( firstIdx );"), sessionAutoNext );
+    ASSERT_TRUE( sessionBegin > 0 && sessionOpen > sessionBegin && sessionAutoNext > sessionOpen && sessionActivate > sessionAutoNext );
+    ASSERT_TRUE( src.mid( sessionOpen, sessionAutoNext - sessionOpen ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
+    ASSERT_TRUE( src.mid( sessionOpen, sessionAutoNext - sessionOpen ).contains( QStringLiteral("qApp->exit( 14 );") ) );
+    ASSERT_TRUE( src.mid( sessionAutoNext, sessionActivate - sessionAutoNext ).contains( QStringLiteral("if( !automatedLookBudgetAvailable() )") ) );
 
     const int sliceAt = src.indexOf( QStringLiteral("const auto profileSlice = [this]( int maximum )") );
     const int cacheStart = src.indexOf( QStringLiteral("if( playbackDebayerLabel() == QStringLiteral(\"amaze-cached\") )") );
@@ -7035,18 +7075,46 @@ TEST(LookAssistLifecycle, R17AutomatedBaselineObserverSurvivesPastSixSecondsWith
 TEST(LookAssistLifecycle, R18EmptyStampFormatsStayEligibleWhileMismatchRejects)
 {
     using look_assist_lifecycle::sourceIdentityAccepted;
-    // MotionCam RAW (count 0) and CinemaDNG directories (null handle) yield empty openStamp.
-    ASSERT_TRUE( sourceIdentityAccepted( QByteArray(), false ) );
-    // File-backed MLV clips require a verified worker handle match.
-    ASSERT_FALSE( sourceIdentityAccepted( QByteArray("vol:idx:size:mtime;"), false ) );
-    ASSERT_TRUE( sourceIdentityAccepted( QByteArray("vol:idx:size:mtime;"), true ) );
+    using visual_capture_source_difference::SourceWriteGuard;
+    // MotionCam RAW (filenum == 0) and CinemaDNG directories (filenum == 1, file[0] == nullptr)
+    // have no stampable OS file handles and stay eligible without a stamp.
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE( tmpDir.isValid() );
+    const QString dummyPath = tmpDir.filePath( QStringLiteral("stamp_handle.bin") );
+    QFile dummyFile( dummyPath );
+    ASSERT_TRUE( dummyFile.open( QIODevice::WriteOnly ) );
+    dummyFile.write( "x" );
+    dummyFile.close();
+    FILE *nullHandle = nullptr;
+    FILE *dummyHandle = std::fopen( dummyPath.toLocal8Bit().constData(), "rb" );
+    ASSERT_TRUE( dummyHandle != nullptr );
+    ASSERT_FALSE( SourceWriteGuard::hasFileHandles( &dummyHandle, 0 ) );
+    ASSERT_FALSE( SourceWriteGuard::hasFileHandles( &nullHandle, 1 ) );
+    ASSERT_TRUE( SourceWriteGuard::hasFileHandles( &dummyHandle, 1 ) );
+    std::fclose( dummyHandle );
+
+    ASSERT_TRUE( sourceIdentityAccepted( false, QByteArray(), false ) );
+    // File-backed MLV clips with unreadable metadata (empty stamp) must fail closed,
+    // even if a worker ever reported sourceIdentityMatched = true.
+    ASSERT_FALSE( sourceIdentityAccepted( true, QByteArray(), false ) );
+    ASSERT_FALSE( sourceIdentityAccepted( true, QByteArray(), true ) );
+    // File-backed MLV clips with a non-empty stamp require a verified worker handle match.
+    ASSERT_FALSE( sourceIdentityAccepted( true, QByteArray("vol:idx:size:mtime;"), false ) );
+    ASSERT_TRUE( sourceIdentityAccepted( true, QByteArray("vol:idx:size:mtime;"), true ) );
+
+    const QString sampler = readRepoFile( QStringLiteral("platform/qt/DynamicLookAssistSampler.h") );
+    ASSERT_TRUE( sampler.contains( QStringLiteral("bool requireSourceIdentity = false;") ) );
+    ASSERT_TRUE( sampler.contains( QStringLiteral("const bool checkSourceIdentity = task.job.requireSourceIdentity || !task.job.expectedSourceStamp.isEmpty();") ) );
 
     const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") );
     const int startAt = src.indexOf( QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt(") );
     const int endAt = src.indexOf( QStringLiteral("\nvoid MainWindow::applyDynamicLookAssistManualOffset("), startAt );
     ASSERT_TRUE( startAt > 0 && endAt > startAt );
     const QString body = src.mid( startAt, endAt - startAt );
+    ASSERT_TRUE( body.contains( QStringLiteral("SourceWriteGuard::hasFileHandles(") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("job.requireSourceIdentity =") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("sourceIdentityAccepted(") ) );
+    ASSERT_TRUE( body.contains( QStringLiteral("sampledRequireSourceIdentity, sampledSourceStamp, result.sourceIdentityMatched") ) );
     ASSERT_FALSE( body.contains( QStringLiteral("|| ( preparing && !result.sourceIdentityMatched )") ) );
     ASSERT_TRUE( body.contains( QStringLiteral("if( result.allSamplesMeasured && sourceVerified )") ) );
 }

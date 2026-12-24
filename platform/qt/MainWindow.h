@@ -1632,6 +1632,7 @@ private:
     // MERGE-MASTER r11 (ADV-A1b): the pace this Play has demonstrated, noted by programmaticPlayState() on every
     // observation, so a recovered startup wait or stall is paid once and not projected onto every remaining frame.
     playback_frame_range::PlayPaceHistory m_playPaceHistory;
+    QElapsedTimer m_lastProgrammaticPlayStartClock;
     // PLAYBACK-CUDA-NATIVE-PACE-1: the ceiling on every engine advance in playbackHandling() -- the timeline never
     // runs faster than getFramerate() (native, or the explicit fpsOverride). Reset on every Play start and stop.
     playback_native_pace::NativePaceGuard m_playbackPaceGuard;
