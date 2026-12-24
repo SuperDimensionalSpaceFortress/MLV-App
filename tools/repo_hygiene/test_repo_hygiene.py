@@ -4912,6 +4912,41 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertIn(claim, message)
         self.assertNotIn("left in place", message)
 
+    def test_stash_promote_failure_names_a_created_worktree_that_was_moved_away(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+
+        def moved_away(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[:2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+            return result
+
+        with patch.object(hygiene_core, "run_git", moved_away):
+            with self.assertRaises(HygieneError) as raised:
+                fx["apply"]()
+        claim = f"this apply created and did not remove: branch {fx['branch']}, worktree {fx['wt'].resolve()}"
+        self.assertIn(claim, str(raised.exception))
+
+    def test_inventory_digest_records_a_file_link_and_not_what_its_target_does(self) -> None:
+        run = self.tempdir / "linked-run"
+        run.mkdir()
+        targets = [self.tempdir / "target-a.bin", self.tempdir / "target-b.bin"]
+        for target in targets:
+            target.write_bytes(b"four")
+        link = run / "receipt.bin"
+        try:
+            os.symlink(targets[0], link)
+        except OSError as exc:
+            self.skipTest(f"file symlinks are not available: {exc}")
+        first = hygiene_core.path_inventory(run)
+        later = targets[0].stat().st_mtime_ns + 1_000_000_000
+        os.utime(targets[0], ns=(later, later))
+        self.assertEqual(hygiene_core.path_inventory(run), first)
+        link.unlink()
+        os.symlink(targets[1], link)
+        self.assertNotEqual(hygiene_core.path_inventory(run)["entries_digest"], first["entries_digest"])
+
     def test_worktree_scan_from_a_directory_differing_only_by_case_is_not_inside_it(self) -> None:
         repo = self.init_repo()
         holder = self.tempdir / "cased"

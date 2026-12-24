@@ -581,7 +581,11 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
             try:
                 info = file_path.stat()
                 total_bytes += info.st_size
-                entries.append(canonical_json([rel, info.st_size, info.st_mtime_ns]))
+                if file_path.is_symlink():
+                    # The link is the entry: a rewrite of its target, possibly outside this tree, is not a change here.
+                    entries.append(canonical_json([rel, "link", os.readlink(file_path)]))
+                else:
+                    entries.append(canonical_json([rel, info.st_size, info.st_mtime_ns]))
             except OSError:
                 entries.append(canonical_json([rel, "unreadable"]))
             if file_count >= max_files:
@@ -1814,10 +1818,12 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
             # `git worktree add` can fail after it has made the directory (a post-checkout hook), so look.
             created = [f"branch {branch}"] if branch_created else []
             unproven = []
-            if os.path.lexists(wt_path):
-                # Only a successful add proves this call made the directory; a failed one may have found it there.
-                proven = added is not None and added.returncode == 0
-                (created if proven else unproven).append(f"worktree {wt_path}")
+            # Only a successful add proves this call made the worktree, wherever it is now; after a failed one, a
+            # directory at the path may have been found there.
+            if added is not None and added.returncode == 0:
+                created.append(f"worktree {wt_path}")
+            elif os.path.lexists(wt_path):
+                unproven.append(f"worktree {wt_path}")
             notes = []
             if created:
                 # What this call made and never removes; another process may since have moved or deleted it.
