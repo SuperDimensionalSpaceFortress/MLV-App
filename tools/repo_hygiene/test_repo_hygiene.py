@@ -4496,7 +4496,8 @@ class RepoHygieneTests(unittest.TestCase):
             return "inside another git worktree"
 
         def worktree_of_another_repository(fx: dict) -> str:
-            other = self.tempdir / f"foreign-{fx['a'][:12]}"
+            # Named by the repository, not the stash: fixtures built in the same second share a stash sha.
+            other = self.tempdir / f"foreign-{fx['repo'].name}"
             git(self.tempdir, "clone", str(fx["repo"]), str(other))
             git(fx["repo"], "update-ref", "refs/tmp/a", fx["a"])
             git(other, "fetch", str(fx["repo"]), f"refs/tmp/a:{fx['ref']}")
@@ -4505,7 +4506,7 @@ class RepoHygieneTests(unittest.TestCase):
             return "does not belong to this repository"
 
         def unregistered_copy_of_a_registered_worktree(fx: dict) -> str:
-            elsewhere = self.tempdir / f"elsewhere-{fx['a'][:12]}"
+            elsewhere = self.tempdir / f"elsewhere-{fx['repo'].name}"
             git(fx["repo"], "update-ref", fx["ref"], fx["a"])
             git(fx["repo"], "worktree", "add", str(elsewhere), fx["branch"])
             shutil.copytree(elsewhere, fx["wt"])
@@ -4574,7 +4575,7 @@ class RepoHygieneTests(unittest.TestCase):
                 git(fx["repo"], "update-ref", f"refs/heads/{stale_branch}", stale_sha)
             git(fx["repo"], "worktree", "add", "--force", str(fx["wt"]), stale_branch)
             shutil.rmtree(fx["wt"])
-            elsewhere = self.tempdir / f"elsewhere-{fx['a'][:12]}"
+            elsewhere = self.tempdir / f"elsewhere-{fx['repo'].name}"
             git(fx["repo"], "worktree", "add", "--force", str(elsewhere), fx["branch"])
             shutil.copytree(elsewhere, fx["wt"])
 
@@ -4734,7 +4735,7 @@ class RepoHygieneTests(unittest.TestCase):
             replace_pointer(fx, b"gitdir: C:/fixture/missing\n")
 
         def names_another_admin_entry(fx: dict) -> None:
-            other = self.tempdir / f"other-{fx['a'][:12]}"
+            other = self.tempdir / f"other-{fx['repo'].name}"
             git(fx["repo"], "worktree", "add", "--detach", str(other), fx["a"])
             replace_pointer(fx, (other / ".git").read_bytes())
 
