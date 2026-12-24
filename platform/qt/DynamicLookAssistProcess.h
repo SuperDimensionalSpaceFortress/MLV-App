@@ -22,7 +22,6 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
-#include <QRegularExpression>
 #include <QThreadStorage>
 #include <QUuid>
 
@@ -39,7 +38,6 @@
 #endif
 #include <windows.h>
 #include <io.h>
-#include "../../src/debug/StageTiming.h"
 
 // The limits are on silence, not on the whole job: a long clip may take as long as it needs while samples keep arriving.
 struct DynamicLookAssistProcessOptions
@@ -145,19 +143,12 @@ public:
             return false;
         const Pipe output;
         if (!output.handle) return false;
-        // Made here, within the player's limits on silence, as it can be on a share. A folder that cannot be made is not used, nor
-        // is a name that is there already: it is not this launch's, and could lead to the player's own files.
-        QString made;
-        for (const char *folder : outputFolders())
-        {
-            const QString path = qEnvironmentVariable(folder);
-            if (path.isEmpty() || path == made) continue;
-            if (QDir().mkdir(path)) made = path;
-            else qunsetenv(folder);
-        }
-        // With timing off the writer never opens that file, so it is not looked up either: it can be on a share that hangs.
-        if (mlv_stage_timing_enabled() && QFileInfo::exists(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")))
-            qunsetenv("MLVAPP_STAGE_TIMING_FILE");
+        // Stage timing and debug-capture relay are intentionally out of scope for the sampler child
+        // (tracked separately under LOOK-ASSIST-CHILD-MEASUREMENT-RELAY-1): never touch player debug outputs.
+        qunsetenv("MLVAPP_PIPELINE_CAPTURE_DIR");
+        qunsetenv("DUALISO_DEBUG_SOURCE_SMOOTH_DIR");
+        qunsetenv("MLVAPP_STAGE_TIMING_FILE");
+        qunsetenv("MLVAPP_STAGE_TIMING");
 
         QByteArray packet;
         char chunk[4096];
@@ -208,26 +199,6 @@ private:
         int focusPixels = 0;  // the mode that a receipt with -1 gets for this clip, as in ReceiptApplier::applyToMlv
     };
 
-    // The folders in which the decoder saves pictures of its work, when these are set.
-    static std::vector<const char *> outputFolders()
-    {
-        return {"MLVAPP_PIPELINE_CAPTURE_DIR", "DUALISO_DEBUG_SOURCE_SMOOTH_DIR"};
-    }
-
-    /* The decoder's debug outputs of one launch, never the player's own: the player's decoder may write the same names at that
-     * moment, and only the writers of one process wait for each other. Each launch has a folder below the player's folder, and a
-     * file next to the player's stage times, both called sampler_<the player's pid>_<the nonce of the request>. They are named in
-     * full, because the child has another current folder. Nothing is looked up here: serve() makes the folder. */
-    static void nameOutputs(QProcessEnvironment &env, const QString &launch)
-    {
-        const auto rename = [&](const char *output, QLatin1Char separator) {
-            const QString name = QString::fromLatin1(output), path = env.value(name);
-            if (!path.isEmpty()) env.insert(name, QDir(path).absolutePath() + separator + launch);
-        };
-        for (const char *folder : outputFolders()) rename(folder, QLatin1Char('/'));
-        rename("MLVAPP_STAGE_TIMING_FILE", QLatin1Char('.'));
-    }
-
     // One line of a launch on the player's stderr. Its tag is not the player's, so that no reader of the player's records counts it.
     static void tell(const QString &launch, const QByteArray &text)
     {
@@ -235,50 +206,6 @@ private:
         std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
         std::fflush(stderr);
     }
-
-    /* The stage times of a child whose player names no file for them: they go to stderr then, which is NUL in the child. So the
-     * child writes them to a file in its folder, and once it has ended this copies them to the player's stderr, on the sampler
-     * thread. When some of them, or all, cannot be copied, one last line says why. With timing off there is no such object. */
-    struct StageTimes
-    {
-        const QString folder, launch;
-        bool childStarted = false;   // run() knows
-        bool childEnded = true;      // Teardown knows
-
-        // env: the child's. Timing is on by the writer's own test, and no file is named.
-        static bool wanted(const QProcessEnvironment &env)
-        {
-            return mlv_stage_timing_value_enables(env.value(QStringLiteral("MLVAPP_STAGE_TIMING")).toLocal8Bit().constData())
-                && env.value(QStringLiteral("MLVAPP_STAGE_TIMING_FILE")).isEmpty();
-        }
-
-        ~StageTimes()
-        {
-            if (!childStarted) return;
-            const char *reason = childEnded ? copy() : "child_still_running";
-            if (reason) tell(launch, QByteArray("not_collected reason=") + reason);
-        }
-
-    private:
-        // Copies the whole records, a line at a time. Why some are missing, or null.
-        const char *copy() const
-        {
-            const QRegularExpression whole(QStringLiteral("^\\[mlv-stage-timing\\] (frame=\\d+ stage=[\\w.]+ ms=-?\\d+\\.\\d{3})\\r?\\n$"));
-            QFile file(folder + QLatin1Char('/') + launch);
-            if (!file.open(QIODevice::ReadOnly)) return file.exists() ? "file_not_readable" : "file_missing";
-            char line[MLV_STAGE_TIMING_GROUP_RECORD_BYTES];   // longer than any record
-            bool any = false, damaged = false, lineStarts = true;
-            for (qint64 length; (length = file.readLine(line, sizeof(line))) > 0; any = true)
-            {
-                const auto record = whole.match(QString::fromLatin1(line, int(length)));
-                if (lineStarts && record.hasMatch()) tell(launch, record.captured(1).toLatin1());
-                else damaged = true;
-                lineStarts = line[length - 1] == '\n';
-            }
-            if (file.error() != QFileDevice::NoError) return "read_error";
-            return !any ? "file_empty" : damaged ? "record_cut_off" : nullptr;
-        }
-    };
 
     friend struct LookAssistTempFolderTestAccess;
 
@@ -341,8 +268,12 @@ private:
 
         static NtCreateFileFn ntCreateFile()
         {
-            static const auto fn = reinterpret_cast<NtCreateFileFn>(
-                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+            static const NtCreateFileFn fn = [] {
+                const FARPROC raw = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile");
+                NtCreateFileFn resolved = nullptr;
+                std::memcpy(&resolved, &raw, sizeof(resolved));
+                return resolved;
+            }();
             return fn;
         }
 
@@ -427,10 +358,11 @@ private:
             return SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof(legacy)) != FALSE;
         }
 
-        static bool createUnique(const QString &parentPath, QString &createdPath, DirId &createdId)
+        static bool createUnique(const QString &parentPath, QString &createdPath, DirId &createdId, HANDLE *outHandle = nullptr)
         {
             createdPath.clear();
             createdId = {};
+            if (outHandle) *outHandle = INVALID_HANDLE_VALUE;
             const NtCreateFileFn createFn = ntCreateFile();
             if (!createFn) return false;
             constexpr ULONG kObjCaseInsensitive = 0x00000040UL;
@@ -453,8 +385,9 @@ private:
                 NtObjectAttributes oa{sizeof(oa), nullptr, &name, kObjCaseInsensitive, nullptr, nullptr};
                 NtIoStatusBlock iosb = {};
                 HANDLE handle = INVALID_HANDLE_VALUE;
-                const LONG status = createFn(&handle, FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, &oa, &iosb, nullptr,
-                                             FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                // Omit FILE_SHARE_DELETE so no other process can rename or replace the directory while pinned.
+                const LONG status = createFn(&handle, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, &oa, &iosb,
+                                             nullptr, FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                              kFileCreate, kFileDirectoryFile | kFileOpenReparsePoint | kFileSynchronousIoNonalert,
                                              nullptr, 0);
                 if (status == kStatusObjectNameCollision) continue;
@@ -466,7 +399,8 @@ private:
                     CloseHandle(handle);
                     return false;
                 }
-                CloseHandle(handle);
+                if (outHandle) *outHandle = handle;
+                else CloseHandle(handle);
                 createdPath = candidate;
                 createdId = id;
                 return true;
@@ -491,6 +425,7 @@ private:
             {
                 std::wstring name;
                 DWORD attrs;
+                LONGLONG fileId;
             };
             std::vector<ChildEntry> children;
             std::vector<unsigned long long> buffer(8192); // 64 KiB, 8-byte aligned
@@ -517,7 +452,8 @@ private:
                     if (chars > 0)
                     {
                         std::wstring name(entry->FileName, chars);
-                        if (name != L"." && name != L"..") children.push_back({std::move(name), entry->FileAttributes});
+                        if (name != L"." && name != L"..")
+                            children.push_back({std::move(name), entry->FileAttributes, entry->FileId.QuadPart});
                     }
                     if (entry->NextEntryOffset == 0) break;
                     offset += entry->NextEntryOffset;
@@ -564,6 +500,14 @@ private:
                 bool ok = false;
                 if (GetFileInformationByHandle(child, &childInfo))
                 {
+                    const LONGLONG actualFileId = LONGLONG((ULONGLONG(childInfo.nFileIndexHigh) << 32)
+                                                           | ULONGLONG(childInfo.nFileIndexLow));
+                    if (childEntry.fileId == 0 || actualFileId != childEntry.fileId)
+                    {
+                        CloseHandle(child);
+                        allRemoved = false;
+                        continue;
+                    }
                     const bool actualRealDir = (childInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
                         && (childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
                     if (actualRealDir)
@@ -645,11 +589,30 @@ private:
         }
     };
 
-    // Removes the folder that run() made for one child, or leaves that to Leftovers.
+    // Removes the folder that run() made for one child while pinned from creation, or leaves that to Leftovers.
     struct FolderRemoval
     {
         const Leftovers::Folder folder;
-        ~FolderRemoval() { if (!folder.remove()) Leftovers::ofThisThread().folders.push_back(folder); }
+        HANDLE pinnedHandle = INVALID_HANDLE_VALUE;
+        FolderRemoval(Leftovers::Folder f, HANDLE h) : folder(std::move(f)), pinnedHandle(h) {}
+        FolderRemoval(const FolderRemoval &) = delete;
+        FolderRemoval &operator=(const FolderRemoval &) = delete;
+        ~FolderRemoval()
+        {
+            bool removed = false;
+            if (pinnedHandle != INVALID_HANDLE_VALUE)
+            {
+                removed = TempFolder::readDirId(pinnedHandle).matches(folder.id)
+                    && TempFolder::removeByHandle(pinnedHandle);
+                CloseHandle(pinnedHandle);
+                pinnedHandle = INVALID_HANDLE_VALUE;
+            }
+            else
+            {
+                removed = folder.remove();
+            }
+            if (!removed) Leftovers::ofThisThread().folders.push_back(folder);
+        }
     };
 
     static Outcome fallback(const QString &reason)
@@ -706,27 +669,27 @@ private:
             || !Source::localFolder(QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)))))
             return fallback(QStringLiteral("temp_not_local"));
 
-        // Declared in this order so the child is gone before its stage times are read, and those before its folder is removed.
+        // Declared in this order so the child is gone before its pinned folder is removed.
         Leftovers::ofThisThread().tryAgain();
         const QString tempPath = QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)));
         QString settingsPath;
         TempFolder::DirId settingsId;
-        if (!TempFolder::createUnique(tempPath, settingsPath, settingsId)) return fallback(QStringLiteral("no_settings_dir"));
+        HANDLE settingsHandle = INVALID_HANDLE_VALUE;
+        if (!TempFolder::createUnique(tempPath, settingsPath, settingsId, &settingsHandle))
+            return fallback(QStringLiteral("no_settings_dir"));
         const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(request.nonce);
-        const FolderRemoval removal{{settingsPath, launch, settingsId}};
+        const FolderRemoval removal({settingsPath, launch, settingsId}, settingsHandle);
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settingsPath);
-        nameOutputs(env, launch);
-        std::unique_ptr<StageTimes> times;
-        if (StageTimes::wanted(env))
-        {
-            times.reset(new StageTimes{settingsPath, launch});
-            env.insert(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"), launch);   // in the child's current folder
-        }
+        // Optional stage-timing and debug-capture relay are tracked separately under LOOK-ASSIST-CHILD-MEASUREMENT-RELAY-1.
+        env.remove(QStringLiteral("MLVAPP_PIPELINE_CAPTURE_DIR"));
+        env.remove(QStringLiteral("DUALISO_DEBUG_SOURCE_SMOOTH_DIR"));
+        env.remove(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"));
+        env.remove(QStringLiteral("MLVAPP_STAGE_TIMING"));
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
-        const Teardown teardown{jobObject, process, times.get()};
+        const Teardown teardown{jobObject, process};
         child.setProcessEnvironment(env);
         child.setWorkingDirectory(settingsPath);
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
@@ -737,7 +700,6 @@ private:
         QElapsedTimer clock;
         clock.start();
         if (!jobObject.start(child)) return fallback(QStringLiteral("launch_failed"));
-        if (times) times->childStarted = true;
         const qint64 pid = child.processId();
 
         if (child.write(packet) != packet.size()) return fallback(QStringLiteral("request_not_sent"));
@@ -870,14 +832,12 @@ private:
     {
         JobObject &job;
         std::unique_ptr<QProcess> &child;
-        StageTimes *times;   // or null
         ~Teardown()
         {
             job.close();
             if (child->state() != QProcess::NotRunning && !child->waitForFinished(5000)
                 && child->state() != QProcess::NotRunning)
             {
-                if (times) times->childEnded = false;
                 (void)child.release();
             }
         }

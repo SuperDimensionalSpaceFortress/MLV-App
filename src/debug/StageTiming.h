@@ -85,19 +85,14 @@ typedef struct
 
 static MLV_STAGE_THREAD_LOCAL mlv_stage_timing_snapshot_t g_mlv_stage_timing_snapshot = {};
 
-/* Whether this value of MLVAPP_STAGE_TIMING turns timing on. */
-static inline int mlv_stage_timing_value_enables(const char * env)
-{
-    return env != NULL && env[0] != '\0' && strcmp(env, "0") != 0;
-}
-
 static inline int mlv_stage_timing_enabled(void)
 {
     static int initialized = 0;
     static int enabled = 0;
     if (!initialized)
     {
-        enabled = mlv_stage_timing_value_enables(getenv("MLVAPP_STAGE_TIMING"));
+        const char * env = getenv("MLVAPP_STAGE_TIMING");
+        enabled = (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0);
         initialized = 1;
     }
     return enabled;

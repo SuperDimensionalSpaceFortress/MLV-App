@@ -48,12 +48,6 @@ For each captured frame at each stage, two files land in `$DIR`:
 - `<label>_<stage>_f<frame>.bin` — raw pixel bytes, exactly `bytes_per_line × height` long, no header.
 - `<label>_<stage>_f<frame>.json` — sidecar with stage, frame, dims, stride, format, and code-path branch labels.
 
-On Windows the Keyframed Look Assist sampler runs in a child process of the
-player. Each launch of it writes the same file names into a folder of its own,
-`$DIR/sampler_<pid of the player>_<id of the launch>/`. The files directly in
-`$DIR` are the player's. Nothing removes those folders: delete them together with
-the captures. With frames set to `all`, each one can be large.
-
 Sidecar example:
 
 ```json
