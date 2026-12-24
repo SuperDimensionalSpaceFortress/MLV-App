@@ -96,8 +96,12 @@ ALONE_PATTERNS = [re.compile(p, re.I | re.M) for p in (
 BARE_PATTERN = re.compile(rf"(?<![\w$.\\/:-])(?<!: )(?<!:\*\* ){AT}[ \t]+(?:-(?:[23][\d.-]*|V:|[mcuBIESsx]|-list)(?![\w-])|[^\s;|&=]+\.pyw?\b)", re.I)
 MESSAGE = re.compile(r"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:'[^'\n]*'|"(?:[^"\n$]|\$(?!\())*"|[^\n|&;'"])*""", re.I | re.M)
 TEXT = r"""'[^'\n]*'|"(?:[^"\n$`]|`.|\$(?!\())*\""""
+# A variable as PowerShell spells it, with the members and indexes read from it: `$n`, `$env:OS`, `${any name}`, `$x.Name`, `$x[0]`.
+VARIABLE = r"(?:\$(?:\w+:)?[\w?]+|\$\{(?:[^}\n`]|`.)*\}|\$[$^])(?:\.\w+|\[-?\$?\w+\])*"
 # A bracket that holds only strings, variables, `+`, `,` and `-f` is text as well: `Write-Host ('use ' + '{ py }')`.
-MESSAGE_TO_BRACKET = re.compile(rf"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:{TEXT}|\((?:{TEXT}|[ \t+,]|-f\b|\$\w+)*\)|[^\n|&;'"($]|\$(?!\())*""", re.I | re.M)
+MESSAGE_TO_BRACKET = re.compile(rf"""^[ \t]*@?(?:Write-\w+|echo|throw|printf)\b(?:{TEXT}|\((?:{TEXT}|[ \t+,]|-f\b|{VARIABLE})*\)|[^\n|&;'"($]|\$(?!\())*""", re.I | re.M)
+# PowerShell takes these curly quotes and long dashes for ' " and -. Other shells do not.
+POWERSHELL_ASCII = str.maketrans("\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u2013\u2014\u2015", "''''\"\"\"---")
 QUOTED = re.compile(r"""'[^'\n]*'|"[^"\n]*\"""")
 LAUNCH_CALLS = {"run", "Popen", "call", "check_call", "check_output", "system", "popen", "getoutput", "getstatusoutput", "which",
                 "create_subprocess_exec", "create_subprocess_shell", "startfile", "execv", "execvp", "execl", "execlp", "spawnv", "spawnl"}
@@ -119,14 +123,22 @@ def _blank(match: re.Match) -> str:
     return " " * len(match.group(0))
 
 
-def script_sites(text: str) -> list[Site]:
-    """Each launch or lookup of the py launcher in a PowerShell, batch or shell text (comments are skipped)."""
+def script_sites(text: str, suffix: str = "") -> list[Site]:
+    """Each launch or lookup of the py launcher in a PowerShell, batch or shell text (comments are skipped). Without a suffix the shell is
+    not known, and a launch in either reading counts."""
     text = text.replace("\r\n", "\n")
     text = re.sub(r"<#.*?#>", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
     text = re.sub(r"(?im)^[ \t]*(?:#|::|@?rem\b).*$", "", text)
     for heredoc in re.findall(rf"<<-?[ \t]*['\"]?({PY})\b", text, re.I):  # `<<'PY'` and its closing line name no program
         text = re.sub(rf"<<-?[ \t]*['\"]?{re.escape(heredoc)}\b['\"]?|^[ \t]*{re.escape(heredoc)}[ \t]*$", _blank, text, flags=re.M)
     lines = text.split("\n")
+    powershell = text.translate(POWERSHELL_ASCII)  # as long as the text, so a place in one is the same place in the other
+    readings = {powershell} if suffix in (".ps1", ".psm1") else {text} if suffix else {powershell, text}
+    found = set().union(*map(_launches, readings))
+    return [(n + 1, lines[n].strip()) for n in (text.count("\n", 0, at) for at in sorted(found))]
+
+
+def _launches(text: str) -> set[int]:
     for comment in re.finditer(r"(?<=[ \t])#[^\n]*", QUOTED.sub(_blank, text)):
         text = text[:comment.start()] + _blank(comment) + text[comment.end():]
     shown = MESSAGE.sub(_blank, text)
@@ -134,8 +146,7 @@ def script_sites(text: str) -> list[Site]:
     found = {m.start("at") for p in SCRIPT_PATTERNS for m in p.finditer(text)}
     found |= {m.start("at") for p in SHOWN_PATTERNS for m in p.finditer(shown)}
     found |= {m.start("at") for p in ALONE_PATTERNS for m in p.finditer(MESSAGE_TO_BRACKET.sub(_blank, text))}
-    found |= {m.start("at") for m in BARE_PATTERN.finditer(bare)}
-    return [(n + 1, lines[n].strip()) for n in (text.count("\n", 0, at) for at in sorted(found))]
+    return found | {m.start("at") for m in BARE_PATTERN.finditer(bare)}
 
 
 def _starts_py(command: str) -> bool:
@@ -212,10 +223,6 @@ def python_sites(data: bytes) -> list[Site]:
     return [(key[0], hits[key]) for key in sorted(hits)]
 
 
-def python_launch_lines(text: str) -> list[int]:
-    return [line for line, _ in python_sites(text.encode("utf-8"))]
-
-
 def json_launches(value: object) -> int:
     """How many commands in the argv arrays of a JSON document start the py launcher."""
     if isinstance(value, dict):
@@ -237,7 +244,7 @@ def python_text(data: bytes) -> str:
 def launch_sites(rel: str, data: bytes) -> list[Site]:
     if rel.lower().endswith(".py"):
         return python_sites(data)
-    return script_sites(data.decode("utf-8-sig", "replace"))
+    return script_sites(data.decode("utf-8-sig", "replace"), os.path.splitext(rel)[1].lower())
 
 
 def launch_lines(rel: str, data: bytes) -> list[int]:
@@ -343,7 +350,7 @@ class DetectorTests(unittest.TestCase):
                        'subprocess.run([sys.executable, "x.{p}"])', 'EXT = ("sh", "{p}")', 'parts.append("{p} -3 x")', 'x = "happy"'):
             code = sample.format(p=self.P)
             with self.subTest(code=code):
-                self.assertEqual(python_launch_lines(code), [])
+                self.assertEqual(launch_lines("x." + self.P, code.encode("ascii")), [])
 
     def test_script_launches_are_found(self) -> None:
         for sample in ("& {p} -3 x", "{p} -3 x", "$x = {p} -3.13", "$x = (& {p} -3 -c 'x')", "& '{p}' x", "Get-Command {p}.exe -EA 0",
@@ -369,6 +376,37 @@ class DetectorTests(unittest.TestCase):
             code = sample.format(p=self.P)
             with self.subTest(code=code):
                 self.assertEqual(script_launch_lines(code), [])
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_a_message_is_read_as_powershell_reads_it(self) -> None:
+        """The oracle is PowerShell's own parser: does the statement hold a command named py?"""
+        single, double = "'\u2018\u2019\u201a\u201b", '"\u201c\u201d\u201e'
+        strings = [a + inner + b for own, other in ((single, double), (double, single)) for a in own for b in own
+                   for inner in ("a", f"{{ {self.P} }}", f"$({self.P})", f"a{other[-1]}b", f"a{own[0]}{own[-1]}b")]
+        joins = [" + ", f" + $({self.P}) + "] + [f" + {v} + " for v in ("$env:OS", "${a b}", "${env:OS}", "$script:x", "$x.Name", "$x[0]", "$?")]
+        codes = [frame.format(first + join + last) for frame in ("Write-Host ({})", "Write-Host {}") for first in strings for join in joins
+                 for last in ("'b'", "\u2018b\u2019", f"\u201c{{ {self.P} }}\u201d")]
+        ask = ("$codes = [Console]::In.ReadToEnd() | ConvertFrom-Json; $n = 'p' + 'y'; ConvertTo-Json -Compress @(foreach ($c in $codes) { $e = $null; "
+               "$ast = [Management.Automation.Language.Parser]::ParseInput($c, [ref]$null, [ref]$e); if ($e.Count) { -1 } else { "
+               "$ast.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq $n }, $true).Count } })")
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ask], input=json.dumps(codes), capture_output=True,
+                              text=True, encoding="ascii", timeout=120, creationflags=no_window_flags())
+        self.assertEqual(done.returncode, 0, done.stderr)
+        counts = json.loads(done.stdout)
+        self.assertEqual((len(counts), counts.count(-1)), (len(codes), 0))
+        self.assertTrue(0 in counts and 1 in counts)
+        wrong = [code for code, count in zip(codes, counts) if bool(launch_lines("x.ps1", code.encode("utf-8"))) != bool(count)]
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(codes)}")
+
+    def test_a_curly_quote_is_a_quote_only_in_powershell(self) -> None:
+        message = f"Write-Host ('a\u2019 + $({self.P}) + \u2018b')"
+        self.assertEqual(launch_lines("x.PSM1", message.encode("utf-8")), [1])
+        self.assertEqual(launch_lines("x.ps1", f"Start-Process \u2013FilePath {self.P}".encode("utf-8")), [1])
+        shell = f"echo \u2018$({self.P})\u2019"
+        for rel in ("x.sh", ".github/hooks/pre-push"):
+            self.assertEqual(launch_lines(rel, shell.encode("utf-8")), [1], rel)
+        for argv in (["pwsh", "-Command", message], ["bash", "-c", shell]):  # a text whose shell is not known is read both ways
+            self.assertEqual(json_launches({"argv": argv}), 1, argv)
 
     def test_two_launches_on_one_line_count_twice(self) -> None:
         one = f"$launcher = Get-Command -Name '{self.P}.exe' -CommandType Application"
@@ -657,6 +695,18 @@ class ChangedLauncherTests(unittest.TestCase):
         self.assertEqual(argv[:3], ["preflight", "--spec", str(self.repo / "my spec.json")])
         self.assertEqual(argv[argv.index("--baseline-exe") + 1], self.ODD[1])
         self.assertEqual(argv[argv.index("--candidate-exe") + 1], self.ODD[0])
+
+    def test_output_budget_resolves_python_again_after_the_long_collection(self) -> None:
+        self.put("tools/gates/compare-output-budget.ps1")
+        self.put("tools/gates/output_budget.py", "import sys\nprint(sys.argv[1], sys.flags.optimize)\n")
+        self.put("tools/Resolve-RepoPython.ps1", "function Resolve-RepoPython { $n = [int]$env:OB_N; $env:OB_N = $n + 1\n"
+                 f"  return [pscustomobject]@{{ Exe = '{sys.executable}'; Path = '{sys.executable}'; Fallback = $false; Lead = @('-O') * $n }} }}\n")
+        sha, digest = "a" * 40, "A" * 64
+        done = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(self.repo / "tools/gates/compare-output-budget.ps1"),
+                               "-RepoRoot", ".", "-EvidencePath", "e.json", "-BaselineExe", "b.exe", "-BaselineCommit", sha, "-BaselineSha256", digest,
+                               "-CandidateExe", "c.exe", "-CandidateCommit", sha, "-CandidateSha256", digest],
+                              capture_output=True, text=True, timeout=120, cwd=self.repo, creationflags=no_window_flags())
+        self.assertEqual((done.returncode, done.stdout.split()), (0, ["preflight", "0", "evaluate", "1"]), done.stderr)
 
 
 if __name__ == "__main__":

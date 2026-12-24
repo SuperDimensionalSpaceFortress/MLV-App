@@ -4745,6 +4745,23 @@ def test_codex_pin_promoter_probes_one_model_once_when_two_tiers_resolve_to_it(t
     assert len([n for n in step if n.startswith("exec-probe:")]) == 2
 
 
+def test_codex_pin_promoter_resolves_python_for_every_tier(tmp_path, monkeypatch):
+    # PY-ALIAS-SITES-SYS-EXECUTABLE-1: one tier's lookup may take 30 s, and a Python upgrade meanwhile removes the old path.
+    # The stub helper counts its calls in the environment, and the stub resolver names its model after that count.
+    tools = tmp_path / "tools"; copy = tools / "coordination" / "Promote-CodexPin.ps1"
+    copy.parent.mkdir(parents=True); copy.write_bytes(PROMOTER.read_bytes())
+    (tools / "Resolve-RepoPython.ps1").write_text(
+        "function Resolve-RepoPython { $env:PIN_N = 1 + [int]$env:PIN_N\n"
+        f"  return [pscustomobject]@{{ Exe = '{sys.executable}'; Path = '{sys.executable}'; Fallback = $false; Lead = @() }} }}\n",
+        encoding="utf-8")
+    (copy.parent / "resolve-codex-tier.py").write_text(
+        "import json, os\nprint(json.dumps({'ok': True, 'resolvedModel': 'm' + os.environ['PIN_N']}))\n", encoding="ascii")
+    monkeypatch.setitem(globals(), "PROMOTER", copy)
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", model=None, extra_args=["-Tiers", "sol,luna"])
+    assert code == 0, log
+    assert json.loads(pin.read_text(encoding="utf-8"))["probedTiers"] == {"m1": ["sol"], "m2": ["luna"]}
+
+
 def test_codex_pin_promoter_refuses_the_whole_pin_when_one_tier_model_cannot_exec(tmp_path):
     # The pinned CLI runs luna but silently cannot run the newer sol: promotion stops at exit 14
     # naming the model, and NO pin is written -- a partial pin must never claim the other tiers.

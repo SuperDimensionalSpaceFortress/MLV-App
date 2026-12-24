@@ -41,27 +41,33 @@ Write-OutputBudgetReportAtomic -Path $evaluationReport -Report ([ordered]@{
 $preflightReport = Join-Path $resolvedOutput 'preflight.json'
 $python = Join-Path $PSScriptRoot 'output_budget.py'
 . (Join-Path $PSScriptRoot '..\Resolve-RepoPython.ps1')
-$rp = Resolve-RepoPython
-$pythonCommand = if ($rp.Path) { [pscustomobject]@{ Source = $rp.Path } } else { $null }
-$pythonPrefix = @($rp.Lead)
-if ($null -eq $pythonCommand) {
-    $pythonCommand = Get-Command python3 -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $pythonPrefix = @()
-}
-if ($null -eq $pythonCommand) {
-    $pythonCommand = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    $pythonPrefix = @()
-}
-if ($null -eq $pythonCommand) {
-    throw 'Python 3.10+ is required (expected py, python3, or python on PATH).'
-}
-$pythonExe = $pythonCommand.Source
-& $pythonExe @pythonPrefix -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'
-if ($LASTEXITCODE -ne 0) {
-    throw 'The resolved Python interpreter is older than Python 3.10.'
+# Called before each use: the collection between the two can outlast a Python upgrade, which removes the old path.
+function Get-OutputBudgetPython {
+    $rp = Resolve-RepoPython
+    $pythonCommand = if ($rp.Path) { [pscustomobject]@{ Source = $rp.Path } } else { $null }
+    $pythonPrefix = @($rp.Lead)
+    if ($null -eq $pythonCommand) {
+        $pythonCommand = Get-Command python3 -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $pythonPrefix = @()
+    }
+    if ($null -eq $pythonCommand) {
+        $pythonCommand = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        $pythonPrefix = @()
+    }
+    if ($null -eq $pythonCommand) {
+        throw 'Python 3.10+ is required (expected py, python3, or python on PATH).'
+    }
+    $pythonExe = $pythonCommand.Source
+    $null = & $pythonExe @pythonPrefix -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'The resolved Python interpreter is older than Python 3.10.'
+    }
+    return [pscustomobject]@{ Exe = $pythonExe; Prefix = $pythonPrefix }
 }
 
-& $pythonExe @pythonPrefix $python preflight --spec $resolvedSpec --repo-root $root --output $preflightReport `
+$budgetPython = Get-OutputBudgetPython
+$pythonPrefix = $budgetPython.Prefix
+& $budgetPython.Exe @pythonPrefix $python preflight --spec $resolvedSpec --repo-root $root --output $preflightReport `
     --baseline-exe $BaselineExe --baseline-commit $BaselineCommit --baseline-sha256 $BaselineSha256 `
     --candidate-exe $CandidateExe --candidate-commit $CandidateCommit --candidate-sha256 $CandidateSha256
 $preflightExit = $LASTEXITCODE
@@ -177,7 +183,9 @@ if ([string]::IsNullOrWhiteSpace($EvidencePath)) {
     $EvidencePath = Join-Path $resolvedOutput 'evidence.json'
     $evidence | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $EvidencePath -Encoding utf8NoBOM
 }
-& $pythonExe @pythonPrefix $python evaluate --spec $resolvedSpec --evidence $EvidencePath --output $evaluationReport
+$budgetPython = Get-OutputBudgetPython
+$pythonPrefix = $budgetPython.Prefix
+& $budgetPython.Exe @pythonPrefix $python evaluate --spec $resolvedSpec --evidence $EvidencePath --output $evaluationReport
 $evaluationExit = $LASTEXITCODE
 if ($EvidenceOnly -and $evaluationExit -eq 0) {
     $report = Get-Content -LiteralPath $evaluationReport -Raw | ConvertFrom-Json
