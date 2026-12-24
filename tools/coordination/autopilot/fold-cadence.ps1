@@ -145,11 +145,15 @@ function Format-StderrTail([string]$Text, [int]$Max = 600) {
     $t
 }
 
+function New-FoldStopwatch { [Diagnostics.Stopwatch]::StartNew() }   # the clock of one attempt; a test replaces it
+
 function Invoke-RecallAttempt {
-    # One run of `doctrine_recall.py --fold-debt` under a hard deadline; the child tree is killed at the deadline.
+    # One run of `doctrine_recall.py --fold-debt` under a hard deadline; the child tree is killed at the deadline. The clock starts before
+    # Python is looked for: the child gets the time that is left, and with none left no child is started and the outcome is timeout.
     # outcome: ok (exit 0) | timeout (our deadline) | unknown-sha (exit 3) | git-failure (exit 4) | failed (any other exit).
     # A launcher that cannot start throws (the caller types that as 'error').
     param([string]$PythonCommand, [string]$Script, [string]$Sha, [string]$Bus, [int]$DeadlineSec, [double]$GitSec, [double]$FetchSec)
+    $sw = New-FoldStopwatch
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $lead = @('-3')
     if (-not $PythonCommand) {
@@ -162,13 +166,15 @@ function Invoke-RecallAttempt {
     if ($Bus) { $argList += @('--bus', "`"$Bus`"") }
     $stem = Join-Path ([IO.Path]::GetTempPath()) ('fold-cadence-' + [guid]::NewGuid().ToString('N'))
     $tmpOut = "$stem.out"; $tmpErr = "$stem.err"
-    $sw = [Diagnostics.Stopwatch]::StartNew()
     $r = [ordered]@{ outcome = 'ok'; exitCode = $null; elapsedSec = 0; gitTimeoutSec = $GitSec; stdout = ''; stderr = $null }
+    $p = $null
     try {
-        $p = Start-Process -FilePath $PythonCommand -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
-        $null = $p.Handle
-        if (-not $p.WaitForExit($DeadlineSec * 1000)) {
-            try { $p.Kill($true) } catch {}
+        if ($sw.Elapsed.TotalSeconds -lt $DeadlineSec) {
+            $p = Start-Process -FilePath $PythonCommand -ArgumentList $argList -NoNewWindow -PassThru -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr
+            $null = $p.Handle
+        }
+        if ($null -eq $p -or -not $p.WaitForExit([int][math]::Max(0, $DeadlineSec * 1000 - $sw.Elapsed.TotalMilliseconds))) {
+            try { if ($null -ne $p) { $p.Kill($true) } } catch {}
             $r.outcome = 'timeout'
         } else {
             $r.exitCode = $p.ExitCode

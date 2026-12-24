@@ -7,7 +7,7 @@ fallback is `py -3` on a host with no installed runtime.
 The guard reads every tracked .py, .ps1, .psm1, .cmd, .bat and .sh file, the extensionless git hooks and closeout.config.json. A new
 launch through `py` fails with its file and line. ALLOWED holds what remains: a digest of the text of each site and a reason per file, so a
 new launch cannot take the place of an old one and a removed site has to leave the table too. It is a spelling check, not a data-flow
-analysis: a program name assembled at run time is out of its reach.
+analysis: a program name assembled at run time is out of its reach, and so is an allowed line moved unchanged to a place where it runs.
 Text that only shows a command (a docstring, a comment, a one-line message) is not a launch.
 """
 from __future__ import annotations
@@ -70,6 +70,10 @@ SCRIPT_PATTERNS = [re.compile(p, re.I | re.M) for p in (
     rf"(?:^|[;&|({{=]|\b(?:call|start|then|do|else|exec|env|command|nohup)[ \t])[ \t]*@?{AT}[ \t]+[-$@\"'%\w./\\`^]",
     # the same with no argument; after a bracket or a bar only with .exe, because `ps1|py)` in a regex is a file type
     rf"(?:^|[&;]|[|({{=](?=[ \t]*py\.exe))[ \t]*@?{AT}(?=[ \t]*(?:$|[|;)}}]))",
+    # alone in a block or a subexpression: `{ py }`, `"$(py)"`
+    rf"(?:\{{[ \t]+|\$\([ \t]*){AT}[ \t]*[)}}]",
+    # alone behind a condition: `if exist x py`
+    rf"\bif[ \t]+(?:not[ \t]+)?exist[ \t]+\S+[ \t]+@?{AT}(?=[ \t]*(?:$|[&|)\"']))",
     # `start "title" /min py -3 x`
     rf"^[ \t]*@?start[ \t][^\n]*[ \t]{AT}[ \t]",
     # the launcher as an unquoted parameter value
@@ -214,7 +218,7 @@ def json_launches(value: object) -> int:
 
 def launch_sites(rel: str, data: bytes) -> list[Site]:
     text = data.decode("utf-8-sig", "replace")
-    return python_sites(text) if rel.endswith(".py") else script_sites(text)
+    return python_sites(text) if rel.lower().endswith(".py") else script_sites(text)
 
 
 def launch_lines(rel: str, data: bytes) -> list[int]:
@@ -287,6 +291,9 @@ class DetectorTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.assertTrue(launch_lines("x." + self.P, code.encode("utf-8")))
 
+    def test_an_upper_case_suffix_is_still_python(self) -> None:
+        self.assertEqual(launch_lines("x.PY", b'subprocess.run(["\\x70y", "-3", "x"])'), [1])
+
     def test_python_text_that_launches_nothing_is_not_flagged(self) -> None:
         for sample in ('"""Run: {p} -3 x\n{p} -3 y\n"""', '# {p} -3 x', 'print("run {p} -3 x")', 'KNOWN = {{"python", "{p}"}}',
                        'subprocess.run([sys.executable, "x.{p}"])', 'EXT = ("sh", "{p}")', 'parts.append("{p} -3 x")', 'x = "happy"'):
@@ -300,7 +307,7 @@ class DetectorTests(unittest.TestCase):
                        "@{p} -3 %*", "call {p}.exe x", 'start "" /min {p} -3 x', "if ($a) {{ {p} $s }}", "& C:\\Windows\\{p}.exe x", "& {P} -3 x",
                        "& {p}.exe `\n  -3 x", "{p}.exe", "& {p}", "{p}.exe | more", "$x = ({p}.exe)", "Start-Process -FilePath:{p}.exe -ArgumentList '-3'", "command {p} -3 x",
                        "if exist setup.{p} {p} -3 setup.{p}", "PYTHONUTF8=1 {p} -3 x", "time {p} x.{p}", 'cmd /c "{p} -3 x"', "bash -c '{p} -3 x'",
-                       "Start-Process cmd.exe -ArgumentList '/c {p} -3 x'"):
+                       "Start-Process cmd.exe -ArgumentList '/c {p} -3 x'", "if ($true) {{ {p} }}", 'Write-Host "$({p})"', 'cmd /c "if exist . {p}"'):
             code = sample.format(p=self.P, P=self.P.upper())
             with self.subTest(code=code):
                 self.assertEqual(launch_lines("x.ps1", ("\n" + code).encode("utf-8")), [2])
@@ -324,7 +331,8 @@ class DetectorTests(unittest.TestCase):
 
     def test_a_json_argv_is_found(self) -> None:
         self.assertEqual(json_launches({"commands": [{"argv": [self.P, "-3", "x"]}, {"argv": ["python", self.P]}]}), 1)
-        for argv in (["cmd.exe", "/c", self.P, "-3", "x"], ["cmd", "/d", "/c", f"{self.P} -3 x"], ["env", self.P, "x"], ["pwsh", "-Command", f"& {self.P} -3 x"]):
+        for argv in (["cmd.exe", "/c", self.P, "-3", "x"], ["cmd", "/d", "/c", f"{self.P} -3 x"], ["env", self.P, "x"], ["pwsh", "-Command", f"& {self.P} -3 x"],
+                     ["cmd.exe", "/c", f"if exist . {self.P}"]):
             with self.subTest(argv=argv):
                 self.assertEqual(json_launches({"argv": argv}), 1)
 
@@ -356,8 +364,9 @@ class ResolverTests(unittest.TestCase):
             (python / name).mkdir(parents=True)
             (python / name / "python.exe").write_bytes(b"MZ")
             (python / name / "python3.exe").write_bytes(b"")
-        (python / "pythoncore-3.18-64").mkdir()  # no python.exe in it
-        (python / "pythoncore-3.99-64").mkdir()
+        for minor in (9, 14, 18, 99):
+            (python / f"pythoncore-3.{minor}-64").mkdir(exist_ok=True)  # 3.18 has no python.exe in it
+            (python / f"pythoncore-3.{minor}-64" / f"python3{minor}.dll").write_bytes(b"MZ")
         (python / "pythoncore-3.99-64" / "python.exe").write_bytes(b"")  # an unfinished install
         # Windows CI may spell TEMP with an 8.3 alias. The resolver returns the full path.
         want = str((python / "pythoncore-3.14-64" / "python.exe").resolve(strict=True))
@@ -375,6 +384,36 @@ class ResolverTests(unittest.TestCase):
         core = self.tmp / "Python" / f"pythoncore-3.{minor}-64"
         core.mkdir(parents=True)
         (core / "python.exe").write_bytes(b"MZ")
+        (core / f"python3{minor}.dll").write_bytes(b"MZ")
+
+    def test_a_runtime_without_its_dll_leaves_the_next_one(self) -> None:
+        self.fake_runtime(12)
+        self.fake_runtime(14)
+        dll = self.tmp / "Python" / "pythoncore-3.14-64" / "python314.dll"
+
+        def chosen() -> str:
+            return Path(self.resolve(str(self.tmp))["Exe"]).parent.name
+
+        self.assertEqual(chosen(), "pythoncore-3.14-64")
+        dll.unlink()
+        self.assertEqual(chosen(), "pythoncore-3.12-64", "no DLL")
+        dll.mkdir()
+        self.assertEqual(chosen(), "pythoncore-3.12-64", "a directory of that name")
+        dll.rmdir()
+        try:
+            os.symlink(self.tmp / "Python" / "pythoncore-3.12-64" / "python312.dll", dll)
+        except OSError as error:
+            self.skipTest(f"no right to create a symbolic link: {error}")
+        self.assertEqual(chosen(), "pythoncore-3.12-64", "a linked DLL")
+
+    def test_a_second_colon_makes_no_profile_path(self) -> None:
+        # Combining C:\ with "Z:" gives Z:, so such a value would lead the path walk to another drive.
+        for local in ("C:\\Z:\\Profiles\\alice", "C:\\Profiles\\a:b", "C:\\Profiles\\Z:"):
+            with self.subTest(local):
+                done = self.pwsh(f". '{HELPER}'; $env:LOCALAPPDATA = $env:RP_LAD; $script:walked = @(); "
+                                 "function Get-RepoPythonDriveType { 'Fixed' }; function Test-RepoPythonPlain($Path) { $script:walked += $Path; $false }; "
+                                 "$rp = Resolve-RepoPython; '{0} {1}' -f $rp.Fallback, $script:walked.Count", RP_LAD=local)
+                self.assertEqual(done.stdout.split(), ["True", "0"], done.stderr)
 
     def test_a_runtime_below_3_10_is_left_to_the_callers_own_chain(self) -> None:
         self.fake_runtime(9)
@@ -405,6 +444,7 @@ class ResolverTests(unittest.TestCase):
         core = self.tmp / "real" / "Local" / "Python" / "pythoncore-3.14-64"
         core.mkdir(parents=True)
         (core / "python.exe").write_bytes(b"MZ")
+        (core / "python314.dll").write_bytes(b"MZ")
         _winapi.CreateJunction(str(self.tmp / "real"), str(self.tmp / "profile"))
         self.assertFalse(self.resolve(str(self.tmp / "real" / "Local"))["Fallback"])
         self.assertTrue(self.resolve(str(self.tmp / "profile" / "Local"))["Fallback"])
@@ -412,6 +452,7 @@ class ResolverTests(unittest.TestCase):
     def test_a_linked_python_exe_is_not_a_runtime(self) -> None:
         core = self.tmp / "Python" / f"pythoncore-3.{sys.version_info[1]}-64"
         core.mkdir(parents=True)
+        shutil.copyfile(Path(sys.base_prefix) / f"python3{sys.version_info[1]}.dll", core / f"python3{sys.version_info[1]}.dll")
         try:
             os.symlink(Path(sys.base_prefix) / "python.exe", core / "python.exe")
         except OSError as error:
@@ -433,7 +474,9 @@ class ResolverTests(unittest.TestCase):
         exe = (base / "python.exe").read_bytes()
         core = self.tmp / "Python" / f"pythoncore-3.{minor}-64"
         core.mkdir(parents=True)
-        for label, data, fallback in (("python.exe", exe, False), ("the DLL", (base / f"python3{minor}.dll").read_bytes(), True),
+        dll = (base / f"python3{minor}.dll").read_bytes()
+        (core / f"python3{minor}.dll").write_bytes(dll)
+        for label, data, fallback in (("python.exe", exe, False), ("the DLL", dll, True),
                                       ("cut off", exe[:len(exe) // 2], True)):
             with self.subTest(label):
                 (core / "python.exe").write_bytes(data)

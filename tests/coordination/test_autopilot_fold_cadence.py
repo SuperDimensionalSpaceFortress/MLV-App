@@ -325,6 +325,66 @@ class FoldCadenceStepTests(CadenceWorld):
             self.assertEqual(list(self.scratch_tmp.iterdir()), [])
 
 
+class AttemptDeadlineTests(CadenceWorld):
+    """The clock of one recall attempt starts before Python is looked for. A fake clock, a fake resolver and a fake child: no real wait."""
+
+    HARNESS = r'''
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'tools/coordination/autopilot/fold-cadence.ps1')
+function New-FoldStopwatch {
+    [pscustomobject]@{ From = $global:now } | Add-Member -PassThru ScriptProperty Elapsed { [timespan]::FromMilliseconds($global:now - $this.From) }
+}
+function Start-Process {
+    $global:now += $global:c.spawn
+    $global:started = $true
+    [pscustomobject]@{ Handle = 0; ExitCode = 0 } | Add-Member -PassThru ScriptMethod Kill { param($tree) $global:killed = $true } |
+        Add-Member -PassThru ScriptMethod WaitForExit { param($ms) $global:waits += $ms; $global:now += [math]::Min($ms, $global:c.child); $global:c.child -le $ms }
+}
+$cases = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'cases.json') -Raw | ConvertFrom-Json
+$rows = foreach ($case in $cases) {
+    $global:c = $case; $global:now = 0.0; $global:waits = @(); $global:started = $false; $global:killed = $false
+    $r = Invoke-RecallAttempt -Script 'x' -Sha 'abcd' -DeadlineSec $case.deadline -GitSec 1 -FetchSec 1
+    [ordered]@{ outcome = $r.outcome; elapsed = $r.elapsedSec; started = $global:started; killed = $global:killed; waits = @($global:waits); now = $global:now }
+}
+ConvertTo-Json -InputObject @($rows) -Compress -Depth 4
+'''
+
+    def test_the_time_spent_finding_python_counts_against_the_deadline(self):
+        for rel, text in (('tools/coordination/autopilot/fold-cadence.ps1', SCRIPT.read_text(encoding='utf-8')),
+                          ('tools/Resolve-RepoPython.ps1', "function Resolve-RepoPython { $global:now += $global:c.resolver; "
+                                                           "[pscustomobject]@{ Exe = 'fake'; Lead = @() } }\n"),
+                          ('harness.ps1', self.HARNESS)):
+            (self.tmp / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.tmp / rel).write_text(text, encoding='utf-8')
+        cases = []
+        for deadline in (1, 2, 45, 60):   # the smallest, a small one, the retry default, the default; all other times in ms
+            limit = deadline * 1000
+            step = limit // 20
+            for resolver in [*range(0, limit + 6 * step, step), limit - 1, limit + 1]:
+                for spawn in (0, step, limit):
+                    left = limit - resolver - spawn
+                    for child in {0, max(0, left - 1), max(0, left), max(0, left) + 1, limit, 2 * limit}:
+                        cases.append({'deadline': deadline, 'resolver': resolver, 'spawn': spawn, 'child': child})
+        (self.tmp / 'cases.json').write_text(json.dumps(cases), encoding='utf-8')
+        r = subprocess.run(PWSH + ['-File', str(self.tmp / 'harness.ps1')], text=True, capture_output=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), len(cases))
+        self.assertGreater(len(cases), 1000)
+        wrong = []
+        for case, row in zip(cases, rows):
+            limit, before, child = case['deadline'] * 1000, case['resolver'] + case['spawn'], case['child']
+            start = case['resolver'] < limit      # nothing is left: no child is started at all
+            left = max(0, limit - before)
+            done = start and child <= left
+            end = case['resolver'] if not start else before + min(child, left)
+            want = {'outcome': 'ok' if done else 'timeout', 'elapsed': round(end / 1000, 2), 'started': start, 'killed': start and not done,
+                    'waits': [left] if start else [], 'now': end}
+            if {**row, 'elapsed': want['elapsed']} != want or abs(row['elapsed'] - end / 1000) > 0.0051:
+                wrong.append((case, row, want))
+        self.assertEqual(wrong[:3], [], f'{len(wrong)} of {len(cases)} points')
+
+
 class FailClosedTests(CadenceWorld):
     """FACTORY-METERS-FAIL-CLOSED-1: an unknown debt is never read as 'nothing owed'."""
 

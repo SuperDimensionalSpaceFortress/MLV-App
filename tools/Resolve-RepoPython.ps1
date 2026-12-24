@@ -8,10 +8,11 @@
 #   & $rp.Exe @($rp.Lead) script.py <args>
 # The rule: the HIGHEST %LOCALAPPDATA%\Python\pythoncore-3.<N>-64\python.exe, which is the runtime `py -3` picks. Not counted: a runtime
 # below 3.10 (the floor of these tools; a caller's own chain may still find a newer python), a python.exe that is not a whole x64 program
-# whose own version resource says python.exe 3.<N> (an empty, cut-off or foreign file, or a DLL), anything on a drive that is not a fixed
-# local one or behind a link at any level of the path (a read there can outlast a caller's deadline), a runtime that cannot be read or that
-# disappears meanwhile, and Python\bin\python3.exe, a shim that sometimes hands the interpreter an invalid stdin handle. Packages are not
-# looked at.
+# whose own version resource says python.exe 3.<N> (an empty, cut-off or foreign file, or a DLL) or that has no python3<N>.dll beside it,
+# anything on a drive that is not a fixed local one or behind a link at any level of the path (a read there can outlast a caller's deadline),
+# a runtime that cannot be read or that disappears meanwhile, and Python\bin\python3.exe, a shim that sometimes hands the interpreter an
+# invalid stdin handle. Packages are not looked at.
+# Limit: a program that can write to this user's profile can swap a folder for a link between the check and the use, or python.exe itself.
 # With no such runtime (hosted CI, other hosts) the answer is `py -3`, as before.
 # Properties:
 #   Exe       the program to launch: the runtime's full path, or 'py'
@@ -60,7 +61,8 @@ function Get-RepoPythonMinor([string]$Exe) {
 
 function Resolve-RepoPython {
     $localAppData = [string]$env:LOCALAPPDATA
-    if ($localAppData -match '^[A-Za-z]:[\\/]' -and (Get-RepoPythonDriveType $localAppData) -eq 'Fixed') {
+    # a second colon is no profile path: combining C:\ with 'Z:' would lead to drive Z:
+    if ($localAppData -match '^[A-Za-z]:[\\/][^:]*\z' -and (Get-RepoPythonDriveType $localAppData) -eq 'Fixed') {
         $best = $null
         $bestMinor = 9
         $runtimeDirs = @()
@@ -72,9 +74,11 @@ function Resolve-RepoPython {
             $minor = [int]$m.Groups[1].Value
             if ($minor -le $bestMinor) { continue }
             $candidate = [IO.Path]::Combine($dir, 'python.exe')
+            $dll = [IO.Path]::Combine($dir, "python3$minor.dll")
             # a candidate that cannot be read, or that is gone by now, is no runtime; the next one still counts
             try {
-                if ((Test-RepoPythonPlain $candidate) -and (Get-RepoPythonMinor $candidate) -eq $minor) {
+                if ((Test-RepoPythonPlain $candidate) -and (Get-RepoPythonMinor $candidate) -eq $minor -and
+                    (Test-RepoPythonPlain $dll) -and [IO.File]::Exists($dll)) {
                     $best = [IO.Path]::GetFullPath($candidate)
                     $bestMinor = $minor
                 }

@@ -320,7 +320,8 @@ def _installed_runtime(major: int, minor: int) -> str | None:
     """The profile's own python.exe for this minor, by the path rule of tools/Resolve-RepoPython.ps1: a fixed local drive and no link at any
     level. Each component is looked at before anything under it is read; what cannot be read is absent."""
     local = os.environ.get("LOCALAPPDATA") or ""
-    if not _IS_NT or not re.match(r"[A-Za-z]:[\\/]", local) or not _is_fixed_drive(local[:2] + "\\"):
+    # a second colon is no profile path: joining C:\ with "Z:" would lead to drive Z:
+    if not _IS_NT or not re.fullmatch(r"[A-Za-z]:[\\/][^:]*", local) or not _is_fixed_drive(local[:2] + "\\"):
         return None
     at = local[:2] + "\\"
     info = None
@@ -337,8 +338,9 @@ def _installed_runtime(major: int, minor: int) -> str | None:
     return at if stat.S_ISREG(info.st_mode) else None
 
 
-def detect_runtime(runtime_id: str) -> dict:
-    """Return {"id", "argv", "version"}; argv is None when the runtime is absent."""
+def detect_runtime(runtime_id: str, need: str = "") -> dict:
+    """Return {"id", "argv", "version"}; argv is None when the runtime is absent. A Python route older than ``need`` is passed over for the
+    next one; when every route is older, the newest of them is returned and the caller reports it."""
     absent = {"id": runtime_id, "argv": None, "version": ""}
     if runtime_id in PS_RUNTIMES:
         exe = shutil.which("powershell.exe" if runtime_id == "powershell-5.1" else "pwsh")
@@ -364,12 +366,15 @@ def detect_runtime(runtime_id: str) -> dict:
         if shutil.which("py"):
             yield ["py", f"-{major}.{minor}"]
 
+    best = absent
     for argv in candidates():
         mark = _mark()
         version = _marked(_probe(argv + ["-c", "import sys;print(chr(10)+sys.argv[1]+'%d.%d.%d' % sys.version_info[:3])", mark]), mark)
-        if _version_tuple(version)[:2] == (major, minor):
-            return {"id": runtime_id, "argv": argv, "version": version}
-    return absent
+        if _version_tuple(version)[:2] == (major, minor) and _version_tuple(version) > _version_tuple(best["version"]):
+            best = {"id": runtime_id, "argv": argv, "version": version}
+            if _version_tuple(version) >= _version_tuple(need):
+                break
+    return best
 
 
 # --- git ----------------------------------------------------------------------------------------------------
@@ -441,12 +446,12 @@ def match_rows(manifest: dict, changed: list[str]) -> list[tuple[dict, list[str]
 def build_plan(matched: list[tuple[dict, list[str]]], worktree: Path, detect=detect_runtime,
                include_slow: bool = False) -> list[dict]:
     """One task per (suite, runtime). status: RUN | SKIP_ABSENT | SKIP_SLOW | NA. Raises Undecidable on a missing suite file."""
-    cache: dict[str, dict] = {}
+    cache: dict[tuple[str, str], dict] = {}
 
-    def runtime(rid: str) -> dict:
-        if rid not in cache:
-            cache[rid] = detect(rid)
-        return cache[rid]
+    def runtime(rid: str, need: str) -> dict:
+        if (rid, need) not in cache:
+            cache[rid, need] = detect(rid, need) if need else detect(rid)
+        return cache[rid, need]
 
     tasks: list[dict] = []
     seen: set[tuple] = set()
@@ -490,8 +495,8 @@ def build_plan(matched: list[tuple[dict, list[str]]], worktree: Path, detect=det
                 if rid is None:
                     add({**base, "status": "RUN", "argv_prefix": [sys.executable]})
                     continue
-                info = runtime(rid)
-                need = row.get("min_versions", {}).get(rid)
+                need = str(row.get("min_versions", {}).get(rid) or "")
+                info = runtime(rid, need)
                 if info["argv"] is None:
                     add({**base, "status": "SKIP_ABSENT", "note": "not installed on this box"})
                 elif need and _version_tuple(info["version"]) < _version_tuple(need):

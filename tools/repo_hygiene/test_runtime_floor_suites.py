@@ -553,6 +553,41 @@ class RunnerTests(unittest.TestCase):
                   mock.patch.dict(os.environ, {"LOCALAPPDATA": local})):
                 self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
 
+    def test_a_second_colon_makes_no_profile_path(self):
+        for local in ("C:\\Z:\\Profiles\\alice", "C:\\Profiles\\a:b", "C:\\Profiles\\Z:"):
+            with (self.subTest(local), mock.patch.object(rfs, "_probe", return_value=None), mock.patch.object(rfs.shutil, "which", return_value=None),
+                  mock.patch.object(rfs, "_IS_NT", True), mock.patch.object(rfs, "_is_fixed_drive", return_value=True),
+                  mock.patch.object(rfs.os, "lstat", side_effect=AssertionError("the walk left the checked drive")),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": local})):
+                self.assertIsNone(rfs.detect_runtime("python-3.99")["argv"])
+
+    def test_a_route_below_the_rows_floor_leaves_the_next_one(self):
+        """python3.99 reports `first`, the launcher `last`; the row needs 3.99.9."""
+        data = manifest_of(row("low", ["tools/a.ps1"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_a.py"}]),
+                           row("high", ["tools/a.ps1"], ["python-3.99"], [{"kind": "pytest", "path": "tools/test_b.py"}],
+                               min_versions={"python-3.99": "3.99.9"}))
+        for first, last, want, asked in (("3.99.1", "3.99.10", ("RUN", "3.99.10"), 2), ("3.99.9", "3.99.10", ("RUN", "3.99.9"), 1),
+                                         ("3.99.1", "3.99.8", ("SKIP_ABSENT", "have 3.99.8, need >=3.99.9"), 2),
+                                         ("3.99.8", "3.99.1", ("SKIP_ABSENT", "have 3.99.8, need >=3.99.9"), 2),
+                                         ("3.99.1", "", ("SKIP_ABSENT", "have 3.99.1, need >=3.99.9"), 2)):
+            probed = []
+
+            def probe(argv, *rest):
+                probed.append(argv[0])
+                version = first if argv[0] == "python3.99" else last
+                return argv[-1] + version if version else None
+
+            with (self.subTest(first=first, last=last), tempfile.TemporaryDirectory() as tmp,
+                  mock.patch.object(rfs, "_probe", side_effect=probe), mock.patch.object(rfs.shutil, "which", side_effect=lambda name: name),
+                  mock.patch.dict(os.environ, {"LOCALAPPDATA": ""})):
+                (Path(tmp) / "tools").mkdir()
+                for name in ("a.ps1", "test_a.py", "test_b.py"):
+                    (Path(tmp) / "tools" / name).write_text("", encoding="utf-8")
+                low, high = rfs.build_plan(rfs.match_rows(data, ["tools/a.ps1"]), Path(tmp))
+                self.assertEqual(("RUN", first), (low["status"], low["version"]))  # a row without a floor keeps the first answer
+                self.assertEqual(want, (high["status"], high.get("version") or high["note"]))
+                self.assertEqual(asked, len(probed) - 1)  # the first row asked one route
+
     def test_an_unreadable_profile_does_not_stop_the_other_routes(self):
         probed = []
         with (mock.patch.object(rfs, "_probe", side_effect=lambda argv, *a: probed.append(argv[0])),
@@ -609,7 +644,7 @@ class RunnerTests(unittest.TestCase):
     def test_runtime_older_than_min_version_is_skip_absent(self):
         data = manifest_of(row("r", ["tools/a.ps1"], ["pwsh"], [{"kind": "ps-parse"}], min_versions={"pwsh": "7.4"}))
         repo = FixtureRepo(self, data, {"tools/a.ps1": PORTABLE}, {"tools/a.ps1": PORTABLE + "# c\n"})
-        old = lambda rid: {"id": rid, "argv": ["never-run"], "version": "7.2.0"}
+        old = lambda rid, need="": {"id": rid, "argv": ["never-run"], "version": "7.2.0"}
         code, out = repo.run(detect=old)
         self.assertEqual(0, code, out)
         self.assertIn("SKIP_ABSENT pwsh", out)
