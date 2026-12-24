@@ -1708,7 +1708,7 @@
    "tools.repo_hygiene.test_stage_chain_deadline_boundaries.ChainLayerBoundaryTests": 0.0,
    "tools.repo_hygiene.test_stage_chain_deadline_boundaries.StageChainPropagationTests": 0.0,
    "tools.repo_hygiene.test_stage_chain_deadline_boundaries.TrackedAssemblerCallerAstTests": 10.0,
-   "tools.repo_hygiene.test_stage_timing_late_fifo.StageTimingLateFifoTests": 10.0,
+   "tools.repo_hygiene.test_stage_timing_late_fifo.StageTimingLateFifoTests": 3.0,
    "tools.repo_hygiene.test_ultra_magnus_agent_metadata.UltraMagnusAgentMetadataFallbackTests": 0.0,
    "tools.repo_hygiene.test_um_auto_smoke_suite.UmAutoSmokeSuiteTests": 0.5,
    "tools.repo_hygiene.test_um_display_qt_windows_mapping.JobPresentationDeviceMappingTests": 6.2,

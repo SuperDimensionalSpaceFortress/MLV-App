@@ -28,20 +28,11 @@
 #    undef MLV_STAGE_TIMING_DEFINED_NOMINMAX
 #  endif
 #else
-#  include <fcntl.h>
-#  include <sys/stat.h>
 #  include <time.h>
-#  include <unistd.h>
 #endif
 
 #ifdef __cplusplus
 extern "C" {
-#endif
-
-#if !defined(_WIN32) && !defined(__cplusplus) && defined(__STRICT_ANSI__)
-/* -std=c99 hides the POSIX fdopen() that mlv_stage_timing_open_log() calls. An undeclared call would cut its pointer to an
- * int, so it is declared here; where <stdio.h> does show it, this only repeats the declaration. */
-extern FILE * fdopen(int fd, const char * mode);
 #endif
 
 #if defined(_MSC_VER)
@@ -107,92 +98,55 @@ static inline int mlv_stage_timing_enabled(void)
     return enabled;
 }
 
-/* Test seam: runs on the calling thread after it found no stream open and before it opens one. Nothing unless a
- * translation unit defines it before it includes this header (tests/pipeline/test_dual_iso_applied_stage_log.cpp). */
+/* Test seams on the calling thread: before a unit's one open, and before it settles its stream. Nothing unless a unit
+ * defines them before it includes this header (tests/pipeline/test_dual_iso_applied_stage_log.cpp). */
 #ifndef MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST
 #define MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST() ((void)0)
+#define MLV_STAGE_TIMING_BEFORE_SETTLE_FOR_TEST() ((void)0)
 #endif
 
-/* ONE STREAM PER PROCESS (CI-FLAKE-STAGE-TIMING-RECORD-INTERLEAVE-1). Every record is kept whole by its stream's own
- * lock, so that lock must be the same one for every writer. On Windows an append is a seek to the end and then a write,
- * under a lock each handle has for itself: with two handles on the log, one handle's record can land over the other's.
- * So the stream is one variable that the linker merges across every translation unit that includes this header (a
- * function-local static of a static inline function is one PER unit), and it is set once: NULL until a stream is open. */
+/* ONE HANDLE ON THE LOG PER PROCESS (CI-FLAKE-STAGE-TIMING-RECORD-INTERLEAVE-1). A record is kept whole by its stream's own
+ * lock. On Windows an append is a seek to the end and then a write, under a lock each handle has for itself: with two
+ * handles on the log, one handle's record can land over the other's. So the open log is one variable that the linker merges
+ * across every translation unit that includes this header, NULL until a unit has opened the log. */
 #if defined(_WIN32)
-__declspec(selectany) FILE * g_mlv_stage_timing_stream = NULL;
+__declspec(selectany) FILE * g_mlv_stage_timing_log = NULL;
 #else
-__attribute__((weak)) FILE * g_mlv_stage_timing_stream = NULL;
+__attribute__((weak)) FILE * g_mlv_stage_timing_log = NULL;
 #endif
 
-static inline FILE * mlv_stage_timing_published_stream(void)
+/* Puts `stream` into an empty slot, in one step, and returns what the slot then holds. A NULL `stream` only reads it. */
+static inline FILE * mlv_stage_timing_fill_slot(FILE ** slot, FILE * stream)
 {
 #if defined(_MSC_VER)
-    return (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)&g_mlv_stage_timing_stream, NULL, NULL);
+    FILE * held = (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)slot, stream, NULL);
+    return held ? held : stream;
 #else
-    return __atomic_load_n(&g_mlv_stage_timing_stream, __ATOMIC_ACQUIRE);
+    FILE * held = NULL;
+    return __atomic_compare_exchange_n(slot, &held, stream, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? stream : held;
 #endif
 }
 
-#if !defined(_WIN32)
-/* 1 once a named log did not open in this process; merged by the linker as the stream is. */
-__attribute__((weak)) int g_mlv_stage_timing_open_failed = 0;
-#endif
-
-/* fopen(path, "a") that is safe to try again. A named log that does not open is tried again on every record, so the open runs
- * on a frame's thread, and on POSIX fopen() of a FIFO that no process reads waits for a reader. O_NONBLOCK makes that open
- * fail at once (ENXIO). It is cleared before the first write, so the stream then writes as one from fopen() does. After one
- * failed open only a regular file is taken: a FIFO's reader could hold the writer, or end the process (SIGPIPE) by leaving. */
-static inline FILE * mlv_stage_timing_open_log(const char * path)
-{
-#if defined(_WIN32)
-    return fopen(path, "a");
-#else
-    FILE * log = NULL;
-    const int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK, 0666);
-    if (fd >= 0)
-    {
-        struct stat info;
-        const int flags = fcntl(fd, F_GETFL);
-        const int usable = !__atomic_load_n(&g_mlv_stage_timing_open_failed, __ATOMIC_ACQUIRE)
-                        || (fstat(fd, &info) == 0 && S_ISREG(info.st_mode));
-        if (usable && flags != -1 && fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) != -1) log = fdopen(fd, "a");
-        if (!log) close(fd);
-    }
-    if (!log) __atomic_store_n(&g_mlv_stage_timing_open_failed, 1, __ATOMIC_RELEASE);
-    return log;
-#endif
-}
-
-/* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named. Threads that find no stream open each open one; the
- * first to publish its own wins, and the others close theirs unused and take the winner's. A named log that does not open
- * publishes nothing: this record goes to stderr and the next one tries the log again, so one failed open in one place does
- * not take the log away from the whole process. */
+/* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named or it does not open. ONE STREAM PER UNIT: a unit
+ * settles its stream once (`settled`, a static of a static inline function, is one per unit) and never opens the log again,
+ * so its records never go to two streams, and a failed open in one unit leaves the log to the others. */
 static inline FILE * mlv_stage_timing_stream(void)
 {
-    FILE * stream = mlv_stage_timing_published_stream();
+    static FILE * settled = NULL;
+    FILE * stream = mlv_stage_timing_fill_slot(&settled, NULL);
     if (stream) return stream;
 
-    MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
-    const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
-    FILE * opened = (path && path[0] != '\0') ? mlv_stage_timing_open_log(path) : stderr;
-    if (!opened)
+    stream = mlv_stage_timing_fill_slot(&g_mlv_stage_timing_log, NULL);
+    if (!stream)
     {
-        stream = mlv_stage_timing_published_stream();   /* another thread may have opened it meanwhile */
-        return stream ? stream : stderr;
+        MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
+        const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
+        FILE * opened = (path && path[0] != '\0') ? fopen(path, "a") : NULL;
+        stream = mlv_stage_timing_fill_slot(&g_mlv_stage_timing_log, opened);
+        if (opened && opened != stream) fclose(opened);   /* another thread's handle is the log; this one is unused */
     }
-
-    /* stream is NULL here; a lost exchange leaves the published stream in it */
-#if defined(_MSC_VER)
-    stream = (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)&g_mlv_stage_timing_stream, opened, NULL);
-    if (!stream) return opened;
-#else
-    if (__atomic_compare_exchange_n(&g_mlv_stage_timing_stream, &stream, opened, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-    {
-        return opened;
-    }
-#endif
-    if (opened != stderr) fclose(opened);
-    return stream;
+    MLV_STAGE_TIMING_BEFORE_SETTLE_FOR_TEST();
+    return mlv_stage_timing_fill_slot(&settled, stream ? stream : stderr);
 }
 
 /* HIGH-RESOLUTION MONOTONIC CLOCK.
@@ -318,8 +272,8 @@ static inline void mlv_stage_timing_note_elapsed(const char * stage, uint64_t fr
 /* EXPORT-RENDER-DUALISO-APPLIED-SIGNAL-1 r12 (adversary b6751c6b A1): records that the reader reads by their
  * ADJACENCY (video_mlv.c: one llrawproc run's llrawproc, llrawproc_dual_iso, outcome marker and render mark) are written
  * as ONE unit. Each record is formatted into a local buffer, and the buffer goes to the stream in a single fwrite,
- * which the C runtime runs under the stream's own lock. Every record of the process goes to that one stream
- * (mlv_stage_timing_stream), so another thread's record lands before or after the group, never inside it. No lock is held across any work but that one write. The record text is
+ * which the C runtime runs under the stream's own lock. A record another thread writes to that stream therefore lands
+ * before or after the group, never inside it. No lock is held across any work but that one write. The record text is
  * the note functions' text above (a stage name is at most 47 characters, the snapshot's limit), so the reader sees the
  * same lines in the same order. Snapshots are written as each note writes them, before the enabled check. */
 enum { MLV_STAGE_TIMING_GROUP_CAPACITY = 4, MLV_STAGE_TIMING_GROUP_RECORD_BYTES = 512 };
