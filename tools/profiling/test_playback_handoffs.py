@@ -82,6 +82,45 @@ def compact(n, count=None):
 
 
 class PlaybackHandoffTests(unittest.TestCase):
+    def test_source_jump_timing_distinguishes_pause_and_next_swap(self):
+        # Synthetic source IDs. A long gap ending at 51 is followed by a
+        # normal interval to 70. No time or missing ID belongs to a repaint.
+        from tools.profiling.playback_handoffs import source_jump_timing
+        times = [837777, 41323, 41708, 83417, 90000]
+        result = source_jump_timing([50, 51, 70, 72, 75, 79], times, 23976)
+        self.assertEqual(result, dict(
+            skipped_across_long_gap=5, skipped_on_next_frame=18, skipped_elsewhere=1,
+            unknown_transitions=0,
+            largest_jump=dict(before_source=51, after_source=70, skipped=18,
+                              interval_ms=41.323, previous_interval_ms=837.777)))
+
+    def test_source_jump_timing_never_bridges_missing_or_backward_ids(self):
+        from tools.profiling.playback_handoffs import source_jump_timing
+        result = source_jump_timing([9, 9, 7, -1, 80], [100000, 80000, 70000, 50000], 23976)
+        self.assertEqual(result, dict(
+            skipped_across_long_gap=0, skipped_on_next_frame=0, skipped_elsewhere=0,
+            unknown_transitions=2, largest_jump=None))
+
+    def test_source_jump_timing_is_bound_to_new_frames_only(self):
+        # A repaint in the middle splits the raw swap gap. The new-frame
+        # interval still spans exactly two native periods at 40 fps.
+        base = (verbose(log(2)).replace("elapsed_ms=54.000", "elapsed_ms=74.000")
+                .replace("paced_elapsed_ms=41.000", "paced_elapsed_ms=61.000")
+                .replace("24.390", "16.393")
+                .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 ")
+                .replace("15,1,1,1,1808", "15,4,4,4,1808").replace("last_presented_frame=1", "last_presented_frame=4"))
+        for rate, across in (("40.000", 3), ("39.999", 0)):
+            with self.subTest(rate=rate):
+                sample = base.replace("23.976", rate)
+                info = inspect(sample, require_swap_trace=True, require_stop_clock=True)
+                self.assertEqual(info["skipped_input_indices"], 3)
+                detail = info["window_swap_trace"]["source_jump_timing"]
+                self.assertEqual(detail["skipped_across_long_gap"], across)
+                self.assertEqual(detail["skipped_on_next_frame"], 0)
+                self.assertEqual(detail["skipped_elsewhere"], 3 - across)
+                self.assertEqual(detail["largest_jump"], dict(
+                    before_source=0, after_source=4, skipped=3, interval_ms=50, previous_interval_ms=None))
+
     def test_play_stop_is_separate_from_the_later_swap_summary(self):
         original = verbose(log(2))
         # Last new frame at 150 ms, repaint at 156, Play stops at 160.
