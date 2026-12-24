@@ -930,6 +930,41 @@ private:
     }
 #endif
 
+#ifdef Q_OS_LINUX
+    static bool isLinuxCaseInsensitiveVolatileFs(const QString &path)
+    {
+        static constexpr unsigned long kMsdosSuperMagic = 0x4d44UL;
+        static constexpr unsigned long kExfatSuperMagic = 0x2011BAB0UL;
+        const auto checkMagic = [](const QByteArray &encoded, bool *isMatch) -> bool {
+            struct statfs sfs{};
+            if (::statfs(encoded.constData(), &sfs) != 0) {
+                return false;
+            }
+            const unsigned long magic = static_cast<unsigned long>(sfs.f_type);
+            *isMatch = (magic == kMsdosSuperMagic || magic == kExfatSuperMagic);
+            return true;
+        };
+        bool match = false;
+        if (checkMagic(QFile::encodeName(path), &match)) {
+            return match;
+        }
+        if (errno != ENOENT && errno != ENOTDIR) {
+            return false;
+        }
+        QDir dir(QFileInfo(path).absolutePath());
+        for (int depth = 0; depth < 64; ++depth) {
+            if (checkMagic(QFile::encodeName(dir.absolutePath()), &match)) {
+                return match;
+            }
+            if ((errno == ENOENT || errno == ENOTDIR) && dir.cdUp()) {
+                continue;
+            }
+            return false;
+        }
+        return false;
+    }
+#endif
+
     static OutputFileId probeSystemOutputFileId(const QString &path)
     {
         OutputFileId id;
@@ -1010,15 +1045,7 @@ private:
 #ifdef Q_OS_LINUX
             // vfat/exFAT synthesize volatile inode numbers across cache eviction; do not
             // treat st_ino changes alone as proof of primary replacement on those mounts.
-            static constexpr unsigned long kMsdosSuperMagic = 0x4d44UL;
-            static constexpr unsigned long kExfatSuperMagic = 0x2011BAB0UL;
-            struct statfs sfs{};
-            if (::statfs(encoded.constData(), &sfs) == 0) {
-                const unsigned long magic = static_cast<unsigned long>(sfs.f_type);
-                if (magic == kMsdosSuperMagic || magic == kExfatSuperMagic) {
-                    out.volatileInode = true;
-                }
-            }
+            out.volatileInode = isLinuxCaseInsensitiveVolatileFs(path);
 #endif
             return out;
         }
@@ -1085,6 +1112,13 @@ private:
             return FallbackCaseSensitivityState::Unknown;
         }
         return FallbackCaseSensitivityState::Unknown;
+#elif defined(Q_OS_LINUX)
+        // Linux vfat/exFAT are case-insensitive; report CaseInsensitive when statfs confirms
+        // them while keeping truly unknown/other Linux filesystems conservatively CaseSensitive.
+        if (isLinuxCaseInsensitiveVolatileFs(path)) {
+            return FallbackCaseSensitivityState::CaseInsensitive;
+        }
+        return FallbackCaseSensitivityState::CaseSensitive;
 #else
         return FallbackCaseSensitivityState::CaseSensitive;
 #endif
@@ -1137,8 +1171,16 @@ private:
                                    const OutputFileId &candidateId,
                                    Qt::CaseSensitivity candidateCs)
     {
-        if (existing.id.valid && candidateId.valid && existing.id.hasComparableIdWith(candidateId)) {
-            return existing.id.sameFileAs(candidateId);
+        if (existing.id.valid && candidateId.valid) {
+            if (existing.id.hasComparableIdWith(candidateId)) {
+                return existing.id.sameFileAs(candidateId);
+            }
+            // When two valid IDs are incomparable (e.g. wide-only vs legacy-only, or
+            // volatile inodes), restrict the spelling fallback to the recorded primary
+            // path so replacing a recorded alias never merges into or overwrites the primary.
+            return samePathSpelling(existing.path,
+                                    candidatePath,
+                                    effectiveCaseSensitivity(existing.caseSensitivity, candidateCs));
         }
         if (sameOutputIdentityWith(existing.path, existing.id, existing.caseSensitivity, candidatePath, candidateId, candidateCs)) {
             return true;
