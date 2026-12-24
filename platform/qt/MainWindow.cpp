@@ -6917,13 +6917,6 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
                 &textureReason,
                 &textureRenderer,
                 &textureTiming );
-            m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
-            m_lastPresentTailTimingKnown = true;
-            if( presentedAmazeTexture )
-            {
-                presentHandOffStageTime = playback_av_sync::presentHandOffStageTime(
-                    presentHandOffStageTime, m_lastPresentTailTiming.swap_return_stage_time );
-            }
         }
         else if( !playback_backend::openGlComputeRequested() )
         {
@@ -6942,8 +6935,17 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
         }
         framePresentedByViewport = notePresentHandOff( presentedAmazeTexture );
         if( gpuWindowPresents )
+        {
             noteWindowBlurUpload( playback_blur_split::samplingDuring( samplerActivityBefore, samplerActivityAfter ),
                                   static_cast<int>( display_frame ) );
+            m_lastPresentTailTiming = GpuDisplayWindow::lastPresentTailTimingIfActive();
+            m_lastPresentTailTimingKnown = true;
+            if( presentedAmazeTexture )
+            {
+                presentHandOffStageTime = playback_av_sync::presentHandOffStageTime(
+                    presentHandOffStageTime, m_lastPresentTailTiming.swap_return_stage_time );
+            }
+        }
         readyFrame.stageTimingTelemetry.insert(
             QStringLiteral("gpu_amaze_texture_present_active"),
             framePresentedByViewport );

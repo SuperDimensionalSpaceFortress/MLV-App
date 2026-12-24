@@ -230,7 +230,7 @@ TEST(LookAssistSamplerProcessWiring, EveryPresenterAttemptNotesItsOwnUpload)
     }
     // ... and after its return in notePresentHandOff (TheHandOffIsStampedBeforeTheActivityIsRead), before any use.
     ASSERT_TRUE(body.simplified().contains(QStringLiteral(
-        "framePresentedByViewport = notePresentHandOff( presentedAmazeTexture ); if( gpuWindowPresents ) noteWindowBlurUpload(")));
+        "framePresentedByViewport = notePresentHandOff( presentedAmazeTexture ); if( gpuWindowPresents ) { noteWindowBlurUpload(")));
 
     const int window = body.indexOf(QStringLiteral("GpuDisplayWindow::presentGpuPlaybackReconAmazePostWbTextureIfActive("));
     const int firstBefore = body.lastIndexOf(before, window);
@@ -277,6 +277,10 @@ TEST(LookAssistSamplerProcessWiring, TheHandOffIsStampedBeforeTheActivityIsRead)
     const QString between = body.mid(presenter, stamp - presenter);
     ASSERT_FALSE(between.contains(QStringLiteral("activity()")));
     ASSERT_FALSE(between.contains(QStringLiteral("BlurUpload")));
+    // Nor does the tail lookup, during which a sampler could start and look like one that worked during the upload.
+    ASSERT_FALSE(between.contains(QStringLiteral("lastPresentTailTimingIfActive")));
+    ASSERT_TRUE(body.indexOf(QStringLiteral("lastPresentTailTimingIfActive"), stamp)
+                < body.indexOf(QStringLiteral("presentHandOffStageTime = playback_av_sync::presentHandOffStageTime("), stamp));
 }
 
 // The GPU window has two more routes that upload the blur. slip_summary does not count their setups, so each hands its upload to

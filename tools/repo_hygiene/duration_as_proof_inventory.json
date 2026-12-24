@@ -4640,7 +4640,7 @@
       "clock": "other",
       "justification": "PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1 unit test: waitMs() returns how long the next wait may be, and past the silence limit that is 0; integer arithmetic on a fake clock, no stage runs.",
       "lines": [
-        1517
+        1604
       ]
     }
   ]

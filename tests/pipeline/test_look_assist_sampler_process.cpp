@@ -14,6 +14,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QDirIterator>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -1219,20 +1220,106 @@ QByteArray stderrOf(const std::function<void()> &body)
 {
     QTemporaryDir dir;
     const QString name = dir.filePath(QStringLiteral("stderr.txt"));
-    std::fflush(stderr);
-    const int own = _dup(_fileno(stderr));
-    const int file = _wopen(reinterpret_cast<const wchar_t *>(name.utf16()), _O_CREAT | _O_WRONLY | _O_TEXT, _S_IREAD | _S_IWRITE);
-    _dup2(file, _fileno(stderr));
-    _close(file);
-    body();
-    std::fflush(stderr);
-    _dup2(own, _fileno(stderr));
-    _close(own);
+    struct Restore   // also when an assertion in body throws
+    {
+        int own;
+        ~Restore()
+        {
+            std::fflush(stderr);
+            _dup2(own, _fileno(stderr));
+            _close(own);
+        }
+    };
+    {
+        std::fflush(stderr);
+        const Restore restore{_dup(_fileno(stderr))};
+        const int file = _wopen(reinterpret_cast<const wchar_t *>(name.utf16()), _O_CREAT | _O_WRONLY | _O_TEXT, _S_IREAD | _S_IWRITE);
+        _dup2(file, _fileno(stderr));
+        _close(file);
+        body();
+    }
     QFile text(name);
     return text.open(QIODevice::ReadOnly | QIODevice::Text) ? text.readAll() : QByteArray("(cannot be read)");
 }
 
+// The one marked line of one launch, without its mark, or everything that is there instead.
+std::string onlyMarkedLine(const QByteArray &text)
+{
+    const auto match = QRegularExpression(QStringLiteral("^\\[look-assist-sampler-timing\\] launch=sampler_%1_[0-9a-f]{32} ([^\\n]*)\\n$")
+        .arg(QCoreApplication::applicationPid())).match(QString::fromLatin1(text));
+    return match.hasMatch() ? match.captured(1).toStdString() : text.toStdString();
+}
+
 } // namespace
+
+// Another program, a virus scanner say, can hold the file at the moment the player reads it. The look does not depend on it.
+TEST(LookAssistSamplerProcess, StageTimesThatCannotBeReadAreReportedMissing)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+    const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", "");
+    const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+    HANDLE held = INVALID_HANDLE_VALUE;
+    Sampler::IsolatedOutcome outcome;
+    const QByteArray text = stderrOf([&] {
+        // The player's first look at the file, when the child has ended and no longer has it open.
+        const LookupWatch watch([&](const QString &name) {
+            if (held == INVALID_HANDLE_VALUE && name.contains(QStringLiteral("/sampler_")))
+                held = CreateFileW(reinterpret_cast<LPCWSTR>(name.utf16()), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+        });
+        outcome = outcomeOf(child, clipJob(path, 2, 1));
+    });
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    CloseHandle(held);
+    ASSERT_EQ(std::string(), outcome.fallback.toStdString());
+    ASSERT_FALSE(outcome.curve.isEmpty());
+    ASSERT_EQ(std::string("not_collected reason=file_not_readable"), onlyMarkedLine(text));
+}
+
+/* A child that Windows cannot end yet is left to it after 5 s. Its file may still grow, so it is not read. A debugger that does
+ * not answer keeps an ended process that way: here the thread on which the player waits. */
+TEST(LookAssistSamplerProcess, StageTimesOfAChildThatHasNotEndedAreNotRead)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString log = dir.filePath(QStringLiteral("children.txt"));
+    const ScopedEnv temp("TEMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+    const ScopedEnv tmp("TMP", QDir::toNativeSeparators(dir.path()).toLocal8Bit());
+    const ScopedEnv mode(childModeName, "timing stall");
+    const ScopedEnv logName(childLogName, log.toLocal8Bit());
+    const ScopedEnv file("MLVAPP_STAGE_TIMING_FILE", "");
+    const ScopedEnv timing("MLVAPP_STAGE_TIMING", "1");
+    ChildId id;
+    bool asked = false, attached = false;
+    const auto cancelled = [&] {
+        if (asked) return true;
+        QDirIterator files(dir.path(), {QStringLiteral("sampler_*")}, QDir::Files, QDirIterator::Subdirectories);
+        if (!files.hasNext() || QFileInfo(files.next()).size() == 0) return false;   // no record yet
+        QFile lines(log);
+        if (lines.open(QIODevice::ReadOnly)) id = ChildId::fromLine(lines.readAll());
+        asked = true;
+        attached = DebugActiveProcess(DWORD(id.pid));
+        return true;
+    };
+    const QByteArray text = stderrOf([&] { outcomeOf(child, clipJob(path, 2, 1), cancelled); });
+    ASSERT_TRUE(attached);
+    ASSERT_EQ(std::string("not_collected reason=child_still_running"), onlyMarkedLine(text));
+    bool gone = false;   // it ended with that thread
+    if (const HANDLE process = id.open(SYNCHRONIZE, &gone))
+    {
+        gone = WaitForSingleObject(process, 20000) == WAIT_OBJECT_0;
+        CloseHandle(process);
+    }
+    ASSERT_TRUE(gone);
+}
 
 /* The Bachelor HEAVY leg: stage timing is on and no file is named, so the records are on stderr, which is NUL in the child. The
  * player passes them on when the child has ended, also when it failed, each with the launch and never as a record of its own. */
@@ -1813,6 +1900,11 @@ int lookAssistSamplerTestChild(int argc, char **argv)
     // From here on as in MLVApp's main().
     if (argc != 3 || !Process::useChildSettings()) return 14;
     QCoreApplication app(argc, argv);
+    if (mode == "timing stall")
+    {
+        mlv_stage_timing_note_elapsed("stalled", 0, 1.0);
+        Sleep(60000);
+    }
     std::unique_ptr<LookupWatch> lookups;
     if (mode == "timing lookup")
         lookups = std::make_unique<LookupWatch>([times = qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")](const QString &name) {

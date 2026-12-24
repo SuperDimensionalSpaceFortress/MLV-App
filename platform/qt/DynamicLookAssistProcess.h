@@ -229,20 +229,25 @@ private:
 
     /* The stage times of a child whose player names no file for them: they go to stderr then, which is NUL in the child. Once the
      * child has ended, this copies them to the player's stderr, on the sampler thread. Their tag is not the player's, so that no
-     * reader of the player's records counts them. The file goes with the child's folder. */
+     * reader of the player's records counts them. The file goes with the child's folder. A file that cannot be copied gives one
+     * line that says so. */
     struct StageTimes
     {
         const QString folder, launch;
+        bool childEnded = true;   // Teardown knows
 
         ~StageTimes()
         {
             QFile file(folder + QLatin1Char('/') + launch);
-            if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) return;
+            if (!file.exists()) return;   // the child wrote no record
+            QByteArray records = "not_collected reason=child_still_running";
+            if (childEnded) records = file.open(QIODevice::ReadOnly) ? file.readAll() : "not_collected reason=file_not_readable";
             const QByteArray mark = "[look-assist-sampler-timing] launch=" + launch.toLatin1() + ' ';
-            while (!file.atEnd())
+            for (const QByteArray &record : records.replace("[mlv-stage-timing] ", "").split('\n'))
             {
-                const QByteArray line = mark + file.readLine().replace("[mlv-stage-timing] ", "").trimmed() + '\n';
-                std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
+                const QByteArray line = mark + record.trimmed() + '\n';
+                if (!record.trimmed().isEmpty())
+                    std::fwrite(line.constData(), 1, size_t(line.size()), stderr);   // one call, so no other record lands inside it
             }
             std::fflush(stderr);
         }
@@ -305,12 +310,12 @@ private:
         // Declared in this order so the child is gone before its stage times are read, and those before its folder is removed.
         QTemporaryDir settings;
         if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
-        const StageTimes times{settings.path(), QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid())
-                                                    + QString::fromLatin1(request.nonce)};
+        StageTimes times{settings.path(), QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid())
+                                              + QString::fromLatin1(request.nonce)};
         auto process = std::make_unique<QProcess>();
         QProcess &child = *process;
         JobObject jobObject;
-        const Teardown teardown{jobObject, process};
+        const Teardown teardown{jobObject, process, times};
         auto env = QProcessEnvironment::systemEnvironment();
         env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
         nameOutputs(env, times.launch);
@@ -456,12 +461,16 @@ private:
     {
         JobObject &job;
         std::unique_ptr<QProcess> &child;
+        StageTimes &times;
         ~Teardown()
         {
             job.close();
             if (child->state() != QProcess::NotRunning && !child->waitForFinished(5000)
                 && child->state() != QProcess::NotRunning)
+            {
+                times.childEnded = false;
                 (void)child.release();
+            }
         }
     };
 };
