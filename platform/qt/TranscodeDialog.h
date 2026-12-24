@@ -9,6 +9,7 @@
 #define TRANSCODEDIALOG_H
 
 #include <QDialog>
+#include "TranscodeJobRunner.h"
 
 namespace Ui {
 class TranscodeDialog;
@@ -22,11 +23,13 @@ public:
     explicit TranscodeDialog(QWidget *parent = 0);
     ~TranscodeDialog();
     QStringList importList( void );
+    void reject() override;
 
 private slots:
     void on_pushButtonAddPics_clicked();
     void on_pushButtonTranscode_clicked();
     void on_pushButtonAddSequence_clicked();
+    void onTranscodeFinished(const QStringList &outputs, const QStringList &errors);
 
 private:
     Ui::TranscodeDialog *ui;
@@ -36,6 +39,8 @@ private:
     QStringList m_fileExt;
     QString m_filter;
     bool supportedFileType( QString fileName );
+    TranscodeJobRunner m_runner;
+    bool m_closing = false;
 };
 
 #endif // TRANSCODEDIALOG_H

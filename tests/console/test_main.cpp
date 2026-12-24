@@ -166,6 +166,9 @@ static int run_batch_pool_holder(const QString & dir)
 // test_playback_rgb16_to_rgb8.cpp
 int run_playback_rgb16_to_rgb8_child(const std::string & mode);
 
+// test_transcode_runner.cpp
+int run_transcode_runner_child(const QStringList & arguments);
+
 static bool compare_against_golden(const QString & golden_path, std::string * error_message)
 {
     QFile golden_file(golden_path);
@@ -274,6 +277,9 @@ int main(int argc, char ** argv)
         std::cout << "RGB16TO8_CHILD mode=" << helper_value << " exit=" << code
                   << " settings_snapshots=" << PlaybackSettingsSnapshot::constructed() << std::endl;
         return code;
+    }
+    if (helper == "--transcode-child") {
+        return run_transcode_runner_child(QCoreApplication::arguments().mid(2));
     }
 
     // Every mode that starts this executable again must return above: the destructor writes the user's settings back.

@@ -11,7 +11,6 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QDebug>
-#include <QProcess>
 #include <QSettings>
 #include "AutomationSettings.h"
 
@@ -51,6 +50,9 @@ TranscodeDialog::TranscodeDialog(QWidget *parent) :
     }
     m_filter.chop( 1 );
     m_filter.append( ")" );
+
+    connect( &m_runner, &TranscodeJobRunner::finished,
+             this, &TranscodeDialog::onTranscodeFinished );
 }
 
 //Destructor
@@ -66,6 +68,18 @@ TranscodeDialog::~TranscodeDialog()
 QStringList TranscodeDialog::importList()
 {
     return m_importList;
+}
+
+//Close button and Esc: while a transcode is running this is its cancel. The clips finished until then are imported.
+void TranscodeDialog::reject()
+{
+    if( m_runner.isRunning() )
+    {
+        m_closing = true;
+        m_runner.cancelAndWait( 2000 );
+        m_importList = m_runner.outputs();
+    }
+    QDialog::reject();
 }
 
 //Add single pictures for sinlge MLVs
@@ -154,6 +168,8 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
     m_lastTargetPath = folderName;
     m_importList.clear();
 
+    QList<TranscodeTask> tasks;
+
     //For all clips
     for( int i = 0; i < ui->treeWidget->topLevelItemCount(); i++ )
     {
@@ -181,7 +197,8 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
         }
 
         //Output
-        args << "-o" << folderName + "/" + ui->treeWidget->topLevelItem(i)->text(2);
+        const QString output = folderName + "/" + ui->treeWidget->topLevelItem(i)->text(2);
+        args << "-o" << output;
 
         //Compress
         if( ui->checkBoxCompress->isChecked() )
@@ -230,10 +247,25 @@ void TranscodeDialog::on_pushButtonTranscode_clicked()
         }
 
         qDebug() << command << args;
-        QProcess process;
-        process.execute( command, args );
-
-        m_importList.append( QString( "%1/%2" ).arg( folderName ).arg( ui->treeWidget->topLevelItem(i)->text(2) ) );
+        tasks.append( TranscodeTask{ command, args, output } );
     }
-    close();
+
+    m_closing = false;
+    ui->pushButtonTranscode->setEnabled( false );
+    ui->pushButtonAddPics->setEnabled( false );
+    ui->pushButtonAddSequence->setEnabled( false );
+    m_runner.start( tasks );
+}
+
+//The last clip is done
+void TranscodeDialog::onTranscodeFinished(const QStringList &outputs, const QStringList &errors)
+{
+    foreach( QString error, errors ) qWarning() << "Transcode:" << error;
+
+    ui->pushButtonTranscode->setEnabled( true );
+    ui->pushButtonAddPics->setEnabled( true );
+    ui->pushButtonAddSequence->setEnabled( true );
+
+    m_importList = outputs;
+    if( !m_closing ) close();
 }
