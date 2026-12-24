@@ -176,9 +176,9 @@ public:
     // shouldStop says so during that wait, when the front process ended or lost its input, and when it took no data for
     // stallTimeoutMs. The last one holds for a frame that fits too: writeAll looks at the pipe once for every frame, output
     // that never pauses holds that look, and only ending the encoder ends it. An encoder that takes nothing for that long
-    // counts as stuck, whatever it prints. 0, the default, sets no limit. The limit is on the bytes queued in this process: the caller's buffer
-    // holds the frame that waits, and the system's pipe (1 MiB on Windows) holds more. On Windows the queue shrinks by
-    // whole frames, so the stall time is per frame.
+    // counts as stuck, whatever it prints. 0, the default, sets no limit. The limit is on the bytes queued in this process:
+    // the caller's buffer holds the frame that waits, and the system's pipe (1 MiB on Windows) holds more. On Windows the
+    // queue shrinks by whole frames, so the stall time is per frame.
     void setQueueLimit( qint64 maxQueuedBytes, std::function<bool()> shouldStop = {}, int stallTimeoutMs = 120000 )
     {
         m_counters = QueueCounters();
