@@ -13,7 +13,12 @@
 #include <QVector>
 #include <functional>
 
-#ifdef Q_OS_MACOS
+#ifdef Q_OS_LINUX
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#elif defined(Q_OS_MACOS)
+#include <cerrno>
 #include <sys/sysctl.h>
 #endif
 
@@ -155,13 +160,20 @@ static bool waitForChildExitWithoutQtEvents(qint64 pid, int timeoutMs)
 #elif defined(Q_OS_LINUX)
     QElapsedTimer timer;
     timer.start();
-    const QString statPath = QStringLiteral("/proc/%1/stat").arg(pid);
+    const QByteArray statPath = QFile::encodeName(QStringLiteral("/proc/%1/stat").arg(pid));
     while (timer.elapsed() < timeoutMs) {
-        QFile f(statPath);
-        if (!f.open(QIODevice::ReadOnly)) {
-            return true;
+        const int fd = ::open(statPath.constData(), O_RDONLY);
+        if (fd < 0) {
+            return errno == ENOENT || errno == ESRCH;
         }
-        const QByteArray line = f.readAll();
+        char buf[1024]{};
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        const int readErr = errno;
+        ::close(fd);
+        if (n < 0) {
+            return readErr == ENOENT || readErr == ESRCH;
+        }
+        const QByteArray line(buf, static_cast<int>(n));
         const int closeParen = line.lastIndexOf(')');
         if (closeParen >= 0 && closeParen + 2 < line.size() && line.at(closeParen + 2) == 'Z') {
             return true;
@@ -176,7 +188,10 @@ static bool waitForChildExitWithoutQtEvents(qint64 pid, int timeoutMs)
         int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, static_cast<int>(pid)};
         struct kinfo_proc kp{};
         size_t len = sizeof(kp);
-        if (::sysctl(mib, 4, &kp, &len, nullptr, 0) != 0 || len == 0 || kp.kp_proc.p_stat == SZOMB) {
+        if (::sysctl(mib, 4, &kp, &len, nullptr, 0) != 0) {
+            return errno == ENOENT || errno == ESRCH;
+        }
+        if (len == 0 || kp.kp_proc.p_stat == SZOMB) {
             return true;
         }
         QThread::msleep(5);
@@ -1126,4 +1141,143 @@ TEST(TranscodeRunner, WindowsShortNameAliasRemovedOnFailureAndCancel)
         ASSERT_TRUE(succeeded.isEmpty());
     }
 }
+
+TEST(TranscodeRunner, HardlinkSplitByRenameRetainsBothAndProtectsSurvivor)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("HARDLINK_A.MLV")));
+    const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("HARDLINK_B.MLV")));
+    const QString tmpPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("HARDLINK_TMP.MLV")));
+    ASSERT_TRUE(writeHelperFile(aPath, QByteArrayLiteral("SEED")));
+    if (!CreateHardLinkW(bPath.toStdWString().c_str(), aPath.toStdWString().c_str(), nullptr)) {
+        // Skip only if the filesystem forbids hard links.
+        return;
+    }
+
+    const QString replaceScript = dir.filePath(QStringLiteral("hl_replace.cmd"));
+    const QByteArray replaceBody = "@echo off\r\n"
+                                   "<nul set /p=\"NEW_B\" > \"%~1\"\r\n"
+                                   "move /y \"%~1\" \"%~2\" >nul\r\n"
+                                   "exit /b %ERRORLEVEL%\r\n";
+    ASSERT_TRUE(writeHelperFile(replaceScript, replaceBody));
+
+    TranscodeTask t0, t1, t2;
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("hl_a_ok"), aPath, QByteArrayLiteral("GOOD_A"), 0, &t0));
+    t1 = TranscodeTask{shellExe(), {QStringLiteral("/c"), replaceScript, tmpPath, bPath}, bPath};
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("hl_a_bad"), aPath, QByteArrayLiteral("PART_A"), 7, &t2));
+
+    // 1. Write A in place (exit 0), then replace hard-linked B via rename (exit 0):
+    // both paths must be retained and hold distinct contents.
+    {
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({t0, t1}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(succeeded.size(), 2);
+        ASSERT_TRUE(succeeded.contains(aPath));
+        ASSERT_TRUE(succeeded.contains(bPath));
+        QFile fa(aPath), fb(bPath);
+        ASSERT_TRUE(fa.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(fb.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(fa.readAll() == QByteArrayLiteral("GOOD_A"));
+        ASSERT_TRUE(fb.readAll() == QByteArrayLiteral("NEW_B"));
+    }
+
+    // 2. Follow-on failure writing A in place must drop A while preserving replaced B.
+    ASSERT_TRUE(QFile::remove(bPath));
+    ASSERT_TRUE(writeHelperFile(aPath, QByteArrayLiteral("SEED2")));
+    ASSERT_TRUE(CreateHardLinkW(bPath.toStdWString().c_str(), aPath.toStdWString().c_str(), nullptr));
+    {
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({t0, t1, t2}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(succeeded.size(), 1);
+        ASSERT_TRUE(succeeded.at(0) == bPath);
+        QFile fb(bPath);
+        ASSERT_TRUE(fb.open(QIODevice::ReadOnly));
+        ASSERT_TRUE(fb.readAll() == QByteArrayLiteral("NEW_B"));
+    }
+}
 #endif
+
+TEST(TranscodeRunner, UnsupportedFileIdsFallBackToPathText)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+    const quint64 allOnes = ~quint64(0);
+
+    // Direct sentinel validation (ID-01).
+    ASSERT_FALSE(Id::fromRawIds(true, 0x1234, 0, false, 0, 0, 0).valid);
+    ASSERT_FALSE(Id::fromRawIds(true, 0x1234, allOnes, false, 0, 0, 0).valid);
+    ASSERT_FALSE(Id::fromRawIds(false, 0, 0, true, 0x1234, 0, 0).valid);
+    ASSERT_FALSE(Id::fromRawIds(false, 0, 0, true, 0x1234, allOnes, allOnes).valid);
+    ASSERT_FALSE(Id::fromRawIds(true, 0x1234, 0, true, 0x1234, allOnes, allOnes).valid);
+
+    const Id wideOnly = Id::fromRawIds(true, 0x1234, 0, true, 0x1234, 7, 0);
+    const Id legacyOnly = Id::fromRawIds(true, 0x1234, 42, true, 0x1234, allOnes, allOnes);
+    ASSERT_TRUE(wideOnly.valid && wideOnly.hasWideId && !wideOnly.hasLegacyId);
+    ASSERT_TRUE(legacyOnly.valid && !legacyOnly.hasWideId && legacyOnly.hasLegacyId);
+    ASSERT_FALSE(wideOnly.sameFileAs(legacyOnly));
+    ASSERT_FALSE(legacyOnly.sameFileAs(wideOnly));
+
+    // End-to-end runner behavior when the volume reports unsupported IDs for distinct files.
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString aPath = dir.filePath(QStringLiteral("ID01_A.MLV"));
+    const QString bPath = dir.filePath(QStringLiteral("ID01_B.MLV"));
+    const QString cPath = dir.filePath(QStringLiteral("ID01_C.MLV"));
+    TranscodeTask tA, tB, tCFail, tAFail;
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("id01_a"), aPath, QByteArrayLiteral("A"), 0, &tA));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("id01_b"), bPath, QByteArrayLiteral("B"), 0, &tB));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("id01_c_fail"), cPath, QByteArrayLiteral("C"), 7, &tCFail));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("id01_a_fail"), aPath, QByteArrayLiteral("A2"), 7, &tAFail));
+
+    const Id sentinelCases[] = {
+        Id::fromRawIds(true, 0x1234, 0, false, 0, 0, 0),
+        Id::fromRawIds(true, 0x1234, allOnes, false, 0, 0, 0),
+        Id::fromRawIds(false, 0, 0, true, 0x1234, 0, 0),
+        Id::fromRawIds(false, 0, 0, true, 0x1234, allOnes, allOnes),
+    };
+    for (const Id &stubId : sentinelCases) {
+        QFile::remove(aPath);
+        QFile::remove(bPath);
+        QFile::remove(cPath);
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([stubId](const QString &p) {
+            if (!QFileInfo::exists(p)) {
+                Id missing;
+                missing.notFound = true;
+                return missing;
+            }
+            return stubId;
+        });
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({tA, tB, tCFail}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(succeeded.size(), 2);
+        ASSERT_TRUE(succeeded.contains(aPath));
+        ASSERT_TRUE(succeeded.contains(bPath));
+
+        finishedFired = false;
+        succeeded.clear();
+        ASSERT_TRUE(runner.start({tA, tAFail}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_TRUE(succeeded.isEmpty());
+    }
+}

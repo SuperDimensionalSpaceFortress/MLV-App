@@ -11,6 +11,8 @@
 #include <QString>
 #include <QStringList>
 #include <QTimer>
+#include <functional>
+#include <utility>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
@@ -82,6 +84,84 @@ public:
         return out;
     }
     QStringList errors() const { return m_errors; }
+
+    struct OutputFileId
+    {
+        bool valid = false;
+        bool notFound = false;
+        bool hasWideId = false;
+        bool hasLegacyId = false;
+        quint64 legacyVolume = 0;
+        quint64 legacyIndex = 0;
+        quint64 wideVolume = 0;
+        quint64 wideIdLow = 0;
+        quint64 wideIdHigh = 0;
+        QString volumeGuidRoot; // Windows only: \\?\Volume{GUID} when available
+
+        static bool isUsableLegacyIndex(quint64 index)
+        {
+            return index != 0 && index != ~quint64(0);
+        }
+
+        static bool isUsableWideId(quint64 low, quint64 high)
+        {
+            const bool allZero = (low == 0 && high == 0);
+            const bool allOnes = (low == ~quint64(0) && high == ~quint64(0));
+            return !allZero && !allOnes;
+        }
+
+        static OutputFileId fromRawIds(bool haveBasic,
+                                       quint64 legacyVol,
+                                       quint64 legacyIdx,
+                                       bool haveWide,
+                                       quint64 wideVol,
+                                       quint64 wideLow,
+                                       quint64 wideHigh,
+                                       const QString &volGuid = QString(),
+                                       bool missing = false)
+        {
+            OutputFileId id;
+            id.notFound = missing;
+            id.volumeGuidRoot = volGuid;
+            if (haveBasic && isUsableLegacyIndex(legacyIdx)) {
+                id.hasLegacyId = true;
+                id.legacyVolume = legacyVol;
+                id.legacyIndex = legacyIdx;
+            }
+            if (haveWide && isUsableWideId(wideLow, wideHigh)) {
+                id.hasWideId = true;
+                id.wideVolume = wideVol;
+                id.wideIdLow = wideLow;
+                id.wideIdHigh = wideHigh;
+            }
+            id.valid = id.hasWideId || id.hasLegacyId;
+            return id;
+        }
+
+        bool sameFileAs(const OutputFileId &other) const
+        {
+            if (!valid || !other.valid) {
+                return false;
+            }
+            if (!volumeGuidRoot.isEmpty() && !other.volumeGuidRoot.isEmpty()
+                && volumeGuidRoot.compare(other.volumeGuidRoot, Qt::CaseInsensitive) != 0) {
+                return false;
+            }
+            if (hasWideId && other.hasWideId) {
+                return wideVolume == other.wideVolume
+                    && wideIdLow == other.wideIdLow
+                    && wideIdHigh == other.wideIdHigh;
+            }
+            if (hasLegacyId && other.hasLegacyId) {
+                return legacyVolume == other.legacyVolume
+                    && legacyIndex == other.legacyIndex;
+            }
+            return false;
+        }
+    };
+
+    using OutputFileIdProbe = std::function<OutputFileId(const QString &)>;
+    void setOutputFileIdProbeForTest(OutputFileIdProbe probe) { m_outputIdProbe = std::move(probe); }
 
     bool start(const QList<TranscodeTask> &tasks)
     {
@@ -183,7 +263,7 @@ public:
                 const OutputFileId preLaunchId = m_activeOutputId;
                 const OutputFileId postExitId = probeOutputFileId(completedPath);
                 if (hasProcessExitedZero(proc.data())) {
-                    recordSucceededOutput(completedPath, preLaunchId, postExitId);
+                    recordSucceededOutput(completedPath, postExitId);
                 } else {
                     removeSucceededOutput(completedPath, preLaunchId, postExitId);
                 }
@@ -206,37 +286,6 @@ signals:
     void finished(const QStringList &succeededOutputs, const QStringList &errors, bool cancelled);
 
 private:
-    struct OutputFileId
-    {
-        bool valid = false;
-        bool notFound = false;
-        bool hasWideId = false;
-        quint64 legacyVolume = 0;
-        quint64 legacyIndex = 0;
-        quint64 wideVolume = 0;
-        quint64 wideIdLow = 0;
-        quint64 wideIdHigh = 0;
-        QString volumeGuidRoot; // Windows only: \\?\Volume{GUID} when available
-
-        bool sameFileAs(const OutputFileId &other) const
-        {
-            if (!valid || !other.valid) {
-                return false;
-            }
-            if (!volumeGuidRoot.isEmpty() && !other.volumeGuidRoot.isEmpty()
-                && volumeGuidRoot.compare(other.volumeGuidRoot, Qt::CaseInsensitive) != 0) {
-                return false;
-            }
-            if (hasWideId && other.hasWideId) {
-                return wideVolume == other.wideVolume
-                    && wideIdLow == other.wideIdLow
-                    && wideIdHigh == other.wideIdHigh;
-            }
-            return legacyVolume == other.legacyVolume
-                && legacyIndex == other.legacyIndex;
-        }
-    };
-
     struct OutputRecord
     {
         QString path;
@@ -284,7 +333,15 @@ private:
     }
 #endif
 
-    static OutputFileId probeOutputFileId(const QString &path)
+    OutputFileId probeOutputFileId(const QString &path) const
+    {
+        if (m_outputIdProbe) {
+            return m_outputIdProbe(path);
+        }
+        return probeSystemOutputFileId(path);
+    }
+
+    static OutputFileId probeSystemOutputFileId(const QString &path)
     {
         OutputFileId id;
         if (path.isEmpty()) {
@@ -328,30 +385,48 @@ private:
             &wide,
             sizeof(wide));
         if (haveBasic || haveWide) {
+            quint64 legacyVol = 0;
+            quint64 legacyIdx = 0;
+            quint64 wideVol = 0;
+            quint64 wideLow = 0;
+            quint64 wideHigh = 0;
             if (haveBasic) {
-                id.legacyVolume = info.dwVolumeSerialNumber;
-                id.legacyIndex = (static_cast<quint64>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+                legacyVol = info.dwVolumeSerialNumber;
+                legacyIdx = (static_cast<quint64>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
             }
             if (haveWide) {
-                id.hasWideId = true;
-                id.wideVolume = wide.VolumeSerialNumber;
+                wideVol = wide.VolumeSerialNumber;
                 for (int i = 0; i < 8; ++i) {
-                    id.wideIdLow |= static_cast<quint64>(wide.FileId[i]) << (8 * i);
-                    id.wideIdHigh |= static_cast<quint64>(wide.FileId[8 + i]) << (8 * i);
+                    wideLow |= static_cast<quint64>(wide.FileId[i]) << (8 * i);
+                    wideHigh |= static_cast<quint64>(wide.FileId[8 + i]) << (8 * i);
                 }
             }
-            finalGuidVolumeRoot(handle, &id.volumeGuidRoot);
-            id.valid = true;
+            QString volGuid;
+            finalGuidVolumeRoot(handle, &volGuid);
+            id = OutputFileId::fromRawIds(haveBasic != FALSE,
+                                          legacyVol,
+                                          legacyIdx,
+                                          haveWide != FALSE,
+                                          wideVol,
+                                          wideLow,
+                                          wideHigh,
+                                          volGuid,
+                                          false);
         }
         CloseHandle(handle);
         return id;
 #else
         struct stat st{};
         if (::stat(QFile::encodeName(path).constData(), &st) == 0) {
-            id.legacyVolume = static_cast<quint64>(st.st_dev);
-            id.legacyIndex = static_cast<quint64>(st.st_ino);
-            id.valid = true;
-            return id;
+            return OutputFileId::fromRawIds(true,
+                                            static_cast<quint64>(st.st_dev),
+                                            static_cast<quint64>(st.st_ino),
+                                            false,
+                                            0,
+                                            0,
+                                            0,
+                                            QString(),
+                                            false);
         }
         if (errno == ENOENT || errno == ENOTDIR) {
             id.notFound = true;
@@ -397,12 +472,13 @@ private:
         return a.compare(b, fallbackCaseSensitivity()) == 0;
     }
 
-    static bool matchesOutputRecord(const OutputRecord &existing,
-                                    const QString &candidatePath,
-                                    const OutputFileId &preLaunchId,
-                                    const OutputFileId &postExitId)
+    bool matchesOutputRecord(const OutputRecord &existing,
+                             const QString &candidatePath,
+                             const OutputFileId &preLaunchId,
+                             const OutputFileId &postExitId,
+                             bool checkPreLaunch) const
     {
-        if (sameOutputIdentity(existing.path, existing.id, candidatePath, preLaunchId)
+        if ((checkPreLaunch && sameOutputIdentity(existing.path, existing.id, candidatePath, preLaunchId))
             || sameOutputIdentity(existing.path, existing.id, candidatePath, postExitId)) {
             return true;
         }
@@ -412,7 +488,7 @@ private:
             const OutputFileId currentExistingId = probeOutputFileId(existing.path);
             if ((currentExistingId.valid && !currentExistingId.sameFileAs(existing.id))
                 || currentExistingId.notFound) {
-                if (sameOutputIdentity(existing.path, currentExistingId, candidatePath, preLaunchId)
+                if ((checkPreLaunch && sameOutputIdentity(existing.path, currentExistingId, candidatePath, preLaunchId))
                     || sameOutputIdentity(existing.path, currentExistingId, candidatePath, postExitId)) {
                     return true;
                 }
@@ -422,19 +498,17 @@ private:
     }
 
     void recordSucceededOutput(const QString &path,
-                               const OutputFileId &preLaunchId,
                                const OutputFileId &postExitId)
     {
-        const OutputFileId effectiveId = postExitId.valid ? postExitId : preLaunchId;
         for (OutputRecord &existing : m_succeededRecords) {
-            if (matchesOutputRecord(existing, path, preLaunchId, postExitId)) {
-                if (effectiveId.valid) {
-                    existing.id = effectiveId;
+            if (matchesOutputRecord(existing, path, OutputFileId{}, postExitId, false)) {
+                if (postExitId.valid) {
+                    existing.id = postExitId;
                 }
                 return;
             }
         }
-        m_succeededRecords.append(OutputRecord{path, effectiveId});
+        m_succeededRecords.append(OutputRecord{path, postExitId});
     }
 
     void removeSucceededOutput(const QString &path,
@@ -442,7 +516,7 @@ private:
                                const OutputFileId &postExitId)
     {
         for (int i = m_succeededRecords.size() - 1; i >= 0; --i) {
-            if (matchesOutputRecord(m_succeededRecords.at(i), path, preLaunchId, postExitId)) {
+            if (matchesOutputRecord(m_succeededRecords.at(i), path, preLaunchId, postExitId, true)) {
                 m_succeededRecords.removeAt(i);
             }
         }
@@ -568,7 +642,7 @@ private:
 
                     const OutputFileId postExitId = probeOutputFileId(task.outputPath);
                     if (ok) {
-                        recordSucceededOutput(task.outputPath, preLaunchId, postExitId);
+                        recordSucceededOutput(task.outputPath, postExitId);
                     } else {
                         removeSucceededOutput(task.outputPath, preLaunchId, postExitId);
                         if (!m_cancelled) {
@@ -689,6 +763,7 @@ private:
     QList<OutputRecord> m_succeededRecords;
     QStringList m_errors;
     OutputFileId m_activeOutputId;
+    OutputFileIdProbe m_outputIdProbe;
     int m_nextIndex = 0;
     int m_activeIndex = -1;
     bool m_slotBusy = false;
