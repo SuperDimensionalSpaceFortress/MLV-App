@@ -171,6 +171,58 @@ static inline double mlv_stage_timing_now(void)
 #endif
 }
 
+/* CPU-AMAZE-FULL-RES-OVERLAP-1: one read of the clock above in two forms. `seconds` is what mlv_stage_timing_now() gives
+ * for that read. `ticks` is the counter itself, `ticks_per_second` of them a second, so a difference of two samples is
+ * exact however long the machine has been up. ticks_per_second is 0 when the counter could not be read and
+ * omp_get_wtime() answered: then there are only seconds. */
+typedef struct
+{
+    double seconds;
+    int64_t ticks;
+    int64_t ticks_per_second;
+} mlv_stage_timing_sample_t;
+
+static inline mlv_stage_timing_sample_t mlv_stage_timing_sample_of_counter(int64_t counter, int64_t per_second)
+{
+    mlv_stage_timing_sample_t sample;
+    sample.seconds = (double)counter / (double)per_second;
+    sample.ticks = counter;
+    sample.ticks_per_second = per_second;
+    return sample;
+}
+
+static inline mlv_stage_timing_sample_t mlv_stage_timing_sample_of_timespec(int64_t sec, int64_t nsec)
+{
+    mlv_stage_timing_sample_t sample;
+    sample.seconds = (double)sec + (double)nsec * 1e-9;
+    sample.ticks = sec * 1000000000 + nsec;
+    sample.ticks_per_second = 1000000000;
+    return sample;
+}
+
+static inline mlv_stage_timing_sample_t mlv_stage_timing_sample(void)
+{
+    mlv_stage_timing_sample_t fallback;
+#if defined(_WIN32)
+    LARGE_INTEGER frequency;   /* fixed at boot; reading it is not a clock read */
+    LARGE_INTEGER counter;
+    if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 && QueryPerformanceCounter(&counter))
+    {
+        return mlv_stage_timing_sample_of_counter(counter.QuadPart, frequency.QuadPart);
+    }
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+    {
+        return mlv_stage_timing_sample_of_timespec((int64_t)ts.tv_sec, (int64_t)ts.tv_nsec);
+    }
+#endif
+    fallback.seconds = omp_get_wtime();
+    fallback.ticks = 0;
+    fallback.ticks_per_second = 0;
+    return fallback;
+}
+
 static inline uint64_t mlv_stage_timing_now_ns(void)
 {
     return (uint64_t)(mlv_stage_timing_now() * 1000000000.0);

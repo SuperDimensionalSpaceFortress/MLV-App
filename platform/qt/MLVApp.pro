@@ -435,6 +435,7 @@ HEADERS += MainWindow.h \
            WindowsFullscreenBorderPolicy.h \
            LogLineField.h \
            PlaybackWorkerJoin.h \
+           PlaybackRgb16ToRgb8.h \
            PlaybackPrepInFlightGate.h \
            PlaybackPrepOwnership.h \
            ClipOpenAbortPolicy.h \

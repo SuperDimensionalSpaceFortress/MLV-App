@@ -163,6 +163,9 @@ static int run_batch_pool_holder(const QString & dir)
     return 0;
 }
 
+// test_playback_rgb16_to_rgb8.cpp
+int run_playback_rgb16_to_rgb8_child(const std::string & mode);
+
 static bool compare_against_golden(const QString & golden_path, std::string * error_message)
 {
     QFile golden_file(golden_path);
@@ -200,8 +203,15 @@ static bool compare_against_golden(const QString & golden_path, std::string * er
 class PlaybackSettingsSnapshot
 {
 public:
+    static int & constructed()
+    {
+        static int count = 0;
+        return count;
+    }
+
     PlaybackSettingsSnapshot()
     {
+        ++constructed();
         QSettings set( QSettings::UserScope,
                        PlaybackQualitySettings::kOrganization(),
                        PlaybackQualitySettings::kApplication() );
@@ -231,26 +241,42 @@ private:
     QMap<QString, QVariant> m_values;
 };
 
+// A helper mode is always the first argument. Anywhere else the same text is the value of a suite option (--hash-output <file>).
+std::string console_helper_mode(int argc, char ** argv)
+{
+    return argc > 1 ? argv[1] : "";
+}
+
 int main(int argc, char ** argv)
 {
+    // Read before QCoreApplication: it removes its own options (-qmljsdebugger=...) from argv, which moves a later argument to the front.
+    const std::string helper = console_helper_mode(argc, argv);
+    const bool helper_has_value = argc > 2;
+    const std::string helper_value = helper_has_value ? argv[2] : "";
+
     test_runtime::force_single_threaded_pipeline();
     QCoreApplication app(argc, argv);
 
-    for (int index = 1; index < argc; ++index) {
-        if (std::string(argv[index]) == "--pipeline-noisy-helper") {
-            return run_noisy_pipeline_helper();
-        }
-        if (std::string(argv[index]) == "--pipeline-match-helper") {
-            return run_pipeline_match_helper();
-        }
-        if (std::string(argv[index]) == "--batch-pool-holder" && (index + 1) < argc) {
-            return run_batch_pool_holder(QString::fromLocal8Bit(argv[index + 1]));
-        }
-        if (std::string(argv[index]) == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
-            return run_batch_sleeper();
-        }
+    if (helper == "--pipeline-noisy-helper") {
+        return run_noisy_pipeline_helper();
+    }
+    if (helper == "--pipeline-match-helper") {
+        return run_pipeline_match_helper();
+    }
+    if (helper == "--batch-pool-holder" && helper_has_value) {
+        return run_batch_pool_holder(QString::fromLocal8Bit(helper_value.c_str()));
+    }
+    if (helper == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
+        return run_batch_sleeper();
+    }
+    if (helper == "--rgb16to8-child") {
+        const int code = run_playback_rgb16_to_rgb8_child(helper_value);
+        std::cout << "RGB16TO8_CHILD mode=" << helper_value << " exit=" << code
+                  << " settings_snapshots=" << PlaybackSettingsSnapshot::constructed() << std::endl;
+        return code;
     }
 
+    // Every mode that starts this executable again must return above: the destructor writes the user's settings back.
     PlaybackSettingsSnapshot playback_settings_snapshot;
 
     std::string hash_output_path;
