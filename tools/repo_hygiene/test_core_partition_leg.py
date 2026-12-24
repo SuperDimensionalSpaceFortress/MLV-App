@@ -2945,12 +2945,15 @@ if (-not $hb.Contains($cat)) { throw 'the helper no longer reads the Processor I
 $hb = $hb.Replace($cat, '$cpFakeCat')
 # CORE-PARTITION-R10-B1-ENDPOINT-GAP-1: the helper runs on a counted clock (New-CpWatch and Get-CpNow in the prelude), which only a Start-Sleep moves, by
 # exactly what it asked for: the helper's own poll sleep and the pauses this fixture injects. So its stamps and its verdict are the polls and stalls it
-# decided on, and time the host takes from it is in neither. A clock read this does not find would let host time back in, so one that is left is refused.
+# decided on, and time the host takes from it is in neither. A clock read or wait this does not find would let uncounted time back in, so one that is left
+# is refused before any fixture-only hold is added.
 # $cpCounted $false leaves the helper on the host's clocks, for a test of those clocks themselves (R11_HELPER_BASE_DRIVER).
 $cpCounted = $true
 if ($cpCounted) {
     $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
     if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
+    $ss = '(?m)^[ \t]*Start-Sleep -m 200[ \t]*\r?$'
+    if ([regex]::Matches($hb, $ss).Count -ne 1 -or ($hb -replace $ss, '') -match '(?i)sleep|delay|spinwait|spinuntil|resetevent|semaphore|mutex|monitor\.|countdownevent|barrier|waithandle|waitone|waitall|waitany|waitfor|wait-|\bwait\(|yield\(|timer\b' -or [regex]::Matches($hb, '\.Join\(').Count -ne 1 -or [regex]::Matches($hb, '\bt\.Join\(5000\)').Count -ne 1) { throw 'the helper waits in a way the counted clock does not count' }
 }
 # The load worker is a real thread. How long the host takes to let it end is not under test here (B4_DRIVER holds one past the 5000 ms join), so the join
 # waits for it; a worker that never ends is this driver's own 90 s kill.
@@ -3656,6 +3659,39 @@ class CorePartitionR10Tests(unittest.TestCase):
     def test_r14b_a1_a_host_pause_is_not_the_helpers_endpoint_gap(self) -> None:
         """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1, the driver built on the B1 one: its control is refused for the same host pause."""
         self.check_r14b_a1(self.drive("r14b-a1-host-pause", R14B_UNIDENTIFIED_DRIVER, True, {"CP_HOST_PAUSE": "birth=2500,alive-read=2500"}))
+
+    def test_b1_rejects_an_uncounted_wait_in_the_helper_body(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r2 (sol r1 blocker, catalogue 'explicit helper wait bypasses counted time'): a direct thread wait (or any
+        uncounted sleep/delay/spin/join/wait) inserted in the lifted helper body before the counted-clock guard runs would stall real time without
+        moving the counted clock, letting B1 accept a tight case that master catches; the guard must reject every one before launching a helper."""
+        hook = "$hb = $hb.Replace($cat, '$cpFakeCat')\n"
+        stop = "foreach ($mode in @('delayed', 'tight')) {"
+        self.assertEqual(B1_DRIVER.count(hook), 1, "B1_DRIVER changed shape near the category stub")
+        self.assertEqual(B1_DRIVER.count(stop), 1, "B1_DRIVER changed shape near the mode loop")
+        mutant = B1_DRIVER.replace(
+            hook,
+            hook
+            + "$wa = '$q.r.goneUtcTicks = & $clk'\n"
+            + "if ([regex]::Matches($hb, [regex]::Escape($wa)).Count -ne 1) { throw 'the wait-mutant anchor changed' }\n"
+            + "$hb = $hb.Replace($wa, [string]$env:CP_MUTANT_WAIT + $wa)\n",
+        ).replace(stop, "throw 'GUARD_DID_NOT_REJECT'\n" + stop)
+        script = self.tmp / "b1-uncounted-wait.ps1"
+        script.write_text(LIFT + mutant, encoding="utf-8")
+        waits = (
+            "[Threading.Thread]::Sleep(1200); ",
+            "[System.Threading.Thread]::Sleep(1200); ",
+            "[Threading.Tasks.Task]::Delay(1200).Wait(); ",
+            "[Threading.Thread]::SpinWait(1000); ",
+            "[Threading.Thread]::CurrentThread.Join(1200); ",
+            "Start-Sleep -Milliseconds 1200; ",
+            "\n        Start-Sleep -m 200\n        ",
+        )
+        for wait in waits:
+            with self.subTest(wait=wait.strip()):
+                proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_DIR": str(self.tmp), "CP_MUTANT_WAIT": wait})
+                self.assertNotEqual(proc.returncode, 0, f"uncounted wait was accepted: {wait!r}")
+                out = proc.stdout + proc.stderr
+                self.assertIn("the helper waits in a way the counted clock does not count", out, f"wrong failure for {wait!r}: {out[-1000:]}")
 
     def test_the_b1_doubles_exit_waits_for_the_load_worker_across_every_worker_delay_and_poll_phase(self) -> None:
         """CORE-PARTITION-R14B-A1A-TIMING-1 r2, TIMING_SWEEP over the double's exit gate on a fake clock: the worker's first-pass delay 0..36000 ms (500 ms
