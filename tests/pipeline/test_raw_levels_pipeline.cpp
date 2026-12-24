@@ -7,6 +7,12 @@
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptSafety.h"
+#include "../../platform/qt/ClipLoadOpen.h"
+#include "../../platform/qt/ClipLoadWorker.h"
+#include "../common/repo_paths.h"
+
+#include <memory>
+#include <thread>
 
 #include <QString>
 #include <QtGlobal>
@@ -720,4 +726,76 @@ TEST(RawLevelsPipeline, R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist)
     ASSERT_EQ( 20480, receipt.rawBlack() );
     ASSERT_EQ( correctedWhite, static_cast<int>( getMlvWhiteLevel( video ) ) );
     ASSERT_EQ( correctedWhite, receipt.rawWhite() );
+}
+
+// GUI-CLIP-LOAD-IO-OFF-THREAD-1: the real fixture opened on a std::thread through the production opener (the one dispatch
+// openMlv and openMlvForPreview use), keyed and read there on its private object, then resolved on this thread from the
+// replayed frames and keys, gives what the GUI path gives today, and reads nothing live.
+TEST(RawLevelsPipeline, P10_OffThreadPrivateOpenResolvesIdenticallyToGuiPath)
+{
+    const rawlevels::Policy policy = rawlevels::importPolicy( true );
+    ReceiptSettings queued;
+    queued.setRawLevelsValidatorVersion( rawlevels::kForcePendingVersion );   // an Auto-fix queued: the open measures
+
+    ReceiptSettings viaGui = queued;
+    QString guiKey;
+    {
+        MlvPipelineFixture fixture;
+        QString error;
+        ASSERT_TRUE( fixture.openTinyDualIso( &error ) );
+        receiptSanitizeClipLocalDualIsoState( &viaGui, fixture.video() );
+        const rawlevels::Resolution r = rawlevels::resolveReceiptRawLevels( &viaGui, fixture.video(), policy );
+        ASSERT_TRUE( r.measured );
+        guiKey = rawlevels::clipKey( fixture.video() );
+    }
+
+    const QString path = repo_file_path( QStringLiteral( "tests/fixtures/clips/tiny_dual_iso.mlv" ) );
+    ASSERT_FALSE( path.isEmpty() );
+    mlvObject_t *opened = nullptr;
+    int openErr = -1;
+    std::shared_ptr<const clipload::Prefetch> prefetch;
+    std::thread::id workerId;
+    std::thread worker( [&]()
+    {
+        workerId = std::this_thread::get_id();
+        char msg[256] = { 0 };
+        opened = openClipForGui( path, MLV_OPEN_FULL, &openErr, msg );
+        if( !openErr && opened ) prefetch = clipload::prefetchRawLevels( queued, policy, opened, rawlevels::defaultReader( opened ) );
+    } );
+    worker.join();
+    ASSERT_TRUE( workerId != std::this_thread::get_id() );
+    ASSERT_EQ( 0, openErr );
+    ASSERT_TRUE( opened != nullptr );
+    ASSERT_TRUE( prefetch != nullptr );
+
+    int liveReads = 0;
+    const rawlevels::FrameReader uncached = rawlevels::defaultReader( opened );
+    const rawlevels::FrameReader live = [&liveReads, uncached]( uint32_t frame, uint16_t *buf ) -> bool
+    {
+        ++liveReads;
+        return uncached( frame, buf );
+    };
+    ReceiptSettings viaOffThread = queued;
+    receiptSanitizeClipLocalDualIsoState( &viaOffThread, opened );
+    clipload::Replay replay( prefetch, live, [opened]() { return rawlevels::clipKey( opened ); } );
+    rawlevels::resetClipKeyCountForTesting();
+    const rawlevels::Resolution r = rawlevels::resolveReceiptRawLevels( &viaOffThread, opened, policy, replay.reader(),
+                                                                        rawlevels::Clock(), replay.keyProvider() );
+    std::printf( "[raw-levels] P10 off-thread %s\n", rawlevels::formatRawLevelsFields( r ).toLatin1().constData() );
+    ASSERT_TRUE( r.measured );
+    ASSERT_EQ( 0, liveReads );
+    ASSERT_EQ( 0, rawlevels::clipKeyCountForTesting() );
+    ASSERT_FALSE( replay.missed() );
+    ASSERT_EQ( viaGui.rawBlack(), viaOffThread.rawBlack() );
+    ASSERT_EQ( viaGui.rawWhite(), viaOffThread.rawWhite() );
+    ASSERT_EQ( viaGui.rawLevelsSource(), viaOffThread.rawLevelsSource() );
+    ASSERT_EQ( viaGui.rawLevelsHeaderBlack(), viaOffThread.rawLevelsHeaderBlack() );
+    ASSERT_EQ( viaGui.rawLevelsHeaderWhite(), viaOffThread.rawLevelsHeaderWhite() );
+    ASSERT_EQ( viaGui.rawLevelsMeasuredBlack(), viaOffThread.rawLevelsMeasuredBlack() );
+    ASSERT_EQ( viaGui.rawLevelsMeasuredWhite(), viaOffThread.rawLevelsMeasuredWhite() );
+    ASSERT_TRUE( viaGui.rawLevelsVerdict() == viaOffThread.rawLevelsVerdict() );
+    ASSERT_EQ( viaGui.rawLevelsValidatorVersion(), viaOffThread.rawLevelsValidatorVersion() );
+    ASSERT_TRUE( viaGui.rawLevelsClipKey() == viaOffThread.rawLevelsClipKey() );
+    ASSERT_TRUE( guiKey == rawlevels::clipKey( opened ) );
+    freeMlvObject( opened );
 }

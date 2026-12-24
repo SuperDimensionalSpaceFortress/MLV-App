@@ -762,7 +762,7 @@ uint64_t uncompressedPackedBytes( mlvObject_t *mlvObject )
          * static_cast<uint64_t>( bpp ) / 8u;
 }
 
-QString payloadDigest( mlvObject_t *mlvObject )
+QString payloadDigest( mlvObject_t *mlvObject, const std::function<bool()> &cancelled )
 {
     if( !mlvObject->path || !mlvObject->video_index ) return QString();
     const QString base = QString::fromLocal8Bit( mlvObject->path );
@@ -770,6 +770,7 @@ QString payloadDigest( mlvObject_t *mlvObject )
     const QString unreadable = QStringLiteral( "|h!" );
     for( const uint32_t f : sampleFrames( getMlvFrames( mlvObject ) ) )
     {
+        if( cancelled && cancelled() ) return unreadable;   /* r6 (A11): no sampled read starts once cancelled */
         const frame_index_t &entry = mlvObject->video_index[f];
         QString file;
         if( entry.chunk_num == 0 ) file = base;
@@ -782,10 +783,13 @@ QString payloadDigest( mlvObject_t *mlvObject )
          || entry.frame_offset > static_cast<uint64_t>( std::numeric_limits<qint64>::max() ) )
             return unreadable;
         QFile in( file );
-        if( !in.open( QIODevice::ReadOnly ) || !in.seek( static_cast<qint64>( entry.frame_offset ) ) ) return unreadable;
+        if( !in.open( QIODevice::ReadOnly ) ) return unreadable;
+        if( cancelled && cancelled() ) return unreadable;   /* r8 (adversary d6f72f9e A6): an open that returned late seeks nothing */
+        if( !in.seek( static_cast<qint64>( entry.frame_offset ) ) ) return unreadable;
         qint64 left = static_cast<qint64>( extent );
         while( left > 0 )
         {
+            if( cancelled && cancelled() ) return unreadable;
             const QByteArray block = in.read( std::min<qint64>( left, 1 << 20 ) );
             if( block.isEmpty() ) return unreadable;
             hash.addData( block );
@@ -817,8 +821,16 @@ void resetClipKeyCountForTesting() { g_clipKeyCount.store( 0 ); }
 
 QString clipKey( mlvObject_t *mlvObject )
 {
+    return clipKey( mlvObject, std::function<bool()>() );
+}
+
+QString clipKey( mlvObject_t *mlvObject, const std::function<bool()> &cancelled )
+{
     if( !mlvObject ) return QString();
     ++g_clipKeyCount;
+    /* r8 (adversary d6f72f9e A6): cancelled before the first pathname query (the base file's size and time below): no query
+     * starts, and the key is the unreadable marker alone, which equals no clip's key */
+    if( cancelled && cancelled() ) return QStringLiteral( "|h!" );
     /* r1 pass 2 A1 (a054d98f): the identity is the recording's MLVI file GUID (not the file name, which another clip or
      * a replaced file can share), plus frames and size; formatted in ONE pass, so no field can inject a %n. */
     /* r2 pass 3 A3 (f89f0590): plus the file's size and modification time, so an edited replacement that keeps the GUID,
@@ -836,6 +848,7 @@ QString clipKey( mlvObject_t *mlvObject )
         const QString base = QString::fromLocal8Bit( mlvObject->path );
         for( int i = 1; i < mlvObject->filenum && base.size() >= 2; ++i )
         {
+            if( cancelled && cancelled() ) break;   /* r6 (A11): no chunk query starts once cancelled */
             const QFileInfo chunk( base.left( base.size() - 2 ) + QStringLiteral( "%1" ).arg( i - 1, 2, 10, QLatin1Char( '0' ) ) );
             chunks += QStringLiteral( "|c%1:%2:%3" ).arg( QString::number( i ),
                                                           chunk.exists() ? QString::number( chunk.size() ) : QString(),
@@ -858,7 +871,7 @@ QString clipKey( mlvObject_t *mlvObject )
           * against (canonicalBlack: 1792 or 2048 at 14 bits) */
          + QStringLiteral( "|m%1" ).arg( QString::number( static_cast<qulonglong>( getMlvCameraModel( mlvObject ) ), 16 ) )
          + linearisationDigest( mlvObject )
-         + payloadDigest( mlvObject ); /* "|h!" stays last: stampMatches tests the key's end */
+         + payloadDigest( mlvObject, cancelled ); /* "|h!" stays last: stampMatches tests the key's end */
 }
 
 bool clipIsValidatable( mlvObject_t *mlvObject )
@@ -945,7 +958,8 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
                                     mlvObject_t *mlvObject,
                                     const Policy &policy,
                                     const FrameReader &reader,
-                                    const Clock &clock )
+                                    const Clock &clock,
+                                    const KeyProvider &keyProvider )
 {
     Resolution r;
     if( !receipt || !mlvObject )
@@ -1036,6 +1050,16 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
         r.action = QStringLiteral( "raw_fix_off" );
         return finish();
     }
+    /* GUI-CLIP-LOAD-IO-OFF-THREAD-1 r5 (opus key3 r4 B1): the clip's files did not answer the GUI's bounded check. Every
+     * branch below reads (the key for a stamp check, or a measurement) unless validation is off and nothing is queued; with
+     * validation off they read nothing and run as always. A deferred one writes nothing, like a Fast Open preview: a queued
+     * Auto-fix stays queued (kept_off, which reads and writes nothing, is reported as deferred too). */
+    if( policy.deferClipIo && ( forced || policy.enabled ) )
+    {
+        if( policy.forceRemeasure ) receipt->setRawLevelsValidatorVersion( kForcePendingVersion );
+        r.action = QStringLiteral( "deferred_unanswered" );
+        return finish();
+    }
 
     /* r17 (adversary 25011b28 A11): the key reads and hashes the sampled payload extents, so it is computed only where a
      * measurement or a stamp check needs it: --no-raw-levels-validate (and a receipt already "validation off") reads no
@@ -1046,7 +1070,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
     {
         if( !keyComputed )
         {
-            keyValue = clipKey( mlvObject );
+            keyValue = keyProvider ? keyProvider() : clipKey( mlvObject );
             keyComputed = true;
         }
         return keyValue;
@@ -1073,7 +1097,7 @@ Resolution resolveReceiptRawLevels( ReceiptSettings *receipt,
             r.verdict.whiteToApply = judged.headerWhite;
         }
         r.measured = true;
-        const QString keyAfter = clipKey( mlvObject );
+        const QString keyAfter = keyProvider ? keyProvider() : clipKey( mlvObject );
         measureStable = ( keyBefore == keyAfter );
         if( measureStable ) keyValue = keyAfter;
         const bool complete = verdictIsComplete( r.verdict, input.frameCount ) && measureStable;

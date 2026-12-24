@@ -77,6 +77,26 @@
       ]
     },
     {
+      "path": "tests/console/test_clip_load_worker.cpp",
+      "anchor": "std :: atomic < bool > delayNextKey { firstKeyDelayMs > 0 } ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1 r13: runW10SameFileRefusal arms its one injected sidecar-key delay only when the row asks for one (a positive firstKeyDelayMs argument). A test-seam select on an input argument, never whether any stage ran; the row proves the opener was entered by the opens count, not by time.",
+      "lines": [
+        555
+      ]
+    },
+    {
+      "path": "tests/console/test_clip_load_worker.cpp",
+      "anchor": "if ( delayMs > 0 ) std :: this_thread :: sleep_for ( std :: chrono :: milliseconds ( delayMs ) ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1 r13: runR4A2Sweep's opener seam holds the worker only when the row's realDelayMs hook asks for a positive delay (standing in for a host that deschedules the worker). A test-seam select on an input, never whether any stage ran; adoption is judged by the outcome, the fake-clock stamp and the free count.",
+      "lines": [
+        792
+      ]
+    },
+    {
       "path": "tests/gui/test_gui_smoke.cpp",
       "anchor": "int firstLookMs ( ) const { return pollMs > 0 && pollMs < m_idleMs ? pollMs : m_idleMs ; }",
       "class": "value_fallback_select",
@@ -4521,6 +4541,26 @@
       "justification": "AUDIO-SYNC-ANTI-DOUBLING-1: queuedBufferMs clamps the sink-reported unread ring occupancy (bufferSize() - bytesFree()) at zero for non-finite or non-positive values; arithmetic clamp, never a run-proof.",
       "lines": [
         248
+      ]
+    },
+    {
+      "path": "platform/qt/ClipLoadWorker.h",
+      "anchor": "return ok && ms > 0 ? ms : kClipLoadStallDeadlineMs ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1: clipLoadDeadlineMs takes the MLVAPP_CLIP_LOAD_DEADLINE_MS override only when it parsed as a positive integer, else the 20000 ms default. A config value select for the clip-load stall deadline, never whether any stage ran. The load's deadline comparisons themselves (clock() >= deadlineAt on the worker and the waiter, r4) compare two steady-clock points, not a duration with zero, and are pinned by test_clip_load_worker.cpp R4_A2_TimingSweepAdoptsOnlyAResultReadyBeforeTheDeadline.",
+      "lines": [
+        67
+      ]
+    },
+    {
+      "path": "platform/qt/ClipLoadWorker.h",
+      "anchor": "if ( waitMs <= 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "GUI-CLIP-LOAD-IO-OFF-THREAD-1 r5b (adversary 22a419ce A11): statFingerprintChecked's remaining wait budget, already spent or non-positive, short-circuits to TimedOut without starting a stat thread or taking a slot. A budget select on an input argument, never whether any stage ran; the stat's own completion is proven by its done flag and PublishStamp, pinned by test_clip_load_worker.cpp R5b_A11_AnExpiredWaitStartsNoStat and R5_StatWaitSweepTimesOutExactlyPastTheWait.",
+      "lines": [
+        190
       ]
     },
     {
