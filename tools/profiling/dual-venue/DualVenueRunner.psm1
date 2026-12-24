@@ -726,8 +726,12 @@ function Find-DvCommittedLegSpec {
     The leg spec a receipt names, FOUND IN THE COMMITTED TREE: the blob under tools/profiling/dual-venue/legs/ at $Commit whose
     bytes hash (sha256, line endings normalised: Get-DvLegSpecSha256) to $LegSpecSha256. A spec nobody committed (a hand-written criteria list that always passes) is never found.
     Returns [pscustomobject]@{ ok; relativePath; blobSha; text }.
+    -SpecBytes (VENUE-LEG-LAUNCH-IDLE-GAP-1): the caller's own copy of the spec. It is an ORDER HINT and nothing else: the git blob id of those
+    bytes says which row to read first, so the runner, which does this lookup while a venue lease is held, starts 4 git processes instead of 2 + 2 per
+    committed spec. That blob is still read and still has to hash to $LegSpecSha256, and a wrong or absent hint only costs the scan of every row.
     #>
-    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][AllowEmptyString()][string]$Commit, [Parameter(Mandatory)][AllowEmptyString()][string]$LegSpecSha256)
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][AllowEmptyString()][string]$Commit, [Parameter(Mandatory)][AllowEmptyString()][string]$LegSpecSha256,
+          [AllowNull()][AllowEmptyCollection()][byte[]]$SpecBytes = $null)
     $none = [pscustomobject]@{ ok = $false; relativePath = $null; blobSha = $null; text = $null }
     if ($Commit -cnotmatch '^[0-9a-f]{40}$' -or $LegSpecSha256 -cnotmatch '^[0-9a-f]{64}$') { return $none }
     if ((Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('cat-file', '-t', $Commit)).exitCode -ne 0) { return $none }
@@ -735,6 +739,19 @@ function Find-DvCommittedLegSpec {
     # `-z` ends each record with NUL and leaves the path unquoted: without it core.quotepath (default true) prints a non-ASCII name as "caf\303\251.json", which fails the EndsWith('.json') test below.
     $tree = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('ls-tree', '-r', '-z', $Commit, '--', $script:LegsRelativeDir)
     if ($tree.exitCode -ne 0) { return $none }
+    $hintId = $null
+    if ($null -ne $SpecBytes) {
+        # git's own blob id: SHA-1 of 'blob <length>' NUL <bytes>, over the LF form because that is what an autocrlf checkout commits
+        $lf = ConvertTo-DvLfBytes $SpecBytes
+        $sha1 = [Security.Cryptography.IncrementalHash]::CreateHash([Security.Cryptography.HashAlgorithmName]::SHA1)
+        try {
+            $sha1.AppendData([Text.Encoding]::ASCII.GetBytes('blob ' + $lf.Length.ToString([Globalization.CultureInfo]::InvariantCulture) + [char]0))
+            $sha1.AppendData($lf)
+            $hintId = [Convert]::ToHexString($sha1.GetHashAndReset()).ToLowerInvariant()
+        } finally { $sha1.Dispose() }
+    }
+    # three groups, tree order kept inside each: the hinted row, the rows this process has already read (they cost no git call), every other row
+    $hinted = [System.Collections.Generic.List[object]]::new(); $cached = [System.Collections.Generic.List[object]]::new(); $others = [System.Collections.Generic.List[object]]::new()
     foreach ($row in ([Text.Encoding]::UTF8.GetString($tree.bytes) -split "`0" | Where-Object { $_.Trim() -ne '' })) {
         # <mode> SP <type> SP <object> TAB <path>
         if ($row -cnotmatch '^[0-7]{6} blob (?<id>[0-9a-f]{40})\t(?<path>.+)$') { continue }
@@ -746,13 +763,21 @@ function Find-DvCommittedLegSpec {
         # that one process looks at (as the tests do). r1 keyed by $id alone.
         # HARDENING-2 (3): the root is normalised, so 'C:\r', 'C:\r\' and 'C:\x\..\r' are one repo and one entry per blob.
         $cacheKey = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($RepoRoot)) + [char]0 + $id
-        $blob = $script:LegBlobCache[$cacheKey]
-        if ($null -eq $blob) {
-            $blob = Get-DvBlobById -RepoRoot $RepoRoot -BlobSha $id
-            if ($blob.ok) { $script:LegBlobCache[$cacheKey] = $blob }
-        }
-        if ($blob.ok -and (Get-DvLegSpecSha256 $blob.bytes) -ceq $LegSpecSha256) {
-            return [pscustomobject]@{ ok = $true; relativePath = $path; blobSha = $id; text = $blob.text }
+        $candidate = [pscustomobject]@{ id = $id; path = $path; cacheKey = $cacheKey }
+        if ($null -ne $hintId -and $id -ceq $hintId) { $hinted.Add($candidate) }
+        elseif ($script:LegBlobCache.ContainsKey($cacheKey)) { $cached.Add($candidate) }
+        else { $others.Add($candidate) }
+    }
+    foreach ($group in $hinted, $cached, $others) {
+        foreach ($candidate in $group) {
+            $blob = $script:LegBlobCache[$candidate.cacheKey]
+            if ($null -eq $blob) {
+                $blob = Get-DvBlobById -RepoRoot $RepoRoot -BlobSha $candidate.id
+                if ($blob.ok) { $script:LegBlobCache[$candidate.cacheKey] = $blob }
+            }
+            if ($blob.ok -and (Get-DvLegSpecSha256 $blob.bytes) -ceq $LegSpecSha256) {
+                return [pscustomobject]@{ ok = $true; relativePath = $candidate.path; blobSha = $candidate.id; text = $blob.text }
+            }
         }
     }
     $none
@@ -9855,7 +9880,139 @@ function Get-DvAcceptanceVerdict {
     }
 }
 
-Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
+# ---- VENUE-LEG-LAUNCH-IDLE-GAP-1: a leg's job generated BEFORE its batch's lease opens (Invoke-VenueLeg.ps1 -PrepareOnly) and used under it (-PreparedBundle).
+# The bundle records everything the generation depended on. The leg computes the same record from its OWN reads when it runs and uses the prepared bytes only when every value is equal;
+# anything else is a rejection that names the field, and the leg generates afresh. A stale job is never submitted.
+$script:PreparedLegSchema = 'mlv-app/dual-venue-prepared-leg/v1'
+
+function Get-DvPreparedLegFiles {
+    <#
+    .SYNOPSIS
+    label -> sha256 (or 'absent') of every working-tree file that takes part in generating a leg's job: this runner and its module, the generator (an export job is assembled from
+    the playback generator's text too), the modules and the length gate it embeds, and the clip resolver with the two files it loads. Throws when one is there but cannot be read.
+    #>
+    param([Parameter(Mandatory)][string]$RunnerScript, [Parameter(Mandatory)][string]$GeneratorScript, [Parameter(Mandatory)][string]$PlaybackGenerator)
+    $RunnerDir = Split-Path -Parent $RunnerScript
+    $paths = [ordered]@{
+        leg = $RunnerScript; runnerModule = Join-Path $RunnerDir 'DualVenueRunner.psm1'; venueTable = Join-Path $RunnerDir 'venues.json'
+        generator = $GeneratorScript
+        playbackGenerator = $PlaybackGenerator
+        artifactsModule = Join-Path $RunnerDir '..\bachelor\AttrCudaArtifacts.psm1'; ownerFootageModule = Join-Path $RunnerDir '..\bachelor\AttrCudaOwnerFootage.psm1'
+        lengthGate = Join-Path $RunnerDir '..\gui-smoke-length-gate.ps1'; displayIdentity = Join-Path $RunnerDir '..\gui-smoke-display-identity.ps1'
+        clipResolver = Join-Path $RunnerDir '..\..\gates\resolve_consented_clip.py'; footageVerifier = Join-Path $RunnerDir '..\..\gates\verify_consented_footage.py'
+        consentHook = Join-Path $RunnerDir '..\..\hooks\mlv-never-authorized.py'
+    }
+    $hashes = [ordered]@{}
+    foreach ($label in @($paths.Keys)) { $hashes[$label] = $(if (Test-Path -LiteralPath $paths[$label] -PathType Leaf) { Get-DvSha256OfFile ([IO.Path]::GetFullPath($paths[$label])) } else { 'absent' }) }
+    $hashes
+}
+
+function Get-DvPreparedLegBinding {
+    <#
+    .SYNOPSIS
+    What one generation of a leg's job depends on, as { inputs; args; files }, every value a string. ONE function for both sides: -PrepareOnly records it, the leg that is given
+    the bundle recomputes it from its own spec bytes, admission sources and working tree. A generator argument that is a local path is left out (OutFile, RepoRoot, VenueTablePath: the
+    table's text is bound by its own hash) or recorded as the sha256 of the file's bytes (a look or export receipt, which each run writes into its own work directory).
+    #>
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][string]$RunnerScript, [Parameter(Mandatory)][string]$GeneratorScript,
+          [Parameter(Mandatory)][string]$PlaybackGenerator, [Parameter(Mandatory)]$Sources, [Parameter(Mandatory)][byte[]]$SpecBytes, [Parameter(Mandatory)][string]$Venue, [Parameter(Mandatory)][string]$Backend, [Parameter(Mandatory)][string]$SourceCommit,
+          [Parameter(Mandatory)][string]$BuildManifestSha256, [Parameter(Mandatory)][System.Collections.IDictionary]$GeneratorArgs)
+    # Offline test mode reads its sources from files, so they have no blob ids: HEAD is asked for, and the texts are named by their own hash.
+    $head = [string]$Sources.headCommit
+    if (-not $head) { $head = [Text.Encoding]::ASCII.GetString((Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', 'HEAD')).bytes).Trim() }
+    if ($head -cnotmatch '^[0-9a-f]{40}\z') { throw 'DVE_PREPARED_NO_HEAD the repo has no readable HEAD commit' }
+    # the clip resolver reads the clip's parts and hashes from this ref, so a fetch between the preparation and the leg can change what a generation gives
+    $budget = Invoke-DvGit -RepoRoot $RepoRoot -GitArgs @('rev-parse', '--verify', '--quiet', 'refs/remotes/fork/master:tools/gates/output-budget.json')
+    if ($budget.exitCode -lt 0) { throw "DVE_PREPARED_GIT_FAILED the clip table's blob id could not be read ($($budget.stderr))" }   # a git that did not answer is no 'none'
+    $inputs = [ordered]@{
+        headCommit = $head
+        consentBlobSha = $(if ($Sources.consentBlobSha) { [string]$Sources.consentBlobSha } else { 'text-sha256:' + (Get-DvSha256OfText ([string]$Sources.consentText)) })
+        venueTableBlobSha = $(if ($Sources.venueTableBlobSha) { [string]$Sources.venueTableBlobSha } else { 'text-sha256:' + (Get-DvSha256OfText ([string]$Sources.tableText)) })
+        clipTableBlobSha = $(if ($budget.exitCode -eq 0) { [Text.Encoding]::ASCII.GetString($budget.bytes).Trim() } else { 'none' })
+        legSpecRawSha256 = Get-DvSha256OfBytes $SpecBytes; legSpecSha256 = Get-DvLegSpecSha256 $SpecBytes
+        sourceCommit = $SourceCommit; buildManifestSha256 = $BuildManifestSha256; venue = $Venue; backend = $Backend
+    }
+    $genArgs = [ordered]@{}
+    foreach ($name in @($GeneratorArgs.Keys | ForEach-Object { [string]$_ } | Sort-Object -Culture ([Globalization.CultureInfo]::InvariantCulture) -CaseSensitive)) {
+        if ($name -cin @('OutFile', 'RepoRoot', 'VenueTablePath')) { continue }
+        $value = $GeneratorArgs[$name]
+        if ($name -cin @('LookReceiptPath', 'ReceiptPath')) { $genArgs[$name] = 'file-sha256:' + (Get-DvSha256OfFile ([string]$value)); continue }
+        $genArgs[$name] = $(if ($null -eq $value) { 'null' } else { $value.GetType().Name }) + ':' + (ConvertTo-DvCanonicalJson $value)
+    }
+    [ordered]@{ inputs = $inputs; args = $genArgs; files = (Get-DvPreparedLegFiles -RunnerScript $RunnerScript -GeneratorScript $GeneratorScript -PlaybackGenerator $PlaybackGenerator) }
+}
+
+function New-DvPreparedLegBundle {
+    <#
+    .SYNOPSIS
+    Writes the bundle of one prepared job beside the job file (a new file, never over another) and returns { path; sha256 }. `generated` holds the generator's result fields the leg
+    reads after the generation, each as the fresh path reads it.
+    #>
+    param([Parameter(Mandatory)][string]$BundlePath, [Parameter(Mandatory)][string]$JobPath, [Parameter(Mandatory)]$Generated, [Parameter(Mandatory)][System.Collections.IDictionary]$Binding)
+    $closure = Get-DvProp $Generated 'smokeRunnerClosureDirName'
+    $bundle = [ordered]@{
+        schema = $script:PreparedLegSchema
+        job = [ordered]@{ fileName = [IO.Path]::GetFileName($JobPath); sha256 = Get-DvSha256OfBytes ([IO.File]::ReadAllBytes($JobPath)) }
+        generated = [ordered]@{ fixtureRehearsal = [bool](Get-DvProp $Generated 'fixtureRehearsal'); clipContentSha256 = [string](Get-DvProp $Generated 'clipContentSha256')
+            smokeRunnerClosureDirName = $(if ($null -eq $closure) { $null } else { [string]$closure }); recommendedJobTimeoutSec = [int](Get-DvProp $Generated 'recommendedJobTimeoutSec') }
+        inputs = $Binding.inputs; args = $Binding.args; files = $Binding.files
+    }
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(($bundle | ConvertTo-Json -Depth 5) + "`n")
+    $stream = [IO.File]::Open($BundlePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+    [pscustomobject]@{ path = [IO.Path]::GetFullPath($BundlePath); sha256 = Get-DvSha256OfBytes $bytes }
+}
+
+function Read-DvPreparedLegBundle {
+    <#
+    .SYNOPSIS
+    The prepared job of a bundle, or the ONE field that forbids it: { ok; reason; jobBytes; generated }. The bundle's bytes and the job's bytes are each read once; what is checked is
+    what is returned, so nothing can be swapped between a check and a use. Every value must be a plain JSON string equal, ordinally, to the caller's own ($Binding); a missing or extra
+    member, an array around a value or a value of another type is a rejection. Never throws.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$BundlePath, [Parameter(Mandatory)][AllowEmptyString()][string]$BundleSha256, [Parameter(Mandatory)][System.Collections.IDictionary]$Binding)
+    function Deny([string]$Reason) { [pscustomobject]@{ ok = $false; reason = $Reason; jobBytes = $null; generated = $null } }
+    function Same($Value, [string]$Want) { ($Value -is [string]) -and [string]::Equals($Value, $Want, [StringComparison]::Ordinal) }
+    try {
+        if (-not (Test-Path -LiteralPath $BundlePath -PathType Leaf)) { return (Deny 'bundle.missing') }
+        $full = (Resolve-Path -LiteralPath $BundlePath).ProviderPath
+        try { $bundleBytes = [IO.File]::ReadAllBytes($full) } catch { return (Deny 'bundle.unreadable') }
+        if (-not (Same (Get-DvSha256OfBytes $bundleBytes) $BundleSha256)) { return (Deny 'bundle.sha256') }
+        $doc = ConvertFrom-DvStrictJsonBytes $bundleBytes
+        if ($null -eq $doc) { return (Deny 'bundle.malformed') }
+        $members = @('schema', 'job', 'generated', 'inputs', 'args', 'files')
+        foreach ($m in $members) { if (@($doc.PSObject.Properties.Name) -cnotcontains $m) { return (Deny "bundle.$m") } }
+        if (@($doc.PSObject.Properties).Count -ne $members.Count) { return (Deny 'bundle.malformed') }
+        if (-not (Same $doc.schema $script:PreparedLegSchema)) { return (Deny 'schema') }
+        foreach ($section in 'inputs', 'args', 'files') {
+            $got = $doc.PSObject.Properties[$section].Value; $want = $Binding[$section]
+            if ($got -isnot [System.Management.Automation.PSCustomObject]) { return (Deny $section) }
+            foreach ($field in @($want.Keys)) {
+                $p = $got.PSObject.Properties[$field]
+                if ($null -eq $p -or -not (Same $p.Name $field) -or -not (Same $p.Value $want[$field])) { return (Deny "$section.$field") }
+            }
+            if (@($got.PSObject.Properties).Count -ne $want.Count) { return (Deny "$section.extra") }
+        }
+        foreach ($section in 'job', 'generated') { if ($doc.PSObject.Properties[$section].Value -isnot [System.Management.Automation.PSCustomObject]) { return (Deny $section) } }
+        $g = $doc.generated
+        if ((Get-DvProp $g 'fixtureRehearsal') -isnot [bool] -or $g.fixtureRehearsal) { return (Deny 'generated.fixtureRehearsal') }
+        if ((Get-DvProp $g 'clipContentSha256') -isnot [string] -or $g.clipContentSha256 -cnotmatch '^[0-9a-f]{64}\z') { return (Deny 'generated.clipContentSha256') }
+        # (null = the generator named none: an export job; the leg's own staged check is unchanged)
+        $closureProp = $g.PSObject.Properties['smokeRunnerClosureDirName']
+        if ($null -eq $closureProp -or ($null -ne $closureProp.Value -and ($closureProp.Value -isnot [string] -or $closureProp.Value -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\z'))) { return (Deny 'generated.smokeRunnerClosureDirName') }
+        $jobSec = Get-DvProp $g 'recommendedJobTimeoutSec'
+        if (($jobSec -isnot [long] -and $jobSec -isnot [int]) -or $jobSec -lt 1 -or $jobSec -gt 86400) { return (Deny 'generated.recommendedJobTimeoutSec') }
+        if ((Get-DvProp $doc.job 'fileName') -isnot [string] -or $doc.job.fileName -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*\.job\.ps1\z') { return (Deny 'job.fileName') }
+        if ((Get-DvProp $doc.job 'sha256') -isnot [string]) { return (Deny 'job.sha256') }
+        $jobPath = Join-Path (Split-Path -Parent $full) $doc.job.fileName
+        if (-not (Test-Path -LiteralPath $jobPath -PathType Leaf)) { return (Deny 'job.missing') }
+        try { $jobBytes = [IO.File]::ReadAllBytes($jobPath) } catch { return (Deny 'job.unreadable') }
+        if (-not (Same (Get-DvSha256OfBytes $jobBytes) $doc.job.sha256)) { return (Deny 'job.sha256') }
+        [pscustomobject]@{ ok = $true; reason = $null; jobBytes = $jobBytes; generated = $g }
+    } catch { Deny 'bundle.check-failed' }
+}
+
+Export-ModuleMember -Function Get-DvPreparedLegBinding, New-DvPreparedLegBundle, Read-DvPreparedLegBundle, Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,

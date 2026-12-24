@@ -26175,5 +26175,493 @@ def cpu_recon_oracle(log: str, measured: str = "3") -> int | None:
     return None
 
 
+# ---------------------------------------------------------------------------------------------------
+# VENUE-LEG-LAUNCH-IDLE-GAP-1: a leg's hub work before its first and its second job. Bench -4 lost two legs because the agent ended their parked batch lease after 300 s with no job.
+IDLE_GAP_TOKEN = "0123456789ab"
+IDLE_GAP_LEASE = "lease-1"
+# The um-run stub also keeps the bytes of every job it was handed, and writes the agent's own receipt line for the batch lease before it returns the health result (the agent writes
+# that line when it releases the lease, before it runs its next job).
+IDLE_GAP_UM_RUN = STUB_UM_RUN.replace("if ($JobId -like '*-health') {\n", r"""[IO.File]::WriteAllBytes((Join-Path $cfg.jobCopies ($JobId + '.ps1')), [IO.File]::ReadAllBytes($ScriptPath))
+if ($JobId -like '*-health') {
+    if ($cfg.agentLine) {
+        [void][IO.Directory]::CreateDirectory((Join-Path $AgentShare 'logs'))
+        $agentFile = Join-Path $AgentShare ('logs\lease-batch-' + $cfg.agentToken + '.jsonl')
+        [IO.File]::WriteAllText($agentFile, $cfg.agentLine + "`n")
+        if ($cfg.agentLock) { $global:agentHold = [IO.FileStream]::new($agentFile, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    }
+""", 1)
+DVE_STEP_LINE = re.compile(r"^DVE_STEP name=(?P<name>[a-z-]+) utc=(?P<utc>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z)(?: source=(?P<source>fresh|prepared))?$")
+DVE_STEPS = ["start", "admission-sources", "spec-read", "clip-admission", "committed-spec", "look-receipt", "generated", "health-submit", "health-returned", "staged-checks", "leg-submit"]
+
+
+class IdleGapRig(RunnerHarness):
+    """One independent harness (its own share, receipts, work directory and logs), so several legs of one test can run at the same time."""
+
+    def __init__(self, test: unittest.TestCase, dv: Path = DV) -> None:
+        self.addCleanup = test.addCleanup
+        self.assertEqual = test.assertEqual
+        self.make_harness()
+        self.dv = dv
+        self.repo = ROOT
+        self.um.write_text(IDLE_GAP_UM_RUN, encoding="utf-8")
+        self.jobs = self.tmp / "jobs"
+        self.jobs.mkdir()
+        self.write_artifacts()
+
+    def has_param(self, name: str) -> bool:
+        """The scripts under test may predate a parameter (the RED run on the base): it is then left out, so the base is judged by what it does and not by a binding error."""
+        return f"${name} = ''" in (self.dv / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+
+    def lease_args(self, token: str = IDLE_GAP_TOKEN, lease: str = IDLE_GAP_LEASE) -> list[str]:
+        return ["-LeaseBatch", token, *(["-LeaseBatchLeaseId", lease] if self.has_param("LeaseBatchLeaseId") else [])]
+
+    def leg(self, spec: Path | None = None, extra: list[str] | None = None, agent_line: str | None = None, agent_token: str = IDLE_GAP_TOKEN, agent_lock: bool = False,
+            work: str = "work", gen_refusal: str | None = None, consent: Path | None = None) -> types.SimpleNamespace:
+        spec = spec or self.write_spec()
+        self.stamp_identity("ultra-magnus", self.build_sha)
+        self.stub_cfg.write_text(json.dumps({
+            "log": str(self.log), "genLog": str(self.gen_log), "probe": HEALTHY_PROBE, "mainMode": "capture", "healthMode": "ok", "genRefusal": gen_refusal,
+            "artifactsAgentPath": "X:\\stub\\agent\\outbox\\unit.artifacts", "clipContentSha256": CLIP_CONTENT_SHA, "token": None, "exitCode": 0,
+            "jobCopies": str(self.jobs), "agentLine": agent_line, "agentToken": agent_token, "agentLock": agent_lock}), encoding="utf-8")
+        self.log.write_text("", encoding="utf-8")
+        self.gen_log.write_text("", encoding="utf-8")
+        before = set(self.receipts.rglob("*.json")) if self.receipts.exists() else set()
+        proc = run_pwsh(["-File", str(self.dv / "Invoke-VenueLeg.ps1"), "-Venue", "ultra-magnus", "-LegSpec", str(spec), "-SourceCommit", self.sha, "-BuildManifestSha256", self.build_sha,
+                         "-VenueTablePath", str(self.table), "-ReceiptRoot", str(self.receipts), "-OfflineTestMode", "-UmRunScript", str(self.um), "-GeneratorScript", str(self.gen),
+                         "-WorkDir", str(self.tmp / work), "-ConsentPath", str(consent or self.consent), "-RepoRoot", str(self.repo), "-Actor", "unit-test", *(extra or [])],
+                        env_extra={"DVE_STUB": str(self.stub_cfg)})
+        new =sorted((set(self.receipts.rglob("*.json")) if self.receipts.exists() else set()) - before)
+        submitted = [l.strip() for l in self.log.read_text(encoding="utf-8").splitlines() if l.strip()]
+        lines = proc.stdout.splitlines()
+        return types.SimpleNamespace(
+            proc=proc, out=proc.stdout + proc.stderr, lines=lines, receipt=json.loads(new[-1].read_text(encoding="utf-8")) if new else None, receipts=len(new), submitted=submitted,
+            leg_jobs=[j for j in submitted if not j.endswith("-health")], generated=len(self.generator_calls()),
+            steps=[m for m in (DVE_STEP_LINE.match(l) for l in lines) if m], step_like=[l for l in lines if l.startswith("DVE_STEP")])
+
+
+def agent_receipt_line(end_reason: object = "idle", token: str = IDLE_GAP_TOKEN, lease: str = IDLE_GAP_LEASE) -> str:
+    """One line of the agent's <share>\\logs\\lease-batch-<token>.jsonl, as ultra-magnus-agent.ps1 writes it when it ends a batch lease."""
+    return json.dumps({"token": token, "leaseId": lease, "endReason": end_reason, "endedUtc": "2026-12-23T02:11:07.0000000Z", "heldSec": 301, "why": "no job for 301 s"})
+
+
+@requires_windows_pwsh
+class VenueLegIdleGapTests(unittest.TestCase):
+    """VENUE-LEG-LAUNCH-IDLE-GAP-1 parts C and D in the real Invoke-VenueLeg.ps1, offline (stub um-run, stub generator, a local share)."""
+
+    def run_many(self, calls: list) -> list:
+        """Independent rigs, a few legs at a time, results in input order."""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 1))) as pool:
+            return [f.result() for f in [pool.submit(c) for c in calls]]
+
+    def assertSteps(self, leg: types.SimpleNamespace, names: list[str], source: str | None = "fresh") -> None:
+        self.assertEqual([m["name"] for m in leg.steps], names, leg.out)
+        self.assertEqual(len(leg.step_like), len(leg.steps), f"a DVE_STEP line that does not parse: {leg.step_like}")
+        self.assertEqual([m["source"] for m in leg.steps], [source if n == "generated" else None for n in names], leg.step_like)
+        stamps = [m["utc"] for m in leg.steps]
+        self.assertEqual(stamps, sorted(stamps), "the stamps are in time order")
+
+    def test_every_step_of_a_leg_is_stamped_in_order(self) -> None:
+        # row 8. The refused leg ends at the step its refusal belongs to, with the refusal receipt it always wrote.
+        whole, refused = IdleGapRig(self), IdleGapRig(self)
+        a, b = self.run_many([lambda: whole.leg(), lambda: refused.leg(gen_refusal="PLAYBACK_ATTR3_CLIP_TOO_SHORT stub")])
+        self.assertSteps(a, DVE_STEPS)
+        self.assertEqual((a.proc.returncode, a.receipt["outcome"], len(a.leg_jobs)), (0, "PASS", 1), a.out)
+        self.assertSteps(b, DVE_STEPS[:DVE_STEPS.index("generated")])
+        self.assertEqual((b.proc.returncode, b.receipt["refusal"], b.submitted), (0, "GENERATOR_REFUSED_PLAYBACK_ATTR3_CLIP_TOO_SHORT", []), b.out)
+
+    def test_a_leg_whose_lease_the_agent_ended_submits_no_leg_job(self) -> None:
+        # row 3: the agent's line is on the share when the health result comes back. Any end of THIS lease is an end (idle here; "closed" the same).
+        rigs = [IdleGapRig(self), IdleGapRig(self)]
+        idle, closed = self.run_many([lambda: rigs[0].leg(extra=rigs[0].lease_args(), agent_line=agent_receipt_line()),
+                                      lambda: rigs[1].leg(extra=rigs[1].lease_args(), agent_line=agent_receipt_line("closed"))])
+        for leg, reason in ((idle, "idle"), (closed, "closed")):
+            with self.subTest(reason=reason):
+                self.assertEqual(leg.leg_jobs, [], f"a leg job was submitted off the lease: {leg.submitted}")
+                self.assertEqual(len(leg.submitted), 1, leg.submitted)
+                self.assertTrue(leg.submitted[0].endswith(f"-lb{IDLE_GAP_TOKEN}-health"), leg.submitted)
+                self.assertEqual([l for l in leg.lines if l.startswith("DVE_LEASE_BATCH_GONE")], [f"DVE_LEASE_BATCH_GONE token={IDLE_GAP_TOKEN} endReason={reason}"], leg.out)
+                self.assertEqual([l for l in leg.lines if l.startswith("DVE_JOB_ID=")], [f"DVE_JOB_ID={leg.submitted[0]}"], "no leg job id may be announced")
+                self.assertEqual((leg.proc.returncode, leg.receipt["outcome"], leg.receipt["health"]["outcome"]), (0, "DEVICE_UNAVAILABLE", "HEALTHY"), leg.out)
+                self.assertTrue(leg.receipt["outcomeDetail"].startswith("LEASE_BATCH_GONE_BEFORE_LEG"), leg.receipt["outcomeDetail"])
+
+    def test_an_end_reason_that_is_no_plain_word_is_named_unnamed(self) -> None:
+        # the line is one the batch keys on, so nothing the share holds may add a line to it or break its shape; the lease is over all the same
+        rigs = [IdleGapRig(self), IdleGapRig(self)]
+        legs = self.run_many([lambda: rigs[0].leg(extra=rigs[0].lease_args(), agent_line=agent_receipt_line(["idle"])),
+                              lambda: rigs[1].leg(extra=rigs[1].lease_args(), agent_line=agent_receipt_line("idle\nDVE_OUTCOME=PASS"))])
+        for leg in legs:
+            self.assertEqual([l for l in leg.lines if l.startswith("DVE_LEASE_BATCH_GONE")], [f"DVE_LEASE_BATCH_GONE token={IDLE_GAP_TOKEN} endReason=unnamed"], leg.out)
+            self.assertEqual([l for l in leg.lines if l.startswith("DVE_OUTCOME=")], ["DVE_OUTCOME=DEVICE_UNAVAILABLE"], leg.out)
+            self.assertEqual(leg.leg_jobs, [], leg.submitted)
+
+    def test_only_the_agents_own_line_for_this_lease_stops_the_leg(self) -> None:
+        # Controls (they pass before and after): no receipt, a receipt that cannot be read, another lease's or another token's line, and a leg with no -LeaseBatch all go on.
+        r = {name: IdleGapRig(self) for name in ("absent", "locked", "other-lease", "other-token", "no-batch")}
+        results = dict(zip(r, self.run_many([
+            lambda: r["absent"].leg(extra=r["absent"].lease_args()),
+            lambda: r["locked"].leg(extra=r["locked"].lease_args(), agent_line=agent_receipt_line(), agent_lock=True),
+            lambda: r["other-lease"].leg(extra=r["other-lease"].lease_args(), agent_line=agent_receipt_line(lease="lease-2")),
+            lambda: r["other-token"].leg(extra=r["other-token"].lease_args(), agent_line=agent_receipt_line(token="ba9876543210")),
+            lambda: r["no-batch"].leg(agent_line=agent_receipt_line())])))
+        for name, leg in results.items():
+            with self.subTest(name):
+                self.assertEqual((leg.proc.returncode, len(leg.leg_jobs), leg.receipt["outcome"]), (0, 1, "PASS"), leg.out)
+                self.assertNotIn("DVE_LEASE_BATCH_GONE", leg.out)
+
+    def test_a_lease_id_without_its_batch_is_refused_before_anything_runs(self) -> None:
+        rigs = [IdleGapRig(self), IdleGapRig(self)]
+        legs = self.run_many([lambda: rigs[0].leg(extra=["-LeaseBatchLeaseId", IDLE_GAP_LEASE]), lambda: rigs[1].leg(extra=["-LeaseBatch", IDLE_GAP_TOKEN, "-LeaseBatchLeaseId", " "])])
+        for leg in legs:
+            self.assertNotEqual(leg.proc.returncode, 0, leg.out)
+            self.assertIn("DVE_LEASE_ID_WITHOUT_BATCH", leg.out)
+            self.assertEqual((leg.submitted, leg.receipts), ([], 0), leg.out)
+
+
+# every generation of this stub writes different bytes, so the bytes a leg submits say which generation they came from
+PREPARE_GENERATOR = STUB_GENERATOR.replace("Look=$ForceLookAssist\"", "Look=$ForceLookAssist nonce=$([guid]::NewGuid().ToString('N'))\"")
+assert PREPARE_GENERATOR != STUB_GENERATOR
+PREPARED_LINE = re.compile(r"^DVE_PREPARED sha256=(?P<sha>[0-9a-f]{64}) path=(?P<path>.+)$")
+
+
+class PreparedRig(IdleGapRig):
+    def __init__(self, test: unittest.TestCase, dv: Path = DV) -> None:
+        super().__init__(test, dv)
+        self.gen.write_text(PREPARE_GENERATOR, encoding="utf-8")
+
+    def prepare(self, spec: Path | None = None, extra: list[str] | None = None, **kw) -> types.SimpleNamespace:
+        """One -PrepareOnly run. On a runner that predates it nothing is prepared, so the base is judged by what its leg does."""
+        if not self.has_param("PreparedBundle"):
+            return types.SimpleNamespace(args=[], bundle=None, job=None, job_bytes=b"never prepared", out="")
+        leg = self.leg(spec, ["-PrepareOnly", *(extra or [])], work="prep", **kw)
+        found = [m for m in map(PREPARED_LINE.match, leg.lines) if m]
+        leg.prepared = len(found)
+        if found:
+            leg.bundle, leg.sha = Path(found[-1]["path"]), found[-1]["sha"]
+            leg.job = leg.bundle.with_name(json.loads(leg.bundle.read_text(encoding="utf-8"))["job"]["fileName"])
+            leg.job_bytes = leg.job.read_bytes()
+            leg.args = ["-PreparedBundle", str(leg.bundle), "-PreparedBundleSha256", leg.sha]
+        return leg
+
+    def rebind(self, prep: types.SimpleNamespace, edit) -> None:
+        """Edit the bundle's JSON and hand the leg the new bytes' own sha256, so only the edited member can be what refuses it."""
+        doc = json.loads(prep.bundle.read_text(encoding="utf-8"))
+        edit(doc)
+        prep.bundle.write_text(json.dumps(doc), encoding="utf-8")
+        prep.args[-1] = hashlib.sha256(prep.bundle.read_bytes()).hexdigest()
+
+    def submitted_bytes(self, leg: types.SimpleNamespace) -> bytes:
+        [job] = leg.leg_jobs
+        return (self.jobs / f"{job}.ps1").read_bytes()
+
+
+@requires_windows_pwsh
+class VenueLegPreparedBundleTests(unittest.TestCase):
+    """VENUE-LEG-LAUNCH-IDLE-GAP-1 part B in the real Invoke-VenueLeg.ps1, offline: -PrepareOnly, and a leg that is given the bundle."""
+
+    run_many = VenueLegIdleGapTests.run_many
+    assertSteps = VenueLegIdleGapTests.assertSteps
+
+    def test_a_leg_given_a_valid_bundle_calls_no_generator_and_submits_the_prepared_bytes(self) -> None:
+        # rows 2 and 8. RED on dad546d7c: the generator is called under the lease.
+        def one(leg_type: str):
+            rig = PreparedRig(self)
+            spec = rig.write_spec(leg_type=leg_type)
+            if leg_type == "look":
+                rig.write_artifacts(sheet=True)
+            prep = rig.prepare(spec)
+            return rig, prep, rig.leg(spec, [*rig.lease_args(), *prep.args])
+        for leg_type, (rig, prep, leg) in zip(("speed", "look"), self.run_many([lambda: one("speed"), lambda: one("look")])):
+            with self.subTest(leg_type):
+                self.assertEqual(leg.generated, 0, "the generator was called under the lease: " + leg.out)
+                self.assertEqual(rig.submitted_bytes(leg), prep.job_bytes)
+                self.assertEqual([l for l in leg.lines if l.startswith("DVE_PREPARED")], ["DVE_PREPARED_USED"], leg.out)
+                self.assertSteps(leg, DVE_STEPS, "prepared")
+                self.assertEqual((leg.proc.returncode, leg.receipt["subject"]["clipContentSha256"], leg.receipts), (0, CLIP_CONTENT_SHA, 1), leg.out)
+                if leg_type == "speed":
+                    self.assertEqual(leg.receipt["outcome"], "PASS", leg.out)
+                # the preparation itself: one line, one generation, nothing submitted, no receipt, no outcome
+                self.assertEqual((prep.proc.returncode, prep.prepared, prep.generated, prep.submitted, prep.receipts), (0, 1, 1, [], 0), prep.out)
+                self.assertNotIn("DVE_OUTCOME", prep.out)
+                self.assertEqual(prep.sha, hashlib.sha256(prep.bundle.read_bytes()).hexdigest())
+                self.assertSteps(prep, DVE_STEPS[:DVE_STEPS.index("generated") + 1])
+
+    def test_a_stale_or_damaged_bundle_is_rejected_by_name_and_the_leg_generates_afresh(self) -> None:
+        # row 7, end to end: what a leg can meet between its preparation and its lease. (Every recorded field on its own, with its mutant: PreparedBundleModuleTests.)
+        def spec_whitespace(rig, prep, spec): spec.write_bytes(spec.read_bytes() + b"\n")
+        def consent(rig, prep, spec): rig.write_consent(consent_record("ultra-magnus", OWNER_CLIP))
+        def table(rig, prep, spec): rig.table.write_text(rig.table.read_text(encoding="utf-8") + " ", encoding="utf-8")
+        def generator(rig, prep, spec): rig.gen.write_text(PREPARE_GENERATOR + "# edited\n", encoding="utf-8")
+        def job_bytes(rig, prep, spec): prep.job.write_bytes(prep.job_bytes + b"# x\n")
+        def bundle_bytes(rig, prep, spec): prep.bundle.write_bytes(prep.bundle.read_bytes() + b"\n")
+        cases = {
+            "inputs.legSpecRawSha256": spec_whitespace, "inputs.consentBlobSha": consent, "inputs.venueTableBlobSha": table, "files.generator": generator,
+            "job.sha256": job_bytes, "bundle.sha256": bundle_bytes, "job.missing": lambda rig, prep, spec: prep.job.unlink(), "bundle.missing": lambda rig, prep, spec: prep.bundle.unlink(),
+            "inputs.headCommit": lambda rig, prep, spec: rig.rebind(prep, lambda d: d["inputs"].update(headCommit=[d["inputs"]["headCommit"]])),
+            "args.PlaySeconds": lambda rig, prep, spec: rig.rebind(prep, lambda d: d["args"].update(PlaySeconds="Int32:26")),
+        }
+
+        def one(change):
+            rig = PreparedRig(self)
+            spec = rig.write_spec()
+            prep = rig.prepare(spec)
+            change(rig, prep, spec)
+            return rig, prep, rig.leg(spec, [*rig.lease_args(), *prep.args])
+        for reason, (rig, prep, leg) in zip(cases, self.run_many([lambda c=c: one(c) for c in cases.values()])):
+            with self.subTest(reason):
+                self.assertEqual([l for l in leg.lines if l.startswith("DVE_PREPARED")], [f"DVE_PREPARED_REJECTED reason={reason}"], leg.out)
+                self.assertEqual((leg.generated, leg.proc.returncode, leg.receipt["outcome"]), (1, 0, "PASS"), leg.out)
+                self.assertNotEqual(rig.submitted_bytes(leg), prep.job_bytes)
+                self.assertRegex(rig.submitted_bytes(leg).decode(), r"^# stub job Venue=ultra-magnus Backend=cuda Look=False nonce=[0-9a-f]{32}\r?\n$")
+                self.assertSteps(leg, DVE_STEPS, "fresh")
+
+    def test_a_refused_preparation_is_one_line_and_the_leg_keeps_its_own_refusal_receipt(self) -> None:
+        # Control: the leg launched afterwards, without a bundle, writes the receipt it always wrote. The other refusals never start anything.
+        def refused():
+            rig = PreparedRig(self)
+            return rig, rig.prepare(gen_refusal="PLAYBACK_ATTR3_CLIP_TOO_SHORT stub"), rig.leg(gen_refusal="PLAYBACK_ATTR3_CLIP_TOO_SHORT stub")
+        alone = [["-HealthOnly"], ["-LeaseBatch", IDLE_GAP_TOKEN], ["-PreparedBundle", "x.json", "-PreparedBundleSha256", "a" * 64]]
+        (_rig, prep, leg), short, *bad = self.run_many([refused, lambda: self._short_play(), *[lambda a=a: PreparedRig(self).prepare(extra=a) for a in alone]])
+        for run, detail in ((prep, "DEVICE_UNAVAILABLE GENERATOR_REFUSED_PLAYBACK_ATTR3_CLIP_TOO_SHORT"), (short, "DEVICE_UNAVAILABLE PLAY_WINDOW_TOO_SHORT"), *[(b, "DVE_PREPARE_ONLY_ALONE ") for b in bad]):
+            [line] = [l for l in run.lines if l.startswith("DVE_PREPARE")]
+            self.assertTrue(line.startswith("DVE_PREPARE_REFUSED detail=" + detail), run.out)
+            self.assertEqual((run.proc.returncode, run.submitted, run.receipts), (3, [], 0), run.out)
+        self.assertEqual((leg.proc.returncode, leg.receipt["refusal"], leg.submitted), (0, "GENERATOR_REFUSED_PLAYBACK_ATTR3_CLIP_TOO_SHORT", []), leg.out)
+
+    def _short_play(self) -> types.SimpleNamespace:
+        rig = PreparedRig(self)
+        return rig.prepare(rig.write_spec(play_seconds=5))
+
+    def test_a_bundle_without_its_sha256_is_refused_before_anything_runs(self) -> None:
+        for leg in self.run_many([lambda: PreparedRig(self).leg(extra=["-PreparedBundle", "x.json"]), lambda: PreparedRig(self).leg(extra=["-PreparedBundleSha256", "a" * 64])]):
+            self.assertNotEqual(leg.proc.returncode, 0, leg.out)
+            self.assertIn("DVE_PREPARED_BUNDLE_INCOMPLETE", leg.out)
+            self.assertEqual((leg.submitted, leg.receipts), ([], 0), leg.out)
+
+    def test_an_input_that_changes_while_the_generator_runs_makes_no_bundle(self) -> None:
+        rig = PreparedRig(self)
+        rig.gen.write_text(PREPARE_GENERATOR.replace("[pscustomobject]@{ outFile", "Add-Content -LiteralPath $PSCommandPath -Value '# edited'\n[pscustomobject]@{ outFile"), encoding="utf-8")
+        prep = rig.prepare()
+        self.assertEqual((prep.proc.returncode, prep.prepared), (3, 0), prep.out)
+        self.assertIn("DVE_PREPARE_REFUSED detail=DVE_PREPARE_INPUT_CHANGED", prep.out.replace("UNRESOLVED RUNNER_ERROR: ", ""))
+        self.assertEqual(list((rig.tmp / "prep").glob("*.prepared.json")), [])
+
+
+@requires_windows_pwsh
+class PreparedBundleModuleTests(unittest.TestCase):
+    """Row 7 field by field, on the module's own functions: every recorded value changed alone, removed, or wrapped in an array is the one reason given, and with that one comparison
+    taken out (the mutant) the stale bundle is accepted. Then the real inputs: changing each one changes the field that records it."""
+
+    SCRIPT = r"""
+param([string]$Work, [string]$Repo, [string]$Runner)
+$ErrorActionPreference = 'Stop'
+$out = [ordered]@{ fields = @(); changed = [ordered]@{}; removed = [ordered]@{}; wrapped = [ordered]@{}; mutant = [ordered]@{}; real = [ordered]@{}; shape = [ordered]@{}; mutants = [ordered]@{} }
+Import-Module (Join-Path $Runner 'DualVenueRunner.psm1') -Force
+$spec = [Text.Encoding]::UTF8.GetBytes("{`n}`n")
+$look1 = Join-Path $Work 'look-1.marxml'; $look2 = Join-Path $Work 'look-2.marxml'; [IO.File]::WriteAllText($look1, 'look'); [IO.File]::WriteAllText($look2, 'look')
+$gen = Join-Path $Runner '..\bachelor\playback-attr-3-cuda-job.ps1'
+function New-Base {
+    @{ RepoRoot = $Repo; RunnerScript = (Join-Path $Runner 'Invoke-VenueLeg.ps1'); GeneratorScript = $gen; PlaybackGenerator = $gen; SpecBytes = $spec; Venue = 'bachelor'; Backend = 'cpu'; SourceCommit = 'c' * 40; BuildManifestSha256 = 'd' * 64
+       Sources = [pscustomobject]@{ headCommit = 'a' * 40; consentBlobSha = 'b' * 40; venueTableBlobSha = 'e' * 40; consentText = 'x'; tableText = 'y' }
+       GeneratorArgs = @{ OutFile = 'C:\one\a.job.ps1'; RepoRoot = 'C:\r'; VenueTablePath = 'C:\v'; ClipId = 'M16'; PlaySeconds = 25; Threshold = [double]20; LookReceiptPath = $look1; Frames = [int[]](1, 2); Unpaced = $true } }
+}
+$base = New-Base
+$bind = Get-DvPreparedLegBinding @base
+$job = Join-Path $Work 'j.job.ps1'; [IO.File]::WriteAllText($job, 'job')
+$made = New-DvPreparedLegBundle -BundlePath (Join-Path $Work 'b.json') -JobPath $job -Generated ([pscustomobject]@{ fixtureRehearsal = $false; clipContentSha256 = 'ab' * 32; smokeRunnerClosureDirName = 'smoke-runner-1'; recommendedJobTimeoutSec = 600 }) -Binding $bind
+$text = [IO.File]::ReadAllText($made.path)
+function Read-Edited([scriptblock]$Edit, $Binding = $bind, [string]$Raw = '') {
+    $t = $(if ($Raw) { $Raw } else { $d = $text | ConvertFrom-Json; & $Edit $d; $d | ConvertTo-Json -Depth 6 })
+    $p = Join-Path $Work 'edited.json'; [IO.File]::WriteAllText($p, $t)
+    $r = Read-DvPreparedLegBundle -BundlePath $p -BundleSha256 (Get-DvSha256OfFile $p) -Binding $Binding
+    if ($r.ok) { 'ACCEPTED' } else { $r.reason }
+}
+$ok = Read-DvPreparedLegBundle -BundlePath $made.path -BundleSha256 $made.sha256 -Binding $bind
+$out.shape['valid'] = $(if ($ok.ok -and [Text.Encoding]::UTF8.GetString($ok.jobBytes) -ceq 'job' -and $ok.generated.recommendedJobTimeoutSec -eq 600) { 'ACCEPTED' } else { [string]$ok.reason })
+# another work directory gives the same record: a local path is never part of it
+$again = New-Base; $again.GeneratorArgs.OutFile = 'C:\two\b.job.ps1'; $again.GeneratorArgs.RepoRoot = 'D:\r'; $again.GeneratorArgs.LookReceiptPath = $look2
+$out.shape['other paths'] = $(if ((ConvertTo-DvCanonicalJson (Get-DvPreparedLegBinding @again)) -ceq (ConvertTo-DvCanonicalJson $bind)) { 'EQUAL' } else { 'DIFFERENT' })
+$fields = @(foreach ($s in 'inputs', 'args', 'files') { foreach ($k in $bind[$s].Keys) { "$s.$k" } }); $out.fields = $fields
+foreach ($f in $fields) {
+    $s, $k = $f.Split('.')
+    $out.changed[$f] = Read-Edited { param($d) $d.$s.$k = $d.$s.$k + [string][char]0xAD }   # (an ignorable character: a culture-aware compare calls it equal)
+    $out.wrapped[$f] = Read-Edited { param($d) $d.$s.$k = @($d.$s.$k) }
+    $out.removed[$f] = Read-Edited { param($d) $d.$s.PSObject.Properties.Remove($k) }
+}
+$g = @{ fixtureRehearsal = $true; clipContentSha256 = 'zz'; smokeRunnerClosureDirName = '..\x'; recommendedJobTimeoutSec = '600' }
+foreach ($k in $g.Keys) { $out.shape["generated.$k"] = Read-Edited { param($d) $d.generated.$k = $g[$k] } }
+$out.shape['schema'] = Read-Edited { param($d) $d.schema = 'v0' }
+$out.shape['job.fileName'] = Read-Edited { param($d) $d.job.fileName = '..\j.job.ps1' }
+$out.shape['args.extra'] = Read-Edited { param($d) $d.args | Add-Member -NotePropertyName 'New' -NotePropertyValue 'String:"x"' }
+$out.shape['bundle.files'] = Read-Edited { param($d) $d.PSObject.Properties.Remove('files') }
+$out.shape['bundle.malformed'] = Read-Edited { } $bind '[1]'
+# each real input, changed where it lives
+$real = [ordered]@{
+    'inputs.headCommit' = { $n.Sources.headCommit = 'f' * 40 }; 'inputs.consentBlobSha' = { $n.Sources.consentBlobSha = 'f' * 40 }; 'inputs.venueTableBlobSha' = { $n.Sources.venueTableBlobSha = 'f' * 40 }
+    'inputs.legSpecRawSha256' = { $n.SpecBytes = [Text.Encoding]::UTF8.GetBytes("{`r`n}`r`n") }; 'inputs.sourceCommit' = { $n.SourceCommit = 'f' * 40 }; 'inputs.buildManifestSha256' = { $n.BuildManifestSha256 = 'f' * 64 }
+    'inputs.venue' = { $n.Venue = 'ultra-magnus' }; 'inputs.backend' = { $n.Backend = 'cuda' }
+    'args.ClipId' = { $n.GeneratorArgs.ClipId = 'm16' }; 'args.PlaySeconds' = { $n.GeneratorArgs.PlaySeconds = [double]25 }; 'args.Threshold' = { $n.GeneratorArgs.Threshold = 20.5 }
+    'args.LookReceiptPath' = { [IO.File]::WriteAllText($look2, 'lookX'); $n.GeneratorArgs.LookReceiptPath = $look2 }; 'args.Frames' = { $n.GeneratorArgs.Frames = [int[]](2, 1) }; 'args.Unpaced' = { $n.GeneratorArgs.Remove('Unpaced') }
+    'inputs.clipTableBlobSha' = { & git -C $Repo update-ref refs/remotes/fork/master HEAD~1 }
+}
+foreach ($f in $real.Keys) {
+    $n = New-Base; & $real[$f]
+    $now = Get-DvPreparedLegBinding @n
+    # a removed argument is an EXTRA member of the bundle; every other change is that field's own value
+    $r = Read-DvPreparedLegBundle -BundlePath $made.path -BundleSha256 $made.sha256 -Binding $now; $out.real[$f] = $(if ($r.ok) { 'ACCEPTED' } else { $r.reason })
+}
+& git -C $Repo update-ref refs/remotes/fork/master HEAD
+$paths = @{ leg = 'dual-venue\Invoke-VenueLeg.ps1'; runnerModule = 'dual-venue\DualVenueRunner.psm1'; venueTable = 'dual-venue\venues.json'; playbackGenerator = 'bachelor\playback-attr-3-cuda-job.ps1'; artifactsModule = 'bachelor\AttrCudaArtifacts.psm1'
+    ownerFootageModule = 'bachelor\AttrCudaOwnerFootage.psm1'; lengthGate = 'gui-smoke-length-gate.ps1'; displayIdentity = 'gui-smoke-display-identity.ps1'; clipResolver = '..\gates\resolve_consented_clip.py'; footageVerifier = '..\gates\verify_consented_footage.py'; consentHook = '..\hooks\mlv-never-authorized.py' }
+foreach ($k in $bind.files.Keys) {
+    if ($bind.files[$k] -cnotmatch '^[0-9a-f]{64}$') { $out.real["files.$k"] = "NOT_HASHED $($bind.files[$k])"; continue }
+    if ($k -ceq 'generator') { $n = New-Base; $n.GeneratorScript = Join-Path $Runner '..\bachelor\export-stage-job.ps1'; $now = Get-DvPreparedLegBinding @n }
+    else {
+        $p = Join-Path (Join-Path $Runner '..') $paths[$k]; $was = [IO.File]::ReadAllBytes($p); [IO.File]::AppendAllText($p, "`n")
+        # (the playback generator IS the generator of a playback leg: named by its own label here through an export leg's)
+        $n = New-Base; if ($k -ceq 'playbackGenerator') { $n.GeneratorScript = Join-Path $Runner '..\bachelor\export-stage-job.ps1' }
+        $now = Get-DvPreparedLegBinding @n; [IO.File]::WriteAllBytes($p, $was)
+        if ($k -ceq 'playbackGenerator') { $now.files.generator = $bind.files.generator }
+    }
+    $r = Read-DvPreparedLegBundle -BundlePath $made.path -BundleSha256 $made.sha256 -Binding $now; $out.real["files.$k"] = $(if ($r.ok) { 'ACCEPTED' } else { $r.reason })
+}
+# the mutants: one comparison taken out at a time
+Import-Module (Join-Path $Runner 'mutant-field.psm1') -Force
+foreach ($f in $fields) { $env:DVE_SKIP = $f; $s, $k = $f.Split('.'); $out.mutant[$f] = Read-Edited { param($d) $d.$s.$k = 'stale' } }
+$env:DVE_SKIP = $null
+Import-Module (Join-Path $Runner 'mutant-checks.psm1') -Force
+[IO.File]::WriteAllText($job, 'job of another run')
+foreach ($m in 'job', 'bundle', 'extra', 'type') {
+    $env:DVE_SKIP = $m
+    $out.mutants[$m] = switch ($m) {
+        'job' { $r = Read-DvPreparedLegBundle -BundlePath $made.path -BundleSha256 $made.sha256 -Binding $bind; $(if ($r.ok) { 'ACCEPTED' } else { $r.reason }) }
+        'bundle' { [IO.File]::WriteAllText($job, 'job'); $r = Read-DvPreparedLegBundle -BundlePath $made.path -BundleSha256 ('0' * 64) -Binding $bind; $(if ($r.ok) { 'ACCEPTED' } else { $r.reason }) }
+        'extra' { Read-Edited { param($d) $d.args | Add-Member -NotePropertyName 'New' -NotePropertyValue 'x' } }
+        'type' { Read-Edited { param($d) $d.inputs.venue = @($d.inputs.venue) } }
+    }
+}
+$out | ConvertTo-Json -Depth 5 -Compress
+"""
+
+    def test_every_recorded_field_forbids_a_stale_bundle_on_its_own(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="dve-bundle-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        tools = tmp / "tree" / "tools"
+        runner = tools / "profiling" / "dual-venue"
+        shutil.copytree(DV, runner)
+        for rel in ("profiling/bachelor/playback-attr-3-cuda-job.ps1", "profiling/bachelor/export-stage-job.ps1", "profiling/bachelor/AttrCudaArtifacts.psm1", "profiling/bachelor/AttrCudaOwnerFootage.psm1",
+                    "profiling/gui-smoke-length-gate.ps1", "profiling/gui-smoke-display-identity.ps1", "gates/resolve_consented_clip.py", "gates/verify_consented_footage.py", "hooks/mlv-never-authorized.py"):
+            (tools / rel).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "tools" / rel, tools / rel)
+        module = (runner / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+
+        def mutate(name: str, edits: list[tuple[str, str]]) -> None:
+            text = module
+            for old, new in edits:
+                self.assertEqual(text.count(old), 1, f"mutation anchor: {old!r}")
+                text = text.replace(old, new)
+            (runner / name).write_text(text, encoding="utf-8")
+        mutate("mutant-field.psm1", [("                $p = $got.PSObject.Properties[$field]\n", "                if (\"$section.$field\" -ceq $env:DVE_SKIP) { continue }\n                $p = $got.PSObject.Properties[$field]\n")])
+        mutate("mutant-checks.psm1", [
+            ("if (-not (Same (Get-DvSha256OfBytes $jobBytes) $doc.job.sha256))", "if ($env:DVE_SKIP -cne 'job' -and -not (Same (Get-DvSha256OfBytes $jobBytes) $doc.job.sha256))"),
+            ("if (-not (Same (Get-DvSha256OfBytes $bundleBytes) $BundleSha256))", "if ($env:DVE_SKIP -cne 'bundle' -and -not (Same (Get-DvSha256OfBytes $bundleBytes) $BundleSha256))"),
+            ("if (@($got.PSObject.Properties).Count -ne $want.Count)", "if ($env:DVE_SKIP -cne 'extra' -and @($got.PSObject.Properties).Count -ne $want.Count)"),
+            ("function Same($Value, [string]$Want) { ($Value -is [string]) -and", "function Same($Value, [string]$Want) { ($env:DVE_SKIP -ceq 'type' -or $Value -is [string]) -and")])
+        repo = tmp / "repo"
+        (repo / "tools" / "gates").mkdir(parents=True)
+        run = lambda *a: subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a], check=True, capture_output=True)
+        run("init", "-q")
+        for text in ("{}", '{"a":1}'):
+            (repo / "tools" / "gates" / "output-budget.json").write_text(text, encoding="utf-8")
+            run("add", "tools/gates/output-budget.json")
+            run("commit", "-q", "-m", "t")
+        run("update-ref", "refs/remotes/fork/master", "HEAD")
+        work = tmp / "work"
+        work.mkdir()
+        script = tmp / "fields.ps1"
+        script.write_text(self.SCRIPT, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script), "-Work", str(work), "-Repo", str(repo), "-Runner", str(runner)])
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        fields = got["fields"]
+        self.assertGreaterEqual(len(fields), 10 + 6 + 12)
+        for kind in ("changed", "removed", "wrapped"):
+            self.assertEqual(got[kind], {f: f for f in fields}, kind)
+        self.assertEqual(got["mutant"], {f: "ACCEPTED" for f in fields}, "with a field's own comparison taken out its stale bundle is accepted: no other check covers for it")
+        self.assertEqual(got["mutants"], {"job": "ACCEPTED", "bundle": "ACCEPTED", "extra": "ACCEPTED", "type": "ACCEPTED"})
+        self.assertEqual(got["shape"], {"valid": "ACCEPTED", "other paths": "EQUAL", **{k: k for k in (
+            "generated.fixtureRehearsal", "generated.clipContentSha256", "generated.smokeRunnerClosureDirName", "generated.recommendedJobTimeoutSec", "schema", "job.fileName", "args.extra", "bundle.files", "bundle.malformed")}})
+        # (legSpecSha256 moves only together with the raw hash, which is compared first; its own comparison is proved above)
+        self.assertEqual(got["real"], {f: ("args.extra" if f == "args.Unpaced" else f) for f in fields if f != "inputs.legSpecSha256"})
+
+
+@requires_windows_pwsh
+class GeneratedJobIsAFunctionOfItsInputsTests(unittest.TestCase):
+    """VENUE-LEG-LAUNCH-IDLE-GAP-1 B6: a job prepared earlier, elsewhere, under another file name is the job a generation under the lease would give. The REAL generators, each asked twice with
+    the same inputs and another -OutFile, the second time only after the first had finished (so in another second): the bytes must be equal. Nothing is launched; no footage is opened."""
+
+    def clone(self) -> tuple[Path, str, Path]:
+        tmp = Path(tempfile.mkdtemp(prefix="dve-twice-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        head, repo = git("rev-parse", "HEAD"), tmp / "repo"
+        subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", str(ROOT), str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "sparse-checkout", "set", "--cone", "tools"], check=True)
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", head], check=True)
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/fork/master", head], check=True)   # the clip resolver reads the spec from this ref
+        return tmp, head, repo
+
+    def test_the_real_generators_job_goes_through_a_bundle_whole(self) -> None:
+        # the stub generator's result is not the real one's: here the real playback generator prepares, and the leg takes its job, its closure name and its time budget from the bundle
+        _tmp, head, repo = self.clone()
+        rig = PreparedRig(self)
+        rig.repo, rig.gen, rig.sha = repo, GENERATOR, head
+        rig.write_consent(consent_record("ultra-magnus", "M16-1243"))
+        table = json.loads(rig.table.read_text(encoding="utf-8"))
+        table["venues"]["ultra-magnus"]["scratchRoot"] = "X:\\stub"   # the real generator wants the agent root under the scratch root
+        rig.table.write_text(json.dumps(table), encoding="utf-8")
+        (rig.share / "cache" / f"playback-attr-3-cuda-{head[:12]}-build.json").write_bytes(rig.build_json.read_bytes())
+        spec = rig.write_spec(clip="M16-1243")
+        prep = rig.prepare(spec)
+        self.assertEqual((prep.proc.returncode, prep.prepared), (0, 1), prep.out)
+        generated = json.loads(prep.bundle.read_text(encoding="utf-8"))["generated"]
+        self.assertRegex(generated["smokeRunnerClosureDirName"], r"^smoke-runner-[0-9a-f]{16}$")
+        self.assertGreater(generated["recommendedJobTimeoutSec"], 600)
+        (rig.share / "cache" / generated["smokeRunnerClosureDirName"]).mkdir()
+        leg = rig.leg(spec, [*rig.lease_args(), *prep.args])
+        self.assertIn("DVE_PREPARED_USED", leg.lines, leg.out)
+        self.assertEqual(rig.submitted_bytes(leg), prep.job_bytes)
+        self.assertEqual((leg.receipt["outcome"], leg.receipt["subject"]["clipContentSha256"]), ("PASS", generated["clipContentSha256"]), leg.out)
+        self.assertSteps(leg, DVE_STEPS, "prepared")
+
+    assertSteps = VenueLegIdleGapTests.assertSteps
+
+    def test_two_generations_at_another_time_and_path_give_identical_bytes(self) -> None:
+        tmp, head, repo = self.clone()
+        receipt = tmp / "r.marxml"
+        receipt.write_text("<receipt/>", encoding="utf-8")
+        common = ["-SourceCommit", head, "-BuildManifestSha256", "ab" * 32, "-RepoRoot", str(repo), "-Venue", "bachelor", "-PlaySeconds", "25", "-ClipId", "M16-1243"]
+        export = ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1"
+        requests = {
+            "cuda": [str(GENERATOR), *common, "-Backend", "cuda", "-ScaleFactor", "1", "-VisualCapture"],
+            "cpu-windowed": [str(GENERATOR), *common, "-Backend", "cpu", "-ScaleFactor", "2", "-DisplayMode", "windowed", "-Unpaced"],
+            "look": [str(GENERATOR), *common, "-Backend", "cuda", "-ContactSheet", "-ContactSheetFrames", "4", "-ForceLookAssist", "-LookFlavor", "classic"],
+            "export": [str(export), *common, "-Backend", "cpu", "-Format", "prores", "-MaxFrames", "480", "-ReceiptPath", str(receipt), "-ExpectReceiptSha256", hashlib.sha256(receipt.read_bytes()).hexdigest()],
+        }
+        rounds = []
+        for n in (1, 2):
+            outs = {k: tmp / f"round-{n}" / ("x" * n) / f"dve-{k}-{n}.job.ps1" for k in requests}
+            for out in outs.values():
+                out.parent.mkdir(parents=True, exist_ok=True)
+            procs = run_pwsh_many([["-File", *req, "-OutFile", str(outs[k])] for k, req in requests.items()])
+            for k, proc in zip(requests, procs):
+                self.assertEqual(proc.returncode, 0, k + ": " + proc.stdout[-2000:] + proc.stderr[-2000:])
+            rounds.append({k: out.read_bytes() for k, out in outs.items()})
+        for k in requests:
+            with self.subTest(k):
+                first, second = rounds[0][k].splitlines(), rounds[1][k].splitlines()
+                self.assertEqual([(i, a, b) for i, (a, b) in enumerate(zip(first, second), 1) if a != b][:3], [], "the job names its time or its path")
+                self.assertEqual(rounds[0][k], rounds[1][k])
+                self.assertGreater(len(rounds[0][k]), 10000)
+
+
 if __name__ == "__main__":
     unittest.main()

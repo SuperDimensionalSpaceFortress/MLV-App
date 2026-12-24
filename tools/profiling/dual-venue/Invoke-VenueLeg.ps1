@@ -23,7 +23,8 @@
 #      (PLAY_WINDOW_TOO_SHORT); the reviewed cleanup switch must be on
 #      (OWNER_CLIP_REFUSED_PENDING_CROSS_VOLUME_2). All BEFORE anything is generated or submitted;
 #   3. generate the job (tools/profiling/bachelor/playback-attr-3-cuda-job.ps1 -ClipId -PlaySeconds -Venue -Backend ...):
-#      the generator resolves the clip by id and refuses what master's clip-length gate refuses;
+#      the generator resolves the clip by id and refuses what master's clip-length gate refuses. VENUE-LEG-LAUNCH-IDLE-GAP-1: with -PrepareOnly the run ends here with a bundle (no
+#      share, no job, no receipt); a leg given that bundle uses its job only when every recorded input is its own, so a lease does not idle through the generation;
 #   4. bounded health probe on the venue (P5) -> VENUE_UNHEALTHY, the leg is NOT submitted;
 #   5. P6: the declared -Venue must agree with Get-AttrCudaMeasurementVenue on the host the probe ran
 #      on, and the host must be the venue table's expectedHost -> VENUE_HOST_MISMATCH;
@@ -71,6 +72,16 @@ param(
     # BACHELOR-LEASE-BATCH-LEGS-1: the batch token of Invoke-VenueLeaseBatch.ps1. The leg's job id then ends "-lb<token>", so the venue agent runs
     # it on that batch's parked quiet lease instead of requesting one (ultra-magnus-agent.ps1, lease-batch block). Nothing else about the leg changes.
     [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{12}$')][string]$LeaseBatch = '',
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: the id of that batch's lease (valid only with -LeaseBatch). When given, the leg reads the agent's own receipt for the lease after its health job
+    # returned, and stops before its leg job when the agent has already ended it (DVE_LEASE_BATCH_GONE).
+    [Parameter(ParameterSetName = 'Leg')][string]$LeaseBatchLeaseId = '',
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: -PrepareOnly runs this leg's own path up to the generated job and stops: it writes a bundle beside the job in its local work directory, prints
+    # `DVE_PREPARED sha256=<64 hex> path=<file>` and exits 0. It submits nothing, touches no share and writes no receipt; any refusal or error is one line, DVE_PREPARE_REFUSED, exit 3.
+    [Parameter(ParameterSetName = 'Leg')][switch]$PrepareOnly,
+    # That bundle, and the sha256 the preparation printed (both or neither). The leg reads its own spec, commit, consent and venue table as always and uses the prepared job only when
+    # every recorded input, argument and file is equal to its own (DVE_PREPARED_USED); otherwise it says which is not (DVE_PREPARED_REJECTED reason=<field>) and generates afresh.
+    [Parameter(ParameterSetName = 'Leg')][string]$PreparedBundle = '',
+    [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$PreparedBundleSha256 = '',
     # EXPORT-VENUE-LEG-1 r19 (sol r18 B1): the sha256 of the RAW spec bytes the lease batch's export-budget preflight judged. When given, the bytes this leg reads must be those bytes,
     # or the leg refuses DVE_LEG_SPEC_CHANGED before anything is generated or submitted: a lease is never spent on a spec the budget did not judge. Empty (every other caller): no check.
     [Parameter(ParameterSetName = 'Leg')][ValidatePattern('^[0-9a-f]{64}\z')][string]$ExpectSpecSha256 = '',
@@ -94,6 +105,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
+trap {
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: a preparation that throws anywhere ends in its one typed line (ASCII, one line: ConvertTo-DvOneLineText's rule, inline because the module may be what
+    # failed). Every other run: `break` rethrows the same error unchanged.
+    if (-not $PrepareOnly) { break }
+    Write-Output "DVE_PREPARE_REFUSED detail=$([regex]::Replace([string]$_.Exception.Message, '[^\x20-\x7E]', { param($m) '\u{0:X4}' -f [int][char]$m.Value }))"
+    exit 3
+}
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
 # --- test seams are closed in production (round 3, sol BLOCKER) -------------------------------------
@@ -109,6 +127,15 @@ if ($OfflineTestMode) {
     if ($stubFull -ieq $realUmRun -or ((Test-Path -LiteralPath $realUmRun -PathType Leaf) -and (Get-DvSha256OfFile $stubFull) -eq (Get-DvSha256OfFile $realUmRun))) {
         throw 'DVE_OFFLINE_TEST_REFUSES_REAL_UMRUN offline test mode can never use um-run.ps1 (by path or content): it would submit a job'
     }
+}
+if ($PSBoundParameters.ContainsKey('LeaseBatchLeaseId') -and (-not $LeaseBatch -or [string]::IsNullOrWhiteSpace($LeaseBatchLeaseId))) {
+    throw 'DVE_LEASE_ID_WITHOUT_BATCH -LeaseBatchLeaseId names the lease of -LeaseBatch: it needs that token and a non-empty lease id'
+}
+if ($PrepareOnly -and ($HealthOnly -or $LeaseBatch -or $PreparedBundle -or $PreparedBundleSha256)) {
+    throw 'DVE_PREPARE_ONLY_ALONE -PrepareOnly prepares a job outside any lease: it takes no -HealthOnly, no -LeaseBatch and no prepared bundle'
+}
+if ([string]::IsNullOrWhiteSpace($PreparedBundle) -ne [string]::IsNullOrWhiteSpace($PreparedBundleSha256)) {
+    throw 'DVE_PREPARED_BUNDLE_INCOMPLETE -PreparedBundle and -PreparedBundleSha256 are given together or not at all'
 }
 # r4 A2: the helper RETURNS the normalised full path it certified and the value used from here on is THAT one (a relative value is resolved once, against the PowerShell location)
 if (-not [string]::IsNullOrWhiteSpace($SheetCopyDir)) {
@@ -269,8 +296,16 @@ if ($null -ne $setPlan) {
     exit 0
 }
 
+function Write-LegStep([string]$Name, [string]$Extra = '') {
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: one `DVE_STEP name=<step> utc=<round-trip UTC>` line per finished step, so a leg's own output says where its hub time went (bench -4: two legs spent
+    # over 300 s here and the agent ended their idle lease). Called at script scope only, never inside a function whose output is captured. It is a trace: no outcome reads it.
+    Write-Output "DVE_STEP name=$Name utc=$([DateTime]::UtcNow.ToString('o'))$(if ($Extra) { " $Extra" })"
+}
+Write-LegStep 'start'
+
 # --- where admission reads from: the COMMITTED tracked files (production) ---------------------------
 $sources = Resolve-DvAdmissionSources -RepoRoot $RepoRoot -ConsentPath $ConsentPath -VenueTablePath $VenueTablePath -OfflineTestMode:$OfflineTestMode
+Write-LegStep 'admission-sources'
 $admissionRefusal = $null
 $table = $null
 if (-not $sources.ok) { $admissionRefusal = [string]$sources.reason }
@@ -315,6 +350,7 @@ if ($ExpectSpecSha256) {
 # Line endings are normalised on BOTH sides of the committed-spec lookup (Get-DvLegSpecSha256): on this VM's default checkout (autocrlf=true) the working
 # copy is CRLF and the committed blob is LF, and a raw-byte hash would refuse every committed spec as LEG_SPEC_NOT_COMMITTED (fable r1 B2).
 $legSpecSha256 = Get-DvLegSpecSha256 $specBytes
+Write-LegStep 'spec-read'
 # (-NoEnumerate, r6 fable r5 key hardening / adversary r5 A4: a one-element array root is an array, never its inner object)
 $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumerate
 # CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r5 (sol r4 B1) / r6 (adversary r5 A1): the root, every control container this runner (and its module) reads
@@ -412,12 +448,14 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
             $Outcome = 'UNRESOLVED'
         } else {
             Write-Output "DVE_RECEIPT_WRITE_FAILED $(ConvertTo-DvOneLineText $refusal)"
+            if ($boundedExit) { Complete-VenueProcess -ExitCode 2 }
             exit 2
         }
         try {
             $path = Write-DvReceipt -Receipt $receipt -ReceiptRoot $ReceiptRoot -RepoRoot $RepoRoot -OfflineTestMode:$OfflineTestMode -LegSpecBytes $specBytes
         } catch {
             Write-Output "DVE_RECEIPT_WRITE_FAILED $(ConvertTo-DvOneLineText $_.Exception.Message)"
+            if ($boundedExit) { Complete-VenueProcess -ExitCode 2 }
             exit 2
         }
     }
@@ -438,6 +476,7 @@ function Complete-Receipt([string]$Outcome, [string]$Detail) {
     # VENUE-LEG-HOSTLOAD-CIM-UNKNOWN-RESIDUE-1 r2 (adversary-07b6a932.json A5): the sha256 of the receipt bytes this run wrote; the chain and the batch read the
     # leg's host load only from those bytes (Get-VenueLegHostLoad -ExpectReceiptSha256), so a receipt and result.json swapped in together read unknown.
     Write-Output "DVE_RECEIPT_SHA256=$(Get-DvLastWrittenReceiptSha256)"
+    if ($boundedExit) { Complete-VenueProcess -ExitCode 0 }   # a lease receipt read given up on is a live thread this process would wait for at its exit
     exit 0
 }
 
@@ -553,12 +592,14 @@ try {
     # VENUE-CLIP-CONSENT-BLANKET-1: which rule admitted the clip (clip = the owner's per-clip CLIP line; blanket = the owner's blanket sentence) and its sha256 prefix.
     $receipt.admission.consentKind = $admission.consentKind
     $receipt.admission.consentSha256Prefix = $admission.consentSha256Prefix
+    Write-LegStep 'clip-admission'
     # In production the leg spec (its criteria decide PASS vs FAIL) must be a spec COMMITTED at the revision the consent was read from:
     # Test-DvReceiptValid finds it there by its sha256, so a spec the caller wrote could never validate and is refused up front.
     if (-not $OfflineTestMode) {
-        $committedSpec = Find-DvCommittedLegSpec -RepoRoot $RepoRoot -Commit ([string]$sources.headCommit) -LegSpecSha256 $legSpecSha256
+        $committedSpec = Find-DvCommittedLegSpec -RepoRoot $RepoRoot -Commit ([string]$sources.headCommit) -LegSpecSha256 $legSpecSha256 -SpecBytes $specBytes
         if (-not $committedSpec.ok) { Stop-Refused 'LEG_SPEC_NOT_COMMITTED' }
     }
+    Write-LegStep 'committed-spec'
     # LOOK-ASSIST-FILM-FLAVOR-2 r2: a look leg's optional receipt (the GUI smoke applies it before playback). Its bytes are the blob COMMITTED at the admission
     # head (offline test mode: the repo's HEAD), never the working copy, and must hash to look.receiptSha256, which legSpecSha256 binds.
     # VENUE-LEG-AGXOFF-UNPACED-HEADROOM-REMEASURE-1: a capture-free pace leg (a speed leg forcing Look Assist) may name the same receipt in
@@ -589,6 +630,7 @@ try {
         $exportReceiptPath = Join-Path $workDirResolved "$jobStem.export-receipt.marxml"
         [IO.File]::WriteAllBytes($exportReceiptPath, $exportReceipt.bytes)
     }
+    Write-LegStep 'look-receipt'
 
     # --- 3. generate the job (local, no I/O on the venue) ----------------------------------------------
     # The generator resolves the clip by ID (it refuses a path, a fixture under 20 s, an unknown or unconsented id).
@@ -702,8 +744,24 @@ try {
         $exportGenArgs = Get-DvProp $spec 'generatorArgs'
         if ($null -ne (Get-DvProp $exportGenArgs 'cpuQuiescenceThresholdPercent')) { $gen['CpuQuiescenceThresholdPercent'] = [double]$exportGenArgs.cpuQuiescenceThresholdPercent }
     }
+    # VENUE-LEG-LAUNCH-IDLE-GAP-1: the job prepared before this lease, when a bundle was given and everything it was generated from is what this run just read for itself. The checks
+    # below and every check under the lease are the same for both.
+    $prepared = $null
+    $bindArgs = @{ RepoRoot = $RepoRoot; RunnerScript = $PSCommandPath; GeneratorScript = $GeneratorScript; PlaybackGenerator = (Join-Path $here '..\bachelor\playback-attr-3-cuda-job.ps1'); Sources = $sources; SpecBytes = $specBytes; Venue = $Venue; Backend = $Backend
+        SourceCommit = $SourceCommit; BuildManifestSha256 = $BuildManifestSha256; GeneratorArgs = $gen }
+    if ($PrepareOnly) { $boundBefore = Get-DvPreparedLegBinding @bindArgs }
+    if (-not [string]::IsNullOrWhiteSpace($PreparedBundle)) {
+        $prepared = $(try { Read-DvPreparedLegBundle -BundlePath $PreparedBundle -BundleSha256 $PreparedBundleSha256 -Binding (Get-DvPreparedLegBinding @bindArgs) } catch { [pscustomobject]@{ ok = $false; reason = 'binding.unreadable' } })
+        if ($prepared.ok) {
+            [IO.File]::WriteAllBytes($jobFile, $prepared.jobBytes)   # the bytes that were checked, never a second read of the prepared file
+            Write-Output 'DVE_PREPARED_USED'
+        } else {
+            Write-Output "DVE_PREPARED_REJECTED reason=$($prepared.reason)"
+            $prepared = $null
+        }
+    }
     try {
-        $genOut = @(& $GeneratorScript @gen)
+        if ($null -ne $prepared) { $genOut = @($prepared.generated) } else { $genOut = @(& $GeneratorScript @gen) }
     } catch {
         # A typed generator refusal (owner id unknown / not consented / clip too short / bad argument) is a refusal
         # receipt, recorded as its TOKEN only (a message may echo a value). Anything untyped is a runner error.
@@ -718,6 +776,14 @@ try {
     $contentSha = [string]$generated.clipContentSha256
     if ($contentSha -cnotmatch '^[0-9a-f]{64}$') { Stop-Refused 'CLIP_CONTENT_UNBOUND' }
     $receipt.subject.clipContentSha256 = $contentSha
+    Write-LegStep 'generated' "source=$(if ($null -ne $prepared) { 'prepared' } else { 'fresh' })"
+    if ($PrepareOnly) {
+        # the inputs are read again: one that changed while the generator ran leaves a job nobody can say the inputs of, so no bundle is written
+        if ((ConvertTo-DvCanonicalJson $boundBefore) -cne (ConvertTo-DvCanonicalJson (Get-DvPreparedLegBinding @bindArgs))) { throw 'DVE_PREPARE_INPUT_CHANGED an input of the generation changed while it ran' }
+        $bundle = New-DvPreparedLegBundle -BundlePath (Join-Path $workDirResolved "$jobStem.prepared.json") -JobPath $jobFile -Generated $generated -Binding $boundBefore
+        Write-Output "DVE_PREPARED sha256=$($bundle.sha256) path=$($bundle.path)"
+        exit 0
+    }
 
     # --- 4. health probe (P5), bounded -------------------------------------------------------------
     $probeJob = Join-Path $workDirResolved "$jobStem-health.job.ps1"
@@ -725,8 +791,10 @@ try {
     # VENUE-LEG-PRINT-DVE-JOB-ID-1: the id this call submits under goes to stdout BEFORE the submit, so a chain that kills this client mid-wait still holds the remote job's identity
     # (Get-VenueRemoteJobIds in VenueChain.psm1 reads `DVE_JOB_ID=<id>` lines). um-run's own output stays suppressed (Submit-VenueJob collects its information stream, never shows it).
     $probeJobId = "$jobStem-health"
+    Write-LegStep 'health-submit'   # (a submit's stamp is the moment before its id is printed; the id line stays the statement right before the submit)
     Write-Output "DVE_JOB_ID=$probeJobId"
     $probeRun = Submit-VenueJob -ScriptPath $probeJob -JobId $probeJobId -TimeoutSec 120 -QueueSec 120 -ClaimedExtraSec 60
+    Write-LegStep 'health-returned'
     Write-NotAfterVerdict $probeRun
     $receipt.evidence.umRunOutcome = $probeRun.umOutcome
     # VENUE-LEG-DISPLAY-PATH-RECEIPT-NARROW-2 r3 (adversary pass A2): the ONE display-path block, copied by its one writer from the probe's own DVE_PROBE line
@@ -791,9 +859,30 @@ try {
         $runnerDir = "$cacheShare\$($generated.smokeRunnerClosureDirName)"
         if (-not (Test-Path -LiteralPath $runnerDir -PathType Container)) { Stop-Leg 'DEVICE_UNAVAILABLE' "SMOKE_RUNNER_NOT_STAGED: $($generated.smokeRunnerClosureDirName) is not in this venue's cache" }
     }
+    Write-LegStep 'staged-checks'
+
+    # --- 5b. is the batch's lease still there? (VENUE-LEG-LAUNCH-IDLE-GAP-1) ---------------------------
+    # The agent releases a parked batch lease after its idle bound with no job, and writes its receipt line for that lease on the release, before it runs its next job. The health job
+    # above has returned, so a lease that ended before it is already named there. A leg job sent now would run off the lease (about 15 min of the venue) and could never count, so the
+    # leg stops here, submits nothing and says so on one line the batch keys on (Invoke-VenueLeaseBatch.ps1 keeps the leg pending). Read last before the submit, bounded. An absent or
+    # unreadable receipt decides nothing: the leg goes on, and the batch's own check after it still says whether it counts. The leg never asks for another lease and never holds one open.
+    if ($LeaseBatch -and $LeaseBatchLeaseId) {
+        $leaseEnd = $null
+        try {
+            Import-Module (Join-Path $here 'VenueChain.psm1') -Function Read-VenueLeaseBatchReceipt, Complete-VenueProcess -DisableNameChecking
+            $boundedExit = $true
+            $leaseEnd = Read-VenueLeaseBatchReceipt -AgentShare $agentShare -Token $LeaseBatch -LeaseId $LeaseBatchLeaseId -TimeoutSec 10
+        } catch { $leaseEnd = $null }
+        if ($null -ne $leaseEnd -and $leaseEnd.state -ceq 'FOUND') {
+            $goneReason = $(if ($leaseEnd.record.endReason -is [string] -and $leaseEnd.record.endReason -cmatch '^[A-Za-z0-9._-]{1,64}\z') { [string]$leaseEnd.record.endReason } else { 'unnamed' })
+            Write-Output "DVE_LEASE_BATCH_GONE token=$LeaseBatch endReason=$goneReason"
+            Stop-Leg 'DEVICE_UNAVAILABLE' "LEASE_BATCH_GONE_BEFORE_LEG: the agent had already ended lease $LeaseBatchLeaseId of batch $LeaseBatch (endReason=$goneReason), so the leg job was not submitted and nothing was measured"
+        }
+    }
 
     # --- 6. submit (the venue's settings are isolated by the app; the receipt proves it from the run log) -----
     $timeoutSec = [int]$generated.recommendedJobTimeoutSec + 120
+    Write-LegStep 'leg-submit'
     Write-Output "DVE_JOB_ID=$jobStem"   # VENUE-LEG-PRINT-DVE-JOB-ID-1: before the submit, same id (see the health probe above)
     $run = Submit-VenueJob -ScriptPath $jobFile -JobId $jobStem -TimeoutSec $timeoutSec -QueueSec ([int]$spec.timeouts.queueWaitSec) -ClaimedExtraSec ([int]$spec.timeouts.extraClaimedWaitSec)
     Write-NotAfterVerdict $run
@@ -808,6 +897,7 @@ try {
         $terminal = [pscustomobject]@{ outcome = 'UNRESOLVED'; detail = "RUNNER_ERROR: $message" }
     }
 }
+if ($null -ne $terminal -and $PrepareOnly) { throw "$($terminal.outcome) $($terminal.detail)" }   # the trap above prints it: a preparation writes no receipt (the leg itself will)
 if ($null -ne $terminal) { Complete-Receipt $terminal.outcome $terminal.detail }
 
 # --- 7. read the evidence and write the receipt ---------------------------------------------------------
