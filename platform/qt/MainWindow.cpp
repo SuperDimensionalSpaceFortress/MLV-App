@@ -11605,10 +11605,11 @@ bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &c
 {
     // A saved grade is still valid for ordinary editing and export. Only an
     // automated start needs proof of complete readings for this clip visit.
-    if( m_exportInProgress ) return !curve.isEmpty();
-    if( currentLookTimer().isValid() || m_nextClipAdmission.pending() )
+    if( !m_exportInProgress && ( currentLookTimer().isValid() || m_nextClipAdmission.pending() ) )
         return hasMeasuredLookCurve( curve );
-    return m_pMlvObject && look_assist_lifecycle::savedCurveFitsClip( curve, getMlvFrames( m_pMlvObject ) );
+    // Relinking to a shorter clip can leave a later key outside the source.
+    // It still shapes the visible ramp. Resampling would overwrite that edit.
+    return !curve.isEmpty();
 }
 
 bool MainWindow::curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
@@ -21777,7 +21778,8 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     prepareBaselineBeforeApply( receipt );
     applyLookAssistToReceipt( receipt, analysisFrame );
 
-    if( statusBar()->currentMessage() == analyzingMessage ) statusBar()->clearMessage();
+    if( statusBar()->currentMessage() == analyzingMessage )
+        m_lookAssistProgressMessage.clear( statusBar() );
     const QVector<std::function<void()>> held = m_lookAssistPump.endSession();
     if( !held.isEmpty() )
     {
@@ -32552,9 +32554,9 @@ void MainWindow::updateLookAssistProgress( int percent, const QString &message )
             m_autoPlayNextFullscreenProgressBar->setValue( clamped );
         }
     }
-    else if( statusBar() && !message.isEmpty() )
+    else
     {
-        statusBar()->showMessage( message, 0 );
+        m_lookAssistProgressMessage.show( statusBar(), message );
     }
 }
 
@@ -32565,10 +32567,7 @@ void MainWindow::clearLookAssistProgress( void )
         m_lookAssistProgressBar->hide();
         m_lookAssistProgressBar->setValue( 0 );
     }
-    if( statusBar() )
-    {
-        statusBar()->clearMessage();
-    }
+    m_lookAssistProgressMessage.clear( statusBar() );
 }
 
 void MainWindow::showAutoPlayNextFullscreenOverlay( const QString &text )
@@ -32650,7 +32649,7 @@ void MainWindow::maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *
             m_autoPlayNextWaitingForLookAssist = false;
             m_autoPlayNextPendingReceipt = nullptr;
             hideAutoPlayNextFullscreenOverlay();
-            if( statusBar() ) statusBar()->clearMessage();
+            m_lookAssistProgressMessage.clear( statusBar() );
             return m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0
                 && ACTIVE_RECEIPT == receipt && ui->actionAutoPlayNext
                 && ui->actionAutoPlayNext->isChecked()
@@ -33086,9 +33085,9 @@ void MainWindow::scheduleAutoPlayNextClip( void )
             {
                 showAutoPlayNextFullscreenOverlay( msg );
             }
-            else if( statusBar() )
+            else
             {
-                statusBar()->showMessage( msg, 0 );
+                m_lookAssistProgressMessage.show( statusBar(), msg );
             }
             scheduleAutoPlayNextSafetyTimeout( pendingReceipt, ticket );
             return;
@@ -33559,7 +33558,7 @@ void MainWindow::clearRefusedAutoNext( const QString &reason )
     m_autoPlayNextWaitingForLookAssist = false;
     m_autoPlayNextPendingReceipt = nullptr;
     hideAutoPlayNextFullscreenOverlay();
-    if( statusBar() ) statusBar()->clearMessage();
+    m_lookAssistProgressMessage.clear( statusBar() );
     recordAutomatedLookRefusal( "auto-next", reason );
 }
 

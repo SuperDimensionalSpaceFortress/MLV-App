@@ -6378,6 +6378,24 @@ TEST(LookAssistScene, KeyframesMustInterpolateInTheEffectiveCut)
     ASSERT_TRUE( curveSpansCut( curve, 1200, 700, 900 ) );
 }
 
+TEST(LookAssistScene, RelinkingShorterClipPreservesEditedExposureRamp)
+{
+    const QString original = QStringLiteral("0:0:6000:0;119:100:6000:0");
+    ReceiptSettings receipt;
+    receipt.setLookAssistKeyframes( lookassist::canonicalizeLookAssistKeyframes( original ) );
+    lookassist::LookAssistKeyframeCurve curve;
+    ASSERT_TRUE( lookassist::LookAssistKeyframeCurve::parse( receipt.lookAssistKeyframes(), &curve ) );
+    ASSERT_FALSE( curve.isEmpty() );
+    // Frame 119 influences the last visible frame of the 60-frame replacement.
+    ASSERT_EQ( 50, curve.evaluate( 59 ).exposure );
+    ASSERT_FALSE( look_assist_lifecycle::curveSpansCut( curve, 60, 0, 59 ) );
+    const QString serialized = lookassist::canonicalizeLookAssistKeyframes( receipt.lookAssistKeyframes() );
+    ASSERT_TRUE( serialized == original );
+    lookassist::LookAssistKeyframeCurve reopened;
+    ASSERT_TRUE( lookassist::LookAssistKeyframeCurve::parse( serialized, &reopened ) );
+    ASSERT_TRUE( reopened.keyframes == curve.keyframes );
+}
+
 TEST(LookAssistScene, AutomatedLookRequiresOrderedKeysInsideTheLoadedClip)
 {
     using look_assist_lifecycle::savedCurveFitsClip;
@@ -6787,7 +6805,14 @@ TEST(LookAssistLifecycle, StartupProfileAndPlacementSharePreparationTime)
     const int settle = src.indexOf( QStringLiteral("if( !programmaticPlay( \"profile-look-assist-settle\"") );
     const int release = src.indexOf( QStringLiteral("m_automatedLookWaitTimer.invalidate();"), settle );
     ASSERT_TRUE( settle > 0 && release > settle && release < src.indexOf( QStringLiteral("autoSettleClock.start();"), settle ) );
-    ASSERT_TRUE( src.contains( QStringLiteral("savedCurveFitsClip( curve, getMlvFrames( m_pMlvObject ) )") ) );
+    const int reuse = src.indexOf( QStringLiteral("bool MainWindow::canReuseLookCurve(") );
+    const int endReuse = src.indexOf( QStringLiteral("bool MainWindow::curveMatchesPlaybackCut("), reuse );
+    ASSERT_TRUE( reuse > 0 && endReuse > reuse );
+    const auto policy = src.mid( reuse, endReuse - reuse );
+    ASSERT_TRUE( policy.contains( QStringLiteral("!m_exportInProgress && ( currentLookTimer().isValid() || m_nextClipAdmission.pending() )") ) );
+    ASSERT_TRUE( policy.contains( QStringLiteral("return hasMeasuredLookCurve( curve );") ) );
+    ASSERT_FALSE( policy.contains( QStringLiteral("savedCurveFitsClip") ) );
+    ASSERT_TRUE( policy.contains( QStringLiteral("return !curve.isEmpty();") ) );
     for( const auto *saved : { "cachedCurve", "savedCurve", "existingCurve" } )
         ASSERT_TRUE( src.contains( QStringLiteral("canReuseLookCurve( %1 )").arg( QString::fromLatin1( saved ) ) ) );
     const int next = src.indexOf( QStringLiteral("NEXT_PLAY_TARGET_CHANGED") );
@@ -6811,6 +6836,43 @@ TEST(LookAssistScene, PreparationNeverBorrowsFractionalMilliseconds)
     now += std::chrono::microseconds( 178000900 );
     ASSERT_EQ( 1999, next.remainingMs() );
     ASSERT_FALSE( mayStartLookWork( 2000, next.remainingMs(), 2000 ) );
+}
+
+TEST(LookAssistScene, AutoNextCleanupPreservesGpuFallbackAndReplacementNotices)
+{
+    struct Bar {
+        QString text;
+        int clears = 0;
+        std::function<void()> onClear;
+        void showMessage( const QString &value, int ) { text = value; }
+        QString currentMessage() const { return text; }
+        void clearMessage() { ++clears; text.clear(); if( onClear ) onClear(); }
+    } bar;
+    look_assist_lifecycle::ProgressMessage progress;
+    const QString warning = QStringLiteral("GPU playback stopped. Playback continues on the CPU.");
+    const QString next = QStringLiteral("Analyzing Look Assist for next clip...");
+    // A failed open can be refused before it posts any progress.
+    bar.showMessage( warning, 0 );
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text == warning );
+    progress.show( &bar, next );
+    ASSERT_TRUE( bar.text == next );
+    bar.showMessage( warning, 0 );
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text == warning );
+    // Once retired, the same text posted by another owner is unrelated.
+    bar.showMessage( next, 0 );
+    progress.clear( &bar );
+    ASSERT_EQ( 0, bar.clears );
+
+    progress.show( &bar, next );
+    bar.onClear = [&]() { progress.show( &bar, QStringLiteral("Keyframing Look...") ); };
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text == QStringLiteral("Keyframing Look...") );
+    bar.onClear = {};
+    progress.clear( &bar );
+    ASSERT_TRUE( bar.text.isEmpty() );
+    ASSERT_EQ( 2, bar.clears );
 }
 
 TEST(LookAssistScene, PreparationChecksLiveControlsFirstClipAndRepeatedWork)

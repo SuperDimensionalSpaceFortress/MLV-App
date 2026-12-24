@@ -1369,6 +1369,7 @@ private:
     QLabel *m_autoPlayNextFullscreenLabel = nullptr;
     QProgressBar *m_autoPlayNextFullscreenProgressBar = nullptr;
     QProgressBar *m_lookAssistProgressBar = nullptr;
+    look_assist_lifecycle::ProgressMessage m_lookAssistProgressMessage;
     void showAutoPlayNextFullscreenOverlay( const QString &text );
     void hideAutoPlayNextFullscreenOverlay( void );
     void scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket );

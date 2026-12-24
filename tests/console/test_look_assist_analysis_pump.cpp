@@ -557,7 +557,10 @@ TEST(LookAssistAnalysisPumpWiring, TheFrameReadyCallersPumpAndTheRouteHasItsRoll
     const QString route = functionBody( source, QStringLiteral( "void MainWindow::applyLookAssistFromFrameReady(" ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "\"MLVAPP_LOOK_ASSIST_ANALYSIS_INLINE\"" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "tr( \"Analyzing Look Assist...\" )" ) ) );
-    ASSERT_TRUE( route.contains( QStringLiteral( "statusBar()->clearMessage()" ) ) );
+    ASSERT_TRUE( route.contains( QStringLiteral( "updateLookAssistProgress( 5, analyzingMessage )" ) ) );
+    ASSERT_TRUE( route.contains( QStringLiteral( "statusBar()->currentMessage() == analyzingMessage" ) ) );
+    ASSERT_TRUE( route.contains( QStringLiteral( "m_lookAssistProgressMessage.clear( statusBar() )" ) ) );
+    ASSERT_FALSE( route.contains( QStringLiteral( "statusBar()->clearMessage()" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "kRenderDrainBoundMs = 2000" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "isIdle()" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "QApplication::activeModalWidget() != nullptr" ) ) );

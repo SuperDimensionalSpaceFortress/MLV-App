@@ -3474,6 +3474,17 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.sources = _load_play_sources()
 
+    def test_look_progress_cleanup_only_clears_its_own_status(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        for name in ("clearRefusedAutoNext", "maybeResumeAutoPlayNextAfterLookAssist", "clearLookAssistProgress"):
+            with self.subTest(method=name):
+                body = code.split(f"void MainWindow::{name}(", 1)[1].split("\n}", 1)[0]
+                self.assertIn("m_lookAssistProgressMessage.clear( statusBar() );", body)
+                self.assertNotIn("clearMessage(", body)
+        for name, text in (("scheduleAutoPlayNextClip", "msg"), ("updateLookAssistProgress", "message")):
+            body = code.split(f"void MainWindow::{name}(", 1)[1].split("\n}", 1)[0]
+            self.assertIn(f"m_lookAssistProgressMessage.show( statusBar(), {text} );", body)
+
     def test_new_visit_detaches_auto_next_before_grading_even_if_delivery_is_held(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
         opened = code.split("void MainWindow::markClipOpenSucceeded( quint64 nextTicket )", 1)[1].split("\n}", 1)[0]

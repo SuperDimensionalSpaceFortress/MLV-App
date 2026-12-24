@@ -10,6 +10,33 @@ namespace look_assist_lifecycle
 
 inline constexpr int automatedLookTimeoutMs = 180000;
 
+// The status bar is shared with decoder and GPU warnings. Only remove the
+// progress text we actually displayed, even if the UI language has changed.
+class ProgressMessage
+{
+public:
+    template<class StatusBar>
+    void show( StatusBar *bar, const QString &text )
+    {
+        if( !bar || text.isEmpty() ) return;
+        m_text = text;
+        bar->showMessage( text, 0 );
+    }
+
+    template<class StatusBar>
+    void clear( StatusBar *bar )
+    {
+        // Retire ownership before clearMessage emits messageChanged.
+        QString previous;
+        previous.swap( m_text );
+        if( bar && !previous.isEmpty() && bar->currentMessage() == previous )
+            bar->clearMessage();
+    }
+
+private:
+    QString m_text;
+};
+
 // Spend only time still available. Recompute after every event pump, including
 // any nested callback. No elapsed interval ever establishes readiness.
 inline int automatedLookSlice( qint64 elapsedMs, int requestedMs )
@@ -65,8 +92,8 @@ inline bool applicableDynamicCurve( const Curve &curve, qint64 frameCount )
     return true;
 }
 
-// Manual editing may reuse a saved singleton or a curve outside the
-// current trim, but no key can refer to a frame outside the source clip.
+// Fresh samples must belong to this source. A previously saved edit
+// can come from a longer source and has its own reuse policy.
 template<class Curve>
 inline bool savedCurveFitsClip( const Curve &curve, qint64 frames )
 {
