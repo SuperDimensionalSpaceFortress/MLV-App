@@ -23,13 +23,15 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
-#include <QTemporaryDir>
 #include <QThreadStorage>
 #include <QUuid>
 
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #ifndef NOMINMAX
@@ -278,6 +280,334 @@ private:
         }
     };
 
+    friend struct LookAssistTempFolderTestAccess;
+
+    /* Handle-based creation, identity capture, and recursive removal for a child's temporary folder.
+     *
+     * Creation uses NtCreateFile(FILE_CREATE) so the directory cannot already exist and its identity is read from the exact
+     * handle returned by creation (no path lookup gap). Removal opens the path with \\?\ prefix and without FILE_SHARE_DELETE,
+     * verifies the handle's identity (requiring both reads to succeed and match), enumerates children from that handle, opens
+     * every child relative to its parent handle via NtCreateFile(RootDirectory) without following reparse points, and deletes
+     * each entry and the folder by handle via FileDispositionInfoEx (falling back to FileDispositionInfo). */
+    struct TempFolder
+    {
+        struct DirId
+        {
+            bool ok = false;
+            bool hasWideId = false;
+            ULONGLONG wideVolume = 0;
+            std::array<BYTE, 16> wideFileId{};
+            DWORD volume = 0;
+            DWORD indexHigh = 0;
+            DWORD indexLow = 0;
+            QString volumeGuid;   // lowercase \\?\Volume{GUID} when available
+
+            bool matches(const DirId &other) const
+            {
+                if (!ok || !other.ok) return false;
+                if (hasWideId != other.hasWideId) return false;
+                if (volumeGuid != other.volumeGuid) return false;
+                if (hasWideId)
+                    return wideVolume == other.wideVolume && wideFileId == other.wideFileId;
+                return volume == other.volume && indexHigh == other.indexHigh && indexLow == other.indexLow;
+            }
+        };
+
+        struct NtUnicodeString
+        {
+            USHORT Length;
+            USHORT MaximumLength;
+            PWSTR Buffer;
+        };
+        struct NtObjectAttributes
+        {
+            ULONG Length;
+            HANDLE RootDirectory;
+            NtUnicodeString *ObjectName;
+            ULONG Attributes;
+            PVOID SecurityDescriptor;
+            PVOID SecurityQualityOfService;
+        };
+        struct NtIoStatusBlock
+        {
+            union {
+                LONG Status;
+                PVOID Pointer;
+            };
+            ULONG_PTR Information;
+        };
+        using NtCreateFileFn = LONG(NTAPI *)(PHANDLE, ACCESS_MASK, NtObjectAttributes *, NtIoStatusBlock *,
+                                             PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
+
+        static NtCreateFileFn ntCreateFile()
+        {
+            static const auto fn = reinterpret_cast<NtCreateFileFn>(
+                GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateFile"));
+            return fn;
+        }
+
+        static std::wstring extendedNativePath(const QString &path)
+        {
+            std::wstring native = QDir::toNativeSeparators(QDir::cleanPath(path)).toStdWString();
+            if (native.compare(0, 4, L"\\\\?\\") == 0) return native;
+            if (native.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + native.substr(2);
+            return L"\\\\?\\" + native;
+        }
+
+        static std::wstring ntPath(const QString &path)
+        {
+            std::wstring ext = extendedNativePath(path);
+            ext.replace(0, 4, L"\\??\\");
+            return ext;
+        }
+
+        static QString volumeGuidOf(HANDLE handle)
+        {
+            std::vector<wchar_t> buffer(512);
+            DWORD length = GetFinalPathNameByHandleW(handle, buffer.data(), DWORD(buffer.size()),
+                                                     FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+            if (length >= buffer.size())
+            {
+                buffer.resize(size_t(length) + 1);
+                length = GetFinalPathNameByHandleW(handle, buffer.data(), DWORD(buffer.size()),
+                                                   FILE_NAME_NORMALIZED | VOLUME_NAME_GUID);
+            }
+            if (length == 0 || length >= buffer.size()) return {};
+            const QString finalPath = QString::fromWCharArray(buffer.data(), int(length));
+            static const QString prefix = QStringLiteral("\\\\?\\Volume{");
+            if (!finalPath.startsWith(prefix, Qt::CaseInsensitive)) return {};
+            const int close = finalPath.indexOf(QLatin1Char('}'), prefix.size());
+            if (close < 0 || (close + 1 < finalPath.size() && finalPath.at(close + 1) != QLatin1Char('\\'))) return {};
+            return finalPath.left(close + 1).toLower();
+        }
+
+        static DirId readDirId(HANDLE handle)
+        {
+            DirId id;
+            if (handle == INVALID_HANDLE_VALUE || !handle) return id;
+            BY_HANDLE_FILE_INFORMATION info = {};
+            if (!GetFileInformationByHandle(handle, &info)) return id;
+            if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                return id;
+            struct WideFileIdInfo
+            {
+                ULONGLONG VolumeSerialNumber;
+                BYTE FileId[16];
+            };
+            constexpr int kFileIdInfoClass = 18; // FileIdInfo (declared only for _WIN32_WINNT >= 0x0602)
+            WideFileIdInfo wide = {};
+            if (GetFileInformationByHandleEx(handle, static_cast<FILE_INFO_BY_HANDLE_CLASS>(kFileIdInfoClass), &wide, sizeof(wide)))
+            {
+                id.hasWideId = true;
+                id.wideVolume = wide.VolumeSerialNumber;
+                std::memcpy(id.wideFileId.data(), wide.FileId, sizeof(wide.FileId));
+            }
+            id.volumeGuid = volumeGuidOf(handle);
+            id.volume = info.dwVolumeSerialNumber;
+            id.indexHigh = info.nFileIndexHigh;
+            id.indexLow = info.nFileIndexLow;
+            id.ok = true;
+            return id;
+        }
+
+        static bool markDeleteByHandle(HANDLE handle)
+        {
+            struct DispositionInfoEx
+            {
+                DWORD Flags;
+            };
+            constexpr int kFileDispositionInfoExClass = 21; // FileDispositionInfoEx (Win10+)
+            constexpr DWORD kDelete = 0x00000001;
+            constexpr DWORD kPosixSemantics = 0x00000002;
+            DispositionInfoEx ex{kDelete | kPosixSemantics};
+            if (SetFileInformationByHandle(handle, static_cast<FILE_INFO_BY_HANDLE_CLASS>(kFileDispositionInfoExClass), &ex, sizeof(ex)))
+                return true;
+            FILE_DISPOSITION_INFO legacy = {};
+            legacy.DeleteFile = TRUE;
+            return SetFileInformationByHandle(handle, FileDispositionInfo, &legacy, sizeof(legacy)) != FALSE;
+        }
+
+        static bool createUnique(const QString &parentPath, QString &createdPath, DirId &createdId)
+        {
+            createdPath.clear();
+            createdId = {};
+            const NtCreateFileFn createFn = ntCreateFile();
+            if (!createFn) return false;
+            constexpr ULONG kObjCaseInsensitive = 0x00000040UL;
+            constexpr ULONG kFileCreate = 0x00000002UL;
+            constexpr ULONG kFileDirectoryFile = 0x00000001UL;
+            constexpr ULONG kFileSynchronousIoNonalert = 0x00000020UL;
+            constexpr ULONG kFileOpenReparsePoint = 0x00200000UL;
+            constexpr LONG kStatusObjectNameCollision = LONG(0xC0000035L);
+
+            const QString cleanParent = QDir::cleanPath(QDir::fromNativeSeparators(parentPath));
+            const QString prefix = cleanParent.endsWith(QLatin1Char('/')) ? cleanParent : cleanParent + QLatin1Char('/');
+            for (int attempt = 0; attempt < 64; ++attempt)
+            {
+                const QString candidate = prefix + QStringLiteral("MLVApp-")
+                    + QString::fromLatin1(QUuid::createUuid().toByteArray(QUuid::Id128).left(12));
+                std::wstring nt = ntPath(candidate);
+                const size_t byteLen = nt.size() * sizeof(wchar_t);
+                if (byteLen == 0 || byteLen >= 65534) return false;
+                NtUnicodeString name{USHORT(byteLen), USHORT(byteLen), nt.data()};
+                NtObjectAttributes oa{sizeof(oa), nullptr, &name, kObjCaseInsensitive, nullptr, nullptr};
+                NtIoStatusBlock iosb = {};
+                HANDLE handle = INVALID_HANDLE_VALUE;
+                const LONG status = createFn(&handle, FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, &oa, &iosb, nullptr,
+                                             FILE_ATTRIBUTE_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                             kFileCreate, kFileDirectoryFile | kFileOpenReparsePoint | kFileSynchronousIoNonalert,
+                                             nullptr, 0);
+                if (status == kStatusObjectNameCollision) continue;
+                if (status < 0 || handle == INVALID_HANDLE_VALUE || !handle) return false;
+                const DirId id = readDirId(handle);
+                if (!id.ok)
+                {
+                    markDeleteByHandle(handle);
+                    CloseHandle(handle);
+                    return false;
+                }
+                CloseHandle(handle);
+                createdPath = candidate;
+                createdId = id;
+                return true;
+            }
+            return false;
+        }
+
+        // Empties and marks for deletion a directory handle already verified to belong to this launch and pinned without FILE_SHARE_DELETE.
+        static bool removeByHandle(HANDLE dir)
+        {
+            const NtCreateFileFn createFn = ntCreateFile();
+            if (!createFn) return false;
+            constexpr ULONG kObjCaseInsensitive = 0x00000040UL;
+            constexpr ULONG kFileOpen = 0x00000001UL;
+            constexpr ULONG kFileDirectoryFile = 0x00000001UL;
+            constexpr ULONG kFileSynchronousIoNonalert = 0x00000020UL;
+            constexpr ULONG kFileOpenReparsePoint = 0x00200000UL;
+            constexpr LONG kStatusObjectNameNotFound = LONG(0xC0000034L);
+            constexpr LONG kStatusDeletePending = LONG(0xC0000056L);
+
+            struct ChildEntry
+            {
+                std::wstring name;
+                DWORD attrs;
+            };
+            std::vector<ChildEntry> children;
+            std::vector<unsigned long long> buffer(8192); // 64 KiB, 8-byte aligned
+            for (;;)
+            {
+                const DWORD bufBytes = DWORD(buffer.size() * sizeof(unsigned long long));
+                if (!GetFileInformationByHandleEx(dir, FileIdBothDirectoryInfo, buffer.data(), bufBytes))
+                {
+                    const DWORD err = GetLastError();
+                    if (err == ERROR_NO_MORE_FILES) break;
+                    if (err == ERROR_MORE_DATA && bufBytes < 1024u * 1024u)
+                    {
+                        buffer.resize(buffer.size() * 2);
+                        continue;
+                    }
+                    return false;
+                }
+                DWORD offset = 0;
+                for (;;)
+                {
+                    const auto *entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO *>(
+                        reinterpret_cast<const char *>(buffer.data()) + offset);
+                    const size_t chars = entry->FileNameLength / sizeof(wchar_t);
+                    if (chars > 0)
+                    {
+                        std::wstring name(entry->FileName, chars);
+                        if (name != L"." && name != L"..") children.push_back({std::move(name), entry->FileAttributes});
+                    }
+                    if (entry->NextEntryOffset == 0) break;
+                    offset += entry->NextEntryOffset;
+                }
+            }
+
+            bool allRemoved = true;
+            for (const ChildEntry &childEntry : children)
+            {
+                if (childEntry.name.empty() || childEntry.name == L"." || childEntry.name == L".."
+                    || childEntry.name.find_first_of(L"\\/:") != std::wstring::npos)
+                {
+                    allRemoved = false;
+                    continue;
+                }
+                std::wstring leaf = childEntry.name;
+                const size_t byteLen = leaf.size() * sizeof(wchar_t);
+                if (byteLen >= 65534)
+                {
+                    allRemoved = false;
+                    continue;
+                }
+                const bool isRealDir = (childEntry.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0
+                    && (childEntry.attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+                const bool isReadOnly = (childEntry.attrs & FILE_ATTRIBUTE_READONLY) != 0;
+                const ACCESS_MASK access = FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE
+                    | (isRealDir ? FILE_LIST_DIRECTORY : 0)
+                    | (isReadOnly ? FILE_WRITE_ATTRIBUTES : 0);
+                const ULONG options = kFileOpenReparsePoint | kFileSynchronousIoNonalert
+                    | (isRealDir ? kFileDirectoryFile : 0);
+                NtUnicodeString name{USHORT(byteLen), USHORT(byteLen), leaf.data()};
+                NtObjectAttributes oa{sizeof(oa), dir, &name, kObjCaseInsensitive, nullptr, nullptr};
+                NtIoStatusBlock iosb = {};
+                HANDLE child = INVALID_HANDLE_VALUE;
+                const LONG status = createFn(&child, access, &oa, &iosb, nullptr, 0,
+                                             FILE_SHARE_READ | FILE_SHARE_WRITE, kFileOpen, options, nullptr, 0);
+                if (status == kStatusObjectNameNotFound || status == kStatusDeletePending) continue;
+                if (status < 0 || child == INVALID_HANDLE_VALUE || !child)
+                {
+                    allRemoved = false;
+                    continue;
+                }
+                BY_HANDLE_FILE_INFORMATION childInfo = {};
+                bool ok = false;
+                if (GetFileInformationByHandle(child, &childInfo))
+                {
+                    const bool actualRealDir = (childInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+                        && (childInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
+                    if (actualRealDir)
+                    {
+                        ok = isRealDir && removeByHandle(child);
+                    }
+                    else
+                    {
+                        if ((childInfo.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 && isReadOnly)
+                        {
+                            FILE_BASIC_INFO basic = {};
+                            const DWORD attrs = childInfo.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY;
+                            basic.FileAttributes = attrs ? attrs : FILE_ATTRIBUTE_NORMAL;
+                            SetFileInformationByHandle(child, FileBasicInfo, &basic, sizeof(basic));
+                        }
+                        ok = markDeleteByHandle(child);
+                    }
+                }
+                CloseHandle(child);
+                if (!ok) allRemoved = false;
+            }
+            return allRemoved && markDeleteByHandle(dir);
+        }
+
+        // Whether nothing has that name anymore, or the original folder was removed by handle. Another folder is kept.
+        static bool removeIfMatches(const QString &path, const DirId &expected)
+        {
+            if (!expected.ok) return false;
+            const std::wstring native = extendedNativePath(path);
+            const HANDLE handle = CreateFileW(native.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                              FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (handle == INVALID_HANDLE_VALUE)
+            {
+                const DWORD err = GetLastError();
+                return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+            }
+            const bool match = readDirId(handle).matches(expected);
+            const bool removed = match && removeByHandle(handle);
+            CloseHandle(handle);
+            return removed;
+        }
+    };
+
     /* The folders of this sampler thread's children that could not be removed, as when another program held a file in one. Each is
      * tried again when a later child gets its folder, a few times, and once more when the thread ends: the sampler stops then, and
      * Qt deletes this object on that thread. No try waits for anything. */
@@ -286,18 +616,9 @@ private:
         struct Folder
         {
             QString path, launch;
-            std::array<DWORD, 3> id = idOf(path);   // of the folder that run() made; its name can be another folder's later
+            TempFolder::DirId id;   // of the folder that run() created; its name can be another folder's later
             int tries = 3;
-            static std::array<DWORD, 3> idOf(const QString &path)
-            {
-                BY_HANDLE_FILE_INFORMATION info = {};
-                const HANDLE folder = CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                                  nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-                if (folder != INVALID_HANDLE_VALUE) GetFileInformationByHandle(folder, &info), CloseHandle(folder);
-                return {info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow};
-            }
-            // Whether nothing has that name any more. Another folder is kept.
-            bool remove() const { return idOf(path) == id ? QDir(path).removeRecursively() : !QFileInfo::exists(path); }
+            bool remove() const { return TempFolder::removeIfMatches(path, id); }
         };
         std::vector<Folder> folders;
 
@@ -387,18 +708,19 @@ private:
 
         // Declared in this order so the child is gone before its stage times are read, and those before its folder is removed.
         Leftovers::ofThisThread().tryAgain();
-        QTemporaryDir settings;
-        if (!settings.isValid()) return fallback(QStringLiteral("no_settings_dir"));
-        settings.setAutoRemove(false);   // it does not tell when it fails
+        const QString tempPath = QDir::fromNativeSeparators(QString::fromWCharArray(temp, int(tempLength)));
+        QString settingsPath;
+        TempFolder::DirId settingsId;
+        if (!TempFolder::createUnique(tempPath, settingsPath, settingsId)) return fallback(QStringLiteral("no_settings_dir"));
         const QString launch = QStringLiteral("sampler_%1_").arg(QCoreApplication::applicationPid()) + QString::fromLatin1(request.nonce);
-        const FolderRemoval removal{{settings.path(), launch}};
+        const FolderRemoval removal{{settingsPath, launch, settingsId}};
         auto env = QProcessEnvironment::systemEnvironment();
-        env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settings.path());
+        env.insert(QStringLiteral("MLVAPP_AUTOMATION_SETTINGS_DIR"), settingsPath);
         nameOutputs(env, launch);
         std::unique_ptr<StageTimes> times;
         if (StageTimes::wanted(env))
         {
-            times.reset(new StageTimes{settings.path(), launch});
+            times.reset(new StageTimes{settingsPath, launch});
             env.insert(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"), launch);   // in the child's current folder
         }
         auto process = std::make_unique<QProcess>();
@@ -406,7 +728,7 @@ private:
         JobObject jobObject;
         const Teardown teardown{jobObject, process, times.get()};
         child.setProcessEnvironment(env);
-        child.setWorkingDirectory(settings.path());
+        child.setWorkingDirectory(settingsPath);
         child.setProgram(options.program.isEmpty() ? QCoreApplication::applicationFilePath() : options.program);
         child.setArguments({option(), job.clipPath});
         child.setStandardOutputFile(QProcess::nullDevice());   // the decoder logs there

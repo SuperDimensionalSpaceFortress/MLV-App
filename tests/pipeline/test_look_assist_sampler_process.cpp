@@ -1487,7 +1487,9 @@ TEST(LookAssistSamplerProcess, AnotherFolderWithTheNameOfAChildsIsKept)
         });
         ASSERT_TRUE(replaced);
         ASSERT_TRUE(QFileInfo::exists(folder + QStringLiteral("x")));
-        outcomes += QFileInfo(folder + QStringLiteral("/keep.txt")).size() == 4 ? "kept" : "removed";
+        QFile check(folder + QStringLiteral("/keep.txt"));
+        const bool intact = check.open(QIODevice::ReadOnly) && check.readAll() == "kept";
+        outcomes += intact ? "kept" : "removed";
         outcomes += markedLines(text) == "folder_not_removed path=" + QDir::toNativeSeparators(folder).toStdString() ? "+told " : " ";
     }
     ASSERT_EQ(std::string("kept+told kept+told kept+told "), outcomes);
@@ -2110,6 +2112,191 @@ TEST(LookAssistSamplerProcess, TheChildSettingsStoreIsOnlyTheEmptyFolderItWasGiv
     automation_settings::releaseForTest();
     ASSERT_TRUE(taken);
     ASSERT_EQ((fresh + QStringLiteral("/MLVApp.ini")).toStdString(), store.toStdString());
+}
+
+struct LookAssistTempFolderTestAccess
+{
+    using TempFolder = DynamicLookAssistProcess::TempFolder;
+};
+
+TEST(LookAssistSamplerProcess, TempFolderRejectsInvalidIdsAndHandlesPathsPastMaxPath)
+{
+    using TempFolder = LookAssistTempFolderTestAccess::TempFolder;
+    const TempFolder::DirId invalid;
+    ASSERT_FALSE(invalid.ok);
+    ASSERT_FALSE(invalid.matches(TempFolder::DirId{}));
+
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString keepDir = dir.filePath(QStringLiteral("keep"));
+    ASSERT_TRUE(QDir().mkpath(keepDir));
+    ASSERT_TRUE(writeFile(keepDir + QStringLiteral("/keep.txt"), "kept"));
+    ASSERT_FALSE(TempFolder::removeIfMatches(keepDir, invalid));
+    QFile checkKeep(keepDir + QStringLiteral("/keep.txt"));
+    ASSERT_TRUE(checkKeep.open(QIODevice::ReadOnly) && checkKeep.readAll() == "kept");
+    checkKeep.close();
+
+    // Build a deep parent directory so the generated MLVApp-<hex> folder exceeds MAX_PATH (260).
+    QString deepParent = dir.path();
+    while (deepParent.size() < 248)
+    {
+        const int need = 248 - int(deepParent.size()) - 1;
+        const int chunk = qMin(need, 40);
+        if (chunk <= 0) break;
+        deepParent += QLatin1Char('/') + QString(chunk, QLatin1Char('d'));
+    }
+    const auto extPath = [](const QString &p) { return TempFolder::extendedNativePath(p); };
+    // Create each ancestor via extended Win32 path and remove them bottom-up on exit.
+    std::vector<QString> createdAncestors;
+    QString walk = dir.path();
+    for (const QString &part : deepParent.mid(dir.path().size()).split(QLatin1Char('/'), Qt::SkipEmptyParts))
+    {
+        walk += QLatin1Char('/') + part;
+        ASSERT_TRUE(CreateDirectoryW(extPath(walk).c_str(), nullptr) != FALSE || GetLastError() == ERROR_ALREADY_EXISTS);
+        createdAncestors.push_back(walk);
+    }
+    const auto cleanupDeep = [&] {
+        for (auto it = createdAncestors.rbegin(); it != createdAncestors.rend(); ++it)
+            RemoveDirectoryW(extPath(*it).c_str());
+    };
+    struct Guard { std::function<void()> fn; ~Guard() { fn(); } } guard{cleanupDeep};
+
+    QString created;
+    TempFolder::DirId id;
+    ASSERT_TRUE(TempFolder::createUnique(deepParent, created, id));
+    ASSERT_TRUE(id.ok);
+    ASSERT_TRUE(created.size() > 260);
+
+    // Mismatched metadata flags must fail closed.
+    TempFolder::DirId toggledWide = id;
+    toggledWide.hasWideId = !toggledWide.hasWideId;
+    ASSERT_FALSE(id.matches(toggledWide));
+    TempFolder::DirId otherGuid = id;
+    otherGuid.volumeGuid += QStringLiteral("x");
+    ASSERT_FALSE(id.matches(otherGuid));
+
+    // A3: swap past MAX_PATH; replacement must survive even though unprefixed CreateFileW would fail.
+    const QString moved = created + QStringLiteral("x");
+    const QString repFile = created + QStringLiteral("/keep.txt");
+    ASSERT_TRUE(MoveFileW(extPath(created).c_str(), extPath(moved).c_str()) != FALSE);
+    ASSERT_TRUE(CreateDirectoryW(extPath(created).c_str(), nullptr) != FALSE);
+    const HANDLE hRep = CreateFileW(extPath(repFile).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+    ASSERT_TRUE(hRep != INVALID_HANDLE_VALUE);
+    DWORD written = 0;
+    ASSERT_TRUE(WriteFile(hRep, "kept", 4, &written, nullptr) != FALSE && written == 4);
+    CloseHandle(hRep);
+
+    ASSERT_FALSE(TempFolder::removeIfMatches(created, id));
+    const HANDLE hRead = CreateFileW(extPath(repFile).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    ASSERT_TRUE(hRead != INVALID_HANDLE_VALUE);
+    char buf[8] = {};
+    DWORD read = 0;
+    ASSERT_TRUE(ReadFile(hRead, buf, sizeof(buf), &read, nullptr) != FALSE && read == 4 && memcmp(buf, "kept", 4) == 0);
+    CloseHandle(hRead);
+
+    // Clean up replacement, restore original, and prove extended-path removal succeeds on the original.
+    ASSERT_TRUE(DeleteFileW(extPath(repFile).c_str()) != FALSE);
+    ASSERT_TRUE(RemoveDirectoryW(extPath(created).c_str()) != FALSE);
+    ASSERT_TRUE(MoveFileW(extPath(moved).c_str(), extPath(created).c_str()) != FALSE);
+    ASSERT_TRUE(TempFolder::removeIfMatches(created, id));
+    ASSERT_TRUE(GetFileAttributesW(extPath(created).c_str()) == INVALID_FILE_ATTRIBUTES);
+}
+
+TEST(LookAssistSamplerProcess, TempFolderPinsAndDeletesByHandleWithoutFollowingLinks)
+{
+    using TempFolder = LookAssistTempFolderTestAccess::TempFolder;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+
+    // 1. Original containing nested dir, read-only file, and a junction to a target folder.
+    const QString target = dir.filePath(QStringLiteral("target"));
+    ASSERT_TRUE(QDir().mkpath(target));
+    ASSERT_TRUE(writeFile(target + QStringLiteral("/keep.txt"), "kept"));
+    QString created;
+    TempFolder::DirId id;
+    ASSERT_TRUE(TempFolder::createUnique(dir.path(), created, id));
+    ASSERT_TRUE(QDir().mkpath(created + QStringLiteral("/sub")));
+    ASSERT_TRUE(writeFile(created + QStringLiteral("/sub/nested.txt"), "bye"));
+    const QString roFile = created + QStringLiteral("/ro.txt");
+    ASSERT_TRUE(writeFile(roFile, "ro"));
+    ASSERT_TRUE(SetFileAttributesW(TempFolder::extendedNativePath(roFile).c_str(), FILE_ATTRIBUTE_READONLY) != FALSE);
+    {
+        const Junction link(created + QStringLiteral("/link"), target);
+        ASSERT_TRUE(TempFolder::removeIfMatches(created, id));
+        ASSERT_FALSE(QFileInfo::exists(created));
+        QFile targetCheck(target + QStringLiteral("/keep.txt"));
+        ASSERT_TRUE(targetCheck.open(QIODevice::ReadOnly) && targetCheck.readAll() == "kept");
+    }
+
+    // 2. A2/A4: swap right after createUnique; id matches moved original, never replacement.
+    QString orig;
+    TempFolder::DirId origId;
+    ASSERT_TRUE(TempFolder::createUnique(dir.path(), orig, origId));
+    const QString moved = orig + QStringLiteral("x");
+    ASSERT_TRUE(QDir().rename(orig, moved));
+    ASSERT_TRUE(QDir().mkdir(orig) && writeFile(orig + QStringLiteral("/keep.txt"), "kept"));
+    ASSERT_FALSE(TempFolder::removeIfMatches(orig, origId));
+    QFile repCheck(orig + QStringLiteral("/keep.txt"));
+    ASSERT_TRUE(repCheck.open(QIODevice::ReadOnly) && repCheck.readAll() == "kept");
+    repCheck.close();
+    ASSERT_TRUE(QFile::remove(orig + QStringLiteral("/keep.txt")) && QDir().rmdir(orig));
+    ASSERT_TRUE(QDir().rename(moved, orig));
+    ASSERT_TRUE(TempFolder::removeIfMatches(orig, origId));
+    ASSERT_FALSE(QFileInfo::exists(orig));
+
+    // 3. Replacement with a junction or regular file at the old name is refused untouched.
+    QString orig2;
+    TempFolder::DirId origId2;
+    ASSERT_TRUE(TempFolder::createUnique(dir.path(), orig2, origId2));
+    ASSERT_TRUE(QDir().rename(orig2, orig2 + QStringLiteral("x")));
+    {
+        const Junction repLink(orig2, target);
+        ASSERT_FALSE(TempFolder::removeIfMatches(orig2, origId2));
+        QFile targetCheck(target + QStringLiteral("/keep.txt"));
+        ASSERT_TRUE(targetCheck.open(QIODevice::ReadOnly) && targetCheck.readAll() == "kept");
+    }
+    ASSERT_TRUE(writeFile(orig2, "kept"));
+    ASSERT_FALSE(TempFolder::removeIfMatches(orig2, origId2));
+    QFile fileCheck(orig2);
+    ASSERT_TRUE(fileCheck.open(QIODevice::ReadOnly) && fileCheck.readAll() == "kept");
+    fileCheck.close();
+    ASSERT_TRUE(QFile::remove(orig2));
+    ASSERT_TRUE(QDir().rename(orig2 + QStringLiteral("x"), orig2));
+    ASSERT_TRUE(TempFolder::removeIfMatches(orig2, origId2));
+
+    // 4. A1: pinning without FILE_SHARE_DELETE blocks rename, and handle-only removal deletes only the pinned object.
+    QString pinned;
+    TempFolder::DirId pinnedId;
+    ASSERT_TRUE(TempFolder::createUnique(dir.path(), pinned, pinnedId));
+    const HANDLE hPinned = CreateFileW(TempFolder::extendedNativePath(pinned).c_str(),
+                                       FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    ASSERT_TRUE(hPinned != INVALID_HANDLE_VALUE);
+    ASSERT_FALSE(MoveFileW(TempFolder::extendedNativePath(pinned).c_str(),
+                           TempFolder::extendedNativePath(pinned + QStringLiteral("x")).c_str()));
+    ASSERT_EQ(DWORD(ERROR_SHARING_VIOLATION), GetLastError());
+    CloseHandle(hPinned);
+    ASSERT_TRUE(TempFolder::removeIfMatches(pinned, pinnedId));
+
+    QString renamed;
+    TempFolder::DirId renamedId;
+    ASSERT_TRUE(TempFolder::createUnique(dir.path(), renamed, renamedId));
+    ASSERT_TRUE(writeFile(renamed + QStringLiteral("/data.txt"), "old"));
+    const HANDLE hOld = CreateFileW(TempFolder::extendedNativePath(renamed).c_str(),
+                                    FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    ASSERT_TRUE(hOld != INVALID_HANDLE_VALUE);
+    ASSERT_TRUE(MoveFileW(TempFolder::extendedNativePath(renamed).c_str(),
+                          TempFolder::extendedNativePath(renamed + QStringLiteral("x")).c_str()) != FALSE);
+    ASSERT_TRUE(QDir().mkdir(renamed) && writeFile(renamed + QStringLiteral("/keep.txt"), "kept"));
+    ASSERT_TRUE(TempFolder::readDirId(hOld).matches(renamedId));
+    ASSERT_TRUE(TempFolder::removeByHandle(hOld));
+    CloseHandle(hOld);
+    ASSERT_FALSE(QFileInfo::exists(renamed + QStringLiteral("x")));
+    QFile repCheck2(renamed + QStringLiteral("/keep.txt"));
+    ASSERT_TRUE(repCheck2.open(QIODevice::ReadOnly) && repCheck2.readAll() == "kept");
 }
 
 int lookAssistSamplerTestChild(int argc, char **argv)
