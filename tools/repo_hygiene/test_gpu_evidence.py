@@ -781,26 +781,29 @@ Add-Content "$PSScriptRoot/calls" $Id
             self.assertEqual(again.returncode, 0, again.stderr)
             self.assertEqual(again.stdout.count(b'QUEUED GPU-'), 0)
             next(req.parent.glob('*.sent')).unlink()
-            # Negative: parent-directory ID, suffix ID, other ID, loose fired, and foreign ADMITTED-TERMINAL note must refuse.
+            work_leaf = next((fake / '.claude-state/fleet-runs').glob('lane-*')).name.lower()
+            # Negative: parent-directory ID, suffix ID, other ID, loose fired, non-UTC fired, and foreign ADMITTED-TERMINAL notes (including mentioning target ID) must refuse.
             for bad_mut in (
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=rf"C:\synthetic\{orig_rows[0]['id']}\action-other-id-20261223T232000Z.log"),
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=rf"C:\synthetic\action-{orig_rows[0]['id']}0-20261223T232000Z.log"),
                 dict(status='done', pid=4312, fired='2026-12-23T23:20:00Z', out=r"C:\synthetic\action-other-id-20261223T232000Z.log"),
                 dict(status='done', pid=4312, fired='1/1', out=rf"C:\synthetic\action-{orig_rows[0]['id']}-20261223T232000Z.log"),
-                dict(status='done', pid=None, fired=None, note='ADMITTED-TERMINAL by the fire-time gate: its own dispatcher already got run dir lane-OTHER-ID-r1-20261224T0244Z admitted'),
+                dict(status='done', pid=4312, fired='2026-12-23T18:20:00-05:00', out=rf"C:\synthetic\action-{orig_rows[0]['id']}-20261223T232000Z.log"),
+                dict(status='done', pid=None, fired=None, note='ADMITTED-TERMINAL by the fire-time gate: its own dispatcher already got run dir lane-other-id-r1-20261224t0244z admitted (lane receipt opus-001.receipt.json)'),
+                dict(status='done', pid=None, fired=None, note=f"ADMITTED-TERMINAL by the fire-time gate: its own dispatcher already got run dir lane-other-id-r1-20261224t0244z admitted ({orig_rows[0]['id']})"),
             ):
                 bad_row = dict(orig_rows[0], **bad_mut)
                 gate.publish(pending, [bad_row])
                 refused = subprocess.run(command, capture_output=True, timeout=30)
                 self.assertNotEqual(refused.returncode, 0)
                 self.assertFalse(list(req.parent.glob('*.sent')))
-            # Crash recovery: ADMITTED-TERMINAL row bound to this action id with null pid/fired.
+            # Crash recovery: real hub fire-time-gate ADMITTED-TERMINAL note bound to this run dir leaf with null pid/fired.
             admitted_row = dict(
                 orig_rows[0],
                 status='done',
                 pid=None,
                 fired=None,
-                note=f"ADMITTED-TERMINAL by the fire-time gate: {orig_rows[0]['id']} same-run admission proven",
+                note=f"ADMITTED-TERMINAL by the fire-time gate: its own dispatcher already got run dir {work_leaf} admitted (lane receipt opus-001.receipt.json); the round ran, so the row is done and is never re-fired",
             )
             gate.publish(pending, [admitted_row])
             admitted_rec = subprocess.run(command, capture_output=True, timeout=30)

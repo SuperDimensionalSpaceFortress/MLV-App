@@ -79,7 +79,8 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
     }
     $validFired = {
         param($val)
-        if ($val -is [datetime] -or $val -is [datetimeoffset]) { return $true }
+        if ($val -is [datetime]) { return ($val.Kind -eq [DateTimeKind]::Utc) }
+        if ($val -is [datetimeoffset]) { return ($val.Offset -eq [TimeSpan]::Zero) }
         if ($val -is [string] -and $val -cmatch '^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$') {
             [datetimeoffset]$parsed = [datetimeoffset]::MinValue
             return [datetimeoffset]::TryParse($val, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsed)
@@ -92,15 +93,14 @@ retest via the hub. No deployments, approval bypass, publication or golden chang
         $leaf = [IO.Path]::GetFileName($val)
         return ($leaf -cmatch ('^action-' + [regex]::Escape($actionId) + '-\d{8}T\d{6}Z\.log$'))
     }
-    $escapedId = [regex]::Escape($id)
+    $workLeaf = [IO.Path]::GetFileName($work).ToLowerInvariant()
+    $escapedWorkLeaf = [regex]::Escape($workLeaf)
     $isAdmittedTerminal = ($existing.Count -eq 1 -and
         $existing[0].status -eq 'done' -and
         $null -eq $existing[0].pid -and
         $null -eq $existing[0].fired -and
         $existing[0].note -is [string] -and
-        (($existing[0].note -cmatch '^ADMITTED-TERMINAL by the fire-time gate: ' -and
-          $existing[0].note -cmatch ('(?<![A-Za-z0-9_])' + $escapedId + '(?![A-Za-z0-9_-])')) -or
-         $existing[0].note -cmatch ('^DONE ' + $escapedId + ' \(ADMITTED-TERMINAL: ')))
+        $existing[0].note -cmatch ('^ADMITTED-TERMINAL by the fire-time gate: its own dispatcher already got run dir ' + $escapedWorkLeaf + ' admitted \('))
     $isProvenDone = ($existing.Count -eq 1 -and
         $existing[0].status -eq 'done' -and
         ($existing[0].pid -is [int] -or $existing[0].pid -is [long]) -and $existing[0].pid -gt 0 -and
