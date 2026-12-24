@@ -10,7 +10,17 @@
 #include <QTimer>
 
 #ifdef Q_OS_WIN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
+#elif defined(Q_OS_UNIX)
+#include <errno.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #endif
 
 struct TranscodeTask
@@ -145,11 +155,14 @@ public:
             if (m_hasActiveProcess
                 && m_activeProcessStarted
                 && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
-                && proc
-                && hasProcessExitedZero(proc.data())) {
+                && proc) {
                 const QString completedPath = m_tasks.at(m_activeIndex).outputPath;
-                if (!m_succeededOutputs.contains(completedPath)) {
-                    m_succeededOutputs.append(completedPath);
+                if (hasProcessExitedZero(proc.data())) {
+                    if (!containsSucceededOutput(completedPath)) {
+                        m_succeededOutputs.append(completedPath);
+                    }
+                } else {
+                    removeSucceededOutput(completedPath);
                 }
             }
             if (alreadyNotRunning) {
@@ -169,6 +182,34 @@ signals:
     void finished(const QStringList &succeededOutputs, const QStringList &errors, bool cancelled);
 
 private:
+    static bool sameOutputPath(const QString &a, const QString &b)
+    {
+#ifdef Q_OS_WIN
+        return a.compare(b, Qt::CaseInsensitive) == 0;
+#else
+        return a == b;
+#endif
+    }
+
+    bool containsSucceededOutput(const QString &path) const
+    {
+        for (const QString &existing : m_succeededOutputs) {
+            if (sameOutputPath(existing, path)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void removeSucceededOutput(const QString &path)
+    {
+        for (int i = m_succeededOutputs.size() - 1; i >= 0; --i) {
+            if (sameOutputPath(m_succeededOutputs.at(i), path)) {
+                m_succeededOutputs.removeAt(i);
+            }
+        }
+    }
+
     static bool hasProcessExitedZero(const QProcess *proc)
     {
         if (!proc) {
@@ -189,6 +230,20 @@ private:
                 const BOOL ok = GetExitCodeProcess(hProc, &code);
                 CloseHandle(hProc);
                 return ok && code == 0;
+            }
+        }
+#elif defined(Q_OS_UNIX)
+        // Non-blocking POSIX exit probe: WNOWAIT leaves the child reapable for QProcess.
+        const qint64 pid = proc->processId();
+        if (pid > 0) {
+            siginfo_t info;
+            info.si_pid = 0;
+            int rc = -1;
+            do {
+                rc = waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOHANG | WNOWAIT);
+            } while (rc == -1 && errno == EINTR);
+            if (rc == 0 && info.si_pid == static_cast<pid_t>(pid)) {
+                return info.si_code == CLD_EXITED && info.si_status == 0;
             }
         }
 #endif
@@ -286,11 +341,11 @@ private:
                     }
 
                     if (ok) {
-                        if (!m_succeededOutputs.contains(task.outputPath)) {
+                        if (!containsSucceededOutput(task.outputPath)) {
                             m_succeededOutputs.append(task.outputPath);
                         }
                     } else {
-                        m_succeededOutputs.removeAll(task.outputPath);
+                        removeSucceededOutput(task.outputPath);
                         if (!m_cancelled) {
                             m_errors.append(err);
                         }

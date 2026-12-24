@@ -732,3 +732,56 @@ TEST(TranscodeRunner, DestructorDoesNotRewaitOrEmitAfterExhaustedCancelBudget)
     QCoreApplication::processEvents();
     ASSERT_EQ(finishedAfterDisconnect, 0);
 }
+
+TEST(TranscodeRunner, CollidingOutputPathRemovedOnLaterFailure)
+{
+    TranscodeJobRunner runner;
+    int finishedCount = 0;
+    QStringList succeeded;
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+        ++finishedCount;
+        succeeded = s;
+    });
+#ifdef Q_OS_WIN
+    const QString path1 = QStringLiteral("D:/out/COLLIDE.MLV");
+    const QString path2 = QStringLiteral("D:/out/collide.MLV");
+#else
+    const QString path1 = QStringLiteral("/tmp/COLLIDE.MLV");
+    const QString path2 = QStringLiteral("/tmp/COLLIDE.MLV");
+#endif
+    ASSERT_TRUE(runner.start({
+        {shellExe(), exitArgs(0), path1},
+        {shellExe(), exitArgs(7), path2},
+    }));
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedCount > 0; }));
+    ASSERT_EQ(finishedCount, 1);
+    ASSERT_TRUE(succeeded.isEmpty());
+}
+
+TEST(TranscodeRunner, CollidingOutputPathRemovedOnZeroWaitCancel)
+{
+    TranscodeJobRunner runner;
+    int taskStartedCount = 0;
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_col_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+        ++taskStartedCount;
+    });
+#ifdef Q_OS_WIN
+    const QString path1 = QStringLiteral("D:/out/CANCEL_COL.MLV");
+    const QString path2 = QStringLiteral("D:/out/cancel_col.MLV");
+#else
+    const QString path1 = QStringLiteral("/tmp/CANCEL_COL.MLV");
+    const QString path2 = QStringLiteral("/tmp/CANCEL_COL.MLV");
+#endif
+    ASSERT_TRUE(runner.start({
+        {shellExe(), exitArgs(0), path1},
+        {shellExe(), termIgnoringArgs(10, readyFile), path2},
+    }));
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return taskStartedCount >= 2; }));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
+    runner.cancelAndWait(0);
+    ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+}
