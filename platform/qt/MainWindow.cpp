@@ -20692,6 +20692,7 @@ void MainWindow::drainLookAssistWorkers( const char *reason )
     {
         m_lookAssistApplied.clearIf( canceledTarget );
         m_lookAssistAsyncTarget = nullptr;
+        clearLookAssistProgressIfUnowned();
         ReceiptSettings *const activeReceipt =
             ( m_fileLoaded && SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 ) ? ACTIVE_RECEIPT : nullptr;
         if( activeReceipt != nullptr
@@ -20759,6 +20760,7 @@ void MainWindow::invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, c
         return;
     const int generation = ++m_lookAssistAsyncGeneration;
     m_lookAssistAsyncTarget = nullptr;
+    clearLookAssistProgressIfUnowned();
     ++m_lookAssistDeferredGeneration;
     clearLookAssistPendingAfterPlay();
     // Adversary r15 (2b8e79d8) A1: the invalidated worker may take its pre-render early-out, which queues nothing, so no
@@ -20790,12 +20792,7 @@ void MainWindow::invalidateLookAssistAsyncOnManualEdit( const char *control )
     m_lookAssistAsyncTarget = nullptr;
     m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
     m_lookAssistAnalysisCache.invalidateReceipt( ACTIVE_RECEIPT );
-    if( !m_dynamicLookAssistSampler.isSamplingInFlight()
-     && !isDynamicAutoCalibrationWaitActive()
-     && !m_lookAssistPump.sessionOpen() )
-    {
-        clearLookAssistProgress();
-    }
+    clearLookAssistProgressIfUnowned();
     logInteractionEvent( QStringLiteral("look_assist.async_invalidated"),
                          QStringLiteral("reason=manual_edit_%1 generation=%2")
                              .arg( QString::fromLatin1( control ) )
@@ -42264,6 +42261,9 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     }
     ACTIVE_RECEIPT->setLookAssistEnabled( checked );
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "toggle_off" );   // r15 (sol r14 B1): no-op when checked
+    // Off, on, or a new flavor: an async result dispatched before this no longer describes what the user asked for.
+    ++m_lookAssistAsyncGeneration;
+    m_lookAssistAsyncTarget = nullptr;
     ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
     m_dynamicLookAssistSampler.cancel();
     releaseDynamicAutoCalibrationWaitProgress();
@@ -42280,10 +42280,6 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     ++m_lookLabelSlidersApplied;   // r18 (adversary r17 dc21c1c9 A1): the switch regrades, so the kept label reads the click (sameGrade)
     labelFollowsActiveSliders( ACTIVE_RECEIPT );   // r17 (adversary r17 4fcae002 A1): the switch regrades this receipt's sliders
     updateLookLabel();
-
-    // Off, on, or a new flavor: an async result dispatched before this no longer describes what the user asked for.
-    ++m_lookAssistAsyncGeneration;
-    m_lookAssistAsyncTarget = nullptr;
 
     if( checked )
     {

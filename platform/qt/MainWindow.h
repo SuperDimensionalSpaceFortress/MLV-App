@@ -1342,21 +1342,24 @@ private:
             m_dynamicAutoCalibrationReadyConnection = QMetaObject::Connection();
         }
     }
-    void releaseDynamicAutoCalibrationWaitProgress()
+    void clearLookAssistProgressIfUnowned()
     {
-        const bool hadWait = m_dynamicAutoCalibrationWaitActive;
-        clearDynamicAutoCalibrationWait();
         const int activeWorkers = look_assist_lifecycle::activeAsyncLookAssistWorkersForProgress(
             m_lookAssistWorkersInFlight.load( std::memory_order_acquire ),
             m_lookAssistAsyncTarget != nullptr );
-        if( look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel(
-                hadWait,
+        if( look_assist_lifecycle::shouldClearLookAssistProgressWhenIdle(
+                isDynamicAutoCalibrationWaitActive(),
                 m_dynamicLookAssistSampler.isSamplingInFlight(),
                 m_lookAssistPump.sessionOpen(),
                 activeWorkers ) )
         {
             clearLookAssistProgress();
         }
+    }
+    void releaseDynamicAutoCalibrationWaitProgress()
+    {
+        clearDynamicAutoCalibrationWait();
+        clearLookAssistProgressIfUnowned();
     }
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;

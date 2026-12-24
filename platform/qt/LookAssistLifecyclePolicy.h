@@ -86,6 +86,17 @@ inline bool shouldClearDynamicWaitProgressOnCancel( bool hadWait,
         && lookAssistWorkersInFlight == 0;
 }
 
+inline bool shouldClearLookAssistProgressWhenIdle( bool waitActive,
+                                                   bool samplerInFlight,
+                                                   bool lookAssistPumpOpen,
+                                                   int activeAsyncWorkers )
+{
+    return !waitActive
+        && !samplerInFlight
+        && !lookAssistPumpOpen
+        && activeAsyncWorkers == 0;
+}
+
 inline const char *dualIsoAutoCalibrationTimeoutReason( int previewsSeen,
                                                         bool calibrationPending )
 {

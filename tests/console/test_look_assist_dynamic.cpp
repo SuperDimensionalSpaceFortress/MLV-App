@@ -275,6 +275,7 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
 {
     using look_assist_lifecycle::activeAsyncLookAssistWorkersForProgress;
     using look_assist_lifecycle::shouldClearDynamicWaitProgressOnCancel;
+    using look_assist_lifecycle::shouldClearLookAssistProgressWhenIdle;
     ASSERT_TRUE(shouldClearDynamicWaitProgressOnCancel(true, false, false, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(false, false, false, 0));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(true, true, false, 0));
@@ -289,15 +290,25 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     ASSERT_EQ(1, activeAsyncLookAssistWorkersForProgress(1, true));
     ASSERT_FALSE(shouldClearDynamicWaitProgressOnCancel(
         true, false, false, activeAsyncLookAssistWorkersForProgress(1, true)));
+    // Clearing the last owner releases orphaned progress even when hadWait is false
+    // (e.g., Dynamic Off followed by Look Assist Off, flavor regrade, or clip close).
+    ASSERT_TRUE(shouldClearLookAssistProgressWhenIdle(false, false, false, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(true, false, false, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, true, false, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, false, true, 0));
+    ASSERT_FALSE(shouldClearLookAssistProgressWhenIdle(false, false, false, 1));
 
     QFile header(repo_file_path(QStringLiteral("platform/qt/MainWindow.h")));
     ASSERT_TRUE(header.open(QIODevice::ReadOnly | QIODevice::Text));
     const QString hsrc = QString::fromUtf8(header.readAll());
+    const int clearHelper = hsrc.indexOf(QStringLiteral("void clearLookAssistProgressIfUnowned()"));
     const int helper = hsrc.indexOf(QStringLiteral("void releaseDynamicAutoCalibrationWaitProgress()"));
-    ASSERT_TRUE(helper > 0);
-    const QString helperBody = hsrc.mid(helper, 600);
-    ASSERT_TRUE(helperBody.contains(QStringLiteral("activeAsyncLookAssistWorkersForProgress(")));
-    ASSERT_TRUE(helperBody.contains(QStringLiteral("m_lookAssistAsyncTarget != nullptr")));
+    ASSERT_TRUE(clearHelper > 0 && helper > clearHelper);
+    const QString clearBody = hsrc.mid(clearHelper, helper - clearHelper);
+    ASSERT_TRUE(clearBody.contains(QStringLiteral("activeAsyncLookAssistWorkersForProgress(")));
+    ASSERT_TRUE(clearBody.contains(QStringLiteral("shouldClearLookAssistProgressWhenIdle(")));
+    ASSERT_TRUE(clearBody.contains(QStringLiteral("m_lookAssistAsyncTarget != nullptr")));
+    ASSERT_TRUE(hsrc.mid(helper, 200).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
 
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
@@ -310,10 +321,18 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     const int toggleDynamic = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistDynamic_clicked("));
     ASSERT_TRUE(toggleDynamic > 0);
     ASSERT_TRUE(src.mid(toggleDynamic, 400).contains(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
+    const int toggleLook = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked("));
+    ASSERT_TRUE(toggleLook > 0);
+    const QString toggleLookBody = src.mid(toggleLook, 3000);
+    const int targetReset = toggleLookBody.indexOf(QStringLiteral("m_lookAssistAsyncTarget = nullptr;"));
+    const int releaseCall = toggleLookBody.indexOf(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();"));
+    ASSERT_TRUE(targetReset > 0 && releaseCall > targetReset);
+    const int drain = src.indexOf(QStringLiteral("void MainWindow::drainLookAssistWorkers("));
+    ASSERT_TRUE(drain > 0 && src.mid(drain, 600).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
+    const int disable = src.indexOf(QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnDisable("));
+    ASSERT_TRUE(disable > 0 && src.mid(disable, 700).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
     const int manualEdit = src.indexOf(QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnManualEdit("));
-    ASSERT_TRUE(manualEdit > 0);
-    const QString manualBody = src.mid(manualEdit, 1200);
-    ASSERT_TRUE(manualBody.contains(QStringLiteral("clearLookAssistProgress();")));
+    ASSERT_TRUE(manualEdit > 0 && src.mid(manualEdit, 1200).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
 }
 
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
