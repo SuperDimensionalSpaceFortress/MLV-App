@@ -18,7 +18,9 @@ Windows-only (PowerShell tools).
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -106,6 +108,8 @@ FAKE_LEG = r"""
 param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '')
 $leaf = Split-Path -Leaf $LegSpec
 if ($env:FAKE_LEG_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_LOG -Value ("START {0} {1} {2}" -f [DateTime]::UtcNow.Ticks, $leaf, $PID) }
+# VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r2: the arguments this script declares no parameter for (-ExpectSpecSha256, the generator digests), as passed
+if ($env:FAKE_LEG_ARGS_LOG) { Add-Content -LiteralPath $env:FAKE_LEG_ARGS_LOG -Value ($args -join ' ') }
 if ($env:FAKE_LEG_SLEEP) { Start-Sleep -Milliseconds ([int]([double]$env:FAKE_LEG_SLEEP * 1000)) }
 # r1 (VENUE-CHAIN-UNHEALTHY-STREAK-STOP-1): FAKE_LEG_OUTCOMES = comma list of OUTCOME or OUTCOME:DETAIL, one per call (the last repeats), counted in FAKE_LEG_ROOT;
 # the leg prints DVE_OUTCOME / DVE_DETAIL / DVE_RECEIPT_PATH (<root>\receipts\CARD-1\<leg>\<venue>\rcpt-<n>.json) as Invoke-VenueLeg does. FAKE_LEG_DELETE_PATH is
@@ -1214,9 +1218,9 @@ class VenueChainRunnerTests(unittest.TestCase):
         j = base / "Run"
         made = subprocess.run(["cmd", "/c", "mklink", "/J", str(j), str(real)], capture_output=True, text=True, timeout=60)
         self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
-        body = (f"$a = [VenueLegSpecNative]::LinkOnTheWay('{j / 'deep' / 'gate.log'}'); "
-                f"$b = [VenueLegSpecNative]::LinkOnTheWay('{str(j).upper()}\\DEEP\\gate.log'); "
-                f"$c = [VenueLegSpecNative]::LinkOnTheWay('{real / 'deep' / 'gate.log'}'); "
+        body = (f"$T = Get-VenueLegSpecNativeType; $a = $T::LinkOnTheWay('{j / 'deep' / 'gate.log'}'); "
+                f"$b = $T::LinkOnTheWay('{str(j).upper()}\\DEEP\\gate.log'); "
+                f"$c = $T::LinkOnTheWay('{real / 'deep' / 'gate.log'}'); "
                 f"$p = Lock-VenueChainOutputName -Path '{j / 'deep' / 'gate.log'}'; if ($p.pin) {{ $p.pin.Dispose() }}; "
                 "ConvertTo-Json -Compress -InputObject @([string]$a, [string]$b, [string]$c, [string]$p.state, [string]$p.reason)")
         got = self.preflight(body)
@@ -1385,7 +1389,8 @@ class VenueChainRunnerTests(unittest.TestCase):
         the read and before every identity read, and the wait is what is left before it."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks);", read)
+        # r6 (fast-suites on ee00c85c): r4 (e18544ba, adversary pass 6 A2) gave the read's one bound the caller's monotonic end too
+        self.assertIn("Bound b = new Bound(timeoutMs, notAfterTicks, monoEndTimestamp);", read)
         self.assertRegex(read, r"ms\.Write\(buf, 0, n\);\s*\}\s*b\.Check\(", "an answer after the bound is not given up")
         self.assertIn("b.WaitFor(t)", read)
         collect = text[text.index("public static int CollectWithin("):]
@@ -1398,10 +1403,14 @@ class VenueChainRunnerTests(unittest.TestCase):
         end was taken after Wait(0). Structural row: the cap is a Stopwatch, and both native passes re-test the bound after the wait before taking the result."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
-        self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
-        self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
+        # r11 (adversary 89165ab9 A2): the cap counts on the monotonic Stopwatch timestamp, from the bound's start, derived from the SAME reading as the monotonic end
+        self.assertIn("readonly long startTs = System.Diagnostics.Stopwatch.GetTimestamp();", bound)
+        # r8 (adversary b1654656 A4): the cap is judged by BoundLeftMs on the elapsed ms (elapsedMs >= capMs), read in Judge
+        self.assertIn("BoundLeftMs(capMs, elapsedNow, notAfter, wallNow, monoEnd, monoNow,", bound)
+        self.assertIn("elapsedMs >= capMs", text[text.index("public static int BoundLeftMs("):text.index("sealed class Bound {")])
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        # r6 (adversary 3c75e363 A4): the re-test also answers which end stopped the read
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ byWall = b\.ByWall; return 2; \}")
         collect = text[text.index("public static int CollectWithin("):]
         self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
 
@@ -1417,7 +1426,12 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIsNotNone(m, "the wait has no slice")
         self.assertLessEqual(int(m.group(1)), 100)
         wait_for = bound[bound.index("public bool WaitFor("):]
-        self.assertRegex(wait_for, r"while \(true\) \{\s*int left = expired \? 0 : LeftMs\(\);\s*if \(left <= 0\) \{ expired = true; return false; \}\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        # r8 (adversary b1654656 A4, 7a343f58 A5, d91632bc A1): the slice's bound is judged (both clocks, one reading each) and latched before every slice, the gate
+        # taken for at most one slice (JudgeAndLatch)
+        # (r10, adversary 48f3d56a A1: every "already over" read is Latched(), which reads the latch as well as the flags)
+        self.assertRegex(wait_for, r"while \(true\) \{\s*if \(Latched\(\)\) \{ return false; \}\s*int left = JudgeAndLatch\(\);\s*"
+                                   r"if \(left <= 0 \|\| Latched\(\)\) \{ return false; \}[^\n]*\s*if \(t\.Wait\(Math\.Min\(left, WaitSliceMs\)\)\) \{ return true; \}")
+        # (r9, adversary 1da91301 A1: a live judgement counts only when no end was latched meanwhile, the same re-read as Over())
         self.assertEqual(native.count(".WaitFor(t)"), 2, "both native passes (the read and the census) wait through WaitFor")
 
     def test_r2_p2_a6_the_census_checks_its_bound_before_every_metadata_call_and_matches_by_key(self) -> None:
@@ -1439,7 +1453,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec read checks it before every buffer read."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
         self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
@@ -1456,18 +1470,39 @@ class VenueChainRunnerTests(unittest.TestCase):
         before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
         our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
         for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
             self.assertNotIn(bare, native)
         walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
         self.assertIn("RecurseSubdirectories = false", walk)
         self.assertRegex(walk, r"while \(dirs\.Count > 0\) \{[\s\S]*Guarded<FileSystemInfo>\(\(\) => new DirectoryInfo\(dir\)\.EnumerateFileSystemInfos\(\"\*\", one\), cutoff, why, skipGone\)")
-        self.assertRegex(native, r"new FileStream\(path, FileMode\.Open, FileAccess\.Read, FileShare\.Read\)\) \{\s*b\.Check\([^)]*\);\s*"
+        # (r9, 1da91301 A1: the offline open counter TestSpecOpens is the one statement allowed between the open and its check)
+        self.assertRegex(native, r"new FileStream\(path, FileMode\.Open, FileAccess\.Read, FileShare\.Read\)\) \{\s*"
+                                 r"(?:System\.Threading\.Interlocked\.Increment\(ref TestSpecOpens\);\s*)?b\.Check\([^)]*\);\s*"
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
-        self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
+        # r6 (fast-suites on ee00c85c): r4 (e18544ba) added the caller's monotonic end to the same sticky check
+        # r6 (adversary 3c75e363 A4): expiry goes through Expire(), which also records whether the wall-clock end had passed; still sticky
+        # r6 (adversary ea5dccb5 A1): the reading that expired the bound is the one recorded (passed in), never a second wall-clock reading inside Expire
+        # r8 (adversary b1654656 A4, 7a343f58 A5): the reading that expires the bound is taken AND latched under the gate, once (Judge: one reading of each clock), and
+        # the wall end is recorded only when ITS remainder is spent (BoundLeftMs, swept by test_vpgvp1_r8_b1654656_a4_7a343f58_a5_...); still sticky
+        # r8 (d91632bc A1): the gate is taken for at most one wait slice; a judge that cannot take it gives up without it (abandoned, as sticky as expired)
+        # r9 (1da91301 A1): a live judgement is answered only when no end was latched meanwhile (the sticky flags read again after it); both ends latch through Latch()
+        # r10 (48f3d56a A1): Latched() reads the latch (first) too, and every "already over" read goes through it
+        self.assertRegex(bound, r"bool Latched\(\) \{ return expired \|\| abandoned \|\| System\.Threading\.Volatile\.Read\(ref first\) != 0; \}")
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(Latched\(\)\) \{ return true; \}\s*if \(JudgeAndLatch\(\) <= 0\) \{ return true; \}\s*return Latched\(\);")
+        latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
+        # (f8a4916f A1, A2, same round: the gate is only tried, and a give-up is checked before and after the judgement)
+        self.assertRegex(latch, r"if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*if \(Latched\(\)\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
+                                r"if \(Latched\(\)\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
+        self.assertRegex(latch, r"if \(left <= 0\) \{ Latch\(wall\); PauseAfterGiveUpLatch\(\); abandoned = true; \}")
+        self.assertNotIn("expired || abandoned)", bound.replace("return expired || abandoned ||", ""), "a flag-only 'already over' read remains")
+        self.assertNotIn("lock (gate)", bound, "an unbounded lock on the gate remains")
+        # r12 (adversary 0d93e1bc A1, A5): the bracketed snapshot reads the wall clock twice, both in Judge (before and after its monotonic reading)
+        self.assertEqual(bound.count("DateTime.UtcNow.Ticks"), 2, "the bound reads the wall clock in one place (Judge's bracket)")
+        judge = bound[bound.index("int Judge(bool entry, out bool wall) {"):bound.index("const int SnapshotAttempts")]
+        self.assertEqual(judge.count("DateTime.UtcNow.Ticks"), 2, "a wall reading outside Judge's bracket")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
         """r4 (pass 7 A3 fix) behaviour: the per-folder walk still finds a spec linked five folders down (a subfolder that vanishes before its descent is skipped by
@@ -1489,6 +1524,2294 @@ class VenueChainRunnerTests(unittest.TestCase):
             for v in ("NaN", "Infinity", "-Infinity"):
                 with self.subTest(member=member, value=v):
                     self.assertNotEqual(self.spec_refusal({**VALID_SPEC, "generatorArgs": {member: v}})["code"], "")
+
+    # ---------------------------------------------------------------- VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 (PR #1000 pass 7 A2)
+    def test_vpgvp1_the_generators_own_validation_is_preflighted(self) -> None:
+        """PR #1000 pass 7 A2: the preflight mirrored only the playback generator's [ValidateRange] table, so the generator's OTHER refusals of what the leg forwards (its
+        ValidateSet / ValidatePattern binder and its body's combination rules) refused after venue admission: playbackConform 'ON', a forced-look lookFlavor 'bogus', a look
+        leg's look.lookFlavor 'bogus', five gpuPreLaunches. The leg's arguments are now dry-bound against the generator's own param block (lifted from its AST) and its body's
+        combination rules are judged in its order with its messages: each is refused before any probe, claim or lease, naming the generator's own parameter or token."""
+        pace = {"forceLookAssist": True}
+        look = {"legType": "look", "look": {"contactSheetFrames": 3, "lookFlavor": "classic"}}
+        cases = {
+            "conform-ON": ({"generatorArgs": {"playbackConform": "ON"}}, "cpu", "PlaybackConform"),
+            "pace-flavor-bogus": ({"generatorArgs": {**pace, "lookFlavor": "bogus"}}, "cpu", "LookFlavor"),
+            "look-flavor-bogus": ({**look, "look": {"contactSheetFrames": 3, "lookFlavor": "bogus"}}, "cpu", "LookFlavor"),
+            "telemetry-arm": ({"generatorArgs": {"telemetryArm": "MEDIUM"}}, "cpu", "TelemetryArm"),
+            "playback-processing": ({"generatorArgs": {"playbackProcessing": "full"}}, "cpu", "PlaybackProcessing"),
+            "quality-mode-set": ({"generatorArgs": {"qualityMode": "lq"}}, "cpu", "QualityMode"),
+            "scope": ({"generatorArgs": {"scope": "histo"}}, "cpu", "Scope"),
+            "scopes-during-playback": ({"generatorArgs": {"scopesDuringPlayback": "always"}}, "cpu", "ScopesDuringPlayback"),
+            "gpu-fault-inject": ({"generatorArgs": {"gpuFaultInject": "701@1"}}, "cpu", "GpuFaultInject"),
+            "gpu-safe-start": ({"generatorArgs": {"gpuSafeStart": "wipe"}}, "cpu", "GpuSafeStart"),
+            "settings-dir": ({"generatorArgs": {"automationSettingsDir": "a/b"}}, "cpu", "AutomationSettingsDir"),
+            "pre-launches-five": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["none"] * 5}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_INVALID"),
+            "pre-launches-entry": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["700@0"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_INVALID"),
+            "pre-launches-comma": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["none,none,none", "none,none"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_INVALID"),
+            "pre-launches-no-dir": ({"generatorArgs": {"gpuPreLaunches": ["700@1"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SETTINGS_DIR"),
+            "pre-launches-look": ({**look, "generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["700@1"]}}, "cpu", "DUAL_VENUE_GPU_PRE_LAUNCH_NEEDS_SPEED_LEG"),
+            "disable-look-on-pace": ({"generatorArgs": {**pace, "disableLookAssist": True}}, "cpu", "DUAL_VENUE_LOOK_ASSIST_CONFLICT"),
+            "disable-look-on-look": ({**look, "generatorArgs": {"disableLookAssist": True}}, "cpu", "DUAL_VENUE_LOOK_ASSIST_CONFLICT"),
+            "quality-mode-cuda": ({"generatorArgs": {"qualityMode": "hq"}}, "cuda", "DUAL_VENUE_QUALITY_MODE_CPU_ONLY"),
+            "load-threads-no-mask": ({"generatorArgs": {"partitionLoadThreads": 4}}, "cpu", "CORE_PARTITION_LOAD_THREADS"),
+        }
+        # the controls: the same members with values the generator accepts pass (one-sidedness guard), on the leg's own casts
+        accepted = {
+            "conform-on": ({"generatorArgs": {"playbackConform": "on"}}, "cpu"),
+            "pace-flavor-upper": ({"generatorArgs": {**pace, "lookFlavor": "ALEXA"}}, "cpu"),
+            "look-flavor-film": ({**look, "look": {"contactSheetFrames": 3, "lookFlavor": "film"}}, "cpu"),
+            "pre-launches-four": ({"generatorArgs": {"automationSettingsDir": "s1", "gpuPreLaunches": ["700@1", "none", "719@2", "999@1"]}}, "cuda"),
+            "quality-mode-cpu": ({"generatorArgs": {"qualityMode": "hq", "telemetryArm": "LIGHT", "scope": "waveform", "scopesDuringPlayback": "live"}}, "cpu"),
+            "safe-start-fault": ({"generatorArgs": {"gpuSafeStart": "clear", "gpuFaultInject": "702@3", "automationSettingsDir": "run-1.a"}}, "cuda"),
+        }
+        rows = [(label, extra, backend, token) for label, (extra, backend, token) in cases.items()] + [(label, extra, backend, "") for label, (extra, backend) in accepted.items()]
+        calls = []
+        for i, (label, extra, backend, _token) in enumerate(rows):
+            p = self.case / f"vpgvp1-{i}.json"
+            p.write_text(json.dumps({**VALID_SPEC, **extra}), encoding="utf-8")
+            calls.append(f"$b = [IO.File]::ReadAllBytes('{p}'); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType 'playback' | Select-Object code, reason))")
+        got = self.preflight("$out = [Collections.Generic.List[object]]::new(); " + "; ".join(calls) + "; ConvertTo-Json -Compress -Depth 3 -InputObject @($out)")
+        self.assertEqual(len(got), len(rows))
+        for (label, _extra, _backend, token), res in zip(rows, got):
+            with self.subTest(label):
+                if token:
+                    self.assertEqual(res["code"], "LEG_SPEC_INVALID", res)
+                    self.assertIn(token, res["reason"])
+                else:
+                    self.assertEqual(res["code"], "", res)
+
+    def test_vpgvp1_r1_adversary_pass1_a4_a5_a7(self) -> None:
+        """r1 adversary pass 1: A4 a play window whose FIXED smoke time alone is over the runner's 3600 s ceiling (playSeconds 3508 on cuda) is refused by the generator's own
+        time budget (lifted from AttrCudaArtifacts.psm1) for every clip; A5 the clip id is bound too ("M16-1243\\n" passes admission's $ and fails the generator's \\z, on a
+        playback and an export leg); A7 the binder refuses first (playbackConform 'ON' with partitionLoadThreads 4 and no mask names PlaybackConform, as the generator does).
+        Controls: playSeconds 3507 on cuda and a clean clip id pass."""
+        export = {"legType": "export", "backends": ["cpu"], "export": {"format": "prores", "maxFrames": 24, "receipt": "look-receipts/x.marxml",
+                                                                       "receiptSha256": "0" * 64, "dualIsoExpected": False}}
+        rows = [
+            ("a4-3508-cuda", {"playSeconds": 3508}, "cuda", "playback", "ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING"),
+            ("a5-clip-lf", {"clipId": "M16-1243\n"}, "cpu", "playback", "ClipId"),
+            ("a5-clip-lf-export", {**export, "clipId": "M16-1243\n"}, "cpu", "export", "ClipId"),
+            ("a7-binder-first", {"generatorArgs": {"playbackConform": "ON", "partitionLoadThreads": 4}}, "cpu", "playback", "PlaybackConform"),
+            # r1 adversary pass 2 A2: 3507 s is a fixed 3600 s, which leaves no read time for any non-empty clip; A5: the flavor rule comes before the time budget and
+            # the core-partition rule, as in the generator (a soft hyphen binds the culture-aware ValidateSet, then fails the ordinal canonical check)
+            ("p2-a2-3507-cuda", {"playSeconds": 3507}, "cuda", "playback", "ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING"),
+            ("p2-a5-flavor-before-partition", {"legType": "look", "look": {"contactSheetFrames": 3, "lookFlavor": "cl­assic"}, "generatorArgs": {"partitionLoadThreads": 4}}, "cuda", "playback", "LOOK_FLAVOR_NOT_CANONICAL"),
+            ("p2-a5-flavor-before-budget", {"legType": "look", "playSeconds": 3508, "look": {"contactSheetFrames": 3, "lookFlavor": "cl­assic"}}, "cuda", "playback", "LOOK_FLAVOR_NOT_CANONICAL"),
+            ("a4-3506-cuda", {"playSeconds": 3506}, "cuda", "playback", ""),
+            ("a5-clip-clean", {"clipId": "M16-1243"}, "cpu", "playback", ""),
+            ("a5-clip-clean-export", {**export, "clipId": "M16-1243"}, "cpu", "export", ""),
+        ]
+        calls = []
+        for i, (_label, extra, backend, planned, _token) in enumerate(rows):
+            p = self.case / f"vpgvp1-p1-{i}.json"
+            p.write_text(json.dumps({**VALID_SPEC, **extra}), encoding="utf-8")
+            calls.append(f"$b = [IO.File]::ReadAllBytes('{p}'); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend '{backend}' -PlannedLegType '{planned}' | Select-Object code, reason))")
+        got = self.preflight("$out = [Collections.Generic.List[object]]::new(); " + "; ".join(calls) + "; ConvertTo-Json -Compress -Depth 3 -InputObject @($out)")
+        for (label, _extra, _backend, _planned, token), res in zip(rows, got):
+            with self.subTest(label):
+                if token:
+                    self.assertEqual(res["code"], "LEG_SPEC_INVALID", res)
+                    self.assertIn(token, res["reason"])
+                    if label == "a7-binder-first":
+                        self.assertNotIn("CORE_PARTITION", res["reason"])
+                else:
+                    self.assertEqual(res["code"], "", res)
+
+    def test_vpgvp1_r2_p2_a3_the_module_reads_nothing_at_import(self) -> None:
+        """r1 adversary pass 2 A3 (r1 pass 1 A2 moved the read to import): the generators were read at module IMPORT with an unbounded ReadAllText, before either runner parsed
+        -DeadlineUtc, and a chain status or rate-table run waited on them too. No top-level statement of the module (outside every function) reads or parses a file now: the
+        read is the first preflight call's, bounded (Get-VenueGeneratorContractSet). Pinned on the module's own AST."""
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        top = self.preflight(
+            f"$a = [Management.Automation.Language.Parser]::ParseFile('{mod}', [ref]$null, [ref]$null); "
+            "$hits = $a.FindAll({ param($n) $n -is [Management.Automation.Language.CommandAst] -or $n -is [Management.Automation.Language.InvokeMemberExpressionAst] }, $true) | "
+            "Where-Object { $p = $_.Parent; $in = $false; while ($p) { if ($p -is [Management.Automation.Language.FunctionDefinitionAst]) { $in = $true; break }; $p = $p.Parent }; -not $in }; "
+            "ConvertTo-Json -Compress -InputObject @($hits | ForEach-Object { if ($_ -is [Management.Automation.Language.CommandAst]) { [string]$_.GetCommandName() } else { [string]$_.Member.Extent.Text } })")
+        self.assertIn("Export-ModuleMember", top)   # the census sees the top level (each name is the COMMAND or METHOD called, never an argument)
+        for io in ("ReadAllBytes", "ReadAllText", "Read-VenueGeneratorContract", "Read-VenueLegSpecBytesWithin", "Get-VenueGeneratorContractSet", "ConvertTo-VenueGeneratorContract",
+                   "ParseFile", "ParseInput", "Get-Content", "OpenRead", "ReadAllLines"):
+            with self.subTest(io=io):
+                self.assertNotIn(io, top)
+
+    def test_vpgvp1_r2_p2_a3_generator_reads_obey_the_callers_deadline_sweep(self) -> None:
+        """r1 adversary pass 2 A3: the generator reads now go through the bounded reader under the caller's -NotAfterUtc (less the 2 s reserve) and -GeneratorReadBoundSec.
+        Swept across the deadline (room -60 .. 300 s, no deadline) and the read bound (-1, 0, 30 s), each in a fresh module instance, with no sleep: a deadline that leaves no
+        room is GENERATOR_READ_TIMEOUT with deadline=true (the chain's fall-through, never a wait), a bound that leaves none is the same code with deadline=false (the cap's),
+        and room under both is a normal verdict. A timed-out read is not kept: the next call with room reads again and judges."""
+        spec = self.case / "a3-sweep.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(room, 30.0, "GENERATOR_READ_TIMEOUT", True) for room in (-60.0, -1.0, 0.0, 1.0, 1.5, 1.9, 2.0)]
+        rows += [(None, 0.0, "GENERATOR_READ_TIMEOUT", False), (None, -1.0, "GENERATOR_READ_TIMEOUT", False), (120.0, 0.0, "GENERATOR_READ_TIMEOUT", False)]
+        rows += [(300.0, 30.0, "", False), (None, 30.0, "", False)]
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        calls = []
+        for room, cap, _code, _dl in rows:
+            na = "$null" if room is None else f"[datetime]::UtcNow.AddSeconds({room})"
+            calls.append(f"Import-Module '{mod}' -DisableNameChecking -Force; $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' "
+                         f"-NotAfterUtc ({na}) -GeneratorReadBoundSec {cap} | Select-Object code, deadline))")
+        # the retry row: one module instance, a deadline already past, then room
+        calls.append(f"Import-Module '{mod}' -DisableNameChecking -Force; $null = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' "
+                     "-NotAfterUtc ([datetime]::UtcNow.AddSeconds(-5)); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' | Select-Object code, deadline))")
+        rows.append(("retry", 30.0, "", False))
+        got = self.preflight(f"$b = [IO.File]::ReadAllBytes('{spec}'); $out = [Collections.Generic.List[object]]::new(); " + "; ".join(calls) + "; ConvertTo-Json -Compress -InputObject @($out)")
+        self.assertEqual(len(got), len(rows))
+        for (room, cap, code, dl), res in zip(rows, got):
+            with self.subTest(room=room, cap=cap):
+                self.assertEqual((res["code"], res["deadline"]), (code, dl), res)
+
+    def test_vpgvp1_r2_p2_a1_the_cpu_pace_ceiling_sweep_against_an_exact_oracle(self) -> None:
+        """r1 adversary pass 2 A1: on a cpu leg the generator raises the time budget's play allowance to the cpu pace ceiling (ceil(Get-GuiSmokePlaySafetyMs -Seconds playSeconds
+        -CpuPaceInformational / 1000)) when the smoke runner declares -CpuPlayPaceInformational, so playSeconds 117 on cpu (3525 s of play, 3618 s fixed) is refused for every
+        clip; the preflight passed it. Swept: cpu playSeconds 20..130 and cuda 3490..3520 against an oracle written from the two functions' formulas (IEEE doubles, as .NET
+        evaluates them): refused iff the fixed smoke time 60 + play + 3 + 30 leaves the 1-byte input no read second under 3600 s (play >= 3507), which also covers the time
+        budget's [ValidateRange(0, 3600)] PlaySeconds."""
+        runner = (DV.parent / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        self.assertRegex(runner, r"\[switch\]\$CpuPlayPaceInformational\b")   # the oracle's premise: the tracked runner declares it
+        gate = (DV.parent / "gui-smoke-length-gate.ps1").read_text(encoding="utf-8")
+        self.assertIn("$script:GuiSmokeCpuInformationalMinPaceFraction = 1.0 / 30.0", gate)
+        self.assertIn("$script:GuiSmokePlaySafetyMarginMs = 15000", gate)
+
+        def refused(ps: int, backend: str) -> bool:
+            play = max(40, ps)
+            if backend == "cpu":
+                play = max(play, math.ceil((math.ceil(max(0.0, float(ps)) * 1000.0 / (1.0 / 30.0)) + 15000) / 1000.0))
+            return 60 + play + 3 + 30 >= 3600
+
+        rows = [(ps, "cpu") for ps in range(20, 131)] + [(ps, "cuda") for ps in range(3490, 3521)]
+        manifest = []
+        for i, (ps, backend) in enumerate(rows):
+            p = self.case / f"a1-{i}.json"
+            p.write_text(json.dumps({**VALID_SPEC, "playSeconds": ps}), encoding="utf-8")
+            manifest.append({"path": str(p), "backend": backend})
+        mf = self.case / "a1-rows.json"
+        mf.write_text(json.dumps(manifest), encoding="utf-8")   # (one row list on disk: the command line stays short)
+        got = self.preflight(f"$out = [Collections.Generic.List[object]]::new(); foreach ($r in @(Get-Content -Raw -LiteralPath '{mf}' | ConvertFrom-Json)) {{ "
+                             "$b = [IO.File]::ReadAllBytes($r.path); $out.Add((Get-VenueLegSpecRefusal -Bytes $b -Path $r.path -Backend $r.backend -PlannedLegType 'playback').code) }; "
+                             "ConvertTo-Json -Compress -InputObject @($out)")
+        self.assertEqual(len(got), len(rows))
+        flips = 0
+        for (ps, backend), code in zip(rows, got):
+            with self.subTest(playSeconds=ps, backend=backend):
+                self.assertEqual(code, "LEG_SPEC_INVALID" if refused(ps, backend) else "", (ps, backend, code))
+            flips += refused(ps, backend)
+        self.assertTrue(0 < flips < len(rows))   # both sides of the bound on the sweep
+        self.assertFalse(refused(116, "cpu"))
+        self.assertTrue(refused(117, "cpu"))
+        # the finding's own input: the shipped cpu spec with only playSeconds changed
+        shipped = json.loads((DV / "legs" / "m16-1243-cpu-reduced-fullscreen-s4.json").read_text(encoding="utf-8"))
+        res = self.spec_refusal({**shipped, "playSeconds": 117}, backend="cpu")
+        self.assertEqual(res["code"], "LEG_SPEC_INVALID", res)
+        self.assertIn("ATTRCUDA_TIMEBUDGET_EXCEEDS_SMOKE_CEILING", res["reason"])
+        self.assertEqual(self.spec_refusal({**shipped, "playSeconds": 116}, backend="cpu")["code"], "")
+
+    def test_vpgvp1_r2_p2_a4_every_leg_child_is_bound_to_the_judged_generator_bytes(self) -> None:
+        """r1 adversary pass 2 A4: the generator could be replaced or deleted after the preflight judged it, and the leg then ran (or refused at bind after the claim) a contract
+        nobody judged. The chain now hands each leg child the sha256 of the generator bytes the plan preflight read (-ExpectPlaybackGeneratorSha256 /
+        -ExpectExportGeneratorSha256), and Invoke-VenueLeg refuses DVE_GENERATOR_CHANGED before it generates anything (test_dual_venue_evidence.py pins that refusal)."""
+        args_log = self.case / "leg-args.log"
+        rd = self.case / "lane-a4"
+        r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary", env=self.env(FAKE_LEG_ARGS_LOG=str(args_log)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        line = args_log.read_text(encoding="utf-8").splitlines()[0].split()
+        bachelor = DV.parent / "bachelor"
+        # r2 adversary pass 3 A6: the digest covers the generator AND the two files every generator loads (the time-budget module, the length gate); r4 (pass 6 A3): and
+        # AttrCudaOwnerFootage.psm1, which the playback generator embeds by name during generation
+        # r5 (adversary 47e72337 A3): and the owner-clip resolver, its verifier, the consent table and the venue table
+        shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1",
+                  DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py",
+                  DV.parent.parent / "hooks" / "mlv-never-authorized.py", DV / "venues.json"]
+        flag, gen = "-ExpectPlaybackGeneratorSha256", "playback-attr-3-cuda-job.ps1"
+        self.assertIn(flag, line)
+        text = "".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in [bachelor / gen, *shared])
+        self.assertEqual(line[line.index(flag) + 1], hashlib.sha256(text.encode("utf-8")).hexdigest())
+        # r3 (adversary pass 4 A3): a playback leg asks for its OWN kind's digest only. The export digest on a playback leg's line meant the dispatch had loaded the export
+        # contract (the playback preflight never reads it, pass 3 A7), so a stalled export-stage-job.ps1 held a playback leg under its claim.
+        self.assertNotIn("-ExpectExportGeneratorSha256", line)
+
+    def test_vpgvp1_r2_p3_a7_a_playback_plan_never_needs_the_export_generator(self) -> None:
+        """r2 adversary pass 3 A7: the loader read all five files for every spec, so an export generator held FileShare.None (or gone) refused a playback plan that never runs
+        it. Each kind now loads only its own generator and the files it loads: with export-stage-job.ps1 held exclusively, a playback spec is judged ('' here)."""
+        spec = self.case / "a7.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        export_gen = DV.parent / "bachelor" / "export-stage-job.ps1"
+        got = self.preflight(f"$h = [IO.FileStream]::new('{export_gen}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); "
+                             f"try {{ $b = [IO.File]::ReadAllBytes('{spec}'); $r = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' }} finally {{ $h.Dispose() }}; "
+                             "$r | Select-Object code, reason | ConvertTo-Json -Compress")
+        self.assertEqual(got["code"], "", got)
+
+    def test_vpgvp1_r2_p3_a3_a4_one_end_for_the_load_and_the_batch_deadline_by_scope(self) -> None:
+        """r2 adversary pass 3 A3: each of the five reads got a fresh allowance, so one load could take five bounds. The loader now fixes ONE end at entry (the bound from now,
+        or the deadline less its reserve) and every read and parse fits inside it. A4: the batch's deadline lookups name -Scope Script, so a caller's
+        $PSDefaultParameterValues['Get-Variable:Scope'] cannot hide the deadline. Pinned on the code (the interleavings cannot be scheduled from a test)."""
+        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = mod[mod.index("function Get-VenueGeneratorContractSet"):mod.index("function Get-VenueGeneratorContractDigest")]
+        self.assertEqual(body.count("Read-VenueLegSpecBytesWithin"), 1)
+        # r3 (adversary pass 4 A4): the end is no longer one wall-clock instant; the room is re-judged on a monotonic clock before every read and after every parse. The
+        # behaviour is swept on a fake clock in test_vpgvp1_r3_a4_a8_the_load_room_sweep_on_a_fake_clock; here only that every read and every kept parse asks the room first.
+        # before each read, after each parse, after the lift (r3 pass 5 A3), and before a lift refusal is answered (r4 pass 6 A4); r4 pass 7 A4: never after a timed-out
+        # read (it is labelled by the room that bounded it); r11 (48f3d56a A6): and before each parse or hash, before the shared lift and before the export budget's lift;
+        # r12 (0d93e1bc A4): and $outOfRoom, the step check between the lift's steps (the decode and the parse ask the room through $live)
+        self.assertEqual(body.count("$r = & $room"), 8, body)
+        self.assertIn("-Live $live", body)
+        self.assertLess(body.index("$room = {"), body.index("foreach ($k in $keys)"))
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        for fn in ("function Get-BatchNotAfterUtc", "function Get-SpecReadBoundSec"):
+            fb = batch[batch.index(fn):]
+            fb = fb[:fb.index("\n}\n")]
+            with self.subTest(fn):
+                # r3 (adversary pass 4 A5): the script's own variable, never the lookup cmdlet ($PSDefaultParameterValues['Get-Variable:Exclude'] hid it); behaviour in
+                # test_vpgvp1_r3_a5_the_batch_deadline_survives_get_variable_defaults
+                self.assertNotIn("Get-Variable", fb)
+                self.assertIn("$script:deadline", fb)
+
+    # ---------------------------------------------------------------- VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 r3 (adversary-e409a6ba.json A3, A4, A5, A8, A9)
+    A4_SWEEP_PS = r"""
+param([string]$Mod, [string]$Rows, [string]$Out)
+$ErrorActionPreference = 'Stop'
+Import-Module $Mod -DisableNameChecking
+$m = Get-Module VenueLegSpecPreflight
+$global:FC = @{}
+$global:ParseMemo = @{}
+& $m {
+    $script:SweepOrigParse = ${function:ConvertTo-VenueGeneratorContract}
+    # the fake reader: answers after its row's read time on the fake clock, or gives up at its bound / its absolute end (whichever is sooner), as the native reader does
+    Set-Item function:script:Read-VenueLegSpecBytesWithin {
+        param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '')
+        $fc = $global:FC; $i = [int]$fc.i; $fc.i = $i + 1; $fc.cur = $i
+        $na = $(if ($null -eq $NotAfterUtc) { $null } else { ([datetime]$NotAfterUtc - $fc.w0).TotalSeconds })
+        # r4 (adversary pass 6 A2): mono = the read carries a monotonic end that has not passed yet (a real Stopwatch instant: the fake clock does not move it)
+        $fc.log.Add([pscustomobject]@{ bound = $BoundSec; na = $na; leaf = [IO.Path]::GetFileName($Path); mono = ($MonoEndTimestamp -gt [Diagnostics.Stopwatch]::GetTimestamp()) })
+        $lim = $BoundSec
+        if ($null -ne $NotAfterUtc) { $lim = [Math]::Min($lim, ([datetime]$NotAfterUtc - $fc.w).TotalSeconds) }
+        $r = [double]$fc.read[$i]
+        # (r4 pass 7 A4: readStep = a wall-clock step DURING a read that times out)
+        if ($r -ge $lim) { $adv = [Math]::Max(0.0, $lim); $fc.m += $adv; $fc.w = $fc.w.AddSeconds($adv + [double]$fc.readStep); return [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = ''; identity = '' } }
+        $fc.m += $r; $fc.w = $fc.w.AddSeconds($r)
+        [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = ''; identity = '' }
+    }
+    # the parse: the real one (memoised: the sweep times it on the fake clock), then its row's parse time, then (after the first file) the row's wall-clock step
+    Set-Item function:script:ConvertTo-VenueGeneratorContract {
+        param([string]$Path, [byte[]]$Bytes)
+        if (-not $global:ParseMemo.ContainsKey($Path)) { $global:ParseMemo[$Path] = & $script:SweepOrigParse -Path $Path -Bytes $Bytes }
+        $fc = $global:FC; $p = [double]$fc.parse[[int]$fc.cur]
+        $fc.m += $p; $fc.w = $fc.w.AddSeconds($p)
+        if ([int]$fc.cur -eq 0) { $fc.w = $fc.w.AddSeconds([double]$fc.step) }
+        $global:ParseMemo[$Path]
+    }
+    $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }
+    # r3 pass 5 A3: the lift after the last parse (each of the length gate's three constants, timed once at its top-level evaluation) costs the row's tail time
+    $script:SweepOrigConst = ${function:Get-VenueConstantAstValue}
+    Set-Item function:script:Get-VenueConstantAstValue {
+        param($Ast)
+        $fc = $global:FC; $top = ([int]$fc.depth -eq 0); $fc.depth = [int]$fc.depth + 1
+        try { $v = & $script:SweepOrigConst -Ast $Ast } finally { $fc.depth = [int]$fc.depth - 1 }
+        if ($top) { $t = [double]$fc.tail; $fc.m += $t; $fc.w = $fc.w.AddSeconds($t) }
+        # r4 (adversary pass 6 A4): a lift that fails (a constant that is not one) after its time
+        if ($top -and $fc.liftThrow) { throw 'not a numeric constant expression: (sweep)' }
+        $v
+    }
+}
+$w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+$res = [Collections.Generic.List[object]]::new()
+foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
+    $global:FC = @{ i = 0; cur = 0; m = 0.0; w0 = $w0; w = $w0; read = @($row.read); parse = @($row.parse); step = [double]$row.step; log = [Collections.Generic.List[object]]::new()
+        depth = 0; tail = $(if ($null -ne $row.PSObject.Properties['tail']) { [double]$row.tail } else { 0.0 })
+        liftThrow = ($null -ne $row.PSObject.Properties['liftThrow'] -and [bool]$row.liftThrow)
+        readStep = $(if ($null -ne $row.PSObject.Properties['readStep']) { [double]$row.readStep } else { 0.0 }) }
+    $naV = $null
+    if ($row.naKind -ceq 'sec') { $naV = $w0.AddSeconds([double]$row.na) } elseif ($row.naKind -ceq 'bogus') { $naV = 'bogus' } elseif ($row.naKind -ceq 'mintick') { $naV = [datetime]::new(1, [DateTimeKind]::Utc) }
+    $o = & $m { param($na, $cap, $kind)
+        $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null
+        try { $s = Get-VenueGeneratorContractSet -Kind $kind -NotAfterUtc $na -ReadBoundSec $cap; @{ err = [string]$s.error; timeout = [bool]$s.timeout; deadline = [bool]$s.deadline; cpu = [bool]$s.cpuPaceDeclared; digest = [string]$s.digest } }
+        catch { @{ err = 'THROW ' + ($_.Exception.Message -replace '\s+', ' '); timeout = $false; deadline = $false; cpu = $false; digest = '' } } } $naV ([double]$row.cap) ([string]$row.kind)
+    $res.Add([pscustomobject]@{ err = $o.err; timeout = $o.timeout; deadline = $o.deadline; cpu = $o.cpu; digest = $o.digest; log = @($global:FC.log) })
+}
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Depth 6 -Compress -InputObject @($res)))
+"""
+
+    @staticmethod
+    def a4_oracle(cap: float, na_kind: str, na: float, read: list, parse: list, step: float, tail: float = 0.0, lift_throw: bool = False) -> tuple:
+        """The load's room, exactly: a monotonic allowance of `cap` s from the call (a wall-clock step moves none of it) and, with a caller's end, the wall-clock time to
+        that end less the 2 s reserve. A read starts only with room and is granted the room as its bound; r4 (adversary pass 6 A2): its absolute WALL-CLOCK end is the
+        caller's own end less the reserve (none without one; r3's instant derived from the room was moved by a wall-clock step and expired healthy reads), and its
+        MONOTONIC end is the instant the room ends (checked apart: `mono` in the log). r4 (pass 6 A3): five files for playback (the generator, the time-budget module, the
+        length gate, AttrCudaOwnerFootage.psm1 -- hashed only, never parsed -- and the smoke runner). A file is kept only when room is left after its parse, and the load
+        answers only when room is left after the lift that follows the last parse (three constants, `tail` s each). r4 (pass 6 A4): a lift that FAILS (its first constant,
+        after `tail` s) is judged after the clock too: no room left is the timeout, else the unreadable refusal ("unreadable"). deadline = the caller's end, not the cap,
+        is the nearer limit at the moment the load stops. An end that cannot be read is one already passed (no read)."""
+        if na_kind in ("bogus", "mintick"):
+            return ("timeout", True, [])
+        cap = max(0.0, min(3600.0, cap))
+        dl = na if na_kind == "sec" else None
+        m = w = 0.0
+        reads = []
+        hash_only = {3, 4, 5, 6, 7}   # r5 (47e72337 A3): AttrCudaOwnerFootage.psm1, the resolver, its verifier, the consent table, the venue table
+
+        def room():
+            cap_left = cap - m
+            dl_left = math.inf if dl is None else dl - w - 2.0
+            return min(cap_left, dl_left), dl_left <= cap_left
+
+        for i in range(len(read)):
+            left, by_dl = room()
+            if left <= 0:
+                return ("timeout", by_dl, reads)
+            reads.append((left, None if dl is None else dl - 2.0))
+            lim = left
+            if read[i] >= lim:
+                # r4 (adversary pass 7 A4): a timed-out read is the limit that bounded it (sampled before it), whatever the wall clock did during it
+                return ("timeout", by_dl, reads)
+            cost = read[i] + (0.0 if i in hash_only else parse[i])
+            m += cost
+            w += cost
+            if i == 0:
+                w += step
+            left, by_dl = room()
+            if left <= 0:
+                return ("timeout", by_dl, reads)
+        lift = tail if lift_throw else 3 * tail
+        m += lift
+        w += lift
+        left, by_dl = room()
+        if left <= 0:
+            return ("timeout", by_dl, reads)
+        return ("unreadable" if lift_throw else "ok", False, reads)
+
+    @staticmethod
+    def a4_five(read: list, parse: list) -> tuple:
+        """r4 (pass 6 A3): a four-file schedule (generator, budget module, length gate, smoke runner) as the five reads the playback load now makes: the hashed-only
+        AttrCudaOwnerFootage.psm1 (0.05 s, no parse) fourth, the smoke runner last. r5 (47e72337 A3): nine reads, the four hashed-only consent and venue files (0.05 s
+        each, no parse) after AttrCudaOwnerFootage.psm1."""
+        return read[:3] + [0.05] * 5 + read[3:], parse[:3] + [0.0] * 5 + parse[3:]
+
+    def run_a4_sweep(self, rows: list) -> list:
+        script = self.case / "a4-sweep.ps1"
+        script.write_text(self.A4_SWEEP_PS, encoding="utf-8")
+        rows_file = self.case / "a4-rows.json"
+        rows_file.write_text(json.dumps(rows), encoding="utf-8")
+        out = self.case / "a4-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-Rows", str(rows_file),
+                            "-Out", str(out)], capture_output=True, text=True, timeout=540)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(len(got), len(rows))
+        return got
+
+    def test_vpgvp1_r3_a4_a8_the_load_room_sweep_on_a_fake_clock(self) -> None:
+        """r2 adversary pass 4 A4: the load's end was ONE wall-clock instant fixed at entry, so a clock step in either direction moved it (back 60 s: a 30 s cap granted a
+        26 s read after 5 s had passed; forward 60 s: a read past the caller's deadline was reported as the cap's), and a parse that finished past the end was judged on the same
+        clock. A8: an unreadable -NotAfterUtc ('bogus', DateTime(1)) threw on the reserve's AddSeconds instead of refusing with no read. Swept on a fake clock (read and
+        parse times, wall-clock steps of -60/0/+60 s after the first file, caps 30 and 10 s, caller's end none/300/40/4/1/-5 s, four schedules incl. a stall and a 3 s
+        parse overrun) against the exact oracle above: every read's bound and absolute end, the outcome and which limit set it."""
+        schedules = {
+            "fast": ([0.5, 0.5, 0.5, 0.5], [0.1, 0.1, 0.1, 0.1]),
+            "5-then-26": ([4.5, 26.0, 0.5, 0.5], [0.5, 0.1, 0.1, 0.1]),
+            "stall-first": ([1.0e6, 0.5, 0.5, 0.5], [0.1, 0.1, 0.1, 0.1]),
+            "parse-overrun": ([0.5, 0.5, 0.5, 0.05], [0.1, 0.1, 0.1, 3.0]),
+            # r3 pass 5 A3: the lift after the last parse overruns a 10 s cap (3 x 3 s after 2.4 s of loading) and fits a 30 s one
+            "tail-overrun": ([0.5, 0.5, 0.5, 0.5], [0.1, 0.1, 0.1, 0.1], 3.0),
+        }
+        rows = []
+        for name, sched in schedules.items():
+            read, parse = self.a4_five(sched[0], sched[1])
+            tail = sched[2] if len(sched) > 2 else 0.0
+            for step in (-60.0, 0.0, 60.0):
+                for cap in (30.0, 10.0):
+                    for na_kind, na in (("none", 0.0), ("sec", 300.0), ("sec", 40.0), ("sec", 4.0), ("sec", 1.0), ("sec", -5.0)):
+                        rows.append({"name": name, "read": read, "parse": parse, "step": step, "cap": cap, "naKind": na_kind, "na": na, "kind": "playback", "tail": tail})
+        # r4 (adversary pass 6 A4): a lift that fails after 0, 3 or 9 s, against caps 30 and 10 s and the caller's ends: late = the timeout, in time = unreadable
+        lift_read, lift_parse = self.a4_five([0.5] * 4, [0.1] * 4)
+        for tail in (0.0, 3.0, 9.0):
+            for cap in (30.0, 10.0):
+                for na_kind, na in (("none", 0.0), ("sec", 300.0), ("sec", 13.0), ("sec", 7.0)):   # (no end at exactly the cap: a tie is decided by float noise)
+                    rows.append({"name": f"lift-throw-{tail}", "read": lift_read, "parse": lift_parse, "step": 0.0, "cap": cap, "naKind": na_kind, "na": na, "kind": "playback",
+                                 "tail": tail, "liftThrow": True})
+        five_read, five_parse = self.a4_five([0.5] * 4, [0.1] * 4)
+        # r4 (adversary pass 7 A4): a stalled first read with the wall clock stepped back or forward 60 s DURING it: labelled by the limit that bounded it
+        stall_read, stall_parse = self.a4_five([1.0e6, 0.5, 0.5, 0.5], [0.1] * 4)
+        for read_step in (-60.0, 60.0):
+            for cap in (30.0, 10.0):
+                for na_kind, na in (("none", 0.0), ("sec", 300.0), ("sec", 40.0), ("sec", 5.0)):
+                    rows.append({"name": f"read-step-{read_step}", "read": stall_read, "parse": stall_parse, "step": 0.0, "cap": cap, "naKind": na_kind, "na": na,
+                                 "kind": "playback", "readStep": read_step})
+        for na_kind in ("bogus", "mintick"):
+            rows.append({"name": "a8", "read": five_read, "parse": five_parse, "step": 0.0, "cap": 30.0, "naKind": na_kind, "na": 0.0, "kind": "playback"})
+        rows.append({"name": "cap0", "read": five_read, "parse": five_parse, "step": 0.0, "cap": 0.0, "naKind": "none", "na": 0.0, "kind": "playback"})
+        got = self.run_a4_sweep(rows)
+        outcomes = set()
+        for row, res in zip(rows, got):
+            status, by_dl, reads = self.a4_oracle(row["cap"], row["naKind"], row["na"], row["read"], row["parse"], row["step"], row.get("tail", 0.0), row.get("liftThrow", False))
+            outcomes.add((status, by_dl))
+            with self.subTest(name=row["name"], step=row["step"], cap=row["cap"], na=(row["naKind"], row["na"])):
+                self.assertFalse(res["err"].startswith("THROW"), res)
+                if status == "ok":
+                    self.assertEqual((res["err"], res["timeout"]), ("", False), res)
+                elif status == "unreadable":
+                    self.assertEqual(res["timeout"], False, res)
+                    self.assertTrue(res["err"].startswith("GENERATOR_UNREADABLE"), res)
+                else:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertTrue(res["err"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertEqual(res["deadline"], by_dl, res)
+                log = res["log"] if isinstance(res["log"], list) else [res["log"]]
+                self.assertEqual(len(log), len(reads), (log, reads))
+                for entry, (bound, na) in zip(log, reads):
+                    self.assertAlmostEqual(entry["bound"], bound, delta=1e-6)
+                    if na is None:
+                        self.assertIsNone(entry["na"])
+                    else:
+                        self.assertAlmostEqual(entry["na"], na, delta=1e-6)
+                    self.assertTrue(entry["mono"], entry)   # r4 pass 6 A2: every read carries its room's monotonic end
+        # both outcomes and both limits occur on the sweep, and a failed lift both in time and late
+        self.assertTrue({("ok", False), ("timeout", True), ("timeout", False), ("unreadable", False)} <= outcomes, outcomes)
+
+    def test_vpgvp1_r3_p5_a4_the_lifted_constants_survive_set_variable_defaults(self) -> None:
+        """r3 adversary pass 5 A4 (DISTINGUISHED, this test is the evidence): the finding said an in-process caller's $PSDefaultParameterValues ('Set-Variable:Exclude' =
+        'GuiSmoke*', or 'Set-Variable:WhatIf') skips the Set-Variable that sets the length gate's three lifted constants, so a legal 25 s cpu spec (the shipped
+        m16-1243-cpu-reduced-fullscreen-s2.json) is refused. A caller's defaults do not reach a cmdlet called from inside a module's session state (VenueLegSpecPreflight.psm1
+        is a module; the lease batch, where A5 was real, is a script). Pinned as a control: under each default the shipped cpu spec is judged '' and the ceiling still
+        refuses playSeconds 117 on cpu (it passed on 4c2f7edb, before and after r3's second iteration)."""
+        shipped = DV / "legs" / "m16-1243-cpu-reduced-fullscreen-s2.json"
+        over = self.case / "p5-a4-117.json"
+        over.write_text(json.dumps({**json.loads(shipped.read_text(encoding="utf-8")), "playSeconds": 117}), encoding="utf-8")
+        for label, default in (("exclude", "@{ 'Set-Variable:Exclude' = 'GuiSmoke*' }"), ("whatif", "@{ 'Set-Variable:WhatIf' = $true }"), ("none", "@{}")):
+            got = self.preflight(f"$global:PSDefaultParameterValues = {default}; "
+                                 f"$a = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes('{shipped}')) -Path 's2' -Backend 'cpu' -PlannedLegType 'playback'; "
+                                 f"$o = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes('{over}')) -Path 'o' -Backend 'cpu' -PlannedLegType 'playback'; "
+                                 "[pscustomobject]@{ shipped = $a.code; shippedWhy = $a.reason; over = $o.code } | ConvertTo-Json -Compress")
+            with self.subTest(label):
+                self.assertEqual(got["shipped"], "", got)
+                self.assertEqual(got["over"], "LEG_SPEC_INVALID", got)
+
+    def test_vpgvp1_r3_a9_a_kind_in_any_case_loads_the_same_contract(self) -> None:
+        """r2 adversary pass 4 A9: -Kind binds case-insensitively ('PLAYBACK'), but the loader compared it ordinally, so 'PLAYBACK' loaded no smoke runner and judged no cpu
+        pace ceiling. The kind is now normalised once: every spelling loads the same files and gives the same contract and digest."""
+        rows = [{"name": k, "read": [0.01] * 4, "parse": [0.0] * 4, "step": 0.0, "cap": 30.0, "naKind": "none", "na": 0.0, "kind": k}
+                for k in ("playback", "PLAYBACK", "Playback")]
+        got = self.run_a4_sweep(rows)
+        leaves = [sorted(e["leaf"] for e in (r["log"] if isinstance(r["log"], list) else [r["log"]])) for r in got]
+        self.assertIn("run-release-gui-smoke.ps1", leaves[0])
+        for row, res, lv in zip(rows, got, leaves):
+            with self.subTest(kind=row["kind"]):
+                self.assertEqual(res["err"], "", res)
+                self.assertEqual((lv, res["cpu"], res["digest"]), (leaves[0], got[0]["cpu"], got[0]["digest"]))
+        self.assertTrue(got[0]["cpu"])
+
+    def test_vpgvp1_r3_a3_each_leg_asks_only_for_its_own_kinds_digest(self) -> None:
+        """r2 adversary pass 4 A3: the chain (and the lease batch) asked for BOTH kinds' digests at every leg's dispatch, so a playback leg cold-loaded the export contract under
+        its claim and a stalled export-stage-job.ps1 held it. Get-VenueGeneratorShaArgs asks only for the planned kind's (the preflight's own export rule: 'export', ordinal,
+        else playback): the fake reader proves the other kind's generator is never opened. Both dispatch sites call it with the leg's planned type."""
+        rows = []
+        for planned in ("playback", "export", "Export", "unknown"):
+            rows.append({"planned": planned})
+        script = self.case / "a3.ps1"
+        script.write_text(r"""
+param([string]$Mod, [string]$Rows, [string]$Out)
+$ErrorActionPreference = 'Stop'
+Import-Module $Mod -DisableNameChecking
+$m = Get-Module VenueLegSpecPreflight
+$res = [Collections.Generic.List[object]]::new()
+foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
+    $global:Opened = [Collections.Generic.List[string]]::new()
+    $a = & $m { param($planned)
+        $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null
+        $orig = ${function:Read-VenueLegSpecBytesWithin}
+        Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') $global:Opened.Add([IO.Path]::GetFileName($Path)); $mono = @{}; if ($MonoEndTimestamp) { $mono['MonoEndTimestamp'] = $MonoEndTimestamp }; & $orig -Path $Path -BoundSec $BoundSec -NotAfterUtc $NotAfterUtc @mono }.GetNewClosure()
+        try { @(Get-VenueGeneratorShaArgs -PlannedLegType $planned) } finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig } } ([string]$row.planned)
+    $res.Add([pscustomobject]@{ args = @($a); opened = @($global:Opened) })
+}
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Depth 4 -Compress -InputObject @($res)))
+""", encoding="utf-8")
+        rows_file = self.case / "a3-rows.json"
+        rows_file.write_text(json.dumps(rows), encoding="utf-8")
+        out = self.case / "a3-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-Rows", str(rows_file),
+                            "-Out", str(out)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        bachelor = DV.parent / "bachelor"
+        shared = [bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1"]
+        # r4 (adversary pass 6 A3): the dependents each generator loads by name during generation, after the three: AttrCudaOwnerFootage.psm1 (both), and for export the
+        # playback generator (its template) and DualVenueRunner.psm1 (reparsed)
+        # r5 (adversary 47e72337 A3): then the resolver, its verifier, the consent table, and (playback) the venue table
+        consent = [DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py", DV.parent.parent / "hooks" / "mlv-never-authorized.py"]
+        extras = {"playback-attr-3-cuda-job.ps1": [bachelor / "AttrCudaOwnerFootage.psm1", *consent, DV / "venues.json"],
+                  "export-stage-job.ps1": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent,
+                                           DV / "venues.json"]}   # (r5 pass 3c75e363 A1)
+
+        def digest(gen: str) -> str:
+            files = [bachelor / gen, *shared, *extras[gen]]
+            return hashlib.sha256("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "\n" for f in files).encode("utf-8")).hexdigest()
+
+        # the file each kind must never open: a playback leg never the export generator (r3 pass 4 A3); an export leg never the smoke runner (it judges no pace ceiling)
+        want = {"playback": ("-ExpectPlaybackGeneratorSha256", "playback-attr-3-cuda-job.ps1", "export-stage-job.ps1"),
+                "export": ("-ExpectExportGeneratorSha256", "export-stage-job.ps1", "run-release-gui-smoke.ps1")}
+        for row, res in zip(rows, got):
+            kind = "export" if row["planned"] == "export" else "playback"
+            flag, gen, other = want[kind]
+            with self.subTest(planned=row["planned"]):
+                self.assertEqual(res["args"], [flag, digest(gen)], res)
+                opened = res["opened"] if isinstance(res["opened"], list) else [res["opened"]]
+                self.assertIn(gen, opened)
+                self.assertNotIn(other, opened)
+        chain = (DV / "Invoke-VenueChain.ps1").read_text(encoding="utf-8")
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertEqual(chain.count("Get-ChainGeneratorShaArgs ([string]$Leg.plannedLegType)") + chain.count("Get-ChainGeneratorShaArgs ([string]$leg.plannedLegType)"), 2)
+        self.assertIn("Get-VenueGeneratorShaArgs -PlannedLegType $PlannedLegType", chain)
+        self.assertNotIn("@('export', '-ExpectExportGeneratorSha256')", chain + batch)
+        self.assertIn("Get-VenueGeneratorShaArgs -PlannedLegType $gType", batch)
+
+    def test_vpgvp1_r4_a2_a_read_never_opens_after_its_monotonic_end(self) -> None:
+        """r3 adversary pass 6 A2 (case 2): the loader sampled its room, and a caller suspended before the native read started a FRESH relative bound there, so a wall clock
+        stepped back let the read open after the room it was granted had ended. The read now carries the room's end on the MONOTONIC clock: past it no file is opened,
+        whatever the relative bound and the wall clock say. Swept over the monotonic end (passed by 5 s, 1 s, 1 ms; ahead by 30 s, none) with a 30 s bound and no wall end,
+        on a file held FileShare.None (an open that started would answer FAILED, a sharing violation; one never started answers TIMEOUT at once)."""
+        f = self.case / "r4-a2.bin"
+        f.write_bytes(b"{}")
+        got = self.preflight(
+            "$ErrorActionPreference = 'Stop'; $fq = [Diagnostics.Stopwatch]::Frequency; $res = [ordered]@{}; "
+            f"$h = [IO.FileStream]::new('{f}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); "
+            "try { foreach ($off in @(-5.0, -1.0, -0.001, 30.0)) { $sw = [Diagnostics.Stopwatch]::StartNew(); "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30 -MonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() + [long]($off * $fq)); "
+            "$res[[string]$off] = @{ state = $r.state; ms = $sw.ElapsedMilliseconds } } } finally { $h.Dispose() }; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30 -MonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() - $fq); $res['released-passed'] = @{{ state = $r.state; ms = 0 }}; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30 -MonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() + 30 * $fq); $res['released-ahead'] = @{{ state = $r.state; ms = 0 }}; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{f}' -BoundSec 30; $res['released-none'] = @{{ state = $r.state; ms = 0 }}; "
+            "[pscustomobject]$res | ConvertTo-Json -Compress -Depth 3")
+        for off in ("-5", "-1", "-0.001"):
+            with self.subTest(off=off):
+                self.assertEqual(got[off]["state"], "TIMEOUT", got)
+                self.assertLess(got[off]["ms"], 1000, got)
+        self.assertEqual(got["30"]["state"], "FAILED", got)   # control: an end ahead lets the open start (the lock refuses it)
+        self.assertEqual(got["released-passed"]["state"], "TIMEOUT", got)
+        self.assertEqual((got["released-ahead"]["state"], got["released-none"]["state"]), ("OK", "OK"), got)
+        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = mod[mod.index("function Get-VenueGeneratorContractSet"):mod.index("function Get-VenueGeneratorContractDigest")]
+        self.assertIn("-NotAfterUtc $readNotAfter -MonoEndTimestamp $r.monoEnd", body)
+        self.assertNotIn("$r.wall.AddSeconds($r.left)", body)
+
+    def test_vpgvp1_r4_a5_the_guard_rejudges_only_changed_bytes_and_never_reads_a_generator(self) -> None:
+        """r3 adversary pass 6 A5 and pass 4c2f7edb A2: the lease batch's content guard re-ran the FULL predicate in a fresh runspace, so it cold-loaded the generator
+        contract under the claim (no deadline there: held it ~54 s past -DeadlineUtc on a stalled smoke runner) and, after the lease opened, a share-locked unchanged
+        generator turned an unchanged spec into LEG_SPEC_INVALID and charged the lease. The guard now compares the spec's bytes with the judged ones first; only changed
+        bytes are judged again, by -NoGeneratorContract (master's typed refusals, no generator file). Behaviour: with every generator file held FileShare.None, the
+        predicate under -NoGeneratorContract opens none of them and still answers the spec-only refusals (schema, backend) and '' for the shipped cpu spec."""
+        shipped = DV / "legs" / "m16-1243-cpu-reduced-fullscreen-s2.json"
+        bad_schema = self.case / "r4-a5-schema.json"
+        bad_schema.write_text(json.dumps({**json.loads(shipped.read_text(encoding="utf-8")), "schema": "nope"}), encoding="utf-8")
+        bad_backend = self.case / "r4-a5-backend.json"
+        bad_backend.write_text(json.dumps({**json.loads(shipped.read_text(encoding="utf-8")), "backends": ["cuda"]}), encoding="utf-8")
+        bachelor = DV.parent / "bachelor"
+        held = [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "export-stage-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1",
+                DV.parent / "run-release-gui-smoke.ps1", bachelor / "AttrCudaOwnerFootage.psm1"]
+        opens = "; ".join(f"$hs.Add([IO.FileStream]::new('{p}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None))" for p in held)
+        got = self.preflight(
+            "$hs = [Collections.Generic.List[IO.FileStream]]::new(); " + opens + "; "
+            "try { $o = [ordered]@{}; "
+            f"foreach ($p in @('{shipped}', '{bad_schema}', '{bad_backend}')) {{ $r = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes($p)) -Path 'x' -Backend 'cpu' -PlannedLegType 'playback' -NoGeneratorContract; $o[[IO.Path]::GetFileName($p)] = [string]$r.code }}; "
+            "$full = Get-VenueLegSpecRefusal -Bytes ([IO.File]::ReadAllBytes("
+            f"'{shipped}')) -Path 'x' -Backend 'cpu' -PlannedLegType 'playback'; $o['full'] = [string]$full.code; $o['fullWhy'] = [string]$full.reason "
+            "} finally { foreach ($h in $hs) { $h.Dispose() } }; [pscustomobject]$o | ConvertTo-Json -Compress")
+        self.assertEqual(got[shipped.name], "", got)
+        self.assertEqual(got[bad_schema.name], "LEG_SPEC_INVALID", got)
+        self.assertEqual(got[bad_backend.name], "BAD_BACKEND", got)
+        # control: the FULL predicate does read the generator files, so the held ones refuse it (the r3 guard's failure)
+        self.assertEqual(got["full"], "LEG_SPEC_INVALID", got)
+        self.assertIn("GENERATOR_UNREADABLE", got["fullWhy"], got)
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        at = batch.index("function Get-InputContentRefusal")
+        guard = batch[at:batch.index("} elseif ($g.kind -ceq 'build') {", at)]
+        branch = guard[guard.index("if ($legPlanMode -and $g.specSha256) {"):guard.index("} elseif ($legPlanMode) {")]
+        self.assertLess(branch.index("if ($nowSha -cne [string]$g.specSha256) {"), branch.index("Get-VenueLegSpecRefusal"))
+        self.assertIn("-NoGeneratorContract", branch)
+        self.assertNotIn("Get-LegSpecRefusal ", branch)
+
+    def test_vpgvp1_r4_4c2f7edb_a5_a_link_in_a_contract_path_is_found_and_a_held_path_cannot_move(self) -> None:
+        """r3 adversary pass 4c2f7edb A5: the leg held each contract file open, but the handle holds a link's TARGET, so a junction or symlink re-pointed after the hash
+        handed the generator other bytes by name. The leg now refuses (DVE_GENERATOR_CHANGED) when any component of a contract path below the checkout is a reparse point
+        (Get-VenueContractPathReparse), asked with every file held. Evidence for the rest: a plain folder that holds a held file cannot be renamed (so it cannot be swapped
+        for a link), and the file itself cannot be deleted."""
+        root = self.case / "r4-reparse"
+        real = root / "real" / "sub"
+        real.mkdir(parents=True)
+        (real / "gen.ps1").write_text("param()\n", encoding="utf-8")
+        got = self.preflight(
+            f"$j = New-Item -ItemType Junction -Path '{root / 'link'}' -Target '{root / 'real'}'; $o = [ordered]@{{}}; "
+            f"$o['viaLink'] = Get-VenueContractPathReparse -Path '{root / 'link' / 'sub' / 'gen.ps1'}' -Root '{root}'; "
+            f"$o['plain'] = Get-VenueContractPathReparse -Path '{real / 'gen.ps1'}' -Root '{root}'; "
+            f"$o['outside'] = Get-VenueContractPathReparse -Path '{real / 'gen.ps1'}' -Root '{root / 'elsewhere'}'; "
+            f"$h = [IO.FileStream]::new('{real / 'gen.ps1'}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); "
+            f"try {{ $o['rename'] = try {{ [IO.Directory]::Move('{real}', '{root / 'real' / 'moved'}'); 'MOVED' }} catch {{ 'REFUSED' }}; "
+            f"$o['delete'] = try {{ [IO.File]::Delete('{real / 'gen.ps1'}'); 'DELETED' }} catch {{ 'REFUSED' }} }} finally {{ $h.Dispose() }}; "
+            "[pscustomobject]$o | ConvertTo-Json -Compress")
+        self.assertTrue(got["viaLink"].endswith("link"), got)
+        self.assertEqual(got["plain"], "", got)
+        self.assertNotEqual(got["outside"], "", got)
+        self.assertEqual((got["rename"], got["delete"]), ("REFUSED", "REFUSED"), got)
+        # r11 (48f3d56a A4): the hold and the path judgement are ONE module function the leg calls before it compares the digest
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("Lock-VenueGeneratorContract -Paths $contractPaths", leg)
+        self.assertLess(leg.index("Lock-VenueGeneratorContract -Paths $contractPaths"), leg.index("$lockedDigest = $(if ($lockedShas.Count -eq $contractPaths.Count)"))
+
+    def test_vpgvp1_r11_48f3d56a_a4_a_link_swapped_for_a_plain_path_after_the_hash_never_passes(self) -> None:
+        """adversary pass 48f3d56a A4 (blocker, introduced; = f8a4916f A5): the leg hashed each contract file through a handle that followed links, then judged the
+        path BY NAME for reparse points. A link swapped for a plain path between the two (the handle still holds the old target) passed the judgement, and the generator
+        loaded the plain path's other bytes by name. The judgement is now made on the handles themselves: every component below the root is opened WITHOUT following a
+        link, refused when it is a reparse point, and held (no rename or delete) until the generator returns, so the name keeps reaching the bytes hashed. The swap is
+        the module's offline seam $script:VenueContractAfterHashHook (run once after the hash; $null in production): a junction folder on the way to the file is
+        replaced by a plain folder holding other bytes. Rows: that swap (refused, or the bytes hashed are the bytes now at the name), a junction left in place
+        (refused), a plain path with no swap (held and hashed), and a plain path whose folder the hook tries to move (the hold refuses the move)."""
+        rows = []
+        for case in ("swap", "junction", "plain", "move"):
+            root = self.case / f"r11-a4-{case}"
+            (root / "real" / "sub").mkdir(parents=True)
+            (root / "real" / "sub" / "gen.ps1").write_bytes(b"# the bytes hashed\n")
+            (root / "other" / "sub").mkdir(parents=True)
+            (root / "other" / "sub" / "gen.ps1").write_bytes(b"# other bytes\n")
+            if case in ("swap", "junction"):
+                path = root / "link" / "sub" / "gen.ps1"
+                setup = f"[void](New-Item -ItemType Junction -Path '{root / 'link'}' -Target '{root / 'real'}'); "
+            else:
+                path = root / "real" / "sub" / "gen.ps1"
+                setup = ""
+            hook = {"swap": f"{{ try {{ [IO.Directory]::Delete('{root / 'link'}'); [IO.Directory]::Move('{root / 'other'}', '{root / 'link'}'); $global:R11A4 = 'SWAPPED' }} catch {{ $global:R11A4 = 'REFUSED' }} }}",
+                    "move": f"{{ try {{ [IO.Directory]::Move('{root / 'real'}', '{root / 'moved'}'); [IO.Directory]::Move('{root / 'other'}', '{root / 'real'}'); $global:R11A4 = 'SWAPPED' }} catch {{ $global:R11A4 = 'REFUSED' }} }}"}.get(case, "$null")
+            rows.append((case, path, setup, hook, root))
+        body = "$o = [ordered]@{}; $m = Get-Module VenueLegSpecPreflight; "
+        for case, path, setup, hook, root in rows:
+            body += (setup + f"$global:R11A4 = 'NONE'; & $m {{ param($h) $script:VenueContractAfterHashHook = $h }} {hook}; "
+                     f"try {{ $r = Lock-VenueGeneratorContract -Paths @('{path}') -RepoRoot '{root}' }} finally {{ & $m {{ $script:VenueContractAfterHashHook = $null }} }}; "
+                     f"$now = try {{ $s = [IO.FileStream]::new('{path}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); "
+                     "try { ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() } } catch { 'UNREADABLE' }; "
+                     "foreach ($l in $r.locks) { $l.Dispose() }; "
+                     f"$o['{case}'] = [ordered]@{{ shas = @($r.shas); now = $now; hook = $global:R11A4 }}; ")
+        body += "[pscustomobject]$o | ConvertTo-Json -Compress -Depth 4"
+        got = self.preflight(body)
+        hashed = hashlib.sha256(b"# the bytes hashed\n").hexdigest()
+        swap = got["swap"]
+        with self.subTest(case="swap"):
+            self.assertTrue(len(swap["shas"]) == 0 or swap["shas"] == [swap["now"]],
+                            f"a junction swapped for a plain folder after the hash passed: hashed {swap['shas']}, the name now reads {swap['now']} ({swap['hook']})")
+        with self.subTest(case="junction"):
+            self.assertEqual(got["junction"]["shas"], [], got["junction"])
+        with self.subTest(case="plain"):
+            self.assertEqual(got["plain"]["shas"], [hashed], got["plain"])
+        with self.subTest(case="move"):
+            self.assertEqual(got["move"]["hook"], "REFUSED", got["move"])
+            self.assertEqual(got["move"]["shas"], [hashed], got["move"])
+
+    def test_vpgvp1_r11_ed221746_a3_a_junctioned_root_re_pointed_after_the_hash_never_passes(self) -> None:
+        """adversary pass ed221746 A3 (introduced by r11's no-follow hold): OpenNoFollow judged and held only the components BELOW the root, so a checkout reached
+        through a junction (the root itself, or a folder above it) re-pointed after the hash sent the generator's load by name into another checkout. Every component
+        from the volume root down is now opened without following a link, refused when it is a reparse point, and held. Rows: the root is a junction re-pointed to
+        another checkout by the offline seam $script:VenueContractAfterHashHook (refused, or the bytes hashed are the bytes now at the name), a root junction left in
+        place (refused), and a plain root (held and hashed)."""
+        out = {}
+        for case in ("repoint", "junction", "plain"):
+            base = self.case / f"r11-a3-{case}"
+            for name, text in (("A", b"# checkout A\n"), ("B", b"# checkout B\n")):
+                (base / name / "sub").mkdir(parents=True)
+                (base / name / "sub" / "gen.ps1").write_bytes(text)
+            out[case] = base
+        hashed = hashlib.sha256(b"# checkout A\n").hexdigest()
+        body = "$o = [ordered]@{}; $m = Get-Module VenueLegSpecPreflight; "
+        for case, base in out.items():
+            root = base / ("A" if case == "plain" else "J")
+            if case != "plain":
+                body += f"[void](New-Item -ItemType Junction -Path '{root}' -Target '{base / 'A'}'); "
+            hook = (f"{{ try {{ [IO.Directory]::Delete('{root}'); [void](New-Item -ItemType Junction -Path '{root}' -Target '{base / 'B'}'); $global:R11A3 = 'REPOINTED' }} "
+                    "catch { $global:R11A3 = 'REFUSED' } }") if case == "repoint" else "$null"
+            path = root / "sub" / "gen.ps1"
+            body += (f"$global:R11A3 = 'NONE'; & $m {{ param($h) $script:VenueContractAfterHashHook = $h }} {hook}; "
+                     f"try {{ $r = Lock-VenueGeneratorContract -Paths @('{path}') -RepoRoot '{root}' }} finally {{ & $m {{ $script:VenueContractAfterHashHook = $null }} }}; "
+                     f"$now = try {{ $s = [IO.FileStream]::new('{path}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); "
+                     "try { ([BitConverter]::ToString([Security.Cryptography.SHA256]::HashData($s)) -replace '-', '').ToLowerInvariant() } finally { $s.Dispose() } } catch { 'UNREADABLE' }; "
+                     "foreach ($l in $r.locks) { $l.Dispose() }; "
+                     f"$o['{case}'] = [ordered]@{{ shas = @($r.shas); now = $now; hook = $global:R11A3 }}; ")
+        body += "[pscustomobject]$o | ConvertTo-Json -Compress -Depth 4"
+        got = self.preflight(body)
+        rp = got["repoint"]
+        with self.subTest(case="repoint"):
+            self.assertTrue(len(rp["shas"]) == 0 or rp["shas"] == [rp["now"]],
+                            f"a root junction re-pointed after the hash passed: hashed {rp['shas']}, the name now reads {rp['now']} ({rp['hook']})")
+        with self.subTest(case="junction"):
+            self.assertEqual(got["junction"]["shas"], [], got["junction"])
+        with self.subTest(case="plain"):
+            self.assertEqual(got["plain"]["shas"], [hashed], got["plain"])
+
+    def test_vpgvp1_r11_ed221746_a2_a_final_judgement_never_answers_ok_from_a_stale_monotonic_reading(self) -> None:
+        """adversary pass ed221746 A2 (introduced by r11's reorder): Judge read the monotonic timestamp FIRST, so a caller descheduled inside its final judgement
+        (after its wait saw the read complete) judged the absolute monotonic end on a reading older than the pause and answered OK past that end. The monotonic
+        readings are now taken LAST (after the wall clock), and a bound judged over re-reads the wall clock only to label it. The pause is the native offline seam
+        TestJudgeSamplePauseMs on the caller's thread, after TestJudgeSampleSkip=1 (the wait's own judgement) is let through: so it lands in the final Over().
+        Swept: the pause 0, 150, 300, 600 ms x the monotonic end 100 and 200 ms away (cap 30 s, no wall end), after one warm-up read: a pause at least 50 ms past
+        the end is TIMEOUT (not the wall's); an unpaused read is OK."""
+        p = self.case / "r11-ed221746-a2.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, end) for end in (100, 200) for pause in (0, 150, 300, 600)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); $f = [Diagnostics.Stopwatch]::Frequency; "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {end})" for pause, end in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestJudgeSampleSkip = 1; $T::TestJudgeSamplePauseMs = [int]$row[0]; "
+                "$me = [Diagnostics.Stopwatch]::GetTimestamp() + [long]($f * [int]$row[1] / 1000.0); "
+                f"$rc = $T::ReadWithin('{p}', 0, 30000, [long]0, $me, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestJudgeSamplePauseMs = 0; $T::TestJudgeSampleSkip = 0; $o.Add(@($rc, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, end), (rc, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, mono_end_ms=end):
+                if pause >= end + 50:
+                    self.assertEqual(rc, 2, "a read whose final judgement was paused past its monotonic end answered OK")
+                    self.assertFalse(wall, "a monotonic-end timeout was labelled the wall end's")
+                elif pause == 0:
+                    self.assertEqual(rc, 0, "an unpaused read was not OK")
+
+    def test_vpgvp1_r11_89165ab9_a2_a_final_judgement_never_answers_ok_from_a_stale_cap_reading(self) -> None:
+        """adversary pass 89165ab9 A2 (introduced by r11's reorder): Judge read the cap's elapsed time (the Stopwatch) and the absolute monotonic end's timestamp as
+        TWO readings, so a caller descheduled between them judged the cap on the older one and answered OK past the cap (BoundSec 0.1, no monotonic end). Both are
+        now ONE monotonic reading (the cap's elapsed time is derived from the same timestamp). The pause is TestJudgeSamplePauseMs on the caller's thread after
+        TestJudgeSampleSkip=1 (the final Over()). Swept: the pause 0, 150, 300, 600 ms x the cap 100 and 200 ms (wall end 10 s away, no monotonic end), after one
+        warm-up read: a pause at least 50 ms past the cap is TIMEOUT (the cap's); an unpaused read is OK."""
+        p = self.case / "r11-89165ab9-a2.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, cap) for cap in (100, 200) for pause in (0, 150, 300, 600)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {cap})" for pause, cap in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestJudgeSampleSkip = 1; $T::TestJudgeSamplePauseMs = [int]$row[0]; "
+                f"$rc = $T::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestJudgeSamplePauseMs = 0; $T::TestJudgeSampleSkip = 0; $o.Add(@($rc, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, cap), (rc, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, cap_ms=cap):
+                if pause >= cap + 50:
+                    self.assertEqual(rc, 2, "a read whose final judgement was paused past its cap answered OK")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+                elif pause == 0:
+                    self.assertEqual(rc, 0, "an unpaused read was not OK")
+
+    def test_vpgvp1_r12_0d93e1bc_a1_a5_a_judgement_paused_between_any_two_readings_answers_the_end_that_passed_first(self) -> None:
+        """adversary pass 0d93e1bc A1 and A5 (introduced by r11's reading order). A1: the caller's final judgement read the wall clock first; paused after that reading
+        (the wall end passed meanwhile) it judged the wall end on the stale sample, the cap on a live monotonic reading, and answered OK after NotAfterUtc. A5: a
+        judgement that saw the cap spent re-read the wall clock for its LABEL; paused before that re-read (the wall end passed meanwhile) it relabelled the cap's
+        timeout the deadline's (chain exit 3, not 2). The judgement is now ONE bracketed snapshot (wall, monotonic, wall): over when any end is spent at its
+        reading, and the label is the end that passed FIRST, measured at the monotonic reading from a bracket no wider than 1 ms (a wider one, a pause, is taken
+        again). Swept on the native seams (TestSamplePausePoint 0 = after the first wall reading, 1 = after the monotonic reading; TestJudgeSampleSkip 0 = the
+        wait's first judgement, 1 = the next one, the final judgement when the read is fast): the pause 0, 150, 600 ms x (cap, wall end) (100, 400), (400, 100),
+        (30000, 100), (100, 30000) ms x the worker's delay 0 and 1000 ms, after one warm-up read. A stalled read is TIMEOUT; a fast one is TIMEOUT when an end
+        passed at least 50 ms before the paused reading that sees it, and OK unpaused; every TIMEOUT is labelled by the end that passed first."""
+        p = self.case / "r12-0d93e1bc-a1-a5.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        ends = ((100, 400), (400, 100), (30000, 100), (100, 30000))
+        rows = [(pt, sk, pause, cap, wall, delay) for delay in (0, 1000) for pt in (0, 1) for sk in (0, 1) for pause in (0, 150, 600) for cap, wall in ends]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({pt}, {sk}, {pause}, {cap}, {wall}, {delay})" for pt, sk, pause, cap, wall, delay in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSamplePausePoint = [int]$row[0]; $T::TestJudgeSampleSkip = [int]$row[1]; "
+                "$T::TestJudgeSamplePauseMs = [int]$row[2]; $na = [DateTime]::UtcNow.AddMilliseconds([int]$row[4]).Ticks; "
+                f"$rc = $T::ReadWithin('{p}', [int]$row[5], [int]$row[3], $na, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestJudgeSamplePauseMs = 0; $T::TestJudgeSampleSkip = 0; $T::TestSamplePausePoint = 0; $o.Add(@($rc, $w)) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pt, sk, pause, cap, wall_ms, delay), (rc, wall) in zip(rows, got):
+            with self.subTest(point=pt, skip=sk, pause_ms=pause, cap_ms=cap, wall_end_ms=wall_ms, delay_ms=delay):
+                if delay:
+                    must = True
+                elif pause == 0:
+                    must = False
+                    self.assertEqual(rc, 0, "an unpaused fast read was not OK")
+                else:
+                    # r12 pass 4b0179b1 A1: also at point 1 with skip 1 (the FINAL judgement paused after its monotonic reading): the wide bracket is taken again
+                    # even when it judged live, so a cap that passed during the pause is TIMEOUT (it answered OK from the monotonic reading before the pause)
+                    must = min(cap, wall_ms) <= pause - 50
+                if must:
+                    self.assertEqual(rc, 2, "a read judged after an end passed answered OK (A1)")
+                if rc == 2:
+                    self.assertEqual(wall, wall_ms < cap, "a TIMEOUT was labelled by an end that passed later (A5)" if wall else "a TIMEOUT the wall end stopped first was labelled the cap's")
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
+        # pass 4b0179b1 A1: the bracket's width is judged BEFORE a live answer; A2: the label measures the wall at the bracket's midpoint; A3: a wall end seen spent
+        # by any reading of the judgement stays spent (the clock steps cannot be scheduled from a test: pinned on the code)
+        # r13 (adversary 2d0dc447 A1): a live answer also needs the late monotonic reading (after the bracket) to be live; A2: the midpoint stays the same-snapshot
+        # estimate and an earlier sighting is carried forward; A3: the sighting is recorded once
+        self.assertLess(judge.index("> SnapshotTightTicks && attempt < SnapshotAttempts) { continue; }"), judge.index("if (left > 0 && leftLate > 0 && !wallSeenOnce) { return Math.Min(left, leftLate); }"))
+        self.assertIn("wall1 + (wall2 - wall1) / 2", judge)
+        self.assertIn("if (notAfter > 0 && wallNow >= notAfter && !wallSeenOnce) { wallSeenOnce = true;", judge)
+        self.assertIn("if (left > 0 && wallSeenOnce) { wall = true; return 0; }", judge)
+
+    def test_vpgvp1_r13_2d0dc447_a1_a_final_judgement_paused_in_every_bracket_never_answers_live_past_its_cap(self) -> None:
+        """adversary pass 2d0dc447 A1 (blocker, introduced by r12): a wide bracket was taken again at most four times, and the FOURTH was accepted whatever its width,
+        so a final judgement paused after its monotonic reading in every attempt answered live from a monotonic reading older than the last pause: the read that
+        completed before its cap was handed back OK after it. A live answer is now judged on a monotonic reading taken AFTER the bracket (monoLate) too.
+        Swept on the native seams (TestSamplePausePoint 1 = after the monotonic reading, TestJudgeSampleSkip 1 = the final judgement, the new
+        TestJudgeSamplePauseRepeat = how many of its brackets are paused): pause 150 ms x repeats 1 and 4 x cap 520, 560, 1500, 30000 ms (no wall end), after one
+        warm-up read. Four pauses (about 600 ms) pass caps 520 and 560 between the fourth monotonic reading and the answer: TIMEOUT, labelled the cap's; one pause
+        (a tight retake) and the wide caps stay OK."""
+        p = self.case / "r13-2d0dc447-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(rep, cap) for rep in (1, 4) for cap in (520, 560, 1500, 30000)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({rep}, {cap})" for rep, cap in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSamplePausePoint = 1; $T::TestJudgeSampleSkip = 1; "
+                "$T::TestJudgeSamplePauseRepeat = [int]$row[0]; $T::TestJudgeSamplePauseMs = 150; "
+                f"$rc = $T::ReadWithin('{p}', 0, [int]$row[1], [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestJudgeSamplePauseMs = 0; $T::TestJudgeSamplePauseRepeat = 0; $T::TestJudgeSampleSkip = 0; $T::TestSamplePausePoint = 0; $o.Add(@($rc, $w)) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (rep, cap), (rc, wall) in zip(rows, got):
+            with self.subTest(repeats=rep, cap_ms=cap):
+                if rep * 150 >= cap + 30:
+                    self.assertEqual(rc, 2, "a judgement paused in every bracket answered live after its cap (A1)")
+                if rep * 150 + 500 <= cap:
+                    self.assertEqual(rc, 0, "a judgement whose pauses all ended well before its cap was not OK")
+                if rc == 2:
+                    self.assertFalse(wall, "a cap-bound timeout (no wall end) was labelled the wall end's")
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
+        # A1: the late monotonic reading comes after the bracket's second wall reading
+        self.assertLess(judge.index("long wall2 = DateTime.UtcNow.Ticks + TestWallOffsetTicks;"), judge.index("long monoLate = System.Diagnostics.Stopwatch.GetTimestamp();"))
+        # A2 (the rollback case; a clock step cannot be scheduled from a test: pinned on the code): an earlier snapshot's sighting is carried forward on the
+        # monotonic clock to the labelling reading, never replaced by a later pre-expiry estimate
+        self.assertIn("if (wallSeenOnce && seenAttempt < attempt) { wallEst = Math.Max(wallEst, seenWall + (long)Math.Floor((labelMono - seenMono) * (double)TimeSpan.TicksPerSecond / freq)); }", judge)
+
+    def test_vpgvp1_r13_2d0dc447_a3_a_wall_step_inside_the_room_starts_no_read_after_the_wall_end(self) -> None:
+        """adversary pass 2d0dc447 A3 (blocker, introduced): the load's room read the wall clock ONCE, before its last elapsed reading, so a forward step between the
+        two (the caller paused there) was judged on the stale wall reading and a read, decode, parse or lift step was granted after the wall end. The room now reads
+        the wall clock again after its last elapsed reading and the deadline's end is the nearer of the two mappings. Swept on the load's fake clock: the
+        monotonic clock stands still, the caller's end is 10 s away (8 s of room after the 2 s reserve), and the wall clock steps forward by 0, 5, 7.9, 8.1, 12 or
+        60 s right after the FIRST room's first wall reading. Exact oracle: a step at or past the room (8 s) starts no read and is the deadline's timeout; a
+        smaller one loads every file."""
+        steps = (0.0, 5.0, 7.9, 8.1, 12.0, 60.0)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($step in @(" + ", ".join(repr(s) for s in steps) + ")) { "
+                "$s = & $m { param($step) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); step = [double]$step; walls = 0; reads = 0 }; $global:FC.w = $global:FC.w0; "
+                "$script:VenueLoadClock = @{ elapsedSec = { 0.0 }; utcNow = { $global:FC.walls += 1; $r = [datetime]$global:FC.w; "
+                "if ($global:FC.walls -eq 1) { $global:FC.w = $global:FC.w0.AddSeconds($global:FC.step) }; $r } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(10) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $step; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for step, res in zip(steps, got):
+            with self.subTest(step_s=step):
+                if Fraction(step).limit_denominator(1000) >= 8:
+                    self.assertEqual(res["reads"], 0, f"a read started after the wall end the room's own readings saw: {res}")
+                    self.assertTrue(res["timeout"] and res["deadline"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreaterEqual(res["reads"], 1, res)
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        room = native[native.index("    $room = {"):native.index("    $loaded = $false")]
+        self.assertLess(room.index("$el = $(if"), room.index("$wall2 = $(if"))
+
+    def test_vpgvp1_r13_2d0dc447_a4_no_attribute_extraction_or_scriptblock_build_starts_outside_the_room(self) -> None:
+        """adversary pass 2d0dc447 A4 (major, introduced): after the parse, the attributes of EVERY parameter were extracted with no room check between them, and the
+        two lifted scriptblocks were built in one statement with no check between the builds, so a step that returned past the room still started the next one.
+        ConvertTo-VenueGeneratorContract now asks -Live before each parameter's extraction and after the last; the lift checks the room between the two builds.
+        Swept on a counting -Live that answers live for its first K questions (K = 0..8) over a generator with three parameters: the contract is spent exactly
+        when the room ended before the last question (decode, parse, after the parse, one per parameter, after the last: 7 questions), and complete otherwise."""
+        gen = self.case / "r13-a4-gen.ps1"
+        gen.write_text("param([int]$A, [string]$B, [switch]$C)\n'x'\n", encoding="utf-8")
+        ks = list(range(0, 9))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                f"$bytes = [IO.File]::ReadAllBytes('{gen}'); "
+                "foreach ($k in @(" + ", ".join(str(k) for k in ks) + ")) { "
+                "$global:LC = 0; $global:LK = [int]$k; "
+                "$c = & $m { param($b) ConvertTo-VenueGeneratorContract -Path 'gen.ps1' -Bytes $b -Live { $global:LC += 1; $global:LC -le $global:LK } } $bytes; "
+                "$o.Add([pscustomobject]@{ spent = [bool]$c.spent; params = $(if ($null -ne $c.params) { $c.params.Count } else { -1 }); asked = [int]$global:LC }) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(ks))
+        for k, res in zip(ks, got):
+            with self.subTest(live_answers=k):
+                if k < 7:
+                    self.assertTrue(res["spent"], f"an extraction step started after the room ended: {res}")
+                    self.assertEqual(res["asked"], k + 1, f"work went on after the room answered spent: {res}")
+                else:
+                    self.assertFalse(res["spent"], res)
+                    self.assertEqual(res["params"], 3, res)
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        lift = native[native.index("$x = & $outOfRoom; if ($x) { return $x }   # r12 (4b0179b1 A4): before the scriptblocks are built"):native.index("    # r7 (adversary 51bb0120 A2): the export generator's own job time budget")]
+        self.assertLess(lift.index("$tbSb = $tbAst.Body.GetScriptBlock()"), lift.index("# r13 (adversary 2d0dc447 A4): and between the two builds"))
+        self.assertLess(lift.index("# r13 (adversary 2d0dc447 A4): and between the two builds"), lift.index("$psAst.Body.GetScriptBlock()"))
+
+    def test_vpgvp1_r13_2d0dc447_a5_the_claim_guard_spec_reread_spends_the_budgets_absolute_end(self) -> None:
+        """adversary pass 2d0dc447 A5 (major, introduced): the lease batch's content guard handed each spec re-read only the RELATIVE remainder of its budget, sampled
+        before the read, so a guard worker suspended between that sample and the read got a fresh bound at the read and opened the spec after the budget ended. The
+        budget now carries the monotonic instant it started (New-GuardBudget's start), and every re-read gets the budget's absolute monotonic end. Run on the
+        batch's own functions (lifted from its AST) with the real bounded reader: the budget is 2.5 s and its clock still reads 0.1 s elapsed (the stale sample a
+        suspended worker holds), while its true start lies `off` seconds in the past, for off = 0, 1, 2, 2.3, 2.7, 3, 5 s, on all three spec branches (the plan
+        form's matched-digest read, the plan form's Get-LegSpecRefusal read, the scalar form's matched-digest read). Oracle: the read is TIMEOUT exactly when the
+        budget's end has passed (off >= 2.5 s), OK otherwise."""
+        spec = self.case / "r13-a5-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        sha = hashlib.sha256(spec.read_bytes()).hexdigest()
+        offs = (0.0, 1.0, 2.0, 2.3, 2.7, 3.0, 5.0)
+        branches = (("plan-digest", "$true", sha), ("plan-refusal", "$true", ""), ("scalar-digest", "$false", sha))
+        runner = DV / "Invoke-VenueLeaseBatch.ps1"
+        names = ("'Get-InputContentRefusal', 'Set-GuardProgress', 'Wait-GuardReadSeam', 'Read-SpecBytesWithin', 'Get-BytesSha256', 'Get-SpecReadBoundSec', "
+                 "'Get-SpecReadMonoEnd', 'Get-LegSpecRefusal', 'Get-SpecReadTimestamp', 'New-SpecReadClock', 'Get-BatchNotAfterUtc'")
+        body = (f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{runner}', [ref]$null, [ref]$null); "
+                f"foreach ($n in @({names})) {{ . ([scriptblock]::Create($ast.Find({{ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }}, $true).Extent.Text)) }}; "
+                "$min = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.AssignmentStatementAst] -and $x.Left.Extent.Text -ceq '$script:GuardReadMinSec' }, $true); "
+                "if ($min) { . ([scriptblock]::Create($min.Extent.Text)) }; "
+                "$real = ${function:Read-SpecBytesWithin}; $global:states = [Collections.Generic.List[string]]::new(); "
+                "function Read-SpecBytesWithin { $r = & $real @args; $global:states.Add([string]$r.state); $r }; "
+                "$script:guardProgress = $null; $script:guardDelaySeam = $null; $o = [Collections.Generic.List[object]]::new(); $fq = [Diagnostics.Stopwatch]::Frequency; "
+                "foreach ($row in @(" + ", ".join(f"@('{name}', {mode}, '{s}', {off!r})" for name, mode, s in branches for off in offs) + ")) { "
+                "$legPlanMode = [bool]$row[1]; $global:states.Clear(); "
+                f"$script:guardedInputs = @([pscustomobject]@{{ kind = 'spec'; item = 1; path = '{spec}'; backend = 'cpu'; specSha256 = [string]$row[2] }}); "
+                "$script:guardBudget = [pscustomobject]@{ clock = [pscustomobject]@{ Elapsed = [TimeSpan]::FromSeconds(0.1) }; sec = 2.5; what = 'the test budget'; code = 'SHARE_UNREACHABLE'; "
+                "contentOff = $false; seam = 'claim'; artifactsOff = $true; start = [Diagnostics.Stopwatch]::GetTimestamp() - [long]([double]$row[3] * $fq) }; "
+                "$code = try { [string](Get-InputContentRefusal).code } catch { 'THREW' }; "
+                "$o.Add([pscustomobject]@{ branch = $row[0]; off = [double]$row[3]; state = ($global:states -join ','); code = $code }) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(branches) * len(offs))
+        for res in got:
+            with self.subTest(branch=res["branch"], off_s=res["off"]):
+                if res["off"] >= 2.5:
+                    self.assertEqual(res["state"], "TIMEOUT", f"the re-read opened the spec after the guard's budget ended: {res}")
+                    self.assertEqual(res["code"], "SHARE_UNREACHABLE", res)
+                else:
+                    self.assertEqual(res["state"], "OK", res)
+
+
+    def test_vpgvp1_r13_46688500_a1_a_pause_inside_the_rooms_second_wall_reading_starts_no_step_after_the_cap(self) -> None:
+        """adversary pass 46688500 A1 (blocker, introduced by r13's second wall reading): the room judged expiry and what was left on the elapsed reading taken BEFORE
+        its second wall reading, so a caller paused inside that reading was granted a read, a parse or the digest after its cap. The room now reads the elapsed clock
+        once more after the second wall reading and judges on it. Swept on the load's fake clock (cap 30 s, the caller's end 90 s away): the elapsed clock jumps to
+        0, 15, 29.9, 30.1 or 45 s inside the FIRST room's second wall reading. Exact oracle: a jump at or past the cap starts no read and is the cap's timeout; a
+        smaller one loads every file."""
+        jumps = (0.0, 15.0, 29.9, 30.1, 45.0)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($jump in @(" + ", ".join(repr(j) for j in jumps) + ")) { "
+                "$s = & $m { param($jump) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ m = 0.0; w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); jump = [double]$jump; walls = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { $global:FC.walls += 1; if ($global:FC.walls -eq 2) { $global:FC.m = $global:FC.jump }; $global:FC.w0 } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $jump; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(jumps))
+        for jump, res in zip(jumps, got):
+            with self.subTest(jump_s=jump):
+                if Fraction(jump).limit_denominator(1000) >= 30:
+                    self.assertEqual(res["reads"], 0, f"a read started after the cap the room's last reading saw: {res}")
+                    self.assertTrue(res["timeout"], res)
+                    self.assertFalse(res["deadline"], f"a cap-bound stop (the deadline 88 s away) was labelled the deadline's: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreaterEqual(res["reads"], 1, res)
+
+    def test_vpgvp1_r13_46688500_a4_a2_a_wall_end_seen_passed_before_the_granted_end_labels_the_stop(self) -> None:
+        """adversary pass 46688500 A4 (major, introduced): a room that had run out took its label from the room granted earlier (the cap's), even when the SAME
+        judgement's wall readings put the caller's deadline at or before that granted end (a forward step seen while the cap was live): a deadline stop was the
+        cap's (chain exit 2, not 3). The sticky room now names the deadline when this judgement's deadline end is at or before the granted end (a tie is the
+        wall's). Swept on the load's fake clock: a cap-bound room is granted (cap 30 s, the caller's end 90 s away, 2 s reserve); after the first read the room
+        reads elapsed 29.9 s, the wall clock stepped to s seconds after the start, then elapsed 30.1 s, for s = 10, 60, 87, 89, 92, 120. Exact oracle: the stop is
+        the deadline's exactly when 30.1 + (90 - s) - 2 <= 30 (r14, adversary 0c79a53d A3: the wall reading mapped from the elapsed reading taken AFTER it, never
+        from the earlier 29.9 s; no swept step lies between the two mappings' thresholds, 87.9 and 88.1). A2 (the same-snapshot rollback; a clock step inside one bracket cannot be scheduled from a test:
+        pinned on the code): the label's wall estimate is never below the first wall reading."""
+        steps = (10.0, 60.0, 87.0, 89.0, 92.0, 120.0)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($st in @(" + ", ".join(repr(s) for s in steps) + ")) { "
+                "$s = & $m { param($st) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); s = [double]$st; armed = $false; k = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { if ($global:FC.armed) { $global:FC.k += 1; if ($global:FC.k -eq 1) { 29.9 } else { 30.1 } } else { 0.0 } }; "
+                "utcNow = { if ($global:FC.armed) { $global:FC.w0.AddSeconds($global:FC.s) } else { $global:FC.w0 } } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; $global:FC.armed = $true; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $st; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for st, res in zip(steps, got):
+            with self.subTest(wall_step_s=st):
+                self.assertTrue(res["timeout"], f"a room past its granted end answered: {res}")
+                self.assertEqual(res["reads"], 1, res)
+                by_deadline = Fraction(301, 10) + (90 - Fraction(st).limit_denominator(1000)) - 2 <= 30
+                self.assertEqual(res["deadline"], by_deadline, f"the stop was labelled by the end that passed later: {res}")
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        judge = native[native.index("int Judge(bool entry, out bool wall) {"):native.index("const int SnapshotAttempts")]
+        self.assertIn("long wallEst = left > 0 ? wallNow : Math.Max(wall1, wall1 + (wall2 - wall1) / 2);", judge)
+
+    def test_vpgvp1_r13_2d0dc447_a6_a_contract_path_through_a_link_is_refused_by_the_preflight(self) -> None:
+        """adversary pass 2d0dc447 A6 (major, introduced; = 47e72337 A4): the preflight read the generator contract through a FileStream, which follows links, while
+        the leg holds the same files with OpenNoFollow and refuses a path through a reparse point (DVE_GENERATOR_CHANGED), so a contract file reached through a
+        link passed the preflight and the leg refused it after the probe, the claim or the lease. The contract reads now open each file the way the leg does
+        (-NoFollowRoot: no link followed from the volume's root down). Rows: a file reached through a junction (FAILED), the same file by its plain path (OK),
+        and through the junction without -NoFollowRoot (OK: a spec read, which the leg reads by name too, keeps following)."""
+        root = self.case / "r13-a6"
+        real = root / "real" / "sub"
+        real.mkdir(parents=True)
+        (real / "gen.ps1").write_text("param()\n", encoding="utf-8")
+        got = self.preflight(
+            f"$j = New-Item -ItemType Junction -Path '{root / 'link'}' -Target '{root / 'real'}'; $o = [ordered]@{{}}; "
+            f"$r = Read-VenueLegSpecBytesWithin -Path '{root / 'link' / 'sub' / 'gen.ps1'}' -BoundSec 10 -NoFollowRoot '{root}'; $o['link'] = $r.state; $o['linkWhy'] = [string]$r.error; "
+            f"$o['plain'] = (Read-VenueLegSpecBytesWithin -Path '{real / 'gen.ps1'}' -BoundSec 10 -NoFollowRoot '{root}').state; "
+            f"$o['followed'] = (Read-VenueLegSpecBytesWithin -Path '{root / 'link' / 'sub' / 'gen.ps1'}' -BoundSec 10).state; "
+            "[pscustomobject]$o | ConvertTo-Json -Compress")
+        self.assertEqual(got["link"], "FAILED", got)
+        self.assertIn("link", got["linkWhy"], got)
+        self.assertEqual(got["plain"], "OK", got)
+        self.assertEqual(got["followed"], "OK", got)
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        load = native[native.index("function Get-VenueGeneratorContractSet {"):native.index("function Get-VenueGeneratorContractDigest {")]
+        self.assertIn("-MonoEndTimestamp $r.monoEnd -NoFollowRoot $noFollow", load)
+        self.assertIn("if ($k -cne 'smokeRunner') {", load)
+
+    def test_vpgvp1_r14_0c79a53d_a1_a_no_follow_walk_starts_no_call_after_its_caller_gave_up(self) -> None:
+        """adversary pass 0c79a53d A1 (major, introduced by r13's no-follow open): the no-follow walk opened every component from the volume's root down and queried
+        its attributes with no bound check between those calls, so a component open that returned after the caller gave up (TIMEOUT) was followed by an attribute
+        query and more opens. The walk now judges the read's bound before every open and after it, before the attribute query. Swept on the native seams
+        TestNoFollowOpenPauseMs (one pause on the pool thread right after the FIRST component's open returned; 0 in production) and TestNoFollowCalls (each open and
+        each attribute query): the pause 0, 150, 400, 900 ms x the bound 50 and 200 ms (wall end 10 s away). The caller answers within its bound plus two 50 ms
+        slices plus 400 ms of process slack; a pause at least 150 ms past the bound is TIMEOUT with exactly ONE call made (the paused open); no pause reads OK."""
+        top = self.case / "r14-a1"
+        plain = top / "plain"
+        plain.mkdir(parents=True)
+        gen = plain / "gen.ps1"
+        gen.write_text("param()\n", encoding="utf-8")
+        rows = [(pause, bound) for bound in (50, 200) for pause in (0, 150, 400, 900)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {bound})" for pause, bound in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestNoFollowCalls = 0; $T::TestNoFollowOpenPauseMs = [int]$row[0]; "
+                "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                f"$rc = $T::ReadWithin('{gen}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w, '{top}'); "
+                "$ms = $sw.Elapsed.TotalMilliseconds; $T::TestNoFollowOpenPauseMs = 0; [Threading.Thread]::Sleep([int]$row[0] + 400); "
+                "$o.Add(@($rc, $ms, $T::TestNoFollowCalls)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, bound), (rc, ms, calls) in zip(rows, got):
+            with self.subTest(pause_ms=pause, bound_ms=bound):
+                self.assertLess(ms, bound + 2 * 50 + 400, f"the caller was held {ms:.0f} ms by a paused no-follow open")
+                if pause == 0:
+                    self.assertEqual(rc, 0, "an unpaused no-follow read did not answer OK")
+                    self.assertEqual(calls % 2, 0, f"every open is followed by its attribute query: {calls}")
+                if pause >= bound + 150:
+                    self.assertEqual(rc, 2, "a read whose walk was paused past the bound was not a timeout")
+                    self.assertEqual(calls, 1, f"the walk made {calls - 1} more file-system call(s) after its caller gave up")
+
+    def test_vpgvp1_r14_0c79a53d_a3_a_stale_elapsed_reading_is_no_evidence_the_deadline_passed_first(self) -> None:
+        """adversary pass 0c79a53d A3 (major, introduced): a room that had run out was labelled the deadline's when THIS judgement's deadline end, mapped from the
+        elapsed reading taken BEFORE a wall reading (a conservative mapping for granting room), was at or before the granted end. A caller paused between that
+        elapsed reading and the wall reading had the deadline's end mapped early by the whole pause, so a cap stop was named the deadline's (chain exit 3, not 2).
+        The label's evidence now maps each wall reading from the elapsed reading taken AFTER it (never earlier than the true end). Swept on the load's fake clock:
+        cap 30 s, the caller's end D s after the start (2 s reserve) for D = 31.5, 32, 32.5, 34; after the first read the room reads elapsed 29 s, then the pause
+        ends at P = 30.6, 31, 33 s (every later reading, wall and elapsed, at P). Exact oracle: the stop is the deadline's exactly when D - 2 <= 30."""
+        ends = (Fraction(63, 2), Fraction(32), Fraction(65, 2), Fraction(34))
+        pauses = (Fraction(153, 5), Fraction(31), Fraction(33))
+        rows = [(d, p) for d in ends for p in pauses]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({float(d)!r}, {float(p)!r})" for d, p in rows) + ")) { "
+                "$s = & $m { param($row) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); p = [double]$row[1]; armed = $false; k = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { if ($global:FC.armed) { $global:FC.k += 1; if ($global:FC.k -eq 1) { 29.0 } else { $global:FC.p } } else { 0.0 } }; "
+                "utcNow = { if ($global:FC.armed) { $global:FC.w0.AddSeconds($global:FC.p) } else { $global:FC.w0 } } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; $global:FC.armed = $true; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds([double]$row[0]) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (d, p), res in zip(rows, got):
+            with self.subTest(deadline_s=float(d), pause_end_s=float(p)):
+                self.assertTrue(res["timeout"], f"a room past its granted end answered: {res}")
+                self.assertEqual(res["reads"], 1, res)
+                self.assertEqual(res["deadline"], d - 2 <= 30, f"the stop was labelled by the end that passed later: {res}")
+
+    def test_vpgvp1_r14_0c79a53d_a4_a_deadline_stop_seen_inside_the_parse_survives_a_wall_rollback(self) -> None:
+        """adversary pass 0c79a53d A4 (major, introduced): the parse's liveness callback (-Live) answered only whether the room was live, so a deadline stop it saw
+        (a forward wall step while the cap was live) lost its cause; the outer room check after it, with the wall clock stepped back, labelled the spent parse by
+        the cap (chain exit 2, not 3). A stop the room labels the deadline's now stays the deadline's for the rest of the load. Swept on the load's fake clock: cap
+        30 s, the caller's end 90 s after the start (2 s reserve); the first parse's liveness callback reads elapsed 29.9 s, the wall clock stepped to s seconds after
+        the start, then elapsed 30.1 s, for s = 60, 87, 89, 120; after the callback the wall clock is back at 30.2 s (elapsed 30.2 s). Exact oracle: the stop is
+        the deadline's exactly when 30.1 + (90 - s) - 2 <= 30 (the wall reading mapped from the elapsed reading taken after it, as the A3 label)."""
+        steps = (Fraction(60), Fraction(87), Fraction(89), Fraction(120))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($st in @(" + ", ".join(repr(float(s)) for s in steps) + ")) { "
+                "$s = & $m { param($st) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); s = [double]$st; phase = 'start'; k = 0; parses = 0; lv = $null }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { switch ($global:FC.phase) { 'step' { $global:FC.k += 1; if ($global:FC.k -eq 1) { 29.9 } else { 30.1 } } 'back' { 30.2 } default { 0.0 } } }; "
+                "utcNow = { switch ($global:FC.phase) { 'step' { $global:FC.w0.AddSeconds($global:FC.s) } 'back' { $global:FC.w0.AddSeconds(30.2) } default { $global:FC.w0 } } } }; "
+                "$global:FCo = @{ conv = ${function:ConvertTo-VenueGeneratorContract} }; "
+                "Set-Item function:script:ConvertTo-VenueGeneratorContract { param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes, [scriptblock]$Live = $null) "
+                "$global:FC.parses += 1; if ($global:FC.parses -gt 1 -or $null -eq $Live) { return (& $global:FCo.conv -Path $Path -Bytes $Bytes -Live $Live) }; $global:FC.lv = $Live; "
+                "& $global:FCo.conv -Path $Path -Bytes $Bytes -Live { if ($global:FC.phase -ceq 'start') { $global:FC.phase = 'step'; $x = & $global:FC.lv; $global:FC.phase = 'back'; $x } else { & $global:FC.lv } } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:ConvertTo-VenueGeneratorContract $global:FCo.conv; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ parses = [int]$global:FC.parses; phase = [string]$global:FC.phase; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $st; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for st, res in zip(steps, got):
+            with self.subTest(wall_step_s=float(st)):
+                self.assertEqual(res["parses"], 1, res)
+                self.assertEqual(res["phase"], "back", f"the liveness callback never ran: {res}")
+                self.assertTrue(res["timeout"], f"a parse whose room ran out answered: {res}")
+                by_deadline = Fraction(301, 10) + (90 - st) - 2 <= 30
+                self.assertEqual(res["deadline"], by_deadline, f"the stop was labelled by the end that passed later: {res}")
+
+    def test_vpgvp1_r14_9984f5f0_a1_a_room_spent_at_its_own_grant_is_labelled_on_the_upper_mapping(self) -> None:
+        """adversary pass 9984f5f0 A1 (major, introduced): a room spent at the very judgement that granted it (no earlier grant) took its label from the granting
+        mapping ($dlEnd, mapped from the elapsed reading taken BEFORE the wall reading), so a caller paused between those readings had the deadline's end mapped
+        early by the whole pause and a cap stop was named the deadline's (chain exit 3, not 2). Such a stop is now the deadline's only when the cap had not passed
+        at the late reading or the upper mapping ($dlUp) puts the deadline at or before the cap. Swept on the load's fake clock, on the load's FIRST room: cap 30 s,
+        the caller's end D s after the start (2 s reserve) for D = 31.5, 32, 32.5, 34; the room's first elapsed reading is 0 s, then the pause ends at P = 30.6, 31,
+        33 s (every later reading, wall and elapsed, at P). Exact oracle: no read starts, and the stop is the deadline's exactly when D - 2 <= 30."""
+        ends = (Fraction(63, 2), Fraction(32), Fraction(65, 2), Fraction(34))
+        pauses = (Fraction(153, 5), Fraction(31), Fraction(33))
+        rows = [(d, p) for d in ends for p in pauses]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({float(d)!r}, {float(p)!r})" for d, p in rows) + ")) { "
+                "$s = & $m { param($row) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); p = [double]$row[1]; k = 0; reads = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { $global:FC.k += 1; if ($global:FC.k -le 2) { 0.0 } else { $global:FC.p } }; "
+                "utcNow = { $global:FC.w0.AddSeconds($global:FC.p) } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds([double]$row[0]) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (d, p), res in zip(rows, got):
+            with self.subTest(deadline_s=float(d), pause_end_s=float(p)):
+                self.assertTrue(res["timeout"], f"a room spent at its grant answered: {res}")
+                self.assertEqual(res["reads"], 0, res)
+                self.assertEqual(res["deadline"], d - 2 <= 30, f"the stop was labelled by the end that passed later: {res}")
+
+    def test_vpgvp1_r14_9984f5f0_a2_a_cap_stop_seen_inside_the_parse_is_not_relabelled_by_a_later_wall_step(self) -> None:
+        """adversary pass 9984f5f0 A2 (major, introduced by r14's deadline latch): the latch kept only a DEADLINE stop, so a cap stop the parse's liveness
+        callback saw (elapsed 30.1 s, wall 30.1 s, the deadline 88 s away) was relabelled the deadline's by the outer room check after the wall clock stepped
+        forward (chain exit 3, not 2). The FIRST stop the room labels now keeps its label, either way (as the reader's latch). Swept on the load's fake clock: cap
+        30 s, the caller's end 90 s after the start; the callback reads elapsed and wall at 30.1 s; the outer check reads elapsed 30.2 s and the wall stepped to s
+        seconds after the start, s = 60, 87, 89, 120. Exact oracle: the callback's stop is the cap's (30.1 + (90 - 30.1) - 2 > 30), so every row is the cap's."""
+        steps = (Fraction(60), Fraction(87), Fraction(89), Fraction(120))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($st in @(" + ", ".join(repr(float(s)) for s in steps) + ")) { "
+                "$s = & $m { param($st) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); s = [double]$st; phase = 'start'; parses = 0; lv = $null }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { switch ($global:FC.phase) { 'step' { 30.1 } 'back' { 30.2 } default { 0.0 } } }; "
+                "utcNow = { switch ($global:FC.phase) { 'step' { $global:FC.w0.AddSeconds(30.1) } 'back' { $global:FC.w0.AddSeconds($global:FC.s) } default { $global:FC.w0 } } } }; "
+                "$global:FCo = @{ conv = ${function:ConvertTo-VenueGeneratorContract} }; "
+                "Set-Item function:script:ConvertTo-VenueGeneratorContract { param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes, [scriptblock]$Live = $null) "
+                "$global:FC.parses += 1; if ($global:FC.parses -gt 1 -or $null -eq $Live) { return (& $global:FCo.conv -Path $Path -Bytes $Bytes -Live $Live) }; $global:FC.lv = $Live; "
+                "& $global:FCo.conv -Path $Path -Bytes $Bytes -Live { if ($global:FC.phase -ceq 'start') { $global:FC.phase = 'step'; $x = & $global:FC.lv; $global:FC.phase = 'back'; $x } else { & $global:FC.lv } } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(90) } "
+                "finally { Set-Item function:script:ConvertTo-VenueGeneratorContract $global:FCo.conv; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ parses = [int]$global:FC.parses; phase = [string]$global:FC.phase; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $st; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for st, res in zip(steps, got):
+            with self.subTest(wall_step_s=float(st)):
+                self.assertEqual(res["parses"], 1, res)
+                self.assertEqual(res["phase"], "back", f"the liveness callback never ran: {res}")
+                self.assertTrue(res["timeout"], f"a parse whose room ran out answered: {res}")
+                self.assertFalse(Fraction(301, 10) + (90 - Fraction(301, 10)) - 2 <= 30)
+                self.assertFalse(res["deadline"], f"a cap stop already seen was relabelled the deadline's by a later wall step: {res}")
+
+    def test_vpgvp1_r15_b64c54d3_a1_a_wall_step_after_the_second_wall_reading_never_answers_live_past_the_wall_end(self) -> None:
+        """adversary pass b64c54d3 A1 (major, introduced): the final judgement read wall1, monoNow, wall2, then monoLate, and judged its LIVE answer on monoLate
+        but on the wall reading taken BEFORE it, so a forward wall-clock step between wall2 and monoLate (past NotAfterUtc) was never seen and ReadWithin answered
+        OK after the wall end. The judgement now reads the wall clock a third time after monoLate: a live answer needs the wall end unspent at that reading too,
+        and a late bracket (wall2..wall3) wider than the tight width is taken again before a live answer. Swept on the new native seam (TestWallStepTicks added to
+        the wall clock once, on the caller's judgement, right after its second wall reading; TestWallStepSkip 0 = the wait's first judgement, 1 = the final
+        judgement when the read is fast): the wall end D = 1000 and 4000 ms away x the step S = 0, D - 600, D + 50, D + 1000 and 60000 ms, cap 30 s, after one
+        warm-up read. Exact oracle: a step at or past the wall end (S >= D) is TIMEOUT, labelled the wall end's (the cap is 30 s away); a step that ends at least
+        500 ms before it (S + 500 <= D) is OK."""
+        p = self.case / "r15-b64c54d3-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(sk, d, s) for sk in (0, 1) for d in (1000, 4000) for s in (0, d - 600, d + 50, d + 1000, 60000)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({sk}, {d}, {s})" for sk, d, s in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestWallOffsetTicks = [long]0; $T::TestWallStepSkip = [int]$row[0]; "
+                "$T::TestWallStepTicks = [long]$row[2] * [TimeSpan]::TicksPerMillisecond; $na = [DateTime]::UtcNow.AddMilliseconds([int]$row[1]).Ticks; "
+                f"$rc = $T::ReadWithin('{p}', 0, 30000, $na, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestWallStepTicks = [long]0; $T::TestWallStepSkip = 0; $T::TestWallOffsetTicks = [long]0; $o.Add(@($rc, $w)) }; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (sk, d, s), (rc, wall) in zip(rows, got):
+            with self.subTest(skip=sk, wall_end_ms=d, step_ms=s):
+                if s >= d:
+                    self.assertEqual(rc, 2, "a read judged after a wall step past the wall end answered OK (A1)")
+                    self.assertTrue(wall, "a timeout the wall end stopped (the cap 30 s away) was labelled the cap's")
+                if s + 500 <= d:
+                    self.assertEqual(rc, 0, "a read whose wall step ended well before the wall end was not OK")
+
+    def test_vpgvp1_r15_b64c54d3_a1_sibling_a_wall_step_after_the_rooms_second_wall_reading_starts_no_read_after_the_wall_end(self) -> None:
+        """adversary pass b64c54d3 A1, its sibling in the load's room (class sweep): the room read el0, wall, el, wall2, elLate and granted room on elLate but on
+        the wall readings taken BEFORE it, so a forward wall step between wall2 and elLate (past the caller's end) was never seen and a read was granted after the
+        wall end. The room now reads the wall clock a third time after elLate, and the deadline's end is the nearest of the three mappings. Swept on the load's fake
+        clock: the elapsed clock stands still, the caller's end is 10 s away (8 s of room after the 2 s reserve), and the wall clock steps forward by 0, 5, 7.9,
+        8.1, 12 or 60 s right after the FIRST room's SECOND wall reading. Exact oracle: a step at or past the room (8 s) starts no read and is the deadline's
+        timeout (the cap is 30 s away); a smaller one loads every file."""
+        steps = (Fraction(0), Fraction(5), Fraction(79, 10), Fraction(81, 10), Fraction(12), Fraction(60))
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($step in @(" + ", ".join(repr(float(s)) for s in steps) + ")) { "
+                "$s = & $m { param($step) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); step = [double]$step; walls = 0; reads = 0 }; $global:FC.w = $global:FC.w0; "
+                "$script:VenueLoadClock = @{ elapsedSec = { 0.0 }; utcNow = { $global:FC.walls += 1; $r = [datetime]$global:FC.w; "
+                "if ($global:FC.walls -eq 2) { $global:FC.w = $global:FC.w0.AddSeconds($global:FC.step) }; $r } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $global:FC.w0.AddSeconds(10) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ reads = [int]$global:FC.reads; error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $step; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(steps))
+        for step, res in zip(steps, got):
+            with self.subTest(step_s=float(step)):
+                if step >= 10 - 2:
+                    self.assertEqual(res["reads"], 0, f"a read started after the wall end the room's third reading saw: {res}")
+                    self.assertTrue(res["timeout"] and res["deadline"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreaterEqual(res["reads"], 1, res)
+
+    def test_vpgvp1_r12_0d93e1bc_a2_the_cap_counts_from_entry_whatever_paused_the_entry(self) -> None:
+        """adversary pass 0d93e1bc A2 (introduced): ReadWithin judged its entry with an elapsed time of 0 and built the bound (the cap's start) only AFTER that
+        judgement, so a caller paused inside or after its entry judgement got the pause back: BoundSec 0.050 with a 200 ms pause opened the file and answered OK
+        after about 205 ms. The bound is now built FIRST and the entry is judged on it. Swept on the native entry seam (TestEntrySamplePauseMs at TestSamplePausePoint
+        0, between the first wall and the monotonic reading, and 1, after the monotonic reading): the pause 0, 200, 400 ms x the cap 50 and 150 ms (wall end 30 s
+        away): a pause at least 50 ms past the cap is TIMEOUT, the cap's; an unpaused read is OK."""
+        p = self.case / "r12-0d93e1bc-a2.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pt, pause, cap) for pt in (0, 1) for cap in (50, 150) for pause in (0, 200, 400)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"$b = $null; $e = $null; $id = $null; $w = $false; [void]$T::ReadWithin('{p}', 0, 30000, [long]0, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "foreach ($row in @(" + ", ".join(f"@({pt}, {pause}, {cap})" for pt, pause, cap in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSamplePausePoint = [int]$row[0]; $T::TestEntrySamplePauseMs = [int]$row[1]; "
+                f"$rc = $T::ReadWithin('{p}', 0, [int]$row[2], [DateTime]::UtcNow.AddSeconds(30).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestEntrySamplePauseMs = 0; $T::TestSamplePausePoint = 0; $o.Add(@($rc, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pt, pause, cap), (rc, wall) in zip(rows, got):
+            with self.subTest(point=pt, pause_ms=pause, cap_ms=cap):
+                if pause >= cap + 50:
+                    self.assertEqual(rc, 2, "a read whose entry was paused past its cap answered OK (the cap started after the entry)")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+                elif pause == 0:
+                    self.assertEqual(rc, 0, "an unpaused read was not OK")
+
+    def test_vpgvp1_r12_0d93e1bc_a5_the_label_is_the_end_that_passed_first_exact_oracle(self) -> None:
+        """adversary pass 0d93e1bc A5: the label of a spent bound (VenueLegSpecNative.FirstEndIsWall) is a pure function of one snapshot: the wall end names the stop
+        exactly when it is spent and it passed no later than every other SPENT end, each end's overshoot measured at the monotonic reading (the wall's from the wall
+        reading just before it, in 100-ns ticks; the cap's and the monotonic end's from Stopwatch timestamps). Swept against an exact oracle (Fraction) over the
+        cap's overshoot -1, 0, +1 and +5000000 timestamp units past 1 s (cap 1000 ms and 0 ms), the wall overshoot -1, 0, 1, 5000000, 5000001 ticks and none, the
+        monotonic end's overshoot -1, 0, 1, 5000000 units and none, wallSpent both ways, at 10 MHz and 3 MHz: every combination (ties are the wall's)."""
+        freqs = (10_000_000, 3_000_000)
+        caps = (1000, 0)
+        ks = (-1, 0, 1, 5_000_000)
+        wos = (-1, 0, 1, 5_000_000, 5_000_001, None)
+        mos = (-1, 0, 1, 5_000_000, None)
+        spents = (True, False)
+        now, start = 638_000_000_000_000_000, 5_000_000_000
+        rows = [(f, c, k, wo, mo, sp) for f in freqs for c in caps for k in ks for wo in wos for mo in mos for sp in spents]
+        ps_list = lambda xs: "@(" + ", ".join("$null" if x is None else ("$true" if x is True else ("$false" if x is False else str(x))) for x in xs) + ")"
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"foreach ($f in {ps_list(freqs)}) {{ foreach ($c in {ps_list(caps)}) {{ foreach ($k in {ps_list(ks)}) {{ foreach ($wo in {ps_list(wos)}) {{ "
+                f"foreach ($mo in {ps_list(mos)}) {{ foreach ($sp in {ps_list(spents)}) {{ "
+                f"$mn = [long]{start} + [long]$f + [long]$k; $na = $(if ($null -eq $wo) {{ [long]0 }} else {{ [long]{now} - [long]$wo }}); "
+                "$me = $(if ($null -eq $mo) { [long]0 } else { $mn - [long]$mo }); "
+                f"$o.Add([bool]$T::FirstEndIsWall([bool]$sp, [long]$c, [long]{start}, $na, [long]{now}, $me, $mn, [long]$f)) }} }} }} }} }} }}; "
+                "ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (f, c, k, wo, mo, sp), label in zip(rows, got):
+            elapsed = Fraction(f + k, f)                      # seconds since the bound's start, at the monotonic reading
+            cap_over = elapsed - Fraction(c, 1000)
+            cap_spent = c <= 0 or cap_over >= 0
+            want = sp and wo is not None
+            if want and cap_spent and cap_over > Fraction(wo, 10_000_000):
+                want = False
+            if want and mo is not None and mo >= 0 and Fraction(mo, f) > Fraction(wo, 10_000_000):
+                want = False
+            with self.subTest(freq=f, cap_ms=c, cap_k=k, wall_over_ticks=wo, mono_over_units=mo, wall_spent=sp):
+                self.assertEqual(label, want)
+
+    def test_vpgvp1_r12_0d93e1bc_a6_the_room_never_maps_the_monotonic_end_from_an_older_reading(self) -> None:
+        """adversary pass 0d93e1bc A6 (introduced): the load's room mapped the caller's -MonoEndTimestamp onto its elapsed clock from a timestamp read BEFORE the
+        elapsed readings, so a caller paused between them (timestamp at T0+10 ms, elapsed at T0+150 ms, the end at T0+100 ms) kept the old 90 ms remainder on top of
+        the newer elapsed reading, reported a live room and started the export lift past the caller's end. The end is now mapped from a timestamp read AFTER the
+        last elapsed reading (a pause can only shorten the room). Swept with a real pause inside the room's first elapsed reading (the seam clock runs on a real
+        Stopwatch): the pause 150, 300 ms with the end 100 ms away and 400, 600 ms with it 300 ms away: no lift, the timeout (the cap's: no deadline). Control: no
+        pause with the end 5 s away: the lift runs and the load answers."""
+        rows = [(150, 100), (300, 100), (400, 300), (600, 300), (0, 5000)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({pz}, {e})" for pz, e in rows) + ")) { "
+                "$s = & $m { param($pz, $e) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$p = Get-VenueGeneratorContractSet -Kind export -ReadBoundSec 30; if ($p.error) { throw ('prime failed: ' + $p.error) }; $script:VenueGeneratorExportLifted = $null; "
+                "$global:FC = @{ n = 0; pz = [int]$pz; consts = 0; sw = [Diagnostics.Stopwatch]::StartNew() }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { $global:FC.n++; if ($global:FC.n -eq 2 -and $global:FC.pz -gt 0) { [Threading.Thread]::Sleep($global:FC.pz) }; $global:FC.sw.Elapsed.TotalSeconds }; "
+                "utcNow = { [DateTime]::UtcNow } }; "
+                "$global:FCo = @{ const = ${function:Get-VenueConstantAstValue} }; "
+                "Set-Item function:script:Get-VenueConstantAstValue { param([System.Management.Automation.Language.Ast]$Ast) $global:FC.consts++; & $global:FCo.const -Ast $Ast }; "
+                "$me = [Diagnostics.Stopwatch]::GetTimestamp() + [long]([Diagnostics.Stopwatch]::Frequency * [int]$e / 1000.0); "
+                "try { $r = Get-VenueGeneratorContractSet -Kind export -ReadBoundSec 30 -MonoEndTimestamp $me } "
+                "finally { Set-Item function:script:Get-VenueConstantAstValue $global:FCo.const; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline; consts = [int]$global:FC.consts } } $row[0] $row[1]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pz, e), res in zip(rows, got):
+            with self.subTest(pause_ms=pz, mono_end_ms=e):
+                if pz >= e + 50:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertFalse(res["deadline"], res)
+                    self.assertEqual(res["consts"], 0, f"the export lift ran past the caller's monotonic end: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreater(res["consts"], 0, res)
+
+    def test_vpgvp1_r12_0d93e1bc_a4_no_decode_or_parse_starts_after_a_hash_spent_the_room(self) -> None:
+        """adversary pass 0d93e1bc A4 (introduced): ConvertTo-VenueGeneratorContract hashed, decoded and parsed a generator file in one go, so a hash that ended past
+        the room (started at 29.990 s of a 30 s cap) still decoded and ran Parser.ParseInput after it, and the timeout came only after the parse. The load now hands
+        it the room (-Live) and the room is judged before the decode and before the parse. Swept on the load's fake clock (the first hash advances it): 0, 30.5,
+        60 s under a 30 s cap with no deadline: past the room the timeout and NO file parsed (no contract came back with an AST); under it the load answers."""
+        rows = (0.0, 30.5, 60.0)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(repr(s) for s in rows) + ")) { "
+                "$s = & $m { param($susp) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp; hashes = 0; converts = 0; parsed = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
+                "$global:FCo = @{ parse = ${function:ConvertTo-VenueGeneratorContract}; sha = ${function:Get-VenueLegSpecSha256} }; "
+                "Set-Item function:script:Get-VenueLegSpecSha256 { param([AllowEmptyCollection()][byte[]]$Bytes) $h = & $global:FCo.sha -Bytes $Bytes; "
+                "if ($global:FC.hashes -eq 0) { $global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp) }; $global:FC.hashes++; $h }; "
+                "Set-Item function:script:ConvertTo-VenueGeneratorContract { $c = & $global:FCo.parse @args; $global:FC.converts++; if ($null -ne $c.ast) { $global:FC.parsed++ }; $c }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 } "
+                "finally { Set-Item function:script:ConvertTo-VenueGeneratorContract $global:FCo.parse; Set-Item function:script:Get-VenueLegSpecSha256 $global:FCo.sha; "
+                "$script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; converts = [int]$global:FC.converts; parsed = [int]$global:FC.parsed } } $row; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for susp, res in zip(rows, got):
+            with self.subTest(hash_took_s=susp):
+                if susp >= 30.0:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertGreater(res["converts"], 0, f"the first file was not converted (the fixture missed the hash inside the conversion): {res}")
+                    self.assertEqual(res["parsed"], 0, f"a file was decoded and parsed after its hash spent the room: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreater(res["parsed"], 0, res)
+
+    def test_vpgvp1_r4_p7_a7_a8_bytes_only_mode_adds_no_generator_rule_and_every_bound_kind_resolves(self) -> None:
+        """r4 adversary pass 7 A7: -NoGeneratorContract (the content guard's mode for changed bytes) still ran this card's argument build and combination rules, so a spec
+        changed only by generatorArgs.qualityMode 'hq' on cuda was LEG_SPEC_INVALID (DUAL_VENUE_QUALITY_MODE_CPU_ONLY) where the base answered SPEC_CHANGED_AFTER_PREFLIGHT.
+        Now '' under the switch (the guard then says SPEC_CHANGED_AFTER_PREFLIGHT); the full predicate still refuses it. A8: ValidateSet binds 'ex'+U+00AD+'port' and
+        'play'+U+200D+'back' (a culture compare ignores those code points) but the ordinal lookup had no entry: each bound kind now resolves to its member's contract."""
+        spec = self.case / "p7-a7.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "generatorArgs": {"qualityMode": "hq"}}), encoding="utf-8")
+        got = self.preflight(
+            f"$b = [IO.File]::ReadAllBytes('{spec}'); "
+            "$only = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback' -NoGeneratorContract; "
+            "$full = Get-VenueLegSpecRefusal -Bytes $b -Path 'x' -Backend 'cuda' -PlannedLegType 'playback'; "
+            "$ex = @(Get-VenueGeneratorContractPaths -Kind ('ex' + [char]0x00AD + 'port')); $pb = @(Get-VenueGeneratorContractPaths -Kind ('play' + [char]0x200D + 'back')); "
+            "[pscustomobject]@{ only = [string]$only.code; full = [string]$full.code; fullWhy = [string]$full.reason; ex = $ex; pb = $pb; "
+            "exWant = @(Get-VenueGeneratorContractPaths -Kind export); pbWant = @(Get-VenueGeneratorContractPaths -Kind playback); "
+            "dEx = (Get-VenueGeneratorContractSha256 -Kind ('ex' + [char]0x00AD + 'port')); dExWant = (Get-VenueGeneratorContractSha256 -Kind export) } | ConvertTo-Json -Compress")
+        self.assertEqual(got["only"], "", got)
+        self.assertEqual(got["full"], "LEG_SPEC_INVALID", got)
+        self.assertIn("DUAL_VENUE_QUALITY_MODE_CPU_ONLY", got["fullWhy"], got)
+        self.assertEqual((got["ex"], got["pb"]), (got["exWant"], got["pbWant"]), got)
+        self.assertEqual(len(got["ex"]), 10)   # r5 (47e72337 A3; pass 3c75e363 A1): six, then the resolver, its verifier, the consent table and the venue table
+        self.assertRegex(got["dEx"], r"^[0-9a-f]{64}$")
+        self.assertEqual(got["dEx"], got["dExWant"])
+
+    def test_vpgvp1_r4_a3_the_leg_locks_the_preflights_contract_list(self) -> None:
+        """r3 adversary pass 6 A3: the leg hashed and held three files, while the export generator also opens the playback generator (its template), reparses
+        DualVenueRunner.psm1 and embeds AttrCudaOwnerFootage.psm1 by name (and playback embeds the latter), so a dependent replaced after the preflight ran unjudged.
+        Both now take ONE list (Get-VenueGeneratorContractPaths); pinned here to every file each generator names beside its own folder."""
+        got = self.preflight("[pscustomobject]@{ playback = @(Get-VenueGeneratorContractPaths -Kind playback); export = @(Get-VenueGeneratorContractPaths -Kind export) } | ConvertTo-Json -Compress")
+        bachelor = DV.parent / "bachelor"
+        # r5 (adversary 47e72337 A3): then the owner-clip resolver, its verifier and the consent table (both kinds), and the venue table (playback)
+        consent = [DV.parent.parent / "gates" / "resolve_consented_clip.py", DV.parent.parent / "gates" / "verify_consented_footage.py", DV.parent.parent / "hooks" / "mlv-never-authorized.py"]
+        want = {"playback": [bachelor / "playback-attr-3-cuda-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "AttrCudaOwnerFootage.psm1",
+                             *consent, DV / "venues.json"],
+                "export": [bachelor / "export-stage-job.ps1", bachelor / "AttrCudaArtifacts.psm1", DV.parent / "gui-smoke-length-gate.ps1", bachelor / "playback-attr-3-cuda-job.ps1",
+                           bachelor / "AttrCudaOwnerFootage.psm1", DV / "DualVenueRunner.psm1", *consent, DV / "venues.json"]}
+        for kind, files in want.items():
+            with self.subTest(kind):
+                self.assertEqual([Path(p).resolve() for p in got[kind]], [f.resolve() for f in files])
+        export_gen = (bachelor / "export-stage-job.ps1").read_text(encoding="utf-8")
+        for name in ("playback-attr-3-cuda-job.ps1", "AttrCudaOwnerFootage.psm1", "DualVenueRunner.psm1", "AttrCudaArtifacts.psm1", "gui-smoke-length-gate.ps1"):
+            self.assertIn(name, export_gen)
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        self.assertIn("$contractPaths = @(Get-VenueGeneratorContractPaths -Kind", leg)
+        self.assertIn("$lockedShas.Count -eq $contractPaths.Count", leg)
+
+    def test_vpgvp1_r3_a5_the_batch_deadline_survives_get_variable_defaults(self) -> None:
+        """r2 adversary pass 4 A5: the batch read its deadline through Get-Variable, so an in-process caller's $PSDefaultParameterValues['Get-Variable:Exclude'] = 'deadline'
+        made Get-BatchNotAfterUtc answer $null (no absolute end) and Get-SpecReadBoundSec the 120 s cap: a stalled generator read held the batch past -DeadlineUtc. Both now
+        read $script:deadline itself. Run on the two functions as the batch defines them (lifted with the PowerShell parser), under each default that could hide it."""
+        src = DV / "Invoke-VenueLeaseBatch.ps1"
+        for label, default in (("exclude", "@{ 'Get-Variable:Exclude' = 'deadline' }"), ("scope", "@{ 'Get-Variable:Scope' = 'Global' }"),
+                               ("valueonly", "@{ 'Get-Variable:ValueOnly' = $false }"), ("none", "@{}")):
+            script = (f"$ErrorActionPreference='Stop'; $t = $null; $e = $null; $ast = [System.Management.Automation.Language.Parser]::ParseFile('{src}', [ref]$t, [ref]$e); "
+                      "foreach ($n in 'Get-BatchNotAfterUtc', 'Get-SpecReadBoundSec') { $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n }.GetNewClosure(), $true); "
+                      ". ([scriptblock]::Create($f.Extent.Text)) }; "
+                      f"$deadline = [DateTime]::UtcNow.AddSeconds(15); $PSDefaultParameterValues = {default}; "
+                      "$na = Get-BatchNotAfterUtc; $b = Get-SpecReadBoundSec; "
+                      "[pscustomobject]@{ same = ($na -is [datetime] -and $na -eq $deadline); bound = [double]$b } | ConvertTo-Json -Compress")
+            r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            got = json.loads(r.stdout.strip().splitlines()[-1])
+            with self.subTest(label):
+                self.assertTrue(got["same"], got)
+                self.assertLess(got["bound"], 13.5, got)
+
+    def test_vpgvp1_r5_a3_the_consent_resolver_and_venue_table_are_in_the_contract(self) -> None:
+        """r4 adversary pass 8 (47e72337) A3: the generators run tools/gates/resolve_consented_clip.py as a child (playback :608/:758, export :547/:566), which imports
+        verify_consented_footage.py and loads tools/hooks/mlv-never-authorized.py by path, and the playback generator reads dual-venue/venues.json (:534); none was in the
+        digest or the leg's held set, so a resolver gone after the preflight passed the digest and failed inside the generator. Each is now a hashed-only contract file of
+        the kinds that load it: held unreadable (FileShare.None), each refuses that kind's load as GENERATOR_UNREADABLE naming it; the venue table never refuses export."""
+        tools = DV.parent.parent
+        files = {"resolve_consented_clip.py": (tools / "gates" / "resolve_consented_clip.py", ("playback", "export")),
+                 "verify_consented_footage.py": (tools / "gates" / "verify_consented_footage.py", ("playback", "export")),
+                 "mlv-never-authorized.py": (tools / "hooks" / "mlv-never-authorized.py", ("playback", "export")),
+                 # r5 pass 3c75e363 A1: the export generator reads the venue table too (export-stage-job.ps1 :547/:559 run the playback template's table read)
+                 "venues.json": (DV / "venues.json", ("playback", "export"))}
+        for leaf, (path, kinds) in files.items():
+            got = self.preflight(
+                f"$h = [IO.FileStream]::new('{path}', [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None); $o = [ordered]@{{}}; "
+                "try { foreach ($k in 'playback', 'export') { $m = Get-Module VenueLegSpecPreflight; "
+                "$s = & $m { param($k) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; Get-VenueGeneratorContractSet -Kind $k -ReadBoundSec 30 } $k; "
+                "$o[$k] = [string]$s.error } } finally { $h.Dispose() }; "
+                "$o['playbackList'] = @(Get-VenueGeneratorContractPaths -Kind playback); $o['exportList'] = @(Get-VenueGeneratorContractPaths -Kind export); "
+                "[pscustomobject]$o | ConvertTo-Json -Compress")
+            for kind in ("playback", "export"):
+                listed = [Path(p).resolve() for p in got[f"{kind}List"]]
+                with self.subTest(leaf=leaf, kind=kind):
+                    if kind in kinds:
+                        self.assertTrue(got[kind].startswith("GENERATOR_UNREADABLE"), got)
+                        self.assertIn(leaf, got[kind])
+                        self.assertIn(path.resolve(), listed)
+                    else:
+                        self.assertEqual(got[kind], "", got)
+                        self.assertNotIn(path.resolve(), listed)
+
+    R5_A5_SWEEP_PS = r"""
+param([string]$Src, [string]$Rows, [string]$Out)
+$ErrorActionPreference = 'Stop'
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+foreach ($n in 'Get-LegSpecRefusal', 'Get-ScalarLegShapeRefusal', 'Get-BytesSha256', 'Get-SpecReadMonoEnd') {
+    $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n }.GetNewClosure(), $true)
+    if ($null -eq $f) { continue }   # (r6: the RED run on a tree without Get-SpecReadMonoEnd)
+    . ([scriptblock]::Create($f.Extent.Text))
+}
+# r6 (adversary 3c75e363 A2): the fake monotonic instant the spec preflight samples before its bound; the load's absolute end must be derived from it
+function Get-SpecReadTimestamp { [long]$global:FC.t0 }
+# the fake clock: the spec read costs its row's time; the room now is min(120 s cap, the deadline's room less what has passed), as Get-SpecReadBoundSec computes it
+function New-SpecReadClock { $o = [pscustomobject]@{}; $o | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds([double]$global:FC.m) }; $o }
+function Get-SpecReadBoundSec { [Math]::Min(120.0, [double]$global:FC.room - [double]$global:FC.m) }
+function Read-SpecBytesWithin([string]$Path, [double]$BoundSec, [int]$DelayMs = 0) {
+    $global:FC.specBound = $BoundSec
+    if ([double]$global:FC.read -ge $BoundSec) { $global:FC.m += [Math]::Max(0.0, $BoundSec); return [pscustomobject]@{ state = 'TIMEOUT'; bytes = $null; error = '' } }
+    $global:FC.m += [double]$global:FC.read
+    [pscustomobject]@{ state = 'OK'; bytes = [Text.Encoding]::UTF8.GetBytes('{}'); error = '' }
+}
+function Get-VenueLegSpecRefusal { param([byte[]]$Bytes, [string]$Path, [string]$Backend, [string]$PlannedLegType, $NotAfterUtc, [double]$GeneratorReadBoundSec, [long]$GeneratorMonoEndTimestamp = 0)
+    $global:FC.gen = $GeneratorReadBoundSec; $global:FC.mono = $GeneratorMonoEndTimestamp; @{ code = ''; reason = ''; judged = $false; sha256 = '' } }
+function Get-VenuePlannedLegType { param([string]$SpecText) 'playback' }
+function Get-BatchNotAfterUtc { $null }
+function Get-SpecDigestKey([string]$Path) { $Path }
+function Get-DvLegSpecShapeRefusal { param($Spec) $null }
+$script:SpecShapeSha256 = @{}
+$Backend = 'cpu'
+$res = [Collections.Generic.List[object]]::new()
+foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
+    $global:FC = @{ m = 0.0; room = [double]$row.room; read = [double]$row.read; specBound = $null; gen = $null; t0 = [long]$row.t0; mono = $null }
+    $code = $(if ($row.route -ceq 'plan') { (@(Get-LegSpecRefusal 'x.json' 'cpu' ([double]$row.bound)))[0] } else { [string](Get-ScalarLegShapeRefusal 'x.json' 'cpu') })
+    $res.Add([pscustomobject]@{ code = [string]$code; specBound = $global:FC.specBound; gen = $global:FC.gen; mono = $global:FC.mono; freq = [Diagnostics.Stopwatch]::Frequency })
+}
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Depth 3 -Compress -InputObject @($res)))
+"""
+
+    def test_vpgvp1_r5_a5_the_generator_load_gets_what_is_left_of_the_spec_reads_bound(self) -> None:
+        """r4 adversary pass 8 (47e72337) A5: Get-LegSpecRefusal's default branch (the -LegPlan route, no -BoundSec) and Get-ScalarLegShapeRefusal (the -LegSpec / -LegSet
+        routes) gave the generator load a FRESH Get-SpecReadBoundSec after the spec read, so with the deadline far away a 110 s spec read left the load another 120 s
+        instead of the 10 s left of the shared 120 s bound. The bound is now sampled ONCE and the load gets that bound less the read's elapsed time on every route.
+        Swept on a fake clock: the spec read's time 0..125 s (both sides of the cap and of each room), the deadline's room 600/130/60/5 s, the explicit -BoundSec
+        none/30/200 s on the plan route, against the exact oracle gen = specBound - read (no load when the read used the whole bound)."""
+        rows = []
+        for route in ("plan", "scalar"):
+            for bound in ((-1.0, 30.0, 200.0) if route == "plan" else (-1.0,)):
+                for room in (600.0, 130.0, 60.0, 5.0):
+                    for read in (0.0, 0.5, 4.9, 10.0, 29.5, 59.0, 110.0, 119.5, 125.0):
+                        rows.append({"route": route, "bound": bound, "room": room, "read": read, "t0": 10**12 + 7 * len(rows)})
+        script = self.case / "r5-a5.ps1"
+        script.write_text(self.R5_A5_SWEEP_PS, encoding="utf-8")
+        rows_file = self.case / "r5-a5-rows.json"
+        rows_file.write_text(json.dumps(rows), encoding="utf-8")
+        out = self.case / "r5-a5-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"), "-Rows", str(rows_file),
+                            "-Out", str(out)], capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(len(got), len(rows))
+        timed_out = loaded = 0
+        for row, res in zip(rows, got):
+            spec_bound = row["bound"] if row["bound"] >= 0 else min(120.0, row["room"])
+            with self.subTest(**row):
+                self.assertAlmostEqual(res["specBound"], spec_bound, delta=1e-9)
+                if row["read"] >= spec_bound:
+                    timed_out += 1
+                    self.assertIn("SPEC_READ_TIMEOUT", res["code"], res)
+                    self.assertIsNone(res["gen"], res)
+                else:
+                    loaded += 1
+                    self.assertAlmostEqual(res["gen"], spec_bound - row["read"], delta=1e-9, msg=res)
+                    # r6 (adversary 3c75e363 A2): and the ABSOLUTE monotonic end of the same bound, from the instant sampled before it (exact integer oracle), so a
+                    # pause between the remainder and the load's own clock is never handed back to the load
+                    want = 1 if spec_bound <= 0 else row["t0"] + math.floor(Fraction(min(3600.0, spec_bound)) * res["freq"])
+                    self.assertEqual(res["mono"], want, res)
+        self.assertTrue(timed_out and loaded, (timed_out, loaded))
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn("'New-SpecReadClock'", batch[batch.index("$script:GuardWorkerFunctions = @("):batch.index("$script:GuardWorker = {")])
+
+    def test_vpgvp1_r6_a2_the_generator_load_never_reads_past_the_callers_absolute_end(self) -> None:
+        """adversary pass 3c75e363 A2: the lease batch handed the generator load what was left of its spec read's bound as a RELATIVE bound, which the load restarted on its
+        own Stopwatch, so a caller paused between that sample and the load got the pause back. The load now also takes the caller's ABSOLUTE monotonic end
+        (-MonoEndTimestamp; Get-VenueLegSpecRefusal -GeneratorMonoEndTimestamp) and reads nothing at or after it, whatever its relative bound says. Swept across the end:
+        an end 100, 30, 1, 0.05 s in the past or at the call (a paused caller) is a timeout of the bound (never the deadline) with no file read, under a relative bound of
+        30 s; an end 20, 60, 3599 s ahead, and none (0), loads. Real files, fresh module state per point, no sleeps."""
+        offsets = (-100.0, -30.0, -1.0, -0.05, 0.0, 20.0, 60.0, 3599.0, None)
+        body = ("$m = Get-Module VenueLegSpecPreflight; $f = [double][Diagnostics.Stopwatch]::Frequency; $o = [Collections.Generic.List[object]]::new(); "
+                f"foreach ($x in @({', '.join('$null' if x is None else repr(x) for x in offsets)})) {{ "
+                "$s = & $m { param($x, $f) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; "
+                "$end = $(if ($null -eq $x) { 0L } else { [Diagnostics.Stopwatch]::GetTimestamp() + [long][Math]::Floor($x * $f) }); "
+                "$r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -MonoEndTimestamp $end; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline; read = $script:VenueGeneratorFiles.Count } } $x $f; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(offsets))
+        for x, res in zip(offsets, got):
+            with self.subTest(offset=x):
+                if x is not None and x <= 0:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertFalse(res["deadline"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertEqual(res["read"], 0, "a file was read at or after the caller's absolute end")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertFalse(res["timeout"], res)
+        # the same end through the shared predicate the lease batch calls: the typed GENERATOR_READ_TIMEOUT, not a deadline
+        p = self.case / "judged-r6-a2.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rf = self.preflight("$m = Get-Module VenueLegSpecPreflight; & $m { $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                            f"$b = [IO.File]::ReadAllBytes('{p}'); Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend cuda -PlannedLegType playback -GeneratorReadBoundSec 30 "
+                            "-GeneratorMonoEndTimestamp ([Diagnostics.Stopwatch]::GetTimestamp() - [Diagnostics.Stopwatch]::Frequency) | Select-Object code, deadline | ConvertTo-Json -Compress")
+        self.assertEqual(rf, {"code": "GENERATOR_READ_TIMEOUT", "deadline": False})
+
+    def test_vpgvp1_r6_a4_a_read_the_wall_clock_end_stopped_is_the_deadlines_timeout(self) -> None:
+        """adversary pass 3c75e363 A4: a generator read stopped by the caller's wall-clock end after the wall clock stepped FORWARD (after the room was sampled) was labelled
+        by the pre-read room, the cap's (chain exit 2), not the deadline's (exit 3). The reader now says which end stopped it and the load labels the timeout by that end.
+        The step is the load's clock seam ($script:VenueLoadClock: the room's wall is the pre-step wall, an hour behind the real one the reader uses). Swept: the caller's
+        end 60, 5, 0 s before and 1, 1.5 s after the real now (inside its 2 s reserve) is a deadline timeout with no file read; 60 and 600 s after loads. Control rows
+        with no step (the room's wall = the real one): the same ends are the deadline's before any read, as before; and with the end far away the cap still loads."""
+        offsets = (-60.0, -5.0, 0.0, 1.0, 1.5, 60.0, 600.0)
+        rows = [(d, step) for step in (3600.0, 0.0) for d in offsets]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({d!r}, {s!r})" for d, s in rows) + ")) { "
+                "$s = & $m { param($d, $step) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $now = [DateTime]::UtcNow; "
+                "$global:FC = @{ w = $now.AddSeconds(-$step) }; $script:VenueLoadClock = @{ elapsedSec = { 0.0 }; utcNow = { [datetime]$global:FC.w } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $now.AddSeconds($d) } finally { $script:VenueLoadClock = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline; read = $script:VenueGeneratorFiles.Count } } $row[0] $row[1]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (d, step), res in zip(rows, got):
+            with self.subTest(end=d, step=step):
+                if d < 2.0:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertTrue(res["deadline"], f"a read the wall-clock end stopped was labelled by the cap: {res}")
+                    self.assertIn("before the caller's deadline", res["error"])
+                    self.assertEqual(res["read"], 0, res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+        native = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        # (r11, 48f3d56a A5: the entry's ONE judgement labels its TIMEOUT; r12, 0d93e1bc A2/A5: on the bound built at entry, by its bracketed snapshot's first end)
+        self.assertIn("if (b.EntryLeftMs(out entryWall) <= 0) {\n            byWall = entryWall; return 2;", native)
+
+    def test_vpgvp1_r6_ea5dccb5_a3_a_failed_read_the_caller_resumed_from_past_its_room_is_a_timeout(self) -> None:
+        """adversary pass ea5dccb5 A3: a generator read that FAILED (a sharing violation) at once, whose caller was suspended after the return and resumed past its room,
+        was answered GENERATOR_UNREADABLE (chain exit 2) after the caller's deadline instead of the timeout. A failed read is now judged after the clock, as a lift is.
+        Swept on the load's fake clock: the suspension 0, 10, 29.9, 30.5, 31, 60 s under a 30 s cap with no deadline, and 0, 5, 9.9, 10.5, 11 s under a cap of 30 s
+        with the caller's end 12 s away (10 s of room after its 2 s reserve): under the room the refusal stands; at or past it the timeout, deadline when the end was nearer."""
+        rows = [(s, None) for s in (0.0, 10.0, 29.9, 30.5, 31.0, 60.0)] + [(s, 12.0) for s in (0.0, 5.0, 9.9, 10.5, 11.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({s!r}, {'$null' if na is None else repr(na)})" for s, na in rows) + ")) { "
+                "$s = & $m { param($susp, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp }; $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp); "
+                "[pscustomobject]@{ state = 'FAILED'; bytes = $null; error = 'The process cannot access the file (sweep)'; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row[0] $row[1]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (susp, na), res in zip(rows, got):
+            room = 30.0 if na is None else min(30.0, na - 2.0)
+            with self.subTest(suspended=susp, end=na):
+                if susp >= room:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertFalse(res["timeout"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_UNREADABLE"), res)
+
+    def test_vpgvp1_r7_51bb0120_a3_no_room_ends_later_than_one_already_granted(self) -> None:
+        """adversary pass 51bb0120 A3 (lineage ea5dccb5 A3): a read granted a deadline-bound room (cap 30 s, the caller's end 12 s away: 10 s after its 2 s reserve), whose
+        caller was suspended and whose wall clock was stepped BACK during the suspension, was re-judged on the stepped wall clock: 57 s of room appeared and a failed read
+        was GENERATOR_UNREADABLE (chain exit 2), a slow healthy one was kept, instead of the deadline's timeout. Expiry is now sticky on the load's monotonic clock: a room
+        that ran out is never revived by the wall clock (a live room still is: test_vpgvp1_r3_a4_a8's step-back rows). Swept on the load's fake clock: the suspension
+        0, 5, 9.9, 10, 10.5, 13, 29.9, 31 s x the wall step back 0, 60, 3600 s x
+        a read that FAILS and one that answers (the post-parse sibling, psm1 :767), plus no deadline (cap 30 s only). Exact oracle: suspension >= room is the timeout,
+        labelled the deadline's when the caller's end was the nearer one; under it, the refusal (FAILED) or a load (OK)."""
+        rows = [(s, back, mode, na) for mode in ("FAILED", "OK") for na in (12.0, None) for back in (0.0, 60.0, 3600.0)
+                for s in (0.0, 5.0, 9.9, 10.0, 10.5, 13.0, 29.9, 31.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({s!r}, {b!r}, '{mode}', {'$null' if na is None else repr(na)})" for s, b, mode, na in rows) + ")) { "
+                "$s = & $m { param($susp, $back, $mode, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp; back = [double]$back; mode = $mode; done = $false }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "if (-not $global:FC.done) { $global:FC.done = $true; $global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp - $global:FC.back) }; "
+                "if ($global:FC.mode -ceq 'FAILED') { [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = 'The process cannot access the file (r7 sweep)'; identity = ''; byDeadline = $false } } "
+                "else { [pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row[0] $row[1] $row[2] $row[3]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (susp, back, mode, na), res in zip(rows, got):
+            room = Fraction(30) if na is None else min(Fraction(30), Fraction(na) - 2)
+            with self.subTest(suspended=susp, back=back, mode=mode, end=na):
+                if Fraction(susp) >= room:
+                    self.assertTrue(res["timeout"], f"a {mode} read resumed past its granted room was not a timeout: {res}")
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                elif mode == "FAILED":
+                    self.assertFalse(res["timeout"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_UNREADABLE"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertFalse(res["timeout"], res)
+
+    def test_vpgvp1_r8_b1654656_a1_a_room_sampled_across_a_suspension_stays_out(self) -> None:
+        """adversary pass b1654656 A1: the room read the monotonic clock, THEN the wall clock. A caller suspended between the two (monotonic 9 s, the granted deadline-bound
+        room ending at 10 s), whose wall clock was stepped back while it slept and who resumed at 11 s, judged expiry on the 9 s reading (not expired) and the room on the
+        stepped wall clock: a cap room to 30 s was granted after the deadline room had run out, and the load read on. The room now reads the monotonic clock again AFTER the
+        wall clock and judges expiry on that reading; a fresh room is mapped from the EARLIER reading, so it never ends later than the wall end it was read from.
+        Swept on the load's fake clock (cap 30 s, the caller's end 12 s away: 10 s of room after its 2 s reserve; the first read takes 9 s): the monotonic reading the
+        suspension resumes at 9.2, 9.5, 9.8, 10, 10.5, 11, 13, 29.9, 31 s x the wall step back 0, 60, 3600 s, plus no deadline (cap only). Exact oracle (Fraction):
+        resumed at or past the room granted before, or at or past the fresh room mapped from 9 s, is the deadline's timeout; under both, a load."""
+        rows = [(m1, back, na) for na in (12.0, None) for back in (0.0, 60.0, 3600.0) for m1 in (9.2, 9.5, 9.8, 10.0, 10.5, 11.0, 13.0, 29.9, 31.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({m1!r}, {b!r}, {'$null' if na is None else repr(na)})" for m1, b, na in rows) + ")) { "
+                "$s = & $m { param($m1, $back, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; "
+                "$global:FC = @{ m = 0.0; w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); m1 = [double]$m1; back = [double]$back; reads = 0; walls = 0 }; "
+                "$global:FC.w = $global:FC.w0; "
+                # the room after the first read: its wall reading is where the caller slept (monotonic to m1, the wall clock stepped back by `back`)
+                "$script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { $global:FC.walls += 1; "
+                # r13 (adversary 2d0dc447 A3): a room reads the wall clock twice when the caller has an end (once with none), so the post-read room's FIRST wall
+                # reading is call 3 with an end and call 2 without one
+                # r15 (adversary b64c54d3 A1 sibling): three times with an end (the third after $elLate), so that reading is call 4 with an end
+                "if ($global:FC.walls -eq $(if ($null -ne $na) { 4 } else { 2 })) { $global:FC.m = $global:FC.m1; $global:FC.w = $global:FC.w0.AddSeconds($global:FC.m1 - $global:FC.back) }; [datetime]$global:FC.w } }; "
+                "$orig = ${function:Read-VenueLegSpecBytesWithin}; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$global:FC.reads += 1; if ($global:FC.reads -eq 1) { $global:FC.m = 9.0; $global:FC.w = $global:FC.w0.AddSeconds(9.0) }; "
+                "[pscustomobject]@{ state = 'OK'; bytes = [IO.File]::ReadAllBytes($Path); error = $null; identity = ''; byDeadline = $false } }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $global:FC.w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $orig; $script:VenueLoadClock = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline } } $row[0] $row[1] $row[2]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (m1, back, na), res in zip(rows, got):
+            m1f = Fraction(m1)
+            if na is None:
+                out = m1f >= 30
+            else:
+                prev_end = min(Fraction(30), Fraction(na) - 2)                     # granted at monotonic 0
+                fresh_end = min(Fraction(30), 9 + (Fraction(na) - 2 - (m1f - Fraction(back))))   # the wall read at m1, mapped from the 9 s reading
+                out = m1f >= prev_end or m1f >= fresh_end
+            with self.subTest(resumed=m1, back=back, end=na):
+                if out:
+                    self.assertTrue(res["timeout"], f"a room that ran out was granted again: {res}")
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertFalse(res["timeout"], res)
+
+    def test_vpgvp1_r8_b1654656_a4_7a343f58_a5_the_native_bound_judges_exact_remainders_under_its_lock(self) -> None:
+        """adversary pass b1654656 A4: Bound.LeftMs truncated a positive sub-millisecond wall remainder to 0 and recorded the wall end as the one that stopped the read, so
+        a cap-bound timeout (monotonic end 30000.0 ms, wall end 30000.2 ms, sampled at 29999.6 ms) became the deadline's (chain exit 3, not 2). 7a343f58 A5: Over() read
+        the wall clock OUTSIDE the latch, so a waiter's later Expire(false) could win over the worker's earlier wall reading. The judgement is now ONE pure function of the
+        three readings (VenueLegSpecNative.BoundLeftMs): over exactly when a remainder is <= 0, the wall end recorded exactly when ITS remainder is <= 0 (raw ticks, never
+        truncated), and a live remainder rounds UP (never 0). Swept with an exact oracle (Fraction, ceiling) over the cap remainder -2..1000 ms, the wall remainder
+        -20000..20000 ticks and none, the monotonic remainder -5000..10001 ticks and none (Stopwatch frequency 10 MHz and 3 MHz): every combination. Structural rows: Over()
+        and WaitFor read the clocks and latch inside lock (gate), through that one function."""
+        cap = 30000
+        caps = (-2, -1, 0, 1, 2, 1000)
+        walls = (-20000, -6000, -1, 0, 1, 2000, 6000, 10000, 20000, None)
+        monos = (-5000, -1, 0, 1, 4000, 10000, 10001, None)
+        freqs = (10_000_000, 3_000_000)
+        now, mono0 = 638_000_000_000_000_000, 5_000_000_000
+        rows = [(rc, rw, rm, f) for f in freqs for rc in caps for rw in walls for rm in monos]
+        # the axes go to pwsh and the rows are built there in the same order (an inlined row list passed the Windows command-line limit)
+        ps_list = lambda xs: "@(" + ", ".join("$null" if x is None else str(x) for x in xs) + ")"
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                f"foreach ($f in {ps_list(freqs)}) {{ foreach ($rc in {ps_list(caps)}) {{ foreach ($rw in {ps_list(walls)}) {{ foreach ($rm in {ps_list(monos)}) {{ "
+                f"$na = $(if ($null -eq $rw) {{ [long]0 }} else {{ [long]{now} + [long]$rw }}); $me = $(if ($null -eq $rm) {{ [long]0 }} else {{ [long]{mono0} + [long]$rm }}); "
+                f"$w = $false; $l = $T::BoundLeftMs([long]{cap}, [long]({cap} - [long]$rc), $na, [long]{now}, $me, [long]{mono0}, [long]$f, [ref]$w); "
+                "$o.Add(@($l, $w)) } } } }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (rc, rw, rm, f), (left, wall) in zip(rows, got):
+            wall_over = rw is not None and rw <= 0
+            over = rc <= 0 or wall_over or (rm is not None and rm <= 0)
+            with self.subTest(cap_left_ms=rc, wall_left_ticks=rw, mono_left_ticks=rm, freq=f):
+                self.assertEqual(wall, wall_over, "the wall end was recorded for a remainder that was not spent" if wall else "a spent wall end was not recorded")
+                if over:
+                    self.assertEqual(left, 0)
+                else:
+                    want = Fraction(rc)
+                    if rw is not None:
+                        want = min(want, Fraction(-(-rw // 10000)))
+                    if rm is not None:
+                        want = min(want, Fraction(-(-(rm * 1000) // f)))
+                    self.assertEqual(left, want)
+                    self.assertGreaterEqual(left, 1, "a live bound answered no time left")
+        # A4's input exactly: cap remainder 1 ms (29999 of 30000 elapsed), monotonic 0.4 ms (4000 ticks at 10 MHz), wall 0.6 ms (6000 ticks): live, not the wall's
+        rc, rw, rm = 1, 6000, 4000
+        self.assertEqual(got[rows.index((rc, rw, rm, 10_000_000))], [1, False])
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
+        bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
+        # (d91632bc A1, same round: the gate is taken by Monitor.TryEnter for at most one wait slice, in JudgeAndLatch, which Over() and WaitFor both go through)
+        over = bound[bound.index("int JudgeAndLatch() {"):bound.index("public void Check(")]
+        self.assertRegex(over, r"^int JudgeAndLatch\(\) \{\s*bool wall;\s*int left;\s*if \(System\.Threading\.Monitor\.TryEnter\(gate\)\) \{\s*try \{\s*"
+                               r"if \(Latched\(\)\) \{ return 0; \}\s*left = Judge\(out wall\);", "the judgement reads a clock outside the latch")
+        self.assertNotIn("Past(", over)
+        wait_for = bound[bound.index("public bool WaitFor("):]
+        self.assertIn("int left = JudgeAndLatch();", wait_for)
+        self.assertNotIn("TicksPerMillisecond;", bound, "a truncating division of the wall remainder remains")
+
+    def test_vpgvp1_r8_f8a4916f_a1_a2_no_gate_wait_and_no_revival_after_a_give_up(self) -> None:
+        """adversary pass f8a4916f A1: the judge waited up to one more 50 ms slice for the gate AFTER a 50 ms task slice, so a waiter answered about 98 ms after an end.
+        A2: a worker paused inside its judgement (holding the gate) resumed after its caller had given up without the gate, checked only `expired`, read a wall clock
+        stepped back (both ends live again) and opened the file after its caller returned TIMEOUT. Structural rows (neither interleaving can be scheduled from a test: the
+        first needs a wall-clock step inside a slice, the second a step back while the worker is paused): the gate is only TRIED (no wait: a judge that cannot take it at
+        once judges on its own reading); inside the gate a give-up is checked before AND after the judgement, so a judgement that ran while its caller gave up is never
+        live again and never relabels the give-up."""
+        text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        native = re.sub(r"//[^\n]*", "", text[text.index("$venueLegSpecNativeSource = @'"):text.index("'@")])
+        bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
+        latch = bound[bound.index("int JudgeAndLatch() {"):bound.index("public bool Over() {")]
+        self.assertIn("System.Threading.Monitor.TryEnter(gate)", latch)
+        self.assertNotRegex(bound, r"TryEnter\(gate,", "a judge still waits for the gate")
+        # (r10, 48f3d56a A1: both give-up checks read Latched(), the latch as well as the flags)
+        self.assertRegex(latch, r"TryEnter\(gate\)\) \{\s*try \{\s*if \(Latched\(\)\) \{ return 0; \}\s*left = Judge\(out wall\);\s*"
+                                r"if \(Latched\(\)\) \{ return 0; \}\s*if \(left <= 0\) \{ Latch\(wall\); expired = true; \}")
+
+    def test_vpgvp1_r8_d91632bc_a1_a_worker_paused_inside_the_gate_never_holds_the_caller(self) -> None:
+        """adversary pass d91632bc A1 (introduced by r8's lock): WaitFor took the gate with an unbounded lock, so a worker paused INSIDE its judgement (holding the gate)
+        held the caller past both ends (bound 50 ms, wall end 3 s away, the worker paused 3.1 s). The gate is now taken for at most one wait slice; a caller that cannot
+        take it judges on its own reading and gives up without it, and the worker sees that give-up (sticky). The pause is the native offline seam TestJudgePauseMs (one
+        pause, on the pool thread, inside the gate; 0 in production). Swept: the pause 0, 300, 1500, 3100 ms x the bound 50 and 200 ms (wall end 3 s away): the read
+        answers within its bound plus two 50 ms slices plus 400 ms of process slack, and a pause past the bound is TIMEOUT, labelled the cap's (the wall end never passed)."""
+        p = self.case / "r8-d91632bc-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, bound) for bound in (50, 200) for pause in (0, 300, 1500, 3100)]
+        body = ("$o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {bound})" for pause, bound in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; (Get-VenueLegSpecNativeType)::TestJudgePauseMs = [int]$row[0]; "
+                "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                f"$rc = (Get-VenueLegSpecNativeType)::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(3).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$ms = $sw.Elapsed.TotalMilliseconds; (Get-VenueLegSpecNativeType)::TestJudgePauseMs = 0; [Threading.Thread]::Sleep(3200); "
+                "$o.Add(@($rc, $ms, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, bound), (rc, ms, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, bound_ms=bound):
+                self.assertLess(ms, bound + 2 * 50 + 400, f"the caller was held {ms:.0f} ms by a worker paused inside the gate")
+                if pause >= bound + 100:
+                    self.assertEqual(rc, 2, "a read whose worker was paused past the bound was not a timeout")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+
+    def test_vpgvp1_r9_1da91301_a1_a_worker_paused_after_its_last_give_up_check_opens_nothing(self) -> None:
+        """adversary pass 1da91301 A1 (introduced): a worker that passed the give-up check after its judgement (JudgeAndLatch's `if (abandoned)`), then was descheduled
+        until its caller had given up and returned TIMEOUT, still answered its saved live remainder, passed Check and OPENED the spec. A live judgement is now answered
+        only when no end was latched meanwhile (Over() reads the sticky give-up again after the judgement returns), so that worker opens nothing. The pause is the native
+        offline seam TestAfterJudgePauseMs (one pause on the pool thread, after the last give-up check, before the answer; 0 in production) and TestSpecOpens counts the
+        worker's opens. Swept: the pause 0, 150, 400, 900 ms x the bound 50 and 200 ms (wall end 10 s away, as the adversary's input): the caller answers within its bound
+        plus two 50 ms slices plus 400 ms of process slack; a pause at least 150 ms past the bound is TIMEOUT (the cap's) with NO open; no pause reads the file once."""
+        p = self.case / "r9-1da91301-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, bound) for bound in (50, 200) for pause in (0, 150, 400, 900)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {bound})" for pause, bound in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSpecOpens = 0; $T::TestAfterJudgePauseMs = [int]$row[0]; "
+                "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+                f"$rc = $T::ReadWithin('{p}', 0, [int]$row[1], [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$ms = $sw.Elapsed.TotalMilliseconds; $T::TestAfterJudgePauseMs = 0; [Threading.Thread]::Sleep([int]$row[0] + 400); "
+                "$o.Add(@($rc, $ms, $w, $T::TestSpecOpens)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, bound), (rc, ms, wall, opens) in zip(rows, got):
+            with self.subTest(pause_ms=pause, bound_ms=bound):
+                self.assertLess(ms, bound + 2 * 50 + 400, f"the caller was held {ms:.0f} ms by a worker paused after its judgement")
+                if pause >= bound + 150:
+                    self.assertEqual(rc, 2, "a read whose worker was paused past the bound was not a timeout")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+                    self.assertEqual(opens, 0, "the worker opened the spec after its caller had given up and returned TIMEOUT")
+                elif pause == 0:
+                    self.assertEqual((rc, opens), (0, 1), "an unpaused read did not read the file once")
+
+    def test_vpgvp1_r10_48f3d56a_a1_a_worker_resumed_between_a_give_ups_latch_and_its_flag_opens_nothing(self) -> None:
+        """adversary pass 48f3d56a A1 (introduced by r10's latch): the caller's gate-miss give-up published its latch (first) by compare-and-swap BEFORE it wrote
+        `abandoned`, and the worker's re-read after a live judgement (Latched()) read only the two flags, so a worker resumed between the latch and the flag opened the spec
+        after the end was latched. Latched() now reads the latch itself. Seams (0 in production): TestAfterJudgePauseMs holds the worker after its live judgement (inside the
+        gate, so the caller misses it), TestAfterLatchPauseMs holds the caller between its latch and its flag. Swept on the bound 50 ms (wall end 10 s away): the worker
+        pause 100, 200, 300 ms x the caller pause 400, 700 ms (every worker pause ends inside the caller's window): TIMEOUT (the cap's) with NO open; the unpaused control
+        reads the file once."""
+        p = self.case / "r10-48f3d56a-a1.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(w, c) for c in (400, 700) for w in (100, 200, 300)] + [(0, 0)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({w}, {c})" for w, c in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestSpecOpens = 0; $T::TestAfterJudgePauseMs = [int]$row[0]; $T::TestAfterLatchPauseMs = [int]$row[1]; "
+                f"$rc = $T::ReadWithin('{p}', 0, 50, [DateTime]::UtcNow.AddSeconds(10).Ticks, [long]0, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestAfterJudgePauseMs = 0; $T::TestAfterLatchPauseMs = 0; [Threading.Thread]::Sleep(500); "
+                "$o.Add(@($rc, $w, $T::TestSpecOpens)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (wp, cp), (rc, wall, opens) in zip(rows, got):
+            with self.subTest(worker_pause_ms=wp, caller_pause_ms=cp):
+                if cp:
+                    self.assertEqual(rc, 2, "a read whose caller gave up was not a timeout")
+                    self.assertFalse(wall, "a cap-bound timeout was labelled the wall end's")
+                    self.assertEqual(opens, 0, "the worker opened the spec after its caller had latched the end")
+                else:
+                    self.assertEqual((rc, opens), (0, 1), "an unpaused read did not read the file once")
+
+    def test_vpgvp1_r11_48f3d56a_a5_an_entry_timeout_the_wall_end_stopped_is_labelled_the_wall_ends(self) -> None:
+        """adversary pass 48f3d56a A5 (introduced): ReadWithin's entry judged the wall end first and the monotonic end second, so a caller descheduled between the two
+        (the wall end passed meanwhile) returned the early TIMEOUT with byWall=false from the stale wall sample, and the generator load reported the cap (chain exit 2)
+        instead of the deadline (exit 3). The entry now takes ONE reading of each clock, the wall clock LAST, judged by BoundLeftMs. The pause is the native offline seam
+        TestEntrySamplePauseMs (one pause on the caller's thread between the entry's two clock samples; 0 in production). Swept: the pause 0, 300, 600 ms x (wall end
+        100 ms, monotonic end 150 ms) and (wall end 200 ms, monotonic end 250 ms), cap 30 s: a pause past both ends is TIMEOUT labelled the wall end's. Controls, pause
+        300 ms: the wall end 10 s away (only the monotonic end passed: labelled NOT the wall's), and the monotonic end 10 s away (the wall's)."""
+        p = self.case / "r11-48f3d56a-a5.json"
+        p.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        rows = [(pause, wall_ms, wall_ms + 50) for wall_ms in (100, 200) for pause in (0, 300, 600)] + [(300, 10000, 150), (300, 100, 10000)]
+        body = ("$T = Get-VenueLegSpecNativeType; $o = [Collections.Generic.List[object]]::new(); $f = [Diagnostics.Stopwatch]::Frequency; "
+                "foreach ($row in @(" + ", ".join(f"@({pause}, {wall}, {mono})" for pause, wall, mono in rows) + ")) { "
+                "$b = $null; $e = $null; $id = $null; $w = $false; $T::TestEntrySamplePauseMs = [int]$row[0]; "
+                "$na = [DateTime]::UtcNow.AddMilliseconds([int]$row[1]).Ticks; $me = [Diagnostics.Stopwatch]::GetTimestamp() + [long]($f * [int]$row[2] / 1000.0); "
+                f"$rc = $T::ReadWithin('{p}', 0, 30000, $na, $me, [ref]$b, [ref]$e, [ref]$id, [ref]$w); "
+                "$T::TestEntrySamplePauseMs = 0; $o.Add(@($rc, $w)) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (pause, wall_ms, mono_ms), (rc, wall) in zip(rows, got):
+            with self.subTest(pause_ms=pause, wall_end_ms=wall_ms, mono_end_ms=mono_ms):
+                if pause >= min(wall_ms, mono_ms) + 100:
+                    self.assertEqual(rc, 2, "a read whose caller was paused past an end was not a timeout")
+                    if wall_ms <= pause - 100:
+                        self.assertTrue(wall, "a TIMEOUT the wall end stopped was labelled by the stale wall sample (the cap's)")
+                    else:
+                        self.assertFalse(wall, "a TIMEOUT only the monotonic end stopped was labelled the wall end's")
+
+    def test_vpgvp1_r11_48f3d56a_a6_no_parse_or_hash_starts_after_the_room_is_spent(self) -> None:
+        """adversary pass 48f3d56a A6 (introduced; lineage e18544ba A5): a cold load whose caller was suspended after a read answered OK parsed and hashed that file
+        with its room already spent, and caught it only after the work (the late room check). The room is now judged BEFORE the parse or hash of every file read. Swept
+        on the load's fake clock (the first read advances it by the suspension): 0, 20, 30.5, 60 s under a 30 s cap with no deadline, and 0, 5, 10.5, 11 s with the
+        caller's end 12 s away (10 s of room after its 2 s reserve): at or past the room the timeout (deadline when that end was nearer) with NO parse or hash; under it
+        the load answers."""
+        rows = [(s, None) for s in (0.0, 20.0, 30.5, 60.0)] + [(s, 12.0) for s in (0.0, 5.0, 10.5, 11.0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@({s!r}, {'$null' if na is None else repr(na)})" for s, na in rows) + ")) { "
+                "$s = & $m { param($susp, $na) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $w0 = [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc); "
+                "$global:FC = @{ m = 0.0; w = $w0; susp = [double]$susp; reads = 0; work = 0 }; $script:VenueLoadClock = @{ elapsedSec = { [double]$global:FC.m }; utcNow = { [datetime]$global:FC.w } }; "
+                "$global:FCo = @{ read = ${function:Read-VenueLegSpecBytesWithin}; parse = ${function:ConvertTo-VenueGeneratorContract}; sha = ${function:Get-VenueLegSpecSha256} }; "
+                "Set-Item function:script:Read-VenueLegSpecBytesWithin { param([string]$Path, [double]$BoundSec, [int]$DelayMs = 0, $NotAfterUtc = $null, [long]$MonoEndTimestamp = 0, [string]$NoFollowRoot = '') "
+                "$res = & $global:FCo.read -Path $Path -BoundSec 30 -MonoEndTimestamp 0; "
+                "if ($global:FC.reads -eq 0) { $global:FC.m += $global:FC.susp; $global:FC.w = $global:FC.w.AddSeconds($global:FC.susp) }; $global:FC.reads++; $res }; "
+                "Set-Item function:script:ConvertTo-VenueGeneratorContract { param([string]$Path, [AllowEmptyCollection()][byte[]]$Bytes) $global:FC.work++; & $global:FCo.parse -Path $Path -Bytes $Bytes }; "
+                "Set-Item function:script:Get-VenueLegSpecSha256 { param([AllowEmptyCollection()][byte[]]$Bytes) $global:FC.work++; & $global:FCo.sha -Bytes $Bytes }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind playback -ReadBoundSec 30 -NotAfterUtc $(if ($null -eq $na) { $null } else { $w0.AddSeconds([double]$na) }) } "
+                "finally { Set-Item function:script:Read-VenueLegSpecBytesWithin $global:FCo.read; Set-Item function:script:ConvertTo-VenueGeneratorContract $global:FCo.parse; "
+                "Set-Item function:script:Get-VenueLegSpecSha256 $global:FCo.sha; $script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; deadline = [bool]$r.deadline; work = [int]$global:FC.work } } $row[0] $row[1]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (susp, na), res in zip(rows, got):
+            room = 30.0 if na is None else min(30.0, na - 2.0)
+            with self.subTest(suspended=susp, end=na):
+                if susp >= room:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertEqual(res["deadline"], na is not None, res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertEqual(res["work"], 0, f"a file was parsed or hashed after the room was spent: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreater(res["work"], 0, res)
+
+    def test_vpgvp1_r11_48f3d56a_a6_no_lift_starts_after_the_room_is_spent(self) -> None:
+        """adversary pass 48f3d56a A6, its lift variant (introduced): with every file kept and a lift NOT kept (the shared lift for playback; the export budget's lift
+        for export), a caller suspended before the lift, or a call with -ReadBoundSec 0, lifted the length gate's or the module's constants with its room already spent.
+        The room is now judged before each lift. Swept on the load's fake clock (every reading after the entry's is the suspension later): 0, 29.9, 30.5, 60 s under a
+        30 s cap, plus -ReadBoundSec 0 unsuspended, for both kinds: at or past the room the timeout with NO constant lifted; under it the load answers."""
+        rows = [(kind, s, 30) for kind in ("playback", "export") for s in (0.0, 29.9, 30.5, 60.0)] + [("playback", 0.0, 0), ("export", 0.0, 0)]
+        body = ("$m = Get-Module VenueLegSpecPreflight; $o = [Collections.Generic.List[object]]::new(); "
+                "foreach ($row in @(" + ", ".join(f"@('{k}', {s!r}, {c})" for k, s, c in rows) + ")) { "
+                "$s = & $m { param($kind, $susp, $cap) $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null; "
+                "$p = Get-VenueGeneratorContractSet -Kind $kind -ReadBoundSec 30; if ($p.error) { throw ('prime failed: ' + $p.error) }; "
+                "if ($kind -ceq 'export') { $script:VenueGeneratorExportLifted = $null } else { $script:VenueGeneratorLifted = $null }; "
+                "$global:FC = @{ n = 0; susp = [double]$susp; consts = 0 }; "
+                "$script:VenueLoadClock = @{ elapsedSec = { $global:FC.n++; if ($global:FC.n -gt 1) { [double]$global:FC.susp } else { 0.0 } }; utcNow = { [datetime]::new(2031, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) } }; "
+                "$global:FCo = @{ const = ${function:Get-VenueConstantAstValue} }; "
+                "Set-Item function:script:Get-VenueConstantAstValue { param([System.Management.Automation.Language.Ast]$Ast) $global:FC.consts++; & $global:FCo.const -Ast $Ast }; "
+                "try { $r = Get-VenueGeneratorContractSet -Kind $kind -ReadBoundSec ([double]$cap) } "
+                "finally { Set-Item function:script:Get-VenueConstantAstValue $global:FCo.const;$script:VenueLoadClock = $null; $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null; $script:VenueGeneratorExportLifted = $null }; "
+                "[pscustomobject]@{ error = [string]$r.error; timeout = [bool]$r.timeout; consts = [int]$global:FC.consts } } $row[0] $row[1] $row[2]; "
+                "$o.Add($s) }; ConvertTo-Json -InputObject @($o) -Compress")
+        got = self.preflight(body)
+        self.assertEqual(len(got), len(rows))
+        for (kind, susp, cap), res in zip(rows, got):
+            with self.subTest(kind=kind, suspended=susp, cap=cap):
+                if susp >= cap:
+                    self.assertTrue(res["timeout"], res)
+                    self.assertTrue(res["error"].startswith("GENERATOR_READ_TIMEOUT"), res)
+                    self.assertEqual(res["consts"], 0, f"a lift ran after the room was spent: {res}")
+                else:
+                    self.assertEqual(res["error"], "", res)
+                    self.assertGreater(res["consts"], 0, res)
+
+    R10_A2_TWO_RUNSPACES_PS = r"""
+param([string]$Src, [string]$Mod, [string]$ModB, [string]$Spec, [string]$Out)
+$ErrorActionPreference = 'Stop'
+Import-Module $Mod -DisableNameChecking
+# the lease batch's reader body, lifted as the batch defines it
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Read-SpecBytesWithin' }, $true)
+. ([scriptblock]::Create($f.Extent.Text))
+$res = [ordered]@{ before = [string](Read-SpecBytesWithin $Spec 5.0).state }
+# ANOTHER build of the module imported in a second runspace of this process (its reader answers FAILED 'fixture-B')
+$ps = [powershell]::Create()
+[void]$ps.AddScript("Import-Module '$ModB' -DisableNameChecking; 'imported'")
+$res['b'] = [string]@($ps.Invoke())[0]
+$res['bErrors'] = [string]($ps.Streams.Error -join ' ')
+$ps.Dispose()
+$r = Read-SpecBytesWithin $Spec 5.0
+$res['after'] = [string]$r.state
+$res['afterError'] = [string]$r.error
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Compress -InputObject $res))
+"""
+
+    def test_vpgvp1_r10_48f3d56a_a2_another_runspaces_module_build_never_answers_this_batchs_read(self) -> None:
+        """adversary pass 48f3d56a A2 (introduced by r10's process-wide slot): the lease batch's lifted reader took the native type from one AppDomain slot that every
+        import of the module set, so a second build imported in another runspace of the same process replaced it and this batch read through that build's ReadWithin. The
+        reader now takes the type its own session's module compiled (the batch's variable, which the claim-guard worker receives by value, else the session's
+        Get-VenueLegSpecNativeType), never a process-wide slot. A copy of the module whose eight-argument ReadWithin answers FAILED 'fixture-B' is imported in a second
+        runspace between two reads of a valid spec: both read OK."""
+        spec = self.case / "r10-a2-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        bdir = self.case / "r10-a2-build-b"
+        bdir.mkdir()
+        src = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        anchor = ("bool byWall;\n        return ReadWithin(path, delayMs, timeoutMs, notAfterTicks, monoEndTimestamp, out bytes, out error, out identity, out byWall);")
+        self.assertIn(anchor, src, "the eight-argument ReadWithin this fixture replaces is gone")
+        (bdir / "VenueLegSpecPreflight.psm1").write_text(src.replace(anchor, 'bytes = null; error = "fixture-B"; identity = null; return 1;'), encoding="utf-8")
+        (bdir / "DualVenueRunner.psm1").write_bytes((DV / "DualVenueRunner.psm1").read_bytes())
+        script = self.case / "r10-a2.ps1"
+        script.write_text(self.R10_A2_TWO_RUNSPACES_PS, encoding="utf-8")
+        out = self.case / "r10-a2-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-ModB", str(bdir / "VenueLegSpecPreflight.psm1"), "-Spec", str(spec), "-Out", str(out)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(got.get("b"), "imported", got)
+        self.assertEqual(got.get("before"), "OK", got)
+        self.assertEqual(got.get("after"), "OK", f"the batch read through another runspace's module build: {got}")
+
+    R9_A3_STALE_TYPE_PS = r"""
+param([string]$Src, [string]$Mod, [string]$Spec, [string]$Dir, [string]$Out)
+$ErrorActionPreference = 'Stop'
+# an OLDER build of the native type, compiled in this process before the reviewed module is imported (a long-lived host that imported the base module first)
+Add-Type -TypeDefinition 'public static class VenueLegSpecNative { public static int ReadWithin(string path, int delayMs, int timeoutMs, long notAfterTicks, out byte[] bytes, out string error) { bytes = null; error = "stale"; return 1; } }'
+Import-Module $Mod -DisableNameChecking
+$res = [ordered]@{}
+$try = { param($name, $sb) $res[$name] = try { [string](& $sb) } catch { 'THROW ' + ($_.Exception.Message -replace '\s+', ' ') } }
+& $try 'read' { (Read-VenueLegSpecBytesWithin -Path $Spec -BoundSec 5).state }
+& $try 'census' { (Get-VenueChainOutputRefusal -SpecPaths @($Spec) -OutputFiles @((Join-Path $Dir 'chain.log')) -BoundSec 5).state }
+& $try 'write' { (Write-VenueChainOutput -Path (Join-Path $Dir 'w.txt') -Text 'x').state }
+& $try 'open' { $r = Open-VenueChainOutput -Path (Join-Path $Dir 'o.txt'); if ($r.stream) { $r.stream.Dispose() }; $r.state }
+& $try 'pin' { $r = Lock-VenueChainOutputName -Path (Join-Path $Dir 'p.txt'); if ($r.pin) { $r.pin.Dispose() }; $r.state }
+# the lease batch's reader body, lifted alone as its claim-guard worker receives it (it reads through the process-wide native type the module compiled)
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+$f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq 'Read-SpecBytesWithin' }, $true)
+. ([scriptblock]::Create($f.Extent.Text))
+& $try 'batch' { (Read-SpecBytesWithin $Spec 5.0).state }
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Compress -InputObject $res))
+"""
+
+    def test_vpgvp1_r9_1da91301_a3_an_older_native_type_in_the_process_is_never_used(self) -> None:
+        """adversary pass 1da91301 A3 (introduced): Initialize-VenueLegSpecNative keyed on the type NAME only, so a process that had compiled an older VenueLegSpecNative
+        kept it and the reviewed module's nine-argument ReadWithin (the chain's read) and the batch's eight-argument one threw. The type is now named by a digest of its
+        own source (a namespace), so a module only ever reads through the type compiled from ITS source, and the batch's lifted reader finds the type the module compiled
+        (not a name). Swept over every native entry: the read, the census, the checked write, the held open, the name pin and the batch's lifted reader, each in a
+        process that first compiled a stale VenueLegSpecNative: every one answers as the reviewed module does (OK / WRITTEN / OPEN / PINNED), none throws."""
+        spec = self.case / "r9-a3-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        outdir = self.case / "r9-a3-out"
+        outdir.mkdir()
+        script = self.case / "r9-a3.ps1"
+        script.write_text(self.R9_A3_STALE_TYPE_PS, encoding="utf-8")
+        out = self.case / "r9-a3-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-Spec", str(spec), "-Dir", str(outdir), "-Out", str(out)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        want = {"read": "OK", "census": "OK", "write": "WRITTEN", "open": "OPEN", "pin": "PINNED" if sys.platform == "win32" else "NOPIN", "batch": "OK"}
+        for k, v in want.items():
+            with self.subTest(entry=k):
+                self.assertEqual(got.get(k), v, f"{k} read through a stale native type: {got.get(k)}")
+
+    R8_A2_SWEEP_PS = r"""
+param([string]$Src, [string]$Mod, [string]$Spec, [string]$Rows, [string]$Out)
+$ErrorActionPreference = 'Stop'
+Import-Module $Mod -DisableNameChecking
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Src, [ref]$t, [ref]$e)
+foreach ($n in 'Get-LegSpecRefusal', 'Get-ScalarLegShapeRefusal', 'Read-SpecBytesWithin', 'Get-SpecReadMonoEnd', 'Get-BytesSha256') {
+    $f = $ast.Find({ param($a) $a -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $a.Name -ceq $n }.GetNewClosure(), $true)
+    . ([scriptblock]::Create($f.Extent.Text))
+}
+# the caller slept between its monotonic sample (before the bound) and the spec read: the sample is $row.susp seconds in the past; the real reader and a real file
+function Get-SpecReadTimestamp { [Diagnostics.Stopwatch]::GetTimestamp() - [long]([double]$global:FC.susp * [Diagnostics.Stopwatch]::Frequency) }
+function New-SpecReadClock { [Diagnostics.Stopwatch]::StartNew() }
+function Get-SpecReadBoundSec { [double]$global:FC.bound }
+function Get-VenueLegSpecRefusal { param([byte[]]$Bytes, [string]$Path, [string]$Backend, [string]$PlannedLegType, $NotAfterUtc, [double]$GeneratorReadBoundSec, [long]$GeneratorMonoEndTimestamp = 0)
+    $global:FC.gen = $true; @{ code = ''; reason = ''; judged = $false; sha256 = '' } }
+function Get-VenuePlannedLegType { param([string]$SpecText) 'playback' }
+function Get-BatchNotAfterUtc { $null }
+function Get-SpecDigestKey([string]$Path) { $Path }
+function Get-DvLegSpecShapeRefusal { param($Spec) $null }
+$script:SpecShapeSha256 = @{}
+$res = [Collections.Generic.List[object]]::new()
+foreach ($row in @(Get-Content -Raw -LiteralPath $Rows | ConvertFrom-Json)) {
+    $global:FC = @{ susp = [double]$row.susp; bound = [double]$row.bound; gen = $false }
+    $code = $(if ($row.route -ceq 'plan') { (@(Get-LegSpecRefusal $Spec 'cpu' ([double]$row.bound)))[0] } else { [string](Get-ScalarLegShapeRefusal $Spec 'cpu') })
+    $res.Add([pscustomobject]@{ code = [string]$code; gen = [bool]$global:FC.gen })
+}
+[IO.File]::WriteAllText($Out, (ConvertTo-Json -Depth 3 -Compress -InputObject @($res)))
+"""
+
+    def test_vpgvp1_r8_b1654656_a2_the_spec_read_spends_the_shared_absolute_end(self) -> None:
+        """adversary pass b1654656 A2: Get-LegSpecRefusal sampled its monotonic start and its 120 s bound, then handed the spec read only the RELATIVE bound, so a caller
+        suspended 121 s after the sample started a fresh 120 s read past the shared absolute end (first passed at the generator load). The spec read now takes that absolute
+        end (Read-SpecBytesWithin -MonoEndTimestamp) on both routes that share it with the load (the -LegPlan route's Get-LegSpecRefusal and the scalar routes'
+        Get-ScalarLegShapeRefusal). Swept with the REAL reader on a real file: the suspension 0, 10, 29, 31, 60, 119, 121, 300 s x the bound 30 and 120 s (plan route) and
+        120 s (scalar route). Exact oracle: a suspension at or past the bound is SPEC_READ_TIMEOUT with no generator load; under it, the read and the load."""
+        rows = [{"route": route, "bound": bound, "susp": susp} for route, bounds in (("plan", (30.0, 120.0)), ("scalar", (120.0,))) for bound in bounds
+                for susp in (0.0, 10.0, 29.0, 31.0, 60.0, 119.0, 121.0, 300.0)]
+        spec = self.case / "r8-a2-spec.json"
+        spec.write_text(json.dumps(VALID_SPEC), encoding="utf-8")
+        script = self.case / "r8-a2.ps1"
+        script.write_text(self.R8_A2_SWEEP_PS, encoding="utf-8")
+        rows_file = self.case / "r8-a2-rows.json"
+        rows_file.write_text(json.dumps(rows), encoding="utf-8")
+        out = self.case / "r8-a2-out.json"
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script), "-Src", str(DV / "Invoke-VenueLeaseBatch.ps1"),
+                            "-Mod", str(DV / "VenueLegSpecPreflight.psm1"), "-Spec", str(spec), "-Rows", str(rows_file), "-Out", str(out)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(out.read_text(encoding="utf-8-sig"))
+        self.assertEqual(len(got), len(rows))
+        for row, res in zip(rows, got):
+            with self.subTest(**row):
+                if Fraction(row["susp"]) >= Fraction(row["bound"]):
+                    self.assertIn("SPEC_READ_TIMEOUT", res["code"], f"a read started past the shared absolute end: {res}")
+                    self.assertFalse(res["gen"], res)
+                else:
+                    self.assertEqual(res["code"], "", res)
+                    self.assertTrue(res["gen"], res)
+
+    def test_vpgvp1_r7_51bb0120_a4_a_recorded_deadline_stops_every_later_specs_lookup(self) -> None:
+        """adversary pass 51bb0120 A4: after the deadline cut the first planning read short (the sticky $planDeadlineHit), the next -LegSpec entry still had its path
+        looked up (Test-Path, Resolve-Path) before the sticky check in Read-PlanSpec, so a stalled share held the chain past its deadline, and a missing path was a usage
+        refusal (exit 2) that pre-empted the recorded deadline (exit 3). Once the deadline is recorded, no later entry's path is touched: the second entry here names no
+        file at all, and the plan still ends exit 3 with every leg NOT_RUN DEADLINE and no probe."""
+        missing = self.case / "no-such-dir-r7-a4" / "second.json"
+        rd = self.case / "lane-r7-51bb0120-A4"
+        r = self.run_chain(rd, [self.specs[0], missing], "-TestSpecReadDelaySec", "20", deadline_sec=8)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertNotIn("no leg spec at", r.stderr)
+        self.assertEqual({(l["status"], l["verdict"]) for l in chain_result(r.stdout)["legs"]}, {("NOT_RUN", "DEADLINE")})
+        self.assertEqual(self.quiet_calls(), [])
+
+    def test_vpgvp1_r7_51bb0120_a2_an_export_window_the_export_generator_refuses_for_every_clip(self) -> None:
+        """adversary pass 51bb0120 A2: export.maxFrames 21404 passed the preflight (the binder takes 24..100000 and the time budget was judged for playback only), and the
+        export generator refused it at generation (DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED: 86402 s submitted against the agent's 86400 s cap) after the chain had probed and
+        claimed. The preflight now runs the export generator's own Get-ExportJobTimeBudget (lifted from its bytes) for the smallest clip. DIFFERENTIAL against the exact
+        oracle, the export generator itself (-DescribeTimeBudgetBytes 1): every frame count from 21380 to 21420, both range ends and seeded random counts across the range;
+        a count the generator refuses for a one-byte clip is refused in preflight, and one it accepts passes."""
+        export_spec = json.loads((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"))
+        rng = random.Random(20261216)
+        frames = sorted(set(list(range(21380, 21421)) + [24, 25, 900, 21000, 99999, 100000] + [rng.randint(24, 100000) for _ in range(10)]))
+        oracle = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                                 "$o = foreach ($f in @(" + ", ".join(str(f) for f in frames) + ")) { "
+                                 f"try {{ $null = & '{EXPORT_GEN}' -DescribeTimeBudgetBytes 1 -MaxFrames $f -ErrorAction Stop; '' }} catch {{ [string]$_.Exception.Message }} }}; "
+                                 "ConvertTo-Json -Compress -InputObject @($o)"], capture_output=True, text=True, timeout=300)
+        self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
+        theirs = json.loads(oracle.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(theirs), len(frames))
+        refused = [f for f, t in zip(frames, theirs) if t]
+        self.assertTrue(refused and len(refused) < len(frames), "the oracle is one-sided: re-derive the frame counts around the export budget's edge")
+        for f, t in zip(frames, theirs):
+            if t:
+                self.assertIn("DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED", t)
+        codes = self.spec_refusals([({**export_spec, "export": {**export_spec["export"], "maxFrames": f}}, "export") for f in frames])
+        for f, t, code in zip(frames, theirs, codes):
+            with self.subTest(maxFrames=f):
+                self.assertEqual(code != "", bool(t), f"maxFrames {f}: generator {t!r}, preflight {code!r}")
+        rf = self.spec_refusal({**export_spec, "export": {**export_spec["export"], "maxFrames": 21404}}, backend="cpu", planned="export")
+        # r7 (adversary 7a343f58 A1): the lease batch's TYPED code for this refusal (its Get-ExportBudgetRefusal route), never the generic LEG_SPEC_INVALID
+        self.assertEqual(rf["code"], "EXPORT_TIME_BUDGET_EXCEEDED", rf)
+        self.assertTrue(rf["reason"].startswith("DUAL_VENUE_EXPORT_TIME_BUDGET_EXCEEDED"), rf)
+
+    def test_vpgvp1_r7_7a343f58_a1_the_batch_keeps_its_typed_export_budget_code(self) -> None:
+        """adversary pass 7a343f58 A1: r7's one-byte export budget refusal came back from the shared predicate as LEG_SPEC_INVALID, and all three lease-batch routes stop on the
+        shape result before their own export-budget route, so the batch's typed EXPORT_TIME_BUDGET_EXCEEDED became the generic code. The predicate now answers the typed code
+        and each batch route passes it on as its budget route does: -LegPlan (Get-LegSpecRefusal -> Stop-PlanRefused <code>), -LegSet and scalar -LegSpec
+        (Get-ScalarLegShapeRefusal -> the typed line, as SPEC_READ_TIMEOUT is)."""
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        scalar = batch[batch.index("function Get-ScalarLegShapeRefusal"):batch.index("# The planned legs: name, spec path, backend")]
+        self.assertIn("if ($rf.code -ceq 'EXPORT_TIME_BUDGET_EXCEEDED') { return \"EXPORT_TIME_BUDGET_EXCEEDED $($rf.message)\" }", scalar)
+        legset = batch[batch.index("} elseif ($LegSet) {"):]
+        self.assertLess(legset.index("if ($shapeRefusal -clike 'EXPORT_TIME_BUDGET_EXCEEDED *')"), legset.index("if ($shapeRefusal) { Stop-Usage \"LEG_SPEC_INVALID '$($e.specPath)'"))
+        scalar_route = legset[legset.index("$shapeRefusal = Get-ScalarLegShapeRefusal $path"):]
+        self.assertLess(scalar_route.index("if ($shapeRefusal -clike 'EXPORT_TIME_BUDGET_EXCEEDED *')"), scalar_route.index("if ($shapeRefusal) { Stop-Usage \"LEG_SPEC_INVALID '$path'"))
+
+    def test_vpgvp1_r7_7a343f58_a4_a_warm_export_call_reuses_its_lift(self) -> None:
+        """adversary pass 7a343f58 A4: every export call re-lifted Get-ExportJobTimeBudget and re-set AttrCudaArtifacts.psm1's three constants, even when every file and the shared
+        lift were kept, and that fresh work was never judged against the room ($loaded stayed false). The export lift is now kept with the others (once, inside a room that is
+        judged after it), so a warm call does no lift at all: a sentinel written over a lifted constant after the first call is still there after the second."""
+        p = self.case / "judged-r7-a4.json"
+        p.write_text((DV / "legs" / "m16-1243-export-prores.json").read_text(encoding="utf-8"), encoding="utf-8")
+        got = self.preflight("$m = Get-Module VenueLegSpecPreflight; & $m { $script:VenueGeneratorFiles = @{}; $script:VenueGeneratorLifted = $null }; "
+                             f"$b = [IO.File]::ReadAllBytes('{p}'); $one = Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend cpu -PlannedLegType export; "
+                             "& $m { $script:AttrCudaMeasuredColdReadMBps = 4242.0 }; "
+                             f"$two = Get-VenueLegSpecRefusal -Bytes $b -Path '{p}' -Backend cpu -PlannedLegType export -GeneratorReadBoundSec 0 -GeneratorMonoEndTimestamp 1; "
+                             "[pscustomobject]@{ one = [string]$one.code; two = [string]$two.code; sentinel = [double](& $m { $script:AttrCudaMeasuredColdReadMBps }) } | ConvertTo-Json -Compress")
+        self.assertEqual(got["one"], "", got)
+        self.assertEqual(got["sentinel"], 4242.0, f"a warm export call lifted again: {got}")
+        self.assertEqual(got["two"], "", got)
+
+    def test_vpgvp1_r7_7a343f58_a3_a_caller_default_never_skips_the_generator_checks(self) -> None:
+        """adversary pass 7a343f58 A3: a caller that invoked the chain with & and had set $PSDefaultParameterValues['Get-VenueLegSpecRefusal:NoGeneratorContract'] = $true made
+        the chain's planning call (which omits the switch) skip the dry bind and every generator rule, so a spec the generator refuses (playbackConform 'ON') was probed and
+        claimed. The chain (and the lease batch) now run with no caller parameter defaults: the same spec is refused before any venue work."""
+        spec = self.case / "spec-r7-a3.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-r7a3", "generatorArgs": {"playbackConform": "ON"}}), encoding="utf-8")
+        rd = self.case / "lane-r7-7a343f58-A3"
+        args = self.chain_args(rd, [spec], "-NoSupplementary")
+        runner_args = args[args.index("-File") + 1:]
+        quoted = " ".join(a if re.fullmatch(r"-[A-Za-z][A-Za-z0-9]*", a) else "'" + a.replace("'", "''") + "'" for a in runner_args[1:])
+        cmd = ("$PSDefaultParameterValues['Get-VenueLegSpecRefusal:NoGeneratorContract'] = $true; "
+               f"& '{runner_args[0]}' {quoted}; exit $LASTEXITCODE")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], capture_output=True, text=True, timeout=300, env=self.env())
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_INVALID", spec)
+        self.assertIn("PlaybackConform", r.stderr)
+        batch = (DV / "Invoke-VenueLeaseBatch.ps1").read_text(encoding="utf-8")
+        self.assertIn("$PSDefaultParameterValues = @{}", batch[:batch.index("$plan = [System.Collections.Generic.List[object]]::new()")])
+
+    def test_vpgvp1_a_generator_refusal_stops_the_chain_before_any_venue_work(self) -> None:
+        """The same refusal through the chain runner: exit 2, the typed code, no probe, no leg, no claim (the note's playbackConform 'ON')."""
+        spec = self.case / "spec-vpgvp1.json"
+        spec.write_text(json.dumps({**VALID_SPEC, "legId": "fx-vpgvp1", "generatorArgs": {"playbackConform": "ON"}}), encoding="utf-8")
+        rd = self.case / "lane-vpgvp1"
+        r = self.run_chain(rd, [spec], "-NoSupplementary")
+        self.assert_refused_before_any_venue_work(r, rd, "LEG_SPEC_INVALID", spec)
+        self.assertIn("PlaybackConform", r.stderr)
+
+    def test_vpgvp1_the_forwarded_member_table_is_the_legs_forwarding_lines(self) -> None:
+        """The preflight builds the generator's arguments from its own table of the generatorArgs members Invoke-VenueLeg forwards. The table must be exactly the leg's
+        forwarding lines (member, generator parameter, cast; the pace-leg pair only under forceLookAssist), so a member the leg starts forwarding is dry-bound too."""
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        start = leg.index("if ($null -ne $spec.PSObject.Properties['generatorArgs']) {")
+        end = leg.index("# PLAYBACK-VISUAL-INSPECTION-1", start)
+        pace_at = leg.index("$spec.generatorArgs.PSObject.Properties['forceLookAssist']", start)
+        row = re.compile(r"Properties\['(\w+)'\][^\n]*?\{ \$gen\['(\w+)'\] = (?:(\$true)|\[(\w+(?:\[\])?)\])")
+        plain, paced = {}, {}
+        for m in row.finditer(leg, start, end):
+            (paced if m.start() > pace_at else plain)[m.group(1)] = [m.group(2), "switch" if m.group(3) else m.group(4)]
+        self.assertIn("playbackConform", plain)
+        self.assertEqual(set(paced), {"lookFlavor", "playbackRenderLookaheadFrames"})
+        mod = DV / "VenueLegSpecPreflight.psm1"
+        got = self.preflight("& (Get-Module VenueLegSpecPreflight) { [pscustomobject]@{ plain = $script:VenuePlaybackGeneratorForwarded; paced = $script:VenuePaceLegGeneratorForwarded } } | ConvertTo-Json -Compress -Depth 4")
+        self.assertEqual(got["plain"], plain, mod)
+        self.assertEqual(got["paced"], paced, mod)
+
+    def test_vpgvp1_the_mirrored_body_rules_are_the_generators_text(self) -> None:
+        """The generator's body rules the preflight mirrors (they are statements between I/O, not a function to lift) are pinned to the generator's own text: each refusal
+        message the preflight throws is a line of playback-attr-3-cuda-job.ps1, and so is the canonical flavor list."""
+        gen = PLAYBACK_GEN.read_text(encoding="utf-8")
+        mod = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
+        body = mod[mod.index("function Get-VenuePlaybackGeneratorComboRefusal"):mod.index("function Get-VenueLegSpecRefusal")]
+        msgs = re.findall(r"return '((?:DUAL_VENUE|LOOK_FLAVOR)_[^']*)'", body)
+        self.assertGreaterEqual(len(msgs), 7, body)
+        for msg in msgs:
+            with self.subTest(msg[:40]):
+                self.assertIn(msg, gen)
+        names = re.search(r"\$lookFlavorNames = (@\([^)]*\))", gen).group(1)
+        self.assertIn(f"$names = {names}", body)
 
     def test_r4_p7_a4_a_judged_identity_replaced_before_the_census_is_refused_in_the_pass(self) -> None:
         """adversary pass 7 (2d0811a0) A4 (blocker): the census compared outputs with the identities at the spec paths NOW; the judged identity was merged only after it
@@ -1643,9 +3966,18 @@ class VenueChainRunnerTests(unittest.TestCase):
     def test_r1_adv3_a9_a_play_window_the_leg_refuses_is_refused_in_preflight(self) -> None:
         """r1 adversary pass 3 A9: playSeconds 9 (under the lowest floor any clip admits: Invoke-VenueLeg PLAY_WINDOW_TOO_SHORT) and 3601 (over the generator's 10..3600) passed
         the shared predicate, so a probe, a claim or a lease was spent on a leg that refuses before it generates anything."""
-        for ps, code in ((9, "LEG_SPEC_INVALID"), (3601, "LEG_SPEC_INVALID"), (10, ""), (3600, "")):
-            with self.subTest(playSeconds=ps):
-                self.assertEqual(self.spec_refusal({**VALID_SPEC, "playSeconds": ps})["code"], code)
+        # r6 (fast-suites and hosted heavy 23/23 on ee00c85c): the row "3600 passes" predates the generator's time budget in the preflight (r1 adversary pass 1 A4) and was
+        # never true of the generator: Get-AttrCudaLegTimeBudget -ShareSmokeCeiling adds 93 s of launch, settle and slack to the play allowance and needs >= 1 s of re-read
+        # inside the runner's 3600 s, so the longest window ANY clip admits is 3506 s on a cuda leg. A cpu leg's allowance is first raised to the cpu pace ceiling (r2
+        # adversary pass 2 A1: playSeconds / (1/30) + 15 s), so a cpu leg passes up to 116 s (3495 s) and is refused from 117 s (3525 s). Both sides of each edge.
+        for be, ps, code in (("cuda", 9, "LEG_SPEC_INVALID"), ("cuda", 3601, "LEG_SPEC_INVALID"), ("cuda", 10, ""), ("cuda", 3506, ""), ("cuda", 3507, "LEG_SPEC_INVALID"),
+                             ("cuda", 3600, "LEG_SPEC_INVALID"), ("cpu", 9, "LEG_SPEC_INVALID"), ("cpu", 10, ""), ("cpu", 116, ""), ("cpu", 117, "LEG_SPEC_INVALID"),
+                             ("cpu", 3600, "LEG_SPEC_INVALID")):
+            with self.subTest(backend=be, playSeconds=ps):
+                got = self.spec_refusal({**VALID_SPEC, "playSeconds": ps}, backend=be)
+                self.assertEqual(got["code"], code, got)
+                if code and 10 <= ps <= 3600:
+                    self.assertIn("GENERATOR_ARGS_REFUSED", got["reason"])
 
     # ---------------------------------------------------------------- r4 (adversary pass 6 on a5eb9774, A1, and its sibling sweep)
     def spec_refusals(self, specs: list[tuple[dict, str]], backend: str = "cpu") -> list[str]:
