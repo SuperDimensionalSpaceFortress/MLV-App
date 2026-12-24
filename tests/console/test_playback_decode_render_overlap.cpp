@@ -1631,17 +1631,6 @@ QString functionBody( const QString &source, const char *signature )
 }
 } // namespace
 
-namespace
-{
-// From the signature to the first closing brace in column 0.
-QString functionBody( const QString &source, const char *signature )
-{
-    const int from = source.indexOf( QLatin1String( signature ) );
-    if( from < 0 ) return QString();
-    return source.mid( from, source.indexOf( QStringLiteral("\n}\n"), from ) - from );
-}
-} // namespace
-
 TEST(PlaybackPrepOverlapWiring, ThePrepFieldsTakeTheTwoStampsAndTheOlderFieldsTakeMastersReads)
 {
     const QString mw = readRepoText( "platform/qt/MainWindow.cpp" );
