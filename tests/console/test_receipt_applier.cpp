@@ -5,6 +5,7 @@
 
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptSafety.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/BatchContext.h"
@@ -77,6 +78,61 @@ static void destroy_runtime_objects(mlvObject_t * video)
     pthread_mutex_destroy(&video->g_mutexFind);
     std::free(video->cached_frames);
     video->cached_frames = nullptr;
+}
+
+TEST(ReceiptApplier, RenderedForcedHqUsesClipHistogramAndRejectsUnresolvedFrames)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile file(dir.filePath(QStringLiteral("forced.mrp")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    const QByteArray xml("<receipt version=\"4\"><dualIso>1</dualIso></receipt>");
+    ASSERT_EQ(xml.size(), file.write(xml));
+    file.close();
+
+    ReceiptSettings receipt;
+    QString error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(file.fileName(), &receipt, &error));
+    ASSERT_EQ(DISO_FORCED, receipt.dualIsoForced());
+    ASSERT_EQ(1, receipt.dualIsoEvCorrection());
+    ASSERT_EQ(-1, receipt.dualIsoBlackDelta());
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_runtime_objects(video.get(), raw.get(), processing.get());
+    raw->diso_auto_correction = -1;
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    ASSERT_EQ(DISO_FORCED, raw->diso_validity);
+    ASSERT_EQ(DISO_20BIT, raw->dual_iso);
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    ASSERT_EQ(-2, raw->diso_auto_correction);
+    ASSERT_EQ(1.0, raw->diso_ev_correction);
+    ASSERT_EQ(-1, raw->diso_black_delta);
+
+    receipt.setDualIsoEvCorrection(0);
+    receipt.setDualIsoBlackDelta(0);
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    receipt.setDualIsoEvCorrection(-99);
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    receipt.setDualIsoEvCorrection(-100);
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    ASSERT_EQ(-0.5, raw->diso_ev_correction);
+    ASSERT_EQ(0, raw->diso_black_delta);
+    receipt.setDualIsoEvCorrection(-1201);
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    receipt.setDualIsoEvCorrection(-1200);
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->fix_raw = 0;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->fix_raw = 1;
+    raw->dual_iso = DISO_OFF;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->dual_iso = DISO_FAST;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->dual_iso = DISO_20BIT;
+    raw->diso_validity = DISO_VALID;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    destroy_runtime_objects(video.get());
 }
 
 TEST(ReceiptApplier, FastProxyReceiptMapsToRuntimeState)

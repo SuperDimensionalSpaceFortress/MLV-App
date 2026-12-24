@@ -104,4 +104,26 @@ static inline bool receiptSanitizeClipLocalDualIsoState( ReceiptSettings *receip
     return changed;
 }
 
+/* Batch rendered video only, after applyToMlv. A receipt with no calibration
+ * tags inherits the two UI auto sentinels. Toggling the correction sign twice
+ * leaves EV at zero. Forced clips have no usable ISO pair, so resolve auto
+ * fields from the frame histogram and preserve explicit, usable slider values. */
+static inline bool receiptPrepareForcedHqRender( ReceiptSettings *receipt, mlvObject_t *video )
+{
+    if( !receipt || !video || !video->llrawproc ) return false;
+    llrawprocObject_t *raw = video->llrawproc;
+    if( !raw->fix_raw || raw->diso_validity != DISO_FORCED || raw->dual_iso != DISO_20BIT )
+        return false;
+
+    const int ev = receipt->dualIsoEvCorrection();
+    const int black = receipt->dualIsoBlackDelta();
+    /* The full reconstruction accepts 0.5 through 6 stops. Zero black is valid. */
+    if( ev != 1 && ( ev > -100 || ev < -1200 ) ) return false;
+    if( black < -1 || black > 100 ) return false;
+    raw->diso_auto_correction = -2;
+    raw->diso_ev_correction = ev == 1 ? 1.0 : ev / 200.0;
+    raw->diso_black_delta = black;
+    return true;
+}
+
 #endif // RECEIPTSAFETY_H

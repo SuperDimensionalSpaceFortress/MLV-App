@@ -8,6 +8,7 @@
 #include "BatchResume.h"
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
+#include "ReceiptSafety.h"
 #include "RawLevelsValidator.h"
 #include "ReceiptGradeApplier.h"
 #include "DebayerAdvisorClip.h"
@@ -1127,7 +1128,17 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     knowReceiptStrings( receipt, mlvPath ); /* F5: dark-frame warnings and the GRADE transfer text below */
     const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    const bool requireForcedHq = receipt->dualIso() == DISO_20BIT
+                              && receipt->dualIsoForced() == DISO_FORCED
+                              && llrpGetDualIsoValidity( mlvObject ) != DISO_VALID;
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
+    if( requireForcedHq && !receiptPrepareForcedHqRender( receipt, mlvObject ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_INVALID clip=%1 forced HQ requires raw fixes and valid or automatic calibration.\n").arg(baseName));
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return 4;
+    }
 
     /* Look Assist, in the same state and on the same clip-wide anchor frame CDNG analyses
      * (exportSingleFile), so both routes reach the same verdict. Look Assist writes its
@@ -1385,6 +1396,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
     bool writeFailed = false;
+    bool reconstructionFailed = false;
     uint32_t framesWritten = 0;
     /* EXPORT-RENDER-PIPE-TIMING-1: under MLVAPP_STAGE_TIMING only (the flag read once, here), export_scale and
      * export_pipe_write per frame on the index processed16_total is noted with, export_pipe_drain and export_verify
@@ -1412,7 +1424,16 @@ int BatchRunner::exportRenderedVideoFile(
         {
             ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                 renderedDynamicActive, processingObject );
+            /* A prior Look Assist sample or cached result cannot attest to this frame. */
+            if( requireForcedHq ) llrpResetLastRunTimingForCurrentThread();
             getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
+            if( requireForcedHq && llrpGetLastDualIsoOutcome() != LLRP_DUAL_ISO_OUTCOME_APPLIED )
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
+                    .arg(baseName, QString::number(frameIndex)));
+                reconstructionFailed = true;
+                break;
+            }
         }
 
         if( scaled )
@@ -1465,7 +1486,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     const bool cancelled = BatchRenderCancelScope::cancelled();
     bool encoded = false;
-    if( cancelled || writeFailed )
+    if( cancelled || writeFailed || reconstructionFailed )
         pipeline.cancel();
     else
     {
@@ -1487,6 +1508,15 @@ int BatchRunner::exportRenderedVideoFile(
         BatchLogger::err(QStringLiteral("[BATCH] RENDER_CANCELLED %1 frames=%2/%3 partial_removed=%4\n")
             .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
                  partialRemoved.isEmpty() ? QStringLiteral("none") : partialRemoved));
+        return 4;
+    }
+
+    if( reconstructionFailed )
+    {
+        const QString removed = removeRenderedPartial( partialPath );
+        BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=%1 frames=%2/%3 partial_removed=%4\n")
+            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                 removed.isEmpty() ? QStringLiteral("none") : removed));
         return 4;
     }
 

@@ -107,6 +107,27 @@ QString collapseSpaces(QString text)
 
 } // namespace
 
+TEST(ExportRenderedLookAssistWiring, ForcedHqNeedsFreshReconstructionBeforeEachPipeWrite)
+{
+    const QString body = collapseSpaces(renderedBody());
+    const int request = body.indexOf(QStringLiteral("requireForcedHq=receipt->dualIso()==DISO_20BIT&&receipt->dualIsoForced()==DISO_FORCED&&llrpGetDualIsoValidity(mlvObject)!=DISO_VALID;"));
+    const int apply = body.indexOf(QStringLiteral("ReceiptApplier::applyToMlv("));
+    const int prepare = body.indexOf(QStringLiteral("if(requireForcedHq&&!receiptPrepareForcedHqRender("));
+    const int look = body.indexOf(kLookAssistCall);
+    const int loop = body.indexOf(QStringLiteral("for(uint32_tframeIndex=cutIn-1;"));
+    const int reset = body.indexOf(QStringLiteral("if(requireForcedHq)llrpResetLastRunTimingForCurrentThread();"));
+    const int render = body.indexOf(QStringLiteral("getMlvProcessedFrame16("));
+    const int check = body.indexOf(QStringLiteral("if(requireForcedHq&&llrpGetLastDualIsoOutcome()!=LLRP_DUAL_ISO_OUTCOME_APPLIED)"));
+    const int stop = body.indexOf(QStringLiteral("reconstructionFailed=true;break;"));
+    const int pipe = body.indexOf(QStringLiteral("pipeline.writeAll("));
+    const int cancel = body.indexOf(QStringLiteral("if(cancelled||writeFailed||reconstructionFailed)pipeline.cancel();"));
+    ASSERT_TRUE(request >= 0 && request < apply && apply < prepare && prepare < look);
+    ASSERT_TRUE(look < loop && loop < reset && reset < render && render < check);
+    ASSERT_TRUE(check < stop && stop < pipe && pipe < cancel);
+    ASSERT_TRUE(body.indexOf(QStringLiteral("if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);")) > cancel);
+    ASSERT_FALSE(cdngBody().contains(QStringLiteral("receiptPrepareForcedHqRender(")));
+}
+
 TEST(ExportRenderedLookAssistWiring, StripCommentsDropsACommentedOutCall)
 {
     const QString block = QStringLiteral("/* ReceiptApplier::applyHeadlessLookAssist( r, m, p, 0 ); */");
@@ -316,7 +337,12 @@ bool analysisIsWiredUnconditionally(const QString & body)
     if (exitArguments.contains(QLatin1Char(';')) || exitArguments.contains(QLatin1Char('{')) || exitArguments.contains(QLatin1Char('}')))
         return false;
     return collapseSpaces(body.mid(applyEnd, lookAssist - applyEnd))
-               == QStringLiteral(";BatchRenderCancelScopecancelScope;boollookAssistApplied=false;try{lookAssistApplied=")
+               // Only an invalid forced HQ request may stop here. All admitted clips still take the same analysis path.
+               == QStringLiteral(";if(requireForcedHq&&!receiptPrepareForcedHqRender(receipt,mlvObject)){"
+                                 "BatchLogger::err(QStringLiteral(\"[BATCH]ERROR:RENDER_DUAL_ISO_INVALIDclip=%1"
+                                 "forcedHQrequiresrawfixesandvalidorautomaticcalibration.\\n\").arg(baseName));"
+                                 "freeMlvObject(mlvObject);freeProcessingObject(processingObject);return4;}"
+                                 "BatchRenderCancelScopecancelScope;boollookAssistApplied=false;try{lookAssistApplied=")
         && collapseSpaces(callArguments(body, lookAssist))
                == QStringLiteral("receipt,mlvObject,processingObject,CdngSequenceExport::lookAssistAnalysisFrameIndex(cutIn,cutIn)");
 }
@@ -401,6 +427,11 @@ TEST(ExportRenderedLookAssistWiring, RenderedAnalysisIsWiredUnconditionally)
 {
     const QString body = renderedBody();
     ASSERT_TRUE(analysisIsWiredUnconditionally(body));
+    QString rejectAll = body;
+    rejectAll.replace(QStringLiteral("if( requireForcedHq && !receiptPrepareForcedHqRender("),
+                      QStringLiteral("if( true || !receiptPrepareForcedHqRender("));
+    ASSERT_TRUE(rejectAll != body);
+    ASSERT_FALSE(analysisIsWiredUnconditionally(rejectAll));
     // The mutations the r1 reviewers showed passing the older checks now fail.
     QString deadBranch = body;
     deadBranch.replace(QStringLiteral("bool lookAssistApplied = false;"), QStringLiteral("if (false) {} bool lookAssistApplied = false;"));
@@ -573,10 +604,13 @@ TEST(ExportRenderedLookAssistWiring, NoExitNamesThePartialFromTheEarlierRemovalA
     ASSERT_FALSE(check.contains(QStringLiteral("remove")));
     ASSERT_TRUE(check.contains(QStringLiteral("RENDER_PARTIAL_KEPT")));
     ASSERT_TRUE(check.contains(QStringLiteral("returnstalePartialRemoved?partialPath:QString();")));
-    // No exit helper receives a removal result (the 8ce2e6ee shape: a removal answered before the failure line). The one
-    // removal left in the body is the frame loop's cancel, and its receipt line follows it directly.
+    // No exit helper receives a removal result (8ce2e6ee). Both post-encoder exits that name a removal must
+    // sample it immediately before their own receipt line, never before a potentially blocking failure line.
     ASSERT_EQ(0, countOccurrences(collapsed, QStringLiteral("framesToExport,partialRemoved)")));
-    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    ASSERT_EQ(2, countOccurrences(collapsed, QStringLiteral("removeRenderedPartial(")));
+    ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
+        "if(reconstructionFailed){constQStringremoved=removeRenderedPartial(partialPath);"
+        "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_DUAL_ISO_ABORTED")));
     ASSERT_EQ(1, countOccurrences(collapsed, QStringLiteral(
         "constQStringpartialRemoved=removeRenderedPartial(partialPath);"
         "BatchLogger::err(QStringLiteral(\"[BATCH]RENDER_CANCELLED")));
