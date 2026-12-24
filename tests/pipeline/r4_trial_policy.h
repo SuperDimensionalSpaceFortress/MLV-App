@@ -4,15 +4,19 @@
 #ifndef MLVAPP_TESTS_PIPELINE_R4_TRIAL_POLICY_H
 #define MLVAPP_TESTS_PIPELINE_R4_TRIAL_POLICY_H
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -38,28 +42,55 @@ inline double stallReadingMs( double readingMs, double callMs )
 // a cache worker is in plus the render of the frame asked for: two renders. The clean reference is timed with no cache
 // worker running; the wait is timed with two workers of two threads each and the polling reader running. So on a host
 // with few CPUs the wait read 2.3 to 2.5 clean renders in every trial (jobs 159552824022 and 159352067250) and 1.1 on a
-// host with many, with the same code. The limit stays two renders plus 41.7 ms. What changes is WHEN the reference render
-// is timed: while the entry waits. A companion thread repeats the clean render on its own open of the undamaged clip for
-// as long as the good frames are visited, and a wait is measured in the renders the companion got done during it.
-//
-// marks[0] is the start of the companion's first render and marks[i] the end of its i-th, back to back, so the time
-// between two marks is one render. Returns how many renders (fractions included) fit in [startMs, endMs]. NaN: the marks
-// do not cover the interval, or are not finite and increasing; there is no reference then, never a loose one.
-inline double rendersDuring( const std::vector<double> &marks, double startMs, double endMs )
+// host with many, with the same code. The limit stays two renders plus 41.7 ms. What changes is WHEN the reference is
+// timed: while the entry waits. A companion thread repeats small units of AMaZE work for as long as the good frames are
+// visited. It timed the same units before any cache worker ran, so the units it got done during a wait tell how much slower
+// a render was during THAT wait.
+
+// The companion's record. marks[0] is the start of its first unit and marks[i] the end of its i-th, back to back;
+// cleanMs[i] is what the unit between marks[i] and marks[i + 1] takes with no cache worker running.
+struct LoadTrace
+{
+    std::vector<double> marks, cleanMs;
+};
+const double kMinUnitMs = 0.001;   // a clean unit under a microsecond was not timed
+
+// The companion's work done in [startMs, endMs], in clean ms: a unit that ran wholly inside counts its clean time. How much
+// of a unit that crosses an end of the interval was done inside is not known, so it counts as if it had run at the clean
+// speed there: the most it can have done. Time outside the interval therefore never makes the work look smaller, which
+// would loosen the bound (adversary A2 on 8374f490: a companion descheduled between the wait's end and its next mark).
+// NaN: the trace does not cover the interval, or is not a finite, increasing one; there is no reference then, never a
+// loose one.
+inline double cleanWorkDuring( const LoadTrace &trace, double startMs, double endMs )
 {
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    if( marks.size() < 2 || !std::isfinite( startMs ) || !std::isfinite( endMs ) || !( startMs <= endMs ) ) return nan;
+    const std::vector<double> &marks = trace.marks;
+    if( marks.size() < 2 || trace.cleanMs.size() + 1 != marks.size() ) return nan;
+    if( !std::isfinite( startMs ) || !std::isfinite( endMs ) || !( startMs <= endMs ) ) return nan;
     for( size_t i = 0; i < marks.size(); ++i )
         if( !std::isfinite( marks[i] ) || ( i > 0 && !( marks[i - 1] < marks[i] ) ) ) return nan;
+    for( double unit : trace.cleanMs )
+        if( !std::isfinite( unit ) || !( kMinUnitMs <= unit ) ) return nan;
     if( startMs < marks.front() || endMs > marks.back() ) return nan;
-    double renders = 0.0;
+    double work = 0.0;
     for( size_t i = 1; i < marks.size(); ++i )
     {
-        const double from = startMs > marks[i - 1] ? startMs : marks[i - 1];
-        const double to = endMs < marks[i] ? endMs : marks[i];
-        if( to > from ) renders += ( to - from ) / ( marks[i] - marks[i - 1] );
+        const double unit = trace.cleanMs[i - 1];
+        const double from = std::max( startMs, marks[i - 1] ), to = std::min( endMs, marks[i] );
+        if( !( from < to ) ) continue;
+        const bool inside = startMs <= marks[i - 1] && marks[i] <= endMs;
+        work += inside ? unit : std::min( unit, to - from );
     }
-    return renders;
+    return work;
+}
+
+// How many times slower than with no cache worker running the companion was during the interval. 1 for an empty interval;
+// NaN when the companion has no reading for it.
+inline double loadDuring( const LoadTrace &trace, double startMs, double endMs )
+{
+    const double work = cleanWorkDuring( trace, startMs, endMs );
+    if( std::isnan( work ) ) return work;
+    return startMs < endMs ? ( endMs - startMs ) / work : 1.0;
 }
 
 // The most the load may stretch the reference, in clean renders. A stalled worker cannot slow the companion through the
@@ -68,16 +99,11 @@ inline double rendersDuring( const std::vector<double> &marks, double startMs, d
 // reader, the companion), so on two CPUs a fair share is a third of one.
 const double kMaxLoad = 3.0;
 
-// The reference for one wait: the companion's mean render time during it, at least the clean reference (the companion
-// can show that a render is slower than it was, never tighten the rule) and at most kMaxLoad clean references. NaN when
-// the companion has no reading for the wait.
-inline double loadedReferenceMs( double refMs, double startMs, double endMs, const std::vector<double> &marks )
+// The reference for one wait: the clean reference times the load during the wait, at least 1 (the companion can show that
+// a render is slower than it was, never tighten the rule) and at most kMaxLoad. NaN when the companion has no reading.
+inline double loadedReferenceMs( double refMs, double load )
 {
-    const double renders = rendersDuring( marks, startMs, endMs );
-    if( std::isnan( renders ) ) return renders;
-    const double cap = kMaxLoad * refMs;
-    const double loaded = renders > 0.0 ? ( endMs - startMs ) / renders : refMs;   // 0: an empty interval, no wait
-    return loaded < refMs ? refMs : loaded < cap ? loaded : cap;
+    return std::isnan( load ) ? load : refMs * std::min( std::max( load, 1.0 ), kMaxLoad );
 }
 
 inline bool goodVisitHolds( double loadedRefMs, double ms )
@@ -115,31 +141,231 @@ struct GoodVisit
     double ms = 0.0, startMs = 0.0, endMs = 0.0;
 };
 
-// The good visit furthest past its own limit (or nearest to it): every visit holds exactly when this one does. False: a
-// visit has no reference.
+// The good visit nearest its own limit. A visit past its limit always outranks one inside it, so every visit holds exactly
+// when this one does (the rounded margins alone can order them the other way: adversary A8 on 8374f490). False: a visit has
+// no reference.
 struct GoodWorst
 {
+    bool judged = false;             // false: nothing below is a reading
     GoodVisit visit;
+    double load = 1.0;               // the companion's load during that visit, as read (loadedReferenceMs bounds it)
     double loadedRefMs = 0.0;
-    double mostRenders = 0.0;        // printed only: the longest good wait in renders timed during it
+    double mostReferences = 0.0;     // printed only: the longest good wait in references timed during it (limit: 2 + 41.7 ms)
     double mostCleanRenders = 0.0;   // printed only: the longest in clean renders, what the rule before this card read
 };
-inline bool worstGoodVisit( double refMs, const std::vector<GoodVisit> &visits, const std::vector<double> &marks,
-                            GoodWorst *out )
+inline bool worstGoodVisit( double refMs, const std::vector<GoodVisit> &visits, const LoadTrace &trace, GoodWorst *out )
 {
-    bool seen = false;
+    GoodWorst w;
     for( const GoodVisit &v : visits )
     {
-        const double loaded = loadedReferenceMs( refMs, v.startMs, v.endMs, marks );
+        const double load = loadDuring( trace, v.startMs, v.endMs );
+        const double loaded = loadedReferenceMs( refMs, load );
         if( std::isnan( loaded ) ) return false;
-        if( v.ms > out->mostRenders * loaded ) out->mostRenders = v.ms / loaded;
-        if( v.ms > out->mostCleanRenders * refMs ) out->mostCleanRenders = v.ms / refMs;
-        if( seen && !( v.ms - 2.0 * loaded > out->visit.ms - 2.0 * out->loadedRefMs ) ) continue;
-        out->visit = v;
-        out->loadedRefMs = loaded;
-        seen = true;
+        w.mostReferences = std::max( w.mostReferences, v.ms / loaded );
+        w.mostCleanRenders = std::max( w.mostCleanRenders, v.ms / refMs );
+        const bool past = !goodVisitHolds( loaded, v.ms ), pastBefore = w.judged && !goodVisitHolds( w.loadedRefMs, w.visit.ms );
+        const bool nearer = past != pastBefore ? past : v.ms - 2.0 * loaded > w.visit.ms - 2.0 * w.loadedRefMs;
+        if( w.judged && !nearer ) continue;
+        w.visit = v;
+        w.load = load;
+        w.loadedRefMs = loaded;
+        w.judged = true;
     }
-    return seen;
+    *out = w;
+    return w.judged;
+}
+
+// The companion thread, without what it renders, so the pure rows can drive it. One thread lives as long as the object: it
+// runs unit(0..units - 1) kWarmPasses times untimed (its thread-local scratch and first page touches: adversary A3 on
+// 8374f490, each trial used to time a new thread's first render), then kCleanPasses times timed, keeps the fastest pass as
+// the units' clean times, and parks. start() and stop() bracket a run of timed units. It allocates only before it parks,
+// and whatever goes wrong (no thread, a unit that fails or throws, a full trace) is a start() or stop() that returns false,
+// which a trial reports as LoadReferenceFailed, never an exception out of it or std::terminate (adversary A6).
+class LoadLoop
+{
+public:
+    typedef std::function<std::thread( std::function<void()> )> Launch;
+    static constexpr int kWarmPasses = 1, kCleanPasses = 3;
+    static std::thread launchThread( std::function<void()> body ) { return std::thread( body ); }
+
+    // unit(i) does unit i and returns false when it failed; nowMs() is the visits' clock. Returns when the thread is parked.
+    LoadLoop( size_t units, std::function<bool( size_t )> unit, std::function<double()> nowMs, Launch launch = launchThread,
+              size_t capacity = 1u << 17 )
+        : m_units( units ), m_unit( unit ), m_nowMs( nowMs )
+    {
+        try
+        {
+            m_clean.reserve( units );
+            m_pass.reserve( units );
+            m_trace.marks.reserve( capacity + 1 );
+            m_trace.cleanMs.reserve( capacity );
+            m_capacity = capacity;
+            if( units == 0 || capacity == 0 ) return;
+            m_thread = launch( [this] { run(); } );
+        }
+        catch( const std::exception & )
+        {
+            return;   // m_ready stays false
+        }
+        std::unique_lock<std::mutex> lock( m_mutex );
+        m_changed.wait( lock, [this] { return m_state != State::Warming; } );
+        m_ready = m_state == State::Parked;
+    }
+    ~LoadLoop()
+    {
+        {
+            std::lock_guard<std::mutex> lock( m_mutex );
+            m_quit = true;
+            m_stopping = true;
+        }
+        m_changed.notify_all();
+        if( m_thread.joinable() ) m_thread.join();
+    }
+    LoadLoop( const LoadLoop & ) = delete;
+    LoadLoop &operator=( const LoadLoop & ) = delete;
+
+    // True once the first unit has begun (its mark is before every visit made from now on).
+    bool start()
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        if( !m_ready || m_state != State::Parked ) return false;
+        m_stopping = false;
+        m_state = State::Asked;
+        m_changed.notify_all();
+        m_changed.wait( lock, [this] { return m_state != State::Asked; } );
+        return m_state == State::Running;
+    }
+    // Ends the run; its last mark is later than this call. False when it was not running or the run failed.
+    bool stop( LoadTrace *trace )
+    {
+        std::unique_lock<std::mutex> lock( m_mutex );
+        if( m_state != State::Running && m_state != State::Failed ) return false;
+        m_stopping = true;
+        m_changed.wait( lock, [this] { return m_state != State::Running; } );
+        if( m_state != State::Parked ) return false;
+        try
+        {
+            if( trace != nullptr ) *trace = m_trace;
+        }
+        catch( const std::exception & )
+        {
+            return false;
+        }
+        return true;
+    }
+
+private:
+    enum class State { Warming, Parked, Asked, Running, Failed };
+    void become( State s )
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        m_state = s;
+        m_changed.notify_all();
+    }
+    void run()
+    {
+        bool ok = false;
+        try
+        {
+            ok = warm();
+            while( ok )
+            {
+                become( State::Parked );
+                {
+                    std::unique_lock<std::mutex> lock( m_mutex );
+                    m_changed.wait( lock, [this] { return m_quit || m_state == State::Asked; } );
+                    if( m_quit ) return;
+                }
+                ok = timedRun();
+            }
+        }
+        catch( ... )
+        {
+        }
+        become( State::Failed );
+    }
+    bool warm()
+    {
+        double best = std::numeric_limits<double>::infinity();
+        for( int pass = 0; pass < kWarmPasses + kCleanPasses; ++pass )
+        {
+            m_pass.clear();
+            const double start = m_nowMs();
+            double from = start;
+            for( size_t i = 0; i < m_units; ++i )
+            {
+                if( !m_unit( i ) ) return false;
+                const double to = m_nowMs();
+                m_pass.push_back( to - from );
+                from = to;
+            }
+            if( pass < kWarmPasses || !( from - start < best ) ) continue;
+            best = from - start;
+            m_clean = m_pass;
+        }
+        return m_clean.size() == m_units;
+    }
+    bool timedRun()
+    {
+        m_trace.marks.clear();
+        m_trace.cleanMs.clear();
+        m_trace.marks.push_back( m_nowMs() );
+        become( State::Running );
+        for( size_t n = 0;; ++n )
+        {
+            if( n == m_capacity || !m_unit( n % m_units ) ) return false;
+            // Read before the mark: the last mark is then later than stop(), so later than every visit made before it.
+            const bool last = m_stopping;
+            m_trace.marks.push_back( m_nowMs() );
+            m_trace.cleanMs.push_back( m_clean[n % m_units] );
+            if( last ) return true;
+        }
+    }
+
+    size_t m_units;
+    std::function<bool( size_t )> m_unit;
+    std::function<double()> m_nowMs;
+    size_t m_capacity = 0;
+    LoadTrace m_trace;                    // the thread's own except while it is parked
+    std::vector<double> m_clean, m_pass;
+    std::mutex m_mutex;
+    std::condition_variable m_changed;
+    State m_state = State::Warming;       // under m_mutex
+    bool m_quit = false;                  // under m_mutex
+    std::atomic<bool> m_stopping{ false };
+    bool m_ready = false;
+    std::thread m_thread;
+};
+
+// A visit made while something is held: hold() arms it, letGo() releases it, holdMs after the visit starts or when the
+// visit has returned, whichever is first. The releasing thread exists before hold() runs, and letGo() runs on every way out,
+// so a thread the host refuses or a visit that throws never leaves a cache worker held (adversary A5 on 8374f490: the
+// clip's teardown then waits for that worker for ever).
+template <typename Hold, typename LetGo, typename Visit>
+double visitDuringHold( Hold hold, LetGo letGo, Visit visit, double holdMs, LoadLoop::Launch launch = LoadLoop::launchThread )
+{
+    std::atomic<bool> visiting( false ), done( false );
+    std::thread releaser = launch( [&]
+    {
+        while( !visiting && !done ) std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        const auto from = std::chrono::steady_clock::now();
+        while( !done && std::chrono::duration<double, std::milli>( std::chrono::steady_clock::now() - from ).count() < holdMs )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        letGo();
+    } );
+    struct ReleaseOnExit
+    {
+        std::atomic<bool> &done;
+        std::thread &t;
+        ~ReleaseOnExit()
+        {
+            done = true;
+            t.join();
+        }
+    } releaseOnExit{ done, releaser };
+    hold();
+    visiting = true;
+    return visit();
 }
 
 // The clean reference a trial is held to: the lowest clean render of this trial and every earlier one. A retry can only
@@ -481,7 +707,7 @@ struct EntrySample
 {
     double cleanMs = 0.0, refMs = 0.0, badFirstMs = 0.0, badSecondMs = 0.0;
     double worstGoodMs = 0.0;   // before the verdict: the longest good visit; the judged one is in good
-    GoodWorst good;             // loadedRefMs 0: not judged
+    GoodWorst good;
     uint64_t cachedGood = 0;   // timed good visits (k + 1 ..) that a cache worker served
     bool badFirstShortcut = false;   // the timed first visit to the bad frame took the known-bad shortcut
     bool badFirstRan = false, badSecondRan = false, goodRan = false;   // false: the time above is not a measurement
@@ -490,7 +716,7 @@ struct EntrySample
 struct SpanSample
 {
     double cleanMs = 0.0, refMs = 0.0, worstSpanMs = 0.0, worstDamagedMs = 0.0, seekMs = 0.0;
-    GoodWorst good;            // of the frame before the span and the seek target; loadedRefMs 0: not judged
+    GoodWorst good;            // of the frame before the span and the seek target
     uint64_t cachedGood = 0;   // timed good visits (spanFirst - 1 and the seek target) that a cache worker served
     int shortcutVisits = 0;    // timed damaged visits that took the known-bad shortcut
     uint64_t shortcutMask = 0; // which ones: bit (frame - spanFirst), the trial's comparability key (pass-5 A2)
@@ -514,9 +740,9 @@ inline std::string visitText( bool ran, double ms )
 // lastVisitTookShortcut() (the visit just made returned on the known-bad check, before any decode or cache wait); bool
 // lastVisitHadPicture() (the visit just made returned a picture; a frame the row expects good that returns none is
 // damaged and refuses the row at once: pass-7 A2 on ff5d5d47); bool knownBad(uint64_t frame); uint64_t frames();
-// VisitSpan lastVisitSpan() (when the visit just made ran); bool startLoad() (the companion's first render has begun);
-// bool stopLoad(std::vector<double> *marks) (its marks, on lastVisitSpan()'s clock, the last one after every visit already
-// made; false: one of its renders failed). In the entry row the companion runs only beside the good visits, so the two
+// VisitSpan lastVisitSpan() (when the visit just made ran); bool startLoad() (the companion's first unit has begun);
+// bool stopLoad(LoadTrace *trace) (its record, on lastVisitSpan()'s clock, the last mark after every visit already made;
+// false: one of its units failed). In the entry row the companion runs only beside the good visits, so the two
 // bad-frame visits are timed as before. A refusal returns with the companion running: Ops stops it when destroyed. The
 // caller prints the sample and then disables the cache.
 template <typename Ops>
@@ -589,9 +815,9 @@ Outcome runEntryTrial( Ops &ops, uint64_t k, Reference *ref, EntrySample *out )
     if( s.cachedGood == 0 ) return Outcome::NoCache;
     // Pass-4 A4: a trial on another path than the first is not counted, in or out of bounds.
     if( !comparable ) return Outcome::NotComparable;
-    std::vector<double> marks;
+    LoadTrace trace;
     GoodWorst worst;
-    if( !loadStarted || !ops.stopLoad( &marks ) || !worstGoodVisit( s.refMs, good, marks, &worst ) )
+    if( !loadStarted || !ops.stopLoad( &trace ) || !worstGoodVisit( s.refMs, good, trace, &worst ) )
         return Outcome::LoadReferenceFailed;
     s.good = worst;
     *out = s;
@@ -678,9 +904,9 @@ Outcome runSpanTrial( Ops &ops, uint64_t spanFirst, uint64_t spanLast, uint64_t 
         if( !ops.knownBad( i ) ) return Outcome::SpanNotKnownBad;
     if( s.cachedGood == 0 ) return Outcome::NoCache;   // A2 sibling: no good visit was served by a cache worker
     if( !comparable ) return Outcome::NotComparable;   // pass-4 A4
-    std::vector<double> marks;
+    LoadTrace trace;
     GoodWorst worst;
-    if( !loadStarted || !ops.stopLoad( &marks ) || !worstGoodVisit( s.refMs, good, marks, &worst ) )
+    if( !loadStarted || !ops.stopLoad( &trace ) || !worstGoodVisit( s.refMs, good, trace, &worst ) )
         return Outcome::LoadReferenceFailed;
     s.good = worst;
     *out = s;
@@ -780,12 +1006,11 @@ struct FakeOps
     bool shortcutBroken = false;   // a reader that takes another path on a known-bad frame
     bool lastVisitTookShortcut() { return lastShortcut && !shortcutBroken; }
     bool lastPicture = true;   // a damaged frame never returns a picture (pass-7 A2)
-    // The companion: each of its renders takes loadMs, or load * clean ms, back to back from startLoad(), on the fake
-    // clock the visits advance.
-    double load = 0.5;                  // under 1: an unloaded host, where the clean reference is the one that counts
-    double loadMs = 0.0;                // above 0: used instead of load, whatever this trial's clean render took
+    // The companion: units of one clean render each, every one taking load times as long, back to back from startLoad(), on
+    // the fake clock the visits advance.
+    double load = 0.5;           // under 1: an unloaded host, where the clean reference is the one that counts
     bool loadStarts = true, loadOk = true;
-    std::vector<double> marksOverride;  // the companion's marks as given
+    LoadTrace traceOverride;     // the companion's record as given
     double clock = 0.0, loadStart = 0.0;
     VisitSpan lastSpan;
     VisitSpan lastVisitSpan() { return lastSpan; }
@@ -794,15 +1019,22 @@ struct FakeOps
         loadStart = clock;
         return loadStarts;
     }
-    bool stopLoad( std::vector<double> *marks )
+    bool stopLoad( LoadTrace *trace )
     {
-        *marks = marksOverride;
-        const double step = loadMs > 0.0 ? loadMs : load * clean > 0.0 ? load * clean : 1.0;
-        if( marks->empty() )
-            for( size_t i = 0; marks->empty() || marks->back() <= clock; ++i )
-                marks->push_back( loadStart + (double)i * step );
+        *trace = traceOverride;
+        if( !trace->marks.empty() ) return loadOk;
+        const double unit = std::max( clean, 1.0 );
+        trace->marks.push_back( loadStart );
+        while( trace->marks.back() <= clock )
+        {
+            const double next = trace->marks.back() + load * unit;
+            if( !( trace->marks.back() < next ) || trace->cleanMs.size() == kFakeUnits ) return false;   // A9 on 8374f490
+            trace->marks.push_back( next );
+            trace->cleanMs.push_back( unit );
+        }
         return loadOk;
     }
+    static constexpr size_t kFakeUnits = 1u << 20;
     bool lastVisitHadPicture() { return lastPicture; }
     bool cleanRender( double *ms )
     {
@@ -827,7 +1059,7 @@ struct FakeOps
         lastCall = calls.empty() ? ms : calls[next < calls.size() ? next : calls.size() - 1];
         ++next;
         lastSpan.startMs = clock;
-        if( std::isfinite( ms ) && ms > 0.0 ) clock += ms;
+        if( std::isfinite( ms ) ) clock = std::max( clock, clock + ms );
         lastSpan.endMs = clock;
         return ms;
     }

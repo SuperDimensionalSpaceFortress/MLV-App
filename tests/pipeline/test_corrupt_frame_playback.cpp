@@ -11,6 +11,9 @@
 #include "corrupt_clip_fixture.h"
 #include "mlv_pipeline_fixture.h"
 #include "r4_trial_policy.h"
+extern "C" {
+#include "../../src/debayer/debayer.h"
+}
 
 #include <QFile>
 #include <QString>
@@ -23,10 +26,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -89,7 +95,8 @@ bool waitCacheIdle( mlvObject_t *video, int timeoutMs )
 // (pass-2 A3 on b21ab6aa) and is gone; the one-trial RED lives in the run dir's standalone driver.
 // CI-FLAKE-CORRUPT-FRAME-R4-THREE-TRIALS-1: three trials answer a slow moment, not a load that is there in every trial: two
 // workers of two threads and the polling reader on the few CPUs of a hosted runner. A good frame's wait is therefore held
-// to the same render timed DURING the wait (LoadCompanion, r4policy::loadedReferenceMs), still at most two of them.
+// to the clean render scaled by how much slower the same work ran DURING the wait (LoadCompanion, r4policy::loadDuring),
+// still at most two of them.
 const int kR4Trials = 3;
 using r4policy::entryBoundsHold;
 using r4policy::spanBoundsHold;
@@ -101,70 +108,51 @@ double r4Now()
     return msSince( origin );
 }
 
-// The reference under load: a thread that repeats LiveR4Ops::cleanRender's render (frame 1, always-AMaZE, one thread, no
-// cache) on its OWN open of the undamaged clip from start() to stop(). It never enters the cache code and shares no lock of
-// the clip under test, so a worker that is held, gone or waiting cannot slow it; a held worker leaves it more CPU.
+// The reference under load: r4policy::LoadLoop over the AMaZE of one frame of the undamaged clip, cut into kUnits tile
+// shares (debayer.h), one thread, on buffers of its own. The clip is closed before the loop runs: it never enters the reader
+// or the cache code and takes no lock of the clip under test, so a worker that is held, gone or waiting cannot slow it; a
+// held worker leaves it more CPU. Construct it with no cache worker running: that is when the units' clean times are taken.
 class LoadCompanion
 {
 public:
+    static constexpr size_t kUnits = 16;
     explicit LoadCompanion( const std::string &cleanPath )
     {
-        if( !openDamaged( &m_fixture, cleanPath ) ) return;
-        setMlvAlwaysUseAmaze( m_fixture.video() );
-        m_out.resize( (size_t)m_fixture.width() * (size_t)m_fixture.height() * 3u );
-        m_ready = renderOnce();   // the first render also allocates: it is not a reference
-    }
-    ~LoadCompanion() { stop( nullptr ); }
-    // True once the first render has begun.
-    bool start()
-    {
-        if( !m_ready || m_thread.joinable() ) return false;
-        m_marks.clear();
-        m_stopping = false;
-        m_begun = false;
-        m_failed = false;
-        m_thread = std::thread( [this]
+        MlvPipelineFixture fixture;
+        if( !openDamaged( &fixture, cleanPath ) ) return;
+        m_width = fixture.width();
+        m_height = fixture.height();
+        const size_t width = (size_t)m_width, height = (size_t)m_height;
+        for( size_t p = 0; p < 4; ++p )
         {
-            m_marks.push_back( r4Now() );
-            m_begun = true;
-            for( ;; )
-            {
-                if( !renderOnce() ) m_failed = true;
-                // Read before the mark: the last mark is then later than stop(), so later than every visit made before it.
-                const bool last = m_stopping || m_failed;
-                m_marks.push_back( r4Now() );
-                if( last ) return;
-            }
-        } );
-        while( !m_begun ) std::this_thread::yield();
-        return true;
+            m_plane[p].resize( width * height );
+            for( size_t y = 0; y < height; ++y ) m_rows[p].push_back( &m_plane[p][y * width] );
+        }
+        getMlvRawFrameFloat( fixture.video(), 1, m_plane[0].data() );
+        m_loop.reset( new r4policy::LoadLoop( kUnits, [this]( size_t unit ) { return demosaicShare( (int)unit ); }, r4Now ) );
     }
-    // The marks (r4policy::rendersDuring); false when it was not running or a render failed.
-    bool stop( std::vector<double> *marks )
-    {
-        if( !m_thread.joinable() ) return false;
-        m_stopping = true;
-        m_thread.join();
-        if( marks ) *marks = m_marks;
-        return !m_failed;
-    }
+    bool start() { return m_loop != nullptr && m_loop->start(); }
+    bool stop( r4policy::LoadTrace *trace ) { return m_loop != nullptr && m_loop->stop( trace ); }
 
 private:
-    bool renderOnce()
+    bool demosaicShare( int unit )
     {
-        mlvObject_t *video = m_fixture.video();
-        video->current_cached_frame_active = 0;   // or the reader would copy its last frame
-        getMlvRawFrameDebayered( video, 1, m_out.data() );
-        return video->current_cached_frame_active != 0 && video->current_cached_frame == 1;
+        amazeinfo_t info = {};
+        info.rawData = m_rows[0].data();
+        info.red = m_rows[1].data();
+        info.green = m_rows[2].data();
+        info.blue = m_rows[3].data();
+        info.winw = m_width;
+        info.winh = m_height;
+        info.tile_first = unit;
+        info.tile_stride = (int)kUnits;
+        return demosaic( &info ) != 0;
     }
-    MlvPipelineFixture m_fixture;
-    std::vector<uint16_t> m_out;
-    std::vector<double> m_marks;   // the thread's own until it is joined
-    std::thread m_thread;
-    std::atomic<bool> m_stopping{ false }, m_begun{ false }, m_failed{ false };
-    bool m_ready = false;
+    int m_width = 0, m_height = 0;
+    std::vector<float> m_plane[4];
+    std::vector<float *> m_rows[4];
+    std::unique_ptr<r4policy::LoadLoop> m_loop;   // last: its thread is joined before the buffers go
 };
-
 // The live reader behind r4policy::runEntryTrial / runSpanTrial: always-AMaZE debayered renders of one open clip.
 struct LiveR4Ops
 {
@@ -177,7 +165,7 @@ struct LiveR4Ops
     LiveR4Ops( const LiveR4Ops & ) = delete;
     LiveR4Ops &operator=( const LiveR4Ops & ) = delete;
     bool startLoad() { return load != nullptr && load->start(); }
-    bool stopLoad( std::vector<double> *marks ) { return load != nullptr && load->stop( marks ); }
+    bool stopLoad( r4policy::LoadTrace *trace ) { return load != nullptr && load->stop( trace ); }
     r4policy::VisitSpan lastVisitSpan() { return lastSpan; }
     // One timed call into the debayered entry, classified afterwards (outside the timer) from the reader's own state,
     // never from a duration (pass-4 A1 on ed43b75e) and never from residency read later (pass-3 A4 on 93fb8829).
@@ -269,14 +257,15 @@ struct LiveR4Ops
 
 using FakeR4Ops = r4policy::FakeOps;
 
-// The good waits in renders timed during them (limit 2 plus 41.7 ms) and in clean renders, and the one nearest its limit.
+// The longest good wait in references timed during it (limit 2 plus 41.7 ms) and in clean renders, and the visit nearest its
+// limit with the companion's own load reading, before the reference bounds it to 1..kMaxLoad.
 std::string loadText( const r4policy::GoodWorst &good )
 {
-    if( !( good.loadedRefMs > 0.0 ) ) return std::string();
-    char text[224];
-    std::snprintf( text, sizeof text, " [longest good wait %.2f renders timed during it, %.2f clean renders; nearest its "
-                                      "limit: frame %llu, %.1f ms, render %.1f ms]",
-                   good.mostRenders, good.mostCleanRenders, (unsigned long long)good.visit.frame, good.visit.ms,
+    if( !good.judged ) return std::string();
+    char text[256];
+    std::snprintf( text, sizeof text, " [longest good wait %.2f references timed during it, %.2f clean renders; nearest its "
+                                      "limit: frame %llu, %.1f ms, load %.2f, reference %.1f ms]",
+                   good.mostReferences, good.mostCleanRenders, (unsigned long long)good.visit.frame, good.visit.ms, good.load,
                    good.loadedRefMs );
     return text;
 }
@@ -475,16 +464,18 @@ struct StalledWorkerOps : LiveR4Ops
     double visit( uint64_t frame )
     {
         if( frame != 5 ) return LiveR4Ops::visit( frame );
-        mlvCacheSetWorkerBeforePublishPauseForTesting( 1 );
-        const double holdMs = 2.0 * r4policy::kMaxLoad * cleanMs + r4policy::kSlackMs + 100.0;
-        std::thread release( [holdMs]
-        {
-            std::this_thread::sleep_for( std::chrono::duration<double, std::milli>( holdMs ) );
-            mlvCacheSetWorkerBeforePublishPauseForTesting( 0 );
-        } );
-        const double ms = LiveR4Ops::visit( frame );
-        release.join();
-        return ms;
+        return r4policy::visitDuringHold(
+            [&]
+            {
+                mlvCacheSetWorkerBeforePublishPauseForTesting( 1 );
+                // A worker may have rendered frame 5 before the hold: then it is asked for again (adversary A4 on 8374f490).
+                pthread_mutex_lock( &video->g_mutexFind );
+                video->cached_frames[frame] = MLV_FRAME_NOT_CACHED;
+                pthread_mutex_unlock( &video->g_mutexFind );
+            },
+            [] { mlvCacheSetWorkerBeforePublishPauseForTesting( 0 ); },
+            [&] { return LiveR4Ops::visit( frame ); },
+            2.0 * r4policy::kMaxLoad * cleanMs + r4policy::kSlackMs + 100.0 );
     }
 };
 
@@ -496,14 +487,23 @@ struct ShortcutOffOps : LiveR4Ops
     uint64_t frames() { return 7; }
     double visit( uint64_t frame )
     {
-        if( frame == 4 && badVisits++ == 1 )
+        const bool second = frame == 4 && badVisits++ == 1;
+        double ms = 0.0;
+        // A worker may decode the frame and mark it again before this visit asks for it: the fault is then put in again
+        // (adversary A10 on 8374f490).
+        for( int attempt = 0; attempt < 100; ++attempt )
         {
-            pthread_mutex_lock( &video->g_mutexFind );
-            __atomic_store_n( &video->frame_health[frame], (uint8_t)MLV_FRAME_HEALTH_UNKNOWN, __ATOMIC_RELEASE );
-            video->cached_frames[frame] = MLV_FRAME_NOT_CACHED;
-            pthread_mutex_unlock( &video->g_mutexFind );
+            if( second )
+            {
+                pthread_mutex_lock( &video->g_mutexFind );
+                __atomic_store_n( &video->frame_health[frame], (uint8_t)MLV_FRAME_HEALTH_UNKNOWN, __ATOMIC_RELEASE );
+                video->cached_frames[frame] = MLV_FRAME_NOT_CACHED;
+                pthread_mutex_unlock( &video->g_mutexFind );
+            }
+            ms = LiveR4Ops::visit( frame );
+            if( !second || !lastShortcut ) break;
         }
-        return LiveR4Ops::visit( frame );
+        return ms;
     }
 };
 
@@ -550,14 +550,31 @@ TEST(CorruptFramePlayback, R4_ZL1_AStallStillFailsTheRowUnderAReferenceTimedDuri
     ASSERT_TRUE( decodes >= 2 );
 }
 
+// The companion's record of a host under a constant load: 40 units over each visit, so a mark falls on every visit's ends.
+r4policy::LoadTrace steadyTrace( double startMs, const std::vector<double> &visitsMs, double load )
+{
+    r4policy::LoadTrace t;
+    t.marks.push_back( startMs );
+    double at = startMs;
+    for( double ms : visitsMs )
+    {
+        for( int i = 1; i < 40; ++i ) t.marks.push_back( at + ms * i / 40.0 );
+        at = at + ms;
+        t.marks.push_back( at );
+        t.cleanMs.insert( t.cleanMs.end(), 40, ms / 40.0 / load );
+    }
+    return t;
+}
+
 // CI-FLAKE-CORRUPT-FRAME-R4-THREE-TRIALS-1 (pure). Part 1: the three trials of the two red hosted jobs, as printed. Held to
 // the clean render (the rule before this card) both rows fail. Those jobs had no companion, so its reading is not a
-// recorded one: the samples need a render 1.10 (first job) and 1.14 (second) times as slow during the wait as before it,
-// and on four CPUs of the development host the companion measured 1.93 to 2.06. Part 2: a hold on top of a healthy wait,
-// swept over loads, against the rule written out. Part 3: a stall that also blocks the companion. Part 4: each wait has
-// its own reference, and a wait without one is not counted. Part 5: rendersDuring against another formula.
-TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedInRendersTimedDuringIt)
+// recorded one: the samples need a load of 1.10 (first job) and 1.14 (second) during the wait. Part 2: a hold on top of a
+// healthy wait, swept over loads, against the rule written out. Part 3: a stall that also blocks the companion. Part 4:
+// each wait has its own reference, and a wait without one is not counted. Part 5: the companion's record outside a wait
+// never loosens it, and cleanWorkDuring against another formula.
+TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedByTheLoadDuringIt)
 {
+    using r4policy::LoadTrace;
     using r4policy::Outcome;
     struct Recorded { double clean, badFirst, badSecond, worstGood; };
     const Recorded jobs[2][3] = {
@@ -568,11 +585,13 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedInRendersTimedDuringIt)
         r4policy::Reference reference;
         return r4policy::runRow( kR4Trials, [&]( int trial ) -> Outcome
         {
+            const Recorded &r = job[trial];
             FakeR4Ops ops;
-            ops.clean = job[trial].clean;
-            ops.visits = { job[trial].badFirst, job[trial].badSecond, job[trial].worstGood, 100.0 };
+            ops.clean = r.clean;
+            ops.frameCount = 7;
+            ops.visits = { r.badFirst, r.badSecond, r.worstGood, 100.0 };
             ops.damaged = { 4 };
-            ops.load = load;
+            ops.traceOverride = steadyTrace( r.badFirst + r.badSecond, { r.worstGood, 100.0 }, load );
             r4policy::EntrySample s;
             return r4policy::runEntryTrial( ops, 4, &reference, &s );
         } );
@@ -595,24 +614,28 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedInRendersTimedDuringIt)
                           r4policy::outcomeName( got ), r4policy::outcomeName( want ) );
     };
     const double clean = 100.0;
-    // where 0: the entry row's frame 5, 1: its last frame, 2: the frame before the span, 3: the seek past it
-    auto trial = [&]( int where, double wait, double load, const std::vector<double> &marks ) -> Outcome
+    // where 0: the entry row's frame 5, 1: its last frame, 2: the frame before the span, 3: the seek past it. An empty
+    // trace: the companion ran at `load` throughout.
+    auto trial = [&]( int where, double wait, double load, const LoadTrace &trace ) -> Outcome
     {
         FakeR4Ops ops;
         ops.clean = clean;
-        ops.load = load;
-        ops.marksOverride = marks;
         r4policy::Reference reference;
+        std::vector<double> timed;
         if( where < 2 )
         {
+            for( uint64_t f = 5; f < 16; ++f ) timed.push_back( f == ( where == 0 ? 5u : 15u ) ? wait : 100.0 );
             ops.damaged = { 4 };
             ops.visits = { 3.0, 3.2 };
-            for( uint64_t f = 5; f < 16; ++f ) ops.visits.push_back( f == ( where == 0 ? 5u : 15u ) ? wait : 100.0 );
+            ops.visits.insert( ops.visits.end(), timed.begin(), timed.end() );
+            ops.traceOverride = trace.marks.empty() ? steadyTrace( 3.0 + 3.2, timed, load ) : trace;
             r4policy::EntrySample s;
             return r4policy::runEntryTrial( ops, 4, &reference, &s );
         }
+        timed = { where == 2 ? wait : 100.0, 3.0, 3.0, 3.0, 3.0, where == 3 ? wait : 100.0 };
         ops.damaged = { 4, 5, 6, 7 };
-        ops.visits = { where == 2 ? wait : 100.0, 3.0, 3.0, 3.0, 3.0, where == 3 ? wait : 100.0 };
+        ops.visits = timed;
+        ops.traceOverride = trace.marks.empty() ? steadyTrace( 0.0, timed, load ) : trace;
         r4policy::SpanSample s;
         return r4policy::runSpanTrial( ops, 4, 7, 12, &reference, &s );
     };
@@ -631,37 +654,91 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedInRendersTimedDuringIt)
             check( "past every load", load, 641.8, trial( where, 641.8, load, {} ), Outcome::OutOfBounds );
         }
 
-    // A stall that also blocks the companion: one render of its as long as the whole trial. The cap (three clean renders)
+    // A stall that also blocks the companion: one unit of its as long as the whole trial. The cap (three clean renders)
     // still refuses every wait past 2 x 3 x 100 + 41.7 ms.
     for( int where = 0; where < 4; ++where )
         for( double wait : { 100.0, 241.6, 500.0, 641.6, 641.8, 700.0, 2400.0 } )
-            check( "blocked companion", 0.0, wait, trial( where, wait, 1.0, { 0.0, 1e6 } ),
+            check( "blocked companion", 0.0, wait, trial( where, wait, 1.0, { { 0.0, 1e6 }, { 100.0 } } ),
                    wait <= 641.7 ? Outcome::Held : Outcome::OutOfBounds );
 
-    // A render that is slow during ANOTHER wait does not loosen this one: frame 5 waits 300 ms from 6.2 ms on, the
-    // companion renders in 100 ms then and takes 900 ms once while the later frames are visited.
+    // A companion that is slow during ANOTHER wait does not loosen this one: frame 5 waits 300 ms from 6.2 ms on, the
+    // companion takes 100 ms a unit then and 900 ms once while the later frames are visited.
     {
         FakeR4Ops ops;
         ops.clean = clean;
         ops.damaged = { 4 };
         ops.visits = { 3.0, 3.2, 300.0, 100.0 };
-        ops.marksOverride = { 6.0, 106.0, 206.0, 306.0, 406.0, 1306.0, 1406.0 };
+        ops.traceOverride = { { 6.0, 106.0, 206.0, 306.0, 406.0, 1306.0, 1406.0 }, { 100.0, 100.0, 100.0, 100.0, 100.0, 100.0 } };
         r4policy::Reference reference;
         r4policy::EntrySample s;
         const Outcome got = r4policy::runEntryTrial( ops, 4, &reference, &s );
         check( "another wait's reference", 0.0, 300.0, got, Outcome::OutOfBounds );
         ASSERT_EQ( (uint64_t)5, s.good.visit.frame );
         ASSERT_TRUE( std::abs( s.good.loadedRefMs - 100.0 ) < 1e-9 );
-        ASSERT_TRUE( std::abs( s.good.mostRenders - 3.0 ) < 1e-9 );
+        ASSERT_TRUE( std::abs( s.good.mostReferences - 3.0 ) < 1e-9 );
     }
 
-    // No reference: the companion did not start, failed a render, or its marks do not cover the visits or are not times.
+    // Adversary A2 on 8374f490 (its input): the good visit runs from 6 to 256 and the companion is descheduled from 306 to
+    // 806, before it stamps the unit that ended at 306. The control stamps it at 306. Same verdict.
+    for( double lastMark : { 306.0, 806.0 } )
+    {
+        FakeR4Ops ops;
+        ops.clean = clean;
+        ops.frameCount = 6;
+        ops.damaged = { 4 };
+        ops.visits = { 3.0, 3.0, 250.0 };
+        ops.traceOverride = { { 6.0, 106.0, 206.0, lastMark }, { 100.0, 100.0, 100.0 } };
+        r4policy::Reference reference;
+        r4policy::EntrySample s;
+        check( "descheduled after the wait", 0.0, lastMark, r4policy::runEntryTrial( ops, 4, &reference, &s ),
+               Outcome::OutOfBounds );
+        ASSERT_TRUE( std::abs( s.good.loadedRefMs - 100.0 ) < 1e-9 );
+    }
+
+    // Adversary A8 on 8374f490 (its input): frame 5 is past its limit and frame 6 inside its own, with a larger rounded
+    // margin. The visit judged is the one past its limit.
+    {
+        r4policy::GoodWorst worst;
+        ASSERT_TRUE( r4policy::worstGoodVisit( 100.0, { { 5, 241.70000000000002, 0.0, 100.0 }, { 6, 512.2, 100.0, 335.25 } },
+                                               { { 0.0, 100.0, 335.25 }, { 100.0, 100.0 } }, &worst ) );
+        ASSERT_EQ( (uint64_t)5, worst.visit.frame );
+        ASSERT_TRUE( !r4policy::goodVisitHolds( worst.loadedRefMs, worst.visit.ms ) );
+    }
+    // A7 (its input): two units in a one-reference wait. The printed load is the companion's own reading, and the wait is
+    // printed in references, which the clean floor bounds.
+    {
+        r4policy::GoodWorst worst;
+        ASSERT_TRUE( r4policy::worstGoodVisit( 100.0, { { 5, 100.0, 6.0, 106.0 } },
+                                               { { 6.0, 56.0, 106.0, 156.0 }, { 100.0, 100.0, 100.0 } }, &worst ) );
+        ASSERT_TRUE( std::abs( worst.load - 0.5 ) < 1e-9 && std::abs( worst.mostReferences - 1.0 ) < 1e-9 );
+    }
+    // A9 (its input: a companion whose units do not move the clock) and A11 (marks whose difference is not finite).
+    {
+        FakeR4Ops ops;
+        ops.clean = clean;
+        ops.frameCount = 6;
+        ops.damaged = { 4 };
+        ops.visits = { 3.0, 3.0, 1.0 };
+        ops.load = std::numeric_limits<double>::min();
+        r4policy::Reference reference;
+        r4policy::EntrySample s;
+        check( "a unit that takes no time", ops.load, 1.0, r4policy::runEntryTrial( ops, 4, &reference, &s ),
+               Outcome::LoadReferenceFailed );
+        const double most = std::numeric_limits<double>::max();
+        ASSERT_TRUE( std::abs( r4policy::loadDuring( { { -most, most }, { 100.0 } }, 0.0, 100.0 ) - 1.0 ) < 1e-9 );
+        ASSERT_TRUE( std::abs( r4policy::loadDuring( { { -most, most }, { 100.0 } }, 0.0, 250.0 ) - 2.5 ) < 1e-9 );
+    }
+
+    // No reference: the companion did not start, failed a unit, or its record does not cover the visits or is not times.
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    const std::vector<std::vector<double>> unusable = { { 0.0, 50.0 }, { 0.0 }, { 0.0, nan, 1e6 }, { 0.0, 1e6, 1e6 },
-                                                        { 0.0, 2e6, 1e6 }, { 50.0, 1e6 }, { nan, 1e6 } };
+    const std::vector<LoadTrace> unusable = {
+        { { 0.0, 50.0 }, { 50.0 } }, { { 0.0 }, {} }, { { 0.0, nan, 1e6 }, { 100.0, 100.0 } },
+        { { 0.0, 1e6, 1e6 }, { 100.0, 100.0 } }, { { 0.0, 2e6, 1e6 }, { 100.0, 100.0 } }, { { 50.0, 1e6 }, { 100.0 } },
+        { { nan, 1e6 }, { 100.0 } }, { { 0.0, 1e6 }, {} }, { { 0.0, 1e6 }, { 100.0, 100.0 } }, { { 0.0, 1e6 }, { 0.0 } },
+        { { 0.0, 1e6 }, { -100.0 } }, { { 0.0, 1e6 }, { nan } } };
     for( int where = 0; where < 4; ++where )
-        for( const std::vector<double> &marks : unusable )
-            check( "unusable marks", 0.0, 100.0, trial( where, 100.0, 1.0, marks ), Outcome::LoadReferenceFailed );
+        for( const LoadTrace &trace : unusable )
+            check( "unusable record", 0.0, 100.0, trial( where, 100.0, 1.0, trace ), Outcome::LoadReferenceFailed );
     for( int kind = 0; kind < 2; ++kind )
     {
         FakeR4Ops ops[2];
@@ -685,34 +762,185 @@ TEST(CorruptFramePlayback, R4_ZL2_AWaitIsJudgedInRendersTimedDuringIt)
         ASSERT_EQ( 1, passing );   // not counted: the next trial decides
     }
 
-    // rendersDuring is the difference of a running count of renders: whole ones before a time plus the part of the one it
-    // falls in.
+    // cleanWorkDuring: the units wholly inside, found by binary search, plus each cut unit at the clean speed. Moving any
+    // mark that is outside the wait further out never makes the load read higher, and neither does cutting units finer.
     std::mt19937_64 rng( 20261224 );
     auto real = [&]( double from, double to ) { return from + ( to - from ) * (double)( rng() >> 11 ) / 9007199254740992.0; };
-    for( int rep = 0; rep < 2000; ++rep )
+    for( int rep = 0; rep < 4000; ++rep )
     {
-        std::vector<double> marks = { real( 0.0, 100.0 ) };
-        const int renders = 1 + (int)( rng() % 8 );
-        for( int i = 0; i < renders; ++i ) marks.push_back( marks.back() + real( 1.0, 500.0 ) );
-        auto count = [&]( double t )
+        LoadTrace t;
+        t.marks = { real( 0.0, 100.0 ) };
+        const int units = 1 + (int)( rng() % 8 );
+        for( int i = 0; i < units; ++i )
         {
-            size_t i = 0;
-            while( i + 2 < marks.size() && marks[i + 1] <= t ) ++i;
-            return (double)i + ( t - marks[i] ) / ( marks[i + 1] - marks[i] );
-        };
-        double a = real( marks.front(), marks.back() ), b = real( marks.front(), marks.back() );
+            t.cleanMs.push_back( real( 1.0, 200.0 ) );
+            t.marks.push_back( t.marks.back() + t.cleanMs.back() * real( 0.8, 5.0 ) );
+        }
+        double a = real( t.marks.front(), t.marks.back() ), b = real( t.marks.front(), t.marks.back() );
         if( a > b ) std::swap( a, b );
-        ++points;
-        if( std::abs( r4policy::rendersDuring( marks, a, b ) - ( count( b ) - count( a ) ) ) > 1e-9 ) ++mismatches;
-        ++points;
-        if( std::abs( r4policy::rendersDuring( marks, marks.front(), marks.back() ) - renders ) > 1e-9 ) ++mismatches;
-        ++points;
-        if( !std::isnan( r4policy::rendersDuring( marks, marks.front() - 1e-3, b ) ) ||
-            !std::isnan( r4policy::rendersDuring( marks, a, marks.back() + 1e-3 ) ) )
-            ++mismatches;
+        const size_t first = std::lower_bound( t.marks.begin(), t.marks.end(), a ) - t.marks.begin();       // mark >= a
+        const size_t last = std::upper_bound( t.marks.begin(), t.marks.end(), b ) - t.marks.begin() - 1;    // mark <= b
+        double want = 0.0;
+        if( first > last )
+            want = std::min( t.cleanMs[last], b - a );
+        else
+        {
+            for( size_t i = first; i < last; ++i ) want += t.cleanMs[i];
+            if( first > 0 ) want += std::min( t.cleanMs[first - 1], t.marks[first] - a );
+            if( last + 1 < t.marks.size() ) want += std::min( t.cleanMs[last], b - t.marks[last] );
+        }
+        points += 4;
+        if( std::abs( r4policy::cleanWorkDuring( t, a, b ) - want ) > 1e-9 ) ++mismatches;
+        LoadTrace late = t;
+        const double pause = real( 0.0, 5000.0 );
+        for( double &mark : late.marks )
+        {
+            if( mark < a ) mark -= pause;
+            if( mark > b ) mark += pause;
+        }
+        if( r4policy::loadDuring( late, a, b ) > r4policy::loadDuring( t, a, b ) + 1e-9 ) ++mismatches;
+        if( std::abs( r4policy::loadDuring( late, a, b ) - r4policy::loadDuring( t, a, b ) ) > 1e-9 ) ++mismatches;
+        const double before = r4policy::cleanWorkDuring( t, t.marks.front() - 1e-3, b );
+        const double after = r4policy::cleanWorkDuring( t, a, t.marks.back() + 1e-3 );
+        if( !std::isnan( before ) || !std::isnan( after ) ) ++mismatches;
     }
     std::fprintf( stderr, "R4 ZL2: %d points, %d mismatches\n", points, mismatches );
     ASSERT_EQ( 0, mismatches );
+}
+
+// CI-FLAKE-CORRUPT-FRAME-R4-THREE-TRIALS-1 (pure): the companion thread and the injected hold, driven with a fake unit.
+// Adversary A3, A5 and A6 on 8374f490.
+TEST(CorruptFramePlayback, R4_ZL3_ACompanionThatFailsIsNotCountedAndAHoldIsAlwaysReleased)
+{
+    using r4policy::LoadLoop;
+    using r4policy::LoadTrace;
+    using r4policy::Outcome;
+    // A3: the first pass on any thread costs 50 ms more a unit (its scratch). No timed unit and no clean time carries it, in
+    // any trial, because one warm thread does all of them.
+    {
+        std::atomic<double> clock( 0.0 );
+        std::atomic<int> calls( 0 );
+        std::mutex mutex;
+        std::vector<std::thread::id> threads;
+        LoadLoop loop( 4, [&]( size_t )
+        {
+            thread_local int onThisThread = 0;
+            const double cold = onThisThread++ < 4 ? 50.0 : 0.0;
+            clock = clock + 10.0 + cold;
+            std::lock_guard<std::mutex> lock( mutex );
+            if( threads.empty() || threads.back() != std::this_thread::get_id() ) threads.push_back( std::this_thread::get_id() );
+            ++calls;
+            return true;
+        }, [&] { return clock.load(); } );
+        for( int trial = 0; trial < kR4Trials; ++trial )
+        {
+            LoadTrace trace;
+            const int before = calls;
+            ASSERT_TRUE( loop.start() );
+            ASSERT_TRUE( !loop.start() );   // already running
+            while( calls < before + 3 ) std::this_thread::yield();
+            ASSERT_TRUE( loop.stop( &trace ) );
+            ASSERT_TRUE( !loop.stop( &trace ) );   // parked
+            ASSERT_TRUE( trace.cleanMs.size() >= 3 );
+            ASSERT_EQ( trace.cleanMs.size() + 1, trace.marks.size() );
+            for( size_t i = 0; i < trace.cleanMs.size(); ++i )
+            {
+                ASSERT_TRUE( std::abs( trace.marks[i + 1] - trace.marks[i] - 10.0 ) < 1e-9 );
+                ASSERT_TRUE( std::abs( trace.cleanMs[i] - 10.0 ) < 1e-9 );
+            }
+        }
+        ASSERT_EQ( (size_t)1, threads.size() );
+    }
+    // A6: every way the companion can fail reaches the trial as LoadReferenceFailed, never as an exception.
+    struct LoopOps : FakeR4Ops
+    {
+        LoadLoop *loop = nullptr;
+        std::function<bool()> waitFor;
+        bool startLoad()
+        {
+            const bool started = loop->start();
+            while( started && waitFor && !waitFor() ) std::this_thread::yield();
+            return started;
+        }
+        bool stopLoad( LoadTrace *trace ) { return loop->stop( trace ); }
+    };
+    const int warmCalls = 2 * ( LoadLoop::kWarmPasses + LoadLoop::kCleanPasses );
+    struct Failure { const char *what; bool refuseThread; int failAt; int throwAt; size_t capacity; };
+    const Failure failures[] = { { "no thread", true, -1, -1, 1000 },
+                                 { "a unit fails while warming", false, 1, -1, 1000 },
+                                 { "a unit throws while warming", false, -1, 1, 1000 },
+                                 { "a unit fails", false, warmCalls + 3, -1, 1000 },
+                                 { "a unit throws", false, -1, warmCalls + 3, 1000 },
+                                 { "a full record", false, -1, -1, 3 },
+                                 { "a record that cannot be allocated", false, -1, -1, std::numeric_limits<size_t>::max() / 2 } };
+    for( const Failure &f : failures )
+    {
+        std::atomic<int> calls( 0 );
+        std::atomic<bool> stopped( false );
+        LoadLoop::Launch refuse = []( std::function<void()> ) -> std::thread
+        { throw std::system_error( std::make_error_code( std::errc::resource_unavailable_try_again ) ); };
+        LoadLoop loop( 2, [&]( size_t )
+        {
+            const int call = calls++;
+            if( call >= warmCalls + 3 ) stopped = true;
+            if( call == f.throwAt ) throw std::bad_alloc();
+            return call != f.failAt;
+        }, [&] { return (double)calls; }, f.refuseThread ? refuse : LoadLoop::Launch( LoadLoop::launchThread ), f.capacity );
+        LoopOps ops;
+        ops.clean = 100.0;
+        ops.damaged = { 4 };
+        ops.visits = { 3.0, 3.2, 100.0 };
+        ops.loop = &loop;
+        ops.waitFor = [&] { return stopped || calls >= warmCalls + 3; };
+        r4policy::Reference reference;
+        r4policy::EntrySample s;
+        const Outcome got = r4policy::runEntryTrial( ops, 4, &reference, &s );
+        if( got != Outcome::LoadReferenceFailed ) std::fprintf( stderr, "R4 ZL3 %s: %s\n", f.what, r4policy::outcomeName( got ) );
+        ASSERT_TRUE( got == Outcome::LoadReferenceFailed );
+        ASSERT_TRUE( r4policy::trialMayContinue( got ) );
+    }
+    // A5: a hold whose releasing thread the host refuses is never put in force, and a hold or a visit that throws is let go.
+    for( int kind = 0; kind < 4; ++kind )
+    {
+        std::atomic<int> held( 0 ), letGo( 0 );
+        bool threw = false, visited = false;
+        try
+        {
+            const double ms = r4policy::visitDuringHold(
+                [&]
+                {
+                    held = 1;
+                    if( kind == 1 ) throw std::runtime_error( "hold" );
+                },
+                [&]
+                {
+                    held = 0;
+                    ++letGo;
+                },
+                [&]
+                {
+                    visited = true;
+                    if( kind == 2 ) throw std::runtime_error( "visit" );
+                    while( held ) std::this_thread::yield();   // waits out the hold, as the reader does
+                    return 7.0;
+                },
+                20.0,
+                [&]( std::function<void()> body ) -> std::thread
+                {
+                    if( kind == 0 ) throw std::system_error( std::make_error_code( std::errc::resource_unavailable_try_again ) );
+                    return std::thread( body );
+                } );
+            ASSERT_EQ( 7.0, ms );
+        }
+        catch( const std::runtime_error & )   // std::system_error is one
+        {
+            threw = true;
+        }
+        ASSERT_EQ( kind != 3, threw );
+        ASSERT_EQ( 0, (int)held );
+        ASSERT_EQ( kind == 0 ? 0 : 1, (int)letGo );
+        ASSERT_EQ( kind >= 2, visited );
+    }
 }
 
 // Adversary A2 on 5c647142 (live): a trial whose cache workers cannot allocate (mlvCacheSetAllocationFailureForTesting;
@@ -791,8 +1019,7 @@ TEST(CorruptFramePlayback, R4_ZBoundPolicy_AStallFailsEveryTrial)
 // Adversary A1 on 5c647142 (pure, its input): the same 2400 ms stall in both trials, the retry measuring a slow
 // (1300 ms) clean render. Held to its own clean render the retry passed (bound 2641.7 ms); every trial is now held to
 // the lowest clean render seen so far (356.6 ms: bound 754.9 ms), so the stall fails both trials. The span row's
-// sibling input (the same reference rule, a 900 ms seek in both trials, the retry's clean render 1300 ms) too. The slow
-// render is over before the visits start, so the companion renders at the first trial's speed during both waits.
+// sibling input (the same reference rule, a 900 ms seek in both trials, the retry's clean render 1300 ms) too.
 TEST(CorruptFramePlayback, R4_ZA1_ASlowCleanRenderOnARetryDoesNotLoosenTheBound)
 {
     FakeR4Ops trials[2];
@@ -802,7 +1029,6 @@ TEST(CorruptFramePlayback, R4_ZA1_ASlowCleanRenderOnARetryDoesNotLoosenTheBound)
     {
         t.visits = { 3.0, 3.2, 2400.0 };
         t.damaged = { 4 };
-        t.loadMs = 356.6;
     }
     r4policy::Reference reference;
     const int entry = r4policy::runRow( 2, [&]( int trial ) -> r4policy::Outcome
@@ -820,7 +1046,6 @@ TEST(CorruptFramePlayback, R4_ZA1_ASlowCleanRenderOnARetryDoesNotLoosenTheBound)
     {
         t.visits = { 100.0, 3.0, 3.0, 3.0, 3.0, 900.0 };   // frames 3..7, then the seek
         t.damaged = { 4, 5, 6, 7 };
-        t.loadMs = 391.8;
     }
     r4policy::Reference spanReference;
     const int span = r4policy::runRow( 2, [&]( int trial ) -> r4policy::Outcome
