@@ -118,6 +118,9 @@ bool DownloadManager::saveToDisk(const QString &filename, QIODevice *data)
         fprintf(stderr, "Could not atomically save %s\n", qPrintable(filename));
         return false;
     }
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-2 r1 (F1): the basename this save wrote, so a caller credits a download to a
+    // catalog entry only when the entry's own name was written
+    m_savedFileNames.append(QFileInfo(filename).fileName());
 
     return true;
 }

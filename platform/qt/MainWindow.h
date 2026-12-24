@@ -30,6 +30,7 @@
 #include <QSortFilterProxyModel>
 #include <QItemSelectionModel>
 #include <QToolButton>
+#include <QPointer>
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
@@ -1102,6 +1103,9 @@ private:
     // r5 (Dot 29eac4d5 A1): the file the last successful open loaded; receiptOwnedByLoadedClip compares it with
     // the active row. A refused direct receipt write is logged once per clip-open generation.
     QString m_loadedClipFileName;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1 r8 (adversary a4af68d1 A5): that clip's focus pixel map key, taken at the open
+    // from the file the opener holds open (fpmOpenedClipKey), so a path that names another file later keys nothing else
+    QString m_loadedClipKey;
     // LOOK-FULLSCREEN-PARITY-1 r12: the receipt of the row that open loaded for (two rows can hold one path). Compared, never read.
     const ReceiptSettings *m_loadedClipReceipt = nullptr;
     // r12b: the key the look outcome is read under: the recorded row's receipt, or the running export job's clone. Compared, never read.
@@ -1215,6 +1219,26 @@ private:
     int m_lookAssistApplyTimingDepth = 0;
     // A session is open while a first-frame analysis runs with the GUI thread pumping.
     look_assist_pump::AnalysisPump m_lookAssistPump;
+    class FocusPixelMapManager *m_pFpmManager = nullptr;
+    class FocusPixelMapManager *m_pFpmUpdateManager = nullptr;
+    // PR1140-FPM-DIALOG-CANCEL-CLEANUP-1: the clip FPM download's progress dialog. cancel() emits no
+    // downloadFinished, so m_pFpmManager is cancelled only by retireFpmRequest(), which closes this first.
+    QPointer<QDialog> m_pFpmStatusDialog;
+    // The clip FPM question or failure message while it is open (adversary 0d187240 A2); retiring the request rejects it.
+    QPointer<QDialog> m_pFpmPrompt;
+    // A check, confirmation or install of FPM updates is under way (adversary 0d187240 A5); a second check waits for it.
+    bool m_fpmUpdateFlowActive = false;
+    // Bumped by retireFpmRequest() (every clip request, session clear, teardown); an older continuation is stale.
+    quint64 m_fpmRequestSerial = 0;
+    // r2 (adversary cfa1c673 A3): a deferred reopen applying an installed map is scheduled for this request serial.
+    bool m_fpmReopenScheduled = false;
+    quint64 m_fpmReopenSerial = 0;
+    // r6 (adversary c918ce8b A4): the export preparation's open and event pump run; a FileOpen event is skipped
+    bool m_exportPreparationOpen = false;
+    // r2 (adversary cfa1c673 A4): the clip path the current request decides for, and the clips whose request was retired
+    // before its decision (an export opens them again so the check runs first).
+    QString m_fpmRequestClipPath;
+    QSet<QString> m_fpmUndecidedClips;
     bool m_lookAssistResizeHeld = false;
     bool m_lastLookAssistFrameReadyAborted = false;
     bool m_lastLookAssistSyncGradeApplied = false;
@@ -2804,6 +2828,20 @@ private:
     bool isExportSequence( void );
     void setMarkColor(int clipNr , uint8_t mark);
     void focusPixelCheckAndInstallation( void );
+    void closeFpmStatusDialog( void );
+    void retireFpmRequest( void );
+    bool fpmClipHeld( void );
+    void scheduleFpmReopen( int row, unsigned long long generation, quint64 requestSerial );
+    void runFpmReopen( int row, quint64 requestSerial );
+    bool fpmRequestPending( void ) const;
+    bool fpmRequestBlocksExport( void );
+    void showFpmExportBlockedMessage( void );
+    void settleFpmRequest( void );
+    void abandonFpmRequest( void );
+    bool fpmExportQueueUndecided( void ) const;
+    // r3 (adversary d0f0204d A1): a reopen that started no check resumes one
+    void resumeFpmDecisionIfUndecided( void );
+    bool fpmRequestCurrent( quint64 requestSerial, unsigned long long clipGeneration, mlvObject_t *targetMlv ) const;
     void checkFocusPixelUpdate( void );
     QModelIndexList selectedClipsList( void );
     //IN-APP-BATCH-QUEUE-1: the Batch Queue dock (created on first use).

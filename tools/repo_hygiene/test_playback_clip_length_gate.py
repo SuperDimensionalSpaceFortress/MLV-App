@@ -3665,12 +3665,11 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
         return [p for p in scan_app_play_sources(sources) if p.startswith("event dispatch ")]
 
     def test_the_event_dispatch_pin_is_exactly_the_three_declared_sites(self) -> None:
-        # r3 A2: every MENTION is counted, so the two reviewed local callables named notify (no QEvent) are pinned too.
+        # r3 A2: every MENTION is counted, so the remaining reviewed local callable named notify (no QEvent) is pinned too.
         self.assertEqual(PINNED_EVENT_SITES, {
             ("platform/qt/MyApplication.h", "sendEvent"): 1,
             ("platform/qt/LookAssistAnalysisPump.h", "postEvent"): 1,
             ("platform/qt/MainWindow.cpp", "postEvent"): 1,
-            ("platform/qt/FocusPixelMapManager.cpp", "notify"): 3,
             ("platform/qt/SyncDownloadWaiter.h", "notify"): 2,
             # PLAYER-FULLSCREEN-CONTROL-BAR-1 r3: the CPU bar's wheel re-dispatch to the viewport (a delivered clone).
             ("platform/qt/FullscreenControlBar.cpp", "sendEvent"): 1,
@@ -4300,8 +4299,8 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                      "(QCoreApplication::sendSpontaneousEvent)( w, e );\n"):
             with self.subTest(text):
                 self.assertRegex(text, _PLAY_RELEVANT)
-        # The two local callables named notify are loaded and pinned by file and count (reviewed, not a looser rule).
-        for path in ("platform/qt/FocusPixelMapManager.cpp", "platform/qt/SyncDownloadWaiter.h"):
+        # The remaining local callable named notify is loaded and pinned by file and count (FocusPixelMapManager.cpp moved to async QNetworkAccessManager).
+        for path in ("platform/qt/SyncDownloadWaiter.h",):
             with self.subTest(path):
                 self.assertIn(path, self.sources)
 

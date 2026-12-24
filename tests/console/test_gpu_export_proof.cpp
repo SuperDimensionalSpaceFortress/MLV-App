@@ -1834,3 +1834,38 @@ TEST(GpuExportProof, ZeroGpuFramesTelemetryRevokesOlderProofEvenIfCancelledBefor
     restarted.setGpuIdentityForTest(identity());
     ASSERT_TRUE(!restarted.gpuExportAllowed());
 }
+
+#include <QLockFile>
+#include <cstdio>
+
+/* PR1140-FPM-DIALOG-CANCEL-CLEANUP-2 r1 (F0; 08905668 A1 / 1e3caeb0 A2): starting a GPU verification takes no focus pixel
+ * map lock. Another holder of the install lock file (a literal path, so this test does not depend on FpmInstaller.h) never
+ * refuses the start. Asserted on the error text, never on a wall clock. */
+TEST(GpuExportProof, R15VerifyStartTakesNoMapLock)
+{
+    ScopedSettings settings;
+    QTemporaryDir store;
+    QTemporaryDir scratchParent;
+    QTemporaryDir outDir;
+    ASSERT_TRUE(store.isValid() && scratchParent.isValid() && outDir.isValid());
+
+    QLockFile held(QCoreApplication::applicationDirPath() + QStringLiteral("/.mlvapp-fpm-install.lock"));
+    ASSERT_TRUE(held.tryLock(0));
+
+    BatchManager m(store.path());
+    m.setGpuProofScratchParentForTest(scratchParent.path());
+    QString error;
+    ASSERT_TRUE(m.loadQueue(&error));
+    ASSERT_TRUE(m.addJob(cdngTestJob(QStringLiteral("j1"), outDir.path()), 10, &error, false));
+    GpuExportIdentity noDll = identity();
+    noDll.reconDllSha256.clear();   // the off-thread setup then ends at once with a CUDA backend error
+    m.setGpuIdentityForTest(noDll);
+    error.clear();
+    const bool started = m.verifyGpuExport(QStringLiteral("j1"), &error);
+    held.unlock();
+    if( !error.isEmpty() ) std::fprintf(stderr, "R15 verify start error: %s\n", qPrintable(error));
+    ASSERT_TRUE(!error.contains(QStringLiteral("Focus pixel maps are being installed")));
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(waitUntil([&]() { return !m.gpuVerificationRunning(); }));
+    ASSERT_TRUE(m.lastGpuVerificationError().contains(QStringLiteral("CUDA backend")));
+}

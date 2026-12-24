@@ -598,6 +598,8 @@ HEADERS += MainWindow.h \
     ../../src/processing/tinyexpr/tinyexpr.h \
     DownloadManager.h \
     FocusPixelMapManager.h \
+    FpmClipKey.h \
+    FpmExportPreparationPolicy.h \
     StatusFpmDialog.h \
     ../../src/librtprocess/src/include/array2D.h \
     ../../src/librtprocess/src/include/bayerhelper.h \
