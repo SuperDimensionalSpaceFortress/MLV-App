@@ -98,22 +98,55 @@ static inline int mlv_stage_timing_enabled(void)
     return enabled;
 }
 
+/* Test seams on the calling thread: before a unit's one open, and before it settles its stream. Nothing unless a unit
+ * defines them before it includes this header (tests/pipeline/test_dual_iso_applied_stage_log.cpp). */
+#ifndef MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST
+#define MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST() ((void)0)
+#define MLV_STAGE_TIMING_BEFORE_SETTLE_FOR_TEST() ((void)0)
+#endif
+
+/* ONE HANDLE ON THE LOG PER PROCESS (CI-FLAKE-STAGE-TIMING-RECORD-INTERLEAVE-1). A record is kept whole by its stream's own
+ * lock. On Windows an append is a seek to the end and then a write, under a lock each handle has for itself: with two
+ * handles on the log, one handle's record can land over the other's. So the open log is one variable that the linker merges
+ * across every translation unit that includes this header, NULL until a unit has opened the log. */
+#if defined(_WIN32)
+__declspec(selectany) FILE * g_mlv_stage_timing_log = NULL;
+#else
+__attribute__((weak)) FILE * g_mlv_stage_timing_log = NULL;
+#endif
+
+/* Puts `stream` into an empty slot, in one step, and returns what the slot then holds. A NULL `stream` only reads it. */
+static inline FILE * mlv_stage_timing_fill_slot(FILE ** slot, FILE * stream)
+{
+#if defined(_MSC_VER)
+    FILE * held = (FILE *)InterlockedCompareExchangePointer((PVOID volatile *)slot, stream, NULL);
+    return held ? held : stream;
+#else
+    FILE * held = NULL;
+    return __atomic_compare_exchange_n(slot, &held, stream, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) ? stream : held;
+#endif
+}
+
+/* The log (MLVAPP_STAGE_TIMING_FILE), or stderr when no file is named or it does not open. ONE STREAM PER UNIT: a unit
+ * settles its stream once (`settled`, a static of a static inline function, is one per unit), and a call that finds it
+ * settled opens nothing. So a unit's records never go to two streams, and a failed open leaves the log to the other units. */
 static inline FILE * mlv_stage_timing_stream(void)
 {
-    static int initialized = 0;
-    static FILE * stream = NULL;
+    static FILE * settled = NULL;
+    FILE * stream = mlv_stage_timing_fill_slot(&settled, NULL);
+    if (stream) return stream;
 
-    if (!initialized)
+    stream = mlv_stage_timing_fill_slot(&g_mlv_stage_timing_log, NULL);
+    if (!stream)
     {
+        MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST();
         const char * path = getenv("MLVAPP_STAGE_TIMING_FILE");
-        if (path && path[0] != '\0')
-        {
-            stream = fopen(path, "a");
-        }
-        initialized = 1;
+        FILE * opened = (path && path[0] != '\0') ? fopen(path, "a") : NULL;
+        stream = mlv_stage_timing_fill_slot(&g_mlv_stage_timing_log, opened);
+        if (opened && opened != stream) fclose(opened);   /* another thread's handle is the log; this one is unused */
     }
-
-    return stream ? stream : stderr;
+    MLV_STAGE_TIMING_BEFORE_SETTLE_FOR_TEST();
+    return mlv_stage_timing_fill_slot(&settled, stream ? stream : stderr);
 }
 
 /* HIGH-RESOLUTION MONOTONIC CLOCK.
