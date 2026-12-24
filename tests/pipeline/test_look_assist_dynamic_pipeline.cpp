@@ -2,6 +2,7 @@
 #include "../common/repo_paths.h"
 
 #include "../../platform/qt/DynamicLookAssistSampler.h"
+#include "../../platform/qt/DualIsoPatternMapping.h"
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/CdngSequenceExport.h"
 #include "../../src/batch/LookAssistAnalysis.h"
@@ -230,7 +231,7 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
     for (const auto &expected : std::vector<llrawproc_runtime_state_t>{
              {1,-1,1.0,-1,0,0,0}, {1,-2,1.0,-1,0,0,0}, {-2,-1,1.0,64,0,0,0},
              {1,-1,-2.0,-1,0,0,0}, {1,-2,-2.013,64,0,0,0},
-             {1,1,-3.0,-1,0,0,0}, {1,2,-3.0,-1,0,0,0}})
+             {1,1,-3.0,0,0,0,0}, {1,2,-3.0,64,0,0,0}})
     {
         raw->diso_pattern = expected.diso_pattern;
         raw->diso_auto_correction = expected.diso_auto_correction;
@@ -244,6 +245,49 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
         ASSERT_TRUE(llrpSharedRuntimeStateEqual(&expected, &seed));
         ASSERT_EQ(bool(llrpSharedRuntimeStateEqual(&automatic, &expected)),
                   Sampler::calibrationId(automatic) == Sampler::calibrationId(snapshot));
+    }
+    // The selected method must be armed exactly once even if the user
+    // resets both controls before the next render. A stale positive method
+    // would otherwise silently apply zero black or skip HQ reconstruction.
+    raw->diso2 = 1600;
+    for (int method : {1, 2})
+    {
+        ASSERT_EQ(-method, dualIsoMethodForReset(method));
+        ASSERT_EQ(-method, dualIsoMethodForReset(-method));
+        for (const auto &bad : std::vector<llrawproc_runtime_state_t>{
+                 {1,method,-3.0,-1,0,0,0}, {1,method,1.0,64,0,0,0}, {1,method,1.0,-1,0,0,0}})
+        {
+            raw->diso_auto_correction = method;
+            raw->diso_ev_correction = bad.diso_ev_correction;
+            raw->diso_black_delta = bad.diso_black_delta;
+            llrawproc_runtime_state_t refused{};
+            ASSERT_FALSE(Sampler::captureCalibration(clip, sliders, refused));
+            ASSERT_FALSE(Sampler::installCalibration(clip, bad));
+        }
+    }
+    // ISO 100/1600, no dark frame. Automatic EV is four stops and the
+    // matching black correction is 15 in 14-bit units. Compare real decodes.
+    for (const auto &pending : std::vector<llrawproc_runtime_state_t>{
+             {1,-1,-3.0,-1,0,0,0}, {1,-1,1.0,64,0,0,0}, {1,-1,1.0,-1,0,0,0}})
+    {
+        raw->diso_auto_correction = dualIsoMethodForReset(pending.diso_auto_correction);
+        raw->diso_ev_correction = pending.diso_ev_correction;
+        raw->diso_black_delta = pending.diso_black_delta;
+        llrawproc_runtime_state_t captured{};
+        ASSERT_TRUE(Sampler::captureCalibration(clip, sliders, captured));
+        ASSERT_TRUE(Sampler::installCalibration(clip, captured));
+        ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+        const auto actual = decoded;
+        auto explicitSeed = pending;
+        if (explicitSeed.diso_ev_correction == 1.0) explicitSeed.diso_ev_correction = -4.0;
+        if (explicitSeed.diso_black_delta == -1) explicitSeed.diso_black_delta = 15;
+        ASSERT_TRUE(Sampler::installCalibration(clip, explicitSeed));
+        ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+        ASSERT_TRUE(decoded == actual);
+        explicitSeed.diso_black_delta = 0;
+        ASSERT_TRUE(Sampler::installCalibration(clip, explicitSeed));
+        ASSERT_EQ(int(LLRP_DUAL_ISO_OUTCOME_APPLIED), reconstruct());
+        ASSERT_FALSE(decoded == actual);
     }
     raw->diso_ev_correction = 0.0;
     ASSERT_FALSE(Sampler::captureCalibration(clip, sliders, automatic));

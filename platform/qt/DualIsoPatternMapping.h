@@ -20,4 +20,11 @@ inline int dualIsoCorePatternFromUiIndex( int index )
     return 0;
 }
 
+// Both resets request automatic matching. Resetting either control
+// again must leave matching enabled and preserve the selected algorithm.
+inline int dualIsoMethodForReset( int method )
+{
+    return method > 0 ? -method : method;
+}
+
 #endif

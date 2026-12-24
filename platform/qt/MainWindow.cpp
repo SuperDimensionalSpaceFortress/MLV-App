@@ -28312,7 +28312,8 @@ void MainWindow::on_horizontalSliderDualIsoEvCorrection_valueChanged(int positio
         if( m_frameStillDrawing ) return;
         if( !m_fileLoaded ) return;
         drainLookAssistWorkers( "dual_iso_ev_correction_edit" );
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
+        m_pMlvObject->llrawproc->diso_auto_correction =
+            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction );
     }
 
     if( !m_fileLoaded ) return;
@@ -28339,7 +28340,8 @@ void MainWindow::on_horizontalSliderDualIsoBlackDelta_valueChanged(int position)
         if( m_frameStillDrawing ) return;
         if( !m_fileLoaded ) return;
         drainLookAssistWorkers( "dual_iso_black_delta_edit" );
-        m_pMlvObject->llrawproc->diso_auto_correction = -m_pMlvObject->llrawproc->diso_auto_correction;
+        m_pMlvObject->llrawproc->diso_auto_correction =
+            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction );
     }
 
     if( !m_fileLoaded ) return;

@@ -520,8 +520,10 @@ solve. A failed subtraction invalidates the curve, even when RGB decoding succee
 
 For HQ Dual ISO, the private decoder keeps the signed calibration method
 and the exact exposure and black delta captured at launch. This matters
-during a black-level reset. A refused launch leaves no new task to wait
-for. The completion record identifies the calibration used for sampling.
+when resetting exposure or black level. Either reset enables the selected
+matching method even if the other reset is still pending. Sampling refuses
+an inconsistent manual method with a missing value. A refused launch
+leaves no new task to wait for. The completion record identifies the calibration used for sampling.
 Play reads the live calibration again so a later change is detectable.
 
 Strict dynamic replay requires a measured anchor, every scheduled sample, and at least one

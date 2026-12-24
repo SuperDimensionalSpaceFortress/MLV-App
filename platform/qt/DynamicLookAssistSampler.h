@@ -66,6 +66,17 @@ public:
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
 
+    // Positive methods bypass automatic matching, so neither component
+    // may still be asking the decoder to compute a value.
+    static bool usableCalibration( const llrawproc_runtime_state_t &state )
+    {
+        const int method = state.diso_auto_correction;
+        if( method != -1 && method != -2 && method != 1 && method != 2 ) return false;
+        if( method > 0 && ( state.diso_ev_correction == 1.0 || state.diso_black_delta == -1 ) ) return false;
+        return state.diso_ev_correction == 1.0
+            || ( state.diso_ev_correction <= -0.5 && state.diso_ev_correction >= -6.0 );
+    }
+
     // Snapshot the decoder under its own lock. The display can still show the
     // previous frame's sliders after a reset or a Fast-to-HQ transition.
     static bool captureCalibration( mlvObject_t *clip, ReceiptSettings &receipt,
@@ -77,13 +88,8 @@ public:
         if( !llrpGetSharedRuntimeState( clip, &live ) || !llrpHQDualIso( clip ) ) return false;
         // Keep the signed pattern (auto-detected vs fixed), matching method,
         // and unrounded manual values. Mutable per-frame DNG levels are unrelated.
-        const int method = live.diso_auto_correction;
-        if( method != -1 && method != -2 && method != 1 && method != 2 ) return false;
-        if( live.diso_ev_correction != 1.0
-            && !( live.diso_ev_correction <= -0.5 && live.diso_ev_correction >= -6.0 ) ) return false;
-        // The sign determines whether the decoder should recompute a
-        // missing black delta. A pending reset must keep the live method.
-        out = { live.diso_pattern, method,
+        if( !usableCalibration( live ) ) return false;
+        out = { live.diso_pattern, live.diso_auto_correction,
                 live.diso_ev_correction, live.diso_black_delta, 0, 0, 0 };
         return true;
     }
@@ -98,6 +104,7 @@ public:
     static bool installCalibration( mlvObject_t *clip, const llrawproc_runtime_state_t &state )
     {
         if( !clip || !clip->llrawproc || !llrpHQDualIso( clip ) || !llrpGetFixRawMode( clip ) ) return false;
+        if( !usableCalibration( state ) ) return false;
         auto *raw = clip->llrawproc;
         raw->diso_pattern = state.diso_pattern;
         raw->diso_auto_correction = state.diso_auto_correction;
