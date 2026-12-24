@@ -155,6 +155,18 @@ public:
             return id;
         }
 
+        bool hasComparableIdWith(const OutputFileId &other) const
+        {
+            if (!valid || !other.valid) {
+                return false;
+            }
+            if (!volumeGuidRoot.isEmpty() && !other.volumeGuidRoot.isEmpty()
+                && volumeGuidRoot.compare(other.volumeGuidRoot, Qt::CaseInsensitive) != 0) {
+                return true;
+            }
+            return (hasWideId && other.hasWideId) || (hasLegacyId && other.hasLegacyId);
+        }
+
         bool sameFileAs(const OutputFileId &other) const
         {
             if (!valid || !other.valid) {
@@ -177,11 +189,20 @@ public:
         }
     };
 
+    enum class FallbackCaseSensitivityState
+    {
+        Unknown,
+        CaseInsensitive,
+        CaseSensitive
+    };
+
     using OutputFileIdProbe = std::function<OutputFileId(const QString &)>;
     using CaseSensitivityProbe = std::function<Qt::CaseSensitivity(const QString &)>;
+    using CaseSensitivityStateProbe = std::function<FallbackCaseSensitivityState(const QString &)>;
     using ProbeThreadSpawnerForTest = std::function<void(std::function<void()>)>;
     void setOutputFileIdProbeForTest(OutputFileIdProbe probe) { m_outputIdProbe = std::move(probe); }
     void setFallbackCaseSensitivityProbeForTest(CaseSensitivityProbe probe) { m_caseSensitivityProbe = std::move(probe); }
+    void setFallbackCaseSensitivityStateProbeForTest(CaseSensitivityStateProbe probe) { m_caseSensitivityStateProbe = std::move(probe); }
     void setProbeThreadSpawnerForTest(ProbeThreadSpawnerForTest spawner) { m_probeThreadSpawner = std::move(spawner); }
 
     bool start(const QList<TranscodeTask> &tasks)
@@ -394,11 +415,9 @@ signals:
 private:
     static Qt::CaseSensitivity defaultPlatformCaseSensitivity()
     {
-#ifdef Q_OS_WIN
-        return Qt::CaseInsensitive;
-#else
+        // Unknown/unprobed destinations stay conservatively case-sensitive so distinct
+        // case twins are never folded without confirming the directory is case-insensitive.
         return Qt::CaseSensitive;
-#endif
     }
 
     struct OutputRecord
@@ -451,6 +470,7 @@ private:
         QList<OutputRecord> recordsSnapshot;
         OutputFileIdProbe idProbe;
         CaseSensitivityProbe caseProbe;
+        CaseSensitivityStateProbe caseStateProbe;
     };
 
     struct ProbeResult
@@ -542,10 +562,17 @@ private:
 
     static Qt::CaseSensitivity resolveCaseSensitivity(const ProbeRequest &req, const QString &path)
     {
+        if (req.caseStateProbe) {
+            return req.caseStateProbe(path) == FallbackCaseSensitivityState::CaseInsensitive
+                ? Qt::CaseInsensitive
+                : Qt::CaseSensitive;
+        }
         if (req.caseProbe) {
             return req.caseProbe(path);
         }
-        return probeSystemFallbackCaseSensitivity(path);
+        return probeSystemFallbackCaseSensitivityState(path) == FallbackCaseSensitivityState::CaseInsensitive
+            ? Qt::CaseInsensitive
+            : Qt::CaseSensitive;
     }
 
     static ProbeResult executeProbeRequest(const std::shared_ptr<ProbeWorkerState> &state,
@@ -707,6 +734,7 @@ private:
         req.recordsSnapshot = recordsSnapshot;
         req.idProbe = m_outputIdProbe;
         req.caseProbe = m_caseSensitivityProbe;
+        req.caseStateProbe = m_caseSensitivityStateProbe;
 
         std::shared_ptr<ProbeWorkerState> state = m_probeState;
         bool needSpawn = false;
@@ -978,22 +1006,29 @@ private:
 #endif
     }
 
-    static Qt::CaseSensitivity probeSystemFallbackCaseSensitivity(const QString &path)
+    static FallbackCaseSensitivityState probeSystemFallbackCaseSensitivityState(const QString &path)
     {
         if (path.isEmpty()) {
-            return defaultPlatformCaseSensitivity();
+            return FallbackCaseSensitivityState::Unknown;
         }
 #ifdef Q_OS_WIN
-        const QString dirPath = QFileInfo(path).absolutePath();
-        const std::wstring native = toWindowsNativePath(dirPath);
-        const HANDLE handle = CreateFileW(native.c_str(),
-                                          FILE_READ_ATTRIBUTES,
-                                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                          nullptr,
-                                          OPEN_EXISTING,
-                                          FILE_FLAG_BACKUP_SEMANTICS,
-                                          nullptr);
-        if (handle != INVALID_HANDLE_VALUE) {
+        QDir dir(QFileInfo(path).absolutePath());
+        for (int depth = 0; depth < 64; ++depth) {
+            const std::wstring native = toWindowsNativePath(dir.absolutePath());
+            const HANDLE handle = CreateFileW(native.c_str(),
+                                              FILE_READ_ATTRIBUTES,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                              nullptr,
+                                              OPEN_EXISTING,
+                                              FILE_FLAG_BACKUP_SEMANTICS,
+                                              nullptr);
+            if (handle == INVALID_HANDLE_VALUE) {
+                const DWORD err = GetLastError();
+                if ((err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) && dir.cdUp()) {
+                    continue;
+                }
+                return FallbackCaseSensitivityState::Unknown;
+            }
             CaseSensitiveDirInfo csInfo{};
             const BOOL ok = GetFileInformationByHandleEx(
                 handle,
@@ -1001,11 +1036,14 @@ private:
                 &csInfo,
                 sizeof(csInfo));
             CloseHandle(handle);
-            if (ok && (csInfo.Flags & kCaseSensitiveDirFlag) != 0) {
-                return Qt::CaseSensitive;
+            if (!ok) {
+                return FallbackCaseSensitivityState::Unknown;
             }
+            return (csInfo.Flags & kCaseSensitiveDirFlag) != 0
+                ? FallbackCaseSensitivityState::CaseSensitive
+                : FallbackCaseSensitivityState::CaseInsensitive;
         }
-        return Qt::CaseInsensitive;
+        return FallbackCaseSensitivityState::Unknown;
 #elif defined(_PC_CASE_SENSITIVE)
         QDir dir(QFileInfo(path).absolutePath());
         for (int depth = 0; depth < 64; ++depth) {
@@ -1013,19 +1051,19 @@ private:
             errno = 0;
             const long res = ::pathconf(encoded.constData(), _PC_CASE_SENSITIVE);
             if (res == 0) {
-                return Qt::CaseInsensitive;
+                return FallbackCaseSensitivityState::CaseInsensitive;
             }
             if (res > 0) {
-                return Qt::CaseSensitive;
+                return FallbackCaseSensitivityState::CaseSensitive;
             }
             if ((errno == ENOENT || errno == ENOTDIR) && dir.cdUp()) {
                 continue;
             }
-            return Qt::CaseSensitive;
+            return FallbackCaseSensitivityState::Unknown;
         }
-        return Qt::CaseSensitive;
+        return FallbackCaseSensitivityState::Unknown;
 #else
-        return Qt::CaseSensitive;
+        return FallbackCaseSensitivityState::CaseSensitive;
 #endif
     }
 
@@ -1129,9 +1167,18 @@ private:
 
     static bool isPrimaryMovedOrMissing(const OutputRecord &existing, const ProbedRecordState &rstate)
     {
-        return rstate.checked
-            && ((rstate.currentId.valid && !rstate.currentId.sameFileAs(existing.id))
-                || rstate.currentId.notFound);
+        if (!rstate.checked) {
+            return false;
+        }
+        if (rstate.currentId.notFound) {
+            return true;
+        }
+        // Only treat differing IDs as moved/replaced when both representations are comparable
+        // (e.g. do not treat wide-only vs legacy-only Windows IDs on the same volume as moved).
+        // Note: volatile POSIX inodes on vfat/exFAT mounts require statfs policy outside this PR.
+        return rstate.currentId.valid
+            && existing.id.hasComparableIdWith(rstate.currentId)
+            && !rstate.currentId.sameFileAs(existing.id);
     }
 
     static void removeMatchingAliases(OutputRecord &existing,
@@ -1388,6 +1435,18 @@ private:
                 m_succeededRecords.removeAt(i);
                 if (rstate) {
                     preLaunchRecordStates.removeAt(i);
+                }
+                continue;
+            }
+            if (existing.id.valid && rstate && isPrimaryMovedOrMissing(existing, *rstate)) {
+                // Candidate had an invalid non-notFound pre-launch ID, yet the pre-launch
+                // snapshot still proved this recorded primary moved or disappeared.
+                ProbedRecordState updatedState;
+                if (!promoteVerifiedPreLaunchAlias(existing, *rstate, OutputFileId{}, &updatedState)) {
+                    m_succeededRecords.removeAt(i);
+                    preLaunchRecordStates.removeAt(i);
+                } else {
+                    *rstate = updatedState;
                 }
             }
         }
@@ -1871,6 +1930,7 @@ private:
     PendingPostExit m_pendingPostExit;
     OutputFileIdProbe m_outputIdProbe;
     CaseSensitivityProbe m_caseSensitivityProbe;
+    CaseSensitivityStateProbe m_caseSensitivityStateProbe;
     ProbeThreadSpawnerForTest m_probeThreadSpawner;
     std::shared_ptr<ProbeWorkerState> m_probeState;
     int m_nextIndex = 0;

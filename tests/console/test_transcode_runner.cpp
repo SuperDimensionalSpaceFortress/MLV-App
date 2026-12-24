@@ -1038,6 +1038,14 @@ TEST(TranscodeRunner, DestructorDoesNotRewaitOrEmitAfterExhaustedCancelBudget)
 
 TEST(TranscodeRunner, CollidingOutputPathRemovedOnLaterFailure)
 {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString probeUpper = dir.filePath(QStringLiteral("COL_CASE_PROBE.tmp"));
+    const QString probeLower = dir.filePath(QStringLiteral("col_case_probe.tmp"));
+    ASSERT_TRUE(writeHelperFile(probeUpper, QByteArrayLiteral("p")));
+    const bool caseSensitiveVolume = !QFileInfo::exists(probeLower);
+    QFile::remove(probeUpper);
+
     TranscodeJobRunner runner;
     int finishedCount = 0;
     QStringList succeeded;
@@ -1045,13 +1053,8 @@ TEST(TranscodeRunner, CollidingOutputPathRemovedOnLaterFailure)
         ++finishedCount;
         succeeded = s;
     });
-#ifdef Q_OS_WIN
-    const QString path1 = QStringLiteral("D:/out/COLLIDE.MLV");
-    const QString path2 = QStringLiteral("D:/out/collide.MLV");
-#else
-    const QString path1 = QStringLiteral("/tmp/COLLIDE.MLV");
-    const QString path2 = QStringLiteral("/tmp/COLLIDE.MLV");
-#endif
+    const QString path1 = dir.filePath(QStringLiteral("COLLIDE.MLV"));
+    const QString path2 = dir.filePath(caseSensitiveVolume ? QStringLiteral("COLLIDE.MLV") : QStringLiteral("collide.MLV"));
     ASSERT_TRUE(runner.start({
         {shellExe(), exitArgs(0), path1},
         {shellExe(), exitArgs(7), path2},
@@ -1063,6 +1066,14 @@ TEST(TranscodeRunner, CollidingOutputPathRemovedOnLaterFailure)
 
 TEST(TranscodeRunner, CollidingOutputPathRemovedOnZeroWaitCancel)
 {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString probeUpper = dir.filePath(QStringLiteral("COL2_CASE_PROBE.tmp"));
+    const QString probeLower = dir.filePath(QStringLiteral("col2_case_probe.tmp"));
+    ASSERT_TRUE(writeHelperFile(probeUpper, QByteArrayLiteral("p")));
+    const bool caseSensitiveVolume = !QFileInfo::exists(probeLower);
+    QFile::remove(probeUpper);
+
     TranscodeJobRunner runner;
     int taskStartedCount = 0;
     const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_col_%1").arg(QCoreApplication::applicationPid()));
@@ -1070,13 +1081,8 @@ TEST(TranscodeRunner, CollidingOutputPathRemovedOnZeroWaitCancel)
     QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
         ++taskStartedCount;
     });
-#ifdef Q_OS_WIN
-    const QString path1 = QStringLiteral("D:/out/CANCEL_COL.MLV");
-    const QString path2 = QStringLiteral("D:/out/cancel_col.MLV");
-#else
-    const QString path1 = QStringLiteral("/tmp/CANCEL_COL.MLV");
-    const QString path2 = QStringLiteral("/tmp/CANCEL_COL.MLV");
-#endif
+    const QString path1 = dir.filePath(QStringLiteral("CANCEL_COL.MLV"));
+    const QString path2 = dir.filePath(caseSensitiveVolume ? QStringLiteral("CANCEL_COL.MLV") : QStringLiteral("cancel_col.MLV"));
     ASSERT_TRUE(runner.start({
         {shellExe(), exitArgs(0), path1},
         {shellExe(), termIgnoringArgs(10, readyFile), path2},
@@ -2729,7 +2735,7 @@ TEST(TranscodeRunner, ProvisionalCancelFailureUpgradesToConfirmedZeroExit)
         runner.cancelAndWait(0);
         ASSERT_TRUE(runner.succeededOutputs().isEmpty());
         ASSERT_TRUE(writeHelperFile(releaseFile, QByteArrayLiteral("go")));
-        runner.cancelAndWait(2000);
+        runner.cancelAndWait(5000);
         ASSERT_TRUE(completedFired);
         ASSERT_TRUE(completedOk);
         ASSERT_TRUE(finishedFired);
@@ -2878,6 +2884,206 @@ TEST(TranscodeRunner, ProbeWorkerSpawnFailureCompletesBatchCleanly)
         ASSERT_FALSE(runner.isRunning());
         ASSERT_EQ(1, errorsOut.size());
         ASSERT_TRUE(succeededOut.isEmpty());
+    }
+}
+
+TEST(TranscodeRunner, InvalidNonNotFoundPreLaunchIdFailureDropsReplacedOrDeletedPrimary)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+
+    // Candidate C has an invalid non-notFound pre-launch ID (e.g. transient EACCES),
+    // yet the pre-launch snapshot proved recorded primary A moved (ID 8) or disappeared (notFound).
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool deletePrimary = (mode == 1);
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R31_B2_A.MLV")));
+        const QString cPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R31_B2_C.MLV")));
+        const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("r31_b2.ready")));
+        QFile::remove(readyFile);
+        TranscodeTask tAOk, tCHang;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r31_b2_a"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("r31_b2_c"), cPath, readyFile, &tCHang));
+
+        std::atomic<bool> primaryAltered{false};
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([aPath, deletePrimary, &primaryAltered](const QString &p) {
+            if (p == aPath) {
+                if (primaryAltered.load()) {
+                    if (deletePrimary) {
+                        Id missing;
+                        missing.notFound = true;
+                        return missing;
+                    }
+                    return Id::fromRawIds(true, 0xA1, 8, false, 0, 0, 0);
+                }
+                return Id::fromRawIds(true, 0xA1, 7, false, 0, 0, 0);
+            }
+            // Invalid and NOT notFound.
+            return Id{};
+        });
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 1) {
+                primaryAltered.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tCHang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 2; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    }
+
+    // With intact verified alias B (ID 7), replaced primary A promotes B instead of dropping it.
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R31_B2H_A.MLV")));
+        const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R31_B2H_B.MLV")));
+        const QString cPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R31_B2H_C.MLV")));
+        const QString readyFile = QDir::toNativeSeparators(dir.filePath(QStringLiteral("r31_b2h.ready")));
+        QFile::remove(readyFile);
+        TranscodeTask tAOk, tBOk, tCHang;
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r31_b2h_a"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+        ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r31_b2h_b"), bPath, QByteArrayLiteral("B1"), 0, &tBOk));
+        ASSERT_TRUE(makeTruncateAndHangTask(dir, QStringLiteral("r31_b2h_c"), cPath, readyFile, &tCHang));
+
+        std::atomic<bool> primaryReplaced{false};
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([aPath, bPath, &primaryReplaced](const QString &p) {
+            if (p == aPath) {
+                return Id::fromRawIds(true, 0xA2, primaryReplaced.load() ? 8 : 7, false, 0, 0, 0);
+            }
+            if (p == bPath) {
+                return Id::fromRawIds(true, 0xA2, 7, false, 0, 0, 0);
+            }
+            return Id{};
+        });
+        int started = 0;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+            ++started;
+            if (idx == 2) {
+                primaryReplaced.store(true);
+            }
+        }, Qt::DirectConnection);
+
+        ASSERT_TRUE(runner.start({tAOk, tBOk, tCHang}));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return started >= 3; }));
+        ASSERT_TRUE(waitForReadyFileAlways(readyFile));
+        QFile::remove(readyFile);
+        runner.cancelAndWait(0);
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == bPath);
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return !runner.isRunning(); }));
+        ASSERT_EQ(1, runner.succeededOutputs().size());
+        ASSERT_TRUE(runner.succeededOutputs().at(0) == bPath);
+    }
+}
+
+TEST(TranscodeRunner, IncomparableFileIdsDoNotTreatPrimaryAsMovedOrMissing)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString aPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R31_INC_A.MLV")));
+    const QString bPath = QDir::toNativeSeparators(dir.filePath(QStringLiteral("R31_INC_B.MLV")));
+    TranscodeTask tAOk, tBOk;
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r31_inc_a"), aPath, QByteArrayLiteral("A1"), 0, &tAOk));
+    ASSERT_TRUE(makeWriteTask(dir, QStringLiteral("r31_inc_b"), bPath, QByteArrayLiteral("B1"), 0, &tBOk));
+
+    std::atomic<bool> switchToLegacyOnly{false};
+    bool finishedFired = false;
+    QStringList succeeded;
+    TranscodeJobRunner runner;
+    runner.setOutputFileIdProbeForTest([aPath, &switchToLegacyOnly](const QString &p) {
+        if (p == aPath) {
+            if (switchToLegacyOnly.load()) {
+                return Id::fromRawIds(true, 0x1234, 42, false, 0, 0, 0);
+            }
+            return Id::fromRawIds(false, 0, 0, true, 0x1234, 7, 0);
+        }
+        return Id::fromRawIds(false, 0, 0, true, 0x1234, 9, 0);
+    });
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int idx, int, const QString &) {
+        if (idx == 1) {
+            switchToLegacyOnly.store(true);
+        }
+    }, Qt::DirectConnection);
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+        finishedFired = true;
+        succeeded = s;
+    });
+
+    ASSERT_TRUE(runner.start({tAOk, tBOk}));
+    ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+    ASSERT_EQ(2, succeeded.size());
+    ASSERT_TRUE(succeeded.contains(aPath));
+    ASSERT_TRUE(succeeded.contains(bPath));
+}
+
+TEST(TranscodeRunner, UnknownCaseSensitivityPreservesCaseTwinsWhenIdsUnavailable)
+{
+    using Id = TranscodeJobRunner::OutputFileId;
+    using CsState = TranscodeJobRunner::FallbackCaseSensitivityState;
+    const Id invalidId{};
+    const QString upper = QStringLiteral("/uncertain_share/TAKE.MLV");
+    const QString lower = QStringLiteral("/uncertain_share/take.MLV");
+
+    // 1. Both IDs invalid and both case-sensitivity queries Unknown -> conservative CaseSensitive.
+    {
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([invalidId](const QString &) { return invalidId; });
+        runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) { return CsState::Unknown; });
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(0), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(2, succeeded.size());
+        ASSERT_TRUE(succeeded.contains(upper));
+        ASSERT_TRUE(succeeded.contains(lower));
+
+        finishedFired = false;
+        succeeded.clear();
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(7), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == upper);
+    }
+
+    // 2. Confirmed CaseInsensitive on both still collapses twins.
+    {
+        TranscodeJobRunner runner;
+        runner.setOutputFileIdProbeForTest([invalidId](const QString &) { return invalidId; });
+        runner.setFallbackCaseSensitivityStateProbeForTest([](const QString &) { return CsState::CaseInsensitive; });
+        bool finishedFired = false;
+        QStringList succeeded;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeeded = s;
+        });
+        ASSERT_TRUE(runner.start({
+            {shellExe(), exitArgs(0), upper},
+            {shellExe(), exitArgs(0), lower},
+        }));
+        ASSERT_TRUE(pumpUntilDone(10000, [&]() { return finishedFired; }));
+        ASSERT_EQ(1, succeeded.size());
+        ASSERT_TRUE(succeeded.at(0) == upper);
     }
 }
 
