@@ -2679,6 +2679,8 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         problems += [f"in venues.json only: {row}" for row in sorted(wanted - set(table))]
         if len(table) != len(set(table)) or len(table) != body.count("{"):
             problems.append("a kVenueLabels row is repeated or unreadable")
+        if re.search(r"^\s*#", body, re.MULTILINE):
+            problems.append("a preprocessor line inside kVenueLabels")
         return problems
 
     def test_the_host_label_table_equals_venues_json(self):
@@ -2700,6 +2702,11 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
             commented = text.replace("kVenueLabels[] = {\n", "kVenueLabels[] = {\n" + row + "\n")
             self.assertNotEqual(text, commented)
             self.assertEqual(["in venues.json only: ('NEW-HOST', 'new-venue')"], self._venue_label_problems(commented, added), row)
+        # a row the preprocessor can drop is not proven to be in the app (sol key on 75e72feb)
+        bachelor = '    { "BACHELOR", "bachelor" },\n'
+        disabled = text.replace(bachelor, "#if 0\n" + bachelor + "#endif\n")
+        self.assertNotEqual(text, disabled)
+        self.assertEqual(["a preprocessor line inside kVenueLabels"], self._venue_label_problems(disabled, venues))
 
     def test_every_launcher_guard_equals_the_file(self):
         cfg = _config()

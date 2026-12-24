@@ -214,7 +214,7 @@ inline RunSizes sessionRunSizes( qint64 presentedFrames, const RunSizes &kept, c
 struct RunIdentity
 {
     qulonglong session = 0;
-    QString host;    // a label (hub_host_playback_guard::hostLabel), never the computer name
+    QString host;    // a label (hub_host_playback_guard::recordHostLabel), never the computer name
     QString build;
     RunBackend backend;
     double nativeFps = 0.0;

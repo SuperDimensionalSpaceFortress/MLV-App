@@ -145,7 +145,6 @@ TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
     const QString block = recordBlock(mainWindowSource());
     for (const char * statement : {
              "identity.session = static_cast<qulonglong>( m_playbackSmokeSessionId );",
-             "identity.host = hub_host_playback_guard::hostLabel(\n            hub_host_playback_guard::currentHostName( qgetenv( \"COMPUTERNAME\" ) ) );",
              "identity.build = mlvAppBuildId();",
              "identity.backend = log_line_field::runBackend(\n"
              "            m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuStatusReconReadbackFrames,\n"
@@ -156,10 +155,35 @@ TEST(PlaybackRunIdentityWiring, EachValueComesFromItsOwnSource)
              "identity.viewSize = playbackSmokeViewportSize();",
              "identity.fullscreen = isFullScreen();" })
         ASSERT_TRUE(block.contains(QString::fromLatin1(statement)));
-    // the raw computer name reaches the record only through the label
-    ASSERT_EQ(1, static_cast<int>(block.count(QStringLiteral("currentHostName("))));
     // the run nonce stays on the summary line, where other pins count its text once
     ASSERT_FALSE(block.contains(QStringLiteral("nonce"), Qt::CaseInsensitive));
+}
+
+TEST(PlaybackRunIdentityWiring, TheHostComesFromTheOperatingSystemNotTheEnvironmentAlone)
+{
+    // r3 (sol key on 75e72feb): both names go to recordHostLabel (tested by behaviour), which prints unknown when they differ. The raw
+    // name reaches the record only through that label, and the refusal guard's environment-first name has no caller here.
+    const QString call = QStringLiteral("\n        identity.host = hub_host_playback_guard::recordHostLabel( QSysInfo::machineHostName(), qgetenv( \"COMPUTERNAME\" ) );\n");
+    const auto fromBothNames = [&call](const QString & block) {
+        return block.count(call) == 1 && block.count(QStringLiteral("identity.host")) == 1
+            && block.count(QStringLiteral("COMPUTERNAME")) == 1 && !block.contains(QStringLiteral("currentHostName"));
+    };
+    const QString source = mainWindowSource();
+    const QString block = recordBlock(source);
+    ASSERT_TRUE(fromBothNames(block));
+    ASSERT_FALSE(source.contains(QStringLiteral("currentHostName")));
+    // the check can fail: the environment-first forms, alone or as a later second assignment, are seen
+    for (const char * environmentFirst : {
+             "\n        identity.host = hub_host_playback_guard::hostLabel(\n            hub_host_playback_guard::currentHostName( qgetenv( \"COMPUTERNAME\" ) ) );\n",
+             "\n        identity.host = hub_host_playback_guard::hostLabel( QString::fromLocal8Bit( qgetenv( \"COMPUTERNAME\" ) ) );\n" })
+    {
+        QString reverted = block;
+        reverted.replace(call, QString::fromLatin1(environmentFirst));
+        ASSERT_FALSE(fromBothNames(reverted));
+        QString overwritten = block;
+        overwritten.replace(call, call + QString::fromLatin1(environmentFirst).mid(1));
+        ASSERT_FALSE(fromBothNames(overwritten));
+    }
 }
 
 TEST(PlaybackRunIdentityWiring, ALookAssistValueOfAnotherClipIsNeverPrinted)

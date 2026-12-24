@@ -38796,8 +38796,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     {
         log_line_field::RunIdentity identity;
         identity.session = static_cast<qulonglong>( m_playbackSmokeSessionId );
-        identity.host = hub_host_playback_guard::hostLabel(
-            hub_host_playback_guard::currentHostName( qgetenv( "COMPUTERNAME" ) ) );
+        identity.host = hub_host_playback_guard::recordHostLabel( QSysInfo::machineHostName(), qgetenv( "COMPUTERNAME" ) );
         identity.build = mlvAppBuildId();
         identity.backend = log_line_field::runBackend(
             m_playbackSmokeGpuStatusCpuFrames, m_playbackSmokeGpuStatusPreviewFrames, m_playbackSmokeGpuStatusReconReadbackFrames,

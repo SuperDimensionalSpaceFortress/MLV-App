@@ -85,6 +85,16 @@ inline QString hostLabel( const QString &computerName )
     return QStringLiteral( "other" );
 }
 
+// r3 (sol key on 75e72feb): the host label of a log record. It is the label of the operating system's name; a launcher can start the app
+// with any COMPUTERNAME, so an environment that names another machine makes the host unknown, and the environment never stands in for a
+// blank operating system name. The refusal guard keeps its own rule (currentHostName).
+inline QString recordHostLabel( const QString &osHostName, const QByteArray &computerNameEnv )
+{
+    const QString fromEnv = QString::fromLocal8Bit( computerNameEnv ).trimmed();
+    if( !fromEnv.isEmpty() && fromEnv.compare( osHostName.trimmed(), Qt::CaseInsensitive ) != 0 ) return QStringLiteral( "unknown" );
+    return hostLabel( osHostName );
+}
+
 // True when a guarded start must refuse on this host.
 inline bool refuses( const QString &computerName, const QByteArray &overrideValue )
 {
