@@ -689,9 +689,10 @@ void getMlvRawFrameFloat(mlvObject_t * video, uint64_t frameIndex, float * outpu
  * (getMlvRawFrameProcessedUint16: decode + llrawproc), so the renders of one analysis job share it instead of decoding
  * and running llrawproc again. Same pixels as without it: an entry is served only for the same video, frame, RAW size,
  * getMlvLlrawprocSettingsFingerprint and shared dual-ISO runtime state (exposure, white balance and downscale apply
- * after this stage), and is kept only from a run that succeeded and left both unchanged. The isolated route
- * (getMlvRawFrameProcessedUint16Direct) neither fills nor reads it. While the scope is open its decodes bypass the LJ92
- * prefetch ring, so no read-ahead starts. In memory only, at most maxBytes; a larger frame is not kept.
+ * after this stage), and is kept only from a run that succeeded and left both unchanged (analysis_frame_reuse_rule.h: no
+ * dark frame, no CinemaDNG folder). The isolated route (getMlvRawFrameProcessedUint16Direct) neither fills nor reads it.
+ * While the scope is open its decodes bypass the LJ92 prefetch ring, so no read-ahead starts. In memory only, at most
+ * maxBytes; a larger frame is not kept.
  * Begin returns 1 when a scope is open, 0 for a NULL video or maxBytes 0; it ends a scope that is already open. End
  * frees the frame and is safe with no scope open. Both only compare `video`, never read it, so End may run after
  * freeMlvObject; do not render or open another clip between those two. */

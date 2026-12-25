@@ -573,9 +573,17 @@ static int mlv_dual_iso_scale8_prefetch_expected(const mlvObject_t * video)
     return mlv_phase4bv4_x8_preview_compatible(video);
 }
 
+static int mlv_analysis_scope_is_open(const mlvObject_t * video);
+
 static int mlv_raw_uint16_prefetch_allowed_for_request(const mlvObject_t * video)
 {
     if (!mlv_raw_uint16_prefetch_enabled())
+    {
+        return 0;
+    }
+
+    /* An analysis scope's clip is read a few times and dropped: no prefetch ring, so no read-ahead. */
+    if (mlv_analysis_scope_is_open(video))
     {
         return 0;
     }
@@ -5896,12 +5904,18 @@ static uint64_t mlv_analysis_reuse_max_bytes(void)
     return override >= 0 ? (uint64_t)override : g_mlv_analysis_reuse.max_bytes;
 }
 
-/* The first test is the whole cost on a thread with no scope. A stage capture must see every run, and a playback preview
- * render is another picture (its thread-local switches are not in the key), so neither reuses. */
+/* The first test is the whole cost on a thread with no scope. */
+static int mlv_analysis_scope_is_open(const mlvObject_t * video)
+{
+    return g_mlv_analysis_reuse.video == video && video && mlv_analysis_reuse_max_bytes() > 0;
+}
+
+/* A stage capture must see every run, and a playback preview render is another picture (its thread-local switches are not
+ * in the key), so neither reuses. */
 static int mlv_analysis_reuse_applies(const mlvObject_t * video)
 {
-    return g_mlv_analysis_reuse.video == video && video
-        && mlv_analysis_reuse_max_bytes() > 0
+    if (g_mlv_analysis_reuse.frame_bytes > mlv_analysis_reuse_max_bytes()) mlv_analysis_reuse_drop_frame();
+    return mlv_analysis_scope_is_open(video)
         && !mlv_pipeline_capture_enabled()
         && !processingPlaybackPreviewModeEnabled();
 }
@@ -5995,14 +6009,13 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
     const int reuse = mlv_analysis_reuse_applies(video) && mlv_analysis_reuse_read_key(video, frameIndex, &reuse_key);
     if (reuse && mlv_analysis_reuse_serve(video, &reuse_key, outputFrame, output_frame_size))
     {
+        llrpResetLastRunTimingForCurrentThread();   /* no llrawproc ran for this render */
         if (bit_shift) *bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
         return 0;
     }
 
     const double unpack_start = mlv_stage_timing_now();
-    /* An analysis scope's clip is read a few times and dropped: no prefetch ring, so no read-ahead. */
-    if(reuse ? getMlvRawFrameUint16Uncached(video, frameIndex, outputFrame)
-             : getMlvRawFrameUint16(video, frameIndex, outputFrame))
+    if(getMlvRawFrameUint16(video, frameIndex, outputFrame))
     {
         memset(outputFrame, 0, output_frame_size);
         mlv_stage_timing_note("raw_uint16", frameIndex, unpack_start);

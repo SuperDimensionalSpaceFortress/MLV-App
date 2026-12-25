@@ -11,6 +11,9 @@
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/ReceiptApplier.h"
 
+#include <QFile>
+#include <QTemporaryDir>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -49,6 +52,7 @@ struct CleanReuseState
         mlvAnalysisFrameReuseEndForCurrentThread();
         mlvResetAnalysisFrameReuseStatsForTesting();
         mlvSetAnalysisFrameReuseMaxBytesForTesting( -1 );
+        processingSetPlaybackPreviewMode( 0 );
         mlvSetRawUint16PrefetchDecodersForTesting( -1 );
         mlvResetRawUint16DecodeCountsForTesting( 0 );
         llrpResetLastOutputLevelsForCurrentThread();
@@ -192,8 +196,6 @@ uint32_t totalDecodes( uint64_t frames )
     return total;
 }
 
-bool neverCancelled() { return false; }
-
 Worker::Job makeJob( const char *clip )
 {
     Worker::Job job;
@@ -221,7 +223,7 @@ JobRun runJob( const Worker::Job &job, int64_t cap )
     mlvResetAnalysisFrameReuseStatsForTesting();
     mlvResetRawUint16DecodeCountsForTesting( 1 );
     llrpResetDebugRunCount();
-    run.result = Worker::runJobForTesting( job, neverCancelled );
+    run.result = Worker::runJobForTesting( job, {} );   // no cancel callback: the job runs to its end
     run.stats = reuseStats();
     run.rawStageRuns = llrpGetDebugRunCount();
     run.decodes = totalDecodes( 4096 );
@@ -449,8 +451,8 @@ TEST(ThumbnailRawReuse, A4AnEditInTheMiddleRunsAgain)
                 held = settleToAHit();
             };
 
-            for( JobClip *c : { &clip, &reference } ) llrpSetChromaSmoothMode( c->video(), 2 );
-            runsAgain( "chroma smooth", true );
+            for( JobClip *c : { &clip, &reference } ) c->video()->llrawproc->diso_averaging ^= 1;
+            runsAgain( "dual ISO averaging", dualIso );
             for( JobClip *c : { &clip, &reference } )
             {
                 const int white = getMlvWhiteLevel( c->video() );
@@ -571,6 +573,20 @@ TEST(ThumbnailRawReuse, A6TheMemoryCapHolds)
             ASSERT_EQ( 0, static_cast<int>( under.retained_bytes ) );
             ASSERT_EQ( 0, static_cast<int>( under.peak_retained_bytes ) );
         }
+
+        // A cap that drops below the kept frame while the scope is open: the frame goes, and is not served.
+        for( const int64_t lowered : { static_cast<int64_t>( 1 ), static_cast<int64_t>( 0 ) } )
+        {
+            const AnalysisFrameReuseScope scope( clip.video(), frameBytes );
+            (void)rawStage( clip, 1 );
+            ASSERT_TRUE( reuseStats().retained_bytes == frameBytes );
+            const uint64_t hits = reuseStats().hits;
+            mlvSetAnalysisFrameReuseMaxBytesForTesting( lowered );
+            ASSERT_TRUE( sameFrame( plain[1], rawStage( clip, 1 ) ) );
+            ASSERT_TRUE( reuseStats().hits == hits );
+            ASSERT_EQ( 0, static_cast<int>( reuseStats().retained_bytes ) );
+            mlvSetAnalysisFrameReuseMaxBytesForTesting( -1 );
+        }
         std::printf( "[raw-reuse] A6 %s: frame %llu bytes, peak retained %llu at an equal cap, 0 one byte under\n", path,
                      static_cast<unsigned long long>( frameBytes ), static_cast<unsigned long long>( fits.peak_retained_bytes ) );
     }
@@ -590,8 +606,16 @@ TEST(ThumbnailRawReuse, A7AScopeStartsNoReadAhead)
             lj92 = ( clip.video()->MLVI.videoClass & MLV_VIDEO_CLASS_FLAG_LJ92 ) != 0;
             mlvSetAnalysisFrameReuseMaxBytesForTesting( scoped ? -1 : 0 );
             mlvResetRawUint16PrefetchStats( clip.video() );   // opening the clip reads frames too, before any scope
+            mlvResetAnalysisFrameReuseStatsForTesting();
             const AnalysisFrameReuseScope scope( clip.video() );
-            for( const int f : { 0, 0, 1 } ) (void)rawStage( clip, static_cast<uint64_t>( f ) );
+            for( const int f : { 0, 0, 0, 1 } ) (void)rawStage( clip, static_cast<uint64_t>( f ) );
+            const uint64_t hits = reuseStats().hits;
+            ASSERT_TRUE( scoped ? hits > 0 : hits == 0 );
+            // A render the scope may not reuse (a playback preview, like a stage capture) starts no read-ahead either.
+            processingSetPlaybackPreviewMode( 1 );
+            (void)rawStage( clip, 1 );
+            processingSetPlaybackPreviewMode( 0 );
+            ASSERT_TRUE( reuseStats().hits == hits );
             mlvRawUint16PrefetchStats_t stats;
             getMlvRawUint16PrefetchStats( clip.video(), &stats );
             admitted[scoped] = stats.admitted_requests;
@@ -667,4 +691,118 @@ TEST(ThumbnailRawReuse, A8OnlyTheScopesThreadAndClipShare)
         ASSERT_EQ( 2, static_cast<int>( reuseStats().hits ) );
         std::printf( "[raw-reuse] A8 %s: no hit on another thread, on another object or on the isolated route\n", path );
     }
+}
+
+// A stage that could not load its file or get its memory leaves the pixels alone and says nothing, and the next run tries
+// again. So no run with such a stage on is kept, whether it worked or not.
+TEST(ThumbnailRawReuse, A9AStageThatCanFailSilentlyIsNotKept)
+{
+    CleanReuseState clean;
+    JobClip clip( kClips[0], true );
+    llrawprocObject_t *raw = clip.video()->llrawproc;
+    QByteArray darkFrame = repo_file_path( QString::fromLatin1( kClips[0] ) ).toLocal8Bit();
+    llrpInitDarkFrameExtFileName( clip.video(), darkFrame.data() );
+    const AnalysisFrameReuseScope scope( clip.video() );
+    const auto newHits = [&]( int renders )
+    {
+        const uint64_t hits = reuseStats().hits;
+        for( int i = 0; i < renders; ++i ) (void)rawStage( clip, 0 );
+        return static_cast<int>( reuseStats().hits - hits );
+    };
+    ASSERT_TRUE( newHits( 3 ) > 0 );
+    llrpSetDarkFrameMode( clip.video(), 1 );   // the external file named above
+    const int dark = newHits( 4 );
+    llrpSetDarkFrameMode( clip.video(), 0 );
+    raw->pattern_noise = 1;
+    const int pattern = newHits( 4 );
+    raw->pattern_noise = 0;
+    raw->chroma_smooth = 2;
+    const int chroma = newHits( 4 );
+    raw->chroma_smooth = 0;
+    std::printf( "[raw-reuse] A9 hits with a dark frame=%d, pattern noise=%d, chroma smooth=%d\n", dark, pattern, chroma );
+    ASSERT_EQ( 0, dark );
+    ASSERT_EQ( 0, pattern );
+    ASSERT_EQ( 0, chroma );
+    ASSERT_TRUE( newHits( 4 ) > 0 );
+}
+
+// A CinemaDNG folder's frame is opened by every decode, so a file replaced or removed between two renders shows. The file
+// here is made up, one value everywhere.
+TEST(ThumbnailRawReuse, A10ADngFolderFrameIsReadEveryTime)
+{
+    CleanReuseState clean;
+    constexpr int kSide = 16;
+    constexpr int kPayload = kSide * kSide * 2;
+    QTemporaryDir folder;
+    ASSERT_TRUE( folder.isValid() );
+    const QString name = folder.filePath( "000000.dng" );
+    const auto writeFrame = [&]( uint16_t sample )
+    {
+        QByteArray bytes( 512 + kPayload, '\0' );
+        const auto put = [&bytes]( int offset, uint32_t value, int size )
+        {
+            for( int i = 0; i < size; ++i ) bytes[offset + i] = static_cast<char>( ( value >> ( 8 * i ) ) & 0xffu );
+        };
+        const uint32_t entries[][4] = {   // tag, type, count, value
+            { 256, 4, 1, kSide }, { 257, 4, 1, kSide }, { 258, 3, 1, 16 }, { 259, 3, 1, 1 }, { 262, 3, 1, 32803 },
+            { 273, 4, 1, 512 }, { 277, 3, 1, 1 }, { 278, 3, 1, kSide }, { 279, 4, 1, kPayload }, { 284, 3, 1, 1 },
+            { 33421, 3, 2, 0x00020002u }, { 33422, 1, 4, 0x02010100u }, { 50708, 2, 10, 256 },
+        };
+        const int count = static_cast<int>( sizeof( entries ) / sizeof( entries[0] ) );
+        put( 0, 0x002a4949u, 4 );
+        put( 4, 8, 4 );
+        put( 8, static_cast<uint32_t>( count ), 2 );
+        for( int i = 0; i < count; ++i )
+        {
+            put( 10 + i * 12, entries[i][0], 2 );
+            put( 12 + i * 12, entries[i][1], 2 );
+            put( 14 + i * 12, entries[i][2], 4 );
+            put( 18 + i * 12, entries[i][3], 4 );
+        }
+        bytes.replace( 256, 9, "Synthetic" );
+        for( int i = 0; i < kSide * kSide; ++i ) put( 512 + 2 * i, sample, 2 );
+        QFile file( name );
+        ASSERT_TRUE( file.open( QIODevice::WriteOnly ) );
+        ASSERT_EQ( static_cast<int>( bytes.size() ), static_cast<int>( file.write( bytes ) ) );
+    };
+    writeFrame( 0x1111 );
+    int err = MLV_ERR_NONE;
+    char message[256] = {};
+    QByteArray folderPath = folder.path().toLocal8Bit();
+    mlvObject_t *video = initMlvObjectWithDngFolder( folderPath.data(), MLV_OPEN_FULL, &err, message );
+    ASSERT_TRUE( video != nullptr );
+    const std::unique_ptr<mlvObject_t, void ( * )( mlvObject_t * )> owner( video, freeMlvObject );
+    if( err != MLV_ERR_NONE ) std::printf( "[raw-reuse] A10 open: %s\n", message );
+    ASSERT_EQ( MLV_ERR_NONE, err );
+    llrpSetFixRawMode( video, 0 );
+    video->llrawproc->vertical_stripes = 0;   // so that nothing but the folder keeps this frame from being kept
+    video->llrawproc->focus_pixels = 0;
+    video->llrawproc->bad_pixels = 0;
+
+    std::vector<uint16_t> out( kSide * kSide, 0 );
+    const AnalysisFrameReuseScope scope( video );
+    for( int i = 0; i < 2; ++i ) ASSERT_EQ( 0, getMlvRawFrameProcessedUint16( video, 0, out.data(), nullptr ) );
+    ASSERT_TRUE( out[0] == 0x1111 );
+    writeFrame( 0x2222 );
+    ASSERT_EQ( 0, getMlvRawFrameProcessedUint16( video, 0, out.data(), nullptr ) );
+    ASSERT_TRUE( out[0] == 0x2222 );
+    ASSERT_TRUE( QFile::remove( name ) );
+    ASSERT_TRUE( getMlvRawFrameProcessedUint16( video, 0, out.data(), nullptr ) != 0 );
+    ASSERT_EQ( 0, static_cast<int>( reuseStats().hits + reuseStats().stores ) );
+}
+
+TEST(ThumbnailRawReuse, A11AHitReportsNoDecodeAndNoRawStageRun)
+{
+    CleanReuseState clean;
+    JobClip clip( kClips[0], true );
+    const AnalysisFrameReuseScope scope( clip.video() );
+    (void)rawStage( clip, 0 );
+    ASSERT_EQ( MLV_RAW_UINT16_SOURCE_DIRECT, getMlvLastRawUint16Source() );
+    ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_APPLIED ), llrpGetLastDualIsoOutcome() );
+    for( int i = 0; i < 4 && reuseStats().hits == 0; ++i ) (void)rawStage( clip, 0 );
+    ASSERT_EQ( 1, static_cast<int>( reuseStats().hits ) );
+    ASSERT_EQ( MLV_RAW_UINT16_SOURCE_NONE, getMlvLastRawUint16Source() );
+    ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_UNKNOWN ), llrpGetLastDualIsoOutcome() );
+    ASSERT_TRUE( llrpGetLastTotalMilliseconds() == 0.0 );
+    ASSERT_TRUE( llrpGetLastSharedLockMilliseconds() == 0.0 );
 }

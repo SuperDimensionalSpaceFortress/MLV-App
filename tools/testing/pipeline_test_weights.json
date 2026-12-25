@@ -323,6 +323,8 @@
   "ThumbnailRawReuse.A6TheMemoryCapHolds": 4241,
   "ThumbnailRawReuse.A7AScopeStartsNoReadAhead": 4046,
   "ThumbnailRawReuse.A8OnlyTheScopesThreadAndClipShare": 7991,
+  "ThumbnailRawReuse.A9AStageThatCanFailSilentlyIsNotKept": 4000,
+  "ThumbnailRawReuse.A11AHitReportsNoDecodeAndNoRawStageRun": 2000,
   "UpstreamSyncHardening.Jpeg2000ChannelTableIsRejectedBeforeAnyDecode": 6900
  }
 }

@@ -176,10 +176,10 @@ public:
         if (outVStretch) *outVStretch = v;
     }
 
-    /*! Test seam: one job on the calling thread, exactly as a worker runs it. */
+    /*! Test seam: one job on the calling thread, exactly as a worker runs it. No callback: never cancelled. */
     static Result runJobForTesting(const Job &job, const std::function<bool()> &isCancelled)
     {
-        return runJob(job, isCancelled);
+        return isCancelled ? runJob(job, isCancelled) : runJob(job, []() { return false; });
     }
 
 private:
