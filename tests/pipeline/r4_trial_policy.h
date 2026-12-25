@@ -34,8 +34,8 @@ inline double stallReadingMs( double readingMs, double callMs )
 }
 
 // The most clean renders a GOOD frame's wait may take (CI-FLAKE-CORRUPT-FRAME-R4-FIXED-LIMIT-1, a hub ruling). Healthy waits
-// read up to 2.55 hosted and 4.06 on 2 CPUs, an injected stall 7.0 and more; the 2 of before failed 2 of 11 hosted jobs without
-// any defect. The cost: a real wait between 2 and 5 renders is not caught. A DAMAGED frame's limits did not move.
+// read up to 2.55 hosted and 4.06 on 2 CPUs; the 2 of before failed 2 of 11 hosted jobs without any defect. The cost: a real
+// wait between 2 and 5 renders is not caught, and no live test holds a cache worker. A DAMAGED frame's limits did not move.
 const double kGoodFrameRenders = 5.0;
 
 // R4 on one bad frame: the first visit costs at most one clean render (the failed decode), the second visit is no
