@@ -4148,7 +4148,8 @@ class RepoHygieneTests(unittest.TestCase):
             shutil.rmtree(old_run, ignore_errors=True)
             report.parent.mkdir(parents=True)
             report.write_bytes(b"old\n")
-            put_times_back(report, report.parent, old_run)
+            (report.parent / "z.json").write_bytes(b"z\n")
+            put_times_back(report, report.parent / "z.json", report.parent, old_run)
             with patch("time.time", return_value=stamp / 1e9 + 43.0):
                 found = run_scan(repo)["plan"]["candidates"]
             return next(c for c in found if c.get("path") == str(old_run.resolve()))
@@ -4182,6 +4183,36 @@ class RepoHygieneTests(unittest.TestCase):
                 change()
                 if label != "report mtime":
                     put_times_back(report.parent, old_run)
+                with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
+                    apply(candidate)
+        def denied(real, blocked: Path):
+            def call(target, *args, **kwargs):
+                if Path(target) == blocked:
+                    raise PermissionError(str(blocked))
+                return real(target, *args, **kwargs)
+
+            return call
+
+        # A report with a part that cannot be read is not offered for pruning.
+        for owner, name, blocked in ((Path, "open", report), (os, "scandir", report.parent)):
+            with self.subTest(unreadable=name):
+                listed()
+                with patch.object(owner, name, denied(getattr(owner, name), blocked)):
+                    found = run_scan(repo)["plan"]["candidates"]
+                self.assertNotIn(str(old_run.resolve()), [c.get("path") for c in found])
+        with self.subTest("no whole-file read"), patch.object(Path, "read_bytes", side_effect=MemoryError):
+            listed()
+
+        real_open = Path.open
+
+        def rewrite_first_file_while_reading_the_next(target, *args, **kwargs):
+            if target == report.parent / "z.json":
+                report.write_bytes(b"new\n")
+            return real_open(target, *args, **kwargs)
+
+        with self.subTest("rewrite during apply"):
+            candidate = listed()
+            with patch.object(Path, "open", rewrite_first_file_while_reading_the_next):
                 with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
                     apply(candidate)
         candidate = listed()

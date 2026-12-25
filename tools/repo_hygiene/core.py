@@ -996,19 +996,28 @@ def build_dirty_candidates(repo_root: Path, config: Dict[str, Any], status: Dict
     return candidates
 
 
-def report_digest(path: Path) -> str:
-    """Name, size, mtime and bytes of a report's files: a rewrite inside moves neither `inventory` nor the dir mtime."""
+def report_digest(path: Path) -> Optional[str]:
+    """Name, size, mtime and bytes of a report's files: a rewrite inside moves neither `inventory` nor the dir mtime.
+    None when any part cannot be read, because unread bytes cannot show that a report is unchanged."""
+
+    def refuse(error: OSError) -> None:
+        raise error
+
     entries: List[List[Any]] = []
-    for root, dirs, files in os.walk(path):
-        dirs[:] = [name for name in dirs if not is_reparse_point(Path(root) / name)]
-        for file_path in (Path(root) / name for name in files):
-            rel = file_path.relative_to(path).as_posix()
-            try:
+    try:
+        for root, dirs, files in os.walk(path, onerror=refuse):
+            dirs[:] = [name for name in dirs if not is_reparse_point(Path(root) / name)]
+            for file_path in (Path(root) / name for name in sorted(files)):
                 info = file_path.lstat()
-                content = "" if is_reparse_point(file_path) else hashlib.sha256(file_path.read_bytes()).hexdigest()
-                entries.append([rel, info.st_size, info.st_mtime_ns, content])
-            except OSError:
-                entries.append([rel, "unreadable"])
+                content = hashlib.sha256()
+                if not is_reparse_point(file_path):
+                    with file_path.open("rb") as handle:
+                        for chunk in iter(lambda: handle.read(1 << 20), b""):
+                            content.update(chunk)
+                rel = file_path.relative_to(path).as_posix()
+                entries.append([rel, info.st_size, info.st_mtime_ns, content.hexdigest()])
+    except OSError:
+        return None
     return sha256_text(canonical_json(sorted(entries)), 32)
 
 
@@ -1028,11 +1037,14 @@ def build_generated_report_candidates(repo_root: Path, config: Dict[str, Any], r
         if index < keep_latest or days < threshold:
             continue
         inv = path_inventory(path, max_files=500)
+        digest = report_digest(path)
+        if digest is None:
+            continue
         evidence = {
             "relative_path": relpath(repo_root, path),
             "mtime": path.stat().st_mtime,
             "inventory": inv,
-            "files_digest": report_digest(path),
+            "files_digest": digest,
         }
         candidates.append(
             make_candidate(
@@ -1536,6 +1548,9 @@ def apply_generated_prune(repo_root: Path, config: Dict[str, Any], candidate: Di
             "recovery": "rerun scan",
             "commands_invoked": [operation_record("remove_tree", path=path, mutates=True, status="already_absent")],
         }
+    # The plan was built a while ago: a file rewritten since it was digested must not be removed.
+    if report_digest(path) != candidate["evidence"]["files_digest"]:
+        raise HygieneError("candidate evidence hash changed before apply")
     remove_tree(path)
     return {
         "changed": True,
