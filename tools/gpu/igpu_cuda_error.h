@@ -58,6 +58,14 @@ int igpu_recon_drain_cuda_errors(int channel, igpu_cuda_error_t * out, int capac
                                  unsigned long long * dropped);
 const volatile long * igpu_recon_cuda_error_pending_word(int channel);
 
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7, optional export: the address of
+ * the DLL's note sequence word, the count of the newest note queued on either
+ * channel (igpu_cuda_error_t.count of that note; 0 = none yet). Stable while
+ * the DLL is loaded; it takes no lock. A caller reads it with one atomic load,
+ * so a probe can mark where its own notes start without a call into the DLL
+ * (igpu_recon_last_cuda_error takes the error slot's mutex). */
+const volatile unsigned long long * igpu_recon_cuda_error_sequence_word(void);
+
 /* r6, optional exports: the same two over the AMaZE DLL's own slot (the same
  * igpu_cuda_error_slot.h). Every AMaZE site is a render-channel site. */
 int igpu_amaze_debayer_drain_cuda_errors(int channel, igpu_cuda_error_t * out, int capacity,

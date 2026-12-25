@@ -108,12 +108,12 @@
     },
     {
       "path": "platform/qt/MainWindow.cpp",
-      "anchor": "if ( remainingMs <= 0 ) break ;",
+      "anchor": "if ( idle || remainingMs <= 0 ) break ;",
       "class": "value_fallback_select",
       "clock": "other",
-      "justification": "LOOK-ASSIST-P1-LIFECYCLE-PARITY-1: drainRenderAndPrepBoundedNoPump stops sleeping once remainingMs = boundMs - clock.elapsed() reaches zero so the non-pumping poll respects its 2000 ms deadline. Whether render/prep is idle is read from isIdleNoWait() and try_to_lock on m_playbackPrepInFlight, never from elapsed duration.",
+      "justification": "LOOK-ASSIST-P1-LIFECYCLE-PARITY-1: drainRenderAndPrepBoundedNoPump stops sleeping at idle or when no complete millisecond remains so the non-pumping poll respects its 2000 ms deadline. Whether render/prep is idle is read from isIdleNoWait() and try_to_lock on m_playbackPrepInFlight, never from elapsed duration.",
       "lines": [
-        19471
+        21216
       ]
     },
     {
@@ -129,13 +129,114 @@
       ]
     },
     {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "return elapsedNs < 0 || elapsedNs >= budgetNs ? 0 : int ( ( budgetNs - elapsedNs ) / 1000000 ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Bounds the next operation to whole milliseconds left on the preparation clock. Current grade and worker state determine readiness independently.",
+      "lines": [
+        26
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , wholeLookBudgetMs ( - 1 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure budget arithmetic with negative elapsed time. This fixture runs no playback stage.",
+      "lines": [
+        6345
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , wholeLookBudgetMs ( 179999999999LL ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure budget arithmetic with less than one millisecond left. This fixture runs no playback stage.",
+      "lines": [
+        6348
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , wholeLookBudgetMs ( 180002000000LL ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "Pure budget arithmetic with a deadline already passed. This fixture runs no playback stage.",
+      "lines": [
+        6349
+      ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "if ( elapsedMs < 0 || elapsedMs >= automatedLookTimeoutMs || requestedMs <= 0 ) return 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Clamps each event pump or sleep to the remaining wait budget and returns zero when it is exhausted. The grade, active curve and worker state establish readiness separately.",
+      "lines": [
+        17
+      ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "bool canContinue ( quint64 id ) const { return current ( id ) && remainingMs ( ) > 0 ; }",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "A baseline callback needs the active visit and time left on its original deadline. This check only permits work. The presented frame and grade still require separate checks.",
+      "lines": [
+        127
+      ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "return sameTarget && busy && ! failed && remainingMs ( ) > 0 ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "A failed grade immediately reaches refusal even while a worker exits. A busy worker can defer only for the same clip within the original budget. The final callback checks actual grade readiness.",
+      "lines": [
+        116
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( ms > 0 ) sleepGuiThreadForSmokeRunner ( ms ) ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Only sleep for whole milliseconds left in the preparation budget. The presentation, grade and admission checks independently determine whether Play can proceed.",
+      "lines": [
+        11955
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( lookAssistStillBusy && m_nextClipAdmission . remainingMs ( ) > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Auto Play Next uses the remaining deadline budget to decide whether to schedule another safety timer. lookAssistStillBusy independently checks Look Assist state. Expiry sends the request through the admission checks.",
+      "lines": [
+        32590
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( ! automatedLookState ( ) . ready ( ) && m_nextClipAdmission . remainingMs ( ) > 0 )",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "Auto Play Next waits for a deferred grade only while the monotonic deadline has time left. automatedLookState().ready() checks the grade and sampler independently. Running out of time cannot establish readiness.",
+      "lines": [
+        32624
+      ]
+    },
+    {
       "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( autoplaySeconds > 0 )",
       "class": "value_fallback_select",
       "clock": "other",
       "justification": "MLVAPP_AUTOPLAY_SECONDS is an automation/test env-var config flag: >0 enables the auto-play-then-stop hook, 0 (unset) leaves it off. A feature-enablement config decision, not proof that any pipeline stage ran.",
       "lines": [
-        2738
+        3073,
+        3089
       ]
     },
     {
@@ -2322,7 +2423,7 @@
       "clock": "other",
       "justification": "PLAYBACK-BACKEND-SETTING-UI-1 r20 (adversary a3ad0e1d:A8): fault.utcMs is the fault's epoch wall-clock timestamp from GpuFieldTelemetry, not a duration. The compare filters a missing (0), NaN or out-of-range value to the 0 sentinel before the cast, so handleSessionLoss falls back to its own now. A data-validity filter on a timestamp, never a proof that a stage ran.",
       "lines": [
-        273
+        375
       ]
     },
     {
@@ -4630,7 +4731,7 @@
       "clock": "other",
       "justification": "CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 treeWaitBudgetMs: elapsedMs is the QElapsedTimer time already spent of one child's stopAndWaitAll wait; when none is spent the whole wait is left. Selects the remaining wait budget, never decides whether any stage ran.",
       "lines": [
-        495
+        542
       ]
     },
     {
@@ -4640,7 +4741,113 @@
       "clock": "other",
       "justification": "CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 unit test of treeWaitBudgetMs with literal times: a wait already overspent (3300 of 3000 ms) leaves a budget of 0. Pure arithmetic on fixed inputs, no stage runs.",
       "lines": [
-        884
+        890
+      ]
+    },
+    {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "if ( ! automatedWaitActive || remainingBudgetMs <= 0 ) return 0 ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17: deferredBaselineRetryDelayMs returns 0 to retire the deferred frame-ready observer when interactive or when the remaining monotonic preparation budget is exhausted; deadline control, never proof that a stage ran.",
+      "lines": [
+        267
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( automatedWait && remainingAutomatedMs ( ) <= 0 ) { finish ( ) ; return ; }",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17: retires both load and toggle deferred frame-ready baseline retry timers immediately once the remaining monotonic automated preparation budget reaches 0 ms; deadline control, never proof that a stage ran.",
+      "lines": [
+        20974,
+        42908
+      ]
+    },
+    {
+      "path": "platform/qt/MainWindow.cpp",
+      "anchor": "if ( nextDelayMs == 0 ) { finish ( ) ; return ; }",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17: retires both load and toggle deferred frame-ready baseline retry timers after requestFrameRefresh if deferredBaselineRetryDelayMs reports 0 ms remaining; deadline control, never proof that a stage ran.",
+      "lines": [
+        20986,
+        42920
+      ]
+    },
+    {
+      "path": "platform/qt/PlaybackBlurUploadSplit.h",
+      "anchor": "if ( ! s . known && s . totalMs <= 0.0 ) return ;",
+      "class": "value_fallback_select",
+      "clock": "other",
+      "justification": "PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: a present that reused the blur texture has a zero upload time, and it must neither take one of the startup places nor become the slowest upload. It filters a sample for a diagnostic line; 'known' is set by the upload code itself, and no gate reads this as proof that an upload ran.",
+      "lines": [
+        103
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , deferredBaselineRetryDelayMs ( false , 174000 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17 unit test: asserts deferredBaselineRetryDelayMs returns 0 for interactive (non-automated) baseline waits so they keep the 6-second cutoff; pure arithmetic check, no stage runs.",
+      "lines": [
+        6984
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , deferredBaselineRetryDelayMs ( true , 0 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17 unit test: asserts deferredBaselineRetryDelayMs returns 0 at exact deadline expiry (remainingBudgetMs == 0); pure arithmetic check, no stage runs.",
+      "lines": [
+        6985
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , deferredBaselineRetryDelayMs ( true , - 5 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-READY-GATE-1 r17 unit test: asserts deferredBaselineRetryDelayMs returns 0 past deadline expiry (remainingBudgetMs < 0); pure arithmetic check, no stage runs.",
+      "lines": [
+        6986
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_decode_render_overlap.cpp",
+      "anchor": "ASSERT_NEAR ( s . prepUpstreamOverlapMaxMs , 0.0 , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: OverlapMeter is driven with literal injected times where no decode or recon work touches the prep span (one case has only a lock wait beside it), so the shared time must be exactly 0. The same tests pin prepBusyMs to 10 and 16 ms and require prepMeasured, so the 0 is a computed result, not that any stage ran.",
+      "lines": [
+        505,
+        547,
+        783
+      ]
+    },
+    {
+      "path": "tests/console/test_playback_decode_render_overlap.cpp",
+      "anchor": "ASSERT_NEAR ( s . prepRenderOverlapMaxMs , 0.0 , 1 e - 9 ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "CPU-AMAZE-FULL-RES-OVERLAP-1 unit test: the same injected-time OverlapMeter arithmetic as the prepUpstreamOverlapMaxMs row above, with no render work touching the prep span. No stage runs.",
+      "lines": [
+        506,
+        548,
+        784
+      ]
+    },
+    {
+      "path": "tests/pipeline/test_look_assist_sampler_process.cpp",
+      "anchor": "ASSERT_EQ ( 0 , longJob . waitMs ( now + 1 , 20 ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1 unit test: waitMs() returns how long the next wait may be, and past the silence limit that is 0; integer arithmetic on a fake clock, no stage runs.",
+      "lines": [
+        1495
       ]
     }
   ]
