@@ -63,6 +63,18 @@ namespace visual_capture_source_difference
 class SourceWriteGuard
 {
 public:
+    // True when the clip object exposes open OS file handles whose identity
+    // must be readable (file-backed MLV). Formats without stampable handle
+    // arrays (MotionCam RAW leaves filenum == 0; CinemaDNG allocates
+    // filenum == 1 with file[0] == nullptr) return false.
+    static bool hasFileHandles( FILE * const *files, int count )
+    {
+        if( !files || count <= 0 ) return false;
+        for( int i = 0; i < count; ++i )
+            if( files[i] ) return true;
+        return false;
+    }
+
     // r8: the stamp of the clip's files as they are NOW, read through the clip's own open handles (no reopen, no lock).
     // Taken when the clip is opened, before any frame of it is decoded. Empty when any file is missing or unreadable.
     static QByteArray openStamp( FILE * const *files, int count )

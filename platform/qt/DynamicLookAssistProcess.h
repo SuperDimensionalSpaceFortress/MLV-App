@@ -784,7 +784,7 @@ private:
 
         Outcome outcome;
         Delivery delivery(packet, pid, openIndex);
-        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve))
+        if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, &outcome.allSamplesMeasured))
             return fallback(QStringLiteral("bad_reply"));
         if (cancelled()) return {};
         return outcome;

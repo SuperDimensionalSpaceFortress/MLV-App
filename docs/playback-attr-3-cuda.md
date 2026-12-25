@@ -1,5 +1,62 @@
 # PLAYBACK-ATTR-3-CUDA runbook
 
+## Look Assist preparation
+
+For automated playback with Look Assist on, let the player prepare the look
+on the paused clip. In Keyframed mode the initial grade can appear before
+the curve is ready. A saved or cached curve records the keys but cannot
+prove that every reading succeeded. Resample it for timed playback unless
+this visit already measured those exact keys for the same receipt, cut
+and sampler generation. Constant light can legitimately produce one key
+at the measured anchor.
+Require a usable anchor and valid readings for every scheduled frame,
+including a frame away from the anchor. Failed metering can also return
+one key, which does not establish constant lighting.
+A thumbnail at median 1 uses the exposure fallback. Neither that reading
+nor an omitted sample qualifies a newly computed curve for timing, even
+when the remaining readings produce several keys. Manual editing can
+still use a partial multi-key estimate. Every saved key must fit the clip.
+A pending startup delay shares its deadline only with Look Assist work
+on the same enabled clip visit.
+
+Report constant and changing curves separately in performance comparisons. A deliberate
+static safety fallback is reported separately and must not be counted as a
+Keyframed comparison.
+
+Check that `automation.look_assist_precheck site=gui-smoke eligible=1` and
+`play_gate.reserved` precede `playback_smoke.start` for the same request.
+Both checks are provisional. Writing either record can use the remaining
+time. A refusal cancels the reservation. For a newly sampled curve,
+`look_assist.dynamic.sample_complete` must also precede Play. Use
+`gui_smoke.look_assist_settle wait_ms` for preparation and the measured
+session for sustained cadence. The player rechecks readiness before admission.
+The automated wait allows up to 180 seconds and refuses a failed, changed
+or unfinished look. Do not substitute an earlier build that started Play
+while sampling or repeat a one-shot comparison after an uncertain launch.
+The deadline includes setup, GUI settling and logging through the Play
+trigger. Keep the receipt, live trims, curve, cut and paused position
+unchanged after preparation. Keys must be ordered and inside the clip.
+The interval between the first and last keys must overlap the effective cut
+by at least one frame interval. Ignore a late delivery sampled for a different cut.
+Startup autoplay, the playback profile and GUI smoke all start the clock
+before opening the clip. Startup delay, retries, window placement and render
+drains share that budget. A manual Play cannot become a measured Play.
+After an Auto Play Next refusal, pending baseline callbacks for that visit
+cannot restart grading. Queued probes check the original
+deadline before starting. A worker that has started must finish safely.
+The Play gate checks the window before waiting and again after the event
+pump, so a short clip retains its original refusal. A running Qt callback must return safely
+before the refusal can be logged. Keep the runner's independent process
+timeout in place. For a nonzero start, check that the presented baseline
+matches the paused seek position. Manual Play remains available without
+this wait.
+
+Auto Play Next starts one monotonic 180-second deadline when it schedules
+the transition. Opening the clip, sampling, and queued delivery all use
+that same time budget. A ready result must reach the final Play decision
+before the deadline. At or after the deadline the clip remains paused.
+An older callback cannot start a later visit to the same clip.
+
 Within-run refresh-period + prep-region attribution for the CUDA playback path on Bachelor.
 Bachelor cannot resolve a timing A/B below about 2x (A/A noise), so this measurement is judged
 **within one run**: the share of presented frames landing on 1, 2, or 3+ display refreshes,
