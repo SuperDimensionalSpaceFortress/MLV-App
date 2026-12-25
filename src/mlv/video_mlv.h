@@ -563,6 +563,13 @@ double getMlvLastLlrawprocMilliseconds(void);
 double getMlvLastRawFloatConvertMilliseconds(void);
 double getMlvLastDebayeredFrameMilliseconds(void);
 void resetMlvLastDebayerStageMilliseconds(void);
+/* Observations are thread-local to one render attempt. A cache hit is
+ * distinct from fresh execution. Other threads and unobserved paths do
+ * not establish which algorithm produced the displayed pixels. */
+enum { MLV_CPU_UNOBSERVED, MLV_CPU_BILINEAR, MLV_CPU_AMAZE, MLV_CPU_CACHE, MLV_CPU_AMBIGUOUS };
+void mlvBeginCpuDebayerObservation(const mlvObject_t *video, uint64_t frame);
+void mlvNoteCpuDebayerCacheHit(const mlvObject_t *video, uint64_t frame);
+int mlvEndCpuDebayerObservation(void);
 double getMlvLastDebayerWbPrepareMilliseconds(void);
 double getMlvLastDebayerCaMilliseconds(void);
 double getMlvLastDebayerKernelMilliseconds(void);

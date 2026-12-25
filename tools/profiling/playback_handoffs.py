@@ -1,0 +1,499 @@
+"""Read one independently verified smoke log and audit its renderer selections.
+
+Supply the launcher's expected nonce, the retained log's SHA-256, native buffer
+dimensions before de-squeeze, expected GpuPlaybackPipelineStatus and engine
+setting. Unpaced runs also need the timing trace and the unpaced receipt.
+Frame telemetry plus present trace or MLVAPP_PLAYBACK_FRAME_HANDOFFS=1
+is required. Never start playback to repair missing evidence. This diagnostic
+reads a bounded local file and writes only a summary to stdout. It does not
+award benchmark credit or certify scanout. New logs count CPU kernel
+completions on the render thread separately from raw RGB cache hits.
+Use --require-cpu-observations on CPU runs to reject missing observations,
+ambiguous traces, an unexpected kernel, or a run consisting only of cache
+hits. A cache hit says nothing about the original debayer algorithm.
+--require-swap-trace joins verbose GPU window events or a complete post-stop
+swap ring to submissions. A wrapped ring or counters alone cannot establish
+this mapping. Stop-gate time includes end-of-session logging. Only interior
+intervals identify a pair of frame sources. Never change the timing
+arm's logging settings for this check, as synchronous logging affects cadence.
+For new GPU runs use --require-swap-trace --require-stop-clock. The nested
+playback_window measures first swap through Play stop, including a genuine
+terminal pause. The original gate-based metrics also include summary overhead.
+The outer before/after IDs describe only the largest gap between frames.
+playback_window.longest_gap identifies the first maximum through Play stop,
+with no following frame for a terminal pause. Equal maxima are counted at logged precision.
+Count intervals spanning at least two native periods separately from skipped
+source IDs. source_jump_timing counts missing IDs across each long interval,
+on the next new frame if its interval is shorter, or elsewhere. The first
+largest forward jump includes both intervals when available. Repaints and
+the stop tail have no source transition. This diagnostic excludes startup and logging and has no pass threshold.
+
+For matched comparisons pass --expect-play START NATIVE_FPS DROP_FRAME using
+the planned frame, three-decimal source rate and intended drop mode (0 or 1).
+This checks the settings at Play and first delivered source, including in
+unpaced runs where the nominal source rate is not a throughput measurement.
+Independently verify the clip, preparation, segment duration and log binding.
+"""
+import argparse
+import collections
+import hashlib
+import json
+import re
+from pathlib import Path
+
+
+COLUMNS = ("serial,display,request,render_input,image_w,image_h,"
+           "recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter")
+CPU_COLUMNS = COLUMNS + ",cpu_observation"
+CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
+PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown")
+EXPECTED = {"none": {0}, "cuda_amaze": {1, 2, 3}, "gl_amaze": {4}, "bilinear": {5}}
+PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
+             "gpu_texture_no_readback")
+TAGS = ("start", "summary", "pace_unpaced", "pace_summary", "gpu_summary", "handoffs", "handoff_batch",
+        "present_trace_header", "present_trace")
+MARKER = re.compile(r"playback_smoke\.(" + "|".join(TAGS) + r")\b")
+VERBOSE = re.compile(r"playback_smoke\.(" + "|".join(TAGS) +
+                     r"|swap_ring|swap_batch|gpu_window_swaps)\b|(gpu_window\.swap)\b")
+PREFIX = re.compile(r"^\[[0-9T:.Z-]+\] \[INFO\] \[[^]\r\n]+\] $")
+FIELD = re.compile(r' ([a-zA-Z0-9_]+)=("[^"\r\n]*"|[^\s"]*)(?= |$)')
+LIMIT = 8 * 1024 * 1024
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def number(text, maximum=2**64 - 1):
+    require(re.fullmatch(r"0|[1-9][0-9]{0,19}", text) is not None, "invalid unsigned integer")
+    value = int(text)
+    require(value <= maximum, "out of range")
+    return value
+
+
+def physical_lines(raw):
+    # Only LF and CRLF terminate a record. Other separators must stay
+    # attached to the fields they would otherwise hide from the validator.
+    return re.split(r"\r?\n", raw.decode("utf-8-sig"))
+
+
+def records(raw, marker=MARKER):
+    """Ignore unrelated messages. Never skip an ambiguous, duplicate or malformed record."""
+    for line in physical_lines(raw):
+        match = marker.search(line)
+        if not match:
+            continue
+        tag = match[match.lastindex]
+        require(PREFIX.fullmatch(line[:match.start()]) and not marker.search(line, match.end()),
+                "unexpected log framing")
+        require(line[match.end():].startswith(" "), "missing field separator")
+        fields = {}
+        offset = match.end()
+        while offset < len(line):
+            field = FIELD.match(line, offset)
+            require(field and field[1] not in fields, "invalid or duplicate field")
+            fields[field[1]] = field[2]
+            offset = field.end()
+        require(fields.get("session") == "1", "expected one smoke session")
+        yield tag, fields
+
+
+def thousandths(value):
+    require(re.fullmatch(r"(?:0|[1-9][0-9]{0,19})\.[0-9]{3}", value), "invalid fixed-point field")
+    return int(value.replace(".", ""))
+
+
+def checked_fps(value, intervals, span_us, rounding_us):
+    # Cross-multiply to keep the producer's half milli-fps rounding separate
+    # from the error in the independently rounded clocks and tail gap.
+    rate = thousandths(value)
+    require(rate > 0 and span_us > rounding_us
+            and abs(rate * span_us - intervals * 1_000_000_000)
+            <= rate * rounding_us + (span_us + rounding_us + 1) // 2,
+            "inconsistent reported rate")
+    return rate / 1000
+
+
+def presentation_window(summary, timing, n):
+    """Audit the application's first-present-to-stop clock separately from GPU swaps."""
+    elapsed = thousandths(summary.get("elapsed_ms", ""))
+    first = thousandths(timing.get("first_present_ms", ""))
+    span = thousandths(timing.get("paced_elapsed_ms", ""))
+    require(summary.get("first_present_ms") == timing["first_present_ms"]
+            and span > 1 and abs(elapsed - first - span) <= 1, "inconsistent presentation window")
+    native = thousandths(summary.get("native_fps", ""))
+    target = thousandths(timing.get("pace_fps", ""))
+    require(native > 0 and target > 0 and summary.get("pace_fps") == timing["pace_fps"]
+            and summary.get("fps_override") in ("0", "1"), "inconsistent pace settings")
+    presented = checked_fps(timing.get("presented_fps_after_first_present", ""), n - 1, span, 1)
+    catchup = number(timing.get("first_present_catchup_frames", ""))
+    travel = max(0, number(summary.get("timeline_delta_abs", "")) - catchup)
+    rate = timing.get("timeline_fps_after_first_present", "")
+    if travel:
+        timeline = checked_fps(rate, travel, span, 1)
+    else:
+        require(rate == "0.000", "unexpected timeline movement")
+        timeline = 0.0
+    return dict(play_to_first_present_ms=first / 1000, first_present_to_stop_ms=span / 1000,
+                presented_fps_after_first_present=presented, timeline_fps_after_first_present=timeline,
+                first_present_catchup_frames=catchup, native_fps=native / 1000,
+                configured_pace_fps=target / 1000, fps_override=summary["fps_override"] == "1")
+
+
+def p95(samples):
+    return sorted(samples)[(95 * len(samples) - 1) // 100]
+
+
+def ring_events(header, take):
+    n = number(header.get("rows", ""), 2048)
+    require(n > 0 and header.get("seen") == str(n)
+            and header.get("cols") == "serial,qpc_ms,presented_serial,valid"
+            and set(header) == {"session", "seen", "rows", "cols"}, "incomplete swap ring")
+    events = []
+    for first in range(0, n, 8):
+        fields = take("swap_batch")
+        require(fields.get("first") == str(first) and set(fields) == {"session", "first", "data"},
+                "bad swap batch offset")
+        rows = fields["data"].split(";")
+        require(len(rows) == min(8, n - first), "wrong swap batch length")
+        for row in rows:
+            parts = row.split(",")
+            require(len(parts) == 4, "bad swap row")
+            events.append(dict(session=fields["session"], serial=parts[0], qpc_ms=parts[1],
+                               presented_serial=parts[2], presented_serial_valid=parts[3]))
+    return events
+
+
+def long_frame_gap(interval_us, native_mfps):
+    # Microseconds times milli-fps give billionths of a native period.
+    return interval_us * native_mfps >= 2_000_000_000
+
+
+def source_jump_timing(sources, intervals, native_mfps):
+    """Group forward skips by their timing, without inferring a cause."""
+    require(len(sources) == len(intervals) + 1, "unpaired source and interval")
+    across = following = elsewhere = unknown = 0
+    largest = None
+    for i, gap in enumerate(intervals):
+        before, after = sources[i], sources[i + 1]
+        if before < 0 or after < 0:
+            unknown += 1
+            continue
+        skipped = after - before - 1
+        if skipped <= 0:
+            continue
+        # Consecutive long intervals each take priority over the preceding one.
+        if long_frame_gap(gap, native_mfps):
+            across += skipped
+        elif i and long_frame_gap(intervals[i - 1], native_mfps):
+            following += skipped
+        else:
+            elsewhere += skipped
+        if largest is None or skipped > largest["skipped"]:
+            largest = dict(before_source=before, after_source=after, skipped=skipped,
+                           interval_ms=gap / 1000,
+                           previous_interval_ms=intervals[i - 1] / 1000 if i else None)
+    return dict(skipped_across_long_gap=across, skipped_on_next_frame=following,
+                skipped_elsewhere=elsewhere, unknown_transitions=unknown, largest_jump=largest)
+
+
+def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
+    require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
+            "inactive swap telemetry")
+    count = len(events)
+    require(count >= len(serials) and totals.get("swaps") == str(count)
+            and totals.get("frames_presented") == totals.get("new_frame_swaps") == str(len(serials))
+            and totals.get("swaps_minus_frames_presented") == str(count - len(serials))
+            and totals.get("superseded_before_paint") == "0", "swap totals disagree")
+    frames, times, gaps = [], [], []
+    for i, event in enumerate(events, 1):
+        require(event.get("serial") == str(i) and event.get("presented_serial_valid") == "1",
+                "missing or invalid swap")
+        keys = {"session", "serial", "qpc_ms", "presented_serial", "presented_serial_valid"}
+        require(set(event) == (keys if compact else keys | {"utc"}), "unexpected swap fields")
+        now = thousandths(event.get("qpc_ms", ""))
+        if times:
+            require(now >= times[-1], "swap clock regressed")
+            gaps.append(now - times[-1])
+        times.append(now)
+        serial = number(event.get("presented_serial", ""))
+        if not frames or serial != frames[-1][0]:
+            frames.append((serial, now))
+    require([s for s, _ in frames] == serials and serials[0] > 0
+            and all(a < b for a, b in zip(serials, serials[1:])), "swap and request serials disagree")
+    # The producer rounds both QPC timestamps and the independently computed gap to 0.001 ms.
+    maximum = thousandths(totals.get("max_gap_ms", ""))
+    before = number(totals.get("max_gap_before_serial", ""))
+    require(0 < before < count and totals.get("max_gap_after_serial") == str(before + 1)
+            and abs(gaps[before - 1] - maximum) <= 1 and abs(max(gaps) - maximum) <= 1,
+            "inconsistent swap gap")
+    # The published new-frame maximum also includes the interval to the stop gate.
+    intervals = [b[1] - a[1] for a, b in zip(frames, frames[1:])]
+    worst = max(intervals)
+    idx = intervals.index(worst)
+    last_to_gate = thousandths(totals.get("tail_gap_ms", ""))
+    tail = last_to_gate + times[-1] - frames[-1][1]
+    gated = thousandths(totals.get("new_frame_max_gap_ms", ""))
+    require(abs(max(worst, tail) - gated) <= 2, "inconsistent new frame gap")
+    gated_p95 = thousandths(totals.get("new_frame_p95_gap_ms", ""))
+    require(abs(p95(intervals + [tail]) - gated_p95) <= 2, "inconsistent new frame p95")
+    span = times[-1] - times[0]
+    swap_rate = checked_fps(totals.get("swap_fps", ""), count - 1, span, 1)
+    gated_rate = checked_fps(totals.get("new_frame_swap_fps", ""), len(frames),
+                             span + last_to_gate, 2)
+    interior = frames[-1][1] - frames[0][1]
+    require(interior > 1, "indeterminate new frame span")
+    extra = {}
+    if clock is not None:
+        start, stop = clock
+        # Same monotonic clock in the render summary and the swap events.
+        # Subtracting independently rounded millisecond values can leave
+        # one microsecond of disagreement at an exactly coincident gate.
+        overhead = times[-1] + last_to_gate - stop
+        require(start <= times[0] and times[-1] <= stop and overhead >= -1,
+                "swap events outside Play or stop after summary gate")
+        play_tail = stop - frames[-1][1]
+        play_gaps = intervals + [play_tail]
+        longest = max(play_gaps)
+        first = play_gaps.index(longest)
+        terminal = first == len(intervals)
+        extra["source_jump_timing"] = source_jump_timing(sources, intervals, native_mfps)
+        extra["playback_window"] = dict(
+            play_to_first_swap_ms=(times[0] - start) / 1000,
+            last_new_frame_to_play_stop_ms=play_tail / 1000,
+            play_stop_to_summary_gate_ms=max(0, overhead) / 1000,
+            max_gap_ms=longest / 1000, p95_gap_ms=p95(play_gaps) / 1000,
+            gaps_at_least_two_native_periods=sum(long_frame_gap(gap, native_mfps) for gap in play_gaps),
+            longest_gap=dict(end="play_stop" if terminal else "new_frame",
+                             before_request=serials[first], before_source=sources[first],
+                             after_request=None if terminal else serials[first + 1],
+                             after_source=None if terminal else sources[first + 1],
+                             native_periods=round(longest * native_mfps / 1_000_000_000, 3),
+                             occurrences=play_gaps.count(longest)),
+            frames_per_second=round(len(frames) * 1_000_000 / (stop - times[0]), 3))
+    return dict(swaps=count, repaints=count - len(frames), max_swap_gap_ms=maximum / 1000,
+                swap_fps=swap_rate, new_frame_fps_including_stop=gated_rate,
+                p95_including_stop_ms=gated_p95 / 1000, p95_between_frames_ms=p95(intervals) / 1000,
+                between_frames_fps=round(len(intervals) * 1_000_000 / interior, 3),
+                last_new_frame_to_gate_ms=tail / 1000,
+                worst_interval_fps_equivalent=round(1_000_000 / worst, 3) if worst else None,
+                max_between_frames_ms=worst / 1000, before_request=serials[idx],
+                after_request=serials[idx + 1], max_including_stop_ms=gated / 1000,
+                before_source=sources[idx], after_source=sources[idx + 1], **extra)
+
+
+def check_play_settings(start, summary, first_source, expected):
+    frame, fps, drop = expected
+    source = number(frame)
+    require(thousandths(fps) > 0 and drop in ("0", "1"), "invalid expected Play settings")
+    require(start.get("position") == summary.get("start_position") ==
+            summary.get("source_start_frame") == summary.get("first_presented_frame") == frame
+            and first_source == source, "unexpected initial frame")
+    require(summary.get("native_fps") == summary.get("pace_fps") == fps
+            and summary.get("fps_override") == "0", "unexpected native pace or override")
+    require(start.get("drop_frame") == drop, "unexpected drop mode at Play")
+    return dict(start_frame=source, native_fps=fps, drop_frame=drop == "1")
+
+
+def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
+          require_swap_trace=False, require_stop_clock=False, require_cpu_observations=False,
+          expect_play=None):
+    require(0 < len(raw) <= LIMIT and b"\0" not in raw, "empty, oversized or binary log")
+    require(hashlib.sha256(raw).hexdigest() == sha256.lower(), "log digest mismatch")
+    require(re.fullmatch("[0-9a-fA-F]{32}", nonce), "invalid launcher nonce")
+    require(pipeline in ("cpu", "gpu_texture_no_readback") and min(width, height) > 0
+            and engine_mode >= 0, "invalid comparison settings")
+    require(presenter in EXPECTED and (pipeline == "cpu") == (presenter == "none"),
+            "incompatible presenter and pipeline")
+    stream = records(raw, VERBOSE if require_swap_trace else MARKER)
+
+    def take(tag):
+        name, values = next(stream, (None, {}))
+        require(name == tag, "missing or misplaced " + tag)
+        return values
+
+    start = take("start")
+    events = []
+    tag, summary = next(stream, (None, {}))
+    while tag == "gpu_window.swap":
+        events.append(summary)
+        tag, summary = next(stream, (None, {}))
+    require(tag == "summary", "missing or misplaced summary")
+    require(pace in ("paced", "unpaced"), "invalid pacing")
+    if pace == "unpaced":
+        unpaced = take("pace_unpaced")
+        require(unpaced.get("active") == "1" and unpaced.get("drop_frame") == start.get("drop_frame") == "0"
+                and unpaced.get("run_nonce", "").lower() == nonce.lower(), "unpaced binding")
+    timing_summary = take("pace_summary")
+    gpu = take("gpu_summary")
+    header = take("handoffs")
+    require(summary.get("reason") == "play-stop", "abnormal stop")
+    require(summary.get("run_nonce", "").lower() == nonce.lower(), "wrong run")
+    require(start.get("frame_telemetry") == "1" and start.get("scale_request") == "1"
+            and all(summary.get(k) == "1" for k in
+                    ("scale_request_start", "scale_request_last", "scale_active_last"))
+            and summary.get("gpu_texture_route_scale_clamp_active") == "0", "scale or telemetry")
+    require(all(summary.get(k) == "0" for k in
+                ("wrapped", "wrap_count", "jump_to_first_count", "restart_count")), "loop or restart")
+    floor = number(start.get("start_serial", ""))
+    require(summary.get("start_serial") == start["start_serial"], "inconsistent serial floor")
+    low = number(start.get("cut_in", "")) - 1
+    high = number(start.get("cut_out", "")) - 1
+    require(0 <= low <= high < number(summary.get("total_frames", "")), "invalid cut")
+    n = number(summary.get("presented_frames", ""), 4096)
+    require(n >= 2 and str(n) == header.get("rows") == header.get("seen"), "missing or capped rows")
+    require(header.get("cols") in (COLUMNS, CPU_COLUMNS), "unknown columns")
+    observed = header["cols"] == CPU_COLUMNS
+    cpu = collections.Counter()
+    expected_cpu = {0: "bilinear", 1: "amaze"}.get(engine_mode)
+    if require_cpu_observations:
+        require(observed and pipeline == "cpu" and expected_cpu, "missing CPU evidence or wrong route")
+    required = {"session", "rows", "seen", "cols"}
+    clock = None
+    if set(header) == required | {"start_qpc_ms", "stop_qpc_ms"}:
+        clock = thousandths(header["start_qpc_ms"]), thousandths(header["stop_qpc_ms"])
+        require(clock[1] > clock[0] and
+                abs(clock[1] - clock[0] - thousandths(summary.get("elapsed_ms", ""))) <= 1,
+                "inconsistent Play clock")
+    else:
+        require(set(header) == required and not require_stop_clock, "missing clock or unexpected header")
+    counts = collections.Counter()
+    presenters = collections.Counter()
+    issues = collections.Counter()
+    first = {}
+    last_serial = 0
+    previous = None
+    jumps = repeats = backwards = 0
+    index = 0
+    displays = []
+    serials = []
+    sources = []
+    while index < n:
+        fields = take("handoff_batch")
+        require(fields.get("first") == str(index)
+                and set(fields) == {"session", "first", "data"}, "unexpected record or offset")
+        rows = fields["data"].split(";")
+        require(len(rows) == min(8, n - index), "missing or extra rows")
+        for row in rows:
+            parts = row.split(",")
+            require(len(parts) == (13 if observed else 12), "row shape")
+            if observed:
+                observation = CPU_OBSERVATIONS[number(parts.pop(), len(CPU_OBSERVATIONS) - 1)]
+                cpu[observation] += 1
+            # Only the selected input and engine setting can use -1 for unknown.
+            serial, display, request, source, w, h, tw, th, scale, route, mode, selected = (
+                -1 if i in (3, 10) and token == "-1" else number(token)
+                for i, token in enumerate(parts))
+            require(route < len(PIPELINES), "unknown pipeline")
+            require(selected < len(PRESENTERS), "invalid presenter")
+            counts[PIPELINES[route]] += 1
+            presenters[PRESENTERS[selected]] += 1
+            displays.append(display)
+            serials.append(serial)
+            sources.append(source)
+            if index == 0:
+                require(str(display) == summary.get("first_presented_frame"), "first display mismatch")
+            if index == n - 1:
+                require(str(display) == summary.get("last_presented_frame"), "last display mismatch")
+            checks = {
+                "stale_serial": serial < floor or serial <= last_serial,
+                "display_request": display != request,
+                "outside_cut": not low <= request <= high or not low <= display <= high,
+                "missing_source": source == -1,
+                "substituted": source >= 0 and source != request,
+                "image_size": (w, h) != (width, height),
+                "texture_size": route == 4 and (tw, th) != (width, height),
+                "scale": scale != 1,
+                "pipeline": PIPELINES[route] != pipeline,
+                "engine_setting": mode != engine_mode,
+                "presenter": selected not in EXPECTED[presenter] or (route == 4) != (selected != 0),
+            }
+            if observed and pipeline == "cpu":
+                checks["cpu_observation"] = observation == "ambiguous" or (
+                    observation in ("bilinear", "amaze") and observation != expected_cpu)
+                if require_cpu_observations:
+                    checks["cpu_missing"] = observation == "unobserved"
+            for name, bad in checks.items():
+                if bad:
+                    first.setdefault(name, index)
+                    issues[name] += 1
+            if previous is not None and source >= 0:
+                jumps += max(0, source - previous - 1)
+                repeats += source == previous
+                backwards += source < previous
+            previous = source if source >= 0 else None
+            last_serial = max(last_serial, serial)
+            index += 1
+    require(index == n, "incomplete trace")
+    if require_cpu_observations:
+        require(cpu[expected_cpu] > 0, "no matching fresh CPU debayer")
+    if observed:
+        require(sum(cpu.values()) == n, "incomplete CPU observation count")
+    # For unpaced legs each recorded display index must agree with the
+    # corresponding timing row. The slider position can lead the display.
+    tag, trace = next(stream, (None, None))
+    timing_checked = tag == "present_trace_header"
+    if pace == "unpaced" or timing_checked:
+        require(tag == "present_trace_header" and trace.get("rows") == str(n), "missing timing trace")
+        columns = trace.get("cols", "").split(",")
+        require(columns[:3] == ["i", "frame", "pos"] and len(columns) == 22, "unknown timing columns")
+        for i, display in enumerate(displays):
+            timing = take("present_trace")
+            tokens = timing.get("row", "").split(",")
+            require(len(tokens) == len(columns) and tokens[:2] == [str(i), str(display)],
+                    "timing trace and handoffs disagree")
+        tag, trace = next(stream, (None, None))
+    extra = {"presentation_window": presentation_window(summary, timing_summary, n)}
+    if expect_play is not None:
+        extra["play_settings"] = check_play_settings(start, summary, sources[0], expect_play)
+    if require_swap_trace:
+        compact = tag == "swap_ring"
+        if compact:
+            require(not events, "mixed swap sources")
+            events = ring_events(trace, take)
+            tag, trace = next(stream, (None, None))
+        extra["trace_source"] = "post_stop_ring" if compact else "verbose"
+        require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
+        extra["window_swap_trace"] = swap_trace(
+            events, trace, serials, sources, compact, clock, thousandths(summary["native_fps"]))
+        tag, trace = next(stream, (None, None))
+    require(tag is None, "extra evidence")
+    for label in PIPELINES:
+        require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
+    return dict(cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
+                presenter_counts=dict(presenters), first_issue_index=first, skipped_input_indices=jumps,
+                repeated_inputs=repeats, backwards_inputs=backwards,
+                kernel_execution="unverified", display_swaps="unverified", **extra)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--require-swap-trace", action="store_true")
+    parser.add_argument("--require-stop-clock", action="store_true")
+    parser.add_argument("--require-cpu-observations", action="store_true")
+    parser.add_argument("--expect-play", nargs=3, metavar=("START", "NATIVE_FPS", "DROP_FRAME"),
+                        help="check initial source, native rate and drop mode, e.g. 0 23.976 1")
+    for key in ("sha256", "nonce"):
+        parser.add_argument("--" + key, required=True)
+    for key in ("width", "height", "engine-mode"):
+        parser.add_argument("--" + key, type=int, required=True)
+    parser.add_argument("--pace", choices=("paced", "unpaced"), required=True)
+    parser.add_argument("--presenter", choices=tuple(EXPECTED), required=True)
+    parser.add_argument("--pipeline", choices=("cpu", "gpu_texture_no_readback"), required=True)
+    args = vars(parser.parse_args())
+    path = args.pop("log")
+    try:
+        require(path.is_file(), "expected a regular file")
+        with path.open("rb") as handle:
+            result = audit(handle.read(LIMIT + 1), **args)
+    except (ValueError, OSError) as error:
+        parser.error(str(error))
+    print(json.dumps(result, sort_keys=True))
+    return int(bool(result["issue_counts"] or result["backwards_inputs"] or result["repeated_inputs"]
+                    or result["skipped_input_indices"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

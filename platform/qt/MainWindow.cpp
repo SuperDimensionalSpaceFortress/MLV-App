@@ -35594,6 +35594,8 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
+    m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry
+        && ( m_playbackPresentTrace.enabled() || environmentFlagEnabled( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) ) );
     m_playbackSmokeStartSample = mlv_stage_timing_sample();
     m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
@@ -37277,6 +37279,23 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         ++m_playbackSmokeRawPrefetchHits;
     m_playbackSmokeGpuPreviewPaints.noteHandOff(
         readyFrame.requestSerial, m_lastFramePresentedByGpu && gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuPreview );
+    if( m_playbackHandoffs.enabled() )
+    {
+        m_playbackHandoffs.note( {
+            readyFrame.requestSerial, displayFrame, readyFrame.frameNumber, readyFrame.renderInputFrame,
+            readyFrame.renderedImageWidth, readyFrame.renderedImageHeight,
+            readyFrame.gpuPlaybackReconTextureWidth, readyFrame.gpuPlaybackReconTextureHeight,
+            readyFrame.playbackScaleFactorActive, static_cast<int>( gpuPlaybackPipelineStatus ),
+            debayerEngineMode,
+            playback_frame_handoff::presenter(
+                gpuPlaybackReconTexturePresentActive, gpuPlaybackReconTexturePresentNoReadbackActive,
+                readyFrame.usedGpuAmazeDebayer
+                    && telemetryBoolValue( timing, "gpu_playback_recon_amaze_texture_present_active" ),
+                readyFrame.usedGpuBilinearDebayer,
+                timing.value( QStringLiteral("gpu_playback_recon_texture_present_handoff_mode") ).toString() ),
+            readyFrame.cpuDebayerObservation
+        } );
+    }
     switch( gpuPlaybackPipelineStatus )
     {
     case GpuPlaybackPipelineStatus::Cpu:
@@ -40023,6 +40042,21 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     }
 
     // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7: the opt-in per-present trace, written only now that the Play has stopped.
+    if( m_playbackHandoffs.enabled() )
+    {
+        using Handoffs = playback_frame_handoff::Recorder;
+        const auto session = static_cast<qulonglong>( m_playbackSmokeSessionId );
+        // Share the original Play interval with the swap audit. The swap
+        // summary gate comes later, after the trace has been written.
+        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6" )
+            .arg( session ).arg( static_cast<qulonglong>( m_playbackHandoffs.seen() ) )
+            .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) )
+            .arg( m_playbackSmokeStartTime * 1000.0, 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );
+        for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )
+            qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )
+                .arg( session ).arg( static_cast<qulonglong>( first ) )
+                .arg( QString::fromStdString( m_playbackHandoffs.batch( first ) ) );
+    }
     if( m_playbackPresentTrace.enabled() )
     {
         const qulonglong traceSession = static_cast<qulonglong>( m_playbackSmokeSessionId );

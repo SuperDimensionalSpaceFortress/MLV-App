@@ -261,6 +261,8 @@ public:
         const uint16_t *rawImage16 = nullptr;
         size_t rawImage16Words = 0;
         const uint8_t *playbackScaledImage8 = nullptr;
+        int cpuDebayerObservation = 0;
+        int64_t renderInputFrame = -1;
         uint32_t frameNumber = 0;
         uint64_t requestSerial = 0;
         OutputMode outputMode = OutputProcessed8;
@@ -548,6 +550,8 @@ private:
          * at decode time); drawFrame consumes the slot only while that is still the source and the decode succeeded. */
         uint32_t rawImage16SourceFrame = 0;
         std::vector<uint8_t> playbackScaledImage8;
+        int cpuDebayerObservation = 0;
+        int64_t renderInputFrame = -1;
         uint32_t frameNumber = 0;
         uint64_t requestSerial = 0;
         OutputMode outputMode = OutputProcessed8;
@@ -658,6 +662,8 @@ private:
         void resetMetadata( void )
         {
             frameNumber = 0;
+            cpuDebayerObservation = 0;
+            renderInputFrame = -1;
             requestSerial = 0;
             outputMode = OutputProcessed8;
             ready = false;

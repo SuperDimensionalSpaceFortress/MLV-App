@@ -1,0 +1,157 @@
+"""Check event order in one hash-verified full-resolution Keyframed GUI run.
+
+Use the launch receipt's log digest. Requires fresh sampling. Cached or static
+looks and ambiguous traces are ineligible for this diagnostic. Use
+--require-measured for integrated logs with sampler and Play evidence.
+It requires the untrimmed curve to match and the grade binding to survive
+Play in this run. Use --require-play-scale for new full-resolution comparisons.
+It includes the measured checks and requires the effective scale at Play.
+Older logs without that field can still describe preparation and the grade.
+Compare the returned curve digest across legs separately.
+The binding includes live controls and can differ across debayer choices. No launch,
+writes, performance credit or inference of the actual rendering backend.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+
+if __package__:
+    from .playback_handoffs import FIELD, LIMIT, PREFIX, number, physical_lines, require
+else:
+    from playback_handoffs import FIELD, LIMIT, PREFIX, number, physical_lines, require
+
+
+SAMPLE = "look_assist.dynamic.sample_start"
+DONE = "look_assist.dynamic.sample_complete"
+CHECK = "automation.look_assist_precheck"
+SETTLE = "gui_smoke.look_assist_settle"
+RESERVE = "play_gate.reserved"
+PLAY = "playback_smoke.start"
+ORDER = [SAMPLE, DONE, CHECK, SETTLE, CHECK, RESERVE, PLAY]
+SAMPLER = "look_assist.dynamic.sampler"
+TOGGLE = ("play.toggled.begin", "play.toggled.end")
+TRIGGER = ("play.triggered.begin", "play.triggered.end")
+MEASURED_ORDER = [SAMPLE, SAMPLER, DONE, CHECK, SETTLE, CHECK, RESERVE, TOGGLE[0], PLAY,
+                  TOGGLE[1], *TRIGGER]
+BASE = (r"playback_smoke\.start\b|interaction_trace event=("
+        r"look_assist\.dynamic\.sample_\w+|automation\.look_assist_precheck|"
+        r"gui_smoke\.look_assist_(?:safety_fallback_)?settle|play_gate\.\w+")
+EVENT = re.compile(BASE + r")\b")
+MEASURED_EVENT = re.compile(BASE + r"|look_assist\.dynamic\.sampler|play\.(?:toggled|triggered)\.\w+)\b")
+
+
+def measured_grade(rows, *, require_play_scale=False):
+    sampling, sampler, done, _, _, _, _, toggle, play, toggled, trigger, triggered = rows
+    for fields, key in ((sampling, "inputs_sha256"), (done, "curve_sha256"), (done, "binding_sha256")):
+        require(re.fullmatch("[0-9a-f]{64}", fields.get(key, "")), "missing or invalid grade digest")
+    mode = sampler.get("mode")
+    fallback = sampler.get("fallback", "")
+    require(mode in ("child", "inprocess") and re.fullmatch("[a-z0-9_]+", fallback)
+            and (mode != "child" or fallback == "none"), "inconsistent sampler status")
+    require(done.get("measured") == "1" and sampler.get("curve_sha256") == done["curve_sha256"]
+            and all(done.get(k) == "0" for k in ("trim_exp", "trim_temp", "trim_tint")),
+            "partial or changed curve")
+    number(done.get("open_generation", ""))
+    require(triggered.get("open_generation") == done["open_generation"]
+            and triggered.get("binding_sha256") == done["binding_sha256"], "grade changed before Play")
+    for row in (toggle, toggled, trigger, triggered):
+        require(row.get("checked") == "1" and row.get("position") == play["position"], "Play moved or stopped")
+    for row in (toggle, trigger):
+        require(row.get("file_loaded") == "1" and row.get("cut_in") == play["cut_in"]
+                and row.get("cut_out") == play["cut_out"], "Play cut changed")
+    require(trigger.get("action_checked") == triggered.get("action_checked") == "1"
+            and triggered.get("play_raw") == sampling.get("raw_fixes_enabled"), "Play settings changed")
+    runtime = {key: number(triggered.get("play_" + key, ""), 2 if key == "iso" else 1)
+               for key in ("raw", "iso", "interp", "alias", "fullres", "force_mean", "disable_alias")}
+    # The requested scale alone cannot attest to the setting used when
+    # applying DualIsoPlaybackPolicy. Its alias override requires x4 or x8.
+    if require_play_scale or "play_scale" in triggered:
+        require(triggered.get("play_scale") == play.get("scale_request") == "1",
+                "missing or inconsistent full-resolution Play scale")
+        require(runtime["disable_alias"] == 0, "alias override at full resolution")
+        runtime["scale"] = 1
+    return dict(sampler=mode, fallback=fallback, sampling_ms=number(sampler.get("elapsed_ms", "")),
+                inputs_sha256=sampling["inputs_sha256"], curve_sha256=done["curve_sha256"],
+                binding_sha256=done["binding_sha256"], runtime=runtime)
+
+
+def verify(raw, digest, *, require_measured=False, require_play_scale=False):
+    require_measured = require_measured or require_play_scale
+    require(0 < len(raw) <= LIMIT and b"\0" not in raw, "invalid log size or encoding")
+    require(hashlib.sha256(raw).hexdigest() == digest.lower(), "receipt log digest mismatch")
+    rows = []
+    thread = None
+    event, order = (MEASURED_EVENT, MEASURED_ORDER) if require_measured else (EVENT, ORDER)
+    for line in physical_lines(raw):
+        match = event.search(line)
+        if not match:
+            continue
+        prefix = line[:match.start()]
+        require(PREFIX.fullmatch(prefix) and not event.search(line, match.end()), "unexpected framing")
+        current = prefix.rsplit("[", 1)[1]
+        if thread is None:
+            thread = current
+        require(thread == current, "events span multiple threads")
+        tag = match[1] or PLAY
+        if tag == PLAY and len(rows) < 2:
+            raise ValueError("Play before keyframe delivery")
+        offset = match.end()
+        fields = {}
+        while offset < len(line):
+            field = FIELD.match(line, offset)
+            require(field and field[1] not in fields, "malformed or repeated event field")
+            fields[field[1]] = field[2]
+            offset = field.end()
+        if (require_measured and len(rows) == len(order) and tag in (*TOGGLE, *TRIGGER)
+                and fields.get("checked") == "0"):
+            continue  # A later stop has its own toggle and sometimes a trigger.
+        require(len(rows) < len(order) and tag == order[len(rows)],
+                "out of order or unexpected event " + tag)
+        rows.append(fields)
+    require(len(rows) == len(order), "incomplete preparation or missing Play")
+    sampling, done, initial, settle, measured, reserved, play = (
+        row for name, row in zip(order, rows) if name in ORDER)
+
+    def read(row, key, maximum=2147483647):
+        return number(row.get(key, ""), maximum)
+
+    for row, site in ((initial, "gui-smoke"), (measured, "gui-smoke-measured")):
+        require(row.get("site") == site and row.get("eligible") == "1"
+                and row.get("reason") == "candidate", "ineligible preparation")
+    wait = read(settle, "wait_ms", 179999)
+    final = read(measured, "wait_ms", 179999)
+    require(settle.get("enabled") == settle.get("diagnostics_valid") == "1"
+            and wait == read(initial, "wait_ms") <= final, "inconsistent preparation time or state")
+    require(reserved.get("site") == "gui-smoke-measured"
+            and play.get("session") == play.get("scale_request") == "1", "unexpected run")
+    pos = read(play, "position")
+    first, last = read(play, "cut_in") - 1, read(play, "cut_out") - 1
+    require(0 <= first <= pos < last and read(reserved, "position") == read(settle, "position") == pos
+            and read(reserved, "cut_in") == first + 1 and read(reserved, "cut_out") == last + 1
+            and read(sampling, "cut_in") == first and read(sampling, "cut_out") == last
+            and first <= read(sampling, "anchor") <= last, "cut or position changed")
+    keys = read(done, "keyframes", 48)
+    require(done.get("dynamic") == "1" and 2 <= keys <= last - first + 1, "missing dynamic curve")
+    result = dict(keyframes=keys, preparation_ms=wait, final_precheck_ms=final, position=pos)
+    if require_measured:
+        result.update(measured_grade(rows, require_play_scale=require_play_scale))
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--sha256", required=True)
+    parser.add_argument("--require-measured", action="store_true")
+    parser.add_argument("--require-play-scale", action="store_true",
+                        help="require a measured grade and full effective scale at Play")
+    args = parser.parse_args()
+    try:
+        with args.log.open("rb") as stream:
+            print(json.dumps(verify(stream.read(LIMIT + 1), args.sha256,
+                                    require_measured=args.require_measured,
+                                    require_play_scale=args.require_play_scale)))
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))

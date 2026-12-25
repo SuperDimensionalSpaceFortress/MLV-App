@@ -1937,6 +1937,8 @@ bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,
         frame->playbackScaledImage8 =
             slot.playbackScaledImage8.empty() ? nullptr : slot.playbackScaledImage8.data();
         frame->frameNumber = slot.frameNumber;
+        frame->renderInputFrame = slot.renderInputFrame;
+        frame->cpuDebayerObservation = slot.cpuDebayerObservation;
         frame->requestSerial = slot.requestSerial;
         frame->outputMode = slot.outputMode;
         frame->renderedImageWidth = slot.renderedImageWidth;
@@ -4973,6 +4975,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
     int64_t badFrameRedraws = 0;   /* r1 pass-2 A1: a damaged SPAN may need several steps back to an intact frame */
 bad_frame_redraw:
     const uint32_t frameNumber = resolvedSourceFrame;
+    mlvBeginCpuDebayerObservation( m_pMlvObject, frameNumber );
     /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
      * frame; otherwise this draw renders the source itself (no zeroed or foreign pixels under a good frame's key).
      * Check the pre-resetMetadata() snapshot `reconProvenance` (resetMetadata() already cleared the slot copy). */
@@ -6186,6 +6189,10 @@ bad_frame_redraw:
             decodedRawFrameAlreadyReconned = false;
             goto bad_frame_redraw;
         }
+        // Record the last source passed to the renderer, after all redraws.
+        // Keep the requested index used for transport and presentation intact.
+        slot.renderInputFrame = static_cast<int64_t>( frameNumber );
+        slot.cpuDebayerObservation = mlvEndCpuDebayerObservation();
     }
 
     {

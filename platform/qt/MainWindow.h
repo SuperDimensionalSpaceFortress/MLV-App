@@ -54,6 +54,7 @@
 #include "PlaybackPrepInFlightGate.h"
 #include "PlaybackPrepOwnership.h"
 #include "PlaybackPresentTrace.h"
+#include "PlaybackFrameHandoff.h"
 #include "PlaybackScopesDuringPlayback.h"
 #include "PlaybackAutoHideEditPanelPolicy.h"
 #include "PlaybackSlipHistogram.h"
@@ -1700,6 +1701,7 @@ private:
     // HFR-NATIVE-60FPS-FULLRES-1 r24 (adversary A1 on 9b900412): whole frames a conformed drop-frame tick held back
     // (playback_frame_range::conformDropFrameDelta), repaid one presented frame per later tick. Cleared with the pace guard.
     double m_conformDropDebtFrames = 0.0;
+    playback_frame_handoff::Recorder m_playbackHandoffs;
     playback_present_trace::Recorder m_playbackPresentTrace;   // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7, opt-in
     // PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 r7 (sol r6 on 9f3f5ebd): the source frames the last playbackHandling() call
     // applied (its grant; 0 when it held). Cleared on entry, set on each grant path; the present trace reads it.

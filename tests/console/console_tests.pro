@@ -162,6 +162,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_gpu_field_telemetry.cpp \
     $$REPO_ROOT/tests/console/test_gpu_device_loss_breaker.cpp \
     $$REPO_ROOT/tests/console/test_gpu_launch_budget.cpp \
+    $$REPO_ROOT/tests/console/test_playback_frame_handoff.cpp \
     $$REPO_ROOT/tests/console/test_playback_present_trace.cpp \
     $$REPO_ROOT/tests/console/test_playback_scopes_during_playback.cpp \
     $$REPO_ROOT/tests/console/test_playback_autohide_edit_panel.cpp \
@@ -241,6 +242,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/PlaybackDueWake.h \
     $$REPO_ROOT/platform/qt/PlaybackRgb16ToRgb8.h \
     $$REPO_ROOT/platform/qt/PlaybackDueWakeSamples.h \
+    $$REPO_ROOT/platform/qt/PlaybackFrameHandoff.h \
     $$REPO_ROOT/platform/qt/PlaybackPresentTrace.h \
     $$REPO_ROOT/platform/qt/PlaybackSwapInterval.h \
     $$REPO_ROOT/platform/qt/LookLabelPolicy.h \
