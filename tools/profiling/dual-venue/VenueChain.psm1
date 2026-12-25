@@ -813,12 +813,14 @@ function ConvertFrom-VenueGateLog {
     <#
     .SYNOPSIS
     The venue's quiet probes from one or more gate logs: one record per job id (a job id seen twice counts once), hour = the UTC hour of the job id's stamp.
+    No log is opened at or after -NotAfterUtc (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, adversary A4 on 6c0b222f); the caller looks at the time itself. $null = no end.
     #>
-    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue)
+    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [Nullable[datetime]]$NotAfterUtc = $null)
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
     $seen = @{}
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
+        if ($null -ne $NotAfterUtc -and [DateTime]::UtcNow -ge $NotAfterUtc) { break }
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
         foreach ($line in [IO.File]::ReadAllLines($p)) {
             $m = $rx.Match($line)

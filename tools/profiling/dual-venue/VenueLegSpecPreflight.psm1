@@ -22,12 +22,12 @@
 
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
+$script:VenueLegSpecReader = $null
 function Initialize-VenueLegSpecNative {
-    # The type is process-wide and is never replaced. VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8 (adversary A5 on 4d965a0a): a shell that loaded an older module keeps that type, whose
-    # read has no stop cause, so there the spec reader gets its own copy under a second name ($script:VenueLegSpecReader); every other caller goes on with the loaded type.
-    $native = 'VenueLegSpecNative'
-    foreach ($n in $native, 'VenueLegSpecNativeWithStop') { $t = $n -as [type]; if ($t -and $t.GetField('StopCap')) { $script:VenueLegSpecReader = $t; return } }
-    if ($native -as [type]) { $native = 'VenueLegSpecNativeWithStop' }
+    # The type is process-wide and is never replaced. VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8 (adversary A5 on 4d965a0a, A3 on 6c0b222f): a shell that loaded another version of this
+    # module keeps that version's type, whose read may have no stop cause or another rule for it. The spec reader therefore uses only a type compiled from this very source (SourceId),
+    # under a second name where the first is taken ($script:VenueLegSpecReader); every other caller goes on with the loaded type.
+    if ($script:VenueLegSpecReader) { return }
     $source = @'
 using System;
 using System.Collections.Generic;
@@ -103,37 +103,37 @@ public static class VenueLegSpecNative {
         // VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8 (sol B1): the end that stopped this bound, set once and never changed (0 = none yet), before expired, so whoever sees the bound
         // over also sees its cause. Adversary A1/A2 on 4d965a0a: it is the end that comes FIRST, read from the gap between the two (what is left of one less what is left of the
         // other). Without a clock step that gap never changes, so the worker, the waiting caller and a thread that looks long after both ends name the same end. Ends less than 1 ms
-        // apart are a tie, the absolute end's (the wait counts whole milliseconds). A clock step is judged as it stands at the look that found the bound over.
+        // apart are a tie, the absolute end's (the wait counts whole milliseconds). WHETHER the bound is over is decided first, by Over and LeftMs, as it always was; only a bound
+        // found over is asked why. With the cap not yet used up, only the absolute end can have ended it (also when a clock step brought it and was taken back since).
         int cause;
         public int Cause { get { return System.Threading.Volatile.Read(ref cause); } }
-        void End(long cap, long wall) {
-            System.Threading.Interlocked.CompareExchange(ref cause, wall < cap + TimeSpan.TicksPerMillisecond ? StopDeadline : StopCap, 0);
+        void End() {
+            System.Threading.Interlocked.CompareExchange(ref cause, sw.ElapsedMilliseconds < capMs ? StopDeadline : FirstEnd(), 0);
             expired = true;
         }
-        // one look at both clocks: the ticks left of the cap and before the absolute end. The Stopwatch is read on both sides of the wall clock, and a thread suspended between the
-        // reads looks again (at most ten times), so the gap is never taken from two different moments.
-        void Look(out long cap, out long wall) {
-            for (int i = 1; ; i++) {
-                long before = sw.Elapsed.Ticks;
-                wall = notAfter > 0 ? notAfter - DateTime.UtcNow.Ticks : long.MaxValue;
-                long now = sw.Elapsed.Ticks;
-                cap = capMs * TimeSpan.TicksPerMillisecond - now;
-                if (now - before < TimeSpan.TicksPerMillisecond || i >= 10) { return; }
+        // The cap is used up: which end came first. The wall clock is read between two Stopwatch reads, so the gap lies between two known values however long the thread was suspended
+        // there (adversary A1 on 6c0b222f). Values on both sides of the 1 ms line decide nothing, and it looks again.
+        int FirstEnd() {
+            if (notAfter <= 0) { return StopCap; }
+            long tie = (capMs + 1) * TimeSpan.TicksPerMillisecond;
+            for (int i = 0; i < 1000; i++) {
+                long before = sw.Elapsed.Ticks, wall = notAfter - DateTime.UtcNow.Ticks, after = sw.Elapsed.Ticks;
+                if (wall + after < tie) { return StopDeadline; }
+                if (wall + before >= tie) { return StopCap; }
             }
+            return StopDeadline;
         }
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
         public bool Over() {
             if (expired) { return true; }
-            long cap, wall; Look(out cap, out wall);
-            if (cap <= 0 || wall <= 0) { End(cap, wall); return true; }
+            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { End(); return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
-            long cap, wall; Look(out cap, out wall);
-            // whole ms, as before: the cap's rounded up (the wait never ends before the cap), the absolute end's rounded down (it never goes past the end)
-            long left = Math.Min(cap <= 0 ? 0 : (cap + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond, wall / TimeSpan.TicksPerMillisecond);
-            if (left <= 0) { End(cap, wall); }   // WaitFor gives up on this answer
+            long left = capMs - sw.ElapsedMilliseconds;
+            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
+            if (left <= 0) { End(); }   // WaitFor gives up on this answer
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -408,8 +408,12 @@ public static class VenueLegSpecNative {
     }
 }
 '@
-    Add-Type -TypeDefinition $source.Replace('class VenueLegSpecNative {', "class $native {")
-    $script:VenueLegSpecReader = $native -as [type]
+    $id = (Get-VenueLegSpecSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($source))).Substring(0, 16)
+    foreach ($name in 'VenueLegSpecNative', "VenueLegSpecNative_$id") {
+        if (-not ($name -as [type])) { Add-Type -TypeDefinition $source.Replace('class VenueLegSpecNative {', "class $name { public const string SourceId = `"$id`";") }
+        $f = ($name -as [type]).GetField('SourceId')
+        if ($f -and $f.GetRawConstantValue() -ceq $id) { $script:VenueLegSpecReader = $name -as [type]; return }
+    }
 }
 
 function Get-VenueLegSpecReadBoundSec {

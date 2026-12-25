@@ -156,9 +156,9 @@ function Get-GateLogs {
     @(Get-ChildItem -Path (Join-Path $fr '*\gate.log') -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 }
 
-function Get-RateTable {
+function Get-RateTable([Nullable[datetime]]$NotAfterUtc = $null) {
     $logs = Get-GateLogs
-    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue
+    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue -NotAfterUtc $NotAfterUtc
     [pscustomobject]@{ logs = $logs; table = (Get-VenueQuietRateTable -Records $records) }
 }
 
@@ -704,12 +704,16 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 
 $rateTable = $null
 # (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, sol B2: a plan that already hit its deadline runs no leg, so it never starts the gate-log reads, which have no bound. Adversary A3 on
-# 4d965a0a: the deadline is looked at here too, and what is seen is kept, so the leg loop ends that plan with exit 3 even if the wall clock steps back)
-if ($PreferQuietWindows -and [DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true }
+# 4d965a0a and A4 on 6c0b222f: the deadline is looked at before the first log, before each further one and after the last. Once it has passed, whatever the reads gave, a failure
+# included, is dropped and the plan is the deadline's: the leg loop ends it with exit 3, even if the wall clock steps back)
 if ($PreferQuietWindows -and -not $planDeadlineHit) {
-    $rt = Get-RateTable
-    $rateTable = $rt.table
-    L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
+    $rt = $null
+    if ([DateTime]::UtcNow -lt $deadline) { try { $rt = Get-RateTable -NotAfterUtc $deadline } catch { if ([DateTime]::UtcNow -lt $deadline) { throw } } }
+    if ($null -eq $rt -or [DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true }
+    else {
+        $rateTable = $rt.table
+        L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
+    }
 }
 L "CHAIN_START venue=$Venue legs=$($plan.Count) runDir=$RunDir claim=$(Get-VenueClaimPath -Venue $Venue -ClaimDir $ClaimDir) deadline=$($deadline.ToString('o')) onUnknown=$OnUnknown threshold=$ThresholdPercent quietMaxWaitSec=$QuietMaxWaitSec preferQuietWindows=$([bool]$PreferQuietWindows) pid=$PID quietScript=$QuietScript legScript=$LegScript supplementary=$([bool]$suppEnabled) supplementaryHeldSec=$SupplementaryHeldSec supplementaryMaxSec=$SupplementaryMaxSec"
 

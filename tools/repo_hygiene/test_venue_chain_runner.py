@@ -682,13 +682,16 @@ class VenueChainRunnerTests(unittest.TestCase):
         one. Both routes that set $planDeadlineHit are driven. Seam: the copied VenueChain.psm1 leaves a marker and stalls 3 s where it opens a gate log.
         Control: the same copy with no deadline hit does open it, so the marker is wired.
         Adversary A3 on 4d965a0a: the plan and the census finish in time and the deadline passes just before the gate-log read, so $planDeadlineHit is still false; the log then
-        holds a record whose stamp is no date (February 30), which threw before CHAIN_RESULT."""
+        holds a record whose stamp is no date (February 30), which threw before CHAIN_RESULT. Adversary A4 on 6c0b222f: the deadline passes while the first log is read. The second
+        one is not opened, and a first log that then throws on such a record is the deadline's exit 3 too."""
         same = "\n$suppSpecReadCapSec = 30.0 "
         census = "    $og = Get-VenueChainOutputRefusal "
         at_the_read = "\n$rateTable = $null\n"
         routes = {
             "control": (same, same, (), False),
             "deadline-passed-after-a-good-census": (at_the_read, at_the_read + "$deadline = [DateTime]::UtcNow.AddMilliseconds(-1)\n", (), True),
+            "deadline-passes-inside-the-first-log": (at_the_read, at_the_read + "$deadline = [DateTime]::UtcNow.AddSeconds(5)\n", (), True),
+            "deadline-passes-inside-a-first-log-that-throws": (at_the_read, at_the_read + "$deadline = [DateTime]::UtcNow.AddSeconds(5)\n", (), True),
             "census": (census, "    $og = [pscustomobject]@{ state = 'TIMEOUT'; reason = 'fixture: the absolute end cut the pass' }; $ogReal = Get-VenueChainOutputRefusal ", (), True),
             "plan-read": (self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE + "    $deadline = $dvSaved\n",
                           ("-TestSpecReadDelaySec", "60"), True),
@@ -698,19 +701,27 @@ class VenueChainRunnerTests(unittest.TestCase):
             with self.subTest(route):
                 self.setUp()
                 log, marker = self.case / "stalled-gate.log", self.case / "gate-log-opened.marker"
-                stamp = "20260230T100000000Z" if route == "deadline-passed-after-a-good-census" else "20261008T091512345Z"
-                log.write_text(f"PROBE venue-quiet-probe-{stamp} bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
+                probe = "PROBE venue-quiet-probe-{} bachelor samples=45/45/45 mean=45.0% state=BUSY x\n"
+                good, bad = probe.format("20261008T091512345Z"), probe.format("20260230T100000000Z")
+                log.write_text(good if route == "control" else good + bad, encoding="utf-8")
+                logs, stall, two = str(log), 3, route.startswith("deadline-passes-inside-")
+                if two:   # the first log is opened with 5 s left and stalls 8 s; the marker below is the second one's
+                    first = self.case / "first-gate.log"
+                    first.write_text(good + bad if route.endswith("-throws") else good, encoding="utf-8")
+                    logs, stall = f"{first},{log}", 8
                 mut = self.mutated_runner(old, new, count=1)
                 vc = mut.parent / "VenueChain.psm1"
                 vtext = vc.read_text(encoding="utf-8")
                 self.assertEqual(vtext.count(opens), 1, "the gate-log read's anchor in VenueChain.psm1 changed")
-                vc.write_text(vtext.replace(opens, f"        [IO.File]::WriteAllText('{marker}', $p); Start-Sleep -Seconds 3\n" + opens), encoding="utf-8")
-                r = self.run_chain(self.case / f"lane-r8-B2-{route}", [self.specs[0]], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", str(log), *extra, runner=mut, deadline_sec=300)
+                vc.write_text(vtext.replace(opens, f"        if ($p -ceq '{log}') {{ [IO.File]::WriteAllText('{marker}', $p) }} else {{ [IO.File]::WriteAllText('{marker}.first', $p) }}; "
+                                                             f"Start-Sleep -Seconds {stall}\n" + opens), encoding="utf-8")
+                r = self.run_chain(self.case / f"lane-r8-B2-{route}", [self.specs[0]], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", logs, *extra, runner=mut, deadline_sec=300)
                 if not cut:
                     self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                     self.assertTrue(marker.exists(), "the control never opened the gate log: the marker is not wired")
                     continue
                 self.assertFalse(marker.exists(), "a plan that had hit its deadline opened a gate log")
+                self.assertEqual((self.case / "gate-log-opened.marker.first").exists(), two, "the first log's seam is not wired")
                 self.assert_deadline_fall_through(r)
                 self.assertNotIn("QUIET_RATE_TABLE", r.stdout)
 
@@ -1595,7 +1606,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
-        self.assertIn("cap = capMs * TimeSpan.TicksPerMillisecond - now;", bound)   # (SUPP-REREAD-TIMEOUT-CLASS-1 r8: what is left of the cap, in the Stopwatch's own ticks)
+        self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ stop = b\.Cause; return 2; \}")   # (SUPP-REREAD-TIMEOUT-CLASS-1 r8: with its cause)
         collect = text[text.index("public static int CollectWithin("):]
@@ -1662,11 +1673,10 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8: both ends are sampled, and End records which one came first before it sets the sticky flag
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*long cap, wall; Look\(out cap, out wall\);\s*"
-                                r"if \(cap <= 0 \|\| wall <= 0\) \{ End\(cap, wall\); return true; \}")
-        self.assertRegex(bound, r"void End\(long cap, long wall\) \{\s*System\.Threading\.Interlocked\.CompareExchange\(ref cause, "
-                                r"wall < cap \+ TimeSpan\.TicksPerMillisecond \? StopDeadline : StopCap, 0\);\s*expired = true;\s*\}")
+        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8: End records which end came first before it sets the sticky flag
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ End\(\); return true; \}")
+        self.assertRegex(bound, r"void End\(\) \{\s*System\.Threading\.Interlocked\.CompareExchange\(ref cause, "
+                                r"sw\.ElapsedMilliseconds < capMs \? StopDeadline : FirstEnd\(\), 0\);\s*expired = true;\s*\}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -3196,13 +3206,17 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     static long lateAt = -1; static long lateBy;
     // the caller's slice that reaches `at` returns `by` ticks late (the waiting thread was suspended); Reset clears it
     public static void Late(long at, long by) { lateAt = at; lateBy = by; }
+    static long pauseAt; static long pauseBy; static long pauses;
+    // the next `count` wall-clock reads from `at` on are each followed by a suspension of `by` ticks (between that read and whatever its thread does next); Reset clears it
+    public static void Pause(long at, long by, long count) { pauseAt = at; pauseBy = by; pauses = count; }
     public static long Mono { get { return mono; } }
     // the wall clock: the monotonic time plus the step in force (the last one whose time has come)
-    public static DateTime UtcNow { get { long by = 0; for (int i = 0; i < stepAt.Length; i++) { if (mono >= stepAt[i]) { by = stepBy[i]; } } return Start.AddTicks(mono + by); } }
+    public static DateTime UtcNow { get { long by = 0; for (int i = 0; i < stepAt.Length; i++) { if (mono >= stepAt[i]) { by = stepBy[i]; } }
+        DateTime now = Start.AddTicks(mono + by); if (pauses > 0 && mono >= pauseAt) { pauses--; mono += pauseBy; } return now; } }
     public static void Advance(long ticks) { mono += ticks; }
     public static void Reset(long[] at, long[] by, long wAt, long wPre, long wPost) {
         gate.Set(); if (last != null) { try { last.Wait(); } catch (AggregateException) { } }
-        gate = new System.Threading.ManualResetEventSlim(false); last = null; mono = 0; stepAt = at; stepBy = by; workerAt = wAt; workerPre = wPre; workerPost = wPost; lateAt = -1;
+        gate = new System.Threading.ManualResetEventSlim(false); last = null; mono = 0; stepAt = at; stepBy = by; workerAt = wAt; workerPre = wPre; workerPost = wPost; lateAt = -1; pauses = 0;
     }
     // the reader's worker stalls here until its time (workerAt), or until the next Reset
     public static void WorkerGate() { gate.Wait(); }
@@ -3252,6 +3266,7 @@ $Leg = [pscustomobject]@{ spec = $SpecPath }; $Trigger = 'after-leg'; $suppSpecR
 foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumerate)) {
     [VcClock]::Reset([long[]]@($p.at), [long[]]@($p.by), [long]$p.worker[0], [long]$p.worker[1], [long]$p.worker[2])
     if ($p.late) { [VcClock]::Late([long]$p.late[0], [long]$p.late[1]) }
+    if ($p.pause) { [VcClock]::Pause([long]$p.pause[0], [long]$p.pause[1], [long]$p.pause[2]) }
     $script:skips.Clear(); $sRead = $null
     if ($p.kind -ceq 'reread') {
         $deadline = [VcClock]::UtcNow.AddTicks([long]$p.room); $startDelay = [long]$p.startDelay; $resumeDelay = [long]$p.resumeDelay
@@ -3263,7 +3278,7 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
         "$($a.state)/$($a.stop)"
     } else {
         $b = [VenueLegSpecNative+Bound]::new([int]$p.cap, $(if ($null -eq $p.end) { [long]0 } else { [VcClock]::UtcNow.Ticks + [long]$p.end }))
-        @(foreach ($op in $p.ops) { if ($op -is [string]) { "$(if ($op -ceq 'over') { $b.Over() } elseif ($op -ceq 'left') { $b.LeftMs() } else { $b.Cause })" } else { [VcClock]::Advance([long]$op) } }) -join ' '
+        @(foreach ($op in $p.ops) { if ($op -is [string]) { "$(if ($op -ceq 'over') { $b.Over() } elseif ($op -ceq 'left') { $b.LeftMs() } elseif ($op -ceq 'now') { [VcClock]::Mono / 10000 } else { $b.Cause })" } else { [VcClock]::Advance([long]$op) } }) -join ' '
     }
 }
 """
@@ -3273,22 +3288,25 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
         runner = self.multi_mutated_runner(edits)
         mod = runner.parent / "VenueLegSpecPreflight.psm1"
         text = mod.read_text(encoding="utf-8")
-        for old, new, count in (("[DateTime]::UtcNow", "[VcClock]::UtcNow", 1), ("DateTime.UtcNow", "VcClock.UtcNow", 2), ("System.Diagnostics.Stopwatch", "VcStopwatch", 2),
+        for old, new, count in (("[DateTime]::UtcNow", "[VcClock]::UtcNow", 1), ("DateTime.UtcNow", "VcClock.UtcNow", None), ("System.Diagnostics.Stopwatch", "VcStopwatch", 2),
                                 ("if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }", "VcClock.WorkerGate();", 1),
                                 ("t.Wait(Math.Min(left, WaitSliceMs))", "VcClock.Wait(t, Math.Min(left, WaitSliceMs))", 1),
                                 ("    sealed class Bound {", "    public sealed class Bound {", 1),
                                 ("public static class VenueLegSpecNative {", self.VC_CLOCK + "public static class VenueLegSpecNative {", 1)):
-            self.assertEqual(text.count(old), count, f"the fake clock's anchor count changed: {old!r}")
+            if count is not None:   # (None: every wall-clock read there is, however many)
+                self.assertEqual(text.count(old), count, f"the fake clock's anchor count changed: {old!r}")
+            self.assertIn(old, text)
             text = text.replace(old, new)
         mod.write_text(text, encoding="utf-8")
         return runner
 
     @staticmethod
-    def reread_point(room: int, start_delay: int = 0, resume_delay: int = 0, steps: tuple = (), worker: tuple = (-1, 0, 0), late: tuple = ()) -> dict:
+    def reread_point(room: int, start_delay: int = 0, resume_delay: int = 0, steps: tuple = (), worker: tuple = (-1, 0, 0), late: tuple = (), pause: tuple = ()) -> dict:
         """One re-read: `room` ticks left when the bound is taken, `start_delay` before the native read starts, `resume_delay` after it returned, `steps` = (time, wall step),
-        `worker` = (its time, clock moved on before it looks, and before the caller looks), `late` = (a time, how much later the caller's slice that reaches it returns)."""
+        `worker` = (its time, clock moved on before it looks, and before the caller looks), `late` = (a time, how much later the caller's slice that reaches it returns),
+        `pause` = (a time, a suspension after each wall-clock read from then on, how many)."""
         return {"kind": "reread", "room": room, "startDelay": start_delay, "resumeDelay": resume_delay, "at": [a for a, _ in steps], "by": [b for _, b in steps],
-                "worker": list(worker), "late": list(late)}
+                "worker": list(worker), "late": list(late), "pause": list(pause)}
 
     def fake_clock_answers(self, points: list[dict], edits: list[tuple[str, str]] | None = None) -> list[str]:
         """The driver's one line per point, from the committed runner and module (with `edits` applied to the runner)."""
@@ -3367,6 +3385,12 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
             "mirror-the-waiter-looks-late": (self.reread_point(room, 7_049 * ms, late=(8_049 * ms, 60_000 * ms)), "DEADLINE_NEAR", "deadline"),
             "mirror-the-worker-looks-late": (self.reread_point(room, 7_049 * ms, worker=(8_049 * ms, 60_000 * ms, 0)), "DEADLINE_NEAR", "deadline"),
         }
+        # adversary A1 on 6c0b222f: the looking thread is suspended between its two clock reads, so one sample alone puts the ends 1.2 ms (or 2 s) apart
+        for n in (1, 2, 3):
+            cases[f"a-tie-seen-through-{n}-suspensions-of-0.4-ms"] = (self.reread_point(room, start, pause=(start + 30_000 * ms, 4_000, n)), "DEADLINE_NEAR", "deadline")
+            cases[f"a-tie-seen-by-the-worker-through-{n}"] = (self.reread_point(room, start, worker=(start + 1_000 * ms, 29_000 * ms, 0), pause=(start + 30_000 * ms, 4_000, n)), "DEADLINE_NEAR", "deadline")
+            cases[f"the-cap-first-through-{n}-suspensions-of-5-s"] = (self.reread_point(room, pause=(30_000 * ms, 5_000 * ms, n)), "SPEC_READ_TIMEOUT", "cap")
+            cases[f"the-end-first-through-{n}-suspensions-of-9-s"] = (self.reread_point(room, 7_049 * ms, pause=(32_050 * ms, 9_000 * ms, n)), "DEADLINE_NEAR", "deadline")
         for (name, (_, label, stop)), row in zip(cases.items(), self.reread_labels([c[0] for c in cases.values()])):
             with self.subTest(name):
                 self.assertEqual((row["label"], row["stop"]), (label, stop), row)
@@ -3398,7 +3422,9 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
                 late_rows += 1
                 jump = first + after - 50 * ms
                 seams = {"late": (start + 50 * ms, jump)} if who == "waiter" else {"worker": (start + 50 * ms, jump, 0)}
-            points.append(self.reread_point(room, start, resume, **seams))
+            # the look itself is suspended 0 to 3 times after a wall-clock read (only where a wait runs: a suspension before the native entry is the start delay)
+            pause = (start + first, rng.choice((1, 4_000, ms, 5_000 * ms)), rng.randint(0, 3)) if first > 0 else ()
+            points.append(self.reread_point(room, start, resume, pause=pause, **seams))
         self.assertGreater(min(want.count(w) for w in (("SPEC_READ_TIMEOUT", "cap"), ("DEADLINE_NEAR", "cap"), ("DEADLINE_NEAR", "deadline"))), 20, "the generator must reach every class")
         self.assertGreater(late_rows, 150, "the generator must reach the late looks")
         got = [(g["label"], g["stop"]) for g in self.reread_labels(points)]
@@ -3407,19 +3433,24 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
 
     def test_r8_adv_a5_the_reader_works_in_a_process_that_loaded_an_older_native_type(self) -> None:
         """Adversary A5 on 4d965a0a: the native type is process-wide, so a shell that had imported an older module kept its type, whose ReadWithin has no stop cause, and every read
-        failed at overload resolution. The reader now answers OK, FAILED and TIMEOUT with its cause there, and the older type stays for the callers that use it."""
+        failed at overload resolution. The reader now answers OK, FAILED and TIMEOUT with its cause there, and the older type stays for the callers that use it. Adversary A3 on
+        6c0b222f: an older type that has a stop cause but another rule is not this module's reader either; only a type compiled from this very source is."""
         spec = self.specs[0]
-        old = ("public static class VenueLegSpecNative { "
+        old = ("public static class VenueLegSpecNative { @@ "
                "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { string i; return ReadWithin(p, d, t, n, out b, out e, out i); } "
                "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e, out string i) { b = new byte[] { 7 }; e = null; i = \"old\"; return 0; } }")
-        got = pwsh_text(
-            f"Add-Type -TypeDefinition '{old}'; $out = @(); foreach ($round in 1, 2) {{ Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
-            f"$a = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; $b = Read-VenueLegSpecBytesWithin -Path '{spec}.gone' -BoundSec 30; "
-            f"$c = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 0; $d = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc ([datetime]'2000-01-01'); "
-            "$out += \"$($a.state)/$($a.stop)/$($a.bytes.Length) $($b.state)/$($b.stop) $($c.state)/$($c.stop) $($d.state)/$($d.stop)\" }; "
-            f"$x = $null; $y = $null; $out += [VenueLegSpecNative]::ReadWithin('{spec}', 0, 1000, 0, [ref]$x, [ref]$y); $out -join ';'")
-        one = f"OK//{spec.stat().st_size} FAILED/ TIMEOUT/cap TIMEOUT/deadline"
-        self.assertEqual(got, f"{one};{one};0")
+        with_stop = ("public const int StopCap = 1; public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e, out string i, out int s) "
+                     "{ b = null; e = null; i = null; s = 2; return 2; }")
+        for name, extra in (("no-stop-cause", ""), ("another-stop-rule", with_stop)):
+            with self.subTest(name):
+                got = pwsh_text(
+                    f"Add-Type -TypeDefinition '{old.replace('@@', extra)}'; $out = @(); foreach ($round in 1, 2) {{ Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+                    f"$a = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; $b = Read-VenueLegSpecBytesWithin -Path '{spec}.gone' -BoundSec 30; "
+                    f"$c = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 0; $d = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc ([datetime]'2000-01-01'); "
+                    "$out += \"$($a.state)/$($a.stop)/$($a.bytes.Length) $($b.state)/$($b.stop) $($c.state)/$($c.stop) $($d.state)/$($d.stop)\" }; "
+                    f"$x = $null; $y = $null; $out += [VenueLegSpecNative]::ReadWithin('{spec}', 0, 1000, 0, [ref]$x, [ref]$y); $out -join ';'")
+                one = f"OK//{spec.stat().st_size} FAILED/ TIMEOUT/cap TIMEOUT/deadline"
+                self.assertEqual(got, f"{one};{one};0")
 
     def test_supp_reread_r8_a3_the_real_bound_call_keeps_its_reserve(self) -> None:
         """Pass r7b A3: no row drove the re-read through its own Get-VenueLegSpecReadBoundSec call near the deadline, so a wrong -ReserveSec there changed no row. With 30.8 s left the
@@ -3453,6 +3484,10 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
         }
         points = [{"kind": "bound", "cap": cap, "end": end, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": [-1, 0, 0], "ops": ops}
                   for cap, end, steps, ops, _ in cases.values()]
+        # adversary A2 on 6c0b222f: "not over" is answered from ONE wall-clock read, the last thing before the answer. Suspended 2 ms after every read, a look that reads again and again
+        # answered "not over" at 101 ms, past the end at 100 ms, from a reading taken at 99 ms.
+        cases["not-over-comes-from-one-wall-read"] = (0, 0, (), (), "False 83")
+        points.append({"kind": "bound", "cap": 1000, "end": 100 * ms, "at": [], "by": [], "worker": [-1, 0, 0], "pause": [81 * ms, 2 * ms, 10], "ops": [81 * ms, "over", "now"]})
         for (name, case), got in zip(cases.items(), self.fake_clock_answers(points)):
             with self.subTest(name):
                 self.assertEqual(got, case[4])
