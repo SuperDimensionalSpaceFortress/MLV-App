@@ -644,6 +644,21 @@ function Get-DvCommittedFile {
                        lastCommit = $(if ($last.exitCode -eq 0) { ([Text.Encoding]::ASCII.GetString($last.bytes)).Trim() } else { $null }) }
 }
 
+function ConvertFrom-DvRunLogBytes {
+    <#
+    .SYNOPSIS
+    CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the ONE decode of the hashed run-log bytes, shared by collection (Invoke-VenueLeg) and receipt
+    validation (Read-DvEvidenceSet). Returns { text = the replacement decode every reader has always read ([Text.Encoding]::UTF8, unchanged); strictUtf8 =
+    the bytes decode as strict UTF-8 (a throwing decoder) }. A raw FF that hashes correctly still decodes to U+FFFD in `text`; `strictUtf8` false lets the
+    CPU reduced-recon criterion read it as CouldNotCheck (Get-DvPlaybackEvidence -LogNotStrictUtf8).
+    #>
+    param([AllowNull()][byte[]]$Bytes)
+    if ($null -eq $Bytes) { return [pscustomobject]@{ text = $null; strictUtf8 = $false } }
+    $strict = $true
+    try { [void][Text.UTF8Encoding]::new($false, $true).GetString($Bytes) } catch { $strict = $false }
+    [pscustomobject]@{ text = [Text.Encoding]::UTF8.GetString($Bytes); strictUtf8 = $strict }
+}
+
 function ConvertTo-DvText([byte[]]$Bytes) {
     $text = [Text.UTF8Encoding]::new($false).GetString($Bytes)
     if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
@@ -1565,9 +1580,11 @@ function Get-DvPlaybackEvidence {
     rehearsal flag and a cross-check. Present on every job terminal that published the run log, so a product failure after a
     sound 20 s run (GPU_RECON_FRAMES_ZERO, CPU_FALLBACK_DETECTED, ...) can be a FAIL while a run with no log stays INVALID.
     -RequestedConform: the leg spec's generatorArgs.playbackConform (Get-DvPlaybackProblems; 'on' never falls back to the native pace rule).
+    -LogNotStrictUtf8: CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the hashed run-log bytes did not decode as strict UTF-8 (ConvertFrom-DvRunLogBytes;
+    both callers, Invoke-VenueLeg and Test-DvReceiptValid, pass it), so cpuReducedReconFrames is CouldNotCheck. Every other field reads the text as before.
     #>
     param($Summary, $EvidenceManifest, $ResultJson, [AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$LogSha256,
-          [Parameter(Mandatory)][string]$ExpectedClipId, [AllowNull()][AllowEmptyString()][string]$RequestedConform = '')
+          [Parameter(Mandatory)][string]$ExpectedClipId, [AllowNull()][AllowEmptyString()][string]$RequestedConform = '', [switch]$LogNotStrictUtf8)
     $sf = Get-DvProp $Summary 'sourceFrames'
     $manifestLog = Get-DvProp $EvidenceManifest 'smokeRunLog'
     $evidence = Get-DvProp $ResultJson 'evidence'
@@ -1587,6 +1604,8 @@ function Get-DvPlaybackEvidence {
     $conformClipField = ConvertTo-DvDouble $conformFields['clip_fps']
     $wrappedField = ConvertTo-DvInt64 $f['wrapped']
     $visualBegin = Get-DvVisualCaptureBeginRecord -LogText $LogText
+    # CPU-REDUCED-RECON-FRAMES-CRITERION-1: the measured session's reduced CPU recon frame count, from the hashed run log only (Get-DvCpuReducedReconRead)
+    $cpuRecon = Get-DvCpuReducedReconRead -LogText $LogText -Session $(if ($null -ne $parsed.session) { [string]$parsed.session } else { '' }) -NotStrictUtf8:$LogNotStrictUtf8
     $bound =(-not [string]::IsNullOrEmpty($LogSha256)) -and ($declaredSha.ToLowerInvariant() -ceq $LogSha256) -and ([string]::IsNullOrEmpty($manifestSha) -or $manifestSha.ToLowerInvariant() -ceq $LogSha256)
     $pb = [ordered]@{
         oracle = 'source_advanced >= required_source_frames >= ceil(20 s x native fps), paced at native fps (or the proven conform playback fps), no fps override, no wrap, the app echoed the nonce the launcher generated; all re-derived from the run log'
@@ -1642,6 +1661,10 @@ function Get-DvPlaybackEvidence {
         # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f): burst_end's burst_captures and the invalidations logged after burst_end
         visualBurstCaptures = $visualBegin.burstCaptures
         visualPostBurstPrepDrops = $visualBegin.postBurstPrepDrops
+        # CPU-REDUCED-RECON-FRAMES-CRITERION-1: the measured session's playback_smoke.cpu_dualiso_recon_scale_summary reduced_recon_frames (an int64), or $null
+        # with the typed reason it could not be read; Get-DvCriteriaMetrics judges it as cpuReducedReconFrames (absent FAILS the criterion)
+        cpuReducedReconFrames = $cpuRecon.value
+        cpuReducedReconFramesCouldNotCheck = $cpuRecon.reason
         # r2 (sol r1 B2): the keys the measured conform line / summary line carry more than once with different values (left out above, so absent);
         # Get-DvCriteriaMetrics names them in its CouldNotCheck reasons and Get-DvPlaybackProblems refuses a summary that carries one.
         conformConflictingFields = @($conformConflicts)
@@ -2928,6 +2951,387 @@ function Get-DvTeamPartitionEvidence {
     [ordered]@{ requested = $requestedText; observed = $observed; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED'); named = $named }
 }
 
+$script:DvDebayerBilinearIsCpuOnly = 'playbackDebayer "bilinear" is supported on the cpu backend only (the CUDA texture route has no Bilinear arm)'
+# the receipt's playbackDebayer block: what Invoke-VenueLeg writes and Test-DvReceiptValid re-derives
+$script:DvPlaybackDebayerBlockFields = @('requested', 'forced', 'effective', 'engineMode', 'reducedFrames', 'verdict', 'reasonCode')
+
+function Test-DvPlaybackDebayerValue {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: exactly one of the two values a leg may name, compared ordinally (-ceq ignores a soft hyphen)
+    param([AllowNull()]$Value)
+    ($Value -is [string]) -and ([string]::Equals($Value, 'bilinear', [StringComparison]::Ordinal) -or [string]::Equals($Value, 'amaze', [StringComparison]::Ordinal))
+}
+
+function Test-DvIsOne {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A9): the JSON number 1 in any spelling the schema's const 1 accepts (1.0 parses to a double); never "1", true or null
+    param([AllowNull()]$Value)
+    (Test-DvNumber $Value) -and $Value -eq 1
+}
+
+# ---- r4: the app's records a debayer verdict rests on, each as its writer prints it ----
+# One table, in the order the app writes them: the record's marker, where its format string is, and its WHOLE ordered field list as <key>:<shape>. `later` lists fields appended to the record by
+# later builds, one group per change; `app` says how many of those groups this tree's app writes, `builds` how many a build that writes another number does (every such build in the 237 real run
+# logs of 2026-12-23). The log's first line names its build, so a record is whole only in the one form its build writes, and a cut newer record is never taken for an older one.
+# test_playback_debayer_leg.py reads the same lists out of the app source and fails when they differ.
+$script:DvDebayerShapes = @{
+    n = '0|[1-9][0-9]{0,8}'; f = '0|[1-9][0-9]{0,8}'   # a count; f: a count of presented frames
+    u = '0|[1-9][0-9]{0,19}'; i = '0|-?[1-9][0-9]{0,8}'; b = '[01]'; ms = '-?(0|[1-9][0-9]*)\.[0-9]{3}'; na = 'na|-?(0|[1-9][0-9]*)\.[0-9]{3}'
+    q = '"[^"\x00-\x1F]*"'; w = '[a-z0-9_-]+'; r = 'unknown|0|[1-9][0-9]{0,19}'; nonce = '[0-9a-f]{32}'
+    per = 'none|[A-Za-z0-9_-]+:(0|[1-9][0-9]{0,8})(,[A-Za-z0-9_-]+:(0|[1-9][0-9]{0,8}))*'   # <reason>:<frames>, comma separated
+}
+$script:DvDebayerRecords = [ordered]@{
+    policy = @{ marker = 'gui_smoke.playback_policy'; source = 'MainWindow.cpp:11698'; fields = 'playback_debayer_forced:b playback_debayer_request:w playback_debayer_effective:w playback_processing_request:auto|receipt|subset ' +
+        'playback_processing_selected:receipt|subset gpu_preview_processing_request:auto|cpu|gpu gpu_bilinear_debayer_request:auto|cpu|gpu gpu_amaze_debayer_request:auto|cpu|gpu gpu_amaze_texture_present_environment:b ' +
+        'playback_policy_active:1 drop_frame_forced:b drop_frame:b scopes_during_playback:hide|throttled|live' }   # (the app turns the policy on just before it prints the record: always 1)
+    measured_session = @{ marker = 'playback_smoke.measured_session'; source = 'MainWindow.cpp:12403'; fields = 'id:n' }
+    frame = @{ marker = 'playback_smoke.frame'; source = 'MainWindow.cpp:36389 and 36498'; fields = 'session:n index:f elapsed_ms:ms interval_ms:ms display_frame:u position:i serial:u scale_request:i scale_active:i worker_threads:i ' +
+        'worker_thread_cap_active:b openmp_threads:i openmp_thread_cap_active:b render_total_ms:ms render_work_ms:ms queue_wait_ms:ms llrawproc_ms:ms processed8_ms:na draw_total_ms:ms still_drawing:b pending_advance:b ' +
+        'queued_playback_drops:n present_ui_signal_latency_ms:ms present_draw_present_ms:ms present_overlays_scopes_ms:ms present_render_slot_release_ms:ms present_pacing_ms:ms processed16_setup_ms:na processed16_core_math_ms:na ' +
+        'processed16_local_tone_ms:na processed16_threading_overhead_ms:na processed8_setup_ms:na processed8_core_math_ms:na processed8_local_tone_ms:na processed8_threading_overhead_ms:na ' +
+        'gpu_playback_recon_async_h2d_env_enabled:b gpu_playback_recon_async_h2d_available:b gpu_playback_recon_async_h2d_accepted:b gpu_playback_recon_async_h2d_used:b gpu_playback_recon_async_h2d_exact_match:b ' +
+        'gpu_playback_recon_async_h2d_submitted_while_prior_run_active:b gpu_playback_recon_async_h2d_ready_before_run:b gpu_playback_recon_async_h2d_host_staging_ms:ms gpu_playback_recon_async_h2d_upload_ms:ms ' +
+        'gpu_playback_recon_async_h2d_upload_wait_ms:ms prep_region_setup_ms:ms prep_region_gpu_ms:ms prep_region_image_ms:ms prep_region_present_ms:ms prep_region_finish_ms:ms prep_region_total_ms:ms ' +
+        'prep_region_unattributed_ms:ms processed8_measured:b processed16_measured:b' }
+    summary = @{ marker = 'playback_smoke.summary'; source = 'MainWindow.cpp:38448'; fields = 'session:n reason:w elapsed_ms:ms presented_frames:f presented_fps:ms timeline_delta:i timeline_delta_abs:i timeline_fps:ms ' +
+        'skipped_or_unpresented_frames:n first_present_ms:ms avg_present_interval_ms:ms max_present_interval_ms:ms avg_render_total_ms:ms max_render_total_ms:ms avg_render_work_ms:ms avg_queue_wait_ms:ms avg_llrawproc_ms:ms ' +
+        'avg_processed8_ms:na avg_draw_total_ms:ms max_draw_total_ms:ms worker_threads_start:i worker_threads_last:i worker_thread_cap_active_last:b openmp_threads_last:i openmp_thread_cap_active_last:b scale_request_start:i ' +
+        'scale_request_last:i scale_active_last:i quality_mode:i start_position:i current_position:i first_presented_frame:i last_presented_frame:i start_serial:u prep_stale_drops:u prep_generation_drops:u ' +
+        'prep_replaced_before:u prep_replaced_after:u still_drawing:b pending_advance:b preroll_requested:b play_to_first_valid:b play_to_first_ms:ms frame_telemetry:b gui_fps_status_text:q gui_fps_status_value:ms ' +
+        'avg_playback_prep_pre_enqueue_ms:ms avg_playback_prep_worker_queue_ms:ms avg_playback_prep_worker_build_ms:ms avg_playback_prep_worker_total_ms:ms avg_playback_prep_result_queue_ms:ms ' +
+        'avg_playback_prep_total_before_finish_ms:ms playback_prep_inline_present_frames:f auto_target_fps:i auto_reason_last:w auto_avg_ms:ms auto_budget_ms:ms auto_sample_count:u auto_avg_fps_equivalent:ms ' +
+        'auto_budget_fps_equivalent:ms auto_headroom_capability_last:b auto_validated_no_readback_capability_observed:b auto_validated_no_readback_capability_demoted_last:b present_nothing_drops:u ' +
+        'gpu_texture_route_scale_clamp_active:b gpu_texture_route_scale_clamp_requested_scale:i screensaver_blocked_count:u wrapped:b total_frames:n clip_seconds:ms wrap_count:n jump_to_first_count:n restart_count:n ' +
+        'source_advanced:i required_source_frames:i native_fps:ms pace_fps:ms fps_override:b source_start_frame:i run_nonce:nonce' }
+    gpu_summary = @{ marker = 'playback_smoke.gpu_summary'; source = 'MainWindow.cpp:38739'
+        fields = 'session:n cpu_frames:f gpu_preview_frames:f gpu_recon_readback_frames:f gpu_texture_readback_frames:f gpu_texture_no_readback_frames:f' }
+    split = @{ marker = 'playback_smoke.texture_present_split'; source = 'PlaybackTexturePresentSplit.h:307 formatLine'; fields = 'session:n path:window|viewport frames:f painted:f tail_window_known:f recon_in_flight:f pct_sampled:b first_wall_ms:ms ' +
+        'median_draw_total_ms:ms ' + ((@('avg_', 'p95_', 'slip_events:f slip_recon_in_flight:f slip_avg_') | ForEach-Object {
+                    $at = $_.LastIndexOf(' ') + 1; $each = $_.Substring($at)
+                    $_.Substring(0, $at) + ((@('context', 'setup', 'setup_lut', 'setup_blur', 'amaze_kernel', 'amaze_handoff', 'amaze_wall', 'recon_wall', 'paint', 'swap', 'post', 'wall', 'host_gap', 'tail_window', 'draw_total', 'release') |
+                            ForEach-Object { "$each${_}_ms:ms" }) -join ' ') }) -join ' ') +
+        ' any_slip_events:f any_slip_avg_draw_total_ms:ms any_slip_avg_amaze_kernel_ms:ms any_slip_avg_amaze_handoff_ms:ms'
+        later = @('amaze_route:w amaze_route_inline:f amaze_route_slot:f amaze_route_slot_fallback:f amaze_route_warm_reuse:f amaze_route_bridge:f', 'amaze_route_gl_compute:f'); app = 2   # (430fb5787, 2e31dcd4a)
+        builds = @{ '1f244117718d28dc16bdef2a287e37c5b61f16a6' = 0; 'be1fc05ef9e865cc0c24fc4520e922397c4ee26e' = 0; '087639ab341cd9fbcd6fff11634ed7cdc3e0e86c' = 0; '3768044ae99aeaf7c17aaf8cceaf1e2b4ef977ec' = 0
+            'cf09566f88f0e0c842ae1427d2bb626ffd724925' = 0; '874cbd2d747a5dd1f63431a8233481c067c65e87' = 1; '4b9b5d8a3c6a116cb6bae4c51aff52951082dcd7' = 1; 'd512e82d3274a8b57333d867473a598879d4fed1' = 1 } }
+    cpu_recon = @{ marker = 'playback_smoke.cpu_dualiso_recon_scale_summary'; source = 'MainWindow.cpp:39447'
+        fields = 'session:n reduced_recon_frames:f full_recon_frames:f recon_scale_last:i avg_fullres_fixes_ms:ms avg_downsample_ms:ms fallback_reason_last:q notch_frames:n avg_notch_ms:ms' }
+    gpu_recon = @{ marker = 'playback_smoke.gpu_dualiso_recon_scale_summary'; source = 'MainWindow.cpp:39467'
+        fields = 'session:n reduced_recon_frames:f full_recon_frames:f recon_scale_last:i session_scale:i session_reason:q fallback_reason_last:q clip_dims_busy_refusals:r retained_outstanding:r' }
+    prep = @{ marker = 'playback_smoke.prep_summary'; source = 'MainWindow.cpp:39581 and 39565'; fields = 'session:n frames:f cpu_route_frames:f ' +
+        ((@('worker_build', 'alloc', 'reduce', 'sh_expand', 'pointwise', 'chroma', 'sharpen', 'median', 'rgb16to8', 'downscale', 'post', 'span_build') | ForEach-Object { "avg_playback_prep_${_}_ms:ms" }) -join ' ') +
+        ' span_coverage:ms fused8_frames:f reduced_frames:f playback_prep_reduced_factor:i playback_prep_reduced_refusal_reason:w refusal_counts:per playback_prep_downscale_branch:w downscale_branch_counts:per ' +
+        'playback_prep_stage_mask:i playback_prep_pointwise_fast_frames:f playback_prep_pointwise_fast:ms playback_prep_pointwise_omp_threads:ms playback_prep_pointwise_omp_threads_last:i ' +
+        'playback_prep_pointwise_fast_refusal:w pointwise_fast_refusal_counts:per ' +
+        ((@('setup', 'image', 'present', 'finish', 'total', 'unattributed', 'image_from_image', 'image_viewport') | ForEach-Object { "avg_playback_prep_region_${_}_ms:ms" }) -join ' ') +
+        ' avg_playback_prep_handoff_ms:ms handoff_borrowed_rgb16_frames:f handoff_owned_rgb16_bytes:u handoff_borrowed_rgb16_mutated_frames:n ' +
+        ((@('magenta', 'hash', 'set_pixmap', 'release') | ForEach-Object { "avg_playback_prep_region_image_${_}_ms:ms" }) -join ' ')
+        later = @('avg_playback_prep_pointwise_team_skew_ms:ms'); app = 0   # (CPU-S1-PREP-POINTWISE-LEVER-1, not in this tree's app)
+        builds = @{ 'a3e4f6db0e51c64abf0c027dedf9a61cc7ca3256' = 1; 'ffe282612b94891fdcc4dc6c534fbaebbae0ddbc' = 1 } }
+    reuse = @{ marker = 'playback_smoke.debayered16_recon_reuse_summary'; source = 'MainWindow.cpp:39786'; fields = 'session:n scope:presented_frames debayered16_recon_consumed_frames:f debayered16_own_recon_frames:f ' +
+        'avg_recon_worker_llrawproc_ms:ms avg_render_llrawproc_ms:ms debayered16_fallback_reason_last:q refused_acquisition_failed:f refused_gpu_playback_recon:f refused_settings_changed_during_recon:f ' +
+        'refused_settings_changed_since_recon:f reduced_consumed_frames:f honour_scale_refusal_last:w honour_scale_refusal_counts:per' }
+    detail = @{ marker = 'playback_smoke.debayer_detail_summary'; source = 'MainWindow.cpp:39857'; fields = 'session:n frames:f avg_debayered_frame_ms:ms avg_debayer_exclusive_ms:ms avg_debayer_wb_prepare_ms:ms avg_debayer_ca_ms:ms ' +
+        'avg_debayer_kernel_ms:ms avg_debayer_wb_undo_ms:ms avg_debayer_pipeline_other_ms:ms debayer_engine_mode_last:i debayer_basic_u16_avx2_available_frames:f debayer_basic_u16_avx2_used_frames:f' }
+}
+$script:DvDebayerLinePrefix = '\[[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z\] \[[A-Z]+\] \[0x[0-9a-f]+\] '
+$script:DvDebayerPatterns = $null
+
+function Get-DvDebayerPatterns {
+    # each record kind's patterns, built once from the table above: `lines` holds, for each number of later groups, the one whole line the app prints (optional [time] [level] [thread] prefix, the
+    # marker, every field in order, one space apart, each value of its shape, nothing else; every value a named group), `mention` the marker in any case, `keys` one of the record's own fields
+    if ($null -ne $script:DvDebayerPatterns) { return $script:DvDebayerPatterns }
+    $built = [ordered]@{}
+    $edge = $script:DvNameChar
+    foreach ($kind in $script:DvDebayerRecords.Keys) {
+        $row = $script:DvDebayerRecords[$kind]
+        $names = [System.Collections.Generic.List[string]]::new()
+        $groups = @(foreach ($group in @($row.fields) + @($row['later'] | Where-Object { $_ })) {
+                (@($group.Split(' ')) | ForEach-Object {
+                        $key, $shape = $_.Split(':', 2)
+                        $names.Add($key)
+                        " $key=(?<$key>$(if ($script:DvDebayerShapes.ContainsKey($shape)) { $script:DvDebayerShapes[$shape] } else { $shape }))" }) -join ''
+            })
+        $head = $(if ($kind -ceq 'policy') { 'interaction_trace event=' } else { '' }) + $row.marker
+        $built[$kind] = @{
+            wide = @(@($row.fields) + @($row['later'] | Where-Object { $_ }) | ForEach-Object { $_.Split(' ') } | Where-Object { $_ -cmatch ':[ur]\z' } | ForEach-Object { $_.Split(':')[0] })
+            lines = @(for ($i = 0; $i -lt $groups.Count; $i++) {
+                    [regex]::new("\A($script:DvDebayerLinePrefix)?" + [regex]::Escape($head) + ($groups[0..$i] -join '') + '\z', [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture')
+                })
+            mention = [regex]::new("(?<!$edge)$([regex]::Escape($row.marker))(?!$edge)", $script:DvCi)
+            keys = [regex]::new("(?<!$edge)(?:$($names -join '|'))=", $script:DvCi)
+        }
+    }
+    $script:DvDebayerPatterns = $built
+    $built
+}
+
+function Read-DvDebayerRecords {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r4 (adversary on 45d0200b A1 to A5): the run log parsed ONCE into its debayer records, kind -> candidates in log order, each { at (line index); whole; f (the
+    value groups) }. A line that mentions a record's marker in any case, anywhere in it, is a candidate for it, so nothing that names a record is passed over. `whole` is the one line the app
+    of the log's build prints (Get-DvDebayerPatterns; the build_sha of the first line's whole run_metadata JSON, else this tree's app), ended by a line break, whose cut-off location names none of the record's own fields (it may be that field), and whose quint64 values are within 64 bits. There is no per-field check beside it.
+    `sessions` lists every line that names a playback_smoke record of ANY kind, listed in the table or not, with each session= value on it: { at; session }.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText)
+    $patterns = Get-DvDebayerPatterns
+    $found = @{}
+    foreach ($kind in $patterns.Keys) { $found[$kind] = [System.Collections.Generic.List[object]]::new() }
+    $found['sessions'] = [System.Collections.Generic.List[object]]::new()
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    $raw = @(([string]$LogText) -split $script:DvLogLineBreak)   # index for index with $bodies
+    # (a header cut inside its JSON names no build, even when its build_sha is whole)
+    $build = ''
+    $header = [regex]::Match($raw[0], '\A(' + $script:DvDebayerLinePrefix + ')run_metadata=(?<json>\{.*\})( \([^()]*:[0-9]+\))?\z', [System.Text.RegularExpressions.RegexOptions]'CultureInvariant,ExplicitCapture')
+    if ($header.Success) {
+        try {
+            $document = [System.Text.Json.JsonDocument]::Parse($header.Groups['json'].Value)
+            try { $build = [string]$document.RootElement.GetProperty('build_sha').GetString() } finally { $document.Dispose() }
+        }
+        catch { $build = '' }
+    }
+    $any = [regex]::new((@($script:DvDebayerRecords.Values | ForEach-Object { [regex]::Escape($_.marker) }) -join '|'), $script:DvCi)
+    $smoke = [regex]::new("(?<!$script:DvNameChar)playback_smoke\.", $script:DvCi)
+    $named = [regex]::new("(?<!$script:DvNameChar)session=(?<s>\S*)", $script:DvCi)
+    for ($i = 0; $i -lt $bodies.Count; $i++) {
+        if ($smoke.IsMatch($bodies[$i])) { foreach ($s in $named.Matches($bodies[$i])) { $found['sessions'].Add([pscustomobject]@{ at = $i; session = $s.Groups['s'].Value }) } }
+        if (-not $any.IsMatch($bodies[$i])) { continue }
+        foreach ($kind in $patterns.Keys) {
+            if (-not $patterns[$kind].mention.IsMatch($bodies[$i])) { continue }
+            $row = $script:DvDebayerRecords[$kind]
+            $form = $(if (-not $row.ContainsKey('later')) { 0 } elseif ($row.builds.ContainsKey($build)) { $row.builds[$build] } else { $row.app })
+            $m = $patterns[$kind].lines[$form].Match($bodies[$i])
+            $cut = $(if ($m.Success) { Get-DvLogRecordDiscardedText -Line $raw[$i] } else { '' })
+            $fits = $m.Success
+            if ($fits) {
+                $wide = [uint64]0
+                foreach ($key in $patterns[$kind].wide) { $g = $m.Groups[$key]; if ($g.Success -and $g.Value -cne 'unknown' -and -not [uint64]::TryParse($g.Value, [ref]$wide)) { $fits = $false } }
+            }
+            $found[$kind].Add([pscustomobject]@{ at = $i; whole = ($fits -and $i -lt $raw.Count - 1 -and -not ($cut -and $patterns[$kind].keys.IsMatch($cut))); f = $m.Groups })
+        }
+    }
+    $found
+}
+
+function Get-DvDebayerRequest {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r4 (adversary on 45d0200b A6): the ONE reader of what a leg spec asks for. $null when it names no playbackDebayer (a PRESENT null names it), else
+    { value; telemetryArm; refusal }. PowerShell looks a member up in any case, the schema and every strict reader do not, so `PlaybackDebayer` ran a leg nothing else saw. refusal says which of
+    the members this contract reads is spelled another way, or that telemetryArm (which decides whether the app logs its frames) is neither absent nor exactly "HEAVY" or "LIGHT".
+    #>
+    param([AllowNull()]$Spec)
+    $ga = Get-DvProp $Spec 'generatorArgs'
+    if ($null -eq $ga) { return $null }
+    $named = { param($o, [string]$name) Get-DvKeys $o | Where-Object { $_ -ieq $name } }
+    # (generatorArgs written as an array: PowerShell reads a member of its items, so a key in one names a debayer; no array is a leg)
+    $items = [System.Collections.Generic.Queue[object]]::new()
+    if ($ga -is [array]) { $items.Enqueue($ga) }
+    while ($items.Count -gt 0) {
+        foreach ($item in $items.Dequeue()) {
+            if ($item -is [array]) { $items.Enqueue($item) }
+            elseif ($null -ne $item -and @(& $named $item 'playbackDebayer').Count -gt 0) { return [pscustomobject]@{ value = 'amaze'; telemetryArm = 'HEAVY'; refusal = 'generatorArgs must be a single JSON object (it is an array)' } }
+        }
+    }
+    $key = @(& $named $ga 'playbackDebayer')
+    if ($key.Count -eq 0) { return $null }
+    $other = [System.Collections.Generic.List[string]]::new()
+    foreach ($name in 'generatorArgs', 'scaleFactor', 'acceptedEffectiveScale', 'backends', 'playbackDebayer', 'telemetryArm') {
+        foreach ($is in @(& $named $(if ($name -cin @('playbackDebayer', 'telemetryArm')) { $ga } else { $Spec }) $name)) { if (-not [string]::Equals($is, $name, [StringComparison]::Ordinal)) { $other.Add("`"$is`" for $name") } }
+    }
+    $arm = $(if (@(& $named $ga 'telemetryArm').Count -gt 0) { Get-DvProp $ga 'telemetryArm' } else { 'HEAVY' })   # (absent: the generator's default)
+    $armOk = $arm -is [string] -and ([string]::Equals($arm, 'HEAVY', [StringComparison]::Ordinal) -or [string]::Equals($arm, 'LIGHT', [StringComparison]::Ordinal))
+    [pscustomobject]@{ value = (Get-DvProp $ga $key[0]); telemetryArm = $arm
+        refusal = $(if ($other.Count -gt 0) { "a leg that names generatorArgs.playbackDebayer spells each member as the schema does, and this one has $($other -join ', ')" }
+            elseif (-not $armOk) { "generatorArgs.playbackDebayer needs telemetryArm `"HEAVY`" or `"LIGHT`", or none (it is $(ConvertTo-Json -InputObject $arm -Compress -Depth 3))" }) }
+}
+
+function Test-DvPlaybackDebayerBlockField {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A8): one field of a receipt's playbackDebayer block is the derived value EXACTLY: present under that name (an absent field is
+    # not an explicit null), of the same JSON type, a string compared ordinally (-ceq ignores a soft hyphen)
+    param($Block, [string]$Name, [AllowNull()]$Want)
+    if (@(Get-DvKeys $Block | Where-Object { [string]::Equals($_, $Name, [StringComparison]::Ordinal) }).Count -ne 1) { return $false }
+    $got = Get-DvProp $Block $Name
+    if ($null -eq $Want -or $null -eq $got) { return ($null -eq $Want -and $null -eq $got) }
+    if ($Want -is [string]) { return ($got -is [string] -and [string]::Equals($got, $Want, [StringComparison]::Ordinal)) }
+    ($got -is [int] -or $got -is [long]) -and [long]$got -eq [long]$Want
+}
+
+function Get-DvLegSpecTextRefusal {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A9): why a leg-spec TEXT names no single leg, or $null. The ONE strict reader the batch, the chain and the leg-set planner judge by
+    # (VenueChain.psm1 Get-VenuePlannedLegType: a member repeated anywhere, in any spelling, is 'unknown'); ConvertFrom-Json keeps the last of two members and says nothing.
+    param([AllowNull()][AllowEmptyString()][string]$SpecText)
+    if (-not (Get-Command -Name Get-VenuePlannedLegType -ErrorAction SilentlyContinue)) {
+        try { Import-Module (Join-Path $PSScriptRoot 'VenueChain.psm1') -Function Get-VenuePlannedLegType -DisableNameChecking -ErrorAction Stop }
+        catch { return "the strict leg-spec reader (VenueChain.psm1) could not be loaded, so a repeated JSON member cannot be ruled out: $($_.Exception.Message)" }
+    }
+    if ([string]::Equals((Get-VenuePlannedLegType -SpecText $SpecText), 'unknown', [StringComparison]::Ordinal)) { return 'the leg spec repeats a JSON member (in any spelling) or is not one JSON object, so it names no single leg' }
+    $null
+}
+
+function Get-DvPlaybackDebayerEvidence {
+    <#
+    .SYNOPSIS
+    VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: did a leg that names a debayer (generatorArgs.playbackDebayer = "bilinear" | "amaze"; the smoke runner passes --playback-debayer) play
+    with it? Read ONLY from the app's own run log. The one `gui_smoke.playback_policy` record must say playback_debayer_forced=1 with this request and this effective value.
+    That record is written at start, so the measured session's own records must agree too: every presented frame took the leg's backend route (gpu_summary), none came from a
+    reduced reconstruction (cpu / gpu recon scale and reuse summaries) or a proxy (prep_summary, scale_active_last, every per-present frame record), and the engine is the one asked for (debayer_detail_summary).
+    WHAT HONOURED CLAIMS (r6, hub ruling 20261224T0842Z): the app, as we build it, ran the requested debayer on every measured frame and did not fall back. The threat is an honest app that
+    falls back without saying so. HONOURED does NOT promise that nobody edited the log: a forged or hand-edited log is out of scope, so a rule belongs here only when the app can write the log it refuses.
+    WHAT PROVES THE ENGINE: the Bilinear count covers every presented frame, so it proves a Bilinear leg. A CUDA AMaZE leg is proved by its presenter's own count (texture_present_split). A CPU
+    AMaZE leg is proved by two counts together: no frame had Bilinear selected, and every frame was requested on the debayered-16 route with engine 0 or 1 (honour_scale_refusal_counts).
+    NOT PROVED: a CPU AMaZE frame whose kernel failed (out of memory) is presented black, never through another debayer, and the log keeps no count of those.
+    FAIL CLOSED (r4): the log is parsed once into whole app records (Read-DvDebayerRecords) and the verdict comes from that list alone: HONOURED needs each of them once, in the order the app
+    writes them, all agreeing on the backend, the debayer, the scale and the frame count. Anything missing, doubled, cut, out of order or contradictory blocks with its own reasonCode. A field of the block
+    stays $null until it was read. A leg that does not name the key never blocks. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it.
+    #>
+    param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$Backend, [AllowNull()][AllowEmptyString()][string]$LogText, [switch]$NotStrictUtf8)
+    $out = [ordered]@{ named = $false; requested = $null; forced = $null; effective = $null; engineMode = $null; reducedFrames = $null; verdict = 'NOT_REQUESTED'; reasonCode = $null; reason = $null; blocks = $false }
+    $request = Get-DvDebayerRequest -Spec $Spec
+    if ($null -eq $request) { return $out }
+    $out.named = $true
+    $want = $request.value
+    $refuse = { param([string]$code, [string]$why) $out.verdict = 'NOT_HONOURED'; $out.blocks = $true; $out.reasonCode = "PLAYBACK_DEBAYER_$code"; $out.reason = "PLAYBACK_DEBAYER_${code}: $why"; $out }
+    $same = { param($a, $b) [string]::Equals([string]$a, [string]$b, [StringComparison]::Ordinal) }
+    if (-not (Test-DvPlaybackDebayerValue $want)) { return (& $refuse 'SPEC_INVALID' "the spec's playbackDebayer is not exactly `"bilinear`" or `"amaze`" (it is $(ConvertTo-Json -InputObject $want -Compress -Depth 3))") }
+    if ($request.refusal) { return (& $refuse 'SPEC_INVALID' $request.refusal) }
+    $out.requested = $want
+    $isCpu = & $same $Backend 'cpu'
+    if (-not $isCpu -and ((& $same $want 'bilinear') -or -not (& $same $Backend 'cuda'))) { return (& $refuse 'BACKEND_UNSUPPORTED' "$script:DvDebayerBilinearIsCpuOnly; this leg ran `"$want`" on `"$Backend`"") }
+
+    # ---- the run log, parsed once: everything below is decided from these records ----
+    $log = Read-DvDebayerRecords -LogText $LogText
+
+    # ---- what the app says it selected ----
+    $policies = @($log['policy'])
+    if ($policies.Count -eq 0) { return (& $refuse 'POLICY_LINE_MISSING' 'the run log has no gui_smoke.playback_policy record, so the app does not say which debayer it selected') }
+    if ($policies.Count -ne 1 -or -not $policies[0].whole) {
+        return (& $refuse 'POLICY_LINE_UNREADABLE' "the run log does not hold exactly one whole gui_smoke.playback_policy record as the app prints it ($($policies.Count) mention(s) of the record)")
+    }
+    $policy = $policies[0].f
+    $out.forced = [int]$policy['playback_debayer_forced'].Value
+    $out.effective = $policy['playback_debayer_effective'].Value
+    if ($out.forced -ne 1) { return (& $refuse 'NOT_FORCED' "the app says playback_debayer_forced=0, so the leg's $want never reached it") }
+    if (-not (& $same $policy['playback_debayer_request'].Value $want)) { return (& $refuse 'REQUEST_MISMATCH' "the app says playback_debayer_request=$($policy['playback_debayer_request'].Value), not the $want the leg names") }
+    if (-not (& $same $out.effective $want)) { return (& $refuse 'EFFECTIVE_MISMATCH' "the app says playback_debayer_effective=$($out.effective), not the $want the leg names") }
+
+    # ---- the measured session's records: each one whole, exactly one of a kind (a presenter record per present path, a frame record per present), in the order the app writes them ----
+    if ($NotStrictUtf8) { return (& $refuse 'EVIDENCE_UNREADABLE' 'the run log is not strict UTF-8, so its text is not what the app wrote') }
+    $measured = @($log['measured_session'])
+    if ($measured.Count -ne 1 -or -not $measured[0].whole) { return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not name exactly one readable measured session ($($measured.Count) playback_smoke.measured_session record(s))") }
+    $session = $measured[0].f['id'].Value
+    $own = @{}
+    # every line that names a playback_smoke record of another session, of a kind this reader uses or not
+    $others = @($log['sessions'] | Where-Object { -not (& $same $_.session $session) } | ForEach-Object { $_.at })
+    foreach ($kind in $script:DvDebayerRecords.Keys) {
+        if ($kind -cin @('policy', 'measured_session')) { continue }
+        # a record is another session's only when it is whole and says so
+        $own[$kind] = @($log[$kind] | Where-Object { -not ($_.whole -and -not (& $same $_.f['session'].Value $session)) })
+        $broken = @($own[$kind] | Where-Object { -not $_.whole }).Count
+        if ($broken -ne 0 -or ($kind -cnotin @('frame', 'split') -and $own[$kind].Count -ne 1)) {
+            return (& $refuse 'EVIDENCE_UNREADABLE' "the run log does not hold exactly one whole $($script:DvDebayerRecords[$kind].marker) record, as the app prints it, for $(if ($kind -ceq 'frame') { 'each present of' } elseif ($kind -ceq 'split') { 'each present path of' } else { 'the' }) measured session $session ($($own[$kind].Count) candidate(s), $broken not whole)")
+        }
+    }
+    $v = { param([string]$kind, [string]$key) [long]$own[$kind][0].f[$key].Value }
+    # The app adds each presented frame to the prep and detail records and to exactly ONE of the five route counts (MainWindow.cpp notePlaybackSmokePresentedFrame), so
+    # each of them, and the sum of the five, IS presented_frames (measured: all 237 real run logs of 2026-12-23). Anything else is a log that does not account for its frames.
+    $presented = & $v 'summary' 'presented_frames'
+    if ($presented -lt 1 -or (& $v 'prep' 'frames') -ne $presented -or (& $v 'detail' 'frames') -ne $presented) {
+        return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session's records do not name the same frames: summary presented_frames=$presented, prep_summary frames=$(& $v 'prep' 'frames'), debayer_detail_summary frames=$(& $v 'detail' 'frames')")
+    }
+    # The leg's telemetry arm decides the app's frame log (playback-attr-3-cuda-job.ps1:3692 and 3703 set the variable for each arm): HEAVY logs one frame record per present, index 1 to
+    # presented_frames in that order, LIGHT logs none.
+    $frames = $own['frame']
+    $logged = $(if (& $same $request.telemetryArm 'HEAVY') { $presented } else { 0 })
+    if ($frames.Count -ne $logged) { return (& $refuse 'EVIDENCE_UNREADABLE' "a $($request.telemetryArm) leg logs $logged playback_smoke.frame record(s) for $presented presented frames, and the measured session has $($frames.Count)") }
+    # (both arms turn frame telemetry on; LIGHT only switches off the per-frame records)
+    if ((& $v 'summary' 'frame_telemetry') -ne 1) { return (& $refuse 'EVIDENCE_UNREADABLE' "the summary says frame_telemetry=0, and a $($request.telemetryArm) leg's job turns it on, so this is not that leg's session") }
+    for ($i = 0; $i -lt $frames.Count; $i++) {
+        if ([long]$frames[$i].f['index'].Value -ne $i + 1) { return (& $refuse 'EVIDENCE_UNREADABLE' "playback_smoke.frame record $($i + 1) of the measured session names frame $($frames[$i].f['index'].Value), so a present is missing, repeated or out of order") }
+    }
+    $splits = $own['split']
+    if (@($splits | ForEach-Object { $_.f['path'].Value } | Sort-Object -Unique).Count -ne $splits.Count) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session has more than one playback_smoke.texture_present_split record for one present path ($($splits.Count) record(s))") }
+    # (the app can log the first frame records just before it names the session, so those are held only to the policy before them and the summary after)
+    $written = @($policies[0]) + @($measured[0]) + @($own['summary']) + @($own['gpu_summary']) + @($splits | Sort-Object { $_.f['path'].Value } -Descending) + @('cpu_recon', 'gpu_recon', 'prep', 'reuse', 'detail' | ForEach-Object { $own[$_] })
+    for ($i = 1; $i -lt $written.Count; $i++) {
+        if ($written[$i].at -le $written[$i - 1].at) { return (& $refuse 'EVIDENCE_OUT_OF_ORDER' "line $($written[$i].at + 1) of the run log is written after line $($written[$i - 1].at + 1) by the app: the policy, the measured session, its summary, then its route, presenter (window, viewport), CPU recon, GPU recon, prep, reuse and debayer records") }
+    }
+    if ($frames.Count -gt 0 -and ($frames[0].at -lt $policies[0].at -or $frames[-1].at -gt $own['summary'][0].at)) { return (& $refuse 'EVIDENCE_OUT_OF_ORDER' 'a playback_smoke.frame record of the measured session stands before the policy record or after the session''s summary') }
+
+    # (one session plays at a time, and its stop writes all its records at once: another session's record can only stand before the measured one's first or after its last)
+    $begin = $(if ($frames.Count -gt 0) { [Math]::Min($frames[0].at, $measured[0].at) } else { $measured[0].at })
+    foreach ($at in $others) { if ($at -gt $begin -and $at -lt $written[-1].at) { return (& $refuse 'EVIDENCE_OUT_OF_ORDER' "line $($at + 1) of the run log is another session's record inside the measured session $session (lines $($begin + 1) to $($written[-1].at + 1))") } }
+
+    # ---- the backend: every record that names a route names this one ----
+    $texture = (& $v 'gpu_summary' 'gpu_texture_readback_frames') + (& $v 'gpu_summary' 'gpu_texture_no_readback_frames')
+    $other = (& $v 'gpu_summary' 'gpu_preview_frames') + (& $v 'gpu_summary' 'gpu_recon_readback_frames')
+    $cpuFrames = & $v 'gpu_summary' 'cpu_frames'
+    if ($other -ne 0 -or $(if ($isCpu) { $cpuFrames -ne $presented -or $texture -ne 0 } else { $cpuFrames -ne 0 -or $texture -ne $presented })) {
+        return (& $refuse 'ROUTE_MISMATCH' "the $presented measured frames did not all take the $Backend route: cpu_frames=$cpuFrames, gpu texture frames=$texture, gpu preview or readback-to-cpu frames=$other")
+    }
+    # (0 on a CPU leg: a playbackProcessing "receipt" leg prepares its frames outside the counted CPU route)
+    $prepared = & $v 'prep' 'cpu_route_frames'
+    if ($prepared -ne 0 -and ($prepared -ne $presented -or -not $isCpu)) { return (& $refuse 'ROUTE_MISMATCH' "prep_summary says cpu_route_frames=$prepared for the $presented frames of a $Backend leg") }
+    if ($isCpu) {
+        $gpuFull = & $v 'gpu_recon' 'full_recon_frames'
+        $gpuUsed = @($frames | Where-Object { $_.f['gpu_playback_recon_async_h2d_used'].Value -ceq '1' }).Count
+        if ($splits.Count -ne 0 -or $gpuFull -ne 0 -or $gpuUsed -ne 0) { return (& $refuse 'ROUTE_MISMATCH' "the measured session of a cpu leg has $($splits.Count) CUDA AMaZE presenter record(s) (playback_smoke.texture_present_split), $gpuFull GPU full_recon_frames and $gpuUsed frame record(s) with a GPU recon") }
+    }
+    elseif (@($splits | Where-Object { $_.f['amaze_route_gl_compute'].Success -and [long]$_.f['amaze_route_gl_compute'].Value -ne 0 }).Count -ne 0) {
+        return (& $refuse 'ROUTE_MISMATCH' 'the AMaZE presenter ran as an OpenGL compute shader (amaze_route_gl_compute), not on CUDA')
+    }
+
+    # ---- the scale: every record that names one names 1 ----
+    # the three counts can name the same frame, so the block reports the largest one, never a sum
+    $out.reducedFrames = [long](@((& $v 'cpu_recon' 'reduced_recon_frames'), (& $v 'gpu_recon' 'reduced_recon_frames'), (& $v 'reuse' 'reduced_consumed_frames')) | Measure-Object -Maximum).Maximum
+    if ($out.reducedFrames -ne 0) { return (& $refuse 'REDUCED_RECON' "the run fell back to a reduced reconstruction on $($out.reducedFrames) frame(s), so they are no full-resolution $want") }
+    $proxy = @(foreach ($fact in @(
+                @('summary', 'scale_request_start', 1), @('summary', 'scale_request_last', 1), @('summary', 'scale_active_last', 1), @('summary', 'gpu_texture_route_scale_clamp_active', 0),
+                @('summary', 'gpu_texture_route_scale_clamp_requested_scale', 0), @('gpu_recon', 'session_scale', 1), @('gpu_recon', 'recon_scale_last', 0), @('cpu_recon', 'recon_scale_last', 0, 1),
+                @('prep', 'reduced_frames', 0), @('prep', 'playback_prep_reduced_factor', [int]($prepared -gt 0)))) {
+            $is = & $v $fact[0] $fact[1]
+            if ($is -notin $fact[2..($fact.Count - 1)]) { "$($fact[0]) $($fact[1])=$is" }
+        })
+    $scaled = @($frames | Where-Object { [long]$_.f['scale_request'].Value -ne 1 -or [long]$_.f['scale_active'].Value -ne 1 }).Count
+    if ($scaled -ne 0) { $proxy += "$scaled frame record(s) at another scale" }
+    # (the names the app gives a frame it did reduce: a source already reduced, a reduced scale the recon honoured)
+    foreach ($fact in @(@('prep', 'playback_prep_reduced_refusal_reason', 'refusal_counts', 'source_already_reduced'), @('reuse', 'honour_scale_refusal_last', 'honour_scale_refusal_counts', 'admitted'))) {
+        $names = @($own[$fact[0]][0].f[$fact[1]].Value) + @($own[$fact[0]][0].f[$fact[2]].Value.Split(',') | ForEach-Object { $_.Split(':')[0] })
+        if ($fact[3] -cin $names) { $proxy += "$($fact[0]) $($fact[2]) names $($fact[3])" }
+    }
+    if ($proxy.Count -ne 0) { return (& $refuse 'PROXY' "the run fell back to a proxy: $($proxy -join ', ')") }
+
+    # ---- the engine: the last frame's mode, and the session's own count of frames presented with Bilinear selected ----
+    # debayer_basic_u16_avx2_used_frames counts a presented frame when the selected engine was 0 (Bilinear) and the AVX2 path was there (RenderFrameThread.cpp), so with the AVX2 path
+    # there on every frame it is the number of Bilinear frames: all of them for a Bilinear leg, none for an AMaZE leg. Without the AVX2 path it counts nothing and proves nothing.
+    # A CUDA leg does not need it: its proof is the AMaZE presenter's own count below, and a host without AVX2 (or MLVAPP_DISABLE_AVX2_DEBAYER=1) still runs that presenter.
+    $available = & $v 'detail' 'debayer_basic_u16_avx2_available_frames'
+    $bilinear = & $v 'detail' 'debayer_basic_u16_avx2_used_frames'
+    if ($(if ($isCpu) { $available -ne $presented } else { $available -gt $presented })) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session cannot say which frames ran Bilinear: debayer_basic_u16_avx2_available_frames=$available of $presented presented frames") }
+    $out.engineMode = & $v 'detail' 'debayer_engine_mode_last'
+    $isAmaze = & $same $want 'amaze'
+    if ($out.engineMode -ne $(if ($isAmaze) { 1 } else { 0 })) { return (& $refuse 'ENGINE_MISMATCH' "the measured session says debayer_engine_mode_last=$($out.engineMode) (0 bilinear, 1 AMaZE), not the $want the leg names") }
+    if ($bilinear -ne $(if ($isAmaze) { 0 } else { $presented })) { return (& $refuse 'ENGINE_MISMATCH' "the debayer was switched during the measured session: $bilinear of $presented presented frames had Bilinear selected, and the leg names $want") }
+    if ($isCpu) {
+        # The mode above is the last frame's, and the Bilinear count says nothing about engines 2 to 8. The debayered-16 route does: the app names each frame's refusal of a reduced recon in a fixed order
+        # (Debayered16ReconReusePolicy.h debayered16HonourScaleRefusal), an engine that is neither 0 nor 1 just before scale 1, so "scale_unsupported" also says that the frame's engine was 0 or 1.
+        # Any other name, or a frame outside that route (a playbackProcessing "receipt" leg renders processed-8 and has no such count), leaves the frame's engine unsaid.
+        $asked = $own['reuse'][0].f['honour_scale_refusal_counts'].Value
+        if ($asked -cmatch '(\A|,)unsupported_debayer:') { return (& $refuse 'ENGINE_MISMATCH' "the debayer was switched during the measured session: honour_scale_refusal_counts=$asked names frames whose engine was neither Bilinear nor AMaZE") }
+        if ($isAmaze -and -not (& $same $asked "scale_unsupported:$presented")) { return (& $refuse 'EVIDENCE_UNREADABLE' "the measured session does not say which engine each frame ran: honour_scale_refusal_counts=$asked, not scale_unsupported:$presented") }
+    }
+    else {
+        # The CUDA route can present a frame through its Bilinear fallback and still count it as a texture frame. Only the AMaZE presenter writes texture_present_split: one record per
+        # present path, and the first present of a path is left out of its frames (PlaybackTexturePresentSplit.h), so the frames it drew are the sum of (frames + 1).
+        if ($splits.Count -eq 0) { return (& $refuse 'EVIDENCE_UNREADABLE' "the run log has no playback_smoke.texture_present_split record for the measured session $session, so nothing says the AMaZE presenter drew its frames") }
+        $drawn = [long]0
+        foreach ($split in $splits) { $drawn += [long]$split.f['frames'].Value + 1 }
+        if ($drawn -ne $presented) { return (& $refuse 'ENGINE_MISMATCH' "the CUDA AMaZE presenter drew $drawn of the $presented presented frames (playback_smoke.texture_present_split)") }
+    }
+
+    $out.verdict = 'HONOURED'
+    $out
+}
+
 # The flavors the app can apply (src/batch/LookAssistAnalysis.cpp lookAssistFlavorName). The app's `look_assist_flavor=none` (nothing applied) is not among them.
 $script:DvAppliedLookFlavors = [string[]]@('classic', 'cinematic', 'film', 'vision50d', 'alexa')
 # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r26 (sol r25 B2 on 620182b3, its inputs: `look_assist_flavor=cinematic` followed by U+200B, U+00AD or
@@ -3421,6 +3825,102 @@ function Test-DvRecordHasForbiddenCharacter {
     $false
 }
 
+function Get-DvCpuReducedReconRead {
+    <#
+    .SYNOPSIS
+    CPU-REDUCED-RECON-FRAMES-CRITERION-1 (CPU-SCALE8-X8-LEG-SPEC-1 r2 adversary 93e0a51f A1): how many presented frames the measured session's CPU reduced dual-ISO
+    recon fed, the app's own `playback_smoke.cpu_dualiso_recon_scale_summary session=<n> reduced_recon_frames=<k>` (MainWindow.cpp; counted only when the recon
+    scale was > 1 AND the process stage consumed the reduced recon). Read from the HASHED run log only, never from summary.json or any other lane-writable file.
+    Returns { value = [int64] or $null; reason = $null or why it is not readable }. FAIL CLOSED: every one of these is $null with a reason, never a number:
+    no readable measured session (-Session, the summarySession Get-DvSmokeSummaryFields picks); no record of it (a record is one whose body STARTS with the
+    marker, so the gpu twin or a mention inside another record is none; a record is skipped only when it reads cleanly as ANOTHER session's whole record,
+    and every other one, `session=03` or a malformed shape included, is the measured session's and must read whole: fix iteration 2); a record that
+    lost its tail (LOCATION_UNREADABLE); a record that declares session more than once (`session=` or a quote-masked `session=`, quoted or quote-glued
+    included), or names reduced_recon_frames other than exactly once (a quoted or
+    quote-masked mention counts, an identical repeat too), or whose cut location text names it; a value that is not a plain decimal of 1-18 digits; and records
+    of the measured session that disagree. Records that agree read as one. Pure.
+    r4 (sol r3 B1-B4 on 3ef7eaf3): a record counts only as the app's EXACT record ($appRecord: MainWindow.cpp prints one fixed shape, the nine keys in
+    order, one ASCII space apart, case as printed, each value in its printed form, fallback_reason_last a printable-ASCII text with no quote and no `=`),
+    and only when a line terminator follows it (LogLineField.h writes one after every record; a record cut by EOF may be cut short). So a lone or
+    upper-case `SESSION=3`, a `note="session =4"`, a record split by CR/LF after any field, a vertical tab between fields and an added field are
+    unreadable, never read (B1, B2). Another session's record is skipped only when it is that exact record too. The Qt location suffix is cut BEFORE any
+    declaration check and its text is never read (B4): once the body is the whole fixed record, the cut text can only be the location (the app writes
+    nothing after avg_notch_ms), so a build path holding `session=4` or `reduced_recon_frames` is a path, not a declaration. -NotStrictUtf8 (B3): the
+    hashed bytes did not decode as strict UTF-8 (ConvertFrom-DvRunLogBytes), so the text a replacement decode made of them is not read for this count.
+    The record start admits any number of bracket prefix groups (opus key3 r3 note), so a record with a fourth group is refused, never unseen.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [AllowNull()][AllowEmptyString()][string]$Session, [switch]$NotStrictUtf8)
+    $marker = 'playback_smoke.cpu_dualiso_recon_scale_summary'
+    $key = 'reduced_recon_frames'
+    $no = { param([string]$why) [pscustomobject]@{ value = $null; reason = $why } }
+    if ([string]::IsNullOrEmpty($Session) -or $Session -cnotmatch '^[0-9]+\z') { return (& $no "the hashed run log names no readable measured session, so its $marker record cannot be chosen") }
+    if ([string]::IsNullOrEmpty($LogText)) { return (& $no "no run log text, so no $marker record for the measured session $Session") }
+    if ($NotStrictUtf8) { return (& $no "the hashed run log is not valid UTF-8 (a strict decode of its bytes throws), so its $marker record cannot be read exactly") }
+    # the raw lines and the record bodies split by the ONE record-break rule, index for index ($script:DvLogLineBreak)
+    $raw = $LogText -split $script:DvLogLineBreak
+    $bodies = Get-DvLogRecordBodies -LogText $LogText
+    # r1 fix iteration 2 (probes of the r1 re-pass on ebfa0f3d, which ended on a provider error: `session=03`, a doubled space, a record that lost its tail, a
+    # `session=4` in the text cut as the location, `"session"=4`): INVERTED, as the r14 session-mention rule is. Every record whose body STARTS with the marker
+    # is the measured session's unless it reads cleanly as ANOTHER session's whole record (`<marker> session=<n>` with n a canonical decimal that is not the
+    # measured session, its tail readable, one session declaration in the body and none in the cut text; r4: the app's exact, terminated record, whose cut
+    # text is only its location and is not read). Anything else that starts with the marker is
+    # unreadable, never skipped: before, a malformed record of the measured session holding reduced_recon_frames=0 was passed over and another record's 412 read.
+    # r4: any number of bracket prefix groups, so a record the exact shape below refuses is never passed over as no record
+    $startsMarker = '^(?:\[[^\]]*\] )*' + [regex]::Escape($marker) + '(?!' + $script:DvNameChar + ')'
+    # r4 (sol r3 B1, B2): case as printed, and the declaration ends at an ASCII space or the body's end (a vertical tab is no field separator)
+    $exact = [System.Text.RegularExpressions.RegexOptions]::CultureInvariant
+    $whole = $script:DvRecordStart + [regex]::Escape($marker) + ' session=(?<s>[0-9]+)( |\z)'
+    # r4: the app's exact record (MainWindow.cpp: session=%1 reduced_recon_frames=%2 full_recon_frames=%3 recon_scale_last=%4 avg_fullres_fixes_ms=%5
+    # avg_downsample_ms=%6 fallback_reason_last="%7" notch_frames=%8 avg_notch_ms=%9; the ms values .arg(x, 0, 'f', 3); %7 is one of the ASCII reasons of
+    # Debayered16ReconReusePolicy.h, with no quote and no `=`)
+    $ms = '-?[0-9]+\.[0-9]{3}'
+    $appRecord = $script:DvRecordStart + [regex]::Escape($marker) + ' session=(?<s>[0-9]+) reduced_recon_frames=[0-9]+ full_recon_frames=[0-9]+ recon_scale_last=-?[0-9]+' +
+        ' avg_fullres_fixes_ms=' + $ms + ' avg_downsample_ms=' + $ms + ' fallback_reason_last="[\x20\x21\x23-\x3C\x3E-\x7E]*" notch_frames=[0-9]+ avg_notch_ms=' + $ms + '\z'
+    # r1 fix iteration 1 (adversary A1 on b83e82e9, its input: fallback_reason_last="session=4"): a session declaration is the WORD session bounded by any
+    # non-name character and followed by `=` or the quote mask (U+001A, what ConvertTo-DvQuoteMaskedBody makes of a quoted `=`), so a quoted or quote-glued
+    # `session=4` counts; before, `(?<!\S)session=` saw neither. Fix iteration 2: a quote between the word and `=` (`"session"=4`) counts too. The word alone in
+    # free text ("no session latched", session_reason) is no declaration. r4 (sol r3 B1, its input: note="session =4"): whitespace and quotes between the
+    # word and `=` count too.
+    $declaration = '(?<!' + $script:DvNameChar + ')session(?=[\s"'']*[=\x1A])'
+    $canon = { param([string]$x) $t = $x.TrimStart([char]'0'); $(if ($t -eq '') { '0' } else { $t }) }
+    $mention = '(?<!' + $script:DvNameChar + ')' + $key + '(?!' + $script:DvNameChar + ')'
+    $values = [System.Collections.Generic.List[int64]]::new()
+    for ($i = 0; $i -lt $bodies.Count; $i++) {
+        $body = $bodies[$i]
+        if (-not [regex]::IsMatch($body, $startsMarker, $script:DvCi)) { continue }
+        $line = $i + 1
+        # r4 (sol r3 B2): the split leaves '' after a final line break, so a record is terminated iff a raw line follows it
+        $terminated = $i -lt $raw.Count - 1
+        $app = [regex]::Match($body, $appRecord, $exact)
+        $sessions = [regex]::Matches($body, $declaration, $script:DvCi).Count
+        $w = [regex]::Match($body, $whole, $exact)
+        $tailLost = $body.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)
+        $s = $(if ($w.Success) { $w.Groups['s'].Value } else { '' })
+        # another session's exact, terminated record: not this session's evidence
+        if ($terminated -and $app.Success -and $sessions -eq 1 -and $s -cmatch '^(0|[1-9][0-9]*)\z' -and (& $canon $s) -cne (& $canon $Session)) { continue }
+        if (-not $terminated) { return (& $no "a $marker record (log line $line) is the run log's last line with no line terminator after it, so it may be cut short") }
+        if ($tailLost) { return (& $no "a $marker record (log line $line) lost its tail to an unreadable location, so its session and $key may be cut from it") }
+        if ($sessions -gt 1) { return (& $no "a $marker record (log line $line) names session more than once, so which session it is cannot be read") }
+        if (-not $w.Success) { return (& $no "a $marker record (log line $line) is not a whole '$marker session=<n>' record, so it may be the measured session's and cannot be read") }
+        if (-not [string]::Equals($s, $Session, [StringComparison]::Ordinal)) {
+            if ((& $canon $s) -ceq (& $canon $Session)) { return (& $no "a $marker record (log line $line) names session=$s, the measured session $Session in another spelling, so it cannot be read") }
+            # r4: another session's number on a record that is not the app's exact record (split, cut, a field added): never skipped
+            return (& $no "a $marker record (log line $line) names session=$s but is not the app's exact record with a canonical session number, so it cannot be skipped as another session's")
+        }
+        $named = [regex]::Matches($body, $mention, $script:DvCi).Count
+        if ($named -ne 1) { return (& $no "the measured session's $marker record (log line $line) names $key $named time(s), not exactly once") }
+        $read = ConvertFrom-DvRecordKeyValues -Record $body
+        $text = $(if ($read.fields.ContainsKey($key)) { [string]$read.fields[$key] } else { '' })
+        if ($text -cnotmatch '^[0-9]{1,18}\z') { return (& $no "the measured session's $marker record (log line $line) carries $key='$text', which is not a plain decimal") }
+        if (-not $app.Success) { return (& $no "the measured session's $marker record (log line $line) is not the app's exact record (its nine fields in order, one space apart, each as printed), so a split, cut or added field cannot be ruled out") }
+        $values.Add([int64]$text)
+    }
+    if ($values.Count -eq 0) { return (& $no "no $marker record for the measured session $Session in the hashed run log") }
+    $distinct = @($values | Sort-Object -Unique)
+    if ($distinct.Count -ne 1) { return (& $no "the measured session's $marker records disagree ($key=$($distinct -join ', ')), so the count is unreadable") }
+    [pscustomobject]@{ value = [int64]$distinct[0]; reason = $null }
+}
+
 # r5 (sol r4 B1 on #726): what Get-DvLogRecordBody puts in place of a location it cannot read. It holds no `=` and no record marker, so no field or
 # marker is read from it, and a whole-line match (the prep_route record) fails on it: the record is unreadable, never absent and never forged.
 $script:DvLocationUnreadable = ' (LOCATION_UNREADABLE)'
@@ -3839,9 +4339,11 @@ $script:PlaybackComparedFields = @('sourceAdvanced', 'requiredSourceFrames', 'na
 $script:PlaybackComparedFieldsWhenStored = @('conformRepeats', 'conformPresented', 'conformConflictingFields', 'summaryConflictingFields',
     'prepReplacedBefore', 'prepReplacedAfter', 'prepStaleDrops', 'prepGenerationDrops',   # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1: the tail-credit inputs
     'conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureBeginUtc', 'visualCaptureClipChanged', 'visualTailPrepDrops',   # r4 (adversary A2 on 2e941c3a): the r4 tail-credit inputs
-    'visualBurstCaptures', 'visualPostBurstPrepDrops')   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'visualBurstCaptures', 'visualPostBurstPrepDrops',   # R6-BURST-CUTOFF-RESIDUE-1 r10 (sol A2 on a95fca2f)
+    'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck')   # CPU-REDUCED-RECON-FRAMES-CRITERION-1
 # r4 adversary fix 2 (A5 on b6c53917): the r4 fields compare EXACTLY (an integer as Int64, never through a double; a string ordinally, so "3" plus a NUL is not "3")
-$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops')
+$script:PlaybackComparedFieldsExact = @('conformPaintWaitEscapes', 'visualCaptureBeginSession', 'visualCaptureClipChanged', 'visualTailPrepDrops', 'visualBurstCaptures', 'visualPostBurstPrepDrops',
+    'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck')
 
 function Get-DvStoredPlaybackFieldProblems {
     <#
@@ -3939,7 +4441,7 @@ function Read-DvEvidenceSet {
     $evidence = Get-DvProp $Receipt 'evidence'
     $dir = $EvidenceDir
     if ([string]::IsNullOrWhiteSpace($dir)) { $dir = [string](Get-DvProp $evidence 'localEvidenceDir') }
-    $res = [ordered]@{ complete = $false; summary = $null; manifest = $null; result = $null; umRun = $null; logText = $null; logSha = $null; dir = $dir; incomplete = @(); invalid = @() }
+    $res = [ordered]@{ complete = $false; summary = $null; manifest = $null; result = $null; umRun = $null; logText = $null; logStrictUtf8 = $false; logSha = $null; dir = $dir; incomplete = @(); invalid = @() }
     if ([string]::IsNullOrWhiteSpace($dir)) {
         $incomplete.Add('EVIDENCE_ABSENT: the receipt names no local evidence directory (evidence.localEvidenceDir) and none was given; nothing can be re-derived')
     } elseif (-not (Test-Path -LiteralPath $dir -PathType Container)) {
@@ -3970,7 +4472,11 @@ function Read-DvEvidenceSet {
             if ($invalid.Count -eq 0) {
                 $res.summary = $parsed['summary']; $res.result = $parsed['result']; $res.umRun = $parsed['umRun']
                 $res.manifest = $(if ($parsed.ContainsKey('manifest')) { $parsed['manifest'] } else { $null })
-                $res.logText = [Text.Encoding]::UTF8.GetString($bytes['logSha256'])
+                # CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the same text as before, and whether the bytes are strict UTF-8 (Test-DvReceiptValid
+                # passes it to Get-DvPlaybackEvidence, as Invoke-VenueLeg does at collection)
+                $logRead = ConvertFrom-DvRunLogBytes -Bytes $bytes['logSha256']
+                $res.logText = $logRead.text
+                $res.logStrictUtf8 = $logRead.strictUtf8
                 $res.logSha = (Get-DvSha256OfBytes $bytes['logSha256'])
                 $res.complete = $true
             }
@@ -4215,6 +4721,42 @@ function Get-DvLegSpecShapeRefusal {
         }
         if (($null -eq $teamProps[0]) -ne ($null -eq $teamProps[1])) {
             return 'generatorArgs.reconOmpThreads and generatorArgs.prepOmpThreads are both set or neither (the team partition names both teams)'
+        }
+        # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: a PRESENT playbackDebayer is exactly "bilinear" or "amaze" (compared ordinally; null is refused, absent is "not asked for"), at
+        # full resolution, on a backend that can run it. Refused here, before a lease opens, for the leg and every batch preflight alike.
+        $debayer = Get-DvDebayerRequest -Spec $Spec
+        if ($null -ne $debayer) {
+            if (-not (Test-DvPlaybackDebayerValue $debayer.value)) {
+                return "generatorArgs.playbackDebayer must be `"bilinear`" or `"amaze`" (it is $(ConvertTo-Json -InputObject $debayer.value -Compress -Depth 3))"
+            }
+            # r4 (adversary on 45d0200b A6): the key, and every member read with it, spelled exactly as the schema does
+            if ($debayer.refusal) { return $debayer.refusal }
+            $debayerScale = Get-DvProp $Spec 'scaleFactor'
+            if (-not (Test-DvIsOne $debayerScale)) {
+                return "generatorArgs.playbackDebayer needs scaleFactor 1 (a reduced scale is not a full debayer; it is $(ConvertTo-Json -InputObject $debayerScale -Compress -Depth 3))"
+            }
+            # r3 (adversary on 3770689d A6): an accepted scale other than 1 expects a reduced render, which can never be this leg's full debayer
+            $debayerAccepted = Get-DvProp $Spec 'acceptedEffectiveScale'
+            if ($null -ne $debayerAccepted) {
+                foreach ($p in $debayerAccepted.PSObject.Properties) {
+                    if (-not ([string]::Equals($p.Name, 'cpu', [StringComparison]::Ordinal) -or [string]::Equals($p.Name, 'cuda', [StringComparison]::Ordinal))) {
+                        return "generatorArgs.playbackDebayer needs acceptedEffectiveScale to name `"cuda`" or `"cpu`" (it names `"$($p.Name)`")"
+                    }
+                    if (-not (Test-DvIsOne $p.Value)) {
+                        return "generatorArgs.playbackDebayer needs acceptedEffectiveScale.$($p.Name) 1, as its scaleFactor (it is $(ConvertTo-Json -InputObject $p.Value -Compress -Depth 3))"
+                    }
+                }
+            }
+            $debayerBackends = Get-DvProp $Spec 'backends'
+            if ([string]::Equals($debayer.value, 'bilinear', [StringComparison]::Ordinal) -and
+                -not ($debayerBackends -is [array] -and $debayerBackends.Count -eq 1 -and $debayerBackends[0] -is [string] -and [string]::Equals($debayerBackends[0], 'cpu', [StringComparison]::Ordinal))) {
+                return "PLAYBACK_DEBAYER_BACKEND_UNSUPPORTED: $script:DvDebayerBilinearIsCpuOnly, so its backends must be [`"cpu`"]"
+            }
+            # r3 (A7): a backend is spelled one way, "cuda" or "cpu"; the evidence reader and the receipt compare it exactly
+            if (-not ($debayerBackends -is [array]) -or $debayerBackends.Count -eq 0 -or @($debayerBackends | Sort-Object -Unique).Count -ne $debayerBackends.Count -or
+                @($debayerBackends | Where-Object { -not ($_ -is [string] -and ([string]::Equals($_, 'cpu', [StringComparison]::Ordinal) -or [string]::Equals($_, 'cuda', [StringComparison]::Ordinal))) }).Count -gt 0) {
+                return "generatorArgs.playbackDebayer needs backends spelled `"cuda`" or `"cpu`", each once (they are $(ConvertTo-Json -InputObject $debayerBackends -Compress -Depth 3))"
+            }
         }
     }
     # r9 (adversary r8 cc8061a2 A1, Dot pr-721, hub ACK 6564543250): legType is ONE string of the schema's enum, compared case-sensitively as the validator
@@ -5777,20 +6319,32 @@ $script:ExportCdngStageWindowTable = @(
     # ten call sites (adversary pass 22 A2, pass 23 A1), all above :4900, moved every window below by +54; each value re-derived with derive_export_timer_windows on 457da1a1)
     # (CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 forced companion: llrawproc.c added 3 lines above :6131; each value re-derived with derive_export_timer_windows)
     # (CUDA-RECON-AMAZE-KERNEL-OVERLAP-1 forced companion: r7's llrpGpuPlaybackReconDrainBroken and -3 quarantine latches in llrawproc.c moved every window below by +18; each value re-derived with derive_export_timer_windows)
-    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:6653-6673', 'llrawproc.c:6870-6877') }
-    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:6775-6785', 'llrawproc.c:6882-6889') }
-    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6806-6826', 'llrawproc.c:6894-6905', 'llrawproc.c:7663-7674') }
-    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :6172-6180, only from inside its windows)
-    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:6831-6857', 'llrawproc.c:6910-6925', 'llrawproc.c:7684-7699', 'llrawproc.c:6172-6180') }
-    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:6930-6943') }
-    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:7051-7077', 'llrawproc.c:7082-7541', 'llrawproc.c:7733-7746') }
-    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:7785-7798') }
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r6 forced companion: that card's r3-r6 llrawproc.c hunks (the probe boundary record and its note-count mark, the
+    # probe's own-code split, the released-notes take and the drop-only orphan record), all above the worker, moved every window below by +239; each value
+    # re-derived with derive_export_timer_windows on the r6 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 forced companion: r7's llrawproc.c hunks (the sequence-word lookup, fetch and mark, adversary 4b0306a5:A1 and
+    # b6832e0f:A1), all above the worker, moved every window below by +17; each value re-derived with derive_export_timer_windows on the r7 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 forced companion: r8's llrawproc.c hunks (the deadline-gated export lookup, adversary 301908d5:A1, and the
+    # pending-count split, 301908d5:A2, and the lookup sweep's test hook), all above the worker, moved every window below by +57; each value re-derived with
+    # derive_export_timer_windows on the r8 tree, never by hand-shifting)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r11 forced companion, adversary pass 15 A1 on beac2610: r11's llrawproc.c hunks (the probe split's identity check and
+    # eviction bound, sol r10 B1/B2), all above the worker, moved every window below by +36; each value re-derived with derive_export_timer_windows on beac2610)
+    # (PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r14 forced companion, adversary 09272715:A1: the pre-r11 DLL create sites in the probe split's identity check, above the
+    # worker, moved every window below by +12; each value re-derived with derive_export_timer_windows on f4a51c7d)
+    [ordered]@{ name = 'llrawproc_dark_frame'; parent = 'llrawproc'; windows = @('llrawproc.c:7014-7034', 'llrawproc.c:7231-7238') }
+    [ordered]@{ name = 'llrawproc_vertical_stripes'; parent = 'llrawproc'; windows = @('llrawproc.c:7136-7146', 'llrawproc.c:7243-7250') }
+    [ordered]@{ name = 'llrawproc_focus_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7167-7187', 'llrawproc.c:7255-7266', 'llrawproc.c:8024-8035') }
+    # (bad_pixels calls llrawproc_reset_force_bad_pixel_search, :6533-6541, only from inside its windows)
+    [ordered]@{ name = 'llrawproc_bad_pixels'; parent = 'llrawproc'; windows = @('llrawproc.c:7192-7218', 'llrawproc.c:7271-7286', 'llrawproc.c:8045-8060', 'llrawproc.c:6533-6541') }
+    [ordered]@{ name = 'llrawproc_pattern_noise'; parent = 'llrawproc'; windows = @('llrawproc.c:7291-7304') }
+    [ordered]@{ name = 'llrawproc_dual_iso'; parent = 'llrawproc'; windows = @('llrawproc.c:7412-7438', 'llrawproc.c:7443-7902', 'llrawproc.c:8094-8107') }
+    [ordered]@{ name = 'llrawproc_chroma_smooth'; parent = 'llrawproc'; windows = @('llrawproc.c:8146-8159') }
     # The lock times. shared_lock: the first lock, the stripes publish lock and relock, the reset lock, AND the refine and publish lock times added to it.
     # (adversary pass17 A1: because shared_lock ACCUMULATES the refine and publish lock times, it CONTAINS them: each, and their disjoint sum, is inside shared_lock; contains = those rows)
-    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6627-6773', 'llrawproc.c:6787-6861', 'llrawproc.c:6172-6180',
-        'llrawproc.c:7586-7653', 'llrawproc.c:7815-7819'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
-    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7586-7653') }
-    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7815-7819') }
+    [ordered]@{ name = 'llrawproc_shared_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:6988-7134', 'llrawproc.c:7148-7222', 'llrawproc.c:6533-6541',
+        'llrawproc.c:7947-8014', 'llrawproc.c:8176-8180'); contains = @('llrawproc_dualiso_refine_lock', 'llrawproc_publish_lock') }
+    [ordered]@{ name = 'llrawproc_dualiso_refine_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:7947-8014') }
+    [ordered]@{ name = 'llrawproc_publish_lock'; parent = 'llrawproc'; windows = @('llrawproc.c:8176-8180') }
     # pre_dualiso_fix: the worker resets it (:6299) and writes it only inside `if (stop_before_dual_iso)` (:6725-6729), which export's literal 0 never enters, so on export it accrues
     # NOWHERE and has no window (r17 key3 B1: the row carried the scaled llrawproc_apply_with_dims_internal call, which met dual_iso's scaled windows and kept it out of every group). A row with no window meets
     # no other row, so it joins every disjoint group: any value export publishes for it is work outside every timed window of llrawproc, and is held inside llrawproc with the rest.
@@ -7359,6 +7913,8 @@ function Test-DvReceiptValid {
     # R3-R2-RESIDUE-1 A1: text that WAS supplied and the strict reader cannot inspect (deeper than its 64, a comment, a non-object root) cannot be ruled free of a duplicate
     # member, so the receipt is INVALID: the parsed object's own status is never the answer for it (ConvertFrom-Json reads depth 1024 and accepts comments)
     if ($textFacts.unreadable) { $invalid.Add('DISPLAY_PATH_TEXT_UNREADABLE: the receipt text is not strict JSON the display-path reader can inspect (System.Text.Json default options: depth 64, no comments, an object root), so a duplicate venue or venue.displayPath member cannot be ruled out') }
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A6): the same for the playbackDebayer block (text the reader cannot inspect is INVALID above)
+    if (Test-DvReceiptTextRepeatsDebayer -ReceiptText $ReceiptText) { $invalid.Add('PLAYBACK_DEBAYER_DUPLICATE_MEMBER: the receipt text names playbackDebayer, or a member of it, more than once; ConvertFrom-Json keeps only the last, so the receipt contradicts itself') }
 
     $subject = Get-DvProp $Receipt 'subject'
     $clipId = [string](Get-DvProp $subject 'clipId')
@@ -7458,6 +8014,15 @@ function Test-DvReceiptValid {
             else {
                 try { $spec = $leg.text | ConvertFrom-Json -ErrorAction Stop } catch { $invalid.Add('LEG_SPEC_NOT_COMMITTED: the committed leg spec does not parse') }
                 if ($null -ne $spec) {
+                    $specTextRefusal = Get-DvLegSpecTextRefusal -SpecText ([string]$leg.text)
+                    if ($null -ne $specTextRefusal) { $invalid.Add("LEG_SPEC_NOT_COMMITTED: $specTextRefusal") }
+                    # r3 (adversary on 96300b01 A7): a committed leg that names a debayer meets the contract the runner enforces before it starts (scale 1, a supported backend)
+                    if ($null -ne (Get-DvDebayerRequest -Spec $spec)) {
+                        $specShapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
+                        if ($null -ne $specShapeRefusal) { $invalid.Add("LEG_SPEC_INVALID: the committed leg spec is one the runner refuses: $specShapeRefusal") }
+                    }
+                }
+                if ($null -ne $spec) {
                     if ([string](Get-DvProp $spec 'legId') -cne $legId -or [string](Get-DvProp $spec 'card') -cne $card -or [string](Get-DvProp $spec 'clipId') -cne $clipId) { $invalid.Add('LEG_SPEC_MISMATCH: the committed leg spec is for another card, leg or clip than the receipt names') }
                     $specBackends = @()
                     if ($null -ne $spec.PSObject.Properties['backends']) { $specBackends = @($spec.backends | ForEach-Object { [string]$_ }) }
@@ -7544,7 +8109,7 @@ function Test-DvReceiptValid {
     }
     if ($ev.complete) {
         $derived = Get-DvPlaybackEvidence -Summary $ev.summary -EvidenceManifest $ev.manifest -ResultJson $ev.result -LogText $ev.logText -LogSha256 $ev.logSha -ExpectedClipId $clipId `
-            -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform'))
+            -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform')) -LogNotStrictUtf8:(-not $ev.logStrictUtf8)
         $stored = Get-DvProp $Receipt 'playback'
         if ($null -eq $stored) { $incomplete.Add('RECEIPT_FIELD_ABSENT: the receipt carries no playback block (the source-frame verdict)') }
         else {
@@ -7736,6 +8301,20 @@ function Test-DvReceiptValid {
                 }
             }
             elseif ($null -ne $storedTeamPartition) { $invalid.Add('TEAM_PARTITION_NOT_FROM_EVIDENCE: the receipt carries a teamPartition block but its committed leg spec names no reconOmpThreads / prepOmpThreads') }
+            # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: a leg that names a debayer its hashed run log does not show is no measurement of it; the receipt's own playbackDebayer block
+            # is re-derived like the teamPartition block, on the backend the hashed summary derives.
+            $debayerVerdict = Get-DvPlaybackDebayerEvidence -Spec $spec -Backend $(if ($production) { $derivedBackend } else { $backend }) -LogText $ev.logText -NotStrictUtf8:(-not $ev.logStrictUtf8)
+            if ($debayerVerdict.blocks) { $invalid.Add("PLAYBACK_DEBAYER_NOT_HONOURED: $($debayerVerdict.reason); a run that did not play with the debayer its leg names is no measurement of it") }
+            $storedDebayer = Get-DvProp $Receipt 'playbackDebayer'
+            if ($debayerVerdict.named) {
+                if ($null -eq $storedDebayer) { $incomplete.Add('RECEIPT_FIELD_ABSENT: the receipt carries no playbackDebayer block and its committed spec names a playbackDebayer') }
+                else {
+                    foreach ($f in $script:DvPlaybackDebayerBlockFields) {
+                        if (-not (Test-DvPlaybackDebayerBlockField -Block $storedDebayer -Name $f -Want $debayerVerdict[$f])) { $invalid.Add("PLAYBACK_DEBAYER_NOT_FROM_EVIDENCE: playbackDebayer.$f is not what the hashed run log and the committed leg spec derive") }
+                    }
+                }
+            }
+            elseif ($null -ne $storedDebayer) { $invalid.Add('PLAYBACK_DEBAYER_NOT_FROM_EVIDENCE: the receipt carries a playbackDebayer block but its committed leg spec names no playbackDebayer') }
         }
 
         # ---- the CONFORM ARM the run played under: re-derived from the HASHED run log and the COMMITTED spec (HFR-NATIVE-60FPS-FULLRES-1) ----
@@ -9120,6 +9699,19 @@ function Get-DvCriteriaMetrics {
         }
         elseif ($m.Contains("${name}CouldNotCheck")) { $m.Remove("${name}CouldNotCheck") }
     }
+    # CPU-REDUCED-RECON-FRAMES-CRITERION-1 (93e0a51f A1): cpuReducedReconFrames is the hashed run log's measured-session reduced_recon_frames, as
+    # Get-DvPlaybackEvidence re-derived it (Get-DvCpuReducedReconRead), never a summary.json key of that name (any casing is removed first). A value that is not
+    # an integer >= 0 is absent with a typed CouldNotCheck, so a criterion naming it (the cpu-reduced / receipt specs' cpuReducedReconFrames gt 0) FAILS.
+    foreach ($rrKey in 'cpuReducedReconFrames', 'cpuReducedReconFramesCouldNotCheck') { if ($m.Contains($rrKey)) { $m.Remove($rrKey) } }
+    $rrRaw = $(if ($null -ne $Playback) { Get-DvProp $Playback 'cpuReducedReconFrames' } else { $null })
+    $rrValue = $(if (($rrRaw -is [int] -or $rrRaw -is [long]) -and [int64]$rrRaw -ge 0) { [int64]$rrRaw } else { $null })
+    $m['cpuReducedReconFrames'] = $rrValue
+    if ($null -eq $rrValue) {
+        $rrWhy = $(if ($null -ne $Playback) { [string](Get-DvProp $Playback 'cpuReducedReconFramesCouldNotCheck') } else { '' })
+        $m['cpuReducedReconFramesCouldNotCheck'] = $(if ($null -eq $Playback) { 'no playback block was derived from the run log' }
+                                                     elseif ($rrWhy -ne '') { $rrWhy }
+                                                     else { 'the playback block carries no readable measured-session reduced_recon_frames' })
+    }
     # HFR-NATIVE-60FPS-FULLRES-1 r28 fix iteration 1 (adversary A2 on e052947c): a frozen presentation tail never passes. max_jump and source_fps are
     # measured between the first and the LAST presented frame, so a run that stops presenting at frame 1400 while the engine (the debt cap skipping)
     # reaches 1499 reads max_jump=1, source_fps=24. The conform line's source_advanced is what the presented frames covered; when the engine's
@@ -9526,6 +10118,27 @@ function Get-DvReceiptTextDisplayPathFacts {
     } catch { $facts = $unreadableFacts }
     finally { $doc.Dispose() }
     $facts
+}
+
+function Test-DvReceiptTextRepeatsDebayer {
+    # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 96300b01 A6): does the receipt TEXT hold playbackDebayer more than once, or one block that holds a member more than once (any letter
+    # case, JSON escapes decoded)? No text, or text that is not strict JSON, answers $false: the caller types unreadable text INVALID by itself (Get-DvReceiptTextDisplayPathFacts).
+    param([AllowNull()][AllowEmptyString()][string]$ReceiptText)
+    if ([string]::IsNullOrEmpty($ReceiptText)) { return $false }
+    try { $doc = [System.Text.Json.JsonDocument]::Parse($ReceiptText, [System.Text.Json.JsonDocumentOptions]::new()) } catch { return $false }
+    try {
+        if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return $false }
+        $blocks = @(Get-DvJsonMembersNamed -Element $doc.RootElement -Name 'playbackDebayer' -SkipUnreadable)
+        if ($blocks.Count -gt 1) { return $true }
+        foreach ($block in $blocks) {
+            if ($block.Value.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { continue }
+            $names = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($member in $block.Value.EnumerateObject()) { if (-not $names.Add($member.Name)) { return $true } }
+        }
+        return $false
+    }
+    catch { return $true }   # a name that cannot be read back: no duplicate can be ruled out
+    finally { $doc.Dispose() }
 }
 
 function Test-DvReceiptCarriesDisplayPath {
@@ -9961,10 +10574,10 @@ function Get-DvAcceptanceVerdict {
 }
 
 Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, Get-DvOutcomeEnum, ConvertTo-DvCanonicalJson, Get-DvSha256OfBytes, Get-DvSha256OfText, Get-DvSha256OfFile,
-    ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
+    ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvLegSpecTextRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText
