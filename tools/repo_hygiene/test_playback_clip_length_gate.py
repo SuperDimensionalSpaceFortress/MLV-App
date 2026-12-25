@@ -855,20 +855,60 @@ def _summary_line(**values: object) -> str:
     return re.sub(r"%(\d+)", lambda m: by_index.get(int(m.group(1)), "0"), template)
 
 
+def _verdict_statement(line: str, window: float, launch_only: bool = False, clip_frames: int = 0, nonce: str = RUN_NONCE,
+                       require_window_stop: bool = False) -> str:
+    """The PowerShell that judges ONE summary line with the shared parser + Get-GuiSmokeLoopVerdict (the code the runner
+    calls). -RequireWindowStop is passed only when the keyword is True, so every other row calls the base signature."""
+    window_stop = " -RequireWindowStop $true" if require_window_stop else ""
+    return (f"$s = Convert-PlaybackLogLineToObject {_q(line)}; "
+            f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ExpectedRunNonce {_q(nonce)} "
+            f"-LaunchOnlyProbe ${'true' if launch_only else 'false'} -ClipFrames {clip_frames}{window_stop} "
+            "| ConvertTo-Json -Compress -Depth 4")
+
+
 def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Path = GATE, clip_frames: int = 0,
                   nonce: str = RUN_NONCE, require_window_stop: bool = False) -> dict:
-    """Runs the shared parser + Get-GuiSmokeLoopVerdict (the code the runner calls) on a summary line.
-    -RequireWindowStop is passed only when the keyword is True, so every other row calls the base signature."""
-    window_stop = " -RequireWindowStop $true" if require_window_stop else ""
+    """One summary line in its own pwsh process."""
     # r6 (sol r1 B3): the runner runs under $ErrorActionPreference = 'Stop' (run-release-gui-smoke.ps1:149), where a cast that
     # throws loses the verdict (no typed failure, no exit 43). Without it the exception is swallowed and the row looks fine.
-    proc = _pwsh(
-        f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; $s = Convert-PlaybackLogLineToObject {_q(line)}; "
-        f"Get-GuiSmokeLoopVerdict -Summary $s -WindowSeconds {window} -ExpectedRunNonce {_q(nonce)} "
-        f"-LaunchOnlyProbe ${'true' if launch_only else 'false'} -ClipFrames {clip_frames}{window_stop} "
-        "| ConvertTo-Json -Compress -Depth 4")
+    proc = _pwsh(f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; "
+                 + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop))
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return json.loads(proc.stdout)
+
+
+def _pwsh_cases(prelude: str, statements: list[str], *, timeout: int = 300) -> list:
+    """CI-UBUNTU-PLAY-GATE-CLASS-COST-1: runs every statement in ONE pwsh process and returns one JSON value per statement.
+
+    Starting pwsh costs far more than judging a row. Each case still gets its own verdict: it runs in its own child scope
+    (nothing it sets reaches the next one) under $ErrorActionPreference = 'Stop', and its result is printed on its own
+    numbered line. A case that throws, a missing, extra or unnumbered line, or a non-zero exit is an AssertionError, as a
+    failed single-row process is. Nothing is kept between calls, so a mutated gate is always read and executed again."""
+    script = ["$ErrorActionPreference = 'Stop'", prelude]
+    for index, statement in enumerate(statements):
+        script.append(f"try {{ $json = & {{ {statement} }}; \"CASE {index} OK $json\" }} "
+                      f"catch {{ \"CASE {index} ERR $(\"$_\" -replace '\\s+', ' ')\" }}")
+    with tempfile.TemporaryDirectory(prefix="gate-cases-") as tmp:
+        path = Path(tmp) / "cases.ps1"
+        path.write_text("\n".join(script) + "\n", encoding="utf-8-sig")
+        proc = subprocess.run(
+            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == len(statements), f"{len(statements)} cases, {len(lines)} lines\n{proc.stdout}{proc.stderr}"
+    results = []
+    for index, line in enumerate(lines):
+        marker = f"CASE {index} OK "
+        assert line.startswith(marker), f"case {index} gave no verdict: {line}\n{proc.stderr}"
+        results.append(json.loads(line[len(marker):]))
+    return results
+
+
+def _loop_verdicts(requests: list[dict], gate: Path = GATE) -> list[dict]:
+    """_loop_verdict for many lines in one process: `requests` are _verdict_statement keyword sets, results in their order."""
+    return _pwsh_cases(f". {_q(gate)}", [_verdict_statement(**request) for request in requests])
 
 
 # (summary fields, window, launch_only, expected invalid) -- the behaviour table the mutation test reuses.
@@ -1071,15 +1111,33 @@ OVERRUN_CASES = [
 ]
 
 
+def _overrun_outcomes(rows, gate: Path = GATE) -> list[tuple]:
+    """(outcome, failures) per OVERRUN_CASES row, all rows judged in one pwsh process."""
+    requests = [dict(line=_summary_line(**fields), window=window, launch_only=launch_only, clip_frames=clip_frames,
+                     require_window_stop=require)
+                for _name, fields, window, launch_only, require, clip_frames, *_expected in rows]
+    outcomes = []
+    for verdict in _loop_verdicts(requests, gate):
+        failures = verdict.get("failures") or []
+        if isinstance(failures, str):
+            failures = [failures]
+        outcomes.append(((verdict["invalid"], any(f.startswith("PLAY_OVERRAN_WINDOW: ") for f in failures),
+                          any(f.startswith("INVALID_LOOPED") for f in failures)), failures))
+    return outcomes
+
+
 def _overrun_outcome(row, gate: Path = GATE) -> tuple:
-    _name, fields, window, launch_only, require, clip_frames, *_expected = row
-    verdict = _loop_verdict(_summary_line(**fields), window, launch_only, gate=gate, clip_frames=clip_frames,
-                            require_window_stop=require)
-    failures = verdict.get("failures") or []
-    if isinstance(failures, str):
-        failures = [failures]
-    return (verdict["invalid"], any(f.startswith("PLAY_OVERRAN_WINDOW: ") for f in failures),
-            any(f.startswith("INVALID_LOOPED") for f in failures)), failures
+    return _overrun_outcomes([row], gate)[0]
+
+
+def _table_verdicts(gate: Path = GATE) -> list[tuple]:
+    """(fields, window, launch_only, expected invalid, verdict) for every LOOP_VERDICT_CASES row, one pwsh process."""
+    cases = [_case(row) for row in LOOP_VERDICT_CASES]
+    verdicts = _loop_verdicts(
+        [dict(line=_summary_line(**fields), window=window, launch_only=launch_only, clip_frames=clip_frames)
+         for fields, window, launch_only, _expected, clip_frames in cases], gate)
+    return [(fields, window, launch_only, expected, verdict)
+            for (fields, window, launch_only, expected, _clip_frames), verdict in zip(cases, verdicts, strict=True)]
 
 
 @requires_pwsh
@@ -1096,11 +1154,45 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 self.assertRegex(template, rf"\b{key}=%\d+", template)
 
     def test_the_behaviour_table(self) -> None:
-        for row in LOOP_VERDICT_CASES:
-            fields, window, launch_only, expected, clip_frames = _case(row)
+        for fields, window, launch_only, expected, verdict in _table_verdicts():
             with self.subTest(fields=fields, window=window, launch_only=launch_only):
-                verdict = _loop_verdict(_summary_line(**fields), window, launch_only, clip_frames=clip_frames)
                 self.assertEqual(verdict["invalid"], expected, verdict)
+
+    def test_a_batched_verdict_is_the_single_process_verdict(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: many rows share one pwsh process. A row's verdict is the one it gets alone,
+        # and it does not depend on the rows judged before it.
+        forward = _overrun_outcomes(OVERRUN_CASES)
+        self.assertEqual(_overrun_outcomes(OVERRUN_CASES[::-1])[::-1], forward)
+        for name in ("O1 F1 8bcdb433, true count", "O8 a real wrap", "O13 a counter past signed 64",
+                     "O5 1a667e8d"):
+            index = next(i for i, row in enumerate(OVERRUN_CASES) if row[0] == name)
+            _n, fields, window, launch_only, require, clip_frames, *_expected = OVERRUN_CASES[index]
+            alone = _loop_verdict(_summary_line(**fields), window, launch_only, clip_frames=clip_frames,
+                                  require_window_stop=require)
+            batched = _loop_verdicts([dict(line=_summary_line(**fields), window=window, launch_only=launch_only,
+                                           clip_frames=clip_frames, require_window_stop=require)])[0]
+            self.assertEqual(batched, alone, name)
+
+    def test_a_batched_case_that_gives_no_verdict_is_refused(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: one process for many rows must not hide a row that throws, ends the process
+        # or prints something else -- each of these was a failed process when the row had its own.
+        good = "'{\"a\":1}'"
+        self.assertEqual(_pwsh_cases("", [good, good]), [{"a": 1}, {"a": 1}])
+        for name, statement in (("a throw", "throw 'boom'"), ("a non-terminating error", "Write-Error 'boom'"),
+                                ("an exit", "exit 0"), ("a failed exit", "exit 3"), ("no output", "$null = 1"),
+                                ("a second value", f"{good}; {good}"), ("a host line", f"Write-Host 'noise'; {good}")):
+            with self.subTest(name):
+                with self.assertRaises((AssertionError, json.JSONDecodeError)):
+                    _pwsh_cases("", [good, statement, good])
+        with self.subTest("a variable set by one case is not seen by the next"):
+            self.assertEqual(_pwsh_cases("", ["$leak = 7; $leak | ConvertTo-Json", "[bool]$leak | ConvertTo-Json"]), [7, False])
+        with self.subTest("a gate that cannot judge"):
+            source = GATE.read_text(encoding="utf-8")
+            needle = "function Get-GuiSmokeLoopVerdict {"
+            self.assertEqual(source.count(needle), 1)
+            mutated = self.tmp_gate(source.replace(needle, needle + "\n    throw 'mutant'", 1))
+            with self.assertRaises(AssertionError):
+                _table_verdicts(mutated)
 
     def test_a_summary_without_the_source_frame_fields_is_invalid(self) -> None:
         # ENFORCE-3: a build that cannot report source_advanced / required_source_frames cannot prove the footage
@@ -1156,32 +1248,27 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertIn(needle, source, f"mutation anchor vanished: {name}")
                 mutated = self.tmp_gate(source.replace(needle, replacement))
-                flipped = []
-                for row in LOOP_VERDICT_CASES:
-                    fields, window, launch_only, expected, clip_frames = _case(row)
-                    got = _loop_verdict(_summary_line(**fields), window, launch_only, gate=mutated, clip_frames=clip_frames)
-                    if got["invalid"] != expected:
-                        flipped.append(fields)
+                flipped = [fields for fields, _window, _launch_only, expected, got in _table_verdicts(mutated)
+                           if got["invalid"] != expected]
                 self.assertTrue(flipped, f"mutation '{name}' survived the behaviour table")
 
     def test_the_overrun_table(self) -> None:
-        for row in OVERRUN_CASES:
+        for row, (outcome, failures) in zip(OVERRUN_CASES, _overrun_outcomes(OVERRUN_CASES), strict=True):
             name, _fields, _window, _launch, _require, _clip, *expected = row
             with self.subTest(name):
-                outcome, failures = _overrun_outcome(row)
                 self.assertEqual(outcome, tuple(expected), failures)
 
     def test_r8_a1_a_counter_text_that_is_not_an_integer_is_refused_not_rounded(self) -> None:
         # The profile receipt keeps a counter as TEXT; [decimal]::TryParse rounds a 29+ digit fraction to an integer, and the
         # Truncate check then passes it. The text must be an integer literal (a fraction of zeros, an exponent) to be read as one.
-        for text, ok in (("599.99999999999999999999999999999", False), ("600.0000000000000000000000000000001", False),
-                         ("0.9999999999999999999999999999999", False), ("1.5", False), ("600.0", True), ("6e2", True),
-                         ("+600", True), ("600", True), ("59999999999999999999999999999999e-29", False), ("6.48e2", True),
-                         ("64800e-2", True), ("64801e-2", False), ("0e-9999", True), ("1e-1", False)):
+        table = (("599.99999999999999999999999999999", False), ("600.0000000000000000000000000000001", False),
+                 ("0.9999999999999999999999999999999", False), ("1.5", False), ("600.0", True), ("6e2", True),
+                 ("+600", True), ("600", True), ("59999999999999999999999999999999e-29", False), ("6.48e2", True),
+                 ("64800e-2", True), ("64801e-2", False), ("0e-9999", True), ("1e-1", False))
+        reads = _pwsh_cases(f". {_q(GATE)}", [f"Get-GuiSmokeExactCounter -Value {_q(text)} | ConvertTo-Json -Compress"
+                                              for text, _ok in table])
+        for (text, ok), read in zip(table, reads, strict=True):
             with self.subTest(text):
-                proc = _pwsh(f". {_q(GATE)}; Get-GuiSmokeExactCounter -Value {_q(text)} | ConvertTo-Json -Compress")
-                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-                read = json.loads(proc.stdout)
                 self.assertEqual(read["ok"], ok, read)
                 if not ok:
                     self.assertEqual(read["reason"], "not_an_integer", read)
@@ -1231,7 +1318,8 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(source.count(needle), 1, f"mutation anchor not unique or vanished: {name}")
                 mutated = self.tmp_gate(source.replace(needle, replacement))
-                flipped = [row[0] for row in OVERRUN_CASES if _overrun_outcome(row, gate=mutated)[0] != tuple(row[6:])]
+                flipped = [row[0] for row, (outcome, _failures)
+                           in zip(OVERRUN_CASES, _overrun_outcomes(OVERRUN_CASES, mutated), strict=True) if outcome != tuple(row[6:])]
                 self.assertTrue(flipped, f"mutation '{name}' survived the overrun table")
 
     def test_exit_43_is_reachable_under_erroractionpreference_stop(self) -> None:
@@ -3562,6 +3650,52 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
 
     def test_the_real_sources_are_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
+
+    def test_a_kept_scan_result_is_never_reused_for_another_text(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: strip_cpp and function_spans keep results for the process. The key is the text,
+        # so a mutated text under the same path is read again, and a caller cannot change what the next caller gets.
+        anchor = 'forceLoopOffForAutomation( "gui-smoke-measured" );'
+        mutated = self._mutated(anchor, anchor + "\n    m_playRequiredSourceFrames = 1;")
+        self.assertEqual(scan_app_play_sources(self.sources), [])
+        self.assertNotEqual(scan_app_play_sources(mutated), [])
+        self.assertEqual(scan_app_play_sources(self.sources), [])
+        code = "void MainWindow::f( int a )\n{ { } }\n"
+        first = _app_play_scan.function_spans(code)
+        self.assertEqual([name for _start, _end, name in first], ["MainWindow::f"])
+        first.clear()
+        self.assertEqual(len(_app_play_scan.function_spans(code)), 1)
+
+    def test_the_tokenizer_slices_keep_every_offset_rule(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: strip_cpp copies runs, comments and literals in slices. Every (blank, keep) here
+        # is what the character-by-character tokenizer returned, its handling of an unfinished literal included.
+        for text, blank, keep in (
+                ("a//x\ny", "a\ny", "a\ny"),
+                ("a//x", "a", "a"),
+                ("a/*1\n2\n*/b", "a\n\n b", "a\n\n b"),
+                ("a/*open\n", "a\n ", "a\n "),
+                ('f("x\\"y");', 'f("    ");', 'f("x\\"y");'),
+                ("'\\''+1'0", "'  '+1'0", "'\\''+1'0"),
+                ('s="ab\ncd', 's="  "cd', 's="ab\ncd'),
+                ('s="a\\\nb"', 's="  "b""', 's="a\\\nb"'),
+                ('R"d(x\n)d";', "     \n   ;", 'R"d(x\n)d";'),
+        ):
+            with self.subTest(text):
+                self.assertEqual(strip_cpp(text), (blank, keep))
+
+    def test_a_literal_led_pattern_matches_where_the_word_boundary_one_did(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: _word("x") is `\bx` spelled so that the pattern starts with the literal.
+        word = _app_play_scan._word
+        text = ("actionPlay xactionPlay _actionPlay ->actionPlay .actionPlay(actionPlay\u00e9actionPlay 1actionPlay "
+                "actionPlayactionPlay\nactionPlay")
+        self.assertEqual([m.start() for m in re.finditer(word("actionPlay"), text)],
+                         [m.start() for m in re.finditer(r"\bactionPlay", text)])
+        loop = _app_play_scan._WALL_CLOCK_PLAY_LOOP
+        for statement, found in (("while( t.elapsed() < 9 && ui->actionPlay->isChecked() )", True),
+                                 ("while( ui->actionPlay->isChecked() && t.elapsed() < 9 )", True),
+                                 ("dowhile( t.elapsed() < 9 && ui->actionPlay->isChecked() )", False),
+                                 ("while( ui->actionPlay->isChecked() )", False)):
+            with self.subTest(statement):
+                self.assertEqual(bool(loop.search(statement)), found)
 
     def test_no_generated_or_build_output_is_scanned(self) -> None:
         for path in self.sources:

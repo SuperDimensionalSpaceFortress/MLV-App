@@ -35,6 +35,7 @@ Violations are returned as ``path:line: message`` strings; an empty list means t
 
 from __future__ import annotations
 
+import functools
 import re
 
 PLAY_SOURCES = ("platform/qt/MainWindow.cpp", "platform/qt/main.cpp")
@@ -277,6 +278,14 @@ PINNED_HELPER_BODIES = {
 }
 PROGRAMMATIC_PLAY_SIGNATURE = "bool MainWindow::programmaticPlay("
 
+def _word(word: str) -> str:
+    r"""``\bword`` for a literal that starts with a word character, spelled so that the pattern BEGINS with the literal.
+
+    CI-UBUNTU-PLAY-GATE-CLASS-COST-1: a leading ``\b`` hides the literal from the regex engine, which then tries every
+    offset of a 2 MB text. ``word(?<!\wword)`` matches at exactly the same offsets and lets it search for the literal."""
+    return word + r"(?<!\w" + word + ")"
+
+
 # Safe, reviewed forms: what may follow an occurrence of the action name.
 _PLAY_SAFE_AFTER = re.compile(r"\s*->\s*(?:isChecked\s*\(\s*\)|setChecked\s*\(\s*false\s*\))")
 # The context menu lists the action for the USER to click (user input is never gated).
@@ -284,9 +293,9 @@ _PLAY_SAFE_BEFORE = re.compile(r"addAction\s*\(\s*ui\s*->\s*$")
 _LOOP_SAFE_AFTER = re.compile(r"\s*->\s*isChecked\s*\(\s*\)")
 _LOOP_SAFE_BEFORE = re.compile(r"addAction\s*\(\s*ui\s*->\s*$")
 # Handler calls that start Play: anything but a literal false (the definition / declaration take `bool`).
-_HANDLER_START = re.compile(r"\bon_actionPlay_(?:triggered|toggled)\s*\(\s*(?!false\b|bool\b)\S")
-_SET_PLAYING = re.compile(r"\bsetPlaying\s*\(")
-_INVOKE_METHOD = re.compile(r"\binvokeMethod\s*\([^;]*?\w*[Aa]ctionPlay\w*")
+_HANDLER_START = re.compile(_word("on_actionPlay_") + r"(?:triggered|toggled)\s*\(\s*(?!false\b|bool\b)\S")
+_SET_PLAYING = re.compile(_word("setPlaying") + r"\s*\(")
+_INVOKE_METHOD = re.compile(_word("invokeMethod") + r"\s*\([^;]*?\w*[Aa]ctionPlay\w*")
 # The QKeyEvent TYPE, used as anything but a pointer or a reference to an event Qt already delivered (a handler
 # parameter, a cast of the filter's event) -- so every construction spelling is caught without listing spellings:
 # parentheses, braces, an array declarator, a template argument (r2 adversary A1 and pass 2 A2). An owning smart
@@ -295,8 +304,9 @@ _INVOKE_METHOD = re.compile(r"\binvokeMethod\s*\([^;]*?\w*[Aa]ctionPlay\w*")
 # r3 (adversary pass on c1216855 A3, advisory): `QKeyEvent const *` / `QKeyEvent const &` is a pointer / reference too.
 # r5 (adversary pass on f422d164 A3, advisory): `volatile` qualifies a pointer / reference like `const` does.
 _KEY_EVENT_REF_TAIL = r"\s*(?:(?:const|volatile)\b\s*)*[*&]"
-_KEY_SYNTH = re.compile(r"\bQKeyEvent\b(?!" + _KEY_EVENT_REF_TAIL + r")|(?:\busing\s+\w+\s*=|\btypedef\b)[^;]*\bQKeyEvent\b|\bKey_Space\b"
-                        r"|\bQTest\s*::\s*key\w*|\bkeyClick\s*\(")
+_KEY_SYNTH = re.compile(_word("QKeyEvent") + r"\b(?!" + _KEY_EVENT_REF_TAIL + r")"
+                        r"|(?:" + _word("using") + r"\s+\w+\s*=|" + _word("typedef") + r"\b)[^;]*\bQKeyEvent\b"
+                        r"|" + _word("Key_Space") + r"\b|" + _word("QTest") + r"\s*::\s*key\w*|" + _word("keyClick") + r"\s*\(")
 # r5 (adversary pass on f422d164 A2): the pointer / reference exemption hid `std::remove_pointer_t<QKeyEvent*> press{...}`,
 # a type trait that names the OBJECT type.
 # r6 (adversary pass on 4adb9c0d A1 A2, HUB RULING HUB-TICK 20261118T1142Z): r5 decided the exemption with a backward text
@@ -305,7 +315,7 @@ _KEY_SYNTH = re.compile(r"\bQKeyEvent\b(?!" + _KEY_EVENT_REF_TAIL + r")|(?:\busi
 # delivered-event read ONLY where it is matched POSITIVELY (_key_event_ref_is_delivered_read): (a) a function or lambda
 # parameter declarator, or (b) a statement that is exactly a named cast of a delivered event. Everything else -- a
 # template argument, a decltype, a C-style cast, a member, a local, a default argument -- is flagged, reviewed here.
-_KEY_EVENT_REF = re.compile(r"\bQKeyEvent\b(?=" + _KEY_EVENT_REF_TAIL + r")")
+_KEY_EVENT_REF = re.compile(_word("QKeyEvent") + r"\b(?=" + _KEY_EVENT_REF_TAIL + r")")
 _CLOSE_OF = {"(": ")", "[": "]", "{": "}"}
 _CV = r"(?:(?:const|volatile)\b\s*)*"
 _ACCESS_LABELS = re.compile(
@@ -354,7 +364,7 @@ _KEY_EVENT_CAST_STATEMENT = re.compile(
 _BARE_IDENTIFIER = re.compile(r"\s*[A-Za-z_]\w*\s*")
 # r6 adversary pass on c1f09601 A1: a type-of operator computes a type from an EXPRESSION, so it can name the object type
 # of a delivered key event with no QKeyEvent spelled. No scanned source uses one; a new use is reviewed here.
-_TYPE_OF_OPERATOR = re.compile(r"\b(?:decltype|typeof|__typeof__|__typeof)\b")
+_TYPE_OF_OPERATOR = re.compile("(?:" + "|".join(map(_word, ("decltype", "typeof", "__typeof__", "__typeof"))) + r")\b")
 
 
 class _Brackets:
@@ -559,7 +569,7 @@ PINNED_KEY_SPACE_BINDINGS = {
         'table << ActionBinding{ QStringLiteral( "actionPlay" ), '
         '{ { QKeySequence( Qt::Key_Space ), KeyKind::Primary } } };', 1),
 }
-_SPACE_BINDING = re.compile(r"\bQKeySequence\s*\(\s*Qt\s*::\s*Key_Space\s*\)")
+_SPACE_BINDING = re.compile(_word("QKeySequence") + r"\s*\(\s*Qt\s*::\s*Key_Space\s*\)")
 
 
 def _statement_pattern(statement: str) -> re.Pattern[str]:
@@ -598,7 +608,7 @@ _PREPROCESSOR_RESPELL = re.compile(r"%:|\?\?[=/'()!<>\-]|\\[ \t\r]*$|[\x00-\x08\
 # r3 (adversary pass 3 A2, same ruling): a grouped `(qApp->notify)( w, e )` or `(QCoreApplication::sendEvent)(...)` escaped
 # a `name(` match. EVERY identifier mention of a dispatch name is counted against the pinned sites: a call, a grouping, a
 # member pointer alike.
-_EVENT_POST = re.compile(r"\b(postEvent|sendEvent|sendSpontaneousEvent|notify)\b")
+_EVENT_POST = re.compile("(" + "|".join(map(_word, ("postEvent", "sendEvent", "sendSpontaneousEvent", "notify"))) + r")\b")
 # The event dispatches that exist today: MyApplication's event filter forwarding to the main window, and the two
 # Look Assist analysis holds, which re-post at landing a clone of an event the user or the OS already delivered
 # (LookAssistAnalysisPump.h: held input; MainWindow.cpp: a held FileOpen). Neither makes up an event.
@@ -641,10 +651,11 @@ def _scan_key_table_preprocessor(path: str, text: str, keep: str) -> list[str]:
             problems.append(f"{path}: reviewed preprocessor directive `{directive}` x{seen.get(directive, 0)}, pinned "
                             f"x{expected} (a directive change is reviewed in app_play_scan.py KEY_TABLE_REVIEWED_DIRECTIVES)")
     return problems
-_ACTION_PLAY = re.compile(r"\bactionPlay\b")
-_ACTION_LOOP = re.compile(r"\bactionLoop\b")
-_GATED_CALL = re.compile(r'\bprogrammaticPlay\s*\(\s*"([^"]+)"\s*,')
-_WALL_CLOCK_PLAY_LOOP = re.compile(r"\bwhile\s*\([^{;]*\belapsed\s*\(\s*\)[^{;]*\bactionPlay\b|\bwhile\s*\([^{;]*\bactionPlay\b[^{;]*\belapsed\s*\(\s*\)")
+_ACTION_PLAY = re.compile(_word("actionPlay") + r"\b")
+_ACTION_LOOP = re.compile(_word("actionLoop") + r"\b")
+_GATED_CALL = re.compile(_word("programmaticPlay") + r'\s*\(\s*"([^"]+)"\s*,')
+_WALL_CLOCK_PLAY_LOOP = re.compile(_word("while") + r"\s*\([^{;]*\belapsed\s*\(\s*\)[^{;]*\bactionPlay\b"
+                                   r"|" + _word("while") + r"\s*\([^{;]*\bactionPlay\b[^{;]*\belapsed\s*\(\s*\)")
 _STOP_CALL = re.compile(r'programmaticStop\s*\(\s*"([^"]+)"')
 
 
@@ -653,6 +664,18 @@ _DIGITS = "0123456789"
 _PP_NUMBER = re.compile(r"\.?[0-9](?:[eEpP][+-]|'[0-9A-Za-z_]|[0-9A-Za-z_.])*")
 
 
+# CI-UBUNTU-PLAY-GATE-CLASS-COST-1: the only characters that can start a comment, a literal or a number. Every run of
+# other characters is copied to both outputs as it is, in one slice.
+_STRIP_STOP = re.compile(r"""[/R"'0-9.]""")
+# Inside a literal, only the closing quote, a backslash or a newline changes anything.
+_LITERAL_STOP = {'"': re.compile(r'["\\\n]'), "'": re.compile(r"['\\\n]")}
+_NOT_NEWLINE = re.compile(r"[^\n]")
+
+
+# CI-UBUNTU-PLAY-GATE-CLASS-COST-1: the result depends on the text alone, so it is kept for the process KEYED ON THE TEXT
+# (never on a path: the tests feed mutated texts under the real paths). A scan reads about 30 distinct texts; the bound
+# leaves room for those and drops the one-off mutants.
+@functools.lru_cache(maxsize=48)
 def strip_cpp(text: str) -> tuple[str, str]:
     """(code with comments removed and string/char literals BLANKED, code with comments removed and literals kept).
 
@@ -663,19 +686,25 @@ def strip_cpp(text: str) -> tuple[str, str]:
     keep: list[str] = []
     i, n = 0, len(text)
     while i < n:
+        stop = _STRIP_STOP.search(text, i)
+        upto = stop.start() if stop else n
+        if upto > i:
+            blank.append(text[i:upto])
+            keep.append(text[i:upto])
+            i = upto
+            continue
         c = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
         if c == "/" and nxt == "/":
-            while i < n and text[i] != "\n":
-                i += 1
+            newline = text.find("\n", i)
+            i = n if newline < 0 else newline
             continue
         if c == "/" and nxt == "*":
             end = text.find("*/", i + 2)
             end = n if end < 0 else end + 2
-            for ch in text[i:end]:
-                if ch == "\n":
-                    blank.append("\n")
-                    keep.append("\n")
+            newlines = "\n" * text.count("\n", i, end)
+            blank.append(newlines)
+            keep.append(newlines)
             blank.append(" ")
             keep.append(" ")
             i = end
@@ -686,9 +715,8 @@ def strip_cpp(text: str) -> tuple[str, str]:
                 close = ")" + m.group(1) + '"'
                 end = text.find(close, m.end())
                 end = n if end < 0 else end + len(close)
-                for ch in text[i:end]:
-                    blank.append("\n" if ch == "\n" else " ")
-                    keep.append(ch)
+                blank.append(_NOT_NEWLINE.sub(" ", text[i:end]))
+                keep.append(text[i:end])
                 i = end
                 continue
         # r7 (sol r6 blocker): a C++14 digit separator (`1'000`, `0x1'000`, `1'000.5f`) is part of the number, never a
@@ -703,7 +731,14 @@ def strip_cpp(text: str) -> tuple[str, str]:
         if c in "\"'":
             quote = c
             j = i + 1
-            while j < n and text[j] != quote:
+            while j < n:
+                stop = _LITERAL_STOP[quote].search(text, j)
+                if stop is None:
+                    j = n
+                    break
+                j = stop.start()
+                if text[j] == quote:
+                    break
                 if text[j] == "\\":
                     j += 1
                 if j < n and text[j] == "\n":
@@ -711,7 +746,7 @@ def strip_cpp(text: str) -> tuple[str, str]:
                 j += 1
             j = min(n, j + 1)
             blank.append(quote)
-            blank.extend("\n" if ch == "\n" else " " for ch in text[i + 1:j - 1])
+            blank.append(_NOT_NEWLINE.sub(" ", text[i + 1:j - 1]))
             blank.append(quote)
             keep.append(text[i:j])
             i = j
@@ -750,37 +785,41 @@ def _call_second_argument(keep: str, open_paren: int) -> str:
 _FUNCTION_START = re.compile(r"(?m)^(?:[A-Za-z_][^\n;{}()]*?\s)?(?:MainWindow)::(~?\w+)\s*\(")
 
 
-def function_spans(blank: str) -> list[tuple[int, int, str]]:
-    """(body start, body end, 'MainWindow::name') of every column-0 MainWindow:: definition in comment-stripped code."""
+_PARENS = re.compile(r"[()]")
+_BRACES = re.compile(r"[{}]")
+_BODY_OR_END = re.compile(r"[{;]")
+
+
+def _group_close(code: str, start: int, brackets: re.Pattern[str], opener: str) -> int:
+    """The offset at which the depth counted from ``start`` returns to 0 on a closing bracket, len(code) when it never does."""
+    depth = 0
+    for match in brackets.finditer(code, start):
+        if match.group(0) == opener:
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return match.start()
+    return len(code)
+
+
+# CI-UBUNTU-PLAY-GATE-CLASS-COST-1: kept for the process, keyed on the blanked text itself (four scans of one text ask for it).
+@functools.lru_cache(maxsize=8)
+def _function_spans(blank: str) -> tuple[tuple[int, int, str], ...]:
     spans: list[tuple[int, int, str]] = []
     for match in _FUNCTION_START.finditer(blank):
-        depth = 0
-        index = match.end() - 1
-        while index < len(blank):
-            if blank[index] == "(":
-                depth += 1
-            elif blank[index] == ")":
-                depth -= 1
-                if depth == 0:
-                    break
-            index += 1
-        cursor = index + 1
-        while cursor < len(blank) and blank[cursor] not in "{;":
-            cursor += 1
-        if cursor >= len(blank) or blank[cursor] == ";":
+        index = _group_close(blank, match.end() - 1, _PARENS, "(")
+        body = _BODY_OR_END.search(blank, index + 1)
+        if body is None or body.group(0) == ";":
             continue
-        depth = 0
-        end = cursor
-        while end < len(blank):
-            if blank[end] == "{":
-                depth += 1
-            elif blank[end] == "}":
-                depth -= 1
-                if depth == 0:
-                    break
-            end += 1
-        spans.append((cursor, end + 1, "MainWindow::" + match.group(1)))
-    return spans
+        end = _group_close(blank, body.start(), _BRACES, "{")
+        spans.append((body.start(), end + 1, "MainWindow::" + match.group(1)))
+    return tuple(spans)
+
+
+def function_spans(blank: str) -> list[tuple[int, int, str]]:
+    """(body start, body end, 'MainWindow::name') of every column-0 MainWindow:: definition in comment-stripped code."""
+    return list(_function_spans(blank))
 
 
 def _enclosing(spans: list[tuple[int, int, str]], offset: int) -> str:
@@ -1019,7 +1058,7 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
         for match in _WALL_CLOCK_PLAY_LOOP.finditer(blank):
             problems.append(f"{path}:{_line_of(blank, match.start())}: a wait loop decides a Play on a wall clock (elapsed() with the Play action); "
                             "automation waits on programmaticPlayState (the engine's source-frame count)")
-        for match in re.finditer(r"\bplayHoldReachedFloor\b", blank):
+        for match in re.finditer(_word("playHoldReachedFloor") + r"\b", blank):
             problems.append(f"{path}:{_line_of(blank, match.start())}: playHoldReachedFloor is the retired wall-clock predicate")
         for match in _STOP_CALL.finditer(keep):
             stop_counts[match.group(1)] = stop_counts.get(match.group(1), 0) + 1
@@ -1072,9 +1111,9 @@ def _scan_stop_sites(blank: str, keep: str) -> list[str]:
     spans = function_spans(blank)
     counts: dict[str, list[int]] = {}
     patterns = (
-        re.compile(r"\bactionPlay\s*->\s*setChecked\s*\(\s*false\s*\)"),
-        re.compile(r"\bon_actionPlay_triggered\s*\(\s*false\s*\)"),
-        re.compile(r'(?<!::)\bprogrammaticStop\s*\('),
+        re.compile(_word("actionPlay") + r"\s*->\s*setChecked\s*\(\s*false\s*\)"),
+        re.compile(_word("on_actionPlay_triggered") + r"\s*\(\s*false\s*\)"),
+        re.compile(_word("programmaticStop") + r'(?<!::programmaticStop)\s*\('),
     )
     for slot, pattern in enumerate(patterns):
         for match in pattern.finditer(blank):
@@ -1145,17 +1184,17 @@ PINNED_COUNTER_WRITES = {
 # r31 (Dot M2 on aa598479, the class): ONE write-operator rule for every write check below -- `=` (not `==`), every compound assignment
 # including `<<=` / `>>=`, `++`, `--` -- and closing parentheses before the operator do not hide it (`(m_sourceAdvance.startFrame) <<= 1;`).
 _WRITE_OP = r"(?:\s*\))*\s*(?:(?:[-+*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
-_ADV_USE = re.compile(r"\bm_sourceAdvance\b")
+_ADV_USE = re.compile(_word("m_sourceAdvance") + r"\b")
 _ADV_READ = re.compile(r"\s*\.\s*(?:consumed\s*\(\s*\)|startFrame\b(?!" + _WRITE_OP + r"))")
 PINNED_COUNTER_READS = {"MainWindow::finishPlaybackSmokeTelemetry": 1,   # the conform line's engine_target
                         "MainWindow::playbackHandling": 1}               # r3: the paced hold landing clamp's high-water mark
-_ADV_PINNED_READ = re.compile(r"\bm_sourceAdvance\s*\.\s*armed\s*\?\s*m_sourceAdvance\s*\.\s*highWater\s*:\s*-\s*1\s*\)")
+_ADV_PINNED_READ = re.compile(_word("m_sourceAdvance") + r"\s*\.\s*armed\s*\?\s*m_sourceAdvance\s*\.\s*highWater\s*:\s*-\s*1\s*\)")
 # GUI-SMOKE-PACED-STOP-STARVATION-1 r3 (hub ruling HUB-TICK 20261127T1152Z, adversary A1 on 8b386cb9): the paced hold's landing clamp needs the
 # counter's real high-water mark. Its one reviewed read is the THIRD argument of the guarded landing call, an int64_t taken by value, matched only
 # by this expression and only inside playbackHandling; any other .highWater / .armed use there (a plain read, a second call, another argument
 # position, the conform line's expression) stays unreviewed. r6 (the fork/master merge of #905, which removed sourcePositionBeforeDropTick and
 # feeds the counter dropFrameTick.correctedStart): the landing's tick start is that same correctedStart.
-_ADV_PINNED_HOLD_READ = re.compile(r"\bplayback_frame_range::pacedMeasuredHoldLanding\s*\(\s*dropFrameTick\s*\.\s*correctedStart\s*,"
+_ADV_PINNED_HOLD_READ = re.compile(_word("playback_frame_range") + r"::pacedMeasuredHoldLanding\s*\(\s*dropFrameTick\s*\.\s*correctedStart\s*,"
                                    r"\s*dropFrameTick\s*,\s*m_sourceAdvance\s*\.\s*highWater\s*,")
 # each reviewed read is matched only by its own pinned expression, in its own function
 PINNED_COUNTER_READ_EXPRESSIONS = {"MainWindow::finishPlaybackSmokeTelemetry": _ADV_PINNED_READ,
@@ -1163,7 +1202,7 @@ PINNED_COUNTER_READ_EXPRESSIONS = {"MainWindow::finishPlaybackSmokeTelemetry": _
 _ADV_BEGIN = re.compile(r"\s*\.\s*begin\s*\(")
 _ADV_TICK = re.compile(r"\s*\.\s*noteEngineTick\s*\(")
 _ADV_RESET = re.compile(r"\s*=(?!=)\s*playback_frame_range::SourceFrameAdvanceCounter\s*\(\s*\)\s*;")
-_REQ_USE = re.compile(r"\bm_playRequiredSourceFrames\b")
+_REQ_USE = re.compile(_word("m_playRequiredSourceFrames") + r"\b")
 _REQ_WRITE_AFTER = re.compile(_WRITE_OP)
 _REQ_ASSIGN_OK = re.compile(r"\s*=\s*verdict\.requiredFrames\s*;")
 _ESCAPE_BEFORE = re.compile(r"(?:(?<!&)&\s*(?:\w+\s*=\s*)?|\b(?:swap|exchange|move)\s*\(\s*|\+\+\s*|--\s*)$")
@@ -1189,7 +1228,7 @@ COUNTER_MACRO_IDENTIFIERS = frozenset({
 # lines), comments and literals are blanked, and then the word `define` followed by a protected name ANYWHERE fails -- with or
 # without a `#`, across any whitespace (a block comment between `#` and `define` blanks to whitespace, newlines included).
 _COUNTER_RESPELL_SPLICE = re.compile(r"\\[ \t\f\v]*\r?\n")
-_COUNTER_DEFINE_ANYWHERE = re.compile(r"(?<!\w)define\s+([A-Za-z_]\w*)")
+_COUNTER_DEFINE_ANYWHERE = re.compile(_word("define") + r"\s+([A-Za-z_]\w*)")
 
 # r4 (adversary A1 on f7e81e1a, and advisory A3, its sibling at the reset): the pinned landing call and the pinned reset name
 # `playback_frame_range::`, and a namespace alias (`namespace playback_frame_range = ::hold_override;`) made that qualifier resolve to an
@@ -1198,7 +1237,7 @@ _COUNTER_DEFINE_ANYWHERE = re.compile(r"(?<!\w)define\s+([A-Za-z_]\w*)")
 # own opening (`namespace playback_frame_range {`) in its defining header, every `playback_frame_range` token in a scanned source must be
 # followed by `::`. An alias, a reopened namespace, a type alias, a local type or a variable of that name fails.
 _QUALIFIER_DEFINING_SOURCE = "platform/qt/PlaybackFrameRange.h"
-_QUALIFIER_TOKEN = re.compile(r"(?<!\w)playback_frame_range(?!\w)")
+_QUALIFIER_TOKEN = re.compile(_word("playback_frame_range") + r"(?!\w)")
 _QUALIFIER_QUALIFIES = re.compile(r"\s*::")
 _QUALIFIER_OPENING = re.compile(r"(?<!\w)namespace\s+(playback_frame_range)\s*\{")
 # r4 fix iteration 2 (adversary A1 on ebdc7a65): a SECOND opening at the end of the defining header added a mutable overload that the pinned
@@ -1322,7 +1361,7 @@ def _scan_budget_writes(blank: str) -> list[str]:
     spans = function_spans(blank)
     for member, (allowed, pins) in PINNED_BUDGET_WRITES.items():
         found: dict[str, int] = {}
-        for match in re.finditer(rf"\b{member}\b", blank):
+        for match in re.finditer(_word(member) + r"\b", blank):
             function = _enclosing(spans, match.start())
             line = _line_of(blank, match.start())
             before = blank[max(0, match.start() - 24):match.start()]
@@ -1359,7 +1398,7 @@ def _scan_header_members(text: str) -> list[str]:
     blank, _ = strip_cpp(text)
     for member, (allowed, expected) in PINNED_HEADER_USES.items():
         found = 0
-        for match in re.finditer(rf"\b{member}\b", blank):
+        for match in re.finditer(_word(member) + r"\b", blank):
             after = blank[match.end():match.end() + 40]
             if allowed.match(after) and not _ESCAPE_BEFORE.search(blank[max(0, match.start() - 24):match.start()]):
                 found += 1
@@ -1377,7 +1416,7 @@ def _scan_header_members(text: str) -> list[str]:
 # started at 0 and was set only by the poll timer, so a close beat it -- may not come back. Anything else (an
 # assignment, an escape, a second resolve, a clear) fails the scan.
 PINNED_LATCH_CALLS = {"armPending": 1, "fail": 1, "resolve": 1}
-_LATCH_USE = re.compile(r"\bm_automationVerdict\b")
+_LATCH_USE = re.compile(_word("m_automationVerdict") + r"\b")
 _LATCH_READ = re.compile(r"\s*\.\s*(?:exitCode|pending|armed)\s*\(\s*\)")
 _LATCH_CALL = re.compile(r"\s*\.\s*(armPending|fail|resolve)\s*\(")
 
@@ -1387,7 +1426,7 @@ def _scan_verdict_latch(blank: str) -> list[str]:
     if not blank:
         return problems
     spans = function_spans(blank)
-    for match in re.finditer(r"\bm_automationVerdictExitCode\b", blank):
+    for match in re.finditer(_word("m_automationVerdictExitCode") + r"\b", blank):
         problems.append(f"platform/qt/MainWindow.cpp:{_line_of(blank, match.start())}: the retired int verdict "
                         "m_automationVerdictExitCode (set only by a timer) is back; use the fail-closed AutomationVerdictLatch")
     calls: dict[str, int] = {}
