@@ -333,7 +333,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     header = take("handoffs")
     require(summary.get("reason") == "play-stop", "abnormal stop")
     require(summary.get("run_nonce", "").lower() == nonce.lower(), "wrong run")
-    require(start.get("frame_telemetry") == "1" and start.get("scale_request") == "1"
+    require(start.get("position") == summary.get("start_position"), "start and summary disagree on the first position")
+    require(start.get("frame_telemetry") == summary.get("frame_telemetry") == "1" and start.get("scale_request") == "1"
             and all(summary.get(k) == "1" for k in
                     ("scale_request_start", "scale_request_last", "scale_active_last"))
             and summary.get("gpu_texture_route_scale_clamp_active") == "0", "scale or telemetry")

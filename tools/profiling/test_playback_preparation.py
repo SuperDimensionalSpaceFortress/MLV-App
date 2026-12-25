@@ -24,13 +24,20 @@ def check(rows, **kwargs):
     return verify(raw, hashlib.sha256(raw).hexdigest(), **kwargs)
 
 
+KEYS = "0:120:6100:4;936:140:6200:5"
+CURVE = hashlib.sha256(KEYS.encode()).hexdigest()
+
+
 def measured_trace():
     rows = trace()
     prefix = rows[0].split("look_assist.", 1)[0]
     rows[0] += " raw_fixes_enabled=1 inputs_sha256=" + "1" * 64
-    rows[1] += (" trim_exp=0 trim_temp=0 trim_tint=0 measured=1 open_generation=7"
-                " curve_sha256=" + "2" * 64 + " binding_sha256=" + "3" * 64)
-    rows.insert(1, prefix + "look_assist.dynamic.sampler mode=child fallback=none elapsed_ms=8750 curve_sha256=" + "2" * 64)
+    rows[1] = rows[1].replace("keyframes=13", "keyframes=2")
+    rows[1] += (" curve_source=measured measured_keyframes=2 measured_dynamic=1"
+                f" keys={KEYS} measured_keys={KEYS}"
+                " trim_exp=0 trim_temp=0 trim_tint=0 measured=1 open_generation=7"
+                " curve_sha256=" + CURVE + " binding_sha256=" + "3" * 64)
+    rows.insert(1, prefix + "look_assist.dynamic.sampler mode=child fallback=none elapsed_ms=8750 curve_sha256=" + CURVE)
     cut = " checked=1 file_loaded=1 position=0 cut_in=1 cut_out=937"
     rows.insert(-1, prefix + "play.toggled.begin" + cut)
     return rows + [
@@ -48,7 +55,7 @@ class MeasuredGrade(unittest.TestCase):
     def test_grade_survives_play(self):
         rows = measured_trace()
         result = check(rows, require_measured=True)
-        self.assertEqual(("child", 8750, "2" * 64),
+        self.assertEqual(("child", 8750, CURVE),
                          (result["sampler"], result["sampling_ms"], result["curve_sha256"]))
         rows[1] = rows[1].replace("mode=child fallback=none", "mode=inprocess fallback=child_exit_15")
         self.assertEqual("child_exit_15", check(rows, require_measured=True)["fallback"])
@@ -84,9 +91,30 @@ class MeasuredGrade(unittest.TestCase):
         with self.assertRaises(ValueError):
             check(rows, require_play_scale=True)
 
+    def test_a_delivered_curve_that_is_not_the_measured_one_is_no_measured_grade(self):
+        # The app says so itself, in words and in both key lists. A matching digest beside it proves nothing.
+        for old, new in [
+                ("curve_source=measured", "curve_source=saved_edit"), ("curve_source=measured", "curve_source=live_trim"),
+                (" keys=0:120:", " keys=0:999:"), (" measured_keys=0:120:", " measured_keys=0:999:"),
+                ("measured_keyframes=2", "measured_keyframes=1"), ("measured_dynamic=1", "measured_dynamic=0"),
+                (" curve_source=measured", ""), (" keys=0:120:6100:4;936:140:6200:5", " keys="),
+                (" keys=0:120:6100:4;936:140:6200:5 measured_keys=0:120:6100:4;936:140:6200:5", ""),
+                ("keyframes=2 dynamic=1", "keyframes=3 dynamic=1")]:
+            for options in (dict(require_measured=True), dict(require_play_scale=True)):
+                rows = measured_trace()
+                rows[11] += " play_scale=1"
+                self.assertIn(old, rows[2])
+                rows[2] = rows[2].replace(old, new, 1)
+                with self.subTest(change=new, options=options), self.assertRaises(ValueError):
+                    check(rows, **options)
+        rows = measured_trace()   # both records agree on a digest that is not the digest of the keys they print
+        rows[1], rows[2] = (row.replace(CURVE, "5" * 64) for row in rows[1:3])
+        with self.assertRaisesRegex(ValueError, "not the measured one"):
+            check(rows, require_measured=True)
+
     def test_rejects_partial_stale_changed_or_repeated_grade(self):
         for index, old, new in [
-                (1, "fallback=none", "fallback=child_exit_15"), (1, "2" * 64, "5" * 64),
+                (1, "fallback=none", "fallback=child_exit_15"), (1, CURVE, "5" * 64),
                 (2, "measured=1", "measured=0"), (2, "trim_exp=0", "trim_exp=1"),
                 (2, "open_generation=7", "open_generation=18446744073709551616"),
                 (7, "position=0", "position=99"), (9, "checked=1", "checked=0"),

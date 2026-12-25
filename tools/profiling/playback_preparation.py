@@ -53,6 +53,14 @@ def measured_grade(rows, *, require_play_scale=False):
     require(done.get("measured") == "1" and sampler.get("curve_sha256") == done["curve_sha256"]
             and all(done.get(k) == "0" for k in ("trim_exp", "trim_temp", "trim_tint")),
             "partial or changed curve")
+    # The app prints both curves and says which one it delivered. The digest is the SHA-256 of the same text.
+    keys = done.get("keys", "")
+    require(done.get("curve_source") == "measured" and keys == done.get("measured_keys")
+            and re.fullmatch(r"(?:-?\d+(?::-?\d+){3})(?:;-?\d+(?::-?\d+){3})*", keys, re.ASCII)
+            and done.get("measured_dynamic") == "1"
+            and done["keyframes"] == done.get("measured_keyframes") == str(keys.count(";") + 1)
+            and hashlib.sha256(keys.encode()).hexdigest() == done["curve_sha256"],
+            "delivered curve is not the measured one")
     number(done.get("open_generation", ""))
     require(triggered.get("open_generation") == done["open_generation"]
             and triggered.get("binding_sha256") == done["binding_sha256"], "grade changed before Play")

@@ -13,7 +13,7 @@ TEXTURE = "gpu_texture_no_readback"
 def log(n=9, pipeline=TEXTURE):
     tags = [
         "start session=1 start_serial=14 frame_telemetry=1 scale_request=1 cut_in=1 cut_out=937",
-        f'summary session=1 reason=play-stop run_nonce={NONCE} presented_frames={n} '
+        f'summary session=1 reason=play-stop frame_telemetry=1 run_nonce={NONCE} presented_frames={n} '
         f'elapsed_ms={13+41*(n-1)}.000 first_present_ms=13.000 timeline_delta_abs={n} '
         'native_fps=23.976 pace_fps=23.976 fps_override=0 '
         'gui_fps_status_text="Playback: 23 fps" start_serial=14 wrapped=0 wrap_count=0 '
@@ -344,6 +344,16 @@ class PlaybackHandoffTests(unittest.TestCase):
         for text in (log() + log(), log().rsplit("\r\n", 2)[0], log() + "\0", ""):
             with self.assertRaises(ValueError):
                 inspect(text)
+
+    def test_the_start_and_summary_records_must_agree_with_each_other(self):
+        for old, new in (("run_nonce", "frame_telemetry=0 run_nonce"), ("frame_telemetry=1 run_nonce", "run_nonce"),
+                         ("run_nonce", "start_position=3 run_nonce")):
+            sample = log()
+            self.assertIn(old, sample)
+            if new.startswith("frame_telemetry=0"):
+                sample = sample.replace("frame_telemetry=1 run_nonce", "run_nonce")
+            with self.subTest(change=new), self.assertRaises(ValueError):
+                inspect(sample.replace(old, new, 1))
 
     def test_each_submission_is_checked_including_middle_frames(self):
         good = "17,3,3,3,1808,2268,1808,2268,1,4,1,1"

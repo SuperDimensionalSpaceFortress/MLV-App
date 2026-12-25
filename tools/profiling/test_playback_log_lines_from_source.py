@@ -65,7 +65,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
     drop = 0 if unpaced else 1
     out = [smoke("start", position=0, cut_in=1, cut_out=937, scale_request=1, start_serial=14, frame_telemetry=1,
                  drop_frame=drop, env_force_threads="unset", quality_mode=0),
-           smoke("summary", reason="play-stop", run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
+           smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
                  first_present_ms="13.000", timeline_delta_abs=rows, native_fps="23.976", pace_fps="23.976", start_serial=14,
                  total_frames=937, first_presented_frame=0, last_presented_frame=rows - 1, scale_request_start=1,
                  scale_request_last=1, scale_active_last=1, gui_fps_status_text="Playback: 23 fps")]
