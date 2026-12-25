@@ -9,6 +9,11 @@
  * exercises the same code BatchRunner.cpp runs. */
 
 #include <stdint.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 #include "../debug/StageTiming.h"
 
@@ -32,12 +37,14 @@ struct BatchRenderStageTiming
 
     /* EXPORT-PIPELINE-OVERLAP-PROFILE-1: what the encoder queue limit did, one line per published clip. `counters` is an
      * export_process::QueueCounters (a template, so this header needs no Qt). The line does not carry the stage tag:
-     * the evidence reader reads every line that does as a stage record, and this is not a stage. */
+     * the evidence reader reads every line that does as a stage record, and this is not a stage. Only a log that is a file
+     * gets it: a pipe that nobody reads would hold the finished export for ever. */
     template<class Counters>
     void pipeSummary( const Counters &counters ) const
     {
         if( !on ) return;
         FILE *stream = mlv_stage_timing_stream();
+        if( !isFile( stream ) ) return;
         fprintf( stream,
                  "[mlv-export-pipe] frames=%llu frames_waited=%llu waited_ms=%.3f pipe_empty_frames=%llu"
                  " peak_queued_bytes=%lld limit_bytes=%lld\n",
@@ -48,6 +55,19 @@ struct BatchRenderStageTiming
                  static_cast<long long>( counters.peakQueuedBytes ),
                  static_cast<long long>( counters.limitBytes ) );
         fflush( stream );
+    }
+
+private:
+    static bool isFile( FILE *stream )
+    {
+#ifdef _WIN32
+        const int fd = _fileno( stream ); /* below 0 for the stderr of a program without a console */
+        struct __stat64 info;
+        return fd >= 0 && _fstat64( fd, &info ) == 0 && ( info.st_mode & _S_IFMT ) == _S_IFREG;
+#else
+        struct stat info;
+        return fstat( fileno( stream ), &info ) == 0 && S_ISREG( info.st_mode );
+#endif
     }
 };
 

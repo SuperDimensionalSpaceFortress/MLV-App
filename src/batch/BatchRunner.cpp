@@ -1757,7 +1757,7 @@ int BatchRunner::exportRenderedVideoFile(
         .arg(baseName, QString::number(framesWritten),
              QString::number(clipTimer.elapsed() / 1000.0, 'f', 1)));
 
-    /* Last: this write can block (a timing log that is a pipe), and the published output must not wait for it. */
+    /* Last: no diagnostic write stands in front of the published output. */
     stageTiming.pipeSummary( pipeline.queueCounters() );
     return 0;
 }
