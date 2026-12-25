@@ -154,9 +154,9 @@ public:
      * pid join the tree's members (it closes the handle itself when it throws). Answers whether the pid was decided
      * (pidCheck). No open, membership read or keep starts once spent(), and one that ends after it decides nothing (r9,
      * adversary 58774617 A2). An opened handle that is not kept is closed, also when membership throws (advisory 58774617
-     * A4). r17 (sol key r16): that one close is the only call that may start after the deadline (settleTickSpent, which
-     * states the whole cleanup). A pid already held answers true without asking spent(); takeCensus asks it right after and
-     * then records nothing. */
+     * A4). r17 (sol key r16): once a step here has met the deadline, of these seams only close is still called
+     * (settleTickSpent). A pid already held answers true without asking spent(); takeCensus asks it right after and then
+     * records nothing. */
     static bool holdPid( quint32 pid, const std::function<bool( quint32 pid )> &isHeld,
                          const std::function<void*( quint32 pid, unsigned long &error )> &open,
                          const std::function<bool( void *handle, bool &inJob )> &membership,
@@ -175,7 +175,7 @@ public:
     static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );
     /* Polls probe until it reports the tree gone, inside what is left of waitMs on the child's clock (elapsedMs, whole
      * ms rounded up). No probe starts once the wait is spent, and one that ends after it does not count. probe is
-     * handed spent() and starts no further step once it is true, only the cleanup settleTickSpent names (r17). sleepMs
+     * handed spent() and starts no further step once it is true, only what settleTickSpent names (r17). sleepMs
      * sleeps. Returns whether the tree was confirmed gone in time (public for tests). */
     static bool waitForTree( int waitMs, const std::function<qint64()> &elapsedMs,
                              const std::function<bool( const std::function<bool()> &spent )> &probe,
@@ -193,17 +193,19 @@ public:
     /* r12 (adversary a3864a6e A2): settle() runs on the UI thread, once per timer tick. Its census and its member waits
      * are handed this as spent(), tickElapsedMs being the tick's own clock (whole ms, rounded up). r17 (sol key r16), the
      * bound: they end by settleTickMs (the deadline), plus the one step that started before it (a native call, or a lookup
-     * or an allocation of the census's own), plus the cleanup of what that step left. No query, open, membership read or
-     * handle wait starts after the deadline: spent() is asked right before each (a thread descheduled between the two
-     * starts it late, see waitProcess). The cleanup is one of these two, or neither, never both:
+     * or an allocation of the census's own), plus the cleanup of what that step left. No census query, open, membership
+     * read or handle wait starts after the deadline: spent() is asked right before each. r19: the tick's first query,
+     * treeAlive's job accounting query, is not asked; it starts right after the tick's clock does. (A thread descheduled
+     * before any of these starts it late, see waitProcess.) The cleanup is one of these two, or neither, never both:
      *  - one CloseHandle, when an open, a membership read or a keep ended late or threw: its pid is already owed (holdPid,
      *    keepMember);
      *  - one append to owed of the pids already copied from the job's list, at most one list, when the reading or the
      *    uniting of that list met the deadline (handOver).
-     * r18 (adversary 0358f282 A1/A2): beside it runs only bookkeeping in memory, no native call, no lookup and no other
-     * append: a handle just appended whose pid will not follow is taken out of members again (keepMember), a list a late
-     * query wrote gets its bounds (trackMembers), the read position moves past the pids copied (readList), incomplete is
-     * set (runCensus), and the census's temporary lists are freed.
+     * r18 (adversary 0358f282 A1/A2): beside it the census runs only the GetLastError of a late failed query or open
+     * (trackMembers) and bookkeeping in memory, no other native call, no lookup and no other append: a handle just
+     * appended whose pid will not follow is taken out of members again (keepMember), a list a late query wrote gets its
+     * bounds (trackMembers), the read position moves past the pids copied (readList), incomplete is set (runCensus), and
+     * the census's temporary lists are freed.
      * The shutdown wait's census has the same bound at its own deadline. A census cut short keeps every pid it had not
      * decided owed (takeCensus), and the next tick asks again. r12 (adversary ab7a74ac A3): the release that follows a tick
      * which confirmed the tree gone within its budget (closing the held handles and the job, then jobFinished) is not a
@@ -349,7 +351,7 @@ private:
      * CensusState incomplete), and no listed pid is still undecided (owed; each census, also one taken once the job counts
      * no active process, checks them again); stopAndWaitAll does the same inside
      * its one waitMs per child, and starts no census step and no handle wait once that wait is spent (takeCensus,
-     * membersSignaled), only the cleanup of the step then running (r17, settleTickSpent).
+     * membersSignaled), only what settleTickSpent names (r17).
      * ACCEPTED RESIDUALS (documented, not defects of this rule; card BATCH-WORKER-POOL-HANDLE-MEMBERSHIP-1 closes them by
      * knowing members by handle from creation):
      *  (r1) a tree member created after the last census, which can leave the active count unseen by any census;

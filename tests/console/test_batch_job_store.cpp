@@ -2495,8 +2495,8 @@ struct SettleTick
  * process, each census read is Whole and empty, each OpenProcess(9000) is denied after 25 ms). settle() is a timer on the
  * UI thread; with no deadline its census asked the job censusReads times and opened 9000 each time: 100 ms per tick. A
  * tick now has settleTickMs (settleTickSpent). r17, sol key r16: its sweep gave CloseHandle no time, so it could not see
- * that a handle given or checked late is closed after the deadline. The bound: settleTickMs, plus the one step that
- * started before it, plus one close. Sol's two inputs are the literal rows. TB-01 sweep and scaling pin: opens of 0, 1, 3,
+ * that a handle given or checked late is closed after the deadline. The bound is the one settleTickSpent
+ * states. Sol's two inputs are the literal rows. TB-01 sweep and scaling pin: opens of 0, 1, 3,
  * 9, 10, 11, 25 and 100 ms that are denied (5), find the object freed (87) or give a handle; reads that are Whole and
  * empty, Failed, or Whole listing the owed, taking 0, 3 or 25 ms; n = 1, 2, 4, 8, 16 or 64 pids owed; and for an open that
  * gives a handle, membership reads of 0, 3 and 12 ms that say this job (its keep taking 0 or 2 ms), another job, fail or
