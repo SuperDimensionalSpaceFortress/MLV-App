@@ -71,6 +71,7 @@ public:
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
         QByteArray expectedSourceStamp;
+        QByteArray expectedClipIndex;
         bool requireSourceIdentity = false;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
@@ -677,6 +678,15 @@ private:
             if( graded ) result.clipIndex = clipIndex( privateMlv );
             for( const mlvObject_t *extra : extraMlvObjects )
                 if( clipIndex( extra ) != result.clipIndex ) result.clipIndex.clear();
+            const bool checkClipIndex = !task.job.expectedClipIndex.isEmpty();
+            const bool clipIndexMatched = !checkClipIndex
+                || ( !result.clipIndex.isEmpty() && result.clipIndex == task.job.expectedClipIndex );
+            if( !clipIndexMatched )
+            {
+                sourceMatched = false;
+                if( result.fallback.isEmpty() || result.fallback == QLatin1String( "none" ) )
+                    result.fallback = QStringLiteral( "clip_changed" );
+            }
             const bool ok = sourceMatched && !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateMlv->processing,

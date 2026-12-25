@@ -19,6 +19,7 @@ Exit 0 identical, 1 differs or a requirement failed, 2 usage or an unreadable lo
 compare fails: an arm with no analysis, or with Look Assist off, can never read as identical.
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -79,6 +80,38 @@ _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.s
                    "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
                    "frame_refresh.request") + _PLAY_EVENTS
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
+_CURVE_BOUNDS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
+_CURVE_MAX_KEYS = 256
+_CANON_INT_RX = re.compile(r"0|-?[1-9][0-9]{0,9}")
+
+
+def _parse_curve_keys(text):
+    """Mirror LookAssistKeyframeCurve::parse(): strict f:e:t:ti entries, strictly increasing f >= 0."""
+    if not text or text != text.strip():
+        return None
+    entries = text.split(";")
+    if not entries or len(entries) > _CURVE_MAX_KEYS:
+        return None
+    parsed = []
+    last_frame = -1
+    for entry in entries:
+        if not entry:
+            return None
+        parts = entry.split(":")
+        if len(parts) != 4 or any(not _CANON_INT_RX.fullmatch(p) for p in parts):
+            return None
+        frame, exp, temp, tint = (int(p) for p in parts)
+        if not (0 <= frame <= 2147483647 and frame > last_frame):
+            return None
+        if not (_CURVE_BOUNDS["exp"][0] <= exp <= _CURVE_BOUNDS["exp"][1]):
+            return None
+        if not (_CURVE_BOUNDS["temp"][0] <= temp <= _CURVE_BOUNDS["temp"][1]):
+            return None
+        if not (_CURVE_BOUNDS["tint"][0] <= tint <= _CURVE_BOUNDS["tint"][1]):
+            return None
+        parsed.append((frame, exp, temp, tint))
+        last_frame = frame
+    return parsed
 
 
 def parse_log(text, *, strict_inputs=False):
@@ -329,7 +362,8 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: invalid sample schedule at line {number}"
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
-            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256", "binding_sha256")
+            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256", "binding_sha256",
+                    "keys", "measured_keys")
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
             if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
@@ -340,6 +374,38 @@ def dynamic_replay(rows, arm):
             if (state != "sampling" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
                     or fields.get("dynamic") != str(int(count > 1))):
                 return events, f"{arm}: invalid dynamic completion at line {number}"
+            curve_source = fields.get("curve_source", "")
+            keys_text = fields.get("keys")
+            measured_text = fields.get("measured_keys")
+            parsed_keys = _parse_curve_keys(keys_text) if keys_text is not None else None
+            parsed_measured = _parse_curve_keys(measured_text) if measured_text is not None else None
+            if parsed_keys is None or parsed_measured is None:
+                return events, f"{arm}: missing or invalid serialized curve keys at line {number}"
+            if len(parsed_keys) != count:
+                return events, f"{arm}: keyframe count mismatch at line {number}"
+            if hashlib.sha256(keys_text.encode("utf-8")).hexdigest() != fields.get("curve_sha256"):
+                return events, f"{arm}: curve_sha256 does not match serialized keys at line {number}"
+            if any(not cut_in <= kf[0] <= cut_out for kf in parsed_measured):
+                return events, f"{arm}: measured key outside cut at line {number}"
+            if len(parsed_measured) == 1 and parsed_measured[0][0] != anchor:
+                return events, f"{arm}: singleton measured key does not match anchor at line {number}"
+            if "measured_keyframes" in fields:
+                mcount = _int_or_none(fields.get("measured_keyframes"))
+                if (not mcount or mcount != len(parsed_measured)
+                        or not 1 <= mcount <= min(48, cut_out - cut_in + 1)):
+                    return events, f"{arm}: measured_keyframes mismatch at line {number}"
+                if "measured_dynamic" in fields and fields.get("measured_dynamic") != str(int(mcount > 1)):
+                    return events, f"{arm}: measured_dynamic mismatch at line {number}"
+            if curve_source == "saved_edit":
+                if len(parsed_keys) < 2 or not (parsed_keys[0][0] < cut_out and parsed_keys[-1][0] > cut_in):
+                    return events, f"{arm}: saved_edit curve does not span cut at line {number}"
+            else:
+                if any(not cut_in <= kf[0] <= cut_out for kf in parsed_keys):
+                    return events, f"{arm}: curve key outside cut at line {number}"
+                if len(parsed_keys) == 1 and parsed_keys[0][0] != anchor:
+                    return events, f"{arm}: singleton curve key does not match anchor at line {number}"
+                if curve_source == "measured" and keys_text != measured_text:
+                    return events, f"{arm}: measured curve_source contradicts measured_keys at line {number}"
             state = "completed"
         elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
             keys = ("position",)
@@ -396,6 +462,8 @@ def dynamic_replay(rows, arm):
         else:
             continue
         for key in keys:
+            if key in ("keys", "measured_keys"):
+                continue
             if key in ("inputs_sha256", "curve_sha256", "binding_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
                     return events, f"{arm}: missing or invalid {event}.{key} at line {number}"

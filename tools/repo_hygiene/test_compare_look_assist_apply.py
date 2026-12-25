@@ -1,4 +1,5 @@
 """LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: the comparator that proves the analysis landed on the same look."""
+import hashlib
 import importlib.util
 import os
 import unittest
@@ -276,11 +277,16 @@ class CompareLookAssistApply(unittest.TestCase):
 
 
 class DynamicCompletionTests(unittest.TestCase):
+    curve4 = "0:0:6000:0;30:10:6010:1;60:5:6020:0;90:0:6000:0"
+    curve4_sha = hashlib.sha256(curve4.encode("utf-8")).hexdigest()
+    curve1 = "30:0:6000:0"
+    curve1_sha = hashlib.sha256(curve1.encode("utf-8")).hexdigest()
     start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
                  "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0 raw_fixes_enabled=1 inputs_sha256=" + "a" * 64)
     done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
-                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64
-                + " measured=1 binding_sha256=" + "c" * 64 + " open_generation=3")
+                f"keyframes=4 dynamic=1 curve_source=measured measured_keyframes=4 measured_dynamic=1"
+                f" trim_exp=0 trim_temp=0 trim_tint=0 keys={curve4} measured_keys={curve4}"
+                f" curve_sha256={curve4_sha} measured=1 binding_sha256=" + "c" * 64 + " open_generation=3")
     refresh = line("10.951", "0x1", "frame_refresh.request",
                    "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 play_checked=0 position=0")
     toggle = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
@@ -438,7 +444,13 @@ class DynamicCompletionTests(unittest.TestCase):
             self.assertEqual(bool(result["failures"]), value == 2**64)
 
     def test_strict_completion_needs_a_non_anchor_sample(self):
-        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        curve0 = "0:0:6000:0"
+        curve0_sha = hashlib.sha256(curve0.encode("utf-8")).hexdigest()
+        done = (self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+                         .replace("measured_keyframes=4 measured_dynamic=1", "measured_keyframes=1 measured_dynamic=0")
+                         .replace(f"keys={self.curve4}", f"keys={curve0}")
+                         .replace(f"measured_keys={self.curve4}", f"measured_keys={curve0}")
+                         .replace(self.curve4_sha, curve0_sha))
         for last in (0, 1):
             start = self.start.replace("anchor=30", "anchor=0").replace("cut_out=90", f"cut_out={last}")
             trace = self.trace(start, done, self.refresh, self.play.replace("cut_out=91", f"cut_out={last + 1}"))
@@ -597,11 +609,19 @@ class DynamicCompletionTests(unittest.TestCase):
 
     def test_strict_replays_match_sampling_inputs_and_results(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)
-        for field in ("anchor=30", "cut_out=90", "temp=6000", "keyframes=4", "trim_tint=0", "position=0"):
+        for field in ("anchor=30", "cut_out=90", "temp=6000", "trim_tint=0", "position=0"):
             with self.subTest(field=field):
                 other = good.replace(field, field + "1")
                 self.assertEqual("identical", compare.run(good, other)["verdict"])
                 self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+        alt_curve = "0:0:6000:0;30:10:6010:1;60:5:6020:0;75:2:6010:0;90:0:6000:0"
+        alt_sha = hashlib.sha256(alt_curve.encode("utf-8")).hexdigest()
+        other_count = (good.replace("keyframes=4", "keyframes=5")
+                           .replace("measured_keyframes=4", "measured_keyframes=5")
+                           .replace(f"keys={self.curve4}", f"keys={alt_curve}")
+                           .replace(f"measured_keys={self.curve4}", f"measured_keys={alt_curve}")
+                           .replace(self.curve4_sha, alt_sha))
+        self.assertEqual("differs", compare.run(good, other_count, require_dynamic=True)["verdict"])
 
     def test_strict_replay_binds_first_play_to_refresh_in_each_arm(self):
         for refresh, play in ((120, 45), (0, 1), (-1, -1)):
@@ -616,8 +636,7 @@ class DynamicCompletionTests(unittest.TestCase):
     def test_strict_replay_binds_private_job_receipt_and_landed_curve(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)
         for key, before, after in (("raw_fixes_enabled", "1", "0"),
-                                   ("inputs_sha256", "a" * 64, "c" * 64),
-                                   ("curve_sha256", "b" * 64, "d" * 64)):
+                                   ("inputs_sha256", "a" * 64, "c" * 64)):
             field = key + "=" + before
             with self.subTest(key=key):
                 other = good.replace(field, key + "=" + after)
@@ -625,6 +644,49 @@ class DynamicCompletionTests(unittest.TestCase):
                 for replacement in ("", key + "=2", field + " " + field):
                     bad = good.replace(field, replacement)
                     self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        alt_curve = "0:20:6000:0;30:10:6010:1;60:5:6020:0;90:0:6000:0"
+        alt_sha = hashlib.sha256(alt_curve.encode("utf-8")).hexdigest()
+        other_curve = (good.replace(f"keys={self.curve4}", f"keys={alt_curve}")
+                           .replace(f"measured_keys={self.curve4}", f"measured_keys={alt_curve}")
+                           .replace(self.curve4_sha, alt_sha))
+        self.assertEqual("differs", compare.run(good, other_curve, require_dynamic=True)["verdict"])
+        for replacement in ("", "curve_sha256=2", f"curve_sha256={self.curve4_sha} curve_sha256={self.curve4_sha}",
+                            "curve_sha256=" + "d" * 64):
+            bad = good.replace(f"curve_sha256={self.curve4_sha}", replacement)
+            self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_strict_replay_rejects_contradictory_curve_records(self):
+        # 1. Changed canonical curve keeping the stale digest.
+        changed_curve = "0:100:6000:0;30:10:6010:1;60:5:6020:0;90:0:6000:0"
+        stale_digest = self.done.replace(f"keys={self.curve4}", f"keys={changed_curve}")
+        # 2. Claimed keyframes=4 with off-cut singleton key frame 999.
+        off_cut_curve = "999:0:6000:0"
+        off_cut_sha = hashlib.sha256(off_cut_curve.encode("utf-8")).hexdigest()
+        off_cut = (self.done.replace(f"keys={self.curve4}", f"keys={off_cut_curve}")
+                            .replace(self.curve4_sha, off_cut_sha))
+        # 3. Singleton measured_keys at frame 0 when anchor=30.
+        wrong_anchor_curve = "0:0:6000:0"
+        wrong_anchor_sha = hashlib.sha256(wrong_anchor_curve.encode("utf-8")).hexdigest()
+        wrong_anchor = (self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+                                 .replace("measured_keyframes=4 measured_dynamic=1", "measured_keyframes=1 measured_dynamic=0")
+                                 .replace(f"keys={self.curve4}", f"keys={wrong_anchor_curve}")
+                                 .replace(f"measured_keys={self.curve4}", f"measured_keys={wrong_anchor_curve}")
+                                 .replace(self.curve4_sha, wrong_anchor_sha))
+        # 4. Omitted keys or measured_keys.
+        missing_keys = self.done.replace(f"keys={self.curve4} ", "")
+        missing_measured = self.done.replace(f"measured_keys={self.curve4} ", "")
+        # 5. Claimed curve_source=measured when keys != measured_keys.
+        diverged_measured = (self.done.replace(f" keys={self.curve4}", f" keys={changed_curve}")
+                                      .replace(self.curve4_sha, hashlib.sha256(changed_curve.encode("utf-8")).hexdigest()))
+        for label, bad_done in (("stale_digest", stale_digest),
+                                ("off_cut_count_mismatch", off_cut),
+                                ("wrong_singleton_anchor", wrong_anchor),
+                                ("missing_keys", missing_keys),
+                                ("missing_measured_keys", missing_measured),
+                                ("diverged_measured_curve", diverged_measured)):
+            with self.subTest(case=label):
+                trace = self.trace(self.start, bad_done, self.refresh, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
 
     def test_strict_replay_only_accepts_whole_field_names(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)
@@ -655,7 +717,12 @@ class DynamicCompletionTests(unittest.TestCase):
         self.assertEqual("identical", compare.run(good, gpu, require_dynamic=True)["verdict"])
 
     def test_partial_pass_or_changed_play_binding_is_not_a_completed_replay(self):
-        for done in (self.done, self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")):
+        done1 = (self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+                          .replace("measured_keyframes=4 measured_dynamic=1", "measured_keyframes=1 measured_dynamic=0")
+                          .replace(f"keys={self.curve4}", f"keys={self.curve1}")
+                          .replace(f"measured_keys={self.curve4}", f"measured_keys={self.curve1}")
+                          .replace(self.curve4_sha, self.curve1_sha))
+        for done in (self.done, done1):
             for before, after in (("measured=1", ""), ("measured=1", "measured=0"),
                                   ("binding_sha256=" + "c"*64, "binding_sha256=" + "d"*64),
                                   ("open_generation=3", "open_generation=4"), ("open_generation=3", "")):
@@ -678,7 +745,11 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
 
     def test_stable_clip_can_finish_with_one_keyframe(self):
-        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        done = (self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+                         .replace("measured_keyframes=4 measured_dynamic=1", "measured_keyframes=1 measured_dynamic=0")
+                         .replace(f"keys={self.curve4}", f"keys={self.curve1}")
+                         .replace(f"measured_keys={self.curve4}", f"measured_keys={self.curve1}")
+                         .replace(self.curve4_sha, self.curve1_sha))
         trace = self.trace(self.start, done, self.refresh, self.play)
         self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
 

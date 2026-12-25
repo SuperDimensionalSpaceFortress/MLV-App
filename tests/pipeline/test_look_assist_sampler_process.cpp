@@ -1224,7 +1224,7 @@ TEST(LookAssistSamplerProcess, AnIndexFileReplacedAfterTheOpenIsRefused)
     QTemporaryDir dir;
     ASSERT_TRUE(dir.isValid());
     const QString path = copiedClip(dir);
-    const Sampler::Job job = clipJob(path, 2, 1);
+    Sampler::Job job = clipJob(path, 2, 1);
     const QByteArray walked = [&] { const PlayerClip open(path); return Sampler::clipIndex(open.clip); }();
     {
         int error = 0;
@@ -1237,6 +1237,7 @@ TEST(LookAssistSamplerProcess, AnIndexFileReplacedAfterTheOpenIsRefused)
     ASSERT_TRUE(index.open(QIODevice::ReadWrite));
     const PlayerClip open(path);
     ASSERT_TRUE(Sampler::clipIndex(open.clip) == walked);   // the same clip, wherever its index came from
+    job.expectedClipIndex = Sampler::clipIndex(open.clip);
     const auto child = Process::childSampler(open.clip, Source::stamp(path), sampleXml);
     const Arm same = runArm(job, child);
     ASSERT_EQ(std::string("none"), same.result.fallback.toStdString());
@@ -1260,8 +1261,27 @@ TEST(LookAssistSamplerProcess, AnIndexFileReplacedAfterTheOpenIsRefused)
     }
     ASSERT_TRUE(index.seek(0) && index.write(bytes) == bytes.size());
     index.close();
-    const Arm reference = runArm(job, {});
-    assertFellBackOnce(runArm(job, child), reference, "clip_changed", 1, int(reference.progress.size()));
+    const Arm retried = runArm(job, child);
+    ASSERT_EQ(1, retried.deliveries);
+    ASSERT_FALSE(retried.result.success);
+    ASSERT_FALSE(retried.result.sampledInChild);
+    ASSERT_FALSE(retried.result.allSamplesMeasured);
+    ASSERT_FALSE(retried.result.sourceIdentityMatched);
+    ASSERT_TRUE(retried.result.curve.isEmpty());
+    ASSERT_EQ(std::string("clip_changed"), retried.result.fallback.toStdString());
+    ASSERT_EQ(1, retried.result.openedSamplerClips);
+    ASSERT_EQ(size_t(1), retried.childPids.size());
+    ASSERT_TRUE(retried.childrenGone());
+    ASSERT_TRUE(retried.result.recordFields().startsWith(
+        QStringLiteral("mode=inprocess fallback=clip_changed elapsed_ms=")));
+
+    const Arm direct = runArm(job, {});
+    ASSERT_EQ(1, direct.deliveries);
+    ASSERT_FALSE(direct.result.success);
+    ASSERT_FALSE(direct.result.allSamplesMeasured);
+    ASSERT_FALSE(direct.result.sourceIdentityMatched);
+    ASSERT_TRUE(direct.result.curve.isEmpty());
+    ASSERT_EQ(std::string("clip_changed"), direct.result.fallback.toStdString());
 }
 
 // A segment that another program puts there while the child opens the clip, gone again before the child's last look at it.

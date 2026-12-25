@@ -1549,6 +1549,26 @@ inline bool lookAssistDynamicMeasurementComplete( double anchorMedian, bool unve
     return anchorMedian >= 8.0 && !unverifiedDarkFrame && allFramesMeasured;
 }
 
+// Require both overall cut completion and per-reading exposure measurement
+// (never certifying an exposureFallback reading such as median <= 1.0).
+inline bool finalizeDynamicLookAssistMeasurement( double anchorMedian,
+                                                  bool unverifiedDarkFrame,
+                                                  int anchorFrame,
+                                                  const std::vector<int> &sampleFrames,
+                                                  const std::vector<LookAssistDynamicSample> &orderedSamples,
+                                                  std::size_t validSampleCount,
+                                                  bool *outAllSamplesMeasured )
+{
+    const bool strictMeasured = measuredLookAssistCut(
+        anchorMedian, anchorFrame, sampleFrames, orderedSamples );
+    if( outAllSamplesMeasured ) *outAllSamplesMeasured = false;
+    if( !lookAssistDynamicMeasurementComplete( anchorMedian, unverifiedDarkFrame,
+                                               validSampleCount == sampleFrames.size() ) )
+        return false;
+    if( outAllSamplesMeasured ) *outAllSamplesMeasured = strictMeasured;
+    return true;
+}
+
 // Two neutral histograms measured over the same thumbnail coordinates.
 // Match intensity within each pair. Count shared midtones separately so a
 // dim fallback cannot by itself displace the full RAW patch solve.

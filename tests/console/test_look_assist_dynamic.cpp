@@ -228,6 +228,10 @@ TEST(LookAssistDynamic, PendingAutoCalibrationWaitsUntilResolvedBeforeSampling)
     ASSERT_EQ(std::string("no_preview"), std::string(dualIsoAutoCalibrationTimeoutReason(0, true)));
     ASSERT_EQ(std::string("still_pending"), std::string(dualIsoAutoCalibrationTimeoutReason(2, true)));
     ASSERT_EQ(std::string("ui_unsynced"), std::string(dualIsoAutoCalibrationTimeoutReason(1, false)));
+    ASSERT_FALSE(dualIsoAutoCalibrationWaitExpired(4999, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(5000, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(5001, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(0, 0));
 
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
@@ -240,6 +244,7 @@ TEST(LookAssistDynamic, PendingAutoCalibrationWaitsUntilResolvedBeforeSampling)
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("kAutoCalibrationWaitBoundMs = 5000")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationTimeoutReason(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationWaitExpired(")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\" );")));
     ASSERT_EQ(3, src.count(QStringLiteral("if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )")));
 }
@@ -420,6 +425,26 @@ TEST(LookAssistDynamic, StrictMeasurementRequiresTheActualTargetAndConsistentCor
     ASSERT_TRUE(lookAssistDynamicMeasurementComplete(8, false, true));
     ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, false, false));
     ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, true, true));
+
+    // Regression (sol r39 B1): cut 0..1, anchor 0, medians 96, 1 (exposureFallback on frame 1)
+    // must never be overwritten to allSamplesMeasured=true.
+    {
+        const std::vector<int> frames = {0, 1};
+        std::vector<LookAssistDynamicSample> readings(2);
+        readings[0].frameIndex = 0;
+        readings[0].valid = true;
+        readings[0].exposureFallback = !usableLookAssistExposure(96.0);
+        readings[1].frameIndex = 1;
+        readings[1].valid = true;
+        readings[1].exposureFallback = !usableLookAssistExposure(1.0);
+        bool measured = true;
+        ASSERT_TRUE(finalizeDynamicLookAssistMeasurement(96.0, false, 0, frames, readings, 2, &measured));
+        ASSERT_FALSE(measured);
+
+        readings[1].exposureFallback = !usableLookAssistExposure(96.0);
+        ASSERT_TRUE(finalizeDynamicLookAssistMeasurement(96.0, false, 0, frames, readings, 2, &measured));
+        ASSERT_TRUE(measured);
+    }
 }
 
 TEST(LookAssistDynamic, BrightnessCannotSwitchTheReferenceSurface)

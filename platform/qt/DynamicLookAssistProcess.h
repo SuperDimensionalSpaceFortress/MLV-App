@@ -712,6 +712,8 @@ private:
                 || (receipt.badPixels() == 3 && pixelMapMayExist(open.pixelMap + QStringLiteral(".bpm")))))
             return fallback(QStringLiteral("pixel_map_file"));
         const QByteArray openIndex = Sampler::clipIndex(&open.read->clip);
+        if (!job.expectedClipIndex.isEmpty() && openIndex != job.expectedClipIndex)
+            return fallback(QStringLiteral("clip_changed"));
 
         Request request;
         request.job = job;

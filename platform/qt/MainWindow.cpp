@@ -27673,10 +27673,26 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             }
         };
 
+        const auto expireWait = [this, receipt, finished, previewsSeen, lastPending]( qint64 waitedMs )
+        {
+            *finished = true;
+            clearDynamicAutoCalibrationWait();
+            logInteractionEvent(
+                QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout"),
+                QStringLiteral("reason=%1 waited_ms=%2 bound_ms=%3 previews=%4")
+                    .arg( QString::fromLatin1( look_assist_lifecycle::dualIsoAutoCalibrationTimeoutReason(
+                        *previewsSeen, *lastPending ) ) )
+                    .arg( static_cast<qulonglong>( qMax<qint64>( 0, waitedMs ) ) )
+                    .arg( kAutoCalibrationWaitBoundMs )
+                    .arg( *previewsSeen ) );
+            clearLookAssistProgress();
+            maybeResumeAutoPlayNextAfterLookAssist( receipt );
+        };
+
         auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,
                              waitGen, expectedSamplerGen, expectedClipOpenGen,
                              manualEditSerialAtDefer, expectedAutoCorrection,
-                             waitTimer, finished, previewsSeen, lastPending, cancelWait]()
+                             waitTimer, finished, previewsSeen, lastPending, cancelWait, expireWait]()
         {
             if( *finished ) return;
             if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
@@ -27705,6 +27721,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "manual_edit" );
                 return;
             }
+            const qint64 entryWaitedMs = waitTimer->elapsed();
+            if( look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( entryWaitedMs, kAutoCalibrationWaitBoundMs ) )
+            {
+                expireWait( entryWaitedMs );
+                return;
+            }
             ReceiptSettings liveCheck = *ACTIVE_RECEIPT;
             captureReceiptControls( &liveCheck );
             llrawproc_runtime_state_t cal{};
@@ -27725,12 +27747,18 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 *lastPending = pendingNow;
                 return;
             }
+            const qint64 resolvedWaitedMs = waitTimer->elapsed();
+            if( look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( resolvedWaitedMs, kAutoCalibrationWaitBoundMs ) )
+            {
+                expireWait( resolvedWaitedMs );
+                return;
+            }
             *finished = true;
             clearDynamicAutoCalibrationWait();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.auto_calibration_resolved"),
                 QStringLiteral("waited_ms=%1 previews=%2 seed=%3")
-                    .arg( static_cast<qulonglong>( waitTimer->elapsed() ) )
+                    .arg( static_cast<qulonglong>( resolvedWaitedMs ) )
                     .arg( *previewsSeen + 1 )
                     .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( cal ) ) ) );
             startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds );
@@ -27741,7 +27769,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
 
         QTimer::singleShot( kAutoCalibrationWaitBoundMs, this,
             [this, receipt, waitGen, expectedSamplerGen, expectedClipOpenGen,
-             manualEditSerialAtDefer, waitTimer, finished, previewsSeen, lastPending, cancelWait]()
+             manualEditSerialAtDefer, waitTimer, finished, cancelWait, expireWait]()
         {
             if( *finished ) return;
             if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
@@ -27769,18 +27797,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "manual_edit" );
                 return;
             }
-            *finished = true;
-            clearDynamicAutoCalibrationWait();
-            logInteractionEvent(
-                QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout"),
-                QStringLiteral("reason=%1 waited_ms=%2 bound_ms=%3 previews=%4")
-                    .arg( QString::fromLatin1( look_assist_lifecycle::dualIsoAutoCalibrationTimeoutReason(
-                        *previewsSeen, *lastPending ) ) )
-                    .arg( static_cast<qulonglong>( waitTimer->elapsed() ) )
-                    .arg( kAutoCalibrationWaitBoundMs )
-                    .arg( *previewsSeen ) );
-            clearLookAssistProgress();
-            maybeResumeAutoPlayNextAfterLookAssist( receipt );
+            expireWait( waitTimer->elapsed() );
         } );
 
         requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration" );
@@ -27816,6 +27833,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
           && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
         ? m_clipOpenSourceStamp
         : visual_capture_source_difference::SourceWriteGuard::openStamp( m_pMlvObject->file, m_pMlvObject->filenum );
+    job.expectedClipIndex = DynamicLookAssistSampler::clipIndex( m_pMlvObject );
 
     // Bind smoke comparisons to the private worker snapshot. Hash the receipt
     // in memory so neither its contents nor external file paths enter the log.
