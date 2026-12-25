@@ -4,6 +4,7 @@
 #include "../common/minitest.h"
 
 #include "../../platform/qt/DynamicLookSet.h"
+#include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/ResizePlaybackPolicy.h"
 
 #include <algorithm>
@@ -1470,4 +1471,151 @@ TEST(LookAssistDynamicSet, AJobThatCannotRunIsNotKeptAndTheFiguresOutliveACancel
     looks.start( identityOf( 3, 120 ), snapshot, []() {} );
     ASSERT_FALSE( looks.hasJob );
     ASSERT_EQ( 2, looks.sets );
+}
+
+TEST(LookAssistDynamicSet, BuildingLastsUntilTheNewestJobEndsWhateverEndsIt)
+{
+    // What automated Play waits for (MainWindow::automatedLookState). An end that kept it true would use up the whole wait.
+    const Identity id = identityOf( 1, 40 );
+    const auto curveOf40 = []() {
+        auto snapshot = std::make_shared<FakeSnapshot>();
+        snapshot->list = exposures( 40 );
+        snapshot->onBuild = entryOf;
+        return snapshot;
+    };
+
+    // A whole set: true from the start to the last build and its call, then false, also while the last publication waits.
+    {
+        FakeLooks looks( false );
+        ASSERT_FALSE( looks.builder.building() );
+        int seen = 0;
+        auto snapshot = curveOf40();
+        snapshot->onTuples = [&]( const std::function<bool()> & ) { seen += looks.builder.building(); return exposures( 40 ); };
+        snapshot->onBuild = [&]( const Tuple &t ) { seen += looks.builder.building(); return entryOf( t ); };
+        looks.start( id, snapshot, [&]() { seen += looks.builder.building(); } );
+        ASSERT_TRUE( looks.builder.building() );
+        looks.builder.runPending();
+        ASSERT_EQ( 1 + 40 + 3, seen );
+        ASSERT_FALSE( looks.builder.building() );
+        ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) ); // the first playing tick
+        ASSERT_EQ( 40, static_cast<int>( looks.set->items.size() ) );
+        // Freeing what was retired is not building.
+        looks.builder.retire( entryOf( {} ) );
+        ASSERT_FALSE( looks.builder.building() );
+    }
+    // No memory for the list, no room for the first or a later grade, and no grade that can be built.
+    for( int end = 0; end < 4; ++end )
+    {
+        FakeLooks looks( false );
+        int asked = 0;
+        auto snapshot = curveOf40();
+        if( end == 0 ) snapshot->onTuples = []( const std::function<bool()> & ) -> std::vector<Tuple> { throw std::bad_alloc(); };
+        if( end == 3 ) snapshot->onBuild = []( const Tuple & ) { return std::shared_ptr<FakeEntry>(); };
+        looks.start( id, snapshot, []() {}, [&]() { return end != 1 && ( end != 2 || ++asked <= 20 ); } );
+        ASSERT_TRUE( looks.builder.building() );
+        looks.builder.runPending();
+        ASSERT_FALSE( looks.builder.building() );
+    }
+    // A cancel ends it at once, before the job runs and in the middle of a build. A new job in that build is building.
+    for( const bool replaced : { false, true } )
+    {
+        FakeLooks looks( false );
+        looks.start( id, curveOf40(), []() {} );
+        looks.dropSet();
+        ASSERT_FALSE( looks.builder.building() );
+        int builds = 0;
+        auto snapshot = curveOf40();
+        snapshot->onBuild = [&]( const Tuple &t ) {
+            ASSERT_TRUE( looks.builder.building() );
+            if( ++builds == 5 )
+            {
+                looks.dropSet();
+                ASSERT_FALSE( looks.builder.building() );
+                if( replaced ) looks.start( identityOf( 2, 40 ), curveOf40(), []() {} );
+                ASSERT_EQ( replaced, looks.builder.building() );
+            }
+            return entryOf( t );
+        };
+        looks.start( id, snapshot, []() {} );
+        looks.builder.runPending();
+        ASSERT_EQ( 5, builds );
+        ASSERT_FALSE( looks.builder.building() );
+    }
+    // No snapshot, and a stopped builder.
+    FakeLooks looks( false );
+    looks.start( id, nullptr, []() {} );
+    ASSERT_FALSE( looks.builder.building() );
+    looks.start( id, curveOf40(), []() {} );
+    looks.builder.stopAndJoin();
+    ASSERT_FALSE( looks.builder.building() );
+}
+
+TEST(LookAssistDynamicSet, TimingSweepAutomatedPlayStartsWithTheWholeSetOrIsRefusedAtTheDeadline)
+{
+    // The loop of MainWindow::waitForAutomatedLookAssist on a fake clock, with the real builder and the real readiness rule: ask for a
+    // refusal, else start when ready, else pump and ask again. Every grade takes buildMs. The end of the last build is swept across the
+    // deadline and on both sides of it, for every number of publications, for a landing early and late in the budget, and for both polls.
+    const int deadline = look_assist_lifecycle::automatedLookTimeoutMs;
+    int points = 0, started = 0, refused = 0;
+    for( const int grades : { 1, 16, 17, 40, 121, 248 } )
+    {
+        for( const int landing : { 0, 90000, 179000 } )
+        {
+            for( const int poll : { 25, 250 } ) // about one turn of the wait loop, and the Auto Play Next timer
+            {
+                std::vector<double> ends = { landing + 1.0, landing + 68.0 * grades };
+                for( int off = -1000; off <= 1000; off += 50 ) ends.push_back( deadline + off );
+                for( const double end : ends )
+                {
+                    if( end <= landing ) continue;
+                    const double buildMs = ( end - landing ) / grades;
+                    FakeLooks looks( false );
+                    double now = landing;
+                    double nextPoll = landing;
+                    double startedAt = -1.0, refusedAt = -1.0;
+                    const auto ask = [&]() {
+                        const double at = nextPoll;
+                        nextPoll += poll;
+                        if( startedAt >= 0.0 || refusedAt >= 0.0 ) return;
+                        look_assist_lifecycle::AutomatedLook look;
+                        look.enabled = look.gradeLanded = look.needsCurve = look.curveApplied = true;
+                        look.busy = looks.builder.building();
+                        if( look.refusal( true, static_cast<qint64>( at ), false ) ) refusedAt = at;
+                        else if( look.ready() ) startedAt = at;
+                    };
+                    auto snapshot = std::make_shared<FakeSnapshot>();
+                    snapshot->list = exposures( grades );
+                    int built = 0;
+                    snapshot->onBuild = [&]( const Tuple &t ) {
+                        now = landing + ++built * buildMs;
+                        if( built == grades ) now = end;
+                        while( nextPoll < now ) ask();
+                        return entryOf( t );
+                    };
+                    looks.start( identityOf( 1, grades ), snapshot, []() {} ); // the calls of the publications come late
+                    looks.builder.runPending();
+                    ASSERT_EQ( grades, built );
+                    while( startedAt < 0.0 && refusedAt < 0.0 ) ask();
+
+                    const double firstPollAfter = landing + std::ceil( ( end - landing ) / poll ) * poll;
+                    if( firstPollAfter < deadline )
+                    {
+                        ASSERT_NEAR( firstPollAfter, startedAt, 0.001 ); // no earlier than the last grade, and at the first poll after it
+                        ASSERT_TRUE( looks.install( []( FakeEntry & ) {} ) );
+                        for( const Tuple &t : exposures( grades ) ) ASSERT_TRUE( looks.lookup( t ).source == Source::Exact );
+                        ++started;
+                    }
+                    else
+                    {
+                        ASSERT_TRUE( startedAt < 0.0 );
+                        ASSERT_TRUE( refusedAt >= deadline && refusedAt < deadline + poll );
+                        ++refused;
+                    }
+                    ++points;
+                }
+            }
+        }
+    }
+    std::printf( "[automated-wait] points=%d started=%d refused=%d\n", points, started, refused );
+    ASSERT_TRUE( started > 0 && refused > 0 );
 }

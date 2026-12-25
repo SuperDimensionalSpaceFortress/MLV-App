@@ -11747,7 +11747,9 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     look.busy = m_lookAssistPump.sessionOpen()
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
         || m_lookAssistFallbackRetryInProgress
-        || m_dynamicLookAssistSampler.isSamplingInFlight();
+        || m_dynamicLookAssistSampler.isSamplingInFlight()
+        // The worker still builds the grades of the landed curve.
+        || m_dynamicLook.builder.building();
     look.needsCurve = receipt->lookAssistDynamic() && getMlvFrames( m_pMlvObject ) > 1;
     look.safetyFallback = m_lookAssistSafetyFallbackReceipts.contains( receipt );
     look.curveApplied = m_activeDynamicLookReceipt == receipt

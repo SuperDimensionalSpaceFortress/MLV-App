@@ -661,6 +661,25 @@ TEST(LookAssistDynamicSetWiring, EveryDynamicLookRedrawOfAHeldFrameGoesThroughTh
     ASSERT_TRUE(advance > 0 && poll > advance && decision > poll);
 }
 
+TEST(LookAssistDynamicSetWiring, AutomatedPlayWaitsWhileTheGradeSetIsBuilding)
+{
+    // A user's Play does not wait and shows the coarse grades first. Automated Play and Auto Play Next ask automatedLookState(), and the
+    // set of a landed curve is still building when the analysis is done. When the state is asked is the business of its callers; what an
+    // unfinished set does to a wait is in TimingSweepAutomatedPlayStartsWithTheWholeSetOrIsRefusedAtTheDeadline.
+    const QString source = mainWindowCode();
+    ASSERT_TRUE(functionCode(source, QStringLiteral("look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()")).contains(
+        QRegularExpression(QStringLiteral("look\\.busy = m_lookAssistPump\\.sessionOpen\\(\\)[^;]*\\|\\| m_dynamicLook\\.builder\\.building\\(\\);"))));
+    ASSERT_EQ(1, static_cast<int>(source.count(QStringLiteral("m_dynamicLook.builder.building()"))));
+    // The set the wait is for: the landing starts it before it lets Auto Play Next go on, and that asks for the state and keeps its timer.
+    const QString landing = functionCode(source, QStringLiteral("void MainWindow::startDynamicLookAssistSamplingForReceipt("));
+    const int starts = landing.indexOf(QStringLiteral("startDynamicLookSet( identity );"));
+    ASSERT_TRUE(starts > 0 && landing.indexOf(QStringLiteral("maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );")) > starts);
+    ASSERT_TRUE(functionCode(source, QStringLiteral("void MainWindow::scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket )"))
+        .contains(QRegularExpression(QStringLiteral(
+            "&& !state\\.failed && !state\\.ready\\(\\);\\s*if\\( lookAssistStillBusy && m_nextClipAdmission\\.remainingMs\\(\\) > 0 \\)\\s*\\{\\s*"
+            "scheduleAutoPlayNextSafetyTimeout\\( pendingReceipt, ticket \\);\\s*return;"))));
+}
+
 TEST(LookAssistDynamicSetWiring, OnlyAnIsolatedAutomationRunCanHoldPlayWithoutADraw)
 {
     // playbackHandling's two measurement holds need m_automationPacingIsolated (the rows of measuredHoldReached are in
@@ -677,8 +696,9 @@ TEST(LookAssistDynamicSetWiring, OnlyAnIsolatedAutomationRunCanHoldPlayWithoutAD
         .contains(QStringLiteral("m_automationPacingIsolated = true;")));
     const QString literals = readSource(QStringLiteral("platform/qt/MainWindow.cpp"), false);
     ASSERT_EQ(4, static_cast<int>(literals.count(QStringLiteral("isolateAutomationPacing(")))); // the definition and the three below
-    ASSERT_TRUE(literals.contains(QStringLiteral(
-        "if( qEnvironmentVariableIntValue( \"MLVAPP_AUTOPLAY_SECONDS\" ) > 0 ) isolateAutomationPacing( \"autoplay\" );")));
+    ASSERT_TRUE(literals.contains(QRegularExpression(QStringLiteral(
+        "const int autoplaySeconds = qEnvironmentVariableIntValue\\( \"MLVAPP_AUTOPLAY_SECONDS\" \\);[^{}]*"
+        "if\\( autoplaySeconds > 0 \\)\\s*\\{[^{}]*isolateAutomationPacing\\( \"autoplay\" \\);\\s*\\}"))));
     ASSERT_TRUE(functionCode(literals, QStringLiteral("int MainWindow::runHeadlessPlaybackProfile("))
         .contains(QStringLiteral("isolateAutomationPacing( \"profile-entry\" );")));
     ASSERT_TRUE(functionCode(literals, QStringLiteral("int MainWindow::runGuiPlaybackSmoke("))

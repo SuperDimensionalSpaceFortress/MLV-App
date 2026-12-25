@@ -401,6 +401,13 @@ public:
         const uint64_t play = m_refusedInPlay;
         return play != 0 && play != m_play;
     }
+    // The newest job is still to run or running: it may build another grade. False once it ended, whatever ended it, so a wait for it
+    // always ends. A set in the outbox does not count: the first playing tick takes it before it draws.
+    bool building( void ) const
+    {
+        std::lock_guard<std::mutex> lock( m_mutex );
+        return !m_pending.empty() || ( m_running != 0 && m_running == m_serial );
+    }
     void runPending( void ) { while( runOnce( false ) ) {} }
 
 private:
@@ -435,6 +442,7 @@ private:
             if( m_stopped || !ready() ) return false;
             job.swap( m_pending );
             serial = m_serial;
+            m_running = job.empty() ? 0 : serial;
             m_busy = true;
         }
         freeRetired();
@@ -443,6 +451,7 @@ private:
         job.clear();
         std::unique_lock<std::mutex> lock( m_mutex );
         if( ranOut && m_serial == serial ) m_ranOut = true;
+        m_running = 0;
         m_busy = false;
         lock.unlock();
         m_idle.notify_all();
@@ -521,6 +530,7 @@ private:
     std::atomic<bool> m_ranOut{ false }; // written under the mutex
     std::atomic<uint64_t> m_play{ 1 };          // the last Play begun, written by the owner
     std::atomic<uint64_t> m_refusedInPlay{ 0 }; // the Play of the question that got no room, 0: none; written under the mutex
+    uint64_t m_running = 0; // the serial of the job the worker has in hand, 0: none; a cancel or a new job moves m_serial past it
     bool m_busy = false;
     std::atomic<bool> m_stopped{ false };
     Thread m_thread;
