@@ -1147,10 +1147,14 @@ class HelperBehaviourTests(unittest.TestCase):
     # r4 (pass r3b A3): the older rows never go, so the stop polls to the end of its budget, where one slow listing reads as a failed one. Under
     # that seam (ffxRoot), the first listing begun after the root exited that shows the tree as it will stay is kept and every later poll gets
     # it, with no process query. As it will stay: of the root and its descendants since the baseline, a childless root leaves none listed; a
-    # root-only kill of a root with a child (ffxChildLives) leaves them listed and still running. And no possible orphan beside the injected rows.
+    # root-only kill of a root with a child (ffxChildLives) leaves them listed and still running. A possible orphan in it leaves once it is gone.
     _KEEP_LISTING = KILL_TRIAL_ROWS_PS + (
         "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new(); $global:ffxSeenMs = $null\n"
         "$global:ffxRoot = $null; $global:ffxBase = @(); $global:ffxChildLives = $false; $global:ffxReplay = $null\n"
+        # shown gone: no process on the pid, or one whose readable creation time is another's. An unreadable time shows nothing.
+        "function global:Test-ListedProcessGone($Id, $Ticks) {\n"
+        "    $p = Get-Process -Id ([int]$Id) -ErrorAction SilentlyContinue\n"
+        "    $null -eq $p -or ($null -ne $Ticks -and $null -ne $p.StartTime -and -not (Test-ListedProcessRuns $Id $Ticks)) }\n"
         "function global:Test-FixtureSettled($Table) {\n"
         "    $before = [System.Collections.Generic.HashSet[string]]::new()\n"
         "    foreach ($r in $global:ffxBase) { if ($null -ne $r.startUtc) { [void]$before.Add(\"$($r.id)/$($r.startUtc.Ticks)\") } }\n"
@@ -1166,13 +1170,14 @@ class HelperBehaviourTests(unittest.TestCase):
         # rounded UP: ElapsedMilliseconds truncates, and 4000.8 ms is past a 4000 ms budget
         "  function script:Save-SeenMs { $own = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($own) { $global:ffxSeenMs = [int][math]::Ceiling($own.Elapsed.TotalMilliseconds) } }\n"
         "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
-        "    if ($null -ne $global:ffxReplay) { $table = $global:ffxReplay } else {\n"
+        # a possible orphan the kept listing holds is dropped from a later poll once it is shown gone, as a new listing would drop it
+        "    if ($null -ne $global:ffxReplay) { $table = @($global:ffxReplay | Where-Object { -not ($global:ffxStrays.Contains([int]$_.id) -and (Test-ListedProcessGone $_.id $(if ($null -ne $_.startUtc) { $_.startUtc.Ticks }))) }) } else {\n"
         "      $exited = $null -ne $global:ffxRoot -and $global:ffxRoot.HasExited\n"
         "      $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld\n"
-        "      if ($exited -and (Test-FixtureSettled $table) -and -not @(Get-FixtureStrays $table).Count) { $global:ffxReplay = $table } }\n"
+        "      if ($exited -and (Test-FixtureSettled $table)) { $global:ffxReplay = $table; $global:ffxStrays = [System.Collections.Generic.HashSet[int]]::new([int[]]@(Get-FixtureStrays $table | ForEach-Object { [int]$_.id })) } }\n"
         "    $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
-        # adversary 2cf6302e-A2: a possible orphan may exit, so a listing that holds one is not yet the tree as it will stay. By the module's
-        # own rule over the stop's listings; the injected rows never go and do not count.
+        # adversary 2cf6302e-A2: the possible orphans of the kept listing, which may exit. By the module's own rule over the stop's listings;
+        # the injected rows never go and are none of them. A busy host has long-lived ones, so they must not stop the listing being kept.
         "  function script:Get-FixtureStrays($Table) {\n"
         "    $listings = [System.Collections.Generic.List[object]]::new(); $listings.Add(@($global:ffxBase))\n"
         "    for ($n = 1; $n -lt $global:ffxTables.Count; $n++) { $listings.Add($global:ffxTables[$n]) }; $listings.Add(@($Table))\n"
@@ -1360,11 +1365,12 @@ class HelperBehaviourTests(unittest.TestCase):
             "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
             "    $global:queries++; $post = $global:queries - 2; $global:harness\n"
             "    if ($post -le 0) { if ($global:queries -eq 2) { $global:rootRow; if ($env:FFX_CHILD) { $global:childRow } }; return }\n"
-            "    $good = if ($env:FFX_CASE -in 'dying', 'orphan') { 2 } else { 1 }\n"
+            "    $good = if ($env:FFX_CASE -eq 'dying') { 2 } else { 1 }\n"
             # 'root-runs' and 'reused' are never settled, so their later queries must be answered
             "    if ($post -gt $good -and $env:FFX_CASE -notin 'root-runs', 'reused') { throw 'listing past its bound' }\n"
-            # 'orphan': an unrelated new process with a dead parent, in the first listing after the kill only
-            "    if ($env:FFX_CASE -eq 'orphan' -and $post -eq 1) { Row 900301 900299 $self }\n"
+            # an unrelated new process with a dead parent in the first listing after the kill: 'orphan' is a number no process has (it has
+            # exited), 'orphan-runs' is this process (it stays)
+            "    if ($env:FFX_CASE -in 'orphan', 'orphan-runs' -and $post -eq 1) { Row $(if ($env:FFX_CASE -eq 'orphan') { 900301 } else { $PID }) 900299 $self }\n"
             "    if ($env:FFX_CASE -eq 'lives' -or ($env:FFX_CASE -in 'dying', 'reused' -and $post -eq 1)) { $global:childRow } } }\n"
             + self._KEEP_LISTING
             + "$b = Get-PinnedPayloadBaseline\n"
@@ -1373,11 +1379,14 @@ class HelperBehaviourTests(unittest.TestCase):
             "$p | Add-Member ScriptMethod WaitForExit { param($Ms) $this.HasExited }\n"
             + self._OLDER_CHILDREN
             + f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
-            "[ordered]@{ killError = $r.killError; queries = $global:queries; polls = $global:ffxTables.Count; child = $global:childRow.id } | ConvertTo-Json -Compress\n"
+            "[ordered]@{ killError = $r.killError; queries = $global:queries; polls = $global:ffxTables.Count; child = $global:childRow.id; self = $PID\n"
+            "            last = @($global:ffxTables[$global:ffxTables.Count - 1] | ForEach-Object { $_.id }) } | ConvertTo-Json -Compress\n"
         )
         # 'reused' under a root-only kill: the listed child's number is another running process's, so that listing is not the tree as it will stay
-        # 'orphan' (adversary 2cf6302e-A2): a listing that holds a possible orphan is not kept, so an orphan that exits is gone from the next one
-        for case, child, queries in (("gone", "", 3), ("lives", "PING.EXE", 3), ("dying", "", 4), ("orphan", "", 4), ("reused", "PING.EXE", None), ("root-runs", "", None)):
+        # the orphans (adversary 2cf6302e-A2): the listing is kept either way; an orphan that has exited is gone from the later polls, a running
+        # one stays in them
+        for case, child, queries in (("gone", "", 3), ("lives", "PING.EXE", 3), ("dying", "", 4), ("orphan", "", 3), ("orphan-runs", "", 3),
+                                     ("reused", "PING.EXE", None), ("root-runs", "", None)):
             with self.subTest(case=case):
                 proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
                                       timeout=120, env=dict(os.environ, FFX_CASE=case, FFX_CHILD=child))
@@ -1388,6 +1397,9 @@ class HelperBehaviourTests(unittest.TestCase):
                 # None: no listing is ever kept (a root that is still running proves none is from after the kill; a reused number is no live child)
                 self.assertEqual(got["queries"], got["polls"] if queries is None else queries, got)
                 self.assertEqual(str(got["child"]) in re.findall(r"\d+", got["killError"].split("still running")[0]), case == "lives", got)
+                if case.startswith("orphan"):
+                    self.assertNotIn(900301, got["last"], got)
+                    self.assertEqual(got["self"] in got["last"], case == "orphan-runs", got)
 
     def test_the_child_the_harness_watches_is_never_an_older_process_that_names_the_roots_id(self) -> None:
         # adversary fe29eacb-A3: rows are the query's answer, the older one first
