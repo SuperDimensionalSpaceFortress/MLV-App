@@ -851,18 +851,26 @@ class CorePartitionGeneratorTests(unittest.TestCase):
         """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3 (adversary 28934e80 A1): B1 lifts the helper from the generator's source by its first assignment and
         each function's definition, so a later rewrite of either (before or inside the splice) would reach the job and not B1 or its digest pin. The
         helper the generated job runs must tokenize as the lifted text does, through the generator's own line filter. The mutant, first: the lifted text
-        with its poll rewritten must not match, so the comparison can fail."""
-        blob = re.search(r"(?m)^\$CorePartitionHelperEncoded = '([A-Za-z0-9+/=]+)'$", self.job("a"))
-        self.assertIsNotNone(blob, "job a carries no encoded helper")
+        with its poll rewritten, or a culture-ignorable character inside a string, must not match, so the comparison can fail. Every partition arm carries the
+        same payload and launches it as emitted (adversary 03aa2d05 A1, A2): a job that rebinds it before the launch is refused."""
+        jobs = {key: self.job(key) for key in ("a", "b1", "b2", "cuda-b2")}
+        blobs = {key: re.findall(r"(?m)^\$CorePartitionHelperEncoded = '([A-Za-z0-9+/=]+)'$", text) for key, text in jobs.items()}
+        self.assertEqual([len(found) for found in blobs.values()], [1] * len(jobs), "a job does not carry exactly one encoded helper")
+        self.assertEqual(len({found[0] for found in blobs.values()}), 1, "the arms carry different helpers")
+        for key, text in jobs.items():
+            with self.subTest(job=key):
+                self.assertEqual(helper_launch_faults(text), [])
+                for planted in ("$CorePartitionHelperEncoded = 'x'", "$corepartitionhelperencoded += 'x'", "$cpPsi.Arguments = 'x'", "$cpPsi = $other"):
+                    self.assertNotEqual(helper_launch_faults(text.replace(HELPER_LAUNCH, planted + "\n" + HELPER_LAUNCH)), [], planted)
         emitted = self.tmp / "emitted-helper.ps1"
-        emitted.write_bytes(base64.b64decode(blob.group(1)).decode("utf-16-le").encode("utf-8"))
+        emitted.write_bytes(base64.b64decode(blobs["a"][0]).decode("utf-16-le").encode("utf-8"))
         script = self.tmp / "emitted-helper-check.ps1"
         script.write_text(EMITTED_HELPER_CHECK, encoding="utf-8")
         proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_EMITTED": str(emitted)})
         self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
         got = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertGreater(got["tokens"], 1000, got)
-        self.assertEqual([got["mutant"], got["emitted"]], [False, True], f"the job's helper is not the text B1 pins: {got}")
+        self.assertEqual([got["mutants"], got["accepted"], got["emitted"]], [5, 0, True], f"the job's helper is not the text B1 pins: {got}")
 
     def test_unset_arguments_emit_the_job_the_generator_emits_with_its_core_partition_seam_off(self) -> None:
         """r6 (BACHELOR-CUDA-PRESENTMON-CSV-MISSING-1): the no-feature job comes from this tree's own generator, so an edit elsewhere in the
@@ -2975,12 +2983,33 @@ function Get-CpTokens([string]$Text) {
 $lifted = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
 $lifted = $lifted + "`n" + $hb
 $lifted = @($lifted -split "\r?\n" | ForEach-Object { $_.TrimStart() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') }) -join "`n"
-if (-not $lifted.Contains('Start-Sleep -m 200')) { throw 'the helper poll changed shape (the mutant anchor)' }
+foreach ($a in 'Start-Sleep -m 200', "'OrdinalIgnoreCase'") { if (-not $lifted.Contains($a)) { throw "the helper changed shape (the mutant anchor $a)" } }
 $want = (Get-CpTokens $lifted) -join "`n"
 $got = Get-CpTokens ([IO.File]::ReadAllText($env:CP_EMITTED))
-[ordered]@{ tokens = @($got).Count; emitted = (($got -join "`n") -ceq $want)
-    mutant = (((Get-CpTokens $lifted.Replace('Start-Sleep -m 200', 'Start-Sleep -m 2e3')) -join "`n") -ceq $want) } | ConvertTo-Json -Compress
+# Ordinal, never -ceq: that is a culture comparison, which ignores a soft hyphen or a zero-width character inside a string.
+function Test-CpSame($Tokens) { [string]::Equals(($Tokens -join "`n"), $want, [StringComparison]::Ordinal) }
+$mutants = @($lifted.Replace('Start-Sleep -m 200', 'Start-Sleep -m 2e3'))
+foreach ($c in 0x00AD, 0x200B, 0x200D, 0xFEFF) { $mutants += $lifted.Replace("'OrdinalIgnoreCase'", "'Ordinal" + [char]$c + "IgnoreCase'") }
+[ordered]@{ tokens = @($got).Count; emitted = (Test-CpSame $got); mutants = $mutants.Count
+    accepted = @($mutants | Where-Object { Test-CpSame (Get-CpTokens $_) }).Count } | ConvertTo-Json -Compress
 """
+
+# The one line of a generated job that hands the helper its payload (adversary 03aa2d05 A1).
+HELPER_LAUNCH = ('$cpPsi = [Diagnostics.ProcessStartInfo]::new("$env:ProgramFiles\\PowerShell\\7\\pwsh.exe", "-NoLogo -NoProfile -NonInteractive '
+                 '-ExecutionPolicy Bypass -EncodedCommand $CorePartitionHelperEncoded")')
+
+
+def helper_launch_faults(job: str) -> list[str]:
+    """Why a generated job may not hand its helper the payload it was emitted with: the variable is named exactly twice (its one literal and the launch
+    line, so nothing rebinds it), the launch line is the known one, and the start info is bound once and its arguments never rewritten."""
+    faults = []
+    if len(re.findall("CorePartitionHelperEncoded", job, re.I)) != 2:
+        faults.append("the payload variable is named other than twice")
+    if job.count(HELPER_LAUNCH) != 1:
+        faults.append("the launch line changed")
+    if len(re.findall(r"\$cpPsi\s*[-+]?=", job, re.I)) != 1 or re.search(r"\$cpPsi\.Arg", job, re.I):
+        faults.append("the start info is rebound or its arguments rewritten")
+    return faults
 
 # r10 B1 (sol r9 B1), the real helper body with a process double for the measured app (never MLVApp) and a stub counter category (the counters are not
 # under test; a real read can take hundreds of ms inside a poll). 2.5 s after its first sighting the double's affinity read, which the helper makes after
@@ -3804,7 +3833,7 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
         none sees none, and a run that asks for one sees that one and no other. The names (CP_*_MS, CP_*_UTC, CP_HOST_PAUSE) are read from this file, so a new
         knob of those shapes that FIXTURE_KNOBS misses fails here."""
         source = Path(__file__).read_text(encoding="utf-8")
-        knobs = sorted(set(re.findall(r"\$env:(CP_(?:[A-Z_]*_(?:MS|UTC)|HOST_PAUSE))\b", source)))
+        knobs = sorted(set(re.findall(r"\$env:(CP_(?:[A-Z0-9_]*_(?:MS|UTC)|HOST_PAUSE))\b", source)))
         self.assertIn("CP_HOST_PAUSE", knobs, "the knob scan no longer finds the host pause")
         self.assertGreaterEqual(len(knobs), 8, knobs)
         echo = "$o = [ordered]@{}\nforeach ($n in ($env:CP_KNOB_NAMES -split ',')) { $o[$n] = [string][Environment]::GetEnvironmentVariable($n) }\n$o | ConvertTo-Json -Compress\n"
