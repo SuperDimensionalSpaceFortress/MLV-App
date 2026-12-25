@@ -1826,6 +1826,20 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         }
         else if( safetyOutcome.finalAction == LookAssistSafetyAction::RevertBaseline )
         {
+            const bool isAwbCastOnlyWarning =
+                safetyOutcome.finalWarning == QStringLiteral("global-green-cast")
+                || safetyOutcome.finalWarning == QStringLiteral("processed-floor-lifted-awb-risk")
+                || safetyOutcome.finalWarning == QStringLiteral("processed-floor-lifted-post-invalid")
+                || safetyOutcome.finalWarning == QStringLiteral("unverified-wb-shift-post-invalid");
+            const bool preserveExposureLift = isAwbCastOnlyWarning && preset.exposure > 0;
+            const int savedExposure = preset.exposure;
+            const int savedContrast = receipt->contrast();
+            const int savedPivot = receipt->pivot();
+            const int savedShadows = receipt->shadows();
+            const int savedHighlights = receipt->highlights();
+            const int savedVibrance = receipt->vibrance();
+            const int savedSaturation = receipt->saturation();
+
             headlessSafetyFallback = true;
             restoreHeadlessLookAssistBaseline( receipt );
             applyRawLevelsToRuntime( receipt, mlvObject, processingObject, true );
@@ -1839,15 +1853,32 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             llrpResetBpmStatus( mlvObject );
             flavor = LookAssistFlavor::Classic;
             receipt->setLookAssistFlavor( QStringLiteral("classic") );
-            preset.exposure = receipt->exposure();
+            if( preserveExposureLift )
+            {
+                // Keep the conservative WB rollback while preserving safe tone/exposure lift so
+                // dark/night clips do not get crushed back to exposure=0 on an AWB/cast warning.
+                preset.exposure = savedExposure;
+                receipt->setExposure( savedExposure );
+                receipt->setContrast( savedContrast );
+                receipt->setPivot( savedPivot );
+                receipt->setShadows( savedShadows );
+                receipt->setHighlights( savedHighlights );
+                receipt->setVibrance( savedVibrance );
+                receipt->setSaturation( savedSaturation );
+            }
+            else
+            {
+                preset.exposure = receipt->exposure();
+            }
             finalTemperature = receipt->temperature() == -1 ? baseTemperature : receipt->temperature();
             finalTint = receipt->tint();
             filmGrade = QStringLiteral("none");
             BatchLogger::out( QStringLiteral(
-                "[BATCH] LOOK_ASSIST safety_fallback frame=%1 warning=%2 decision=%3\n" )
+                "[BATCH] LOOK_ASSIST safety_fallback frame=%1 warning=%2 decision=%3%4\n" )
                 .arg( frameIndex )
                 .arg( safetyOutcome.finalWarning )
-                .arg( autoWhiteBalanceDecision ) );
+                .arg( autoWhiteBalanceDecision )
+                .arg( preserveExposureLift ? QStringLiteral(" exposure_kept=%1").arg( savedExposure ) : QString() ) );
         }
     }
     // Appended after flavor=, and only for Film, Vision50d and Alexa, so a Classic or Cinematic line stays byte-identical. No '%'
