@@ -3,6 +3,7 @@
 #include "../common/test_artifacts.h"
 #include "../common/test_runtime.h"
 
+#include "look_assist_sampler_test_child.h"
 #include "playback_path_test_state.h"
 
 #include "../../src/debug/ForceSingleThread.h"
@@ -355,6 +356,11 @@ int main(int argc, char ** argv)
         qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
     }
 #endif
+    // This executable started as the Look Assist sampler child of one of its own tests: no GUI application.
+    const int samplerChildExit = lookAssistSamplerTestChild(argc, argv);
+    if (samplerChildExit >= 0) {
+        return samplerChildExit;
+    }
     QGuiApplication app(argc, argv);
 
     /* Hosted CI can opt into the existing minidump/log handler without

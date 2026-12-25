@@ -12,6 +12,21 @@
  *        test_batch_render_stage_timing.cpp) with its own environment.
  */
 
+// The seams of StageTiming.h, so they are defined before any include. NULL except in the children that force a schedule. A
+// hook runs once, on the first thread that gets to its seam, and the other thread does all its work inside it: the order is
+// fixed, and nothing waits on time.
+static void (*g_beforeStageTimingOpenHook)() = nullptr;
+static void (*g_beforeStageTimingSettleHook)() = nullptr;
+static void runStageTimingHookOnce(void (*&hook)())
+{
+    if (!hook) return;
+    void (* const run)() = hook;
+    hook = nullptr;
+    run();
+}
+#define MLV_STAGE_TIMING_BEFORE_OPEN_FOR_TEST() runStageTimingHookOnce(g_beforeStageTimingOpenHook)
+#define MLV_STAGE_TIMING_BEFORE_SETTLE_FOR_TEST() runStageTimingHookOnce(g_beforeStageTimingSettleHook)
+
 #include "../common/minitest.h"
 
 #include "mlv_pipeline_fixture.h"
@@ -21,7 +36,9 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -30,10 +47,12 @@
 #include <QTemporaryDir>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <initializer_list>
 #include <iostream>
 #include <mutex>
@@ -405,7 +424,8 @@ struct ChildRun
 };
 
 ChildRun runChild(const QString & mode, const QString & timingFile, bool timingOn,
-                  const QString & childTest = QStringLiteral("DualIsoAppliedStageLog.ChildRendersUnderTheReExec"))
+                  const QString & childTest = QStringLiteral("DualIsoAppliedStageLog.ChildRendersUnderTheReExec"),
+                  const QString & stderrFile = QString())
 {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove(QStringLiteral("MLVAPP_STAGE_TIMING"));
@@ -416,7 +436,8 @@ ChildRun runChild(const QString & mode, const QString & timingFile, bool timingO
 
     QProcess child;
     child.setProcessEnvironment(env);
-    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.setProcessChannelMode(stderrFile.isEmpty() ? QProcess::MergedChannels : QProcess::SeparateChannels);
+    if (!stderrFile.isEmpty()) child.setStandardErrorFile(stderrFile);   // truncated, not appended: `2>file`
     child.start(QCoreApplication::applicationFilePath(), { QStringLiteral("--gtest_filter=") + childTest });
     ChildRun run;
     if (!child.waitForStarted(30000)) return run;
@@ -664,5 +685,226 @@ TEST(DualIsoAppliedStageLog, ConcurrentRunsKeepEachGroupWholeUnderAForcedInterle
     for (int i = 0; i < expected.size(); ++i) {
         if (lines[i] != expected[i]) std::cerr << "line " << i << ": expected " << expected[i].toStdString() << "\n";
         ASSERT_TRUE(lines[i] == expected[i]);
+    }
+}
+
+// CI-FLAKE-STAGE-TIMING-RECORD-INTERLEAVE-1: a process has ONE handle on the stage-timing log, and a translation unit has ONE
+// stream for its whole life. With two append handles on the log, one handle's write can land over the other's: on Windows an
+// append is a seek to the end and then a write, under a lock each handle has for itself. A unit that changes from stderr to
+// the log can do the same when stderr is that file. Each way has its own test, and none depends on timing.
+namespace
+{
+
+// Runs `childTest` in `mode` with timing on and compares the log's whole text with the `expected` lines. The child runs
+// `childTest` alone, so it never gets back here. A `lateLog` is in a folder that is not there when the child starts.
+// `stderrIsTheLog` starts the child with `2>stage-timing.log`, a file that the child later links into that folder.
+void assertChildWritesExactly(const QString & mode, const QString & childTest, const QStringList & expected,
+                              bool lateLog = false, bool stderrIsTheLog = false)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString stderrFile = dir.filePath(QStringLiteral("stage-timing.log"));
+    const QString file = lateLog ? dir.filePath(QStringLiteral("not-there-yet/stage-timing.log")) : stderrFile;
+    const ChildRun run = runChild(mode, file, true, childTest, stderrIsTheLog ? stderrFile : QString());
+
+    QFile log(file);
+    QString text = log.open(QIODevice::ReadOnly | QIODevice::Text) ? QString::fromUtf8(log.readAll()) : QString();
+    // the test program's own first line on stderr
+    if (stderrIsTheLog && text.startsWith(QStringLiteral("[RECEIVED-FILTER]"))) text.remove(0, text.indexOf(QLatin1Char('\n')) + 1);
+    const QString expectedText = expected.join(QLatin1Char('\n')) + QLatin1Char('\n');
+    if (run.exitCode != 0 || text != expectedText) {
+        std::cerr << "mode " << mode.toStdString() << ", child output:\n" << run.output.toStdString() << "stage log:\n"
+                  << text.toStdString() << "expected:\n" << expectedText.toStdString();
+    }
+    ASSERT_TRUE(run.finished);
+    ASSERT_EQ(0, run.exitCode);
+    ASSERT_TRUE(run.output.contains(QStringLiteral("[PASS] ") + childTest));
+    ASSERT_TRUE(text == expectedText);
+}
+
+FILE * g_otherThreadsStream = nullptr;
+
+void anotherThreadTakesTheStream()
+{
+    std::thread([] { g_otherThreadsStream = mlv_stage_timing_stream(); }).join();
+}
+
+void makeTheLogsFolder()
+{
+    QDir().mkpath(QFileInfo(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")).path());
+}
+
+// The log opens from here on, as a second name of stderr's file, and another thread of this unit writes a group.
+void anotherThreadWritesAGroupOnceTheLogOpens()
+{
+    makeTheLogsFolder();
+    const std::filesystem::path name = QFileInfo(qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE")).filesystemFilePath();
+    std::filesystem::create_hard_link(name.parent_path().parent_path() / name.filename(), name);
+    std::thread([] {
+        const mlv_stage_timing_record_t records[] = { { "llrawproc", 4.0 }, { "llrawproc_dual_iso", 2.0 },
+                                                      { "llrawproc_dual_iso_applied", 0.0 } };
+        mlv_stage_timing_note_group(9, records, 3);
+    }).join();
+}
+
+} // namespace
+
+// Runs only under the re-exec below (the mode variable unset is a no-op pass).
+TEST(DualIsoAppliedStageLog, ChildWritesFromTwoTranslationUnitsUnderTheReExec)
+{
+    if (qgetenv(kChildModeVar) != "two_units") return;
+    ASSERT_TRUE(mlv_stage_timing_enabled());
+
+    // Not flushed: the record stays in this stream's buffer. The group (video_mlv.c) writes and flushes, so it takes this
+    // record out ahead of it when the two units share the stream, and passes it when they do not.
+    FILE * const stream = mlv_stage_timing_stream();
+    ASSERT_TRUE(stream != stderr);
+    std::fprintf(stream, "[mlv-stage-timing] frame=3 stage=test_unit ms=1.000\n");
+    mlvNoteLlrawprocStageGroupForTest(5, 4.0, 2.0, LLRP_DUAL_ISO_OUTCOME_APPLIED, 0);
+    std::fflush(stream);
+}
+
+TEST(DualIsoAppliedStageLog, TranslationUnitsShareOneStream)
+{
+    assertChildWritesExactly(
+        QStringLiteral("two_units"),
+        QStringLiteral("DualIsoAppliedStageLog.ChildWritesFromTwoTranslationUnitsUnderTheReExec"),
+        { QStringLiteral("[mlv-stage-timing] frame=3 stage=test_unit ms=1.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc ms=4.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso ms=2.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_applied ms=0.000") });
+}
+
+// Runs only under the re-exec below (the mode variable unset is a no-op pass).
+TEST(DualIsoAppliedStageLog, ChildRacesTheFirstOpenUnderTheReExec)
+{
+    if (qgetenv(kChildModeVar) != "first_open_race") return;
+    ASSERT_TRUE(mlv_stage_timing_enabled());
+
+    // Both threads find no log open. The other one opens it and has its stream before this one opens it again.
+    g_beforeStageTimingOpenHook = anotherThreadTakesTheStream;
+    FILE * const stream = mlv_stage_timing_stream();
+    ASSERT_TRUE(g_otherThreadsStream != nullptr && g_otherThreadsStream != stderr);
+    if (stream != g_otherThreadsStream) std::cerr << "the two threads got different streams\n";
+    ASSERT_TRUE(stream == g_otherThreadsStream);
+
+    // Not flushed, as above: the other unit's group comes after these two only if it has the same stream.
+    std::fprintf(g_otherThreadsStream, "[mlv-stage-timing] frame=0 stage=test_race ms=1.000\n");
+    std::fprintf(stream, "[mlv-stage-timing] frame=1 stage=test_race ms=1.000\n");
+    mlvNoteLlrawprocStageGroupForTest(5, 4.0, 2.0, LLRP_DUAL_ISO_OUTCOME_APPLIED, 0);
+
+    // The handle that lost is closed: on Windows a file that is still open here cannot be renamed.
+    std::fclose(stream);
+    const QString name = qEnvironmentVariable("MLVAPP_STAGE_TIMING_FILE");
+    ASSERT_TRUE(QFile::rename(name, name + QStringLiteral(".moved")));
+    ASSERT_TRUE(QFile::rename(name + QStringLiteral(".moved"), name));
+}
+
+TEST(DualIsoAppliedStageLog, ThreadsThatRaceTheFirstOpenShareOneStream)
+{
+    assertChildWritesExactly(
+        QStringLiteral("first_open_race"),
+        QStringLiteral("DualIsoAppliedStageLog.ChildRacesTheFirstOpenUnderTheReExec"),
+        { QStringLiteral("[mlv-stage-timing] frame=0 stage=test_race ms=1.000"),
+          QStringLiteral("[mlv-stage-timing] frame=1 stage=test_race ms=1.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc ms=4.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso ms=2.000"),
+          QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_applied ms=0.000") });
+}
+
+// The tests above fix the order of two threads, so an exchange made of a load and then a store would pass them. Here two
+// threads fill the same empty slot at once, many times, and must agree on every one. A correct exchange always passes.
+TEST(DualIsoAppliedStageLog, SlotKeepsOneStreamWhenTwoThreadsFillItAtOnce)
+{
+    constexpr int rounds = 20000;
+    char addresses[2] = {};   // stand for two streams; never read or written
+    std::vector<FILE *> filled(rounds, nullptr);
+    std::vector<FILE *> got[2] = { std::vector<FILE *>(rounds), std::vector<FILE *>(rounds) };
+    std::atomic<int> arrivals{ 0 };
+    const auto fill = [&](int who) {
+        for (int round = 0; round < rounds; ++round) {
+            arrivals.fetch_add(1);
+            for (int spins = 1; arrivals.load() < 2 * (round + 1); ++spins) {
+                if (spins % 256 == 0) std::this_thread::yield();
+            }
+            got[who][round] = mlv_stage_timing_fill_slot(&filled[round], reinterpret_cast<FILE *>(&addresses[who]));
+        }
+    };
+    std::thread other(fill, 1);
+    fill(0);
+    other.join();
+
+    int disagreements = 0;
+    for (int round = 0; round < rounds; ++round) {
+        if (got[0][round] != got[1][round] || got[0][round] != filled[round] || !filled[round]) ++disagreements;
+    }
+    ASSERT_EQ(0, disagreements);
+}
+
+// Runs only under the re-exec below (the mode variable unset is a no-op pass).
+TEST(DualIsoAppliedStageLog, ChildOpensTheLogLateUnderTheReExec)
+{
+    const QByteArray mode = qgetenv(kChildModeVar);
+    const bool stopsBeforeSettle = mode == "late_before_settle";
+    if (mode != "late_unit" && mode != "late_thread" && mode != "late_after_settle" && !stopsBeforeSettle) return;
+    ASSERT_TRUE(mlv_stage_timing_enabled());
+
+    if (mode == "late_unit" || mode == "late_thread") {
+        // The log's folder is missing, so the first open fails. In late_thread a second thread of this unit finds no log
+        // open either, and its own open succeeds after the first thread has settled the unit on stderr.
+        if (mode == "late_thread") {
+            g_beforeStageTimingOpenHook = [] { anotherThreadTakesTheStream(); makeTheLogsFolder(); };
+        } else {
+            anotherThreadTakesTheStream();
+            makeTheLogsFolder();
+        }
+        FILE * const stream = mlv_stage_timing_stream();
+        ASSERT_TRUE(g_otherThreadsStream == stderr);
+        if (stream != stderr) std::cerr << "one unit has two streams: stderr, then the log\n";
+        ASSERT_TRUE(stream == stderr);
+        ASSERT_TRUE(mlv_stage_timing_stream() == stderr);
+        mlvNoteLlrawprocStageGroupForTest(5, 4.0, 2.0, LLRP_DUAL_ISO_OUTCOME_APPLIED, 0);   // another unit: the log
+        return;
+    }
+
+    // stderr is the log's file, at an offset of its own. This thread's open fails; it stops there, before or after its
+    // unit has settled, while the log starts to open and another thread writes a group; then it writes its own record.
+    if (stopsBeforeSettle) g_beforeStageTimingSettleHook = anotherThreadWritesAGroupOnceTheLogOpens;
+    FILE * const stream = mlv_stage_timing_stream();
+    if (!stopsBeforeSettle) {
+        ASSERT_TRUE(stream == stderr);
+        anotherThreadWritesAGroupOnceTheLogOpens();
+    }
+    std::fprintf(stream, "[mlv-stage-timing] frame=7 stage=raw_uint16 ms=1.000\n");
+    std::fflush(stream);
+}
+
+// (adversary 7ec37874:A1) One failed open does not take the log away from the other units, and the unit that failed keeps
+// stderr. A handle that its own unit does not use is the log for the others.
+TEST(DualIsoAppliedStageLog, UnitThatCannotOpenTheLogKeepsStderrAndALaterUnitGetsTheLog)
+{
+    for (const char * mode : { "late_unit", "late_thread" }) {
+        assertChildWritesExactly(
+            QString::fromLatin1(mode),
+            QStringLiteral("DualIsoAppliedStageLog.ChildOpensTheLogLateUnderTheReExec"),
+            { QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc ms=4.000"),
+              QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso ms=2.000"),
+              QStringLiteral("[mlv-stage-timing] frame=5 stage=llrawproc_dual_iso_applied ms=0.000") },
+            true);
+    }
+}
+
+// (sol key r2 blocker on 3a6d551d) A record on its way to stderr must not land over a group of its own unit.
+TEST(DualIsoAppliedStageLog, RecordsOfOneUnitStayWholeWhenTheLogOpensLateAndStderrIsTheLog)
+{
+    for (const char * mode : { "late_after_settle", "late_before_settle" }) {
+        assertChildWritesExactly(
+            QString::fromLatin1(mode),
+            QStringLiteral("DualIsoAppliedStageLog.ChildOpensTheLogLateUnderTheReExec"),
+            { QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc ms=4.000"),
+              QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc_dual_iso ms=2.000"),
+              QStringLiteral("[mlv-stage-timing] frame=9 stage=llrawproc_dual_iso_applied ms=0.000"),
+              QStringLiteral("[mlv-stage-timing] frame=7 stage=raw_uint16 ms=1.000") },
+            true, true);
     }
 }

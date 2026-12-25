@@ -34,9 +34,11 @@ import contextlib
 import hashlib
 import inspect
 import io
+import itertools
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -44,6 +46,7 @@ import sys
 import tempfile
 import textwrap
 import types
+import unicodedata
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -366,6 +369,12 @@ SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_OFF_TWIN_LEGS)
 # cinematic flavor: no contact sheet inside the timed Play, so it is capture-matched with the OFF twin); test_la_onoff_ab_leg pins its shape and criteria.
 LA_ON_PACE_TWIN_LEGS = ("legs/m16-1243-display-windowed-s1-teampart-t16-la-on.json",)
 SHIPPED_LEGS = (*SHIPPED_LEGS, *LA_ON_PACE_TWIN_LEGS)
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: the debayer comparison legs (generatorArgs.playbackDebayer), new leg -> the committed leg it copies;
+# test_playback_debayer_leg pins their shape and criteria.
+DEBAYER_UNPACED_LEGS = {f"legs/m16-1243-debayer-{arm}-unpaced-fullscreen-s1.json": "legs/m16-1243-headroom-unpaced-fullscreen-s1.json"
+                        for arm in ("cpu-bilinear", "cpu-amaze", "cuda-amaze")}
+DEBAYER_LEGS = {**{rel.replace("-unpaced-", "-paced-"): "legs/m16-1243-pace-cinematic-fullscreen-s1.json" for rel in DEBAYER_UNPACED_LEGS}, **DEBAYER_UNPACED_LEGS}
+SHIPPED_LEGS = (*SHIPPED_LEGS, *DEBAYER_LEGS)
 assert len(set(SHIPPED_LEGS)) == len(SHIPPED_LEGS), "a shipped leg is listed twice"
 SHIPPED_LEGS_PS =", ".join(f"'{rel}'" for rel in SHIPPED_LEGS)
 OTHER_CLIP = "Z99-9999"
@@ -1823,6 +1832,10 @@ class RunnerHarness:
         path.write_text(json.dumps(spec), encoding="utf-8")
         return path
 
+    def run_log_lines(self, lines: list[str]) -> list[str]:
+        """The run log's lines, as written; a class whose reader needs whole app records in the app's order overrides it (test_playback_debayer_leg.py)."""
+        return lines
+
     def write_artifacts(self, summary: dict | None = None, manifest: dict | None = None, source_frames: dict | None | bool = True,
                         nonce: str | None = NONCE, sheet: bool = False, line: dict | None = None, observed_nonce: str | None | bool = True,
                         manifest_nonce: str | None | bool = True, log: bool = True, result: bool = True, isolated: str | None = "run_scoped",
@@ -1854,7 +1867,7 @@ class RunnerHarness:
         log_lines += list(extra_log_lines or [])
         log_lines += ["playback_smoke.summary session=1 reason=warmup source_advanced=1 required_source_frames=1 native_fps=23.976 pace_fps=23.976 fps_override=0 wrapped=0 wrap_count=0 run_nonce=" + "0" * 32,
                       "playback_smoke.measured_session id=3", summary_line]
-        log_bytes = ("\n".join(log_lines) + "\n").encode("utf-8")
+        log_bytes = ("\n".join(self.run_log_lines(log_lines)) + "\n").encode("utf-8")
         if log:
             (self.artifacts / "logs").mkdir(exist_ok=True)
             (self.artifacts / "logs" / "smoke-run.log").write_bytes(log_bytes)
@@ -2765,6 +2778,8 @@ class ModuleMutationMixin:
         path.parent.mkdir(parents=True)
         path.write_text(text, encoding="utf-8")
         shutil.copyfile(ROOT / "tools" / "profiling" / "gui-smoke-display-identity.ps1", path.parent.parent / "gui-smoke-display-identity.ps1")
+        for name in ("VenueChain.psm1", "VenueRawJson.psm1"):   # the strict leg-spec reader it loads from beside itself (VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3)
+            shutil.copyfile(DV / name, path.parent / name)
         return path
 
 
@@ -3884,6 +3899,16 @@ class PwshHarnessClassesCarryTheWindowsSkipTests(unittest.TestCase):
 
     def test_every_pwsh_harness_test_class_names_the_windows_skip(self) -> None:
         self.assertEqual(self.unskipped_harness_classes(Path(__file__).read_text(encoding="utf-8")), [])
+
+    def test_the_two_reader_classes_of_the_team_partition_card_name_the_windows_skip(self) -> None:
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r13: neither is built on a harness, so the pin above does not see them. SmokeSessionStartReadClassTests
+        # starts pwsh in every test and had no skip: about 440 s on ubuntu under a weight of 0.0, which ran shard 2/7 into its 30 minute limit (hosted job
+        # 159958484422). Both classes carry a windows weight and an ubuntu weight of 0.0
+        skips = {n.name: [d.id for d in n.decorator_list if isinstance(d, ast.Name)]
+                 for n in ast.parse(Path(__file__).read_text(encoding="utf-8")).body if isinstance(n, ast.ClassDef)}
+        for name in ("TeamPartitionEvidenceTests", "SmokeSessionStartReadClassTests"):
+            with self.subTest(name):
+                self.assertEqual(skips[name], ["requires_windows_pwsh"])
 
     def test_the_r19_shape_a_class_inserted_under_the_skip_is_caught(self) -> None:
         r19 = ("class EvidenceFactory(RunnerHarness):\n    pass\n\n\n@requires_windows_pwsh\nclass Mirror(unittest.TestCase):\n    pass\n\n\n"
@@ -9420,7 +9445,7 @@ class LegSpecSchemaTests(unittest.TestCase):
         TEARING flag). Every headroom leg says so in presentTearingExpectedReason; no other leg carries it, and the schema refuses it on any leg
         that is not unpaced at swap interval 0, so the exemption can never reach a paced or vsync leg."""
         tearing = (*HEADROOM_LEGS, *PARTITION_LEGS, *AGXOFF_UNPACED_LEGS, *AGXOFF_REMEASURE_LEGS, *UTIL_SAMPLE_LEGS, *UTIL_FULLSCREEN_STAGE_LEGS, *HEADROOM_UTIL_1457_LEGS, *DRIFT_LEGS,
-                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS)
+                   CPU_S1_HEAVY_UNPACED_LEG, *EVERY_FRAME_OLDEST_FIRST_LEGS, *DEBAYER_UNPACED_LEGS)
         for rel in tearing:
             spec = json.loads((DV / rel).read_text(encoding="utf-8"))
             self.jsonschema.validate(spec, self.schema)
@@ -9656,6 +9681,10 @@ class LegSpecSchemaTests(unittest.TestCase):
                 self.assertIn("legs/" + path.name, LA_ON_PACE_TWIN_LEGS, path.name)
                 self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertEqual(spec["legType"], "speed", path.name)
+                self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
+            elif spec["card"] == "VENUE-LEG-PLAYBACK-DEBAYER-ARG-1":   # the debayer comparison legs, named by backend, debayer and pacing
+                self.assertIn("legs/" + path.name, DEBAYER_LEGS, path.name)
+                self.assertEqual(spec["legId"], path.stem, path.name)
                 self.assertIs(spec["generatorArgs"]["forceLookAssist"], True, path.name)
             else:   # the scale-4 flavored look leg, or its scale-2 twin (LOOK-ASSIST-CINEMATIC-BENCH-PAIR-1), or that twin's AgX-off copy (LOOK-ASSIST-FILM-FLAVOR-2 r2)
                 self.assertIn(spec["legId"], (f"m16-1243-look-{flavor}", f"m16-1243-look-scale2-{flavor}", f"m16-1243-look-scale2-{flavor}-agxoff"), path.name)
@@ -19609,6 +19638,49 @@ class DueWakeDeliveryEvidenceTests(unittest.TestCase):
     def log(cls, *wake_lines: str, before: list | None = None) -> str:
         return "\n".join(["playback_smoke.measured_session id=3", *(before or []), *cls.play(3, *wake_lines)]) + "\n"
 
+    # PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the record as test_log_line_field.cpp (TheRunIdentityRecordIsExact) pins the builder's text
+    RUN_IDENTITY = ("playback_smoke.run_identity session=3 host=bachelor build=764a1ff0c53b+dirty backend=cuda backend_source=request backend_frames=600 "
+                    "backend_other_frames=3 native_fps=23.976 look_assist_start=0 look_assist=1 look_assist_landed=1 "
+                    "look_assist_dynamic=0 look_assist_flavor=classic render_size_last=1808x1134 source_size=3616x2268 "
+                    "view_size=3840x2160 fullscreen=1")
+
+    def test_the_run_identity_record_changes_no_reader(self) -> None:
+        # this row reads what the app writes: the same seventeen keys, in the builder's order
+        builder = (ROOT / "platform" / "qt" / "LogLineField.h").read_text(encoding="utf-8").split("inline QString runIdentityLine(", 1)[1]
+        self.assertEqual([item.split("=", 1)[0] for item in self.RUN_IDENTITY.split(" ")[1:]], re.findall(r'QStringLiteral\( "(\w+)=" \)', builder))
+        summary = ("playback_smoke.summary session=3 reason=reached presented_frames=603 presented_fps=23.900 scale_active_last=1 wrapped=0 "
+                   "native_fps=23.976 run_nonce=abc123")
+        location = " (C:/build/platform/qt/MainWindow.cpp:38790)"
+        base = ["playback_smoke.measured_session id=3", summary, "playback_smoke.pace_summary session=3 first_present_ms=40.000 paced_elapsed_ms=25000.000",
+                self.wake("post"), "playback_smoke.gpu_summary session=3 cpu_frames=2"]
+        after_pace = base[:3] + [self.RUN_IDENTITY] + base[3:]   # in front of the wake line, the hardest place for the due-wake reader
+        logs = {"without": base, "where the app prints it": base + [self.RUN_IDENTITY], "right after pace_summary": after_pace,
+                "with the log prefix and location": base[:3] + [self.PREFIX + self.RUN_IDENTITY + location] + base[3:],
+                # the control: the word session a second time, as a value or as a field
+                "control, a second session field": base[:3] + [self.RUN_IDENTITY + " session=3"] + base[3:],
+                "control, session as a value": base[:3] + [self.RUN_IDENTITY.replace("host=bachelor", "host=session")] + base[3:]}
+        cases = [(spec, "\n".join(lines) + "\n") for lines in logs.values() for spec in (self.POST, {})]
+        proc, wakes = run_pwsh_evidence_cases("Get-DvDueWakeDeliveryEvidence", cases)
+        self.assertIsNotNone(wakes, proc.stdout + proc.stderr)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "logs.json"
+            path.write_text(json.dumps(["\n".join(lines) + "\n" for lines in logs.values()]), encoding="utf-8")
+            proc, sums = run_pwsh_json("$ls = Get-Content -Raw -LiteralPath $env:DVE_LOGS -Encoding utf8 | ConvertFrom-Json\n"
+                                       "@($ls | ForEach-Object { Get-DvSmokeSummaryFields -LogText ([string]$_) }) | ConvertTo-Json -Compress -Depth 5 -AsArray",
+                                       DVE_LOGS=str(path))
+        self.assertIsNotNone(sums, proc.stdout + proc.stderr)
+        self.assertEqual((sums[0]["session"], sums[0]["fields"]["presented_frames"], sums[0]["fields"]["run_nonce"]), ("3", "603", "abc123"), sums[0])
+        self.assertEqual((wakes[0]["observed"], wakes[0]["verdict"], wakes[0]["blocks"]), ("post", "HONOURED", False), wakes[0])
+        for i, name in enumerate(logs):
+            with self.subTest(log=name):
+                self.assertEqual(sums[i], sums[0])
+                if name.startswith("control"):
+                    for v in wakes[2 * i:2 * i + 2]:
+                        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                        self.assertIn("DUE_WAKE_SESSION_BOUNDARY_UNREADABLE", v["reason"])
+                else:
+                    self.assertEqual(wakes[2 * i:2 * i + 2], wakes[:2])
+
     def test_honoured_only_when_the_measured_play_reports_the_post(self) -> None:
         for name, log in (("bare", self.log(self.wake("post"))), ("crash-forensics prefix", self.log(self.PREFIX + self.wake("post"))),
                           ("an earlier Play agrees", self.log(self.wake("post"), before=self.play(2, self.wake("post")))),
@@ -21662,9 +21734,11 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
                                   DVE_LOG=log)
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         # workers / look: a marker in a later line's location selects nothing; summary / presentedFps: the summary's location adds no field (r3 advisory A3)
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z): the pace_summary record's location path holds `=`, so it is not the
+        # exact line shape (a path with `=` could hide a field the record lost) and timelineFpsAfterFirstPresent reads None (fail closed; it read 59.9)
         self.assertEqual({"workers": out["workers"], "look": out["look"], "summary": out["summary"], "presentedFps": out["rates"]["presentedFps"],
                           "timelineFpsAfterFirstPresent": out["rates"]["timelineFpsAfterFirstPresent"]},
-                         {"workers": "8", "look": "0", "summary": "24", "presentedFps": 24, "timelineFpsAfterFirstPresent": 59.9})
+                         {"workers": "8", "look": "0", "summary": "24", "presentedFps": 24, "timelineFpsAfterFirstPresent": None})
 
     # r5 (sol r4 B1 on #726): the writer before r5 built the location with `.arg(file).arg(line)`, so a legal path holding `%1` took the line number and
     # the location ended `:%2)` (`C:/build %1/MainWindow.cpp`, line 25846 -> ` (C:/build 25846/MainWindow.cpp:%2)`). The reader left that suffix in the
@@ -21711,7 +21785,9 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
         # whole: summary, presentedFps and timelineFpsAfterFirstPresent read None (before r24 the fields before the cut read 24 / 24 / 59.9). workers and
         # look come from the intact start and visual-state records and still read; 999 is never read in either case.
         intact = {"workers": "8", "look": "0"}
-        for name, end, expected in (("old writer :%2)", "", dict(intact, summary="24", presentedFps=24, timelineFpsAfterFirstPresent=59.9)),
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z): the pace_summary record's location path holds `=`, so it is not the
+        # exact line shape and timelineFpsAfterFirstPresent reads None in the `:%2)` case too (fail closed; it read 59.9)
+        for name, end, expected in (("old writer :%2)", "", dict(intact, summary="24", presentedFps=24, timelineFpsAfterFirstPresent=None)),
                                     ("unreadable tail", " x", dict(intact, summary=None, presentedFps=None, timelineFpsAfterFirstPresent=None))):
             with self.subTest(case=name):
                 log = "\n".join(["playback_smoke.measured_session id=3", "playback_smoke.start session=3 worker_threads=8 (C:/a/MainWindow.cpp:1)",
@@ -21770,6 +21846,14 @@ class PrepConflatedMoveEvidenceTests(unittest.TestCase):
         self.assertEqual(out["unpaced"], "NOT_HONOURED")
         self.assertEqual(out["duplicates"], ["active"])
         self.assertIsNone(out["rates"]["timelineFpsAfterFirstPresent"])
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z): a location path holding `=` (`x=1`) is not the exact line shape, so the
+        # cpu_summary record is unreadable whole (it read 4.5); the same record with an `=`-free path below still reads, and its path adds no field
+        self.assertIsNone(out["rates"]["dualIsoMs"])
+        self.assertEqual(out["cpuKeys"], [])
+        proc, out = run_pwsh_json("$c = Get-DvSmokeSessionLineRead -LogText $env:DVE_LOG -Marker 'cpu_summary'\n"
+                                  "[ordered]@{ rates = (Get-DvMatrixRates -LogText $env:DVE_LOG); cpuKeys = @($c.fields.Keys | Sort-Object) } | ConvertTo-Json -Compress -Depth 4",
+                                  DVE_LOG=log.replace("(C:/b x=1 (y)/MainWindow.cpp:9)", "(C:/b x1/(y)/MainWindow.cpp:9)"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual(out["rates"]["dualIsoMs"], 4.5)
         self.assertEqual(out["cpuKeys"], ["avg_llrawproc_dual_iso_ms", "session"], "the location suffix's path adds no field")
 
@@ -22616,10 +22700,12 @@ class EveryFrameConformConflictAndAcceptanceTests(unittest.TestCase):
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         # EVERY-FRAME-TAIL-INFLIGHT-VS-NEVER-PAINTED-1 r1 appended the four prep counters the in-flight tail credit reads
         # r4 (adversary A2 on 2e941c3a) appended the four r4 tail-credit inputs (paint_wait_escapes and the visual-capture begin binding)
+        # CPU-REDUCED-RECON-FRAMES-CRITERION-1 r2 appended the reduced-recon count and its reason (CpuReducedReconFramesCriterionTests pins their behaviour)
         self.assertEqual(out["list"], ["conformRepeats", "conformPresented", "conformConflictingFields", "summaryConflictingFields",
                                        "prepReplacedBefore", "prepReplacedAfter", "prepStaleDrops", "prepGenerationDrops",
                                        "conformPaintWaitEscapes", "visualCaptureBeginSession", "visualCaptureBeginUtc", "visualCaptureClipChanged",
-                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops"], out)
+                                       "visualTailPrepDrops", "visualBurstCaptures", "visualPostBurstPrepDrops",
+                                       "cpuReducedReconFrames", "cpuReducedReconFramesCouldNotCheck"], out)
         self.assertEqual((out["a"], out["b"], out["c"]), ("NOT_MEASURED", "NOT_MEASURED", "PASS"), out)
         # r4 (sol r3 finding 3): the comparison moved into Get-DvStoredPlaybackFieldProblems, which finds a stored field by any casing; the
         # behaviour is pinned by test_r3_sol_b3_a_case_variant_stored_field_is_refused_never_skipped
@@ -25580,14 +25666,20 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
         return out
 
     @classmethod
-    def log(cls, *records: str, start: str | None = None) -> str:
-        return "\n".join(["playback_smoke.measured_session id=3", start or cls.START, *records, "playback_smoke.summary session=3 reason=reached presented_frames=600"]) + "\n"
+    def log(cls, *records: str, start: str | None = None, workers: str | None = None, no_start: bool = False) -> str:
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: `workers` rewrites the start line's worker_threads (the playback cap the Wave F4a default split uses);
+        # `no_start` drops the start line entirely.
+        line = start or cls.START
+        if workers is not None:
+            line = line.replace("worker_threads=16", f"worker_threads={workers}")
+        head = [] if no_start else [line]
+        return "\n".join(["playback_smoke.measured_session id=3", *head, *records, "playback_smoke.summary session=3 reason=reached presented_frames=600"]) + "\n"
 
     @staticmethod
     def record(partition: str = "12+6", recon: str = "12", prep: str = "6", session: int = 3, override: str = "0", cores: str = "12", pointwise: str = "6",
-               limit: str = "2147483647", dynamic: str = "0", levels: str = "1") -> str:
+               limit: str = "2147483647", dynamic: str = "0", levels: str = "1", logical: str = "20") -> str:
         return (f"playback_smoke.omp_teams session={session} partition={partition} recon_omp={recon} recon_cpu_cores={cores} prep_omp={prep}"
-                f" prep_pointwise={pointwise} prefetch_decoders=2 logical_cpus=20 thread_limit={limit} max_active_levels={levels} dynamic={dynamic}"
+                f" prep_pointwise={pointwise} prefetch_decoders=2 logical_cpus={logical} thread_limit={limit} max_active_levels={levels} dynamic={dynamic}"
                 f" override={override}")
 
     def test_adversary_pass2_a1_a3_serialized_or_limit_contradicting_teams_are_not_the_partition(self) -> None:
@@ -25606,7 +25698,10 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 v = self.verdict(self.ON, self.log(self.record(levels=levels)))
                 self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("12+6", "HONOURED", False), v)
         v = self.verdict({}, self.log(self.OFF_RECORD().replace("max_active_levels=1", "max_active_levels=0")))
-        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), "a control leg's clean off record is unchanged at any level")
+        # r13 (hub, on sol and opus key3 of 46ee7cb0): the older pin let this record count; at level 0 its two teams of 16 ran on one thread each
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+        self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+        self.assertIn("max_active_levels=0", v["reason"])
 
     def test_adversary_r7_a1_dynamic_or_serialized_runtime_cannot_shrink_a_one_plus_one_request(self) -> None:
         # r7 pass A1 on 25262f79: dynamic=1 and max_active_levels=0 were refused for EVERY request, but neither can take a team below one thread, so a 1+1 request
@@ -25770,6 +25865,1675 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
             with self.subTest(spec=spec, case="unreadable"):
                 v = self.verdict(spec, self.log(self.OFF_RECORD() + " extra=1"))
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: master's Wave F4a (286059d82) gives a no-knob Play the non-oversubscribed default split
+    # (src/batch/WorkerThreadCount.h mlvappDefaultPlaybackTeamPartition) while the record still says partition=off. off is consistent when the counts are
+    # equal OR equal that default split for the record's logical_cpus and the measured start line's worker_threads (the playback cap).
+    F4A_R22_LINE = ("[2026-12-12T02:23:37.478Z] [INFO] [0x9320] playback_smoke.omp_teams session=1 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0"
+                    " prep_pointwise=6 prefetch_decoders=2 logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+    CONTROL_SPECS = ({}, {"generatorArgs": {"unpaced": True}})
+
+    def default_split(self, rows: list[tuple[int, int]]) -> list[list[int]]:
+        expr = ("$rows = $env:DVE_ROWS | ConvertFrom-Json\n"
+                "$out = foreach ($r in $rows) { $d = Get-DvDefaultPlaybackTeamPartition -LogicalCpus ([long]$r[0]) -PlaybackCap ([long]$r[1]); ,@([long]$d.recon, [long]$d.prep) }\n"
+                "ConvertTo-Json -InputObject @($out) -Compress -Depth 4")
+        proc, out = run_pwsh_json(expr, DVE_ROWS=json.dumps([list(r) for r in rows]))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_f4a_r1_a_control_leg_with_the_default_split_under_partition_off_is_not_requested(self) -> None:
+        rec = self.record("off", "0", "0", cores="12", pointwise="6", logical="20")
+        for spec in self.CONTROL_SPECS:
+            with self.subTest(spec=spec):
+                v = self.verdict(spec, self.log(rec, workers="16"))
+                self.assertEqual((v["requested"], v["observed"], v["verdict"], v["blocks"]), (None, "off", "NOT_REQUESTED", False), v)
+
+    def test_f4a_r2_the_r22_bachelor_record_verbatim_is_not_requested(self) -> None:
+        start = ("[2026-12-12T02:23:37.478Z] [INFO] [0x9320] playback_smoke.start session=1 position=0 cut_in=1 cut_out=937 scale_request=1 quality_mode=4"
+                 " worker_threads=16 start_serial=7 frame_telemetry=1 drop_frame=1 audio=1 scopes=0 zebras=0 file_loaded=1 env_force_threads=unset")
+        log = "\n".join([start, self.F4A_R22_LINE, "[2026-12-12T02:23:37.487Z] [INFO] [0x9320] playback_smoke.measured_session id=1",
+                         "[2026-12-12T02:24:12.510Z] [INFO] [0x9320] playback_smoke.summary session=1 reason=visual-capture presented_frames=544"]) + "\n"
+        for spec in self.CONTROL_SPECS:
+            with self.subTest(spec=spec):
+                v = self.verdict(spec, log)
+                self.assertEqual((v["requested"], v["observed"], v["verdict"], v["blocks"]), (None, "off", "NOT_REQUESTED", False), v)
+
+    def test_f4a_r3_every_default_split_for_its_logical_cpus_and_cap_is_accepted(self) -> None:
+        for logical, cap, cores, pointwise in (("16", "16", "9", "5"), ("12", "12", "7", "3"), ("32", "16", "16", "14"), ("8", "8", "4", "2")):
+            with self.subTest(logical=logical, cap=cap):
+                v = self.verdict({}, self.log(self.record("off", "0", "0", cores=cores, pointwise=pointwise, logical=logical), workers=cap))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_f4a_r4_the_helper_is_the_cpp_default_split_table(self) -> None:
+        cpp = (ROOT / "tests" / "console" / "test_worker_thread_count.cpp").read_text(encoding="utf-8")
+        block = re.search(r"\} table\[\] = \{(?P<rows>.*?)\n\s*\};", cpp, re.S)
+        self.assertIsNotNone(block, "the auto partition table moved in test_worker_thread_count.cpp")
+        rows = [tuple(int(x) for x in m) for m in re.findall(r"\{\s*(\d+),\s*(\d+),\s*(\d+),\s*(\d+)\s*\}", block.group("rows"))]
+        self.assertEqual(len(rows), 8, rows)
+        got = self.default_split([(r[0], r[1]) for r in rows])
+        self.assertEqual([tuple(g) for g in got], [(r[2], r[3]) for r in rows])
+        header = (ROOT / "src" / "batch" / "WorkerThreadCount.h").read_text(encoding="utf-8")
+        for pinned in ("const int reserve = (cpus >= 8) ? 2 : 1;", "recon = qBound(1, (budget * 2 + 1) / 3, cap);", "prep = qBound(1, budget - recon, cap);"):
+            with self.subTest(pinned=pinned):
+                self.assertIn(pinned, header)
+
+    def test_f4a_guards_anything_but_the_default_split_or_equal_counts_still_blocks(self) -> None:
+        def off(cores: str = "12", pointwise: str = "6", logical: str = "20", recon: str = "0", prep: str = "0") -> str:
+            return self.record("off", recon, prep, cores=cores, pointwise=pointwise, logical=logical)
+        cases = (("off 16/12", self.log(off("16", "12"), workers="16")),
+                 ("off 6/12 swapped", self.log(off("6", "12"), workers="16")),
+                 ("off 12/6 at logical 16 (default 9/5)", self.log(off(logical="16"), workers="16")),
+                 ("off 12/6 with no start line", self.log(off(), no_start=True)),
+                 ("off 12/6 with worker_threads=x", self.log(off(), workers="x")),
+                 ("off 12/6 with worker_threads twice", self.log(off(), start=self.START + " worker_threads=16")),
+                 ("off 12/6 with worker_threads=0", self.log(off(), workers="0")),
+                 ("off 12/6 with worker_threads=+16", self.log(off(), workers="+16")),
+                 ("off 12/6 with the cap only on another session's start line", self.log(off(), start=self.START.replace("session=3", "session=2"))),
+                 ("off with effective teams 12/6", self.log(off(recon="12", prep="6"), workers="16")))
+        for name, log in cases:
+            with self.subTest(case=name):
+                v = self.verdict({}, log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the default split never honours a knob request: a 12+6 leg that gets partition=off blocks (before the fix as unreadable, after as not engaged)
+        v = self.verdict(self.ON, self.log(off(), workers="16"))
+        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+
+    def test_f4a_r5_a_knob_leg_given_the_default_split_is_route_not_engaged_on_partition_off(self) -> None:
+        # once the default split reads as a clean off record, a leg that ASKED for 12+6 and got it is refused by name (partition=off), never HONOURED
+        v = self.verdict(self.ON, self.log(self.record("off", "0", "0", cores="12", pointwise="6"), workers="16"))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+        self.assertIn("ROUTE_NOT_ENGAGED", v["reason"])
+        self.assertIn("partition=off", v["reason"])
+
+    # r2 (adversary r1b on 3beb6e4a, A1-A3): the default split needs an unambiguous cap from the measured session's OWN start record body, and an
+    # override=0 record. Each input below is the json's verbatim; every one read observed=off NOT_REQUESTED blocks=false on 3beb6e4a.
+    F4A_OFF = "playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0 prep_pointwise=6 prefetch_decoders=2" \
+              " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0"
+
+    def test_r2_a1_a_second_start_record_or_a_repeated_session_key_is_no_cap(self) -> None:
+        cases = (("a second start=8 BEFORE the real start=16", self.log(self.F4A_OFF, start="playback_smoke.start session=3 worker_threads=8\n" + self.START)),
+                 ("a second start=16 AFTER a real start=8", self.log(self.F4A_OFF, start=self.START.replace("worker_threads=16", "worker_threads=8")
+                                                                      + "\nplayback_smoke.start session=3 worker_threads=16")),
+                 ("two identical start=16 records", self.log(self.F4A_OFF, start=self.START + "\n" + self.START)),
+                 ("start carries session=3 session=4", self.log(self.F4A_OFF, start="playback_smoke.start session=3 session=4 worker_threads=16")),
+                 ("start carries session=3 session=3", self.log(self.F4A_OFF, start="playback_smoke.start session=3 session=3 worker_threads=16")))
+        for spec in self.CONTROL_SPECS:
+            for name, log in cases:
+                with self.subTest(spec=spec, case=name):
+                    v = self.verdict(spec, log)
+                    self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r2_a2_a_cap_in_the_log_prefix_is_not_the_start_record_body(self) -> None:
+        for prefix in ("[fixture worker_threads=16 end] ", "[2026-12-12T00:00:00.000Z] [INFO] [worker_threads=16] ", "[worker_threads=16] [x] "):
+            for spec in self.CONTROL_SPECS:
+                with self.subTest(prefix=prefix, spec=spec):
+                    v = self.verdict(spec, self.log(self.F4A_OFF, start=prefix + "playback_smoke.start session=3"))
+                    self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the genuine record body with the ordinary log prefix still supplies the cap
+        v = self.verdict({}, self.log(self.F4A_OFF, start=self.PREFIX + self.START))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r2_a3_an_override_record_is_never_the_default_split(self) -> None:
+        # override=1 (OMP_NUM_THREADS) makes both product counts the playback cap, so an unequal override=1 off record contradicts itself
+        for spec in self.CONTROL_SPECS:
+            with self.subTest(spec=spec):
+                v = self.verdict(spec, self.log(self.F4A_OFF.replace("override=0", "override=1")))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # r13 (hub, on opus key3 B2 of 46ee7cb0): the older pin let the equal-counts off shape count under override=1; it is what a forced run writes
+        v = self.verdict({}, self.log(self.record("off", "0", "0", cores="16", pointwise="16", override="1")))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+        self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+        self.assertIn("override=1", v["reason"])
+
+    # r13 (sol B1 and opus key3 B1, B2 on 46ee7cb0): a leg that asks for no split counted although a variable of the launcher's environment had changed its
+    # teams: the off record's own thread_limit, max_active_levels, dynamic and override, and the start line's cap switch, were not read there.
+    @classmethod
+    def off_log(cls, cores: int, pointwise: int, disable_cap: str | None = None, workers: str = "16", start_tail: str = "", **fields: str) -> str:
+        start = cls.START + ("" if disable_cap is None else f" env_disable_playback_thread_cap={disable_cap}") + start_tail
+        return cls.log(cls.record("off", "0", "0", cores=str(cores), pointwise=str(pointwise), **fields), start=start, workers=workers)
+
+    def test_r13_an_off_record_whose_teams_the_environment_changed_is_not_the_control_arm(self) -> None:
+        capped = {"generatorArgs": {"playbackMaxThreads": 16}}
+        capped20 = {"generatorArgs": {"playbackMaxThreads": 20}}
+        cases = (("B1 thread_limit 8 under 12/6", {}, self.off_log(12, 6, limit="8"), "thread_limit=8"),
+                 ("B1 thread_limit 11 under 12/6", {}, self.off_log(12, 6, limit="11"), "thread_limit=11"),
+                 ("thread_limit 12 holds 12/6", {}, self.off_log(12, 6, limit="12"), None),
+                 ("thread_limit 4 under equal counts", {}, self.off_log(16, 16, limit="4"), "thread_limit=4"),
+                 ("max_active_levels 0", {}, self.off_log(12, 6, levels="0"), "max_active_levels=0"),
+                 ("dynamic 1", {}, self.off_log(12, 6, dynamic="1"), "dynamic=1"),
+                 ("B2 forced to 16/16 on a leg capped at 16", capped, self.off_log(16, 16, override="1", start_tail=" env_playback_max_threads=16").replace(
+                     "env_force_threads=unset", "env_force_threads=16"), "override=1"),
+                 ("cap switched off, 20/20 on a leg capped at 20", capped20, self.off_log(20, 20, "1", workers="20"), "env_disable_playback_thread_cap=1"),
+                 ("cap switch of another spelling", capped20, self.off_log(20, 20, "true", workers="20"), "env_disable_playback_thread_cap=true"),
+                 ("cap switch written twice", capped20, self.off_log(20, 20, "0", workers="20", start_tail=" env_disable_playback_thread_cap=0"),
+                  "env_disable_playback_thread_cap"),
+                 ("cap switch 0", {}, self.off_log(12, 6, "0"), None),
+                 ("cap switch unset", {}, self.off_log(12, 6, "unset"), None),
+                 ("one thread each, dynamic 1", {}, self.off_log(1, 1, dynamic="1"), None),
+                 ("one thread each, max_active_levels 0", {}, self.off_log(1, 1, levels="0"), None),
+                 ("one thread each, thread_limit 1", {}, self.off_log(1, 1, limit="1"), None),
+                 ("the normal line", {}, self.off_log(12, 6), None),
+                 ("the normal line on a leg capped at 16", capped, self.off_log(12, 6, start_tail=" env_playback_max_threads=16"), None))
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [(spec, log) for _, spec, log, _ in cases])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (name, _, _, field), v in zip(cases, out, strict=True):
+            with self.subTest(case=name):
+                if field is None:
+                    self.assertEqual((v["observed"], v["verdict"], v["blocks"], v["reason"]), ("off", "NOT_REQUESTED", False, None), v)
+                else:
+                    self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+                    self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+                    self.assertIn(field, v["reason"])
+        # with a split requested nothing changes: every one of these records is refused for the split it does not show, never as an inherited one
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [(self.ON, log) for _, _, log, _ in cases])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (name, *_), v in zip(cases, out, strict=True):
+            with self.subTest(requested="12+6", case=name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                self.assertNotIn("TEAM_PARTITION_INHERITED", v["reason"])
+
+    def test_r13_pass16_a1_a_team_below_its_count_in_the_summary_is_not_the_control_arm(self) -> None:
+        # adversary pass 16 A1 on a6d5ff88, its input: the committed leg m16-1243-chainattr-t12-fullscreen-s1 under OMP_NUM_THREADS_ALL=1. libgomp starts every
+        # team at one thread, yet env_omp_num_threads=unset and the off record's own fields are the normal ones. The summary's openmp_threads_last is the
+        # render thread's real team (mlvappApplyPlaybackOpenMpThreadCount: the recon count, or the runtime's maximum when that is lower)
+        def with_last(log: str, last: int | None) -> str:
+            return log if last is None else log.replace("presented_frames=600", f"presented_frames=600 worker_threads_last=12 openmp_threads_last={last}")
+        capped12 = {"generatorArgs": {"playbackMaxThreads": 12}}
+        cases = [(capped12, with_last(self.off_log(12, 6, "unset", workers="12", start_tail=" env_playback_max_threads=12 env_omp_num_threads=unset"), 1))]
+        wants, names = [(True, 1)], ["the reported input"]
+        # the recon count is never below the prep count in a split the product makes, so the one comparison covers both teams
+        for (cores, pointwise), last in itertools.product(((12, 6), (16, 16), (1, 1)), (None, *range(0, 21))):
+            cases.append(({}, with_last(self.off_log(cores, pointwise), last)))
+            wants.append((last is not None and last < cores, last))
+            names.append(f"{cores}/{pointwise} openmp_threads_last={last}")
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, v, (blocks, last) in zip(names, out, wants, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED" if blocks else "NOT_REQUESTED", blocks), v)
+                if blocks:
+                    self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+                    self.assertIn(f"openmp_threads_last={last}", v["reason"])
+
+    def test_r13_property_every_combination_of_the_runtime_fields_matches_the_rule(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: every combination of the four fields and the cap switch, over the default split and equal counts, against the rule
+        # written once more here. An unequal record under override=1 or a switched-off cap is no split the product makes, so it is unreadable (observed None).
+        cases, wants, names = [], [], []
+        for (cores, pointwise), limit, levels, dynamic, override, switch in itertools.product(
+                ((12, 6), (16, 16), (8, 8), (1, 1)), (1, 6, 11, 12, 16, 2147483647), (0, 1), (0, 1), (0, 1), (None, "unset", "0", "1")):
+            wide = max(cores, pointwise) > 1
+            held = {"thread_limit=": limit < max(cores, pointwise), "max_active_levels=": levels == 0 and wide, "dynamic=": dynamic == 1 and wide,
+                    "override=": override == 1, "env_disable_playback_thread_cap=": switch == "1"}
+            readable = cores == pointwise or (override == 0 and switch != "1")
+            wants.append((None if not readable else "off", "NOT_HONOURED" if any(held.values()) else "NOT_REQUESTED", any(held.values()), held))
+            cases.append(({}, self.off_log(cores, pointwise, switch, limit=str(limit), levels=str(levels), dynamic=str(dynamic), override=str(override))))
+            names.append(f"{cores}/{pointwise} limit={limit} levels={levels} dynamic={dynamic} override={override} switch={switch}")
+        self.assertGreater(sum(not w[2] for w in wants), 40)
+        self.assertGreater(sum(w[2] and w[0] == "off" for w in wants), 300)
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, v, (observed, verdict, blocks, held) in zip(names, out, wants, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (observed, verdict, blocks), v)
+                if blocks and observed == "off":
+                    self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+                    self.assertEqual({k: k in v["reason"] for k in held}, held, v["reason"])
+
+
+@requires_windows_pwsh
+class SmokeSessionStartReadClassTests(unittest.TestCase):
+    """VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1/A2 siblings): every reader of a measured-session line (Get-DvSmokeSessionLineRead and
+    its callers: worker threads, inherited overrides, unpaced, matrix rates, team partition) takes fields from that session's ONE record body only."""
+
+    SUMMARY_OK = {"result": "PASS", "playbackMaxThreadsRequested": 16, "playbackMaxThreadsSmoke": 16, "playbackWorkerThreadsRead": 16}
+
+    @staticmethod
+    def wrap(*lines: str) -> str:
+        return "\n".join(["playback_smoke.measured_session id=3", *lines, "playback_smoke.summary session=3 reason=reached presented_frames=600"]) + "\n"
+
+    def workers(self, spec: dict, log: str) -> dict:
+        proc, out = run_pwsh_json("$s = $env:DVE_SPEC | ConvertFrom-Json\n$m = $env:DVE_SUMMARY | ConvertFrom-Json\n"
+                                  # r3: the reason quotes a logged value, which may hold U+FE0F; escaped, so the harness's stdout decode never drops it
+                                  "(Get-DvWorkerThreadsEvidence -Spec $s -LogText $env:DVE_LOG -Summary $m) | ConvertTo-Json -Compress -Depth 4 -EscapeHandling EscapeNonAscii",
+                                  DVE_SPEC=json.dumps(spec), DVE_LOG=log, DVE_SUMMARY=json.dumps(self.SUMMARY_OK))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_worker_threads_requested_refuses_a_prefix_cap_a_second_start_or_a_repeated_session(self) -> None:
+        spec = {"generatorArgs": {"playbackMaxThreads": 16}}
+        ok = self.workers(spec, self.wrap("playback_smoke.start session=3 worker_threads=16"))
+        self.assertEqual((ok["verdict"], ok["blocks"]), ("HONOURED", False), ok)
+        for name, lines in (("prefix cap", ["[fixture worker_threads=16 end] playback_smoke.start session=3"]),
+                            ("second start before", ["playback_smoke.start session=3 worker_threads=8", "playback_smoke.start session=3 worker_threads=16"]),
+                            ("session=3 session=4", ["playback_smoke.start session=3 session=4 worker_threads=16"])):
+            with self.subTest(case=name):
+                v = self.workers(spec, self.wrap(*lines))
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                if name != "prefix cap":
+                    self.assertIn("START_RECORD_AMBIGUOUS", v["reason"])
+
+    def test_worker_threads_control_reads_inherited_values_only_from_the_one_record(self) -> None:
+        # a second start record (one of them carrying an inherited variable) is unreadable, never the clean last one
+        v = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=4 env_omp_num_threads=4", "playback_smoke.start session=3 worker_threads=16"))
+        self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), v)
+        self.assertIn("START_RECORD_AMBIGUOUS", v["reason"])
+        # a prefix holding an env field is not the record: the clean body is NOT_REQUESTED
+        v = self.workers({}, self.wrap("[x env_omp_num_threads=4] playback_smoke.start session=3 worker_threads=16 env_omp_num_threads=unset"))
+        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), v)
+
+    def test_unpaced_and_matrix_rates_refuse_a_second_record_and_a_prefix_field(self) -> None:
+        cases = (("second pace_unpaced", ["playback_smoke.pace_unpaced session=3 active=0 drop_frame=0", "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"]),
+                 ("prefix active", ["[k active=1 drop_frame=0] playback_smoke.pace_unpaced session=3"]),
+                 ("repeated session", ["playback_smoke.pace_unpaced session=3 session=4 active=1 drop_frame=0"]))
+        for name, lines in cases:
+            with self.subTest(case=name):
+                proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                          DVE_LOG=self.wrap(*lines))
+                self.assertIsNotNone(out, proc.stdout + proc.stderr)
+                self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        log = self.wrap("playback_smoke.pace_summary session=3 timeline_fps_after_first_present=10", "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                        "[k avg_llrawproc_dual_iso_ms=9] playback_smoke.cpu_summary session=3")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+
+    OMP_OFF = ("playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0 prep_pointwise=6 prefetch_decoders=2"
+               " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+
+    def team(self, log: str) -> dict:
+        proc, out = run_pwsh_json("(Get-DvTeamPartitionEvidence -Spec @{} -LogText $env:DVE_LOG) | ConvertTo-Json -Compress -Depth 4", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_r2b_a1_a_competing_record_that_names_the_session_after_another_is_counted(self) -> None:
+        # adversary r2 pass 2 A1 on b60505cb, its input verbatim: `session=4 session=3` was skipped (its first session is 4), so the clean second start
+        # supplied the cap and the inherited env_omp_num_threads=4 was missed
+        competing = "playback_smoke.start session=4 session=3 worker_threads=8 env_omp_num_threads=4"
+        log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # r3 (hub ruling (b)): `x="a"session=3` is the value of x, no declaration (see test_r3_a2_*); a tab makes any record of the marker unreadable
+        for name, other in (("tab-glued", "playback_smoke.start session=4\tsession=3 worker_threads=8"),
+                            ("upper-case key", "playback_smoke.start session=4 SESSION=3 worker_threads=8"),
+                            ("zero-padded", "playback_smoke.start session=4 session=03 worker_threads=8")):
+            with self.subTest(case=name):
+                v = self.team(self.wrap(other, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # a record of ANOTHER session alone (session=4, no mention of 3) is no competitor: the measured start still supplies the cap
+        v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r2b_a2_a_whitespace_glued_second_session_key_is_ambiguous(self) -> None:
+        # adversary r2 pass 2 A2 on b60505cb, its input: `session=3<TAB>session=4` -- the selector took the tab, the space-only tokenizer read one session
+        for sep in ("\t", "\v", "\f", "\u00a0", "\u2003"):
+            with self.subTest(sep=repr(sep)):
+                v = self.team(self.wrap(f"playback_smoke.start session=3{sep}session=4 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the reader names a cut record as cut, not as an ambiguous session (pass 2 advisory A3)
+        proc, out = run_pwsh_json("$r = Get-DvSmokeSessionLineRead -LogText $env:DVE_LOG -Marker 'start'\n"
+                                  "[ordered]@{ unreadable = [bool]$r.unreadable; ambiguous = [bool]$r.ambiguous } | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.start session=3 worker_threads=16 (C:/b x/MainWindow.cpp:%3)"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out, {"unreadable": True, "ambiguous": False})
+
+    def test_r2c_pass3_a1_a3_glued_quoted_or_colon_bounded_competitors_are_counted(self) -> None:
+        # adversary r2 pass 3 on 72be4cc3, each input verbatim: A1 `session=4/session=3`, A3 `playback_smoke.start: session=3`. Each competing record
+        # names session 3 (A1: its one declaration's value `4/session=3` is no integer, so it may name any session: fail closed), so the start read is
+        # unreadable and the gates block. r3 (hub ruling (b)): pass 3's A2 input, `env_playback_scope_interval_ms='session=3'`, is an env VALUE, not a
+        # declaration (r2 pass 4 A2: counting it refused a clean control), so that record is session 4's alone: test_r3_a2_* pins it.
+        for name, competing in (("A1 slash-glued", "playback_smoke.start session=4/session=3 worker_threads=8 env_omp_num_threads=4"),
+                                ("A3 colon", "playback_smoke.start: session=3 worker_threads=8 env_omp_num_threads=4"),
+                                ("comma-glued", "playback_smoke.start session=4,session=3 worker_threads=8 env_omp_num_threads=4")):
+            log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+            with self.subTest(case=name, gate="team"):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(case=name, gate="worker control"):
+                w = self.workers({}, log)
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # a quoted value never SUPPLIES a field: a quoted worker_threads is still no cap
+        v = self.team(self.wrap("playback_smoke.start session=3 x='worker_threads=16'", self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r2c_pass3_a4_a_team_override_variable_on_the_start_record_is_never_the_default_split(self) -> None:
+        # adversary r2 pass 3 A4 on 72be4cc3, its input: env_force_threads=16 makes both product counts the cap (override=1), so a 12/6 override=0
+        # record beside it contradicts the start record
+        for field in ("env_force_threads=16", "env_force_singlethread=1", "env_omp_num_threads=4", "env_force_threads=unset env_force_threads=16"):
+            with self.subTest(field=field):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {field}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        for field in ("env_force_threads=unset env_force_singlethread=unset env_omp_num_threads=unset", "env_force_threads=0 env_omp_num_threads=0"):
+            with self.subTest(field=field, clean=True):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {field}", self.OMP_OFF))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r2b_a7_a_keys_field_never_hides_another_field(self) -> None:
+        # pass 2 advisory A7 (pre-existing, in the reader this card changes): a `keys=` data key shadowed Hashtable.Keys, so every other field was dropped
+        w = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=16 env_omp_num_threads=4 keys=worker_threads"))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+
+    def start_read(self, log: str) -> dict:
+        proc, out = run_pwsh_json("$r = Get-DvSmokeSessionLineRead -LogText $env:DVE_LOG -Marker 'start'\n"
+                                  "[ordered]@{ found = [bool]$r.found; unreadable = [bool]$r.unreadable; count = [int]$r.count; wt = $r.fields['worker_threads'] } | ConvertTo-Json -Compress",
+                                  DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_r3_a1_a_quoted_session_declaration_competes(self) -> None:
+        # adversary r2 pass 4 A1 on 8bfb581e, its input verbatim: `session=4 session="3"` -- the quoted value escaped the numeric lookahead, so the
+        # competitor was skipped and its inherited env_omp_num_threads=4 hidden. Hub ruling (b): a declaration is a TOKEN whose key is `session` (any
+        # case) on the unmasked body, its value stripped of quotes, so `session="3"` names session 3.
+        for competing in ('playback_smoke.start session=4 session="3" worker_threads=8 env_omp_num_threads=4',
+                          "playback_smoke.start session=4 session='3' worker_threads=8 env_omp_num_threads=4",
+                          'playback_smoke.start session=4 SESSION="03" worker_threads=8 env_omp_num_threads=4',
+                          "playback_smoke.start session=\"3\" worker_threads=8 env_omp_num_threads=4"):
+            log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+            with self.subTest(competing=competing, gate="team"):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(competing=competing, gate="worker control"):
+                w = self.workers({}, log)
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+                self.assertIn("START_RECORD_AMBIGUOUS", w["reason"])
+            with self.subTest(competing=competing, gate="reader"):
+                self.assertEqual(self.start_read(log), {"found": True, "unreadable": True, "count": 2, "wt": None})
+
+    def test_r3_a2_an_env_value_that_reads_session_is_no_declaration(self) -> None:
+        # adversary r2 pass 4 A2 on 8bfb581e, its input verbatim (spec {}, logical_cpus=2 split 1/1): a literal env value `session=3`. r3 read it as the
+        # value of x (hub ruling (b)). r7 (HUB RULING 20261214T0259Z, contract change named in r6's plan): a value holding `=` is not the app's exact
+        # line shape, so the record is START_RECORD_NOT_EXACT and the read fails CLOSED -- never a second declaration, never a clean value either.
+        off2 = ("playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores=1 prep_omp=0 prep_pointwise=1 prefetch_decoders=2"
+                " logical_cpus=2 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+        log = self.wrap("playback_smoke.start session=3 worker_threads=2 env_playback_scope_interval_ms=session=3", off2)
+        v = self.team(log)
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+        self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
+        self.assertEqual(self.start_read(log), {"found": True, "unreadable": True, "count": 1, "wt": None})
+        for value in ("session=3", "session=4", "SESSION=3", "a/session=3"):
+            with self.subTest(value=value):
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 env_playback_scope_interval_ms={value}", self.OMP_OFF))
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+                self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
+        # a record of ANOTHER session whose env value reads session=3 (quoted or not) is not exact either, so it competes (fail closed)
+        for other in ("playback_smoke.start session=4 worker_threads=8 env_playback_scope_interval_ms='session=3' env_omp_num_threads=4",
+                      "playback_smoke.start session=4 worker_threads=8 x=\"a\"session=3 env_omp_num_threads=4",
+                      "playback_smoke.start session=4 worker_threads=8 env_playback_scope_interval_ms=session=3 env_omp_num_threads=4"):
+            with self.subTest(other=other):
+                v = self.team(self.wrap(other, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+        # an exact record of another session stays session 4's
+        v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8 env_playback_scope_interval_ms=7", "playback_smoke.start session=3 worker_threads=16",
+                                self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r3_a4_a_control_format_or_non_ascii_space_character_makes_the_record_unreadable(self) -> None:
+        # adversary r2 pass 4 A4 on 8bfb581e, its input verbatim: ` probe=x<TAB>env_omp_num_threads=4` -- the space-only tokenizer absorbed the field into
+        # probe's value. Hub ruling (a): a record of the marker may hold only U+0020 as whitespace and no control or format character, else UNREADABLE.
+        for bad in ("\t", "\v", "\f", "\u0085", " ", " ", " ", "​", "﻿", "­", "⁠", "\u001b"):
+            with self.subTest(bad=repr(bad), gate="team"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}env_omp_num_threads=4", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(bad=repr(bad), gate="worker control"):
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}env_omp_num_threads=4"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+                self.assertIn("START_RECORD_UNREADABLE_CHARACTER", w["reason"])
+            with self.subTest(bad=repr(bad), gate="worker requested"):
+                w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}worker_threads=8"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+            with self.subTest(bad=repr(bad), gate="another session's record"):
+                # the character hides which session a record names, so any record of the marker that carries one competes (fail closed)
+                v = self.team(self.wrap(f"playback_smoke.start session=4{bad}worker_threads=8", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the same rule on the other readers: unpaced and matrix rates
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.pace_unpaced session=3 active=1 drop_frame=0 probe=x\tactive=0"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        log = self.wrap("playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9 probe=x\ttimeline_fps_after_first_present=10",
+                        "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9 probe=​avg_llrawproc_dual_iso_ms=1")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+        # a non-ASCII value without a control, format or space character (U+FE0F is a mark, not a format character) stays readable
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16 env_preview_mode=sharp️", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r3_a3_a5_the_no_override_allow_list_is_ordinal_and_names_the_cap_switch(self) -> None:
+        # adversary r2 pass 4 A3 (env_disable_playback_thread_cap=1 makes both product counts the cap: WorkerThreadCount.h:74, 236, 258) and A5
+        # (`0`+U+FE0F passed the culture-linguistic -cnotin) on 8bfb581e. Hub ruling (c): exactly "unset" or "0", compared ordinally.
+        for field in ("env_disable_playback_thread_cap=1", "env_disable_playback_thread_cap=true", "env_force_singlethread=0️",
+                      "env_omp_num_threads=0́", "env_force_threads=unset️", "env_disable_playback_thread_cap=UNSET"):
+            with self.subTest(field=repr(field), gate="team"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {field}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(field=repr(field), gate="inherited (Get-DvInheritedWorkerOverrides sibling)"):
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 {field}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        for field in ("env_disable_playback_thread_cap=0", "env_disable_playback_thread_cap=unset env_force_singlethread=0 env_omp_num_threads=unset",
+                      # MLVAPP_PLAYBACK_MAX_THREADS only sets the cap that worker_threads shows (WorkerThreadCount.h:70-85); the default split still runs under it
+                      "env_playback_max_threads=unset"):
+            with self.subTest(field=field, clean=True):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {field}", self.OMP_OFF))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        off20 = self.OMP_OFF  # logical_cpus=20: budget 18, so cap 20 splits 12/6 exactly as cap 16 does
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=20 env_playback_max_threads=20", off20))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    @staticmethod
+    def omp_off(logical: int, recon: int, prep: int) -> str:
+        return (f"playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores={recon} prep_omp=0 prep_pointwise={prep} prefetch_decoders=2"
+                f" logical_cpus={logical} thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+
+    def test_r3_pass5_a1_a_quoted_env_value_reading_session_keeps_the_record_readable(self) -> None:
+        # adversary r3 pass 5 A1 on 4421f5d8, its input: the measured start plus ` env_playback_scope_interval_ms='session=3' env_omp_num_threads=unset`.
+        # r3 pass 5 kept that record readable. r7 (HUB RULING 20261214T0259Z, contract change named in r6's plan): a quoted value is not the app's exact
+        # line shape, so the record is START_RECORD_NOT_EXACT and every gate fails CLOSED on it.
+        start = "playback_smoke.start session=3 worker_threads=16 env_playback_scope_interval_ms='session=3' env_omp_num_threads=unset"
+        log = self.wrap(start, self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+        self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+        self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
+        self.assertEqual(self.start_read(log), {"found": True, "unreadable": True, "count": 1, "wt": None})
+        # a repeated declaration, quoted or not, is unreadable too
+        self.assertEqual(self.start_read(self.wrap("playback_smoke.start session=3 session='3' worker_threads=16")),
+                         {"found": True, "unreadable": True, "count": 1, "wt": None})
+        self.assertEqual(self.start_read(self.wrap("playback_smoke.start session=3 session=3 worker_threads=16")),
+                         {"found": True, "unreadable": True, "count": 1, "wt": None})
+
+    def test_r3_pass5_a2_a_supplementary_plane_format_character_makes_the_record_unreadable(self) -> None:
+        # adversary r3 pass 5 A2 on 4421f5d8, its input ` probe=x` + U+E0001 (UTF-16 DB40 DC01): the regex saw two surrogates and no format character
+        for bad in ("\U000e0001", "\U0001d173", "\U000e007f"):
+            with self.subTest(bad=repr(bad), gate="worker requested"):
+                w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+                self.assertIn("START_RECORD_UNREADABLE_CHARACTER", w["reason"])
+            with self.subTest(bad=repr(bad), gate="worker control"):
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+            with self.subTest(bad=repr(bad), gate="team"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 probe=x{bad}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.pace_unpaced session=3 active=1 drop_frame=0 probe=x\U000e0001"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        # a supplementary-plane character that is no format, control or space character (U+1F600, So) stays readable
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16 env_preview_mode=x\U0001f600", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r3_pass5_a3_the_start_cap_must_be_the_one_the_product_derives(self) -> None:
+        # adversary r3 pass 5 A3 on 4421f5d8, its input: worker_threads=20 with every variable unset beside logical_cpus=32 and a 20/10 off record. With
+        # no override the product's cap is min(logical, MLVAPP_PLAYBACK_MAX_THREADS or 16) (WorkerThreadCount.h:38-85): 16 here, split 16/14.
+        unset = "env_force_threads=unset env_force_singlethread=unset env_disable_playback_thread_cap=unset env_omp_num_threads=unset"
+        for start, off in ((f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=unset", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset}", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=16 {unset} env_playback_max_threads=20", self.omp_off(32, 16, 14)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=0x14", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=20 env_playback_max_threads=20", self.omp_off(32, 20, 10))):
+            with self.subTest(start=start, off=off):
+                v = self.team(self.wrap(start, off))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        for start, off in ((f"playback_smoke.start session=3 worker_threads=16 {unset} env_playback_max_threads=unset", self.omp_off(32, 16, 14)),
+                           (f"playback_smoke.start session=3 worker_threads=20 {unset} env_playback_max_threads=20", self.omp_off(32, 20, 10)),
+                           (f"playback_smoke.start session=3 worker_threads=8 {unset} env_playback_max_threads=0", self.omp_off(8, 4, 2))):
+            with self.subTest(start=start, off=off, clean=True):
+                v = self.team(self.wrap(start, off))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r3_pass5_a4_a_colon_glued_or_cut_competitor_is_counted(self) -> None:
+        # adversary r3 pass 5 A4 on 4421f5d8, each input verbatim, before the clean measured start: the colon-glued key was swallowed into the marker
+        # token, and the record cut to LOCATION_UNREADABLE kept only its foreign-looking session=4
+        for competing in ("playback_smoke.start:session=3 worker_threads=8 env_omp_num_threads=4",
+                          "playback_smoke.start session=4 worker_threads=8 (session=3 env_omp_num_threads=4",
+                          "playback_smoke.start session=4 worker_threads=8 x.session=3 env_omp_num_threads=4"):
+            log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+            with self.subTest(competing=competing, gate="team"):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(competing=competing, gate="worker control"):
+                w = self.workers({}, log)
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+
+    def test_r3_pass5_a7_the_default_split_helper_takes_any_long(self) -> None:
+        # adversary r3 pass 5 advisory A7 on 4421f5d8 (and r2 pass 4 A6): budget * 2 + 1 overflowed Int64 and the helper threw
+        proc, out = run_pwsh_json("[ordered]@{ a = (Get-DvDefaultPlaybackTeamPartition -LogicalCpus 9223372036854775807 -PlaybackCap 16)\n"
+                                  "  b = (Get-DvDefaultPlaybackTeamPartition -LogicalCpus 4611686018427387906 -PlaybackCap 16) } | ConvertTo-Json -Compress")
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out, {"a": {"recon": 16, "prep": 16}, "b": {"recon": 16, "prep": 16}})
+
+    def test_r4_sol_b1_a_malformed_thread_count_key_is_unreadable_never_unset(self) -> None:
+        # sol r3 B1 on a88c17bd, its inputs verbatim: `worker_threads=16 env_playback_max_threads:8` and a bare `env_playback_max_threads` beside a
+        # 20-CPU 12/6 off record. The field reader dropped the malformed key, so the gate read the cap as unset (16) and admitted the record. A
+        # thread-count key the start record names other than as one `<key>=<value>` field is UNREADABLE (fail closed), never absent.
+        unset = "env_force_threads=unset env_force_singlethread=unset env_disable_playback_thread_cap=unset env_omp_num_threads=unset"
+        for tail in ("env_playback_max_threads:8", "env_playback_max_threads", "env_playback_max_threads=", "x.env_playback_max_threads=8",
+                     "y=env_playback_max_threads", "env_playback_max_threads=unset env_playback_max_threads:8"):
+            start = f"playback_smoke.start session=3 worker_threads=16 {unset} {tail}"
+            with self.subTest(tail=tail, gate="team"):
+                v = self.team(self.wrap(start, self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            if tail != "env_playback_max_threads=":
+                with self.subTest(tail=tail, gate="worker control (Get-DvInheritedWorkerOverrides sibling)"):
+                    w = self.workers({}, self.wrap(start))
+                    self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # siblings: every no-override key of the team gate and every key Get-DvInheritedWorkerOverrides reads
+        for tail in ("env_omp_num_threads:4", "env_force_threads", "env_disable_playback_thread_cap:1", "env_force_singlethread:1", "z=env_omp_num_threads"):
+            with self.subTest(tail=tail, gate="team sibling"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(tail=tail, gate="worker control sibling"):
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        for tail in ("worker_threads:8", "worker_threads", "q=worker_threads"):
+            with self.subTest(tail=tail, gate="the cap itself"):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+                w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+        # the product's own shape (every key once, as `<key>=<value>`) stays readable, a name that only CONTAINS a key is another key
+        # (r7, HUB RULING 20261214T0259Z: the last tail was `env_playback_max_threads_x:8 xenv_omp_num_threads`, which is not the exact line shape and
+        # now fails closed (pinned just below); its `<key>=<value>` form keeps the "contains a key" row)
+        for tail in (f"{unset} env_playback_max_threads=unset", f"{unset} env_playback_max_threads=0", "env_playback_max_threads_x=8 xenv_omp_num_threads=4"):
+            with self.subTest(tail=tail, clean=True):
+                v = self.team(self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}", self.OMP_OFF))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+                w = self.workers({}, self.wrap(f"playback_smoke.start session=3 worker_threads=16 {tail}"))
+                self.assertEqual((w["verdict"], w["blocks"]), ("NOT_REQUESTED", False), w)
+        w = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=16 env_playback_max_threads_x:8 xenv_omp_num_threads"))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
+
+    def test_r4_sol_b2_a_quoted_value_that_spans_spaces_is_one_token(self) -> None:
+        # sol r3 B2 on a88c17bd, its input verbatim: `playback_smoke.start session=4 worker_threads=8 x='a session=3 b'` beside the clean session 3
+        # start. r4 read a closed quoted span as one token, so that record was session 4's alone. r7 (HUB RULING 20261214T0259Z, contract change
+        # named in r6's plan): a quoted value is not the app's exact line shape, so the record's session cannot be trusted: it competes, fail closed.
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a session=3 b'",
+                          'playback_smoke.start session=4 worker_threads=8 x="a session=3 b"',
+                          "playback_smoke.start session=4 worker_threads=8 x='a session=3 b' env_omp_num_threads=4"):
+            for order in ("before", "after"):
+                clean = "playback_smoke.start session=3 worker_threads=16"
+                log = self.wrap(competing, clean, self.OMP_OFF) if order == "before" else self.wrap(clean, competing, self.OMP_OFF)
+                with self.subTest(competing=competing, order=order, gate="team"):
+                    v = self.team(log)
+                    self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+                    self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
+                with self.subTest(competing=competing, order=order, gate="worker control"):
+                    w = self.workers({}, log)
+                    self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+                with self.subTest(competing=competing, order=order, gate="reader"):
+                    self.assertEqual(self.start_read(log), {"found": True, "unreadable": True, "count": 2, "wt": None})
+        # sol's siblings: pace_unpaced, pace_summary and cpu_summary read through the same rule
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.pace_unpaced session=4 active=0 x='a session=3 b'",
+                                                    "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        log = self.wrap("playback_smoke.pace_summary session=4 timeline_fps_after_first_present=10 x='a session=3 b'",
+                        "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                        "playback_smoke.cpu_summary session=4 avg_llrawproc_dual_iso_ms=1 x=\"a session=3 b\"",
+                        "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+        # an exact record of another session beside the clean ones stays its own: both rates are read
+        log = self.wrap("playback_smoke.pace_summary session=4 timeline_fps_after_first_present=10",
+                        "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                        "playback_smoke.cpu_summary session=4 avg_llrawproc_dual_iso_ms=1",
+                        "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (59.9, 9), out)
+        # fail closed is kept: an UNCLOSED quote protects nothing (its spaces still split), a quoted declaration still declares, and a quoted
+        # declaration value with a space is no integer, so it may name any session
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a session=3 b",
+                          "playback_smoke.start session=4 worker_threads=8 'a session=3 b'",
+                          "playback_smoke.start session=4 session='3' worker_threads=8",
+                          "playback_smoke.start session=4 session='3 4' worker_threads=8"):
+            with self.subTest(competing=competing, fail_closed=True):
+                v = self.team(self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r4_pass1_a1_a_location_cut_inside_a_quoted_span_never_hides_a_field_or_fabricates_a_competitor(self) -> None:
+        # r4 adversary A1 on aa8bab95, each input verbatim: the location cut fell inside `'a (b)'`, so the real location end validated a body that lost
+        # the malformed env_omp_num_threads:4 (both control gates NOT_REQUESTED); and a session 4 record whose quoted value holds ` (` and `session=3`
+        # was cut to LOCATION_UNREADABLE and competed
+        hidden = "playback_smoke.start session=3 worker_threads=16 note='a (b)' env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:34892)"
+        v = self.team(self.wrap(hidden, self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, self.wrap(hidden))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # r7 (HUB RULING 20261214T0259Z, contract change named in r6's plan): a session 4 record with a quoted value is not the exact line shape, so it
+        # competes (r4 read it as session 4's alone)
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a (b) session=3 c'",
+                          "playback_smoke.start session=4 worker_threads=8 x='a (b) session=3 c' (C:/b/MainWindow.cpp:1)"):
+            with self.subTest(competing=competing):
+                log = self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+                v = self.team(log)
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+                self.assertEqual(self.start_read(log), {"found": True, "unreadable": True, "count": 2, "wt": None})
+        # the lost text is still read: an unquoted session=3 after the span, or a tab in it, makes that record compete
+        for competing in ("playback_smoke.start session=4 worker_threads=8 x='a (b)' session=3 (C:/b/MainWindow.cpp:1)",
+                          "playback_smoke.start session=4 worker_threads=8 x='a (b)'\tsession=3 (C:/b/MainWindow.cpp:1)"):
+            with self.subTest(competing=competing, fail_closed=True):
+                v = self.team(self.wrap(competing, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # a real location suffix after an exact record is unchanged (r7: a quoted `note='a'` before it is not exact, so it fails closed)
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16 note=a (C:/b/MainWindow.cpp:1)", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16 note='a' (C:/b/MainWindow.cpp:1)", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+
+    def test_r4_pass1_a2_a_combining_mark_or_kelvin_sign_after_the_team_marker_is_a_competing_record(self) -> None:
+        # r4 adversary A2 on aa8bab95, its input verbatim (U+0301 after the marker, override=1) before the clean off record; U+212A the same
+        for mark in ("\u0301", "\u212a"):
+            with self.subTest(mark=repr(mark)):
+                competing = (f"playback_smoke.omp_teams{mark} session=3 partition=off recon_omp=0 recon_cpu_cores=12 prep_omp=0 prep_pointwise=6"
+                             " prefetch_decoders=2 logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=1")
+                v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", competing, self.OMP_OFF))
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r4_pass1_a3_a_marker_glued_to_its_session_declaration_by_an_equals_competes(self) -> None:
+        # r4 adversary A3 on aa8bab95, its input verbatim: `playback_smoke.start=session=3 worker_threads=8` before the clean start; the marker's own
+        # `=` was read as the token's key, so the declaration was dropped. The sibling markers read through the same scanner.
+        log = self.wrap("playback_smoke.start=session=3 worker_threads=8", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=self.wrap("playback_smoke.pace_unpaced=session=3 active=0 drop_frame=0",
+                                                    "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        log = self.wrap("playback_smoke.pace_summary=session=3 timeline_fps_after_first_present=10",
+                        "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                        "playback_smoke.cpu_summary=session=3 avg_llrawproc_dual_iso_ms=1", "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9")
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+        # r7 (HUB RULING 20261214T0259Z, contract change named in r6's plan): `start=x=session=3` was read as a value that declares nothing; any
+        # punctuation glued to the marker is not the exact line shape, so that record competes too (fail closed)
+        v = self.team(self.wrap("playback_smoke.start=x=session=3", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+        self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
+
+    # r6 (HUB RULING 20261214T0259Z on adversary pass 7 A1-A4 on 3850345e): the evidence reader fails CLOSED. A record of the marker counts only in the
+    # app's own exact line shape, anchored at the record start: `playback_smoke.<marker> session=<int>` then only ` <key>=<value>` tokens whose values
+    # hold no space, quote, parenthesis or `=`, then at most one Qt location ` (<path without =>:<digits>)`. Any other line that starts with the marker
+    # is START_RECORD_NOT_EXACT and competes for the measured session (its session cannot be trusted), so the read is UNREADABLE, never a value.
+    A1_START_FOREIGN = "playback_smoke.start session=4 worker_threads=8 env_playback_prep_omp_threads=0' (C:/O'Brien session=3 !/MainWindow.cpp:1)"
+
+    def unpaced(self, log: str) -> dict:
+        proc, out = run_pwsh_json("(Get-DvUnpacedEvidence -Spec (@{ generatorArgs = @{ unpaced = $true } }) -LogText $env:DVE_LOG) | ConvertTo-Json -Compress",
+                                  DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def rates(self, log: str) -> dict:
+        proc, out = run_pwsh_json("(Get-DvMatrixRates -LogText $env:DVE_LOG) | ConvertTo-Json -Compress", DVE_LOG=log)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        return out
+
+    def test_r6_a1_a_non_exact_start_line_with_location_text_is_unreadable_and_named(self) -> None:
+        # adversary pass 7 A1 on 3850345e, its input verbatim: the path apostrophe closed a quoted span across the real location boundary, the cut read the
+        # path and its session=3. The line is not the app's exact shape (a quote in a value), so it is START_RECORD_NOT_EXACT: both gates refuse, named.
+        log = self.wrap(self.A1_START_FOREIGN, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
+        w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+        self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
+        # Qt location text is never read: an exact session 4 record with a location (no `=` in its path) stays session 4's, whatever the path holds
+        for loc in (" (C:/O'Brien x !/MainWindow.cpp:1)", " (C:/b(x/MainWindow.cpp:34892)", " (C:/playback_smoke.start session/MainWindow.cpp:2)"):
+            with self.subTest(loc=loc):
+                v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8" + loc, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        # r7 pass 8 (adversary A4): a path holding a second ` (` could swallow body text before the real location, so that line is not exact
+        v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8 (C:/b (x/MainWindow.cpp:34892)", "playback_smoke.start session=3 worker_threads=16",
+                                self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # a location path holding `=` could hide a `<key>=<value>` the record lost, so the line is not exact (fail closed)
+        v = self.team(self.wrap("playback_smoke.start session=4 worker_threads=8 (C:/O'Brien session=3 !/MainWindow.cpp:1)",
+                                "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        self.assertEqual(self.start_read(self.wrap(self.A1_START_FOREIGN, "playback_smoke.start session=3 worker_threads=16")),
+                         {"found": True, "unreadable": True, "count": 2, "wt": None})
+
+    def test_r6_a2_an_unclosed_quote_with_a_location_never_hides_an_override_or_a_competitor(self) -> None:
+        # adversary pass 7 A2 on 3850345e, its input verbatim: `note='a (b env_omp_num_threads=4 (C:/Build !/MainWindow.cpp:1)` -- the first ` (` was taken
+        # as the location, the override disappeared and both controls read NOT_REQUESTED
+        start = "playback_smoke.start session=3 worker_threads=16 note='a (b env_omp_num_threads=4 (C:/Build !/MainWindow.cpp:1)"
+        v = self.team(self.wrap(start, self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
+        w = self.workers({}, self.wrap(start, self.OMP_OFF))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
+        # its variant: a clean measured line beside a foreign line ending x='a (b session=3 (C:/Build !/MainWindow.cpp:1); the unpaced and matrix siblings
+        foreign = "playback_smoke.start session=4 worker_threads=8 x='a (b session=3 (C:/Build !/MainWindow.cpp:1)"
+        for order in ("before", "after"):
+            clean = "playback_smoke.start session=3 worker_threads=16"
+            log = self.wrap(foreign, clean, self.OMP_OFF) if order == "before" else self.wrap(clean, foreign, self.OMP_OFF)
+            with self.subTest(order=order, gate="team"):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+            with self.subTest(order=order, gate="worker control"):
+                w = self.workers({}, log)
+                self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        out = self.unpaced(self.wrap("playback_smoke.pace_unpaced session=4 active=0 x='a (b session=3 (C:/Build !/MainWindow.cpp:1)",
+                                     "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"))
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        out = self.rates(self.wrap("playback_smoke.pace_summary session=4 timeline_fps_after_first_present=10 x='a (b session=3 (C:/Build !/MainWindow.cpp:1)",
+                                   "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                                   "playback_smoke.cpu_summary session=4 avg_llrawproc_dual_iso_ms=1 x='a (b session=3 (C:/Build !/MainWindow.cpp:1)",
+                                   "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9"))
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+
+    def test_r7_a3_a_glued_start_key_and_a_repeated_start_line_are_unreadable(self) -> None:
+        # adversary pass 7 A3 on 3850345e, its input verbatim: `playback_smoke.start='x=ignored' session=3 y='z' worker_threads=8` -- the glue skip
+        # stripped `='`, the quotes paired wrongly and no declaration was emitted, so the clean second start supplied the reading. The line starts with
+        # the marker but is not the exact shape (`=` glued to the marker, quotes in values): it is START_RECORD_NOT_EXACT and competes.
+        glued = "playback_smoke.start='x=ignored' session=3 y='z' worker_threads=8"
+        log = self.wrap(glued, "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        v = self.team(log)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
+        w = self.workers({}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        self.assertIn("START_RECORD_NOT_EXACT", w["reason"])
+        w = self.workers({"generatorArgs": {"playbackMaxThreads": 16}}, log)
+        self.assertEqual((w["verdict"], w["blocks"]), ("NOT_HONOURED", True), w)
+        self.assertEqual(self.start_read(log), {"found": True, "unreadable": True, "count": 2, "wt": None})
+        # a repeated exact start line for the measured session is ambiguous (the app writes one)
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", "playback_smoke.start session=3 worker_threads=16", self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # the unpaced and matrix siblings: the same glued shape is a competitor, never skipped
+        out = self.unpaced(self.wrap("playback_smoke.pace_unpaced='x=ignored' session=3 y='z' active=0",
+                                     "playback_smoke.pace_unpaced session=3 active=1 drop_frame=0"))
+        self.assertEqual((out["verdict"], out["blocks"]), ("NOT_HONOURED", True), out)
+        out = self.rates(self.wrap("playback_smoke.pace_summary='x=ignored' session=3 y='z' timeline_fps_after_first_present=10",
+                                   "playback_smoke.pace_summary session=3 timeline_fps_after_first_present=59.9",
+                                   "playback_smoke.cpu_summary='x=ignored' session=3 y='z' avg_llrawproc_dual_iso_ms=1",
+                                   "playback_smoke.cpu_summary session=3 avg_llrawproc_dual_iso_ms=9"))
+        self.assertEqual((out["timelineFpsAfterFirstPresent"], out["dualIsoMs"]), (None, None), out)
+
+    # adversary pass 7 A4 on 3850345e: the A4 defect is the UNANCHORED marker search in Test-DvRecordMentionsSession (a combining mark right after the
+    # marker name passed the ASCII boundary anywhere in the body). Hub ruling HUB-TICK 20261214T0334Z: NA-4 clip names are fixture-forbidden and the
+    # defect does not depend on the extension, so these rows use a neutral `.txt` name or no extension at all.
+    OMP_OFF_EQUAL = ("playback_smoke.omp_teams session=3 partition=off recon_omp=0 recon_cpu_cores=16 prep_omp=0 prep_pointwise=16 prefetch_decoders=2"
+                     " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+
+    @staticmethod
+    def metadata(marker: str, tail: str) -> str:
+        return 'run_metadata={"command_line":"playback_smoke.' + marker + "́" + tail + '"}'
+
+    def test_r7_a4_a_command_line_name_after_the_marker_is_no_mention(self) -> None:
+        for tail in (".txt", ""):
+            with self.subTest(marker="omp_teams", tail=tail):
+                v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF_EQUAL, self.metadata("omp_teams", tail)))
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+            with self.subTest(marker="prep_route", tail=tail):
+                proc, out = run_pwsh_json("(Get-DvPrepConflatedMoveEvidence -Spec (@{ generatorArgs = @{ prepConflatedMove = $true } }) -LogText $env:DVE_LOG)"
+                                          " | ConvertTo-Json -Compress",
+                                          DVE_LOG=self.wrap("playback_smoke.prep_route session=3 prep_conflated_move_active=1", self.metadata("prep_route", tail)))
+                self.assertIsNotNone(out, proc.stdout + proc.stderr)
+                self.assertEqual((out["verdict"], out["blocks"]), ("HONOURED", False), out)
+            with self.subTest(marker="recon_release", tail=tail):
+                proc, out = run_pwsh_json("(Get-DvReconReleaseDeferredEvidence -Spec (@{ generatorArgs = @{ disableReconReleaseDeferred = $true } }) -LogText $env:DVE_LOG)"
+                                          " | ConvertTo-Json -Compress -Depth 4",
+                                          DVE_LOG=self.wrap("playback_smoke.recon_release session=3 deferred_enabled=0 deferred=0 sync=4 drained=4 max_depth=1"
+                                                            " outstanding_at_stop=0", self.metadata("recon_release", tail)))
+                self.assertIsNotNone(out, proc.stdout + proc.stderr)
+                self.assertEqual((out["verdict"], out["blocks"]), ("HONOURED", False), out)
+        # r4 pass 1 A2 stays fixed: the same combining mark at the RECORD START is a record of the marker, so it competes
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF_EQUAL,
+                                "playback_smoke.omp_teamś session=3 partition=off recon_omp=0 recon_cpu_cores=16 prep_omp=0 prep_pointwise=16"
+                                " prefetch_decoders=2 logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=1"))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+
+    def test_r7_pass8_a1_a2_a4_a_fourth_prefix_group_a_location_holding_equals_and_a_swallowed_body_fail_closed(self) -> None:
+        # adversary pass 8 on c9c6c02d (sol, introduced majors), each input verbatim.
+        # A1: a FOURTH `[extra] ` prefix group before the only omp_teams record; the three-group anchor skipped it, so a 12+6 record read NOT_REQUESTED
+        team_12_6 = ("playback_smoke.omp_teams session=3 partition=12+6 recon_omp=12 recon_cpu_cores=12 prep_omp=6 prep_pointwise=6 prefetch_decoders=2"
+                     " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", "[2026-12-12T00:00:00.000Z] [INFO] [0x1] [extra] " + team_12_6))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # A2: an off record whose Qt location path holds `=` (`override=1`): the cut hid it and the 12/6 default split read off. (The prep_route and
+        # recon_release variants are the same cut gap from before this card: OPEN, card=owed.)
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF + " (C:/Build !/override=1/MainWindow.cpp:1)"))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # an `=`-free location keeps each record readable
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF + " (C:/Build !/MainWindow.cpp:1)"))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        # A4: body text before a real location (`(env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)`) never passes as the location path
+        start = "playback_smoke.start session=3 worker_threads=16 (env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)"
+        v = self.team(self.wrap(start, self.OMP_OFF))
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        w = self.workers({}, self.wrap(start, self.OMP_OFF))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+        # its sibling: a location path that names a thread-count key is unreadable for that key
+        w = self.workers({}, self.wrap("playback_smoke.start session=3 worker_threads=16 (C:/env_omp_num_threads:4/MainWindow.cpp:1)"))
+        self.assertEqual((w["verdict"], w["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), w)
+
+    @staticmethod
+    def read_line(log: str, marker: str = "start", function: str = "Get-DvSmokeSessionLineRead") -> dict:
+        """One Get-DvSmokeSessionLineRead (or its fields wrapper) call; `refused` when parameter validation rejects the marker."""
+        proc, out = run_pwsh_json("$o = try { $r = & $env:DVE_FN -LogText $env:DVE_LOG -Marker $env:DVE_MARKER\n"
+                                  "  if ($env:DVE_FN -ceq 'Get-DvSmokeSessionLineFields') { [ordered]@{ refused = $false; wt = $r['worker_threads'] } }\n"
+                                  "  else { [ordered]@{ refused = $false; found = [bool]$r.found; unreadable = [bool]$r.unreadable; character = [bool]$r.character;"
+                                  " wt = $r.fields['worker_threads'] } } }\n"
+                                  "catch [System.Management.Automation.ParameterBindingException] { [ordered]@{ refused = $true } }\n"
+                                  "$o | ConvertTo-Json -Compress", DVE_LOG=log, DVE_MARKER=marker, DVE_FN=function)
+        assert out is not None, proc.stdout + proc.stderr
+        return out
+
+    def test_r8_pass8_a5_a6_a7_a_prefix_character_a_full_uint64_session_and_the_marker_case(self) -> None:
+        # adversary pass 8 on c9c6c02d, the minor introduced advisories, each input verbatim.
+        # A5: a tab inside the log prefix is a forbidden character of the RAW record line, so the read is unreadable, never worker_threads=16
+        r = self.read_line("playback_smoke.measured_session id=3\n[INFO\t] playback_smoke.start session=3 worker_threads=16")
+        self.assertEqual((r["found"], r["unreadable"], r["character"], r["wt"]), (True, True, True, None), r)
+        # its control: the same record with a clean prefix reads 16
+        r = self.read_line("playback_smoke.measured_session id=3\n[INFO] playback_smoke.start session=3 worker_threads=16")
+        self.assertEqual((r["found"], r["unreadable"], r["character"], r["wt"]), (True, False, False, "16"), r)
+        # A6: the app's session counter is a uint64_t, so a 19-digit id (and the largest one) is a canonical session
+        for sid in ("1000000000000000000", str(2**64 - 1)):
+            with self.subTest(session=sid):
+                r = self.read_line(f"playback_smoke.measured_session id={sid}\nplayback_smoke.start session={sid} worker_threads=16")
+                self.assertEqual((r["found"], r["unreadable"], r["wt"]), (True, False, "16"), r)
+        # A7: the app's marker spelling is lowercase and case-sensitive; an uppercase marker is refused by both entry points, never read as exact
+        log = "playback_smoke.measured_session id=3\nplayback_smoke.START session=3 worker_threads=16"
+        for fn in ("Get-DvSmokeSessionLineRead", "Get-DvSmokeSessionLineFields"):
+            with self.subTest(function=fn):
+                self.assertEqual(self.read_line(log, marker="START", function=fn), {"refused": True})
+                self.assertEqual(self.read_line(log, marker="Start", function=fn), {"refused": True})
+        r = self.read_line(log, marker="start")
+        self.assertEqual((r["found"], r["unreadable"], r["wt"]), (True, True, None), r)
+
+    def test_r8_pass9_a1_a2_an_omp_teams_location_is_exact_and_judged_before_its_session(self) -> None:
+        # adversary pass 9 on cf7b9ff1 (sol, introduced majors), each input verbatim.
+        # A1: a second ` (` in the discarded text hid `override:1`; the location must be the exact Qt shape (no `=`, no second ` (`)
+        v = self.team("playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16\n" + self.OMP_OFF
+                      + " (override:1 (C:/Build !/MainWindow.cpp:1)")
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # A2: a session-4 record whose discarded text holds `session=3 override=1` competes BEFORE its apparent session can exclude it
+        v = self.team("playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16\n"
+                      "playback_smoke.omp_teams session=4 partition=off recon_omp=0 recon_cpu_cores=16 prep_omp=0 prep_pointwise=16 prefetch_decoders=2"
+                      " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0 (session=3 override=1/MainWindow.cpp:1)\n"
+                      + self.OMP_OFF)
+        self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # controls: an exact location keeps the record readable, and a clean session-4 record is still skipped
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF + " (C:/Build !/MainWindow.cpp:1)"))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        v = self.team(self.wrap("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF.replace("session=3", "session=4") + " (C:/b/MainWindow.cpp:2)",
+                                self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r8_pass10_a1_a3_the_omp_teams_record_obeys_the_start_records_exact_rule(self) -> None:
+        # adversary pass 10 on 60dbc397 (sol, introduced majors), each input verbatim over the off control fixture (OMP_OFF, which alone reads off)
+        start = "playback_smoke.start session=3 worker_threads=16"
+        team_12_6 = ("playback_smoke.OMP_TEAMS session=3 partition=12+6 recon_omp=12 recon_cpu_cores=12 prep_omp=6 prep_pointwise=6 prefetch_decoders=2"
+                     " logical_cpus=20 thread_limit=2147483647 max_active_levels=1 dynamic=0 override=0")
+        over = (self.OMP_OFF.replace("session=3", "session=18446744073709551616").replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12")
+                .replace("prep_omp=0", "prep_omp=6"))
+        cases = {
+            "A1 uppercase competitor": self.wrap(start, self.OMP_OFF, team_12_6),
+            "A2 U+200B in the location": self.wrap(start, self.OMP_OFF + " (C:/b\u200b/M.cpp:1)"),
+            "A2 U+200B in the prefix": self.wrap(start, "[2026-12-12T00:00:00.000Z\u200b] [INFO] [0x1] " + self.OMP_OFF),
+            "A3 a session above uint64": self.wrap(start, self.OMP_OFF, over),
+            "A3 a zero-padded team session": ("playback_smoke.measured_session id=03\n" + start + "\n" + self.OMP_OFF.replace("session=3 ", "session=03 ", 1)
+                                              + "\nplayback_smoke.summary session=3 reason=reached presented_frames=600\n"),
+        }
+        for name, log in cases.items():
+            with self.subTest(case=name):
+                v = self.team(log)
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        # control: the fixture alone reads off
+        v = self.team(self.wrap(start, self.OMP_OFF))
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+
+    def test_r8_property_the_omp_teams_reader_matches_an_exact_oracle_over_marker_session_and_character(self) -> None:
+        # pass 10 differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): the ONE omp_teams record of the off fixture, with its marker spelled three ways,
+        # four session spellings (the measured 3, zero-padded 03, another canonical session at the uint64 bound, one past it) and a prefix or location
+        # holding nothing, U+200B, a tab or NBSP. Oracle (Python int, unicodedata): the record is exact iff the marker is lowercase, the session is
+        # canonical and at most 2**64 - 1 and the raw line holds no forbidden character; a non-exact record competes (NOT_HONOURED), an exact one of
+        # session 3 reads off, an exact one of another session is skipped (no record: NOT_REQUESTED, observed None).
+        import unicodedata
+        u64 = 2**64 - 1
+        start = "playback_smoke.start session=3 worker_threads=16"
+        cases, expected, names = [], [], []
+        for marker in ("omp_teams", "OMP_TEAMS", "Omp_teams"):
+            for sid in ("3", "03", str(u64), str(u64 + 1)):
+                for place in ("prefix", "location"):
+                    for c in ("", "\u200b", "\t", "\u00a0"):
+                        body = self.OMP_OFF.replace("playback_smoke.omp_teams session=3 ", f"playback_smoke.{marker} session={sid} ", 1)
+                        line = (f"[2026-12-12T00:00:00.000Z{c}] [INFO] [0x1] " + body) if place == "prefix" else (body + f" (C:/b{c}/M.cpp:1)")
+                        bad = any((ch.isspace() and ch != " ") or unicodedata.category(ch) in ("Cc", "Cf") for ch in line)
+                        exact = marker == "omp_teams" and sid == str(int(sid)) and int(sid) <= u64 and not bad
+                        if not exact:
+                            want = ("NOT_HONOURED", True, None)
+                        elif sid == "3":
+                            want = ("NOT_REQUESTED", False, "off")
+                        else:
+                            want = ("NOT_REQUESTED", False, None)
+                        cases.append(({}, self.wrap(start, line)))
+                        expected.append(want)
+                        names.append(f"{marker}/{sid}/{place}/{c!r}")
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(expected))
+        for name, got, want in zip(names, out, expected):
+            with self.subTest(case=name):
+                self.assertEqual((got["verdict"], got["blocks"], got["observed"]), want, got)
+
+    INHERITED_START = "playback_smoke.start session=3 worker_threads=16 env_playback_recon_omp_threads=12 env_playback_prep_omp_threads=6"
+
+    def test_r10_pass12_a2_a_record_behind_any_other_prefix_separator_is_never_skipped(self) -> None:
+        # adversary pass 12 A2 on 0aa0e093 (introduced blocker), its input: an inherited 12+6 split whose start and omp_teams records stand behind
+        # `[utc] [INFO] [0x1]` and ONE TAB (NBSP and two spaces too); both were skipped, so the control leg read NOT_REQUESTED and counted
+        inherited_team = (self.OMP_OFF.replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12").replace("prep_omp=0", "prep_omp=6"))
+        head = "[2026-12-12T00:00:00.000Z] [INFO] [0x1]"
+        prefixes = {"tab": head + "\t", "NBSP": head + "\u00a0", "two spaces": head + "  ", "no separator": head, "U+200B": head + "\u200b",
+                    "tab between groups": "[2026-12-12T00:00:00.000Z]\t[INFO] [0x1] ", "a leading space": " " + head + " ", "a lone tab": "\t",
+                    "the app's own prefix": head + " "}
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(p + self.INHERITED_START, p + inherited_team)) for p in prefixes.values()])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, v in zip(prefixes, out, strict=True):
+            with self.subTest(reader="team partition", prefix=name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        for name in ("tab", "NBSP", "two spaces", "the app's own prefix"):
+            with self.subTest(reader="worker threads", prefix=name):
+                v = self.workers({}, self.wrap(prefixes[name] + self.INHERITED_START))
+                self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), v)
+
+    def test_r10_property_a_record_reads_only_behind_the_apps_own_prefix(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: prefixes built at random from bracket groups and separators, on the start or on the omp_teams record of the off
+        # fixture. Oracle (Python re): a start record is read iff its prefix is at most three `[...]` groups, each followed by ONE space; an omp_teams
+        # record iff it has none or the app's `[utc] [LEVEL] ` with an optional `[0x<thread>] ` ($script:DvLogRecordPrefix); any other prefix blocks
+        rng = random.Random(20261225)
+        pieces = ("[x]", "[INFO]", "[x] ", "[INFO] ", " ", "\t", "\u00a0", "\u200b")
+        prefixes = ["", "[x] ", "[x] [INFO] ", "[x] [INFO] [0x1] ", "[x] [y] [z] ", "[x] [y] [z] [w] "]
+        prefixes += ["".join(rng.choice(pieces) for _ in range(rng.randrange(1, 6))) for _ in range(60)]
+        oracle = {"start": r"(?:\[[^\]]*\] ){0,3}", "omp_teams": r"(?:\[[^\]]*\] \[[A-Za-z]+\] (?:\[0x[0-9A-Fa-f]+\] )?)?"}
+        start = "playback_smoke.start session=3 worker_threads=16"
+        cases, wants, names = [], [], []
+        for prefix in prefixes:
+            for on in ("start", "omp_teams"):
+                read = re.fullmatch(oracle[on], prefix) is not None
+                cases.append(({}, self.wrap((prefix if on == "start" else "") + start, (prefix if on == "omp_teams" else "") + self.OMP_OFF)))
+                wants.append(("NOT_REQUESTED", False, "off") if read else ("NOT_HONOURED", True, None))
+                names.append(f"{on} {prefix!r}")
+        self.assertGreater(sum(w[1] for w in wants), 20)
+        self.assertGreater(sum(not w[1] for w in wants), 8)
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, got, want in zip(names, out, wants, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((got["verdict"], got["blocks"], got["observed"]), want, got)
+
+    def test_r11_pass13_a1_only_visible_text_before_a_marker_makes_it_no_record(self) -> None:
+        # adversary pass 13 A1 on 84031843 (introduced blocker), its input: U+034F between `[utc] [INFO] [0x1]` and the marker of an inherited 12+6 split;
+        # it is in none of the character classes the finder listed, so both records were skipped and the control leg counted. The finder now lists nothing:
+        # a prefix is no record prefix only when it holds an ASCII letter, digit or underscore outside its bracket groups
+        inherited_team = (self.OMP_OFF.replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12").replace("prep_omp=0", "prep_omp=6"))
+        head = "[2026-12-12T00:00:00.000Z] [INFO] [0x1]"
+        # the reported character, other characters that show nothing, letters outside ASCII, U+212A and U+017F (.NET folds them into [a-z] under
+        # IgnoreCase), then the first and last character of every Unicode category of the BMP
+        # r12 (pass 14 A1): `[` too, and with it every printable ASCII character that is no name character
+        seps = ["\u034f", "\u115f", "\u3164", "\ufe0f", "\u2800", "\u0301", "\u0378", "\u00e9", "\u212a", "\u017f", "[", " (", "\U000e0100"]
+        seps += [chr(cp) for cp in range(0x21, 0x7F) if not re.match(r"[A-Za-z0-9_\[]", chr(cp))]
+        by_category: dict[str, list[str]] = {}
+        for cp in range(0x20, 0xFFFE):
+            ch = chr(cp)
+            if not re.match(r"[A-Za-z0-9_]", ch) and not 0xD800 <= cp <= 0xDFFF:
+                by_category.setdefault(unicodedata.category(ch), []).append(ch)
+        self.assertGreater(len(by_category), 25)
+        seps += [ch for chars in by_category.values() for ch in (chars[0], chars[-1])]
+        prefixes = [head + s for s in seps] + [s + head + " " for s in seps[:11]] + ["[2026-12-12T00:00:00.000Z]" + s + "[INFO] [0x1] " for s in seps[:11]]
+        logs = [self.wrap(p + self.INHERITED_START, p + inherited_team) for p in prefixes]
+        for reader, want in (("Get-DvTeamPartitionEvidence", ("NOT_HONOURED", True)), ("Get-DvWorkerThreadsEvidence", ("INHERITED_WORKER_OVERRIDE", True))):
+            proc, out = run_pwsh_evidence_cases(reader, [({}, log) for log in logs])
+            self.assertIsNotNone(out, proc.stdout + proc.stderr)
+            for prefix, v in zip(prefixes, out, strict=True):
+                with self.subTest(reader=reader, prefix=ascii(prefix)):
+                    self.assertEqual((v["verdict"], v["blocks"]), want, v)
+        # visible text before the marker: the marker is quoted by another record, so the clean records beside it still read
+        clean = ("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        texts = [head + ' run_metadata={"command_line":"', head + " note ", "note: ", head + " C:/logs/", head + " 7 ", head + " x_"]
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(t + self.INHERITED_START, t + inherited_team, *clean)) for t in texts])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for text, v in zip(texts, out, strict=True):
+            with self.subTest(text=text):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_REQUESTED", False, "off"), v)
+
+    def test_r12_pass14_a1_a_record_behind_an_unclosed_bracket_is_never_skipped(self) -> None:
+        # adversary pass 14 A1 on a7d7aeb9 (introduced blocker), its input: `[utc] [INFO] [0x1] [` before the marker of an inherited 12+6 split. The `[` opened
+        # no complete group and was no separator either, so the start and the omp_teams record were both skipped and the control leg counted
+        inherited_team = (self.OMP_OFF.replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12").replace("prep_omp=0", "prep_omp=6"))
+        clean_start = "playback_smoke.start session=3 worker_threads=16"
+        head = "[2026-12-12T00:00:00.000Z] [INFO] [0x1] "
+        # a name character BEHIND the unclosed bracket names no other record (the group it would belong to never ends before the marker): fail closed
+        prefixes = (head + "[", "[", head + "[ ", head + "[[", head + "[] [", head + "[INFO ", head + "[note: ", "[INFO ")
+        cases, names = [], []
+        for prefix in prefixes:
+            for name, lines in (("both records", (prefix + self.INHERITED_START, prefix + inherited_team)),
+                                ("the start record alone", (prefix + self.INHERITED_START, self.OMP_OFF)),
+                                ("the omp_teams record alone", (clean_start, prefix + inherited_team)),
+                                ("beside a clean record of each", (clean_start, self.OMP_OFF, prefix + self.INHERITED_START, prefix + inherited_team))):
+                cases.append(({}, self.wrap(*lines)))
+                names.append((prefix, name))
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (prefix, name), v in zip(names, out, strict=True):
+            with self.subTest(reader="team partition", prefix=prefix, case=name):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        proc, out = run_pwsh_evidence_cases("Get-DvWorkerThreadsEvidence", [({}, self.wrap(p + self.INHERITED_START)) for p in prefixes])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for prefix, v in zip(prefixes, out, strict=True):
+            with self.subTest(reader="worker threads", prefix=prefix):
+                self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), v)
+        # a name character BEFORE the unclosed bracket: another record quotes the marker (a JSON array in run_metadata), so the clean records still read
+        quotes = (head + 'run_metadata={"args":["', head + "note [", "x[", head + "[x] y [z")
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(q + self.INHERITED_START, q + inherited_team, clean_start, self.OMP_OFF)) for q in quotes])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for quote, v in zip(quotes, out, strict=True):
+            with self.subTest(quote=quote):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_REQUESTED", False, "off"), v)
+
+    def test_r12_property_a_marker_is_a_record_unless_name_text_stands_before_it_outside_brackets(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: 400 random prefixes of brackets, separators, name text and markers, against an oracle that reads character by
+        # character (no regular expression, no list of separators). A record behind any such prefix stands beside the clean pair: it either blocks the leg
+        # or is a quote and leaves the leg clean; there is no third outcome.
+        rng = random.Random(20261225)
+        name_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+        marker = "playback_smoke.start"
+
+        def quoted(line: str) -> bool:
+            at = line.index(marker)
+            i = 0
+            while i < at:
+                if line[i] == "[":
+                    while i < at and line[i] != "]":
+                        i += 1
+                    if i == at:
+                        return False   # the bracket is still open at the marker
+                elif line[i] in name_chars:
+                    return True
+                i += 1
+            return False
+
+        pieces = ("[", "[", "]", "[]", "[x]", "[INFO] ", "[0x1] ", " ", "\t", ":", '"', "\u034f", "\u00e9", "x", "_", "7", "note ", "[" + marker + "] ", "[a [b] ")
+        prefixes = ["".join(rng.choice(pieces) for _ in range(rng.randrange(1, 7))) for _ in range(400)]
+        want = [quoted(p + self.INHERITED_START) for p in prefixes]
+        self.assertGreater(sum(want), 100)
+        self.assertGreater(len(want) - sum(want), 100)
+        clean = ("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(p + self.INHERITED_START, *clean)) for p in prefixes])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for prefix, quote, v in zip(prefixes, want, out, strict=True):
+            with self.subTest(prefix=ascii(prefix), quote=quote):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_REQUESTED", False, "off") if quote else ("NOT_HONOURED", True, None), v)
+
+    def test_r12_the_record_finder_stays_linear_on_every_kind_of_long_prefix(self) -> None:
+        # the pattern r11 proposed for `[` was quadratic on a line of brackets (about 1.1 s at 16,000 characters). Each unit is timed at n and at 4n
+        # characters, best of three; four times the text may cost at most ten times the time (a quadratic finder costs sixteen, and at these lengths minutes).
+        # The 20 ms floor keeps a cost too small to time from failing the ratio.
+        units = ("[", "]", "[]", "[x] ", "][", " ", "\u034f", "playback_smoke.start_ ", "[playback_smoke.start_] ")
+        proc, out = run_pwsh_json(
+            "$units = $env:DVE_UNITS | ConvertFrom-Json\n"
+            "$o = & (Get-Module DualVenueRunner) { param($units)\n"
+            "  $rx = [regex]::new('playback_smoke\\.start(?!' + $script:DvNameChar + ')', $script:DvCi)\n"
+            "  foreach ($u in $units) { $ms = foreach ($n in 50000, 200000) {\n"
+            "    $line = ($u * [int]($n / $u.Length)) + 'playback_smoke.start session=3'; $best = [double]::MaxValue\n"
+            "    foreach ($k in 1..3) { $sw = [Diagnostics.Stopwatch]::StartNew(); [void](Get-DvMarkerRecordIndex -Line $line -MarkerRx $rx); $best = [math]::Min($best, $sw.Elapsed.TotalMilliseconds) }\n"
+            "    $best }; [ordered]@{ unit = $u; ms = @($ms) } } } $units\n"
+            # r13: escaped, so a console that writes UTF-8 (U+034F is CD 8F) never breaks the harness's stdout decode
+            "ConvertTo-Json -InputObject @($o) -Compress -Depth 4 -EscapeHandling EscapeNonAscii", DVE_UNITS=json.dumps(units))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(units), proc.stderr)
+        for row in out:
+            with self.subTest(unit=ascii(row["unit"])):
+                self.assertLessEqual(row["ms"][1], 10 * max(row["ms"][0], 20.0), row)
+
+    def test_r8_pass9_a3_a_marker_with_a_trailing_line_feed_is_refused(self) -> None:
+        # adversary pass 9 advisory A3: `$` admitted "start\n"; the validator anchors with \z
+        log = "playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16"
+        for fn in ("Get-DvSmokeSessionLineRead", "Get-DvSmokeSessionLineFields"):
+            with self.subTest(function=fn):
+                self.assertEqual(self.read_line(log, marker="start\n", function=fn), {"refused": True})
+
+    def test_r8_property_the_start_reader_admits_exactly_the_canonical_uint64_session_ids(self) -> None:
+        # pass 8 A6 differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): session ids of every length from 1 to 22 digits, on and around the uint64_t
+        # bound, and non-canonical spellings, against the exact oracle (Python int: canonical decimal, 0 <= n <= 2**64 - 1)
+        rng = random.Random(20261214)
+        u64 = 2**64 - 1
+        ids = ["0", "3", "03", "00", "9" * 18, "1" + "0" * 18, "9" * 19, "1" + "0" * 19, str(u64), str(u64 + 1), "9" * 20, "1" + "0" * 20, "9" * 21]
+        ids += [str(rng.randrange(10 ** (n - 1), 10 ** n)) for n in range(1, 23)]
+        ids += [str(u64 - rng.randrange(0, 1000)) for _ in range(4)] + [str(u64 + 1 + rng.randrange(0, 1000)) for _ in range(4)]
+        logs, expected = [], []
+        for sid in ids:
+            body = f"playback_smoke.start session={sid} worker_threads=16"
+            logs.append(f"playback_smoke.measured_session id={sid}\n{body}\nplayback_smoke.summary session={sid} reason=reached presented_frames=600\n")
+            expected.append(self.oracle_start_read([body], session=str(int(sid))))
+        proc, out = run_pwsh_json("$logs = $env:DVE_LOGS | ConvertFrom-Json\n"
+                                  "$o = foreach ($l in $logs) { $r = Get-DvSmokeSessionLineRead -LogText $l -Marker 'start'; "
+                                  "[ordered]@{ found = [bool]$r.found; unreadable = [bool]$r.unreadable; wt = $r.fields['worker_threads'] } }\n"
+                                  "ConvertTo-Json -InputObject @($o) -Compress -Depth 4", DVE_LOGS=json.dumps(logs))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(expected))
+        for sid, got, want in zip(ids, out, expected):
+            with self.subTest(session=sid):
+                self.assertEqual(got, want)
+
+    @staticmethod
+    def oracle_start_read(bodies: list, session: str = "3", prefixes: list = None) -> dict:
+        """An independent Python reading of the r6 rule (hub ruling 20261214T0259Z) for one log's `playback_smoke.start` record bodies (from the marker
+        on). A body that starts with the marker (any case, then a non-name character or the end) is a record of the marker; it is EXACT only when it is
+        `playback_smoke.start session=<canonical int>` then ` <key>=<value>` tokens (ASCII name keys, values with no space, quote, parenthesis or `=`)
+        and holds no forbidden character. An exact record of another session, with no second `session` key, is skipped; every other record competes.
+        r8 (pass 8 A5, A6): the forbidden-character test covers the whole raw line (its log prefix, `prefixes[i]`, included), and the session is the
+        app's uint64_t counter: canonical decimal, 0 <= n <= 2**64 - 1 (Python int is the exact oracle); `session` is the measured session's canonical text."""
+        import unicodedata
+
+        def bad(text: str) -> bool:
+            return any((c.isspace() and c != " ") or unicodedata.category(c) in ("Cc", "Cf") or 0xD800 <= ord(c) <= 0xDFFF for c in text)
+
+        exact_rx = re.compile(r"playback_smoke\.start session=(0|[1-9][0-9]*)((?: [A-Za-z0-9_]+=[^ \"'()=]*)*)")
+        competitors, unreadable, chosen = 0, False, None
+        for i, body in enumerate(bodies):
+            if not re.match(r"playback_smoke\.start(?![A-Za-z0-9_])", body, re.IGNORECASE):
+                continue
+            prefix = prefixes[i] if prefixes is not None else ""
+            m = None if bad(prefix + body) else exact_rx.fullmatch(body)
+            if m is not None and int(m.group(1)) > 2**64 - 1:
+                m = None
+            if m is None:
+                competitors += 1
+                unreadable = True
+                continue
+            keys = [t.split("=", 1)[0] for t in m.group(2).split(" ")[1:]]
+            dup_session = any(k.lower() == "session" for k in keys)
+            if not dup_session and m.group(1) != session:
+                continue
+            competitors += 1
+            if dup_session:
+                unreadable = True
+            chosen = m
+        if competitors == 0:
+            return {"found": False, "unreadable": False, "wt": None}
+        if competitors > 1 or unreadable:
+            return {"found": True, "unreadable": True, "wt": None}
+        tokens = [t.split("=", 1) for t in chosen.group(2).split(" ")[1:]]
+        wts = [v for k, v in tokens if k.lower() == "worker_threads"]
+        # r4 (sol r3 B1): a thread-count key named anywhere but as a `<key>=` field token (here: as a value) is unreadable
+        if len(re.findall(r"(?<![A-Za-z0-9_])worker_threads(?![A-Za-z0-9_])", chosen.group(0), re.IGNORECASE)) > len(wts):
+            wts = []
+        return {"found": True, "unreadable": False, "wt": wts[0] if len(wts) == 1 else None}
+
+    def test_property_the_start_reader_matches_an_exact_oracle_on_generated_logs(self) -> None:
+        # differential test (FIX-ROUND-CLASS-SWEEP-1 item 4): generated logs with 0-3 prefix groups (some holding worker_threads=), 0-3 start records for
+        # session 3 or another session, optional second declarations in every glue the adversary used, env VALUES that read `session=<n>`, and r3's
+        # characters (tab, non-ASCII spaces, zero-width and other format characters, a U+FE0F mark that is none of them). The oracle
+        # (oracle_start_read, r7: the hub's ONE exact-shape rule) reads each body independently: an exact record of another session with no second
+        # session key is skipped, every other record of the marker competes; exactly one competitor, exact, of session 3 and with no second session
+        # key, is readable, and worker_threads is read only when it appears once as a field and nowhere else.
+        rng = random.Random(20261212)
+        prefixes = ("[2026-12-12T00:00:00.000Z] ", "[INFO] ", "[0x1a2b] ", "[fixture worker_threads=7 end] ", "[k worker_threads=9] ",
+                    # r8 (pass 8 A5): a prefix holding a forbidden character (tab, NBSP, zero-width space) makes its record unreadable
+                    "[INFO\t] ", "[a b] ", "[x​z] ")
+        glues = (" session={s}", "/session={s}", ",session={s}", " q='session={s}'", " session=\"{s}\"", " SESSION='0{s}'", " x=session={s}",
+                 "\tsession={s}", " env_a=\"a b session={s}\"",
+                 # r4 (sol r3 B2): quoted values that span spaces, closed (one token) and unclosed (a plain quote)
+                 " x='a session={s} b'", " x=\"a session={s} b\"", " x='a session={s}", " 'a session={s} b'")
+        # r4 (sol r3 B1): a thread-count key named other than as one `<key>=<value>` field
+        malformed = (" worker_threads:8", " worker_threads", " y=worker_threads", " x.worker_threads=8")
+        chars = ("\t", " ", " ", "​", "﻿", " ", "\u0085", "­", "️", "\U000e0001", "\U0001f600")
+        logs, expected = [], []
+        for _ in range(160):
+            starts, bodies, pres = [], [], []
+            for _ in range(rng.choice((0, 1, 1, 1, 2, 3))):
+                session = rng.choice((3, 3, 3, 2))
+                # r2c (pass 3 A3): a colon-bounded marker is a record of the marker, read as ambiguous
+                colon = rng.random() < 0.1
+                # r3 pass 5 (A4): `start:session=` glued to the marker as well as `start: session=`
+                body = f"playback_smoke.start{rng.choice((': ', ':', '=')) if colon else ' '}session={session}"
+                if rng.random() < 0.3:
+                    body += rng.choice(glues).format(s=rng.choice((3, 4)))
+                wt = rng.choice((None, "16", "8"))
+                if wt is not None:
+                    body += f" worker_threads={wt}"
+                if rng.random() < 0.15 and wt is not None:
+                    body += f" worker_threads={wt}"
+                if rng.random() < 0.15:
+                    body += rng.choice(malformed)
+                if rng.random() < 0.2:
+                    c = rng.choice(chars)
+                    body += rng.choice((f" probe=x{c}env_omp_num_threads=4", f"{c}worker_threads=8", f" env_force_singlethread=0{c}"))
+                prefix = "".join(rng.choice(prefixes) for _ in range(rng.randint(0, 3)))
+                starts.append(prefix + body)
+                bodies.append(body)
+                pres.append(prefix)
+            logs.append(self.wrap(*starts))
+            expected.append(self.oracle_start_read(bodies, prefixes=pres))
+        proc, out = run_pwsh_json("$logs = $env:DVE_LOGS | ConvertFrom-Json\n"
+                                  "$o = foreach ($l in $logs) { $r = Get-DvSmokeSessionLineRead -LogText $l -Marker 'start'; "
+                                  "[ordered]@{ found = [bool]$r.found; unreadable = [bool]$r.unreadable; wt = $r.fields['worker_threads'] } }\n"
+                                  "ConvertTo-Json -InputObject @($o) -Compress -Depth 4", DVE_LOGS=json.dumps(logs))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for i, (got, want) in enumerate(zip(out, expected)):
+            with self.subTest(i=i, log=logs[i]):
+                self.assertEqual(got, want)
+        self.assertEqual(len(out), len(expected))
+
+
+# CPU-REDUCED-RECON-FRAMES-CRITERION-1 (CPU-SCALE8-X8-LEG-SPEC-1 r2 adversary 93e0a51f A1): a passing cpu-reduced leg did not prove the reduced CPU
+# reconstruction ran. With MLVAPP_DISABLE_CPU_DUALISO_PREVIEW_SCALE_RECON=1 inherited, video_mlv.c refuses the reduced plan, the full-size recon feeds
+# Processed8, the app prints `playback_smoke.cpu_dualiso_recon_scale_summary session=<n> reduced_recon_frames=0` (MainWindow.cpp), and the leg still read PASS:
+# nothing under tools/profiling read reduced_recon_frames. The runner now derives cpuReducedReconFrames from the HASHED run log only (the measured session's
+# record, whole-record prefix, int64), fail closed (absent, unreadable or disagreeing is a typed CouldNotCheck, which FAILS), and every cpu-reduced / receipt
+# spec binds cpuReducedReconFrames gt 0.
+CPU_REDUCED_RECON_CRITERION = {"metric": "cpuReducedReconFrames", "op": "gt", "value": 0}
+CPU_REDUCED_RECON_SPECS = (*CPU_REDUCED_LEGS, *CPU_REDUCED_PACE_LEGS, CPU_RECEIPT_HEAVY_LEG)
+
+
+def cpu_recon_line(reduced: str = "412", session: str = "3", tail: str = "") -> str:
+    """The app's playback_smoke.cpu_dualiso_recon_scale_summary record (MainWindow.cpp), field order as printed."""
+    return (f"playback_smoke.cpu_dualiso_recon_scale_summary session={session} reduced_recon_frames={reduced} full_recon_frames=0 recon_scale_last=2 "
+            f'avg_fullres_fixes_ms=1.250 avg_downsample_ms=0.500 fallback_reason_last="" notch_frames={reduced} avg_notch_ms=0.300' + tail)
+
+
+@requires_windows_pwsh
+class CpuReducedReconFramesCriterionTests(unittest.TestCase):
+    """The shipped chain in Invoke-VenueLeg's order (Get-DvPlaybackEvidence -> Get-DvCriteriaMetrics -> Test-DvCriteria) against every committed
+    cpu-reduced / receipt spec's cpu criteria in both roles. Each RED row passed every one of these specs on fork/master 8c6e586b."""
+
+    HEAD = ["interaction_trace event=automation.pacing_isolated site=gui-smoke-entry persisted_fps_override=0 persisted_frame_rate=23.976 drop_frame=1 settings_store=run_scoped",
+            "playback_smoke.measured_session id=3"]
+    SUMMARY = (f"playback_smoke.summary session=3 reason=play-stop elapsed_ms=25000.000 presented_frames=599 wrapped=0 wrap_count=0 source_advanced=599 "
+               f"required_source_frames=480 native_fps=23.976 pace_fps=23.976 fps_override=0 source_start_frame=0 run_nonce={NONCE}")
+
+    def log(self, *records: str) -> str:
+        return "\n".join([*self.HEAD, *records, self.SUMMARY]) + "\n"
+
+    def judge(self, cases: dict[str, str], summary_extra: dict | None = None) -> dict[str, list[dict]]:
+        """{case: log} -> {case: one row per (spec, role)}; one pwsh for the whole table."""
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"name": k, "log": v} for k, v in cases.items()]), encoding="utf-8")
+            script = (
+                "$extra = $env:DVE_EXTRA | ConvertFrom-Json -AsHashtable\n"
+                "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+                "$out = foreach ($case in $cases) {\n"
+                "  $log = [string]$case.log\n"
+                "  $sha = (Get-DvSha256OfBytes ([Text.UTF8Encoding]::new($false).GetBytes($log)))\n"
+                "  $s = [ordered]@{ sourceFrames = [pscustomobject]@{ sourceAdvanced = 599; requiredSourceFrames = 480; failures = @() }; fixtureRehearsal = $false;"
+                " clipId = 'M16-1243'; lookAssistForced = $true; lookFlavorReported = 'cinematic' }\n"
+                "  foreach ($k in $extra.Keys) { $s[$k] = $extra[$k] }\n"
+                "  $summary = [pscustomobject]$s\n"
+                "  $manifest = [pscustomobject]@{ smokeRunLog = [pscustomobject]@{ runNonce = $env:DVE_NONCE; sha256 = $sha } }\n"
+                "  $result = [pscustomobject]@{ evidence = [pscustomobject]@{ runNonce = $env:DVE_NONCE; runLogSnapshot = [pscustomobject]@{ sha256 = $sha } } }\n"
+                "  $pb = Get-DvPlaybackEvidence -Summary $summary -EvidenceManifest $manifest -ResultJson $result -LogText $log -LogSha256 $sha -ExpectedClipId 'M16-1243'\n"
+                "  $m = Get-DvCriteriaMetrics -Metrics (Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest) -Playback $pb\n"
+                "  foreach ($rel in ($env:DVE_SPECS -split ';')) {\n"
+                "    $spec = Get-Content -Raw -LiteralPath (Join-Path $env:DVE_DV $rel) | ConvertFrom-Json\n"
+                "    foreach ($role in 'acceptance', 'supplementary') {\n"
+                "      $v = Test-DvCriteria -Criteria $spec.criteria.$role.cpu -Metrics $m\n"
+                "      [ordered]@{ case = [string]$case.name; spec = $rel; role = $role; pass = $v.pass; failures = @($v.failures);"
+                " value = $m.cpuReducedReconFrames; pbValue = (Get-DvProp $pb 'cpuReducedReconFrames') }\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+                "ConvertTo-Json -InputObject @($out) -Compress -Depth 5")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path), DVE_NONCE=NONCE, DVE_DV=str(DV), DVE_SPECS=";".join(CPU_REDUCED_RECON_SPECS),
+                                      DVE_EXTRA=json.dumps(summary_extra or {}))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        rows: dict[str, list[dict]] = {}
+        for row in out:
+            rows.setdefault(row["case"], []).append(row)
+        self.assertEqual(sorted(rows), sorted(cases))
+        for name, got in rows.items():
+            self.assertEqual(len(got), 2 * len(CPU_REDUCED_RECON_SPECS), name)
+        return rows
+
+    def assert_fails_on_recon(self, rows: list[dict], *, could_not_check: str | None = None) -> None:
+        for row in rows:
+            with self.subTest(case=row["case"], spec=row["spec"], role=row["role"]):
+                self.assertFalse(row["pass"], row)
+                self.assertEqual([f.split(" ")[0].rstrip(":") for f in row["failures"]], ["cpuReducedReconFrames"], row)
+                if could_not_check is not None:
+                    self.assertTrue(row["failures"][0].startswith("cpuReducedReconFrames: "), row)
+                    self.assertIn(could_not_check, row["failures"][0], row)
+                    self.assertIsNone(row["value"], row)
+
+    def test_red_a_refused_reduced_plan_fails_every_cpu_reduced_spec(self) -> None:
+        """93e0a51f A1 literal: reduced_recon_frames=0 (the full-size recon fed Processed8). fork/master: PASS on all 9 specs."""
+        self.assert_fails_on_recon(self.judge({"zero": self.log(cpu_recon_line("0"))})["zero"])
+
+    def test_red_an_absent_or_unreadable_record_is_a_typed_could_not_check(self) -> None:
+        loc_bad = cpu_recon_line("412", tail=" (C:/build/MainWindow.cpp")   # a location with no :<line>) -> LOCATION_UNREADABLE
+        cases = {
+            "absent": (self.log(), "no playback_smoke.cpu_dualiso_recon_scale_summary record for the measured session 3"),
+            "another session only": (self.log(cpu_recon_line("500", session="2")), "no playback_smoke.cpu_dualiso_recon_scale_summary record for the measured session 3"),
+            "the gpu twin only": (self.log(cpu_recon_line("500").replace("cpu_dualiso", "gpu_dualiso")), "no playback_smoke.cpu_dualiso_recon_scale_summary record"),
+            "not at the record start": (self.log("interaction_trace note " + cpu_recon_line("500")), "no playback_smoke.cpu_dualiso_recon_scale_summary record"),
+            "field dropped": (self.log(cpu_recon_line("412").replace("reduced_recon_frames=412 ", "")), "names reduced_recon_frames 0 time(s)"),
+            "empty value": (self.log(cpu_recon_line("")), "is not a plain decimal"),
+            "signed": (self.log(cpu_recon_line("+412")), "is not a plain decimal"),
+            "negative": (self.log(cpu_recon_line("-1")), "is not a plain decimal"),
+            "suffix": (self.log(cpu_recon_line("412x")), "is not a plain decimal"),
+            "nineteen digits": (self.log(cpu_recon_line("1" * 19)), "is not a plain decimal"),
+            "location unreadable": (self.log(loc_bad), "lost its tail"),
+            "repeated key in one record": (self.log(cpu_recon_line("412", tail=" reduced_recon_frames=0")), "names reduced_recon_frames 2 time(s)"),
+            "quoted mention": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="reduced_recon_frames=0"')), "names reduced_recon_frames 2 time(s)"),
+            "session named twice": (self.log(cpu_recon_line("412", tail=" session=4")), "names session more than once"),
+            # r1 fix iteration 1 (adversary A1 on b83e82e9, its input): the quote mask turned the second `=` into U+001A, so `session=` counted one
+            "session named again inside a quote": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="session=4"')), "names session more than once"),
+            "session glued to a quote": (self.log(cpu_recon_line("412", tail=' note="x"session=4')), "names session more than once"),
+            "session named again, any case": (self.log(cpu_recon_line("412", tail=" SESSION=3")), "names session more than once"),
+            # r1 fix iteration 2 (the probes of the r1 re-pass on ebfa0f3d): a malformed record beside a good one is never skipped
+            # r4 (sol r3 B4): the quoted `=` makes the ` (` the location, so the body is cut inside the quote: not the app's exact record (the cut text is
+            # no longer read; before r4 this row was refused for the session=4 in it)
+            "session in the cut location text": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="reduced (session=4)"')
+                                                          + " (C:/build/platform/qt/MainWindow.cpp:39445)"), "is not the app's exact record"),
+            "a quote between session and =": (self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="session"=4')), "names session more than once"),
+            # r4 (sol r3 B4): the row "session=4 in the location path" that stood here expected a false failure; a valid Qt location is a path, not a
+            # declaration, so it now PASSES (test_r4_sol_b4_a_valid_qt_location_never_fails_a_reduced_run)
+            "a zero-padded alias beside it": (self.log(cpu_recon_line("412"), cpu_recon_line("0", session="03")), "in another spelling"),
+            "a zero-padded alias alone": (self.log(cpu_recon_line("412", session="03")), "in another spelling"),
+            "a doubled space beside it": (self.log(cpu_recon_line("412"), cpu_recon_line("0").replace(" session=", "  session=")), "is not a whole"),
+            "a lost tail beside it": (self.log(cpu_recon_line("412"), "playback_smoke.cpu_dualiso_recon_scale_summary (C:/build/session=3/MainWindow.cpp"), "lost its tail"),
+            "another session's record naming this one": (self.log(cpu_recon_line("412"), cpu_recon_line("0", session="2", tail=' note="session=3"')), "names session more than once"),
+            "records disagree": (self.log(cpu_recon_line("412"), cpu_recon_line("0")), "disagree"),
+            "no measured session": ("\n".join([self.HEAD[0], "playback_smoke.measured_session id=3x", cpu_recon_line("412"), self.SUMMARY]) + "\n", "no readable measured session"),
+        }
+        rows = self.judge({k: v[0] for k, v in cases.items()})
+        for name, (_, why) in cases.items():
+            self.assert_fails_on_recon(rows[name], could_not_check=why)
+
+    def test_red_a_summary_json_claim_never_supplies_the_count(self) -> None:
+        """summary.json is lane-writable: a cpuReducedReconFrames there (any casing) is dropped; the hashed log's 0 stands."""
+        for key in ("cpuReducedReconFrames", "CPUREDUCEDRECONFRAMES"):
+            rows = self.judge({"zero": self.log(cpu_recon_line("0"))}, summary_extra={key: 600})
+            self.assert_fails_on_recon(rows["zero"])
+
+    def test_a_reduced_run_passes_every_cpu_reduced_spec(self) -> None:
+        good_loc = cpu_recon_line("412", tail=" (C:/build/platform/qt/MainWindow.cpp:39445)")
+        cases = {"one record": self.log(cpu_recon_line("412")),
+                 "with its location suffix": self.log(good_loc),
+                 "a prefixed record": self.log("[2026-12-18T00:00:00.000Z] [INFO] [0x1a2b] " + cpu_recon_line("412")),
+                 "an identical repeat": self.log(cpu_recon_line("412"), cpu_recon_line("412")),
+                 "the word session in free text": self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="no session latched; session_reason kept"')),
+                 "another session's zero beside it": self.log(cpu_recon_line("0", session="2"), cpu_recon_line("412")),
+                 "the gpu twin's zero beside it": self.log(cpu_recon_line("0").replace("cpu_dualiso", "gpu_dualiso"), cpu_recon_line("412"))}
+        rows = self.judge(cases)
+        for name in cases:
+            for row in rows[name]:
+                with self.subTest(case=name, spec=row["spec"], role=row["role"]):
+                    self.assertTrue(row["pass"], row)
+                    self.assertEqual((row["value"], row["pbValue"]), (412, 412), row)
+
+    def test_red_every_cpu_reduced_spec_binds_the_criterion_in_both_roles(self) -> None:
+        for rel in CPU_REDUCED_RECON_SPECS:
+            spec = json.loads((DV / rel).read_text(encoding="utf-8"))
+            for role in ("acceptance", "supplementary"):
+                with self.subTest(spec=rel, role=role):
+                    self.assertEqual(spec["criteria"][role]["cpu"].count(CPU_REDUCED_RECON_CRITERION), 1, rel)
+
+    def test_red_class_every_committed_cpu_receipt_leg_above_scale_1_binds_the_criterion(self) -> None:
+        """The class, not the nine: any committed spec that runs cpu on the receipt (Processed8) route at a reduced scale promises the reduced CPU recon,
+        so it must bind cpuReducedReconFrames gt 0 in every cpu array (a later cpu-reduced spec, e.g. the s8 pair, cannot land without it)."""
+        found = []
+        for path in sorted((DV / "legs").glob("*.json")):
+            spec = json.loads(path.read_text(encoding="utf-8"))
+            args = spec.get("generatorArgs") or {}
+            if "cpu" in spec.get("backends", []) and args.get("playbackProcessing") == "receipt" and int(spec.get("scaleFactor", 1)) > 1:
+                found.append(f"legs/{path.name}")
+                for role in ("acceptance", "supplementary"):
+                    with self.subTest(spec=path.name, role=role):
+                        self.assertIn(CPU_REDUCED_RECON_CRITERION, spec["criteria"][role]["cpu"], path.name)
+        self.assertEqual(sorted(found), sorted(CPU_REDUCED_RECON_SPECS))
+
+    def test_red_a_stored_count_the_log_does_not_derive_is_refused(self) -> None:
+        """Get-DvStoredPlaybackFieldProblems (Test-DvReceiptValid): a receipt whose stored playback.cpuReducedReconFrames is not the hashed log's is
+        PLAYBACK_NOT_FROM_EVIDENCE, and so is a stored reason the log does not give; a receipt from before the field (no key) is not re-judged for it."""
+        script = (
+            "$d = [ordered]@{ cpuReducedReconFrames = [int64]0; cpuReducedReconFramesCouldNotCheck = $null }\n"
+            "$cases = [ordered]@{ lie = [ordered]@{ cpuReducedReconFrames = 600 }; reason = [ordered]@{ cpuReducedReconFramesCouldNotCheck = 'x' };"
+            " same = [ordered]@{ cpuReducedReconFrames = 0; cpuReducedReconFramesCouldNotCheck = $null }; old = [ordered]@{ sourceAdvanced = 1 } }\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($k in $cases.Keys) { $o[$k] = @(Get-DvStoredPlaybackFieldProblems -Stored $cases[$k] -Derived $d | Where-Object { $_ -match 'cpuReducedRecon' }) }\n"
+            "ConvertTo-Json -InputObject $o -Compress -Depth 4")
+        proc, out = run_pwsh_json(script)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out["lie"]), 1, out)
+        self.assertIn("PLAYBACK_NOT_FROM_EVIDENCE: playback.cpuReducedReconFrames", out["lie"][0])
+        self.assertEqual(len(out["reason"]), 1, out)
+        self.assertEqual((out["same"], out["old"]), ([], []), out)
+
+    # ---- r4: sol r3 B1-B4 on 3ef7eaf3 (and fable r3's CRLF-after-session note). Each RED row PASSED every cpu-reduced spec at its count on 3ef7eaf3.
+    MARK = "playback_smoke.cpu_dualiso_recon_scale_summary"
+
+    def test_red_r4_sol_b1_b2_an_ambiguous_split_or_cut_record_is_could_not_check(self) -> None:
+        good = cpu_recon_line("412")
+        cases = {
+            # B1: a spaced declaration inside a quote, and a lone or upper-case SESSION
+            "B1 note=\"session =4\"": (self.log(cpu_recon_line("412", tail=' note="session =4"')), "names session more than once"),
+            "B1 lone upper-case SESSION=3": (self.log(f"{self.MARK} SESSION=3 reduced_recon_frames=412"), "is not a whole"),
+            "B1 whole record, upper-case SESSION=3": (self.log(good.replace(" session=3 ", " SESSION=3 ")), "is not a whole"),
+            "B1 upper-case marker": (self.log(good.replace(self.MARK, self.MARK.upper())), "is not a whole"),
+            # B2: cut at EOF with no terminator (after a valid summary), split by CRLF after the count, a vertical tab between fields
+            "B2 EOF-truncated after the summary": ("\n".join([*self.HEAD, self.SUMMARY, f"{self.MARK} session=3 reduced_recon_frames=4"]), "no line terminator"),
+            "B2 a whole record with no terminator": ("\n".join([*self.HEAD, self.SUMMARY, good]), "no line terminator"),
+            "B2 CRLF after the count": (self.log(good.replace(" full_recon_frames=", "\r\nfull_recon_frames=")), "is not the app's exact record"),
+            "B2 LF after the count": (self.log(good.replace(" full_recon_frames=", "\nfull_recon_frames=")), "is not the app's exact record"),
+            "B2 vertical tab after session": (self.log(good.replace(" reduced_recon_frames=", "\x0breduced_recon_frames=")), "is not a whole"),
+            "B2 vertical tab after the count": (self.log(good.replace(" full_recon_frames=", "\x0bfull_recon_frames=")), "is not the app's exact record"),
+            "B2 an added field": (self.log(cpu_recon_line("412", tail=" extra=1")), "is not the app's exact record"),
+            "B2 a field dropped after the count": (self.log(good.replace(" recon_scale_last=2", "")), "is not the app's exact record"),
+            # fable r3 note: split by CRLF right after session=3
+            "fable CRLF after session=3": (self.log(good.replace(" reduced_recon_frames=", "\r\nreduced_recon_frames=")), "names reduced_recon_frames 0 time(s)"),
+            # opus key3 r3 note (same class: a marker record no reader saw): a fourth bracket prefix group beside a good record
+            "a fourth prefix group beside it": (self.log(good, "[a] [b] [c] [d] " + cpu_recon_line("0")), "is not a whole"),
+            # another session's record is skipped only when it is the app's exact record
+            "another session's split record beside it": (self.log(good, cpu_recon_line("0", session="2").replace(" full_recon_frames=", "\r\nfull_recon_frames=")),
+                                                          "is not the app's exact record"),
+        }
+        rows = self.judge({k: v[0] for k, v in cases.items()})
+        for name, (_, why) in cases.items():
+            self.assert_fails_on_recon(rows[name], could_not_check=why)
+
+    def test_red_r4_sol_b3_replacement_text_in_the_record_is_could_not_check(self) -> None:
+        """B3 at the reader: what a replacement decode makes of a raw FF (U+FFFD) inside fallback_reason_last is not the app's ASCII reason."""
+        cases = {"U+FFFD in the reason": self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="a\ufffdb"')),
+                 "U+00A0 in the reason": self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="a\u00a0b"'))}
+        rows = self.judge(cases)
+        for name in cases:
+            self.assert_fails_on_recon(rows[name], could_not_check="is not the app's exact record")
+
+    def test_red_r4_sol_b3_invalid_utf8_bytes_are_could_not_check_on_both_paths(self) -> None:
+        """B3 literal: a raw FF byte, correctly hashed, in the run log (inside the record's quoted reason, or in another record the exact shape never reads).
+        Collection (Invoke-VenueLeg: ConvertFrom-DvRunLogBytes -> Get-DvPlaybackEvidence -LogNotStrictUtf8) and receipt validation (Read-DvEvidenceSet ->
+        Test-DvReceiptValid's Get-DvPlaybackEvidence call) both read CouldNotCheck; the same log as valid UTF-8 reads 412 on both."""
+        good = self.log(cpu_recon_line("412")).encode("utf-8")
+        in_reason = self.log(cpu_recon_line("412").replace('fallback_reason_last=""', 'fallback_reason_last="a\x01b"')).encode("utf-8").replace(b"\x01", b"\xff")
+        elsewhere = good.replace(b"site=gui-smoke-entry", b"site=gui-smoke-\xffentry")
+        script = (
+            "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+            "$o = [ordered]@{}\n"
+            "foreach ($c in $cases) {\n"
+            "  $b = [Convert]::FromBase64String([string]$c.b64); $sha = Get-DvSha256OfBytes $b\n"
+            "  $manifest = [pscustomobject]@{ smokeRunLog = [pscustomobject]@{ runNonce = $env:DVE_NONCE; sha256 = $sha } }\n"
+            "  $result = [pscustomobject]@{ evidence = [pscustomobject]@{ runNonce = $env:DVE_NONCE; runLogSnapshot = [pscustomobject]@{ sha256 = $sha } } }\n"
+            "  $r = ConvertFrom-DvRunLogBytes -Bytes $b\n"
+            "  $collect = Get-DvPlaybackEvidence -Summary $null -EvidenceManifest $manifest -ResultJson $result -LogText $r.text -LogSha256 $sha -ExpectedClipId 'M16-1243' -LogNotStrictUtf8:(-not $r.strictUtf8)\n"
+            "  $dir = Join-Path $env:DVE_TMP ([string]$c.name); [void](New-Item -ItemType Directory -Force -Path (Join-Path $dir 'logs'))\n"
+            "  $j = [Text.Encoding]::UTF8.GetBytes('{}')\n"
+            "  foreach ($n in 'summary.json', 'result.json', 'um-run.json') { [IO.File]::WriteAllBytes((Join-Path $dir $n), $j) }\n"
+            "  [IO.File]::WriteAllBytes((Join-Path $dir 'logs\\smoke-run.log'), $b)\n"
+            "  $jh = Get-DvSha256OfBytes $j\n"
+            "  $receipt = [pscustomobject]@{ evidence = [pscustomobject]@{ summaryJsonSha256 = $jh; resultJsonSha256 = $jh; umRunJsonSha256 = $jh; logSha256 = $sha } }\n"
+            "  $ev = Read-DvEvidenceSet -Receipt $receipt -EvidenceDir $dir\n"
+            "  $validate = Get-DvPlaybackEvidence -Summary $ev.summary -EvidenceManifest $manifest -ResultJson $result -LogText $ev.logText -LogSha256 $ev.logSha -ExpectedClipId 'M16-1243' -LogNotStrictUtf8:(-not $ev.logStrictUtf8)\n"
+            "  $o[[string]$c.name] = [ordered]@{ strict = $r.strictUtf8; evComplete = $ev.complete; evStrict = $ev.logStrictUtf8; sameText = ($ev.logText -ceq $r.text);"
+            " collect = (Get-DvProp $collect 'cpuReducedReconFrames'); collectWhy = (Get-DvProp $collect 'cpuReducedReconFramesCouldNotCheck');"
+            " validate = (Get-DvProp $validate 'cpuReducedReconFrames'); validateWhy = (Get-DvProp $validate 'cpuReducedReconFramesCouldNotCheck') }\n"
+            "}\n"
+            "ConvertTo-Json -InputObject $o -Compress -Depth 4")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps([{"name": n, "b64": base64.b64encode(b).decode("ascii")} for n, b in
+                                        (("good", good), ("ff in the reason", in_reason), ("ff elsewhere", elsewhere))]), encoding="utf-8")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path), DVE_NONCE=NONCE, DVE_TMP=d)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(out["good"], {"strict": True, "evComplete": True, "evStrict": True, "sameText": True, "collect": 412, "collectWhy": None,
+                                       "validate": 412, "validateWhy": None}, out)
+        for name in ("ff in the reason", "ff elsewhere"):
+            with self.subTest(case=name):
+                got = out[name]
+                self.assertEqual((got["strict"], got["evComplete"], got["evStrict"], got["sameText"], got["collect"], got["validate"]),
+                                 (False, True, False, True, None, None), got)
+                for why in (got["collectWhy"], got["validateWhy"]):
+                    self.assertIn("is not valid UTF-8", why or "", got)
+
+    def test_r4_sol_b3_both_callers_pass_the_strict_utf8_decision(self) -> None:
+        """The two production callers of Get-DvPlaybackEvidence carry the decision from the one shared decode (a caller that dropped it would read the
+        replacement text as before)."""
+        leg = (DV / "Invoke-VenueLeg.ps1").read_text(encoding="utf-8")
+        runner = (DV / "DualVenueRunner.psm1").read_text(encoding="utf-8")
+        self.assertIn("$runLogRead = ConvertFrom-DvRunLogBytes -Bytes $logBytes", leg)
+        self.assertNotIn("$runLogText = [Text.Encoding]::UTF8.GetString(", leg)
+        self.assertEqual(len(re.findall(r"Get-DvPlaybackEvidence -Summary", leg)), 1)
+        self.assertIn("-LogNotStrictUtf8:(-not $runLogStrictUtf8)", leg)
+        self.assertIn("$logRead = ConvertFrom-DvRunLogBytes -Bytes $bytes['logSha256']", runner)
+        self.assertIn("-LogNotStrictUtf8:(-not $ev.logStrictUtf8)", runner)
+        self.assertEqual(len(re.findall(r"\$derived = Get-DvPlaybackEvidence ", runner)), 1)
+
+    def test_r4_sol_b4_a_valid_qt_location_never_fails_a_reduced_run(self) -> None:
+        """B4 literal and its class: the Qt location suffix (CrashForensics.cpp writeLogLine) is a path whatever it holds; the app's real reasons (spaces,
+        parentheses, an apostrophe) read too. Before r4 the first two rows were CouldNotCheck on every spec (the test that expected it was wrong)."""
+        good = cpu_recon_line("412")
+        reason = lambda r: good.replace('fallback_reason_last=""', f'fallback_reason_last="{r}"')   # noqa: E731
+        cases = {"B4 session=4 in the path": self.log(good + " (C:/build/session=4/MainWindow.cpp:39445)"),
+                 "B4 reduced_recon_frames in the path": self.log(good + " (C:/build/reduced_recon_frames/MainWindow.cpp:39445)"),
+                 "a path with spaces, parentheses and a record": self.log(good + " (C:/b (x)/SESSION=3 reduced_recon_frames=0 \"q\"/MainWindow.cpp:39445)"),
+                 "the old writer's :%2) ending": self.log(good + " (C:/build/session=4/MainWindow.cpp:%2)"),
+                 "a reason with parentheses, and a location": self.log(reason("not playing (paused and scrubbed frames keep the full render)")
+                                                                       + " (C:/build/MainWindow.cpp:39445)"),
+                 "a reason with an apostrophe": self.log(reason("the recon worker's decode of this frame failed")),
+                 "the real prefix and a location": self.log("[2026-12-18T00:00:00.000Z] [INFO] [0x1a2b] " + good + " (C:/build/session=4/MainWindow.cpp:39445)"),
+                 "CRLF line ends": "\r\n".join([*self.HEAD, good, self.SUMMARY]) + "\r\n",
+                 "a bare CR ends the record": "\n".join([*self.HEAD, good]) + "\r" + self.SUMMARY + "\n"}
+        rows = self.judge(cases)
+        for name in cases:
+            for row in rows[name]:
+                with self.subTest(case=name, spec=row["spec"], role=row["role"]):
+                    self.assertTrue(row["pass"], row)
+                    self.assertEqual((row["value"], row["pbValue"]), (412, 412), row)
+
+    def test_red_r4_differential_the_reader_agrees_with_an_exact_oracle_of_the_apps_record(self) -> None:
+        """FIX-ROUND-CLASS-SWEEP-1 item 4: generated records (1-2 random insert/delete/replace edits after the marker, from an alphabet of separators,
+        quotes, case variants, CR/LF, VT, NBSP, U+FFFD and the quote mask) with each location suffix, terminated or not, against cpu_recon_oracle, an
+        independent walk of the app's printed record (MainWindow.cpp). The reader's count must equal the oracle's for every input."""
+        rng = random.Random(20261218)
+        alphabet = [" ", "\x0b", "\t", "=", '"', "'", "S", "s", "(", ")", ":", "0", "4", "\r", "\n", "x", "\u00a0", "\ufffd", "\x1a", "-", "."]
+        locs = ["", " (C:/build/MainWindow.cpp:39445)", " (C:/b (x/session=4 reduced_recon_frames=0/M.cpp:1)", " (C:/b/M.cpp:%2)", " (C:/b/M.cpp)", " (:1)"]
+        base = cpu_recon_line("412")
+        inputs: list[str] = []
+        for loc in locs:
+            inputs += [base + loc + "\n", base + loc, cpu_recon_line("412", session="2") + loc + "\n", cpu_recon_line("412", session="03") + loc + "\n"]
+        for _ in range(480):
+            rec = base
+            for _ in range(rng.choice((1, 1, 2))):
+                op = rng.choice(("ins", "del", "rep"))
+                if op == "ins":
+                    p = rng.randrange(len(self.MARK), len(rec) + 1)
+                    rec = rec[:p] + rng.choice(alphabet) + rec[p:]
+                else:
+                    p = rng.randrange(len(self.MARK), len(rec))
+                    rec = rec[:p] + (rng.choice(alphabet) if op == "rep" else "") + rec[p + 1:]
+            inputs.append(rec + rng.choice(locs) + rng.choice(("\n", "\n", "\r\n", "")))
+        # near-valid records: every field value drawn at random (counts of 0-20 digits, signed and fractional forms, reasons of printable ASCII with
+        # parentheses and apostrophes, sometimes a quote, `=`, NBSP or U+FFFD), so the accepted side is reached as often as the refused one
+        digits = lambda: "".join(rng.choice("0123456789") for _ in range(rng.randrange(0, 21)))   # noqa: E731
+        reason_chars = [chr(c) for c in range(0x20, 0x7F)] + [" ", "�"]
+        pick = lambda good, bad: rng.choice(good) if rng.random() < 0.93 else rng.choice(bad)   # noqa: E731
+        for _ in range(240):
+            ms = lambda: pick(("1.250", "0.000", "-0.000", "7.000", "1234.567"), ("12.5", "3.1415", "x", ""))   # noqa: E731
+            plain = [c for c in reason_chars if c not in '"= �']
+            reason = "".join(rng.choice(reason_chars if rng.random() < 0.05 else plain) for _ in range(rng.randrange(0, 30)))
+            rec = (f"{self.MARK} session={pick(('3',), ('2', '03', '30', ''))} reduced_recon_frames={digits() if rng.random() < 0.5 else rng.choice(('412', '0', '1'))}"
+                   f" full_recon_frames={pick(('0', '5'), ('', '-1'))} recon_scale_last={pick(('2', '-2', '4'), ('+2', ''))} avg_fullres_fixes_ms={ms()}"
+                   f' avg_downsample_ms={ms()} fallback_reason_last="{reason}" notch_frames={pick(("0", "412"), ("-1",))} avg_notch_ms={ms()}')
+            inputs.append(rec + pick(locs[:4], locs[4:]) + pick(("\n", "\r\n", "\r"), ("",)))
+        script = (
+            "$cases = Get-Content -Raw -LiteralPath $env:DVE_CASES -Encoding utf8 | ConvertFrom-Json\n"
+            "$m = Get-Module DualVenueRunner\n"
+            "$out = foreach ($c in $cases) { $r = & $m { param($t) Get-DvCpuReducedReconRead -LogText $t -Session '3' } ([string]$c); [ordered]@{ v = $r.value } }\n"
+            "ConvertTo-Json -InputObject @($out) -Compress -Depth 3")
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.json"
+            path.write_text(json.dumps(inputs), encoding="utf-8")
+            proc, out = run_pwsh_json(script, DVE_CASES=str(path))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(inputs))
+        got = [row["v"] for row in out]
+        want = [cpu_recon_oracle(t) for t in inputs]
+        self.assertGreater(sum(w is not None for w in want), 20)   # the generator reaches the accepted side, not only refusals
+        mismatches = [(repr(t), g, w) for t, g, w in zip(inputs, got, want) if g != w]
+        self.assertEqual(mismatches[:8], [], f"{len(mismatches)} of {len(inputs)} disagree")
+
+
+CPU_RECON_ORACLE_FIELDS = (("session", r"[0-9]+"), ("reduced_recon_frames", r"[0-9]+"), ("full_recon_frames", r"[0-9]+"), ("recon_scale_last", r"-?[0-9]+"),
+                           ("avg_fullres_fixes_ms", r"-?[0-9]+\.[0-9]{3}"), ("avg_downsample_ms", r"-?[0-9]+\.[0-9]{3}"),
+                           ("fallback_reason_last", r'"[ !#-<>-~]*"'), ("notch_frames", r"[0-9]+"), ("avg_notch_ms", r"-?[0-9]+\.[0-9]{3}"))
+
+
+def _cpu_recon_oracle_body(body: str) -> dict | None:
+    """The app's record walked field by field (MainWindow.cpp prints `<marker> k=v k=v ...`, one space apart, in this order); None unless it is exactly that."""
+    marker = CpuReducedReconFramesCriterionTests.MARK
+    if not body.startswith(marker):
+        return None
+    pos, values = len(marker), {}
+    for key, pattern in CPU_RECON_ORACLE_FIELDS:
+        head = f" {key}="
+        if not body.startswith(head, pos):
+            return None
+        m = re.compile(pattern).match(body, pos + len(head))
+        if m is None:
+            return None
+        values[key], pos = m.group(0), m.end()
+    return values if pos == len(body) else None
+
+
+def cpu_recon_oracle(log: str, measured: str = "3") -> int | None:
+    """The measured session's reduced_recon_frames a single-record log proves, or None. The record is the log's first line (CRLF, CR or LF end it); it
+    must be terminated, and is the app's exact record optionally followed by a Qt location ` (<non-empty path>:<digits>)` (or the old `:%2)` ending)."""
+    parts = re.split(r"\r\n|\r|\n", log)
+    if len(parts) < 2:
+        return None
+    line = parts[0]
+    candidates = [len(line)] + [k for k in range(len(line)) if line.startswith(" (", k)]
+    for k in candidates:
+        values = _cpu_recon_oracle_body(line[:k])
+        if values is None:
+            continue
+        if k != len(line) and re.fullmatch(r" \(.+(?::[0-9]+|:%2)\)", line[k:], re.DOTALL) is None:
+            return None
+        if values["session"] != measured:
+            return None
+        reduced = values["reduced_recon_frames"]
+        return int(reduced) if len(reduced) <= 18 else None
+    return None
 
 
 if __name__ == "__main__":

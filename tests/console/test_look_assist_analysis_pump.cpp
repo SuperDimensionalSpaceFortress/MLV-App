@@ -313,6 +313,216 @@ TEST(LookAssistAnalysisPump, APublishedGradeSetWaitsForTheLanding)
     }
 }
 
+TEST(LookAssistAnalysisPump, ExpiredWorkDoesNotRunOnEitherRoute)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    int ran = 0;
+    using Clock = std::chrono::steady_clock;
+    const auto expired = Clock::now();
+    ASSERT_FALSE( pump.call( expired, [&]() { ++ran; } ) );
+    ASSERT_EQ( 0, ran );
+    pump.beginSession( &worker );
+    ASSERT_FALSE( pump.call( expired, [&]() { ++ran; } ) );
+    ASSERT_EQ( 0, ran );
+    ASSERT_TRUE( pump.call( Clock::time_point::max(), [&]() { ++ran; } ) );
+    ASSERT_EQ( 1, ran );
+    pump.endSession();
+}
+
+TEST(LookAssistAnalysisPump, QueuedWorkReturnsAtDeadlineAndNeverTouchesExpiredStack)
+{
+    using Clock = std::chrono::steady_clock;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+
+    struct Gate
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered = false;
+        bool release = false;
+        bool blockerDone = false;
+    };
+    const auto gate = std::make_shared<Gate>();
+    worker.post( [gate]()
+    {
+        std::unique_lock<std::mutex> lock( gate->mutex );
+        gate->entered = true;
+        gate->cv.notify_all();
+        // Safety bound keeps RED runs finite if call() ignores `until`.
+        gate->cv.wait_for( lock, std::chrono::milliseconds( 1500 ),
+                           [&]() { return gate->release; } );
+        gate->blockerDone = true;
+    } );
+    {
+        std::unique_lock<std::mutex> lock( gate->mutex );
+        ASSERT_TRUE( gate->cv.wait_for( lock, std::chrono::milliseconds( 1000 ),
+                                        [&]() { return gate->entered; } ) );
+    }
+
+    std::atomic<int> heavyRan{ 0 };
+    bool returnedWhileWorkerBlocked = false;
+    bool ok = true;
+    {
+        // Stack-local destination and callable destroyed immediately after call() returns.
+        int localCount = 0;
+        const std::function<void()> heavy = [&]()
+        {
+            ++localCount;
+            heavyRan.fetch_add( 1, std::memory_order_relaxed );
+        };
+        ok = pump.call( Clock::now() + std::chrono::milliseconds( 50 ), heavy );
+        std::lock_guard<std::mutex> lock( gate->mutex );
+        returnedWhileWorkerBlocked = !gate->blockerDone;
+    }
+    ASSERT_FALSE( ok );
+    ASSERT_TRUE( returnedWhileWorkerBlocked );
+
+    {
+        std::lock_guard<std::mutex> lock( gate->mutex );
+        gate->release = true;
+    }
+    gate->cv.notify_all();
+    // Drain the queued (cancelled) lambda and prove it skipped heavy().
+    ASSERT_TRUE( pump.call( Clock::time_point::max(), []() {} ) );
+    ASSERT_EQ( 0, heavyRan.load( std::memory_order_relaxed ) );
+
+    // Already-started work must finish before call() returns, keeping caller locals alive.
+    std::atomic<bool> startedJobFinished{ false };
+    int inFlightLocal = 0;
+    const bool lateOk = pump.call( Clock::now() + std::chrono::milliseconds( 30 ), [&]()
+    {
+        sleepMs( 90 );
+        inFlightLocal = 42;
+        startedJobFinished.store( true, std::memory_order_release );
+    } );
+    ASSERT_FALSE( lateOk );
+    ASSERT_TRUE( startedJobFinished.load( std::memory_order_acquire ) );
+    ASSERT_EQ( 42, inFlightLocal );
+    pump.endSession();
+}
+
+TEST(LookAssistAnalysisPump, PostStartExpirySkipsHeavyAndDrainUntilZeroBoundProbesOnce)
+{
+    using Clock = std::chrono::steady_clock;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+
+    // sol r24 A1: simulate worker setting started=true at T-1ms, pausing during
+    // OpenMP setup until T+1ms, and resuming past `until`. heavy() must not run.
+    const auto deadline = Clock::now() + std::chrono::milliseconds( 20 );
+    pump.setBeforeHeavyHookForTest( [deadline]()
+    {
+        while( Clock::now() < deadline + std::chrono::milliseconds( 5 ) )
+            std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+    } );
+    std::atomic<int> heavyRan{ 0 };
+    const bool ok = pump.call( deadline, [&]()
+    {
+        heavyRan.fetch_add( 1, std::memory_order_relaxed );
+    } );
+    pump.setBeforeHeavyHookForTest( nullptr );
+    ASSERT_FALSE( ok );
+    ASSERT_EQ( 0, heavyRan.load( std::memory_order_relaxed ) );
+
+    // sol/fable r24 A2: drainUntil probes idle() once before the bound loop.
+    int waited = -1;
+    ASSERT_TRUE( pump.drainUntil( []() { return true; }, 0, &waited ) );
+    ASSERT_FALSE( pump.drainUntil( []() { return false; }, 0, &waited ) );
+    pump.endSession();
+}
+
+TEST(LookAssistAnalysisPump, DeadlineAndTurnSliceSweepHoldsInvariants)
+{
+    using Clock = std::chrono::steady_clock;
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+
+    // fable r24 TB-01 sweep 1: worker blocker finishes at T; deadline swept T-10ms..T+10ms in 1ms steps.
+    for( int deltaMs = -10; deltaMs <= 10; ++deltaMs )
+    {
+        const auto releaseAt = Clock::now() + std::chrono::milliseconds( 18 );
+        const auto deadline = releaseAt + std::chrono::milliseconds( deltaMs );
+        worker.post( [releaseAt]()
+        {
+            while( Clock::now() < releaseAt )
+                std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+        } );
+        std::atomic<int> ran{ 0 };
+        std::atomic<bool> finished{ false };
+        int localSentinel = 0;
+        const bool ok = pump.call( deadline, [&]()
+        {
+            localSentinel = 77 + deltaMs;
+            ran.fetch_add( 1, std::memory_order_relaxed );
+            finished.store( true, std::memory_order_release );
+        } );
+        const bool ranNow = ran.load( std::memory_order_relaxed ) != 0;
+        if( !ranNow )
+        {
+            ASSERT_FALSE( ok );
+            // Drain cancelled queued job before next iteration.
+            ASSERT_TRUE( pump.call( Clock::time_point::max(), []() {} ) );
+            ASSERT_EQ( 0, ran.load( std::memory_order_relaxed ) );
+        }
+        else
+        {
+            ASSERT_TRUE( finished.load( std::memory_order_acquire ) );
+            ASSERT_EQ( 77 + deltaMs, localSentinel );
+        }
+    }
+
+    // fable r24 TB-01 sweep 2: until - now swept 0..8ms across kTurnWaitMs = 4ms.
+    for( int budgetMs = 0; budgetMs <= 8; ++budgetMs )
+    {
+        std::atomic<int> ran{ 0 };
+        std::atomic<bool> finished{ false };
+        int localSentinel = 0;
+        const auto until = Clock::now() + std::chrono::milliseconds( budgetMs );
+        const bool ok = pump.call( until, [&]()
+        {
+            localSentinel = 100 + budgetMs;
+            ran.fetch_add( 1, std::memory_order_relaxed );
+            finished.store( true, std::memory_order_release );
+        } );
+        if( !budgetMs )
+        {
+            ASSERT_FALSE( ok );
+            ASSERT_EQ( 0, ran.load( std::memory_order_relaxed ) );
+        }
+        else if( ran.load( std::memory_order_relaxed ) == 0 )
+        {
+            ASSERT_FALSE( ok );
+            ASSERT_TRUE( pump.call( Clock::time_point::max(), []() {} ) );
+            ASSERT_EQ( 0, ran.load( std::memory_order_relaxed ) );
+        }
+        else
+        {
+            ASSERT_TRUE( finished.load( std::memory_order_acquire ) );
+            ASSERT_EQ( 100 + budgetMs, localSentinel );
+        }
+    }
+    pump.endSession();
+}
+
+TEST(LookAssistAnalysisPump, LateIdleIsNeverAccepted)
+{
+    AnalysisWorker worker;
+    AnalysisPump pump;
+    pump.beginSession( &worker );
+    int waited = 0;
+    ASSERT_FALSE( pump.drainUntil( []() {
+        std::this_thread::sleep_for( std::chrono::milliseconds( 3 ) );
+        return true;
+    }, 1, &waited ) );
+    ASSERT_FALSE( pump.drainingRender() );
+    pump.endSession();
+}
+
 TEST(LookAssistAnalysisPump, TheRenderDrainPresentsAndIsBounded)
 {
     AnalysisWorker worker;
@@ -590,7 +800,10 @@ TEST(LookAssistAnalysisPumpWiring, TheFrameReadyCallersPumpAndTheRouteHasItsRoll
     const QString route = functionBody( source, QStringLiteral( "void MainWindow::applyLookAssistFromFrameReady(" ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "\"MLVAPP_LOOK_ASSIST_ANALYSIS_INLINE\"" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "tr( \"Analyzing Look Assist...\" )" ) ) );
-    ASSERT_TRUE( route.contains( QStringLiteral( "statusBar()->clearMessage()" ) ) );
+    ASSERT_TRUE( route.contains( QStringLiteral( "updateLookAssistProgress( 5, analyzingMessage )" ) ) );
+    ASSERT_TRUE( route.contains( QStringLiteral( "statusBar()->currentMessage() == analyzingMessage" ) ) );
+    ASSERT_TRUE( route.contains( QStringLiteral( "m_lookAssistProgressMessage.clear( statusBar() )" ) ) );
+    ASSERT_FALSE( route.contains( QStringLiteral( "statusBar()->clearMessage()" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "kRenderDrainBoundMs = 2000" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "isIdle()" ) ) );
     ASSERT_TRUE( route.contains( QStringLiteral( "QApplication::activeModalWidget() != nullptr" ) ) );
@@ -640,7 +853,7 @@ TEST(LookAssistAnalysisPumpWiring, EverySiteAPumpTurnCanReachHoldsItself)
 TEST(LookAssistAnalysisPumpWiring, TheAsyncResultIsDeliveredThroughTheHold)
 {
     const QString source = mainWindowSource();
-    ASSERT_TRUE( source.contains( QStringLiteral( "std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot]() mutable" ) ) );
+    ASSERT_TRUE( source.contains( QStringLiteral( "std::function<void()> landAsyncResult = [this, r, dispatchGeneration, receipt, restoreLookAssistSafetyBaseline, workerProcessingSnapshot, workDeadline]() mutable" ) ) );
     ASSERT_TRUE( source.contains( QStringLiteral( "QMetaObject::invokeMethod( this, [this, landAsyncResult]() { m_lookAssistPump.runOrHold( landAsyncResult ); }, Qt::QueuedConnection );" ) ) );
 }
 
@@ -660,9 +873,9 @@ TEST(LookAssistAnalysisPumpWiring, ATogglePutsAPendingResultOutOfDate)
 TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTheCensus)
 {
     const QString source = mainWindowSource();
-    // The async result, the display-meter progress callback, and the grade-set worker's publication (held: its install
-    // reads the live processing object, which the analysis changes).
-    ASSERT_EQ( 3, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
+    // The async result, the display-meter progress callback, the async worker's deadline cleanup (held), and the grade-set
+    // worker's publication (held: its install reads the live processing object, which the analysis changes).
+    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "QMetaObject::invokeMethod( this," ) ) ) );
     ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral(
         "QMetaObject::invokeMethod( this, [this]() { deliverDynamicLookSet(); }, Qt::QueuedConnection );" ) ) ) );
     const QString deliver = functionBody( source, QStringLiteral( "void MainWindow::deliverDynamicLookSet(" ) );
@@ -673,14 +886,27 @@ TEST(LookAssistAnalysisPumpWiring, TheQueuedDeliveriesToMainWindowAreTheOnesInTh
     const QString poll = functionBody( source, QStringLiteral( "void MainWindow::pollDynamicLookSet(" ) );
     const int guard = poll.indexOf( QStringLiteral( "if( m_lookAssistPump.sessionOpen() || !dynamicLookCurveActive() ) return;" ) );
     ASSERT_TRUE( guard >= 0 && guard < poll.indexOf( QStringLiteral( "installDynamicLookSet();" ) ) );
+    // The worker's deadline cleanup must be held too,
+    // and must never clear a different generation or receipt after the hold.
+    const int expiry = source.indexOf( QStringLiteral( "QMetaObject::invokeMethod( this, [this, dispatchGeneration, receipt]()" ) );
+    ASSERT_TRUE( expiry >= 0 );
+    const int end = source.indexOf( QStringLiteral( "}, Qt::QueuedConnection );" ), expiry );
+    ASSERT_TRUE( end > expiry );
+    const auto cleanup = source.mid( expiry, end - expiry );
+    const int hold = cleanup.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) );
+    const int generation = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncGeneration.load() != dispatchGeneration" ) );
+    const int target = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget != receipt ) return;" ) );
+    const int clear = cleanup.indexOf( QStringLiteral( "m_lookAssistAsyncTarget = nullptr;" ) );
+    ASSERT_TRUE( hold >= 0 && generation > hold && target > generation && clear > target );
     // The async result, the display-meter progress callback (harmless to analysis: only updates
     // the non-modal progress bar / status bar on the GUI thread when meterActive is still true),
     // playbackPrepResultReady -> onPlaybackPrepResultReady (which holds itself),
     // BatchManager::persistFailed -> the batch queue warning (which runs through runOrHold, held),
     // seedR16AmazeTextureAdmissionIfNeeded -> R16 probe completion (harmless to analysis: updates
     // m_r16AdmissionSeedState, reaps m_r16SeedThread, and refreshes the non-modal quality indicator
-    // without mutating MLV/processing state or dispatching frames), and the grade-set publication (held).
-    ASSERT_EQ( 6, static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
+    // without mutating MLV/processing state or dispatching frames), the async worker's deadline cleanup (held), and the
+    // grade-set publication (held).
+    ASSERT_EQ( 7,static_cast<int>( source.count( QStringLiteral( "Qt::QueuedConnection" ) ) ) );
     const QString batch = source.mid( source.indexOf( QStringLiteral( "&BatchManager::persistFailed" ) ), 900 );
     ASSERT_TRUE( batch.contains( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) );
     ASSERT_TRUE( batch.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ) ) < batch.indexOf( QStringLiteral( "QMessageBox::warning" ) ) );
@@ -738,7 +964,7 @@ TEST(ReceiptParityWiring, NoDialogOpensOnTheUnattendedReceiptPath)
 {
     const QString source = mainWindowSource();
     const char *sites[] = { "bool MainWindow::importNewMlv(QString fileName)", "int MainWindow::openMlvForPreview(QString fileName)",
-                            "int MainWindow::openMlv( QString fileName )", "void MainWindow::deleteFileFromSession( void )",
+                            "int MainWindow::openMlv( QString fileName, quint64 nextTicket )", "void MainWindow::deleteFileFromSession( void )",
                             "void MainWindow::on_lineEditDarkFrameFile_textChanged(", "void MainWindow::on_lineEditLutName_textChanged(",
                             "void MainWindow::focusPixelCheckAndInstallation()" };
     for( const char *site : sites )

@@ -1,4 +1,5 @@
 #include "GpuPreviewProcessing.h"
+#include "PlaybackBlurUploadSplit.h"
 
 #include "../../src/processing/raw_processing.h"
 #include "../../src/processing/ThreadExitCache.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -3168,11 +3170,13 @@ bool noteShBlurPboFallback(const char * why)
  * the map never waits for the previous frame's transfer; the blur is packed straight
  * into the mapping (no 2 MB QByteArray), and glTexSubImage2D sources offset 0 of the
  * bound buffer. Returns false, with nothing uploaded and no buffer left bound, when
- * the context cannot do it; the caller then uploads from client memory. */
+ * the context cannot do it; the caller then uploads from client memory.
+ * laps (optional): PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1, the wall time of each call. */
 bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
                             const uint16_t * blurRgb16,
                             int blurWidth,
-                            int blurHeight)
+                            int blurHeight,
+                            GpuShBlurUploadLaps * laps)
 {
 #ifndef GL_PIXEL_UNPACK_BUFFER
 #define GL_PIXEL_UNPACK_BUFFER 0x88EC
@@ -3194,46 +3198,54 @@ bool uploadShBlurThroughPbo(GpuPreviewProcessingLutTextureSet & set,
     const bool canMapRange = context->format().version() >= qMakePair(3, 0)
         || ( !context->isOpenGLES() && context->hasExtension(QByteArrayLiteral("GL_ARB_map_buffer_range")) );
     if ( !canMapRange ) return noteShBlurPboFallback("no_map_buffer_range");
+    // One call, with the clock read just before and just after it.
+    const auto timed = [laps](double GpuShBlurUploadLaps::* part, auto && call)
+    {
+        playback_blur_split::timeCall(laps ? &(laps->*part) : nullptr, std::chrono::steady_clock::now, call);
+    };
     QOpenGLExtraFunctions * gl = context->extraFunctions();
     const int ringSlot = set.shadowsHighlightsBlurPboNext % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
     set.shadowsHighlightsBlurPboNext = (ringSlot + 1) % GpuPreviewProcessingLutTextureSet::kShBlurPboRingSize;
     if ( !set.shadowsHighlightsBlurPbos[ringSlot] )
     {
         GLuint pbo = 0;
-        gl->glGenBuffers(1, &pbo);
+        timed(&GpuShBlurUploadLaps::gen_ms, [&] { gl->glGenBuffers(1, &pbo); });
         if ( !pbo ) return noteShBlurPboFallback("gen_buffers");
         set.shadowsHighlightsBlurPbos[ringSlot] = pbo;
         set.shadowsHighlightsBlurPboBytes[ringSlot] = 0;
     }
     const int pixelCount = blurWidth * blurHeight;
     const GLsizeiptr bytes = static_cast<GLsizeiptr>(pixelCount) * 4 * static_cast<GLsizeiptr>(sizeof(uint16_t));
-    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, set.shadowsHighlightsBlurPbos[ringSlot]);
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, set.shadowsHighlightsBlurPbos[ringSlot]); });
     GLbitfield mapFlags = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
     if ( set.shadowsHighlightsBlurPboBytes[ringSlot] != static_cast<int>(bytes) )
     {
-        gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW);
+        timed(&GpuShBlurUploadLaps::bufferdata_ms, [&] { gl->glBufferData(GL_PIXEL_UNPACK_BUFFER, bytes, nullptr, GL_STREAM_DRAW); });
         set.shadowsHighlightsBlurPboBytes[ringSlot] = static_cast<int>(bytes);
     }
     else
     {
         mapFlags = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT;
     }
-    void * mapped = gl->glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, bytes, mapFlags);
+    void * mapped = nullptr;
+    timed(&GpuShBlurUploadLaps::map_ms, [&] { mapped = gl->glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, bytes, mapFlags); });
     if ( !mapped )
     {
-        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });
         return noteShBlurPboFallback("map_failed");
     }
-    packRgb16Into(static_cast<uint16_t *>(mapped), blurRgb16, pixelCount);
-    if ( gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) != GL_TRUE )
+    timed(&GpuShBlurUploadLaps::pack_ms, [&] { packRgb16Into(static_cast<uint16_t *>(mapped), blurRgb16, pixelCount); });
+    bool unmapped = false;
+    timed(&GpuShBlurUploadLaps::unmap_ms, [&] { unmapped = gl->glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) == GL_TRUE; });
+    if ( !unmapped )
     {
-        gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+        timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });
         return noteShBlurPboFallback("unmap_lost");
     }
-    set.shadowsHighlightsBlur->bind();
-    gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, blurWidth, blurHeight, GL_RGBA, GL_UNSIGNED_SHORT, nullptr);
-    set.shadowsHighlightsBlur->release();
-    gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { set.shadowsHighlightsBlur->bind(); });
+    timed(&GpuShBlurUploadLaps::texsub_ms, [&] { gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, blurWidth, blurHeight, GL_RGBA, GL_UNSIGNED_SHORT, nullptr); });
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { set.shadowsHighlightsBlur->release(); });
+    timed(&GpuShBlurUploadLaps::bind_ms, [&] { gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); });
     return true;
 }
 }
@@ -3320,15 +3332,24 @@ bool gpuPreviewProcessingUpdateShadowsHighlightsBlurTexture(
         noteShBlurUploadMode(mode);
         double steadyUploadStartMs = spanMs();
         const bool uploadedThroughPbo = mode == GpuShBlurUploadPbo
-            && uploadShBlurThroughPbo(set, blurRgb16, blurWidth, blurHeight);
+            && uploadShBlurThroughPbo(set, blurRgb16, blurWidth, blurHeight,
+                                      setupTiming ? &setupTiming->blur_laps : nullptr);
         // GpuShBlurUploadSkip: MEASUREMENT ONLY, the texture keeps its allocation-time blur.
         if ( mode != GpuShBlurUploadSkip && !uploadedThroughPbo )
         {
-            const QByteArray packed = packRgb16Texture(blurRgb16, blurWidth * blurHeight);
-            if ( mode == GpuShBlurUploadClient ) steadyUploadStartMs = spanMs();
-            set.shadowsHighlightsBlur->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, packed.constData());
+            const bool afterPbo = mode == GpuShBlurUploadPbo;
+            QByteArray packed;
+            playback_blur_split::timeCall(setupTiming && afterPbo ? &setupTiming->blur_laps.pack_ms : nullptr, std::chrono::steady_clock::now,
+                                          [&] { packed = packRgb16Texture(blurRgb16, blurWidth * blurHeight); });
+            if ( !afterPbo ) steadyUploadStartMs = spanMs();
+            playback_blur_split::timeCall(setupTiming ? &setupTiming->blur_laps.client_ms : nullptr, std::chrono::steady_clock::now,
+                                          [&] { set.shadowsHighlightsBlur->setData(QOpenGLTexture::RGBA, QOpenGLTexture::UInt16, packed.constData()); });
         }
+        if ( setupTiming && mode != GpuShBlurUploadSkip )
+            setupTiming->blur_laps.route = uploadedThroughPbo ? "pbo"
+                : mode == GpuShBlurUploadPbo ? "pbo_then_client" : "client";
         if ( mode != GpuShBlurUploadSkip && setupTiming ) setupTiming->blur_upload_ms += spanMs() - steadyUploadStartMs;
+        if ( setupTiming ) setupTiming->blur_steady_upload = mode != GpuShBlurUploadSkip;
         set.shadowsHighlightsBlurReady = true;
         return true;
     }
@@ -6629,7 +6650,13 @@ QByteArray gpuPreviewProcessingBoxBlurFragmentShaderSource(void)
         "        else c.y = clamp(px.y + off, 0.0, texSize.y - 1.0);\n"
         "        sum += floor(texture2D(src, (c + vec2(0.5)) / texSize).rgb * 65535.0 + 0.5);\n"
         "    }\n"
+        /* A driver can approximate division with a reciprocal. At integer
+         * boundaries the truncated quotient can then be one low or high.
+         * Recover the CPU quotient by requiring 0 <= rest < diameter.
+         * Even 65536 * 255 fits exactly in the float32 integer range. */
         "    vec3 blurred = floor(sum / diameter);\n"
+        "    vec3 rest = sum - blurred * diameter;\n"
+        "    blurred += step(vec3(diameter), rest) - (vec3(1.0) - step(vec3(0.0), rest));\n"
         "    vec3 outv = mix(center, blurred, channelMask);\n"
         "    gl_FragColor = vec4(outv / 65535.0, 1.0);\n"
         "}\n");

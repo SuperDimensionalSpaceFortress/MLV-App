@@ -199,47 +199,7 @@ qint64 stagePixelCount( int width, int height )
     return static_cast<qint64>( width ) * static_cast<qint64>( height );
 }
 
-bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
-                                         int activePlaybackTarget,
-                                         int cutInFrame,
-                                         int cutOutFrame,
-                                         int lookaheadDepth,
-                                         bool loopEnabled )
-{
-    if( activePlaybackTarget < 0 || lookaheadDepth < 0 ) return true;
-
-    const int frame = static_cast<int>( frameNumber );
-    const int depth = std::max( 0, lookaheadDepth );
-    if( frame == activePlaybackTarget ) return true;
-
-    if( cutOutFrame < cutInFrame )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    const int cutIn = std::max( 0, cutInFrame );
-    const int cutOut = std::max( cutIn, cutOutFrame );
-    if( activePlaybackTarget < cutIn || activePlaybackTarget > cutOut
-     || frame < cutIn || frame > cutOut )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    if( !loopEnabled )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= std::min( cutOut, activePlaybackTarget + depth );
-    }
-
-    const int loopSpan = cutOut - cutIn + 1;
-    if( loopSpan <= 0 ) return frame == activePlaybackTarget;
-
-    int distance = frame - activePlaybackTarget;
-    if( distance < 0 ) distance += loopSpan;
-    return distance >= 0 && distance <= depth;
-}
+// playbackFrameWithinLookaheadWindow lives in PlaybackSlotRelease.h (EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1 r2).
 
 bool isGpuPlaybackReconTimingTelemetryKey( const QString &key )
 {
@@ -1738,11 +1698,13 @@ bool RenderFrameThread::hasReadyPlaybackLookaheadFrame( uint32_t frameNumber,
     {
         const FrameSlot &slot = m_frameSlots[i];
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
-        if( slot.frameNumber == frameNumber
-         && slot.presentationContext.playbackLookaheadRequest
-         && slot.presentationContext.presentationGeneration == activeGeneration )
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: published is slot.ready alone; Phase 3 off leaves the state Idle
+        if( playbackLookaheadSlotPublishedFor( slot.ready,
+                                               slot.presentationContext.playbackLookaheadRequest,
+                                               slot.presentationContext.presentationGeneration,
+                                               activeGeneration,
+                                               slot.frameNumber,
+                                               frameNumber ) )
         {
             return true;
         }
@@ -1809,9 +1771,9 @@ int RenderFrameThread::prunePlaybackLookaheadOutsideForwardWindow(
     for( int i = 0; i < static_cast<int>( m_frameSlots.size() ); ++i )
     {
         FrameSlot &slot = m_frameSlots[i];
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: a published slot is slot.ready alone (Phase 3 off leaves it Idle);
+        // acquireReadySlotLocked clears ready, so a presenting slot never passes this test
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
         if( !slot.presentationContext.playbackLookaheadRequest
          || slot.presentationContext.presentationGeneration != activeGeneration )
         {
@@ -2358,6 +2320,7 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
                          entry.request.requestSerial,
                          "phase3-3b-decoding" );
 
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Decode, &overlapClock );
     FrameSlot &slot = m_frameSlots[entry.slotIndex];
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
@@ -2412,6 +2375,7 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
         captureRawUint16DecodeTelemetry( slot.rawDecodeTelemetry,
                                          ( mlv_stage_timing_now() - rawStart ) * 1000.0 );
     }
+    overlapWork.end();
     const double decodeEndStageTime = mlv_stage_timing_now();
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
@@ -2574,6 +2538,8 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
     }
     else
     {
+        // CPU-AMAZE-FULL-RES-OVERLAP-1: only here, so a warm that is skipped is no recon work
+        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );
         done.outcome = playback_recon_warm_run::run( m_pMlvObject,
                                                      sourceFrameFor( entry.request.frameNumber ),
                                                      entry.warmScale,
@@ -2669,6 +2635,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                          entry.request.frameNumber,
                          entry.request.requestSerial,
                          "phase3-3c-recon" );
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );
     stampReconStage( "phase3_recon_after_state_transitions_stage_time" );
 
     const size_t rawPixelCount =
@@ -3232,8 +3199,12 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                             slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
                             slot.gpuPlaybackReconAmazeInputUnverified ) )
                     {
-                        QMutexLocker locker( &m_mutex );
-                        enqueueSlotRetainedBayerReleaseLocked( slot );
+                        overlapWork.end();
+                        {
+                            QMutexLocker locker( &m_mutex );
+                            enqueueSlotRetainedBayerReleaseLocked( slot );
+                        }
+                        overlapWork.begin();
                     }
                 }
                 slot.gpuPlaybackReconTextureBayerFrame.clear();
@@ -3295,6 +3266,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         }
         stampReconStage( "phase3_recon_after_metadata_insert_stage_time" );
     }
+    overlapWork.end();
 
     if( stageCsvEnabled )
     {
@@ -3468,11 +3440,13 @@ void RenderFrameThread::renderDecodedSlot( int slotIndex,
             mlv_stage_timing_now();
         m_activeRenderRequest = instrumentedRequest;
     }
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Render, &overlapClock );
     drawFrame( slotIndex,
                ( consumeDecodedRaw || consumeReconnedRaw )
                    ? m_frameSlots[slotIndex].rawImage16.data()
                    : nullptr,
                consumeReconnedRaw );
+    overlapWork.end();
     if( phase3Active )
     {
         m_frameSlots[slotIndex].phase3Mode = activePhase3Mode;
