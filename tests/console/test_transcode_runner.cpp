@@ -1276,4 +1276,23 @@ TEST(TranscodeRunner, ExpiredKillDeadlineKillsImmediatelyInCancelAndWait)
         ASSERT_FALSE(runner.isKillTimerActive());
         ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
     }
+
+    // Live-side arm: while the armed 1500 ms kill deadline has not yet expired,
+    // cancelAndWait(0) must keep the active timer armed rather than killing immediately.
+    {
+        TranscodeJobRunner runner;
+        const QString readyFile = QDir::temp().filePath(
+            QStringLiteral("mlv_tc_ready_live_%1").arg(QCoreApplication::applicationPid()));
+        QFile::remove(readyFile);
+        ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("live_timer.mlv")}}));
+        ASSERT_TRUE(waitForChildReady(readyFile));
+        QFile::remove(readyFile);
+
+        runner.cancel();
+        QThread::msleep(200);
+        ASSERT_TRUE(runner.isKillTimerActive());
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(runner.isKillTimerActive());
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+    }
 }
