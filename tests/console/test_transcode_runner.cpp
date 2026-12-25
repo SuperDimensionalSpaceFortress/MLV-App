@@ -916,3 +916,61 @@ TEST(TranscodeRunner, CancelMidSamePathRewriteRemovesExactEarlierSuccess)
     ASSERT_TRUE(succeededOut.isEmpty());
     ASSERT_TRUE(runner.succeededOutputs().isEmpty());
 }
+
+TEST(TranscodeRunner, CancelRetainsExitedZeroChild)
+{
+    TranscodeJobRunner runner;
+    int started = 0;
+    bool finishedFired = false;
+    bool cancelledOut = false;
+    QStringList succeededOut;
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+        ++started;
+    });
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+        finishedFired = true;
+        succeededOut = s;
+        cancelledOut = c;
+    });
+    const QString out = QStringLiteral("DONE_CANCEL.MLV");
+    ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), out}}));
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return started >= 1; }));
+    // Give the child time to exit 0 without pumping Qt's event loop so finished is undelivered.
+    QThread::msleep(500);
+    runner.cancel();
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+    ASSERT_TRUE(cancelledOut);
+    ASSERT_EQ(succeededOut.size(), 1);
+    ASSERT_TRUE(succeededOut.at(0) == out);
+    ASSERT_EQ(runner.succeededOutputs().size(), 1);
+    ASSERT_TRUE(runner.succeededOutputs().at(0) == out);
+}
+
+TEST(TranscodeRunner, CancelAndWaitPositiveTimeoutRetainsExitedZeroChild)
+{
+    TranscodeJobRunner runner;
+    int started = 0;
+    bool finishedFired = false;
+    bool cancelledOut = false;
+    QStringList succeededOut;
+    QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+        ++started;
+    });
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+        finishedFired = true;
+        succeededOut = s;
+        cancelledOut = c;
+    });
+    const QString out = QStringLiteral("DONE_CANCEL_WAIT.MLV");
+    ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), out}}));
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return started >= 1; }));
+    // Give the child time to exit 0 without pumping Qt's event loop so finished is undelivered.
+    QThread::msleep(500);
+    runner.cancelAndWait(2000);
+    ASSERT_EQ(runner.succeededOutputs().size(), 1);
+    ASSERT_TRUE(runner.succeededOutputs().at(0) == out);
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+    ASSERT_TRUE(cancelledOut);
+    ASSERT_EQ(succeededOut.size(), 1);
+    ASSERT_TRUE(succeededOut.at(0) == out);
+}

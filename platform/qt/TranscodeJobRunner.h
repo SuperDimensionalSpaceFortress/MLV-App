@@ -103,16 +103,30 @@ public:
         if (!m_slotBusy) {
             return;
         }
+        QPointer<TranscodeJobRunner> self(this);
+        QPointer<QProcess> proc(m_process);
+        const quint64 batchGen = m_batchGeneration;
         m_cancelled = true;
-        if (m_process && m_process->state() != QProcess::NotRunning) {
+        if (proc && proc->state() != QProcess::NotRunning) {
+#ifndef Q_OS_WIN
+            // On Unix (Linux CLONE_PIDFD and macOS forkfd SIGCHLD), collect an already-exited
+            // child through Qt before marking the task cancelled or signalling it; the Windows
+            // pipe-cleanup block risk does not apply here.
+            proc->waitForFinished(0);
+#endif
+        }
+        if (!self || m_batchGeneration != batchGen) {
+            return;
+        }
+        if (proc && proc->state() != QProcess::NotRunning) {
             if (m_hasActiveProcess
                 && m_activeProcessStarted
                 && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
-                && !hasProcessExitedZero(m_process)) {
+                && !hasProcessExitedZero(proc.data())) {
                 m_activeTaskCancelled = true;
                 m_succeededOutputs.removeAll(m_tasks.at(m_activeIndex).outputPath);
             }
-            m_process->terminate();
+            proc->terminate();
             if (!m_killTimer.isActive() || m_killGeneration != m_generation) {
                 m_killGeneration = m_generation;
                 m_killTimer.start(1500);
@@ -127,6 +141,7 @@ public:
         }
         const int boundedMs = qMax(0, timeoutMs);
         const int halfWait = boundedMs / 2;
+        QPointer<TranscodeJobRunner> self(this);
         QPointer<QProcess> proc(m_process);
         const quint64 batchGen = m_batchGeneration;
         const bool wasKillTimerActive = m_killTimer.isActive();
@@ -138,12 +153,13 @@ public:
         if (proc && proc->state() != QProcess::NotRunning) {
 #ifndef Q_OS_WIN
             // On Unix (Linux CLONE_PIDFD and macOS forkfd SIGCHLD), collect an already-exited
-            // child through Qt before signalling it; the Windows pipe-cleanup block risk does
-            // not apply here.
-            if (halfWait == 0) {
-                proc->waitForFinished(0);
-            }
+            // child through Qt before marking the task cancelled or signalling it; the Windows
+            // pipe-cleanup block risk does not apply here.
+            proc->waitForFinished(0);
 #endif
+        }
+        if (!self || m_batchGeneration != batchGen) {
+            return;
         }
         const bool exitedZeroBeforeCancel =
             !m_activeTaskCancelled
