@@ -1,0 +1,16 @@
+{
+  "fixture": "tests/glsl/fixtures/amaze_k_tile_load_bayer16_ssbo_post_wb_union_mutant_9e08bee9a.comp",
+  "role": "negative control of `check`: glslang -S comp must fail it with an ERROR quoting 'union' (a reserved word in desktop GLSL 4.30)",
+  "kernel": "k_tile_load_bayer16_ssbo_post_wb",
+  "source_path": "platform/qt/GpuGlComputeAmaze.cpp",
+  "source_revision": "9e08bee9a7bdd256974464e5ca98c40ac58872f6",
+  "source_blob": "bf27c56b3a9539c1c3f102fdce313a18e9c7d1ff",
+  "source_kernel_sha256": "2a4389418a2abe49eae8dadcff78963d00192374376e8397ee84e067b3dd0f49",
+  "mutation": {"rename_from": "packedPair", "rename_to": "union", "occurrences": 2},
+  "mutation_note": "The one change is the identifier packedPair (the 7f8741161 rename of `packed`) renamed to `union` at both of its uses; every other byte is the master kernel. Renaming `union` back to `packedPair` reproduces source_kernel_sha256.",
+  "extractor_command": "git cat-file blob 9e08bee9a7bdd256974464e5ca98c40ac58872f6:platform/qt/GpuGlComputeAmaze.cpp > <temp dir outside the tree>/GpuGlComputeAmaze.9e08bee9a.cpp && python -m tools.glsl.gl_compute_glsl extract-kernel --cpp <that file> --unit amaze --kernel k_tile_load_bayer16_ssbo_post_wb --rename packedPair=union --out tests/glsl/fixtures/amaze_k_tile_load_bayer16_ssbo_post_wb_union_mutant_9e08bee9a.comp",
+  "line_map": {"header_cpp_line": 57, "header_newlines": 175, "body_cpp_line": 292},
+  "line_map_note": "Printed by extract-kernel: fixture line n maps to header_cpp_line + n - 1 when n <= header_newlines, else to body_cpp_line + n - header_newlines - 1, in source_path at source_revision.",
+  "bytes": 5778,
+  "sha256": "cb6dd1169af895120d87c07644c69c9d3b4e94aecb8e8c5234be150886318046"
+}
