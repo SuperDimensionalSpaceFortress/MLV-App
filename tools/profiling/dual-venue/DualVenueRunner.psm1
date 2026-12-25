@@ -2137,14 +2137,37 @@ $script:DvRecordStart = '^(?:\[[^\]]*\] ){0,3}'
 # the path holds no `=` (a field the cut lost could hide there) and no second ` (` (body text could pass as path). The start reader's exact shape ends with
 # the same group; the omp_teams reader requires the text Get-DvLogRecordDiscardedText returns to be this or nothing.
 $script:DvExactLocation = '\A \((?:(?! \()[^=])+:(?:[0-9]+|%2)\)\z'
-# r10 (adversary pass 12 A2 on 0aa0e093, its input: `[utc] [INFO] [0x1]` and ONE TAB before the marker, on a start and an omp_teams record of an inherited 12+6
-# split, which both were then skipped): what may stand before a marker for its line to be a RECORD of it. It only finds candidates: the app's one prefix shape
-# is $script:DvRecordStart, so any other prefix is a competing, unreadable record, never a skipped one.
-# r11 (adversary pass 13 A1 on 84031843, its input: U+034F in place of the tab): r10 listed the separators and missed that one, so none is listed now. Anything is
-# a separator except an ASCII name character ($script:DvNameChar) outside the `[...]` groups: only such text makes the line another record that quotes the
-# marker (`run_metadata={"command_line":"playback_smoke.start`). (?-i:) because IgnoreCase folds U+212A and U+017F into [A-Za-z]. A `[` only opens a group, so
-# the two branches never overlap.
-$script:DvAnyRecordPrefix = '(?:\[[^\]]*\]|(?-i:[^A-Za-z0-9_\[]))*'
+
+function Get-DvMarkerRecordIndex {
+    <#
+    .SYNOPSIS
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r12 (adversary passes 12 A2, 13 A1 and 14 A1, their inputs: a tab, U+034F and a lone `[` between the log prefix and
+    the marker of an inherited 12+6 split, each of which hid the record): the index of the marker when this line is a RECORD of it, else -1. The one record
+    finder of the start, omp_teams, pace and session-mention readers. It asks one question and lists no separator and no prefix shape: does an ASCII name
+    character ($script:DvNameChar) stand before the marker, outside every complete `[...]` group? If so the line is another record that quotes the marker
+    (`run_metadata={"command_line":"playback_smoke.start`) and is no record. If not it is a candidate, and the caller's exact shape then judges it, so a prefix the
+    app never writes makes the record unreadable, never skipped.
+    A `[` that is still open at the marker ends the search: the text behind it belongs to no complete group, so it proves no other record and the line stays a
+    candidate (fail closed). Only the FIRST marker counts: name text before it stands before every later one too.
+    MarkerRx is the marker's own pattern (its case rule and the character that ends it are the caller's). One pass, linear in the line.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Line, [Parameter(Mandatory)][regex]$MarkerRx)
+    if ([string]::IsNullOrEmpty($Line)) { return -1 }
+    $hit = $MarkerRx.Match($Line)
+    if (-not $hit.Success) { return -1 }
+    $end = $hit.Index
+    $at = 0
+    while ($at -lt $end) {
+        $open = $Line.IndexOf([char]'[', $at, $end - $at)
+        $stop = $(if ($open -lt 0) { $end } else { $open })
+        if ($stop -gt $at -and $script:DvNameCharRx.IsMatch($Line.Substring($at, $stop - $at))) { return -1 }
+        if ($open -lt 0) { break }
+        $close = $Line.IndexOf([char]']', $open, $end - $open)
+        if ($close -lt 0) { break }
+        $at = $close + 1
+    }
+    return $end
+}
 
 function Get-DvCanonicalRecordPattern {
     <#
@@ -2183,8 +2206,8 @@ function Test-DvRecordMentionsSession {
     # recon_release keep the anywhere tier, so their pinned "session before the marker" and embedded-record rows still count.
     # r7 pass 8 (adversary A1 on c9c6c02d, its input: a FOURTH `[extra] ` prefix group before the marker): the anchored tier admits any number of
     # leading `[...] ` groups, so a record the canonical pattern cannot read is still a mention (unreadable), never skipped
-    # r10 (pass 12 A2): and any separator between or before them ($script:DvAnyRecordPrefix)
-    $anchored = $Body -cmatch ('\A' + $script:DvAnyRecordPrefix + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')')
+    # r10-r12 (passes 12 A2, 13 A1, 14 A1): and anything else that is no name text (Get-DvMarkerRecordIndex)
+    $anchored = (Get-DvMarkerRecordIndex -Line $Body -MarkerRx ([regex]::new([regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')'))) -ge 0
     if (-not $anchored -and ($AnchoredOnly -or $Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!\w))'))) { return $false }
     $other = [regex]::Match($Body, (Get-DvCanonicalRecordPattern -Marker $Marker -Session '(?<dvsign>[+\-]?)(?<dvdigits>[0-9]+)' -Fields $Fields))
     if (-not $other.Success) { return $true }
@@ -2884,12 +2907,12 @@ function Get-DvTeamPartitionEvidence {
             # r8 (adversary pass 9 A1, A2 on cf7b9ff1): the discarded text must be EXACTLY one Qt location ($script:DvExactLocation: no `=`, no second ` (`),
             # the start reader's rule, or nothing; and a record of the marker (any prefix depth) whose discarded text is not, competes BEFORE the session its
             # cut body shows can exclude it (`session=4 ... (session=3 override=1/M.cpp:1)` and `override=0 (override:1 (C:/B/M.cpp:1)` are unreadable)
-            $ompRecordRx = [regex]::new('\A' + $script:DvAnyRecordPrefix + 'playback_smoke\.omp_teams(?!' + $script:DvNameChar + ')', $script:DvCi)
+            $ompMarkerRx = [regex]::new('playback_smoke\.omp_teams(?!' + $script:DvNameChar + ')', $script:DvCi)
             for ($bi = 0; $bi -lt $bodies.Count; $bi++) {
                 $l = $bodies[$bi]
                 $discarded = Get-DvLogRecordDiscardedText -Line $rawLines[$bi]
                 $cleanLocation = ($discarded.Length -eq 0 -or $discarded -cmatch $script:DvExactLocation)
-                if (-not $cleanLocation -and $ompRecordRx.IsMatch($rawLines[$bi])) { $mentions++; continue }
+                if (-not $cleanLocation -and (Get-DvMarkerRecordIndex -Line $rawLines[$bi] -MarkerRx $ompMarkerRx) -ge 0) { $mentions++; continue }
                 if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields -AnchoredOnly)) { continue }
                 $mentions++
                 $m = [regex]::Match($l, $whole)
@@ -3720,8 +3743,8 @@ function Get-DvSmokeSessionLineRead {
             # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z on adversary pass 7 A1-A3 on 3850345e; planned in r6): the reader
             # fails CLOSED with ONE anchored line-shape rule and no tolerated spellings. It reads each RAW line (the Qt location included), never a cut
             # or quote-masked body, so no location cut, quote pairing or glue skip decides what a record says.
-            # (1) A raw line is a RECORD of the marker when, after any leading `[...] ` groups, it starts with `playback_smoke.<Marker>` (any case,
-            #     culture-invariant) followed by a non-name character or the end of the line.
+            # (1) A raw line is a RECORD of the marker when it holds `playback_smoke.<Marker>` (any case, culture-invariant) followed by a non-name
+            #     character or the end of the line, with no name text before it outside the `[...]` groups.
             # (2) It is EXACT only when its prefix is at most 3 groups ($script:DvRecordStart), it holds no forbidden character
             #     (Test-DvRecordHasForbiddenCharacter, judged on the whole raw line since r8), and the text from the marker on is, case-sensitively, `playback_smoke.<Marker> session=<canonical
             #     int>` then only ` <key>=<value>` tokens (ASCII name keys; values hold no space, quote, parenthesis or `=`), then at most one Qt location
@@ -3730,8 +3753,9 @@ function Get-DvSmokeSessionLineRead {
             #     the measured session, an exact one with a second `session` key (ambiguous), and every non-exact one (`notExact`; its session cannot be
             #     trusted). More than one competitor, or any ambiguous or non-exact one, makes the read UNREADABLE whole.
             # This retires the r3/r4 declaration machinery (Get-DvSessionDeclarations, Test-DvIndexInClosedQuote, the cut-in-quote branch, the glue skip).
-            # r10 (pass 12 A2): in (1), the groups may be separated by anything that is no text ($script:DvAnyRecordPrefix); (2) then refuses any prefix but the app's
-            $anyRx = [regex]::new('\A(?<pre>' + $script:DvAnyRecordPrefix + ')(?<rec>playback_smoke\.' + $Marker + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
+            # r10-r12 (passes 12 A2, 13 A1, 14 A1): in (1), anything but name text may stand before the marker (Get-DvMarkerRecordIndex); (2) then refuses any
+            # prefix but the app's
+            $markerRx = [regex]::new('playback_smoke\.' + $Marker + '(?!' + $script:DvNameChar + ')', $script:DvCi)
             $prefixRx = [regex]::new($script:DvRecordStart + '\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
             # r7 pass 8 (adversary A4 on c9c6c02d, its input `worker_threads=16 (env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)`): the location path
             # holds no `=` and no second ` (`, so body text before a real location can never pass as part of the path (fail closed)
@@ -3741,13 +3765,13 @@ function Get-DvSmokeSessionLineRead {
             $sv = [regex]::Match([string]$session, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z')
             $want = $(if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $null })
             foreach ($raw in [string[]]($LogText -split $script:DvLogLineBreak)) {
-                $hit = $anyRx.Match($raw)
-                if (-not $hit.Success) { continue }
-                $text = $raw.Substring($hit.Groups['rec'].Index)
+                $at = Get-DvMarkerRecordIndex -Line $raw -MarkerRx $markerRx
+                if ($at -lt 0) { continue }
+                $text = $raw.Substring($at)
                 # r8 (pass 8 A5, its input `[INFO<TAB>] playback_smoke.start session=3 worker_threads=16`): the RAW line, prefix included, is judged
                 $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $raw
                 $exact = $null
-                if (-not $badCharacter -and $prefixRx.IsMatch($hit.Groups['pre'].Value)) {
+                if (-not $badCharacter -and $prefixRx.IsMatch($raw.Substring(0, $at))) {
                     $m = $exactRx.Match($text)
                     # A6: a 20-digit session above the uint64_t maximum is no session the app can write (equal-length digit strings compare ordinally)
                     if ($m.Success -and -not ($m.Groups['s'].Length -eq 20 -and [string]::CompareOrdinal($m.Groups['s'].Value, '18446744073709551615') -gt 0)) { $exact = $m }
@@ -3938,6 +3962,7 @@ $script:DvLocationUnreadable = ' (LOCATION_UNREADABLE)'
 # matched case-sensitively even inside a (?i) pattern or a PowerShell -match. Under IgnoreCase .NET folds U+212A (Kelvin sign) and U+0130 into [A-Za-z],
 # so `<U+212A>session=4` hid the session mention; the inline (?-i:...) keeps every non-ASCII neighbour a non-name character.
 $script:DvNameChar = '(?-i:[A-Za-z0-9_])'
+$script:DvNameCharRx = [regex]::new($script:DvNameChar)
 # r12 (r12 adversary pass 13 A2 on bbfe69d1, its input: tr-TR culture and a first `PLAYBACK_SMOKE.MEASURED_SESSION id=3`): every case-insensitive
 # read of a record name, an identity word or a read key uses these options, never -match or (?i). Those take the CURRENT culture, where tr-TR folds
 # `I` to the dotless i (U+0131), so an upper-case marker or key was skipped (a later Play's marker chosen, DELIVERY_KIND= / DISABLED= ignored).

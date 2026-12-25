@@ -26778,11 +26778,13 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         head = "[2026-12-12T00:00:00.000Z] [INFO] [0x1]"
         # the reported character, other characters that show nothing, letters outside ASCII, U+212A and U+017F (.NET folds them into [a-z] under
         # IgnoreCase), then the first and last character of every Unicode category of the BMP
-        seps = ["\u034f", "\u115f", "\u3164", "\ufe0f", "\u2800", "\u0301", "\u0378", "\u00e9", "\u212a", "\u017f", ":", "|", "-", '"', "]", " (", "\U000e0100"]
+        # r12 (pass 14 A1): `[` too, and with it every printable ASCII character that is no name character
+        seps = ["\u034f", "\u115f", "\u3164", "\ufe0f", "\u2800", "\u0301", "\u0378", "\u00e9", "\u212a", "\u017f", "[", " (", "\U000e0100"]
+        seps += [chr(cp) for cp in range(0x21, 0x7F) if not re.match(r"[A-Za-z0-9_\[]", chr(cp))]
         by_category: dict[str, list[str]] = {}
         for cp in range(0x20, 0xFFFE):
             ch = chr(cp)
-            if ch != "[" and not re.match(r"[A-Za-z0-9_]", ch) and not 0xD800 <= cp <= 0xDFFF:
+            if not re.match(r"[A-Za-z0-9_]", ch) and not 0xD800 <= cp <= 0xDFFF:
                 by_category.setdefault(unicodedata.category(ch), []).append(ch)
         self.assertGreater(len(by_category), 25)
         seps += [ch for chars in by_category.values() for ch in (chars[0], chars[-1])]
@@ -26802,6 +26804,94 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         for text, v in zip(texts, out, strict=True):
             with self.subTest(text=text):
                 self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_REQUESTED", False, "off"), v)
+
+    def test_r12_pass14_a1_a_record_behind_an_unclosed_bracket_is_never_skipped(self) -> None:
+        # adversary pass 14 A1 on a7d7aeb9 (introduced blocker), its input: `[utc] [INFO] [0x1] [` before the marker of an inherited 12+6 split. The `[` opened
+        # no complete group and was no separator either, so the start and the omp_teams record were both skipped and the control leg counted
+        inherited_team = (self.OMP_OFF.replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12").replace("prep_omp=0", "prep_omp=6"))
+        clean_start = "playback_smoke.start session=3 worker_threads=16"
+        head = "[2026-12-12T00:00:00.000Z] [INFO] [0x1] "
+        # a name character BEHIND the unclosed bracket names no other record (the group it would belong to never ends before the marker): fail closed
+        prefixes = (head + "[", "[", head + "[ ", head + "[[", head + "[] [", head + "[INFO ", head + "[note: ", "[INFO ")
+        cases, names = [], []
+        for prefix in prefixes:
+            for name, lines in (("both records", (prefix + self.INHERITED_START, prefix + inherited_team)),
+                                ("the start record alone", (prefix + self.INHERITED_START, self.OMP_OFF)),
+                                ("the omp_teams record alone", (clean_start, prefix + inherited_team)),
+                                ("beside a clean record of each", (clean_start, self.OMP_OFF, prefix + self.INHERITED_START, prefix + inherited_team))):
+                cases.append(({}, self.wrap(*lines)))
+                names.append((prefix, name))
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (prefix, name), v in zip(names, out, strict=True):
+            with self.subTest(reader="team partition", prefix=prefix, case=name):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
+        proc, out = run_pwsh_evidence_cases("Get-DvWorkerThreadsEvidence", [({}, self.wrap(p + self.INHERITED_START)) for p in prefixes])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for prefix, v in zip(prefixes, out, strict=True):
+            with self.subTest(reader="worker threads", prefix=prefix):
+                self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), v)
+        # a name character BEFORE the unclosed bracket: another record quotes the marker (a JSON array in run_metadata), so the clean records still read
+        quotes = (head + 'run_metadata={"args":["', head + "note [", "x[", head + "[x] y [z")
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(q + self.INHERITED_START, q + inherited_team, clean_start, self.OMP_OFF)) for q in quotes])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for quote, v in zip(quotes, out, strict=True):
+            with self.subTest(quote=quote):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_REQUESTED", False, "off"), v)
+
+    def test_r12_property_a_marker_is_a_record_unless_name_text_stands_before_it_outside_brackets(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: 400 random prefixes of brackets, separators, name text and markers, against an oracle that reads character by
+        # character (no regular expression, no list of separators). A record behind any such prefix stands beside the clean pair: it either blocks the leg
+        # or is a quote and leaves the leg clean; there is no third outcome.
+        rng = random.Random(20261225)
+        name_chars = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+        marker = "playback_smoke.start"
+
+        def quoted(line: str) -> bool:
+            at = line.index(marker)
+            i = 0
+            while i < at:
+                if line[i] == "[":
+                    while i < at and line[i] != "]":
+                        i += 1
+                    if i == at:
+                        return False   # the bracket is still open at the marker
+                elif line[i] in name_chars:
+                    return True
+                i += 1
+            return False
+
+        pieces = ("[", "[", "]", "[]", "[x]", "[INFO] ", "[0x1] ", " ", "\t", ":", '"', "\u034f", "\u00e9", "x", "_", "7", "note ", "[" + marker + "] ", "[a [b] ")
+        prefixes = ["".join(rng.choice(pieces) for _ in range(rng.randrange(1, 7))) for _ in range(400)]
+        want = [quoted(p + self.INHERITED_START) for p in prefixes]
+        self.assertGreater(sum(want), 100)
+        self.assertGreater(len(want) - sum(want), 100)
+        clean = ("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(p + self.INHERITED_START, *clean)) for p in prefixes])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for prefix, quote, v in zip(prefixes, want, out, strict=True):
+            with self.subTest(prefix=ascii(prefix), quote=quote):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_REQUESTED", False, "off") if quote else ("NOT_HONOURED", True, None), v)
+
+    def test_r12_the_record_finder_stays_linear_on_every_kind_of_long_prefix(self) -> None:
+        # the pattern r11 proposed for `[` was quadratic on a line of brackets (about 1.1 s at 16,000 characters). Each unit is timed at n and at 4n
+        # characters, best of three; four times the text may cost at most ten times the time (a quadratic finder costs sixteen, and at these lengths minutes).
+        # The 20 ms floor keeps a cost too small to time from failing the ratio.
+        units = ("[", "]", "[]", "[x] ", "][", " ", "\u034f", "playback_smoke.start_ ", "[playback_smoke.start_] ")
+        proc, out = run_pwsh_json(
+            "$units = $env:DVE_UNITS | ConvertFrom-Json\n"
+            "$o = & (Get-Module DualVenueRunner) { param($units)\n"
+            "  $rx = [regex]::new('playback_smoke\\.start(?!' + $script:DvNameChar + ')', $script:DvCi)\n"
+            "  foreach ($u in $units) { $ms = foreach ($n in 50000, 200000) {\n"
+            "    $line = ($u * [int]($n / $u.Length)) + 'playback_smoke.start session=3'; $best = [double]::MaxValue\n"
+            "    foreach ($k in 1..3) { $sw = [Diagnostics.Stopwatch]::StartNew(); [void](Get-DvMarkerRecordIndex -Line $line -MarkerRx $rx); $best = [math]::Min($best, $sw.Elapsed.TotalMilliseconds) }\n"
+            "    $best }; [ordered]@{ unit = $u; ms = @($ms) } } } $units\n"
+            "ConvertTo-Json -InputObject @($o) -Compress -Depth 4", DVE_UNITS=json.dumps(units))
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        self.assertEqual(len(out), len(units), proc.stderr)
+        for row in out:
+            with self.subTest(unit=ascii(row["unit"])):
+                self.assertLessEqual(row["ms"][1], 10 * max(row["ms"][0], 20.0), row)
 
     def test_r8_pass9_a3_a_marker_with_a_trailing_line_feed_is_refused(self) -> None:
         # adversary pass 9 advisory A3: `$` admitted "start\n"; the validator anchors with \z
