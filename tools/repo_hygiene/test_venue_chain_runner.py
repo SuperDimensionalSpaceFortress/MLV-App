@@ -676,6 +676,39 @@ class VenueChainRunnerTests(unittest.TestCase):
         r = self.run_chain(rd, [self.specs[0]], "-NoSupplementary", runner=mut, deadline_sec=300)
         self.assert_deadline_fall_through(r)
 
+    def test_r8_b2_a_plan_that_hit_its_deadline_never_reads_a_gate_log(self) -> None:
+        """sol B2 on 564721d9: with -PreferQuietWindows the runner read the gate logs, with no bound, also when the plan had already recorded its deadline (a read or census cut
+        by the wall end, the clock then stepped back), so a gate log on a stalled share held the chain past -DeadlineUtc. Such a plan now ends with exit 3 and never opens
+        one. Both routes that set $planDeadlineHit are driven. Seam: the copied VenueChain.psm1 leaves a marker and stalls 3 s where it opens a gate log.
+        Control: the same copy with no deadline hit does open it, so the marker is wired."""
+        same = "\n$suppSpecReadCapSec = 30.0 "
+        census = "    $og = Get-VenueChainOutputRefusal "
+        routes = {
+            "control": (same, same, (), False),
+            "census": (census, "    $og = [pscustomobject]@{ state = 'TIMEOUT'; reason = 'fixture: the absolute end cut the pass' }; $ogReal = Get-VenueChainOutputRefusal ", (), True),
+            "plan-read": (self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE + "    $deadline = $dvSaved\n",
+                          ("-TestSpecReadDelaySec", "60"), True),
+        }
+        opens = "        foreach ($line in [IO.File]::ReadAllLines($p)) {\n"
+        for route, (old, new, extra, cut) in routes.items():
+            with self.subTest(route):
+                self.setUp()
+                log, marker = self.case / "stalled-gate.log", self.case / "gate-log-opened.marker"
+                log.write_text("PROBE venue-quiet-probe-20261008T091512345Z bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
+                mut = self.mutated_runner(old, new, count=1)
+                vc = mut.parent / "VenueChain.psm1"
+                vtext = vc.read_text(encoding="utf-8")
+                self.assertEqual(vtext.count(opens), 1, "the gate-log read's anchor in VenueChain.psm1 changed")
+                vc.write_text(vtext.replace(opens, f"        [IO.File]::WriteAllText('{marker}', $p); Start-Sleep -Seconds 3\n" + opens), encoding="utf-8")
+                r = self.run_chain(self.case / f"lane-r8-B2-{route}", [self.specs[0]], "-NoSupplementary", "-PreferQuietWindows", "-GateLogPath", str(log), *extra, runner=mut, deadline_sec=300)
+                if not cut:
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertTrue(marker.exists(), "the control never opened the gate log: the marker is not wired")
+                    continue
+                self.assertFalse(marker.exists(), "a plan that had hit its deadline opened a gate log")
+                self.assert_deadline_fall_through(r)
+                self.assertNotIn("QUIET_RATE_TABLE", r.stdout)
+
     def test_efvls_r3_a6_a_chain_output_that_is_the_spec_is_refused_before_chain_start(self) -> None:
         """EFVLS r3 A6: the chain appended CHAIN_START to a -ChainLog that is the spec (or a hard link of it), and redirected a probe's output over a spec placed at a probe
         output name in -RunDir, so the judged bytes changed under the leg. The shared file-identity guard refuses each before CHAIN_START; the spec bytes are untouched."""
@@ -1559,7 +1592,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
         self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
-        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ return 2; \}")
+        self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ stop = b\.Cause; return 2; \}")   # (SUPP-REREAD-TIMEOUT-CLASS-1 r8: with its cause)
         collect = text[text.index("public static int CollectWithin("):]
         self.assertRegex(collect, r"cutoff\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(cutoff\.Over\(\)\) \{ return 2; \}")
 
@@ -1624,7 +1657,10 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*if \(sw\.ElapsedMilliseconds >= capMs \|\| Past\(notAfter\)\) \{ expired = true; return true; \}")
+        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8: both ends are sampled, and End records which one before it sets the sticky flag
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*bool cap = sw\.ElapsedMilliseconds >= capMs, end = Past\(notAfter\);\s*"
+                                r"if \(cap \|\| end\) \{ End\(end\); return true; \}")
+        self.assertRegex(bound, r"void End\(bool byDeadline\) \{\s*System\.Threading\.Interlocked\.CompareExchange\(ref cause, byDeadline \? StopDeadline : StopCap, 0\);\s*expired = true;\s*\}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -3055,17 +3091,16 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         (1) the wall-clock end (-NotAfterUtc) moved to o ms after the full-cap bound was taken, then restored to the far deadline before the room check: a wall end before
             the cap cuts the wait short (DEADLINE_NEAR), one after it lets the cap fire first (SPEC_READ_TIMEOUT). Points stay 300 ms clear of the 1 s cap on each side,
             because the monotonic wait also holds the few ms between the Stopwatch start and the native entry.
-        (2) the room left when the full-cap TIMEOUT is judged, r s (r6, sol B1): room left is SPEC_READ_TIMEOUT (the cap ended the wait: the native end is the deadline itself,
-            not the deadline less the 2 s reserve), no room left (r <= 0) is DEADLINE_NEAR. (r7: the edge at one whole ms is swept with exact values in the b2 rows.) The room only shrinks between the assignment and the sample, so 0.0 and -0.5 are
-            never above zero there; the lowest point with room is 0.3 s clear.
-        RED on caa40e1f (no monotonic whole-wait test: every wall point is SPEC_READ_TIMEOUT) and on 2f5a5278 (the reserve test: the room points 0.3 to 1.99 s are DEADLINE_NEAR)."""
+        (2) the room the caller has left when it judges a TIMEOUT that the CAP ended, r s: always SPEC_READ_TIMEOUT. r8 (sol B1 on 564721d9): the expected label comes from the end
+            that really stopped the native wait, never from the caller's room, so -0.5 and 0.0 s changed from DEADLINE_NEAR.
+        RED on caa40e1f (every wall point is SPEC_READ_TIMEOUT), on 2f5a5278 (the room points 0.3 to 1.99 s are DEADLINE_NEAR) and on 564721d9 (the room points -0.5 and 0.0 s are)."""
         timeout_branch = "    if ($sRead.state -ceq 'TIMEOUT') {\n"
         stalled = self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
         cap = ("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 ")
         wall_points = [(0, "DEADLINE_NEAR"), (100, "DEADLINE_NEAR"), (300, "DEADLINE_NEAR"), (500, "DEADLINE_NEAR"), (700, "DEADLINE_NEAR"),
                        (1300, "SPEC_READ_TIMEOUT"), (2000, "SPEC_READ_TIMEOUT"), (None, "SPEC_READ_TIMEOUT")]
-        # (r6: 1.9 and 1.99 s sit just inside the 2 s reserve and 2.3 s above it: the reserve no longer decides this class)
-        room_points = [(-0.5, "DEADLINE_NEAR"), (0.0, "DEADLINE_NEAR"),
+        # (r6: 1.9 and 1.99 s sit just inside the 2 s reserve and 2.3 s above it: the reserve does not decide this class; r8: nor does the room)
+        room_points = [(-0.5, "SPEC_READ_TIMEOUT"), (0.0, "SPEC_READ_TIMEOUT"),
                        (0.3, "SPEC_READ_TIMEOUT"), (1.0, "SPEC_READ_TIMEOUT"), (1.7, "SPEC_READ_TIMEOUT"), (1.9, "SPEC_READ_TIMEOUT"), (1.99, "SPEC_READ_TIMEOUT"),
                        (2.3, "SPEC_READ_TIMEOUT"), (4.0, "SPEC_READ_TIMEOUT"), (30.0, "SPEC_READ_TIMEOUT")]
         got: list[tuple[str, object, set]] = []
@@ -3092,18 +3127,17 @@ class VenueChainSupplementaryTests(unittest.TestCase):
                 self.assertEqual(reasons, {("SKIPPED", want)}, sup)
         self.assertEqual(len(got), len(wall_points) + len(room_points), got)
 
-    def test_supp_reread_open_a1_wall_cut_then_a_late_resume_is_still_read_as_a_full_cap_wait(self) -> None:
-        """PINNED RESIDUAL, OPEN A1 (adversary-15b360c5.json, introduced=true major; base 8c6e586b gives the same answer on this input). The native wait is cut by the wall-clock
-        end, the clock is restored, and the caller resumes only after its Stopwatch passed the cap: every measurement outside the native reader reads that as a whole-cap wait,
-        so the re-read is still SPEC_READ_TIMEOUT. Only the reader knows which end stopped it: VENUE-PREFLIGHT-GENERATOR-VALIDATION-PARITY-1 (#1107) adds that signal
-        (byDeadline). When it lands, classify on it and flip this row to DEADLINE_NEAR. Seam: cap 1 s, a wall end 0.3 s out for the read, restored, then a 1.5 s late resume."""
+    def test_supp_reread_a1_wall_cut_then_a_late_resume_is_the_deadlines(self) -> None:
+        """A1 (adversary-15b360c5.json), closed for the re-read in r8; this row was pinned at SPEC_READ_TIMEOUT until then. The native wait is cut by the wall-clock end, the
+        clock is restored, and the caller resumes only after the cap would have run out: no time the caller can sample tells that from a whole-cap wait, but the reader's stop
+        cause does, so it is DEADLINE_NEAR. Seam: cap 1 s, a wall end 0.3 s out for the read, restored, then a 1.5 s late resume. (The planning read and the census keep A1.)"""
         mut = self.multi_mutated_runner([("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 1.0 "),
                                          (self.SUPP_REREAD_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddMilliseconds(300)\n"
                                           + self.SUPP_REREAD_LINE.replace("-BoundSec $sBound ", "-BoundSec $sBound -DelayMs 6000 ")
                                           + "    $deadline = $dvSaved; [Threading.Thread]::Sleep(1500)\n")])
         sup = self.supp_reread_rows(mut, "a1-late-resume")
-        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")},
-                         f"OPEN A1 changed: if this is now DEADLINE_NEAR, A1 is closed; flip the row and close A1 in the card: {sup}")
+        self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "DEADLINE_NEAR")}, sup)
+        self.assertTrue(all("remainingSec=" in s["detail"] and "the leg spec's re-read" in s["detail"] for s in sup), sup)
 
     def test_supp_reread_cut_by_the_wall_clock_end_is_the_deadline_class(self) -> None:
         """PR #1000 pass-7 A8: the supplementary re-read classified a TIMEOUT by its original bound only, so a re-read handed the full 30 s cap and then cut early by the
@@ -3144,98 +3178,262 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         self.assertEqual({(s["status"], s["reason"]) for s in sup}, {("SKIPPED", "SPEC_READ_TIMEOUT")}, sup)
         self.assertTrue(all("bounded 1 s re-read" in s["detail"] for s in sup), sup)
 
-    # r7 (sol B2): the runner's own `if ($sRead.state -ceq 'TIMEOUT') { ... }` block, lifted by AST with the runner functions it calls, its ONE clock read replaced by a value.
-    # Each point gives the room, the outer wait (both in ticks) and the bound, so sub-millisecond room is exact and no sleep or host load is involved.
-    TIMEOUT_BLOCK_DRIVER = r"""param([string]$Runner, [string]$PointsFile)
+    # r8 (sol B1 on 564721d9): the exact rows run the module's OWN native reader and the runner's OWN statements (from `$sBound =` through the TIMEOUT block) on a fake clock. The
+    # module copy's Stopwatch, UtcNow, slice wait and stall seam are replaced by VcClock, whose time moves only when a slice waits or the driver says so, so every tick is exact,
+    # nothing sleeps and host load plays no part. Times are in ticks (10000 per ms).
+    VC_CLOCK = r"""public static class VcClock {
+    static readonly DateTime Start = new DateTime(2026, 12, 25, 12, 0, 0, DateTimeKind.Utc);
+    static long mono; static long[] stepAt = new long[0]; static long[] stepBy = new long[0];
+    static long workerAt = -1; static long workerPre; static long workerPost;
+    static System.Threading.ManualResetEventSlim gate = new System.Threading.ManualResetEventSlim(false);
+    static System.Threading.Tasks.Task last;
+    public static long Mono { get { return mono; } }
+    // the wall clock: the monotonic time plus the step in force (the last one whose time has come)
+    public static DateTime UtcNow { get { long by = 0; for (int i = 0; i < stepAt.Length; i++) { if (mono >= stepAt[i]) { by = stepBy[i]; } } return Start.AddTicks(mono + by); } }
+    public static void Advance(long ticks) { mono += ticks; }
+    public static void Reset(long[] at, long[] by, long wAt, long wPre, long wPost) {
+        gate.Set(); if (last != null) { try { last.Wait(); } catch (AggregateException) { } }
+        gate = new System.Threading.ManualResetEventSlim(false); last = null; mono = 0; stepAt = at; stepBy = by; workerAt = wAt; workerPre = wPre; workerPost = wPost;
+    }
+    // the reader's worker stalls here until its time (workerAt), or until the next Reset
+    public static void WorkerGate() { gate.Wait(); }
+    // one wait slice: the time passes; at workerAt the clock moves on by workerPre, the worker runs to its end, and workerPost passes before the caller looks again
+    public static bool Wait(System.Threading.Tasks.Task t, int ms) {
+        last = t; mono += ms * 10000L;
+        if (workerAt >= 0 && mono >= workerAt) { workerAt = -1; mono += workerPre; gate.Set(); try { t.Wait(); } catch (AggregateException) { } mono += workerPost; }
+        return t.Wait(0);
+    }
+}
+public sealed class VcStopwatch {
+    readonly long at = VcClock.Mono; long stopped = -1;
+    public static VcStopwatch StartNew() { return new VcStopwatch(); }
+    public void Stop() { stopped = VcClock.Mono; }
+    public TimeSpan Elapsed { get { return TimeSpan.FromTicks((stopped >= 0 ? stopped : VcClock.Mono) - at); } }
+    public long ElapsedMilliseconds { get { return Elapsed.Ticks / TimeSpan.TicksPerMillisecond; } }
+}
+"""
+
+    FAKE_CLOCK_DRIVER = r"""param([string]$Runner, [string]$PointsFile, [string]$SpecPath)
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path (Split-Path -Parent $Runner) 'VenueLegSpecPreflight.psm1') -Force -DisableNameChecking
 $errs = $null; $toks = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($Runner, [ref]$toks, [ref]$errs)
 if (@($errs).Count) { throw "the runner does not parse: $($errs[0].Message)" }
 $fns = @($ast.FindAll({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] }, $true))
 $core = @($fns | Where-Object { $_.Name -ceq 'Invoke-SupplementaryCore' })
-$blocks = @($core[0].FindAll({ $args[0] -is [Management.Automation.Language.IfStatementAst] -and $args[0].Clauses[0].Item1.Extent.Text -ceq '$sRead.state -ceq ''TIMEOUT''' }, $true))
-if ($core.Count -ne 1 -or $blocks.Count -ne 1) { throw "expected one TIMEOUT block, found $($blocks.Count)" }
-$text = $blocks[0].Extent.Text
-$clock = '[DateTime]::UtcNow'
-if (($text.Length - $text.Replace($clock, '').Length) -ne $clock.Length) { throw 'the TIMEOUT block must read the wall clock exactly once' }
-$called = @($blocks[0].FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -and $_ -cne 'Write-SuppSkip' } | Sort-Object -Unique)
+$all = @($core[0].Body.EndBlock.Statements)
+$at = { param($Test) $hit = @(0..($all.Count - 1) | Where-Object { & $Test $all[$_] }); if ($hit.Count -ne 1) { throw "expected one statement for {$Test}, found $($hit.Count)" }; $hit[0] }
+$iBound = & $at { $args[0].Extent.Text -clike '$sBound = *' }
+$iRead = & $at { $args[0].Extent.Text -clike '$sRead = *' }
+$iJudge = & $at { $args[0] -is [Management.Automation.Language.IfStatementAst] -and $args[0].Clauses[0].Item1.Extent.Text -ceq '$sRead.state -ceq ''TIMEOUT''' }
+if (-not ($iBound -lt $iRead -and $iRead -lt $iJudge)) { throw 'the re-read is not bound, read, judge in that order' }
+$lines = foreach ($i in $iBound..$iJudge) {
+    if ($i -eq $iRead) { '[VcClock]::Advance($startDelay)' }
+    $all[$i].Extent.Text
+    if ($i -eq $iRead) { '[VcClock]::Advance($resumeDelay)' }
+}
+$text = ($lines -join "`n").Replace('[DateTime]::UtcNow', '[VcClock]::UtcNow').Replace('[Diagnostics.Stopwatch]', '[VcStopwatch]')
+$called = @($all[$iBound..$iJudge] | ForEach-Object { $_.FindAll({ $args[0] -is [Management.Automation.Language.CommandAst] }, $true) } | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ -and $_ -cne 'Write-SuppSkip' } | Sort-Object -Unique)
 foreach ($f in $fns) { if ($called -ccontains $f.Name) { . ([scriptblock]::Create($f.Extent.Text)) } }
 $script:skips = [Collections.Generic.List[string]]::new()
-function Write-SuppSkip($Leg, $Trigger, $Reason, $Detail, $Final) { $script:skips.Add("$Reason final=$([bool]$Final)") }
-$block = [scriptblock]::Create($text.Replace($clock, '$fakeNow'))
-$Leg = $null; $Trigger = 'after-leg'; $suppSpecReadCapSec = 30.0; $sRead = [pscustomobject]@{ state = 'TIMEOUT' }
-$deadline = [DateTime]::new(2026, 12, 22, 12, 0, 0, [DateTimeKind]::Utc)
-foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json)) {
-    $fakeNow = $deadline.AddTicks(-[long]$p[0])
-    $sSw = [pscustomobject]@{ Elapsed = [TimeSpan]::FromTicks([long]$p[1]) }
-    $sBound = [double]$p[2]
-    $script:skips.Clear()
-    & $block
-    $script:skips -join '|'
+function Write-SuppSkip($Leg, $Trigger, $Reason, $Detail, $Final) { $script:skips.Add("$Reason final=$([bool]$Final) $Detail") }
+$block = [scriptblock]::Create($text)
+$Leg = [pscustomobject]@{ spec = $SpecPath }; $Trigger = 'after-leg'; $suppSpecReadCapSec = 30.0
+foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumerate)) {
+    [VcClock]::Reset([long[]]@($p.at), [long[]]@($p.by), [long]$p.worker[0], [long]$p.worker[1], [long]$p.worker[2])
+    $script:skips.Clear(); $sRead = $null
+    if ($p.kind -ceq 'reread') {
+        $deadline = [VcClock]::UtcNow.AddTicks([long]$p.room); $startDelay = [long]$p.startDelay; $resumeDelay = [long]$p.resumeDelay
+        . $block
+        [pscustomobject]@{ skips = @($script:skips); state = [string]$sRead.state; stop = [string]$sRead.stop } | ConvertTo-Json -Compress
+    } elseif ($p.kind -ceq 'read') {
+        $end = $(if ($null -eq $p.end) { $null } else { [VcClock]::UtcNow.AddTicks([long]$p.end) })
+        $a = Read-VenueLegSpecBytesWithin -Path $(if ($p.missing) { "$SpecPath.gone" } else { $SpecPath }) -BoundSec ([double]$p.bound) -NotAfterUtc $end
+        "$($a.state)/$($a.stop)"
+    } else {
+        $b = [VenueLegSpecNative+Bound]::new([int]$p.cap, $(if ($null -eq $p.end) { [long]0 } else { [VcClock]::UtcNow.Ticks + [long]$p.end }))
+        @(foreach ($op in $p.ops) { if ($op -is [string]) { "$(if ($op -ceq 'over') { $b.Over() } elseif ($op -ceq 'left') { $b.LeftMs() } else { $b.Cause })" } else { [VcClock]::Advance([long]$op) } }) -join ' '
+    }
 }
 """
 
-    def timeout_block_answers(self, points: list[tuple[int, int, float]]) -> list[str]:
-        """What the committed runner's TIMEOUT block writes for each (room ticks, waited ticks, bound s): '<reason> final=<bool>', '|'-joined when it writes more than one."""
-        driver, data = self.case / "timeout-block.ps1", self.case / "timeout-points.json"
-        driver.write_text(self.TIMEOUT_BLOCK_DRIVER, encoding="utf-8")
+    def fake_clock_runner(self, edits: list[tuple[str, str]]) -> Path:
+        """multi_mutated_runner(edits) whose VenueLegSpecPreflight.psm1 copy runs on VcClock (each replaced token's count is pinned) and whose Bound class is public."""
+        runner = self.multi_mutated_runner(edits)
+        mod = runner.parent / "VenueLegSpecPreflight.psm1"
+        text = mod.read_text(encoding="utf-8")
+        for old, new, count in (("[DateTime]::UtcNow", "[VcClock]::UtcNow", 1), ("DateTime.UtcNow", "VcClock.UtcNow", 2), ("System.Diagnostics.Stopwatch", "VcStopwatch", 2),
+                                ("if (delayMs > 0) { System.Threading.Thread.Sleep(delayMs); }", "VcClock.WorkerGate();", 1),
+                                ("t.Wait(Math.Min(left, WaitSliceMs))", "VcClock.Wait(t, Math.Min(left, WaitSliceMs))", 1),
+                                ("    sealed class Bound {", "    public sealed class Bound {", 1),
+                                ("public static class VenueLegSpecNative {", self.VC_CLOCK + "public static class VenueLegSpecNative {", 1)):
+            self.assertEqual(text.count(old), count, f"the fake clock's anchor count changed: {old!r}")
+            text = text.replace(old, new)
+        mod.write_text(text, encoding="utf-8")
+        return runner
+
+    @staticmethod
+    def reread_point(room: int, start_delay: int = 0, resume_delay: int = 0, steps: tuple = ()) -> dict:
+        """One re-read: `room` ticks left when the bound is taken, `start_delay` before the native read starts, `resume_delay` after it returned, `steps` = (time, wall step)."""
+        return {"kind": "reread", "room": room, "startDelay": start_delay, "resumeDelay": resume_delay, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": [-1, 0, 0]}
+
+    def fake_clock_answers(self, points: list[dict], edits: list[tuple[str, str]] | None = None) -> list[str]:
+        """The driver's one line per point, from the committed runner and module (with `edits` applied to the runner)."""
+        runner = self.fake_clock_runner(edits or [])
+        driver, data = runner.parent / "fake-clock-driver.ps1", runner.parent / "fake-clock-points.json"
+        driver.write_text(self.FAKE_CLOCK_DRIVER, encoding="utf-8")
         data.write_text(json.dumps(points), encoding="utf-8")
-        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(driver), "-Runner", str(RUNNER), "-PointsFile", str(data)], capture_output=True, text=True, timeout=120)
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(driver), "-Runner", str(runner), "-PointsFile", str(data), "-SpecPath", str(self.specs[0])],
+                           capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         answers = r.stdout.splitlines()
         self.assertEqual(len(answers), len(points), r.stdout + r.stderr)
         return answers
 
-    def test_supp_reread_b2_room_is_judged_in_the_native_waits_whole_milliseconds(self) -> None:
-        """sol B2 on 5fad99a7 (a regression from r5): LeftMs counts the wall room in WHOLE ms, so a wait the wall end stopped at 0.8 ms can return while the caller still samples
-        +0.6 ms; `room > 0` called that a full-cap timeout. A whole wait is SPEC_READ_TIMEOUT only with at least one whole ms left. TIMING sweep with exact values: the room
-        on both sides of 0 and of 1 ms, against whole waits (30000 ms exactly, and sol's 32049.4 ms), waits one tick and 29 s short of the cap, and a deadline-limited bound.
-        RED on 5fad99a7: 0.1, 0.6 and 0.999 ms with either whole wait."""
-        ms = 10_000   # ticks
-        waits = {"whole-30000ms": (30_000 * ms, 30.0, True), "whole-32049.4ms": (320_494_000, 30.0, True), "one-tick-short": (30_000 * ms - 1, 30.0, False),
-                 "early-1000ms": (1_000 * ms, 30.0, False), "deadline-limited-bound": (30_000 * ms, 29.999, False)}
+    def reread_labels(self, points: list[dict], edits: list[tuple[str, str]] | None = None) -> list[dict]:
+        """Per point {label, detail, state, stop}; every one must be exactly one non-final skip of a TIMEOUT."""
+        out = []
+        for p, a in zip(points, self.fake_clock_answers(points, edits)):
+            row = json.loads(a)
+            self.assertEqual((row["state"], len(row["skips"])), ("TIMEOUT", 1), f"{p}: {row}")
+            m = re.fullmatch(r"([A-Z_]+) final=False (.*)", row["skips"][0])
+            self.assertIsNotNone(m, f"{p}: {row}")
+            out.append({"label": m.group(1), "detail": m.group(2), "stop": row["stop"]})
+        return out
+
+    def test_supp_reread_r8_b1_the_label_is_the_end_that_stopped_the_native_wait(self) -> None:
+        """sol B1 on 564721d9. (a) 32050 ms left at the bound, the native wait starts with 32049.4 ms left, its 30 s cap ends it with 2049.4 ms left, and the caller resumes 2048.8 ms
+        later with +0.6 ms: SPEC_READ_TIMEOUT. (b) the mirror: the wall end stops the wait at +0.8 ms and the caller samples the same +0.6 ms after the same 32049.4 ms outer
+        wait: DEADLINE_NEAR. (c) A1: a wall step ends the wait after 1 s, the clock is restored, and the caller resumes at 30.5 s with ample room: DEADLINE_NEAR.
+        RED on 564721d9: (a) and (c). (b) was already right there; r6 (5fad99a7) had it wrong, and a caller cannot tell (a) from (b)."""
+        ms, hour = 10_000, 36_000_000_000
+        a = self.reread_point(32_050 * ms, 6_000, 20_488_000)
+        b = self.reread_point(32_050 * ms, 70_492_000, 2_000)
+        c = self.reread_point(180_000 * ms, 0, 29_500 * ms, ((1_000 * ms, hour), (1_000 * ms + 1, 0)))
+        got = self.reread_labels([a, b, c])
+        for name, row, want, detail in (("a-cap", got[0], "SPEC_READ_TIMEOUT", "bounded 30 s re-read"), ("b-wall", got[1], "DEADLINE_NEAR", "remainingSec=0 (the leg spec's re-read)"),
+                                        ("c-a1", got[2], "DEADLINE_NEAR", "remainingSec=149 (the leg spec's re-read)")):
+            with self.subTest(name):
+                self.assertEqual(row["label"], want, row)
+                self.assertIn(detail, row["detail"])
+
+    def test_supp_reread_r8_b1_sweep_over_the_callers_room_for_each_end(self) -> None:
+        """The r7 TIMING sweep (the caller's room on both sides of 0 and of 1 ms) with its oracle changed: the expected label is the end that really stopped the native wait, under
+        a whole or a deadline-limited bound, never the caller's room. Ends: the cap; the wall end reached with 0.9995 ms left (rooms under 1 ms only: the room can only shrink);
+        a wall step that was taken back (any room, A1); the cap of a 29.999 s bound (the deadline's by rule).
+        RED on 564721d9: the cap end at every room under 1 ms, and the stepped wall end at every room of 1 ms or more."""
+        ms, hour = 10_000, 36_000_000_000
         rooms = {"-1": -ms, "0": 0, "0.1": 1_000, "0.6": 6_000, "0.999": 9_990, "1.0": ms, "1.001": 10_010, "2": 2 * ms, "300": 300 * ms}
-        cases = [(w, r) for w in waits for r in rooms]
-        answers = self.timeout_block_answers([(rooms[r], waits[w][0], waits[w][1]) for w, r in cases])
-        for (w, r), got in zip(cases, answers):
-            with self.subTest(wait=w, room_ms=r):
-                want = "SPEC_READ_TIMEOUT" if waits[w][2] and rooms[r] >= ms else "DEADLINE_NEAR"
-                self.assertEqual(got, f"{want} final=False")
+        cases, points = [], []
+        for label, r in rooms.items():
+            cases.append(("cap", label, "SPEC_READ_TIMEOUT"))
+            points.append(self.reread_point(32_050 * ms, 6_000, 20_494_000 - r))
+            if r < ms:
+                cases.append(("wall-end", label, "DEADLINE_NEAR"))
+                points.append(self.reread_point(32_050 * ms, 32_050 * ms - (25_000 * ms + 9_995), 9_995 - r))
+            cases.append(("wall-step-taken-back", label, "DEADLINE_NEAR"))
+            points.append(self.reread_point(32_050 * ms, 0, 31_050 * ms - r, ((1_000 * ms, hour), (1_000 * ms + 1, 0))))
+            cases.append(("limited-bound", label, "DEADLINE_NEAR"))
+            points.append(self.reread_point(31_999 * ms, 0, 2_000 * ms - r))
+        self.assertEqual(len(points), 32)
+        for (end, room, want), row in zip(cases, self.reread_labels(points)):
+            with self.subTest(end=end, room_ms=room):
+                self.assertEqual(row["label"], want, row)
 
-    def test_supp_reread_b2_no_wall_ended_wait_reads_as_a_full_cap_timeout_property(self) -> None:
-        """sol B2, generated. (1) A whole wait's class equals the exact oracle: the room's quotient in whole ms, truncated toward zero as LeftMs' integer division truncates, is at
-        least 1. (2) The argument the rule rests on: a native sample with a zero quotient (the only one on which the wall end stops the wait), followed by any delay >= 0 before
-        the caller's own sample, is never SPEC_READ_TIMEOUT, however long the outer wait measured."""
-        ms, whole = 10_000, 30_000 * 10_000
-        rng = random.Random(1136)
-        rooms = [k * ms + d for k in range(-3, 4) for d in (-1, 0, 1)] + [rng.randint(-3 * ms, 3 * ms) for _ in range(300)] + [rng.randint(-10**10, 10**10) for _ in range(100)]
-        want = ["SPEC_READ_TIMEOUT" if int(Fraction(t, ms)) >= 1 else "DEADLINE_NEAR" for t in rooms]
-        self.assertEqual(set(want), {"SPEC_READ_TIMEOUT", "DEADLINE_NEAR"})
-        wall = []
-        for native in [0, 1, ms - 1] + [rng.randint(0, ms - 1) for _ in range(97)]:
-            for delay in (0, 1, rng.randint(0, ms), rng.randint(0, 50 * ms)):
-                wall.append((native - delay, whole + rng.randint(0, 25_000 * ms), 30.0))
-        self.assertGreater(sum(1 for room, _, _ in wall if room > 0), 50, "the generator must leave sub-millisecond room, or it never reaches B2")
-        answers = self.timeout_block_answers([(t, whole, 30.0) for t in rooms] + wall)
-        bad = [(t, got, w) for t, got, w in zip(rooms, answers, want) if got != f"{w} final=False"]
-        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rooms)} rooms (ticks) disagree with the whole-millisecond oracle")
-        bad = [(p, got) for p, got in zip(wall, answers[len(rooms):]) if got != "DEADLINE_NEAR final=False"]
-        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(wall)} wall-ended waits read as a full-cap timeout")
+    def test_supp_reread_r8_b1_label_and_stop_cause_property(self) -> None:
+        """Generated: every timing input of the re-read (the room at the bound, the delay before the native wait, the delay before the caller looks) against an exact integer oracle of
+        the native wait: with w whole ms to the wall end and a bound of b ms at its start, the deadline ends it when w <= b (a tie is the deadline's), else the cap. The label is
+        SPEC_READ_TIMEOUT exactly when the bound is the whole cap and the cap ended the wait; the caller's delay never matters."""
+        ms, rng = 10_000, random.Random(1136)
+        rows = []
+        for edge in (30_000, 29_999, 30_001):   # the tie and one ms on each side of it, at each fraction of a ms
+            for frac in (0, 1, 5_000, 9_999):
+                for resume in (0, 1, 2_000 * ms, 60_000 * ms):
+                    rows.append((40_000 * ms, 40_000 * ms - edge * ms - frac, resume))
+        for room in (32_000 * ms - 1, 32_000 * ms, 32_000 * ms + 1, 2_000 * ms, 2_000 * ms + 1, 2_001 * ms, 0, -1):   # the whole-cap edge, a bound of 0 and 1 ms, no room
+            rows += [(room, 0, 0), (room, 0, 5_000 * ms)]
+        for _ in range(200):
+            room = rng.randint(-1_000 * ms, 70_000 * ms)
+            rows.append((room, rng.choice((0, rng.randint(0, 3_000 * ms), max(0, room - rng.randint(0, 31_000 * ms)))), rng.choice((0, rng.randint(0, 2 * ms), rng.randint(0, 60_000 * ms)))))
+        want = []
+        for room, start, _ in rows:
+            bound = min(30.0, room / 10_000_000 - 2.0)
+            bound_ms, wall = int(max(0.0, bound) * 1000.0), room - start
+            stop = "deadline" if wall <= 0 or (bound_ms > 0 and wall // ms <= bound_ms) else "cap"
+            want.append(("SPEC_READ_TIMEOUT" if bound >= 30.0 and stop == "cap" else "DEADLINE_NEAR", stop))
+        self.assertGreater(min(want.count(w) for w in (("SPEC_READ_TIMEOUT", "cap"), ("DEADLINE_NEAR", "cap"), ("DEADLINE_NEAR", "deadline"))), 20, "the generator must reach every class")
+        got = [(g["label"], g["stop"]) for g in self.reread_labels([self.reread_point(*r) for r in rows])]
+        bad = [(r, g, w) for r, g, w in zip(rows, got, want) if g != w]
+        self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rows)} re-reads disagree with the exact oracle")
 
-    def test_supp_reread_timeout_is_judged_by_the_room_now_as_the_main_read_is(self) -> None:
-        """Pass-7 A8 class sweep (static): every deadline-bounded read in the runner judges a TIMEOUT by the room left NOW as well as by whether it waited its full cap:
-        Read-PlanSpec and the identity census need more than the 2 s reserve (the base's rule), the supplementary re-read one whole ms, the native wait's unit (r6 sol B1, r7 sol B2)."""
-        self.assertIn("(notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond", (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8"),
-                      "LeftMs no longer counts the wall room in whole ms by integer division: the supplementary re-read's room test must follow it (r7, sol B2)")
+    def test_supp_reread_r8_a3_the_real_bound_call_keeps_its_reserve(self) -> None:
+        """Pass r7b A3: no row drove the re-read through its own Get-VenueLegSpecReadBoundSec call near the deadline, so a wrong -ReserveSec there changed no row. With 30.8 s left the
+        bound is 28.8 s, not the whole cap, so its timeout is DEADLINE_NEAR; the same point on a copy that passes -ReserveSec 0 is SPEC_READ_TIMEOUT, which this row would catch."""
+        call = "$sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $suppSpecReadCapSec"
+        point = [self.reread_point(30_800 * 10_000)]
+        self.assertEqual(self.reread_labels(point)[0]["label"], "DEADLINE_NEAR")
+        self.assertEqual(self.reread_labels(point, [(call, call + " -ReserveSec 0")])[0]["label"], "SPEC_READ_TIMEOUT", "the row cannot see a wrong reserve")
+
+    def test_r8_the_native_bound_records_the_first_end_that_stopped_it(self) -> None:
+        """The cause where it is made (Bound): 0 none yet, 1 the relative cap, 2 the absolute end. ops: a number moves the clock by that many ticks; 'over' and 'left' ask the bound.
+        A tie at one sample is the absolute end's, and a cause that is set never changes, whatever runs out or steps back afterwards."""
+        ms, hour = 10_000, 36_000_000_000
+        cases = {
+            "nothing-over": (1000, 5000 * ms, (), [999 * ms, "over", "left", "cause"], "False 1 0"),
+            "cap-first-by-over": (1000, 5000 * ms, (), [1000 * ms, "over", "cause", 9000 * ms, "over", "left", "cause"], "True 1 True 0 1"),
+            "cap-first-by-left": (1000, 5000 * ms, (), [1000 * ms, "left", "cause", 9000 * ms, "over", "left", "cause"], "0 1 True 0 1"),
+            "end-first-by-over": (5000, 1000 * ms, (), [1000 * ms, "over", "cause", 9000 * ms, "over", "left", "cause"], "True 2 True 0 2"),
+            "end-first-by-left-under-one-ms": (5000, 1000 * ms + 8_000, (), [1000 * ms, "over", "cause", "left", "cause", 9000 * ms, "over", "cause"], "False 0 0 2 True 2"),
+            "both-at-once-by-over": (1000, 1000 * ms, (), [1000 * ms, "over", "cause"], "True 2"),
+            "both-at-once-by-left": (1000, 1000 * ms, (), [1000 * ms, "left", "cause"], "0 2"),
+            "no-absolute-end": (1000, None, (), [1000 * ms, "over", "cause"], "True 1"),
+            "end-then-the-clock-steps-back": (5000, 1000 * ms, ((500 * ms, hour), (501 * ms, 0)), [500 * ms, "over", "cause", 1 * ms, "over", "cause", 9000 * ms, "left", "cause"], "True 2 True 2 0 2"),
+        }
+        points = [{"kind": "bound", "cap": cap, "end": end, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": [-1, 0, 0], "ops": ops}
+                  for cap, end, steps, ops, _ in cases.values()]
+        for (name, case), got in zip(cases.items(), self.fake_clock_answers(points)):
+            with self.subTest(name):
+                self.assertEqual(got, case[4])
+
+    def test_r8_the_reader_says_which_end_stopped_it(self) -> None:
+        """Read-VenueLegSpecBytesWithin's `stop`: 'cap' or 'deadline' on a TIMEOUT, '' on any other answer. worker = (its time, clock moved on before it looks, clock moved on before
+        the caller looks): the worker can see an end first, and its cause stands however late the caller resumes and whatever else has run out by then."""
+        ms, hour = 10_000, 36_000_000_000
+        none = (-1, 0, 0)
+        cases = {   # bound s, absolute end (ticks from now, None = none), wall steps, worker, missing file, answer
+            "cap-first": (30, 32_000 * ms, (), none, False, "TIMEOUT/cap"),
+            "end-first": (30, 20_000 * ms, (), none, False, "TIMEOUT/deadline"),
+            "both-at-once": (30, 30_000 * ms, (), none, False, "TIMEOUT/deadline"),
+            "cap-with-no-end": (30, None, (), none, False, "TIMEOUT/cap"),
+            "entry-no-bound": (0, 5_000 * ms, (), none, False, "TIMEOUT/cap"),
+            "entry-no-bound-no-end": (-1, None, (), none, False, "TIMEOUT/cap"),
+            "entry-end-passed": (30, 0, (), none, False, "TIMEOUT/deadline"),
+            "entry-no-bound-and-end-passed": (0, -1, (), none, False, "TIMEOUT/deadline"),
+            "entry-under-one-ms": (30, 1, (), none, False, "TIMEOUT/deadline"),
+            "worker-sees-the-end-first": (30, 40_000 * ms, ((1_000 * ms, hour), (1_001 * ms, 0)), (1_000 * ms, 0, 31_000 * ms), False, "TIMEOUT/deadline"),
+            "worker-sees-the-cap-first": (30, 30_500 * ms, (), (1_000 * ms, 29_000 * ms, 10_000 * ms), False, "TIMEOUT/cap"),
+            "answered-then-the-caller-sleeps-past-the-cap": (30, 90_000 * ms, (), (1_000 * ms, 0, 40_000 * ms), False, "TIMEOUT/cap"),
+            "answered-then-the-caller-sleeps-past-the-end": (30, 20_000 * ms, (), (1_000 * ms, 0, 20_000 * ms), False, "TIMEOUT/deadline"),
+            "ok": (30, 40_000 * ms, (), (1_000 * ms, 0, 0), False, "OK/"),
+            "failed": (30, 40_000 * ms, (), (1_000 * ms, 0, 0), True, "FAILED/"),
+        }
+        points = [{"kind": "read", "bound": bound, "end": end, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": list(worker), "missing": missing}
+                  for bound, end, steps, worker, missing, _ in cases.values()]
+        for (name, case), got in zip(cases.items(), self.fake_clock_answers(points)):
+            with self.subTest(name):
+                self.assertEqual(got, case[5])
+
+    def test_supp_reread_timeout_is_judged_by_the_readers_stop_cause(self) -> None:
+        """Pass-7 A8 class sweep (static): the supplementary re-read takes its TIMEOUT class from the whole-cap bound and the reader's stop cause, with no clock of its own (r8, sol B1).
+        Read-PlanSpec and the identity census keep their measured whole wait and the base's 2 s rule (OPEN A1 there)."""
         text = RUNNER.read_text(encoding="utf-8")
         self.assertIn("$fullWait = ($capBound -and $planSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($bound * 1000.0))", text)
         self.assertIn("if ($fullWait -and $roomNow -gt 2.0) { 'TIMEOUT' } else { 'DEADLINE' }", text)
         self.assertIn("if ($gBound -lt 30.0 -or $gSw.Elapsed.TotalMilliseconds -lt [Math]::Floor($gBound * 1000.0) -or ($deadline - [DateTime]::UtcNow).TotalSeconds -le 2.0) "
                       "{ $planDeadlineHit = $true }", text)
         core = text[text.index("function Invoke-SupplementaryCore("):text.index("function Invoke-Supplementary(")]
-        self.assertTrue("$sFullWait = ($sBound -ge $suppSpecReadCapSec -and $sSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($sBound * 1000.0))" in core
-                        and "if (-not (Test-SuppRereadCapEnded $sFullWait $sRoomNow.Ticks)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'" in core,
-                        "the supplementary re-read judges a TIMEOUT by its bound alone, not by the monotonic wait and the room left now")
+        self.assertIn("if (-not ($sBound -ge $suppSpecReadCapSec -and $sRead.stop -ceq 'cap')) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR'", core)
+        self.assertNotIn("Stopwatch", core, "the re-read's class is the reader's answer, not a time the caller measured")
 
     # ---------------------------------------------------------------- (a) busy ultra-magnus: skip, Bachelor unaffected
     def test_busy_ultra_magnus_is_a_typed_skip_and_bachelor_is_unaffected(self) -> None:

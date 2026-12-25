@@ -547,7 +547,7 @@ $suppEnabled = ($Venue -ceq 'bachelor') -and -not $NoSupplementary
 $suppResults = [System.Collections.Generic.List[object]]::new()
 $suppState = @{}               # leg name -> @{ done; nextUtc }: offered until a leg ran or a skip that cannot change (spec, build); a transient skip is not retried inside $suppRetrySec
 $suppRetrySec = 300
-$suppSpecReadCapSec = 30.0     # the supplementary re-read's own cap (a full-cap timeout with room left is SPEC_READ_TIMEOUT; see Invoke-SupplementaryCore)
+$suppSpecReadCapSec = 30.0     # the supplementary re-read's own cap (a re-read this whole cap stopped is SPEC_READ_TIMEOUT; see Invoke-SupplementaryCore)
 $suppProbeAdmissionSec = 120
 $suppProbeStaleSec = Get-VenueTicketProbeStaleSec -QuietMaxWaitSec 0 -AdmissionWaitSec $suppProbeAdmissionSec -MarginSec $ticketPollStaleSec
 # A supplementary client killed at its timeout may have SUBMITTED a remote job that keeps running on ultra-magnus: that job, not the (released) claim, decides whether the venue is idle.
@@ -572,14 +572,6 @@ function Write-SuppSkip([object]$Leg, [string]$Trigger, [string]$Reason, [string
     try { L $skipLine } catch { Write-ChainDiag "$skipLine (chain log write failed: $($_.Exception.Message -replace '\s+', ' '))" }
 }
 
-function Test-SuppRereadCapEnded([bool]$FullWait, [long]$RoomTicks) {
-    # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r7 (sol B2): did the cap, not the deadline, end a timed-out re-read? Only when it waited its whole cap and at least one WHOLE millisecond is
-    # left, by the integer division of ticks the native wait itself uses (VenueLegSpecPreflight.psm1 LeftMs). The deadline ends that wait only once its quotient is 0, and without a
-    # clock stepped back the room only shrinks from there to the caller's sample, so a deadline-ended wait never answers $true here.
-    $rem = [long]0
-    $FullWait -and ([Math]::DivRem($RoomTicks, [TimeSpan]::TicksPerMillisecond, [ref]$rem) -ge 1)
-}
-
 function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     $st = $suppState[$Leg.name]
     if ($null -eq $st) { $st = @{ done = $false; nextUtc = [DateTime]::MinValue }; $suppState[$Leg.name] = $st }
@@ -588,7 +580,7 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 (EFVLS r3 A5, A1): eligibility is judged from the PLANNED bytes (the text this entry was planned and shape-checked from), never from a
     # second read whose bytes the child is not bound to; it reads no file, so it keeps its place in the order. After the stop and deadline checks, a bounded re-read (handed the
     # deadline itself) proves the path still holds the planned bytes: bytes swapped after planning are one typed final skip, before ultra-magnus is claimed or probed (the child
-    # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one that uses its 30 s with room left is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
+    # would refuse them anyway). A re-read the deadline cuts short is DEADLINE_NEAR and one its whole 30 s cap stops is SPEC_READ_TIMEOUT (both retried); one that fails is SPEC_UNREADABLE.
     $why = Get-VenueSupplementarySpecSkip -SpecPath $Leg.spec -Backend $Leg.backend -SpecText ([string]$Leg.specText)
     if ($why) { Write-SuppSkip $Leg $Trigger $why '' $true; return }
     if ($null -ne $stopReason) { Write-SuppSkip $Leg $Trigger 'CHAIN_STOPPED' "stopReason=$stopReason" $true; return }
@@ -615,21 +607,13 @@ function Invoke-SupplementaryCore([object]$Leg, [string]$Trigger) {
     # r2 adversary A5: the bounded re-read and its digest compare are the LAST step before the claim (after the idle, share, remote-job and staged-build reads), so bytes swapped
     # while those ran are still one typed SPEC_CHANGED_AFTER_PLAN skip before ultra-magnus is claimed or probed
     $sBound = Get-VenueLegSpecReadBoundSec -DeadlineUtc $deadline -CapSec $suppSpecReadCapSec
-    $sSw = [Diagnostics.Stopwatch]::StartNew()
     $sRead = Read-VenueLegSpecBytesWithin -Path ([string]$Leg.spec) -BoundSec $sBound -NotAfterUtc $deadline
-    $sSw.Stop()
-    # (r1 adversary pass 3 A6: a deadline-limited bound is DEADLINE_NEAR.) VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 (PR #1000 pass-7 A8): a full-cap bound is SPEC_READ_TIMEOUT only
-    # when the read waited its whole bound on a MONOTONIC clock (adversary A1: a wall clock that crossed the deadline and stepped back ends the native wait early) and there is still
-    # room before the deadline NOW (Test-SuppRereadCapEnded). r6 (sol B1): not the 2 s reserve: the native wait's absolute end is $deadline itself. r7 (sol B2): room is one WHOLE
-    # millisecond or more, the unit the native wait stops on. Anything else is the deadline's, a cap-ended wait whose caller resumes after the deadline included (the same retried
-    # skip). Read-PlanSpec and the census keep their own 2 s rule (planning exit codes).
-    # OPEN A1 (pinned row in test_venue_chain_runner.py): a wall cut, a clock stepped back, then a caller that resumes past the cap still reads as SPEC_READ_TIMEOUT here; only the
-    # native reader knows which end stopped it (#1107)
+    # (r1 adversary pass 3 A6: a deadline-limited bound is DEADLINE_NEAR.) VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 (PR #1000 pass-7 A8): a TIMEOUT is SPEC_READ_TIMEOUT only when the
+    # bound was the whole cap AND the native reader says the cap stopped it (stop, r8 sol B1); anything else is the deadline's. The time the caller resumes at decides nothing: a
+    # cap-ended and a deadline-ended wait can leave it the same clock readings. Read-PlanSpec and the census keep their own measured rule (planning exit codes; OPEN A1 there).
     if ($sRead.state -ceq 'TIMEOUT') {
-        $sRoomNow = $deadline - [DateTime]::UtcNow
-        $remainSec = [int][Math]::Floor($sRoomNow.TotalSeconds)
-        $sFullWait = ($sBound -ge $suppSpecReadCapSec -and $sSw.Elapsed.TotalMilliseconds -ge [Math]::Floor($sBound * 1000.0))
-        if (-not (Test-SuppRereadCapEnded $sFullWait $sRoomNow.Ticks)) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
+        $remainSec = [int][Math]::Floor(($deadline - [DateTime]::UtcNow).TotalSeconds)
+        if (-not ($sBound -ge $suppSpecReadCapSec -and $sRead.stop -ceq 'cap')) { Write-SuppSkip $Leg $Trigger 'DEADLINE_NEAR' "remainingSec=$remainSec (the leg spec's re-read)" $false; return }
         Write-SuppSkip $Leg $Trigger 'SPEC_READ_TIMEOUT' "the leg spec did not answer a bounded $suppSpecReadCapSec s re-read" $false; return
     }
     if ($sRead.state -cne 'OK') { Write-SuppSkip $Leg $Trigger 'SPEC_UNREADABLE' "$($sRead.error -replace '\s+', ' ')" $true; return }
@@ -719,7 +703,8 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 }
 
 $rateTable = $null
-if ($PreferQuietWindows) {
+# (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, sol B2: a plan that already hit its deadline runs no leg, so it never starts the gate-log reads, which have no bound)
+if ($PreferQuietWindows -and -not $planDeadlineHit) {
     $rt = Get-RateTable
     $rateTable = $rt.table
     L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
