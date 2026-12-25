@@ -2137,6 +2137,11 @@ $script:DvRecordStart = '^(?:\[[^\]]*\] ){0,3}'
 # the path holds no `=` (a field the cut lost could hide there) and no second ` (` (body text could pass as path). The start reader's exact shape ends with
 # the same group; the omp_teams reader requires the text Get-DvLogRecordDiscardedText returns to be this or nothing.
 $script:DvExactLocation = '\A \((?:(?! \()[^=])+:(?:[0-9]+|%2)\)\z'
+# r10 (adversary pass 12 A2 on 0aa0e093, its input: `[utc] [INFO] [0x1]` and ONE TAB before the marker, on a start and an omp_teams record of an inherited 12+6
+# split, which both were then skipped): what may stand before a marker for its line to be a RECORD of it -- bracket groups and separators of any kind and number
+# (whitespace, control, format and surrogate characters, or none). It only finds candidates: the app's one prefix shape is $script:DvRecordStart, so any other
+# prefix is a competing, unreadable record, never a skipped one.
+$script:DvAnyRecordPrefix = '(?:\[[^\]]*\]|[\s\p{Cc}\p{Cf}\p{Cs}])*'
 
 function Get-DvCanonicalRecordPattern {
     <#
@@ -2175,7 +2180,8 @@ function Test-DvRecordMentionsSession {
     # recon_release keep the anywhere tier, so their pinned "session before the marker" and embedded-record rows still count.
     # r7 pass 8 (adversary A1 on c9c6c02d, its input: a FOURTH `[extra] ` prefix group before the marker): the anchored tier admits any number of
     # leading `[...] ` groups, so a record the canonical pattern cannot read is still a mention (unreadable), never skipped
-    $anchored = $Body -cmatch ('^(?:\[[^\]]*\] )*' + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')')
+    # r10 (pass 12 A2): and any separator between or before them ($script:DvAnyRecordPrefix)
+    $anchored = $Body -cmatch ('\A' + $script:DvAnyRecordPrefix + [regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')')
     if (-not $anchored -and ($AnchoredOnly -or $Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!\w))'))) { return $false }
     $other = [regex]::Match($Body, (Get-DvCanonicalRecordPattern -Marker $Marker -Session '(?<dvsign>[+\-]?)(?<dvdigits>[0-9]+)' -Fields $Fields))
     if (-not $other.Success) { return $true }
@@ -2875,7 +2881,7 @@ function Get-DvTeamPartitionEvidence {
             # r8 (adversary pass 9 A1, A2 on cf7b9ff1): the discarded text must be EXACTLY one Qt location ($script:DvExactLocation: no `=`, no second ` (`),
             # the start reader's rule, or nothing; and a record of the marker (any prefix depth) whose discarded text is not, competes BEFORE the session its
             # cut body shows can exclude it (`session=4 ... (session=3 override=1/M.cpp:1)` and `override=0 (override:1 (C:/B/M.cpp:1)` are unreadable)
-            $ompRecordRx = [regex]::new('\A(?:\[[^\]]*\] )*playback_smoke\.omp_teams(?!' + $script:DvNameChar + ')', $script:DvCi)
+            $ompRecordRx = [regex]::new('\A' + $script:DvAnyRecordPrefix + 'playback_smoke\.omp_teams(?!' + $script:DvNameChar + ')', $script:DvCi)
             for ($bi = 0; $bi -lt $bodies.Count; $bi++) {
                 $l = $bodies[$bi]
                 $discarded = Get-DvLogRecordDiscardedText -Line $rawLines[$bi]
@@ -3721,7 +3727,8 @@ function Get-DvSmokeSessionLineRead {
             #     the measured session, an exact one with a second `session` key (ambiguous), and every non-exact one (`notExact`; its session cannot be
             #     trusted). More than one competitor, or any ambiguous or non-exact one, makes the read UNREADABLE whole.
             # This retires the r3/r4 declaration machinery (Get-DvSessionDeclarations, Test-DvIndexInClosedQuote, the cut-in-quote branch, the glue skip).
-            $anyRx = [regex]::new('\A(?<pre>(?:\[[^\]]*\] )*)(?<rec>playback_smoke\.' + $Marker + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
+            # r10 (pass 12 A2): in (1), the groups may be separated by anything that is no text ($script:DvAnyRecordPrefix); (2) then refuses any prefix but the app's
+            $anyRx = [regex]::new('\A(?<pre>' + $script:DvAnyRecordPrefix + ')(?<rec>playback_smoke\.' + $Marker + ')(?!' + $script:DvNameChar + ')', $script:DvCi)
             $prefixRx = [regex]::new($script:DvRecordStart + '\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
             # r7 pass 8 (adversary A4 on c9c6c02d, its input `worker_threads=16 (env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)`): the location path
             # holds no `=` and no second ` (`, so body text before a real location can never pass as part of the path (fail closed)

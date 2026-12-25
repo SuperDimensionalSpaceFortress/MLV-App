@@ -26724,6 +26724,51 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
             with self.subTest(case=name):
                 self.assertEqual((got["verdict"], got["blocks"], got["observed"]), want, got)
 
+    INHERITED_START = "playback_smoke.start session=3 worker_threads=16 env_playback_recon_omp_threads=12 env_playback_prep_omp_threads=6"
+
+    def test_r10_pass12_a2_a_record_behind_any_other_prefix_separator_is_never_skipped(self) -> None:
+        # adversary pass 12 A2 on 0aa0e093 (introduced blocker), its input: an inherited 12+6 split whose start and omp_teams records stand behind
+        # `[utc] [INFO] [0x1]` and ONE TAB (NBSP and two spaces too); both were skipped, so the control leg read NOT_REQUESTED and counted
+        inherited_team = (self.OMP_OFF.replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12").replace("prep_omp=0", "prep_omp=6"))
+        head = "[2026-12-12T00:00:00.000Z] [INFO] [0x1]"
+        prefixes = {"tab": head + "\t", "NBSP": head + "\u00a0", "two spaces": head + "  ", "no separator": head, "U+200B": head + "\u200b",
+                    "tab between groups": "[2026-12-12T00:00:00.000Z]\t[INFO] [0x1] ", "a leading space": " " + head + " ", "a lone tab": "\t",
+                    "the app's own prefix": head + " "}
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(p + self.INHERITED_START, p + inherited_team)) for p in prefixes.values()])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, v in zip(prefixes, out, strict=True):
+            with self.subTest(reader="team partition", prefix=name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        for name in ("tab", "NBSP", "two spaces", "the app's own prefix"):
+            with self.subTest(reader="worker threads", prefix=name):
+                v = self.workers({}, self.wrap(prefixes[name] + self.INHERITED_START))
+                self.assertEqual((v["verdict"], v["blocks"]), ("INHERITED_WORKER_OVERRIDE", True), v)
+
+    def test_r10_property_a_record_reads_only_behind_the_apps_own_prefix(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: prefixes built at random from bracket groups and separators, on the start or on the omp_teams record of the off
+        # fixture. Oracle (Python re): a start record is read iff its prefix is at most three `[...]` groups, each followed by ONE space; an omp_teams
+        # record iff it has none or the app's `[utc] [LEVEL] ` with an optional `[0x<thread>] ` ($script:DvLogRecordPrefix); any other prefix blocks
+        rng = random.Random(20261225)
+        pieces = ("[x]", "[INFO]", "[x] ", "[INFO] ", " ", "\t", "\u00a0", "\u200b")
+        prefixes = ["", "[x] ", "[x] [INFO] ", "[x] [INFO] [0x1] ", "[x] [y] [z] ", "[x] [y] [z] [w] "]
+        prefixes += ["".join(rng.choice(pieces) for _ in range(rng.randrange(1, 6))) for _ in range(60)]
+        oracle = {"start": r"(?:\[[^\]]*\] ){0,3}", "omp_teams": r"(?:\[[^\]]*\] \[[A-Za-z]+\] (?:\[0x[0-9A-Fa-f]+\] )?)?"}
+        start = "playback_smoke.start session=3 worker_threads=16"
+        cases, wants, names = [], [], []
+        for prefix in prefixes:
+            for on in ("start", "omp_teams"):
+                read = re.fullmatch(oracle[on], prefix) is not None
+                cases.append(({}, self.wrap((prefix if on == "start" else "") + start, (prefix if on == "omp_teams" else "") + self.OMP_OFF)))
+                wants.append(("NOT_REQUESTED", False, "off") if read else ("NOT_HONOURED", True, None))
+                names.append(f"{on} {prefix!r}")
+        self.assertGreater(sum(w[1] for w in wants), 20)
+        self.assertGreater(sum(not w[1] for w in wants), 8)
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, got, want in zip(names, out, wants, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((got["verdict"], got["blocks"], got["observed"]), want, got)
+
     def test_r8_pass9_a3_a_marker_with_a_trailing_line_feed_is_refused(self) -> None:
         # adversary pass 9 advisory A3: `$` admitted "start\n"; the validator anchors with \z
         log = "playback_smoke.measured_session id=3\nplayback_smoke.start session=3 worker_threads=16"
