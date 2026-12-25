@@ -82,14 +82,19 @@ public:
         m_rows.clear();
         m_seen = 0;
         m_enabled = enabled;
-        m_stopMs = -1.0;
+        m_stopped = false;
         if( enabled ) m_rows.reserve( limit );
     }
 
     // When Play was stopped. The session closes only after the stop's own work.
     // A session that closes while Play goes on (window captures) has no stop.
-    void noteStop( double qpcMs ) { if( m_enabled && m_stopMs < 0.0 ) m_stopMs = qpcMs; }
-    double stopMs( double closedMs ) const { return m_stopMs < 0.0 ? closedMs : m_stopMs; }
+    void noteStop( double qpcMs )
+    {
+        if( !m_enabled || m_stopped ) return;
+        m_stopped = true;
+        m_stopMs = qpcMs;
+    }
+    double stopMs( double closedMs ) const { return m_stopped ? m_stopMs : closedMs; }
 
     bool enabled() const { return m_enabled; }
     std::uint64_t seen() const { return m_seen; }
@@ -130,7 +135,8 @@ public:
 private:
     bool m_enabled = false;
     std::uint64_t m_seen = 0;
-    double m_stopMs = -1.0;
+    bool m_stopped = false;
+    double m_stopMs = 0.0;
     std::vector<Row> m_rows;
 };
 }
