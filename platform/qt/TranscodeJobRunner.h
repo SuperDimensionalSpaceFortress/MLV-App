@@ -1,6 +1,7 @@
 #ifndef TRANSCODEJOBRUNNER_H
 #define TRANSCODEJOBRUNNER_H
 
+#include <QElapsedTimer>
 #include <QList>
 #include <QObject>
 #include <QPointer>
@@ -48,7 +49,7 @@ public:
 
     ~TranscodeJobRunner() override
     {
-        m_killTimer.stop();
+        stopKillTimer();
         ++m_generation;
         if (!m_cancelBudgetSpent) {
             cancelAndWait();
@@ -81,7 +82,7 @@ public:
         m_nextIndex = 0;
         m_succeededOutputs.clear();
         m_errors.clear();
-        m_killTimer.stop();
+        stopKillTimer();
         ++m_batchGeneration;
         ++m_generation;
         m_cancelled = false;
@@ -123,17 +124,20 @@ public:
             return;
         }
         if (proc && proc->state() != QProcess::NotRunning) {
+            bool probedExitedZero = false;
+            const bool alreadyExited = hasProcessAlreadyExited(proc.data(), &probedExitedZero);
             if (m_hasActiveProcess
                 && m_activeProcessStarted
                 && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
-                && !hasProcessExitedZero(proc.data())) {
+                && !alreadyExited) {
                 m_activeTaskCancelled = true;
                 m_succeededOutputs.removeAll(m_tasks.at(m_activeIndex).outputPath);
             }
             proc->terminate();
-            if (!m_killTimer.isActive() || m_killGeneration != m_generation) {
-                m_killGeneration = m_generation;
-                m_killTimer.start(1500);
+            const bool timerActiveForCurrent =
+                m_killTimer.isActive() && m_killGeneration == m_generation && m_killDeadline.isValid();
+            if (!timerActiveForCurrent) {
+                armKillTimer(1500);
             }
         }
     }
@@ -143,14 +147,21 @@ public:
         if (!m_slotBusy && (!m_process || m_process->state() == QProcess::NotRunning)) {
             return;
         }
-        const int boundedMs = qMax(0, timeoutMs);
-        const int halfWait = boundedMs / 2;
+        int effectiveWaitMs = qMax(0, timeoutMs);
+        const bool wasKillTimerActive =
+            m_killTimer.isActive() && m_killGeneration == m_generation && m_killDeadline.isValid();
+        if (wasKillTimerActive) {
+            // Never let a mixed cancel() -> cancelAndWait(timeoutMs) sequence postpone
+            // force-kill past the already-running kill timer deadline.
+            const qint64 remainingMs = qMax<qint64>(0, m_killBudgetMs - m_killDeadline.elapsed());
+            effectiveWaitMs = qMin(effectiveWaitMs, static_cast<int>(remainingMs));
+        }
+        const int halfWait = effectiveWaitMs / 2;
         QPointer<TranscodeJobRunner> self(this);
         QPointer<QProcess> proc(m_process);
         const quint64 batchGen = m_batchGeneration;
-        const bool wasKillTimerActive = m_killTimer.isActive();
         if (halfWait > 0) {
-            m_killTimer.stop();
+            stopKillTimer();
         }
         ++m_generation;
         m_cancelled = true;
@@ -165,18 +176,19 @@ public:
         if (!self || m_batchGeneration != batchGen) {
             return;
         }
-        const bool exitedZeroBeforeCancel =
-            !m_activeTaskCancelled
-            && m_hasActiveProcess
+        bool probedExitedZero = false;
+        const bool hasActiveStarted =
+            m_hasActiveProcess
             && m_activeProcessStarted
-            && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
+            && m_activeIndex >= 0 && m_activeIndex < m_tasks.size();
+        const bool alreadyExitedBeforeCancel =
+            !m_activeTaskCancelled
+            && hasActiveStarted
             && proc
-            && hasProcessExitedZero(proc.data());
+            && hasProcessAlreadyExited(proc.data(), &probedExitedZero);
+        const bool exitedZeroBeforeCancel = alreadyExitedBeforeCancel && probedExitedZero;
         if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
-            if (!exitedZeroBeforeCancel
-                && m_hasActiveProcess
-                && m_activeProcessStarted
-                && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()) {
+            if (!alreadyExitedBeforeCancel && hasActiveStarted) {
                 m_activeTaskCancelled = true;
                 m_succeededOutputs.removeAll(m_tasks.at(m_activeIndex).outputPath);
             }
@@ -197,9 +209,10 @@ public:
                 // Non-blocking cancel: arm the async kill timer (without restarting an already-running
                 // kill deadline on repeated calls) so an unresponsive child is still killed without
                 // calling waitForFinished(0) (which can block in Qt's Windows pipe cleanup).
-                m_killGeneration = m_generation;
-                if (!wasKillTimerActive) {
-                    m_killTimer.start(1500);
+                if (wasKillTimerActive) {
+                    m_killGeneration = m_generation;
+                } else {
+                    armKillTimer(1500);
                 }
             }
         }
@@ -212,7 +225,7 @@ public:
                 }
             }
             if (alreadyNotRunning) {
-                m_killTimer.stop();
+                stopKillTimer();
                 m_hasActiveProcess = false;
                 m_activeProcessStarted = false;
                 m_activeTaskCancelled = false;
@@ -229,26 +242,58 @@ signals:
     void finished(const QStringList &succeededOutputs, const QStringList &errors, bool cancelled);
 
 private:
-    static bool hasProcessExitedZero(const QProcess *proc)
+    void armKillTimer(int delayMs)
     {
+        m_killGeneration = m_generation;
+        m_killBudgetMs = delayMs;
+        m_killDeadline.start();
+        m_killTimer.start(delayMs);
+    }
+
+    void stopKillTimer()
+    {
+        m_killTimer.stop();
+        m_killDeadline.invalidate();
+        m_killBudgetMs = 0;
+    }
+
+    static bool hasProcessAlreadyExited(const QProcess *proc, bool *exitedZero)
+    {
+        if (exitedZero) {
+            *exitedZero = false;
+        }
         if (!proc) {
             return false;
         }
         if (proc->state() == QProcess::NotRunning) {
-            return proc->exitStatus() == QProcess::NormalExit && proc->exitCode() == 0;
+            if (exitedZero) {
+                *exitedZero = (proc->exitStatus() == QProcess::NormalExit && proc->exitCode() == 0);
+            }
+            return true;
         }
 #ifdef Q_OS_WIN
         // Non-blocking OS exit probe: on zero-wait cancel Qt's cached state() stays Running
-        // until the event loop delivers process death; query the exit code directly without
-        // invoking waitForFinished() or Qt's pipe cleanup.
+        // until the event loop delivers process death; WaitForSingleObject(..., 0) distinguishes
+        // any finished exit (including non-zero or 259/STILL_ACTIVE) from a still-live process
+        // without calling waitForFinished() or Qt's pipe cleanup.
         const qint64 pid = proc->processId();
         if (pid > 0) {
-            HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+            HANDLE hProc = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
             if (hProc) {
-                DWORD code = STILL_ACTIVE;
-                const BOOL ok = GetExitCodeProcess(hProc, &code);
+                const DWORD waitRc = WaitForSingleObject(hProc, 0);
+                if (waitRc == WAIT_OBJECT_0) {
+                    DWORD code = STILL_ACTIVE;
+                    const BOOL ok = GetExitCodeProcess(hProc, &code);
+                    CloseHandle(hProc);
+                    if (ok) {
+                        if (exitedZero) {
+                            *exitedZero = (code == 0);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
                 CloseHandle(hProc);
-                return ok && code == 0;
             }
         }
 #endif
@@ -330,7 +375,7 @@ private:
                     if (procGuard->state() != QProcess::NotRunning) {
                         return;
                     }
-                    m_killTimer.stop();
+                    stopKillTimer();
                     ++m_generation;
                     m_hasActiveProcess = false;
                     m_activeProcessStarted = false;
@@ -382,7 +427,7 @@ private:
                     if (!m_hasActiveProcess || error != QProcess::FailedToStart || !procGuard || m_process != procGuard) {
                         return;
                     }
-                    m_killTimer.stop();
+                    stopKillTimer();
                     ++m_generation;
                     m_hasActiveProcess = false;
                     m_activeProcessStarted = false;
@@ -430,7 +475,7 @@ private:
             emitFinished();
             return;
         }
-        m_killTimer.stop();
+        stopKillTimer();
         ++m_generation;
         ensureProcess();
         const int activeIdx = m_nextIndex++;
@@ -463,6 +508,8 @@ private:
 
     QProcess *m_process = nullptr;
     QTimer m_killTimer;
+    QElapsedTimer m_killDeadline;
+    qint64 m_killBudgetMs = 0;
     quint64 m_batchGeneration = 0;
     quint64 m_generation = 0;
     quint64 m_killGeneration = 0;

@@ -64,28 +64,31 @@ static bool pumpUntilDone(int timeoutMs, const std::function<bool()> &pred)
     timeout.setSingleShot(true);
     timeout.setTimerType(Qt::PreciseTimer);
     QObject::connect(&timeout, &QTimer::timeout, &loop, [&]() {
+        const qint64 remaining = timeoutMs - deadline.elapsed();
+        if (remaining <= 0) {
+            loop.quit();
+            return;
+        }
         if (pred()) {
             loop.quit();
             return;
         }
-        const qint64 remaining = timeoutMs - deadline.elapsed();
-        if (remaining > 0) {
-            timeout.start(static_cast<int>(remaining));
-        } else {
-            loop.quit();
-        }
+        timeout.start(static_cast<int>(remaining));
     });
     timeout.start(qMax(0, timeoutMs));
 
     QTimer poll;
     poll.setTimerType(Qt::PreciseTimer);
     QObject::connect(&poll, &QTimer::timeout, &loop, [&]() {
-        if (pred() || deadline.elapsed() >= timeoutMs) {
+        if (deadline.elapsed() >= timeoutMs || pred()) {
             loop.quit();
         }
     });
     poll.start(5);
     loop.exec();
+    if (deadline.elapsed() >= timeoutMs) {
+        return false;
+    }
     return pred();
 }
 
@@ -1104,4 +1107,108 @@ TEST(TranscodeRunner, DeleteRunnerInsidePositiveCancelWaitDoesNotCrash)
     ASSERT_TRUE(deletedInCallback);
     ASSERT_FALSE(okInCallback);
     ASSERT_TRUE(guard.isNull());
+}
+
+TEST(TranscodeRunner, Exit7BeforeCancelRetainsExactEarlierSuccess)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString out = QStringLiteral("DUP_EX7.MLV");
+    const auto makeDoneFlagExit7 = [&](const QString &name, const QString &doneFlag, TranscodeTask *outTask) -> bool {
+#ifdef Q_OS_WIN
+        const QString scriptPath = QDir::toNativeSeparators(dir.filePath(name + QStringLiteral(".cmd")));
+        QFile f(scriptPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            return false;
+        }
+        const QByteArray body = "@echo off\r\necho done>\"%~1\"\r\nexit /b 7\r\n";
+        if (f.write(body) != body.size()) {
+            return false;
+        }
+        f.close();
+        outTask->command = shellExe();
+        outTask->args = {QStringLiteral("/c"), scriptPath, QDir::toNativeSeparators(doneFlag)};
+        outTask->outputPath = out;
+        return true;
+#else
+        Q_UNUSED(name);
+        outTask->command = shellExe();
+        outTask->args = {QStringLiteral("-c"),
+                         QStringLiteral("printf done > \"$1\"; exit 7"),
+                         QStringLiteral("sh"),
+                         doneFlag};
+        outTask->outputPath = out;
+        return true;
+#endif
+    };
+
+    // Task 1 exits 0 for DUP_EX7.MLV; task 2 exits 7 before Qt delivers finished.
+    // Closing via cancelAndWait(0) or cancel() must retain the exact earlier success.
+    for (int mode = 0; mode < 2; ++mode) {
+        const QString doneFlag = dir.filePath(QStringLiteral("done7_%1.flag").arg(mode));
+        QFile::remove(doneFlag);
+        TranscodeTask task2;
+        ASSERT_TRUE(makeDoneFlagExit7(QStringLiteral("exit7_%1").arg(mode), doneFlag, &task2));
+        TranscodeJobRunner runner;
+        int started = 0;
+        bool finishedFired = false;
+        QStringList succeededOut;
+        QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
+            ++started;
+        });
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+            finishedFired = true;
+            succeededOut = s;
+        });
+        ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), out}, task2}));
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return started >= 2; }));
+        // Wait without pumping Qt's event loop so task 2 exits 7 before finished is delivered.
+        QThread::msleep(600);
+        ASSERT_TRUE(QFile::exists(doneFlag));
+        if (mode == 0) {
+            runner.cancelAndWait(0);
+            ASSERT_EQ(runner.succeededOutputs().size(), 1);
+            ASSERT_TRUE(runner.succeededOutputs().at(0) == out);
+        } else {
+            runner.cancel();
+        }
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+        ASSERT_EQ(succeededOut.size(), 1);
+        ASSERT_TRUE(succeededOut.at(0) == out);
+    }
+}
+
+TEST(TranscodeRunner, MixedCancelDoesNotPostponeKillDeadline)
+{
+    TranscodeJobRunner runner;
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_mixed_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("mixed.mlv")}}));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
+
+    QElapsedTimer timer;
+    timer.start();
+    runner.cancel();
+    // Wait until ~1100 ms of the 1500 ms kill deadline has elapsed, then call cancelAndWait(2000).
+    // Without capping by the remaining deadline, cancelAndWait(2000) stops the timer and waits
+    // a fresh 1000 ms (~2100+ ms total) before requesting kill.
+    QThread::msleep(1100);
+    runner.cancelAndWait(2000);
+    const qint64 elapsedAfterMixed = timer.elapsed();
+    ASSERT_TRUE(elapsedAfterMixed < 1900);
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+}
+
+TEST(TranscodeRunner, PumpUntilDoneRejectsLatePredicateAfterDeadline)
+{
+    QElapsedTimer timer;
+    timer.start();
+    QTimer::singleShot(0, Qt::PreciseTimer, []() {
+        QThread::msleep(50);
+    });
+    const bool ok = pumpUntilDone(10, [&]() {
+        return timer.elapsed() >= 20;
+    });
+    ASSERT_FALSE(ok);
 }
