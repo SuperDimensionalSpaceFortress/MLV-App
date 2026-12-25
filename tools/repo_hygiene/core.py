@@ -996,29 +996,37 @@ def build_dirty_candidates(repo_root: Path, config: Dict[str, Any], status: Dict
     return candidates
 
 
-def report_digest(path: Path) -> Optional[str]:
-    """Name, size, mtime and bytes of a report's files: a rewrite inside moves neither `inventory` nor the dir mtime.
-    None when any part cannot be read, because unread bytes cannot show that a report is unchanged."""
-
+def report_stats(path: Path) -> List[Tuple[str, int, int]]:
     def refuse(error: OSError) -> None:
         raise error
 
+    stats: List[Tuple[str, int, int]] = []
+    for root, dirs, files in os.walk(path, onerror=refuse):
+        dirs[:] = [name for name in dirs if not is_reparse_point(Path(root) / name)]
+        for file_path in (Path(root) / name for name in files):
+            info = file_path.lstat()
+            stats.append((file_path.relative_to(path).as_posix(), info.st_size, info.st_mtime_ns))
+    return sorted(stats)
+
+
+def report_digest(path: Path) -> Optional[str]:
+    """Name, size, mtime and bytes of a report's files: a rewrite inside moves neither `inventory` nor the dir mtime.
+    None when a part cannot be read, or a file is written or added while the others are read."""
     entries: List[List[Any]] = []
     try:
-        for root, dirs, files in os.walk(path, onerror=refuse):
-            dirs[:] = [name for name in dirs if not is_reparse_point(Path(root) / name)]
-            for file_path in (Path(root) / name for name in sorted(files)):
-                info = file_path.lstat()
-                content = hashlib.sha256()
-                if not is_reparse_point(file_path):
-                    with file_path.open("rb") as handle:
-                        for chunk in iter(lambda: handle.read(1 << 20), b""):
-                            content.update(chunk)
-                rel = file_path.relative_to(path).as_posix()
-                entries.append([rel, info.st_size, info.st_mtime_ns, content.hexdigest()])
+        before = report_stats(path)
+        for rel, size, mtime_ns in before:
+            content = hashlib.sha256()
+            if not is_reparse_point(path / rel):
+                with (path / rel).open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(1 << 20), b""):
+                        content.update(chunk)
+            entries.append([rel, size, mtime_ns, content.hexdigest()])
+        if report_stats(path) != before:
+            return None
     except OSError:
         return None
-    return sha256_text(canonical_json(sorted(entries)), 32)
+    return sha256_text(canonical_json(entries), 32)
 
 
 def build_generated_report_candidates(repo_root: Path, config: Dict[str, Any], run_id: str) -> List[Dict[str, Any]]:
@@ -1549,7 +1557,8 @@ def apply_generated_prune(repo_root: Path, config: Dict[str, Any], candidate: Di
             "commands_invoked": [operation_record("remove_tree", path=path, mutates=True, status="already_absent")],
         }
     # The plan was built a while ago: a file rewritten since it was digested must not be removed.
-    if report_digest(path) != candidate["evidence"]["files_digest"]:
+    digest = report_digest(path)
+    if digest is None or digest != candidate["evidence"]["files_digest"]:
         raise HygieneError("candidate evidence hash changed before apply")
     remove_tree(path)
     return {

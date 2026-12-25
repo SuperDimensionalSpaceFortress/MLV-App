@@ -33,6 +33,7 @@ from .closeout import (
     validate_transaction_apply,
 )
 from .core import (
+    apply_generated_prune,
     IMPLEMENTED_CANDIDATE_KINDS,
     IMPLEMENTED_CLOSEOUT_ACTION_IDS,
     IMPLEMENTED_CLOSEOUT_CANDIDATE_KINDS,
@@ -4204,17 +4205,30 @@ class RepoHygieneTests(unittest.TestCase):
             listed()
 
         real_open = Path.open
+        # Apply reads z.json twice: for its plan (1) and for the final digest (2). facts.json is already read by then.
+        for reading, written in ((1, report), (2, report), (2, report.parent / "late.json")):
+            seen = []
 
-        def rewrite_first_file_while_reading_the_next(target, *args, **kwargs):
-            if target == report.parent / "z.json":
-                report.write_bytes(b"new\n")
-            return real_open(target, *args, **kwargs)
+            def write_while_reading_the_next(target, *args, **kwargs):
+                if target == report.parent / "z.json":
+                    seen.append(target)
+                    if len(seen) == reading:
+                        written.write_bytes(b"new\n")
+                return real_open(target, *args, **kwargs)
 
-        with self.subTest("rewrite during apply"):
-            candidate = listed()
-            with patch.object(Path, "open", rewrite_first_file_while_reading_the_next):
+            with self.subTest(written=written.name, reading=reading):
+                candidate = listed()
+                # A write under the plan's digest drops the candidate; one under the final digest changes the hash.
+                refusal = "candidate not found" if reading == 1 else "evidence hash changed before apply"
+                with patch.object(Path, "open", write_while_reading_the_next):
+                    with self.assertRaisesRegex(HygieneError, refusal):
+                        apply(candidate)
+        with self.subTest("an unreadable report never matches"):
+            listed()
+            unread = {"path": str(old_run), "evidence": {"files_digest": None}}
+            with patch.object(Path, "open", denied(Path.open, report)):
                 with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
-                    apply(candidate)
+                    apply_generated_prune(repo, load_config(repo), unread)
         candidate = listed()
         with self.assertRaisesRegex(HygieneError, "candidate not found"):
             apply(candidate, "generated-report:none")
