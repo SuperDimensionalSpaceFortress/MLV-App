@@ -2469,6 +2469,8 @@ struct SettleTick
             },
             spent, owed);
     }
+    /* the read listed the owed pids, so a hand-over leaves owed longer than its n distinct pids */
+    bool handedOver() const { return owed.size() > n; }
     /* the bound settleTickSpent states, and that what was cut short is not lost */
     void check() const
     {
@@ -2479,7 +2481,7 @@ struct SettleTick
         ASSERT_TRUE(now < tickMs + longest + (lateCloses > 0 ? closeMs : 0));
         ASSERT_EQ(opened, closed + int(members.size())); /* no handle leaks, none is closed twice */
         for (quint32 p : cut) ASSERT_TRUE(owed.contains(p));
-        if (lateCloses > 0) ASSERT_TRUE(owed.size() <= n); /* never a hand-over to owed as well */
+        ASSERT_TRUE(lateCloses == 0 || !handedOver()); /* one or the other, never both */
         for (quint32 p : pids)
             ASSERT_TRUE(owed.contains(p) || memberPids.contains(p) || openError == 87ul
                         || (openError == 0ul && member == OtherJob));
@@ -2530,6 +2532,7 @@ TEST(BatchWorkerPool, ASettleTickStartsNoCensusStepPastItsBudget)
     }
     int points = 0;
     int lateCloseAfter[4] = { 0, 0, 0, 0 };
+    int handOvers = 0;
     const auto sweep = [&](int openMs, unsigned long openError, int read, int readMs, int n, int member, int memberMs,
                            int closeMs) {
         T tick;
@@ -2549,6 +2552,7 @@ TEST(BatchWorkerPool, ASettleTickStartsNoCensusStepPastItsBudget)
                          + (gives && member != T::InJob && member != T::InJobSlowKeep ? closeMs : 0);
         if (decidable && readMs + n * perPid < tickMs) ASSERT_TRUE(tick.owed.isEmpty());
         ++lateCloseAfter[tick.lateCloseAfter];
+        if (tick.handedOver()) ++handOvers;
         ++points;
     };
     for (int openMs : { 0, 1, 3, 9, 10, 11, 25, 100 })
@@ -2562,8 +2566,10 @@ TEST(BatchWorkerPool, ASettleTickStartsNoCensusStepPastItsBudget)
                             for (int closeMs : { 0, 1, 4, 25 }) sweep(openMs, 0ul, read, readMs, n, member, memberMs, closeMs);
                 }
     ASSERT_EQ(8 * 3 * 3 * 6 * (2 + 5 * 3 * 4), points);
-    /* each way to a late close is in the sweep: after a late open, a late membership read and a late keep */
+    /* each way to a late close is in the sweep: after a late open, a late membership read and a late keep; so is the other
+     * cleanup, the hand-over of a late read's list to owed */
     ASSERT_TRUE(lateCloseAfter[T::Opened] > 0 && lateCloseAfter[T::MemberRead] > 0 && lateCloseAfter[T::Kept] > 0);
+    ASSERT_TRUE(handOvers > 0);
 }
 
 /* r12, adversary ab7a74ac A1 (the json's input: a settle tick whose JobObjectBasicProcessIdList query starts at 8 ms and
