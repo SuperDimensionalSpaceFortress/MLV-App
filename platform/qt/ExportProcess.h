@@ -207,6 +207,7 @@ public:
         m_unsentBytes = 0;
         m_inputLost = false;
         m_stallNote.clear();
+        m_clock.start();
         QProcess *front = m_processes.front().get();
         QObject::connect( front, &QProcess::bytesWritten, [this]( qint64 bytes ) {
             m_unsentBytes -= bytes;
@@ -307,12 +308,14 @@ private:
 
     static double elapsedMs( const QElapsedTimer &timer ) { return static_cast<double>( timer.nsecsElapsed() ) / 1.0e6; }
 
+    qint64 nowMs() const { return m_testClock ? m_testClock() : m_clock.elapsed(); }
+
     bool waitForQueueRoom( qint64 size )
     {
         QProcess &front = *m_processes.front();
         m_waitRefused = false;
         m_stalledMs = 0;
-        m_slice.start();
+        m_sliceStartMs = nowMs();
         m_waiting = true;
         qint64 queued = queuedBytes();
         const auto full = [&]() { return queued > 0 && queued + size > m_counters.limitBytes; };
@@ -333,14 +336,14 @@ private:
             while( !waitIsRefused() && full() )
             {
                 const int sliceMs = static_cast<int>( qMin<qint64>( m_stallTimeoutMs - m_stalledMs, kSliceMs ) );
-                m_slice.start();
+                m_sliceStartMs = nowMs();
                 // It can answer false at once (a broken pipe, a poll error); the sleep keeps that from spinning.
-                if( !front.waitForBytesWritten( sliceMs ) && m_slice.elapsed() < sliceMs )
+                if( !front.waitForBytesWritten( sliceMs ) && nowMs() - m_sliceStartMs < sliceMs )
                     QThread::msleep( static_cast<unsigned long>( qMin( sliceMs, 10 ) ) );
                 const qint64 before = queued;
                 queued = queuedBytes();
                 // Counted in slices, never by the clock alone: a host that slept is not an encoder that stalled.
-                m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), m_slice.elapsed(), qint64( sliceMs ) );
+                m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), nowMs() - m_sliceStartMs, qint64( sliceMs ) );
             }
             m_counters.noteWait( lookMs + elapsedMs( waited ), stillFull );
         }
@@ -372,8 +375,9 @@ private:
     // caller is about to stop anyway, is what ends it.
     void checkWaitOnOutput()
     {
-        if( !m_waiting || m_slice.elapsed() < kSliceMs ) return;
-        m_slice.start();
+        const qint64 now = nowMs();
+        if( !m_waiting || now - m_sliceStartMs < kSliceMs ) return;
+        m_sliceStartMs = now;
         // Asked before this slice is added, so a stall ends the wait one slice late: by then QProcess has looked at its
         // writer again, and data that the encoder took in the last slice has ended the wait instead.
         if( waitIsRefused() ) m_processes.front()->kill();
@@ -404,10 +408,13 @@ private:
     bool m_waiting = false;
     bool m_waitRefused = false;
     qint64 m_stalledMs = 0;
-    QElapsedTimer m_slice;
+    QElapsedTimer m_clock; // runs from start() on
+    qint64 m_sliceStartMs = 0;
     QByteArray m_stallNote;
-    // Test seam, never set in the product: runs as the end of the first look and answers how long that look took, in ms.
+    // Test seams, never set in the product. The first runs as the end of the first look and answers how long that look
+    // took, in ms; the second answers for m_clock.
     std::function<double( const QElapsedTimer & )> m_firstLookClock;
+    std::function<qint64()> m_testClock;
 };
 
 } // namespace export_process
