@@ -97,53 +97,37 @@ public static class VenueLegSpecNative {
     sealed class Bound {
         readonly System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
         readonly long capMs; readonly long notAfter;
-        // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
-        // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
-        volatile bool expired;
-        // VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8 (sol B1): the end that stopped this bound, set once and never changed (0 = none yet), before expired, so whoever sees the bound
-        // over also sees its cause. Adversary A1/A2 on 4d965a0a: it is the end that comes FIRST, read from the gap between the two (what is left of one less what is left of the
-        // other). Without a clock step that gap never changes, so the worker, the waiting caller and a thread that looks long after both ends name the same end. Ends less than 1 ms
-        // apart are a tie, the absolute end's (the wait counts whole milliseconds). WHETHER the bound is over is decided first, by Over and LeftMs, as it always was; only a bound
-        // found over is asked why. With the cap not yet used up, only the absolute end can have ended it (also when a clock step brought it and was taken back since).
-        int cause;
-        public int Cause { get { return System.Threading.Volatile.Read(ref cause); } }
-        void End() {
-            System.Threading.Interlocked.CompareExchange(ref cause, sw.ElapsedMilliseconds < capMs ? StopDeadline : FirstEnd(), 0);
-            expired = true;
-        }
-        // The cap is used up: which end came first. The wall clock is read between two Stopwatch reads, so the gap lies between two known values however long the thread was suspended
-        // there (adversary A1 on 6c0b222f). Values on both sides of the 1 ms line decide nothing, and it looks again.
-        int FirstEnd() {
-            if (notAfter <= 0) { return StopCap; }
-            long tie = (capMs + 1) * TimeSpan.TicksPerMillisecond;
-            for (int i = 0; i < 1000; i++) {
-                long before = sw.Elapsed.Ticks, wall = notAfter - DateTime.UtcNow.Ticks, after = sw.Elapsed.Ticks;
-                if (wall + after < tie) { return StopDeadline; }
-                if (wall + before >= tie) { return StopCap; }
-            }
-            return StopDeadline;
-        }
+        // VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r9 (adversary A1-A3 on 41fa4fbd): ONE record says whether the bound is over and which end stopped it: 0 running, StopCap or
+        // StopDeadline. One look (Ended) reads each clock once, the wall clock last, decides both from those two readings and publishes them in one compare-and-exchange; no clock is
+        // read in between and nothing loops. The first published value never changes, so it is STICKY (r4 pass 7 A11: a wall clock stepped back afterwards never lets the worker
+        // start a read or a census step its caller already timed out). An end counts as seen from that publication on.
+        // THE RULE: the look that finds the bound over names the cause. Both ends passed in that one sample (also a wall end less than 1 ms away: the wait counts whole
+        // milliseconds) is the deadline's. A thread that sleeps across both ends before, or inside, its look cannot know which came first; the answer is then the deadline too.
+        int state;
+        public int Cause { get { return System.Threading.Volatile.Read(ref state); } }
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
-        public bool Over() {
-            if (expired) { return true; }
-            if (sw.ElapsedMilliseconds >= capMs || Past(notAfter)) { End(); return true; }
-            return false;
+        // over when the cap is used up or the wall end is closer than minTicks; else left = the whole ms before the nearer end
+        bool Ended(long minTicks, out long left) {
+            left = 0;
+            if (Cause != 0) { return true; }
+            long cap = capMs - sw.ElapsedMilliseconds;
+            long end = notAfter > 0 ? notAfter - DateTime.UtcNow.Ticks : long.MaxValue;
+            if (cap > 0 && end >= minTicks) { left = Math.Min(cap, end / TimeSpan.TicksPerMillisecond); return false; }
+            System.Threading.Interlocked.CompareExchange(ref state, end < TimeSpan.TicksPerMillisecond ? StopDeadline : StopCap, 0);
+            return true;
         }
+        public bool Over() { long left; return Ended(1, out left); }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
-        public int LeftMs() {
-            long left = capMs - sw.ElapsedMilliseconds;
-            if (notAfter > 0) { left = Math.Min(left, (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond); }
-            if (left <= 0) { End(); }   // WaitFor gives up on this answer
-            return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
-        }
+        // 0 exactly when the bound is over (less than one whole ms before the wall end counts: the wait cannot wait less)
+        public int LeftMs() { long left; Ended(TimeSpan.TicksPerMillisecond, out left); return (int)Math.Min((long)int.MaxValue, left); }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
         // monotonic cap. The wait is now sliced and LeftMs (both clocks) is recomputed before every slice, so it ends within one slice of either end. A faulted task still
         // throws its AggregateException to the caller, as Task.Wait did.
         const int WaitSliceMs = 50;
         public bool WaitFor(System.Threading.Tasks.Task t) {
             while (true) {
-                int left = expired ? 0 : LeftMs();
-                if (left <= 0) { expired = true; return false; }
+                int left = LeftMs();
+                if (left <= 0) { return false; }
                 if (t.Wait(Math.Min(left, WaitSliceMs))) { return true; }
             }
         }

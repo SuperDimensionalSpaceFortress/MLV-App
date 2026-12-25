@@ -813,16 +813,21 @@ function ConvertFrom-VenueGateLog {
     <#
     .SYNOPSIS
     The venue's quiet probes from one or more gate logs: one record per job id (a job id seen twice counts once), hour = the UTC hour of the job id's stamp.
-    No log is opened at or after -NotAfterUtc (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, adversary A4 on 6c0b222f); the caller looks at the time itself. $null = no end.
+    No log is opened at or after -NotAfterUtc (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, adversary A4 on 6c0b222f). $null = no end.
+    -DeadlineSeen (r9, adversary A5 on 41fa4fbd) is set to $true, and never back, once a look here finds that end passed: before each log and right after its read, also a read
+    that throws (the error still goes to the caller). The records are then partial, and a clock that steps back later cannot make them look whole.
     #>
-    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [Nullable[datetime]]$NotAfterUtc = $null)
+    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [Nullable[datetime]]$NotAfterUtc = $null, [ref]$DeadlineSeen = $null)
+    $ended = { if ($null -eq $NotAfterUtc -or [DateTime]::UtcNow -lt $NotAfterUtc) { return $false }; if ($null -ne $DeadlineSeen) { $DeadlineSeen.Value = $true }; $true }
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
     $seen = @{}
     $records = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $Path) {
-        if ($null -ne $NotAfterUtc -and [DateTime]::UtcNow -ge $NotAfterUtc) { break }
+        if (& $ended) { break }
         if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p -PathType Leaf)) { continue }
-        foreach ($line in [IO.File]::ReadAllLines($p)) {
+        $lines = try { [IO.File]::ReadAllLines($p) } catch { $null = & $ended; throw }
+        if (& $ended) { break }
+        foreach ($line in $lines) {
             $m = $rx.Match($line)
             if (-not $m.Success -or $m.Groups[3].Value -cne $Venue) { continue }
             $id = $m.Groups[1].Value

@@ -156,9 +156,9 @@ function Get-GateLogs {
     @(Get-ChildItem -Path (Join-Path $fr '*\gate.log') -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 }
 
-function Get-RateTable([Nullable[datetime]]$NotAfterUtc = $null) {
+function Get-RateTable([Nullable[datetime]]$NotAfterUtc = $null, [ref]$DeadlineSeen = $null) {
     $logs = Get-GateLogs
-    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue -NotAfterUtc $NotAfterUtc
+    $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue -NotAfterUtc $NotAfterUtc -DeadlineSeen $DeadlineSeen
     [pscustomobject]@{ logs = $logs; table = (Get-VenueQuietRateTable -Records $records) }
 }
 
@@ -705,12 +705,16 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 $rateTable = $null
 # (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, sol B2: a plan that already hit its deadline runs no leg, so it never starts the gate-log reads, which have no bound. Adversary A3 on
 # 4d965a0a and A4 on 6c0b222f: the deadline is looked at before the first log, before each further one and after the last. Once it has passed, whatever the reads gave, a failure
-# included, is dropped and the plan is the deadline's: the leg loop ends it with exit 3, even if the wall clock steps back)
+# included, is dropped and the plan is the deadline's: the leg loop ends it with exit 3, even if the wall clock steps back. r9, adversary A5 on 41fa4fbd: every look that finds it
+# passed, the reader's own included (-DeadlineSeen), is kept in $planDeadlineHit at once, so no later look can undo it)
 if ($PreferQuietWindows -and -not $planDeadlineHit) {
-    $rt = $null
-    if ([DateTime]::UtcNow -lt $deadline) { try { $rt = Get-RateTable -NotAfterUtc $deadline } catch { if ([DateTime]::UtcNow -lt $deadline) { throw } } }
-    if ($null -eq $rt -or [DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true }
+    if ([DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true }
     else {
+        try { $rt = Get-RateTable -NotAfterUtc $deadline -DeadlineSeen ([ref]$planDeadlineHit) }
+        catch { if ([DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true }; if (-not $planDeadlineHit) { throw } }
+        if ([DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true }
+    }
+    if (-not $planDeadlineHit) {
         $rateTable = $rt.table
         L "QUIET_RATE_TABLE logs=$($rt.logs.Count) hours=$(@($rateTable).Count) (for -PreferQuietWindows)"
     }
