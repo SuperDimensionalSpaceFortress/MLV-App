@@ -32,6 +32,7 @@ from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 
+from tools.repo_hygiene.test_real_root_kill_trials import KillTrial, first_valid_trial
 from tools.repo_hygiene.venue_fixture_modules import copy_with_siblings, cross_tree_modules, sibling_modules
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2949,16 +2950,43 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         # A1-CLOCK-FREE-ANCESTRY-1 r2 residue (A5): the strict ancestry proof leaves an unrelated process that started after the root unproven (correct, fail closed), so on a busy host the
         # clean-kill control read `True False`. Same route as r15's real-tree control: the real root runs, but the process LISTING is injected (the listing before the root, plus what descends
         # from this harness); the module's proof is not widened.
-        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE
-        killed = pwsh_text(f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE + f"$r =Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000; "   # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
-                           "\"$($r.timedOut) $($r.killConfirmed) $global:fixtureScans\"")
-        parts = killed.split()
-        self.assertEqual(parts[:2], ["True", "True"], killed)
-        self.assertGreaterEqual(int(parts[2]), 3, f"the injected listing served the baseline, the snapshot and the wait: {killed}")
+        # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: a trial whose every survivor ran before the root (it got a number they still name as their parent) is run again: test_real_root_kill_trials
+        self.assert_a_clean_kill(first_valid_trial(lambda number: self.clean_kill_trial()).result)
         text = (DV / "VenueChain.psm1").read_text(encoding="utf-8")
         body = text[text.index("function Invoke-VenueBoundedProcess"):text.index("function Get-VenueDriverScriptMissing")]
         self.assertIn("try { $p.Kill($true) } catch { $killErrored = $true }", body, "a tree kill that threw is recorded, not swallowed")
         self.assertIn("killConfirmed = $(if ($timedOut) { (-not $killErrored) -and [bool]$p.HasExited -and $treeGone } else { $true })", body)
+
+    def clean_kill_trial(self, older_children: bool = False) -> KillTrial:
+        """One real root (no child) that Invoke-VenueBoundedProcess times out and kills, its tree judged by the listing proof. The two helpers are the module's own, wrapped to keep the wait's
+        answer and, with older_children, to give the root's id to four older processes as their parent."""
+        from tools.repo_hygiene.test_dual_venue_export_leg import PROCESS_LISTING_FIXTURE, fixture_kill_trial
+        got = json.loads(pwsh_text(
+            f"Import-Module '{MODULE}' -Force -DisableNameChecking\n" + PROCESS_LISTING_FIXTURE +
+            "$global:treeWait = $null; $global:olderChildren = $" + str(older_children).lower() + "\n"
+            "& (Get-Module VenueChain) { $script:realSnap = (Get-Item function:Get-AttrCudaProcessTreeSnapshot).ScriptBlock; $script:realWait = (Get-Item function:Wait-AttrCudaProcessTreeGone).ScriptBlock\n"
+            "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
+            "    if ($global:olderChildren -and -not $BaselineOnly) { Add-FixtureOlderChildren $RootProcessId $Baseline }; & $script:realSnap @PSBoundParameters }\n"
+            "  function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) $global:treeWait = & $script:realWait @PSBoundParameters; $global:treeWait } }\n"
+            # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
+            f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000\n"
+            "$named = @(Get-FixtureKillTrialRows $global:treeWait.survivors)\n"
+            "[ordered]@{ timedOut = $r.timedOut; killConfirmed = $r.killConfirmed; scans = $global:fixtureScans; treeError = $global:treeWait.error; named = $named } | ConvertTo-Json -Compress -Depth 4"))
+        return fixture_kill_trial(got, [] if got["timedOut"] else ["the root was not timed out"])
+
+    def assert_a_clean_kill(self, got: dict) -> None:
+        self.assertEqual((got["timedOut"], got["killConfirmed"]), (True, True), got)
+        self.assertGreaterEqual(got["scans"], 3, f"the injected listing served the baseline, the snapshot and the wait: {got}")
+
+    def test_a_clean_kill_whose_only_survivors_are_older_than_the_root_is_run_again_with_a_new_root(self) -> None:
+        """CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: the state that fails the clean-kill control above on 92a5065d. The helper still counts the four rows (its fail-closed rule is unchanged)."""
+        first = self.clean_kill_trial(older_children=True)
+        self.assertEqual((first.result["timedOut"], first.result["killConfirmed"]), (True, False), first)
+        self.assertEqual([s.pid for s in first.survivors], [900004, 900008, 900012, 900016], first)
+        self.assertTrue(first.is_void, first)
+        ran: list[int] = []
+        self.assert_a_clean_kill(first_valid_trial(lambda number: ran.append(number) or (first if number == 1 else self.clean_kill_trial())).result)
+        self.assertGreaterEqual(len(ran), 2)
 
     def test_staged_manifest_states(self) -> None:
         q = f"Import-Module '{MODULE}' -Force -DisableNameChecking; $r = Get-VenueStagedBuildManifest -AgentShare '{{}}' -SourceCommit '{SHA}' -TimeoutSec 20; \"$($r.state) $($r.sha256)\""

@@ -1,0 +1,173 @@
+"""CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: the one rule by which a test that kills a REAL process decides that a trial says nothing.
+
+Windows reuses process ids, and a process keeps the number of its dead parent for life. When a test's root (or the root's child) gets a
+number that older, unrelated processes still name as their parent, those processes read as its children. Both tree-stop helpers
+(Wait-AttrCudaProcessTreeGone in AttrCudaArtifacts.psm1, Get-PinnedPayloadSurvivors in release-runtime-admission.psm1) count such a row as
+a survivor on purpose, even when it was running before the root: that is a reviewed fail-closed rule and nothing here changes it. It does
+make a real-process test fail by luck (merge-queue runs 51682677186 and 51681622722, four such rows each).
+
+The rule: a trial is VOID only when the stop failed for its named survivors alone and EVERY one of them was in the listing taken before the
+root started, with the same process id AND the same creation time. A process that ran before the root cannot descend from it. A void trial
+is run again with a new root, at most MAX_TRIALS in all; MAX_TRIALS void trials fail. Any other survivor fails at once, with no second trial.
+
+Users: test_venue_package_ffmpeg_layout, test_dual_venue_export_leg, test_venue_chain_runner. Import the names, never copy the rule.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import sys
+import unittest
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+
+MAX_TRIALS = 3
+
+# Get-KillTrialRows <pids the stop named> <the rows of the listing that verdict came from> <pid -> creation ticks of the listing taken before
+# the root>. Rows have the Win32_Process shape (ProcessId, ParentProcessId, CreationDate, Name). A pid with no row, or a row with no creation
+# time, is emitted with nulls: the rule above then never reads it as an older process. A listing without names gets the name of the process that
+# still has this pid AND this creation time; the name is for the message only and decides nothing.
+KILL_TRIAL_ROWS_PS = (
+    "function global:Get-KillTrialRows($Pids, $Rows, $Earlier) {\n"
+    "    $ticksOf = { param($Row) if ($null -eq $Row.CreationDate) { $null } else { [int64]([datetime]$Row.CreationDate).ToUniversalTime().Ticks } }\n"
+    "    foreach ($wanted in @($Pids | Where-Object { $null -ne $_ })) {\n"
+    "        $hits = @($Rows | Where-Object { $null -ne $_ -and $null -ne $_.ProcessId -and [int64]$_.ProcessId -eq [int64]$wanted })\n"
+    "        if ($hits.Count -eq 0) { $hits = @([pscustomobject]@{ ProcessId = $wanted; ParentProcessId = $null; CreationDate = $null; Name = $null }) }\n"
+    "        foreach ($hit in $hits) {\n"
+    "            $created = & $ticksOf $hit; $name = $hit.Name\n"
+    "            if (-not $name -and $null -ne $created) {\n"
+    "                $name = @(CimCmdlets\\Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $wanted\" -ErrorAction SilentlyContinue | Where-Object { (& $ticksOf $_) -eq $created } | ForEach-Object { $_.Name })[0]\n"
+    "            }\n"
+    "            [ordered]@{ pid = [int64]$wanted; name = $name; parent = $hit.ParentProcessId; created = $created\n"
+    "                        earlier = $(if ($null -ne $Earlier -and $Earlier.ContainsKey([int64]$wanted)) { $Earlier[[int64]$wanted] } else { $null }) }\n"
+    "        }\n"
+    "    }\n"
+    "}\n")
+
+
+@dataclass(frozen=True)
+class Survivor:
+    """One process a stop named. created and earlier are UTC ticks: its own creation time, and the one the earlier listing held on this pid."""
+
+    pid: int
+    name: str | None
+    parent: int | None
+    created: int | None
+    earlier: int | None
+
+    @property
+    def ran_before_the_root(self) -> bool:
+        return self.created is not None and self.earlier == self.created
+
+    def __str__(self) -> str:
+        created = "unreadable" if self.created is None else (datetime(1, 1, 1) + timedelta(microseconds=self.created // 10)).isoformat() + "Z"
+        if self.ran_before_the_root:
+            listed = "yes"
+        elif self.earlier is None:
+            listed = "no"
+        else:
+            listed = "no (that listing held another creation time on this pid)"
+        return f"pid={self.pid} name={self.name or 'unknown'} parent={self.parent} created={created} in-the-listing-before-the-root={listed}"
+
+
+@dataclass(frozen=True)
+class KillTrial:
+    """One real root, killed once. fault: anything besides the named survivors that kept the stop unconfirmed (never void with one)."""
+
+    survivors: tuple[Survivor, ...]
+    fault: str = ""
+    result: dict = field(default_factory=dict)
+
+    @property
+    def is_void(self) -> bool:
+        return bool(self.survivors) and not self.fault and all(s.ran_before_the_root for s in self.survivors)
+
+    def __str__(self) -> str:
+        rows = "".join(f"\n    {s}" for s in self.survivors) or " none"
+        return f"fault={self.fault or 'none'}; survivors:{rows}\n  result: {self.result}"
+
+
+def survivors_from(rows: list[dict]) -> tuple[Survivor, ...]:
+    """The Get-KillTrialRows rows of one trial, as read from its JSON."""
+    return tuple(Survivor(r["pid"], r["name"], r["parent"], r["created"], r["earlier"]) for r in rows)
+
+
+def first_valid_trial(run: Callable[[int], KillTrial]) -> KillTrial:
+    """run(trial number, from 1) starts a new root and stops it. Returns the first trial that named no survivor, for its caller to judge."""
+    void: list[KillTrial] = []
+    for number in range(1, MAX_TRIALS + 1):
+        trial = run(number)
+        if not trial.survivors:
+            return trial
+        if not trial.is_void:
+            raise AssertionError(f"trial {number} of a real kill left a survivor that is not shown to be older than its root: {trial}")
+        void.append(trial)
+        print(f"REAL_ROOT_KILL_TRIAL_VOID trial={number}/{MAX_TRIALS} {trial}", file=sys.stderr, flush=True)
+    raise AssertionError(f"all {MAX_TRIALS} trials of a real kill were void (every survivor was older than its root):" + "".join(f"\n  {t}" for t in void))
+
+
+OLD = Survivor(7860, "svchost.exe", 5120, 639_000_000_000_000_010, 639_000_000_000_000_010)
+OTHER_OLD = Survivor(7908, "conhost.exe", 5120, 639_000_000_000_000_020, 639_000_000_000_000_020)
+REAL = Survivor(6440, "pwsh.exe", 5120, 639_000_000_900_000_000, None)
+GONE = KillTrial(())
+
+
+class KillTrialRuleTests(unittest.TestCase):
+    """The rule alone, over hand-made trials. The real roots are killed in the three test files named above."""
+
+    def settle(self, *trials: KillTrial) -> tuple[KillTrial | None, int, str]:
+        """(the trial returned or None, the trials run, the failure text)."""
+        ran: list[int] = []
+
+        def run(number: int) -> KillTrial:
+            ran.append(number)
+            return trials[number - 1]
+
+        # the hand-made void trials stay out of the log, where REAL_ROOT_KILL_TRIAL_VOID counts the real ones
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                return first_valid_trial(run), len(ran), ""
+            except AssertionError as failure:
+                return None, len(ran), str(failure)
+
+    def test_a_trial_with_no_survivor_is_returned_at_once(self) -> None:
+        self.assertEqual(self.settle(GONE), (GONE, 1, ""))
+
+    def test_a_trial_whose_every_survivor_ran_before_the_root_is_run_again(self) -> None:
+        void = KillTrial((OLD, OTHER_OLD))
+        self.assertEqual(self.settle(void, GONE), (GONE, 2, ""))
+        self.assertEqual(self.settle(void, void, GONE), (GONE, 3, ""))
+
+    def test_three_void_trials_fail_with_their_rows(self) -> None:
+        void = KillTrial((OLD, OTHER_OLD))
+        got, ran, why = self.settle(void, void, void)
+        self.assertEqual((got, ran), (None, 3))
+        self.assertEqual(why.count("pid=7860 name=svchost.exe parent=5120 created="), 3, why)
+        self.assertEqual(why.count("in-the-listing-before-the-root=yes"), 6, why)
+
+    def test_a_survivor_that_was_not_listed_before_the_root_fails_on_the_first_trial_alone_or_mixed(self) -> None:
+        for survivors in ((REAL,), (OLD, REAL), (REAL, OLD, OTHER_OLD)):
+            with self.subTest(survivors=[s.pid for s in survivors]):
+                got, ran, why = self.settle(KillTrial(survivors), GONE)
+                self.assertEqual((got, ran), (None, 1), why)
+                self.assertRegex(why, r"pid=6440 name=pwsh\.exe parent=5120 created=\S+Z in-the-listing-before-the-root=no\b")
+
+    def test_a_real_survivor_after_a_void_trial_still_fails(self) -> None:
+        got, ran, _ = self.settle(KillTrial((OLD,)), KillTrial((REAL,)), GONE)
+        self.assertEqual((got, ran), (None, 2))
+
+    def test_the_same_pid_with_another_or_no_creation_time_is_not_the_older_process(self) -> None:
+        for created, earlier in ((OLD.created, OLD.created - 10), (None, OLD.created), (OLD.created, None), (None, None)):
+            with self.subTest(created=created, earlier=earlier):
+                got, ran, _ = self.settle(KillTrial((Survivor(7860, None, 5120, created, earlier),)), GONE)
+                self.assertEqual((got, ran), (None, 1))
+
+    def test_a_trial_with_another_fault_is_never_void(self) -> None:
+        got, ran, why = self.settle(KillTrial((OLD,), fault="the kill threw"), GONE)
+        self.assertEqual((got, ran), (None, 1))
+        self.assertIn("fault=the kill threw", why)
+
+
+if __name__ == "__main__":
+    unittest.main()
