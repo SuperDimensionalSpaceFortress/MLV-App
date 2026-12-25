@@ -1069,9 +1069,9 @@ class CounterWritePinTests(unittest.TestCase):
                                         "m_sourceAdvance.noteEngineTick( sourcePositionBeforeTick, ui->horizontalSliderPosition->value(), false );\n"
                                         "                    m_sourceAdvance.noteEngineTick( 0, 9999, false );"), "playbackHandling")
 
-    def test_the_already_running_play_is_measured_from_now_and_that_is_pinned(self) -> None:
-        old = "        m_sourceAdvance = playback_frame_range::SourceFrameAdvanceCounter();\n        m_sourceAdvance.begin( ui->horizontalSliderPosition->value() );\n"
-        self.assert_caught(self.mutated(old, ""), "programmaticPlay")
+    def test_an_already_running_play_cannot_be_adopted_as_a_measurement(self) -> None:
+        old = 'verdict.ok = false;\n        verdict.reason = "PLAY_ALREADY_RUNNING";'
+        self.assert_caught(self.mutated(old, "return true;"), "programmaticPlay")
 
     def test_the_process_pins_in_main_cpp_are_caught_when_broken(self) -> None:
         main = self.sources[self.MAIN]

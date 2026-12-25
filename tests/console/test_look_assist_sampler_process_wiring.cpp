@@ -123,7 +123,7 @@ TEST(LookAssistSamplerProcessWiring, TheSamplerRecordIsLoggedAtTheTopOfTheComple
     ASSERT_TRUE(firstReturn > record && prewarm > record);
     ASSERT_EQ(1, static_cast<int>(body.count(QStringLiteral("look_assist.dynamic.sampler\""))));
     // the sampler's own curve, before the manual trims are added
-    const int trims = body.indexOf(QStringLiteral("landedCurve.applyManualOffset("));
+    const int trims = body.indexOf(QStringLiteral("look_assist_lifecycle::deliveryCurve("));
     ASSERT_TRUE(trims > record);
     ASSERT_TRUE(body.mid(record, firstReturn - record).contains(QStringLiteral("result.recordFields()")));
 }

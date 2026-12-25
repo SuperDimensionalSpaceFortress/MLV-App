@@ -272,6 +272,66 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     ASSERT_TRUE(rejects(reply));
 }
 
+// B2 (sol + opus + fable r26 LR-01): pin the curve1/curve2 allSamplesMeasured tag end-to-end.
+TEST(LookAssistSamplerProcess, MeasuredFlagRoundTripsAndTamperedTagIsRefused)
+{
+    auto request = sampleRequest();
+    const QByteArray parts(64, 'b');
+    const auto packet = request.encode(parts, sampleXml);
+    const auto curve = sampleCurve();
+    const QByteArray index(64, 'c');
+
+    // (a) Valid legacy curve1 reply parses as unmeasured (allSamplesMeasured == false).
+    const auto legacyReply = Delivery::reply(packet, 47, 3, index, curve);
+    ASSERT_TRUE(legacyReply.contains("|curve1|"));
+    {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        bool measured = true;
+        ASSERT_TRUE(delivery.take(legacyReply, request, parts, sampleXml, output, &measured));
+        ASSERT_TRUE(output.keyframes == curve.keyframes);
+        ASSERT_FALSE(measured);
+    }
+
+    // (b) Flipping only curve1 -> curve2 in an otherwise valid legacy reply is refused with allSamplesMeasured == false.
+    auto tamperedToMeasured = legacyReply;
+    const int tagPos = tamperedToMeasured.indexOf("|curve1|");
+    ASSERT_TRUE(tagPos > 0);
+    tamperedToMeasured.replace(tagPos, 8, "|curve2|");
+    {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        bool measured = true;
+        ASSERT_FALSE(delivery.take(tamperedToMeasured, request, parts, sampleXml, output, &measured));
+        ASSERT_TRUE(output.isEmpty());
+        ASSERT_FALSE(measured);
+    }
+
+    // (c) Complete measured curve2 reply round-trips with allSamplesMeasured == true; flipping curve2 -> curve1 is refused.
+    const auto measuredReply = Delivery::reply(packet, 47, 3, index, curve, true);
+    ASSERT_TRUE(measuredReply.contains("|curve2|"));
+    {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        bool measured = false;
+        ASSERT_TRUE(delivery.take(measuredReply, request, parts, sampleXml, output, &measured));
+        ASSERT_TRUE(output.keyframes == curve.keyframes);
+        ASSERT_TRUE(measured);
+    }
+    auto tamperedToLegacy = measuredReply;
+    const int tag2Pos = tamperedToLegacy.indexOf("|curve2|");
+    ASSERT_TRUE(tag2Pos > 0);
+    tamperedToLegacy.replace(tag2Pos, 8, "|curve1|");
+    {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        bool measured = true;
+        ASSERT_FALSE(delivery.take(tamperedToLegacy, request, parts, sampleXml, output, &measured));
+        ASSERT_TRUE(output.isEmpty());
+        ASSERT_FALSE(measured);
+    }
+}
+
 // Constant lighting: the curve is the anchor as the builder bounds it, which need not be the anchor of the job.
 TEST(LookAssistSamplerProcess, ReplyAcceptsAConstantCurveOnlyAtTheBuiltAnchor)
 {
@@ -748,6 +808,7 @@ TEST(LookAssistSamplerProcess, ChildCurveEqualsTheInProcessCurve)
     ASSERT_TRUE(here.result.curve.isDynamic());   // a moving curve, not two copies of the anchor
     ASSERT_EQ(here.result.curve.serialize().toStdString(), child.result.curve.serialize().toStdString());
     ASSERT_TRUE(here.result.curve.keyframes == child.result.curve.keyframes);
+    ASSERT_EQ(here.result.allSamplesMeasured, child.result.allSamplesMeasured);
     ASSERT_TRUE(here.progress == child.progress);  // "Keyframing Look (n/m)" counts the same
     ASSERT_TRUE(child.progress.size() > 1);
     // The records differ in mode and time only.

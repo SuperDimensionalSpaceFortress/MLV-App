@@ -1661,7 +1661,7 @@ TEST(LookLabelWiring, A1r13EveryOpenerThatAppliesARowRecordsThatRowFirst)
     const QString mw = readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp"));
     ASSERT_TRUE(functionBody(mw, QStringLiteral("void MainWindow::recordLoadedClipReceipt( const QString &fileName, int openerRow )"))
                     .contains(QStringLiteral("look_label::loadedClipOwnerRow( look_label::openRecordRow( openerRow, SESSION_ACTIVE_CLIP_ROW ), SESSION_CLIP_COUNT,")));
-    const QString show = functionBody(mw, QStringLiteral("int MainWindow::showFileInEditor(int row)"));
+    const QString show = functionBody(mw, QStringLiteral("int MainWindow::showFileInEditor( int row, quint64 nextTicket )"));
     const int rec = show.indexOf(QStringLiteral("recordLoadedClipReceipt( m_loadedClipFileName, row );"));
     ASSERT_TRUE(rec >= 0 && show.indexOf(QStringLiteral("setSliders( GET_RECEIPT( row ), false );")) > rec);
     const QString exp = functionBody(mw, QStringLiteral("void MainWindow::exportHandler( void )"));
