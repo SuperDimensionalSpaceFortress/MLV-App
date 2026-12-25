@@ -15384,6 +15384,7 @@ void MainWindow::playbackHandling(int timeDiff)
                     && hasNextVisibleClipInSession();
                 //Stop on last frame of clip
                 // r13 (pass r13 A1): the sync session is fenced before Play turns off (the toggle fences again)
+                m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );   // before the fence, which can wait
                 m_pAudioPlayback->invalidateSyncSession();
                 ui->actionPlay->setChecked( false );
                 m_pAudioPlayback->stop(); //Stop audio immediately, that is faster on Linux
@@ -29380,6 +29381,7 @@ void MainWindow::on_actionStop_triggered()
         // keeps its count across Stop's own seek to cut-in (its valueChanged restarts the run); pressed while stopped it is a plain
         // seek, restarted disarmed even when the slider is already on cut-in (no valueChanged).
         const bool stopWasPlaying = ui->actionPlay->isChecked();
+        if( stopWasPlaying ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );   // before the seek and the fence, which can wait
         const playback_info_label::DropFrameRunCount runBeforeStopSeek = m_dropFrameRun;
         const int cutInFrame = PlayerTransportToolbar::stopTargetFrame( ui->spinBoxCutIn->value(), getMlvFrames( m_pMlvObject ) );
         ui->horizontalSliderPosition->setValue( cutInFrame );
@@ -41391,6 +41393,9 @@ bool MainWindow::primePlaybackCacheOnPlayStart( void )
 //Play button toggled (by program)
 void MainWindow::on_actionPlay_toggled(bool checked)
 {
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r5: the Play stop is stamped before anything that can wait (the lock in setPaused(), the fence below
+    // for up to 5 ms). It is stored here directly: noteStop() keeps one number, the first of a session, and never waits, locks or allocates
+    if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );
     if( checked ) m_sessionPlayOrigin.started();
     m_sessionThumbnailLookAssistWorker.setPaused( checked );
     if( checked && !m_dynamicLookAssistSampler.isSamplingInFlight() )
@@ -41398,9 +41403,8 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         clearLookAssistProgress();
     }
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
-    // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
+    // toggle does (no GUI work between Play turning off and it, only the stop's clock read); a handover already past its check opens a fenced gate (silent)
     if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
-    if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );
     invalidatePlaybackPrepForDisplayChange(
         checked ? "play-start" : "play-stop" );
     // r3 (adversary A2 on e7e5271e) / r4 (Dot B1, adversary A1 on 391464de and ebe2c4aa): the 8-bit pool

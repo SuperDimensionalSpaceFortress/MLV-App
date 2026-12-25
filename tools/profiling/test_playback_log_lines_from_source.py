@@ -154,14 +154,42 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
             lines = [line.replace("reason=play-stop", "reason=" + reason) for line in run()]
             self.assertEqual(audit(lines, **self.CPU), audit(run(), **self.CPU))
 
+    STAMP = "m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );"
+    # Each way to stop that can wait before Play is off: where its code starts and ends, the condition of its stamp, and
+    # the calls that can wait. The fence waits up to 5 ms, setPaused() takes a lock, and the seek runs its slots.
+    STOPS = {"toggle": ("void MainWindow::on_actionPlay_toggled(bool checked)", "\n}\n", "if( !checked ) ",
+                        ("m_sessionThumbnailLookAssistWorker.setPaused(", "invalidateSyncSession()")),
+             "stop button": ("void MainWindow::on_actionStop_triggered()", "\n}\n", "if( stopWasPlaying ) ",
+                             ("ui->horizontalSliderPosition->setValue(", "invalidateSyncSession()")),
+             "clip end": ("//Stop on last frame of clip", "ui->actionPlay->setChecked( false );", "", ("invalidateSyncSession()",))}
+
+    def stop_code(self, name):
+        first, last, condition, waits = self.STOPS[name]
+        body = MAIN[MAIN.index(first):]
+        body = body[:body.index(last)]
+        self.assertEqual(body.count(condition + self.STAMP), 1, "no stamp on this way to stop")
+        return body, body.index(condition + self.STAMP), waits
+
     def test_the_stop_is_stamped_before_the_work_that_stopping_does(self):
-        body = MAIN[MAIN.index("void MainWindow::on_actionPlay_toggled(bool checked)"):]
-        body = body[:body.index("\n}\n")]
-        stamp = "if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );"
-        self.assertEqual(body.count(stamp), 1)
-        for later in ("invalidatePlaybackPrepForDisplayChange(", "drainPendingRetainedBayerReleases()", "finishPlaybackSmokeTelemetry("):
-            self.assertLess(body.index(stamp), body.index(later))
+        for name in self.STOPS:
+            with self.subTest(stop=name):
+                body, stamp, waits = self.stop_code(name)
+                later = waits + (("invalidatePlaybackPrepForDisplayChange(", "drainPendingRetainedBayerReleases()",
+                                  "finishPlaybackSmokeTelemetry(") if name == "toggle" else ())
+                for call in later:
+                    self.assertLess(stamp, body.index(call), call)
         self.assertIn(".arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );", MAIN)
+
+    def test_no_wait_while_stopping_turns_a_short_pause_into_a_long_gap(self):
+        # The order of the calls comes from the source; the clock is made up. The last frame is 78 to 88 ms old when the stop
+        # begins (two periods at 23.976 fps are 83.4 ms) and each call that can wait takes 0 to 6 ms (the fence allows 5).
+        for name in self.STOPS:
+            with self.subTest(stop=name):
+                body, stamp, waits = self.stop_code(name)
+                before = sum(body.index(call) < stamp for call in waits)
+                wrong = [(age, wait) for age in range(78_000, 88_001, 250) for wait in range(0, 6_001, 250)
+                         if handoffs.long_frame_gap(age + before * wait, 23_976) != handoffs.long_frame_gap(age, 23_976)]
+                self.assertEqual(wrong, [])
 
     def test_the_smoke_runner_starts_the_app_without_an_inherited_switch(self):
         runner = (QT.parents[1] / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
