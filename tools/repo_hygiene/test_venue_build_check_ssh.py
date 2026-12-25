@@ -1,0 +1,629 @@
+"""VENUE-PLAN-CHECK-HASH-WAITER-REDESIGN-1: the staged build is hashed ON the venue over one bounded ssh call, and the hub compares.
+
+Over the agent share the hash of a staged build pulls every byte at about 195 ms a round trip to Bachelor and often did not end in 300 s, so no lease batch could start. The ssh
+route (venues.json stagedBuildCheck, VenueChain.psm1 Resolve-VenueBuildCheckRoute / Invoke-VenueBuildCheckSsh, venue-staged-build-remote.ps1) returns the manifest bytes and the
+digests in one answer. A check that cannot be made is a refusal, never a pass, and a failed ssh check never falls back to the share.
+
+NO TEST HERE CONTACTS A VENUE. "ssh" is a local Python program (SSH_STUB) that hands the one stdin line to a local `pwsh -NoProfile -Command -`, so the REAL remote script runs, against
+a temp agent root and with this PC's own name as the expected host. The stub logs each request it gets and can change, replace or withhold the answer.
+
+Rows A1-A20 are the card's. The share under test holds a build that differs from the one in the agent root wherever a row must show which of the two was read.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from tools.repo_hygiene import test_venue_lease_batch as vlb
+
+ROOT = Path(__file__).resolve().parents[2]
+DV = ROOT / "tools" / "profiling" / "dual-venue"
+MODULE = DV / "VenueChain.psm1"
+REMOTE = DV / "venue-staged-build-remote.ps1"
+PWSH = vlb.PWSH
+HOST = os.environ.get("COMPUTERNAME", "")
+IDLE_NAME = "NoSuchProcess-venue-build-check*"
+LABELS = ("packageZip", "exe", "dll")
+
+# The "ssh" of these tests: argv = <modes, one per call, the last one repeats> <request log> <pwsh>.
+SSH_STUB = r"""
+import base64, json, os, re, subprocess, sys, time
+modes, log, pwsh = sys.argv[1].split(","), sys.argv[2], sys.argv[3]
+calls = len(open(log, encoding="utf-8").read().splitlines()) if os.path.exists(log) else 0
+mode = modes[min(calls, len(modes) - 1)]
+def note(req):
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps(req) + "\n")
+if mode == "deaf":   # never reads its stdin
+    note({"mode": mode})
+    time.sleep(600)
+line = sys.stdin.readline()
+req = json.loads(base64.b64decode(re.search(r"-Request '([^']+)'", line).group(1)))
+note(req)
+if mode == "hang":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    with open(log + ".pids", "w", encoding="utf-8") as f:
+        f.write(f"{os.getpid()} {child.pid}")
+    time.sleep(600)
+if mode == "exit255":
+    sys.stderr.write("ssh: connect to host bachelor port 22: Connection timed out\n")
+    sys.exit(255)
+if mode == "noline":
+    print("Welcome to the venue")
+    sys.exit(0)
+TAG = "VENUE_STAGED_BUILD_REMOTE "
+if mode == "garbage":
+    print(TAG + "{not json")
+    sys.exit(0)
+r = subprocess.run([pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "-"], input=line, capture_output=True, text=True, timeout=300)
+if mode == "pass":
+    sys.stdout.write(r.stdout); sys.stderr.write(r.stderr)
+    sys.exit(r.returncode)
+a = json.loads(next(l for l in r.stdout.splitlines() if l.startswith(TAG))[len(TAG):])
+if mode == "nonce": a["nonce"] = "0" * 32
+elif mode == "host": a["host"] = "SOME-OTHER-PC"
+elif mode == "extra": a["files"].append({"label": "pdb", "name": "x.pdb", "state": "OK", "length": 1, "sha256": "0" * 64})
+elif mode == "dup": a["files"].append(dict(a["files"][1]))
+elif mode == "absent": a["files"].pop()
+elif mode == "wrongname": a["files"][1]["name"] = "MLVApp-other.exe"
+elif mode == "nodigest": a["files"][1]["sha256"] = ""
+elif mode == "badmanifest": a["manifest"]["bytesBase64"] = base64.b64encode(b"{}").decode()
+elif mode == "nobusy": a["busyChecks"] = []
+elif mode == "schema": a["schema"] = "something/else"
+elif mode == "state": a["state"] = "FINE"
+elif mode != "twolines": sys.exit("unknown mode " + mode)
+print(TAG + json.dumps(a))
+if mode == "twolines": print(TAG + json.dumps(a))
+"""
+
+# Module-level caller: the case file names the seam, the call's arguments and the module limits it lowers.
+CALLER = r"""
+param([string]$Module, [string]$CasePath)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module -Force -DisableNameChecking
+$c = [IO.File]::ReadAllText($CasePath) | ConvertFrom-Json
+foreach ($p in $c.limits.PSObject.Properties) { & (Get-Module VenueChain) { param($n, $v) Set-Variable -Scope Script -Name $n -Value $v } $p.Name $(if ($p.Value -is [string]) { $p.Value } else { [double]$p.Value }) }
+$a = @{ AgentShare = $c.share; SourceCommit = $c.commit; TimeoutSec = [double]$c.timeoutSec; VerifyArtifacts = $true }
+if ($c.artifactTimeoutSec) { $a.ArtifactTimeoutSec = [int]$c.artifactTimeoutSec }
+if ($c.artifactProbe) { $a.ArtifactProbeScript = [scriptblock]::Create($c.artifactProbe) }
+if ($c.seam) { $a.BuildCheck = Resolve-VenueBuildCheckRoute -Venue bachelor -SeamPath $c.seam; $a.AllowLeaseId = [string]$c.allowLeaseId }
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Get-VenueStagedBuildManifest @a
+$o = [ordered]@{ sec = $sw.Elapsed.TotalSeconds }
+foreach ($k in 'state', 'kind', 'sha256', 'error', 'contentProblem', 'artifactProblem', 'wallMs', 'remote') { $o[$k] = $r.$k }
+'CASE_RESULT=' + ($o | ConvertTo-Json -Compress -Depth 6)
+Complete-VenueProcess -ExitCode 0
+"""
+
+# um-run stand-in: when the open is submitted, the agent's lease record(s) appear in the agent root, as they do on the venue, held by a live process.
+UMRUN_LEASES = r"""
+param([string]$ScriptPath, [string]$JobId, [string]$AgentShare, [int]$TimeoutSec, [int]$MaxQueueWaitSec, [int]$MaxClaimedWaitSec, [int]$MaxAdmissionWaitSec, [string]$NotAfterUtc)
+if ($JobId -like 'lease-batch-open-*') {
+    $ms = [DateTimeOffset]::new([Diagnostics.Process]::GetProcessById([int]$env:VBC_LEASE_PID).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()
+    foreach ($id in ([string]$env:VBC_LEASES -split ',')) {
+        [IO.File]::WriteAllText("$env:VBC_AGENT_ROOT\slot-holders\$id.lease.json", (@{ id = $id; jobId = "job-$id"; pid = [int]$env:VBC_LEASE_PID; startEpochMs = $ms } | ConvertTo-Json -Compress))
+    }
+}
+& (Join-Path $PSScriptRoot 'fake-umrun.ps1') @PSBoundParameters
+"""
+
+
+def write_seam(folder: Path, agent_root: Path, modes: str = "pass", **override: object) -> Path:
+    stub = folder / "ssh-stub.py"
+    stub.write_text(SSH_STUB, encoding="utf-8")
+    doc: dict = {"route": "ssh", "sshExe": sys.executable, "sshArgs": [str(stub), modes, str(folder / "ssh-calls.jsonl"), str(PWSH)], "agentRoot": str(agent_root), "expectedHost": HOST,
+                 "busyProcessNames": [IDLE_NAME], "busyRetrySec": 1}
+    doc.update(override)
+    p = folder / "build-check-seam.json"
+    p.write_text(json.dumps({k: v for k, v in doc.items() if v is not None}), encoding="utf-8")
+    return p
+
+
+def ssh_calls(folder: Path) -> list[dict]:
+    log = folder / "ssh-calls.jsonl"
+    return [json.loads(l) for l in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
+
+
+def lease_record(agent_root: Path, lease_id: str, pid: int, start_ms: int) -> Path:
+    p = agent_root / "slot-holders" / f"{lease_id}.lease.json"
+    p.write_text(json.dumps({"id": lease_id, "jobId": f"job-{lease_id}", "pid": pid, "startEpochMs": start_ms}), encoding="utf-8")
+    return p
+
+
+def process_start_ms(pid: int) -> int:
+    r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                        f"[DateTimeOffset]::new([Diagnostics.Process]::GetProcessById({pid}).StartTime.ToUniversalTime()).ToUnixTimeMilliseconds()"], capture_output=True, text=True, timeout=60)
+    return int(r.stdout.strip())
+
+
+@vlb.requires_windows_pwsh
+class VenueBuildCheckModuleTests(unittest.TestCase):
+    """Get-VenueStagedBuildManifest -BuildCheck and Resolve-VenueBuildCheckRoute, one call each."""
+
+    commit = "5" * 40
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="venue-build-check-"))
+        (cls.tmp / "caller.ps1").write_text(CALLER, encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def setUp(self) -> None:
+        self.fresh()
+
+    def fresh(self) -> None:
+        self.case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        self.root = self.case / "agent"
+        self.cache = self.root / "cache"
+        for d in ("cache", "running", "slot-holders"):
+            (self.root / d).mkdir(parents=True)
+        self.sha = self.stage()
+
+    def names(self) -> dict[str, str]:
+        s = self.commit[:12]
+        return {"packageZip": f"MLVApp-playback-attr-3-cuda-{s}-pkg.zip", "exe": f"MLVApp-playback-attr-3-cuda-{s}.exe", "dll": f"igpu_recon_cuda-playback-attr-3-cuda-{s}.dll"}
+
+    @property
+    def manifest(self) -> Path:
+        return self.cache / f"playback-attr-3-cuda-{self.commit[:12]}-build.json"
+
+    def stage(self) -> str:
+        digests = {}
+        for label, name in self.names().items():
+            body = f"{label} of {self.commit}".encode()
+            (self.cache / name).write_bytes(body)
+            digests[label] = {"sha256": hashlib.sha256(body).hexdigest()}
+        self.manifest.write_text(json.dumps({"sourceCommit": self.commit, "dllPairManifestSha256": "f" * 64, "pendingSymbolPresence": False, **digests}), encoding="utf-8")
+        return hashlib.sha256(self.manifest.read_bytes()).hexdigest()
+
+    def call(self, modes: str = "pass", seam: Path | None = None, share: Path | None = None, limits: dict | None = None, use_seam: bool = True, **case: object) -> dict:
+        doc = {"share": str(share or self.case / "no-share"), "commit": self.commit, "timeoutSec": 60, "limits": limits or {}, **case}
+        if use_seam:
+            doc["seam"] = str(seam or write_seam(self.case, self.root, modes))
+        p = self.case / "case.json"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(self.tmp / "caller.ps1"), "-Module", str(MODULE), "-CasePath", str(p)],
+                           capture_output=True, text=True, timeout=300)
+        lines = [l for l in r.stdout.splitlines() if l.startswith("CASE_RESULT=")]
+        self.assertEqual(len(lines), 1, r.stdout + r.stderr)
+        return json.loads(lines[0][len("CASE_RESULT="):])
+
+    def assert_no_answer(self, got: dict, kind: str) -> None:
+        self.assertEqual((got["state"], got["kind"]), ("BUILD_CHECK_NO_ANSWER", kind), got)
+        self.assertTrue(got["error"].startswith(f"kind={kind} "), got)
+        self.assertIsNone(got["sha256"], got)
+
+    def injected_remote(self, before: str, line: str) -> dict:
+        """The real remote script with ONE line put before the line that starts with `before` (an event that happens at that point of its run)."""
+        text = REMOTE.read_text(encoding="utf-8")
+        hits = [l for l in text.splitlines() if l.strip().startswith(before)]
+        self.assertEqual(len(hits), 1, before)
+        p = self.case / "remote-injected.ps1"
+        p.write_text(text.replace(hits[0], line + "\n" + hits[0]), encoding="utf-8")
+        return {"VenueBuildCheckRemoteScript": str(p)}
+
+    def test_a1_a_share_too_slow_to_hash_is_unreachable_and_the_ssh_route_is_staged_inside_its_bound(self) -> None:
+        slow = "param($i) [Threading.Thread]::Sleep(60000); 'late'"
+        control = self.call(use_seam=False, share=self.root, artifactProbe=slow, timeoutSec=30, artifactTimeoutSec=3)
+        self.assertEqual(control["state"], "UNREACHABLE", control)
+        got = self.call(share=self.root, artifactProbe=slow, timeoutSec=30, artifactTimeoutSec=3)
+        self.assertEqual((got["state"], got["sha256"], got["contentProblem"] or "", got["artifactProblem"]), ("STAGED", self.sha, "", ""), got)
+        self.assertLess(got["sec"], 33, got)
+        self.assertEqual(len(ssh_calls(self.case)), 1)
+        self.assertEqual([(f["label"], f["length"]) for f in got["remote"]["files"]], [(k, (self.cache / n).stat().st_size) for k, n in self.names().items()])
+
+    def test_a6_a_manifest_replaced_or_retired_while_its_files_are_hashed_is_refused_as_over_the_share(self) -> None:
+        m = str(self.manifest).replace("'", "''")
+        for line, code in ((f"[IO.File]::AppendAllText('{m}', ' ')", "BUILD_ARTIFACT_MISMATCH"), (f"[IO.File]::Delete('{m}')", "BUILD_ARTIFACT_MISSING")):
+            with self.subTest(code):
+                self.stage()
+                got = self.call(limits=self.injected_remote("$again = ", line))
+                self.assertEqual(got["state"], "STAGED", got)
+                self.assertTrue(got["artifactProblem"].startswith(f"{code} the build manifest was retired or replaced while its artifacts were hashed"), got)
+
+    def test_a7_a8_an_answer_that_is_not_whole_or_not_to_this_request_is_no_answer(self) -> None:
+        for mode, kind in {"nonce": "wrong-nonce", "host": "wrong-host", "extra": "file-entry", "dup": "file-entry", "absent": "file-entry", "wrongname": "file-entry", "nodigest": "file-entry",
+                           "badmanifest": "manifest-digest", "nobusy": "busy-unknown", "twolines": "two-lines", "schema": "unparsable", "state": "unparsable"}.items():
+            with self.subTest(mode):
+                self.assert_no_answer(self.call(mode), kind)
+
+    def test_a8_the_remote_script_itself_refuses_a_request_for_another_host(self) -> None:
+        got = self.call(seam=write_seam(self.case, self.root, expectedHost="SOME-OTHER-PC"))
+        self.assert_no_answer(got, "wrong-host")
+
+    def test_a9_a_call_with_no_answer_is_typed_by_its_kind(self) -> None:
+        for mode, kind in {"exit255": "exit", "noline": "no-line", "garbage": "unparsable"}.items():
+            with self.subTest(mode):
+                self.assert_no_answer(self.call(mode), kind)
+        with self.subTest("program missing"):
+            self.assert_no_answer(self.call(seam=write_seam(self.case, self.root, sshExe=str(self.case / "no-such-ssh.exe"))), "launch")
+        with self.subTest("a file held with no sharing"):
+            hold = vlb.ExclusiveHold(self.cache / self.names()["exe"])
+            try:
+                got = self.call()
+            finally:
+                hold.release()
+            self.assert_no_answer(got, "file-read-error")
+            self.assertIn(f"file={self.names()['exe']} ", got["error"])
+
+    def test_a9_a_program_that_never_answers_ends_at_the_wall_limit_with_its_whole_process_tree(self) -> None:
+        for mode in ("hang", "deaf"):
+            with self.subTest(mode):
+                self.fresh()
+                got = self.call(mode, limits={"VenueBuildCheckWallSec": 8.0, "VenueBuildCheckReserveSec": 2.0})
+                self.assert_no_answer(got, "timeout")
+                self.assertLess(got["sec"], 14, got)
+                if mode == "hang":
+                    for pid in (self.case / "ssh-calls.jsonl.pids").read_text(encoding="utf-8").split():
+                        self.assertTrue(vlb._wait_pid_gone(int(pid), 5), f"pid {pid} outlived the call")
+
+    def test_a9_with_under_25_s_left_no_call_is_made(self) -> None:
+        got = self.call(timeoutSec=20, artifactTimeoutSec=4)
+        self.assert_no_answer(got, "no-room")
+        self.assertEqual(ssh_calls(self.case), [])
+
+    def test_the_remote_limit_is_15_s_under_the_local_one_and_the_local_one_never_passes_90_s_or_the_callers_budget(self) -> None:
+        self.call(timeoutSec=30, artifactTimeoutSec=300)
+        self.call(timeoutSec=30, artifactTimeoutSec=10)
+        first, second = [c["maxSec"] for c in ssh_calls(self.case)]
+        self.assertEqual(first, 75)
+        self.assertIn(second, (22, 23), "40 s less 1 s for the end of the call, less 15 s")
+
+    def test_a10_a_busy_venue_is_busy_and_no_build_file_is_opened(self) -> None:
+        me, start = os.getpid(), process_start_ms(os.getpid())
+        cases = {
+            "active job marker": (lambda: (self.root / "running" / "j1.started.json").write_text("{}", encoding="utf-8"), {}, "active job marker j1.started.json"),
+            "foreign lease": (lambda: lease_record(self.root, "lease-x", me, start), {}, "active lease lease-x.lease.json"),
+            "matching process": (lambda: None, {"busyProcessNames": [Path(sys.executable).stem + "*"]}, "running process "),
+        }
+        for label, (arrange, over, why) in cases.items():
+            with self.subTest(label):
+                self.fresh()
+                arrange()
+                holds = [vlb.ExclusiveHold(p) for p in (self.manifest, *(self.cache / n for n in self.names().values()))]   # an open of any of them is a file-read-error
+                try:
+                    got = self.call(seam=write_seam(self.case, self.root, **over))
+                finally:
+                    for h in holds:
+                        h.release()
+                self.assertEqual(got["state"], "VENUE_BUSY", got)
+                self.assertIn(why, got["error"])
+
+    def test_a10_a_lease_whose_process_is_gone_or_reused_and_the_callers_own_lease_do_not_count(self) -> None:
+        me, start = os.getpid(), process_start_ms(os.getpid())
+        lease_record(self.root, "lease-reused", me, start - 60000)
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait(timeout=60)
+        lease_record(self.root, "lease-gone", gone.pid, start)
+        lease_record(self.root, "lease-own", me, start)
+        self.assertEqual(self.call(allowLeaseId="lease-own")["state"], "STAGED")
+        self.assertEqual(self.call(allowLeaseId="lease-other")["state"], "VENUE_BUSY")
+
+    def test_a11_a_venue_that_turns_busy_between_two_files_stops_the_hash_there(self) -> None:
+        marker = str(self.root / "running" / "late.started.json").replace("'", "''")
+        holds = [vlb.ExclusiveHold(self.cache / self.names()[k]) for k in ("exe", "dll")]   # opened after the zip, either would be a file-read-error
+        try:
+            got = self.call(limits=self.injected_remote("& $testBusy $k", f"if ($k -ceq 'packageZip') {{ [IO.File]::WriteAllText('{marker}', '{{}}') }}"))
+        finally:
+            for h in holds:
+                h.release()
+        self.assertEqual(got["state"], "VENUE_BUSY", got)
+        self.assertIn("active job marker late.started.json (at the packageZip test)", got["error"])
+
+    def test_a12_a_busy_state_that_cannot_be_read_is_no_answer_never_idle(self) -> None:
+        def hold_lease():
+            return vlb.ExclusiveHold(lease_record(self.root, "lease-x", os.getpid(), 1))
+        cases = {
+            "no running folder": lambda: shutil.rmtree(self.root / "running"),
+            "no slot-holders folder": lambda: shutil.rmtree(self.root / "slot-holders"),
+            "lease record held": hold_lease,
+            "lease record not JSON": lambda: (self.root / "slot-holders" / "lease-x.lease.json").write_text("{", encoding="utf-8") and None,
+            "lease record with no pid": lambda: (self.root / "slot-holders" / "lease-x.lease.json").write_text('{"id": "lease-x"}', encoding="utf-8") and None,
+        }
+        for label, arrange in cases.items():
+            with self.subTest(label):
+                self.fresh()
+                hold = arrange()
+                try:
+                    self.assert_no_answer(self.call(), "busy-unknown")
+                finally:
+                    if hold is not None:
+                        hold.release()
+
+    def test_a16_a_route_that_is_missing_unknown_or_malformed_throws_typed(self) -> None:
+        good = {"agentShare": "\\\\b\\s", "agentRoot": "C:\\a", "expectedHost": "B"}
+        cases = {"missing": good, "unknown": {**good, "stagedBuildCheck": {"route": "smb"}}, "malformed": {**good, "stagedBuildCheck": "ssh"}, "a list": {**good, "stagedBuildCheck": [{"route": "ssh"}]},
+                 "case": {**good, "stagedBuildCheck": {"route": "SSH", "sshHost": "b"}}, "no host": {**good, "stagedBuildCheck": {"route": "ssh"}},
+                 "a host that is an option": {**good, "stagedBuildCheck": {"route": "ssh", "sshHost": "-oProxyCommand=x"}},
+                 "no expectedHost": {"agentShare": "\\\\b\\s", "agentRoot": "C:\\a", "stagedBuildCheck": {"route": "ssh", "sshHost": "b"}}}
+        lines = [f"Import-Module '{vlb.psq(MODULE)}' -Force -DisableNameChecking"]
+        for i, (label, entry) in enumerate(cases.items()):
+            t = self.case / f"table-{i}.json"
+            t.write_text(json.dumps({"venues": {"bachelor": entry}}), encoding="utf-8")
+            lines.append(f"try {{ $r = Resolve-VenueBuildCheckRoute -Venue bachelor -TablePath '{vlb.psq(t)}'; 'ROW {label}|resolved ' + $r.route }} catch {{ 'ROW {label}|' + $_.Exception.Message }}")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "\n".join(lines)], capture_output=True, text=True, timeout=120)
+        rows = dict(l[4:].split("|", 1) for l in r.stdout.splitlines() if l.startswith("ROW "))
+        self.assertEqual(sorted(rows), sorted(cases), r.stdout + r.stderr)
+        for label, text in rows.items():
+            self.assertTrue(text.startswith("BUILD_CHECK_ROUTE_UNKNOWN venue=bachelor: "), f"{label}: {text}")
+
+    def test_a17_the_committed_routes_and_an_agent_share_that_is_not_the_venues_own(self) -> None:
+        script = (f"Import-Module '{vlb.psq(MODULE)}' -Force -DisableNameChecking\n"
+                  "foreach ($a in @(@{Venue='bachelor'}, @{Venue='bachelor';AgentShare='\\\\BACHELOR\\mlv-agent\\'}, @{Venue='bachelor';AgentShare='C:\\x'}, @{Venue='ultra-magnus'})) {\n"
+                  "$r = Resolve-VenueBuildCheckRoute @a; \"ROW $($r.venue)|$($r.route)|$($r.reason)|$($r.sshHost)|$($r.sshArgs -join ' ')\" }")
+        r = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        ssh = "bachelor|-o BatchMode=yes -o ConnectTimeout=10 bachelor pwsh -NoProfile -Command -"
+        self.assertEqual([l[4:] for l in r.stdout.splitlines() if l.startswith("ROW ")],
+                         [f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|ssh|venue-setting|{ssh}", f"bachelor|share|agent-share-override|{ssh}", "ultra-magnus|share|venue-setting||"], r.stdout + r.stderr)
+
+    def test_a17_the_share_route_reads_the_share_as_before_and_makes_no_ssh_call(self) -> None:
+        for label, spoil in (("good", None), ("wrong exe", "exe")):
+            with self.subTest(label):
+                self.fresh()
+                if spoil:
+                    (self.cache / self.names()[spoil]).write_bytes(b"another build")
+                before = self.call(use_seam=False, share=self.root)
+                got = self.call(seam=write_seam(self.case, self.root, route="share"), share=self.root)
+                drop = lambda d: {k: v for k, v in d.items() if k != "sec"}
+                self.assertEqual(drop(got), drop(before))
+                self.assertEqual((got["state"], got["sha256"]), ("STAGED", self.sha))
+                self.assertEqual(bool(got["artifactProblem"]), bool(spoil), got)
+                self.assertEqual(ssh_calls(self.case), [])
+
+    def test_a20_the_remote_script_ends_itself_at_its_limit_inside_a_large_file(self) -> None:
+        zip_path = self.cache / self.names()["packageZip"]
+        zip_path.write_bytes(b"")
+        r = subprocess.run(["fsutil", "sparse", "setflag", str(zip_path)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(zip_path, "r+b") as f:
+            f.truncate(12 * 1024 ** 3)   # no disk is used: every byte of a sparse file's hole reads as zero. Far more than SHA-256 takes in the 1 s the remote script gets here
+        try:
+            got = self.call(limits={"VenueBuildCheckWallSec": 40.0, "VenueBuildCheckReserveSec": 39.0})
+        finally:
+            zip_path.unlink()
+        self.assert_no_answer(got, "remote-time-limit")
+        self.assertIn(f"the remote limit of 1 s was reached in {zip_path.name} after ", got["error"])
+        self.assertLess(got["sec"], 38, "it ended by itself, not at the local 40 s limit")
+
+    def test_a20_the_remote_script_ends_itself_when_a_call_outside_the_file_reads_blocks(self) -> None:
+        limits = {"VenueBuildCheckWallSec": 30.0, "VenueBuildCheckReserveSec": 29.0, **self.injected_remote("$m = & $readFile", "[Threading.Thread]::Sleep(600000)")}
+        got = self.call(limits=limits)
+        self.assert_no_answer(got, "exit")
+        self.assertIn("ssh exit 3: VENUE_REMOTE_HARD_LIMIT blocked in the before busy test", got["error"])
+        self.assertLess(got["sec"], 25, "it ended by itself, not at the local 30 s limit")
+
+
+@vlb.requires_windows_pwsh
+class VenueBuildCheckBatchTests(vlb.VenueLeaseBatchLegPlanTests):
+    """The lease batch on the ssh route, whole runs over the lease-batch fakes: the plan preflight, the claim guard and the open guard."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        (cls.tmp / "umrun-leases.ps1").write_text(UMRUN_LEASES, encoding="utf-8")
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fresh()
+
+    def fresh(self) -> None:
+        self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+        self._stage_case()
+        # the venue's own disk: what the remote script reads. The share keeps the manifests only, so a hash over the share would find no artifact there.
+        self.agent_root = self.case / "agent"
+        shutil.copytree(self.share / "cache", self.agent_root / "cache")
+        for d in ("running", "slot-holders"):
+            (self.agent_root / d).mkdir()
+        for c in (self.commit_a, self.commit_b):
+            for label in LABELS:
+                self.artifact_path(c, label).unlink()
+
+    def venue_artifact(self, commit: str, label: str) -> Path:
+        return self.agent_root / "cache" / self.artifact_path(commit, label).name
+
+    def one_item(self, **kw: object) -> Path:
+        return self.write_plan([self.item(self.specs[0], "A", self.commit_a, **kw)])
+
+    def ssh_cmd(self, plan: Path, modes: str = "pass", *extra: str, seam: Path | None = None, umrun: str = "", **env: str) -> tuple[list[str], dict]:
+        self.share_hashed = self.case / "share-was-hashed.txt"
+        probe = self.case / "share-hash-probe.ps1"
+        probe.write_text(f"param($items)\n[IO.File]::WriteAllText('{vlb.psq(self.share_hashed)}', 'x')\nthrow 'the share was hashed'\n", encoding="utf-8")
+        args, e = self.plan_cmd(plan, "-BuildCheckSeam", str(seam or write_seam(self.case, self.agent_root, modes)), "-ArtifactProbeScript", str(probe), *extra, **env)
+        if umrun:
+            args[args.index("-UmRunScript") + 1] = umrun
+        return args, e
+
+    def ssh_run(self, plan: Path, modes: str = "pass", *extra: str, **kw: object) -> subprocess.CompletedProcess:
+        args, e = self.ssh_cmd(plan, modes, *extra, **kw)
+        return subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+
+    def log_text(self) -> str:
+        p = self.run_dir / "batch.log"
+        return p.read_text(encoding="utf-8") if p.exists() else ""
+
+    def assert_refused(self, code: int, out: str, err: str, reason: str) -> None:
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(f"LEG_PLAN_REFUSED reason={reason} item=1 ", err)
+        self.assertEqual(self.kinds(), [], "no lease is opened, no probe or leg runs")
+        self.assertFalse(self.claim_path.exists(), "no claim is left")
+        self.assertFalse(self.share_hashed.exists(), "the share was hashed")
+
+    def test_a2_a_whole_batch_checks_the_build_three_times_over_ssh_and_never_hashes_the_share(self) -> None:
+        r = self.ssh_run(self.one_item())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("BUILD_CHECK_ROUTE venue=bachelor route=ssh reason=seam", r.stdout)
+        self.assertNotIn("PLAN_CHECK_DEFERRED", r.stdout)
+        self.assertEqual([c["allowLeaseId"] for c in ssh_calls(self.case)], ["", "", "lease-1"], "the preflight, the claim guard and the open guard")
+        self.assertEqual(len({c["nonce"] for c in ssh_calls(self.case)}), 3)
+        self.assertFalse(self.share_hashed.exists())
+        [bt] = self.batches()
+        self.assertEqual((bt["endReason"], bt["legsRan"]), ("ALL_LEGS_DONE", 1))
+        self.assertEqual((bt["buildCheck"]["route"], bt["buildCheck"]["reason"], bt["buildCheck"]["deferred"]), ("ssh", "seam", []))
+
+    def test_a3_a4_a_wrong_or_missing_file_on_the_venue_is_named_and_opens_no_lease(self) -> None:
+        for label in LABELS:
+            for how, reason in (("wrong", "BUILD_ARTIFACT_MISMATCH"), ("missing", "BUILD_ARTIFACT_MISSING")):
+                with self.subTest(f"{how} {label}"):
+                    self.fresh()
+                    p = self.venue_artifact(self.commit_a, label)
+                    p.write_bytes(b"another build") if how == "wrong" else p.unlink()
+                    r = self.ssh_run(self.one_item())
+                    self.assert_refused(r.returncode, r.stdout, r.stderr, reason)
+                    self.assertIn(f"{label} {p.name}", r.stderr)
+        with self.subTest("missing manifest"):
+            self.fresh()
+            (self.agent_root / "cache" / f"playback-attr-3-cuda-{self.commit_a[:12]}-build.json").unlink()
+            r = self.ssh_run(self.one_item())
+            self.assert_refused(r.returncode, r.stdout, r.stderr, "BUILD_NOT_STAGED")
+
+    def test_a5_a_manifest_that_is_not_the_plans_is_refused(self) -> None:
+        r = self.ssh_run(self.one_item(manifest="d" * 64))
+        self.assert_refused(r.returncode, r.stdout, r.stderr, "BUILD_MANIFEST_MISMATCH")
+
+    def test_a9_a_check_with_no_answer_refuses_the_plan_with_no_lease_and_no_share_hash(self) -> None:
+        for mode, kind in (("exit255", "exit"), ("noline", "no-line")):
+            with self.subTest(mode):
+                self.fresh()
+                r = self.ssh_run(self.one_item(), mode)
+                self.assert_refused(r.returncode, r.stdout, r.stderr, "BUILD_CHECK_NO_ANSWER")
+                self.assertIn(f"kind={kind} ", r.stderr)
+                self.assertNotIn("PLAN_CHECK_DEFERRED", r.stdout)
+
+    def test_a10_a_venue_still_busy_at_the_claim_guard_is_venue_busy_and_the_claim_is_released(self) -> None:
+        (self.agent_root / "running" / "j1.started.json").write_text("{}", encoding="utf-8")
+        r = self.ssh_run(self.one_item(), "pass", "-ClaimTtlSec", "60", "-ClaimRenewSec", "25")
+        self.assert_refused(r.returncode, r.stdout, r.stderr, "VENUE_BUSY")
+        self.assertIn("PLAN_CHECK_DEFERRED reason=venue-busy kind=busy active job marker j1.started.json", r.stdout)
+        self.assertGreaterEqual(len(ssh_calls(self.case)), 3, "the claim guard asked again before it refused")
+
+    def test_a12_a_busy_state_that_cannot_be_read_is_refused_not_deferred(self) -> None:
+        shutil.rmtree(self.agent_root / "running")
+        r = self.ssh_run(self.one_item())
+        self.assert_refused(r.returncode, r.stdout, r.stderr, "BUILD_CHECK_NO_ANSWER")
+        self.assertIn("kind=busy-unknown ", r.stderr)
+        self.assertNotIn("PLAN_CHECK_DEFERRED", r.stdout)
+
+    def during_claim_wait(self, plan: Path, act=lambda: None) -> tuple[int, str, str]:
+        self._foreign_live_claim()
+        args, e = self.ssh_cmd(plan)
+
+        def step() -> None:
+            self.assertEqual(ssh_calls(self.case), [], "the venue another owner holds got an ssh call")
+            act()
+        return self._during_claim_wait(args, e, step)
+
+    def test_a13_a_claim_held_by_another_owner_defers_the_check_with_no_ssh_call_and_the_claim_guard_makes_it(self) -> None:
+        code, so, se = self.during_claim_wait(self.one_item())
+        self.assertEqual(code, 0, so + se)
+        self.assertIn("PLAN_CHECK_DEFERRED reason=claim-held state=LIVE ", so)
+        self.assertEqual([c["allowLeaseId"] for c in ssh_calls(self.case)], ["", "lease-1"], "the claim guard, then the open guard")
+        [bt] = self.batches()
+        self.assertEqual((bt["endReason"], [d["sourceCommit"] for d in bt["buildCheck"]["deferred"]]), ("ALL_LEGS_DONE", [self.commit_a]))
+
+    def test_a14_a_deferred_wrong_build_is_refused_by_the_claim_guard_and_the_claim_is_released(self) -> None:
+        self.venue_artifact(self.commit_a, "dll").write_bytes(b"another build")
+        code, so, se = self.during_claim_wait(self.one_item())
+        self.assertIn("PLAN_CHECK_DEFERRED reason=claim-held ", so)
+        self.assert_refused(code, so, se, "BUILD_ARTIFACT_MISMATCH")
+        self.assertEqual(len(ssh_calls(self.case)), 1)
+
+    def test_a14_two_items_that_name_two_manifests_for_one_deferred_build_are_refused(self) -> None:
+        self._foreign_live_claim()
+        plan = self.write_plan([self.item(self.specs[0], "A", self.commit_a), self.item(self.specs[1], "B", self.commit_a, manifest="d" * 64)])
+        r = self.ssh_run(plan)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("LEG_PLAN_REFUSED reason=BUILD_MANIFEST_MISMATCH item=2 ", r.stderr)
+        self.assertEqual((self.kinds(), ssh_calls(self.case)), ([], []))
+
+    def test_a15_the_open_guard_allows_the_batchs_own_lease_and_no_other(self) -> None:
+        env = {"VBC_LEASE_PID": str(os.getpid()), "FAKE_LEASE_REMAIN": "101"}   # 40 s of the lease's room for the guard
+        for leases, code in (("lease-1", 0), ("lease-1,lease-foreign", 2)):
+            with self.subTest(leases):
+                self.fresh()
+                r = self.ssh_run(self.one_item(), umrun=str(self.tmp / "umrun-leases.ps1"), VBC_LEASES=leases, VBC_AGENT_ROOT=str(self.agent_root), **env)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertEqual([c["allowLeaseId"] for c in ssh_calls(self.case)][:3], ["", "", "lease-1"])
+                kinds = [k.split(":")[0] for k in self.kinds()]
+                self.assertEqual("LEG" in kinds, code == 0, kinds)
+                self.assertEqual((kinds[0], kinds[-1]), ("OPEN", "CLOSE"), "the lease is closed")
+                self.assertFalse(self.claim_path.exists())
+                if code:
+                    self.assertIn("reason=VENUE_BUSY ", r.stderr)
+                    self.assertIn("active lease lease-foreign.lease.json", r.stderr)
+
+    def test_a16_a_seam_route_that_is_missing_unknown_or_malformed_is_refused_before_any_claim(self) -> None:
+        for label, over in {"missing": {"route": None}, "unknown": {"route": "smb"}, "malformed": {"route": 5}, "no agentRoot": {"agentRoot": None}}.items():
+            with self.subTest(label):
+                self.fresh()
+                r = self.ssh_run(self.one_item(), seam=write_seam(self.case, self.agent_root, **over))
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("LEG_PLAN_REFUSED reason=BUILD_CHECK_ROUTE_UNKNOWN venue=bachelor: ", r.stderr)
+                self.assertEqual((self.kinds(), ssh_calls(self.case)), ([], []))
+                self.assertFalse(self.claims.exists() and any(self.claims.iterdir()), "nothing is claimed")
+
+    def test_a17_the_share_route_is_said_and_makes_no_ssh_call(self) -> None:
+        for label, extra, reason in (("setting", True, "seam"), ("another agent share", False, "agent-share-override")):
+            with self.subTest(label):
+                self.fresh()
+                shutil.rmtree(self.share / "cache")
+                shutil.copytree(self.agent_root / "cache", self.share / "cache")
+                seam = write_seam(self.case, self.agent_root, route="share")
+                r = self.run_plan(self.one_item(), *(["-BuildCheckSeam", str(seam)] if extra else []))
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"BUILD_CHECK_ROUTE venue=bachelor route=share reason={reason}", r.stdout)
+                self.assertEqual(ssh_calls(self.case), [])
+                self.assertEqual(self.batches()[0]["buildCheck"]["route"], "share")
+
+    def test_a18_the_seam_is_refused_with_the_real_um_run(self) -> None:
+        args, e = self.plan_cmd(self.one_item(), "-BuildCheckSeam", str(write_seam(self.case, self.agent_root)))
+        args[args.index("-UmRunScript") + 1] = str(DV.parent / "um-run.ps1")
+        r = subprocess.run(args, capture_output=True, text=True, timeout=600, env=e)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("-BuildCheckSeam is an offline test seam", r.stderr)
+        self.assertEqual((self.kinds(), ssh_calls(self.case)), ([], []))
+
+    def test_a19_after_a_failed_check_the_inputs_are_not_opened_again_and_batch_log_is_not_written(self) -> None:
+        # the manifest on the share IS batch.log (a hard link): the reopen that used to come before the refusal would name it a run output, and a log line would change it
+        with self.subTest("preflight"):
+            manifest = self.share / "cache" / f"playback-attr-3-cuda-{self.commit_a[:12]}-build.json"
+            self.run_dir.mkdir()
+            os.link(manifest, self.run_dir / "batch.log")
+            before = manifest.read_bytes()
+            r = self.ssh_run(self.one_item(), "exit255")
+            self.assert_refused(r.returncode, r.stdout, r.stderr, "BUILD_CHECK_NO_ANSWER")
+            self.assertEqual(manifest.read_bytes(), before)
+        with self.subTest("claim guard"):
+            self.fresh()
+            r = self.ssh_run(self.one_item(), "pass,exit255")
+            self.assert_refused(r.returncode, r.stdout, r.stderr, "BUILD_CHECK_NO_ANSWER")
+            self.assertEqual(len(ssh_calls(self.case)), 2)
+            self.assertNotIn("BUILD_CHECK_NO_ANSWER", self.log_text())
+        with self.subTest("open guard"):
+            self.fresh()
+            r = self.ssh_run(self.one_item(), "pass,pass,exit255")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("reason=BUILD_CHECK_NO_ANSWER ", r.stderr)
+            self.assertEqual([k.split(":")[0] for k in self.kinds()], ["OPEN", "CLOSE"], "no probe or leg runs and the lease is closed")
+            self.assertFalse(self.claim_path.exists())
+            self.assertNotIn("BUILD_CHECK_NO_ANSWER", self.log_text())
+
+
+for _name in [n for n in dir(vlb.VenueLeaseBatchLegPlanTests) if n.startswith("test_")]:   # the fixtures only; those cases run in their own classes
+    setattr(VenueBuildCheckBatchTests, _name, None)
+del _name
+
+
+if __name__ == "__main__":
+    unittest.main()
