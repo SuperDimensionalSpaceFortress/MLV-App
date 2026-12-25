@@ -3,14 +3,17 @@
 Supply the launcher's expected nonce, the retained log's SHA-256, native buffer
 dimensions before de-squeeze, expected GpuPlaybackPipelineStatus and engine
 setting. Unpaced runs also need the timing trace and the unpaced receipt.
-Frame telemetry plus present trace or MLVAPP_PLAYBACK_FRAME_HANDOFFS=1
-is required. Never start playback to repair missing evidence. This diagnostic
+The app writes this record only with frame telemetry and
+MLVAPP_PLAYBACK_FRAME_HANDOFFS=1. Never start playback to repair missing evidence. This diagnostic
 reads a bounded local file and writes only a summary to stdout. It does not
 award benchmark credit or certify scanout. New logs count CPU kernel
 completions on the render thread separately from raw RGB cache hits.
 Use --require-cpu-observations on CPU runs to reject missing observations,
 ambiguous traces, an unexpected kernel, or a run consisting only of cache
 hits. A cache hit says nothing about the original debayer algorithm.
+cpu_run is "amaze" or "bilinear" only when every frame ran that kernel in this
+Play, "mixed" when frames differ (for example a cached first frame).
+Quote cpu_observations with it; a mixed run is not an AMaZE or bilinear run.
 --require-swap-trace joins verbose GPU window events or a complete post-stop
 swap ring to submissions. A wrapped ring or counters alone cannot establish
 this mapping. Stop-gate time includes end-of-session logging. Only interior
@@ -461,7 +464,9 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(tag is None, "extra evidence")
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
-    return dict(cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
+    # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.
+    cpu_run = (next(iter(cpu)) if len(cpu) == 1 else "mixed") if observed and pipeline == "cpu" else None
+    return dict(cpu_run=cpu_run, cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
                 presenter_counts=dict(presenters), first_issue_index=first, skipped_input_indices=jumps,
                 repeated_inputs=repeats, backwards_inputs=backwards,
                 kernel_execution="unverified", display_swaps="unverified", **extra)

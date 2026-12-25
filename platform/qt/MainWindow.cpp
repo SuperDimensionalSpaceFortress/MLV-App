@@ -35594,8 +35594,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
-    m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry
-        && ( m_playbackPresentTrace.enabled() || environmentFlagEnabled( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) ) );
+    m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry && environmentFlagEnabled( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) );
     m_playbackSmokeStartSample = mlv_stage_timing_sample();
     m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
@@ -37277,8 +37276,6 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         ++m_playbackSmokeProcessed8PrefetchHits;
     if( telemetryBoolValue( timing, "raw_uint16_prefetch_hit" ) )
         ++m_playbackSmokeRawPrefetchHits;
-    m_playbackSmokeGpuPreviewPaints.noteHandOff(
-        readyFrame.requestSerial, m_lastFramePresentedByGpu && gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuPreview );
     if( m_playbackHandoffs.enabled() )
     {
         m_playbackHandoffs.note( {
@@ -37296,6 +37293,8 @@ void MainWindow::notePlaybackSmokePresentedFrame(
             readyFrame.cpuDebayerObservation
         } );
     }
+    m_playbackSmokeGpuPreviewPaints.noteHandOff(
+        readyFrame.requestSerial, m_lastFramePresentedByGpu && gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuPreview );
     switch( gpuPlaybackPipelineStatus )
     {
     case GpuPlaybackPipelineStatus::Cpu:
@@ -40041,7 +40040,7 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         qInfo().noquote() << m_playbackBlurUploadSplit.line( static_cast<quint64>( m_playbackSmokeSessionId ) );
     }
 
-    // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7: the opt-in per-present trace, written only now that the Play has stopped.
+    // PLAYBACK-FRAME-HANDOFF-LAND-1: the opt-in frame hand-off record, also written only now.
     if( m_playbackHandoffs.enabled() )
     {
         using Handoffs = playback_frame_handoff::Recorder;
@@ -40057,6 +40056,8 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
                 .arg( session ).arg( static_cast<qulonglong>( first ) )
                 .arg( QString::fromStdString( m_playbackHandoffs.batch( first ) ) );
     }
+
+    // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7: the opt-in per-present trace, written only now that the Play has stopped.
     if( m_playbackPresentTrace.enabled() )
     {
         const qulonglong traceSession = static_cast<qulonglong>( m_playbackSmokeSessionId );

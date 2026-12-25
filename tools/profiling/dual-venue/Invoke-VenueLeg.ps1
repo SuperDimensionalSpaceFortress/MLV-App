@@ -56,6 +56,9 @@ param(
     # summary table. -Venue / -SourceCommit / -BuildManifestSha256 are mandatory for a leg and for a set that runs (checked by hand in set mode, because -PlanOnly needs none).
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][Parameter(ParameterSetName = 'Set')][ValidateSet('bachelor', 'ultra-magnus')][string]$Venue,
     [Parameter(ParameterSetName = 'Leg', Mandatory = $true)][string]$LegSpec,
+    # PLAYBACK-FRAME-HANDOFF-LAND-1: record every frame hand-off of THIS leg's Play (generator -FrameHandoffs). One leg at a time, never a set. An export leg plays nothing, so it has no
+    # effect there. Absent: the generated job is the text it always was.
+    [Parameter(ParameterSetName = 'Leg')][switch]$FrameHandoffs,
     # The leg set to run, by name: tools\profiling\dual-venue\legsets\<name>.json (e.g. display-matrix).
     [Parameter(ParameterSetName = 'Set', Mandatory = $true)][ValidatePattern('^[a-z0-9][a-z0-9-]{1,62}$')][string]$LegSet,
     # How many times the set's cells are walked (repeat 1 forward, repeat 2 back, ...: the cells are interleaved across repeats).
@@ -613,6 +616,7 @@ try {
     $gen['ExpectedScaleRequest'] = [int]$scale.acceptedEffectiveScale
     # DUAL-VENUE-DISPLAY-MATRIX-1: a windowed leg makes the generator pass the app's --windowed. A full-screen leg passes nothing, so its job is the text it always was.
     if ($display.requestedMode -ceq 'windowed') { $gen['DisplayMode'] = 'windowed' }
+    if ($FrameHandoffs) { $gen['FrameHandoffs'] = $true }   # PLAYBACK-FRAME-HANDOFF-LAND-1 (an export leg replaces this table below)
     if ($OfflineTestMode -and -not [string]::IsNullOrWhiteSpace($VenueTablePath)) { $gen['VenueTablePath'] = $VenueTablePath }
     if ($null -ne $spec.PSObject.Properties['generatorArgs']) {
         if ($spec.generatorArgs.PSObject.Properties['telemetryArm']) { $gen['TelemetryArm'] = [string]$spec.generatorArgs.telemetryArm }

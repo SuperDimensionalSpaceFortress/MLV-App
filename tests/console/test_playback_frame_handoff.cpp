@@ -95,7 +95,7 @@ TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
 
     const QString gui = source(QStringLiteral("MainWindow.cpp"));
     const int reserve = gui.indexOf(QStringLiteral("m_playbackHandoffs.begin("));
-    const int start = gui.indexOf(QStringLiteral("m_playbackSmokeStartTime = mlv_stage_timing_now();"));
+    const int start = gui.indexOf(QStringLiteral("m_playbackSmokeStartSample = mlv_stage_timing_sample();"));
     const int count = gui.indexOf(QStringLiteral("++m_playbackSmokePresentedFrames;"));
     const int note = gui.indexOf(QStringLiteral("m_playbackHandoffs.note("));
     const int stop = gui.indexOf(QStringLiteral("m_playbackSmokeActive = false;\n    m_playbackPresentTrace.end();"));
@@ -144,4 +144,87 @@ TEST(PlaybackFrameHandoff, CpuObservationFollowsOneFullSizeAttemptOnThisThread)
     mlvBeginCpuDebayerObservation(video.get(), 8);
     mlvNoteCpuDebayerCacheHit(video.get(), 8);
     ASSERT_EQ(int(MLV_CPU_CACHE), mlvEndCpuDebayerObservation());
+}
+
+// Only one completed kernel identifies an attempt. A reduced kernel or an
+// algorithm without a code of its own, before or after, makes it a mix.
+TEST(PlaybackFrameHandoff, AnyOtherCompletedKernelMakesTheAttemptAmbiguous)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    video->RAWI.xRes = video->RAWI.yRes = 64;
+    std::vector<float> scratch(64 * 64, 0.0f);
+    std::vector<uint16_t> out(3 * 64 * 64);
+    auto draw = [&](int method, int size) {
+        return get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
+            video.get(), 7, size, size, scratch.data(), out.data(), method, 0, 1, 0, "synthetic");
+    };
+    auto reduced = [&]() {
+        debayerBasicU16RecordingKernelMilliseconds(out.data(), reinterpret_cast<uint16_t *>(scratch.data()), 32, 32, 1, 0);
+        return 1;
+    };
+    auto observe = [&](auto first, auto second) {
+        mlvBeginCpuDebayerObservation(video.get(), 7);
+        ASSERT_TRUE(first());
+        ASSERT_TRUE(second());
+        return mlvEndCpuDebayerObservation();
+    };
+    auto nothing = []() { return 1; };
+    auto amaze = [&]() { return draw(1, 64); };
+    auto bilinear = [&]() { return draw(0, 64); };
+    ASSERT_EQ(int(MLV_CPU_AMAZE), observe(amaze, nothing));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), observe(amaze, [&]() { return draw(0, 32); }));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), observe([&]() { return draw(1, 32); }, amaze));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), observe(amaze, reduced));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), observe(reduced, bilinear));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), observe(amaze, [&]() { return draw(2, 64); }));
+    ASSERT_EQ(int(MLV_CPU_AMBIGUOUS), observe([&]() { return draw(3, 64); }, bilinear));
+    // No code of their own, and never a claim about AMaZE or bilinear.
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), observe(reduced, nothing));
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), observe([&]() { return draw(3, 64); }, nothing));
+}
+
+// Every way out of a render attempt closes it: the only jump goes back to the
+// label, where the next attempt begins afresh, and nothing returns in between.
+TEST(PlaybackFrameHandoff, EveryRenderAttemptIsBegunAndEnded)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/RenderFrameThread.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString renderer = QString::fromUtf8(file.readAll());
+    const QString begin = QStringLiteral("mlvBeginCpuDebayerObservation(");
+    const QString end = QStringLiteral("mlvEndCpuDebayerObservation()");
+    ASSERT_EQ(1, renderer.count(begin));
+    ASSERT_EQ(1, renderer.count(end));
+    const int label = renderer.indexOf(QStringLiteral("\nbad_frame_redraw:\n"));
+    const int open = renderer.indexOf(begin);
+    const int close = renderer.indexOf(end);
+    ASSERT_TRUE(label >= 0 && label < open && open < close);
+    ASSERT_EQ(1, renderer.mid(label, open - label).count(QLatin1Char(';')));
+    int jumps = 0;
+    for (const QString &line : renderer.mid(open, close - open).split(QLatin1Char('\n')))
+    {
+        const QString code = line.trimmed();
+        ASSERT_FALSE(code.startsWith(QStringLiteral("return")));
+        ASSERT_FALSE(code.startsWith(QStringLiteral("throw")));
+        if (code.startsWith(QStringLiteral("goto")))
+        {
+            ASSERT_EQ(QStringLiteral("goto bad_frame_redraw;").toStdString(), code.toStdString());
+            ++jumps;
+        }
+    }
+    ASSERT_EQ(1, jumps);
+}
+
+// A run without the switch, the present-trace legs included, keeps the log it had.
+TEST(PlaybackFrameHandoff, OnlyItsOwnSwitchTurnsTheRecordOn)
+{
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString gui = QString::fromUtf8(file.readAll());
+    const int at = gui.indexOf(QStringLiteral("m_playbackHandoffs.begin("));
+    ASSERT_TRUE(at >= 0);
+    ASSERT_EQ(1, gui.count(QStringLiteral("m_playbackHandoffs.begin(")));
+    const QString call = gui.mid(at, gui.indexOf(QLatin1Char(';'), at) - at).simplified();
+    ASSERT_EQ(std::string("m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry "
+                          "&& environmentFlagEnabled( \"MLVAPP_PLAYBACK_FRAME_HANDOFFS\" ) )"),
+              call.toStdString());
 }

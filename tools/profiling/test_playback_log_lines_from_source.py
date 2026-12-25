@@ -1,0 +1,196 @@
+"""PLAYBACK-FRAME-HANDOFF-LAND-1: both log checkers against the lines the app's CURRENT source prints.
+
+The other two test files use hand-written lines, which stay green when the app renames a field, moves an event or
+adds a line. Here every line is built from the format string in platform/qt, so such a change fails a test before a
+measured Play is spent on a log nothing can read. Text only: no player, device or media.
+"""
+import hashlib
+from pathlib import Path
+import re
+import unittest
+
+from tools.profiling import playback_handoffs as handoffs
+from tools.profiling import playback_preparation as preparation
+
+
+QT = Path(__file__).resolve().parents[2] / "platform" / "qt"
+PREFIX = "[2026-12-25T01:02:03.004Z] [INFO] [0x28ea0] "
+NONCE = "0123456789abcdef" * 2
+LITERAL = r'QStringLiteral\(\s*((?:"(?:[^"\\]|\\.)*"\s*)+)\)'
+
+
+def source(name):
+    return (QT / name).read_text(encoding="utf-8")
+
+
+def joined(literals):
+    parts = re.findall(r'"((?:[^"\\]|\\.)*)"', literals)
+    return "".join(parts).replace('\\"', '"')
+
+
+MAIN = source("MainWindow.cpp")
+WINDOW = source("GpuDisplayWindow.cpp")
+SMOKE_FORMATS = [joined(m[1]) for text in (MAIN, WINDOW) for m in re.finditer(LITERAL, text)
+                 if joined(m[1]).startswith("playback_smoke.")]
+
+
+def fill(template, values):
+    """Replace each %N by the value named for its field. A checker's field that is gone from the format stays gone."""
+    text = re.sub(r"(\w+)=(\"?)%\d+", lambda m: f"{m[1]}={m[2]}{values.get(m[1], 0)}", template)
+    return re.sub(r"%\d+", "0", text)
+
+
+def smoke(tag, **values):
+    found = {f for f in SMOKE_FORMATS if re.match(rf"playback_smoke\.{tag} ", f)}
+    if len(found) != 1:
+        raise AssertionError(f"expected one format for playback_smoke.{tag}, found {len(found)}")
+    return PREFIX + fill(found.pop(), {"session": 1, **values})
+
+
+def events(name):
+    """Every format string logged for one interaction event, in source order."""
+    return [joined(m[1]) for m in re.finditer(rf'QStringLiteral\("{re.escape(name)}"\),\s*{LITERAL}', MAIN)]
+
+
+def event(name, which=0, **values):
+    return PREFIX + "interaction_trace event=" + name + " " + fill(events(name)[which], values)
+
+
+def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
+    """A whole measured session, in the order finishPlaybackSmokeTelemetry() and the swap summary write it."""
+    tag = {p: 0 for p in handoffs.PIPELINES}
+    tag[pipeline] = rows
+    span = 41 * (rows - 1)
+    fps = f"{1_000_000 * (rows - 1) / span / 1000:.3f}"
+    drop = 0 if unpaced else 1
+    out = [smoke("start", position=0, cut_in=1, cut_out=937, scale_request=1, start_serial=14, frame_telemetry=1,
+                 drop_frame=drop, env_force_threads="unset", quality_mode=0),
+           smoke("summary", reason="play-stop", run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
+                 first_present_ms="13.000", timeline_delta_abs=rows, native_fps="23.976", pace_fps="23.976", start_serial=14,
+                 total_frames=937, first_presented_frame=0, last_presented_frame=rows - 1, scale_request_start=1,
+                 scale_request_last=1, scale_active_last=1, gui_fps_status_text="Playback: 23 fps")]
+    if unpaced:
+        out.append(smoke("pace_unpaced", active=1, drop_frame=0, run_nonce=NONCE))
+    out += [smoke("pace_summary", first_present_ms="13.000", paced_elapsed_ms=f"{span}.000", pace_fps="23.976",
+                  timeline_fps_after_first_present=fps, presented_fps_after_first_present=fps, first_present_catchup_frames=1),
+            smoke("gpu_summary", **{p + "_frames": n for p, n in tag.items()})]
+    columns = re.search(r'columns\(\)\s*\{\s*return "([^"]+)"', source("PlaybackFrameHandoff.h"))[1]
+    out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000"))
+    texture = pipeline == handoffs.PIPELINES[4]
+    observations = observations or [2] * rows
+    data = [f"{14 + i},{i},{i},{i},1808,2268,{'1808,2268' if texture else '0,0'},1,{handoffs.PIPELINES.index(pipeline)},1,"
+            f"{int(texture)},{0 if texture else observations[i]}" for i in range(rows)]
+    out += [smoke("handoff_batch", first=i, data=";".join(data[i:i + 8])) for i in range(0, rows, 8)]
+    if unpaced:
+        header = joined(re.search(r'\*header\(\)\s*\{\s*return ((?:"[^"]*"\s*)+);', source("PlaybackPresentTrace.h"))[1])
+        out.append(smoke("present_trace_header", rows=rows, cols=header))
+        out += [smoke("present_trace", row=f"{i},{i}" + ",0" * (header.count(",") - 1)) for i in range(rows)]
+    if texture:
+        out.append(smoke("swap_ring", seen=rows, rows=rows))
+        swaps = [f"{i + 1},{100 + 41 * i}.000,{14 + i},1" for i in range(rows)]
+        out += [smoke("swap_batch", first=i, data=";".join(swaps[i:i + 8])) for i in range(0, rows, 8)]
+        out.append(smoke("gpu_window_swaps", window_active=1, telemetry_enabled=1, swaps=rows, frames_presented=rows,
+                         new_frame_swaps=rows, max_gap_ms="41.000", max_gap_before_serial=1, max_gap_after_serial=2,
+                         tail_gap_ms="5.000", swap_fps=fps, new_frame_swap_fps=f"{rows * 1000 / (span + 5):.3f}",
+                         new_frame_max_gap_ms="41.000", new_frame_p95_gap_ms="41.000", first_swap_utc="2026-12-25T01:02:03.004Z"))
+    return out
+
+
+def audit(lines, **options):
+    raw = ("\r\n".join(lines) + "\r\n").encode("utf-8")
+    base = dict(sha256=hashlib.sha256(raw).hexdigest(), nonce=NONCE, width=1808, height=2268, pipeline="cpu",
+                engine_mode=1, pace="unpaced", presenter="none")
+    return handoffs.audit(raw, **{**base, **options})
+
+
+class HandoffLinesOfTheCurrentSource(unittest.TestCase):
+    CPU = dict(require_cpu_observations=True, expect_play=("0", "23.976", "0"))
+
+    def test_an_unpaced_cpu_run_is_read_in_full(self):
+        result = audit(run(), **self.CPU)
+        self.assertEqual(result["issue_counts"], {})
+        self.assertEqual(result["cpu_observations"], {"amaze": 9})
+        self.assertTrue(result["timing_ids_checked"])
+
+    def test_a_paced_gpu_run_joins_its_swaps(self):
+        texture = handoffs.PIPELINES[4]
+        result = audit(run(pipeline=texture, unpaced=False), pipeline=texture, presenter="cuda_amaze", pace="paced",
+                       require_swap_trace=True, require_stop_clock=True, expect_play=("0", "23.976", "1"))
+        self.assertEqual(result["issue_counts"], {})
+        self.assertEqual(result["window_swap_trace"]["swaps"], 9)
+
+    def test_no_other_smoke_line_disturbs_the_record(self):
+        lines = run()
+        known = {re.match(r"playback_smoke\.(\w+)", line[len(PREFIX):])[1] for line in lines}
+        known |= {"swap_ring", "swap_batch", "gpu_window_swaps"}
+        others = [PREFIX + fill(f, {"session": 1}) for f in SMOKE_FORMATS if re.match(r"playback_smoke\.(\w+)", f)[1] not in known]
+        self.assertGreater(len(others), 20)
+        mixed = [part for line in lines for part in (line, *others)]
+        self.assertEqual(audit(mixed, **self.CPU), audit(lines, **self.CPU))
+
+    def test_a_capped_record_is_refused(self):
+        lines = run()
+        self.assertIn("seen=9 rows=9", lines[5])
+        lines[5] = lines[5].replace("seen=9 rows=9", "seen=5000 rows=4096")
+        with self.assertRaisesRegex(ValueError, "missing or capped rows"):
+            audit(lines, **self.CPU)
+
+    def test_only_a_run_of_fresh_kernels_is_named_after_a_kernel(self):
+        # MLV_CPU_*: 0 unobserved, 1 bilinear, 2 amaze, 3 cache, 4 ambiguous
+        for observed, name in (([2] * 9, "amaze"), ([1] * 9, "bilinear"), ([3] + [2] * 8, "mixed"), ([2] * 8 + [0], "mixed"),
+                               ([2] * 8 + [4], "mixed"), ([3] * 9, "cache"), ([0] * 9, "unobserved"), ([4] * 9, "ambiguous")):
+            with self.subTest(observed=observed):
+                self.assertEqual(audit(run(observations=observed), engine_mode=1)["cpu_run"], name)
+        texture = handoffs.PIPELINES[4]
+        self.assertIsNone(audit(run(pipeline=texture), pipeline=texture, presenter="cuda_amaze")["cpu_run"])
+
+
+class PreparationLinesOfTheCurrentSource(unittest.TestCase):
+    BOUND = ("inputs_sha256", "raw_fixes_enabled", "binding_sha256", "open_generation", "play_scale")
+
+    def lines(self):
+        keys = "0:120:6100:4;936:140:6200:5"
+        cut = dict(position=0, cut_in=1, cut_out=937, checked=1, action_checked=1, file_loaded=1)
+        sampler = joined(re.search(r"QString recordFields\(\) const\s*\{\s*return " + LITERAL, source("DynamicLookAssistSampler.h"))[1])
+        gate = "play_gate.reserved"
+        return [
+            event("look_assist.dynamic.sample_start", cut_in=0, cut_out=936, anchor=468, exp=120, temp=6100, tint=4),
+            PREFIX + "interaction_trace event=look_assist.dynamic.sampler "
+            + fill(sampler, dict(mode="child", fallback="none", elapsed_ms=8750, curve_sha256="2" * 64)),
+            event("look_assist.dynamic.sample_complete", keyframes=2, dynamic=1, curve_source="measured", measured_keyframes=2,
+                  measured_dynamic=1, keys=keys, measured_keys=keys),
+            event("automation.look_assist_precheck", site="gui-smoke", eligible=1, wait_ms=9010, reason="candidate"),
+            event("gui_smoke.look_assist_settle", enabled=1, diagnostics_valid=1, wait_ms=9010, scene="shade"),
+            event("automation.look_assist_precheck", site="gui-smoke-measured", eligible=1, wait_ms=10322, reason="candidate"),
+            event(gate, site="gui-smoke-measured", pace_mode="native", **cut),
+            event("play.toggled.begin", **cut),
+            smoke("start", scale_request=1, **cut),
+            event("play.toggled.end", **cut),
+            event("play.triggered.begin", **cut),
+            event("play.triggered.end", which=-1, **cut),
+        ]
+
+    def verify(self, lines, **options):
+        raw = "\r\n".join(lines).encode("utf-8")
+        return preparation.verify(raw, hashlib.sha256(raw).hexdigest(), **options)
+
+    def test_the_order_and_cut_checks_read_the_current_lines(self):
+        self.assertEqual(self.verify(self.lines()), dict(keyframes=2, preparation_ms=9010, final_precheck_ms=10322, position=0))
+
+    def test_an_automatic_start_that_runs_before_the_keyframes_is_refused(self):
+        lines = self.lines()
+        with self.assertRaisesRegex(ValueError, "before keyframe"):
+            self.verify([lines[0], lines[8], *lines[1:8], *lines[9:]])
+
+    def test_a_log_without_the_grade_binding_never_earns_a_measured_grade(self):
+        # A build that prints no binding (PR 1089 adds it) proves order and cut only. Its fields are removed here so this
+        # keeps testing the unbound log after they land.
+        unbound = [re.sub(rf" (?:{'|'.join(self.BOUND)})=\S*", "", line) for line in self.lines()]
+        self.assertEqual(self.verify(unbound)["keyframes"], 2)
+        for options in (dict(require_measured=True), dict(require_play_scale=True)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.verify(unbound, **options)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,9 +1,9 @@
 #ifndef PLAYBACKFRAMEHANDOFF_H
 #define PLAYBACKFRAMEHANDOFF_H
 
-// Smoke diagnostics only. Enable frame telemetry and either the existing
-// present trace or MLVAPP_PLAYBACK_FRAME_HANDOFFS=1. The latter also covers
-// paced runs with no timing trace. No change to the timing trace format.
+// Smoke diagnostics only. Enable frame telemetry and
+// MLVAPP_PLAYBACK_FRAME_HANDOFFS=1, for paced and unpaced runs alike. The
+// present trace alone does not turn this on, and its format is unchanged.
 // Keep the two sizes distinct. The image is the rendered buffer, the recon
 // texture is the candidate supplied to the GPU path. Zero means unavailable.
 // Pipeline is GpuPlaybackPipelineStatus. Engine mode is a per-frame setting,
