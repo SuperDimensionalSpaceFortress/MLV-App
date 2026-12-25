@@ -788,6 +788,63 @@ class PipelinePartBudgetTests(unittest.TestCase):
         self.assertIn(group + "$", solo_pattern)
         self.assertEqual(made_solo(solo_pattern.replace(group + "$", group, 1)), longer)
 
+    def test_the_two_heavy_thread_identity_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT69-BUDGET-1: jobs 158781547335 and 158793276388 killed shard exact-69 at 240 s (exit 124).
+        # The three LookAssistAnalysisThreadIdentity tests are 116 s of its 166 s on a median runner, and two of them do that work.
+        for name in THREAD_IDENTITY_SOLOS:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual([shard.tests for shard in owners], [(name,)])
+                self.assertIn("-solo", owners[0].name)
+        # Only those two leave the window: the OpenMP settings test and the Clone and DynamicPipeline tests stay shared.
+        classes = ("LookAssistAnalysisThreadIdentity.", "LookAssistClone.", "LookAssistDynamicPipeline.")
+        alone = {shard.tests[0] for shard in self.shards if "-solo" in shard.name}
+        self.assertEqual({name for name in alone if name.startswith(classes)}, set(THREAD_IDENTITY_SOLOS))
+
+    def test_a_later_thread_identity_test_that_starts_with_a_solo_name_stays_shared(self) -> None:
+        # The end anchor, for each of the two in turn: a longer name is another test and stays shared, and every test, these
+        # included, is in exactly one shard. Without the anchor the longer name would get a shard of its own.
+        solo_pattern = _solo_pattern(self.part_job)
+        group = "^LookAssistAnalysisThreadIdentity\\.(" + "|".join(name.split(".", 1)[1] for name in THREAD_IDENTITY_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        later = {name + "Lite" for name in THREAD_IDENTITY_SOLOS} | {"LookAssistAnalysisThreadIdentity.EachPrimitiveIsListed"}
+        names = sorted(set(self.test_names) | later)
+
+        def made_solo(pattern: str) -> set[str]:
+            shards = plan.build_shards(names, _tests_per_shard(self.part_job), pattern)
+            self.assertEqual(sorted(name for shard in shards for name in shard.tests), names)
+            return {name for shard in shards if "-solo" in shard.name for name in shard.tests} & later
+
+        self.assertEqual(made_solo(solo_pattern), set())
+        for name in THREAD_IDENTITY_SOLOS:
+            with self.subTest(unanchored=name):
+                kept = [other.split(".", 1)[1] for other in THREAD_IDENTITY_SOLOS if other != name]
+                open_ended = "^LookAssistAnalysisThreadIdentity\\.(" + "|".join(kept) + ")$|^" + name.replace(".", "\\.")
+                self.assertEqual(made_solo(solo_pattern.replace(group, open_ended, 1)), {name + "Lite"})
+
+    def test_no_cut_of_the_windows_brings_the_thread_identity_group_near_the_bound(self) -> None:
+        # A test added earlier in the alphabet moves every later window by one name, so the group is priced for each of the 12
+        # ways a window can fall on it, on the slowest job measured. On 7eac4017 the worst cut was over the bound.
+        width = _tests_per_shard(self.part_job)
+        classes = ("LookAssistAnalysisThreadIdentity.", "LookAssistDynamicPipeline.")
+
+        def worst_seconds(pattern: str) -> float:
+            worst = 0
+            for shift in range(width):
+                names = [f"AAA.Pad{number:02d}" for number in range(shift)] + self.test_names
+                for shard in plan.build_shards(names, width, pattern):
+                    if any(name.startswith(classes) for name in shard.tests):
+                        worst = max(worst, plan.shard_millis(shard, self.weights))
+            return worst / 1000 * SLOWEST_MEASURED_JOB
+
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertLess(worst_seconds(solo_pattern), SHARD_BOUND_SECONDS)
+        # The same weights with the two tests back in their window are over it, so the check above can fail.
+        group = "|^LookAssistAnalysisThreadIdentity\\.(" + "|".join(name.split(".", 1)[1] for name in THREAD_IDENTITY_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
+
     def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
         # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
         # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
@@ -996,6 +1053,16 @@ def _one_letter_case_variants_made_solo(solo_pattern: str) -> list[str]:
         if solo.search(variant)
     ]
 
+
+# The two heavy LookAssistAnalysisThreadIdentity tests that run alone, in the order $soloPattern names them
+# (CI-FLAKE-PIPELINE-SHARD-EXACT69-BUDGET-1).
+THREAD_IDENTITY_SOLOS = (
+    "LookAssistAnalysisThreadIdentity.EachPrimitiveGivesTheSameBytesOnTheWorkerAtFourThreads",
+    "LookAssistAnalysisThreadIdentity.EachPrimitiveGivesTheSameBytesOnTheWorkerAtOneThread",
+)
+# The bound on one shard's process, and the slowest of 784 green part jobs (2026-12-17..24) against the median job.
+SHARD_BOUND_SECONDS = 240
+SLOWEST_MEASURED_JOB = 1.91
 
 # The six Look Assist RawLevelsPipeline tests that run alone (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1).
 RAW_LEVELS_LOOK_ASSIST_SOLOS = (
@@ -1843,17 +1910,24 @@ class PartSeedHeadSkewTests(unittest.TestCase):
             plan.assign_parts(self.shards, self.weights, self.part_count),
         )
 
-    def test_the_exact_table_before_the_split_plans_like_the_current_one(self) -> None:
+    def test_the_exact_table_before_the_split_plans_as_it_does_with_every_seed_written_out(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT69-BUDGET-1: this compared the older table's plan with the current table's, so no test weight
+        # could ever be refitted. What the padding promises is about the seeds: the same table, seeds padded or written out, is one plan.
         text = _pre_split_bytes()
         if text is None:
             self.skipTest(f"git history with {FIVE_PARTS_COMMIT}^ is not available")
         older = plan.load_weights_from_text(text)
         self.assertEqual(older["partSeedMillis"], SEEDS_BEFORE_FIVE_PARTS)
         self.assertEqual(plan.part_seeds(older, self.part_count), self.weights["partSeedMillis"])
+        padded_part_of, padded_load = plan.assign_parts(self.shards, older, self.part_count)
         self.assertEqual(
-            plan.assign_parts(self.shards, older, self.part_count),
-            plan.assign_parts(self.shards, self.weights, self.part_count),
+            (padded_part_of, padded_load),
+            plan.assign_parts(self.shards, dict(older, partSeedMillis=self.weights["partSeedMillis"]), self.part_count),
         )
+        # A head that still carries the older table runs every shard, on every part, inside the budget.
+        self.assertEqual(set(padded_part_of), {shard.name for shard in self.shards})
+        self.assertEqual(set(padded_part_of.values()), set(range(1, self.part_count + 1)))
+        self.assertEqual(parts_over_budget(padded_load), [])
 
     def test_a_table_with_no_seed_too_many_seeds_or_a_negative_seed_is_still_refused(self) -> None:
         base = {"defaultTestMillis": 1, "testMillis": {}}
