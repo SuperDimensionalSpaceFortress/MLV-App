@@ -5809,6 +5809,65 @@ int get_mlv_raw_frame_debayered_isolated_analysis_scaled(mlvObject_t * video,
     return 1;
 }
 
+/* THUMBNAIL-RAW-REUSE-1 (video_mlv.h): this thread's analysis scope and its one finished RAW-stage frame. */
+typedef struct
+{
+    const mlvObject_t * video; /* NULL: no scope open */
+    uint64_t max_bytes;
+    uint16_t * frame;          /* NULL: nothing kept */
+    uint64_t frame_bytes;
+    uint64_t hits;
+    uint64_t stores;
+    uint64_t peak_bytes;
+} mlv_analysis_frame_reuse_t;
+static MLV_THREAD_LOCAL mlv_analysis_frame_reuse_t g_mlv_analysis_reuse;
+static int64_t g_mlv_analysis_reuse_test_max_bytes = -1;
+
+static void mlv_analysis_reuse_drop_frame(void)
+{
+    free(g_mlv_analysis_reuse.frame);
+    g_mlv_analysis_reuse.frame = NULL;
+    g_mlv_analysis_reuse.frame_bytes = 0;
+}
+
+void mlvAnalysisFrameReuseEndForCurrentThread(void)
+{
+    mlv_analysis_reuse_drop_frame();
+    g_mlv_analysis_reuse.video = NULL;
+    g_mlv_analysis_reuse.max_bytes = 0;
+}
+
+int mlvAnalysisFrameReuseBeginForCurrentThread(mlvObject_t * video, uint64_t maxBytes)
+{
+    mlvAnalysisFrameReuseEndForCurrentThread();
+    if (!video || maxBytes == 0) return 0;
+    g_mlv_analysis_reuse.video = video;
+    g_mlv_analysis_reuse.max_bytes = maxBytes;
+    return 1;
+}
+
+void mlvAnalysisFrameReuseStatsForTesting(mlvAnalysisFrameReuseStats_t * stats)
+{
+    if (!stats) return;
+    stats->scope_active = g_mlv_analysis_reuse.video != NULL;
+    stats->hits = g_mlv_analysis_reuse.hits;
+    stats->stores = g_mlv_analysis_reuse.stores;
+    stats->retained_bytes = g_mlv_analysis_reuse.frame_bytes;
+    stats->peak_retained_bytes = g_mlv_analysis_reuse.peak_bytes;
+}
+
+void mlvResetAnalysisFrameReuseStatsForTesting(void)
+{
+    g_mlv_analysis_reuse.hits = 0;
+    g_mlv_analysis_reuse.stores = 0;
+    g_mlv_analysis_reuse.peak_bytes = g_mlv_analysis_reuse.frame_bytes;
+}
+
+void mlvSetAnalysisFrameReuseMaxBytesForTesting(int64_t maxBytes)
+{
+    __atomic_store_n(&g_mlv_analysis_reuse_test_max_bytes, maxBytes, __ATOMIC_RELEASE);
+}
+
 int getMlvRawFrameProcessedUint16(mlvObject_t * video,
                                   uint64_t frameIndex,
                                   uint16_t * outputFrame,

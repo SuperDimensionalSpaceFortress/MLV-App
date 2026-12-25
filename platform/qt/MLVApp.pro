@@ -403,6 +403,7 @@ HEADERS += MainWindow.h \
            LookAssistAnalysisPump.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \
+           AnalysisFrameReuseScope.h \
            CrashForensics.h \
            PlaybackConformPolicy.h \
            PlaybackSourceAdvanceTracker.h \

@@ -3,6 +3,7 @@
  "unit": "milliseconds",
  "source": "CI-TESTS-WALL-TIME-1: non-negative least squares over 2313 shard wall times from 42 green hosted Windows Product Oracles part jobs (14 tests.yml runs, 2026-11-29). Each shard is one equation: the sum of its tests equals its measured wall time (the gap between consecutive SHARD ... EXIT lines). Windows shift as tests are added, so across runs a test sits with different neighbours and the fit separates them; the even split used before priced part 3 about 1100 s under part 1. A test fitted below 3 s is not listed and costs defaultTestMillis, the mean of those tests.",
  "lookAssistRefitNote": "CI-FLAKE-PIPELINE-SHARD-EXACT69-BUDGET-1 refitted only the LookAssistAnalysisThreadIdentity, LookAssistClone and LookAssistDynamicPipeline rows: 98 green runs, 784 part jobs, 2026-12-17..24, each group time divided by its job's speed (median over the tests that run alone there). Measured: the three ThreadIdentity tests as one group, 115.6 s. Never apart in those runs, so their split is not measured: AtFourThreads keeps its 2026-11-29 fit, AtOneThread gets the rest less one default. DynamicPipeline rows are fits; ExactWbFitter, HeadlessApply and MultiFrame (34.7 s together), and SamplerQueued and ThreadLocal (17.5 s together), are even splits.",
+ "thumbnailRawReuseNote": "THUMBNAIL-RAW-REUSE-1: the ThumbnailRawReuse rows are local wall times of one run each on a shared host (18-36 % CPU busy), 2026-12-25, not a hosted fit.",
  "partSeedMillis": [
   847515,
   622750,
@@ -314,6 +315,14 @@
   "ReceiptGradeEngine.HandlerTranscriptionPixelParity": 6420,
   "SecuritySizing.ResizeAndImageKernelsRejectHostileDimensionsBeforeIndexing": 12350,
   "ShFrameStateProxy.StageCostBeforeAndAfterInformational": 3666,
+  "ThumbnailRawReuse.A1OneDecodeAndOneRawRunWhereThereWereTwo": 22077,
+  "ThumbnailRawReuse.A2EveryRenderKeepsItsPixels": 23439,
+  "ThumbnailRawReuse.A3TheJobGivesTheSameResultAndAspect": 41618,
+  "ThumbnailRawReuse.A4AnEditInTheMiddleRunsAgain": 43172,
+  "ThumbnailRawReuse.A5ACancelledJobKeepsNothing": 9180,
+  "ThumbnailRawReuse.A6TheMemoryCapHolds": 4241,
+  "ThumbnailRawReuse.A7AScopeStartsNoReadAhead": 4046,
+  "ThumbnailRawReuse.A8OnlyTheScopesThreadAndClipShare": 7991,
   "UpstreamSyncHardening.Jpeg2000ChannelTableIsRejectedBeforeAnyDecode": 6900
  }
 }
