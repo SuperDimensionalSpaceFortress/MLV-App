@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
 #include <QVector>
@@ -793,4 +794,125 @@ TEST(TranscodeRunner, ExactPathRuleKeepsFirstSuccessAndSeparatesCaseVariants)
         ASSERT_TRUE(ok.at(0) == upper);
         ASSERT_TRUE(ok.at(1) == lower);
     }
+}
+
+namespace {
+
+static bool makeWaitThenExitZeroTask(const QTemporaryDir &dir,
+                                     const QString &name,
+                                     const QString &readyFile,
+                                     const QString &goFile,
+                                     const QString &outputPath,
+                                     TranscodeTask *outTask)
+{
+#ifdef Q_OS_WIN
+    const QString scriptPath = QDir::toNativeSeparators(dir.filePath(name + QStringLiteral(".cmd")));
+    QFile f(scriptPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        return false;
+    }
+    const QByteArray body =
+        "@echo off\r\n"
+        "echo ready>\"%~1\"\r\n"
+        ":wait\r\n"
+        "if exist \"%~2\" exit /b 0\r\n"
+        "ping -n 1 127.0.0.1 >nul\r\n"
+        "goto wait\r\n";
+    if (f.write(body) != body.size()) {
+        return false;
+    }
+    f.close();
+    outTask->command = shellExe();
+    outTask->args = {QStringLiteral("/c"), scriptPath, QDir::toNativeSeparators(readyFile), QDir::toNativeSeparators(goFile)};
+    outTask->outputPath = outputPath;
+    return true;
+#else
+    Q_UNUSED(dir);
+    Q_UNUSED(name);
+    outTask->command = shellExe();
+    outTask->args = {QStringLiteral("-c"),
+                     QStringLiteral("trap '' TERM; printf ready > \"$1\"; while [ ! -f \"$2\" ]; do sleep 0.02; done; exit 0"),
+                     QStringLiteral("sh"),
+                     readyFile,
+                     goFile};
+    outTask->outputPath = outputPath;
+    return true;
+#endif
+}
+
+} // namespace
+
+TEST(TranscodeRunner, ChildExitingZeroAfterCancelIsNotImported)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString readyFile = dir.filePath(QStringLiteral("cancel_after.ready"));
+    const QString goFile = dir.filePath(QStringLiteral("cancel_after.go"));
+    QFile::remove(readyFile);
+    QFile::remove(goFile);
+    TranscodeTask task;
+    ASSERT_TRUE(makeWaitThenExitZeroTask(dir, QStringLiteral("wait_exit0"), readyFile, goFile, QStringLiteral("late_ok.mlv"), &task));
+
+    TranscodeJobRunner runner;
+    bool finishedFired = false;
+    bool cancelledOut = false;
+    bool taskOk = true;
+    QStringList succeededOut;
+    QObject::connect(&runner, &TranscodeJobRunner::taskCompleted, &runner, [&](int, bool ok, const QString &, const QString &) {
+        taskOk = ok;
+    });
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+        finishedFired = true;
+        succeededOut = s;
+        cancelledOut = c;
+    });
+
+    ASSERT_TRUE(runner.start({task}));
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); }));
+    runner.cancel();
+    QFile go(goFile);
+    ASSERT_TRUE(go.open(QIODevice::WriteOnly));
+    go.write("go");
+    go.close();
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired; }));
+    ASSERT_TRUE(cancelledOut);
+    ASSERT_FALSE(taskOk);
+    ASSERT_TRUE(succeededOut.isEmpty());
+    ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+}
+
+TEST(TranscodeRunner, CancelMidSamePathRewriteRemovesExactEarlierSuccess)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString readyFile = dir.filePath(QStringLiteral("rewrite_cancel.ready"));
+    const QString goFile = dir.filePath(QStringLiteral("rewrite_cancel.go"));
+    QFile::remove(readyFile);
+    QFile::remove(goFile);
+    const QString out = QStringLiteral("out.mlv");
+    TranscodeTask task2;
+    ASSERT_TRUE(makeWaitThenExitZeroTask(dir, QStringLiteral("rewrite_wait"), readyFile, goFile, out, &task2));
+
+    TranscodeJobRunner runner;
+    bool finishedFired = false;
+    QStringList succeededOut;
+    QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+        finishedFired = true;
+        succeededOut = s;
+    });
+
+    ASSERT_TRUE(runner.start({
+        {shellExe(), exitArgs(0), out},
+        task2,
+    }));
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); }));
+    runner.cancelAndWait(0);
+    ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+    QFile go(goFile);
+    ASSERT_TRUE(go.open(QIODevice::WriteOnly));
+    go.write("go");
+    go.close();
+    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+    ASSERT_TRUE(succeededOut.isEmpty());
+    ASSERT_TRUE(runner.succeededOutputs().isEmpty());
 }

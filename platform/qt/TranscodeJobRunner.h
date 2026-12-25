@@ -81,6 +81,7 @@ public:
         ++m_batchGeneration;
         ++m_generation;
         m_cancelled = false;
+        m_activeTaskCancelled = false;
         m_cancelBudgetSpent = false;
         m_hasActiveProcess = false;
         // Detach any prior QProcess so synchronous FailedToStart/finished replacement
@@ -104,6 +105,13 @@ public:
         }
         m_cancelled = true;
         if (m_process && m_process->state() != QProcess::NotRunning) {
+            if (m_hasActiveProcess
+                && m_activeProcessStarted
+                && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
+                && !hasProcessExitedZero(m_process)) {
+                m_activeTaskCancelled = true;
+                m_succeededOutputs.removeAll(m_tasks.at(m_activeIndex).outputPath);
+            }
             m_process->terminate();
             if (!m_killTimer.isActive() || m_killGeneration != m_generation) {
                 m_killGeneration = m_generation;
@@ -137,7 +145,21 @@ public:
             }
 #endif
         }
+        const bool exitedZeroBeforeCancel =
+            !m_activeTaskCancelled
+            && m_hasActiveProcess
+            && m_activeProcessStarted
+            && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
+            && proc
+            && hasProcessExitedZero(proc.data());
         if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
+            if (!exitedZeroBeforeCancel
+                && m_hasActiveProcess
+                && m_activeProcessStarted
+                && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()) {
+                m_activeTaskCancelled = true;
+                m_succeededOutputs.removeAll(m_tasks.at(m_activeIndex).outputPath);
+            }
             proc->terminate();
             if (halfWait > 0) {
                 if (!proc->waitForFinished(halfWait)) {
@@ -158,11 +180,7 @@ public:
         }
         if (m_batchGeneration == batchGen) {
             const bool alreadyNotRunning = (!proc || proc->state() == QProcess::NotRunning);
-            if (m_hasActiveProcess
-                && m_activeProcessStarted
-                && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
-                && proc
-                && hasProcessExitedZero(proc.data())) {
+            if (exitedZeroBeforeCancel) {
                 const QString completedPath = m_tasks.at(m_activeIndex).outputPath;
                 if (!m_succeededOutputs.contains(completedPath)) {
                     m_succeededOutputs.append(completedPath);
@@ -172,6 +190,7 @@ public:
                 m_killTimer.stop();
                 m_hasActiveProcess = false;
                 m_activeProcessStarted = false;
+                m_activeTaskCancelled = false;
                 m_slotBusy = false;
             } else {
                 m_cancelBudgetSpent = true;
@@ -288,11 +307,14 @@ private:
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
 
-                    const bool ok = (exitStatus == QProcess::NormalExit
+                    const bool wasTaskCancelled = m_activeTaskCancelled;
+                    m_activeTaskCancelled = false;
+                    const bool ok = (!wasTaskCancelled
+                                     && exitStatus == QProcess::NormalExit
                                      && exitCode == 0);
                     QString err;
                     if (!ok) {
-                        if (m_cancelled) {
+                        if (wasTaskCancelled || m_cancelled) {
                             err = QStringLiteral("Cancelled");
                         } else if (exitStatus != QProcess::NormalExit) {
                             err = QStringLiteral("Process crashed (%1)").arg(task.outputPath);
@@ -305,7 +327,7 @@ private:
                         if (!m_succeededOutputs.contains(task.outputPath)) {
                             m_succeededOutputs.append(task.outputPath);
                         }
-                    } else if (!m_cancelled) {
+                    } else if (!wasTaskCancelled && !m_cancelled) {
                         m_errors.append(err);
                     }
                     const quint64 batchGen = m_batchGeneration;
@@ -334,6 +356,7 @@ private:
                     ++m_generation;
                     m_hasActiveProcess = false;
                     m_activeProcessStarted = false;
+                    m_activeTaskCancelled = false;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
                     const QString err = m_cancelled
@@ -387,6 +410,7 @@ private:
         const QString outputPath = task.outputPath;
         m_hasActiveProcess = true;
         m_activeProcessStarted = false;
+        m_activeTaskCancelled = false;
         const quint64 batchGen = m_batchGeneration;
         const quint64 launchGen = m_generation;
         QPointer<TranscodeJobRunner> self(this);
@@ -421,6 +445,7 @@ private:
     bool m_hasActiveProcess = false;
     bool m_activeProcessStarted = false;
     bool m_cancelled = false;
+    bool m_activeTaskCancelled = false;
     bool m_cancelBudgetSpent = false;
 };
 
