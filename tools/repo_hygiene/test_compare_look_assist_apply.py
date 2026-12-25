@@ -279,9 +279,15 @@ class CompareLookAssistApply(unittest.TestCase):
 class DynamicCompletionTests(unittest.TestCase):
     start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
                  "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0 raw_fixes_enabled=1 inputs_sha256=" + "a" * 64)
+    four_keys = "0:0:6000:0;30:10:5900:0;60:20:5800:1;90:30:5700:2"
     done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
-                "keyframes=4 dynamic=1 trim_exp=0 trim_temp=0 trim_tint=0 curve_sha256=" + "b" * 64
+                "keyframes=4 dynamic=1 curve_source=measured measured_keyframes=4 measured_dynamic=1"
+                " trim_exp=0 trim_temp=0 trim_tint=0 keys=" + four_keys + " measured_keys=" + four_keys
+                + " curve_sha256=" + "b" * 64
                 + " measured=1 binding_sha256=" + "c" * 64 + " open_generation=3")
+    # The same line for a clip whose samples collapsed to one key.
+    single = done.replace("keyframes=4", "keyframes=1").replace("dynamic=1", "dynamic=0").replace(
+        four_keys, "0:0:6000:0")
     refresh = line("10.951", "0x1", "frame_refresh.request",
                    "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 play_checked=0 position=0")
     toggle = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
@@ -439,7 +445,7 @@ class DynamicCompletionTests(unittest.TestCase):
             self.assertEqual(bool(result["failures"]), value == 2**64)
 
     def test_strict_completion_needs_a_non_anchor_sample(self):
-        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
+        done = self.single
         for last in (0, 1):
             start = self.start.replace("anchor=30", "anchor=0").replace("cut_out=90", f"cut_out={last}")
             trace = self.trace(start, done, self.refresh, self.play.replace("cut_out=91", f"cut_out={last + 1}"))
@@ -656,7 +662,7 @@ class DynamicCompletionTests(unittest.TestCase):
         self.assertEqual("identical", compare.run(good, gpu, require_dynamic=True)["verdict"])
 
     def test_partial_pass_or_changed_play_binding_is_not_a_completed_replay(self):
-        for done in (self.done, self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")):
+        for done in (self.done, self.single):
             for before, after in (("measured=1", ""), ("measured=1", "measured=0"),
                                   ("binding_sha256=" + "c"*64, "binding_sha256=" + "d"*64),
                                   ("open_generation=3", "open_generation=4"), ("open_generation=3", "")):
@@ -700,7 +706,8 @@ class DynamicCompletionTests(unittest.TestCase):
 
         good = done()
         self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
-        trimmed = done(curve_source="live_trim", trim_exp="5")
+        trimmed = done(curve_source="live_trim", trim_exp="5", keys="0:15:6000:0;90:-15:5800:-3")
+        self.assertFalse(compare.run(trimmed, trimmed, require_dynamic=True)["failures"])
         self.assertEqual("differs", compare.run(good, trimmed, require_dynamic=True)["verdict"])
         for changed in ({"measured": "0"}, {"curve_source": "saved_edit"}):
             with self.subTest(changed=changed):
@@ -708,9 +715,58 @@ class DynamicCompletionTests(unittest.TestCase):
                 self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
 
     def test_stable_clip_can_finish_with_one_keyframe(self):
-        done = self.done.replace("keyframes=4 dynamic=1", "keyframes=1 dynamic=0")
-        trace = self.trace(self.start, done, self.refresh, self.play)
+        trace = self.trace(self.start, self.single, self.refresh, self.play)
         self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+
+    def _keyed(self, **changed):
+        """The player's completion line for a trim of +5 exposure, with some fields changed; None leaves one out."""
+        values = {"keyframes": "2", "dynamic": "1", "curve_source": "live_trim", "measured_keyframes": "2",
+                  "measured_dynamic": "1", "trim_exp": "5", "trim_temp": "0", "trim_tint": "0",
+                  "keys": "0:10:6000:0;90:-20:5800:-3", "measured_keys": "0:5:6000:0;90:-25:5800:-3",
+                  "curve_sha256": "b" * 64, "measured": "1", "binding_sha256": "c" * 64, "open_generation": "3"}
+        text = " ".join(f"{key}={value}" for key, value in {**values, **changed}.items() if value is not None)
+        return self.trace(self.start, line("10.950", "0x1", "look_assist.dynamic.sample_complete", text),
+                          self.refresh, self.play)
+
+    def test_delivered_keys_must_be_the_measured_keys_plus_the_trim(self):
+        good = self._keyed()
+        self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+        for changed in ({"measured_keys": "0:20:6000:0;90:-25:5800:-3"},      # another measurement
+                        {"measured_keys": ""}, {"measured_keys": "true"}, {"measured_keys": None},
+                        {"keys": ""}, {"keys": "true"}, {"keys": None},
+                        {"keys": "0:11:6000:0;90:-20:5800:-3"}, {"keys": "0:10:6000:0;90:-20:5800:-2"},
+                        {"keys": "0:10:6010:0;90:-20:5800:-3"}, {"keys": "0:10:6000:0;89:-20:5800:-3"},
+                        {"measured_keys": "0:5:6000:0;90:-25:5800:-3;"},
+                        {"measured_keys": "0:+5:6000:0;90:-25:5800:-3"}, {"measured_keys": "0:05:6000:0;90:-25:5800:-3"},
+                        {"measured_keys": "0:5:6000;90:-25:5800:-3"}, {"measured_keyframes": "3"},
+                        {"measured_keyframes": None}, {"measured_dynamic": "0"}, {"measured_dynamic": None},
+                        {"keyframes": "3"}, {"trim_exp": "6"}, {"trim_temp": "10"}, {"trim_tint": "1"},
+                        {"curve_source": "measured"}, {"curve_source": "saved_edit"}, {"curve_source": "other"},
+                        {"curve_source": None}):
+            with self.subTest(changed=changed):
+                bad = self._keyed(**changed)
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_keys_must_be_ordered_inside_the_cut_and_inside_the_sliders(self):
+        for keys in ("90:5:6000:0;0:5:6000:0", "0:5:6000:0;0:5:6000:0", "0:5:6000:0;91:5:6000:0",
+                     "-1:5:6000:0;90:5:6000:0", "0:401:6000:0;90:5:6000:0", "0:5:1999:0;90:5:6000:0",
+                     "0:5:6000:101;90:5:6000:0"):
+            with self.subTest(keys=keys):
+                bad = self._keyed(keys=keys, measured_keys=keys, trim_exp="0", curve_source="measured")
+                self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        edge = "0:-400:2000:-100;90:400:10000:100"
+        good = self._keyed(keys=edge, measured_keys=edge, trim_exp="0", curve_source="measured")
+        self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+
+    def test_a_trim_past_the_slider_end_stops_there(self):
+        good = self._keyed(keys="0:400:6000:0;90:-20:5800:-3", measured_keys="0:398:6000:0;90:-25:5800:-3")
+        self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
+        bad = self._keyed(keys="0:399:6000:0;90:-20:5800:-3", measured_keys="0:398:6000:0;90:-25:5800:-3")
+        self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        # Two measurements that end at the same slider limit are still two measurements.
+        other = self._keyed(keys="0:400:6000:0;90:-20:5800:-3", measured_keys="0:399:6000:0;90:-25:5800:-3")
+        self.assertFalse(compare.run(other, other, require_dynamic=True)["failures"])
+        self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
 
 
 if __name__ == "__main__":

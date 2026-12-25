@@ -32,6 +32,7 @@
 #include <QTextStream>
 #include <QVector>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <map>
@@ -6257,7 +6258,7 @@ TEST(LookAssistScene, CalibrationWaitSweepNeverPlaysEarlyAndNeverOutlivesItsEnd)
         now += Ms( automatedLookTimeoutMs - leftMs );
         const auto begun = now;
 
-        bool waiting = true, sampling = false, applied = false;
+        bool waiting = true, sampling = false, applied = false, finished = false;
         quint64 generation = 7, refused = 0;
         int sampledAt = never, plays = 0, refusals = 0, nextEnd = -1, smokeEnd = -1;
         const char *smokeReason = nullptr;
@@ -6273,7 +6274,7 @@ TEST(LookAssistScene, CalibrationWaitSweepNeverPlaysEarlyAndNeverOutlivesItsEnd)
         {
             now = begun + Ms( t );
             const bool inTime = t < leftMs;
-            if( waiting && t % previewMs == 0 && t >= settleMs )
+            if( waiting && t % previewMs == 0 && t >= settleMs && takeCalibrationPreview( finished, t, boundMs ) )
             {
                 waiting = false;      // the restart: a new sampler generation
                 ++generation;
@@ -6307,7 +6308,7 @@ TEST(LookAssistScene, CalibrationWaitSweepNeverPlaysEarlyAndNeverOutlivesItsEnd)
         }
 
         const int seen = settleMs == never ? never : ( ( settleMs + previewMs - 1 ) / previewMs ) * previewMs;
-        const bool settled = seen <= boundMs;
+        const bool settled = seen < boundMs;   // a preview at the bound itself is late
         const int workEnd = settled ? seen + sampleMs : boundMs;
         const bool delivered = settled && workEnd < leftMs;
         // Work that ends on the deadline tick itself is refused, never applied.
@@ -6330,6 +6331,135 @@ TEST(LookAssistScene, CalibrationWaitSweepNeverPlaysEarlyAndNeverOutlivesItsEnd)
                         for( bool oldCurve : { false, true } )
                             run( settleMs, previewMs, boundMs, sampleMs, leftMs, oldCurve );
     ASSERT_TRUE( played > 1000 && failed > 1000 && timedOut > 1000 );   // the sweep crosses every bound on both sides
+}
+
+// The limit of the Dual ISO calibration wait: a settled preview, the timeout and a cancel, each one step before, at and one
+// step after it, in every order that events of the same moment can be handled. Whatever comes first ends the wait, once. A
+// preview at the limit or later never restarts sampling and never ends the wait either. Fake clock only.
+TEST(LookAssistScene, ACalibrationPreviewAtOrAfterTheLimitIsLeftToTheTimeout)
+{
+    using namespace look_assist_lifecycle;
+    constexpr qint64 bound = 5000;
+    enum { Preview, Timeout, Cancel };
+    int restarted = 0, timedOut = 0, cancelled = 0;
+    std::vector<int> order{ Preview, Timeout, Cancel };
+    do
+    {
+        for( qint64 preview : { bound - 1, bound, bound + 1 } )
+            for( qint64 timeout : { bound - 1, bound, bound + 1 } )   // a coarse timer can be early or late
+                for( qint64 cancel : { bound - 1, bound, bound + 1 } )
+                {
+                    const qint64 at[] = { preview, timeout, cancel };
+                    std::vector<int> events = order;
+                    std::stable_sort( events.begin(), events.end(), [&]( int a, int b ) { return at[a] < at[b]; } );
+                    bool finished = false;
+                    std::vector<int> ends;
+                    for( int event : events )
+                    {
+                        if( event == Preview )
+                        {
+                            if( takeCalibrationPreview( finished, at[event], bound ) ) ends.push_back( event );
+                        }
+                        else if( !finished )
+                        {
+                            finished = true;
+                            ends.push_back( event );
+                        }
+                    }
+                    const int first = events[0] == Preview && preview >= bound ? events[1] : events[0];
+                    ASSERT_EQ( size_t( 1 ), ends.size() );
+                    ASSERT_EQ( first, ends.front() );
+                    ASSERT_TRUE( finished );
+                    ++( first == Preview ? restarted : first == Timeout ? timedOut : cancelled );
+                }
+    } while( std::next_permutation( order.begin(), order.end() ) );
+    ASSERT_EQ( 162, restarted + timedOut + cancelled );
+    ASSERT_TRUE( restarted > 0 && timedOut > 0 && cancelled > 0 );
+    bool open = false;
+    ASSERT_TRUE( takeCalibrationPreview( open, 0, bound ) && open );
+    ASSERT_FALSE( takeCalibrationPreview( open, 0, bound ) );   // only once
+
+    // The handler decides on that one reading, before it closes the wait, and logs the same reading.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int from = src.indexOf( QStringLiteral("auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,") );
+    const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
+    ASSERT_TRUE( from > 0 && to > from );
+    const QString handler = src.mid( from, to - from );
+    ASSERT_EQ( 1, handler.count( QStringLiteral("waitTimer->elapsed()") ) );
+    ASSERT_TRUE( handler.contains( QStringLiteral(
+        "const qint64 waitedMs = waitTimer->elapsed(); "
+        "if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, kAutoCalibrationWaitBoundMs ) ) return; "
+        "clearDynamicAutoCalibrationWait();") ) );
+    ASSERT_TRUE( handler.contains( QStringLiteral(".arg( static_cast<qulonglong>( waitedMs ) )") ) );
+}
+
+// A RAW edit after the delivery: the proof holds the grade the sample was measured on, and Play needs that same grade.
+TEST(LookAssistScene, AGradeEditedAfterTheDeliveryIsNotTheMeasuredOne)
+{
+    using namespace look_assist_lifecycle;
+    const QByteArray launch( 32, 'a' ), edited( 32, 'b' );
+    ASSERT_TRUE( compareSampledGrade( launch, launch, false ) == SampledGrade::Same );
+    ASSERT_TRUE( compareSampledGrade( launch, edited, false ) == SampledGrade::Changed );
+    ASSERT_TRUE( compareSampledGrade( launch, edited, true ) == SampledGrade::Unknown );
+    ASSERT_TRUE( compareSampledGrade( launch, launch, true ) == SampledGrade::Unknown );
+    ASSERT_TRUE( compareSampledGrade( launch, QByteArray(), false ) == SampledGrade::Unknown );
+    ASSERT_TRUE( compareSampledGrade( QByteArray(), QByteArray(), false ) == SampledGrade::Unknown );
+    ASSERT_TRUE( compareSampledGrade( QByteArray(), launch, false ) == SampledGrade::Unknown );
+
+    // One key: the sliders are the look. Several keys: the keys are, and the proof compares those already.
+    const QByteArray constant = sampledGrade( launch, 1, 40, 5600, -3 );
+    ASSERT_TRUE( constant == sampledGrade( launch, 1, 40, 5600, -3 ) );
+    ASSERT_FALSE( constant == sampledGrade( launch, 1, 41, 5600, -3 ) );
+    ASSERT_FALSE( constant == sampledGrade( launch, 1, 40, 5610, -3 ) );
+    ASSERT_FALSE( constant == sampledGrade( launch, 1, 40, 5600, -2 ) );
+    ASSERT_FALSE( constant == sampledGrade( edited, 1, 40, 5600, -3 ) );
+    ASSERT_TRUE( sampledGrade( launch, 2, 41, 5600, -3 ) == launch );
+    ASSERT_TRUE( sampledGrade( QByteArray(), 1, 40, 5600, -3 ).isEmpty() );
+
+    // The gate: an edited grade is refused at once, unless something else is still working on the look.
+    const auto stateFor = []( bool changed, bool landed, bool sampling, bool fallback )
+    {
+        AutomatedLook look;
+        look.enabled = look.needsCurve = true;
+        look.gradeLanded = landed;
+        look.safetyFallback = fallback;
+        look.curveApplied = !changed;
+        look.gradeChanged = changed;
+        look.setDynamicWork( sampling, false, 0, 9 );
+        return look;
+    };
+    ASSERT_TRUE( stateFor( false, true, false, false ).ready() );
+    const auto refused = stateFor( true, true, false, false );
+    ASSERT_FALSE( refused.ready() );
+    ASSERT_EQ( std::string( "LOOK_ASSIST_FAILED" ), std::string( refused.refusal( true, 0, false ) ) );
+    ASSERT_FALSE( stateFor( true, true, true, false ).failed );    // a new sample is on its way
+    ASSERT_FALSE( stateFor( true, false, false, false ).failed );  // the look is landing again
+    ASSERT_TRUE( stateFor( true, true, false, true ).ready() );    // no curve is needed
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    ASSERT_TRUE( src.contains( QStringLiteral("sampledAnchor, measuredKeys, acceptedDeliveredKeys, "
+        "look_assist_lifecycle::sampledGrade( launchGrade, landedCurve.keyframes.size(),") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral(
+        "return measuredLookCurveGrade( curve ) == look_assist_lifecycle::SampledGrade::Same; }") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral(
+        "return look_assist_lifecycle::compareSampledGrade( m_completedLookSample.grade,") ) );
+    // The external dark frame is part of the grade by its content, and the sampler gets the one on screen to compare.
+    const int grade = src.indexOf( QStringLiteral("QByteArray MainWindow::dynamicSamplingGrade(") );
+    const int replay = src.indexOf( QStringLiteral("QString MainWindow::dynamicReplayBinding("), grade );
+    ASSERT_TRUE( grade > 0 && replay > grade );
+    ASSERT_TRUE( src.mid( grade, replay - grade ).contains( QStringLiteral(
+        "writer.writeAttribute( QStringLiteral(\"darkFrame\"), QString::fromLatin1( "
+        "DynamicLookAssistSampler::darkFrameId( m_pMlvObject ) ) );") ) );
+    ASSERT_TRUE( src.contains( QStringLiteral(
+        "job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject ); "
+        "job.rawStateMatches = rawMatches && !job.liveDarkFrame.isEmpty(); }") ) );
+    // The sampler also gets the clip on screen, to refuse a private open that reads another index.
+    ASSERT_TRUE( src.contains( QStringLiteral(
+        "if( job.requireSourceIdentity ) job.openClip = "
+        "std::make_shared<const DynamicLookAssistSampler::ClipCopy>( *m_pMlvObject );") ) );
+    const int state = src.indexOf( QStringLiteral("AutomatedLook MainWindow::automatedLookState()") );
+    const int changed = src.indexOf( QStringLiteral("look.gradeChanged ="), state );
+    ASSERT_TRUE( state > 0 && changed > state && changed < src.indexOf( QStringLiteral("look.setDynamicWork("), state ) );
 }
 
 TEST(LookAssistScene, AutomatedLookChargesSetupAndRemeasuresAfterEachPump)

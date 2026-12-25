@@ -23,6 +23,17 @@ struct DynamicLookAssistRequest
     Job job;
     QByteArray nonce;         // 32 hex characters, fresh per launch
     quint64 generation = 0;
+    qint64 leftMs = noDeadline;   // until job.deadline when the request was made: the two processes share no clock
+
+    static constexpr qint64 noDeadline = -1;
+    static constexpr qint64 maxLeftMs = 24 * 3600 * 1000;
+
+    static qint64 leftUntil(std::chrono::steady_clock::time_point deadline)
+    {
+        if (deadline == std::chrono::steady_clock::time_point::max()) return noDeadline;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+        return qBound<qint64>(1, left.count(), maxLeftMs);
+    }
 
     /* The packet, or empty when the job is outside what the child accepts. parts: the clip identity (64 hex characters). */
     QByteArray encode(const QByteArray &parts, Writer writer) const
@@ -50,7 +61,7 @@ struct DynamicLookAssistRequest
                << c.maxExposureExcursion << c.maxMiredExcursion << c.maxTintExcursion
                << linKind
                << cal.diso_pattern << cal.diso_auto_correction
-               << cal.diso_ev_correction << cal.diso_black_delta;
+               << cal.diso_ev_correction << cal.diso_black_delta << leftMs;
         if (stream.status() != QDataStream::Ok) return {};
         if (linKind == 2) body += job.liveLinearisation;
         body += nonce;
@@ -90,7 +101,7 @@ struct DynamicLookAssistRequest
                >> c.maxExposureExcursion >> c.maxMiredExcursion >> c.maxTintExcursion
                >> linKind
                >> j.calibration.diso_pattern >> j.calibration.diso_auto_correction
-               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta;
+               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> next.leftMs;
         if (format != version || stream.status() != QDataStream::Ok || linKind > 2
             || !next.generation)
             return false;
@@ -110,7 +121,7 @@ struct DynamicLookAssistRequest
     }
 
 private:
-    static constexpr quint32 version = 2;
+    static constexpr quint32 version = 3;
     static constexpr int digestBytes = 32;
 
     static bool hex(const QByteArray &value, int length)
@@ -136,6 +147,7 @@ private:
         return !job.clipPath.isEmpty() && !job.clipPath.contains(QChar::Null)
             && job.cutIn0 >= 0 && job.cutIn0 < job.cutOut0
             && job.workerCount >= 1 && job.workerCount <= 4
+            && (leftMs == noDeadline || (leftMs >= 1 && leftMs <= maxLeftMs))
             && (job.downscaleFactor == 6 || job.downscaleFactor == 8
                 || job.downscaleFactor == 10 || job.downscaleFactor == 12)
             && a.frameIndex >= job.cutIn0 && a.frameIndex <= job.cutOut0

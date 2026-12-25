@@ -79,6 +79,33 @@ _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.s
                    "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
                    "frame_refresh.request") + _PLAY_EVENTS
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
+_CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
+
+
+def _curve_keys(text, first, last):
+    """The (frame, exp, temp, tint) keys of one written curve, or None when the player cannot have written it.
+
+    Mirrors LookAssistKeyframeCurve::parse, and holds every key inside the cut that was sampled.
+    """
+    keys = []
+    for entry in (text or "").split(";"):
+        match = _CURVE_KEY_RX.fullmatch(entry)
+        if not match:
+            return None
+        key = tuple(int(value) for value in match.groups())
+        if not (keys[-1][0] + 1 if keys else first) <= key[0] <= last:
+            return None
+        if any(not low <= value <= high for value, (low, high) in zip(key[1:], _SLIDER_LIMITS.values())):
+            return None
+        keys.append(key)
+    return keys
+
+
+def _trimmed(keys, trim):
+    """Mirrors LookAssistKeyframeCurve::applyManualOffset: each slider stops at its end."""
+    return [key[:1] + tuple(min(high, max(low, value + offset))
+                            for value, offset, (low, high) in zip(key[1:], trim, _SLIDER_LIMITS.values()))
+            for key in keys]
 
 
 def parse_log(text, *, strict_inputs=False):
@@ -329,7 +356,8 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: invalid sample schedule at line {number}"
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
-            keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256", "binding_sha256")
+            keys = ("keyframes", "dynamic", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
+                    "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256")
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
             if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
@@ -343,6 +371,17 @@ def dynamic_replay(rows, arm):
             if (state != "sampling" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
                     or fields.get("dynamic") != str(int(count > 1))):
                 return events, f"{arm}: invalid dynamic completion at line {number}"
+            delivered, sampled = (_curve_keys(fields.get(k), cut_in, cut_out) for k in ("keys", "measured_keys"))
+            if (not delivered or not sampled or len(delivered) != count
+                    or fields.get("measured_keyframes") != str(len(sampled))
+                    or fields.get("measured_dynamic") != str(int(len(sampled) > 1))):
+                return events, f"{arm}: missing or invalid curve keys at line {number}"
+            trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
+            # The delivered curve can only be this measurement, moved by the trim the user made meanwhile.
+            if None in trim or delivered != _trimmed(sampled, trim):
+                return events, f"{arm}: the delivered keys are not the measured keys plus the trim at line {number}"
+            if fields.get("curve_source") != ("measured" if delivered == sampled else "live_trim"):
+                return events, f"{arm}: curve_source contradicts the keys at line {number}"
             state = "completed"
         elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
             keys = ("position",)
@@ -399,6 +438,8 @@ def dynamic_replay(rows, arm):
         else:
             continue
         for key in keys:
+            if key in ("curve_source", "keys", "measured_keys"):
+                continue  # checked above
             if key in ("inputs_sha256", "curve_sha256", "binding_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):
                     return events, f"{arm}: missing or invalid {event}.{key} at line {number}"

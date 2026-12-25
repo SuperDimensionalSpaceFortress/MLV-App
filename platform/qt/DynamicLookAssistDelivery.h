@@ -215,7 +215,8 @@ private:
 };
 
 /* The child's side: decode one request, run the ordinary sampler on it and build the reply. Runs in a QCoreApplication of
- * its own, before that application's first event loop. The player owns every time limit: it ends the child, this never does. */
+ * its own, before that application's first event loop. The player owns every time limit and ends the child. The
+ * one limit sent along is the job's own deadline, at which the sampler here stops too. */
 class DynamicLookAssistWorker
 {
 public:
@@ -237,6 +238,8 @@ public:
         if (!Request::decode(packet, path, parts(path), writer, request)) return {};
         QObject receiver;
         request.job.receiptIdentity = &receiver;
+        if (request.leftMs != Request::noDeadline)
+            request.job.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(request.leftMs);
         Sampler sampler;
         uint64_t generation = 0;
         QByteArray response;

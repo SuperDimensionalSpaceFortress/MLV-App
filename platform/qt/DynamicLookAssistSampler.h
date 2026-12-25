@@ -55,6 +55,59 @@ public:
         return QCryptographicHash::hash( bytes, QCryptographicHash::Sha256 ).toHex();
     }
 
+    // What clipIndex() reads of an open clip. Only immutable indexed fields are copied (never live worker
+    // counters, mutable VIDF headers, or mutex state). The copy is quick, also for a clip with millions of frames; the
+    // digest is computed on the sampler thread.
+    struct ClipCopy
+    {
+        mlvObject_t clip = {};
+        std::vector<frame_index_t> frames;
+        std::vector<uint16_t> table;
+
+        explicit ClipCopy( const mlvObject_t &open )
+        {
+            clip.RAWI = open.RAWI;
+            clip.original_black_level = open.original_black_level;
+            clip.original_white_level = open.original_white_level;
+            clip.MLVI = open.MLVI;
+            clip.RAWC = open.RAWC;
+            clip.IDNT = open.IDNT;
+            clip.EXPO = open.EXPO;
+            clip.WBAL = open.WBAL;
+            clip.DISO = open.DISO;
+            clip.DARK = open.DARK;
+            clip.dark_frame_offset = open.dark_frame_offset;
+            clip.filenum = open.filenum;
+            clip.frames = open.frames;
+            if( open.video_index && open.frames > 0 )
+            {
+                frames.assign( open.video_index, open.video_index + open.frames );
+                clip.video_index = frames.data();
+            }
+            if( open.linearise_lut )
+            {
+                table.assign( open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES );
+                clip.linearise_lut = table.data();
+            }
+        }
+        ClipCopy( const ClipCopy & ) = delete;
+        ClipCopy &operator=( const ClipCopy & ) = delete;
+    };
+
+    // Identifies the external dark frame that a clip has loaded; empty when it has none. Only for a comparison in this process.
+    static QByteArray darkFrameId( mlvObject_t *clip )
+    {
+        if( !clip || !clip->llrawproc ) return {};
+        QByteArray id;
+        pthread_mutex_lock( &clip->llrawproc_mutex );
+        const auto *raw = clip->llrawproc;
+        if( raw->dark_frame_loaded_mode == 1 /* DF_EXT */ && raw->dark_frame_data && raw->dark_frame_size )
+            id = QByteArray::number( raw->dark_frame_size ) + '/' + QByteArray::number( raw->dark_frame_hdr.black_level )
+                + '/' + QByteArray::number( qulonglong( qHashBits( raw->dark_frame_data, raw->dark_frame_size, 1 ) ) );
+        pthread_mutex_unlock( &clip->llrawproc_mutex );
+        return id;
+    }
+
     struct Job
     {
         uint64_t generation = 0;
@@ -73,6 +126,10 @@ public:
         bool requireSourceIdentity = false;
         // Whether the receipt sampled is the RAW state on screen at launch. The player's own fact: it is not sent to a child.
         bool rawStateMatches = true;
+        // The player's own facts too. The clip on screen: a private open that reads another index is refused. The external
+        // dark frame on screen: a sample taken with another one is not measured. Null or empty when there is nothing to compare.
+        std::shared_ptr<const ClipCopy> openClip;
+        QByteArray liveDarkFrame;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
@@ -643,6 +700,19 @@ private:
             deliver( task, std::move( result ) );
             return;
         }
+        // The segments can be the same and still be read with another index: a .MAPP replaced after the player opened the
+        // clip leads to other frames. Refused before a frame is sampled, for each private clip.
+        const QByteArray openIndex = task.job.openClip ? clipIndex( &task.job.openClip->clip ) : QByteArray();
+        const auto readsTheOpenIndex = [&openIndex]( const mlvObject_t *obj )
+        {
+            return openIndex.isEmpty() || clipIndex( obj ) == openIndex;
+        };
+        if( !readsTheOpenIndex( privateMlv ) )
+        {
+            closeConfiguredClip( privateMlv );
+            deliver( task, std::move( result ) );
+            return;
+        }
         if( !isCancelled() )
         {
             lookassist::LookAssistKeyframeCurve curve;
@@ -660,7 +730,7 @@ private:
                 mlvObject_t *extra = openConfiguredClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade );
                 if( extra && sameGrade == graded )
                 {
-                    if( checkSourceIdentity && !matchesExpectedSource( extra ) )
+                    if( ( checkSourceIdentity && !matchesExpectedSource( extra ) ) || !readsTheOpenIndex( extra ) )
                     {
                         closeConfiguredClip( extra );
                         sourceMatched = false;
@@ -703,6 +773,10 @@ private:
                     sourceMatched = matchesExpectedSource( extra );
                 }
             }
+            // The private clip loaded the external dark frame by its name while it was sampled. Another file under that name
+            // gave another picture than the one on screen. (With an external dark frame there is no extra clip.)
+            if( !task.job.liveDarkFrame.isEmpty() && darkFrameId( privateMlv ) != task.job.liveDarkFrame )
+                result.allSamplesMeasured = false;
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );

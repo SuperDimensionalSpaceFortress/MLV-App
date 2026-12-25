@@ -1340,8 +1340,9 @@ private:
     QElapsedTimer m_startupLookWaitTimer;
     look_assist_lifecycle::LookTarget m_startupLookTarget;
     QElapsedTimer currentLookTimer() const;
-    bool hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
-    bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
+    bool hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve );
+    look_assist_lifecycle::SampledGrade measuredLookCurveGrade( const lookassist::LookAssistKeyframeCurve &curve );
+    bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve );
     look_assist_lifecycle::AutomatedLook automatedLookState();
     bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
                                   int sampledFirst = -1, int sampledLast = -1, int sampledAnchor = -1 ) const;

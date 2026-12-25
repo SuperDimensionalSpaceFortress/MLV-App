@@ -172,44 +172,7 @@ public:
     }
 
 private:
-    // What Sampler::clipIndex() reads of an open clip. Only immutable indexed fields are copied (never live worker
-    // counters, mutable VIDF headers, or mutex state). The copy is quick, also for a clip with millions of frames; the
-    // digest is computed on the sampler thread.
-    struct ClipCopy
-    {
-        mlvObject_t clip = {};
-        std::vector<frame_index_t> frames;
-        std::vector<uint16_t> table;
-
-        explicit ClipCopy(const mlvObject_t &open)
-        {
-            clip.RAWI = open.RAWI;
-            clip.original_black_level = open.original_black_level;
-            clip.original_white_level = open.original_white_level;
-            clip.MLVI = open.MLVI;
-            clip.RAWC = open.RAWC;
-            clip.IDNT = open.IDNT;
-            clip.EXPO = open.EXPO;
-            clip.WBAL = open.WBAL;
-            clip.DISO = open.DISO;
-            clip.DARK = open.DARK;
-            clip.dark_frame_offset = open.dark_frame_offset;
-            clip.filenum = open.filenum;
-            clip.frames = open.frames;
-            if (open.video_index && open.frames > 0)
-            {
-                frames.assign(open.video_index, open.video_index + open.frames);
-                clip.video_index = frames.data();
-            }
-            if (open.linearise_lut)
-            {
-                table.assign(open.linearise_lut, open.linearise_lut + MLV_LINEARISE_LUT_ENTRIES);
-                clip.linearise_lut = table.data();
-            }
-        }
-        ClipCopy(const ClipCopy &) = delete;
-        ClipCopy &operator=(const ClipCopy &) = delete;
-    };
+    using ClipCopy = Sampler::ClipCopy;
 
     // The clip as the player has it open.
     struct OpenClip
@@ -714,6 +677,7 @@ private:
         Request request;
         request.job = job;
         request.generation = job.generation;
+        request.leftMs = Request::leftUntil(job.deadline);
         request.nonce = QUuid::createUuid().toByteArray(QUuid::Id128);
         const auto parts = Source::identity(openStamp);
         const auto packet = request.encode(parts, writer);

@@ -1,6 +1,7 @@
 #ifndef LOOKASSISTLIFECYCLEPOLICY_H
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
+#include <QByteArray>
 #include <QString>
 #include <chrono>
 #include <functional>
@@ -396,6 +397,34 @@ inline int deferredBaselineRetryDelayMs( bool automatedWaitActive, int remaining
     return qMin( 3000, remainingBudgetMs );
 }
 
+// One clock reading decides a settled preview against the limit of the Dual ISO calibration wait. True once, when it came
+// in time: the wait is finished and sampling restarts. At the limit or later the wait stays open for its timeout.
+inline bool takeCalibrationPreview( bool &finished, qint64 waitedMs, qint64 boundMs )
+{
+    if( finished || waitedMs >= boundMs ) return false;
+    finished = true;
+    return true;
+}
+
+// The grade a sample was measured on, against the grade on screen now. Unknown: the live grade cannot be read, or its
+// Dual ISO calibration is still pending.
+enum class SampledGrade { Same, Unknown, Changed };
+
+inline SampledGrade compareSampledGrade( const QByteArray &sampled, const QByteArray &live, bool calibrationPending )
+{
+    if( sampled.isEmpty() || live.isEmpty() || calibrationPending ) return SampledGrade::Unknown;
+    return sampled == live ? SampledGrade::Same : SampledGrade::Changed;
+}
+
+// A curve of several keys carries its own exposure and white balance. A constant look is on the sliders, so its proof
+// has to hold them.
+inline QByteArray sampledGrade( const QByteArray &grade, size_t keys, int exposure, int temperature, int tint )
+{
+    if( grade.isEmpty() || keys != 1 ) return grade;
+    return grade + '/' + QByteArray::number( exposure ) + '/' + QByteArray::number( temperature )
+        + '/' + QByteArray::number( tint );
+}
+
 // Transient evidence only. Never restore this from a saved or cached receipt.
 // `keys` always holds the raw unedited measurement from this visit.
 // `deliveredKeys` is set only for the current Auto Play Next ticket when every
@@ -408,6 +437,7 @@ struct CompletedLookSample
     int first = -1, last = -1, anchor = -1;
     QString keys;
     QString deliveredKeys;
+    QByteArray grade;   // sampledGrade() at delivery. matches() does not read it: compareSampledGrade() does.
 
     template<class Curve>
     bool matches( const LookTarget &current, quint64 sampler, const Curve &curve,
@@ -517,14 +547,17 @@ struct AutomatedLook
     bool curveApplied = false;
     bool safetyFallback = false;
     bool failed = false;
+    bool gradeChanged = false;   // the delivered curve was measured on another grade
 
     // Sampling and the Dual ISO calibration wait ahead of it both hold the
     // gate. A request refused at the current sampler generation closes it.
-    // Set needsCurve and safetyFallback first.
+    // Set every other field first.
     void setDynamicWork( bool sampling, bool calibrating, quint64 refused, quint64 generation )
     {
         busy = busy || sampling || calibrating;
-        failed = needsCurve && !safetyFallback && refused != 0 && refused == generation;
+        // Waiting cannot make a curve of another grade ready: only a new sample can.
+        failed = needsCurve && !safetyFallback
+            && ( ( refused != 0 && refused == generation ) || ( gradeChanged && gradeLanded && !busy ) );
     }
 
     bool ready() const

@@ -11688,20 +11688,38 @@ QElapsedTimer MainWindow::currentLookTimer() const
     return m_automatedLookWaitTimer;
 }
 
-bool MainWindow::hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
+bool MainWindow::hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve )
 {
-    if( !m_pMlvObject ) return false;
+    return measuredLookCurveGrade( curve ) == look_assist_lifecycle::SampledGrade::Same;
+}
+
+// Whether the grade on screen is the one this curve was measured on. Unknown for a curve this visit did not measure.
+look_assist_lifecycle::SampledGrade MainWindow::measuredLookCurveGrade( const lookassist::LookAssistKeyframeCurve &curve )
+{
+    using look_assist_lifecycle::SampledGrade;
+    if( !m_pMlvObject || !ACTIVE_RECEIPT ) return SampledGrade::Unknown;
     const int frames = static_cast<int>( getMlvFrames( m_pMlvObject ) );
-    if( frames < 2 ) return false;
+    if( frames < 2 ) return SampledGrade::Unknown;
     const auto cut = playback_frame_range::engineCutRangeForPlay(
         ui->spinBoxCutIn->value(), ui->spinBoxCutOut->value(), frames,
         !f3CutRangeRepairDisabledByEnvironment() );
-    return m_completedLookSample.matches( automatedLookTarget(), m_dynamicLookAssistSampler.generation(),
-                                          curve, frames, cut.cutIn - 1, cut.cutOut - 1,
-                                          m_nextClipAdmission.pending() );
+    if( !m_completedLookSample.matches( automatedLookTarget(), m_dynamicLookAssistSampler.generation(),
+                                        curve, frames, cut.cutIn - 1, cut.cutOut - 1,
+                                        m_nextClipAdmission.pending() ) ) return SampledGrade::Unknown;
+    // The RAW controls can be edited after the delivery, which moves neither the keys nor the sampler's generation.
+    llrawproc_runtime_state_t calibration{};
+    const QByteArray live = look_assist_lifecycle::sampledGrade(
+        dynamicSamplingGrade( &calibration ), curve.keyframes.size(), ui->horizontalSliderExposure->value(),
+        ui->horizontalSliderTemperature->value(), ui->horizontalSliderTint->value() );
+    ReceiptSettings controls = *ACTIVE_RECEIPT;
+    captureReceiptControls( &controls );
+    return look_assist_lifecycle::compareSampledGrade( m_completedLookSample.grade, live,
+        look_assist_lifecycle::dualIsoAutoCalibrationPending(
+            controls.rawFixesEnabled(), controls.dualIso(), calibration.diso_auto_correction,
+            calibration.diso_ev_correction, calibration.diso_black_delta ) );
 }
 
-bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const
+bool MainWindow::canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve )
 {
     // A saved grade is still valid for ordinary editing and export. Only an
     // automated start needs proof of complete readings for this clip visit.
@@ -11752,6 +11770,8 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     look.curveApplied = m_activeDynamicLookReceipt == receipt
         && hasMeasuredLookCurve( m_activeDynamicLookCurve )
         && m_activeDynamicLookCurve.serialize() == lookassist::canonicalizeLookAssistKeyframes( receipt->lookAssistKeyframes() );
+    look.gradeChanged = !look.curveApplied && m_activeDynamicLookReceipt == receipt
+        && measuredLookCurveGrade( m_activeDynamicLookCurve ) == look_assist_lifecycle::SampledGrade::Changed;
     look.setDynamicWork( m_dynamicLookAssistSampler.isSamplingInFlight(), isDynamicAutoCalibrationWaitActive(),
                          m_failedAutomatedLookGeneration, m_dynamicLookAssistSampler.generation() );
     return look;
@@ -27493,6 +27513,10 @@ QByteArray MainWindow::dynamicSamplingGrade( llrawproc_runtime_state_t *snapshot
         DynamicLookAssistSampler::calibrationId( calibration ) ) );
     writer.writeAttribute( QStringLiteral("linearisation"), QString::fromLatin1(
         DynamicLookAssistSampler::linearisationId( m_pMlvObject ) ) );
+    // The receipt only names the external dark frame. Selecting the same path again can load another picture.
+    if( live.rawFixesEnabled() && live.darkFrameEnabled() == 1 )
+        writer.writeAttribute( QStringLiteral("darkFrame"), QString::fromLatin1(
+            DynamicLookAssistSampler::darkFrameId( m_pMlvObject ) ) );
     writer.writeAttribute( QStringLiteral("generation"), QString::number( m_clipOpenGeneration ) );
     writer.writeAttribute( QStringLiteral("flavor"), lookAssistFlavorName( currentLookAssistFlavor() ) );
     writeXmlElementsToFile( &writer, &live );
@@ -27734,12 +27758,15 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 *lastPending = pendingNow;
                 return;
             }
-            *finished = true;
+            // The queue can hand over this preview after the limit and still before the timeout. Such a late one restarts
+            // nothing: the wait stays open for the timeout below, which refuses the request.
+            const qint64 waitedMs = waitTimer->elapsed();
+            if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, kAutoCalibrationWaitBoundMs ) ) return;
             clearDynamicAutoCalibrationWait();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.auto_calibration_resolved"),
                 QStringLiteral("waited_ms=%1 previews=%2 seed=%3")
-                    .arg( static_cast<qulonglong>( waitTimer->elapsed() ) )
+                    .arg( static_cast<qulonglong>( waitedMs ) )
                     .arg( *previewsSeen + 1 )
                     .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( cal ) ) ) );
             startDynamicLookAssistSamplingForReceipt( receipt, anchorFrame, wbBounds );
@@ -27818,6 +27845,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                   && job.receipt.dualIsoAliasMap() == toolButtonDualIsoAliasMapCurrentIndex()
                   && job.receipt.dualIsoFrBlending() == toolButtonDualIsoFullresBlendingCurrentIndex() ) );
     job.rawStateMatches = rawMatches;
+    if( job.receipt.rawFixesEnabled() && job.receipt.darkFrameEnabled() == 1 )
+    {
+        // The sampler opens the external dark frame again by its name. Without one on screen there is nothing to compare.
+        job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
+        job.rawStateMatches = rawMatches && !job.liveDarkFrame.isEmpty();
+    }
     job.cutIn0 = cutIn0;
     job.cutOut0 = cutOut0;
     job.anchorKeyframe.frameIndex = qBound( cutIn0, anchorFrame, cutOut0 );
@@ -27828,6 +27861,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.downscaleFactor = ds;
     job.requireSourceIdentity =
         visual_capture_source_difference::SourceWriteGuard::hasFileHandles( m_pMlvObject->file, m_pMlvObject->filenum );
+    // Only a clip with file handles has an index file (.MAPP) that can be replaced under the open clip.
+    if( job.requireSourceIdentity )
+        job.openClip = std::make_shared<const DynamicLookAssistSampler::ClipCopy>( *m_pMlvObject );
     job.expectedSourceStamp =
         ( m_clipOpenSourceStampObject == static_cast<const void *>( m_pMlvObject )
           && m_clipOpenSourceStampGeneration == static_cast<quint64>( m_clipLifecycleBarrier.generation() ) )
@@ -27997,7 +28033,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 : QString();
             if( result.allSamplesMeasured && sourceVerified )
                 m_completedLookSample = { sampledTarget, result.generation, cutIn0, cutOut0,
-                                          sampledAnchor, measuredKeys, acceptedDeliveredKeys };
+                                          sampledAnchor, measuredKeys, acceptedDeliveredKeys,
+                                          look_assist_lifecycle::sampledGrade(
+                                              launchGrade, landedCurve.keyframes.size(),
+                                              ui->horizontalSliderExposure->value(),
+                                              ui->horizontalSliderTemperature->value(),
+                                              ui->horizontalSliderTint->value() ) };
             m_dynamicGpuConfigCachePrewarmedDigest = 0;
             invalidateGpuPreviewProcessingConfigCache();
             if( landedCurve.isDynamic() && m_pMlvObject )

@@ -22,8 +22,10 @@
 #include <QTemporaryDir>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <cwchar>
 #include <functional>
 #include <limits>
@@ -432,6 +434,39 @@ TEST(LookAssistSamplerProcess, RequestCarriesCalibrationAndLinearisation)
     bad = sampleRequest();
     bad.job.calibration = {-1, -1, -2.0, 10, 14, 0, 0}; // mutable DNG field rejected
     ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
+}
+
+TEST(LookAssistSamplerProcess, RequestCarriesTheTimeLeftOfTheJob)
+{
+    using Clock = std::chrono::steady_clock;
+    ASSERT_EQ(qint64(Request::noDeadline), Request::leftUntil(Clock::time_point::max()));
+    ASSERT_EQ(qint64(1), Request::leftUntil(Clock::now()));   // over: the child must still see a limit
+    ASSERT_EQ(qint64(1), Request::leftUntil(Clock::now() - std::chrono::seconds(5)));
+    ASSERT_EQ(qint64(Request::maxLeftMs), Request::leftUntil(Clock::now() + std::chrono::hours(48)));
+    const qint64 left = Request::leftUntil(Clock::now() + std::chrono::seconds(100));
+    ASSERT_TRUE(left > 90000 && left <= 100000);
+
+    const QByteArray parts(64, 'b');
+    std::vector<QByteArray> packets;
+    for (qint64 ms : {qint64(Request::noDeadline), qint64(1), qint64(180000), qint64(Request::maxLeftMs)})
+    {
+        auto request = sampleRequest();
+        request.leftMs = ms;
+        const auto packet = request.encode(parts, sampleXml);
+        ASSERT_FALSE(packet.isEmpty());
+        Request decoded;
+        ASSERT_TRUE(Request::decode(packet, request.job.clipPath, parts, sampleXml, decoded));
+        ASSERT_EQ(ms, decoded.leftMs);
+        ASSERT_TRUE(decoded.encode(parts, sampleXml) == packet);   // later too: nothing in it is read from a clock again
+        for (const QByteArray &other : packets) ASSERT_FALSE(other == packet);
+        packets.push_back(packet);
+    }
+    for (qint64 ms : {qint64(-2), qint64(0), qint64(Request::maxLeftMs + 1)})
+    {
+        auto request = sampleRequest();
+        request.leftMs = ms;
+        ASSERT_TRUE(request.encode(parts, sampleXml).isEmpty());
+    }
 }
 
 TEST(LookAssistSamplerProcess, FramesReadProgressThenOneReply)
@@ -1258,8 +1293,26 @@ TEST(LookAssistSamplerProcess, AnIndexFileReplacedAfterTheOpenIsRefused)
     }
     ASSERT_TRUE(index.seek(0) && index.write(bytes) == bytes.size());
     index.close();
-    const Arm reference = runArm(job, {});
-    assertFellBackOnce(runArm(job, child), reference, "clip_changed", 1, int(reference.progress.size()));
+    // The child is refused, and the player's own sampler reads the same replaced index: it gives no curve either.
+    Sampler::Job bound = job;
+    bound.openClip = std::make_shared<const Sampler::ClipCopy>(*open.clip);
+    const Arm refused = runArm(bound, child);
+    ASSERT_EQ(1, refused.deliveries);
+    ASSERT_EQ(std::string("clip_changed"), refused.result.fallback.toStdString());
+    ASSERT_EQ(size_t(1), refused.childPids.size());
+    ASSERT_TRUE(refused.childrenGone());
+    for (const Arm &arm : {refused, runArm(bound, {})})
+    {
+        ASSERT_EQ(1, arm.deliveries);
+        ASSERT_FALSE(arm.result.success || arm.result.cancelled || arm.result.allSamplesMeasured);
+        ASSERT_TRUE(arm.result.curve.isEmpty());
+        ASSERT_EQ(0, arm.result.workersSampled);   // refused before a frame was sampled
+    }
+    // Without the replacement the same job is sampled here and is measured.
+    ASSERT_TRUE(index.remove());
+    const Arm restored = runArm(bound, {});
+    ASSERT_TRUE(restored.result.success && restored.result.allSamplesMeasured);
+    ASSERT_TRUE(restored.result.curve.keyframes == same.result.curve.keyframes);
 }
 
 // A segment that another program puts there while the child opens the clip, gone again before the child's last look at it.
@@ -1656,6 +1709,90 @@ TEST(LookAssistSamplerProcess, AReceiptWithAnExternalDarkFrameStartsNoChild)
     ASSERT_TRUE(modeOnlyArm.result.curve.isEmpty());
     ASSERT_EQ(size_t(0), modeOnlyArm.childPids.size());
     ASSERT_TRUE(modeOnlyArm.childrenGone());
+}
+
+namespace {
+
+// An uncompressed one-frame clip of the open clip's size: what the decoder takes as an external dark frame. Flat, this much
+// above the black level, so that with 0 the subtraction changes no pixel.
+bool writeDarkFrame(const QString &path, const mlvObject_t *open, int above)
+{
+    mlv_file_hdr_t file = open->MLVI;
+    file.blockSize = sizeof(file);
+    file.fileNum = 0;
+    file.fileCount = 1;
+    file.videoClass = 1;   // RAW, with no compression flag
+    file.videoFrameCount = 1;
+    file.audioClass = 0;
+    file.audioFrameCount = 0;
+    mlv_rawi_hdr_t rawi = open->RAWI;
+    rawi.blockSize = sizeof(rawi);
+    rawi.timestamp = 1;
+    rawi.raw_info.bits_per_pixel = 16;
+    rawi.raw_info.black_level = open->original_black_level;
+    const std::vector<uint16_t> values(size_t(rawi.xRes) * rawi.yRes, uint16_t(open->original_black_level + above));
+    const QByteArray pixels(reinterpret_cast<const char *>(values.data()), int(values.size() * sizeof(uint16_t)));
+    mlv_vidf_hdr_t frame = {};
+    std::memcpy(&frame.blockType, "VIDF", 4);
+    frame.blockSize = uint32_t(sizeof(frame)) + uint32_t(pixels.size());
+    frame.timestamp = 2;
+    QByteArray bytes(reinterpret_cast<const char *>(&file), int(sizeof(file)));
+    bytes += QByteArray(reinterpret_cast<const char *>(&rawi), int(sizeof(rawi)));
+    bytes += QByteArray(reinterpret_cast<const char *>(&frame), int(sizeof(frame)));
+    return writeFile(path, bytes + pixels, QIODevice::Truncate);
+}
+
+} // namespace
+
+/* The external dark frame is opened by its name, once by the clip on screen and again by the sampler's private clip. Another
+ * file under that name gives the samples another picture than the one on screen: such a curve is not measured. */
+TEST(LookAssistSamplerProcess, ADarkFrameReplacedAtTheSamePathIsNotMeasured)
+{
+    if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString dark = QDir::cleanPath(dir.filePath(clipName(QStringLiteral("dark"))));
+    const PlayerClip open(tinyClip());
+    ASSERT_TRUE(open.clip != nullptr);
+    ASSERT_TRUE(Sampler::darkFrameId(nullptr).isEmpty() && Sampler::darkFrameId(open.clip).isEmpty());
+    ASSERT_TRUE(writeDarkFrame(dark, open.clip, 0));
+
+    // The clip on screen loads it, as its first rendered frame does.
+    QByteArray name = dark.toLatin1();
+    llrpInitDarkFrameExtFileName(open.clip, name.data());
+    llrpSetDarkFrameMode(open.clip, 1);
+    ASSERT_EQ(0, df_init(open.clip));
+    const QByteArray shown = Sampler::darkFrameId(open.clip);
+    ASSERT_FALSE(shown.isEmpty());
+
+    Sampler::Job job = clipJob(tinyClip(), 2, 1);
+    job.receipt.setDarkFrameFileName(dark);
+    job.receipt.setDarkFrameEnabled(1);
+    job.liveDarkFrame = shown;
+    const Arm same = runArm(job, {});
+    ASSERT_TRUE(same.result.success && same.result.allSamplesMeasured);
+
+    ASSERT_TRUE(writeDarkFrame(dark, open.clip, 1));
+    const Arm replaced = runArm(job, {});
+    ASSERT_EQ(1, replaced.deliveries);
+    ASSERT_FALSE(replaced.result.allSamplesMeasured);
+    ASSERT_TRUE(Sampler::darkFrameId(open.clip) == shown);   // the one on screen is still the first
+}
+
+/* The child gets the time that the job has left, so it ends by itself too. Here nobody else ends it. */
+TEST(LookAssistSamplerProcess, TheChildStopsAtTheDeadlineOfTheJob)
+{
+    const QString path = tinyClip();
+    if (!QFile::exists(path)) SKIP_TEST("the clip fixture is not available");
+    const auto child = childFor(path);
+    Sampler::Job job = clipJob(path, 2, 1);
+    ASSERT_FALSE(outcomeOf(child, job).curve.isEmpty());
+    job.deadline = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    ASSERT_FALSE(outcomeOf(child, job).curve.isEmpty());
+    job.deadline = std::chrono::steady_clock::now();
+    const auto expired = outcomeOf(child, job);
+    ASSERT_TRUE(expired.curve.isEmpty());
+    ASSERT_TRUE(expired.fallback.startsWith(QStringLiteral("child_exit_")));
 }
 
 /* The decoder takes a pixel map for the clip's camera and size from the current folder. Such a clip is sampled in the player.
