@@ -14,7 +14,6 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
-#include <QElapsedTimer>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStringList>
@@ -24,8 +23,10 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <string>
 
 extern "C" int __real_pthread_create(pthread_t *, const pthread_attr_t *, void * (*)(void *), void *);
@@ -35,7 +36,7 @@ extern "C" int __real_pthread_attr_setdetachstate(pthread_attr_t *, int);
 namespace
 {
 constexpr DWORD kWaitMs = 5000;       // upper limit of one wait; only a failing row reaches it
-constexpr int kProcessMs = 30000;     // upper limit of a fresh process, counted from before its start; ending it may take kWaitMs more
+constexpr std::chrono::nanoseconds kProcessLimit = std::chrono::seconds(30);   // upper limit of a record row, its process start included
 constexpr int kMaxNextThreads = 64;   // the record comes back within the pool of a fresh process
 const char kChildVariable[] = "MLVAPP_CACHE_THREAD_DETACH_CHILD";
 
@@ -73,10 +74,10 @@ void WINAPI onLeave(void * value)
     LeavingThread * thread = static_cast<LeavingThread *>(value);
     if (!thread) return;
     SetEvent(thread->leaving);
-    if (WaitForSingleObject(thread->look, kWaitMs) != WAIT_OBJECT_0) return;
+    WaitForSingleObject(thread->look, INFINITE);   // every wait of the main thread has a limit, and it always ends in endProcess
     thread->id_while_leaving = pthread_self();
     SetEvent(thread->looked);
-    Sleep(INFINITE);   // stays alive until endProcess, which the waits of the main thread always reach
+    Sleep(INFINITE);   // stays alive until endProcess
 }
 
 void * leavingBody(void * opaque)
@@ -97,9 +98,11 @@ void * nextBody(void * opaque)
     return nullptr;
 }
 
+std::string verdictLine(int verdict) { return "\n[CACHE-THREAD-DETACH] verdict=" + std::to_string(verdict) + " "; }
+
 [[noreturn]] void endProcess(Verdict verdict, const std::string & text)
 {
-    std::fprintf(stdout, "[CACHE-THREAD-DETACH] %s\n", text.c_str());
+    std::fprintf(stdout, "%s%s\n", verdictLine(verdict).c_str(), text.c_str());
     std::fflush(stdout);
     TerminateProcess(GetCurrentProcess(), static_cast<UINT>(verdict));   // the shared record is broken: nothing else may run
     Sleep(INFINITE);
@@ -147,44 +150,86 @@ template <typename Start>
 const char kRecordRow[] = "CacheThreadDetach.ALeavingCacheThreadNeverSharesItsRecordWithTheNextThread";
 const char kControlRow[] = "CacheThreadDetach.ControlAPlainThreadDetachedAfterItsStartSharesItsRecord";
 
-// The variable names the row, so an inherited value of another kind does not turn the test program itself into a fresh process.
-bool isFreshProcess(const char * row) { return qgetenv(kChildVariable) == row; }
+// The variable holds the name of an event that exists only while the row waits for its process: a value left over from elsewhere names
+// no event, and the test program then runs its rows as usual.
+bool isFreshProcess(const char * row)
+{
+    const QByteArray name = qgetenv(kChildVariable);
+    if (!name.startsWith(QByteArray(row) + '.')) return false;
+    const HANDLE waiting = OpenEventA(SYNCHRONIZE, FALSE, name.constData());
+    if (waiting) CloseHandle(waiting);
+    return waiting != nullptr;
+}
 
-// What is left of the limit of a fresh process, elapsed ms after the moment before its start.
-int leftOfProcessLimit(qint64 elapsed) { return elapsed < kProcessMs ? static_cast<int>(kProcessMs - elapsed) : 0; }
+// Whole milliseconds left of the limit, rounded down: a wait of that length never asks for a time past the limit.
+DWORD leftOfProcessLimit(std::chrono::nanoseconds elapsed)
+{
+    if (elapsed >= kProcessLimit) return 0;
+    return static_cast<DWORD>(std::chrono::duration_cast<std::chrono::milliseconds>(kProcessLimit - elapsed).count());
+}
 
 // An exit code counts only with the line that endProcess prints for it: a process that something else ended has no such line.
 int verdictOf(int exit_code, const std::string & output)
 {
-    if (exit_code == Shared && output.find(" shared=1") != std::string::npos) return Shared;
-    if (exit_code == Separate && output.find(" shared=0") != std::string::npos) return Separate;
-    return SeamFailed;
+    if (exit_code != Shared && exit_code != Separate) return SeamFailed;
+    return ("\n" + output).find(verdictLine(exit_code)) != std::string::npos ? exit_code : static_cast<int>(SeamFailed);
+}
+
+struct FreshProcess
+{
+    QByteArray row;
+    QByteArray name;
+    HANDLE waiting = nullptr;   // the event of the variable
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    int exit_code = -1;
+    std::string output;
+    ~FreshProcess() { CloseHandle(done); if (waiting) CloseHandle(waiting); }
+};
+
+// On a thread of its own: Windows gives the start of a process no limit, and the row must have one.
+DWORD WINAPI freshProcessBody(void * opaque)
+{
+    const std::unique_ptr<std::shared_ptr<FreshProcess>> owner(static_cast<std::shared_ptr<FreshProcess> *>(opaque));
+    FreshProcess & run = **owner;
+    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QString::fromLatin1(kChildVariable), QString::fromLatin1(run.name));
+    QProcess child;
+    child.setProcessEnvironment(environment);
+    child.setProcessChannelMode(QProcess::MergedChannels);
+    child.start(QCoreApplication::applicationFilePath(), { QStringLiteral("--gtest_filter=") + QString::fromLatin1(run.row) });
+    if (child.waitForFinished(static_cast<int>(leftOfProcessLimit(std::chrono::nanoseconds(0)))))
+    {
+        run.output = child.readAll().trimmed().toStdString();
+        run.exit_code = child.exitCode();
+        SetEvent(run.done);
+    }
+    return 0;   // a process that is still running is ended by ~QProcess, on this thread
 }
 
 // Runs the named row in a process of its own: the pool of thread records is small there, and a broken record harms no other row.
 int runInFreshProcess(const char * row, std::string * output)
 {
-    QElapsedTimer clock;
-    clock.start();
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    environment.insert(QString::fromLatin1(kChildVariable), QString::fromLatin1(row));
-    QProcess * child = new QProcess;
-    child->setProcessEnvironment(environment);
-    child->setProcessChannelMode(QProcess::MergedChannels);
-    child->start(QCoreApplication::applicationFilePath(), { QStringLiteral("--gtest_filter=") + QString::fromLatin1(row) });
-    const bool finished = child->waitForFinished(leftOfProcessLimit(clock.elapsed()));
-    if (!finished || clock.elapsed() > kProcessMs)
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point begin = Clock::now();
+    const std::shared_ptr<FreshProcess> run = std::make_shared<FreshProcess>();
+    run->row = row;
+    run->name = run->row + '.' + QByteArray::number(static_cast<qulonglong>(GetCurrentProcessId()));
+    run->waiting = CreateEventA(nullptr, TRUE, FALSE, run->name.constData());
+    std::unique_ptr<std::shared_ptr<FreshProcess>> argument(new std::shared_ptr<FreshProcess>(run));
+    const HANDLE thread = CreateThread(nullptr, 0, freshProcessBody, argument.get(), 0, nullptr);
+    if (thread)
+    {
+        argument.release();   // the thread owns it, and keeps the run alive when this row gives up first
+        CloseHandle(thread);
+    }
+    const bool finished = thread && WaitForSingleObject(run->done, leftOfProcessLimit(Clock::now() - begin)) == WAIT_OBJECT_0;
+    if (!finished || Clock::now() - begin > kProcessLimit)
     {
         *output = "the fresh process did not start or did not end within the limit";
-        child->kill();
-        // A process that cannot be ended keeps its QProcess: the destructor would wait for it again.
-        if (child->state() == QProcess::NotRunning || child->waitForFinished(static_cast<int>(kWaitMs))) delete child;
         return SeamFailed;
     }
-    *output = child->readAll().trimmed().toStdString();
-    const int exit_code = child->exitCode();
-    delete child;
-    return verdictOf(exit_code, *output);
+    *output = run->output;
+    return verdictOf(run->exit_code, run->output);
 }
 
 mlvObject_t * activeObjectWithoutFrames()
@@ -194,9 +239,12 @@ mlvObject_t * activeObjectWithoutFrames()
     return video;
 }
 
-DWORD WINAPI disableBody(void * video)
+typedef std::shared_ptr<mlvObject_t> SharedVideo;   // the last owner frees it: the row, or a disable call that outlives the row
+
+DWORD WINAPI disableBody(void * opaque)
 {
-    disableMlvCaching(static_cast<mlvObject_t *>(video));
+    const std::unique_ptr<SharedVideo> video(static_cast<SharedVideo *>(opaque));
+    disableMlvCaching(video->get());
     return 0;
 }
 
@@ -204,18 +252,21 @@ struct FailedStart { int count; int started; bool disable_returned; };
 
 FailedStart addThreadWhileFailing(FailingCall call)
 {
-    mlvObject_t * video = activeObjectWithoutFrames();
+    const SharedVideo video(activeObjectWithoutFrames(), freeMlvObject);
     g_started = 0;
     g_failing_call = call;
-    add_mlv_cache_thread(video);
+    add_mlv_cache_thread(video.get());
     g_failing_call = NoCall;
-    FailedStart result = { mlvCacheWorkerCount(video), g_started.load(), false };
+    FailedStart result = { mlvCacheWorkerCount(video.get()), g_started.load(), false };
 
-    HANDLE disable = CreateThread(nullptr, 0, disableBody, video, 0, nullptr);
-    result.disable_returned = disable && WaitForSingleObject(disable, kWaitMs) == WAIT_OBJECT_0;
-    if (disable) CloseHandle(disable);
-    if (disable && !result.disable_returned) return result;   // the row has failed: the object is left to the call that still waits
-    freeMlvObject(video);
+    std::unique_ptr<SharedVideo> argument(new SharedVideo(video));
+    const HANDLE disable = CreateThread(nullptr, 0, disableBody, argument.get(), 0, nullptr);
+    if (disable)
+    {
+        argument.release();   // the thread owns it
+        result.disable_returned = WaitForSingleObject(disable, kWaitMs) == WAIT_OBJECT_0;
+        CloseHandle(disable);
+    }
     return result;
 }
 } // namespace
@@ -291,21 +342,32 @@ TEST(CacheThreadDetach, AThreadThatCannotBeCreatedDetachedIsNotStarted)
     }
 }
 
-// The two rules the record rows rest on, checked without a process: the limit holds however late the wait begins, and an exit code
-// without the line of endProcess is no verdict.
+// The two rules the record rows rest on, checked without a process: no wait asks for a time past the limit, however late it begins,
+// and an exit code without the line of endProcess is no verdict.
 TEST(CacheThreadDetach, AFreshProcessKeepsItsLimitAndNeedsItsOwnVerdictLine)
 {
-    for (qint64 begun = 0; begun <= 2 * kProcessMs; begun += 25)
+    const std::chrono::nanoseconds step = std::chrono::milliseconds(25);
+    for (std::chrono::nanoseconds begun(0); begun <= 2 * kProcessLimit; begun += step)
     {
-        const qint64 end = begun + leftOfProcessLimit(begun);
-        ASSERT_TRUE(end == (begun < kProcessMs ? kProcessMs : begun));
+        for (const int offset_us : { -250, 0, 250 })
+        {
+            const std::chrono::nanoseconds at = begun + std::chrono::microseconds(offset_us);
+            const std::chrono::nanoseconds end = at + std::chrono::milliseconds(leftOfProcessLimit(at));
+            if (at < kProcessLimit) ASSERT_TRUE(end <= kProcessLimit && kProcessLimit - end < std::chrono::milliseconds(1));
+            else ASSERT_TRUE(end == at);
+        }
     }
-    ASSERT_EQ(static_cast<int>(Shared), verdictOf(Shared, "x shared=1"));
-    ASSERT_EQ(static_cast<int>(Separate), verdictOf(Separate, "x shared=0"));
-    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(Shared, ""));
-    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(Separate, ""));
-    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(Separate, "x shared=1"));
-    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(0, "x shared=1"));
+    for (const int code : { static_cast<int>(Shared), static_cast<int>(Separate) })
+    {
+        const int other = code == Shared ? Separate : Shared;
+        ASSERT_EQ(code, verdictOf(code, verdictLine(code) + "x"));
+        ASSERT_EQ(code, verdictOf(code, "something else" + verdictLine(code) + "x"));
+        ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(code, ""));
+        ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(code, "diagnostic shared=01 shared=10"));
+        ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(code, "quoted: " + verdictLine(code).substr(1) + "x"));
+        ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(code, verdictLine(other) + "x"));
+        ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(0, verdictLine(code) + "x"));
+    }
 }
 
 #else
