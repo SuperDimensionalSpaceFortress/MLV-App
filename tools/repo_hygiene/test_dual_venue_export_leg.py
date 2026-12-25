@@ -4668,17 +4668,18 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "    elseif ($post -eq 1) { $global:harness; $global:shown } else { $global:harness; $global:stays } }\n"
             "function global:Row($Id, $Parent, $At) { [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $At; Name = 'x.exe' } }\n"
             "function global:Run($Case, $First, $Later, $Window) {\n"
-            "    $now = [datetime]::UtcNow; $old = $now.AddHours(-1); $global:first = $First; $global:later = $Later; $global:calls = 0\n"
+            "    $self = (Get-Process -Id $PID).StartTime.ToUniversalTime(); $old = $self.AddHours(-1); $global:first = $First; $global:later = $Later; $global:calls = 0\n"
             "    $global:fixtureBase = $null; $global:fixtureHarnessPid = 900101; $global:fixtureKept = @{}; $global:fixtureOld = @(); $global:fixtureInWait = $false; $global:fixtureReplay = $null\n"
-            "    $global:harness = Row 900101 4 $old; $global:root = Row 900201 900101 $now.AddSeconds(-5)\n"
-            # the child is this process (running) where it is meant to live, and a number no process has where it is on its way out
-            "    $childId = if ($Case -eq 'dying') { 900011 } else { $PID }; $global:child = Row $childId 900201 $now.AddSeconds(-4)\n"
+            "    $global:harness = Row 900101 4 $old; $global:root = Row 900201 900101 $self.AddSeconds(-1)\n"
+            # the child is this process (running, its own creation time) where it is meant to live; 'dying' is a number no process has; 'reused'
+            # is a running process's number with another creation time: under a root-only kill the listed child is gone and its number taken
+            "    $childId = if ($Case -eq 'dying') { 900011 } else { $PID }; $global:child = Row $childId 900201 $(if ($Case -eq 'reused') { $self.AddSeconds(-0.5) } else { $self })\n"
             "    $global:shown = if ($Case -eq 'gone') { @() } else { @($global:child) }; $global:stays = if ($Case -eq 'lives') { @($global:child) } else { @() }\n"
             "    $snap = [pscustomobject]@{ ok = $true; rootProcessId = [int64]900201; rootCreationTicks = [int64]$global:root.CreationDate.Ticks\n"
             "                              members = @([pscustomobject]@{ processId = [int64]$childId; creationTicks = [int64]$global:child.CreationDate.Ticks })\n"
             "                              others = @{}; baseline = @{ [int64]900101 = [int64[]]@($old.Ticks, 4) }; error = $null }\n"
             "    $null = Get-CimInstance -ClassName Win32_Process\n"
-            "    Add-FixtureOlderChildren 900201 $snap.baseline ($Case -eq 'lives')\n"
+            "    Add-FixtureOlderChildren 900201 $snap.baseline ($Case -in 'lives', 'reused')\n"
             "    $null = Get-CimInstance -ClassName Win32_Process\n"
             "    $atKill = $global:calls; $global:t = [double]0; $global:fixtureInWait = $true\n"
             # each read ticks 1 ms: in the wait's last 100 ms it sleeps 0 ms, so a clock that only sleeps and queries move would stand still
@@ -4688,12 +4689,12 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             "}\n"
             "@(foreach ($window in 4000, 5000) { foreach ($first in 0, 500, 2900, 3900, 4100) { foreach ($later in 0, 500, 1000, 1500, 2000, 2900, 4000, 6000, 20000) {\n"
             "    foreach ($case in 'gone', 'lives') { Run $case $first $later $window } } } }\n"
-            "  foreach ($later in 0, 500) { Run 'dying' 500 $later 5000 }) | ConvertTo-Json -Compress\n"
+            "  foreach ($later in 0, 500) { Run 'dying' 500 $later 5000; Run 'reused' 500 $later 5000 }) | ConvertTo-Json -Compress\n"
         )
         proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'; Import-Module '{ARTIFACTS_MODULE}' -Force -DisableNameChecking\n" + script], timeout=600)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         rows = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(len(rows), 182)
+        self.assertEqual(len(rows), 184)
         for row in rows:
             with self.subTest(**{k: row[k] for k in ("case", "first", "later", "window")}):
                 if row["first"] > row["window"]:
@@ -4701,8 +4702,13 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                     self.assertEqual(row["error"], "scan-ended-past-the-bound", row)
                     continue
                 self.assertEqual(row["error"], "survivors", row)
-                # a child on its way out in the first listing is not kept: the next one is asked for too, and only that
-                self.assertEqual(row["queries"], 2 if row["case"] == "dying" else 1, row)
+                if row["case"] == "reused":
+                    # the listed child's number is another running process's: that listing is never kept, so the wait goes on querying and ends
+                    # without the child
+                    self.assertGreater(row["queries"], 1, row)
+                else:
+                    # a child on its way out in the first listing is not kept: the next one is asked for too, and only that
+                    self.assertEqual(row["queries"], 2 if row["case"] == "dying" else 1, row)
                 self.assertEqual((row["childNamed"], row["survivors"]), (True, 5) if row["case"] == "lives" else (False, 4), row)
 
     def test_control_a_tree_that_is_all_gone_is_an_ordinary_timeout(self) -> None:

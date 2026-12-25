@@ -1344,17 +1344,18 @@ class HelperBehaviourTests(unittest.TestCase):
             f"$m = Import-Module '{module}' -Force -PassThru\n"
             "$global:now = [datetime]::UtcNow; $global:queries = 0\n"
             "function global:Row($Id, $Parent, $At) { [pscustomobject]@{ id = $Id; parentId = $Parent; startUtc = $At } }\n"
-            "$global:harness = Row 900101 4 $now.AddHours(-1); $global:rootRow = Row 900201 900101 $now.AddSeconds(-5)\n"
             # the child is this process (running, its own creation time) where it lives; 'dying' is a number no process has; 'reused' is a
             # running process's number with another creation time: the listed child is gone and its number taken
-            "$case = $env:FFX_CASE; $self = (Get-Process -Id $PID).StartTime.ToUniversalTime(); $global:rootRow = Row 900201 900101 $self.AddSeconds(-1)\n"
+            "$case = $env:FFX_CASE; $self = (Get-Process -Id $PID).StartTime.ToUniversalTime()\n"
+            "$global:harness = Row 900101 4 $now.AddHours(-1); $global:rootRow = Row 900201 900101 $self.AddSeconds(-1)\n"
             "$global:childRow = Row $(if ($case -eq 'dying') { 900011 } else { $PID }) 900201 $(if ($case -eq 'reused') { $self.AddSeconds(-0.5) } else { $self })\n"
             "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
             "    $global:queries++; $post = $global:queries - 2; $global:harness\n"
             "    if ($post -le 0) { if ($global:queries -eq 2) { $global:rootRow; if ($env:FFX_CHILD) { $global:childRow } }; return }\n"
             "    $good = if ($env:FFX_CASE -eq 'dying') { 2 } else { 1 }\n"
-            "    if ($post -gt $good -and $env:FFX_CASE -ne 'root-runs') { throw 'listing past its bound' }\n"
-            "    if ($env:FFX_CASE -eq 'lives' -or ($env:FFX_CASE -eq 'dying' -and $post -eq 1)) { $global:childRow } } }\n"
+            # 'root-runs' and 'reused' are never settled, so their later queries must be answered
+            "    if ($post -gt $good -and $env:FFX_CASE -notin 'root-runs', 'reused') { throw 'listing past its bound' }\n"
+            "    if ($env:FFX_CASE -eq 'lives' -or ($env:FFX_CASE -in 'dying', 'reused' -and $post -eq 1)) { $global:childRow } } }\n"
             + self._KEEP_LISTING
             + "$b = Get-PinnedPayloadBaseline\n"
             "$p = [pscustomobject]@{ Id = 900201; StartTime = $global:rootRow.startUtc; HasExited = $false }\n"
@@ -1364,7 +1365,8 @@ class HelperBehaviourTests(unittest.TestCase):
             + f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
             "[ordered]@{ killError = $r.killError; queries = $global:queries; polls = $global:ffxTables.Count; child = $global:childRow.id } | ConvertTo-Json -Compress\n"
         )
-        for case, child, queries in (("gone", "", 3), ("lives", "PING.EXE", 3), ("dying", "", 4), ("root-runs", "", None)):
+        # 'reused' under a root-only kill: the listed child's number is another running process's, so that listing is not the tree as it will stay
+        for case, child, queries in (("gone", "", 3), ("lives", "PING.EXE", 3), ("dying", "", 4), ("reused", "PING.EXE", None), ("root-runs", "", None)):
             with self.subTest(case=case):
                 proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
                                       timeout=120, env=dict(os.environ, FFX_CASE=case, FFX_CHILD=child))
@@ -1372,7 +1374,7 @@ class HelperBehaviourTests(unittest.TestCase):
                 got = json.loads(proc.stdout)
                 self.assertRegex(got["killError"], self._STILL_RUNNING, got)
                 self.assertGreater(got["polls"], 4, f"the older rows hold the stop to the end of its budget: {got}")
-                # a root that is still running proves no listing is from after the kill, so none is kept
+                # None: no listing is ever kept (a root that is still running proves none is from after the kill; a reused number is no live child)
                 self.assertEqual(got["queries"], got["polls"] if queries is None else queries, got)
                 self.assertEqual(str(got["child"]) in re.findall(r"\d+", got["killError"].split("still running")[0]), case == "lives", got)
 
