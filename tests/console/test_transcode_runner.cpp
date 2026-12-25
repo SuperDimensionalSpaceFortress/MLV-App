@@ -1013,12 +1013,15 @@ TEST(TranscodeRunner, CancelWithContinuousOutputDoesNotBlock)
 #endif
     };
 
-    // 1. cancelAndWait(0) on a continuously writing child terminates cleanly without hanging.
-    {
-        const QString readyFile = dir.filePath(QStringLiteral("spam_cw0.ready"));
+    // Measure each cancel arm from BEFORE the cancel call through completion using one
+    // shared 5000 ms deadline budget (and an independent remaining-budget watchdog for
+    // the event-loop wait), covering cancelAndWait(0), cancel(), and positive-budget
+    // cancelAndWait(2) (halfWait == 1).
+    const auto runCancelArm = [&](const QString &name, int mode) {
+        const QString readyFile = dir.filePath(name + QStringLiteral(".ready"));
         QFile::remove(readyFile);
         TranscodeTask task;
-        ASSERT_TRUE(makeSpamTask(QStringLiteral("spam_cw0"), readyFile, QStringLiteral("spam_cw0.mlv"), &task));
+        ASSERT_TRUE(makeSpamTask(name, readyFile, name + QStringLiteral(".mlv"), &task));
         TranscodeJobRunner runner;
         bool finishedFired = false;
         bool cancelledOut = false;
@@ -1030,33 +1033,29 @@ TEST(TranscodeRunner, CancelWithContinuousOutputDoesNotBlock)
         });
         ASSERT_TRUE(runner.start({task}));
         ASSERT_TRUE(pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); }));
-        runner.cancelAndWait(0);
-        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
-        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
-        ASSERT_TRUE(cancelledOut);
-        ASSERT_TRUE(succeededOut.isEmpty());
-    }
 
-    // 2. cancel() on a continuously writing child terminates cleanly without hanging.
-    {
-        const QString readyFile = dir.filePath(QStringLiteral("spam_c.ready"));
-        QFile::remove(readyFile);
-        TranscodeTask task;
-        ASSERT_TRUE(makeSpamTask(QStringLiteral("spam_c"), readyFile, QStringLiteral("spam_c.mlv"), &task));
-        TranscodeJobRunner runner;
-        bool finishedFired = false;
-        bool cancelledOut = false;
-        QStringList succeededOut;
-        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
-            finishedFired = true;
-            succeededOut = s;
-            cancelledOut = c;
-        });
-        ASSERT_TRUE(runner.start({task}));
-        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); }));
-        runner.cancel();
-        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+        constexpr int kBudgetMs = 5000;
+        QElapsedTimer timer;
+        timer.start();
+        if (mode == 0) {
+            runner.cancelAndWait(0);
+            ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        } else if (mode == 1) {
+            runner.cancel();
+        } else {
+            runner.cancelAndWait(2);
+            ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        }
+        const qint64 afterCancelMs = timer.elapsed();
+        ASSERT_TRUE(afterCancelMs < kBudgetMs);
+        const int remainingMs = qMax(0, kBudgetMs - static_cast<int>(afterCancelMs));
+        ASSERT_TRUE(pumpUntilDone(remainingMs, [&]() { return finishedFired && !runner.isRunning(); }));
+        ASSERT_TRUE(timer.elapsed() < kBudgetMs);
         ASSERT_TRUE(cancelledOut);
         ASSERT_TRUE(succeededOut.isEmpty());
-    }
+    };
+
+    runCancelArm(QStringLiteral("spam_cw0"), 0);
+    runCancelArm(QStringLiteral("spam_c"), 1);
+    runCancelArm(QStringLiteral("spam_cw2"), 2);
 }
