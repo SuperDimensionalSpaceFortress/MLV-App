@@ -4130,6 +4130,66 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(result["result"]["status"], "applied")
         self.assertFalse(old_run.exists())
 
+    def test_generated_report_apply_ignores_the_clock_and_refuses_real_changes(self) -> None:
+        repo = self.init_repo()
+        config_path = repo / "tools" / "repo-hygiene" / "hygiene.config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["thresholds"].update(generated_run_retention_days=0, generated_run_keep_latest=0)
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        old_run = repo / ".claude-state" / "repo-hygiene" / "runs" / "old-run"
+        report = old_run / "sub" / "facts.json"
+        stamp = time.time_ns() - 3600 * 10**9
+
+        def put_times_back(*paths: Path) -> None:
+            for path in paths:
+                os.utime(path, ns=(stamp, stamp))
+
+        def listed() -> dict:
+            shutil.rmtree(old_run, ignore_errors=True)
+            report.parent.mkdir(parents=True)
+            report.write_bytes(b"old\n")
+            put_times_back(report, report.parent, old_run)
+            with patch("time.time", return_value=stamp / 1e9 + 43.0):
+                found = run_scan(repo)["plan"]["candidates"]
+            return next(c for c in found if c.get("path") == str(old_run.resolve()))
+
+        def apply(candidate: dict, candidate_id: str = "") -> dict:
+            # 0.4 s later the age rounded to three places has moved from 0.000 to 0.001 days.
+            with patch("time.time", return_value=stamp / 1e9 + 43.4):
+                return run_apply(
+                    repo,
+                    candidate_id=candidate_id or candidate["id"],
+                    action_id="repo_hygiene_prune_old_runs",
+                    expected_evidence_hash=candidate["evidence_hash"],
+                )
+
+        def another_file() -> None:
+            twin = repo / "twin.json"
+            twin.write_bytes(b"new\n")
+            put_times_back(twin)
+            os.replace(twin, report)
+
+        changes = {
+            "same-size content": lambda: (report.write_bytes(b"new\n"), put_times_back(report)),
+            "size": lambda: (report.write_bytes(b"longer\n"), put_times_back(report)),
+            "file mtime": lambda: os.utime(report, ns=(stamp, stamp - 10**9)),
+            "report mtime": lambda: os.utime(old_run, ns=(stamp, stamp - 10**9)),
+            "another file at the same path": another_file,
+        }
+        for label, change in changes.items():
+            with self.subTest(change=label):
+                candidate = listed()
+                change()
+                if label != "report mtime":
+                    put_times_back(report.parent, old_run)
+                with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
+                    apply(candidate)
+        candidate = listed()
+        with self.assertRaisesRegex(HygieneError, "candidate not found"):
+            apply(candidate, "generated-report:none")
+        self.assertEqual(apply(candidate)["result"]["status"], "applied")
+        self.assertFalse(old_run.exists())
+
     def test_apply_mutex_blocks_concurrent_mutation(self) -> None:
         repo = self.init_repo()
         lock = repo / ".claude-state" / "repo-hygiene" / "apply.lock"

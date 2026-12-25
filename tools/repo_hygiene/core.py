@@ -996,6 +996,22 @@ def build_dirty_candidates(repo_root: Path, config: Dict[str, Any], status: Dict
     return candidates
 
 
+def report_digest(path: Path) -> str:
+    """Name, size, mtime and bytes of a report's files: a rewrite inside moves neither `inventory` nor the dir mtime."""
+    entries: List[List[Any]] = []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [name for name in dirs if not is_reparse_point(Path(root) / name)]
+        for file_path in (Path(root) / name for name in files):
+            rel = file_path.relative_to(path).as_posix()
+            try:
+                info = file_path.lstat()
+                content = "" if is_reparse_point(file_path) else hashlib.sha256(file_path.read_bytes()).hexdigest()
+                entries.append([rel, info.st_size, info.st_mtime_ns, content])
+            except OSError:
+                entries.append([rel, "unreadable"])
+    return sha256_text(canonical_json(sorted(entries)), 32)
+
+
 def build_generated_report_candidates(repo_root: Path, config: Dict[str, Any], run_id: str) -> List[Dict[str, Any]]:
     root = state_root(repo_root, config) / "runs"
     threshold = int(config.get("thresholds", {}).get("generated_run_retention_days", 30))
@@ -1015,8 +1031,8 @@ def build_generated_report_candidates(repo_root: Path, config: Dict[str, Any], r
         evidence = {
             "relative_path": relpath(repo_root, path),
             "mtime": path.stat().st_mtime,
-            "age_days": round(days, 3),
             "inventory": inv,
+            "files_digest": report_digest(path),
         }
         candidates.append(
             make_candidate(
