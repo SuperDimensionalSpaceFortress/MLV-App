@@ -34,6 +34,7 @@ import contextlib
 import hashlib
 import inspect
 import io
+import itertools
 import json
 import math
 import os
@@ -3898,6 +3899,16 @@ class PwshHarnessClassesCarryTheWindowsSkipTests(unittest.TestCase):
 
     def test_every_pwsh_harness_test_class_names_the_windows_skip(self) -> None:
         self.assertEqual(self.unskipped_harness_classes(Path(__file__).read_text(encoding="utf-8")), [])
+
+    def test_the_two_reader_classes_of_the_team_partition_card_name_the_windows_skip(self) -> None:
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r13: neither is built on a harness, so the pin above does not see them. SmokeSessionStartReadClassTests
+        # starts pwsh in every test and had no skip: about 440 s on ubuntu under a weight of 0.0, which ran shard 2/7 into its 30 minute limit (hosted job
+        # 159958484422). Both classes carry a windows weight and an ubuntu weight of 0.0
+        skips = {n.name: [d.id for d in n.decorator_list if isinstance(d, ast.Name)]
+                 for n in ast.parse(Path(__file__).read_text(encoding="utf-8")).body if isinstance(n, ast.ClassDef)}
+        for name in ("TeamPartitionEvidenceTests", "SmokeSessionStartReadClassTests"):
+            with self.subTest(name):
+                self.assertEqual(skips[name], ["requires_windows_pwsh"])
 
     def test_the_r19_shape_a_class_inserted_under_the_skip_is_caught(self) -> None:
         r19 = ("class EvidenceFactory(RunnerHarness):\n    pass\n\n\n@requires_windows_pwsh\nclass Mirror(unittest.TestCase):\n    pass\n\n\n"
@@ -25687,7 +25698,10 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 v = self.verdict(self.ON, self.log(self.record(levels=levels)))
                 self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("12+6", "HONOURED", False), v)
         v = self.verdict({}, self.log(self.OFF_RECORD().replace("max_active_levels=1", "max_active_levels=0")))
-        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_REQUESTED", False), "a control leg's clean off record is unchanged at any level")
+        # r13 (hub, on sol and opus key3 of 46ee7cb0): the older pin let this record count; at level 0 its two teams of 16 ran on one thread each
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+        self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+        self.assertIn("max_active_levels=0", v["reason"])
 
     def test_adversary_r7_a1_dynamic_or_serialized_runtime_cannot_shrink_a_one_plus_one_request(self) -> None:
         # r7 pass A1 on 25262f79: dynamic=1 and max_active_levels=0 were refused for EVERY request, but neither can take a team below one thread, so a 1+1 request
@@ -25965,11 +25979,85 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
             with self.subTest(spec=spec):
                 v = self.verdict(spec, self.log(self.F4A_OFF.replace("override=0", "override=1")))
                 self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_HONOURED", True, None), v)
-        # the equal-counts off shape under override=1 is the base's contract and unchanged
+        # r13 (hub, on opus key3 B2 of 46ee7cb0): the older pin let the equal-counts off shape count under override=1; it is what a forced run writes
         v = self.verdict({}, self.log(self.record("off", "0", "0", cores="16", pointwise="16", override="1")))
-        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_REQUESTED", False), v)
+        self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+        self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+        self.assertIn("override=1", v["reason"])
+
+    # r13 (sol B1 and opus key3 B1, B2 on 46ee7cb0): a leg that asks for no split counted although a variable of the launcher's environment had changed its
+    # teams: the off record's own thread_limit, max_active_levels, dynamic and override, and the start line's cap switch, were not read there.
+    @classmethod
+    def off_log(cls, cores: int, pointwise: int, disable_cap: str | None = None, workers: str = "16", start_tail: str = "", **fields: str) -> str:
+        start = cls.START + ("" if disable_cap is None else f" env_disable_playback_thread_cap={disable_cap}") + start_tail
+        return cls.log(cls.record("off", "0", "0", cores=str(cores), pointwise=str(pointwise), **fields), start=start, workers=workers)
+
+    def test_r13_an_off_record_whose_teams_the_environment_changed_is_not_the_control_arm(self) -> None:
+        capped = {"generatorArgs": {"playbackMaxThreads": 16}}
+        capped20 = {"generatorArgs": {"playbackMaxThreads": 20}}
+        cases = (("B1 thread_limit 8 under 12/6", {}, self.off_log(12, 6, limit="8"), "thread_limit=8"),
+                 ("B1 thread_limit 11 under 12/6", {}, self.off_log(12, 6, limit="11"), "thread_limit=11"),
+                 ("thread_limit 12 holds 12/6", {}, self.off_log(12, 6, limit="12"), None),
+                 ("thread_limit 4 under equal counts", {}, self.off_log(16, 16, limit="4"), "thread_limit=4"),
+                 ("max_active_levels 0", {}, self.off_log(12, 6, levels="0"), "max_active_levels=0"),
+                 ("dynamic 1", {}, self.off_log(12, 6, dynamic="1"), "dynamic=1"),
+                 ("B2 forced to 16/16 on a leg capped at 16", capped, self.off_log(16, 16, override="1", start_tail=" env_playback_max_threads=16").replace(
+                     "env_force_threads=unset", "env_force_threads=16"), "override=1"),
+                 ("cap switched off, 20/20 on a leg capped at 20", capped20, self.off_log(20, 20, "1", workers="20"), "env_disable_playback_thread_cap=1"),
+                 ("cap switch of another spelling", capped20, self.off_log(20, 20, "true", workers="20"), "env_disable_playback_thread_cap=true"),
+                 ("cap switch written twice", capped20, self.off_log(20, 20, "0", workers="20", start_tail=" env_disable_playback_thread_cap=0"),
+                  "env_disable_playback_thread_cap"),
+                 ("cap switch 0", {}, self.off_log(12, 6, "0"), None),
+                 ("cap switch unset", {}, self.off_log(12, 6, "unset"), None),
+                 ("one thread each, dynamic 1", {}, self.off_log(1, 1, dynamic="1"), None),
+                 ("one thread each, max_active_levels 0", {}, self.off_log(1, 1, levels="0"), None),
+                 ("one thread each, thread_limit 1", {}, self.off_log(1, 1, limit="1"), None),
+                 ("the normal line", {}, self.off_log(12, 6), None),
+                 ("the normal line on a leg capped at 16", capped, self.off_log(12, 6, start_tail=" env_playback_max_threads=16"), None))
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [(spec, log) for _, spec, log, _ in cases])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (name, _, _, field), v in zip(cases, out, strict=True):
+            with self.subTest(case=name):
+                if field is None:
+                    self.assertEqual((v["observed"], v["verdict"], v["blocks"], v["reason"]), ("off", "NOT_REQUESTED", False, None), v)
+                else:
+                    self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED", True), v)
+                    self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+                    self.assertIn(field, v["reason"])
+        # with a split requested nothing changes: every one of these records is refused for the split it does not show, never as an inherited one
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [(self.ON, log) for _, _, log, _ in cases])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for (name, *_), v in zip(cases, out, strict=True):
+            with self.subTest(requested="12+6", case=name):
+                self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+                self.assertNotIn("TEAM_PARTITION_INHERITED", v["reason"])
+
+    def test_r13_property_every_combination_of_the_runtime_fields_matches_the_rule(self) -> None:
+        # FIX-ROUND-CLASS-SWEEP-1 item 4: every combination of the four fields and the cap switch, over the default split and equal counts, against the rule
+        # written once more here. An unequal record under override=1 or a switched-off cap is no split the product makes, so it is unreadable (observed None).
+        cases, wants, names = [], [], []
+        for (cores, pointwise), limit, levels, dynamic, override, switch in itertools.product(
+                ((12, 6), (16, 16), (8, 8), (1, 1)), (1, 6, 11, 12, 16, 2147483647), (0, 1), (0, 1), (0, 1), (None, "unset", "0", "1")):
+            wide = max(cores, pointwise) > 1
+            held = {"thread_limit=": limit < max(cores, pointwise), "max_active_levels=": levels == 0 and wide, "dynamic=": dynamic == 1 and wide,
+                    "override=": override == 1, "env_disable_playback_thread_cap=": switch == "1"}
+            readable = cores == pointwise or (override == 0 and switch != "1")
+            wants.append((None if not readable else "off", "NOT_HONOURED" if any(held.values()) else "NOT_REQUESTED", any(held.values()), held))
+            cases.append(({}, self.off_log(cores, pointwise, switch, limit=str(limit), levels=str(levels), dynamic=str(dynamic), override=str(override))))
+            names.append(f"{cores}/{pointwise} limit={limit} levels={levels} dynamic={dynamic} override={override} switch={switch}")
+        self.assertGreater(sum(not w[2] for w in wants), 40)
+        self.assertGreater(sum(w[2] and w[0] == "off" for w in wants), 300)
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, v, (observed, verdict, blocks, held) in zip(names, out, wants, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (observed, verdict, blocks), v)
+                if blocks and observed == "off":
+                    self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+                    self.assertEqual({k: k in v["reason"] for k in held}, held, v["reason"])
 
 
+@requires_windows_pwsh
 class SmokeSessionStartReadClassTests(unittest.TestCase):
     """VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1/A2 siblings): every reader of a measured-session line (Get-DvSmokeSessionLineRead and
     its callers: worker threads, inherited overrides, unpaced, matrix rates, team partition) takes fields from that session's ONE record body only."""
@@ -26886,7 +26974,8 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
             "    $line = ($u * [int]($n / $u.Length)) + 'playback_smoke.start session=3'; $best = [double]::MaxValue\n"
             "    foreach ($k in 1..3) { $sw = [Diagnostics.Stopwatch]::StartNew(); [void](Get-DvMarkerRecordIndex -Line $line -MarkerRx $rx); $best = [math]::Min($best, $sw.Elapsed.TotalMilliseconds) }\n"
             "    $best }; [ordered]@{ unit = $u; ms = @($ms) } } } $units\n"
-            "ConvertTo-Json -InputObject @($o) -Compress -Depth 4", DVE_UNITS=json.dumps(units))
+            # r13: escaped, so a console that writes UTF-8 (U+034F is CD 8F) never breaks the harness's stdout decode
+            "ConvertTo-Json -InputObject @($o) -Compress -Depth 4 -EscapeHandling EscapeNonAscii", DVE_UNITS=json.dumps(units))
         self.assertIsNotNone(out, proc.stdout + proc.stderr)
         self.assertEqual(len(out), len(units), proc.stderr)
         for row in out:

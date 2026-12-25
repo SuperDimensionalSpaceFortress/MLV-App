@@ -2820,7 +2820,9 @@ function Get-DvTeamPartitionEvidence {
     is no such record (a binary before this card emits none), the record is unreadable, not unique or internally inconsistent, or it reports anything but
     partition=r+p, recon_omp=r, prep_omp=p and override=0; or when the spec names only one of the two. A leg that does not ask blocks only when the app reports
     a partition (the control arm inherited a variable: TEAM_PARTITION_INHERITED) or a record is present but unreadable; with no record (a control binary
-    before this card, which reads neither variable), or a clean partition=off, it is unchanged. A clean partition=off is recon_omp=0 prep_omp=0 and either
+    before this card, which reads neither variable), or a clean partition=off, it is unchanged. r13: an off record also blocks as TEAM_PARTITION_INHERITED when
+    override=1, thread_limit is below either count, dynamic=1 or max_active_levels=0 with a count above 1, or the start line's
+    env_disable_playback_thread_cap is anything but unset or 0. A readable partition=off is recon_omp=0 prep_omp=0 and either
     equal counts, or the product's default split (Wave F4a, Get-DvDefaultPlaybackTeamPartition) for logical_cpus and the start line's worker_threads
     (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1); a leg that asks for r+p and gets partition=off still blocks (ROUTE_NOT_ENGAGED). observed is the record's
     partition text ('off' or 'r+p') or $null. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
@@ -2979,6 +2981,23 @@ function Get-DvTeamPartitionEvidence {
     elseif ($mentions -gt 0) {
         if ($null -eq $observed) { $verdict = 'NOT_HONOURED'; $reason = $unreadable }
         elseif ($observed -cne 'off') { $verdict = 'NOT_HONOURED'; $reason = "TEAM_PARTITION_INHERITED: the leg names no partition but the app reports partition=$observed (a variable came from the launcher's environment), so this run is not the control arm" }
+        else {
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r13 (sol B1, opus key3 B1 and B2 on 46ee7cb0): the counts of an off record are what the app asked for,
+            # not what ran. A variable of the launcher's environment can shrink a team below its count (OMP_THREAD_LIMIT, OMP_DYNAMIC, OMP_MAX_ACTIVE_LEVELS=0;
+            # the last two never below one thread) or replace the default split by equal counts (MLVAPP_FORCE_THREADS / MLVAPP_FORCE_SINGLETHREAD,
+            # MLVAPP_DISABLE_PLAYBACK_THREAD_CAP; the worker gate does not read those three on a capped leg). None of them is the leg's own.
+            $widest = [math]::Max($rec.cores, $rec.pointwise)
+            $changed = [System.Collections.Generic.List[string]]::new()
+            if ($rec.override -ne 0) { $changed.Add("override=$($rec.override)") }
+            if ($rec.limit -lt $widest) { $changed.Add("thread_limit=$($rec.limit)") }
+            if ($rec.dynamic -ne 0 -and $widest -gt 1) { $changed.Add("dynamic=$($rec.dynamic)") }
+            if ($rec.levels -eq 0 -and $widest -gt 1) { $changed.Add("max_active_levels=$($rec.levels)") }
+            if (@($startRead.duplicates) -contains 'env_disable_playback_thread_cap') { $changed.Add('env_disable_playback_thread_cap=(not one readable value)') }
+            elseif ($startRead.fields.ContainsKey('env_disable_playback_thread_cap') -and -not (Test-DvOrdinalIn -Value ([string]$startRead.fields['env_disable_playback_thread_cap']) -Set @('unset', '0'))) {
+                $changed.Add("env_disable_playback_thread_cap=$($startRead.fields['env_disable_playback_thread_cap'])")
+            }
+            if ($changed.Count -gt 0) { $verdict = 'NOT_HONOURED'; $reason = "TEAM_PARTITION_INHERITED: the leg names no partition and the app reports partition=off (recon_cpu_cores $($rec.cores), prep_pointwise $($rec.pointwise)), but its log shows $($changed -join ', ') (a variable came from the launcher's environment), so its teams are not the ones the app gives by default and this run is not the control arm" }
+        }
     }
     [ordered]@{ requested = $requestedText; observed = $observed; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED'); named = $named }
 }
