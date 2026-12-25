@@ -118,7 +118,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         # A repaint in the middle splits the raw swap gap. The new-frame
         # interval still spans exactly two native periods at 40 fps.
         base = (retime(verbose(log(2)), 74)
-                .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 ")
+                .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 closed_qpc_ms=160.000 ")
                 .replace("15,1,1,1,1808", "15,4,4,4,1808").replace("last_presented_frame=1", "last_presented_frame=4"))
         for rate, across in (("40.000", 3), ("39.999", 0)):
             with self.subTest(rate=rate):
@@ -137,7 +137,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         # Last new frame at 150 ms, repaint at 156, Play stops at 160.
         # The delayed summary arrives at 216. Its 66 ms tail is not a stall.
         sample = (retime(original, 74)
-                  .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 "))
+                  .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 closed_qpc_ms=160.000 "))
         info = inspect(sample, require_swap_trace=True, require_stop_clock=True)
         self.assertEqual(info["window_swap_trace"]["max_including_stop_ms"], 66)
         self.assertEqual(info["window_swap_trace"]["playback_window"], dict(
@@ -153,11 +153,39 @@ class PlaybackHandoffTests(unittest.TestCase):
             with self.subTest(bad=bad[:80]), self.assertRaises(ValueError):
                 inspect(bad, require_swap_trace=True, require_stop_clock=True)
 
+    def test_work_done_while_stopping_is_no_terminal_pause(self):
+        # Last new frame at 150, a repaint at 156. Play is stopped at 161, but the app closes the session at 261.
+        options = dict(require_swap_trace=True, require_stop_clock=True)
+        base = (retime(verbose(log(2)), 175).replace("tail_gap_ms=60.000", "tail_gap_ms=160.000")
+                .replace("gap_ms=66.000", "gap_ms=166.000").replace("new_frame_swap_fps=17.241", "new_frame_swap_fps=9.259"))
+        def stopped(stop, closed="261.000"):
+            return base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop} closed_qpc_ms={closed} ")
+        # A frame or a label can still be painted while the stop is handled (stop at 155 and 149).
+        for stop, tail in (("161.000", 11), ("155.000", 5), ("149.000", 0), ("261.000", 111)):
+            with self.subTest(stop=stop):
+                window = inspect(stopped(stop), **options)["window_swap_trace"]["playback_window"]
+                self.assertEqual(window["last_new_frame_to_play_stop_ms"], tail)
+                self.assertEqual(window["gaps_at_least_two_native_periods"], int(tail == 111))
+                self.assertEqual(window["play_stop_to_summary_gate_ms"], 316 - float(stop))
+        for stop, closed in (("86.000", "261.000"), ("262.000", "261.000"), ("161.000", "261.002"), ("161.000", "161.000")):
+            with self.subTest(stop=stop, closed=closed):
+                with self.assertRaisesRegex(ValueError, "inconsistent Play clock"):
+                    inspect(stopped(stop, closed), **options)
+
+    def test_a_long_heavy_log_is_read_in_full(self):
+        # A HEAVY arm writes about 12 to 16 KB of other records for each frame. A 25 s leg at 59.94 fps has 1500 frames.
+        prefix = log().split("playback_smoke.", 1)[0]
+        text = log().replace("\r\n", "\r\n" + (prefix + "playback_smoke.frame session=1 " + "x" * 16000 + "\r\n") * 1500, 1)
+        self.assertEqual(inspect(text), inspect(log()))
+
+    def test_a_declared_size_is_no_proof_of_a_drawn_image(self):
+        self.assertEqual(inspect(log())["image_buffers"], "unverified")
+
     def test_light_ring_stop_checks_gate_and_includes_real_terminal_stall(self):
         # Two new frames at 100 and 101. The gate is 102 and Play ends at 101.9.
         base = compact(2)
         def timed(start, stop):
-            return base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms={start} stop_qpc_ms={stop} ")
+            return base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms={start} stop_qpc_ms={stop} closed_qpc_ms={stop} ")
         info = inspect(timed("47.900", "101.900"), require_swap_trace=True, require_stop_clock=True)
         window = info["window_swap_trace"]["playback_window"]
         self.assertEqual(window["last_new_frame_to_play_stop_ms"], 0.9)
@@ -183,7 +211,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         for stop, count, ties in ((199, 1, 1), (200, 2, 2), (201, 2, 1)):
             elapsed = stop - 86
             text = (retime(verbose(log(2)), elapsed).replace("23.976", "40.000")
-                    .replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 "))
+                    .replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 closed_qpc_ms={stop}.000 "))
             with self.subTest(stop=stop):
                 result = inspect(text, require_swap_trace=True, require_stop_clock=True)
                 window = result["window_swap_trace"]["playback_window"]
@@ -199,7 +227,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         sample = (retime(verbose(log(2)), 74).replace("fps_override=0", "fps_override=1")
                   .replace("pace_fps=23.976", "pace_fps=60.000")
                   .replace("native_fps=23.976", "native_fps=39.999")
-                  .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 "))
+                  .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 closed_qpc_ms=160.000 "))
         result = inspect(sample, require_swap_trace=True, require_stop_clock=True)
         window = result["window_swap_trace"]["playback_window"]
         self.assertEqual(window["longest_gap"]["native_periods"], 2)
@@ -550,7 +578,7 @@ class LogsOfTheRealApp(unittest.TestCase):
                 self.refused(log().replace(old, new, 1), "inconsistent")
 
     def test_the_swap_counters_were_reset_before_play_started(self):
-        sample = retime(verbose(log(2)), 74).replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 ")
+        sample = retime(verbose(log(2)), 74).replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 closed_qpc_ms=160.000 ")
         options = dict(require_swap_trace=True, require_stop_clock=True)
         for head, good in (("20.000", True), ("14.000", True), ("13.999", True), ("13.998", False), ("1.000", False), ("0.000", False)):
             with self.subTest(verbose=head):
@@ -559,7 +587,7 @@ class LogsOfTheRealApp(unittest.TestCase):
                     self.assertEqual(inspect(text, **options)["window_swap_trace"]["playback_window"]["play_to_first_swap_ms"], 14)
                 else:
                     self.refused(text, "swap counters reset after Play", **options)
-        light = compact(2).replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=47.900 stop_qpc_ms=101.900 ")
+        light = compact(2).replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=47.900 stop_qpc_ms=101.900 closed_qpc_ms=101.900 ")
         inspect(light, **options)
         self.refused(light.replace("head_gap_ms=60.000", "head_gap_ms=1.000"), "swap counters reset after Play", **options)
         self.refused(light.replace("head_gap_ms=60.000 ", ""), "invalid fixed-point field", **options)

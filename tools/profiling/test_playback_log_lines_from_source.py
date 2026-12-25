@@ -78,7 +78,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
                   timeline_fps_after_first_present=fps, presented_fps_after_first_present=fps, first_present_catchup_frames=1),
             smoke("gpu_summary", **{p + "_frames": n for p, n in tag.items()})]
     columns = re.search(r'columns\(\)\s*\{\s*return "([^"]+)"', source("PlaybackFrameHandoff.h"))[1]
-    out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000"))
+    out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000", closed_qpc_ms=f"{100 + span}.000"))
     texture = pipeline == handoffs.PIPELINES[4]
     observations = observations or [2] * rows
     data = [f"{14 + i},{i},{i},{i},1808,2268,{'1808,2268' if texture else '0,0'},1,{handoffs.PIPELINES.index(pipeline)},1,"
@@ -154,6 +154,22 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
             lines = [line.replace("reason=play-stop", "reason=" + reason) for line in run()]
             self.assertEqual(audit(lines, **self.CPU), audit(run(), **self.CPU))
 
+    def test_the_stop_is_stamped_before_the_work_that_stopping_does(self):
+        body = MAIN[MAIN.index("void MainWindow::on_actionPlay_toggled(bool checked)"):]
+        body = body[:body.index("\n}\n")]
+        stamp = "if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_sample().seconds * 1000.0 );"
+        self.assertEqual(body.count(stamp), 1)
+        for later in ("invalidatePlaybackPrepForDisplayChange(", "drainPendingRetainedBayerReleases()", "finishPlaybackSmokeTelemetry("):
+            self.assertLess(body.index(stamp), body.index(later))
+        self.assertIn(".arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );", MAIN)
+
+    def test_the_smoke_runner_starts_the_app_without_an_inherited_switch(self):
+        runner = (QT.parents[1] / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
+        drop = '\n[void]$envBlock.Remove("MLVAPP_PLAYBACK_FRAME_HANDOFFS")'
+        self.assertEqual(runner.count(drop), 1)
+        self.assertLess(runner.index("$envBlock = $startInfo.EnvironmentVariables"), runner.index(drop))
+        self.assertLess(runner.index(drop), runner.index("Add-EnvironmentPairs -Target $envBlock -Pairs $ExtraEnvironment"))
+
     def test_the_timing_trace_is_on_the_clock_of_the_summary(self):
         lines = run()
         first = next(i for i, line in enumerate(lines) if "present_trace session=1 row=0," in line)
@@ -203,6 +219,18 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
 
     def test_the_order_and_cut_checks_read_the_current_lines(self):
         self.assertEqual(self.verify(self.lines()), dict(keyframes=2, preparation_ms=9010, final_precheck_ms=10322, position=0))
+
+    def test_an_older_saved_edit_is_no_fresh_sampling_in_any_mode(self):
+        lines = self.lines()
+        done = next(i for i, line in enumerate(lines) if "sample_complete" in line)
+        self.assertIn("curve_source=measured", lines[done])
+        def delivered(source, exposure):
+            text = lines[done].replace("curve_source=measured", "curve_source=" + source).replace(" keys=0:120:", f" keys=0:{exposure}:")
+            return self.verify([*lines[:done], text, *lines[done + 1:]])
+        self.assertEqual(delivered("live_trim", 125), self.verify(lines))
+        for source, exposure in (("saved_edit", 125), ("saved_edit", 120), ("measured", 125), ("live_trim", 120), ("other", 125), ("", 125)):
+            with self.subTest(source=source, exposure=exposure), self.assertRaisesRegex(ValueError, "not freshly sampled"):
+                delivered(source, exposure)
 
     def test_the_limits_of_a_keyframe_are_the_ones_the_app_parses_with(self):
         header = (QT.parents[1] / "src" / "batch" / "LookAssistAnalysis.h").read_text(encoding="utf-8")

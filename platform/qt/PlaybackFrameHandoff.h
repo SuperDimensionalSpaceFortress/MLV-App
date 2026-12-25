@@ -4,9 +4,10 @@
 // Smoke diagnostics only. Enable frame telemetry and
 // MLVAPP_PLAYBACK_FRAME_HANDOFFS=1, for paced and unpaced runs alike. The
 // present trace alone does not turn this on, and its format is unchanged.
-// Keep the two sizes distinct. The image is the rendered buffer, the recon
-// texture is the candidate supplied to the GPU path (for AmazeTexture, that
-// presenter's own candidate). Zero means unavailable.
+// Keep the two sizes distinct. The image size is the one the renderer declared
+// for the frame. On a GPU texture route no CPU image of that size need exist.
+// The recon texture is the candidate supplied to the GPU path (for
+// AmazeTexture, that presenter's own candidate). Zero means unavailable.
 // Pipeline is GpuPlaybackPipelineStatus. Engine mode is a per-frame setting,
 // not proof of the executed algorithm. Never infer a missing input (-1) or
 // texture size from the request. Check serial order and exact counts.
@@ -81,8 +82,14 @@ public:
         m_rows.clear();
         m_seen = 0;
         m_enabled = enabled;
+        m_stopMs = -1.0;
         if( enabled ) m_rows.reserve( limit );
     }
+
+    // When Play was stopped. The session closes only after the stop's own work.
+    // A session that closes while Play goes on (window captures) has no stop.
+    void noteStop( double qpcMs ) { if( m_enabled && m_stopMs < 0.0 ) m_stopMs = qpcMs; }
+    double stopMs( double closedMs ) const { return m_stopMs < 0.0 ? closedMs : m_stopMs; }
 
     bool enabled() const { return m_enabled; }
     std::uint64_t seen() const { return m_seen; }
@@ -123,6 +130,7 @@ public:
 private:
     bool m_enabled = false;
     std::uint64_t m_seen = 0;
+    double m_stopMs = -1.0;
     std::vector<Row> m_rows;
 };
 }

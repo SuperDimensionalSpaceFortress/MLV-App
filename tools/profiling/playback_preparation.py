@@ -151,6 +151,10 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
             and read(reserved, "cut_in") == first + 1 and read(reserved, "cut_out") == last + 1
             and read(sampling, "cut_in") == first and read(sampling, "cut_out") == last
             and first <= read(sampling, "anchor") <= last, "cut or position changed")
+    # Older logs do not name the source of the curve. Trimming it live is allowed here, keeping an older edit is not.
+    origin = done.get("curve_source")
+    require(origin is None or origin in ("measured", "live_trim")
+            and (origin == "measured") == (done.get("keys") == done.get("measured_keys")), "the delivered curve is not freshly sampled")
     keys = read(done, "keyframes", 48)
     require(done.get("dynamic") == "1" and 2 <= keys <= last - first + 1, "missing dynamic curve")
     result = dict(keyframes=keys, preparation_ms=wait, final_precheck_ms=final, position=pos)

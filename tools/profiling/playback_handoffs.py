@@ -22,6 +22,8 @@ arm's logging settings for this check, as synchronous logging affects cadence.
 For new GPU runs use --require-swap-trace --require-stop-clock. The nested
 playback_window measures first swap through Play stop, including a genuine
 terminal pause. The original gate-based metrics also include summary overhead.
+Play stop is the moment Play was switched off, or the moment the session closed when Play went on
+for window captures. Work the app does between the two is in the gate time, not in the pause.
 The outer before/after IDs describe only the largest gap between frames.
 playback_window.longest_gap identifies the first maximum through Play stop,
 with no following frame for a terminal pause. Equal maxima are counted at logged precision.
@@ -42,6 +44,8 @@ hold exactly one such marker, for session 1. A Play that ends in window captures
 reason=visual-capture, any other with play-stop.
 Presenter amaze_texture is the separate GPU AMaZE texture route. It can run on CUDA or OpenGL
 compute, so it is never counted as cuda_amaze or gl_amaze.
+The image size is the one the renderer declared. On a GPU texture route no CPU image of that size
+need exist, so image_buffers stays unverified.
 These checks judge a log the app wrote. They do not prove that nobody edited it: pin its hash.
 """
 import argparse
@@ -71,7 +75,8 @@ PREFIX = re.compile(r"^\[[0-9T:.Z-]+\] \[INFO\] \[[^]\r\n]+\] $")
 FIELD = re.compile(r' ([a-zA-Z0-9_]+)=("[^"\r\n]*"|[^\s"]*)(?= |$)')
 # The source location the app's log writer appends when Qt knows it (LogLineField.h, locationSuffix).
 LOCATION = re.compile(r" \([^\r\n]+\.(?:c|cc|cpp|h|hpp|m|mm):[1-9][0-9]*\)")
-LIMIT = 8 * 1024 * 1024
+# 4096 frames of a HEAVY arm, at about 12 to 16 KB of log for each, with room to spare.
+LIMIT = 128 * 1024 * 1024
 
 
 def require(ok, reason):
@@ -282,15 +287,18 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
     extra = {}
     reset = times[0] - thousandths(totals.get("head_gap_ms", ""))
     if clock is not None:
-        start, stop = clock
+        start, stop, closed = clock
         # The app resets the swap counters just before Play. Three rounded values can disagree by one microsecond.
         require(reset <= start + 1, "swap counters reset after Play started")
         # Same monotonic clock in the render summary and the swap events.
         # Subtracting independently rounded millisecond values can leave
         # one microsecond of disagreement at an exactly coincident gate.
-        overhead = times[-1] + last_to_gate - stop
-        require(start <= times[0] and times[-1] <= stop and overhead >= -1,
+        gate = times[-1] + last_to_gate
+        require(start <= times[0] and times[-1] <= closed <= gate + 1,
                 "swap events outside Play or stop after summary gate")
+        overhead = gate - stop
+        # A last frame can still be painted while the app handles the stop.
+        stop = max(stop, frames[-1][1])
         play_tail = stop - frames[-1][1]
         play_gaps = intervals + [play_tail]
         longest = max(play_gaps)
@@ -390,10 +398,10 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         require(observed and pipeline == "cpu" and expected_cpu, "missing CPU evidence or wrong route")
     required = {"session", "rows", "seen", "cols"}
     clock = None
-    if set(header) == required | {"start_qpc_ms", "stop_qpc_ms"}:
-        clock = thousandths(header["start_qpc_ms"]), thousandths(header["stop_qpc_ms"])
-        require(clock[1] > clock[0] and
-                abs(clock[1] - clock[0] - thousandths(summary.get("elapsed_ms", ""))) <= 1,
+    if set(header) == required | {"start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"}:
+        clock = tuple(thousandths(header[key]) for key in ("start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"))
+        require(clock[0] < clock[1] <= clock[2] and
+                abs(clock[2] - clock[0] - thousandths(summary.get("elapsed_ms", ""))) <= 1,
                 "inconsistent Play clock")
     else:
         require(set(header) == required and not require_stop_clock, "missing clock or unexpected header")
@@ -510,7 +518,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     return dict(cpu_run=cpu_run, cpu_observations=dict(cpu), rows=n, pace=pace, timing_ids_checked=timing_checked, pipeline_counts=dict(counts), issue_counts=dict(issues),
                 presenter_counts=dict(presenters), first_issue_index=first, skipped_input_indices=jumps,
                 repeated_inputs=repeats, backwards_inputs=backwards,
-                kernel_execution="unverified", display_swaps="unverified", **extra)
+                kernel_execution="unverified", image_buffers="unverified", display_swaps="unverified", **extra)
 
 
 def main():

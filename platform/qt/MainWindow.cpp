@@ -40047,12 +40047,13 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
     {
         using Handoffs = playback_frame_handoff::Recorder;
         const auto session = static_cast<qulonglong>( m_playbackSmokeSessionId );
-        // Share the original Play interval with the swap audit. The swap
-        // summary gate comes later, after the trace has been written.
-        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6" )
+        // Share the original Play interval with the swap audit. Closed is the
+        // summary's own end. The swap summary gate comes later still.
+        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6 closed_qpc_ms=%7" )
             .arg( session ).arg( static_cast<qulonglong>( m_playbackHandoffs.seen() ) )
             .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) )
-            .arg( m_playbackSmokeStartTime * 1000.0, 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );
+            .arg( m_playbackSmokeStartTime * 1000.0, 0, 'f', 3 )
+            .arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 );
         for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )
             qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )
                 .arg( session ).arg( static_cast<qulonglong>( first ) )
@@ -41399,6 +41400,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
     // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
     if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
+    if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_sample().seconds * 1000.0 );
     invalidatePlaybackPrepForDisplayChange(
         checked ? "play-start" : "play-stop" );
     // r3 (adversary A2 on e7e5271e) / r4 (Dot B1, adversary A1 on 391464de and ebe2c4aa): the 8-bit pool

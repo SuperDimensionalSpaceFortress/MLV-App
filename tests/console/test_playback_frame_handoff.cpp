@@ -42,6 +42,20 @@ TEST(PlaybackFrameHandoff, DisabledAndLaterSessionsNeverInheritRecords)
     ASSERT_TRUE( trace.batch( 0 ).empty() );
 }
 
+TEST(PlaybackFrameHandoff, TheFirstStopOfASessionCountsAndAnOpenPlayEndsWhenItsSessionCloses)
+{
+    Recorder trace;
+    trace.noteStop( 5.0 );
+    ASSERT_TRUE( trace.stopMs( 9.0 ) == 9.0 );
+    trace.begin( true );
+    ASSERT_TRUE( trace.stopMs( 261.0 ) == 261.0 );
+    trace.noteStop( 161.0 );
+    trace.noteStop( 200.0 );
+    ASSERT_TRUE( trace.stopMs( 261.0 ) == 161.0 );
+    trace.begin( true );
+    ASSERT_TRUE( trace.stopMs( 300.0 ) == 300.0 );
+}
+
 TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
 {
     Recorder trace;
