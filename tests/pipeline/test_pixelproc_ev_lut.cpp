@@ -97,6 +97,31 @@ struct TeamScope
     int saved;
 };
 
+// The OpenMP limits a test inherits, handled as in test_prep_pointwise_fast.cpp: dynamic teams and "no active level" are
+// lifted through the API and restored. OMP_THREAD_LIMIT is read once at runtime start and no call lifts it, so the team is
+// then expected at that cap.
+struct OmpRuntimeLimitsScope
+{
+    OmpRuntimeLimitsScope() : dynamic(omp_get_dynamic()), levels(omp_get_max_active_levels())
+    {
+        omp_set_dynamic(0);
+        if (levels < 1) omp_set_max_active_levels(1);
+    }
+    ~OmpRuntimeLimitsScope()
+    {
+        omp_set_dynamic(dynamic);
+        omp_set_max_active_levels(levels);
+    }
+    int dynamic;
+    int levels;
+};
+
+int ompTeamExpected(int requested)
+{
+    const int limit = omp_get_thread_limit();
+    return (limit > 0 && limit < requested) ? limit : requested;
+}
+
 void requireEveryEntryEqual()
 {
     std::string failures;
@@ -120,9 +145,13 @@ TEST(PixelprocEvLut, EveryEntryEqualsOnePowPerEntryInTheDefaultTeam)
 
 TEST(PixelprocEvLut, EveryEntryEqualsOnePowPerEntryForOneAndForFiveThreads)
 {
+    const OmpRuntimeLimitsScope limits;
+    std::string capped; // teams the runtime's thread limit could not give
     for (const int threads : { 1, 5 })
     {
         const TeamScope team(threads);
+        const int expected = ompTeamExpected(threads);
+        if (expected != threads) capped += " team" + std::to_string(threads) + "->" + std::to_string(expected);
         int teamSize = 0;
 #pragma omp parallel
         {
@@ -131,9 +160,13 @@ TEST(PixelprocEvLut, EveryEntryEqualsOnePowPerEntryForOneAndForFiveThreads)
         }
         std::printf("PIXELPROC_EV_LUT team asked=%d got=%d\n", threads, teamSize);
         std::fflush(stdout);
-        ASSERT_EQ(threads > 1, teamSize > 1); // the case with several threads really has several
+        ASSERT_EQ(expected, teamSize); // the team is as large as the runtime can give
         requireEveryEntryEqual();
     }
+    if (!capped.empty())
+        SKIP_TEST("entries matched, but omp_get_thread_limit()=" + std::to_string(omp_get_thread_limit())
+                  + " (OMP_THREAD_LIMIT, fixed at runtime start) capped" + capped
+                  + ", so five threads were not exercised");
 }
 
 // Why the listed black levels stand for the others: no value with m != 0 comes near an integer, compared with the largest

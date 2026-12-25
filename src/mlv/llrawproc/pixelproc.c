@@ -35,6 +35,9 @@
 
 #define EV_RESOLUTION 65536
 #define EV2RAW_BLOCK 1024 /* divides EV_RESOLUTION; 8 KB of doubles on the stack of each thread */
+#if EV_RESOLUTION % EV2RAW_BLOCK != 0
+#error "EV2RAW_BLOCK must divide EV_RESOLUTION, or get_ev2raw() writes past its table"
+#endif
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
