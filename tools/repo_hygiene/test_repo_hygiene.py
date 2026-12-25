@@ -4547,7 +4547,7 @@ class RepoHygieneTests(unittest.TestCase):
             return result
 
         def branch_moves_before_worktree_add(fx: dict, root: Path, args: list) -> object:
-            if args[-4:-2] == ["worktree", "add"]:
+            if args[:2] == ["worktree", "add"]:
                 git(fx["repo"], "update-ref", fx["ref"], fx["b"])
             return real_run_git(root, args)
 
@@ -4627,7 +4627,7 @@ class RepoHygieneTests(unittest.TestCase):
             return result
 
         def failed_worktree_add(fx: dict, root: Path, args: list) -> object:
-            if args[-4:-2] == ["worktree", "add"]:
+            if args[:2] == ["worktree", "add"]:
                 return hygiene_core.CommandResult(["git", *args], 1, "", "simulated add failure")
             return real_run_git(root, args)
 
@@ -4701,7 +4701,7 @@ class RepoHygieneTests(unittest.TestCase):
 
             def add_then_fail(root: Path, args: list, check: bool = False) -> object:
                 result = real_run_git(root, args)
-                if list(args[-4:-2]) == ["worktree", "add"]:
+                if list(args[:2]) == ["worktree", "add"]:
                     return hygiene_core.CommandResult(result.args, 1, result.stdout, "post-checkout hook failed")
                 return result
 
@@ -4787,7 +4787,7 @@ class RepoHygieneTests(unittest.TestCase):
                     git(fx["repo"], "update-ref", fx["ref"], fx["a"])
 
                 def other_process_takes_the_directory(root: Path, args: list, check: bool = False) -> object:
-                    if list(args[-4:-2]) == ["worktree", "add"]:
+                    if list(args[:2]) == ["worktree", "add"]:
                         fx["wt"].mkdir(parents=True)
                         (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
                     return real_run_git(root, args, check)
@@ -4909,7 +4909,7 @@ class RepoHygieneTests(unittest.TestCase):
 
         def moved_away_and_replaced(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
-            if list(args[-4:-2]) == ["worktree", "add"]:
+            if list(args[:2]) == ["worktree", "add"]:
                 git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
                 fx["wt"].mkdir()
                 (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
@@ -4929,7 +4929,7 @@ class RepoHygieneTests(unittest.TestCase):
 
         def moved_away(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
-            if list(args[-4:-2]) == ["worktree", "add"]:
+            if list(args[:2]) == ["worktree", "add"]:
                 git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
             return result
 
@@ -5049,7 +5049,7 @@ class RepoHygieneTests(unittest.TestCase):
                 head = git(fx["repo"], "symbolic-ref", "HEAD").stdout
 
                 def wrapped(root: Path, args: list, check: bool = False) -> object:
-                    adding = list(args[-4:-2]) == ["worktree", "add"]
+                    adding = list(args[:2]) == ["worktree", "add"]
                     if adding and moment == "before_the_add":
                         change(fx)
                     result = real_run_git(root, args, check)
@@ -5085,7 +5085,7 @@ class RepoHygieneTests(unittest.TestCase):
                     git(fx["repo"], "config", "checkout.defaultRemote", configured_default)
 
                 def delete_before_the_add(root: Path, args: list, check: bool = False) -> object:
-                    if list(args[-4:-2]) == ["worktree", "add"]:
+                    if list(args[:2]) == ["worktree", "add"]:
                         git(fx["repo"], "update-ref", "-d", fx["ref"])
                     return real_run_git(root, args, check)
 
@@ -5243,7 +5243,7 @@ class RepoHygieneTests(unittest.TestCase):
 
         def another_takes_the_path(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
-            if list(args[-4:-2]) == ["worktree", "add"]:
+            if list(args[:2]) == ["worktree", "add"]:
                 git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
                 git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
             return result
