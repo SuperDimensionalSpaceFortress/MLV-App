@@ -49,6 +49,11 @@ public:
 
     ~TranscodeJobRunner() override
     {
+        m_destroying = true;
+        disconnect(this, nullptr, nullptr, nullptr);
+        if (m_process) {
+            m_process->disconnect(this);
+        }
         int dtorWaitMs = 2000;
         if (m_killTimer.isActive() && m_killGeneration == m_generation && m_killDeadline.isValid()) {
             const qint64 remainingMs = qMax<qint64>(0, m_killBudgetMs - m_killDeadline.elapsed());
@@ -80,7 +85,7 @@ public:
 
     bool start(const QList<TranscodeTask> &tasks)
     {
-        if (m_slotBusy) {
+        if (m_destroying || m_slotBusy) {
             return false;
         }
         m_tasks = tasks;
@@ -334,6 +339,9 @@ private:
 
     void emitFinished()
     {
+        if (m_destroying) {
+            return;
+        }
         // Copy by value so a direct finished listener calling start() cannot clear
         // m_succeededOutputs/m_errors/m_cancelled before later listeners run.
         const QStringList succeeded = m_succeededOutputs;
@@ -400,7 +408,7 @@ private:
                 QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
                 this,
                 [this, procGuard](int exitCode, QProcess::ExitStatus exitStatus) {
-                    if (!m_hasActiveProcess || !procGuard || m_process != procGuard) {
+                    if (m_destroying || !m_hasActiveProcess || !procGuard || m_process != procGuard) {
                         return;
                     }
                     // Only free/advance once the child process has fully exited.
@@ -439,6 +447,9 @@ private:
                     }
                     const quint64 batchGen = m_batchGeneration;
                     QPointer<TranscodeJobRunner> self(this);
+                    if (m_destroying) {
+                        return;
+                    }
                     emit taskCompleted(idx, ok, task.outputPath, err);
                     if (!self || m_batchGeneration != batchGen) {
                         return;
@@ -456,7 +467,7 @@ private:
                 &QProcess::errorOccurred,
                 this,
                 [this, procGuard](QProcess::ProcessError error) {
-                    if (!m_hasActiveProcess || error != QProcess::FailedToStart || !procGuard || m_process != procGuard) {
+                    if (m_destroying || !m_hasActiveProcess || error != QProcess::FailedToStart || !procGuard || m_process != procGuard) {
                         return;
                     }
                     stopKillTimer();
@@ -474,6 +485,9 @@ private:
                     }
                     const quint64 batchGen = m_batchGeneration;
                     QPointer<TranscodeJobRunner> self(this);
+                    if (m_destroying) {
+                        return;
+                    }
                     emit taskCompleted(idx, false, task.outputPath, err);
                     if (!self || m_batchGeneration != batchGen) {
                         return;
@@ -502,6 +516,9 @@ private:
 
     void launchNext()
     {
+        if (m_destroying) {
+            return;
+        }
         if (m_cancelled || m_cancelRequested || m_nextIndex >= m_tasks.size()) {
             m_slotBusy = false;
             emitFinished();
@@ -557,6 +574,7 @@ private:
     bool m_cancelRequested = false;
     bool m_activeTaskCancelled = false;
     bool m_cancelBudgetSpent = false;
+    bool m_destroying = false;
 };
 
 #endif // TRANSCODEJOBRUNNER_H

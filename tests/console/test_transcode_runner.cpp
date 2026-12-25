@@ -1296,3 +1296,39 @@ TEST(TranscodeRunner, ExpiredKillDeadlineKillsImmediatelyInCancelAndWait)
         ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
     }
 }
+
+TEST(TranscodeRunner, DestroyActiveRunnerWithDirectDeletingListenerDoesNotCrash)
+{
+    // Direct deletion of an active runner must disconnect all signals and suppress
+    // emissions/reentrant starts during teardown so a deleting listener cannot double-delete.
+    TranscodeJobRunner *runner = new TranscodeJobRunner();
+    QPointer<TranscodeJobRunner> guard(runner);
+    int callbackCount = 0;
+    bool attemptedDeleteInTeardown = false;
+    bool reentrantStartSucceeded = false;
+
+    QObject::connect(runner, &TranscodeJobRunner::taskCompleted, runner, [&](int, bool, const QString &, const QString &) {
+        ++callbackCount;
+        reentrantStartSucceeded = runner->start({{shellExe(), exitArgs(0), QStringLiteral("reentrant.mlv")}});
+        if (!attemptedDeleteInTeardown) {
+            attemptedDeleteInTeardown = true;
+            delete runner;
+        }
+    }, Qt::DirectConnection);
+    QObject::connect(runner, &TranscodeJobRunner::finished, runner, [&](const QStringList &, const QStringList &, bool) {
+        ++callbackCount;
+    }, Qt::DirectConnection);
+
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_dtor_del_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    ASSERT_TRUE(runner->start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("dtor_del.mlv")}}));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
+
+    delete runner;
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(guard.isNull());
+    ASSERT_EQ(callbackCount, 0);
+    ASSERT_FALSE(attemptedDeleteInTeardown);
+    ASSERT_FALSE(reentrantStartSucceeded);
+}
