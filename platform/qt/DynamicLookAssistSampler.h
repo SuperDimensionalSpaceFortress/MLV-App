@@ -200,7 +200,7 @@ public:
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
         QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
         bool sampledInChild = false;
-        QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve
+        QString fallback = QStringLiteral( "none" );        // why the isolated sampler gave no curve, or clip_changed from this process
         qint64 elapsedMs = 0;                               // from the start of the task to the end of its sampling (not to the callback)
 
         // The fields of the look_assist.dynamic.sampler record. The digest is of the sampler's curve, before manual trims.
@@ -260,6 +260,7 @@ public:
         int workersStarted = 0;
         int workersSampled = 0;
         bool allSamplesMeasured = false;
+        bool sourceIdentityMatched = false;
     };
     /* Called on the worker thread, which it may block. It must return soon after the cancellation query turns true, and may
      * keep neither callback. */
@@ -661,7 +662,7 @@ private:
                 {
                     result.success = true;
                     result.sampledInChild = true;
-                    result.sourceIdentityMatched = !task.job.expectedSourceStamp.isEmpty();
+                    result.sourceIdentityMatched = outcome.sourceIdentityMatched;
                     result.workersStarted = outcome.workersStarted;
                     result.workersSampled = outcome.workersSampled;
                     result.allSamplesMeasured = true;
@@ -705,9 +706,11 @@ private:
         // The segments can be the same and still be read with another index: a .MAPP replaced after the player opened the
         // clip leads to other frames. Refused before a frame is sampled, for each private clip.
         const QByteArray openIndex = task.job.openClip ? clipIndex( &task.job.openClip->clip ) : QByteArray();
-        const auto readsTheOpenIndex = [&openIndex]( const mlvObject_t *obj )
+        const auto readsTheOpenIndex = [&openIndex, &result]( const mlvObject_t *obj )
         {
-            return openIndex.isEmpty() || clipIndex( obj ) == openIndex;
+            if( openIndex.isEmpty() || clipIndex( obj ) == openIndex ) return true;
+            if( result.fallback == QLatin1String( "none" ) ) result.fallback = QStringLiteral( "clip_changed" );
+            return false;
         };
         if( !readsTheOpenIndex( privateMlv ) )
         {

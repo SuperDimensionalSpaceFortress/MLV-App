@@ -338,6 +338,8 @@ TEST(LookAssistSamplerProcess, MeasuredFlagRoundTripsAndTamperedTagIsRefused)
         Delivery::Measurement measurement{1, 1, true};
         const bool ok = delivery.take(reply, request, parts, sampleXml, output, measurement);
         ASSERT_EQ(ok, measurement.allSamplesMeasured);   // a refusal never leaves a measured fact behind
+        ASSERT_EQ(ok ? 2 : 0, measurement.workersStarted);
+        ASSERT_EQ(ok ? 2 : 0, measurement.workersSampled);
         ASSERT_EQ(ok, output.keyframes == curve.keyframes);
         ASSERT_TRUE(ok || output.isEmpty());
         return ok;
@@ -1031,12 +1033,26 @@ TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
         ASSERT_TRUE(bad.result.success && bad.result.allSamplesMeasured && bad.result.workersSampled > 0);
     }
 
-    // Valid child outcome within workerCount=1 preserves measurement counts on sampledInChild=true.
+    // Valid child outcome within workerCount=1 preserves measurement counts and explicit sourceIdentityMatched.
     const Arm verified1 = runChild(job, 1, 1, true);
     ASSERT_TRUE(verified1.result.success && verified1.result.sampledInChild);
     ASSERT_EQ(1, verified1.result.workersStarted);
     ASSERT_EQ(1, verified1.result.workersSampled);
     ASSERT_TRUE(verified1.result.allSamplesMeasured);
+    ASSERT_FALSE(verified1.result.sourceIdentityMatched);
+
+    Sampler::Job stampedJob = job;
+    stampedJob.expectedSourceStamp = QByteArrayLiteral("dummy-stamp");
+    const Arm unverifiedSource = runArm(stampedJob, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+        return Sampler::IsolatedOutcome{reference.result.curve, QString(), 1, 1, true, false};
+    });
+    ASSERT_TRUE(unverifiedSource.result.sampledInChild);
+    ASSERT_FALSE(unverifiedSource.result.sourceIdentityMatched);
+    const Arm verifiedSource = runArm(stampedJob, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+        return Sampler::IsolatedOutcome{reference.result.curve, QString(), 1, 1, true, true};
+    });
+    ASSERT_TRUE(verifiedSource.result.sampledInChild);
+    ASSERT_TRUE(verifiedSource.result.sourceIdentityMatched);
 
     // A 3-frame cut runs serially (sampleFrames.size() < 4), so 2/2 must be rejected even with workerCount=2.
     const Sampler::Job shortTwoWorkerJob = clipJob(path, 2, 2);
@@ -1334,6 +1350,24 @@ TEST(LookAssistSamplerProcess, AnIndexFileReplacedAfterTheOpenIsRefused)
         ASSERT_FALSE(arm.result.success || arm.result.cancelled || arm.result.allSamplesMeasured);
         ASSERT_TRUE(arm.result.curve.isEmpty());
         ASSERT_EQ(0, arm.result.workersSampled);   // refused before a frame was sampled
+        ASSERT_FALSE(arm.result.sampledInChild || arm.result.sourceIdentityMatched);
+        ASSERT_TRUE(arm.result.recordFields().startsWith(QStringLiteral("mode=inprocess fallback=clip_changed elapsed_ms=")));
+    }
+    // A sampler made for another open of the clip, or for another file, starts no child for this job.
+    {
+        const PlayerClip later(path);
+        ASSERT_FALSE(Sampler::clipIndex(later.clip) == walked);
+        Sampler::Job stamped = job;
+        stamped.expectedSourceStamp = QByteArrayLiteral("another file");
+        for (const Arm &arm : {runArm(bound, Process::childSampler(later.clip, Source::stamp(path), sampleXml)),
+                               runArm(stamped, child)})
+        {
+            ASSERT_EQ(1, arm.deliveries);
+            ASSERT_EQ(std::string("clip_changed"), arm.result.fallback.toStdString());
+            ASSERT_EQ(size_t(0), arm.childPids.size());
+            ASSERT_FALSE(arm.result.success || arm.result.allSamplesMeasured || arm.result.sourceIdentityMatched);
+            ASSERT_TRUE(arm.result.curve.isEmpty());
+        }
     }
     // Without the replacement the same job is sampled here and is measured.
     ASSERT_TRUE(index.remove());

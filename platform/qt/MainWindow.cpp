@@ -21978,7 +21978,7 @@ void MainWindow::applyLookAssistFromFrameReady( ReceiptSettings *receipt, int an
     prepareBaselineBeforeApply( receipt );
     applyLookAssistToReceipt( receipt, analysisFrame );
 
-    if( statusBar()->currentMessage() == analyzingMessage )
+    if( statusBar() && statusBar()->currentMessage() == analyzingMessage )
         m_lookAssistProgressMessage.clear( statusBar() );
     const QVector<std::function<void()>> held = m_lookAssistPump.endSession();
     if( !held.isEmpty() )

@@ -628,6 +628,12 @@ class DynamicCompletionTests(unittest.TestCase):
                 other = good.replace(field, field + "1")
                 self.assertEqual("identical", compare.run(good, other)["verdict"])
                 self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
+        # A well-formed record of another measurement: one more key, or the same count with one other value.
+        for keys in (self.four_keys.replace(";90:", ";75:25:5750:1;90:"), self.four_keys.replace("0:0:6000:0", "0:20:6000:0", 1)):
+            with self.subTest(keys=keys):
+                other = self.trace(self.start, completion(keys), self.refresh, self.play)
+                self.assertFalse(compare.run(other, other, require_dynamic=True)["failures"])
+                self.assertEqual("differs", compare.run(good, other, require_dynamic=True)["verdict"])
 
     def test_strict_replay_binds_first_play_to_refresh_in_each_arm(self):
         for refresh, play in ((120, 45), (0, 1), (-1, -1)):
@@ -651,6 +657,19 @@ class DynamicCompletionTests(unittest.TestCase):
                 for replacement in ("", key + "=2", field + " " + field):
                     bad = good.replace(field, replacement)
                     self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+
+    def test_strict_replay_rejects_contradictory_curve_records(self):
+        changed = self.four_keys.replace("0:0:6000:0", "0:100:6000:0", 1)
+        for label, bad_done in (("stale_digest", completion(changed, curve_sha256=digest(self.four_keys))),
+                                ("off_cut_count_mismatch", completion(self.four_keys, keys="999:0:6000:0",
+                                                                      measured_keys="999:0:6000:0")),
+                                ("wrong_singleton_anchor", completion("0:0:6000:0")),
+                                ("missing_keys", completion(self.four_keys, keys=None)),
+                                ("missing_measured_keys", completion(self.four_keys, measured_keys=None)),
+                                ("diverged_measured_curve", completion(self.four_keys, keys=changed))):
+            with self.subTest(case=label):
+                trace = self.trace(self.start, bad_done, self.refresh, self.play)
+                self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
 
     def test_strict_replay_only_accepts_whole_field_names(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)

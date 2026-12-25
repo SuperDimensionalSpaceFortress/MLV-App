@@ -2389,14 +2389,19 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     // All callers, including exports without an optional status pointer,
     // must reject a partial run before they can persist a curve.
-    if( !lookAssistDynamicMeasurementComplete( anchorStats.median, darkMode == 1 && !externalVersion,
-                                               samples.size() == sampleFrames.size() ) ) return false;
     // A complete run can still hold a reading too dark to meter. Its curve
     // stays editable, but it is not a measurement.
-    if( allSamplesMeasured )
-        *allSamplesMeasured = measuredLookAssistCut( anchorStats.median, anchorFrame, sampleFrames, orderedSamples );
+    if( !finalizeDynamicLookAssistMeasurement( anchorStats.median, darkMode == 1 && !externalVersion,
+                                               anchorFrame, sampleFrames, orderedSamples,
+                                               samples.size(), allSamplesMeasured ) )
+        return false;
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
-    return !outCurve->isEmpty();
+    if( outCurve->isEmpty() )
+    {
+        if( allSamplesMeasured ) *allSamplesMeasured = false;
+        return false;
+    }
+    return true;
 }
 
 bool ReceiptApplier::applyDynamicLookAssistForFrame(const lookassist::LookAssistKeyframeCurve &curve,

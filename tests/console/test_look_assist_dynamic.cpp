@@ -356,6 +356,9 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     const int scheduleAutoPlay = src.indexOf(QStringLiteral("void MainWindow::scheduleAutoPlayNextClip("));
     ASSERT_TRUE(scheduleAutoPlay > 0 && src.mid(scheduleAutoPlay, 1800).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), msg );")));
     ASSERT_FALSE(src.mid(updateProgress, scheduleAutoPlay - updateProgress).contains(QStringLiteral("statusBar()->clearMessage()")));
+    QFile policyFile(repo_file_path(QStringLiteral("platform/qt/LookAssistLifecyclePolicy.h")));
+    ASSERT_TRUE(policyFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    ASSERT_TRUE(QString::fromUtf8(policyFile.readAll()).contains(QStringLiteral("shouldClearLookAssistStatusMessage( bar->currentMessage(), previous )")));
 
     // The owner itself: it takes back only its own text, and only once.
     struct Bar
@@ -501,6 +504,26 @@ TEST(LookAssistDynamic, StrictMeasurementRequiresTheActualTargetAndConsistentCor
     ASSERT_TRUE(lookAssistDynamicMeasurementComplete(8, false, true));
     ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, false, false));
     ASSERT_FALSE(lookAssistDynamicMeasurementComplete(96, true, true));
+
+    // Regression (sol r39 B1): cut 0..1, anchor 0, medians 96, 1 (exposureFallback on frame 1)
+    // must never be overwritten to allSamplesMeasured=true.
+    {
+        const std::vector<int> frames = {0, 1};
+        std::vector<LookAssistDynamicSample> readings(2);
+        readings[0].frameIndex = 0;
+        readings[0].valid = true;
+        readings[0].exposureFallback = !usableLookAssistExposure(96.0);
+        readings[1].frameIndex = 1;
+        readings[1].valid = true;
+        readings[1].exposureFallback = !usableLookAssistExposure(1.0);
+        bool measured = true;
+        ASSERT_TRUE(finalizeDynamicLookAssistMeasurement(96.0, false, 0, frames, readings, 2, &measured));
+        ASSERT_FALSE(measured);
+
+        readings[1].exposureFallback = !usableLookAssistExposure(96.0);
+        ASSERT_TRUE(finalizeDynamicLookAssistMeasurement(96.0, false, 0, frames, readings, 2, &measured));
+        ASSERT_TRUE(measured);
+    }
 }
 
 TEST(LookAssistDynamic, BrightnessCannotSwitchTheReferenceSurface)
