@@ -5,26 +5,40 @@
 // MLVAPP_PLAYBACK_FRAME_HANDOFFS=1, for paced and unpaced runs alike. The
 // present trace alone does not turn this on, and its format is unchanged.
 // Keep the two sizes distinct. The image is the rendered buffer, the recon
-// texture is the candidate supplied to the GPU path. Zero means unavailable.
+// texture is the candidate supplied to the GPU path (for AmazeTexture, that
+// presenter's own candidate). Zero means unavailable.
 // Pipeline is GpuPlaybackPipelineStatus. Engine mode is a per-frame setting,
 // not proof of the executed algorithm. Never infer a missing input (-1) or
 // texture size from the request. Check serial order and exact counts.
 // The runner owns the existing smoke log and its retention. Up to 4096
 // numeric rows per session, under 1 MiB of additional log text. No sidecar.
 // Reset on the next session. Release storage with the window.
+#include "PlaybackEnvFlags.h"
 #include <QString>
+#include <QtGlobal>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace playback_frame_handoff
 {
+// The one reader of the switch. The frame rows (MainWindow) and the swap ring
+// (GpuDisplayWindow) both ask here, so no value can turn on only one of them.
+inline bool requested()
+{
+    return playback_env_flag::resolve(
+        playback_env_flag::parse( qgetenv( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ).constData() ), false );
+}
+
 // A texture without readback can be produced by several presenters. Use
 // the completed handoff and the success flags from this submission only.
-enum class Presenter { None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown };
+// AmazeTexture is the separate GPU AMaZE texture route. It runs on CUDA or on
+// OpenGL compute, and this code does not say which.
+enum class Presenter { None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown, AmazeTexture };
 
-inline Presenter presenter( bool active, bool noReadback, bool amaze, bool bilinear, const QString &mode )
+inline Presenter presenter( bool amazeTexture, bool active, bool noReadback, bool amaze, bool bilinear, const QString &mode )
 {
+    if( amazeTexture ) return active || noReadback || bilinear ? Presenter::Unknown : Presenter::AmazeTexture;
     if( !noReadback ) return Presenter::None;
     if( !active || amaze == bilinear ) return Presenter::Unknown;
     if( bilinear )

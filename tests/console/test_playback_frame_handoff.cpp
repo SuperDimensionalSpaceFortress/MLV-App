@@ -61,7 +61,9 @@ TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
 
 TEST(PlaybackFrameHandoff, AFailedAttemptDoesNotIdentifyThePresenter)
 {
-    using playback_frame_handoff::presenter;
+    auto presenter = [](bool active, bool noReadback, bool amaze, bool bilinear, const QString &mode) {
+        return playback_frame_handoff::presenter(false, active, noReadback, amaze, bilinear, mode);
+    };
     const auto direct = QStringLiteral("direct_device_bayer16");
     const auto fallback = QStringLiteral("gl_r16_bilinear_shader");
     ASSERT_TRUE(presenter(true, true, true, false, direct) == Presenter::CudaDirect);
@@ -76,6 +78,44 @@ TEST(PlaybackFrameHandoff, AFailedAttemptDoesNotIdentifyThePresenter)
     ASSERT_TRUE(presenter(true, true, false, true, direct) == Presenter::Unknown);
     ASSERT_TRUE(presenter(true, true, false, false, direct) == Presenter::Unknown);
     ASSERT_TRUE(presenter(true, true, true, false, QString()) == Presenter::Unknown);
+}
+
+// The separate GPU AMaZE texture route sets none of the recon route's flags.
+TEST(PlaybackFrameHandoff, TheSeparateAmazeTexturePresenterHasItsOwnCodeAndSize)
+{
+    using playback_frame_handoff::presenter;
+    const auto direct = QStringLiteral("direct_device_bayer16");
+    ASSERT_EQ(7, int(Presenter::AmazeTexture));
+    ASSERT_TRUE(presenter(true, false, false, false, false, QString()) == Presenter::AmazeTexture);
+    ASSERT_TRUE(presenter(true, true, true, true, false, direct) == Presenter::Unknown);
+    ASSERT_TRUE(presenter(true, false, false, false, true, QString()) == Presenter::Unknown);
+    ASSERT_TRUE(presenter(false, false, false, false, false, QString()) == Presenter::None);
+    QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString gui = QString::fromUtf8(file.readAll());
+    const int at = gui.indexOf(QStringLiteral("m_playbackHandoffs.note("));
+    ASSERT_TRUE(at >= 0);
+    const QString note = gui.mid(at, gui.indexOf(QStringLiteral("} );"), at) - at).simplified();
+    ASSERT_TRUE(note.contains(QStringLiteral("presenter( gpuAmazeTexturePresentActive, gpuPlaybackReconTexturePresentActive,")));
+    ASSERT_TRUE(note.contains(QStringLiteral(
+        "gpuAmazeTexturePresentActive ? readyFrame.gpuAmazeTextureWidth : readyFrame.gpuPlaybackReconTextureWidth, "
+        "gpuAmazeTexturePresentActive ? readyFrame.gpuAmazeTextureHeight : readyFrame.gpuPlaybackReconTextureHeight,")));
+}
+
+TEST(PlaybackFrameHandoff, OnlyTheExactOnValuesAskForTheRecord)
+{
+    const char *name = "MLVAPP_PLAYBACK_FRAME_HANDOFFS";
+    const bool was = qEnvironmentVariableIsSet(name);
+    const QByteArray before = qgetenv(name);
+    const auto with = [&](const char *value) {
+        qputenv(name, value);
+        return playback_frame_handoff::requested();
+    };
+    for (const char *on : { "1", "true", "on", "yes", " TRUE " }) ASSERT_TRUE(with(on));
+    for (const char *off : { "1garbage", "2", "0", "false", "off", "no", "", " " }) ASSERT_FALSE(with(off));
+    qunsetenv(name);
+    ASSERT_FALSE(playback_frame_handoff::requested());
+    if (was) qputenv(name, before);
 }
 
 TEST(PlaybackFrameHandoff, RendererKeepsTheFinalSelectionAndResetsReusedSlots)
@@ -224,7 +264,44 @@ TEST(PlaybackFrameHandoff, OnlyItsOwnSwitchTurnsTheRecordOn)
     ASSERT_TRUE(at >= 0);
     ASSERT_EQ(1, gui.count(QStringLiteral("m_playbackHandoffs.begin(")));
     const QString call = gui.mid(at, gui.indexOf(QLatin1Char(';'), at) - at).simplified();
-    ASSERT_EQ(std::string("m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry "
-                          "&& environmentFlagEnabled( \"MLVAPP_PLAYBACK_FRAME_HANDOFFS\" ) )"),
+    ASSERT_EQ(std::string("m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry && playback_frame_handoff::requested() )"),
               call.toStdString());
+    // The swap ring asks the same reader. Neither file reads the variable itself.
+    QFile windowFile(repo_file_path(QStringLiteral("platform/qt/GpuDisplayWindow.cpp")));
+    ASSERT_TRUE(windowFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString window = QString::fromUtf8(windowFile.readAll());
+    ASSERT_EQ(1, window.count(QStringLiteral("&& playback_frame_handoff::requested() )")));
+    ASSERT_FALSE(window.contains(QStringLiteral("\"MLVAPP_PLAYBACK_FRAME_HANDOFFS\"")));
+    ASSERT_FALSE(gui.contains(QStringLiteral("\"MLVAPP_PLAYBACK_FRAME_HANDOFFS\"")));
+}
+
+// A full-size bilinear kernel is one whoever calls it: the state-only render's
+// shared helper, or the render thread's own direct calls.
+TEST(PlaybackFrameHandoff, AFullSizeBilinearKernelIsNamedWhoeverCallsIt)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    video->RAWI.xRes = video->RAWI.yRes = 64;
+    std::vector<uint16_t> raw(64 * 64), out(3 * 64 * 64);
+    auto observe = [&](int size) {
+        mlvBeginCpuDebayerObservation(video.get(), 7);
+        debayerBasicU16RecordingKernelMilliseconds(out.data(), raw.data(), size, size, 1, 0);
+        return mlvEndCpuDebayerObservation();
+    };
+    ASSERT_EQ(int(MLV_CPU_BILINEAR), observe(64));
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), observe(32));
+    // Outside a render attempt it leaves nothing behind.
+    debayerBasicU16RecordingKernelMilliseconds(out.data(), raw.data(), 64, 64, 1, 0);
+    ASSERT_EQ(int(MLV_CPU_UNOBSERVED), mlvEndCpuDebayerObservation());
+
+    QFile file(repo_file_path(QStringLiteral("platform/qt/RenderFrameThread.cpp")));
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
+    const QString renderer = QString::fromUtf8(file.readAll());
+    int calls = 0;
+    for (const QString &kernel : { QStringLiteral(" debayerBasic("), QStringLiteral(" debayerBasicU16(") })
+        for (int at = renderer.indexOf(kernel); at >= 0; at = renderer.indexOf(kernel, at + 1), ++calls)
+        {
+            const int next = renderer.indexOf(QLatin1Char(';'), at) + 1;
+            ASSERT_TRUE(renderer.mid(next, 200).trimmed().startsWith(QStringLiteral("mlvNoteCpuBilinearKernel(")));
+        }
+    ASSERT_EQ(2, calls);
 }

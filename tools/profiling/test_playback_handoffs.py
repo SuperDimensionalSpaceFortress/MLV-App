@@ -11,10 +11,13 @@ TEXTURE = "gpu_texture_no_readback"
 
 
 def log(n=9, pipeline=TEXTURE):
+    fps = f"{1000 * n / (13 + 41 * (n - 1)):.3f}"
     tags = [
         "start session=1 start_serial=14 frame_telemetry=1 scale_request=1 cut_in=1 cut_out=937",
+        "measured_session id=1",
         f'summary session=1 reason=play-stop frame_telemetry=1 run_nonce={NONCE} presented_frames={n} '
-        f'elapsed_ms={13+41*(n-1)}.000 first_present_ms=13.000 timeline_delta_abs={n} '
+        f'elapsed_ms={13+41*(n-1)}.000 first_present_ms=13.000 timeline_delta={n} timeline_delta_abs={n} '
+        f'presented_fps={fps} timeline_fps={fps} skipped_or_unpresented_frames=0 '
         'native_fps=23.976 pace_fps=23.976 fps_override=0 '
         'gui_fps_status_text="Playback: 23 fps" start_serial=14 wrapped=0 wrap_count=0 '
         'jump_to_first_count=0 restart_count=0 total_frames=937 first_presented_frame=0 '
@@ -32,6 +35,16 @@ def log(n=9, pipeline=TEXTURE):
         data = ";".join(rows[first:first+8])
         tags.append(f"handoff_batch session=1 first={first} data={data}")
     return "".join(f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] playback_smoke.{t}\r\n" for t in tags)
+
+
+def retime(text, elapsed, frames=2):
+    """Give a two-frame log another Play length, with every rate the app derives from it."""
+    old = f"{1000 * frames / 54:.3f}"
+    return (text.replace("elapsed_ms=54.000", f"elapsed_ms={elapsed}.000")
+            .replace("paced_elapsed_ms=41.000", f"paced_elapsed_ms={elapsed - 13}.000")
+            .replace("24.390", f"{1000 / (elapsed - 13):.3f}")
+            .replace("presented_fps=" + old, f"presented_fps={1000 * frames / elapsed:.3f}")
+            .replace("timeline_fps=" + old, f"timeline_fps={1000 * frames / elapsed:.3f}"))
 
 
 def inspect(text, **kwargs):
@@ -57,7 +70,7 @@ def verbose(base):
         for i, (t, s) in enumerate([(100, 14), (120, 14), (150, 15), (156, 15)], 1))
     totals = (prefix + "playback_smoke.gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
               "swaps=4 max_gap_ms=30.000 max_gap_before_serial=2 max_gap_after_serial=3 "
-              "frames_presented=2 swaps_minus_frames_presented=2 tail_gap_ms=60.000 "
+              "frames_presented=2 swaps_minus_frames_presented=2 head_gap_ms=20.000 tail_gap_ms=60.000 "
               "swap_fps=53.571 new_frame_swap_fps=17.241 new_frame_p95_gap_ms=66.000 "
               "superseded_before_paint=0 new_frame_swaps=2 new_frame_max_gap_ms=66.000\r\n")
     first, rest = base.split("\r\n", 1)
@@ -74,7 +87,7 @@ def compact(n, count=None):
         tags.append(f"swap_batch session=1 first={first} data=" + ";".join(rows[first:first+8]))
     tags.append("gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 "
                 f"swaps={count} max_gap_ms=1.000 max_gap_before_serial=1 max_gap_after_serial=2 "
-                f"frames_presented={n} swaps_minus_frames_presented={count-n} tail_gap_ms=1.000 "
+                f"frames_presented={n} swaps_minus_frames_presented={count-n} head_gap_ms=60.000 tail_gap_ms=1.000 "
                 f"swap_fps=1000.000 new_frame_swap_fps={n*1000/count:.3f} "
                 f"new_frame_p95_gap_ms={count-n+1 if n < 20 else 1}.000 "
                 f"superseded_before_paint=0 new_frame_swaps={n} new_frame_max_gap_ms={count-n+1}.000")
@@ -104,9 +117,7 @@ class PlaybackHandoffTests(unittest.TestCase):
     def test_source_jump_timing_is_bound_to_new_frames_only(self):
         # A repaint in the middle splits the raw swap gap. The new-frame
         # interval still spans exactly two native periods at 40 fps.
-        base = (verbose(log(2)).replace("elapsed_ms=54.000", "elapsed_ms=74.000")
-                .replace("paced_elapsed_ms=41.000", "paced_elapsed_ms=61.000")
-                .replace("24.390", "16.393")
+        base = (retime(verbose(log(2)), 74)
                 .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 ")
                 .replace("15,1,1,1,1808", "15,4,4,4,1808").replace("last_presented_frame=1", "last_presented_frame=4"))
         for rate, across in (("40.000", 3), ("39.999", 0)):
@@ -125,9 +136,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         original = verbose(log(2))
         # Last new frame at 150 ms, repaint at 156, Play stops at 160.
         # The delayed summary arrives at 216. Its 66 ms tail is not a stall.
-        sample = (original.replace("elapsed_ms=54.000", "elapsed_ms=74.000")
-                  .replace("paced_elapsed_ms=41.000", "paced_elapsed_ms=61.000")
-                  .replace("24.390", "16.393")
+        sample = (retime(original, 74)
                   .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 "))
         info = inspect(sample, require_swap_trace=True, require_stop_clock=True)
         self.assertEqual(info["window_swap_trace"]["max_including_stop_ms"], 66)
@@ -173,11 +182,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         # At 40 fps a 50 ms interval spans exactly two native periods.
         for stop, count, ties in ((199, 1, 1), (200, 2, 2), (201, 2, 1)):
             elapsed = stop - 86
-            rate = 1000 / (elapsed - 13)
-            text = (verbose(log(2)).replace("23.976", "40.000")
-                    .replace("elapsed_ms=54.000", f"elapsed_ms={elapsed}.000")
-                    .replace("paced_elapsed_ms=41.000", f"paced_elapsed_ms={elapsed-13}.000")
-                    .replace("24.390", f"{rate:.3f}")
+            text = (retime(verbose(log(2)), elapsed).replace("23.976", "40.000")
                     .replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 "))
             with self.subTest(stop=stop):
                 result = inspect(text, require_swap_trace=True, require_stop_clock=True)
@@ -191,9 +196,7 @@ class PlaybackHandoffTests(unittest.TestCase):
 
     def test_compare_gap_before_rounding_and_use_native_rate_even_with_override(self):
         # A 50 ms gap at 39.999 fps rounds to 2.000 periods, but falls just short.
-        sample = (verbose(log(2)).replace("elapsed_ms=54.000", "elapsed_ms=74.000")
-                  .replace("paced_elapsed_ms=41.000", "paced_elapsed_ms=61.000")
-                  .replace("24.390", "16.393").replace("fps_override=0", "fps_override=1")
+        sample = (retime(verbose(log(2)), 74).replace("fps_override=0", "fps_override=1")
                   .replace("pace_fps=23.976", "pace_fps=60.000")
                   .replace("native_fps=23.976", "native_fps=39.999")
                   .replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 "))
@@ -385,7 +388,7 @@ class PlaybackHandoffTests(unittest.TestCase):
 
     def test_presenter_must_match_the_intended_device_path(self):
         for code, expected in ((1, "cuda_amaze"), (2, "cuda_amaze"), (3, "cuda_amaze"),
-                               (4, "gl_amaze"), (5, "bilinear")):
+                               (4, "gl_amaze"), (5, "bilinear"), (7, "amaze_texture")):
             raw = log().replace(",2268,1,4,1,1", f",2268,1,4,1,{code}")
             self.assertEqual(inspect(raw, presenter=expected)["issue_counts"], {})
             if code > 3:
@@ -394,7 +397,11 @@ class PlaybackHandoffTests(unittest.TestCase):
             inspect(log(), presenter="none")
 
     def test_startup_and_slider_travel_are_separate_from_presentation_rate(self):
-        sample = log(9).replace("timeline_delta_abs=9", "timeline_delta_abs=10").replace(
+        def moved(text, was, now):
+            return (text.replace(f"timeline_delta={was} timeline_delta_abs={was}", f"timeline_delta={now} timeline_delta_abs={now}")
+                    .replace(f"timeline_fps={1000*was/341:.3f}", f"timeline_fps={1000*now/341:.3f}")
+                    .replace(f"unpresented_frames={max(0, was-9)}", f"unpresented_frames={max(0, now-9)}"))
+        sample = moved(log(9), 9, 10).replace(
             "timeline_fps_after_first_present=24.390", "timeline_fps_after_first_present=27.439")
         result = inspect(sample)["presentation_window"]
         self.assertEqual(result["play_to_first_present_ms"], 13)
@@ -402,7 +409,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertEqual(result["native_fps"], 23.976)
         self.assertEqual(result["presented_fps_after_first_present"], 24.390)
         self.assertEqual(result["timeline_fps_after_first_present"], 27.439)
-        stationary = sample.replace("timeline_delta_abs=10", "timeline_delta_abs=1").replace("27.439", "0.000")
+        stationary = moved(sample, 10, 1).replace("27.439", "0.000")
         self.assertEqual(inspect(stationary)["presentation_window"]["timeline_fps_after_first_present"], 0)
         for old, new in [("pace_summary", "absent"), ("341.000", "342.000"), ("13.000", "13.001"),
                          ("23.976 fps_override", "25.000 fps_override"), ("24.390", "27.439"),
@@ -441,7 +448,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         sample = sample.replace("pace_summary", pace + "\r\n" + prefix + "pace_summary")
         sample += prefix + "present_trace_header session=1 rows=2 cols=" + cols + "\r\n"
         for i in range(2):
-            sample += prefix + f"present_trace session=1 row={i},{i},2" + ",0"*19 + "\r\n"
+            sample += prefix + f"present_trace session=1 row={i},{i},2,{13+41*i}.000" + ",0"*18 + "\r\n"
         self.assertTrue(inspect(sample, pace="unpaced")["timing_ids_checked"])
         pinned = sample.replace("frame_telemetry=1", "frame_telemetry=1 position=0")
         pinned = pinned.replace("wrapped=0", "wrapped=0 start_position=0 source_start_frame=0")
@@ -473,7 +480,7 @@ class PlaybackHandoffTests(unittest.TestCase):
             "void GpuDisplayWindow::noteRealSwap()", 1)[0]
         self.assertLess(stop.index("g_swapTelemetrySessionActive = false;"), stop.index("::summarize("))
         self.assertLess(stop.index("::summarize("), stop.index("!swapTelemetryPerEventLogEnabled()"))
-        self.assertIn('windowEnvFlagEnabled( qgetenv( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) )', stop)
+        self.assertIn("&& playback_frame_handoff::requested() )", stop)
         self.assertIn("seen <= kSwapTelemetryRingCapacity ? static_cast<int>( seen ) : 0", stop)
         self.assertIn("playback_smoke.swap_ring session=%1 seen=%2 rows=%3 cols=serial,qpc_ms,presented_serial,valid", stop)
         self.assertIn("playback_smoke.swap_batch session=%1 first=%2 data=%3", stop)
@@ -483,12 +490,118 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertIn("playback_smoke.gpu_window_swaps session=%1", main)
         header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
         self.assertIn('return "' + CPU_COLUMNS + '";', header)
-        self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown", header)
+        self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown, AmazeTexture }", header)
         self.assertIn("batchSize = 8;", header)
         self.assertIn("limit = 4096;", header)
         policy = (root / "MainWindowGpuPreviewPolicy.h").read_text(encoding="utf-8")
         enum = policy.split("enum class GpuPlaybackPipelineStatus", 1)[1].split("};", 1)[0]
         self.assertEqual("".join(enum.split()), "{Cpu=0,GpuPreview,GpuReconReadback,GpuTextureReadback,GpuTextureNoReadback")
+
+
+class LogsOfTheRealApp(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r3: what the app writes is read, and a log that contradicts itself is not."""
+
+    def refused(self, text, reason, **options):
+        with self.assertRaisesRegex(ValueError, reason):
+            inspect(text, **options)
+
+    def test_a_leg_with_window_captures_closes_its_measured_play_under_another_name(self):
+        self.assertEqual(inspect(log().replace("reason=play-stop", "reason=visual-capture")), inspect(log()))
+        for reason in ("play-restart", "unknown", "visual-capture2", ""):
+            with self.subTest(reason=reason):
+                self.refused(log().replace("reason=play-stop", "reason=" + reason), "abnormal stop")
+
+    def test_the_audited_play_is_the_one_the_app_calls_measured(self):
+        marker = next(row for row in log().splitlines(keepends=True) if "measured_session" in row)
+        for name, text in dict(
+                other=log().replace(marker, marker.replace("id=1", "id=2")), missing=log().replace(marker, ""),
+                twice=log().replace(marker, marker * 2), two_ids=log().replace(marker, marker.replace("id=1", "id=1 id=2")),
+                hidden=log().replace("id=1", "id=1\rid=2"), early=marker + log().replace(marker, ""),
+                late=log().replace(marker, "") + marker).items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                inspect(text)
+        self.assertEqual(inspect(verbose(log(2)), require_swap_trace=True)["rows"], 2)
+
+    def test_a_field_name_repeated_in_other_letters_is_still_repeated(self):
+        for old, new in (("scale_request=1", "scale_request=1 SCALE_REQUEST=4"), ("reason=play-stop", "reason=play-stop Reason=x"),
+                         ("rows=9", "rows=9 ROWS=9")):
+            with self.subTest(new=new):
+                self.refused(log().replace(old, new, 1), "invalid or duplicate field")
+        self.refused(verbose(log(2)).replace("new_frame_swaps=2", "new_frame_swaps=2 NEW_FRAME_SWAPS=1"),
+                     "invalid or duplicate field", require_swap_trace=True)
+
+    def test_the_source_location_qt_adds_is_no_field(self):
+        where = " (C:/build (x86)/%1 playback_smoke.measured_session id=9 scale_request=4/MainWindow.cpp:25846)"
+        located = "".join(row + where + "\r\n" for row in log().splitlines())
+        self.assertEqual(inspect(located), inspect(log()))
+        for bad in (" (MainWindow.cpp)", " (MainWindow.cpp:12) scale_request=4", " (scale_request=4)", "  (MainWindow.cpp:12)",
+                    " (MainWindow.cpp:012)", " (MainWindow.cpp:12) (MainWindow.cpp:12) x"):
+            with self.subTest(bad=bad):
+                self.refused(log().replace("cut_out=937", "cut_out=937" + bad, 1), "invalid or duplicate field")
+
+    def test_the_whole_run_rates_and_the_signed_travel_agree(self):
+        back = log().replace("timeline_delta=9 ", "timeline_delta=-9 ")
+        self.assertEqual(inspect(back)["presentation_window"], inspect(log())["presentation_window"])
+        for old, new in (("timeline_delta=9 ", "timeline_delta=-123 "), ("timeline_delta=9 ", ""), ("timeline_delta=9 ", "timeline_delta=+9 "),
+                         ("presented_fps=26.393", "presented_fps=999.000"), ("timeline_fps=26.393", "timeline_fps=24.390"),
+                         ("timeline_fps=26.393", "timeline_fps=0.000"), ("unpresented_frames=0", "unpresented_frames=4")):
+            self.assertIn(old, log())
+            with self.subTest(new=new):
+                self.refused(log().replace(old, new, 1), "inconsistent")
+
+    def test_the_swap_counters_were_reset_before_play_started(self):
+        sample = retime(verbose(log(2)), 74).replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms=160.000 ")
+        options = dict(require_swap_trace=True, require_stop_clock=True)
+        for head, good in (("20.000", True), ("14.000", True), ("13.999", True), ("13.998", False), ("1.000", False), ("0.000", False)):
+            with self.subTest(verbose=head):
+                text = sample.replace("head_gap_ms=20.000", "head_gap_ms=" + head)
+                if good:
+                    self.assertEqual(inspect(text, **options)["window_swap_trace"]["playback_window"]["play_to_first_swap_ms"], 14)
+                else:
+                    self.refused(text, "swap counters reset after Play", **options)
+        light = compact(2).replace("handoffs session=1 ", "handoffs session=1 start_qpc_ms=47.900 stop_qpc_ms=101.900 ")
+        inspect(light, **options)
+        self.refused(light.replace("head_gap_ms=60.000", "head_gap_ms=1.000"), "swap counters reset after Play", **options)
+        self.refused(light.replace("head_gap_ms=60.000 ", ""), "invalid fixed-point field", **options)
+
+    def test_rates_and_travel_follow_exact_arithmetic(self):
+        # The app rounds each printed number on its own. Exact values are rounded here the same way and must be read, and a
+        # rate that is off by more than its own rounding and the clock's must not.
+        from fractions import Fraction
+        import random
+        from tools.profiling.playback_handoffs import checked_fps
+        rng = random.Random(20261225)
+
+        def printed(value):
+            units = (value * 1000 + Fraction(1, 2)).__floor__()
+            return f"{units // 1000}.{units % 1000:03d}"
+
+        for _ in range(3000):
+            frames, span_ns = rng.randint(1, 4096), rng.randint(20_000_000, 60_000_000_000)
+            exact = Fraction(frames * 10**9, span_ns)
+            span_us = (Fraction(span_ns, 1000) + Fraction(1, 2)).__floor__()
+            if exact < Fraction(1, 1000):
+                continue
+            self.assertEqual(checked_fps(printed(exact), frames, span_us, 1), float(printed(exact)))
+            slack = Fraction(2, 1000) + 3 * exact / span_us
+            with self.assertRaises(ValueError):
+                checked_fps(printed(exact + slack), frames, span_us, 1)
+
+    def test_fields_are_read_as_written_and_never_twice(self):
+        import random
+        rng = random.Random(1225)
+        names = ["a", "b", "Ab", "aB", "x_1", "X_1", "rows", "ROWS", "seen", "q"]
+        for _ in range(2000):
+            chosen = [rng.choice(names) for _ in range(rng.randint(1, 5))]
+            values = [rng.choice(["", "0", "-3", "1.500", '"two words"', "a,b;c", "(x:1)"]) for _ in chosen]
+            tail = rng.choice(["", " (D:/a b/c.cpp:7)", " (x.h:1)"])
+            line = "TAG" + "".join(f" {k}={v}" for k, v in zip(chosen, values)) + tail
+            from tools.profiling.playback_handoffs import record_fields
+            if len({k.lower() for k in chosen}) == len(chosen):
+                self.assertEqual(record_fields(line, 3), (dict(zip(chosen, values)), len(line) - len(tail)))
+            else:
+                with self.assertRaises(ValueError):
+                    record_fields(line, 3)
 
 
 if __name__ == "__main__":

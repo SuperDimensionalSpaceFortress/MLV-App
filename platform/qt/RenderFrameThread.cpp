@@ -5329,6 +5329,7 @@ bad_frame_redraw:
                              gpuReconTextureHeight,
                              workerThreads,
                              bitShift );
+            mlvNoteCpuBilinearKernel( gpuReconTextureWidth, gpuReconTextureHeight );
             gpuTexNrFastShDebayerMs =
                 ( mlv_stage_timing_now() - debayerStart ) * 1000.0;
 
@@ -5763,6 +5764,7 @@ bad_frame_redraw:
                               width,
                               height,
                               1 );
+                mlvNoteCpuBilinearKernel( width, height );
                 /* CPU-DEBAYERED-FRAME-MS-STALE-RESIDUE-1: this CPU debayer's total contains its own decode and
                  * llrawproc (the raw-float read), as a CPU Debayered16 entry's does, and never the failed GPU
                  * attempt between the two (adversary 3b8a688e A1). */

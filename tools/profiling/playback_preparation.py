@@ -18,9 +18,9 @@ from pathlib import Path
 import re
 
 if __package__:
-    from .playback_handoffs import FIELD, LIMIT, PREFIX, number, physical_lines, require
+    from .playback_handoffs import LIMIT, PREFIX, number, physical_lines, record_fields, require
 else:
-    from playback_handoffs import FIELD, LIMIT, PREFIX, number, physical_lines, require
+    from playback_handoffs import LIMIT, PREFIX, number, physical_lines, record_fields, require
 
 
 SAMPLE = "look_assist.dynamic.sample_start"
@@ -29,21 +29,33 @@ CHECK = "automation.look_assist_precheck"
 SETTLE = "gui_smoke.look_assist_settle"
 RESERVE = "play_gate.reserved"
 PLAY = "playback_smoke.start"
-ORDER = [SAMPLE, DONE, CHECK, SETTLE, CHECK, RESERVE, PLAY]
+TIMED = "playback_smoke.measured_session"   # the app names the Play it timed, once, after starting it
+ORDER = [SAMPLE, DONE, CHECK, SETTLE, CHECK, RESERVE, PLAY, TIMED]
 SAMPLER = "look_assist.dynamic.sampler"
 TOGGLE = ("play.toggled.begin", "play.toggled.end")
 TRIGGER = ("play.triggered.begin", "play.triggered.end")
 MEASURED_ORDER = [SAMPLE, SAMPLER, DONE, CHECK, SETTLE, CHECK, RESERVE, TOGGLE[0], PLAY,
-                  TOGGLE[1], *TRIGGER]
-BASE = (r"playback_smoke\.start\b|interaction_trace event=("
+                  TOGGLE[1], *TRIGGER, TIMED]
+# Exposure, temperature and tint of one keyframe, as LookAssistKeyframeCurve::parse() takes them.
+KEY_LIMITS = ((-400, 400), (2000, 10000), (-100, 100))
+BASE = (r"playback_smoke\.(?:start|measured_session)\b|interaction_trace event=("
         r"look_assist\.dynamic\.sample_\w+|automation\.look_assist_precheck|"
         r"gui_smoke\.look_assist_(?:safety_fallback_)?settle|play_gate\.\w+")
 EVENT = re.compile(BASE + r")\b")
 MEASURED_EVENT = re.compile(BASE + r"|look_assist\.dynamic\.sampler|play\.(?:toggled|triggered)\.\w+)\b")
 
 
+def valid_curve(keys, first, last):
+    """The rules of the app's own parser, and every keyframe inside the cut. Frames count from 0."""
+    points = [[int(value) for value in key.split(":")] for key in keys.split(";")]
+    frames = [point[0] for point in points]
+    return (";".join(":".join(map(str, point)) for point in points) == keys
+            and first <= frames[0] and frames[-1] <= last and all(a < b for a, b in zip(frames, frames[1:]))
+            and all(low <= value <= high for point in points for value, (low, high) in zip(point[1:], KEY_LIMITS)))
+
+
 def measured_grade(rows, *, require_play_scale=False):
-    sampling, sampler, done, _, _, _, _, toggle, play, toggled, trigger, triggered = rows
+    sampling, sampler, done, initial, _, _, _, toggle, play, toggled, trigger, triggered, _ = rows
     for fields, key in ((sampling, "inputs_sha256"), (done, "curve_sha256"), (done, "binding_sha256")):
         require(re.fullmatch("[0-9a-f]{64}", fields.get(key, "")), "missing or invalid grade digest")
     mode = sampler.get("mode")
@@ -61,6 +73,10 @@ def measured_grade(rows, *, require_play_scale=False):
             and done["keyframes"] == done.get("measured_keyframes") == str(keys.count(";") + 1)
             and hashlib.sha256(keys.encode()).hexdigest() == done["curve_sha256"],
             "delivered curve is not the measured one")
+    require(valid_curve(keys, int(play["cut_in"]) - 1, int(play["cut_out"]) - 1), "no valid keyframe curve in the cut")
+    # The preparation clock starts before the clip opens, so it contains the whole sampling.
+    sampling_ms = number(sampler.get("elapsed_ms", ""), 2**63 - 1)
+    require(sampling_ms <= int(initial["wait_ms"]), "sampling took longer than the preparation around it")
     number(done.get("open_generation", ""))
     require(triggered.get("open_generation") == done["open_generation"]
             and triggered.get("binding_sha256") == done["binding_sha256"], "grade changed before Play")
@@ -80,7 +96,7 @@ def measured_grade(rows, *, require_play_scale=False):
                 "missing or inconsistent full-resolution Play scale")
         require(runtime["disable_alias"] == 0, "alias override at full resolution")
         runtime["scale"] = 1
-    return dict(sampler=mode, fallback=fallback, sampling_ms=number(sampler.get("elapsed_ms", "")),
+    return dict(sampler=mode, fallback=fallback, sampling_ms=sampling_ms,
                 inputs_sha256=sampling["inputs_sha256"], curve_sha256=done["curve_sha256"],
                 binding_sha256=done["binding_sha256"], runtime=runtime)
 
@@ -97,21 +113,15 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
         if not match:
             continue
         prefix = line[:match.start()]
-        require(PREFIX.fullmatch(prefix) and not event.search(line, match.end()), "unexpected framing")
+        fields, end = record_fields(line, match.end())
+        require(PREFIX.fullmatch(prefix) and not event.search(line, match.end(), end), "unexpected framing")
         current = prefix.rsplit("[", 1)[1]
         if thread is None:
             thread = current
         require(thread == current, "events span multiple threads")
-        tag = match[1] or PLAY
+        tag = match[1] or match[0]
         if tag == PLAY and len(rows) < 2:
             raise ValueError("Play before keyframe delivery")
-        offset = match.end()
-        fields = {}
-        while offset < len(line):
-            field = FIELD.match(line, offset)
-            require(field and field[1] not in fields, "malformed or repeated event field")
-            fields[field[1]] = field[2]
-            offset = field.end()
         if (require_measured and len(rows) == len(order) and tag in (*TOGGLE, *TRIGGER)
                 and fields.get("checked") == "0"):
             continue  # A later stop has its own toggle and sometimes a trigger.
@@ -119,7 +129,7 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
                 "out of order or unexpected event " + tag)
         rows.append(fields)
     require(len(rows) == len(order), "incomplete preparation or missing Play")
-    sampling, done, initial, settle, measured, reserved, play = (
+    sampling, done, initial, settle, measured, reserved, play, timed = (
         row for name, row in zip(order, rows) if name in ORDER)
 
     def read(row, key, maximum=2147483647):
@@ -134,6 +144,7 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
             and wait == read(initial, "wait_ms") <= final, "inconsistent preparation time or state")
     require(reserved.get("site") == "gui-smoke-measured"
             and play.get("session") == play.get("scale_request") == "1", "unexpected run")
+    require(timed == {"id": "1"}, "the prepared Play is not the measured one")
     pos = read(play, "position")
     first, last = read(play, "cut_in") - 1, read(play, "cut_out") - 1
     require(0 <= first <= pos < last and read(reserved, "position") == read(settle, "position") == pos

@@ -569,6 +569,7 @@ void resetMlvLastDebayerStageMilliseconds(void);
 enum { MLV_CPU_UNOBSERVED, MLV_CPU_BILINEAR, MLV_CPU_AMAZE, MLV_CPU_CACHE, MLV_CPU_AMBIGUOUS };
 void mlvBeginCpuDebayerObservation(const mlvObject_t *video, uint64_t frame);
 void mlvNoteCpuDebayerCacheHit(const mlvObject_t *video, uint64_t frame);
+void mlvNoteCpuBilinearKernel(int width, int height);
 int mlvEndCpuDebayerObservation(void);
 double getMlvLastDebayerWbPrepareMilliseconds(void);
 double getMlvLastDebayerCaMilliseconds(void);

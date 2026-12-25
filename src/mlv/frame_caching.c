@@ -70,7 +70,7 @@ static void note_cpu_debayer(const mlvObject_t *video, uint64_t frame, int route
 }
 
 /* Only a full-size bilinear or AMaZE kernel has a name here. */
-static void note_cpu_debayer_kernel(mlvObject_t *video, uint64_t frame, int debayer_type, int width, int height)
+static void note_cpu_debayer_kernel(const mlvObject_t *video, uint64_t frame, int debayer_type, int width, int height)
 {
     const int full_size = width == getMlvWidth(video) && height == getMlvHeight(video);
     note_cpu_debayer(video, frame,
@@ -78,6 +78,14 @@ static void note_cpu_debayer_kernel(mlvObject_t *video, uint64_t frame, int deba
                      : debayer_type == 0 ? MLV_CPU_BILINEAR
                      : debayer_type == 1 ? MLV_CPU_AMAZE
                      : MLV_CPU_UNOBSERVED);
+}
+
+/* For a bilinear kernel that was not dispatched below. It belongs to the attempt
+ * open on this thread. Without one it is not recorded. */
+void mlvNoteCpuBilinearKernel(int width, int height)
+{
+    if (g_cpu_observation.video)
+        note_cpu_debayer_kernel(g_cpu_observation.video, g_cpu_observation.frame, 0, width, height);
 }
 
 void mlvNoteCpuDebayerCacheHit(const mlvObject_t *video, uint64_t frame)
@@ -328,7 +336,7 @@ void debayerBasicU16RecordingKernelMilliseconds(uint16_t * output_frame, uint16_
     const double debayer_kernel_start = mlv_debayer_timing_now_seconds();
     debayerBasicU16(output_frame, raw_frame, width, height, threads, bit_shift);
     g_mlv_last_debayer_kernel_ms = (mlv_debayer_timing_now_seconds() - debayer_kernel_start) * 1000.0;
-    note_cpu_debayer(g_cpu_observation.video, g_cpu_observation.frame, MLV_CPU_UNOBSERVED);
+    mlvNoteCpuBilinearKernel(width, height);
 }
 
 void invalidateMlvProcessedPreviewCache(mlvObject_t * video)

@@ -62,11 +62,14 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
     tag[pipeline] = rows
     span = 41 * (rows - 1)
     fps = f"{1_000_000 * (rows - 1) / span / 1000:.3f}"
+    whole = f"{1000 * rows / (13 + span):.3f}"
     drop = 0 if unpaced else 1
     out = [smoke("start", position=0, cut_in=1, cut_out=937, scale_request=1, start_serial=14, frame_telemetry=1,
                  drop_frame=drop, env_force_threads="unset", quality_mode=0),
+           smoke("measured_session", id=1),
            smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
-                 first_present_ms="13.000", timeline_delta_abs=rows, native_fps="23.976", pace_fps="23.976", start_serial=14,
+                 first_present_ms="13.000", timeline_delta=rows, timeline_delta_abs=rows, presented_fps=whole, timeline_fps=whole,
+                 native_fps="23.976", pace_fps="23.976", start_serial=14,
                  total_frames=937, first_presented_frame=0, last_presented_frame=rows - 1, scale_request_start=1,
                  scale_request_last=1, scale_active_last=1, gui_fps_status_text="Playback: 23 fps")]
     if unpaced:
@@ -84,14 +87,14 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
     if unpaced:
         header = joined(re.search(r'\*header\(\)\s*\{\s*return ((?:"[^"]*"\s*)+);', source("PlaybackPresentTrace.h"))[1])
         out.append(smoke("present_trace_header", rows=rows, cols=header))
-        out += [smoke("present_trace", row=f"{i},{i}" + ",0" * (header.count(",") - 1)) for i in range(rows)]
+        out += [smoke("present_trace", row=f"{i},{i},{i},{13 + 41 * i}.000" + ",0" * (header.count(",") - 3)) for i in range(rows)]
     if texture:
         out.append(smoke("swap_ring", seen=rows, rows=rows))
         swaps = [f"{i + 1},{100 + 41 * i}.000,{14 + i},1" for i in range(rows)]
         out += [smoke("swap_batch", first=i, data=";".join(swaps[i:i + 8])) for i in range(0, rows, 8)]
         out.append(smoke("gpu_window_swaps", window_active=1, telemetry_enabled=1, swaps=rows, frames_presented=rows,
                          new_frame_swaps=rows, max_gap_ms="41.000", max_gap_before_serial=1, max_gap_after_serial=2,
-                         tail_gap_ms="5.000", swap_fps=fps, new_frame_swap_fps=f"{rows * 1000 / (span + 5):.3f}",
+                         head_gap_ms="13.500", tail_gap_ms="5.000", swap_fps=fps, new_frame_swap_fps=f"{rows * 1000 / (span + 5):.3f}",
                          new_frame_max_gap_ms="41.000", new_frame_p95_gap_ms="41.000", first_swap_utc="2026-12-25T01:02:03.004Z"))
     return out
 
@@ -130,8 +133,8 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
 
     def test_a_capped_record_is_refused(self):
         lines = run()
-        self.assertIn("seen=9 rows=9", lines[5])
-        lines[5] = lines[5].replace("seen=9 rows=9", "seen=5000 rows=4096")
+        self.assertIn("seen=9 rows=9", lines[6])
+        lines[6] = lines[6].replace("seen=9 rows=9", "seen=5000 rows=4096")
         with self.assertRaisesRegex(ValueError, "missing or capped rows"):
             audit(lines, **self.CPU)
 
@@ -143,6 +146,29 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
                 self.assertEqual(audit(run(observations=observed), engine_mode=1)["cpu_run"], name)
         texture = handoffs.PIPELINES[4]
         self.assertIsNone(audit(run(pipeline=texture), pipeline=texture, presenter="cuda_amaze")["cpu_run"])
+
+    def test_the_stop_reasons_are_the_ones_the_app_gives_a_measured_play(self):
+        reasons = set(re.findall(r'finishPlaybackSmokeTelemetry\( "([^"]+)" \);', MAIN))
+        self.assertEqual(reasons, {"play-stop", "visual-capture", "play-restart"})
+        for reason in ("play-stop", "visual-capture"):
+            lines = [line.replace("reason=play-stop", "reason=" + reason) for line in run()]
+            self.assertEqual(audit(lines, **self.CPU), audit(run(), **self.CPU))
+
+    def test_the_timing_trace_is_on_the_clock_of_the_summary(self):
+        lines = run()
+        first = next(i for i, line in enumerate(lines) if "present_trace session=1 row=0," in line)
+        self.assertIn("row=0,0,0,13.000,", lines[first])
+        for index, old, new in ((0, "13.000", "99999.000"), (0, "13.000", "13.002"), (0, "13.000", "nan"), (0, "13.000", "inf"),
+                                (0, "13.000", "-1.000"), (3, "136.000", "95.000"), (3, "136.000", "94.000"), (8, "341.000", "341.002"),
+                                (3, "136.000", "136")):
+            bad = list(lines)
+            self.assertIn(f",{old},", bad[first + index])
+            bad[first + index] = bad[first + index].replace(f",{old},", f",{new},", 1)
+            with self.subTest(row=index, time=new), self.assertRaises(ValueError):
+                audit(bad, **self.CPU)
+        renamed = [line.replace("i,frame,pos,t,iv", "i,frame,pos,wrong,iv") for line in lines]
+        with self.assertRaisesRegex(ValueError, "unknown timing columns"):
+            audit(renamed, **self.CPU)
 
 
 class PreparationLinesOfTheCurrentSource(unittest.TestCase):
@@ -168,6 +194,7 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
             event("play.toggled.end", **cut),
             event("play.triggered.begin", **cut),
             event("play.triggered.end", which=-1, **cut),
+            smoke("measured_session", id=1),
         ]
 
     def verify(self, lines, **options):
@@ -176,6 +203,11 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
 
     def test_the_order_and_cut_checks_read_the_current_lines(self):
         self.assertEqual(self.verify(self.lines()), dict(keyframes=2, preparation_ms=9010, final_precheck_ms=10322, position=0))
+
+    def test_the_limits_of_a_keyframe_are_the_ones_the_app_parses_with(self):
+        header = (QT.parents[1] / "src" / "batch" / "LookAssistAnalysis.h").read_text(encoding="utf-8")
+        limit = {name: int(value) for name, value in re.findall(r"static const int kLookAssist(\w+) = (-?\d+);", header)}
+        self.assertEqual(preparation.KEY_LIMITS, tuple((limit[k + "Min"], limit[k + "Max"]) for k in ("Exposure", "Temperature", "Tint")))
 
     def test_an_automatic_start_that_runs_before_the_keyframes_is_refused(self):
         lines = self.lines()

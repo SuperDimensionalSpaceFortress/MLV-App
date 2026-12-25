@@ -35594,7 +35594,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
-    m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry && environmentFlagEnabled( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) );
+    m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry && playback_frame_handoff::requested() );
     m_playbackSmokeStartSample = mlv_stage_timing_sample();
     m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
@@ -37281,10 +37281,12 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         m_playbackHandoffs.note( {
             readyFrame.requestSerial, displayFrame, readyFrame.frameNumber, readyFrame.renderInputFrame,
             readyFrame.renderedImageWidth, readyFrame.renderedImageHeight,
-            readyFrame.gpuPlaybackReconTextureWidth, readyFrame.gpuPlaybackReconTextureHeight,
+            gpuAmazeTexturePresentActive ? readyFrame.gpuAmazeTextureWidth : readyFrame.gpuPlaybackReconTextureWidth,
+            gpuAmazeTexturePresentActive ? readyFrame.gpuAmazeTextureHeight : readyFrame.gpuPlaybackReconTextureHeight,
             readyFrame.playbackScaleFactorActive, static_cast<int>( gpuPlaybackPipelineStatus ),
             debayerEngineMode,
             playback_frame_handoff::presenter(
+                gpuAmazeTexturePresentActive,
                 gpuPlaybackReconTexturePresentActive, gpuPlaybackReconTexturePresentNoReadbackActive,
                 readyFrame.usedGpuAmazeDebayer
                     && telemetryBoolValue( timing, "gpu_playback_recon_amaze_texture_present_active" ),

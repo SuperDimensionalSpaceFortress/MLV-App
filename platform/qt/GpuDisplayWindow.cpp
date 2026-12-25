@@ -15,6 +15,7 @@
 #include "PlaybackBackend.h"
 #include "PlaybackBackendPolicy.h"
 #include "PlaybackEnvFlags.h"
+#include "PlaybackFrameHandoff.h"
 #include "PlaybackRouteStagedSlotPolicy.h"
 #include "PreviewPaintTiming.h"
 #include "PlaybackScaling.h"
@@ -356,7 +357,7 @@ GpuWindowSwapTelemetrySnapshot GpuDisplayWindow::swapTelemetrySnapshot()
     // Light diagnostics reuse the existing ring after the stop gate. Never
     // emit the surviving suffix as a complete session after a wrap.
     if ( snapshot.telemetryEnabled && !swapTelemetryPerEventLogEnabled()
-         && windowEnvFlagEnabled( qgetenv( "MLVAPP_PLAYBACK_FRAME_HANDOFFS" ) ) )
+         && playback_frame_handoff::requested() )
     {
         const quint64 seen = snapshot.summary.swapCount;
         const int rows = seen <= kSwapTelemetryRingCapacity ? static_cast<int>( seen ) : 0;
