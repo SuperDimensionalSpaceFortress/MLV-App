@@ -1828,6 +1828,8 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
         {
             const bool isAwbCastOnlyWarning =
                 safetyOutcome.finalWarning == QStringLiteral("global-green-cast")
+                || safetyOutcome.finalWarning == QStringLiteral("global-magenta-cast")
+                || safetyOutcome.finalWarning == QStringLiteral("global-blue-cast")
                 || safetyOutcome.finalWarning == QStringLiteral("processed-floor-lifted-awb-risk")
                 || safetyOutcome.finalWarning == QStringLiteral("processed-floor-lifted-post-invalid")
                 || safetyOutcome.finalWarning == QStringLiteral("unverified-wb-shift-post-invalid");
