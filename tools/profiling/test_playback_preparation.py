@@ -184,6 +184,77 @@ class MeasuredGrade(unittest.TestCase):
                         check(rows, require_measured=True)
 
 
+class GradeHeldThroughPlay(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r7: a grade change the app logs during Play ends the measured grade."""
+
+    def with_line(self, line, at):
+        rows = measured_trace()
+        return rows[:at] + [rows[0].split("interaction_trace", 1)[0] + line] + rows[at:]
+
+    def exposure(self, applied):
+        return (f"gui_smoke.mid_session_exposure_change requested=1 applied={applied} elapsed_ms=500 exposure_before=120 "
+                "exposure_after=160 delta=40 cache_generation_before=10 cache_generation_after=11 cache_valid_before=1 "
+                "cache_valid_after=0 frame_changed=1 position=12")
+
+    def test_an_exposure_change_during_play_is_refused(self):
+        expected = check(measured_trace(), require_measured=True)
+        stop = len(measured_trace()) - 2
+        for at in (10, 13, stop):
+            with self.subTest(at=at):
+                with self.assertRaisesRegex(ValueError, "grade changed during Play"):
+                    check(self.with_line(self.exposure(1), at), require_measured=True)
+                self.assertEqual(check(self.with_line(self.exposure(0), at), require_measured=True), expected)
+        refused = "gui_smoke.mid_session_exposure_change requested=1 applied=0 reason=invalid_at_ms"
+        self.assertEqual(check(self.with_line(refused, 10), require_measured=True), expected)
+
+    def test_a_look_applied_or_switched_during_play_is_refused_and_not_before_it(self):
+        expected = check(measured_trace(), require_measured=True)
+        play = next(i for i, row in enumerate(measured_trace()) if "playback_smoke.start" in row)
+        stop = next(i for i, row in enumerate(measured_trace()) if "toggled.begin checked=0" in row)
+        for name in ("look_assist.apply.result", "look_assist.toggle.begin", "look_assist.dynamic.toggle"):
+            line = "interaction_trace event=" + name + " checked=0 detail=free text"
+            for at in range(len(measured_trace()) + 1):
+                with self.subTest(name=name, at=at):
+                    if play < at <= stop:
+                        with self.assertRaisesRegex(ValueError, "grade changed during Play"):
+                            check(self.with_line(line, at), require_measured=True)
+                    else:
+                        self.assertEqual(check(self.with_line(line, at), require_measured=True), expected)
+
+    def test_a_tag_inside_a_quoted_path_is_no_event(self):
+        import random
+        rng = random.Random(1225)
+        names = ["playback_smoke.start", "playback_smoke.measured_session", "interaction_trace event=play_gate.reserved",
+                 "interaction_trace event=play.toggled.begin", "interaction_trace event=look_assist.dynamic.sample_complete",
+                 "gui_smoke.mid_session_exposure_change", "interaction_trace event=look_assist.apply.result"]
+        parts = ["C:/! Evidence", "a b", "checked=0", "[INFO]", "(z)", " "]
+        for rows, options in ((trace(), {}), (measured_trace(), dict(require_measured=True))):
+            expected = check(rows, **options)
+            prefix = rows[0].split("interaction_trace", 1)[0]
+            for _ in range(200):
+                path = "/".join(rng.choice(parts + names) for _ in range(rng.randint(1, 4))) + "/" + rng.choice(names) + " proof"
+                line = prefix + f'interaction_trace event=gui_smoke.window_screenshot ok=1 path="{path}"'
+                at = rng.randint(0, len(rows))
+                with self.subTest(path=path, at=at, options=options):
+                    self.assertEqual(check(rows[:at] + [line] + rows[at:], **options), expected)
+
+
+class CurveOfTheDefaultMode(unittest.TestCase):
+    """Without --require-measured a delivered curve that the app could not parse is still no dynamic preparation."""
+
+    def delivered(self, keys, count):
+        rows = trace()
+        rows[1] = rows[1].replace("keyframes=13", f"keyframes={count}") + f" curve_source=measured keys={keys} measured_keys={keys}"
+        return check(rows)
+
+    def test_a_curve_the_app_would_reject_is_refused(self):
+        self.assertEqual(self.delivered(KEYS, 2)["keyframes"], 2)
+        for keys, count in (("900:999:10001:101;10:140:6200:5", 2), ("0:120:6100:4", 2), (KEYS, 3), ("", 2), ("0:1;936:1", 2),
+                            ("0:120:6100:4;937:140:6200:5", 2), ("00:120:6100:4;936:140:6200:5", 2)):
+            with self.subTest(keys=keys, count=count), self.assertRaises(ValueError):
+                self.delivered(keys, count)
+
+
 class Preparation(unittest.TestCase):
     def test_the_prepared_play_is_the_one_the_app_calls_measured(self):
         for old, new in (("id=1", "id=2"), ("id=1", "id=1 id=2"), ("id=1", "id=1\rid=2"), ("id=1", "session=1"), ("id=1", "id=1 x=1")):

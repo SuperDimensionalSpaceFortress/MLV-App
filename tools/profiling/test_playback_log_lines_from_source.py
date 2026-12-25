@@ -67,7 +67,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True):
     out = [smoke("start", position=0, cut_in=1, cut_out=937, scale_request=1, start_serial=14, frame_telemetry=1,
                  drop_frame=drop, env_force_threads="unset", quality_mode=0),
            smoke("measured_session", id=1),
-           smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
+           smoke("summary", reason="play-stop", frame_telemetry=1, start_position=0, current_position=rows - 1, run_nonce=NONCE, presented_frames=rows, elapsed_ms=f"{13 + span}.000",
                  first_present_ms="13.000", timeline_delta=rows, timeline_delta_abs=rows, presented_fps=whole, timeline_fps=whole,
                  native_fps="23.976", pace_fps="23.976", start_serial=14,
                  total_frames=937, first_presented_frame=0, last_presented_frame=rows - 1, scale_request_start=1,
@@ -125,7 +125,7 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
     def test_no_other_smoke_line_disturbs_the_record(self):
         lines = run()
         known = {re.match(r"playback_smoke\.(\w+)", line[len(PREFIX):])[1] for line in lines}
-        known |= {"swap_ring", "swap_batch", "gpu_window_swaps"}
+        known |= {"swap_ring", "swap_batch", "gpu_window_swaps", *handoffs.SIDE}
         others = [PREFIX + fill(f, {"session": 1}) for f in SMOKE_FORMATS if re.match(r"playback_smoke\.(\w+)", f)[1] not in known]
         self.assertGreater(len(others), 20)
         mixed = [part for line in lines for part in (line, *others)]
@@ -213,6 +213,104 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         renamed = [line.replace("i,frame,pos,t,iv", "i,frame,pos,wrong,iv") for line in lines]
         with self.assertRaisesRegex(ValueError, "unknown timing columns"):
             audit(renamed, **self.CPU)
+
+
+class RecordsOfOnePlayAgree(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r7: what else the app writes about a Play may not contradict the frame record."""
+
+    def stopped(self, rows, stop, position=None):
+        """A run whose Play stop is at `stop` (ms on the clock of the record); the session starts at 87 and closes later."""
+        closed = f"stop_qpc_ms={100 + 41 * (rows - 1)}.000 closed"
+        lines = [line.replace(closed, f"stop_qpc_ms={stop} closed") for line in run(rows=rows)]
+        if position is not None:
+            lines = [line.replace(f"current_position={rows - 1} ", f"current_position={position} ") for line in lines]
+        return lines
+
+    def test_only_what_was_handed_over_before_the_stop_counts_up_to_the_stop(self):
+        # The oracle is exact: submission i was handed over 13 + 41 i ms into the session, Play stopped `us` into it.
+        from fractions import Fraction
+        import random
+        rng = random.Random(1225)
+        cases = [(2, 33_000), (9, 54_000), (9, 53_998), (9, 54_002), (9, 340_999)]
+        for _ in range(300):
+            rows = rng.randint(2, 20)
+            cases.append((rows, rng.randint(15_000, 13_000 + 41_000 * (rows - 1) - 1)))
+        for rows, us in cases:
+            stop = 87_000 + us
+            app = audit(self.stopped(rows, f"{stop // 1000}.{stop % 1000:03d}"), require_stop_clock=True)["presentation_window"]
+            # One microsecond is what three separately rounded clock reads can be apart.
+            handed = sum(13_000 + 41_000 * i <= us + 1 for i in range(rows))
+            span = us - 13_000
+            with self.subTest(rows=rows, us=us):
+                self.assertEqual(app["window_end"], "play_stop")
+                self.assertEqual(app["presented_fps_after_first_present"], round(float(Fraction((handed - 1) * 10**6, span)), 3))
+                self.assertEqual(app["timeline_fps_after_first_present"], round(float(Fraction((rows - 1) * 10**6, span)), 3))
+                self.assertEqual(app["submitted_after_play_stop"], rows - handed)
+
+    def test_a_figure_the_log_cannot_date_is_not_reported(self):
+        # A paced run has no timing trace, and without a swap trace nothing says when a frame was handed over.
+        lines = [line.replace("stop_qpc_ms=428.000 closed", "stop_qpc_ms=300.000 closed") for line in run(unpaced=False)]
+        app = audit(lines, pace="paced", require_stop_clock=True)["presentation_window"]
+        self.assertIsNone(app["presented_fps_after_first_present"])
+        self.assertIsNone(app["submitted_after_play_stop"])
+        self.assertEqual(app["first_present_to_stop_ms"], 200)
+        whole = audit(run(unpaced=False), pace="paced")["presentation_window"]
+        self.assertEqual(whole["presented_fps_after_first_present"], round(8000 / 328, 3))
+        # The toolbar Stop seeks back to cut-in before the summary reads the position, so the travel up to the stop is gone.
+        for position, known in ((8, True), (9, True), (7, False), (0, False)):
+            app = audit(self.stopped(9, "200.000", position), require_stop_clock=True)["presentation_window"]
+            with self.subTest(position=position):
+                self.assertEqual(app["timeline_fps_after_first_present"] is not None, known)
+
+    def frame(self, **changes):
+        values = dict(index=2, serial=15, display_frame=1, scale_request=1, scale_active=1, elapsed_ms="54.000")
+        return smoke("frame", **{**values, **changes})
+
+    def identity(self, **changes):
+        values = dict(session=1, native_fps="23.976", render_size_last="1808x2268")
+        return PREFIX + "playback_smoke.run_identity " + " ".join(f"{k}={v}" for k, v in {**values, **changes}.items())
+
+    def with_record(self, record, after="playback_smoke.start "):
+        lines = run(rows=2)
+        at = next(i for i, line in enumerate(lines) if after in line)
+        return [*lines[:at + 1], record, *lines[at + 1:]]
+
+    def test_every_record_of_a_frame_agrees_with_its_row(self):
+        clean = audit(run(rows=2))
+        self.assertEqual(audit(self.with_record(self.frame())), clean)
+        # The app names the Play it timed after starting it; a frame record before that name does not make it another Play.
+        first = self.frame(index=1, serial=14, display_frame=0)
+        self.assertEqual(audit(self.with_record(first)), clean)
+        for changes in (dict(scale_active=4), dict(scale_request=4), dict(serial=14), dict(display_frame=0),
+                        dict(index=0), dict(index=3), dict(scale_active="")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "frame record"):
+                audit(self.with_record(self.frame(**changes)))
+        with self.assertRaisesRegex(ValueError, "frame record"):
+            audit(self.with_record(self.frame()) + [self.frame()])
+
+    def test_the_run_identity_agrees_with_the_summary_and_the_rows(self):
+        header = source("LogLineField.h")
+        for name in ("native_fps=", "render_size_last=", "playback_smoke.run_identity"):
+            self.assertIn(name, header)
+        clean = audit(run(rows=2))
+        for record in (self.identity(), self.identity(render_size_last="na")):
+            self.assertEqual(audit(self.with_record(record, "playback_smoke.gpu_summary ")), clean)
+        for changes in (dict(native_fps="12.000"), dict(render_size_last="904x1134"), dict(native_fps="")):
+            with self.subTest(changes=changes), self.assertRaisesRegex(ValueError, "run identity"):
+                audit(self.with_record(self.identity(**changes), "playback_smoke.gpu_summary "))
+        with self.assertRaisesRegex(ValueError, "run identity"):
+            audit(self.with_record(self.identity()) + [self.identity()])
+
+    def test_no_reconstruction_summary_counts_a_reduced_frame(self):
+        clean = audit(run(rows=2))
+        for tag in ("cpu_dualiso_recon_scale_summary", "gpu_dualiso_recon_scale_summary"):
+            with self.subTest(tag=tag):
+                self.assertEqual(audit(run(rows=2) + [smoke(tag, reduced_recon_frames=0)]), clean)
+                with self.assertRaisesRegex(ValueError, "reduced reconstruction"):
+                    audit(run(rows=2) + [smoke(tag, reduced_recon_frames=1)])
+        # A reduced frame is one at a scale above 1, in both summaries. A change there must fail here first.
+        self.assertIn("if( reconScale > 1", MAIN)
+        self.assertIn("if( m_gpuReducedReconSessionLatched && m_gpuReducedReconSessionScale > 1 )", MAIN)
 
 
 class PreparationLinesOfTheCurrentSource(unittest.TestCase):

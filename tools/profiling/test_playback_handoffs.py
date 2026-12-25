@@ -21,7 +21,7 @@ def log(n=9, pipeline=TEXTURE):
         'native_fps=23.976 pace_fps=23.976 fps_override=0 '
         'gui_fps_status_text="Playback: 23 fps" start_serial=14 wrapped=0 wrap_count=0 '
         'jump_to_first_count=0 restart_count=0 total_frames=937 first_presented_frame=0 '
-        f'last_presented_frame={n-1} scale_request_start=1 scale_request_last=1 '
+        f'last_presented_frame={n-1} current_position={n-1} scale_request_start=1 scale_request_last=1 '
         'scale_active_last=1 gpu_texture_route_scale_clamp_active=0',
         f"pace_summary session=1 first_present_ms=13.000 paced_elapsed_ms={41*(n-1)}.000 "
         "timeline_fps_after_first_present=24.390 presented_fps_after_first_present=24.390 "
@@ -184,7 +184,11 @@ class PlaybackHandoffTests(unittest.TestCase):
                 app, span = result["presentation_window"], stop - 99
                 self.assertEqual(app["window_end"], "play_stop")
                 self.assertEqual(app["first_present_to_stop_ms"], span)
-                self.assertEqual(app["presented_fps_after_first_present"], round(1000 / span, 3))
+                # This paced log has no timing trace. Until both frames are painted nothing says when the second was
+                # handed over, so the rate up to the stop is unknown; the travel does not depend on that.
+                both = stop >= 150
+                self.assertEqual(app["presented_fps_after_first_present"], round(1000 / span, 3) if both else None)
+                self.assertEqual(app["submitted_after_play_stop"], 0 if both else None)
                 self.assertEqual(app["timeline_fps_after_first_present"], round(1000 / span, 3))
                 window = result["window_swap_trace"]["playback_window"]
                 painted = [t for t in (100, 150) if t <= stop]
@@ -198,7 +202,7 @@ class PlaybackHandoffTests(unittest.TestCase):
     def test_a_long_heavy_log_is_read_in_full(self):
         # A HEAVY arm writes about 12 to 16 KB of other records for each frame. A 25 s leg at 59.94 fps has 1500 frames.
         prefix = log().split("playback_smoke.", 1)[0]
-        text = log().replace("\r\n", "\r\n" + (prefix + "playback_smoke.frame session=1 " + "x" * 16000 + "\r\n") * 1500, 1)
+        text = log().replace("\r\n", "\r\n" + (prefix + "playback_smoke.cpu_frame session=1 " + "x" * 16000 + "\r\n") * 1500, 1)
         self.assertEqual(inspect(text), inspect(log()))
 
     def test_a_declared_size_is_no_proof_of_a_drawn_image(self):
@@ -653,6 +657,71 @@ class LogsOfTheRealApp(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     record_fields(line, 3)
+
+
+class RecordsThatCannotHoldTogether(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r7: a log whose records contradict each other, or that cannot date a figure."""
+
+    OPTIONS = dict(require_swap_trace=True, require_stop_clock=True)
+
+    def captured(self, stop, reason="visual-capture"):
+        # New frames at 100 and 150, a repaint at 156, the session closes at 261.
+        return (retime(verbose(log(2)), 175).replace("tail_gap_ms=60.000", "tail_gap_ms=160.000")
+                .replace("gap_ms=66.000", "gap_ms=166.000").replace("new_frame_swap_fps=17.241", "new_frame_swap_fps=9.259")
+                .replace("reason=play-stop", "reason=" + reason)
+                .replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop} closed_qpc_ms=261.000 "))
+
+    def test_a_session_that_closed_for_window_captures_has_no_earlier_stop(self):
+        window = inspect(self.captured("261.000"), **self.OPTIONS)["window_swap_trace"]["playback_window"]
+        self.assertEqual((window["last_new_frame_to_play_stop_ms"], window["painted_after_play_stop"]), (111, 0))
+        for stop in ("149.000", "200.000", "260.999"):
+            with self.subTest(stop=stop), self.assertRaisesRegex(ValueError, "window captures has no Play stop"):
+                inspect(self.captured(stop), **self.OPTIONS)
+
+    def test_a_scale_clamp_that_is_off_requested_no_scale(self):
+        field = "gpu_texture_route_scale_clamp_active=0"
+        asked = field + " gpu_texture_route_scale_clamp_requested_scale="
+        self.assertEqual(inspect(log().replace(field, asked + "0")), inspect(log()))
+        for scale in ("1", "4", ""):
+            with self.subTest(scale=scale), self.assertRaisesRegex(ValueError, "scale or telemetry"):
+                inspect(log().replace(field, asked + scale))
+
+    def test_the_swap_summary_and_its_events_name_the_same_times(self):
+        sample = verbose(log(2))
+        same = "2026-12-23T00:44:57.705Z"
+        def named(first, last):
+            return sample.replace("superseded_before_paint=0", f"first_swap_utc={first} last_swap_utc={last} superseded_before_paint=0")
+        self.assertEqual(inspect(named(same, same), require_swap_trace=True), inspect(sample, require_swap_trace=True))
+        other = "2026-12-20T00:00:00.000Z"
+        for first, last in ((other, same), (same, other), ("", same), (same, "2026-12-23T00:44:57.706Z")):
+            with self.subTest(first=first, last=last), self.assertRaisesRegex(ValueError, "name different times"):
+                inspect(named(first, last), require_swap_trace=True)
+
+    def test_a_tag_inside_a_quoted_path_is_no_record(self):
+        import random
+        from tools.profiling.playback_handoffs import TAGS
+        rng = random.Random(1225)
+        names = [f"playback_smoke.{tag}" for tag in (*TAGS, "swap_ring", "swap_batch", "gpu_window_swaps")]
+        names += ["gpu_window.swap", "interaction_trace event=play_gate.reserved"]
+        parts = ["C:/! Evidence", "a b", "x=1", "(y)", "[INFO]", "session=2", " ", "playback_smoke."]
+        for swaps in (False, True):
+            sample = verbose(log(2)) if swaps else log()
+            prefix = sample.split("playback_smoke.", 1)[0]
+            expected = inspect(sample, require_swap_trace=swaps)
+            for _ in range(200):
+                path = "/".join(rng.choice(parts + names) for _ in range(rng.randint(1, 4))) + "/" + rng.choice(names) + " proof"
+                shot = prefix + f'interaction_trace event=gui_smoke.window_screenshot ok=1 path="{path}"\r\n'
+                rows = sample.splitlines(keepends=True)
+                rows.insert(rng.randint(0, len(rows)), shot)
+                with self.subTest(path=path, swaps=swaps):
+                    self.assertEqual(inspect("".join(rows), require_swap_trace=swaps), expected)
+        # The same inside a quoted field of a record that is read.
+        quoted = log().replace('"Playback: 23 fps"', '"C:/a playback_smoke.summary proof"')
+        self.assertEqual(inspect(quoted), inspect(log()))
+        # A record at the start of its message is still refused when it is framed wrongly or followed by another.
+        for bad in (log().replace("[INFO]", "[WARN]", 1), log().replace("cut_out=937", "cut_out=937 playback_smoke.summary", 1)):
+            with self.assertRaises(ValueError):
+                inspect(bad)
 
 
 if __name__ == "__main__":

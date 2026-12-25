@@ -7,6 +7,9 @@ It requires the untrimmed curve to match and the grade binding to survive
 Play in this run. Use --require-play-scale for new full-resolution comparisons.
 It includes the measured checks and requires the effective scale at Play.
 Older logs without that field can still describe preparation and the grade.
+A printed curve must be one the app can parse, inside the cut, in every mode.
+With the measured checks, a grade change the app logs during Play (its smoke
+exposure step, a look applied, a Look Assist box clicked) refuses the run.
 Compare the returned curve digest across legs separately.
 The binding includes live controls and can differ across debayer choices. No launch,
 writes, performance credit or inference of the actual rendering backend.
@@ -18,9 +21,9 @@ from pathlib import Path
 import re
 
 if __package__:
-    from .playback_handoffs import LIMIT, PREFIX, number, physical_lines, record_fields, require
+    from .playback_handoffs import LIMIT, number, physical_lines, record_at, record_fields, require
 else:
-    from playback_handoffs import LIMIT, PREFIX, number, physical_lines, record_fields, require
+    from playback_handoffs import LIMIT, number, physical_lines, record_at, record_fields, require
 
 
 SAMPLE = "look_assist.dynamic.sample_start"
@@ -42,11 +45,18 @@ BASE = (r"playback_smoke\.(?:start|measured_session)\b|interaction_trace event=(
         r"look_assist\.dynamic\.sample_\w+|automation\.look_assist_precheck|"
         r"gui_smoke\.look_assist_(?:safety_fallback_)?settle|play_gate\.\w+")
 EVENT = re.compile(BASE + r")\b")
-MEASURED_EVENT = re.compile(BASE + r"|look_assist\.dynamic\.sampler|play\.(?:toggled|triggered)\.\w+)\b")
+# Ways the app says the grade was changed: the smoke run's own exposure step, a look applied, a Look Assist box clicked.
+EXPOSURE_STEP = "gui_smoke.mid_session_exposure_change"
+LOOK_CHANGES = ("look_assist.apply.result", "look_assist.toggle.begin", "look_assist.dynamic.toggle")
+MEASURED_EVENT = re.compile(BASE + r"|look_assist\.dynamic\.sampler|play\.(?:toggled|triggered)\.\w+|"
+                            + "|".join(map(re.escape, LOOK_CHANGES)) + r")\b|" + re.escape(EXPOSURE_STEP) + r"\b")
+CURVE_TEXT = re.compile(r"(?:-?\d+(?::-?\d+){3})(?:;-?\d+(?::-?\d+){3})*", re.ASCII)
 
 
 def valid_curve(keys, first, last):
     """The rules of the app's own parser, and every keyframe inside the cut. Frames count from 0."""
+    if not CURVE_TEXT.fullmatch(keys):
+        return False
     points = [[int(value) for value in key.split(":")] for key in keys.split(";")]
     frames = [point[0] for point in points]
     return (";".join(":".join(map(str, point)) for point in points) == keys
@@ -68,7 +78,7 @@ def measured_grade(rows, *, require_play_scale=False):
     # The app prints both curves and says which one it delivered. The digest is the SHA-256 of the same text.
     keys = done.get("keys", "")
     require(done.get("curve_source") == "measured" and keys == done.get("measured_keys")
-            and re.fullmatch(r"(?:-?\d+(?::-?\d+){3})(?:;-?\d+(?::-?\d+){3})*", keys, re.ASCII)
+            and CURVE_TEXT.fullmatch(keys)
             and done.get("measured_dynamic") == "1"
             and done["keyframes"] == done.get("measured_keyframes") == str(keys.count(";") + 1)
             and hashlib.sha256(keys.encode()).hexdigest() == done["curve_sha256"],
@@ -107,23 +117,32 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
     require(hashlib.sha256(raw).hexdigest() == digest.lower(), "receipt log digest mismatch")
     rows = []
     thread = None
+    stopped = False
     event, order = (MEASURED_EVENT, MEASURED_ORDER) if require_measured else (EVENT, ORDER)
     for line in physical_lines(raw):
-        match = event.search(line)
+        match = record_at(line, event)
         if not match:
             continue
         prefix = line[:match.start()]
-        fields, end = record_fields(line, match.end())
-        require(PREFIX.fullmatch(prefix) and not event.search(line, match.end(), end), "unexpected framing")
+        tag = match[1] or match[0]
+        if tag in LOOK_CHANGES or tag == EXPOSURE_STEP:
+            # Before Play a look is applied in the ordinary course, and after the stop nothing is measured any more.
+            if not stopped:
+                if tag == EXPOSURE_STEP:
+                    require(record_fields(line, match.end())[0].get("applied") == "0", "the grade changed during Play")
+                else:
+                    require(PLAY not in order[:len(rows)], "the grade changed during Play")
+            continue
+        fields, _ = record_fields(line, match.end())
         current = prefix.rsplit("[", 1)[1]
         if thread is None:
             thread = current
         require(thread == current, "events span multiple threads")
-        tag = match[1] or match[0]
         if tag == PLAY and len(rows) < 2:
             raise ValueError("Play before keyframe delivery")
         if (require_measured and len(rows) == len(order) and tag in (*TOGGLE, *TRIGGER)
                 and fields.get("checked") == "0"):
+            stopped = True
             continue  # A later stop has its own toggle and sometimes a trigger.
         require(len(rows) < len(order) and tag == order[len(rows)],
                 "out of order or unexpected event " + tag)
@@ -157,6 +176,11 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
             and (origin == "measured") == (done.get("keys") == done.get("measured_keys")), "the delivered curve is not freshly sampled")
     keys = read(done, "keyframes", 48)
     require(done.get("dynamic") == "1" and 2 <= keys <= last - first + 1, "missing dynamic curve")
+    # Logs that print the curves: each must be one the app can parse, and the delivered one must hold the claimed count.
+    for name in ("keys", "measured_keys"):
+        if name in done:
+            require(valid_curve(done[name], first, last), "no valid keyframe curve in the cut")
+    require("keys" not in done or done["keys"].count(";") + 1 == keys, "the curve does not hold the claimed keyframes")
     result = dict(keyframes=keys, preparation_ms=wait, final_precheck_ms=final, position=pos)
     if require_measured:
         result.update(measured_grade(rows, require_play_scale=require_play_scale))

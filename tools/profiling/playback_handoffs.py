@@ -26,6 +26,13 @@ Play stop is the moment Play was switched off, or the moment the session closed 
 for window captures. Work the app does between the two is in the gate time, not in the pause.
 A frame first painted after Play stop is outside playback_window; painted_after_play_stop counts such frames.
 presentation_window ends at Play stop too when the log has the Play clock; its window_end field says which.
+There, submitted_after_play_stop counts frames handed over after the stop, which the rate up to the stop leaves out.
+It and presented_fps_after_first_present are null when the log does not date the hand-overs: no timing trace and no swap
+trace with every frame painted by the stop. timeline_fps_after_first_present is null when the slider was moved back
+after the stop, as the toolbar Stop does. A null figure is unknown; take it from no other field.
+Records that contradict each other are refused: a scale clamp that is off but names a requested scale, a frame record
+(HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
+reduced reconstruction, a window-capture close with an earlier stop, swap summary times that are not its events' times.
 The outer before/after IDs describe only the largest gap between frames.
 playback_window.longest_gap identifies the first maximum through Play stop,
 with no following frame for a terminal pause. Equal maxima are counted at logged precision.
@@ -68,12 +75,16 @@ PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
              "gpu_texture_no_readback")
 TRACE_COLUMNS = ("i,frame,pos,t,iv,ready,uil,draw,render,queue,grab,credit,prev_end,ticks,busy,pred,max_tick_gap,"
                  "adv,adv_frames,last_adv,last_tick_diff,audio_syncs")
+# Records about the same Play that have no fixed place in the stream. None may contradict the record that is audited.
+SIDE = ("frame", "run_identity", "cpu_dualiso_recon_scale_summary", "gpu_dualiso_recon_scale_summary")
 TAGS = ("start", "measured_session", "summary", "pace_unpaced", "pace_summary", "gpu_summary", "handoffs", "handoff_batch",
-        "present_trace_header", "present_trace")
+        "present_trace_header", "present_trace", *SIDE)
 MARKER = re.compile(r"playback_smoke\.(" + "|".join(TAGS) + r")\b")
 VERBOSE = re.compile(r"playback_smoke\.(" + "|".join(TAGS) +
                      r"|swap_ring|swap_batch|gpu_window_swaps)\b|(gpu_window\.swap)\b")
 PREFIX = re.compile(r"^\[[0-9T:.Z-]+\] \[INFO\] \[[^]\r\n]+\] $")
+# Time, level and thread: what stands before a message, whatever the level.
+MESSAGE = re.compile(r"(?:\[[^]\r\n]*\] ){3}")
 FIELD = re.compile(r' ([a-zA-Z0-9_]+)=("[^"\r\n]*"|[^\s"]*)(?= |$)')
 # The source location the app's log writer appends when Qt knows it (LogLineField.h, locationSuffix).
 LOCATION = re.compile(r" \([^\r\n]+\.(?:c|cc|cpp|h|hpp|m|mm):[1-9][0-9]*\)")
@@ -111,18 +122,26 @@ def record_fields(line, offset):
     return fields, offset
 
 
-def records(raw, marker=MARKER):
-    """Ignore unrelated messages. Never skip an ambiguous, duplicate or malformed record."""
+def record_at(line, marker):
+    """The record a line holds, read from the start of its message; both checkers select their records here. Text further on,
+    a quoted path for one, is never a record. A record at the start of a message must be framed as the app frames it."""
+    head = MESSAGE.match(line)
+    match = marker.match(line, head.end() if head else 0)
+    if match:
+        require(PREFIX.fullmatch(line[:match.start()]), "unexpected log framing")
+    return match
+
+
+def records(raw, marker=MARKER, side=None):
+    """Ignore unrelated messages. Never skip an ambiguous, duplicate or malformed record. SIDE records are put in side."""
     previous, measured = None, False
     for line in physical_lines(raw):
-        match = marker.search(line)
+        match = record_at(line, marker)
         if not match:
             continue
         tag = match[match.lastindex]
         require(line[match.end():].startswith(" "), "missing field separator")
-        fields, end = record_fields(line, match.end())
-        require(PREFIX.fullmatch(line[:match.start()]) and not marker.search(line, match.end(), end),
-                "unexpected log framing")
+        fields, _ = record_fields(line, match.end())
         if tag == "measured_session":
             # Written once, after the timed Play has started and before its summary.
             require(fields == {"id": "1"} and not measured and previous in ("start", "gpu_window.swap"),
@@ -130,6 +149,10 @@ def records(raw, marker=MARKER):
             measured = True
             continue
         require(fields.get("session") == "1", "expected one smoke session")
+        if tag in SIDE:
+            if side is not None:
+                side.append((tag, fields))
+            continue
         previous = tag
         yield tag, fields
     require(measured, "the log names no measured Play")
@@ -158,11 +181,13 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def presentation_window(summary, timing, n, clock):
+def presentation_window(summary, timing, n, clock, submitted):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates run to the close of the session, after the work that stopping does. With the
-    Play clock they are reported to Play stop instead; without it, window_end says where they end."""
+    Play clock they are reported to Play stop instead; without it, window_end says where they end. submitted is how
+    many of the n frames were handed over by that stop, or None when the log does not say. A figure the log cannot
+    date is None, never a guess."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
     span = thousandths(timing.get("paced_elapsed_ms", ""))
@@ -180,14 +205,24 @@ def presentation_window(summary, timing, n, clock):
     checked_fps(summary.get("presented_fps", ""), n, elapsed, 1)
     travel_fps(summary.get("timeline_fps", ""), moved, elapsed)
     timeline = travel_fps(timing.get("timeline_fps_after_first_present", ""), max(0, moved - catchup), span)
+    after = None
     if clock is not None and clock[1] < clock[2]:
         # Play was switched off before the session closed. The app's figures are checked above, then cut back to the stop.
         span = clock[1] - clock[0] - first
         require(span > 1, "Play stopped before the first present")
-        presented = round((n - 1) * 1_000_000 / span, 3)
-        timeline = round(max(0, moved - catchup) * 1_000_000 / span, 3)
+        presented = None
+        if submitted is not None:
+            after = n - submitted
+            presented = round((submitted - 1) * 1_000_000 / span, 3)
+        # The travel is read when the session closes. It still holds at the stop unless the slider was moved back since,
+        # as the toolbar Stop does by seeking to cut-in.
+        position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
+        kept = position is not None and number(position) >= number(last)
+        timeline = round(max(0, moved - catchup) * 1_000_000 / span, 3) if kept else None
+    elif clock is not None:
+        after = 0
     return dict(play_to_first_present_ms=first / 1000, first_present_to_stop_ms=span / 1000,
-                window_end="session_end" if clock is None else "play_stop",
+                window_end="session_end" if clock is None else "play_stop", submitted_after_play_stop=after,
                 presented_fps_after_first_present=presented, timeline_fps_after_first_present=timeline,
                 first_present_catchup_frames=catchup, native_fps=native / 1000,
                 configured_pace_fps=target / 1000, fps_override=summary["fps_override"] == "1")
@@ -274,6 +309,10 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
             frames.append((serial, now))
     require([s for s, _ in frames] == serials and serials[0] > 0
             and all(a < b for a, b in zip(serials, serials[1:])), "swap and request serials disagree")
+    if not compact:
+        # The summary copies its first and last time from these events. A ring carries no such time to compare.
+        for key, event in (("first_swap_utc", events[0]), ("last_swap_utc", events[-1])):
+            require(totals.get(key) in (None, event.get("utc")), "swap summary and events name different times")
     # The producer rounds both QPC timestamps and the independently computed gap to 0.001 ms.
     maximum = thousandths(totals.get("max_gap_ms", ""))
     before = number(totals.get("max_gap_before_serial", ""))
@@ -357,6 +396,30 @@ def check_play_settings(start, summary, first_source, expected):
     return dict(start_frame=source, native_fps=fps, drop_frame=drop == "1")
 
 
+def check_side_records(side, rows, summary):
+    """What else the app wrote about this Play may not contradict the frame record or the summary.
+    rows holds (serial, display, scale, image width, image height) of every frame."""
+    indexes, identities = set(), 0
+    for tag, fields in side:
+        if tag == "frame":
+            # A HEAVY arm writes one of these for a frame, counted from 1, out of the same values as its row.
+            index = number(fields.get("index", ""))
+            require(0 < index <= len(rows) and index not in indexes, "frame record out of place")
+            indexes.add(index)
+            serial, display, scale = rows[index - 1][:3]
+            require([fields.get(k) for k in ("serial", "display_frame", "scale_request", "scale_active")]
+                    == [str(serial), str(display), "1", str(scale)], "frame record contradicts its row")
+        elif tag == "run_identity":
+            identities += 1
+            require(identities == 1 and fields.get("native_fps") == summary.get("native_fps")
+                    and fields.get("render_size_last") in ("na", "%dx%d" % rows[-1][3:]),
+                    "run identity contradicts the summary or the rows")
+        else:
+            # Both recon summaries, CPU and GPU, count a frame as reduced only at a scale above 1.
+            require(fields.get("reduced_recon_frames") == "0",
+                    "a reduced reconstruction contradicts full-resolution playback")
+
+
 def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
           require_swap_trace=False, require_stop_clock=False, require_cpu_observations=False,
           expect_play=None):
@@ -367,7 +430,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             and engine_mode >= 0, "invalid comparison settings")
     require(presenter in EXPECTED and (pipeline == "cpu") == (presenter == "none"),
             "incompatible presenter and pipeline")
-    stream = records(raw, VERBOSE if require_swap_trace else MARKER)
+    side = []
+    stream = records(raw, VERBOSE if require_swap_trace else MARKER, side)
 
     def take(tag):
         name, values = next(stream, (None, {}))
@@ -395,7 +459,9 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(start.get("frame_telemetry") == summary.get("frame_telemetry") == "1" and start.get("scale_request") == "1"
             and all(summary.get(k) == "1" for k in
                     ("scale_request_start", "scale_request_last", "scale_active_last"))
-            and summary.get("gpu_texture_route_scale_clamp_active") == "0", "scale or telemetry")
+            and summary.get("gpu_texture_route_scale_clamp_active") == "0"
+            # The app writes 0 here whenever the clamp is off.
+            and summary.get("gpu_texture_route_scale_clamp_requested_scale", "0") == "0", "scale or telemetry")
     require(all(summary.get(k) == "0" for k in
                 ("wrapped", "wrap_count", "jump_to_first_count", "restart_count")), "loop or restart")
     floor = number(start.get("start_serial", ""))
@@ -420,6 +486,9 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                 "inconsistent Play clock")
     else:
         require(set(header) == required and not require_stop_clock, "missing clock or unexpected header")
+    # Window captures close the session while Play goes on, so such a record has no stop before its close.
+    require(clock is None or summary["reason"] != "visual-capture" or clock[1] == clock[2],
+            "a session that closed for window captures has no Play stop")
     counts = collections.Counter()
     presenters = collections.Counter()
     issues = collections.Counter()
@@ -431,6 +500,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     displays = []
     serials = []
     sources = []
+    shown = []
     while index < n:
         fields = take("handoff_batch")
         require(fields.get("first") == str(index)
@@ -454,6 +524,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             displays.append(display)
             serials.append(serial)
             sources.append(source)
+            shown.append((serial, display, scale, w, h))
             if index == 0:
                 require(str(display) == summary.get("first_presented_frame"), "first display mismatch")
             if index == n - 1:
@@ -495,11 +566,11 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     # For unpaced legs each recorded display index must agree with the
     # corresponding timing row. The slider position can lead the display.
     tag, trace = next(stream, (None, None))
+    times = []
     timing_checked = tag == "present_trace_header"
     if pace == "unpaced" or timing_checked:
         require(tag == "present_trace_header" and trace.get("rows") == str(n), "missing timing trace")
         require(trace.get("cols") == TRACE_COLUMNS, "unknown timing columns")
-        times = []
         for i, display in enumerate(displays):
             timing = take("present_trace")
             tokens = timing.get("row", "").split(",")
@@ -511,7 +582,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                 and all(a < b for a, b in zip(times, times[1:]))
                 and times[-1] <= thousandths(summary.get("elapsed_ms", "")) + 1, "impossible times in the timing trace")
         tag, trace = next(stream, (None, None))
-    extra = {"presentation_window": presentation_window(summary, timing_summary, n, clock)}
+    extra = {}
     if expect_play is not None:
         extra["play_settings"] = check_play_settings(start, summary, sources[0], expect_play)
     if require_swap_trace:
@@ -526,6 +597,17 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             events, trace, serials, sources, compact, clock, thousandths(summary["native_fps"]))
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
+    check_side_records(side, shown, summary)
+    # How many frames were handed over by the stop. The timing trace dates each one; one microsecond is what its separately
+    # rounded clock reads can be apart. Without it, only a swap trace with every frame painted by the stop still says.
+    submitted = n
+    if clock is not None and clock[1] < clock[2]:
+        if times:
+            submitted = sum(t <= clock[1] - clock[0] + 1 for t in times)
+        else:
+            window = extra.get("window_swap_trace", {}).get("playback_window")
+            submitted = n if window and not window["painted_after_play_stop"] else None
+    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, submitted)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.
