@@ -177,6 +177,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_look_assist_sampler_process.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_ring.cpp \
     $$REPO_ROOT/tests/pipeline/test_corrupt_frame_playback.cpp \
+    $$REPO_ROOT/tests/pipeline/test_cache_thread_detach.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_parallel.cpp \
     $$REPO_ROOT/tests/pipeline/test_cpu_dualiso_preview_scale.cpp \
     $$REPO_ROOT/tests/pipeline/test_gpu_dualiso_preview_scale.cpp \
@@ -267,6 +268,8 @@ win32{
     # dbghelp: CrashForensics links MiniDumpWriteDump via dbghelp.
     LIBS += -ldbghelp
     QMAKE_CXXFLAGS += -fopenmp -std=c++17 -ftree-vectorize
+    # test_cache_thread_detach.cpp defines the __wrap_ functions: its seam in add_mlv_cache_thread's own pthread calls.
+    QMAKE_LFLAGS += -Wl,--wrap=pthread_create -Wl,--wrap=pthread_attr_init -Wl,--wrap=pthread_attr_setdetachstate
     WINDOWS_TEST_RUNTIME_DEPLOY = $$relative_path($$REPO_ROOT/tools/testing/deploy-windows-test-runtime.ps1, $$OUT_PWD)
     QMAKE_POST_LINK += powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $$WINDOWS_TEST_RUNTIME_DEPLOY -TargetDir release -QtBinDir $$[QT_INSTALL_BINS] $$escape_expand(\n\t)
 }
