@@ -41400,7 +41400,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
     // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
     if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
-    if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_sample().seconds * 1000.0 );
+    if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );
     invalidatePlaybackPrepForDisplayChange(
         checked ? "play-start" : "play-stop" );
     // r3 (adversary A2 on e7e5271e) / r4 (Dot B1, adversary A1 on 391464de and ebe2c4aa): the 8-bit pool

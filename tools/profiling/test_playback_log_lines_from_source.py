@@ -157,7 +157,7 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
     def test_the_stop_is_stamped_before_the_work_that_stopping_does(self):
         body = MAIN[MAIN.index("void MainWindow::on_actionPlay_toggled(bool checked)"):]
         body = body[:body.index("\n}\n")]
-        stamp = "if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_sample().seconds * 1000.0 );"
+        stamp = "if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );"
         self.assertEqual(body.count(stamp), 1)
         for later in ("invalidatePlaybackPrepForDisplayChange(", "drainPendingRetainedBayerReleases()", "finishPlaybackSmokeTelemetry("):
             self.assertLess(body.index(stamp), body.index(later))
