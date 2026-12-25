@@ -482,7 +482,9 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     const QString mwSource = QString::fromUtf8(mwFile.readAll());
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_dynamicLookAssistSampler.stopAndJoin();")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("startDynamicLookAssistSamplingForReceipt( activeReceipt, r.analysisFrame, m_lastLookAssistWbBounds );")));
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("landedCurve.applyManualOffset( dExp, dTemp, dTint );")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("look_assist_lifecycle::deliveryCurve(")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("dExp, dTemp, dTint, editedCurve, &keptSavedEdit );")));
+    ASSERT_FALSE(mwSource.contains(QStringLiteral("landedCurve.applyManualOffset(")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::shouldFreezeLookAssistWithDynamicReadiness(")));
 
     // Source-pin RenderFrameThread.cpp: must use mlvSetThreadLocalProcessingOverride, never mutate m_pMlvObject->processing.
