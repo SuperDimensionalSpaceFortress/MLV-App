@@ -847,6 +847,23 @@ class CorePartitionGeneratorTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"{key}: {proc.stdout[-2000:]}{proc.stderr[-2000:]}")
         return self.out[key].read_text(encoding="utf-8")
 
+    def test_the_helper_the_job_runs_is_the_one_b1_lifts_and_pins(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3 (adversary 28934e80 A1): B1 lifts the helper from the generator's source by its first assignment and
+        each function's definition, so a later rewrite of either (before or inside the splice) would reach the job and not B1 or its digest pin. The
+        helper the generated job runs must tokenize as the lifted text does, through the generator's own line filter. The mutant, first: the lifted text
+        with its poll rewritten must not match, so the comparison can fail."""
+        blob = re.search(r"(?m)^\$CorePartitionHelperEncoded = '([A-Za-z0-9+/=]+)'$", self.job("a"))
+        self.assertIsNotNone(blob, "job a carries no encoded helper")
+        emitted = self.tmp / "emitted-helper.ps1"
+        emitted.write_bytes(base64.b64decode(blob.group(1)).decode("utf-16-le").encode("utf-8"))
+        script = self.tmp / "emitted-helper-check.ps1"
+        script.write_text(EMITTED_HELPER_CHECK, encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_EMITTED": str(emitted)})
+        self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
+        got = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertGreater(got["tokens"], 1000, got)
+        self.assertEqual([got["mutant"], got["emitted"]], [False, True], f"the job's helper is not the text B1 pins: {got}")
+
     def test_unset_arguments_emit_the_job_the_generator_emits_with_its_core_partition_seam_off(self) -> None:
         """r6 (BACHELOR-CUDA-PRESENTMON-CSV-MISSING-1): the no-feature job comes from this tree's own generator, so an edit elsewhere in the
         generator or in a module it embeds moves both sides; only core-partition text that escapes the seam makes them differ."""
@@ -2943,6 +2960,26 @@ $tk = $null; $er = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:CP_GEN, [ref]$tk, [ref]$er)
 $fn = @{}; foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) { $fn[$f.Name] = $f.Extent.Text }
 $hb = ($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$corePartitionHelperBody' }, $true) | Select-Object -First 1).Right.Expression.Value
+"""
+
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3: the lifted text (the three functions, then the body, as the generator splices them) against the helper a generated
+# job runs (CP_EMITTED). The lifted side gets the generator's line filter (indentation, blank and whole-line comment lines dropped); the spaces it drops
+# around '=' do not change a token.
+EMITTED_HELPER_CHECK = HELPER_SOURCE + r"""
+function Get-CpTokens([string]$Text) {
+    $t = $null; $e = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$t, [ref]$e)
+    if (@($e).Count) { throw "$(@($e).Count) parse error(s)" }
+    @($t | ForEach-Object { if ($_.Kind -eq 'NewLine') { 'NewLine' } else { "$($_.Kind) $($_.Text.Replace("`r`n", "`n"))" } })
+}
+$lifted = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
+$lifted = $lifted + "`n" + $hb
+$lifted = @($lifted -split "\r?\n" | ForEach-Object { $_.TrimStart() } | Where-Object { $_ -ne '' -and -not $_.StartsWith('#') }) -join "`n"
+if (-not $lifted.Contains('Start-Sleep -m 200')) { throw 'the helper poll changed shape (the mutant anchor)' }
+$want = (Get-CpTokens $lifted) -join "`n"
+$got = Get-CpTokens ([IO.File]::ReadAllText($env:CP_EMITTED))
+[ordered]@{ tokens = @($got).Count; emitted = (($got -join "`n") -ceq $want)
+    mutant = (((Get-CpTokens $lifted.Replace('Start-Sleep -m 200', 'Start-Sleep -m 2e3')) -join "`n") -ceq $want) } | ConvertTo-Json -Compress
 """
 
 # r10 B1 (sol r9 B1), the real helper body with a process double for the measured app (never MLVApp) and a stub counter category (the counters are not
