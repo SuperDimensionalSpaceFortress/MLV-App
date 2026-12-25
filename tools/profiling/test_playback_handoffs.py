@@ -143,7 +143,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertEqual(info["window_swap_trace"]["playback_window"], dict(
             play_to_first_swap_ms=14, last_new_frame_to_play_stop_ms=10,
             play_stop_to_summary_gate_ms=56, max_gap_ms=50, p95_gap_ms=50,
-            frames_per_second=33.333, gaps_at_least_two_native_periods=0,
+            frames_per_second=33.333, gaps_at_least_two_native_periods=0, painted_after_play_stop=0,
             longest_gap=dict(end="new_frame", before_request=14, after_request=15,
                              before_source=0, after_source=1, native_periods=1.199, occurrences=1)))
         for bad in (original, sample.replace("86.000", "87.000"),
@@ -160,8 +160,9 @@ class PlaybackHandoffTests(unittest.TestCase):
                 .replace("gap_ms=66.000", "gap_ms=166.000").replace("new_frame_swap_fps=17.241", "new_frame_swap_fps=9.259"))
         def stopped(stop, closed="261.000"):
             return base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop} closed_qpc_ms={closed} ")
-        # A frame or a label can still be painted while the stop is handled (stop at 155 and 149).
-        for stop, tail in (("161.000", 11), ("155.000", 5), ("149.000", 0), ("261.000", 111)):
+        # A frame or a label can still be painted while the stop is handled (stop at 155 and 149). A frame first painted
+        # after the stop (at 149) is no part of the Play window.
+        for stop, tail in (("161.000", 11), ("155.000", 5), ("149.000", 49), ("261.000", 111)):
             with self.subTest(stop=stop):
                 window = inspect(stopped(stop), **options)["window_swap_trace"]["playback_window"]
                 self.assertEqual(window["last_new_frame_to_play_stop_ms"], tail)
@@ -171,6 +172,28 @@ class PlaybackHandoffTests(unittest.TestCase):
             with self.subTest(stop=stop, closed=closed):
                 with self.assertRaisesRegex(ValueError, "inconsistent Play clock"):
                     inspect(stopped(stop, closed), **options)
+
+    def test_both_windows_end_where_play_was_switched_off(self):
+        # Every stop from 101 to the session end at 261. The first present is at 99, new frames are painted at 100 and 150.
+        base = (retime(verbose(log(2)), 175).replace("tail_gap_ms=60.000", "tail_gap_ms=160.000")
+                .replace("gap_ms=66.000", "gap_ms=166.000").replace("new_frame_swap_fps=17.241", "new_frame_swap_fps=9.259"))
+        for stop in range(101, 262):
+            text = base.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 closed_qpc_ms=261.000 ")
+            with self.subTest(stop=stop):
+                result = inspect(text, require_swap_trace=True, require_stop_clock=True)
+                app, span = result["presentation_window"], stop - 99
+                self.assertEqual(app["window_end"], "play_stop")
+                self.assertEqual(app["first_present_to_stop_ms"], span)
+                self.assertEqual(app["presented_fps_after_first_present"], round(1000 / span, 3))
+                self.assertEqual(app["timeline_fps_after_first_present"], round(1000 / span, 3))
+                window = result["window_swap_trace"]["playback_window"]
+                painted = [t for t in (100, 150) if t <= stop]
+                gaps = [b - a for a, b in zip(painted, painted[1:])] + [stop - painted[-1]]
+                self.assertEqual(window["painted_after_play_stop"], 2 - len(painted))
+                self.assertEqual(window["last_new_frame_to_play_stop_ms"], gaps[-1])
+                self.assertEqual(window["max_gap_ms"], max(gaps))
+                self.assertEqual(window["frames_per_second"], round(len(painted) * 1000 / (stop - 100), 3))
+        self.assertEqual(inspect(log())["presentation_window"]["window_end"], "session_end")
 
     def test_a_long_heavy_log_is_read_in_full(self):
         # A HEAVY arm writes about 12 to 16 KB of other records for each frame. A 25 s leg at 59.94 fps has 1500 frames.

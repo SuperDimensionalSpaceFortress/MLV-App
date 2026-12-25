@@ -24,6 +24,8 @@ playback_window measures first swap through Play stop, including a genuine
 terminal pause. The original gate-based metrics also include summary overhead.
 Play stop is the moment Play was switched off, or the moment the session closed when Play went on
 for window captures. Work the app does between the two is in the gate time, not in the pause.
+A frame first painted after Play stop is outside playback_window; painted_after_play_stop counts such frames.
+presentation_window ends at Play stop too when the log has the Play clock; its window_end field says which.
 The outer before/after IDs describe only the largest gap between frames.
 playback_window.longest_gap identifies the first maximum through Play stop,
 with no following frame for a terminal pause. Equal maxima are counted at logged precision.
@@ -156,8 +158,11 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def presentation_window(summary, timing, n):
-    """Audit the application's first-present-to-stop clock separately from GPU swaps."""
+def presentation_window(summary, timing, n, clock):
+    """Audit the application's first-present clock separately from GPU swaps.
+
+    The app's own paced span and rates run to the close of the session, after the work that stopping does. With the
+    Play clock they are reported to Play stop instead; without it, window_end says where they end."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
     span = thousandths(timing.get("paced_elapsed_ms", ""))
@@ -175,7 +180,14 @@ def presentation_window(summary, timing, n):
     checked_fps(summary.get("presented_fps", ""), n, elapsed, 1)
     travel_fps(summary.get("timeline_fps", ""), moved, elapsed)
     timeline = travel_fps(timing.get("timeline_fps_after_first_present", ""), max(0, moved - catchup), span)
+    if clock is not None and clock[1] < clock[2]:
+        # Play was switched off before the session closed. The app's figures are checked above, then cut back to the stop.
+        span = clock[1] - clock[0] - first
+        require(span > 1, "Play stopped before the first present")
+        presented = round((n - 1) * 1_000_000 / span, 3)
+        timeline = round(max(0, moved - catchup) * 1_000_000 / span, 3)
     return dict(play_to_first_present_ms=first / 1000, first_present_to_stop_ms=span / 1000,
+                window_end="session_end" if clock is None else "play_stop",
                 presented_fps_after_first_present=presented, timeline_fps_after_first_present=timeline,
                 first_present_catchup_frames=catchup, native_fps=native / 1000,
                 configured_pace_fps=target / 1000, fps_override=summary["fps_override"] == "1")
@@ -297,14 +309,16 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
         require(start <= times[0] and times[-1] <= closed <= gate + 1,
                 "swap events outside Play or stop after summary gate")
         overhead = gate - stop
-        # A last frame can still be painted while the app handles the stop.
-        stop = max(stop, frames[-1][1])
-        play_tail = stop - frames[-1][1]
-        play_gaps = intervals + [play_tail]
+        # A last frame can still be painted while the app handles the stop. It is no part of the Play window.
+        painted = sum(now <= stop for _, now in frames)
+        require(painted > 0 and times[0] < stop, "no frame painted before Play stopped")
+        play_intervals = intervals[:painted - 1]
+        play_tail = stop - frames[painted - 1][1]
+        play_gaps = play_intervals + [play_tail]
         longest = max(play_gaps)
         first = play_gaps.index(longest)
-        terminal = first == len(intervals)
-        extra["source_jump_timing"] = source_jump_timing(sources, intervals, native_mfps)
+        terminal = first == len(play_intervals)
+        extra["source_jump_timing"] = source_jump_timing(sources[:painted], play_intervals, native_mfps)
         extra["playback_window"] = dict(
             play_to_first_swap_ms=(times[0] - start) / 1000,
             last_new_frame_to_play_stop_ms=play_tail / 1000,
@@ -317,7 +331,8 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
                              after_source=None if terminal else sources[first + 1],
                              native_periods=round(longest * native_mfps / 1_000_000_000, 3),
                              occurrences=play_gaps.count(longest)),
-            frames_per_second=round(len(frames) * 1_000_000 / (stop - times[0]), 3))
+            frames_per_second=round(painted * 1_000_000 / (stop - times[0]), 3),
+            painted_after_play_stop=len(frames) - painted)
     return dict(swaps=count, repaints=count - len(frames), max_swap_gap_ms=maximum / 1000,
                 swap_fps=swap_rate, new_frame_fps_including_stop=gated_rate,
                 p95_including_stop_ms=gated_p95 / 1000, p95_between_frames_ms=p95(intervals) / 1000,
@@ -496,7 +511,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
                 and all(a < b for a, b in zip(times, times[1:]))
                 and times[-1] <= thousandths(summary.get("elapsed_ms", "")) + 1, "impossible times in the timing trace")
         tag, trace = next(stream, (None, None))
-    extra = {"presentation_window": presentation_window(summary, timing_summary, n)}
+    extra = {"presentation_window": presentation_window(summary, timing_summary, n, clock)}
     if expect_play is not None:
         extra["play_settings"] = check_play_settings(start, summary, sources[0], expect_play)
     if require_swap_trace:
