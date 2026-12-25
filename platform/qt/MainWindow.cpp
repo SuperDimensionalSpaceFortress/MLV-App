@@ -47177,8 +47177,7 @@ void MainWindow::on_actionShowInFinder_triggered( void )
 #ifdef _WIN32    //Code for Windows
     QProcess::startDetached("explorer.exe", {"/select,", QDir::toNativeSeparators(path)});
 #elif defined(__APPLE__)    //Code for Mac
-    QProcess::execute("/usr/bin/osascript", {"-e", "tell application \"Finder\" to reveal POSIX file \"" + path + "\""});
-    QProcess::execute("/usr/bin/osascript", {"-e", "tell application \"Finder\" to activate"});
+    QProcess::startDetached("/usr/bin/open", {"-R", "--", path});
 #elif defined( Q_OS_LINUX )
     QProcess::startDetached("xdg-open", {QFileInfo(path).absolutePath()});
 #endif
@@ -47213,7 +47212,7 @@ void MainWindow::on_actionOpenWithExternalApplication_triggered( void )
     //2nd check -> cancel if still fails
     if( !QFileInfo( m_externalApplicationName ).exists() ) return;
     //Now open
-    QProcess::execute( QString( "%1" ).arg( m_externalApplicationName ), {QString( "%1" ).arg( QDir::toNativeSeparators( GET_RECEIPT( m_pProxyModel->mapToSource( m_pSelectionModel->currentIndex() ).row() )->fileName() ) ) } );
+    QProcess::startDetached( m_externalApplicationName, { QDir::toNativeSeparators( GET_RECEIPT( m_pProxyModel->mapToSource( m_pSelectionModel->currentIndex() ).row() )->fileName() ) } );
 #endif
 }
 
