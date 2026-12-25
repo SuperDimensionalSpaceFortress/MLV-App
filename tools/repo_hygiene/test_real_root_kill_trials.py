@@ -7,7 +7,8 @@ a survivor on purpose, even when it was running before the root: that is a revie
 make a real-process test fail by luck (merge-queue runs 51682677186 and 51681622722, four such rows each).
 
 The rule: a trial is VOID only when the stop failed for its named survivors alone and EVERY one of them was in the listing taken before the
-root started, with the same process id AND the same creation time. A process that ran before the root cannot descend from it. A void trial
+root started, with the same process id AND the same creation time (and the same parent id, which a process never changes: after a clock step
+that is what tells a reused id apart). A process that ran before the root cannot descend from it. A void trial
 is run again with a new root, at most MAX_TRIALS in all; MAX_TRIALS void trials fail. Any other survivor fails at once, with no second trial.
 
 Users: test_venue_package_ffmpeg_layout, test_dual_venue_export_leg, test_venue_chain_runner. Import the names, never copy the rule.
@@ -24,45 +25,48 @@ from datetime import datetime, timedelta
 
 MAX_TRIALS = 3
 
-# Get-KillTrialRows <pids the stop named> <the rows of the listing that verdict came from> <pid -> creation ticks of the listing taken before
-# the root>. Rows have the Win32_Process shape (ProcessId, ParentProcessId, CreationDate, Name). A pid with no row, or a row with no creation
-# time, is emitted with nulls: the rule above then never reads it as an older process. A listing without names gets the name of the process that
-# still has this pid AND this creation time; the name is for the message only and decides nothing.
+# Get-KillTrialRows <pids the stop named> <the rows of the listing that verdict came from> <the rows of the listing taken before the root>. Rows
+# have the Win32_Process shape (ProcessId, ParentProcessId, CreationDate, Name). A pid with no row, a row with no creation time, or a pid the
+# earlier listing does not hold exactly once is emitted with nulls: the rule above then never reads it as an older process. A listing without
+# names gets the name of the process that still has this pid AND this creation time; the name is for the message only and decides nothing.
 KILL_TRIAL_ROWS_PS = (
     "function global:Get-KillTrialRows($Pids, $Rows, $Earlier) {\n"
     "    $ticksOf = { param($Row) if ($null -eq $Row.CreationDate) { $null } else { [int64]([datetime]$Row.CreationDate).ToUniversalTime().Ticks } }\n"
     "    foreach ($wanted in @($Pids | Where-Object { $null -ne $_ })) {\n"
     "        $hits = @($Rows | Where-Object { $null -ne $_ -and $null -ne $_.ProcessId -and [int64]$_.ProcessId -eq [int64]$wanted })\n"
     "        if ($hits.Count -eq 0) { $hits = @([pscustomobject]@{ ProcessId = $wanted; ParentProcessId = $null; CreationDate = $null; Name = $null }) }\n"
+    "        $before = @($Earlier | Where-Object { $null -ne $_ -and $null -ne $_.ProcessId -and [int64]$_.ProcessId -eq [int64]$wanted }); if ($before.Count -ne 1) { $before = @($null) }\n"
     "        foreach ($hit in $hits) {\n"
     "            $created = & $ticksOf $hit; $name = $hit.Name\n"
     "            if (-not $name -and $null -ne $created) {\n"
     "                $name = @(CimCmdlets\\Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $wanted\" -ErrorAction SilentlyContinue | Where-Object { (& $ticksOf $_) -eq $created } | ForEach-Object { $_.Name })[0]\n"
     "            }\n"
     "            [ordered]@{ pid = [int64]$wanted; name = $name; parent = $hit.ParentProcessId; created = $created\n"
-    "                        earlier = $(if ($null -ne $Earlier -and $Earlier.ContainsKey([int64]$wanted)) { $Earlier[[int64]$wanted] } else { $null }) }\n"
+    "                        earlier = $(if ($null -eq $before[0]) { $null } else { & $ticksOf $before[0] }); earlier_parent = $(if ($null -eq $before[0]) { $null } else { $before[0].ParentProcessId }) }\n"
     "        }\n"
     "    }\n"
     "}\n")
 
 
-# The older processes that the callers' injection seams put on a root's id: far above any id Windows gives, so they never meet a real one.
-OLDER_CHILD_PIDS = (900004, 900008, 900012, 900016)
+# The older processes that the callers' injection seams put on a root's id. Windows process ids are multiples of 4, so none of these is ever a real one.
+OLDER_CHILD_PIDS = (900001, 900002, 900003, 900005)
 
 
 @dataclass(frozen=True)
 class Survivor:
-    """One process a stop named. created and earlier are UTC ticks: its own creation time, and the one the earlier listing held on this pid."""
+    """One process a stop named. created and earlier are UTC ticks: its own creation time, and the one the earlier listing held on this pid; earlier_parent
+    is the parent id that listing held."""
 
     pid: int
     name: str | None
     parent: int | None
     created: int | None
     earlier: int | None
+    earlier_parent: int | None
 
     @property
     def ran_before_the_root(self) -> bool:
-        return self.created is not None and self.earlier == self.created
+        return self.created is not None and self.earlier == self.created and self.parent is not None and self.earlier_parent == self.parent
 
     def __str__(self) -> str:
         created = "unreadable" if self.created is None else (datetime(1, 1, 1) + timedelta(microseconds=self.created // 10)).isoformat() + "Z"
@@ -71,7 +75,7 @@ class Survivor:
         elif self.earlier is None:
             listed = "no"
         else:
-            listed = "no (that listing held another creation time on this pid)"
+            listed = f"no (that listing held another process on this pid: created {self.earlier} ticks, parent {self.earlier_parent})"
         return f"pid={self.pid} name={self.name or 'unknown'} parent={self.parent} created={created} in-the-listing-before-the-root={listed}"
 
 
@@ -94,7 +98,7 @@ class KillTrial:
 
 def survivors_from(rows: list[dict]) -> tuple[Survivor, ...]:
     """The Get-KillTrialRows rows of one trial, as read from its JSON."""
-    return tuple(Survivor(r["pid"], r["name"], r["parent"], r["created"], r["earlier"]) for r in rows)
+    return tuple(Survivor(r["pid"], r["name"], r["parent"], r["created"], r["earlier"], r["earlier_parent"]) for r in rows)
 
 
 def names_the_older_children(trial: KillTrial) -> bool:
@@ -117,9 +121,9 @@ def first_valid_trial(run: Callable[[int], KillTrial]) -> KillTrial:
     raise AssertionError(f"all {MAX_TRIALS} trials of a real kill were void (every survivor was older than its root):" + "".join(f"\n  {t}" for t in void))
 
 
-OLD = Survivor(7860, "svchost.exe", 5120, 639_000_000_000_000_010, 639_000_000_000_000_010)
-OTHER_OLD = Survivor(7908, "conhost.exe", 5120, 639_000_000_000_000_020, 639_000_000_000_000_020)
-REAL = Survivor(6440, "pwsh.exe", 5120, 639_000_000_900_000_000, None)
+OLD = Survivor(7860, "svchost.exe", 5120, 639_000_000_000_000_010, 639_000_000_000_000_010, 5120)
+OTHER_OLD = Survivor(7908, "conhost.exe", 5120, 639_000_000_000_000_020, 639_000_000_000_000_020, 5120)
+REAL = Survivor(6440, "pwsh.exe", 5120, 639_000_000_900_000_000, None, None)
 GONE = KillTrial(())
 
 
@@ -170,15 +174,24 @@ class KillTrialRuleTests(unittest.TestCase):
     def test_the_same_pid_with_another_or_no_creation_time_is_not_the_older_process(self) -> None:
         for created, earlier in ((OLD.created, OLD.created - 10), (None, OLD.created), (OLD.created, None), (None, None)):
             with self.subTest(created=created, earlier=earlier):
-                got, ran, _ = self.settle(KillTrial((Survivor(7860, None, 5120, created, earlier),)), GONE)
+                got, ran, _ = self.settle(KillTrial((Survivor(7860, None, 5120, created, earlier, 5120),)), GONE)
                 self.assertEqual((got, ran), (None, 1))
 
     def test_the_injected_older_children_are_found_among_real_older_rows(self) -> None:
-        injected = tuple(Survivor(p, "older.exe", 5120, OLD.created, OLD.created) for p in OLDER_CHILD_PIDS)
+        injected = tuple(Survivor(p, "older.exe", 5120, OLD.created, OLD.created, 5120) for p in OLDER_CHILD_PIDS)
         self.assertTrue(names_the_older_children(KillTrial(injected)))
         self.assertTrue(names_the_older_children(KillTrial((OLD, *injected, REAL))), "a real older row and a real child beside them")
         self.assertFalse(names_the_older_children(KillTrial(injected[:3])))
-        self.assertFalse(names_the_older_children(KillTrial((*injected[:3], Survivor(OLDER_CHILD_PIDS[3], None, 5120, OLD.created, None)))))
+        self.assertFalse(names_the_older_children(KillTrial((*injected[:3], Survivor(OLDER_CHILD_PIDS[3], None, 5120, OLD.created, None, None)))))
+
+    def test_the_same_pid_and_creation_time_under_another_parent_is_not_the_older_process(self) -> None:
+        # adversary f503565e-A3: a process never changes its parent id, so after a clock step this is another process on a reused id
+        row = {"pid": 600, "name": None, "parent": 201, "created": OLD.created, "earlier": OLD.created, "earlier_parent": 201}
+        self.assertTrue(KillTrial(survivors_from([row])).is_void)
+        for parent in (999, None):
+            with self.subTest(earlier_parent=parent):
+                got, ran, _ = self.settle(KillTrial(survivors_from([{**row, "earlier_parent": parent}])), GONE)
+                self.assertEqual((got, ran), (None, 1))
 
     def test_a_trial_with_another_fault_is_never_void(self) -> None:
         got, ran, why = self.settle(KillTrial((OLD,), fault="the kill threw"), GONE)

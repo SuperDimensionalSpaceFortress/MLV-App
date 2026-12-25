@@ -1157,7 +1157,7 @@ class HelperBehaviourTests(unittest.TestCase):
     )
 
     # Seam: a process that is in no listing before the root and whose parent is gone, so it may be the root's orphaned descendant.
-    _LATE_ORPHAN = "$global:ffxOld += [pscustomobject]@{ id = 900020; parentId = 900019; startUtc = [datetime]::UtcNow }\n"
+    _LATE_ORPHAN = "$global:ffxOld += [pscustomobject]@{ id = 900021; parentId = 900019; startUtc = [datetime]::UtcNow }\n"
 
     def _real_stop(self, exe: str, args: list[str], child_name: str | None, *, older_children: bool = False, late_orphan: bool = False) -> dict:
         module = str(HELPER_MODULE).replace("'", "''")
@@ -1177,12 +1177,15 @@ class HelperBehaviourTests(unittest.TestCase):
             "}\n"
             # The child's own handle, opened while it is known to be the root's child, proves it alive afterwards by identity (not by pid).
             "$kidHandle = if ($kid) { [System.Diagnostics.Process]::GetProcessById([int]$kid.ProcessId) } else { $null }\n"
-            "$r = & $m { param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs 4000 } $p $b\n"
+            # This clock starts before the stop's own and is read after it, so a stop past its budget never reads as one inside it.
+            "$stopClock = [System.Diagnostics.Stopwatch]::StartNew()\n"
+            f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
+            "$stopMs = $stopClock.ElapsedMilliseconds\n"
             "$kidAlive = if ($kidHandle) { -not $kidHandle.HasExited } else { $null }\n"
             # The pids the stop named (survivors, or possible orphans), each with its row in the stop's last listing and in the one before the root.
             "$named = if ($r.killError -match 'pid\\(s\\) ([0-9, ]+) (?:still running|not in the pre-start baseline)') { @($Matches[1] -split ', ' | ForEach-Object { [int]$_ }) } else { @() }\n"
             "$shape = { param($Row) [pscustomobject]@{ ProcessId = $Row.id; ParentProcessId = $Row.parentId; CreationDate = $Row.startUtc; Name = $null } }\n"
-            "$earlier = @{}; foreach ($row in @($b)) { if ($null -ne $row -and $null -ne $row.startUtc) { $earlier[[int64]$row.id] = [int64]$row.startUtc.Ticks } }\n"
+            "$earlier = @($b | Where-Object { $null -ne $_ } | ForEach-Object { & $shape $_ })\n"
             "$last = @($(if ($global:ffxTables.Count) { $global:ffxTables[$global:ffxTables.Count - 1] }) | ForEach-Object { & $shape $_ })\n"
             "$rows = @(Get-KillTrialRows $named $last $earlier)\n"
             # adversary d473eecb-A2: a stop with survivors does not name the possible orphans of the same listing. The module's own rule names them
@@ -1194,7 +1197,7 @@ class HelperBehaviourTests(unittest.TestCase):
             "    Get-PinnedPayloadPossibleOrphans -Table $Listings[$Listings.Count - 1] -FirstSeen $first -Counted ([System.Collections.Generic.HashSet[int]]::new([int[]]$Left)) } $listings $named })\n"
             "$orphanRows = @(Get-KillTrialRows @($orphans | ForEach-Object { $_.id }) $last $earlier)\n"
             "[ordered]@{ rootExited = $p.HasExited; kid = $(if ($kid) { [int]$kid.ProcessId } else { $null }); kidAlive = $kidAlive;"
-            " confirmed = $r.confirmed; exited = $r.exited; killError = $r.killError; named = $rows; orphans = $orphanRows } | ConvertTo-Json -Compress -Depth 4\n"
+            " confirmed = $r.confirmed; exited = $r.exited; killError = $r.killError; named = $rows; orphans = $orphanRows; stopMs = $stopMs } | ConvertTo-Json -Compress -Depth 4\n"
         )
         env = dict(os.environ, FFX_EXE=exe, FFX_ARGS="\n".join(args), FFX_CHILD=child_name or "")
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
@@ -1202,6 +1205,7 @@ class HelperBehaviourTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         return json.loads(proc.stdout)
 
+    _CONFIRM_MS = 4000
     _STILL_RUNNING = re.compile(r"pid\(s\) [0-9, ]+ still running after the root-only kill \(a member, [^;]*\)")
 
     def _stop_trial(self, result: dict) -> KillTrial:
@@ -1210,7 +1214,8 @@ class HelperBehaviourTests(unittest.TestCase):
         error = result["killError"]
         faults = [] if self._STILL_RUNNING.fullmatch(error) else [f"killError is more than its survivors: {error}"]
         faults += [name for name, bad in (("the root did not exit", not (result["rootExited"] and result["exited"])),
-                                          ("the root's own child is alive", bool(result["kidAlive"]))) if bad]
+                                          ("the root's own child is alive", bool(result["kidAlive"])),
+                                          (f"the stop took {result['stopMs']} ms of its {self._CONFIRM_MS} ms", result["stopMs"] > self._CONFIRM_MS)) if bad]
         if result["orphans"] and os.environ.get("CI"):
             faults.append("possible orphans in the same listing: " + ", ".join(map(str, survivors_from(result["orphans"]))))
         return KillTrial(survivors_from(result["named"]) if "still running" in error else (), "; ".join(faults), result)
@@ -1258,17 +1263,25 @@ class HelperBehaviourTests(unittest.TestCase):
             first_valid_trial(lambda number: ran.append(number) or (first if number == 1 else self._no_descendant_trial())))
         self.assertGreaterEqual(len(ran), 2)
 
+    def test_a_stop_that_outlived_its_budget_is_no_void_trial(self) -> None:
+        # adversary f503565e-A2: a stop with survivors reports them and not that it was late, which leaves it unconfirmed on its own
+        older = {"pid": 7860, "name": None, "parent": 5120, "created": 639000000000000010, "earlier": 639000000000000010, "earlier_parent": 5120}
+        result = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "confirmed": False, "named": [older], "orphans": [], "stopMs": 3200,
+                  "killError": "pid(s) 7860 still running after the root-only kill (a member, or a row on a member's parent id that no clock-free fact places outside the tree)"}
+        self.assertTrue(self._stop_trial(result).is_void)
+        self.assertFalse(self._stop_trial({**result, "stopMs": 4100}).is_void)
+
     def test_a_possible_orphan_that_the_stop_does_not_name_beside_its_survivors_is_no_void_trial_on_ci(self) -> None:
         # adversary d473eecb-A2: with survivors AND possible orphans in one listing the stop names the survivors only. On CI a possible orphan
         # fails the test below on its own, so it must not be lost in a second trial. Off CI that test tolerates one, and so does the trial.
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
         result = self._real_stop(str(system32 / "PING.EXE"), ["-n", "12", "127.0.0.1"], None, older_children=True, late_orphan=True)
-        self.assertNotIn("900020", result["killError"], "the premise: the stop's own message does not name the orphan")
+        self.assertNotIn("900021", result["killError"], "the premise: the stop's own message does not name the orphan")
         ran: list[int] = []
         with mock.patch.dict(os.environ, CI="1"), self.assertRaises(AssertionError) as failed:
             first_valid_trial(lambda number: ran.append(number) or self._stop_trial(result))
         self.assertEqual(ran, [1], "no second trial")
-        self.assertRegex(str(failed.exception), r"possible orphans.*pid=900020 name=unknown parent=900019 created=\S+Z in-the-listing-before-the-root=no\b")
+        self.assertRegex(str(failed.exception), r"possible orphans.*pid=900021 name=unknown parent=900019 created=\S+Z in-the-listing-before-the-root=no\b")
         with mock.patch.dict(os.environ):
             os.environ.pop("CI", None)
             self.assertTrue(self._stop_trial(result).is_void, result)

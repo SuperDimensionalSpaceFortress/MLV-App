@@ -4464,15 +4464,16 @@ TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -
 # row of the FIRST call (the listing before the root starts: same pid and stamp) and (b) the processes that descend from this harness (the root and its child), so a process another lane
 # starts on a busy host (unproven, hence fail closed in production) is simply not part of the fixture's world. A survivor of the tree stays in it, so the survivor test is unchanged.
 # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: $global:fixtureLast keeps the rows of the last scan (the one a stop's verdict came from), Get-FixtureKillTrialRows gives each pid a stop named
-# its row there and its creation time in fixtureBase, and Add-FixtureOlderChildren is the seam for a root that got a number four older processes still name as their parent: they join the
-# listing taken before the root ($Baseline, the table the helper made of it, and fixtureBase) and every later scan. $global:fixtureOld is empty unless a test calls it.
+# its row there and in the first scan (fixtureFirst), and Add-FixtureOlderChildren is the seam for a root that got a number four older processes still name as their parent: they join the
+# listing taken before the root ($Baseline, the table the helper made of it, fixtureBase and fixtureFirst) and every later scan. $global:fixtureOld is empty unless a test calls it.
 PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
-    "$global:fixtureBase = $null; $global:fixtureHarnessPid = $PID; $global:fixtureScans = 0; $global:fixtureKept = @{}; $global:fixtureOld = @(); $global:fixtureLast = @()\n"
-    "function global:Get-FixtureKillTrialRows($Pids) { Get-KillTrialRows $Pids $global:fixtureLast $global:fixtureBase }\n"
+    "$global:fixtureBase = $null; $global:fixtureHarnessPid = $PID; $global:fixtureScans = 0; $global:fixtureKept = @{}; $global:fixtureOld = @(); $global:fixtureLast = @(); $global:fixtureFirst = @()\n"
+    "function global:Get-FixtureKillTrialRows($Pids) { Get-KillTrialRows $Pids $global:fixtureLast $global:fixtureFirst }\n"
     "function global:Add-FixtureOlderChildren($RootId, $Baseline) {\n"
     "    $at = [datetime]::UtcNow.Date.AddDays(-1)\n"
     "    $global:fixtureOld = @(" + ", ".join(map(str, OLDER_CHILD_PIDS)) + " | ForEach-Object { [pscustomobject]@{ ProcessId = $_; ParentProcessId = $RootId; CreationDate = $at; Name = 'older.exe' } })\n"
     "    foreach ($o in $global:fixtureOld) { $Baseline[[int64]$o.ProcessId] = [int64[]]@($at.Ticks, [int64]$RootId); $global:fixtureBase[[int64]$o.ProcessId] = $at.Ticks }\n"
+    "    $global:fixtureFirst += $global:fixtureOld\n"
     "}\n"
     "function global:Get-CimInstance {\n"
     "    [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [uint32]$OperationTimeoutSec)\n"
@@ -4481,7 +4482,7 @@ PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
     "    $all += $global:fixtureOld\n"
     "    $global:fixtureScans++\n"
     "    if ($null -eq $global:fixtureBase) {\n"
-    "        $global:fixtureBase = @{}\n"
+    "        $global:fixtureBase = @{}; $global:fixtureFirst = $all\n"
     # sol r2 A7: a row with no readable stamp (or pid) is kept out of the fixture's identity tables instead of throwing in the filter\n"
     "        foreach ($r in $all) { if ($null -ne $r.ProcessId -and $null -ne $r.CreationDate) { $global:fixtureBase[[int64]$r.ProcessId] = ([datetime]$r.CreationDate).ToUniversalTime().Ticks } }\n"
     "        return $all\n"
@@ -4549,6 +4550,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 f"$described = & '{EXPORT_JOB}' -DescribeTemplate; . ([scriptblock]::Create([string]$described.batchLineGrammar))\n"
                 "$traceLines = [System.Collections.Generic.List[string]]::new()\n"
                 "function Write-JobTrace([string]$Message) { $traceLines.Add($Message) }\n"
+                # the block's own verdict on the kill and the root's wait, as it stands when the tree wait starts (a function reads its caller's $killConfirmed); the wait itself is the module's
+                "function Wait-AttrCudaProcessTreeGone { $global:confirmedBeforeTree = $killConfirmed; AttrCudaArtifacts\\Wait-AttrCudaProcessTreeGone @args }\n"
                 "function Get-AttrCudaFileSha256Blocks { param($Path, $TracePath, $Label) [pscustomobject]@{ sha256 = 'stub' } }\n"
                 f"$Format = 'prores'; $MaxFrames = 24; $ExportTimeoutSec = 6; $outDir = '{out_dir}'\n"
                 f"$batchLog = '{work / 'batch.log'}'; $profilePath = '{work / 'export-profile.json'}'; $stageLog = '{work / 'stage-timing.log'}'; $Trace = '{work / 'trace.txt'}'\n"
@@ -4561,7 +4564,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "    $childAlive = Test-FixtureChild $childPid\n"
                 "    $named = @(Get-FixtureKillTrialRows $exportTreeGone.survivors)\n"
                 "    [ordered]@{ result = $result; exit = $exitFor[$result]; outputs = $outputs.Count; killConfirmed = $killConfirmed; childStarted = ($null -ne $childPid); childPid = $childPid;\n"
-                "                childAlive = $childAlive; rootExited = $app.HasExited; treeError = $exportTreeGone.error; named = $named; listingScans = $global:fixtureScans; trace = @($traceLines) } | ConvertTo-Json -Compress -Depth 4\n"
+                "                childAlive = $childAlive; rootExited = $app.HasExited; confirmedBeforeTree = $global:confirmedBeforeTree; treeError = $exportTreeGone.error; named = $named; listingScans = $global:fixtureScans; trace = @($traceLines) } | ConvertTo-Json -Compress -Depth 4\n"
                 "} finally {\n"
                 f"    if ($null -eq $childPid) {{ $childPid = try {{ [int]((Get-Content -LiteralPath '{pid_file}' -Raw).Trim() -split ' ')[0] }} catch {{ $null }} }}\n"
                 "    if (Test-FixtureChild $childPid) { Stop-Process -Id $childPid -Force -ErrorAction SilentlyContinue }\n"
@@ -4586,7 +4589,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
     @staticmethod
     def export_trial(got: dict) -> KillTrial:
         return fixture_kill_trial(got, [name for name, bad in (("the root did not exit", not got["rootExited"]), ("the root's own child is alive", got["childAlive"]),
-                                                               ("the kill threw", any("step export kill tree error" in line for line in got["trace"]))) if bad])
+                                                               ("the kill or the root's wait had already failed", got["confirmedBeforeTree"] is not True)) if bad])
 
     def assert_fails_on_the_first_trial(self, got: dict) -> None:
         """A kill that left the root's real child is no void trial: it fails at once, and the message names the child."""
@@ -4596,10 +4599,17 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         self.assertEqual(ran, [1], "no second trial")
         self.assertRegex(str(failed.exception), rf"pid={got['childPid']} name=pwsh\.exe parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
 
+    def test_a_kill_that_was_unconfirmed_before_the_tree_wait_is_no_void_trial(self) -> None:
+        """Adversary f503565e-A2: a kill that threw, or a root still running after its 30 s wait, leaves the kill unconfirmed whatever the tree wait then says (the root may exit a moment later)."""
+        older = {"pid": 7860, "name": "older.exe", "parent": 5120, "created": 639000000000000010, "earlier": 639000000000000010, "earlier_parent": 5120}
+        got = {"treeError": "survivors", "named": [older], "rootExited": True, "childAlive": False, "trace": [], "confirmedBeforeTree": True}
+        self.assertTrue(self.export_trial(got).is_void)
+        self.assertFalse(self.export_trial({**got, "confirmedBeforeTree": False}).is_void)
+
     def test_only_a_wait_that_ended_on_its_survivors_alone_can_be_a_void_trial(self) -> None:
         """Adversary d473eecb-A1: the wait writes scan-ended-past-the-bound over every other error of its last scan (an unreadable row included), so that error, like any other, is a fault of
         its own and never a second trial."""
-        older = [{"pid": 7860, "name": "older.exe", "parent": 5120, "created": 639000000000000010, "earlier": 639000000000000010}]
+        older = [{"pid": 7860, "name": "older.exe", "parent": 5120, "created": 639000000000000010, "earlier": 639000000000000010, "earlier_parent": 5120}]
         self.assertTrue(fixture_kill_trial({"treeError": "survivors", "named": older}, []).is_void)
         for error in ("scan-ended-past-the-bound", "descendant-unreadable parent=5120", "scan-failed: denied", "clock-stepped-back pid=5120", "tree-unknown: no snapshot", None):
             with self.subTest(error=error):
