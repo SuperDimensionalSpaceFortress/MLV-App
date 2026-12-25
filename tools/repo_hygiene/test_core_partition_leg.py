@@ -29,6 +29,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.repo_hygiene import test_dual_venue_evidence as dve
 from tools.repo_hygiene.synthetic_mlv import FRAMES_30S_AT_23976, write_synthetic_mlv
@@ -44,9 +45,18 @@ from tools.repo_hygiene.test_dual_venue_evidence import (
     git,
     lf,
     requires_windows_pwsh,
-    run_pwsh,
     run_pwsh_many,
 )
+
+# CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3 (sol r2): a fixture knob is set by the test that wants it and by nothing else. An inherited one reached runs
+# that never asked: the B1 exit sweep re-runs the prelude at 292 points, so an inherited 2500 ms host pause was 730 s of real sleeps there. Each is set
+# empty (every reader tests the value) in every pwsh this file starts through run_pwsh; env_extra overrides.
+FIXTURE_KNOBS = ("CP_SETUP_DELAY_MS", "CP_ENUM_DELAY_MS", "CP_LOAD_STARVE_MS", "CP_LOAD_JOIN_HOLD_MS", "CP_TEARDOWN_DELAY_MS", "CP_HOST_PAUSE",
+                 "CP_WALL_STALL_MS", "CP_FIXTURE_NOW_UTC")
+
+
+def run_pwsh(args: list[str], env_extra: dict | None = None, timeout: int = 600) -> subprocess.CompletedProcess:
+    return dve.run_pwsh(args, {**dict.fromkeys(FIXTURE_KNOBS, ""), **(env_extra or {})}, timeout)
 
 # The generator's one core-partition seam, and the line a copy of the generator gets instead to turn every core-partition emission off.
 SEAM_ON = re.compile(r"(?m)^\$corePartitionEmit = \[bool\]\$CorePartitionTelemetry(?=\r?$)")
@@ -3749,6 +3759,24 @@ foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
             if gone_at is None or gone_at < minimum or gone_at > bound or (first_byte + 2 * poll_ms <= cap and kept <= 0):
                 bad.append((phase, starve, gone_at, kept, bound))
         self.assertEqual(bad, [], f"{len(bad)} of {len(rows)} points left the gate's bound or kept no load bytes (phase, worker delay, gone at, bytes kept, bound): {bad[:12]}")
+
+    def test_no_inherited_fixture_knob_reaches_a_run_that_did_not_ask_for_it(self) -> None:
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r3 (sol r2 blocker, catalogue 'inherited host pause reaches fake-clock exit sweep'): a CP_HOST_PAUSE or
+        CP_SETUP_DELAY_MS already in the caller's environment reached the sweep, which re-runs the prelude at each of its 292 points, so one 2500 ms pause
+        became 730 s of real sleeps against a 600 s subprocess timeout. Every knob is set here the way a shell would leave it behind: a run that asks for
+        none sees none, and a run that asks for one sees that one and no other. The names (CP_*_MS, CP_*_UTC, CP_HOST_PAUSE) are read from this file, so a new
+        knob of those shapes that FIXTURE_KNOBS misses fails here."""
+        source = Path(__file__).read_text(encoding="utf-8")
+        knobs = sorted(set(re.findall(r"\$env:(CP_(?:[A-Z_]*_(?:MS|UTC)|HOST_PAUSE))\b", source)))
+        self.assertIn("CP_HOST_PAUSE", knobs, "the knob scan no longer finds the host pause")
+        self.assertGreaterEqual(len(knobs), 8, knobs)
+        echo = "$o = [ordered]@{}\nforeach ($n in ($env:CP_KNOB_NAMES -split ',')) { $o[$n] = [string][Environment]::GetEnvironmentVariable($n) }\n$o | ConvertTo-Json -Compress\n"
+        names = {"CP_KNOB_NAMES": ",".join(knobs)}
+        with mock.patch.dict(os.environ, {k: f"inherited-{k}" for k in knobs}):
+            self.assertEqual(self.drive("knobs-none", echo, False, names), dict.fromkeys(knobs, ""))
+            for i, knob in enumerate(knobs):
+                with self.subTest(asked=knob):
+                    self.assertEqual(self.drive(f"knobs-{i}", echo, False, {**names, knob: "7"}), {**dict.fromkeys(knobs, ""), knob: "7"})
 
     def check_r14b_a1(self, got: dict) -> None:
         for mode in ("unreadable-path", "unreadable-start", "tight"):
