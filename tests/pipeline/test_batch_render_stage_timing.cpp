@@ -25,6 +25,15 @@
 
 #include <cstring>
 #include <iostream>
+#include <vector>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace
 {
@@ -67,7 +76,8 @@ struct SampleQueueCounters
 };
 
 ChildRun runChild(const QString & mode, const QString & timingFile, bool timingOn,
-                  const QString & childTest = QStringLiteral("BatchRenderStageTiming.ChildRunUnderTheReExec"))
+                  const QString & childTest = QStringLiteral("BatchRenderStageTiming.ChildRunUnderTheReExec"),
+                  int finishMs = 120000)
 {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove(QStringLiteral("MLVAPP_STAGE_TIMING"));
@@ -83,11 +93,41 @@ ChildRun runChild(const QString & mode, const QString & timingFile, bool timingO
                 { QStringLiteral("--gtest_filter=") + childTest });
     ChildRun run;
     if (!child.waitForStarted(30000)) return run;
-    run.finished = child.waitForFinished(120000);
+    run.finished = child.waitForFinished(finishMs);
     if (!run.finished) child.kill();
     run.output = QString::fromLocal8Bit(child.readAll());
     run.exitCode = child.exitCode();
     return run;
+}
+
+// Puts a pipe that nobody reads in the place of stderr, with less room left in it than the summary line needs, and answers
+// the old stderr (-1 on a failure).
+int replaceStderrByAFullPipe()
+{
+    int ends[2] = { -1, -1 };
+#ifdef _WIN32
+    const int saved = _dup(2);
+    if (_pipe(ends, 4096, _O_BINARY) != 0 || _dup2(ends[1], 2) != 0) return -1;
+    const std::vector<char> filler(4096 - 80, 'x');
+    return _write(2, filler.data(), static_cast<unsigned>(filler.size())) == static_cast<int>(filler.size()) ? saved : -1;
+#else
+    const int saved = dup(2);
+    if (pipe(ends) != 0 || dup2(ends[1], 2) != 2) return -1;
+    const int flags = fcntl(2, F_GETFL);
+    if (fcntl(2, F_SETFL, flags | O_NONBLOCK) != 0) return -1;
+    const std::vector<char> filler(4096, 'x');
+    while (write(2, filler.data(), filler.size()) > 0) {}
+    return fcntl(2, F_SETFL, flags) == 0 ? saved : -1;
+#endif
+}
+
+void restoreStderr(int saved)
+{
+#ifdef _WIN32
+    _dup2(saved, 2);
+#else
+    dup2(saved, 2);
+#endif
 }
 
 } // namespace
@@ -169,8 +209,11 @@ TEST(BatchRenderStageTiming, PipeSummaryChildRunUnderTheReExec)
 
     mlv_stage_timing_reset_snapshot();
     const BatchRenderStageTiming stageTiming;
-    ASSERT_TRUE(stageTiming.on == (mode == "pipe-summary-on"));
+    ASSERT_TRUE(stageTiming.on == (mode != "pipe-summary-off"));
+    const int savedStderr = mode == "pipe-summary-full-pipe" ? replaceStderrByAFullPipe() : -1;
+    ASSERT_TRUE(savedStderr >= 0 || mode != "pipe-summary-full-pipe");
     stageTiming.pipeSummary(SampleQueueCounters());
+    if (savedStderr >= 0) restoreStderr(savedStderr);
     ASSERT_FALSE(mlv_stage_timing_get_snapshot()->has_frame_index);   // it is not a stage
 }
 
@@ -204,4 +247,18 @@ TEST(BatchRenderStageTiming, PipeSummaryIsOneUntaggedLineAndNothingWhenTimingIsO
     ASSERT_EQ(std::string("[mlv-export-pipe] frames=120 frames_waited=37 waited_ms=1234.568 pipe_empty_frames=5"
                           " peak_queued_bytes=5000000001 limit_bytes=6000000002\n"),
               text.toStdString());
+}
+
+// Adversary e7082ba5 A1: the log is a pipe with 80 bytes of room that nobody reads. The finished export must not wait for it.
+TEST(BatchRenderStageTiming, PipeSummaryNeverWaitsForALogThatIsAPipe)
+{
+    if (!qgetenv(kChildModeVar).isEmpty()) return;   // a child never re-executes itself
+
+    const QString childTest = QStringLiteral("BatchRenderStageTiming.PipeSummaryChildRunUnderTheReExec");
+    const ChildRun run = runChild(QStringLiteral("pipe-summary-full-pipe"), QString(), true, childTest, 60000);   // no file: stderr
+    if (!run.finished) std::cerr << "the summary line blocked on the full pipe\n";
+    if (run.exitCode != 0) std::cerr << run.output.toStdString() << "\n";
+    ASSERT_TRUE(run.finished);
+    ASSERT_EQ(0, run.exitCode);
+    ASSERT_TRUE(run.output.contains(QStringLiteral("[PASS] ") + childTest));
 }
