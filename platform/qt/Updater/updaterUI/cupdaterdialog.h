@@ -19,6 +19,8 @@ public:
     void setFinishedResult( const Updater::ChangeLog &found, const QString &downloadUrl );
     // Read after exec(): false when the check failed or the dialog was closed before its answer.
     bool checkSucceeded( void ) const { return _updater.checkSucceeded(); }
+    // Read after exec(): the day of that answer; invalid for a result that was handed over.
+    QDate answeredOn( void ) const { return _updater.answeredOn(); }
 
 private slots:
     void checkUpdate( void );

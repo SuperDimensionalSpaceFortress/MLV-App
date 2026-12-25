@@ -291,6 +291,16 @@ TEST(PromptGates, WorkThatArrivesWhileAPromptIsUpRunsAfterIt)
     ASSERT_TRUE( gates.ran == ( Order{ "first opens", "first closes", "second" } ) );
 }
 
+TEST(PromptGates, AnEmptyCallbackIsRefusedAndTheNextWorkStillRuns)
+{
+    look_assist_pump::AnalysisWorker worker;
+    TwoGates gates( &worker );
+    try { gates.prompts.run( std::function<void()>{} ); }
+    catch( const std::bad_function_call & ) {}
+    gates.arrive( "prompt" );
+    ASSERT_TRUE( gates.ran == ( Order{ "prompt" } ) );
+}
+
 TEST(ModalPromptHoldWiring, TheTranscodeDialogHoldsPromptsUntilItsFilesAreImported)
 {
     const QString body = functionText( sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) ),
@@ -323,22 +333,26 @@ TEST(ModalPromptHoldWiring, TheWholeUpdateCompletionGoesThroughBothGates)
 TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLeavesTheStartupCheckArmed)
 {
     const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
-    const QString record = QStringLiteral( "set.setValue( \"lastUpdateCheck\", QDate::currentDate().toString() );" );
-    ASSERT_EQ( static_cast<int>( source.count( record ) ), 2 );
+    // One place writes the day, and it writes the day it is given: the clock can have passed midnight since the answer.
+    ASSERT_EQ( static_cast<int>( source.count( QStringLiteral( "setValue( \"lastUpdateCheck\"" ) ) ), 1 );
+    const QString record = functionText( source, QStringLiteral( "static void recordUpdateCheck( const QDate &day )" ) );
+    ASSERT_TRUE( record.contains( QStringLiteral( "if( !day.isValid() ) return;" ) ) );
+    ASSERT_TRUE( record.contains( QStringLiteral( "set.setValue( \"lastUpdateCheck\", day.toString() );" ) ) );
 
     const QString shared = functionText( source, QStringLiteral( "void MainWindow::showUpdateDialog(" ) );
     const int opened = shared.indexOf( QStringLiteral( "m_startupCheck.dialogOpened();" ) );
     const int exec = shared.indexOf( QStringLiteral( "dialog.exec();" ) );
-    const int closed = shared.indexOf( QStringLiteral( "if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) )" ) );
-    const int recorded = shared.indexOf( record );
+    const int recorded = shared.indexOf( QStringLiteral( "if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) ) recordUpdateCheck( dialog.answeredOn() );" ) );
     const int focusPixels = shared.indexOf( QStringLiteral( "checkFocusPixelUpdate();" ) );
     const int rearmed = shared.indexOf( QStringLiteral( "if( m_startupCheck.owed() ) armStartupUpdateCheck();" ) );
-    ASSERT_TRUE( opened >= 0 && exec > opened && closed > exec && recorded > closed && focusPixels > recorded && rearmed > focusPixels );
+    ASSERT_TRUE( opened >= 0 && exec > opened && recorded > exec && focusPixels > recorded && rearmed > focusPixels );
 
+    // Recorded before any prompt: a check made while one is up can be a day newer, and must not be overwritten.
     const QString automatic = functionText( source, QStringLiteral( "void MainWindow::updateCheck(" ) );
-    const int answered = automatic.indexOf( QStringLiteral( "const bool dayChecked = m_startupCheck.answered( success );" ) );
-    const int guarded = automatic.indexOf( QStringLiteral( "if( !dayChecked ) return;" ) );
-    ASSERT_TRUE( answered >= 0 && guarded > answered && automatic.indexOf( record ) > guarded );
+    const int day = automatic.indexOf( QStringLiteral( "const QDate day = checker ? checker->answeredOn() : QDate();" ) );
+    const int answered = automatic.indexOf( QStringLiteral( "if( m_startupCheck.answered( success ) ) recordUpdateCheck( day );" ) );
+    const int prompted = automatic.indexOf( QStringLiteral( "if( available ) showUpdateDialog( found, downloadUrl );" ) );
+    ASSERT_TRUE( day >= 0 && answered > day && prompted > answered );
 
     const QString armed = functionText( source, QStringLiteral( "void MainWindow::armStartupUpdateCheck(" ) );
     ASSERT_TRUE( armed.contains( QStringLiteral( "if( m_startupCheck.mayRun( ticket ) ) updateCheck();" ) ) );
@@ -356,7 +370,6 @@ TEST(ModalPromptHoldWiring, TheStartupResultIsHandedToTheUpdateDialog)
     const int handed = shared.indexOf( QStringLiteral( "dialog.setFinishedResult( found, downloadUrl );" ) );
     const int exec = shared.indexOf( QStringLiteral( "dialog.exec();" ) );
     ASSERT_TRUE( handed >= 0 && exec > handed );
-    ASSERT_TRUE( shared.contains( QStringLiteral( "set.setValue( \"lastUpdateCheck\", QDate::currentDate().toString() );" ) ) );
     // The dialog gives the result to its own checker, which is what test_updater_async.cpp drives.
     ASSERT_TRUE( sourceText( QStringLiteral( "platform/qt/Updater/updaterUI/cupdaterdialog.cpp" ) )
                      .contains( QStringLiteral( "_updater.setFinishedResult( found, downloadUrl );" ) ) );

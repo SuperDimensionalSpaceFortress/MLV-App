@@ -2374,6 +2374,14 @@ static QString mlvAppUpdateReleasesUrl()
     return QStringLiteral("https://api.github.com/repos/ilia3101/MLV-App/releases");
 }
 
+// The day is the one on which the answer arrived: a dialog can hold its result back past midnight.
+static void recordUpdateCheck( const QDate &day )
+{
+    if( !day.isValid() ) return;
+    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+    set.setValue( "lastUpdateCheck", day.toString() );
+}
+
 #define FACTOR_DS       22.5
 #define FACTOR_LS       11.2
 #define FACTOR_LIGHTEN  0.6
@@ -46778,11 +46786,7 @@ void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QStrin
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
     dialog.setFinishedResult( found, downloadUrl );
     dialog.exec();
-    if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) )
-    {
-        auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-        set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
-    }
+    if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) ) recordUpdateCheck( dialog.answeredOn() );
 
     checkFocusPixelUpdate();
 
@@ -46833,15 +46837,13 @@ void MainWindow::updateCheck(void)
             m_pUpdateChecker = nullptr;
             const Updater::ChangeLog found = checker ? checker->getUpdateChangelog() : Updater::ChangeLog();
             const QString downloadUrl = checker ? checker->getDownloadUrl() : QString();
+            const QDate day = checker ? checker->answeredOn() : QDate();
             if( checker ) checker->deleteLater();
 
-            const bool dayChecked = m_startupCheck.answered( success );
+            // Before the prompts: a manual check made while one of them is up can be a day newer.
+            if( m_startupCheck.answered( success ) ) recordUpdateCheck( day );
             if( available ) showUpdateDialog( found, downloadUrl );
             else checkFocusPixelUpdate();
-            if( !dayChecked ) return;
-
-            auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-            set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
         } );
     });
     m_pUpdateChecker->checkForUpdatesAsync();

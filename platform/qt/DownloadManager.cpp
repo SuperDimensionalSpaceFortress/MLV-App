@@ -176,8 +176,14 @@ void DownloadManager::downloadFinished(QNetworkReply *reply)
                 url.toEncoded().constData(),
                 qPrintable(reply->errorString()));
         m_downloadSucess = false;
+    } else if (!m_bodyCopyPath.isEmpty()) {
+        m_body = reply->readAll();
+        m_downloadSucess = true;
+        if (!writeAtomically(m_bodyCopyPath, m_body)) {
+            fprintf(stderr, "Could not atomically save %s\n", qPrintable(m_bodyCopyPath));
+        }
     } else {
-        QString filename = m_outputFilePath.isEmpty() ? saveFileName(url) : m_outputFilePath;
+        QString filename = saveFileName(url);
         if (filename.isEmpty()) {
             fprintf(stderr, "Rejected invalid pixel-map filename from %s\n",
                     url.toEncoded().constData());

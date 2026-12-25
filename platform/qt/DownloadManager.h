@@ -69,7 +69,8 @@ class DownloadManager : public QObject
     // later request finishing successfully must not flip the aggregate
     // result back to success.
     bool m_operationFailed;
-    QString m_outputFilePath;
+    QString m_bodyCopyPath;
+    QByteArray m_body;
 
 public:
     // externalManager: optional, not owned by DownloadManager -- purely for
@@ -78,9 +79,13 @@ public:
     // constructor's behaviour) creates and owns one internally.
     explicit DownloadManager(QNetworkAccessManager *externalManager = nullptr, QObject *parent = nullptr);
     void doDownload(const QUrl &url);
-    // Optional explicit destination path (e.g. Updater's releases file). When
-    // empty (default), downloadFinished() writes to saveFileName(url) in CWD.
-    void setOutputFilePath(const QString &path) { m_outputFilePath = path; }
+    // For a caller that reads body() itself (the Updater): the file at this
+    // path is only a copy, and failing to write it does not fail the download.
+    // When empty (default), the download is the file saveFileName(url) in CWD
+    // and body() stays empty.
+    void setBodyCopyPath(const QString &path) { m_bodyCopyPath = path; }
+    // What the last successful request of this manager received.
+    QByteArray body() const { return m_body; }
     QString saveFileName(const QUrl &url);
     bool saveToDisk(const QString &filename, QIODevice *data);
     bool isDownloadReady();

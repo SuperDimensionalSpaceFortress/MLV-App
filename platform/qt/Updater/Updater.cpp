@@ -28,11 +28,10 @@ Updater::Updater(QObject *parent,
     , m_url(url)
     , m_version(version)
     , m_downloadUrl("")
-    , m_releasesFilePath(releasesFilePath.isEmpty()
-                             ? QString("%1/releases").arg(QCoreApplication::applicationDirPath())
-                             : releasesFilePath)
 {
-    m_manager->setOutputFilePath(m_releasesFilePath);
+    m_manager->setBodyCopyPath(releasesFilePath.isEmpty()
+                                   ? QString("%1/releases").arg(QCoreApplication::applicationDirPath())
+                                   : releasesFilePath);
     connect(m_manager, &DownloadManager::downloadsFinished,
             this, &Updater::onDownloadsFinished);
 }
@@ -51,6 +50,7 @@ void Updater::checkForUpdatesAsync( void )
     m_changelog.clear();
     m_downloadUrl.clear();
     m_cancelled = false;
+    m_answeredOn = QDate();
     m_checkSucceeded = !m_finishedChangelog.empty();
     if( m_checkSucceeded )
     {
@@ -68,6 +68,7 @@ void Updater::setFinishedResult( const ChangeLog &changelog, const QString &down
 {
     m_finishedChangelog = changelog;
     m_finishedDownloadUrl = downloadUrl;
+    m_answeredOn = QDate();
     m_checkSucceeded = !changelog.empty();
 }
 
@@ -100,7 +101,8 @@ void Updater::onDownloadsFinished( bool success )
     }
 
     bool parsedOk = false;
-    const QJsonArray releases = parseReleaseList( &parsedOk );
+    // The bytes this check received itself. The file beside the app can already hold the answer of another copy.
+    const QJsonArray releases = parseReleaseList( m_manager->body(), &parsedOk );
     if( !parsedOk )
     {
         m_changelog.clear();
@@ -112,45 +114,45 @@ void Updater::onDownloadsFinished( bool success )
     m_changelog.clear();
     m_downloadUrl.clear();
     bool available = false;
+    // An empty list has nothing to offer. A list of releases that all lack a tag says nothing about the latest version.
+    bool usable = releases.isEmpty();
 
     for( const QJsonValue &entry : releases )
     {
         const QJsonObject obj = entry.toObject();
         const QString releaseTag = obj.value( "tag_name" ).toString();
-        if( releaseTag.isEmpty() || m_version.isEmpty() ) continue;
+        if( releaseTag.trimmed().isEmpty() ) continue;
+        usable = true;
+        if( m_version.isEmpty() ) continue;
         if( !naturalSortQstringComparator( m_version, releaseTag ) ) continue;
         if( !releaseTag.startsWith( m_version.at(0) ) ) continue;
-        if( !available ) m_downloadUrl = obj.value( "html_url" ).toString();
+        if( !available )
+        {
+            // Without a link of its own the release is on the page that belongs to the address asked.
+            m_downloadUrl = obj.value( "html_url" ).toString();
+            if( QUrl( m_downloadUrl ).host().isEmpty() ) m_downloadUrl = m_url.toString().replace( "api.github.com/repos/", "github.com/" );
+        }
         available = true;
         m_changelog.push_back({ releaseTag,
                               obj.value( "body" ).toString(),
                               m_url.toString() });
     }
 
-    m_checkSucceeded = true;
-    emit checkFinished( available, true );
+    m_checkSucceeded = usable;
+    if( usable ) m_answeredOn = m_today();
+    emit checkFinished( available, usable );
 }
 
-QJsonArray Updater::parseReleaseList( bool *ok ) const
+QJsonArray Updater::parseReleaseList( const QByteArray &answer, bool *ok )
 {
     if( ok ) *ok = false;
 
-    const QString fileName = m_releasesFilePath.isEmpty()
-        ? QString( "%1/releases" ).arg( QCoreApplication::applicationDirPath() )
-        : m_releasesFilePath;
-    QFile file( fileName );
-    if( !file.open( QIODevice::ReadOnly | QIODevice::Text ) )
-    {
-        qDebug() << "open paths json file failed.";
-        return QJsonArray();
-    }
     QJsonParseError parseError;
-    const QJsonDocument doc = QJsonDocument::fromJson( file.readAll(), &parseError );
-    file.close();
+    const QJsonDocument doc = QJsonDocument::fromJson( answer, &parseError );
 
     if( parseError.error != QJsonParseError::NoError || doc.isNull() || !doc.isArray() )
     {
-        qDebug() << "paths json file invalid.";
+        qDebug() << "release list invalid.";
         return QJsonArray();
     }
 
@@ -159,7 +161,7 @@ QJsonArray Updater::parseReleaseList( bool *ok ) const
     {
         if( !entry.isObject() )
         {
-            qDebug() << "paths json file contains non-object release entry.";
+            qDebug() << "release list contains non-object release entry.";
             return QJsonArray();
         }
     }

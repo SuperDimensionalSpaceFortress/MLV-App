@@ -19,6 +19,7 @@ public:
 
     void run( std::function<void()> work )
     {
+        if( !work ) return;
         m_queue.push_back( std::move( work ) );
         drain();
     }

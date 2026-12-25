@@ -1,9 +1,11 @@
 #include "../common/minitest.h"
+#include "../../platform/qt/ModalPromptHold.h"
 #include "../../platform/qt/Updater/StartupUpdateCheck.h"
 #include "../../platform/qt/Updater/Updater.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDate>
 #include <QDir>
 #include <QEventLoop>
 #include <QNetworkAccessManager>
@@ -497,6 +499,225 @@ TEST(UpdaterAsync, AnEmptyFinishedResultLeavesTheCheckItsOwnRequest)
     nam.replies[0]->finishNow(false, QByteArray());
     ASSERT_EQ(res.count, 1);
     ASSERT_FALSE(res.lastSuccess);
+}
+
+namespace {
+
+struct CheckedAnswer {
+    UpdaterSignalResult signal;
+    bool succeeded = false;
+    QDate answeredOn;
+    QString downloadUrl;
+};
+
+// One check by QTv1.16 against the real address, answered by the injected network manager with HTTP 200 and this body.
+CheckedAnswer answerOf(const QByteArray &payload, const QString &releasesPath)
+{
+    UpdaterFakeNetworkManager nam;
+    Updater updater(nullptr,
+                    QUrl(QStringLiteral("https://api.github.com/repos/ilia3101/MLV-App/releases")),
+                    QStringLiteral("QTv1.16"),
+                    &nam,
+                    releasesPath);
+    CheckedAnswer answer;
+    QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool available, bool success) {
+        ++answer.signal.count;
+        answer.signal.lastAvailable = available;
+        answer.signal.lastSuccess = success;
+    });
+    updater.checkForUpdatesAsync();
+    nam.replies.last()->finishNow(true, payload);
+    answer.succeeded = updater.checkSucceeded();
+    answer.answeredOn = updater.answeredOn();
+    answer.downloadUrl = updater.getDownloadUrl();
+    return answer;
+}
+
+} // namespace
+
+TEST(UpdaterAsync, ReleasesWithoutAnyUsableTagAreNotASuccessfulCheck)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("releases"));
+    const QList<QByteArray> unusable = {
+        R"([{"tag_name":null,"body":"Fixes","html_url":"https://example.invalid/r/1.17"}])",
+        R"([{"body":"Fixes","html_url":"https://example.invalid/r/1.17"}])",
+        R"([{"tag_name":""}])",
+        R"([{"tag_name":"  "}])",
+        R"([{"tag_name":117}])",
+        R"([{"tag_name":null},{"tag_name":""}])"
+    };
+    for (const QByteArray &payload : unusable) {
+        const CheckedAnswer answer = answerOf(payload, path);
+        ASSERT_EQ(answer.signal.count, 1);
+        ASSERT_FALSE(answer.signal.lastSuccess);
+        ASSERT_FALSE(answer.signal.lastAvailable);
+        ASSERT_FALSE(answer.succeeded);
+        ASSERT_FALSE(answer.answeredOn.isValid());
+    }
+}
+
+// An empty list, a list with one usable tag among others, and a list of another product line's tags are answers.
+TEST(UpdaterAsync, AnEmptyListOrOneUsableTagStaysASuccessfulCheck)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("releases"));
+    struct Row { QByteArray payload; bool available; };
+    const QList<Row> rows = {
+        {"[]", false},
+        {R"([{"tag_name":null},{"tag_name":"QTv1.15"}])", false},
+        {R"([{"tag_name":null},{"tag_name":"QTv1.17"}])", true},
+        {R"([{"tag_name":"v0.9"}])", false}
+    };
+    for (const Row &row : rows) {
+        const CheckedAnswer answer = answerOf(row.payload, path);
+        ASSERT_EQ(answer.signal.count, 1);
+        ASSERT_TRUE(answer.signal.lastSuccess);
+        ASSERT_EQ(answer.signal.lastAvailable, row.available);
+        ASSERT_TRUE(answer.succeeded);
+        ASSERT_TRUE(answer.answeredOn.isValid());
+    }
+}
+
+// Two copies of the app share the file beside it. The second one writes its list after the first one has written its own
+// and before the first one decides.
+TEST(UpdaterAsync, ACheckDecidesFromItsOwnAnswerWhenAnotherCopyWritesTheSharedFile)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("releases"));
+    const QUrl url(QStringLiteral("https://example.invalid/releases"));
+    const QByteArray newer = R"([{"tag_name":"QTv1.17","body":"Fixes","html_url":"https://example.invalid/r/1.17"}])";
+
+    for (const bool firstHasTheUpdate : {true, false}) {
+        UpdaterFakeNetworkManager firstNam;
+        UpdaterFakeNetworkManager secondNam;
+        Updater first(nullptr, url, QStringLiteral("QTv1.16"), &firstNam, path);
+        Updater second(nullptr, url, QStringLiteral("QTv1.16"), &secondNam, path);
+        UpdaterSignalResult res;
+        QObject::connect(&first, &Updater::checkFinished, &first, [&](bool available, bool success) {
+            ++res.count;
+            res.lastAvailable = available;
+            res.lastSuccess = success;
+        });
+        DownloadManager *firstDownload = first.findChild<DownloadManager *>();
+        ASSERT_TRUE(firstDownload != nullptr);
+
+        first.checkForUpdatesAsync();
+        second.checkForUpdatesAsync();
+        firstDownload->blockSignals(true);
+        firstNam.replies[0]->finishNow(true, firstHasTheUpdate ? newer : QByteArray("[]"));
+        firstDownload->blockSignals(false);
+        ASSERT_EQ(res.count, 0);
+        secondNam.replies[0]->finishNow(true, firstHasTheUpdate ? QByteArray("[]") : newer);
+        emit firstDownload->downloadsFinished(true);
+
+        ASSERT_EQ(res.count, 1);
+        ASSERT_TRUE(res.lastSuccess);
+        ASSERT_EQ(res.lastAvailable, firstHasTheUpdate);
+        ASSERT_EQ(second.getUpdateChangelog().empty(), firstHasTheUpdate);
+    }
+}
+
+// The app can stand in a folder it may not write to.
+TEST(UpdaterAsync, AFileThatCannotBeWrittenDoesNotFailTheCheck)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const CheckedAnswer answer = answerOf(
+        R"([{"tag_name":"QTv1.17","body":"Fixes","html_url":"https://example.invalid/r/1.17"}])",
+        dir.filePath(QStringLiteral("no-such-folder/releases")));
+    ASSERT_EQ(answer.signal.count, 1);
+    ASSERT_TRUE(answer.signal.lastSuccess);
+    ASSERT_TRUE(answer.signal.lastAvailable);
+    ASSERT_TRUE(answer.downloadUrl == QStringLiteral("https://example.invalid/r/1.17"));
+}
+
+TEST(UpdaterAsync, AnOfferedUpdateWithoutItsOwnLinkOpensTheReleasesPage)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("releases"));
+    for (const QByteArray &link : {QByteArray(R"("")"), QByteArray("null"), QByteArray(R"("no link")"), QByteArray(R"("https://")")}) {
+        const CheckedAnswer answer = answerOf(R"([{"tag_name":"QTv1.17","body":"Fixes","html_url":)" + link + "}]", path);
+        ASSERT_TRUE(answer.signal.lastAvailable);
+        ASSERT_TRUE(answer.downloadUrl == QStringLiteral("https://github.com/ilia3101/MLV-App/releases"));
+    }
+}
+
+// The answer comes just before midnight and waits behind the Transcode dialog, which is closed after midnight. The
+// request itself went out the day before the answer.
+TEST(StartupUpdateCheck, TheRecordedDayIsTheDayOfTheAnswerHoweverLongItsResultWaits)
+{
+    const QDate answerDay(2026, 12, 25);
+    for (const bool behindADialog : {false, true}) {
+        for (const int daysWaited : {0, 1, 2}) {
+            QTemporaryDir dir;
+            UpdaterFakeNetworkManager nam;
+            Updater updater(nullptr,
+                            QUrl(QStringLiteral("https://example.invalid/releases")),
+                            QStringLiteral("QTv1.16"),
+                            &nam,
+                            dir.filePath(QStringLiteral("releases")));
+            QDate today = answerDay.addDays(-1);
+            updater.setToday([&today]() { return today; });
+
+            StartupUpdateCheck startup;
+            startup.schedule();
+            ModalPromptHold dialogs;
+            QDate recorded;
+            QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool, bool success) {
+                dialogs.runOrHold([&, success]() {
+                    if (startup.answered(success)) recorded = updater.answeredOn();
+                });
+            });
+
+            if (behindADialog) dialogs.begin();
+            updater.checkForUpdatesAsync();
+            today = answerDay;
+            nam.replies.last()->finishNow(true, "[]");
+            ASSERT_EQ(recorded.isValid(), !behindADialog);
+            today = answerDay.addDays(daysWaited);
+            for (const auto &work : dialogs.end()) work();
+
+            ASSERT_TRUE(recorded == answerDay);
+            // The manual dialog reads it after it is closed, which can be a day later too.
+            updater.cancel();
+            ASSERT_TRUE(updater.answeredOn() == answerDay);
+        }
+    }
+}
+
+// The check that found a handed-over update has recorded its day; the dialog that shows it has no day of its own.
+TEST(StartupUpdateCheck, OnlyAnOwnUsableAnswerHasADay)
+{
+    QTemporaryDir dir;
+    UpdaterFakeNetworkManager nam;
+    Updater updater(nullptr,
+                    QUrl(QStringLiteral("https://example.invalid/releases")),
+                    QStringLiteral("QTv1.16"),
+                    &nam,
+                    dir.filePath(QStringLiteral("releases")));
+    ASSERT_FALSE(updater.answeredOn().isValid());
+    updater.checkForUpdatesAsync();
+    nam.replies.last()->finishNow(true, "[]");
+    ASSERT_TRUE(updater.answeredOn().isValid());
+
+    updater.setFinishedResult({{QStringLiteral("QTv1.17"), QStringLiteral("Fixes"), QString()}}, QStringLiteral("https://example.invalid/r/1.17"));
+    ASSERT_FALSE(updater.answeredOn().isValid());
+    updater.checkForUpdatesAsync();
+    ASSERT_TRUE(updater.checkSucceeded());
+    ASSERT_FALSE(updater.answeredOn().isValid());
+
+    updater.checkForUpdatesAsync();
+    nam.replies.last()->finishNow(true, "[]");
+    ASSERT_TRUE(updater.answeredOn().isValid());
+    updater.checkForUpdatesAsync();
+    ASSERT_FALSE(updater.answeredOn().isValid());
+    nam.replies.last()->finishNow(false, QByteArray());
+    ASSERT_FALSE(updater.answeredOn().isValid());
 }
 
 namespace {
