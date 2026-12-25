@@ -6,7 +6,8 @@
  *  - One result rule: a task's path is an output when its process ended normally with exit code 0. The path is the one
  *    the task was given, and a path given twice is listed once. The result is read from the process after it has ended.
  *    For a path given twice the last process that ran for it decides, because it writes over the file of the one before:
- *    the path is not listed while that process runs, nor after it failed. Paths are compared as text only.
+ *    the path is not listed while that process runs, nor after it failed. When it ends well too, the path keeps the place
+ *    and the spelling of its first success. Paths are compared as text only (see listedAt).
  *  - A task that was still running when the batch was cancelled is not an output, whatever its process returns after
  *    that: a program that was told to stop can leave half a file behind and still return 0. cancel() first looks whether
  *    the process has already ended by itself. If so, nothing told it to stop and it keeps its real result.
@@ -73,7 +74,8 @@ public:
     QStringList outputs() const
     {
         QStringList outputs = m_outputs;
-        if( m_process ) outputs.removeAll( m_tasks.at( m_next ).outputPath );
+        const int written = m_process ? listedAt( m_tasks.at( m_next ).outputPath ) : -1;
+        if( written >= 0 ) outputs.removeAt( written );
         return outputs;
     }
 
@@ -142,6 +144,22 @@ private:
     static constexpr int kTerminateGraceMs = 500;
     static constexpr int kDestructorWaitMs = 2000;
 
+    //The place of a path in m_outputs, or -1. Letter case does not count on Windows and macOS, where a volume normally
+    //ignores it. On a volume that does not, a finished clip can then be left out of the list; its file is still there.
+    int listedAt( const QString &path ) const
+    {
+#if defined( Q_OS_WIN ) || defined( Q_OS_MACOS )
+        const Qt::CaseSensitivity letterCase = Qt::CaseInsensitive;
+#else
+        const Qt::CaseSensitivity letterCase = Qt::CaseSensitive;
+#endif
+        for( int i = 0; i < m_outputs.size(); ++i )
+        {
+            if( m_outputs.at( i ).compare( path, letterCase ) == 0 ) return i;
+        }
+        return -1;
+    }
+
     void killChild()
     {
         m_killed = true;
@@ -200,9 +218,12 @@ private:
                  [this, process]( int exitCode, QProcess::ExitStatus status )
         {
             if( process != m_process ) return;
-            m_outputs.removeAll( m_tasks.at( m_next ).outputPath ); //it has written over what an earlier task left there
-            if( status != QProcess::NormalExit ) processEnded( process, false, QStringLiteral( "crashed or was killed" ) );
-            else processEnded( process, exitCode == 0, QStringLiteral( "exit code %1" ).arg( exitCode ) );
+            const bool exitedZero = status == QProcess::NormalExit && exitCode == 0;
+            //it ran and did not end well, so it can have left half a file over what an earlier task had finished there
+            const int listed = listedAt( m_tasks.at( m_next ).outputPath );
+            if( listed >= 0 && ( !exitedZero || m_stopping ) ) m_outputs.removeAt( listed );
+            processEnded( process, exitedZero, status != QProcess::NormalExit ? QStringLiteral( "crashed or was killed" )
+                                                                              : QStringLiteral( "exit code %1" ).arg( exitCode ) );
         } );
         connect( process, &QProcess::errorOccurred, this, [this, process]( QProcess::ProcessError error )
         {
@@ -225,7 +246,7 @@ private:
         m_ended = true;
         m_endedOk = exitedZero && !m_stopping;
         if( !m_endedOk ) m_errors.append( QStringLiteral( "%1: %2" ).arg( path, m_stopping ? QStringLiteral( "cancelled" ) : reason ) );
-        else m_outputs.append( path );
+        else if( listedAt( path ) < 0 ) m_outputs.append( path );
         queueAdvance();
     }
 

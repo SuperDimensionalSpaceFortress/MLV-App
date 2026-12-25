@@ -155,6 +155,20 @@ private:
     QTemporaryDir m_dir;
 };
 
+// The same task with another output path. Two tasks of one batch need names of their own for their marker files.
+TranscodeTask into(const QString &outputPath, TranscodeTask task)
+{
+    task.outputPath = outputPath;
+    return task;
+}
+
+// Whether the runner takes A and a for two paths
+#if defined(Q_OS_WIN) || defined(Q_OS_MACOS)
+const bool kLetterCaseCounts = false;
+#else
+const bool kLetterCaseCounts = true;
+#endif
+
 struct Heard
 {
     explicit Heard(TranscodeJobRunner &runner)
@@ -466,6 +480,89 @@ TEST(TranscodeRunner, R6_AProcessThatFailsOnAnEarlierOutputTakesItBack)
         ASSERT_TRUE(heard.outputs == QStringList{bench.output(QStringLiteral("a"))});
         ASSERT_TRUE(heard.completed == QStringLiteral("+-+-"));
     }
+}
+
+// Adversary 48b4bdce A3: a path that succeeds again keeps the place of its first success.
+TEST(TranscodeRunner, R6_ASecondSuccessKeepsThePlaceInTheOrder)
+{
+    Bench bench;
+    TranscodeJobRunner runner;
+    Heard heard(runner);
+    ASSERT_TRUE(runner.start({bench.task(QStringLiteral("one"), 0), bench.task(QStringLiteral("two"), 0),
+                              into(bench.output(QStringLiteral("one")), bench.task(QStringLiteral("again"), 0))}));
+    ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; }));
+    ASSERT_TRUE(heard.completed == QStringLiteral("+++"));
+    ASSERT_TRUE((heard.outputs == QStringList{bench.output(QStringLiteral("one")), bench.output(QStringLiteral("two"))}));
+}
+
+TEST(TranscodeRunner, R6_ALaterFailureTakesThePathOffTheList)
+{
+    Bench bench;
+    TranscodeJobRunner runner;
+    Heard heard(runner);
+    ASSERT_TRUE(runner.start({bench.task(QStringLiteral("one"), 0), bench.task(QStringLiteral("two"), 0),
+                              into(bench.output(QStringLiteral("one")), bench.task(QStringLiteral("again"), 1))}));
+    ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; }));
+    ASSERT_TRUE(heard.completed == QStringLiteral("++-"));
+    ASSERT_TRUE(heard.outputs == QStringList{bench.output(QStringLiteral("two"))});
+}
+
+// A path that left the list has no place to keep: its next success goes to the end.
+TEST(TranscodeRunner, R6_ASuccessAfterAFailureGoesToTheEnd)
+{
+    Bench bench;
+    TranscodeJobRunner runner;
+    Heard heard(runner);
+    ASSERT_TRUE(runner.start({bench.task(QStringLiteral("one"), 0), bench.task(QStringLiteral("two"), 0),
+                              into(bench.output(QStringLiteral("one")), bench.task(QStringLiteral("again"), 1)),
+                              into(bench.output(QStringLiteral("one")), bench.task(QStringLiteral("third"), 0))}));
+    ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; }));
+    ASSERT_TRUE(heard.completed == QStringLiteral("++-+"));
+    ASSERT_TRUE((heard.outputs == QStringList{bench.output(QStringLiteral("two")), bench.output(QStringLiteral("one"))}));
+}
+
+// Adversary 48b4bdce A2: A and a are one file on Windows, so what the second process leaves there is what the first path names.
+TEST(TranscodeRunner, R6_ACancelledTaskTakesBackTheOtherSpellingOfItsPath)
+{
+    Bench bench;
+    TranscodeJobRunner runner;
+    Heard heard(runner);
+    const QString upper = bench.output(QStringLiteral("A"));
+    const QString lower = bench.output(QStringLiteral("a"));
+    const QStringList expected = kLetterCaseCounts ? QStringList{upper} : QStringList();
+    ASSERT_TRUE(runner.start({into(upper, bench.task(QStringLiteral("first"), 0)), into(lower, bench.heldTask(QStringLiteral("second"), 0))}));
+    ASSERT_TRUE(pumpUntil([&]() { return bench.ready(QStringLiteral("second")); }));
+    const QStringList whileItRuns = runner.outputs(); // what a close that times out imports
+    ASSERT_TRUE(runner.cancelAndWait(20000));
+    ASSERT_TRUE(heard.completed == QStringLiteral("+-"));
+    ASSERT_TRUE(heard.outputs == expected);
+    ASSERT_TRUE(whileItRuns == expected);
+}
+
+TEST(TranscodeRunner, R6_TwoSpellingsOfOnePathAreListedOnceWithTheFirst)
+{
+    Bench bench;
+    TranscodeJobRunner runner;
+    Heard heard(runner);
+    const QString upper = bench.output(QStringLiteral("A"));
+    const QString lower = bench.output(QStringLiteral("a"));
+    ASSERT_TRUE(runner.start({into(upper, bench.task(QStringLiteral("first"), 0)), into(lower, bench.task(QStringLiteral("second"), 0))}));
+    ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; }));
+    ASSERT_TRUE(heard.completed == QStringLiteral("++"));
+    ASSERT_TRUE(heard.outputs == (kLetterCaseCounts ? QStringList{upper, lower} : QStringList{upper}));
+}
+
+TEST(TranscodeRunner, R6_AProgramThatNeverRanTakesNothingBack)
+{
+    Bench bench;
+    TranscodeJobRunner runner;
+    Heard heard(runner);
+    const QString upper = bench.output(QStringLiteral("A"));
+    const TranscodeTask missing{bench.path(QStringLiteral("no-such-program")), {}, bench.output(QStringLiteral("a"))};
+    ASSERT_TRUE(runner.start({into(upper, bench.task(QStringLiteral("first"), 0)), missing}));
+    ASSERT_TRUE(pumpUntil([&]() { return heard.finished > 0; }));
+    ASSERT_TRUE(heard.completed == QStringLiteral("+-"));
+    ASSERT_TRUE(heard.outputs == QStringList{upper});
 }
 
 TEST(TranscodeRunner, R7_AMissingProgramIsOneErrorAndTheNextTaskRuns)
