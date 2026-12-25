@@ -1051,18 +1051,20 @@ void add_mlv_cache_thread(mlvObject_t * video)
     video->cache_thread_count++;
     pthread_mutex_unlock(&video->g_mutexCount);
 
+    /* Create the thread detached, never detach it afterwards: when its
+     * function has already ended, winpthreads' pthread_detach recycles the
+     * thread record while the thread is still leaving, and the next thread
+     * then shares that record (a hang or a crash when a clip is opened). */
     pthread_t thread;
-    if (pthread_create(&thread, NULL, mlv_cache_thread_entry, video) != 0)
+    pthread_attr_t attr;
+    int started = 0;
+    if (pthread_attr_init(&attr) == 0)
     {
-        mlv_cache_worker_count_release(video);
-        return;
+        started = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0
+            && pthread_create(&thread, &attr, mlv_cache_thread_entry, video) == 0;
+        (void)pthread_attr_destroy(&attr);
     }
-    if (pthread_detach(thread) != 0)
-    {
-        /* A valid newly created thread should detach.  If the platform
-         * refuses, join it here so its handle and object lifetime stay owned. */
-        (void)pthread_join(thread, NULL);
-    }
+    if (!started) mlv_cache_worker_count_release(video);
 }
 
 /* Synchronous entry retained for callers/tests; it owns its count claim. */
