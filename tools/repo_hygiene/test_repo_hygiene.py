@@ -5388,6 +5388,19 @@ class RepoHygieneTests(unittest.TestCase):
                 problem = hygiene_core.validate_repo_relative_value(value, "state_root")
                 self.assertIn("control characters", str(problem))
 
+    def test_inventory_is_truncated_only_when_a_file_is_left_out(self) -> None:
+        cap = 3
+        for count in range(1, cap + 3):
+            for nested in (False, True):
+                with self.subTest(count=count, last_file_nested=nested):
+                    run = self.tempdir / f"cap-{count}-{int(nested)}"
+                    (run / "sub").mkdir(parents=True)
+                    for number in range(count):
+                        parent = run / "sub" if nested and number == count - 1 else run
+                        (parent / f"f{number}.txt").write_bytes(b"x")
+                    inv = hygiene_core.path_inventory(run, max_files=cap)
+                    self.assertEqual((inv["truncated"], inv["file_count"]), (count > cap, min(count, cap)))
+
     def test_stash_promote_runs_the_post_checkout_hook_once(self) -> None:
         fx = self.renumbered_stash_fixture()
         hooks = self.tempdir / f"hooks-{fx['repo'].name}"

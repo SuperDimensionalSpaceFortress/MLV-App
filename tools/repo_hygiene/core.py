@@ -638,6 +638,9 @@ def path_inventory(path: Path, max_files: int = 2000, *, contents: bool = False)
             contains_git = True
         dir_count += len(dirs)
         for name in files:
+            if file_count >= max_files:  # here is a file that is left out; exactly max_files files are read whole
+                stopped = True
+                break
             file_path = root_path / name
             rel = inventory_name(file_path.relative_to(path))
             if name == ".git":
@@ -665,9 +668,6 @@ def path_inventory(path: Path, max_files: int = 2000, *, contents: bool = False)
             except OSError:
                 unread += 1
                 entries.append(canonical_json([rel, "unreadable"]))
-            if file_count >= max_files:
-                stopped = True
-                break
         if stopped:
             break
     return {
