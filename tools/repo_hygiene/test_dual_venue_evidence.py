@@ -45,6 +45,7 @@ import sys
 import tempfile
 import textwrap
 import types
+import unicodedata
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -26768,6 +26769,39 @@ class SmokeSessionStartReadClassTests(unittest.TestCase):
         for name, got, want in zip(names, out, wants, strict=True):
             with self.subTest(case=name):
                 self.assertEqual((got["verdict"], got["blocks"], got["observed"]), want, got)
+
+    def test_r11_pass13_a1_only_visible_text_before_a_marker_makes_it_no_record(self) -> None:
+        # adversary pass 13 A1 on 84031843 (introduced blocker), its input: U+034F between `[utc] [INFO] [0x1]` and the marker of an inherited 12+6 split;
+        # it is in none of the character classes the finder listed, so both records were skipped and the control leg counted. The finder now lists nothing:
+        # a prefix is no record prefix only when it holds an ASCII letter, digit or underscore outside its bracket groups
+        inherited_team = (self.OMP_OFF.replace("partition=off recon_omp=0", "partition=12+6 recon_omp=12").replace("prep_omp=0", "prep_omp=6"))
+        head = "[2026-12-12T00:00:00.000Z] [INFO] [0x1]"
+        # the reported character, other characters that show nothing, letters outside ASCII, U+212A and U+017F (.NET folds them into [a-z] under
+        # IgnoreCase), then the first and last character of every Unicode category of the BMP
+        seps = ["\u034f", "\u115f", "\u3164", "\ufe0f", "\u2800", "\u0301", "\u0378", "\u00e9", "\u212a", "\u017f", ":", "|", "-", '"', "]", " (", "\U000e0100"]
+        by_category: dict[str, list[str]] = {}
+        for cp in range(0x20, 0xFFFE):
+            ch = chr(cp)
+            if ch != "[" and not re.match(r"[A-Za-z0-9_]", ch) and not 0xD800 <= cp <= 0xDFFF:
+                by_category.setdefault(unicodedata.category(ch), []).append(ch)
+        self.assertGreater(len(by_category), 25)
+        seps += [ch for chars in by_category.values() for ch in (chars[0], chars[-1])]
+        prefixes = [head + s for s in seps] + [s + head + " " for s in seps[:11]] + ["[2026-12-12T00:00:00.000Z]" + s + "[INFO] [0x1] " for s in seps[:11]]
+        logs = [self.wrap(p + self.INHERITED_START, p + inherited_team) for p in prefixes]
+        for reader, want in (("Get-DvTeamPartitionEvidence", ("NOT_HONOURED", True)), ("Get-DvWorkerThreadsEvidence", ("INHERITED_WORKER_OVERRIDE", True))):
+            proc, out = run_pwsh_evidence_cases(reader, [({}, log) for log in logs])
+            self.assertIsNotNone(out, proc.stdout + proc.stderr)
+            for prefix, v in zip(prefixes, out, strict=True):
+                with self.subTest(reader=reader, prefix=ascii(prefix)):
+                    self.assertEqual((v["verdict"], v["blocks"]), want, v)
+        # visible text before the marker: the marker is quoted by another record, so the clean records beside it still read
+        clean = ("playback_smoke.start session=3 worker_threads=16", self.OMP_OFF)
+        texts = [head + ' run_metadata={"command_line":"', head + " note ", "note: ", head + " C:/logs/", head + " 7 ", head + " x_"]
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", [({}, self.wrap(t + self.INHERITED_START, t + inherited_team, *clean)) for t in texts])
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for text, v in zip(texts, out, strict=True):
+            with self.subTest(text=text):
+                self.assertEqual((v["verdict"], v["blocks"], v["observed"]), ("NOT_REQUESTED", False, "off"), v)
 
     def test_r8_pass9_a3_a_marker_with_a_trailing_line_feed_is_refused(self) -> None:
         # adversary pass 9 advisory A3: `$` admitted "start\n"; the validator anchors with \z

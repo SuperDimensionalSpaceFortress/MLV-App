@@ -2138,10 +2138,13 @@ $script:DvRecordStart = '^(?:\[[^\]]*\] ){0,3}'
 # the same group; the omp_teams reader requires the text Get-DvLogRecordDiscardedText returns to be this or nothing.
 $script:DvExactLocation = '\A \((?:(?! \()[^=])+:(?:[0-9]+|%2)\)\z'
 # r10 (adversary pass 12 A2 on 0aa0e093, its input: `[utc] [INFO] [0x1]` and ONE TAB before the marker, on a start and an omp_teams record of an inherited 12+6
-# split, which both were then skipped): what may stand before a marker for its line to be a RECORD of it -- bracket groups and separators of any kind and number
-# (whitespace, control, format and surrogate characters, or none). It only finds candidates: the app's one prefix shape is $script:DvRecordStart, so any other
-# prefix is a competing, unreadable record, never a skipped one.
-$script:DvAnyRecordPrefix = '(?:\[[^\]]*\]|[\s\p{Cc}\p{Cf}\p{Cs}])*'
+# split, which both were then skipped): what may stand before a marker for its line to be a RECORD of it. It only finds candidates: the app's one prefix shape
+# is $script:DvRecordStart, so any other prefix is a competing, unreadable record, never a skipped one.
+# r11 (adversary pass 13 A1 on 84031843, its input: U+034F in place of the tab): r10 listed the separators and missed that one, so none is listed now. Anything is
+# a separator except an ASCII name character ($script:DvNameChar) outside the `[...]` groups: only such text makes the line another record that quotes the
+# marker (`run_metadata={"command_line":"playback_smoke.start`). (?-i:) because IgnoreCase folds U+212A and U+017F into [A-Za-z]. A `[` only opens a group, so
+# the two branches never overlap.
+$script:DvAnyRecordPrefix = '(?:\[[^\]]*\]|(?-i:[^A-Za-z0-9_\[]))*'
 
 function Get-DvCanonicalRecordPattern {
     <#
