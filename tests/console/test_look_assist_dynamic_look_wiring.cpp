@@ -697,8 +697,8 @@ TEST(LookAssistDynamicSetWiring, OnlyAnIsolatedAutomationRunCanHoldPlayWithoutAD
     const QString literals = readSource(QStringLiteral("platform/qt/MainWindow.cpp"), false);
     ASSERT_EQ(4, static_cast<int>(literals.count(QStringLiteral("isolateAutomationPacing(")))); // the definition and the three below
     ASSERT_TRUE(literals.contains(QRegularExpression(QStringLiteral(
-        "const int autoplaySeconds = qEnvironmentVariableIntValue\\( \"MLVAPP_AUTOPLAY_SECONDS\" \\);[^{}]*"
-        "if\\( autoplaySeconds > 0 \\)\\s*\\{[^{}]*isolateAutomationPacing\\( \"autoplay\" \\);\\s*\\}"))));
+        R"re(const int autoplaySeconds = qEnvironmentVariableIntValue\( "MLVAPP_AUTOPLAY_SECONDS" \);[^{}]*)re"
+        R"re(if\( autoplaySeconds > 0 \)\s*\{[^{}]*isolateAutomationPacing\( "autoplay" \);\s*\})re"))));
     ASSERT_TRUE(functionCode(literals, QStringLiteral("int MainWindow::runHeadlessPlaybackProfile("))
         .contains(QStringLiteral("isolateAutomationPacing( \"profile-entry\" );")));
     ASSERT_TRUE(functionCode(literals, QStringLiteral("int MainWindow::runGuiPlaybackSmoke("))
