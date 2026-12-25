@@ -1,15 +1,20 @@
 """Check event order in one hash-verified full-resolution Keyframed GUI run.
 
+This reader judges logs written by this app. It checks the order of events and
+the contradictions it lists, not every possible one. A log that was changed or
+written by hand is outside what it promises.
+
 Use the launch receipt's log digest. Requires fresh sampling. Cached or static
-looks and ambiguous traces are ineligible for this diagnostic. Use
+looks are ineligible for this diagnostic. Use
 --require-measured for integrated logs with sampler and Play evidence.
 It requires the untrimmed curve to match and the grade binding to survive
 Play in this run. Use --require-play-scale for new full-resolution comparisons.
 It includes the measured checks and requires the effective scale at Play.
 Older logs without that field can still describe preparation and the grade.
-A printed curve must be one the app can parse, inside the cut, in every mode.
-With the measured checks, a grade change the app logs during Play (its smoke
-exposure step, a look applied, a Look Assist box clicked) refuses the run.
+A printed curve must follow the app's own rules for each keyframe and lie inside
+the cut, in every mode. With the measured checks, these logged grade changes
+during Play refuse the run: the smoke exposure step, a look applied, a Look
+Assist box clicked. Other changes of the grade are not looked for.
 Compare the returned curve digest across legs separately.
 The binding includes live controls and can differ across debayer choices. No launch,
 writes, performance credit or inference of the actual rendering backend.
@@ -54,7 +59,8 @@ CURVE_TEXT = re.compile(r"(?:-?\d+(?::-?\d+){3})(?:;-?\d+(?::-?\d+){3})*", re.AS
 
 
 def valid_curve(keys, first, last):
-    """The rules of the app's own parser, and every keyframe inside the cut. Frames count from 0."""
+    """The app's own rules for each keyframe, and every keyframe inside the cut. Frames count from 0. The app's cap of 256
+    keyframes is not repeated here: its sampler never makes more than 48."""
     if not CURVE_TEXT.fullmatch(keys):
         return False
     points = [[int(value) for value in key.split(":")] for key in keys.split(";")]

@@ -1,5 +1,8 @@
 """Read one independently verified smoke log and audit its renderer selections.
 
+This reader judges logs written by this app. It checks the contradictions it lists, not every possible one. A log that
+was changed or written by hand is outside what it promises, so pin the log's hash.
+
 Supply the launcher's expected nonce, the retained log's SHA-256, native buffer
 dimensions before de-squeeze, expected GpuPlaybackPipelineStatus and engine
 setting. Unpaced runs also need the timing trace and the unpaced receipt.
@@ -28,9 +31,11 @@ A frame first painted after Play stop is outside playback_window; painted_after_
 presentation_window ends at Play stop too when the log has the Play clock; its window_end field says which.
 There, submitted_after_play_stop counts frames handed over after the stop, which the rate up to the stop leaves out.
 It and presented_fps_after_first_present are null when the log does not date the hand-overs: no timing trace and no swap
-trace with every frame painted by the stop. timeline_fps_after_first_present is null when the slider was moved back
-after the stop, as the toolbar Stop does. A null figure is unknown; take it from no other field.
-Records that contradict each other are refused: a scale clamp that is off but names a requested scale, a frame record
+trace with every frame painted by the stop. The times in the frame records of a HEAVY arm are not used for it.
+timeline_fps_after_first_present is slider travel, which the app reads when the session closes. It is null where that
+need not be the travel up to the stop: a frame was handed over after the stop, or the slider stands before the last
+frame shown or on cut-in, where the toolbar Stop puts it. A null figure is unknown; take it from no other field.
+These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
 reduced reconstruction, a window-capture close with an earlier stop, swap summary times that are not its events' times.
 The outer before/after IDs describe only the largest gap between frames.
@@ -55,7 +60,6 @@ Presenter amaze_texture is the separate GPU AMaZE texture route. It can run on C
 compute, so it is never counted as cuda_amaze or gl_amaze.
 The image size is the one the renderer declared. On a GPU texture route no CPU image of that size
 need exist, so image_buffers stays unverified.
-These checks judge a log the app wrote. They do not prove that nobody edited it: pin its hash.
 """
 import argparse
 import collections
@@ -75,7 +79,7 @@ PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
              "gpu_texture_no_readback")
 TRACE_COLUMNS = ("i,frame,pos,t,iv,ready,uil,draw,render,queue,grab,credit,prev_end,ticks,busy,pred,max_tick_gap,"
                  "adv,adv_frames,last_adv,last_tick_diff,audio_syncs")
-# Records about the same Play that have no fixed place in the stream. None may contradict the record that is audited.
+# Records about the same Play that have no fixed place in the stream. check_side_records() compares some of their fields.
 SIDE = ("frame", "run_identity", "cpu_dualiso_recon_scale_summary", "gpu_dualiso_recon_scale_summary")
 TAGS = ("start", "measured_session", "summary", "pace_unpaced", "pace_summary", "gpu_summary", "handoffs", "handoff_batch",
         "present_trace_header", "present_trace", *SIDE)
@@ -133,7 +137,8 @@ def record_at(line, marker):
 
 
 def records(raw, marker=MARKER, side=None):
-    """Ignore unrelated messages. Never skip an ambiguous, duplicate or malformed record. SIDE records are put in side."""
+    """Ignore unrelated messages. A record of the audited kinds with a bad or repeated field is refused, never skipped.
+    SIDE records are put in side."""
     previous, measured = None, False
     for line in physical_lines(raw):
         match = record_at(line, marker)
@@ -181,13 +186,13 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def presentation_window(summary, timing, n, clock, submitted):
+def presentation_window(summary, timing, n, clock, submitted, cut_in):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates run to the close of the session, after the work that stopping does. With the
     Play clock they are reported to Play stop instead; without it, window_end says where they end. submitted is how
-    many of the n frames were handed over by that stop, or None when the log does not say. A figure the log cannot
-    date is None, never a guess."""
+    many of the n frames were handed over by that stop, or None when the log does not say. cut_in is the first source
+    frame of the cut, from 0. A figure the log cannot date is None, never a guess."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
     span = thousandths(timing.get("paced_elapsed_ms", ""))
@@ -214,10 +219,10 @@ def presentation_window(summary, timing, n, clock, submitted):
         if submitted is not None:
             after = n - submitted
             presented = round((submitted - 1) * 1_000_000 / span, 3)
-        # The travel is read when the session closes. It still holds at the stop unless the slider was moved back since,
-        # as the toolbar Stop does by seeking to cut-in.
+        # The travel is read when the session closes, after the stop. In the app one unbroken call leads from the stop to
+        # that read, and only the toolbar Stop moves the slider in it, to cut-in. A slider that stands there says nothing.
         position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
-        kept = position is not None and number(position) >= number(last)
+        kept = position is not None and cut_in != number(position) >= number(last) and not after
         timeline = round(max(0, moved - catchup) * 1_000_000 / span, 3) if kept else None
     elif clock is not None:
         after = 0
@@ -397,7 +402,7 @@ def check_play_settings(start, summary, first_source, expected):
 
 
 def check_side_records(side, rows, summary):
-    """What else the app wrote about this Play may not contradict the frame record or the summary.
+    """Compare what else the app wrote about this Play with the frame record and the summary, in the fields read here.
     rows holds (serial, display, scale, image width, image height) of every frame."""
     indexes, identities = set(), 0
     for tag, fields in side:
@@ -607,7 +612,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         else:
             window = extra.get("window_swap_trace", {}).get("playback_window")
             submitted = n if window and not window["painted_after_play_stop"] else None
-    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, submitted)
+    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, submitted, low)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.

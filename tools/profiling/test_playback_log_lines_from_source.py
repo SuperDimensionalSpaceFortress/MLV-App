@@ -216,7 +216,7 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
 
 
 class RecordsOfOnePlayAgree(unittest.TestCase):
-    """PLAYBACK-FRAME-HANDOFF-LAND-1 r7: what else the app writes about a Play may not contradict the frame record."""
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r7: the fields of other records about a Play that are compared with the frame record."""
 
     def stopped(self, rows, stop, position=None):
         """A run whose Play stop is at `stop` (ms on the clock of the record); the session starts at 87 and closes later."""
@@ -244,7 +244,9 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
             with self.subTest(rows=rows, us=us):
                 self.assertEqual(app["window_end"], "play_stop")
                 self.assertEqual(app["presented_fps_after_first_present"], round(float(Fraction((handed - 1) * 10**6, span)), 3))
-                self.assertEqual(app["timeline_fps_after_first_present"], round(float(Fraction((rows - 1) * 10**6, span)), 3))
+                # The travel is read at the close. With a frame handed over after the stop it is not the travel up to the stop.
+                self.assertEqual(app["timeline_fps_after_first_present"],
+                                 round(float(Fraction((rows - 1) * 10**6, span)), 3) if handed == rows else None)
                 self.assertEqual(app["submitted_after_play_stop"], rows - handed)
 
     def test_a_figure_the_log_cannot_date_is_not_reported(self):
@@ -258,9 +260,39 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         self.assertEqual(whole["presented_fps_after_first_present"], round(8000 / 328, 3))
         # The toolbar Stop seeks back to cut-in before the summary reads the position, so the travel up to the stop is gone.
         for position, known in ((8, True), (9, True), (7, False), (0, False)):
-            app = audit(self.stopped(9, "200.000", position), require_stop_clock=True)["presentation_window"]
+            lines = [line.replace(",341.000,", ",340.000,") for line in self.stopped(9, "427.900", position)]
+            app = audit(lines, require_stop_clock=True)["presentation_window"]
             with self.subTest(position=position):
+                self.assertEqual(app["submitted_after_play_stop"], 0)
                 self.assertEqual(app["timeline_fps_after_first_present"] is not None, known)
+
+    def test_the_travel_read_at_the_close_is_not_given_as_travel_up_to_the_stop(self):
+        # The input of review finding A1: six frames are handed over after the stop, so the slider moved on after it too.
+        app = audit(self.stopped(9, "200.000"), require_stop_clock=True)["presentation_window"]
+        self.assertEqual(app["submitted_after_play_stop"], 6)
+        self.assertIsNone(app["timeline_fps_after_first_present"])
+
+    def test_after_the_seek_of_the_toolbar_stop_the_travel_is_unknown(self):
+        # on_actionStop_triggered() stamps the stop, then puts the slider on cut-in. The position can then be at or past the
+        # last frame shown: two frames of source 0, or a Play that began before cut-in. Neither is travel of that Play.
+        body = MAIN[MAIN.index("void MainWindow::on_actionStop_triggered()"):]
+        self.assertLess(body.index("m_playbackHandoffs.noteStop("), body.index("ui->horizontalSliderPosition->setValue( cutInFrame );"))
+        for name, cut_in, shown, moved in (("both frames are source 0", 1, 0, 0), ("Play began before cut-in", 100, 1, 99)):
+            rate = f"{1000 * max(0, moved - 1) / 41:.3f}"
+            lines = []
+            for line in self.stopped(2, "140.500", cut_in - 1):
+                line = (line.replace(",54.000,", ",40.000,").replace("cut_in=1 ", f"cut_in={cut_in} ")
+                        .replace("last_presented_frame=1 ", f"last_presented_frame={shown} ")
+                        .replace("15,1,1,1,", f"15,{shown},{shown},{shown},").replace("row=1,1,", f"row=1,{shown},")
+                        .replace("timeline_delta=2 ", f"timeline_delta={moved} ").replace("timeline_delta_abs=2 ", f"timeline_delta_abs={moved} ")
+                        .replace("skipped_or_unpresented_frames=0", f"skipped_or_unpresented_frames={max(0, moved - 2)}")
+                        .replace("timeline_fps=37.037", f"timeline_fps={1000 * moved / 54:.3f}")
+                        .replace("timeline_fps_after_first_present=24.390", "timeline_fps_after_first_present=" + rate))
+                lines.append(line)
+            with self.subTest(name=name):
+                app = audit(lines, require_stop_clock=True)["presentation_window"]
+                self.assertEqual(app["submitted_after_play_stop"], 0)
+                self.assertIsNone(app["timeline_fps_after_first_present"])
 
     def frame(self, **changes):
         values = dict(index=2, serial=15, display_frame=1, scale_request=1, scale_active=1, elapsed_ms="54.000")

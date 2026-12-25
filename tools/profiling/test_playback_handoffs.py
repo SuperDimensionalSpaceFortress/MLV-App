@@ -554,7 +554,7 @@ class PlaybackHandoffTests(unittest.TestCase):
 
 
 class LogsOfTheRealApp(unittest.TestCase):
-    """PLAYBACK-FRAME-HANDOFF-LAND-1 r3: what the app writes is read, and a log that contradicts itself is not."""
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r3: what the app writes is read, and the contradictions tested here are refused."""
 
     def refused(self, text, reason, **options):
         with self.assertRaisesRegex(ValueError, reason):
