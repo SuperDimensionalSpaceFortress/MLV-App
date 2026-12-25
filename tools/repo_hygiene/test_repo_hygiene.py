@@ -13,7 +13,7 @@ import time
 import unittest
 from collections import Counter
 from datetime import timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
@@ -4910,7 +4910,7 @@ class RepoHygieneTests(unittest.TestCase):
         def moved_away_and_replaced(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
             if list(args[:2]) == ["worktree", "add"]:
-                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
                 fx["wt"].mkdir()
                 (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
             return result
@@ -4930,7 +4930,7 @@ class RepoHygieneTests(unittest.TestCase):
         def moved_away(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
             if list(args[:2]) == ["worktree", "add"]:
-                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
             return result
 
         with patch.object(hygiene_core, "run_git", moved_away):
@@ -5205,7 +5205,7 @@ class RepoHygieneTests(unittest.TestCase):
         def swap_after_attach(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
             if "switch" in args:
-                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
                 git(fx["repo"], "worktree", "add", "--force", str(other), fx["branch"])
                 git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
             return result
@@ -5244,7 +5244,7 @@ class RepoHygieneTests(unittest.TestCase):
         def another_takes_the_path(root: Path, args: list, check: bool = False) -> object:
             result = real_run_git(root, args, check)
             if list(args[:2]) == ["worktree", "add"]:
-                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
                 git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
             return result
 
@@ -5253,6 +5253,140 @@ class RepoHygieneTests(unittest.TestCase):
                 fx["apply"]()
         self.assertEqual(git(fx["wt"], "rev-parse", "HEAD").stdout.strip(), fx["b"])
         self.assertNotEqual(git(fx["wt"], "symbolic-ref", "--quiet", "HEAD", check=False).returncode, 0)
+
+    def test_stash_promote_leaves_alone_an_equal_checkout_moved_into_the_recovery_path(self) -> None:
+        # The replacement is detached at the same commit as the checkout apply added, so only its identity differs.
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+        other = self.tempdir / f"other-{fx['repo'].name}"
+        git(fx["repo"], "worktree", "add", "--detach", str(other), fx["a"])
+        force = ("--force", "--force")
+
+        def an_equal_checkout_takes_the_path(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[:2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", *force, str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
+            return result
+
+        with patch.object(hygiene_core, "run_git", an_equal_checkout_takes_the_path):
+            with self.assertRaises(HygieneError):
+                fx["apply"]()
+        self.assertNotEqual(git(fx["wt"], "symbolic-ref", "--quiet", "HEAD", check=False).returncode, 0)
+        self.assertNotIn("\nlocked", git(fx["repo"], "worktree", "list", "--porcelain").stdout, "apply left its lock")
+
+    def test_stash_promote_leaves_no_lock_behind(self) -> None:
+        real_run_git = hygiene_core.run_git
+        for fail in (False, True):
+            with self.subTest(add_reports_failure=fail):
+                fx = self.renumbered_stash_fixture()
+
+                def add_then_fail(root: Path, args: list, check: bool = False) -> object:
+                    result = real_run_git(root, args, check)
+                    if fail and list(args[:2]) == ["worktree", "add"]:
+                        return hygiene_core.CommandResult(result.args, 1, result.stdout, "post-checkout hook failed")
+                    return result
+
+                with patch.object(hygiene_core, "run_git", add_then_fail):
+                    with self.assertRaises(HygieneError) if fail else contextlib.nullcontext():
+                        fx["apply"]()
+                self.assertNotIn("\nlocked", git(fx["repo"], "worktree", "list", "--porcelain").stdout)
+
+    def test_stash_promote_refuses_to_reuse_a_recovery_branch_that_a_second_worktree_holds(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        fx["apply"]()
+        second = self.tempdir / f"second-{fx['repo'].name}"
+        git(fx["repo"], "worktree", "add", "--force", str(second), fx["branch"])
+        with self.assertRaisesRegex(HygieneError, "also checked out"):
+            fx["apply"]()
+
+    @unittest.skipUnless(os.name == "nt", "junctions are an NTFS feature")
+    def test_generated_report_with_an_unreadable_junction_is_retained(self) -> None:
+        import _winapi
+
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        target = self.tempdir / "junction-target"
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(old_run / "sub" / "cache"))
+        with patch.object(hygiene_core.os, "readlink", side_effect=PermissionError("denied")):
+            candidate = self.generated_candidate(repo, old_run)
+        self.assertEqual(candidate["decision"], "retain")
+
+    def test_inventory_does_not_open_a_special_file(self) -> None:
+        import stat as stat_module
+
+        run = self.tempdir / "special-run"
+        run.mkdir()
+        (run / "pipe").write_bytes(b"four")
+        real_lstat = Path.lstat
+
+        def as_fifo(target: Path) -> os.stat_result:
+            info = real_lstat(target)
+            if target.name != "pipe":
+                return info
+            return os.stat_result((stat_module.S_IFIFO | 0o600, *tuple(info)[1:]))
+
+        with patch.object(Path, "lstat", as_fifo), patch.object(hygiene_core, "file_digest") as digest:
+            inv = hygiene_core.path_inventory(run, contents=True)
+        digest.assert_not_called()
+        self.assertEqual(inv["unread"], 1)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFOs are a POSIX feature")
+    def test_inventory_finishes_on_a_real_fifo(self) -> None:
+        run = self.tempdir / "fifo-run"
+        run.mkdir()
+        os.mkfifo(run / "pipe", 0o600)
+        self.assertEqual(hygiene_core.path_inventory(run, contents=True)["unread"], 1)
+
+    def test_inventory_does_not_read_a_file_that_replaced_the_one_it_looked_at(self) -> None:
+        real_lstat = Path.lstat
+        for kind in ("another_file", "link_out"):
+            with self.subTest(kind=kind):
+                run = self.tempdir / f"replaced-{kind}"
+                run.mkdir()
+                (run / "summary.md").write_bytes(b"four")
+                outside = self.tempdir / f"outside-{kind}"
+                outside.write_bytes(b"else")
+                if kind == "link_out":
+                    try:
+                        os.symlink(outside, self.tempdir / "link-out")
+                    except OSError as exc:
+                        self.skipTest(f"file symlinks are not available: {exc}")
+                replacement = self.tempdir / "link-out" if kind == "link_out" else outside
+
+                def replace_after_the_look(target: Path) -> os.stat_result:
+                    info = real_lstat(target)
+                    if target.name == "summary.md" and os.path.lexists(replacement):
+                        os.replace(replacement, target)
+                    return info
+
+                with patch.object(Path, "lstat", replace_after_the_look):
+                    inv = hygiene_core.path_inventory(run, contents=True)
+                self.assertEqual(inv["unread"], 1)
+
+    def test_inventory_names_are_distinct_for_distinct_paths(self) -> None:
+        # Oracle: the path's own parts. On POSIX a backslash is part of a name, not a separator.
+        parts = ("a", "b", "a\\b", "a\\", "\\b", " a", "a ")
+        paths = [(first,) for first in parts] + [(first, second) for first in parts for second in parts]
+        names = {hygiene_core.inventory_name(PurePosixPath(*path)) for path in paths}
+        self.assertEqual(len(names), len(paths))
+
+    @unittest.skipIf(os.name == "nt", "a name cannot hold a backslash on NTFS")
+    def test_inventory_digest_tells_a_backslash_name_from_a_nested_one(self) -> None:
+        run = self.tempdir / "backslash-run"
+        (run / "a").mkdir(parents=True)
+        (run / "a\\b").write_bytes(b"four")
+        first = hygiene_core.path_inventory(run, contents=True)
+        os.replace(run / "a\\b", run / "a" / "b")
+        self.assertNotEqual(hygiene_core.path_inventory(run, contents=True)["entries_digest"], first["entries_digest"])
+
+    def test_config_refuses_every_kind_of_control_character_in_a_path(self) -> None:
+        for code in (*range(32), 127, *range(128, 160)):
+            with self.subTest(code=code):
+                value = f".claude-state/night{chr(code)}shift"
+                problem = hygiene_core.validate_repo_relative_value(value, "state_root")
+                self.assertIn("control characters", str(problem))
 
     def test_stash_promote_runs_the_post_checkout_hook_once(self) -> None:
         fx = self.renumbered_stash_fixture()
