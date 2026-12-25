@@ -4,13 +4,17 @@
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
 
+#include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/ModalPromptHold.h"
+#include "../../platform/qt/PromptGates.h"
 
 #include <QFile>
 #include <QString>
 #include <QTextStream>
 
+#include <deque>
 #include <functional>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -40,6 +44,96 @@ QString functionText( const QString &source, const QString &signature )
 void runAll( const std::vector<std::function<void()>> &held )
 {
     for( const auto &work : held ) work();
+}
+
+// The two gates as MainWindow uses them, with the real analysis pump. The test opens and closes them; work that the
+// analysis held comes back on a later turn, as MainWindow posts it.
+struct TwoGates
+{
+    explicit TwoGates( look_assist_pump::AnalysisWorker *analysisWorker ) : worker( analysisWorker ) {}
+
+    void openDialog() { dialogs.begin(); ++openDialogs; }
+    void closeDialog() { --openDialogs; runAll( dialogs.end() ); }
+    void openAnalysis() { analysis.beginSession( worker ); }
+    void closeAnalysis()
+    {
+        ++analysisCloses;
+        for( const auto &work : analysis.endSession() ) posted.push_back( work );
+    }
+    void turn()
+    {
+        if( posted.empty() ) return;
+        const std::function<void()> work = posted.front();
+        posted.pop_front();
+        ++turns;
+        work();
+    }
+    bool bothOpen() const { return openDialogs == 0 && !analysis.sessionOpen(); }
+    void arrive( const std::string &name )
+    {
+        prompts.run( [this, name]() {
+            if( !bothOpen() ) ranBehindAGate = true;
+            ran.push_back( name );
+        } );
+    }
+    void openEverything()
+    {
+        while( openDialogs > 0 ) closeDialog();
+        if( analysis.sessionOpen() ) closeAnalysis();
+        for( int i = 0; i < 8 && !posted.empty(); ++i ) turn();
+    }
+
+    look_assist_pump::AnalysisWorker *worker;
+    ModalPromptHold dialogs;
+    look_assist_pump::AnalysisPump analysis;
+    PromptGates<look_assist_pump::AnalysisPump> prompts{ dialogs, analysis };
+    std::deque<std::function<void()>> posted;
+    Order ran;
+    int openDialogs = 0;
+    int analysisCloses = 0;
+    int turns = 0;
+    bool ranBehindAGate = false;
+};
+
+// D and d open and close a dialog, S and s an analysis, T is one turn of the event loop, 1 and 2 are the work arriving.
+// Returns what went wrong, or nothing.
+std::string faultOf( const std::string &steps, look_assist_pump::AnalysisWorker *worker )
+{
+    TwoGates gates( worker );
+    Order arrived;
+    for( const char step : steps )
+    {
+        switch( step )
+        {
+        case 'D': gates.openDialog(); break;
+        case 'd': gates.closeDialog(); break;
+        case 'S': gates.openAnalysis(); break;
+        case 's': gates.closeAnalysis(); break;
+        case 'T': gates.turn(); break;
+        default:
+            arrived.push_back( std::string( 1, step ) );
+            gates.arrive( arrived.back() );
+        }
+        if( gates.bothOpen() && gates.posted.empty() && gates.ran != arrived ) return "work stayed behind two open gates";
+    }
+    gates.openEverything();
+    if( gates.ranBehindAGate ) return "work ran behind a closed gate";
+    if( !gates.posted.empty() ) return "work never settled";
+    if( gates.ran != arrived ) return gates.ran.size() == arrived.size() ? "arrival order lost" : "not run exactly once";
+    if( gates.turns > gates.analysisCloses ) return "woken more often than the analysis ended";
+    return std::string();
+}
+
+// Every order of the steps up to the given length: at most two dialogs in each other, one analysis, two pieces of work.
+void collectOrders( const std::string &steps, size_t length, int dialogs, bool analysis, int works, std::vector<std::string> &out )
+{
+    if( works > 0 ) out.push_back( steps );
+    if( steps.size() == length ) return;
+    if( dialogs < 2 ) collectOrders( steps + 'D', length, dialogs + 1, analysis, works, out );
+    if( dialogs > 0 ) collectOrders( steps + 'd', length, dialogs - 1, analysis, works, out );
+    collectOrders( steps + ( analysis ? 's' : 'S' ), length, dialogs, !analysis, works, out );
+    if( !steps.empty() ) collectOrders( steps + 'T', length, dialogs, analysis, works, out );
+    if( works < 2 ) collectOrders( steps + ( works == 0 ? '1' : '2' ), length, dialogs, analysis, works + 1, out );
 }
 
 } // namespace
@@ -104,6 +198,99 @@ TEST(ModalPromptHold, HeldWorkReadsItsConditionsWhenItRuns)
     ASSERT_TRUE( order.empty() );
 }
 
+// A second Transcode and Import can start from the event pump of the first one's import, and end before it.
+TEST(ModalPromptHold, ASecondDialogThatEndsFirstDoesNotReleaseTheFirstOnesWork)
+{
+    ModalPromptHold hold;
+    Order order;
+    hold.begin();
+    hold.runOrHold( [&order]() { order.push_back( "prompt" ); } );
+    hold.begin();
+    runAll( hold.end() );
+    order.push_back( "second closed" );
+    hold.runOrHold( [&order]() { order.push_back( "late prompt" ); } );
+    order.push_back( "first imported" );
+    runAll( hold.end() );
+    ASSERT_TRUE( order == ( Order{ "second closed", "first imported", "prompt", "late prompt" } ) );
+    ASSERT_TRUE( hold.end().empty() );
+}
+
+TEST(ModalPromptHold, ThreeDialogsInEachOtherReleaseOnlyAtTheOutermostEnd)
+{
+    ModalPromptHold hold;
+    Order order;
+    for( const char *name : { "first", "second", "third" } )
+    {
+        hold.begin();
+        hold.runOrHold( [&order, name]() { order.push_back( name ); } );
+    }
+    runAll( hold.end() );
+    ASSERT_TRUE( order.empty() );
+    runAll( hold.end() );
+    ASSERT_TRUE( order.empty() );
+    runAll( hold.end() );
+    ASSERT_TRUE( order == ( Order{ "first", "second", "third" } ) );
+}
+
+TEST(ModalPromptHold, AnEndWithoutABeginLeavesTheNextHoldWhole)
+{
+    ModalPromptHold hold;
+    Order order;
+    ASSERT_TRUE( hold.end().empty() );
+    ASSERT_TRUE( hold.end().empty() );
+    hold.begin();
+    hold.runOrHold( [&order]() { order.push_back( "prompt" ); } );
+    ASSERT_TRUE( order.empty() );
+    runAll( hold.end() );
+    ASSERT_TRUE( order == ( Order{ "prompt" } ) );
+}
+
+// The result waits for the analysis. The analysis ends, and the dialog opens before the result comes back.
+TEST(PromptGates, WorkThatWaitedForTheAnalysisStillWaitsForADialogOpenedSince)
+{
+    look_assist_pump::AnalysisWorker worker;
+    TwoGates gates( &worker );
+    gates.openAnalysis();
+    gates.arrive( "prompt" );
+    gates.closeAnalysis();
+    gates.openDialog();
+    gates.turn();
+    ASSERT_TRUE( gates.ran.empty() );
+    gates.closeDialog();
+    ASSERT_TRUE( gates.ran == ( Order{ "prompt" } ) );
+}
+
+TEST(PromptGates, WorkRunsOnceInArrivalOrderAndOnlyWithBothGatesOpenInEveryOrder)
+{
+    look_assist_pump::AnalysisWorker worker;
+    std::vector<std::string> orders;
+    collectOrders( std::string(), 8, 0, false, 0, orders );
+    size_t faults = 0;
+    std::string first;
+    for( const std::string &steps : orders )
+    {
+        const std::string fault = faultOf( steps, &worker );
+        if( fault.empty() ) continue;
+        if( ++faults == 1 ) first = steps + ": " + fault;
+    }
+    std::cout << "[prompt-gates] orders=" << orders.size() << " faults=" << faults << " first=" << first << "\n";
+    ASSERT_TRUE( orders.size() > 1000 );
+    ASSERT_TRUE( first.empty() );
+}
+
+// A prompt keeps an event loop of its own. What arrives meanwhile waits for it, or the two would be stacked.
+TEST(PromptGates, WorkThatArrivesWhileAPromptIsUpRunsAfterIt)
+{
+    look_assist_pump::AnalysisWorker worker;
+    TwoGates gates( &worker );
+    gates.prompts.run( [&gates]() {
+        gates.ran.push_back( "first opens" );
+        gates.arrive( "second" );
+        gates.ran.push_back( "first closes" );
+    } );
+    ASSERT_TRUE( gates.ran == ( Order{ "first opens", "first closes", "second" } ) );
+}
+
 TEST(ModalPromptHoldWiring, TheTranscodeDialogHoldsPromptsUntilItsFilesAreImported)
 {
     const QString body = functionText( sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) ),
@@ -112,24 +299,49 @@ TEST(ModalPromptHoldWiring, TheTranscodeDialogHoldsPromptsUntilItsFilesAreImport
     const int begin = body.indexOf( QStringLiteral( "m_modalPromptHold.begin();" ) );
     // The release is a scope guard, so it runs after the last statement and on every other way out.
     const int guard = body.indexOf( QStringLiteral( "qScopeGuard(" ) );
-    const int release = body.indexOf( QStringLiteral( "m_modalPromptHold.end() ) m_lookAssistPump.runOrHold( work );" ) );
+    const int release = body.indexOf( QStringLiteral( "for( const auto &work : m_modalPromptHold.end() ) work();" ) );
     const int exec = body.indexOf( QStringLiteral( "pTranscode->exec();" ) );
     const int import = body.indexOf( QStringLiteral( "openMlvSet( list );" ) );
     ASSERT_TRUE( begin >= 0 && guard > begin && release > guard && exec > release && import > exec );
 }
 
-TEST(ModalPromptHoldWiring, TheWholeUpdateCompletionGoesThroughTheHold)
+TEST(ModalPromptHoldWiring, TheWholeUpdateCompletionGoesThroughBothGates)
 {
     const QString body = functionText( sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) ),
                                        QStringLiteral( "void MainWindow::updateCheck(" ) );
     ASSERT_TRUE( !body.isEmpty() );
     const int completion = body.indexOf( QStringLiteral( "&Updater::checkFinished" ) );
     ASSERT_TRUE( completion >= 0 );
-    const int hold = body.indexOf( QStringLiteral( "m_modalPromptHold.runOrHold(" ), completion );
-    const int pump = body.indexOf( QStringLiteral( "m_lookAssistPump.runOrHold(" ), completion );
-    const int conditions = body.indexOf( QStringLiteral( "if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;" ), completion );
+    const int gates = body.indexOf( QStringLiteral( "m_promptGates.run(" ), completion );
+    // The conditions come before the checker is taken: a result that is out of date must not take a newer check's checker.
+    const int conditions = body.indexOf( QStringLiteral( "if( !m_startupCheck.mayRun( ticket ) ) return;" ), gates );
+    const int taken = body.indexOf( QStringLiteral( "m_pUpdateChecker = nullptr;" ), completion );
     const int focusPixels = body.indexOf( QStringLiteral( "checkFocusPixelUpdate();" ), completion );
-    ASSERT_TRUE( hold > completion && pump > hold && conditions > pump && focusPixels > conditions );
+    ASSERT_TRUE( gates > completion && conditions > gates && taken > conditions && focusPixels > taken );
+}
+
+TEST(ModalPromptHoldWiring, OnlyACheckThatSucceededRecordsTheDayAndAFailedOneLeavesTheStartupCheckArmed)
+{
+    const QString source = sourceText( QStringLiteral( "platform/qt/MainWindow.cpp" ) );
+    const QString record = QStringLiteral( "set.setValue( \"lastUpdateCheck\", QDate::currentDate().toString() );" );
+    ASSERT_EQ( static_cast<int>( source.count( record ) ), 2 );
+
+    const QString shared = functionText( source, QStringLiteral( "void MainWindow::showUpdateDialog(" ) );
+    const int opened = shared.indexOf( QStringLiteral( "m_startupCheck.dialogOpened();" ) );
+    const int exec = shared.indexOf( QStringLiteral( "dialog.exec();" ) );
+    const int closed = shared.indexOf( QStringLiteral( "if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) )" ) );
+    const int recorded = shared.indexOf( record );
+    const int focusPixels = shared.indexOf( QStringLiteral( "checkFocusPixelUpdate();" ) );
+    const int rearmed = shared.indexOf( QStringLiteral( "if( m_startupCheck.owed() ) armStartupUpdateCheck();" ) );
+    ASSERT_TRUE( opened >= 0 && exec > opened && closed > exec && recorded > closed && focusPixels > recorded && rearmed > focusPixels );
+
+    const QString automatic = functionText( source, QStringLiteral( "void MainWindow::updateCheck(" ) );
+    const int answered = automatic.indexOf( QStringLiteral( "const bool dayChecked = m_startupCheck.answered( success );" ) );
+    const int guarded = automatic.indexOf( QStringLiteral( "if( !dayChecked ) return;" ) );
+    ASSERT_TRUE( answered >= 0 && guarded > answered && automatic.indexOf( record ) > guarded );
+
+    const QString armed = functionText( source, QStringLiteral( "void MainWindow::armStartupUpdateCheck(" ) );
+    ASSERT_TRUE( armed.contains( QStringLiteral( "if( m_startupCheck.mayRun( ticket ) ) updateCheck();" ) ) );
 }
 
 TEST(ModalPromptHoldWiring, TheStartupResultIsHandedToTheUpdateDialog)

@@ -51,7 +51,8 @@ void Updater::checkForUpdatesAsync( void )
     m_changelog.clear();
     m_downloadUrl.clear();
     m_cancelled = false;
-    if( !m_finishedChangelog.empty() )
+    m_checkSucceeded = !m_finishedChangelog.empty();
+    if( m_checkSucceeded )
     {
         m_changelog.swap( m_finishedChangelog );
         m_downloadUrl.swap( m_finishedDownloadUrl );
@@ -67,6 +68,7 @@ void Updater::setFinishedResult( const ChangeLog &changelog, const QString &down
 {
     m_finishedChangelog = changelog;
     m_finishedDownloadUrl = downloadUrl;
+    m_checkSucceeded = !changelog.empty();
 }
 
 void Updater::cancel( void )
@@ -125,6 +127,7 @@ void Updater::onDownloadsFinished( bool success )
                               m_url.toString() });
     }
 
+    m_checkSucceeded = true;
     emit checkFinished( available, true );
 }
 

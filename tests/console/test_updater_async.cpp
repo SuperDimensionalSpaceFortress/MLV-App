@@ -1,4 +1,5 @@
 #include "../common/minitest.h"
+#include "../../platform/qt/Updater/StartupUpdateCheck.h"
 #include "../../platform/qt/Updater/Updater.h"
 
 #include <QByteArray>
@@ -496,6 +497,116 @@ TEST(UpdaterAsync, AnEmptyFinishedResultLeavesTheCheckItsOwnRequest)
     nam.replies[0]->finishNow(false, QByteArray());
     ASSERT_EQ(res.count, 1);
     ASSERT_FALSE(res.lastSuccess);
+}
+
+namespace {
+
+enum class ManualEnd { Failed, ClosedEarly, Succeeded, UpToDate };
+struct ManualOutcome {
+    bool dayRecorded = false;
+    bool runsOverTheDialog = false; // the startup timer, or the result of a startup check that was under way
+    bool oldTicketRuns = false;
+    bool startupCanStillRun = false;
+};
+
+// One manual check with the startup check armed, in MainWindow's order of calls. The dialog is stood in for by the
+// checker it owns; closing the dialog cancels that checker, whatever it has reported.
+ManualOutcome runManualCheck(ManualEnd end)
+{
+    QTemporaryDir dir;
+    UpdaterFakeNetworkManager nam;
+    Updater dialogUpdater(nullptr,
+                          QUrl(QStringLiteral("https://example.invalid/releases")),
+                          QStringLiteral("1.0.0"),
+                          &nam,
+                          dir.filePath(QStringLiteral("releases")));
+    StartupUpdateCheck startup;
+    startup.schedule();
+    const quint64 armed = startup.ticket();
+    ManualOutcome outcome;
+
+    startup.dialogOpened();
+    dialogUpdater.checkForUpdatesAsync();
+    outcome.runsOverTheDialog = startup.mayRun(armed) || startup.mayRun(startup.ticket());
+    if (end == ManualEnd::Failed) {
+        nam.replies.last()->finishNow(false, QByteArray());
+    } else if (end == ManualEnd::Succeeded) {
+        nam.replies.last()->finishNow(true, R"([{"tag_name":"1.2.0","body":"Fixes","html_url":"https://example.invalid/r/1.2.0"}])");
+    } else if (end == ManualEnd::UpToDate) {
+        nam.replies.last()->finishNow(true, "[]");
+    }
+    dialogUpdater.cancel();
+    outcome.dayRecorded = startup.dialogClosed(dialogUpdater.checkSucceeded());
+
+    outcome.oldTicketRuns = startup.mayRun(armed);
+    outcome.startupCanStillRun = startup.owed() && startup.mayRun(startup.ticket());
+    return outcome;
+}
+
+} // namespace
+
+TEST(StartupUpdateCheck, OnlyAManualCheckThatSucceededStandsInForTheStartupCheck)
+{
+    for (const ManualEnd end : {ManualEnd::Failed, ManualEnd::ClosedEarly, ManualEnd::Succeeded, ManualEnd::UpToDate}) {
+        const bool succeeded = end == ManualEnd::Succeeded || end == ManualEnd::UpToDate;
+        const ManualOutcome outcome = runManualCheck(end);
+        ASSERT_EQ(outcome.dayRecorded, succeeded);
+        ASSERT_EQ(outcome.startupCanStillRun, !succeeded);
+        // The startup check never comes up over the dialog, and the old timer is replaced, not run as well.
+        ASSERT_FALSE(outcome.runsOverTheDialog);
+        ASSERT_FALSE(outcome.oldTicketRuns);
+    }
+}
+
+TEST(StartupUpdateCheck, WithNoStartupCheckArmedAFailedManualCheckStartsNone)
+{
+    StartupUpdateCheck startup;
+    startup.dialogOpened();
+    ASSERT_FALSE(startup.dialogClosed(false));
+    ASSERT_FALSE(startup.owed());
+    ASSERT_FALSE(startup.mayRun(startup.ticket()));
+}
+
+// The startup check answers once per launch: a failure leaves the day open for the next launch and is not tried again.
+TEST(StartupUpdateCheck, AnAnswerEndsTheStartupCheckAndOnlyASuccessRecordsTheDay)
+{
+    for (const bool success : {false, true}) {
+        StartupUpdateCheck startup;
+        startup.schedule();
+        ASSERT_TRUE(startup.mayRun(startup.ticket()));
+        ASSERT_EQ(startup.answered(success), success);
+        ASSERT_FALSE(startup.owed());
+        startup.dialogOpened();
+        startup.dialogClosed(false);
+        ASSERT_FALSE(startup.owed());
+        ASSERT_FALSE(startup.mayRun(startup.ticket()));
+    }
+}
+
+// A dialog that shows the startup check's own result has succeeded, even when it is closed before it reports.
+TEST(StartupUpdateCheck, AHandedOverResultCountsAsASuccessfulCheck)
+{
+    QTemporaryDir dir;
+    UpdaterFakeNetworkManager nam;
+    Updater updater(nullptr,
+                    QUrl(QStringLiteral("https://example.invalid/releases")),
+                    QStringLiteral("1.0.0"),
+                    &nam,
+                    dir.filePath(QStringLiteral("releases")));
+    ASSERT_FALSE(updater.checkSucceeded());
+    updater.setFinishedResult(Updater::ChangeLog(), QString());
+    ASSERT_FALSE(updater.checkSucceeded());
+    updater.setFinishedResult({{QStringLiteral("1.2.0"), QStringLiteral("Fixes"), QString()}}, QStringLiteral("https://example.invalid/r/1.2.0"));
+    ASSERT_TRUE(updater.checkSucceeded());
+    updater.checkForUpdatesAsync();
+    updater.cancel();
+    ASSERT_TRUE(updater.checkSucceeded());
+
+    // A later check stands on its own answer.
+    updater.checkForUpdatesAsync();
+    ASSERT_FALSE(updater.checkSucceeded());
+    nam.replies.last()->finishNow(false, QByteArray());
+    ASSERT_FALSE(updater.checkSucceeded());
 }
 
 #include "test_updater_async.moc"

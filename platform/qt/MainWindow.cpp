@@ -3205,11 +3205,8 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QString date = set.value( "lastUpdateCheck", QString( "" ) ).toString();
     if( ui->actionAutoCheckForUpdates->isChecked() && date != QDate::currentDate().toString() )
     {
-        const quint64 gen = m_updateCheckGeneration;
-        QTimer::singleShot( 1000, this, [this, gen]() {
-            if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
-            updateCheck();
-        } );
+        m_startupCheck.schedule();
+        armStartupUpdateCheck();
     }
 
     //Temp invisible
@@ -46767,7 +46764,7 @@ void MainWindow::on_actionCheckForUpdates_triggered( void )
 
 void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl )
 {
-    if( m_manualUpdateDialogOpen ) return;
+    if( m_startupCheck.dialogOpen() ) return;
     // Cancel any in-flight automatic startup check so its completion cannot stack a second modal
     // updater or focus-pixel prompt on top of the manual dialog.
     if( m_pUpdateChecker )
@@ -46777,33 +46774,45 @@ void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QStrin
         checker->cancel();
         checker->deleteLater();
     }
-    ++m_updateCheckGeneration;
-    m_manualUpdateDialogOpen = true;
+    m_startupCheck.dialogOpened();
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
     dialog.setFinishedResult( found, downloadUrl );
     dialog.exec();
-    m_manualUpdateDialogOpen = false;
-
-    auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-    set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    if( m_startupCheck.dialogClosed( dialog.checkSucceeded() ) )
+    {
+        auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+        set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+    }
 
     checkFocusPixelUpdate();
+
+    // The dialog superseded a startup check and did not answer in its place. After the focus-pixel prompt, so the two
+    // cannot come up over each other.
+    if( m_startupCheck.owed() ) armStartupUpdateCheck();
+}
+
+void MainWindow::armStartupUpdateCheck( void )
+{
+    const quint64 ticket = m_startupCheck.ticket();
+    QTimer::singleShot( 1000, this, [this, ticket]() {
+        if( m_startupCheck.mayRun( ticket ) ) updateCheck();
+    } );
 }
 
 //Autocheck for updates told there is an update
 void MainWindow::updateCheck(void)
 {
-    if( m_manualUpdateDialogOpen )
+    // The preference is read again: it can be switched off between arming and running.
+    if( m_startupCheck.dialogOpen() || !ui->actionAutoCheckForUpdates->isChecked() )
     {
         return;
     }
 
+    const quint64 ticket = m_startupCheck.ticket();
     if( m_lookAssistPump.pumping() )
     {
-        const quint64 gen = m_updateCheckGeneration;
-        m_lookAssistPump.hold( [this, gen]() {
-            if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
-            updateCheck();
+        m_lookAssistPump.hold( [this, ticket]() {
+            if( m_startupCheck.mayRun( ticket ) ) updateCheck();
         } );
         return;
     }
@@ -46813,30 +46822,26 @@ void MainWindow::updateCheck(void)
         return;
     }
 
-    const quint64 gen = m_updateCheckGeneration;
     m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
-    connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, gen](bool available, bool success) {
-        // All of it waits while the Transcode and Import dialog is open, or its prompts would keep that dialog from importing.
-        m_modalPromptHold.runOrHold( [this, gen, available, success]() {
+    connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, ticket](bool available, bool success) {
+        // All of it waits while the Transcode and Import dialog is open, or its prompts would keep that dialog from
+        // importing, and while an analysis is open.
+        m_promptGates.run( [this, ticket, available, success]() {
+            // Before the checker is taken: a dialog opened since has cancelled this one, and a newer check may be running.
+            if( !m_startupCheck.mayRun( ticket ) ) return;
             Updater *checker = m_pUpdateChecker;
             m_pUpdateChecker = nullptr;
             const Updater::ChangeLog found = checker ? checker->getUpdateChangelog() : Updater::ChangeLog();
             const QString downloadUrl = checker ? checker->getDownloadUrl() : QString();
             if( checker ) checker->deleteLater();
 
-            m_lookAssistPump.runOrHold( [this, gen, available, success, found, downloadUrl]() {
-                if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
-                if( !success )
-                {
-                    checkFocusPixelUpdate();
-                    return;
-                }
-                if( available ) showUpdateDialog( found, downloadUrl );
-                else checkFocusPixelUpdate();
+            const bool dayChecked = m_startupCheck.answered( success );
+            if( available ) showUpdateDialog( found, downloadUrl );
+            else checkFocusPixelUpdate();
+            if( !dayChecked ) return;
 
-                auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-                set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
-            } );
+            auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+            set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
         } );
     });
     m_pUpdateChecker->checkForUpdatesAsync();
@@ -47442,7 +47447,7 @@ void MainWindow::on_actionTranscodeAndImport_triggered()
     TranscodeDialog *pTranscode = new TranscodeDialog( this );
     m_modalPromptHold.begin();
     const auto releasePrompts = qScopeGuard( [this]() {
-        for( const auto &work : m_modalPromptHold.end() ) m_lookAssistPump.runOrHold( work );
+        for( const auto &work : m_modalPromptHold.end() ) work();
     } );
     pTranscode->exec();
     QStringList list = pTranscode->importList();

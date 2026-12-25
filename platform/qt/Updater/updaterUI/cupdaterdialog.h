@@ -17,6 +17,8 @@ public:
 
     // Call before exec(): the dialog shows this update and makes no request of its own.
     void setFinishedResult( const Updater::ChangeLog &found, const QString &downloadUrl );
+    // Read after exec(): false when the check failed or the dialog was closed before its answer.
+    bool checkSucceeded( void ) const { return _updater.checkSucceeded(); }
 
 private slots:
     void checkUpdate( void );

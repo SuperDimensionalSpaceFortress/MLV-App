@@ -195,7 +195,9 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
     $$REPO_ROOT/platform/qt/Updater/Updater.h \
+    $$REPO_ROOT/platform/qt/Updater/StartupUpdateCheck.h \
     $$REPO_ROOT/platform/qt/ModalPromptHold.h \
+    $$REPO_ROOT/platform/qt/PromptGates.h \
     $$REPO_ROOT/platform/qt/TranscodeJobRunner.h \
     $$REPO_ROOT/platform/qt/GpuExportProof.h \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \

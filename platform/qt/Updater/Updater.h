@@ -42,6 +42,8 @@ public:
     void setFinishedResult( const ChangeLog &changelog, const QString &downloadUrl );
     void cancel( void );
     bool isChecking( void ) const { return m_inFlight; }
+    // The latest check got a usable answer. Stays true when cancel() follows the answer; a handed-over result counts.
+    bool checkSucceeded( void ) const { return m_checkSucceeded; }
     ChangeLog getUpdateChangelog( void ){ return m_changelog; }
     QString getDownloadUrl( void ){ return m_downloadUrl; }
 
@@ -63,6 +65,7 @@ private:
     QString m_finishedDownloadUrl;
     bool m_inFlight = false;
     bool m_cancelled = false;
+    bool m_checkSucceeded = false;
     quint64 m_requestGeneration = 0;
 };
 
