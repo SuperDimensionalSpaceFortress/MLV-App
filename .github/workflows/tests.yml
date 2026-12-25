@@ -35,6 +35,16 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           ref: ${{ env.ROUTER_HEAD }}
+        # CI-CHECKOUT-STALL-BOUND-1, for every checkout step in this file. The action repeats a
+        # fetch that FAILS but waits for ever on one that HANGS. With these two variables git
+        # fails a transfer that stays under 1000 bytes/s for 120 s, so the action's three
+        # attempts end in about 7 min. The step limit is the backstop for any other wait; it is
+        # above the slowest successful checkout measured (1015 s). This job's own limit is 10
+        # minutes, so its step limit is 8.
+        timeout-minutes: 8
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -126,6 +136,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -216,6 +230,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -305,6 +323,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -346,6 +368,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -398,6 +424,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -445,6 +475,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -512,6 +546,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -643,6 +681,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
           ref: ${{ env.EXPECTED_ROUTE_HEAD }}
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Verify exact product checkout binding
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -1250,6 +1292,10 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
           ref: ${{ env.EXPECTED_ROUTE_HEAD }}
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Verify exact GUI checkout binding
         shell: pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true; . '{0}'"
@@ -1380,6 +1426,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
+        timeout-minutes: 20
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
 
       - name: Set up Python
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6

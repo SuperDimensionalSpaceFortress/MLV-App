@@ -40,6 +40,11 @@ jobs:
     - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       with:
         persist-credentials: false
+      # CI-CHECKOUT-STALL-BOUND-1: give up on a stalled fetch (see tests.yml).
+      timeout-minutes: 20
+      env:
+        GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+        GIT_HTTP_LOW_SPEED_TIME: "120"
 
     - name: Install llvm & Qt & OpenSSL
       uses: ConorMacBride/install-package@3e7ad059e07782ee54fa35f827df52aae0626f30 # v1.1.0

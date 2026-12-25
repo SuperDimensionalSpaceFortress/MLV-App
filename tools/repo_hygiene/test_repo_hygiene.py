@@ -192,6 +192,105 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
     return timeouts
 
 
+# CI-CHECKOUT-STALL-BOUND-1. On 2026-12-25 three hosted jobs hung in the checkout's `git fetch`
+# until their 30 or 50 minute job limit cancelled them. actions/checkout repeats a fetch that
+# FAILS (three attempts, 10-20 s apart) but waits for ever on one that HANGS, so git itself has
+# to give up on a stalled transfer. The step limit is the backstop for any other wait. It stays
+# above the slowest successful checkout measured on 2026-12-25 (1015 s).
+CHECKOUT_MAX_STEP_MINUTES = 20
+CHECKOUT_FETCH_ATTEMPTS = 3
+CHECKOUT_MAX_RETRY_WAIT_SECONDS = 20
+
+
+def checkout_bound_problems(workflow_text: str) -> list[str]:
+    """Every way a checkout step of this workflow can hang unbounded; empty when none can."""
+    lines = [
+        "" if line.lstrip().startswith("#") else line.rstrip()
+        for line in workflow_text.replace("\r\n", "\n").split("\n")
+    ]
+
+    def indent_of(line: str) -> int:
+        return len(line) - len(line.lstrip(" "))
+
+    job_starts = [i for i, line in enumerate(lines) if re.match(r"^  [A-Za-z0-9_-]+:(\s+#.*)?$", line)]
+    problems: list[str] = []
+    sites = 0
+    for index, line in enumerate(lines):
+        uses = re.match(r"^( *)(- +)?uses *: *[\"']?actions/checkout@", line)
+        if not uses:
+            continue
+        sites += 1
+        where = f"line {index + 1}"
+        key_indent = len(uses.group(1)) + len(uses.group(2) or "")
+        start = index
+        while not lines[start].lstrip().startswith("- ") or indent_of(lines[start]) != key_indent - 2:
+            start -= 1
+        end = index + 1
+        while end < len(lines) and (not lines[end] or indent_of(lines[end]) >= key_indent):
+            end += 1
+        # The step's own keys all at one indent, the `- ` of its first key read as indentation.
+        step = [lines[start].replace("- ", "  ", 1), *lines[start + 1 : end]]
+
+        keys: dict[str, list[tuple[str, list[str]]]] = {}
+        for position, entry in enumerate(step):
+            key = re.match(rf"^ {{{key_indent}}}([A-Za-z-]+) *:(.*)$", entry)
+            if not key:
+                continue
+            children: list[str] = []
+            for child in step[position + 1 :]:
+                if child and indent_of(child) <= key_indent:
+                    break
+                children.append(child)
+            keys.setdefault(key.group(1), []).append((key.group(2).split(" #")[0].strip(), children))
+
+        if "continue-on-error" in keys:
+            problems.append(f"{where}: a failed checkout must fail the job (continue-on-error)")
+
+        minutes = None
+        declared = keys.get("timeout-minutes", [])
+        if len(declared) != 1 or not re.fullmatch(r"[1-9][0-9]*", declared[0][0]):
+            problems.append(f"{where}: the step needs one literal timeout-minutes")
+        else:
+            minutes = int(declared[0][0])
+            if minutes > CHECKOUT_MAX_STEP_MINUTES:
+                problems.append(f"{where}: timeout-minutes {minutes} exceeds {CHECKOUT_MAX_STEP_MINUTES}")
+            job_start = max((i for i in job_starts if i < start), default=None)
+            job_end = min((i for i in job_starts if i > start), default=len(lines))
+            job_limit = None
+            if job_start is not None:
+                job_limit = re.search(
+                    r"(?m)^    timeout-minutes: *([0-9]+)(\s+#.*)?$", "\n".join(lines[job_start:job_end])
+                )
+            if job_limit is None or minutes >= int(job_limit.group(1)):
+                problems.append(f"{where}: timeout-minutes {minutes} must be under the job's own limit")
+
+        env = keys.get("env", [])
+        stall: dict[str, int] = {}
+        if len(env) == 1 and env[0][0] == "":
+            for name in ("GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME"):
+                values = [
+                    found.group(1)
+                    for child in env[0][1]
+                    if (found := re.match(rf"^ {{{key_indent + 2}}}{name} *: *(.*?)( +#.*)?$", child))
+                ]
+                # git reads 0 as "never give up".
+                if len(values) == 1 and re.fullmatch(r"([\"']?)[1-9][0-9]*\1", values[0]):
+                    stall[name] = int(values[0].strip("\"'"))
+        if len(stall) != 2:
+            problems.append(f"{where}: the step's env needs positive GIT_HTTP_LOW_SPEED_LIMIT and _TIME")
+        elif minutes is not None:
+            worst = CHECKOUT_FETCH_ATTEMPTS * stall["GIT_HTTP_LOW_SPEED_TIME"] + (
+                CHECKOUT_FETCH_ATTEMPTS - 1
+            ) * CHECKOUT_MAX_RETRY_WAIT_SECONDS
+            if worst >= minutes * 60:
+                problems.append(f"{where}: {worst} s of stalled attempts do not fit in {minutes} min")
+
+    mentions = sum(line.count("actions/checkout@") for line in lines)
+    if mentions != sites:
+        problems.append(f"{mentions} checkout mentions but {sites} readable steps")
+    return problems
+
+
 def merge_group_trigger_problem(trigger_section: str) -> str | None:
     """Why the workflow's trigger block is not the merge-group run on every master commit, or None."""
     if "  merge_group:\n    types: [checks_requested]\n" not in trigger_section:
@@ -2857,6 +2956,61 @@ class RepoHygieneTests(unittest.TestCase):
             {7},
             "all artifact uploads must use the official Node 24-capable v7 action line",
         )
+
+    def test_every_checkout_step_gives_up_on_a_stalled_transfer(self) -> None:
+        workflow_dir = ROOT / ".github" / "workflows"
+        # factory-bridge.yml is not covered: demote-factory-bridge.ps1 pins its job body by hash,
+        # and in-tree Agent Bridge CI changes are suspended.
+        exempt = {"factory-bridge.yml"}
+        paths = [*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]
+        self.assertLessEqual(exempt, {path.name for path in paths})
+        sites = 0
+        for path in paths:
+            if path.name in exempt:
+                continue
+            workflow = path.read_text(encoding="utf-8")
+            sites += len(re.findall(r"(?m)^ *- uses: actions/checkout@", workflow))
+            with self.subTest(workflow=path.name):
+                self.assertEqual(checkout_bound_problems(workflow), [])
+        self.assertGreaterEqual(sites, 17)
+
+    def test_the_checkout_bound_reader_refuses_each_unbounded_form(self) -> None:
+        bounded = (
+            "jobs:\n"
+            "  one:\n"
+            "    timeout-minutes: 30\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@" + "a" * 40 + " # v5\n"
+            "        with:\n"
+            "          persist-credentials: false\n"
+            "        timeout-minutes: 20\n"
+            "        env:\n"
+            '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n'
+            '          GIT_HTTP_LOW_SPEED_TIME: "120"\n'
+            "      - run: echo\n"
+            "        timeout-minutes: 1\n"
+        )
+        self.assertEqual(checkout_bound_problems(bounded), [])
+        named = bounded.replace("      - uses:", "      - name: Check out\n        uses:")
+        self.assertEqual(checkout_bound_problems(named), [])
+        for label, old, new in (
+            ("no step limit", "        timeout-minutes: 20\n", ""),
+            ("limit only in a comment", "        timeout-minutes: 20", "        # timeout-minutes: 20"),
+            ("expression limit", "timeout-minutes: 20", "timeout-minutes: ${{ 20 }}"),
+            ("limit too long", "timeout-minutes: 20", "timeout-minutes: 21"),
+            ("limit not under the job's", "    timeout-minutes: 30", "    timeout-minutes: 20"),
+            ("job has no limit", "    timeout-minutes: 30\n", ""),
+            ("retries do not fit", "timeout-minutes: 20", "timeout-minutes: 6"),
+            ("no env", "        env:\n", "        with-env:\n"),
+            ("no speed limit", '          GIT_HTTP_LOW_SPEED_LIMIT: "1000"\n', ""),
+            ("speed time zero", 'LOW_SPEED_TIME: "120"', 'LOW_SPEED_TIME: "0"'),
+            ("misspelled", "GIT_HTTP_LOW_SPEED_TIME", "GIT_HTTP_LOW_SPEEDTIME"),
+            ("hidden failure", "        env:\n", "        continue-on-error: true\n        env:\n"),
+            ("flow-style step", "      - run: echo\n", "      - { uses: actions/checkout@v5 }\n"),
+        ):
+            with self.subTest(label=label):
+                self.assertIn(old, bounded)
+                self.assertNotEqual(checkout_bound_problems(bounded.replace(old, new, 1)), [])
 
     def test_linuxdeploy_downloads_are_fixed_and_checksum_verified(self) -> None:
         workflow_dir = ROOT / ".github" / "workflows"
