@@ -1147,7 +1147,7 @@ class HelperBehaviourTests(unittest.TestCase):
     # r4 (pass r3b A3): the older rows never go, so the stop polls to the end of its budget, where one slow listing reads as a failed one. Under
     # that seam (ffxRoot), the first listing begun after the root exited that shows the tree as it will stay is kept and every later poll gets
     # it, with no process query. As it will stay: of the root and its descendants since the baseline, a childless root leaves none listed; a
-    # root-only kill of a root with a child (ffxChildLives) leaves them listed and still running.
+    # root-only kill of a root with a child (ffxChildLives) leaves them listed and still running. And no possible orphan beside the injected rows.
     _KEEP_LISTING = KILL_TRIAL_ROWS_PS + (
         "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new(); $global:ffxSeenMs = $null\n"
         "$global:ffxRoot = $null; $global:ffxBase = @(); $global:ffxChildLives = $false; $global:ffxReplay = $null\n"
@@ -1157,7 +1157,7 @@ class HelperBehaviourTests(unittest.TestCase):
         "    $rows = @($Table | Where-Object { -not $before.Contains(\"$($_.id)/$($_.startUtc.Ticks)\") })\n"
         "    $tree = [System.Collections.Generic.HashSet[int]]::new(); [void]$tree.Add([int]$global:ffxRoot.Id)\n"
         "    do { $grew = $false; foreach ($r in $rows) { if ($tree.Contains([int]$r.parentId) -and $tree.Add([int]$r.id)) { $grew = $true } } } while ($grew)\n"
-        "    $new = @($rows | Where-Object { $tree.Contains([int]$_.id) })\n"
+        "    $new = @($rows | Where-Object { $tree.Contains([int]$_.id) }); $global:ffxTree = $tree\n"
         "    $gone = @($new | Where-Object { -not (Test-ListedProcessRuns $_.id $(if ($null -ne $_.startUtc) { $_.startUtc.Ticks })) })\n"
         "    $gone.Count -eq 0 -and ($new.Count -gt 0) -eq $global:ffxChildLives\n"
         "}\n"
@@ -1169,8 +1169,16 @@ class HelperBehaviourTests(unittest.TestCase):
         "    if ($null -ne $global:ffxReplay) { $table = $global:ffxReplay } else {\n"
         "      $exited = $null -ne $global:ffxRoot -and $global:ffxRoot.HasExited\n"
         "      $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld\n"
-        "      if ($exited -and (Test-FixtureSettled $table)) { $global:ffxReplay = $table } }\n"
+        "      if ($exited -and (Test-FixtureSettled $table) -and -not @(Get-FixtureStrays $table).Count) { $global:ffxReplay = $table } }\n"
         "    $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
+        # adversary 2cf6302e-A2: a possible orphan may exit, so a listing that holds one is not yet the tree as it will stay. By the module's
+        # own rule over the stop's listings; the injected rows never go and do not count.
+        "  function script:Get-FixtureStrays($Table) {\n"
+        "    $listings = [System.Collections.Generic.List[object]]::new(); $listings.Add(@($global:ffxBase))\n"
+        "    for ($n = 1; $n -lt $global:ffxTables.Count; $n++) { $listings.Add($global:ffxTables[$n]) }; $listings.Add(@($Table))\n"
+        "    $first = @{}; for ($n = 0; $n -lt $listings.Count; $n++) { foreach ($row in $listings[$n]) { $key = Get-PinnedPayloadIdentityKey $row; if ($null -ne $key -and -not $first.ContainsKey($key)) { $first[$key] = $n } } }\n"
+        "    $counted = [System.Collections.Generic.HashSet[int]]::new($global:ffxTree); foreach ($row in $global:ffxOld) { [void]$counted.Add([int]$row.id) }\n"
+        "    & $script:realOrphans -Table $Table -FirstSeen $first -Counted $counted }\n"
         "  function script:Get-PinnedPayloadPossibleOrphans { param([object[]]$Table, [hashtable]$FirstSeen, [System.Collections.Generic.HashSet[int]]$Counted) $found = @(& $script:realOrphans @PSBoundParameters); Save-SeenMs; $found } }\n"
     )
     # The stop's time is when its last poll was judged, on the stop's OWN clock: a harness pause before that clock started or after the stop
@@ -1352,9 +1360,11 @@ class HelperBehaviourTests(unittest.TestCase):
             "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
             "    $global:queries++; $post = $global:queries - 2; $global:harness\n"
             "    if ($post -le 0) { if ($global:queries -eq 2) { $global:rootRow; if ($env:FFX_CHILD) { $global:childRow } }; return }\n"
-            "    $good = if ($env:FFX_CASE -eq 'dying') { 2 } else { 1 }\n"
+            "    $good = if ($env:FFX_CASE -in 'dying', 'orphan') { 2 } else { 1 }\n"
             # 'root-runs' and 'reused' are never settled, so their later queries must be answered
             "    if ($post -gt $good -and $env:FFX_CASE -notin 'root-runs', 'reused') { throw 'listing past its bound' }\n"
+            # 'orphan': an unrelated new process with a dead parent, in the first listing after the kill only
+            "    if ($env:FFX_CASE -eq 'orphan' -and $post -eq 1) { Row 900301 900299 $self }\n"
             "    if ($env:FFX_CASE -eq 'lives' -or ($env:FFX_CASE -in 'dying', 'reused' -and $post -eq 1)) { $global:childRow } } }\n"
             + self._KEEP_LISTING
             + "$b = Get-PinnedPayloadBaseline\n"
@@ -1366,7 +1376,8 @@ class HelperBehaviourTests(unittest.TestCase):
             "[ordered]@{ killError = $r.killError; queries = $global:queries; polls = $global:ffxTables.Count; child = $global:childRow.id } | ConvertTo-Json -Compress\n"
         )
         # 'reused' under a root-only kill: the listed child's number is another running process's, so that listing is not the tree as it will stay
-        for case, child, queries in (("gone", "", 3), ("lives", "PING.EXE", 3), ("dying", "", 4), ("reused", "PING.EXE", None), ("root-runs", "", None)):
+        # 'orphan' (adversary 2cf6302e-A2): a listing that holds a possible orphan is not kept, so an orphan that exits is gone from the next one
+        for case, child, queries in (("gone", "", 3), ("lives", "PING.EXE", 3), ("dying", "", 4), ("orphan", "", 4), ("reused", "PING.EXE", None), ("root-runs", "", None)):
             with self.subTest(case=case):
                 proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
                                       timeout=120, env=dict(os.environ, FFX_CASE=case, FFX_CHILD=child))

@@ -33,10 +33,13 @@ MAX_TRIALS = 3
 # earlier listing does not hold exactly once is emitted with nulls: the rule above then never reads it as an older process. A listing without
 # names gets the name of the process that still has this pid AND this creation time; the name is for the message only and decides nothing.
 KILL_TRIAL_ROWS_PS = (
-    # for the replaying fixtures: is the process a listing row named still running? By pid AND creation time (a listing keeps microseconds): a reused pid is another process
+    # for the replaying fixtures: is the process a listing row named still running? By pid AND creation time: a reused pid is another process.
+    # A listing keeps whole microseconds, so both sides are cut to theirs and must be equal (a tolerance would take the next one for the same)
     "function global:Test-ListedProcessRuns($Id, $Ticks) {\n"
     "    $p = Get-Process -Id ([int]$Id) -ErrorAction SilentlyContinue\n"
-    "    ($null -ne $p) -and -not $p.HasExited -and ($null -ne $Ticks) -and ($null -ne $p.StartTime) -and [math]::Abs($p.StartTime.ToUniversalTime().Ticks - [int64]$Ticks) -lt 10\n"
+    "    if ($null -eq $p -or $p.HasExited -or $null -eq $Ticks -or $null -eq $p.StartTime) { return $false }\n"
+    "    $held = $p.StartTime.ToUniversalTime().Ticks; $listed = [int64]$Ticks\n"
+    "    ($held - $held % 10) -eq ($listed - $listed % 10)\n"
     "}\n"
     "function global:Get-KillTrialRows($Pids, $Rows, $Earlier) {\n"
     "    $ticksOf = { param($Row) if ($null -eq $Row.CreationDate) { $null } else { [int64]([datetime]$Row.CreationDate).ToUniversalTime().Ticks } }\n"
@@ -212,6 +215,22 @@ class KillTrialRuleTests(unittest.TestCase):
                 self.assertEqual(len(row["bounds"]), 1, row)
                 self.assertIn(row["bounds"][0], range(1, 11), row)
                 self.assertEqual(row["names"], [f"n{i}.exe" for i in range(1, row["n"] + 1)])
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the listing rows are read by pwsh on Windows")
+    def test_a_listed_process_runs_only_when_its_creation_time_is_the_same_microsecond(self) -> None:
+        # adversary 2cf6302e-A3: a listing keeps whole microseconds and the handle 100 ns ticks. A pid taken again one microsecond away is another
+        # process. Every sub-microsecond position of the handle's time against every listed time around it, checked by integer division.
+        base = 639_000_000_000_000_000
+        script = KILL_TRIAL_ROWS_PS + (
+            "function global:Get-Process { param($Id, $ErrorAction) [pscustomobject]@{ HasExited = $false; StartTime = [datetime]::new($global:handle, 'Utc') } }\n"
+            f"@(foreach ($r in 0..9) {{ $global:handle = {base} + $r\n"
+            f"    foreach ($d in -20..29) {{ [ordered]@{{ handle = $global:handle; listed = {base} + $d; runs = [bool](Test-ListedProcessRuns 6440 ({base} + $d)) }} }} }}) | ConvertTo-Json -Compress\n")
+        proc = subprocess.run([shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = json.loads(proc.stdout)
+        self.assertEqual(len(rows), 500)
+        wrong = [row for row in rows if row["runs"] != (row["handle"] // 10 == row["listed"] // 10)]
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(rows)} rows are wrong")
 
     def test_the_same_pid_and_creation_time_under_another_parent_is_not_the_older_process(self) -> None:
         # adversary f503565e-A3: a process never changes its parent id, so after a clock step this is another process on a reused id
