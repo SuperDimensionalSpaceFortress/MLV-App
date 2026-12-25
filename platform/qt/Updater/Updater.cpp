@@ -51,9 +51,22 @@ void Updater::checkForUpdatesAsync( void )
     m_changelog.clear();
     m_downloadUrl.clear();
     m_cancelled = false;
+    if( !m_finishedChangelog.empty() )
+    {
+        m_changelog.swap( m_finishedChangelog );
+        m_downloadUrl.swap( m_finishedDownloadUrl );
+        emit checkFinished( true, true );
+        return;
+    }
     m_inFlight = true;
     ++m_requestGeneration;
     m_manager->doDownload( m_url );
+}
+
+void Updater::setFinishedResult( const ChangeLog &changelog, const QString &downloadUrl )
+{
+    m_finishedChangelog = changelog;
+    m_finishedDownloadUrl = downloadUrl;
 }
 
 void Updater::cancel( void )

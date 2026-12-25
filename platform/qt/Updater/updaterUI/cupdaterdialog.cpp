@@ -50,6 +50,11 @@ CUpdaterDialog::~CUpdaterDialog()
     delete ui;
 }
 
+void CUpdaterDialog::setFinishedResult( const Updater::ChangeLog &found, const QString &downloadUrl )
+{
+    _updater.setFinishedResult( found, downloadUrl );
+}
+
 void CUpdaterDialog::checkUpdate( void )
 {
     if( _cancelled ) return;

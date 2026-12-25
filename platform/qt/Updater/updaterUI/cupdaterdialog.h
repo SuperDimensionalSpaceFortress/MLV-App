@@ -15,6 +15,9 @@ public:
 	explicit CUpdaterDialog(QWidget *parent, const QString& githubRepoAddress, const QString& versionString, bool silentCheck = false);
 	~CUpdaterDialog();
 
+    // Call before exec(): the dialog shows this update and makes no request of its own.
+    void setFinishedResult( const Updater::ChangeLog &found, const QString &downloadUrl );
+
 private slots:
     void checkUpdate( void );
     void onUpdateCheckFinished( bool available, bool success );

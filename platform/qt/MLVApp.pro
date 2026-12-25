@@ -401,6 +401,7 @@ HEADERS += MainWindow.h \
            DynamicLookAssistSource.h \
            PlaybackBlurUploadSplit.h \
            LookAssistAnalysisPump.h \
+           ModalPromptHold.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \
            CrashForensics.h \

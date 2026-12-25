@@ -24,6 +24,7 @@ SOURCES += \
     $$REPO_ROOT/platform/qt/DownloadManager.cpp \
     $$REPO_ROOT/platform/qt/Updater/Updater.cpp \
     $$REPO_ROOT/tests/console/test_updater_async.cpp \
+    $$REPO_ROOT/tests/console/test_modal_prompt_hold.cpp \
     $$REPO_ROOT/tests/console/test_transcode_runner.cpp \
     $$REPO_ROOT/src/mlv/frame_caching.c \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
@@ -194,6 +195,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
     $$REPO_ROOT/platform/qt/Updater/Updater.h \
+    $$REPO_ROOT/platform/qt/ModalPromptHold.h \
     $$REPO_ROOT/platform/qt/TranscodeJobRunner.h \
     $$REPO_ROOT/platform/qt/GpuExportProof.h \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \

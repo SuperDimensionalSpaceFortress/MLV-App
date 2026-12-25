@@ -423,4 +423,79 @@ TEST(UpdaterAsync, WritesAndReadsConfiguredReleasesPathWhenCwdDiffers)
     ASSERT_FALSE(QFile::exists(workDir.filePath(QStringLiteral("releases"))));
 }
 
+// The startup check has found a release. The update dialog's own checker reports that result, so a server that fails from
+// then on cannot turn the found update into a failure.
+TEST(UpdaterAsync, AFinishedResultIsReportedWithoutASecondRequest)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedUpdaterCurrentDir cwd(dir.path());
+    const QString releasesPath = dir.filePath(QStringLiteral("releases"));
+    const QUrl url(QStringLiteral("https://example.invalid/releases"));
+
+    UpdaterFakeNetworkManager nam;
+    Updater startup(nullptr, url, QStringLiteral("1.0.0"), &nam, releasesPath);
+    startup.checkForUpdatesAsync();
+    ASSERT_EQ(nam.replies.size(), 1);
+    nam.replies[0]->finishNow(true, R"([{"tag_name":"1.2.0","body":"Fixes","html_url":"https://example.invalid/r/1.2.0"}])");
+    ASSERT_EQ(startup.getUpdateChangelog().size(), static_cast<size_t>(1));
+
+    Updater dialogUpdater(nullptr, url, QStringLiteral("1.0.0"), &nam, releasesPath);
+    UpdaterSignalResult res;
+    QObject::connect(&dialogUpdater, &Updater::checkFinished, &dialogUpdater, [&](bool available, bool success) {
+        ++res.count;
+        res.lastAvailable = available;
+        res.lastSuccess = success;
+    });
+    dialogUpdater.setFinishedResult(startup.getUpdateChangelog(), startup.getDownloadUrl());
+    dialogUpdater.checkForUpdatesAsync();
+    if (nam.replies.size() > 1) {
+        nam.replies[1]->finishNow(false, QByteArray());
+    }
+
+    ASSERT_EQ(res.count, 1);
+    ASSERT_TRUE(res.lastSuccess);
+    ASSERT_TRUE(res.lastAvailable);
+    ASSERT_EQ(nam.replies.size(), 1);
+    ASSERT_FALSE(dialogUpdater.isChecking());
+    ASSERT_EQ(dialogUpdater.getUpdateChangelog().size(), static_cast<size_t>(1));
+    ASSERT_TRUE(dialogUpdater.getUpdateChangelog().front().versionString == QStringLiteral("1.2.0"));
+    ASSERT_TRUE(dialogUpdater.getUpdateChangelog().front().versionChanges == QStringLiteral("Fixes"));
+    ASSERT_TRUE(dialogUpdater.getDownloadUrl() == QStringLiteral("https://example.invalid/r/1.2.0"));
+
+    // The result is reported once. The next check asks the server again.
+    dialogUpdater.checkForUpdatesAsync();
+    ASSERT_EQ(nam.replies.size(), 2);
+    nam.replies[1]->finishNow(false, QByteArray());
+    ASSERT_EQ(res.count, 2);
+    ASSERT_FALSE(res.lastSuccess);
+}
+
+// The menu entry hands over an empty result: its check asks the server and reports the failure as before.
+TEST(UpdaterAsync, AnEmptyFinishedResultLeavesTheCheckItsOwnRequest)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    ScopedUpdaterCurrentDir cwd(dir.path());
+
+    UpdaterFakeNetworkManager nam;
+    Updater updater(nullptr,
+                    QUrl(QStringLiteral("https://example.invalid/releases")),
+                    QStringLiteral("1.0.0"),
+                    &nam,
+                    dir.filePath(QStringLiteral("releases")));
+    UpdaterSignalResult res;
+    QObject::connect(&updater, &Updater::checkFinished, &updater, [&](bool available, bool success) {
+        ++res.count;
+        res.lastAvailable = available;
+        res.lastSuccess = success;
+    });
+    updater.setFinishedResult(Updater::ChangeLog(), QString());
+    updater.checkForUpdatesAsync();
+    ASSERT_EQ(nam.replies.size(), 1);
+    nam.replies[0]->finishNow(false, QByteArray());
+    ASSERT_EQ(res.count, 1);
+    ASSERT_FALSE(res.lastSuccess);
+}
+
 #include "test_updater_async.moc"

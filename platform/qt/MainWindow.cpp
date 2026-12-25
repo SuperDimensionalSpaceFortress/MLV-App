@@ -21,6 +21,7 @@
 #include "ExportReceiptClone.h"
 #include "LookAssistLifecyclePolicy.h"
 #include <QScopedValueRollback>
+#include <QScopeGuard>
 #include "../../src/batch/LookAssistAnalysis.h"
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../src/batch/ReceiptApplier.h"
@@ -46761,6 +46762,11 @@ void MainWindow::on_lineEditDarkFrameFile_textChanged(const QString &arg1)
 //Check if there is an update availlable
 void MainWindow::on_actionCheckForUpdates_triggered( void )
 {
+    showUpdateDialog( Updater::ChangeLog(), QString() );
+}
+
+void MainWindow::showUpdateDialog( const Updater::ChangeLog &found, const QString &downloadUrl )
+{
     if( m_manualUpdateDialogOpen ) return;
     // Cancel any in-flight automatic startup check so its completion cannot stack a second modal
     // updater or focus-pixel prompt on top of the manual dialog.
@@ -46774,6 +46780,7 @@ void MainWindow::on_actionCheckForUpdates_triggered( void )
     ++m_updateCheckGeneration;
     m_manualUpdateDialogOpen = true;
     CUpdaterDialog dialog( this, mlvAppUpdateReleasesUrl(), GITVERSION, false );
+    dialog.setFinishedResult( found, downloadUrl );
     dialog.exec();
     m_manualUpdateDialogOpen = false;
 
@@ -46809,22 +46816,27 @@ void MainWindow::updateCheck(void)
     const quint64 gen = m_updateCheckGeneration;
     m_pUpdateChecker = new Updater(this, mlvAppUpdateReleasesUrl(), GITVERSION);
     connect(m_pUpdateChecker, &Updater::checkFinished, this, [this, gen](bool available, bool success) {
-        Updater *checker = m_pUpdateChecker;
-        m_pUpdateChecker = nullptr;
-        if( checker ) checker->deleteLater();
+        // All of it waits while the Transcode and Import dialog is open, or its prompts would keep that dialog from importing.
+        m_modalPromptHold.runOrHold( [this, gen, available, success]() {
+            Updater *checker = m_pUpdateChecker;
+            m_pUpdateChecker = nullptr;
+            const Updater::ChangeLog found = checker ? checker->getUpdateChangelog() : Updater::ChangeLog();
+            const QString downloadUrl = checker ? checker->getDownloadUrl() : QString();
+            if( checker ) checker->deleteLater();
 
-        m_lookAssistPump.runOrHold( [this, gen, available, success]() {
-            if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
-            if( !success )
-            {
-                checkFocusPixelUpdate();
-                return;
-            }
-            if( available ) on_actionCheckForUpdates_triggered();
-            else checkFocusPixelUpdate();
+            m_lookAssistPump.runOrHold( [this, gen, available, success, found, downloadUrl]() {
+                if( m_manualUpdateDialogOpen || gen != m_updateCheckGeneration ) return;
+                if( !success )
+                {
+                    checkFocusPixelUpdate();
+                    return;
+                }
+                if( available ) showUpdateDialog( found, downloadUrl );
+                else checkFocusPixelUpdate();
 
-            auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
-            set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+                auto setStore = automation_settings::openAppSettings(); QSettings &set = *setStore;
+                set.setValue( "lastUpdateCheck", QDate::currentDate().toString() );
+            } );
         } );
     });
     m_pUpdateChecker->checkForUpdatesAsync();
@@ -47428,6 +47440,10 @@ void MainWindow::on_actionShowInstalledBadPixelMaps_triggered()
 void MainWindow::on_actionTranscodeAndImport_triggered()
 {
     TranscodeDialog *pTranscode = new TranscodeDialog( this );
+    m_modalPromptHold.begin();
+    const auto releasePrompts = qScopeGuard( [this]() {
+        for( const auto &work : m_modalPromptHold.end() ) m_lookAssistPump.runOrHold( work );
+    } );
     pTranscode->exec();
     QStringList list = pTranscode->importList();
     openMlvSet( list );

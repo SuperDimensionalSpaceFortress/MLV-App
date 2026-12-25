@@ -37,6 +37,9 @@ public:
     ~Updater();
 
     void checkForUpdatesAsync( void );
+    // Hands over an update that another Updater has already found: the next check reports it and makes no request.
+    // An empty changelog hands over nothing.
+    void setFinishedResult( const ChangeLog &changelog, const QString &downloadUrl );
     void cancel( void );
     bool isChecking( void ) const { return m_inFlight; }
     ChangeLog getUpdateChangelog( void ){ return m_changelog; }
@@ -56,6 +59,8 @@ private:
     QString m_version;
     QString m_downloadUrl;
     QString m_releasesFilePath;
+    ChangeLog m_finishedChangelog;
+    QString m_finishedDownloadUrl;
     bool m_inFlight = false;
     bool m_cancelled = false;
     quint64 m_requestGeneration = 0;
