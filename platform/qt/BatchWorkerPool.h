@@ -152,8 +152,10 @@ public:
      * PROCESS_QUERY_LIMITED_INFORMATION), nullptr with error set (GetLastError) when it fails. membership:
      * IsProcessInJob, answering whether it read the membership and setting inJob. close: CloseHandle. keep: the handle and
      * pid join the tree's members (it closes the handle itself when it throws). Answers whether the pid was decided
-     * (pidCheck). No step starts once spent(); a step that ends after it decides nothing (r9, adversary 58774617 A2), and
-     * an opened handle that is not kept is closed, also when membership throws (advisory 58774617 A4). */
+     * (pidCheck). No open, membership read or keep starts once spent(), and one that ends after it decides nothing (r9,
+     * adversary 58774617 A2). An opened handle that is not kept is closed, also when membership throws (advisory 58774617
+     * A4). r17 (sol key r16): that one close is the cleanup that may start after the deadline (settleTickSpent). A pid
+     * already held answers true without asking spent(); takeCensus asks it right after and then records nothing. */
     static bool holdPid( quint32 pid, const std::function<bool( quint32 pid )> &isHeld,
                          const std::function<void*( quint32 pid, unsigned long &error )> &open,
                          const std::function<bool( void *handle, bool &inJob )> &membership,
@@ -171,13 +173,13 @@ public:
     static int treeWaitBudgetMs( int waitMs, qint64 elapsedMs );
     /* Polls probe until it reports the tree gone, inside what is left of waitMs on the child's clock (elapsedMs, whole
      * ms rounded up). No probe starts once the wait is spent, and one that ends after it does not count. probe is
-     * handed spent() and starts no further step once it is true. sleepMs sleeps. Returns whether the tree was
-     * confirmed gone in time (public for tests). */
+     * handed spent() and starts no further step once it is true, only the cleanup settleTickSpent names (r17). sleepMs
+     * sleeps. Returns whether the tree was confirmed gone in time (public for tests). */
     static bool waitForTree( int waitMs, const std::function<qint64()> &elapsedMs,
                              const std::function<bool( const std::function<bool()> &spent )> &probe,
                              const std::function<void( int )> &sleepMs );
     /* r12 (adversary a3864a6e A1): the longest single wait or sleep stopAndWaitAll starts (waitProcess, waitForTree), and
-     * the longest a settle() tick runs census steps (settleTickSpent). */
+     * how long a settle() tick may start census steps and handle waits (settleTickSpent, which states when they end). */
     enum { waitSliceMs = 10, settleTickMs = 10 };
     /* r12 (adversary a3864a6e A1): stopAndWaitAll's process wait. waitFor(ms) waits up to ms for the child's process and
      * answers whether it has ended. Each call is handed at most waitSliceMs of what is left of waitMs on the child's clock
@@ -187,12 +189,19 @@ public:
      * tests). */
     static bool waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor );
     /* r12 (adversary a3864a6e A2): settle() runs on the UI thread, once per timer tick. Its census and its member waits
-     * are handed this as spent(), tickElapsedMs being the tick's own clock (whole ms, rounded up): no census step and no
-     * handle wait starts once the tick has run settleTickMs, so its census steps and handle waits end before settleTickMs
-     * plus the one call they started in time. A census it cuts short keeps every pid it had not decided owed (takeCensus),
-     * and the next tick asks again. r12 (adversary ab7a74ac A3): the release that follows a tick which confirmed the tree
-     * gone within its budget (closing the held handles and the job, then jobFinished) is not a census step and is not
-     * inside that bound; it runs once per job (public for tests). */
+     * are handed this as spent(), tickElapsedMs being the tick's own clock (whole ms, rounded up). r17 (sol key r16), the
+     * bound: they end by settleTickMs (the deadline), plus the one step that started before it (a native call, or a lookup
+     * or an allocation of the census's own), plus the cleanup of what that step left. No query, open, membership read or
+     * handle wait starts after the deadline: spent() is asked right before each (a thread descheduled between the two
+     * starts it late, see waitProcess). The cleanup, beyond freeing the census's own temporary lists, is at most one of:
+     *  - one CloseHandle, when an open, a membership read or a keep ended late or threw: its pid is already owed (holdPid,
+     *    keepMember);
+     *  - one append to owed of the pids already copied from the job's list, at most one list, when the reading or the
+     *    uniting of that list met the deadline (handOver).
+     * The shutdown wait's census has the same bound at its own deadline. A census cut short keeps every pid it had not
+     * decided owed (takeCensus), and the next tick asks again. r12 (adversary ab7a74ac A3): the release that follows a tick
+     * which confirmed the tree gone within its budget (closing the held handles and the job, then jobFinished) is not a
+     * census step and is not inside that bound; it runs once per job (public for tests). */
     static bool settleTickSpent( qint64 tickElapsedMs );
     /* r12 (adversary ab7a74ac A1): what the Windows census read collects once its JobObjectBasicProcessIdList query has
      * returned. queried: the query succeeded (the list is whole); else error is its GetLastError() (ERROR_MORE_DATA: the
@@ -220,9 +229,10 @@ public:
     static bool dedupOwed( QVector<quint32> &owed, const std::function<bool()> &spent );
     /* r15 (sol key r14): what a tree's censuses have left open, one per child (public for tests). listed is the list the
      * last query wrote, its pids at nextUnread to unreadEnd not yet read. A deadline met while a list is being read
-     * therefore drops nothing and copies nothing after it: the rest is still there, and the next census reads it before it
-     * asks the job again. That matters because a process that has left the job's active count is in no later list, while it
-     * may still be unsignaled. incomplete: the last census, whoever took it, did not end whole. */
+     * therefore drops nothing and copies nothing more from it (what was copied before goes to owed, handOver): the rest is
+     * still there, and the next census reads it before it asks the job again. That matters because a process that has left
+     * the job's active count is in no later list, while it may still be unsignaled. incomplete: the last census, whoever
+     * took it, did not end whole. */
     struct CensusState
     {
         bool lost = false; /* r7 (adversary 1159b71c A2): a kill census did not end whole; never confirmed gone */
@@ -333,7 +343,7 @@ private:
      * CensusState incomplete), and no listed pid is still undecided (owed; each census, also one taken once the job counts
      * no active process, checks them again); stopAndWaitAll does the same inside
      * its one waitMs per child, and starts no census step and no handle wait once that wait is spent (takeCensus,
-     * membersSignaled).
+     * membersSignaled), only the cleanup of the step then running (r17, settleTickSpent).
      * ACCEPTED RESIDUALS (documented, not defects of this rule; card BATCH-WORKER-POOL-HANDLE-MEMBERSHIP-1 closes them by
      * knowing members by handle from creation):
      *  (r1) a tree member created after the last census, which can leave the active count unseen by any census;
@@ -353,7 +363,7 @@ private:
      * bookkeeping throws loses the tree the same way, whenever it runs (r9, censusOrLost), but since r10 (adversary
      * cb701453 A1) only one that may have dropped a listed pid: its setup copies nothing (censusOf) and an allocation
      * that fails before or after the read is a read asked again (takeCensus).
-     * r12 (adversary a3864a6e A2): a settle() tick runs census steps for at most settleTickMs (settleTickSpent). A tree
+     * r12 (adversary a3864a6e A2): a settle() tick starts census steps for at most settleTickMs (settleTickSpent). A tree
      * whose checks are so slow that every tick is cut short before its census or its member waits end is held, as one
      * that owes a pid is (fail closed); a tick cut short drops nothing owed. The kill census (killTree, from stop() and
      * finish()) is not cut by a tick: it runs once per kill, and one cut short before a whole one would lose the tree. */

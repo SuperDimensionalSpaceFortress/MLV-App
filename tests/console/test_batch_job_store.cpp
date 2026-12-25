@@ -2354,72 +2354,216 @@ TEST(BatchWorkerPool, AProcessWaitStartedLateEndsWithinOneSliceOfItsResume)
     ASSERT_EQ(2 * 4 * 11 * 3 * 4, points);
 }
 
+namespace {
+
+/* One census as settle() takes it (takeCensus over holdPid and keepMember, spent = settleTickSpent on the tick's clock),
+ * n pids owed, every native call a seam with a time of its own. The seams only record: takeCensus catches what they throw. */
+struct SettleTick
+{
+    enum Read { WholeEmpty, FailedRead, WholeListingTheOwed };
+    enum Member { InJob, InJobSlowKeep, OtherJob, Unread, Throws };
+    enum Step { None, Opened, MemberRead, Kept };
+
+    int read = WholeEmpty;
+    int readMs = 0;
+    int n = 1;
+    int openMs = 0;
+    unsigned long openError = 0; /* 0: the open gives a handle */
+    int member = InJob;
+    int memberMs = 0;
+    int closeMs = 0;
+
+    QVector<quint32> pids;
+    QVector<quint32> owed;
+    QVector<void *> members;
+    QVector<quint32> memberPids;
+    QVector<quint32> cut; /* pids whose check ended after the deadline */
+    qint64 now = 0;
+    int longest = 0;    /* the longest step that started before the deadline */
+    int lateStarts = 0; /* reads, opens, membership reads and keeps that started after it */
+    int lateCloses = 0;
+    int lateClosesInOneHold = 0;
+    int lateCloseAfter = None;
+    int opened = 0;
+    int closed = 0;
+
+    static int keepMs() { return 2; }
+    bool late() const { return BatchWorkerPool::settleTickSpent(now); }
+    void step(int ms)
+    {
+        if (late()) ++lateStarts;
+        else longest = qMax(longest, ms);
+        now += ms;
+    }
+    void run()
+    {
+        typedef BatchWorkerPool::CensusRead R;
+        for (int i = 0; i < n; ++i) pids << quint32(9000 + 4 * i);
+        owed = pids;
+        int last = None;
+        int lateClosesHere = 0;
+        const std::function<bool()> spent = [&]() { return late(); };
+        const std::function<void(void *)> close = [&](void *) {
+            ++closed;
+            if (late())
+            {
+                ++lateCloses;
+                lateClosesInOneHold = qMax(lateClosesInOneHold, ++lateClosesHere);
+                lateCloseAfter = last;
+            }
+            else longest = qMax(longest, closeMs);
+            now += closeMs;
+        };
+        BatchWorkerPool::takeCensus(
+            [&](quint32, QVector<quint32> &listed, quint32 &assigned) {
+                step(readMs);
+                assigned = 0;
+                if (read == FailedRead) return R::Failed;
+                if (read == WholeListingTheOwed)
+                {
+                    listed << pids;
+                    assigned = quint32(n);
+                }
+                return R::Whole;
+            },
+            [&](quint32 pid) {
+                lateClosesHere = 0;
+                const auto check = [&]() {
+                    return BatchWorkerPool::holdPid(
+                        pid, [&](quint32 p) { return memberPids.contains(p); },
+                        [&](quint32, unsigned long &error) -> void * {
+                            step(openMs);
+                            last = Opened;
+                            error = openError;
+                            if (openError != 0) return nullptr;
+                            ++opened;
+                            return reinterpret_cast<void *>(quintptr(0x1000 + 4 * opened));
+                        },
+                        [&](void *, bool &in) {
+                            step(memberMs);
+                            last = MemberRead;
+                            if (member == Throws) throw std::bad_alloc();
+                            in = member == InJob || member == InJobSlowKeep;
+                            return member != Unread;
+                        },
+                        close,
+                        [&](void *h, quint32 p) {
+                            step(member == InJobSlowKeep ? keepMs() : 0);
+                            last = Kept;
+                            BatchWorkerPool::keepMember(members, memberPids, h, p, close, spent);
+                        },
+                        spent);
+                };
+                bool decided = false;
+                try
+                {
+                    decided = check();
+                }
+                catch (...)
+                {
+                    if (late()) cut << pid;
+                    throw;
+                }
+                if (late()) cut << pid;
+                return decided;
+            },
+            spent, owed);
+    }
+    /* the bound settleTickSpent states, and that what was cut short is not lost */
+    void check() const
+    {
+        const int tickMs = BatchWorkerPool::settleTickMs;
+        ASSERT_EQ(0, lateStarts);
+        ASSERT_TRUE(lateClosesInOneHold <= 1);
+        ASSERT_TRUE(lateCloses <= 1);
+        ASSERT_TRUE(now < tickMs + longest + (lateCloses > 0 ? closeMs : 0));
+        ASSERT_EQ(opened, closed + int(members.size())); /* no handle leaks, none is closed twice */
+        for (quint32 p : cut) ASSERT_TRUE(owed.contains(p));
+        if (lateCloses > 0) ASSERT_TRUE(owed.size() <= n); /* never a hand-over to owed as well */
+        for (quint32 p : pids)
+            ASSERT_TRUE(owed.contains(p) || memberPids.contains(p) || openError == 87ul
+                        || (openError == 0ul && member == OtherJob));
+    }
+};
+
+} // namespace
+
 /* r12, adversary a3864a6e A2 (the json's input: worker 8000 has finished, owedPids [9000], the job counts no active
  * process, each census read is Whole and empty, each OpenProcess(9000) is denied after 25 ms). settle() is a timer on the
  * UI thread; with no deadline its census asked the job censusReads times and opened 9000 each time: 100 ms per tick. A
- * tick now has settleTickMs (settleTickSpent): no census step starts once it is spent. TB-01 sweep and scaling pin: a
- * census as settle() takes it (takeCensus over holdPid, spent = settleTickSpent on the tick's clock); opens of 0, 1, 3,
- * 9, 10, 11, 25 and 100 ms that are denied (5), find the object freed (87) or give a member's handle; reads that are Whole
- * and empty, Failed, or Whole listing the owed, taking 0, 3 or 25 ms; n = 1, 2, 4, 8, 16 or 64 pids owed. No call starts
- * once the tick has run settleTickMs, so the tick ends before settleTickMs plus its longest call, whatever n is; no owed
- * pid leaves owed undecided; and a tick whose read and checks fit in settleTickMs decides every freed or held pid. */
+ * tick now has settleTickMs (settleTickSpent). r17, sol key r16: its sweep gave CloseHandle no time, so it could not see
+ * that a handle given or checked late is closed after the deadline. The bound: settleTickMs, plus the one step that
+ * started before it, plus one close. Sol's two inputs are the literal rows. TB-01 sweep and scaling pin: opens of 0, 1, 3,
+ * 9, 10, 11, 25 and 100 ms that are denied (5), find the object freed (87) or give a handle; reads that are Whole and
+ * empty, Failed, or Whole listing the owed, taking 0, 3 or 25 ms; n = 1, 2, 4, 8, 16 or 64 pids owed; and for an open that
+ * gives a handle, membership reads of 0, 3 and 12 ms that say this job (its keep taking 0 or 2 ms), another job, fail or
+ * throw, and closes of 0, 1, 4 and 25 ms. No read, open, membership read or keep starts after the deadline; at most one
+ * close does, whatever n is; the pid whose check was cut stays owed; every handle is held or closed once; and a tick whose
+ * read and checks fit in settleTickMs decides every pid that can be decided. */
 TEST(BatchWorkerPool, ASettleTickStartsNoCensusStepPastItsBudget)
 {
-    typedef BatchWorkerPool::CensusRead R;
+    typedef SettleTick T;
     const int tickMs = BatchWorkerPool::settleTickMs;
+    {
+        T tick; /* the open runs from 9 to 11 ms, its close from 11 to 15 ms */
+        tick.readMs = 9;
+        tick.openMs = 2;
+        tick.closeMs = 4;
+        tick.run();
+        tick.check();
+        ASSERT_EQ(qint64(15), tick.now);
+        ASSERT_EQ(1, tick.lateCloses);
+        ASSERT_EQ(int(T::Opened), tick.lateCloseAfter);
+        ASSERT_TRUE(tick.owed == QVector<quint32>() << 9000u);
+    }
+    {
+        T tick; /* the membership read runs from 9 to 12 ms, the close from 12 to 16 ms */
+        tick.readMs = 9;
+        tick.memberMs = 3;
+        tick.closeMs = 4;
+        tick.run();
+        tick.check();
+        ASSERT_EQ(qint64(16), tick.now);
+        ASSERT_EQ(1, tick.lateCloses);
+        ASSERT_EQ(int(T::MemberRead), tick.lateCloseAfter);
+        ASSERT_TRUE(tick.owed == QVector<quint32>() << 9000u);
+    }
     int points = 0;
+    int lateCloseAfter[4] = { 0, 0, 0, 0 };
+    const auto sweep = [&](int openMs, unsigned long openError, int read, int readMs, int n, int member, int memberMs,
+                           int closeMs) {
+        T tick;
+        tick.openMs = openMs;
+        tick.openError = openError;
+        tick.read = read;
+        tick.readMs = readMs;
+        tick.n = n;
+        tick.member = member;
+        tick.memberMs = memberMs;
+        tick.closeMs = closeMs;
+        tick.run();
+        tick.check();
+        const bool gives = openError == 0ul;
+        const bool decidable = openError == 87ul || (gives && member != T::Unread && member != T::Throws);
+        const int perPid = openMs + (gives ? memberMs : 0) + (gives && member == T::InJobSlowKeep ? T::keepMs() : 0)
+                         + (gives && member != T::InJob && member != T::InJobSlowKeep ? closeMs : 0);
+        if (decidable && readMs + n * perPid < tickMs) ASSERT_TRUE(tick.owed.isEmpty());
+        ++lateCloseAfter[tick.lateCloseAfter];
+        ++points;
+    };
     for (int openMs : { 0, 1, 3, 9, 10, 11, 25, 100 })
-        for (unsigned long kind : { 5ul, 87ul, 0ul }) /* 0: the open gives a handle to a member */
-            for (int readKind : { 0, 1, 2 })           /* Whole and empty, Failed, Whole listing the owed */
-                for (int readMs : { 0, 3, 25 })
-                    for (int n : { 1, 2, 4, 8, 16, 64 })
-                    {
-                        QVector<quint32> owed;
-                        for (int i = 0; i < n; ++i) owed << quint32(9000 + 4 * i);
-                        const QVector<quint32> owedAtStart = owed;
-                        const qint64 tickStart = 1000;
-                        qint64 now = tickStart;
-                        bool lateStart = false;
-                        int longest = 0;
-                        QVector<quint32> held;
-                        const auto spent = [&]() { return BatchWorkerPool::settleTickSpent(now - tickStart); };
-                        const auto call = [&](int ms) {
-                            if (now - tickStart >= tickMs) lateStart = true;
-                            longest = qMax(longest, ms);
-                            now += ms;
-                        };
-                        BatchWorkerPool::takeCensus(
-                            [&](quint32, QVector<quint32> &pids, quint32 &assigned) {
-                                call(readMs);
-                                assigned = 0;
-                                if (readKind == 1) return R::Failed;
-                                if (readKind == 2)
-                                {
-                                    for (quint32 p : owedAtStart) pids << p;
-                                    assigned = quint32(n);
-                                }
-                                return R::Whole;
-                            },
-                            [&](quint32 pid) {
-                                return BatchWorkerPool::holdPid(
-                                    pid, [&](quint32 p) { return held.contains(p); },
-                                    [&](quint32, unsigned long &error) -> void * {
-                                        call(openMs);
-                                        error = kind;
-                                        return kind == 0ul ? reinterpret_cast<void *>(quintptr(0x1000)) : nullptr;
-                                    },
-                                    [](void *, bool &in) { in = true; return true; }, [](void *) {},
-                                    [&](void *, quint32 p) { held << p; }, spent);
-                            },
-                            spent, owed);
-                        ASSERT_TRUE(!lateStart);
-                        ASSERT_TRUE(now - tickStart < tickMs + longest || now == tickStart);
-                        for (quint32 p : owedAtStart)
-                            ASSERT_TRUE(owed.contains(p) || held.contains(p) || kind == 87ul);
-                        if (kind != 5ul && readMs + n * openMs < tickMs) ASSERT_TRUE(owed.isEmpty());
-                        ++points;
-                    }
-    ASSERT_EQ(8 * 3 * 3 * 3 * 6, points);
+        for (int read : { int(T::WholeEmpty), int(T::FailedRead), int(T::WholeListingTheOwed) })
+            for (int readMs : { 0, 3, 25 })
+                for (int n : { 1, 2, 4, 8, 16, 64 })
+                {
+                    for (unsigned long openError : { 5ul, 87ul }) sweep(openMs, openError, read, readMs, n, T::InJob, 0, 0);
+                    for (int member : { int(T::InJob), int(T::InJobSlowKeep), int(T::OtherJob), int(T::Unread), int(T::Throws) })
+                        for (int memberMs : { 0, 3, 12 })
+                            for (int closeMs : { 0, 1, 4, 25 }) sweep(openMs, 0ul, read, readMs, n, member, memberMs, closeMs);
+                }
+    ASSERT_EQ(8 * 3 * 3 * 6 * (2 + 5 * 3 * 4), points);
+    /* each way to a late close is in the sweep: after a late open, a late membership read and a late keep */
+    ASSERT_TRUE(lateCloseAfter[T::Opened] > 0 && lateCloseAfter[T::MemberRead] > 0 && lateCloseAfter[T::Kept] > 0);
 }
 
 /* r12, adversary ab7a74ac A1 (the json's input: a settle tick whose JobObjectBasicProcessIdList query starts at 8 ms and
@@ -3090,7 +3234,8 @@ TEST(BatchWorkerPool, NoCutOfACensusEverFreesTheSlotOfAProcessItsQueryReturned)
 /* r15: the shutdown wait (waitForTree over the same decision) with an incomplete census. TB-01 sweep: the tree wait starts
  * at 2800 to 3050 ms of 3000 in 10 ms steps, queries take 0, 3, 10, 25 or 60 ms, and the first 0, 1 or 2 censuses fail, or
  * all of them. The tree is confirmed only by a census that ended whole before the deadline, never by one after it; a tree
- * whose censuses all fail is reported not exited; and the wait ends within its limit plus the one call it had started. */
+ * whose censuses all fail is reported not exited; and the wait ends within its limit plus the one call it had started (no
+ * check here opens a handle, so no close follows it; ASettleTickStartsNoCensusStepPastItsBudget has that case). */
 TEST(BatchWorkerPool, TheShutdownWaitConfirmsNoTreeWhoseCensusStayedIncomplete)
 {
     int points = 0;

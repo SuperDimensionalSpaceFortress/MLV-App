@@ -425,7 +425,7 @@ bool BatchWorkerPool::holdPid( quint32 pid, const std::function<bool( quint32 pi
     unsigned long openError = 0;
     void *h = open( pid, openError );
     /* r7 (adversary 2354944c A2): no membership check once the wait is spent. r11 (advisory f6ae05a8 A3): an open that
-     * ended after it decides nothing, a failed one (a late ERROR_INVALID_PARAMETER) as much as one that gave a handle */
+     * ended after it decides nothing, failed (a late ERROR_INVALID_PARAMETER) or not. r17: its handle is only closed */
     if( spent() )
     {
         if( h ) close( h );
@@ -951,11 +951,12 @@ void BatchWorkerPool::settle( const QString &jobId )
      * timer, not a wait: the UI thread never blocks here, and the job cannot restart while it is listed.
      * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every census handle signaled, not only the job's
      * ActiveProcesses at 0 (the kernel lowers that first). No deadline for the slot, as before: it is held until then.
-     * r12 (adversary a3864a6e A2): each tick has settleTickMs (settleTickSpent), so the UI thread runs no census step
-     * and no handle wait past it; a tick cut short leaves the tree not gone, and the next tick asks again. r12 (adversary
-     * ab7a74ac A3): the release below is not a census step. It runs once per job, only after a tick confirmed the tree
-     * gone within its budget (treeGone answers false once spent): one CloseHandle per census handle held (this card's),
-     * then the job's close and jobFinished, which settle() ran before this card too. */
+     * r12 (adversary a3864a6e A2): each tick has settleTickMs (settleTickSpent), so the UI thread starts no census step
+     * and no handle wait past it. r17 (sol key r16): the step then running ends, and what it left is cleaned up, at most one
+     * CloseHandle or one append of copied pids to owed. A tick cut short leaves the tree not gone, and the next tick asks
+     * again. r12 (adversary ab7a74ac A3): the release below is not a census step. It runs once per job, only after a tick
+     * confirmed the tree gone within its budget (treeGone answers false once spent): one CloseHandle per census handle held
+     * (this card's), then the job's close and jobFinished, which settle() ran before this card too. */
     QElapsedTimer tick;
     tick.start();
     const auto tickSpent = [&tick]() { return settleTickSpent( ( tick.nsecsElapsed() + 999999 ) / 1000000 ); };
