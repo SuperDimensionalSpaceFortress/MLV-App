@@ -6572,7 +6572,9 @@ TEST(LookAssistScene, ALateOrForeignMeasurementIsNotInstalledAndTheReplayLinesNa
     ASSERT_TRUE( complete > install );
     ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral(
         "open_generation=%14 inputs_sha256=%15\" \" raw_black=%16 raw_white=%17 chroma_smooth=%18\")") ) );
-    ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral(".arg( m_clipOpenGeneration ) .arg( inputsDigest ) );") ) );
+    ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral(
+        ".arg( m_clipOpenGeneration ) .arg( inputsDigest ) .arg( ui->horizontalSliderRawBlack->value() ) "
+        ".arg( ui->horizontalSliderRawWhite->value() ) .arg( toolButtonChromaSmoothCurrentIndex() ) );") ) );
     // Play names the RAW levels on screen, which the visual state row before it must have shown.
     const int play = src.indexOf( QStringLiteral("const auto replayEvidence = ") );
     ASSERT_TRUE( play > 0 );
