@@ -27,7 +27,11 @@
 #ifdef Q_OS_WIN
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QPointer>
 #include <QProcess>
+#include <atomic>
+#include <cstdio>
+#include <memory>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -809,6 +813,145 @@ TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
     ASSERT_TRUE(!BatchWorkerPool::treeSettled(false, QVector<void*>() << sleeper.handle, []() { return true; }));
     CloseHandle(sleeper.handle);
     sleeper.handle = nullptr;
+}
+
+namespace {
+
+/* Holds back every callback of the process's default thread pool, which is where Qt completes a QProcess's pipe reads:
+ * each of its threads waits in one of these work items, and more of them are queued. An own wait on an event that is
+ * already signaled (probe) shows it: its callback has not run while the hold is on. The items give up by themselves after
+ * holdMs, so a shutdown that waits for a pipe callback still ends, and expired then says so. */
+struct HeldThreadPool
+{
+    enum { items = 700, holdMs = 10000 };
+    HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE probeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    std::atomic<int> entered{ 0 };
+    std::atomic<bool> expired{ false };
+    std::atomic<bool> probeRan{ false };
+    PTP_WORK work = CreateThreadpoolWork(&HeldThreadPool::hold, this, nullptr);
+    PTP_WAIT probe = CreateThreadpoolWait(&HeldThreadPool::ran, this, nullptr);
+
+    static void CALLBACK hold(PTP_CALLBACK_INSTANCE, void *self, PTP_WORK)
+    {
+        HeldThreadPool *pool = static_cast<HeldThreadPool *>(self);
+        ++pool->entered;
+        if (WaitForSingleObject(pool->release, holdMs) == WAIT_OBJECT_0) return;
+        pool->expired = true;
+        SetEvent(pool->release);
+    }
+    static void CALLBACK ran(PTP_CALLBACK_INSTANCE, void *self, PTP_WAIT, TP_WAIT_RESULT)
+    {
+        static_cast<HeldThreadPool *>(self)->probeRan = true;
+    }
+    /* Whether items are left over that no thread took: the pool is then full. */
+    bool fill()
+    {
+        for (int i = 0; i < items; ++i) SubmitThreadpoolWork(work);
+        for (int before = -1; before != entered.load();)
+        {
+            before = entered.load();
+            Sleep(250);
+        }
+        SetThreadpoolWait(probe, probeEvent, nullptr);
+        SetEvent(probeEvent);
+        return entered.load() < items;
+    }
+    ~HeldThreadPool()
+    {
+        SetEvent(release);
+        WaitForThreadpoolWorkCallbacks(work, FALSE);
+        CloseThreadpoolWork(work);
+        SetThreadpoolWait(probe, nullptr, nullptr);
+        WaitForThreadpoolWaitCallbacks(probe, TRUE);
+        CloseThreadpoolWait(probe);
+        CloseHandle(probeEvent);
+        CloseHandle(release);
+    }
+};
+
+} // namespace
+
+/* CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1 r21 (sol key r20): the worker has ended, but the callback of its output
+ * pipe does not come back. Qt's waitForFinished and ~QProcess wait for that callback with no time limit, so a shutdown
+ * that enters either one ends only once the callback has run. stopAndWaitAll returns while the callbacks are still held
+ * back, for budgets of 100, 500 (two workers) and 3000 ms. Live workers and a real clock: what is asserted is the order
+ * (it returned before the hold ended), not a duration. The first pool is stopped with nothing held back. */
+TEST(BatchWorkerPool, TheShutdownWaitEndsWhileThePipeCallbacksAreHeldBack)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const QString jobFile = QDir(dir.path()).filePath(QStringLiteral("job.json"));
+    {
+        QFile file(jobFile);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+        file.write("{}");
+    }
+    struct Row { bool held; int budgetMs; int workers; };
+    const Row rows[] = { { false, 3000, 1 }, { true, 100, 1 }, { true, 500, 2 }, { true, 3000, 1 } };
+    const int rowCount = 4;
+    BatchWorkerPool pools[4];
+    int lines = 0;
+    int workers = 0;
+    int startFailures = 0;
+    qputenv("MLVAPP_TEST_BATCH_SLEEPER", "env_hold"); /* says one line, then sleeps with its pipes open */
+    for (int r = 0; r < rowCount; ++r)
+    {
+        QObject::connect(&pools[r], &BatchWorkerPool::jobEvent, [&](const QString &, const QJsonObject &) { ++lines; });
+        for (int w = 0; w < rows[r].workers; ++w, ++workers)
+        {
+            QString error;
+            if (!pools[r].start(QString::number(w), jobFile, &error)) ++startFailures;
+        }
+    }
+    qunsetenv("MLVAPP_TEST_BATCH_SLEEPER");
+    ASSERT_EQ(0, startFailures);
+    QElapsedTimer timer;
+    timer.start();
+    while (lines < workers && timer.elapsed() < 60000) QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+    ASSERT_EQ(workers, lines);
+    QList<QPointer<QProcess>> processes;
+    for (BatchWorkerPool &pool : pools)
+        for (QProcess *process : pool.findChildren<QProcess *>()) processes << process;
+    ASSERT_EQ(workers, (int)processes.size());
+
+    bool gone[4] = {};
+    {
+        std::unique_ptr<HeldThreadPool> hold;
+        for (int r = 0; r < rowCount; ++r)
+        {
+            if (rows[r].held && !hold)
+            {
+                hold.reset(new HeldThreadPool);
+                ASSERT_TRUE(hold->fill());
+            }
+            timer.restart();
+            gone[r] = pools[r].stopAndWaitAll(rows[r].budgetMs);
+            std::printf("[INFO] shutdown wait: held=%d budget_ms=%d workers=%d took_ms=%lld gone=%d hold_expired=%d\n", rows[r].held,
+                        rows[r].budgetMs, rows[r].workers, static_cast<long long>(timer.elapsed()), gone[r], hold && hold->expired);
+            std::fflush(stdout);
+            ASSERT_EQ(0, pools[r].runningCount());
+            ASSERT_TRUE(!hold || !hold->expired); /* it returned while the callbacks were held back */
+            ASSERT_TRUE(!hold || !hold->probeRan); /* and they were: the hold was real */
+        }
+    }
+    ASSERT_TRUE(gone[0]);
+    ASSERT_TRUE(gone[3]);
+
+    /* nothing is left behind once an event loop runs, and what a worker had said is still not reported after the stop */
+    const auto left = [&]() {
+        int n = 0;
+        for (const QPointer<QProcess> &process : processes) n += process ? 1 : 0;
+        return n;
+    };
+    timer.restart();
+    while (left() > 0 && timer.elapsed() < 30000)
+    {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    ASSERT_EQ(0, left());
+    ASSERT_EQ(workers, lines);
 }
 #endif
 
@@ -2306,7 +2449,7 @@ TEST(BatchWorkerPool, TheUnionAsksTheDeadlineBetweenEachLookupAndItsAppend)
 /* r12, adversary a3864a6e A1 (the json's input: stopAndWaitAll(3000), the budget sampled at 2990 ms, the thread
  * descheduled until 3005 ms before its wait starts). No code can stop a call its thread starts late, so the bound is on
  * what a late call may cost: each process wait is handed at most waitSliceMs, sampled right before it, so a wait that
- * starts late ends at most waitSliceMs after the thread resumed. The old single wait was handed all that was left: a
+ * starts late asks for at most waitSliceMs from then on (the fake waits below end when asked). The old single wait was handed all that was left: a
  * deschedule right after a sample at 0 ms ran it to twice the budget. TB-01 sweep: waitMs 100 and 3000; the clock at the
  * first sample 0, 50, waitMs-10 or waitMs-1; a deschedule of 0, 1, 5, 9, 10, 11, 15, 50, 500, waitMs or waitMs+100 ms
  * before the 1st, 2nd or 5th wait; the process ending never, at 5 ms, at waitMs-1 or at waitMs+5. Every wait asks at most

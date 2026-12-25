@@ -131,16 +131,30 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         const auto elapsedMs = [&clock]() { return ( clock.nsecsElapsed() + 999999 ) / 1000000; }; /* whole ms, rounded up */
         /* r7 (adversary 1159b71c A1): the kill census is inside the same waitMs; one cut short is a lost census */
         const auto killSpent = [&]() { return treeWaitBudgetMs( waitMs, elapsedMs() ) <= 0; };
+#ifdef Q_OS_WIN
+        /* r21 (sol key r20): waited for on a handle of its own, never through QProcess. Once a process has ended, Qt's
+         * waitForFinished drains its output pipes and waits for their callbacks with no time limit (Qt 6.10.2,
+         * qwindowspipereader.cpp waitForNotification). QProcess holds the process open while it is not NotRunning, so the
+         * pid still names this child here. */
+        HANDLE ended = process->state() == QProcess::NotRunning
+                     ? nullptr : OpenProcess( SYNCHRONIZE, FALSE, static_cast<DWORD>( process->processId() ) );
+#endif
         /* r10 (adversary cb701453 A1 siblings): every callable reaches its std::function by reference (std::cref) or as a
          * function pointer, so none of these conversions allocates or throws into the shutdown */
         killTree( child, std::cref( killSpent ) );
         process->kill();
         /* r12 (adversary a3864a6e A1): the process wait in slices of at most waitSliceMs, each sampled right before it */
+#ifdef Q_OS_WIN
+        const auto waitFor = [ended]( int ms ) { return WaitForSingleObject( ended, static_cast<DWORD>( ms ) ) == WAIT_OBJECT_0; };
+        const bool canWait = ended != nullptr; /* else fail closed: its end is not confirmed */
+#else
         const auto waitFor = [process]( int ms ) {
             return process->waitForFinished( ms ) || process->state() == QProcess::NotRunning;
         };
+        const bool canWait = true;
+#endif
         const bool procFinished = process->state() == QProcess::NotRunning
-                               || waitProcess( waitMs, std::cref( elapsedMs ), std::cref( waitFor ) );
+                               || ( canWait && waitProcess( waitMs, std::cref( elapsedMs ), std::cref( waitFor ) ) );
         /* Gone means the job counts no active process and every census handle is signaled (BatchManager cleans scratch
          * folders after this returns), inside what is left of the same waitMs. */
         const auto probe = [&child]( const std::function<bool()> &spent ) {
@@ -148,18 +162,20 @@ bool BatchWorkerPool::stopAndWaitAll( int timeoutMs )
         };
         const bool treeConfirmed = waitForTree( waitMs, std::cref( elapsedMs ), std::cref( probe ), &sleepForMs );
         closeTree( child );
-        if( !procFinished || !treeConfirmed )
+#ifdef Q_OS_WIN
+        if( ended ) CloseHandle( ended );
+#endif
+        if( !procFinished || !treeConfirmed ) allExited = false;
+        if( process->state() != QProcess::NotRunning )
         {
-            allExited = false;
-            if( !procFinished && process->state() != QProcess::NotRunning )
-            {
-                /* ~QProcess() calls kill()+waitForFinished(-1), which would hang shutdown unboundedly
-                 * on a wedged child. Detach it so it self-deletes if it exits later. */
-                process->setParent( nullptr );
-                connect( process, QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished ),
-                         process, &QObject::deleteLater );
-                continue;
-            }
+            /* ~QProcess() calls kill() and waitForFinished(), which would hold the shutdown past its wait on a wedged
+             * child, and on Windows also on one that has ended (r21: the pipe callbacks above; Qt has not seen the end
+             * yet, so this is every child waited for there). Detach it: it deletes itself once an event loop sees it
+             * finish; when the app is exiting and no loop runs again, it goes with this process. */
+            process->setParent( nullptr );
+            connect( process, QOverload<int, QProcess::ExitStatus>::of( &QProcess::finished ),
+                     process, &QObject::deleteLater );
+            continue;
         }
         delete process;
     }
@@ -563,7 +579,7 @@ bool BatchWorkerPool::waitForTree( int waitMs, const std::function<qint64()> &el
 bool BatchWorkerPool::waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor )
 {
     /* r12 (adversary a3864a6e A1): never the whole budget in one call, so a call its thread starts late (descheduled
-     * after the sample) ends at most waitSliceMs after the thread resumed */
+     * after the sample) asks for at most waitSliceMs from when the thread resumed */
     for( ;; )
     {
         const int left = treeWaitBudgetMs( waitMs, elapsedMs() );

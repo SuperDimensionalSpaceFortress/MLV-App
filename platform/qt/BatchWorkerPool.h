@@ -180,15 +180,17 @@ public:
     static bool waitForTree( int waitMs, const std::function<qint64()> &elapsedMs,
                              const std::function<bool( const std::function<bool()> &spent )> &probe,
                              const std::function<void( int )> &sleepMs );
-    /* r12 (adversary a3864a6e A1): the longest single wait or sleep stopAndWaitAll starts (waitProcess, waitForTree), and
+    /* r12 (adversary a3864a6e A1): the longest single wait or sleep stopAndWaitAll asks for (waitProcess, waitForTree), and
      * how long a settle() tick may start census steps and handle waits (settleTickSpent, which states when they end). */
     enum { waitSliceMs = 10, settleTickMs = 10 };
     /* r12 (adversary a3864a6e A1): stopAndWaitAll's process wait. waitFor(ms) waits up to ms for the child's process and
      * answers whether it has ended. Each call is handed at most waitSliceMs of what is left of waitMs on the child's clock
      * (elapsedMs), sampled right before it, and none starts once nothing is left. No code can stop a call its thread
-     * starts late (descheduled between that sample and the call): such a call then ends at most waitSliceMs after the
-     * thread resumed, never the whole budget it sampled later. Returns whether a wait saw the process end (public for
-     * tests). */
+     * starts late (descheduled between that sample and the call): such a call then asks for at most waitSliceMs from when
+     * the thread resumed, never the whole budget it sampled later. r21 (sol key r20): asks for, since the system may wake a
+     * wait or a sleep later than asked. On Windows waitFor waits on the process handle, so no pipe work of Qt is in it;
+     * elsewhere it is QProcess::waitForFinished, which has no untimed pipe wait there (Qt 6.10.2). Returns whether a wait
+     * saw the process end (public for tests). */
     static bool waitProcess( int waitMs, const std::function<qint64()> &elapsedMs, const std::function<bool( int ms )> &waitFor );
     /* r12 (adversary a3864a6e A2): settle() runs on the UI thread, once per timer tick. Its census and its member waits
      * are handed this as spent(), tickElapsedMs being the tick's own clock (whole ms, rounded up). r17 (sol key r16), the
