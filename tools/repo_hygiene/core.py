@@ -8,13 +8,15 @@ import json
 import os
 import platform
 import shutil
+import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -372,6 +374,8 @@ def stable_id(kind: str, key: Any) -> str:
 
 
 def evidence_hash(evidence: Dict[str, Any]) -> str:
+    """run_apply refuses when this moves, so evidence holds only facts about the candidate itself: never an age or
+    other clock reading, the caller's cwd, or a position in a list that other work can shift."""
     return sha256_text(canonical_json(evidence), 32)
 
 
@@ -414,6 +418,8 @@ def validate_repo_relative_value(value: str, label: str, *, allow_glob: bool = F
     raw = str(value).replace("\\", "/").strip()
     if not raw:
         return f"{label} is empty"
+    if any(unicodedata.category(ch) == "Cc" for ch in str(value)):
+        return f"{label} must not contain control characters: {raw!r}"
     if Path(raw).is_absolute():
         return f"{label} must be repo-relative: {raw}"
     parts = [part for part in raw.split("/") if part]
@@ -453,12 +459,22 @@ def validate_config_paths(config: Dict[str, Any]) -> List[str]:
     return failures
 
 
+def untraced_environment() -> Dict[str, str]:
+    """This environment without git tracing: a GIT_TRACE* variable can name any file for git to append to, so a
+    read-only probe would write. The zeros also turn off trace2 targets set in git config."""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_TRACE")}
+    env.update(GIT_TRACE2="0", GIT_TRACE2_EVENT="0", GIT_TRACE2_PERF="0")
+    return env
+
+
 def run_command(
     args: Sequence[str],
     cwd: Path,
     check: bool = False,
     env: Optional[Dict[str, str]] = None,
 ) -> CommandResult:
+    if env is None and args and args[0] == "git":
+        env = untraced_environment()
     completed = subprocess.run(
         list(args),
         cwd=str(cwd),
@@ -538,7 +554,29 @@ def age_days(path: Path) -> Optional[float]:
         return None
 
 
-def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
+def file_digest(path: Path, seen: os.stat_result) -> str:
+    """Content hash of the regular file `seen` describes. If a link, FIFO or other file is at the path by now, that is
+    an OSError: the open does not wait on it and nothing is read from it."""
+    # Not every platform has each flag.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    digest = hashlib.sha256()
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, seen):
+            raise OSError(f"{path} was replaced while it was being inventoried")
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def inventory_name(relative: PurePath) -> str:
+    """One name per path: only separators become `/`. On POSIX a backslash is part of a name and stays one."""
+    return relative.as_posix()
+
+
+def path_inventory(path: Path, max_files: int = 2000, *, contents: bool = False) -> Dict[str, Any]:
+    """Facts about a tree. `truncated` or a non-zero `unread` means part of it is not in them. `contents` adds each
+    file's content hash, for a caller that deletes: size and mtime can both be put back after a rewrite."""
     if is_reparse_point(path):
         return {
             "file_count": 0,
@@ -548,6 +586,7 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
             "source_like_sample": [],
             "sample": [],
             "truncated": False,
+            "unread": 1,
             "refused_reparse_point": True,
         }
     file_count = 0
@@ -556,17 +595,54 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
     source_like: List[str] = []
     contains_git = False
     sample: List[str] = []
+    entries: List[str] = []
     stopped = False
     source_suffixes = {".c", ".cc", ".cpp", ".h", ".hpp", ".py", ".ps1", ".pro", ".json", ".md"}
-    for root, dirs, files in os.walk(path):
+    unread = 0
+
+    def unlisted(_error: OSError) -> None:
+        nonlocal unread
+        unread += 1
+
+    for root, dirs, files in os.walk(path, onerror=unlisted):
         root_path = Path(root)
-        dirs[:] = [name for name in dirs if not is_reparse_point(root_path / name)]
+        # os.walk lists a symlink under dirs or files by what its target is now. Every symlink is one file entry,
+        # placed where the filesystem itself lists its name, so neither the target nor a sort key of ours decides
+        # which names the cap below keeps.
+        dir_links = [name for name in dirs if (root_path / name).is_symlink()]
+        dirs[:] = [name for name in dirs if name not in dir_links]
+        if dir_links:
+            try:
+                position = {name: index for index, name in enumerate(os.listdir(root_path))}
+            except OSError:
+                position, unread = {}, unread + 1
+            files = sorted(files + dir_links, key=lambda name: position.get(name, len(position)))
+        walked: List[str] = []
+        for name in dirs:
+            child = root_path / name
+            entry = [inventory_name(child.relative_to(path)), "dir"]
+            if not is_reparse_point(child):
+                walked.append(name)
+                try:
+                    entry.append(child.lstat().st_mtime_ns)
+                except OSError:
+                    unread += 1
+            else:
+                try:
+                    entry.append(os.readlink(child))  # a junction is never walked; its own target text is a fact
+                except (OSError, ValueError):  # unreadable, or not a link (a cloud placeholder): contents unknown
+                    unread += 1
+            entries.append(canonical_json(entry))
+        dirs[:] = walked
         if ".git" in dirs:
             contains_git = True
         dir_count += len(dirs)
         for name in files:
+            if file_count >= max_files:  # here is a file that is left out; exactly max_files files are read whole
+                stopped = True
+                break
             file_path = root_path / name
-            rel = normalize_rel(str(file_path.relative_to(path)))
+            rel = inventory_name(file_path.relative_to(path))
             if name == ".git":
                 contains_git = True
             file_count += 1
@@ -575,12 +651,23 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
             if file_path.suffix.lower() in source_suffixes and len(source_like) < 20:
                 source_like.append(rel)
             try:
-                total_bytes += file_path.stat().st_size
+                info = file_path.lstat()  # never follows: a link is classified before anything looks past it
+                if stat.S_ISLNK(info.st_mode):
+                    # Only the link's own text: its target, possibly outside this tree, adds no bytes and no entry.
+                    entries.append(canonical_json([rel, "link", os.readlink(file_path)]))
+                elif not stat.S_ISREG(info.st_mode):
+                    # A FIFO, socket or device is never opened: opening one can wait for ever.
+                    unread += 1
+                    entries.append(canonical_json([rel, "special", info.st_mode]))
+                else:
+                    total_bytes += info.st_size
+                    entry = [rel, info.st_size, info.st_mtime_ns]
+                    if contents:
+                        entry.append(file_digest(file_path, info))
+                    entries.append(canonical_json(entry))
             except OSError:
-                pass
-            if file_count >= max_files:
-                stopped = True
-                break
+                unread += 1
+                entries.append(canonical_json([rel, "unreadable"]))
         if stopped:
             break
     return {
@@ -590,7 +677,11 @@ def path_inventory(path: Path, max_files: int = 2000) -> Dict[str, Any]:
         "contains_git": contains_git,
         "source_like_sample": source_like,
         "sample": sample,
+        # Every entry walked: a file's name, size, mtime (and content hash if asked), a directory's name and mtime, a
+        # link's or junction's name and text. A same-size rewrite moves neither `bytes` nor the root's mtime.
+        "entries_digest": sha256_text("\n".join(sorted(entries)), 32),
         "truncated": stopped,
+        "unread": unread,
     }
 
 
@@ -726,9 +817,13 @@ def resolve_integration_base(repo_root: Path, config: Dict[str, Any], trust_loca
 
 def parse_worktrees(repo_root: Path) -> List[Dict[str, Any]]:
     result = run_git(repo_root, ["worktree", "list", "--porcelain"])
+    if result.returncode != 0:
+        # A partial or empty list would read as "not a worktree", which lets a registered one pass as an orphan.
+        raise HygieneError("git worktree list could not be read: %s" % (result.stderr.strip() or result.returncode))
     blocks: List[List[str]] = []
     current: List[str] = []
-    for line in result.stdout.splitlines():
+    # Only a newline ends a porcelain line; splitlines() would also cut a path at U+2028.
+    for line in result.stdout.split("\n"):
         if not line.strip():
             if current:
                 blocks.append(current)
@@ -752,6 +847,8 @@ def parse_worktrees(repo_root: Path) -> List[Dict[str, Any]]:
                 item["detached"] = True
             elif line == "bare":
                 item["bare"] = True
+            elif line.startswith("prunable"):
+                item["prunable"] = True
             elif line.startswith("locked"):
                 item["locked"] = True
                 item["lock_reason"] = line.partition(" ")[2]
@@ -831,7 +928,7 @@ def stash_entries(repo_root: Path) -> List[Dict[str, Any]]:
         name, sha, date, message = parts
         if not name:
             continue
-        files = run_git(repo_root, ["-c", "core.quotepath=false", "stash", "show", "--name-only", "--format=", name])
+        files = run_git(repo_root, ["-c", "core.quotepath=false", "stash", "show", "--name-only", "--format=", sha])
         parents = run_git(repo_root, ["rev-list", "--parents", "-n", "1", sha])
         entries.append(
             {
@@ -1011,26 +1108,29 @@ def build_generated_report_candidates(repo_root: Path, config: Dict[str, Any], r
             continue
         if index < keep_latest or days < threshold:
             continue
-        inv = path_inventory(path, max_files=500)
+        inv = path_inventory(path, max_files=500, contents=True)
         evidence = {
             "relative_path": relpath(repo_root, path),
             "mtime": path.stat().st_mtime,
-            "age_days": round(days, 3),
             "inventory": inv,
         }
+        # A prune deletes the tree, so a change the evidence cannot show would be deleted unseen.
+        whole = not inv.get("truncated") and not inv.get("unread")
         candidates.append(
             make_candidate(
                 kind="generated-report",
                 key={"path": relpath(repo_root, path)},
                 title=f"Old hygiene run report: {path.name}",
-                risk_tier="R1",
-                decision="auto_apply",
-                recommendation="repo_hygiene_prune_old_runs",
+                risk_tier="R1" if whole else "R4",
+                decision="auto_apply" if whole else "retain",
+                recommendation="repo_hygiene_prune_old_runs" if whole else "retain",
                 confidence=0.98,
                 evidence=evidence,
                 path=str(path.resolve()),
+                allowed_actions=None if whole else ["retain", "ask"],
                 preflight_requirements=["path remains under R1 allowed roots", "evidence hash unchanged"],
                 recovery_path="Generated run reports are reproducible by rerunning hygiene scan.",
+                never_allowed_reason=None if whole else "report was not read whole: over the file cap or unreadable",
             )
         )
     return candidates
@@ -1116,26 +1216,28 @@ def build_worktree_candidates(
     base: Dict[str, Any],
 ) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
-    current_cwd = str(Path.cwd().resolve())
+    current_cwd = Path.cwd().resolve()
     for wt in worktrees:
         path = Path(str(wt["path"]))
         if path.resolve() == repo_root.resolve():
             continue
         status = parse_status(repo_root, path)
+        # By identity, not by folded strings: one NTFS directory can hold `lane` and `Lane`.
+        cwd_inside = any(same_file(folder, path) for folder in (current_cwd, *current_cwd.parents))
         evidence = {
             "worktree": wt,
             "relative_path": relpath(repo_root, path),
             "status_clean": status["clean"],
             "status_entries": status["entries"][:20],
             "integration_base": base,
-            "current_cwd": current_cwd,
+            "cwd_inside_worktree": cwd_inside,
         }
         load_bearing = under_load_bearing_root(repo_root, config, path)
         eligible = (
             status["clean"]
             and not wt.get("locked")
             and not load_bearing
-            and os.path.normcase(str(path.resolve())) != os.path.normcase(current_cwd)
+            and not cwd_inside
             and base.get("status") == "ok"
         )
         candidates.append(
@@ -1239,7 +1341,11 @@ def build_orphan_candidates(repo_root: Path, config: Dict[str, Any], worktrees: 
 def build_stash_candidates(repo_root: Path, config: Dict[str, Any], stashes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
     for stash in stashes:
-        evidence = {"stash": stash, "file_count": len(stash.get("files") or [])}
+        # `name` is stash@{n}: any other push or drop renumbers it, and the shared stack belongs to every worktree.
+        evidence = {
+            "stash": {key: value for key, value in stash.items() if key != "name"},
+            "file_count": len(stash.get("files") or []),
+        }
         code_bearing = any(path_matches(path, config.get("dirty_triage", {}).get("source_patterns", [])) for path in stash.get("files") or [])
         candidates.append(
             make_candidate(
@@ -1653,6 +1759,173 @@ def apply_orphan_quarantine(repo_root: Path, config: Dict[str, Any], candidate: 
     }
 
 
+def same_file(left: Path, right: Path) -> bool:
+    """True only when both paths open the same file or directory; a path that cannot be opened matches nothing.
+
+    Case-folded strings are not proof: one NTFS directory can hold names that differ only by case.
+    """
+    try:
+        return os.path.samefile(left, right)
+    except (OSError, ValueError):  # ValueError: a NUL in a path read out of a git admin file
+        return False
+
+
+def verify_stash_recovery_worktree(
+    repo_root: Path,
+    wt_path: Path,
+    ref: str,
+    sha: str,
+    commands: List[Dict[str, Any]],
+    expected_admin: Optional[Path] = None,
+) -> None:
+    """Refuse unless wt_path is a registered worktree of this repository, on ref, with HEAD equal to sha.
+
+    Read-only. A git call that fails or answers something else is a refusal. Local changes are not looked at: the
+    stash commit is what HEAD holds, and a dirty recovery worktree is reused as it is, never reset.
+    With expected_admin, the checkout must still use that admin directory: the one this apply added.
+    This is a look, not a lock: what another process changes after a read is not seen by that read.
+    """
+    if wt_path.is_symlink() or is_reparse_point(wt_path) or not wt_path.is_dir():
+        raise HygieneError(f"existing recovery path {wt_path} is not a worktree directory")
+    wt_top = run_git(wt_path, ["rev-parse", "--show-toplevel"])
+    commands.append(command_record(wt_top, mutates=False))
+    if wt_top.returncode != 0 or not wt_top.stdout.strip():
+        raise HygieneError(f"existing recovery directory {wt_path} could not be verified as a git worktree")
+    if not same_file(Path(wt_top.stdout.strip()), wt_path):
+        raise HygieneError(f"existing recovery directory {wt_path} is inside another git worktree")
+    wt_head = run_git(wt_path, ["rev-parse", "--verify", "HEAD^{commit}"])
+    commands.append(command_record(wt_head, mutates=False))
+    if wt_head.returncode != 0:
+        raise HygieneError(f"existing recovery worktree {wt_path} HEAD could not be verified")
+    wt_head_sha = wt_head.stdout.strip()
+    if wt_head_sha.lower() != sha.lower():
+        raise HygieneError(f"existing recovery worktree {wt_path} points to {wt_head_sha}, expected stash {sha}")
+    wt_branch = run_git(wt_path, ["symbolic-ref", "--quiet", "HEAD"])
+    commands.append(command_record(wt_branch, mutates=False))
+    if wt_branch.returncode != 0 or wt_branch.stdout.strip() != ref:
+        actual_branch = wt_branch.stdout.strip() or "detached HEAD"
+        raise HygieneError(f"existing recovery worktree {wt_path} is on {actual_branch}, expected {ref}")
+    wt_common = run_git(wt_path, ["rev-parse", "--git-common-dir"])
+    repo_common = run_git(repo_root, ["rev-parse", "--git-common-dir"])
+    commands.extend([command_record(wt_common, mutates=False), command_record(repo_common, mutates=False)])
+    if (
+        wt_common.returncode != 0
+        or repo_common.returncode != 0
+        or not wt_common.stdout.strip()
+        or not repo_common.stdout.strip()
+    ):
+        raise HygieneError(f"existing recovery worktree {wt_path} repository ownership could not be verified")
+    wt_common_dir = Path(wt_common.stdout.strip())
+    if not wt_common_dir.is_absolute():
+        wt_common_dir = wt_path / wt_common_dir
+    repo_common_dir = Path(repo_common.stdout.strip())
+    if not repo_common_dir.is_absolute():
+        repo_common_dir = repo_root / repo_common_dir
+    if not same_file(wt_common_dir, repo_common_dir):
+        raise HygieneError(f"existing recovery worktree {wt_path} does not belong to this repository")
+    # A copied directory passes every check above. Its .git file leads to an admin entry that names another path.
+    unregistered = f"existing recovery directory {wt_path} is not a registered worktree of this repository"
+    wt_git_dir = run_git(wt_path, ["rev-parse", "--git-dir"])
+    commands.append(command_record(wt_git_dir, mutates=False))
+    if wt_git_dir.returncode != 0 or not wt_git_dir.stdout.strip():
+        raise HygieneError(unregistered)
+    admin_dir = wt_path / wt_git_dir.stdout.rstrip("\r\n")
+    try:
+        back_link = (admin_dir / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HygieneError(unregistered) from exc
+    if not same_file(admin_dir / back_link, wt_path / ".git"):
+        raise HygieneError(unregistered)
+    if expected_admin is not None and not same_file(admin_dir, expected_admin):
+        raise HygieneError(unregistered)
+    # Read after the probes: the branch can advance after the HEAD probe above, and a stale entry can name the same path.
+    listed = parse_worktrees(repo_root)
+    entries = [item for item in listed if same_file(Path(item["path"]), wt_path)]
+    if not entries or any(entry.get("prunable") for entry in entries):
+        raise HygieneError(unregistered)
+    others = [
+        item["path"]
+        for item in listed
+        if f"refs/heads/{item.get('branch', '')}" == ref and not same_file(Path(item["path"]), wt_path)
+    ]
+    if others:
+        raise HygieneError(f"recovery branch {ref} is also checked out or registered at {others[0]}")
+    for entry in entries:
+        head, branch = str(entry.get("head", "")), str(entry.get("branch", ""))
+        if head.lower() != sha.lower() or f"refs/heads/{branch}" != ref:
+            raise HygieneError(
+                f"existing recovery worktree {wt_path} is registered at {head} on {branch or 'detached HEAD'}, "
+                f"expected stash {sha} on {ref}"
+            )
+    # Last, one git process inside the checkout: what git can use there now, and where its HEAD is now. The list
+    # above can be stale by this point, and it calls neither a locked worktree nor a `.git` file that names a
+    # missing place prunable. Nothing is read after this.
+    last = run_git(wt_path, ["rev-parse", "--git-dir", "HEAD^{commit}", "--symbolic-full-name", "HEAD"])
+    commands.append(command_record(last, mutates=False))
+    seen = last.stdout.split("\n")
+    if last.returncode != 0 or len(seen) < 3 or not same_file(wt_path / seen[0], admin_dir):
+        raise HygieneError(unregistered)
+    if seen[1].lower() != sha.lower() or seen[2] != ref:
+        raise HygieneError(
+            f"existing recovery worktree {wt_path} is now at {seen[1]} on {seen[2]}, expected stash {sha} on {ref}"
+        )
+
+
+def take_apply_lock(repo_root: Path, reason: str) -> Optional[Path]:
+    """Remove the worktree lock that carries reason and return its admin directory; None if there is none.
+
+    Only this apply's `worktree add --lock` wrote reason, so the directory names the checkout that add made, whatever
+    is at the recovery path by now.
+    """
+    common = run_git(repo_root, ["rev-parse", "--git-common-dir"])
+    if common.returncode != 0 or not common.stdout.strip():
+        return None
+    with contextlib.suppress(OSError):
+        for admin in (repo_root / common.stdout.rstrip("\r\n") / "worktrees").iterdir():
+            try:
+                if (admin / "locked").read_text(encoding="utf-8").rstrip("\r\n") != reason:
+                    continue
+                (admin / "locked").unlink()
+            except (OSError, UnicodeDecodeError):
+                continue
+            return admin
+    return None
+
+
+def attach_recovery_branch(
+    repo_root: Path, wt_path: Path, branch: str, sha: str, lock_reason: str, commands: List[Dict[str, Any]]
+) -> Path:
+    """Put the checkout this apply's `worktree add --detach` made onto branch; return its admin directory.
+
+    The checkout is found by the add's lock reason and must still be at wt_path: another checkout moved there, even one
+    detached at the same commit, is left alone. `switch --no-guess` takes a local branch or refuses: it never checks
+    out another ref of the same short name, never makes the branch from a remote, and refuses one that another worktree
+    uses. Git is pinned to the admin directory, so a lost or replaced `.git` pointer cannot send the switch to the main
+    checkout.
+    """
+    refusal = f"existing recovery directory {wt_path} is not a registered worktree of this repository"
+    admin = take_apply_lock(repo_root, lock_reason)
+    if admin is None:
+        raise HygieneError(refusal)
+    try:
+        back_link = (admin / "gitdir").read_text(encoding="utf-8").rstrip("\r\n")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HygieneError(refusal) from exc
+    if not same_file(admin / back_link, wt_path / ".git"):
+        raise HygieneError(refusal)
+    pinned = [f"--git-dir={admin}", f"--work-tree={wt_path}"]
+    head = run_git(repo_root, [*pinned, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD"])
+    commands.append(command_record(head, mutates=False))
+    if head.returncode != 0 or head.stdout.split("\n")[:2] != [sha, "HEAD"]:
+        raise HygieneError(f"{wt_path} is not the detached checkout of {sha} that this apply added")
+    # hooksPath: the post-checkout hook already ran for the add.
+    switched = run_git(repo_root, ["-c", "core.hooksPath=/dev/null", *pinned, "switch", "--no-guess", branch])
+    commands.append(command_record(switched, mutates=True))
+    if switched.returncode != 0:
+        raise HygieneError(switched.stderr.strip() or switched.stdout.strip())
+    return admin
+
+
 def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict[str, Any]) -> Dict[str, Any]:
     stash = candidate["evidence"]["stash"]
     sha = stash["sha"]
@@ -1661,26 +1934,83 @@ def apply_stash_promote(repo_root: Path, config: Dict[str, Any], candidate: Dict
         raise HygieneError("stash commit no longer exists")
     branch = f"hygiene/stash/{sha[:12]}"
     ref = f"refs/heads/{branch}"
+    # Refused before anything is created: a symbolic ref peels to its target's commit, and a dangling one reads as
+    # absent, so writing it would create whatever it points at.
+    symbolic = run_git(repo_root, ["symbolic-ref", "--quiet", ref])
+    if symbolic.returncode != 1:
+        raise HygieneError(f"recovery branch {branch} is a symbolic ref or could not be read; nothing was changed")
     existing = run_git(repo_root, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
-    commands: List[Dict[str, Any]] = [command_record(verify, mutates=False), command_record(existing, mutates=False)]
-    if existing.returncode != 0:
-        update = run_git(repo_root, ["update-ref", ref, sha])
+    commands: List[Dict[str, Any]] = [command_record(item, mutates=False) for item in (verify, symbolic, existing)]
+    if existing.returncode == 0:
+        existing_sha = existing.stdout.strip()
+        if existing_sha.lower() != sha.lower():
+            raise HygieneError(
+                f"existing recovery branch {branch} points to {existing_sha}, expected stash {sha}"
+            )
+    wt_root = state_root(repo_root, config) / "stash-worktrees"
+    wt_path = wt_root / sha[:12]
+    wt_exists = os.path.lexists(wt_path)
+    if wt_exists:
+        verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands)
+    if not wt_exists:
+        # Refused here so that nothing is created; the switch below refuses it too.
+        holders = [item["path"] for item in parse_worktrees(repo_root) if item.get("branch") == branch]
+        if holders:
+            raise HygieneError(
+                f"recovery branch {branch} is already checked out or registered at {holders[0]}; nothing was changed"
+            )
+    branch_created = existing.returncode != 0
+    if branch_created:
+        # An all-zero old value means "must not exist": a branch that appeared since the read is not overwritten.
+        update = run_git(repo_root, ["update-ref", "--no-deref", ref, sha, "0" * len(sha)])
         commands.append(command_record(update, mutates=True))
         if update.returncode != 0:
             raise HygieneError(update.stderr.strip() or update.stdout.strip())
-    wt_root = state_root(repo_root, config) / "stash-worktrees"
-    wt_path = wt_root / sha[:12]
-    if not wt_path.exists():
-        wt_root.mkdir(parents=True, exist_ok=True)
-        added = run_git(repo_root, ["worktree", "add", str(wt_path), branch])
-        commands.append(command_record(added, mutates=True))
-        if added.returncode != 0:
-            raise HygieneError(added.stderr.strip() or added.stdout.strip())
+    if not wt_exists:
+        added = None
+        lock_reason = f"repo-hygiene-apply-{uuid.uuid4().hex}"
+        try:
+            wt_root.mkdir(parents=True, exist_ok=True)
+            # By commit id: a short branch name here could resolve to another ref once the branch is gone.
+            add_args = ["worktree", "add", "--detach", "--lock", "--reason", lock_reason, str(wt_path), sha]
+            added = run_git(repo_root, add_args)
+            commands.append(command_record(added, mutates=True))
+            if added.returncode != 0:
+                raise HygieneError(added.stderr.strip() or added.stdout.strip())
+            admin = attach_recovery_branch(repo_root, wt_path, branch, sha, lock_reason, commands)
+            # The branch can move between the check and the checkout, so success is read from the new worktree.
+            verify_stash_recovery_worktree(repo_root, wt_path, ref, sha, commands, expected_admin=admin)
+        except (HygieneError, OSError) as exc:
+            # `git worktree add` can fail after it has made the directory (a post-checkout hook), so look.
+            take_apply_lock(repo_root, lock_reason)  # a checkout left behind is not left locked
+            created = [f"branch {branch}"] if branch_created else []
+            unproven = []
+            # Only a successful add proves this call made the worktree, wherever it is now; after a failed one, a
+            # directory at the path may have been found there.
+            if added is not None and added.returncode == 0:
+                created.append(f"worktree {wt_path}")
+            elif os.path.lexists(wt_path):
+                unproven.append(f"worktree {wt_path}")
+            notes = []
+            if created:
+                # What this call made and never removes; another process may since have moved or deleted it.
+                notes.append(f"this apply created and did not remove: {', '.join(created)}")
+            if unproven:
+                notes.append(f"present, not proven to be from this apply: {', '.join(unproven)}")
+            if not notes:
+                raise
+            # A refused apply writes no receipt, so the error carries what this call did and what it found.
+            raise HygieneError(f"{exc} ({'; '.join(notes)})") from exc
     return {
-        "changed": True,
-        "message": f"promoted stash {stash['name']} to {branch}",
+        "changed": branch_created or not wt_exists,
+        "message": (
+            f"promoted stash {sha[:12]} to {branch} (branch {'created' if branch_created else 'reused'}, "
+            f"worktree {'reused' if wt_exists else 'created'})"
+        ),
         "branch": branch,
+        "branch_created": branch_created,
         "worktree": str(wt_path),
+        "worktree_created": not wt_exists,
         "recovery": f"Inspect {wt_path}; original stash was not dropped.",
         "commands_invoked": commands,
     }

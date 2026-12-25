@@ -1,7 +1,9 @@
+import contextlib
 import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,7 +12,8 @@ import textwrap
 import time
 import unittest
 from collections import Counter
-from pathlib import Path
+from datetime import timedelta
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
@@ -21,6 +24,7 @@ from .autonomous_golden_authority import (
     validate_signer_receipt_semantics,
 )
 
+from . import core as hygiene_core
 from .closeout import (
     approve_transaction,
     evaluate_closeout_triggers,
@@ -4103,14 +4107,14 @@ class RepoHygieneTests(unittest.TestCase):
         candidate = next(
             c for c in scan["plan"]["candidates"] if c["kind"] == "generated-report" and c.get("path") == str(old_run.resolve())
         )
-        with self.assertRaises(HygieneError):
+        with self.assertRaisesRegex(HygieneError, "expected-evidence-hash is required"):
             run_apply(
                 repo,
                 candidate_id=candidate["id"],
                 action_id="repo_hygiene_prune_old_runs",
             )
         (old_run / "extra.txt").write_text("changed\n", encoding="utf-8")
-        with self.assertRaises(HygieneError):
+        with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
             run_apply(
                 repo,
                 candidate_id=candidate["id"],
@@ -4129,6 +4133,153 @@ class RepoHygieneTests(unittest.TestCase):
         )
         self.assertEqual(result["result"]["status"], "applied")
         self.assertFalse(old_run.exists())
+
+    def prunable_run(self, repo: Path) -> Path:
+        """A generated-report candidate (retention 0) with a nested file, every time an hour in the past."""
+        config_path = repo / "tools" / "repo-hygiene" / "hygiene.config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["thresholds"]["generated_run_retention_days"] = 0
+        config["thresholds"]["generated_run_keep_latest"] = 0
+        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        old_run = repo / ".claude-state" / "repo-hygiene" / "runs" / "old-run"
+        (old_run / "sub").mkdir(parents=True)
+        (old_run / "summary.md").write_text("old\n", encoding="utf-8")
+        (old_run / "sub" / "facts.json").write_text("{}\n", encoding="utf-8")
+        past = time.time() - 3600
+        for path in [old_run / "summary.md", old_run / "sub" / "facts.json", old_run / "sub", old_run]:
+            os.utime(path, (past, past))
+        return old_run
+
+    def generated_candidate(self, repo: Path, old_run: Path) -> dict:
+        found = hygiene_core.build_generated_report_candidates(repo, load_config(repo), "probe")
+        return next(c for c in found if c["path"] == str(old_run.resolve()))
+
+    def test_generated_report_apply_accepts_unchanged_evidence_as_the_clock_moves(self) -> None:
+        # REPO-HYGIENE-APPLY-EVIDENCE-HASH-FLAKE-1: the hash held round(age_days, 3), which flips 43.2 s after the last
+        # change and every 86.4 s after that, so a slow host was refused with nothing changed.
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        changed_at = old_run.stat().st_mtime
+        with patch.object(hygiene_core.time, "time", return_value=changed_at + 43.0):
+            scanned = run_scan(repo)
+        candidate = next(c for c in scanned["plan"]["candidates"] if c.get("path") == str(old_run.resolve()))
+        with patch.object(hygiene_core.time, "time", return_value=changed_at + 43.4):
+            result = run_apply(
+                repo,
+                candidate_id=candidate["id"],
+                action_id="repo_hygiene_prune_old_runs",
+                expected_evidence_hash=candidate["evidence_hash"],
+            )
+        self.assertEqual(result["result"]["status"], "applied")
+        self.assertFalse(old_run.exists())
+
+    def test_generated_report_apply_refuses_every_change_to_the_candidate(self) -> None:
+        def same_size_rewrite(run: Path) -> None:
+            (run / "summary.md").write_text("new\n", encoding="utf-8")
+
+        def nested_same_size_rewrite(run: Path) -> None:
+            (run / "sub" / "facts.json").write_text("[]\n", encoding="utf-8")
+
+        def changed_size(run: Path) -> None:
+            path = run / "summary.md"
+            before = path.stat().st_mtime_ns
+            path.write_text("old and longer\n", encoding="utf-8")
+            os.utime(path, ns=(before, before))
+
+        def nested_directory(run: Path) -> None:
+            (run / "sub" / "empty").mkdir()
+
+        def rewrite_and_restore_mtime(run: Path) -> None:
+            path = run / "sub" / "facts.json"
+            before = path.stat().st_mtime_ns
+            path.write_text("[]\n", encoding="utf-8")
+            os.utime(path, ns=(before, before))
+
+        rows = {
+            "changed file, same size": same_size_rewrite,
+            "changed nested file, same size": nested_same_size_rewrite,
+            "changed size": changed_size,
+            "added file": lambda run: (run / "extra.txt").write_text("", encoding="utf-8"),
+            "added nested directory": nested_directory,
+            "removed file": lambda run: (run / "summary.md").unlink(),
+            "renamed file": lambda run: (run / "summary.md").rename(run / "summary2.md"),
+            "changed file mtime": lambda run: os.utime(run / "summary.md", (1_700_000_000, 1_700_000_000)),
+            "rewritten nested file with its mtime put back": rewrite_and_restore_mtime,
+            "changed nested directory mtime": lambda run: os.utime(run / "sub", (1_700_000_000, 1_700_000_000)),
+            "changed directory mtime": None,
+        }
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        facts = run_scan(repo)["facts"]
+        now = time.time()
+        for label, change in rows.items():
+            with self.subTest(change=label):
+                shutil.rmtree(old_run, ignore_errors=True)  # already gone if the row before was wrongly accepted
+                self.prunable_run(repo)
+                stamp = old_run.stat().st_mtime_ns
+                # The clock is held still, and the directory time is put back, so only the named change can refuse.
+                with patch.object(hygiene_core.time, "time", return_value=now), patch.object(
+                    hygiene_core, "build_facts", return_value=facts
+                ):
+                    candidate = self.generated_candidate(repo, old_run)
+                    self.assertEqual(candidate["evidence_hash"], self.generated_candidate(repo, old_run)["evidence_hash"])
+                    if change is None:
+                        os.utime(old_run, ns=(stamp, stamp - 1_000_000_000))
+                    else:
+                        change(old_run)
+                        os.utime(old_run, ns=(stamp, stamp))
+                    with self.assertRaisesRegex(HygieneError, "evidence hash changed before apply"):
+                        run_apply(
+                            repo,
+                            candidate_id=candidate["id"],
+                            action_id="repo_hygiene_prune_old_runs",
+                            expected_evidence_hash=candidate["evidence_hash"],
+                        )
+                self.assertTrue(old_run.exists())
+
+    def test_no_candidate_kind_hashes_the_clock_the_cwd_or_a_stash_position(self) -> None:
+        repo = self.init_repo()
+        self.prunable_run(repo)
+        orphan = repo / ".claude" / "worktrees" / "orphan"
+        orphan.mkdir(parents=True)
+        (orphan / "data.bin").write_text("x\n", encoding="utf-8")
+        linked = self.tempdir / "linked"
+        git(repo, "worktree", "add", str(linked), "-b", "linked")
+        (repo / "README.md").write_text("stashed\n", encoding="utf-8")
+        git(repo, "stash", "push", "-m", "first", "--", "README.md")
+        stash_sha = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+
+        def hashes(ahead_seconds: float, cwd: Path) -> dict:
+            class ShiftedDatetime(hygiene_core.datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return super().now(tz) + timedelta(seconds=ahead_seconds)
+
+            real_time = time.time
+            with patch.object(hygiene_core.time, "time", side_effect=lambda: real_time() + ahead_seconds), patch.object(
+                hygiene_core, "datetime", ShiftedDatetime
+            ), patch.object(hygiene_core.Path, "cwd", return_value=cwd):
+                plan = hygiene_core.build_plan(repo, repo, load_config(repo))["plan"]
+            return {c["id"]: (c["kind"], c["evidence_hash"], c["allowed_actions"]) for c in plan["candidates"]}
+
+        before = hashes(0, repo)
+        self.assertEqual({kind for kind, _, _ in before.values()}, set(IMPLEMENTED_CANDIDATE_KINDS))
+        (repo / "README.md").write_text("stashed again\n", encoding="utf-8")
+        git(repo, "stash", "push", "-m", "second", "--", "README.md")
+        self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_sha)
+        after = hashes(40 * 86400, self.tempdir)
+        moved = sorted(kind for key, (kind, _, _) in before.items() if after.get(key) != before[key])
+        self.assertEqual(moved, [], "these kinds hash something that is not a fact about the candidate")
+
+        # The cwd still counts where it is a fact about the candidate: at or below the worktree, removal is off the list.
+        worktree_id = next(key for key, (kind, _, _) in before.items() if kind == "worktree")
+        self.assertIn("worktree_remove", before[worktree_id][2])
+        (linked / "deep").mkdir()
+        for inside in (linked, linked / "deep"):
+            with self.subTest(cwd=inside.name):
+                held = hashes(0, inside)[worktree_id]
+                self.assertNotEqual(held[1], before[worktree_id][1])
+                self.assertNotIn("worktree_remove", held[2])
 
     def test_apply_mutex_blocks_concurrent_mutation(self) -> None:
         repo = self.init_repo()
@@ -4180,6 +4331,1116 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(result["result"]["status"], "applied")
         self.assertIn("hygiene/stash/", result["result"]["outcomes"][0]["branch"])
         self.assertIn("stash@{0}", git(repo, "stash", "list").stdout)
+
+    def test_stash_promote_after_renumber_verifies_existing_recovery_destinations(self) -> None:
+        repo = self.init_repo()
+        (repo / "code.py").write_text("print('stash A')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash A")
+        stash_a = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        scan = run_scan(repo, trust_local_base=True)
+        candidate = next(c for c in scan["plan"]["candidates"] if c["kind"] == "stash")
+        self.assertEqual(candidate["evidence"]["stash"]["sha"], stash_a)
+
+        (repo / "code.py").write_text("print('stash B')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash B")
+        stash_b = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        self.assertNotEqual(stash_a, stash_b)
+        self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_a)
+
+        branch = f"hygiene/stash/{stash_a[:12]}"
+        ref = f"refs/heads/{branch}"
+        wt_path = repo / ".claude-state" / "repo-hygiene" / "stash-worktrees" / stash_a[:12]
+
+        def apply_promote() -> dict:
+            return run_apply(
+                repo,
+                candidate_id=candidate["id"],
+                action_id="stash_promote",
+                expected_evidence_hash=candidate["evidence_hash"],
+                manual_override=True,
+                trust_local_base=True,
+            )
+
+        def reset_destination() -> None:
+            if wt_path.exists():
+                git(repo, "worktree", "remove", "--force", str(wt_path), check=False)
+                if wt_path.exists():
+                    shutil.rmtree(wt_path)
+            git(repo, "worktree", "prune", check=False)
+            if git(repo, "rev-parse", "--verify", ref, check=False).returncode == 0:
+                git(repo, "update-ref", "-d", ref)
+
+        with self.subTest(case="existing_branch_points_to_b_dir_absent"):
+            reset_destination()
+            try:
+                git(repo, "update-ref", ref, stash_b)
+                self.assertFalse(wt_path.exists())
+                with self.assertRaisesRegex(HygieneError, f"existing recovery branch {branch} points to {stash_b}"):
+                    apply_promote()
+                self.assertFalse(wt_path.exists())
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_b)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_points_to_b_branch_absent"):
+            reset_destination()
+            try:
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                git(repo, "worktree", "add", "--detach", str(wt_path), stash_b)
+                with self.assertRaisesRegex(HygieneError, f"points to {stash_b}"):
+                    apply_promote()
+                self.assertNotEqual(git(repo, "rev-parse", "--verify", ref, check=False).returncode, 0)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_b)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_plain_directory_inside_repo"):
+            reset_destination()
+            try:
+                wt_path.mkdir(parents=True, exist_ok=True)
+                with self.assertRaisesRegex(HygieneError, "inside another git worktree"):
+                    apply_promote()
+                self.assertNotEqual(git(repo, "rev-parse", "--verify", ref, check=False).returncode, 0)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_detached_at_a"):
+            reset_destination()
+            try:
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                git(repo, "worktree", "add", "--detach", str(wt_path), stash_a)
+                with self.assertRaisesRegex(HygieneError, "detached HEAD"):
+                    apply_promote()
+                self.assertNotEqual(git(repo, "rev-parse", "--verify", ref, check=False).returncode, 0)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="existing_dir_points_to_b_branch_points_to_a"):
+            reset_destination()
+            try:
+                git(repo, "update-ref", ref, stash_a)
+                wt_path.parent.mkdir(parents=True, exist_ok=True)
+                git(repo, "worktree", "add", "--detach", str(wt_path), stash_b)
+                with self.assertRaisesRegex(HygieneError, f"points to {stash_b}"):
+                    apply_promote()
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_b)
+            finally:
+                reset_destination()
+
+        with self.subTest(case="matching_a_creates_then_reuses_without_drop"):
+            reset_destination()
+            try:
+                first = apply_promote()
+                self.assertEqual(first["result"]["status"], "applied")
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "symbolic-ref", "--quiet", "HEAD").stdout.strip(), ref)
+                second = apply_promote()
+                self.assertEqual(second["result"]["status"], "no_change")
+                self.assertEqual(git(repo, "rev-parse", ref).stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "rev-parse", "HEAD").stdout.strip(), stash_a)
+                self.assertEqual(git(wt_path, "symbolic-ref", "--quiet", "HEAD").stdout.strip(), ref)
+                self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_a)
+            finally:
+                reset_destination()
+
+    def renumbered_stash_fixture(self) -> dict:
+        """A real repository whose scanned stash A has moved to stash@{1} under a newer stash B."""
+        repo = self.init_repo()
+        (repo / "code.py").write_text("print('stash A')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash A")
+        stash_a = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        scan = run_scan(repo, trust_local_base=True)
+        candidate = next(c for c in scan["plan"]["candidates"] if c["kind"] == "stash")
+        (repo / "code.py").write_text("print('stash B')\n", encoding="utf-8")
+        git(repo, "add", "code.py")
+        git(repo, "stash", "push", "-m", "codex-temp stash B")
+        stash_b = git(repo, "rev-parse", "stash@{0}").stdout.strip()
+        self.assertEqual(git(repo, "rev-parse", "stash@{1}").stdout.strip(), stash_a)
+        branch = f"hygiene/stash/{stash_a[:12]}"
+        return {
+            "repo": repo,
+            "a": stash_a,
+            "b": stash_b,
+            "branch": branch,
+            "ref": f"refs/heads/{branch}",
+            "wt": repo / ".claude-state" / "repo-hygiene" / "stash-worktrees" / stash_a[:12],
+            "apply": lambda: run_apply(
+                repo,
+                candidate_id=candidate["id"],
+                action_id="stash_promote",
+                expected_evidence_hash=candidate["evidence_hash"],
+                manual_override=True,
+                trust_local_base=True,
+            ),
+        }
+
+    def recovery_destination_state(self, fx: dict) -> tuple:
+        """Branch tip, recovery directory content and stash list: what a refusal must leave alone."""
+        tip = git(fx["repo"], "rev-parse", "--verify", "--quiet", fx["ref"], check=False).stdout.strip()
+        content = None
+        if fx["wt"].exists():
+            content = sorted(
+                (path.relative_to(fx["wt"]).as_posix(), path.read_bytes() if path.is_file() else None)
+                for path in fx["wt"].rglob("*")
+            )
+        return tip, content, git(fx["repo"], "stash", "list", "--format=%H %gs").stdout
+
+    def test_stash_promote_refusals_leave_branch_directory_and_stashes_unchanged(self) -> None:
+        def branch_at_b_no_directory(fx: dict) -> str:
+            git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+            return f"existing recovery branch {fx['branch']} points to {fx['b']}, expected stash {fx['a']}"
+
+        def branch_right_directory_at_b(fx: dict) -> str:
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+            git(fx["repo"], "worktree", "add", "--detach", str(fx["wt"]), fx["b"])
+            return f"points to {fx['b']}, expected stash {fx['a']}"
+
+        def plain_folder(fx: dict) -> str:
+            fx["wt"].mkdir(parents=True)
+            (fx["wt"] / "keep.txt").write_text("keep\n", encoding="utf-8")
+            return "inside another git worktree"
+
+        def worktree_of_another_repository(fx: dict) -> str:
+            # Named by the repository, not the stash: fixtures built in the same second share a stash sha.
+            other = self.tempdir / f"foreign-{fx['repo'].name}"
+            git(self.tempdir, "clone", str(fx["repo"]), str(other))
+            git(fx["repo"], "update-ref", "refs/tmp/a", fx["a"])
+            git(other, "fetch", str(fx["repo"]), f"refs/tmp/a:{fx['ref']}")
+            git(fx["repo"], "update-ref", "-d", "refs/tmp/a")
+            git(other, "worktree", "add", str(fx["wt"]), fx["branch"])
+            return "does not belong to this repository"
+
+        def unregistered_copy_of_a_registered_worktree(fx: dict) -> str:
+            elsewhere = self.tempdir / f"elsewhere-{fx['repo'].name}"
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+            git(fx["repo"], "worktree", "add", str(elsewhere), fx["branch"])
+            shutil.copytree(elsewhere, fx["wt"])
+            return "is not a registered worktree of this repository"
+
+        for build in (
+            branch_at_b_no_directory,
+            branch_right_directory_at_b,
+            plain_folder,
+            worktree_of_another_repository,
+            unregistered_copy_of_a_registered_worktree,
+        ):
+            with self.subTest(case=build.__name__):
+                fx = self.renumbered_stash_fixture()
+                message = build(fx)
+                before = self.recovery_destination_state(fx)
+                with self.assertRaisesRegex(HygieneError, re.escape(message)):
+                    fx["apply"]()
+                self.assertEqual(self.recovery_destination_state(fx), before)
+
+    def test_stash_promote_refuses_what_changes_or_fails_during_apply(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def branch_appears_before_create(fx: dict, root: Path, args: list) -> object:
+            result = real_run_git(root, args)
+            if args[:2] == ["rev-parse", "--verify"] and args[2].startswith(fx["ref"]):
+                git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+            return result
+
+        def branch_moves_before_worktree_add(fx: dict, root: Path, args: list) -> object:
+            if args[:2] == ["worktree", "add"]:
+                git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+            return real_run_git(root, args)
+
+        def worktree_list_fails(fx: dict, root: Path, args: list) -> object:
+            if args[:2] == ["worktree", "list"] and "--porcelain" in args and fx["wt"].exists():
+                return hygiene_core.CommandResult(["git", *args], 1, "", "simulated list failure")
+            return real_run_git(root, args)
+
+        for wrapper, message, tip in (
+            (branch_appears_before_create, "reference already exists", "b"),
+            (branch_moves_before_worktree_add, "points to {b}, expected stash {a}", "b"),
+            (worktree_list_fails, "git worktree list could not be read: simulated list failure", "a"),
+        ):
+            with self.subTest(case=wrapper.__name__):
+                fx = self.renumbered_stash_fixture()
+                stashes = self.recovery_destination_state(fx)[2]
+
+                def wrapped(root: Path, args: list, check: bool = False) -> object:
+                    return wrapper(fx, root, list(args))
+
+                with patch.object(hygiene_core, "run_git", wrapped):
+                    with self.assertRaisesRegex(HygieneError, message.format(a=fx["a"], b=fx["b"])):
+                        fx["apply"]()
+                after = self.recovery_destination_state(fx)
+                self.assertEqual(after[0], fx[tip])
+                self.assertEqual(after[2], stashes)
+
+    def test_stash_promote_refuses_a_stale_read_or_a_borrowed_registration(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def copy_over_stale_entry(fx: dict, stale_branch: str, stale_sha: str) -> None:
+            """A stale admin entry still names the recovery path; the directory there is a copy of another worktree."""
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+            if stale_branch != fx["branch"]:
+                git(fx["repo"], "update-ref", f"refs/heads/{stale_branch}", stale_sha)
+            git(fx["repo"], "worktree", "add", "--force", str(fx["wt"]), stale_branch)
+            shutil.rmtree(fx["wt"])
+            elsewhere = self.tempdir / f"elsewhere-{fx['repo'].name}"
+            git(fx["repo"], "worktree", "add", "--force", str(elsewhere), fx["branch"])
+            shutil.copytree(elsewhere, fx["wt"])
+
+        for case in ("stale_entry_on_another_branch", "stale_entry_on_the_recovery_branch"):
+            with self.subTest(case=case):
+                fx = self.renumbered_stash_fixture()
+                if case == "stale_entry_on_another_branch":
+                    copy_over_stale_entry(fx, "other", fx["b"])
+                else:
+                    copy_over_stale_entry(fx, fx["branch"], fx["a"])
+                before = self.recovery_destination_state(fx)
+                with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                    fx["apply"]()
+                self.assertEqual(self.recovery_destination_state(fx), before)
+
+        for case in ("advances_during_reuse", "advances_during_create"):
+            with self.subTest(case=case):
+                fx = self.renumbered_stash_fixture()
+                if case == "advances_during_reuse":
+                    fx["apply"]()
+
+                def advance_after_head_read(root: Path, args: list, check: bool = False) -> object:
+                    result = real_run_git(root, args)
+                    if list(args) == ["rev-parse", "--verify", "HEAD^{commit}"] and root.resolve() == fx["wt"].resolve():
+                        git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+                    return result
+
+                with patch.object(hygiene_core, "run_git", advance_after_head_read):
+                    with self.assertRaisesRegex(HygieneError, f"is registered at {fx['b']}"):
+                        fx["apply"]()
+
+    def test_stash_promote_failure_after_a_mutation_names_what_was_left(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def failed_list_with_plausible_output(fx: dict, root: Path, args: list) -> object:
+            result = real_run_git(root, args)
+            if args == ["worktree", "list", "--porcelain"] and fx["wt"].exists():
+                return hygiene_core.CommandResult(result.args, 1, result.stdout, "simulated list failure")
+            return result
+
+        def failed_worktree_add(fx: dict, root: Path, args: list) -> object:
+            if args[:2] == ["worktree", "add"]:
+                return hygiene_core.CommandResult(["git", *args], 1, "", "simulated add failure")
+            return real_run_git(root, args)
+
+        for wrapper, cause, left_worktree in (
+            (failed_list_with_plausible_output, "worktree list could not be read", True),
+            (failed_worktree_add, "simulated add failure", False),
+        ):
+            with self.subTest(case=wrapper.__name__):
+                fx = self.renumbered_stash_fixture()
+
+                def wrapped(root: Path, args: list, check: bool = False) -> object:
+                    return wrapper(fx, root, list(args))
+
+                with patch.object(hygiene_core, "run_git", wrapped):
+                    with self.assertRaises(HygieneError) as raised:
+                        fx["apply"]()
+                message = str(raised.exception)
+                self.assertIn(cause, message)
+                self.assertIn(f"this apply created and did not remove: branch {fx['branch']}", message)
+                self.assertEqual(f"worktree {fx['wt'].resolve()}" in message, left_worktree)
+                self.assertEqual(fx["wt"].exists(), left_worktree)
+
+        with self.subTest(case="scan_refuses_an_unreadable_worktree_list"):
+            repo = self.init_repo()
+
+            def list_fails(root: Path, args: list, check: bool = False) -> object:
+                if list(args) == ["worktree", "list", "--porcelain"]:
+                    return hygiene_core.CommandResult(["git", *args], 1, "", "simulated list failure")
+                return real_run_git(root, args, check)
+
+            with patch.object(hygiene_core, "run_git", list_fails):
+                with self.assertRaisesRegex(HygieneError, "worktree list could not be read"):
+                    run_scan(repo, trust_local_base=True)
+
+    def test_stash_promote_refuses_prunable_symbolic_and_half_added_destinations(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        with self.subTest(case="registration_turns_prunable_before_the_last_read"):
+            fx = self.renumbered_stash_fixture()
+            fx["apply"]()
+
+            def remove_dot_git_before_list(root: Path, args: list, check: bool = False) -> object:
+                if list(args) == ["worktree", "list", "--porcelain"] and (fx["wt"] / ".git").exists():
+                    if root.resolve() == fx["repo"].resolve() and remove_dot_git_before_list.armed:
+                        (fx["wt"] / ".git").unlink()
+                return real_run_git(root, args)
+
+            remove_dot_git_before_list.armed = False
+
+            def arm_after_git_dir(root: Path, args: list, check: bool = False) -> object:
+                if list(args) == ["rev-parse", "--git-dir"]:
+                    remove_dot_git_before_list.armed = True
+                return remove_dot_git_before_list(root, args)
+
+            with patch.object(hygiene_core, "run_git", arm_after_git_dir):
+                with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                    fx["apply"]()
+
+        with self.subTest(case="recovery_ref_is_a_dangling_symbolic_ref"):
+            fx = self.renumbered_stash_fixture()
+            git(fx["repo"], "symbolic-ref", fx["ref"], "refs/heads/topic")
+            with self.assertRaisesRegex(HygieneError, "is a symbolic ref or could not be read"):
+                fx["apply"]()
+            self.assertNotEqual(git(fx["repo"], "rev-parse", "--verify", "refs/heads/topic", check=False).returncode, 0)
+            self.assertEqual(git(fx["repo"], "symbolic-ref", fx["ref"]).stdout.strip(), "refs/heads/topic")
+            self.assertFalse(fx["wt"].exists())
+
+        with self.subTest(case="worktree_add_fails_after_populating_the_directory"):
+            fx = self.renumbered_stash_fixture()
+            git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+
+            def add_then_fail(root: Path, args: list, check: bool = False) -> object:
+                result = real_run_git(root, args)
+                if list(args[:2]) == ["worktree", "add"]:
+                    return hygiene_core.CommandResult(result.args, 1, result.stdout, "post-checkout hook failed")
+                return result
+
+            with patch.object(hygiene_core, "run_git", add_then_fail):
+                with self.assertRaises(HygieneError) as raised:
+                    fx["apply"]()
+            # A failed add does not prove who made the directory, so it is named as left in place, not as created.
+            self.assertIn(f"not proven to be from this apply: worktree {fx['wt'].resolve()}", str(raised.exception))
+            self.assertNotIn("this apply created", str(raised.exception))
+
+        with self.subTest(case="unicode_line_separator_inside_a_worktree_path"):
+            listing = "worktree C:/x/reports\u2028daily\nHEAD " + "a" * 40 + "\nbranch refs/heads/b\n\n"
+            answer = hygiene_core.CommandResult(["git"], 0, listing, "")
+            with patch.object(hygiene_core, "run_git", lambda root, args, check=False: answer):
+                parsed = hygiene_core.parse_worktrees(self.tempdir)
+            self.assertEqual(parsed[0]["path"], str(Path("C:/x/reports\u2028daily").resolve()))
+
+    def test_stash_promote_refuses_a_symbolic_recovery_ref_before_creating_anything(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        git(fx["repo"], "update-ref", "refs/heads/topic", fx["a"])
+        git(fx["repo"], "symbolic-ref", fx["ref"], "refs/heads/topic")
+        registered = git(fx["repo"], "worktree", "list", "--porcelain").stdout
+        with self.assertRaisesRegex(HygieneError, "is a symbolic ref or could not be read"):
+            fx["apply"]()
+        self.assertFalse(fx["wt"].exists())
+        self.assertEqual(git(fx["repo"], "worktree", "list", "--porcelain").stdout, registered)
+        self.assertEqual(git(fx["repo"], "symbolic-ref", fx["ref"]).stdout.strip(), "refs/heads/topic")
+
+    def test_stash_promote_reads_the_checkout_pointer_after_the_worktree_list(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def removed(fx: dict) -> None:
+            (fx["wt"] / ".git").unlink()
+
+        def replace_pointer(fx: dict, content: bytes) -> None:
+            # Git marks the pointer hidden, and Windows refuses to truncate a hidden file.
+            removed(fx)
+            (fx["wt"] / ".git").write_bytes(content)
+
+        def names_a_missing_place(fx: dict) -> None:
+            replace_pointer(fx, b"gitdir: C:/fixture/missing\n")
+
+        def names_another_admin_entry(fx: dict) -> None:
+            other = self.tempdir / f"other-{fx['repo'].name}"
+            git(fx["repo"], "worktree", "add", "--detach", str(other), fx["a"])
+            replace_pointer(fx, (other / ".git").read_bytes())
+
+        for locked in (True, False):
+            for damage in (removed, names_a_missing_place, names_another_admin_entry):
+                for moment in ("before_the_list", "after_the_list"):
+                    with self.subTest(locked=locked, damage=damage.__name__, moment=moment):
+                        fx = self.renumbered_stash_fixture()
+                        fx["apply"]()
+                        if locked:
+                            git(fx["repo"], "worktree", "lock", "--reason", "portable", str(fx["wt"]))
+                        state = {"armed": False, "done": False}
+
+                        def wrapped(root: Path, args: list, check: bool = False) -> object:
+                            if list(args) == ["rev-parse", "--git-dir"]:
+                                state["armed"] = True
+                            last_list = state["armed"] and not state["done"]
+                            last_list = last_list and list(args) == ["worktree", "list", "--porcelain"]
+                            if last_list:
+                                state["done"] = True
+                                if moment == "before_the_list":
+                                    damage(fx)
+                            result = real_run_git(root, args, check)
+                            if last_list and moment == "after_the_list":
+                                damage(fx)
+                            return result
+
+                        with patch.object(hygiene_core, "run_git", wrapped):
+                            with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                                fx["apply"]()
+                        self.assertTrue(state["done"], "the fixture damaged the checkout during the apply")
+
+    def test_stash_promote_after_a_failed_add_does_not_claim_a_directory_it_cannot_prove(self) -> None:
+        real_run_git = hygiene_core.run_git
+        for branch_exists in (True, False):
+            with self.subTest(branch_exists=branch_exists):
+                fx = self.renumbered_stash_fixture()
+                if branch_exists:
+                    git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+
+                def other_process_takes_the_directory(root: Path, args: list, check: bool = False) -> object:
+                    if list(args[:2]) == ["worktree", "add"]:
+                        fx["wt"].mkdir(parents=True)
+                        (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
+                    return real_run_git(root, args, check)
+
+                with patch.object(hygiene_core, "run_git", other_process_takes_the_directory):
+                    with self.assertRaises(HygieneError) as raised:
+                        fx["apply"]()
+                message = str(raised.exception)
+                self.assertIn(f"not proven to be from this apply: worktree {fx['wt'].resolve()}", message)
+                claim = f"this apply created and did not remove: branch {fx['branch']}"
+                self.assertEqual(claim in message, not branch_exists)
+                self.assertEqual("this apply created" in message, not branch_exists)
+                self.assertNotIn("this apply created and did not remove: worktree", message)
+                self.assertEqual((fx["wt"] / "keep.txt").read_text(encoding="utf-8"), "mine\n")
+
+    def make_case_sensitive(self, directory: Path) -> None:
+        """Make names that differ only by case distinct inside this empty directory, or skip where the host cannot."""
+        if os.name != "nt":
+            return
+        done = subprocess.run(
+            ["fsutil", "file", "setCaseSensitiveInfo", str(directory), "enable"], capture_output=True, text=True
+        )
+        # fsutil can report a failure and still exit 0, so the directory itself is asked.
+        probe = directory / "Case-Probe"
+        probe.mkdir()
+        sensitive = not (directory / "case-probe").exists()
+        probe.rmdir()
+        if not sensitive:
+            self.skipTest(f"case-sensitive directories are not available: {done.stdout.strip() or done.stderr.strip()}")
+
+    def test_stash_promote_refuses_a_copy_whose_path_differs_only_by_case(self) -> None:
+        for link_dot_git in (False, True):
+            with self.subTest(link_dot_git=link_dot_git):
+                fx = self.renumbered_stash_fixture()
+                state_dir = fx["wt"].parent.parent
+                # Only an empty directory can be made case-sensitive, so the scanned state is moved out and back.
+                aside = state_dir.with_name("state-aside")
+                state_dir.rename(aside)
+                state_dir.mkdir()
+                self.make_case_sensitive(state_dir)
+                for child in list(aside.iterdir()):
+                    child.rename(state_dir / child.name)
+                aside.rmdir()
+                real = state_dir / "Stash-Worktrees" / fx["wt"].name
+                real.parent.mkdir()
+                git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+                git(fx["repo"], "worktree", "add", str(real), fx["branch"])
+                shutil.copytree(real, fx["wt"])
+                if link_dot_git:
+                    # One .git file in two directories: the pointers agree, so only the listed directory tells them apart.
+                    (fx["wt"] / ".git").unlink()
+                    os.link(real / ".git", fx["wt"] / ".git")
+                self.assertFalse(os.path.samefile(real, fx["wt"]), "the fixture made two directories")
+                before = self.recovery_destination_state(fx)
+                with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                    fx["apply"]()
+                self.assertEqual(self.recovery_destination_state(fx), before)
+
+    def test_same_file_matches_names_exactly_where_only_case_differs(self) -> None:
+        holder = self.tempdir / "case-names"
+        holder.mkdir()
+        self.make_case_sensitive(holder)
+        # Every spelling of "abc": 8 distinct directories. The oracle is plain string equality of the names.
+        names = ["".join(c.upper() if mask >> i & 1 else c for i, c in enumerate("abc")) for mask in range(8)]
+        for name in names:
+            (holder / name).mkdir()
+        for left in names:
+            for right in names:
+                self.assertEqual(hygiene_core.same_file(holder / left, holder / right), left == right, (left, right))
+            self.assertFalse(hygiene_core.same_file(holder / left, holder / "missing"), left)
+
+    def test_stash_promote_last_read_is_one_look_inside_the_checkout(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def branch_moves(fx: dict) -> None:
+            git(fx["repo"], "update-ref", fx["ref"], fx["b"])
+
+        def checkout_switches(fx: dict) -> None:
+            git(fx["wt"], "checkout", "--detach", fx["b"])
+
+        def pointer_gains_a_leading_space(fx: dict) -> None:
+            content = (fx["wt"] / ".git").read_bytes()
+            (fx["wt"] / ".git").unlink()
+            (fx["wt"] / ".git").write_bytes(b" " + content)
+
+        for locked in (True, False):
+            for change in (branch_moves, checkout_switches, pointer_gains_a_leading_space):
+                for created in (True, False):
+                    with self.subTest(locked=locked, change=change.__name__, created=created):
+                        if created and locked:
+                            continue  # a new checkout cannot have been locked beforehand
+                        fx = self.renumbered_stash_fixture()
+                        if not created:
+                            fx["apply"]()
+                            if locked:
+                                git(fx["repo"], "worktree", "lock", "--reason", "portable", str(fx["wt"]))
+                        state = {"armed": False, "done": False}
+
+                        def wrapped(root: Path, args: list, check: bool = False) -> object:
+                            if list(args) == ["rev-parse", "--git-dir"]:
+                                state["armed"] = True
+                            result = real_run_git(root, args, check)
+                            if state["armed"] and not state["done"] and list(args[:2]) == ["worktree", "list"]:
+                                state["done"] = True
+                                change(fx)
+                            return result
+
+                        with patch.object(hygiene_core, "run_git", wrapped):
+                            with self.assertRaises(HygieneError):
+                                fx["apply"]()
+                        self.assertTrue(state["done"], "the fixture changed the checkout after the list was read")
+
+    def test_same_file_matches_nothing_for_a_path_the_system_cannot_take(self) -> None:
+        self.assertFalse(hygiene_core.same_file(self.tempdir / "nul\x00name", self.tempdir))
+
+    def test_stash_promote_failure_does_not_say_where_a_created_worktree_is_now(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+
+        def moved_away_and_replaced(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[:2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                fx["wt"].mkdir()
+                (fx["wt"] / "keep.txt").write_text("mine\n", encoding="utf-8")
+            return result
+
+        with patch.object(hygiene_core, "run_git", moved_away_and_replaced):
+            with self.assertRaises(HygieneError) as raised:
+                fx["apply"]()
+        message = str(raised.exception)
+        claim = f"this apply created and did not remove: branch {fx['branch']}, worktree {fx['wt'].resolve()}"
+        self.assertIn(claim, message)
+        self.assertNotIn("left in place", message)
+
+    def test_stash_promote_failure_names_a_created_worktree_that_was_moved_away(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+
+        def moved_away(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[:2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+            return result
+
+        with patch.object(hygiene_core, "run_git", moved_away):
+            with self.assertRaises(HygieneError) as raised:
+                fx["apply"]()
+        claim = f"this apply created and did not remove: branch {fx['branch']}, worktree {fx['wt'].resolve()}"
+        self.assertIn(claim, str(raised.exception))
+
+    def test_inventory_digest_records_a_file_link_and_not_what_its_target_does(self) -> None:
+        run = self.tempdir / "linked-run"
+        run.mkdir()
+        targets = [self.tempdir / "target-a.bin", self.tempdir / "target-b.bin"]
+        for target in targets:
+            target.write_bytes(b"four")
+        link = run / "receipt.bin"
+        try:
+            os.symlink(targets[0], link)
+        except OSError as exc:
+            self.skipTest(f"file symlinks are not available: {exc}")
+        first = hygiene_core.path_inventory(run)
+        later = targets[0].stat().st_mtime_ns + 1_000_000_000
+        os.utime(targets[0], ns=(later, later))
+        self.assertEqual(hygiene_core.path_inventory(run), first)
+        link.unlink()
+        os.symlink(targets[1], link)
+        self.assertNotEqual(hygiene_core.path_inventory(run)["entries_digest"], first["entries_digest"])
+
+    def test_inventory_takes_nothing_from_the_target_of_a_link(self) -> None:
+        outside = self.tempdir / "outside"
+        outside.mkdir()
+
+        def resize(target: Path) -> None:
+            (target / "f.bin" if target.is_dir() else target).write_bytes(b"five!")
+
+        def remove(target: Path) -> None:
+            shutil.rmtree(target) if target.is_dir() else target.unlink()
+
+        def change_kind(target: Path) -> None:
+            was_dir = target.is_dir()
+            remove(target)
+            target.write_bytes(b"four") if was_dir else target.mkdir()
+
+        for to_directory in (False, True):
+            for change in (resize, remove, change_kind):
+                with self.subTest(to_directory=to_directory, change=change.__name__):
+                    name = f"{change.__name__}-{int(to_directory)}"
+                    run = self.tempdir / f"run-{name}"
+                    (run / "sub").mkdir(parents=True)
+                    (run / "sub" / "own.bin").write_bytes(b"ab")
+                    (run / "zz.bin").write_bytes(b"c")
+                    target = outside / name
+                    if to_directory:
+                        target.mkdir()
+                        (target / "f.bin").write_bytes(b"four")
+                    else:
+                        target.write_bytes(b"four")
+                    try:
+                        os.symlink(target, run / "a-link", target_is_directory=to_directory)
+                    except OSError as exc:
+                        self.skipTest(f"symlinks are not available: {exc}")
+                    first = hygiene_core.path_inventory(run)
+                    change(target)
+                    # The apply compares evidence_hash() of the whole evidence, inventory included.
+                    later = hygiene_core.path_inventory(run)
+                    self.assertEqual(
+                        hygiene_core.evidence_hash({"inventory": later}),
+                        hygiene_core.evidence_hash({"inventory": first}),
+                        (first, later),
+                    )
+                    self.assertEqual(first["bytes"], 3, "only the run's own two files")
+                    self.assertEqual(first["file_count"], 3, "a link is one entry, whatever it names")
+
+    def test_worktree_scan_from_a_directory_differing_only_by_case_is_not_inside_it(self) -> None:
+        repo = self.init_repo()
+        holder = self.tempdir / "cased"
+        holder.mkdir()
+        self.make_case_sensitive(holder)
+        lane = holder / "lane"
+        git(repo, "worktree", "add", "--detach", str(lane), "HEAD")
+        (holder / "Lane" / "sub").mkdir(parents=True)
+        (lane / ".git-free-subdir").mkdir()
+
+        def scanned_from(cwd: Path) -> bool:
+            previous = Path.cwd()
+            os.chdir(cwd)
+            try:
+                plan = run_scan(repo, trust_local_base=True)["plan"]
+            finally:
+                os.chdir(previous)
+            found = [c for c in plan["candidates"] if c["kind"] == "worktree" and c["path"] == str(lane.resolve())]
+            return found[0]["evidence"]["cwd_inside_worktree"]
+
+        self.assertFalse(scanned_from(holder / "Lane" / "sub"))
+        self.assertTrue(scanned_from(lane / ".git-free-subdir"))
+        self.assertTrue(scanned_from(lane))
+
+    def test_stash_promote_never_lets_git_recreate_the_recovery_branch_from_a_remote(self) -> None:
+        real_run_git = hygiene_core.run_git
+
+        def delete_the_branch(fx: dict) -> None:
+            git(fx["repo"], "update-ref", "-d", fx["ref"])
+
+        def delete_the_checkout_pointer(fx: dict) -> None:
+            (fx["wt"] / ".git").unlink()
+
+        for change, moment in (
+            (delete_the_branch, "before_the_add"),
+            (delete_the_branch, "after_the_add"),
+            (delete_the_checkout_pointer, "after_the_add"),
+        ):
+            with self.subTest(change=change.__name__, moment=moment):
+                fx = self.renumbered_stash_fixture()
+                git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+                git(fx["repo"], "remote", "add", "origin", "https://example.invalid/origin.git")
+                git(fx["repo"], "update-ref", f"refs/remotes/origin/{fx['branch']}", fx["a"])
+                head = git(fx["repo"], "symbolic-ref", "HEAD").stdout
+
+                def wrapped(root: Path, args: list, check: bool = False) -> object:
+                    adding = list(args[:2]) == ["worktree", "add"]
+                    if adding and moment == "before_the_add":
+                        change(fx)
+                    result = real_run_git(root, args, check)
+                    if adding and moment == "after_the_add":
+                        change(fx)
+                    return result
+
+                with patch.object(hygiene_core, "run_git", wrapped):
+                    with self.assertRaises(HygieneError) as raised:
+                        fx["apply"]()
+                message = str(raised.exception)
+                self.assertNotIn("created and did not remove: branch", message)
+                if change is delete_the_branch:
+                    gone = git(fx["repo"], "rev-parse", "--verify", fx["ref"], check=False).returncode != 0
+                    self.assertTrue(gone, "git made the branch again")
+                    if moment == "before_the_add":
+                        # Current git says the name matched several remotes; older git says it is no reference.
+                        self.assertRegex(message, "matched multiple|invalid reference")
+                # A checkout that lost its pointer sits inside the repository: nothing may act on the repository.
+                self.assertEqual(git(fx["repo"], "symbolic-ref", "HEAD").stdout, head)
+
+    def test_stash_promote_cannot_be_given_a_default_remote_that_recreates_the_recovery_branch(self) -> None:
+        real_run_git = hygiene_core.run_git
+        # The repository's own remotes and settings must not be able to decide the guess, whatever they are called.
+        names = ("origin", "hygiene-no-such-remote", "hygiene-no-guess-a", "hygiene-no-guess-b")
+        for name, configured_default in [(name, None) for name in names] + [(name, name) for name in names]:
+            with self.subTest(remote=name, configured_default=configured_default):
+                fx = self.renumbered_stash_fixture()
+                git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+                git(fx["repo"], "remote", "add", name, "https://example.invalid/remote.git")
+                git(fx["repo"], "update-ref", f"refs/remotes/{name}/{fx['branch']}", fx["a"])
+                if configured_default:
+                    git(fx["repo"], "config", "checkout.defaultRemote", configured_default)
+
+                def delete_before_the_add(root: Path, args: list, check: bool = False) -> object:
+                    if list(args[:2]) == ["worktree", "add"]:
+                        git(fx["repo"], "update-ref", "-d", fx["ref"])
+                    return real_run_git(root, args, check)
+
+                with patch.object(hygiene_core, "run_git", delete_before_the_add):
+                    with self.assertRaises(HygieneError):
+                        fx["apply"]()
+                gone = git(fx["repo"], "rev-parse", "--verify", fx["ref"], check=False).returncode != 0
+                self.assertTrue(gone, "git made the branch again")
+
+    def test_stash_promote_never_checks_out_another_ref_that_shares_the_branch_name(self) -> None:
+        real_run_git = hygiene_core.run_git
+        # Every place git looks for a short name ahead of, or instead of, the branch; the last is a ref file that no
+        # `show-ref` lists, directly under the git directory. Each names B while the recovery branch holds A.
+        shadows = ("refs/{}", "refs/tags/{}", "refs/remotes/{}", "refs/remotes/{}/HEAD", None)
+
+        def plant(fx: dict, shadow: object) -> None:
+            if shadow:
+                git(fx["repo"], "update-ref", shadow.format(fx["branch"]), fx["b"])
+                return
+            loose = fx["repo"] / ".git" / Path(fx["branch"])
+            loose.parent.mkdir(parents=True, exist_ok=True)
+            loose.write_text(fx["b"] + "\n", encoding="utf-8", newline="\n")
+
+        for shadow in shadows:
+            for gone in (False, True):
+                with self.subTest(shadow=shadow, branch_deleted_during_apply=gone):
+                    fx = self.renumbered_stash_fixture()
+
+                    def around_the_add(root: Path, args: list, check: bool = False) -> object:
+                        adding = list(args[:2]) == ["worktree", "add"]
+                        if adding:
+                            plant(fx, shadow)  # after every look apply takes before the add
+                        result = real_run_git(root, args, check)
+                        if adding and gone:
+                            git(fx["repo"], "update-ref", "-d", fx["ref"])
+                        return result
+
+                    with patch.object(hygiene_core, "run_git", around_the_add):
+                        if gone:
+                            with self.assertRaises(HygieneError):
+                                fx["apply"]()
+                        else:
+                            fx["apply"]()
+                    head = git(fx["wt"], "rev-parse", "HEAD").stdout.strip()
+                    self.assertEqual(head, fx["a"], "another ref was checked out")
+                    if not gone:
+                        self.assertEqual(git(fx["wt"], "symbolic-ref", "HEAD").stdout.strip(), fx["ref"])
+
+    def test_capped_inventory_takes_files_in_the_order_the_filesystem_lists_them(self) -> None:
+        # The oracle is the filesystem's own listing. No Python sort key is it: str.upper turns a sharp s into SS.
+        for index, names in enumerate((("a.bin", "Z000.bin", "Z001.bin"), ("a.bin", "T.bin", "\u00df.bin"))):
+            with self.subTest(names=names):
+                run = self.tempdir / f"capped-run-{index}"
+                run.mkdir()
+                for name in names:
+                    (run / name).write_bytes(b"four")
+                listed = os.listdir(run)[:2]
+                first = hygiene_core.path_inventory(run, max_files=2)
+                self.assertEqual(first["sample"], listed)
+                (run / listed[1]).write_bytes(b"five!")
+                later = hygiene_core.path_inventory(run, max_files=2)
+                self.assertEqual((first["bytes"], later["bytes"]), (8, 9))
+                self.assertNotEqual(later["entries_digest"], first["entries_digest"])
+
+    def test_generated_report_that_was_not_read_whole_is_never_offered_for_pruning(self) -> None:
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        real_scandir = os.scandir
+
+        def too_many_files() -> contextlib.AbstractContextManager:
+            for number in range(501):
+                (old_run / f"f{number:03}.txt").write_text("x", encoding="utf-8")
+            return contextlib.nullcontext()
+
+        def unreadable_file() -> contextlib.AbstractContextManager:
+            return patch.object(hygiene_core, "file_digest", side_effect=OSError("locked"), create=True)
+
+        def unlistable_directory() -> contextlib.AbstractContextManager:
+            def scandir(target: object) -> object:
+                if Path(os.fspath(target)).name == "sub":
+                    raise PermissionError("denied")
+                return real_scandir(target)
+
+            return patch.object(hygiene_core.os, "scandir", scandir)
+
+        for build in (unreadable_file, unlistable_directory, too_many_files):
+            with self.subTest(case=build.__name__), build():
+                candidate = self.generated_candidate(repo, old_run)
+                self.assertNotIn("repo_hygiene_prune_old_runs", candidate["allowed_actions"])
+                self.assertEqual(candidate["decision"], "retain")
+
+    def test_config_refuses_a_control_character_in_a_path(self) -> None:
+        # Git prints a worktree path raw, so a newline in the state root is refused before anything is created.
+        repo = self.init_repo()
+        config_path = repo / "tools" / "repo-hygiene" / "hygiene.config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["state_root"] = ".claude-state/night\nshift"
+        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        with self.assertRaisesRegex(HygieneError, "control characters"):
+            load_config(repo)
+
+    def test_stash_promote_git_calls_write_no_inherited_trace(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        fx["apply"]()
+        victim = fx["repo"] / "README.md"
+        before = victim.read_bytes()
+        names = ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_SETUP")
+        with patch.dict(os.environ, {name: str(victim) for name in names}):
+            fx["apply"]()
+        self.assertEqual(victim.read_bytes(), before)
+
+    def test_stash_promote_refuses_a_checkout_swapped_in_after_the_branch_was_attached(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+        other = self.tempdir / f"other-{fx['repo'].name}"
+
+        def swap_after_attach(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if "switch" in args:
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "add", "--force", str(other), fx["branch"])
+                git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
+            return result
+
+        with patch.object(hygiene_core, "run_git", swap_after_attach):
+            with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                fx["apply"]()
+
+    @unittest.skipUnless(os.name == "nt", "junctions are an NTFS feature")
+    def test_inventory_sees_a_retargeted_junction_without_walking_into_it(self) -> None:
+        import _winapi
+
+        outside = self.tempdir / "junction-targets"
+        for name in ("a", "b"):
+            (outside / name).mkdir(parents=True)
+            (outside / name / "f.bin").write_bytes(b"four")
+        run = self.tempdir / "junction-run"
+        (run / "sub").mkdir(parents=True)
+        (run / "sub" / "own.bin").write_bytes(b"ab")
+        link = run / "sub" / "cache"
+        _winapi.CreateJunction(str(outside / "a"), str(link))
+        first = hygiene_core.path_inventory(run)
+        self.assertEqual(hygiene_core.path_inventory(run), first)
+        os.rmdir(link)  # removes the junction, not what it names
+        _winapi.CreateJunction(str(outside / "b"), str(link))
+        later = hygiene_core.path_inventory(run)
+        self.assertNotEqual(later["entries_digest"], first["entries_digest"])
+        self.assertEqual((later["file_count"], later["bytes"]), (1, 2), "nothing behind the junction is counted")
+
+    def test_stash_promote_leaves_alone_a_worktree_moved_into_the_recovery_path_after_the_add(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+        other = self.tempdir / f"other-{fx['repo'].name}"
+        git(fx["repo"], "worktree", "add", "--detach", str(other), fx["b"])
+
+        def another_takes_the_path(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[:2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", "--force", "--force", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
+            return result
+
+        with patch.object(hygiene_core, "run_git", another_takes_the_path):
+            with self.assertRaises(HygieneError):
+                fx["apply"]()
+        self.assertEqual(git(fx["wt"], "rev-parse", "HEAD").stdout.strip(), fx["b"])
+        self.assertNotEqual(git(fx["wt"], "symbolic-ref", "--quiet", "HEAD", check=False).returncode, 0)
+
+    def test_stash_promote_leaves_alone_an_equal_checkout_moved_into_the_recovery_path(self) -> None:
+        # The replacement is detached at the same commit as the checkout apply added, so only its identity differs.
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+        other = self.tempdir / f"other-{fx['repo'].name}"
+        git(fx["repo"], "worktree", "add", "--detach", str(other), fx["a"])
+        force = ("--force", "--force")
+
+        def an_equal_checkout_takes_the_path(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if list(args[:2]) == ["worktree", "add"]:
+                git(fx["repo"], "worktree", "move", *force, str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
+            return result
+
+        with patch.object(hygiene_core, "run_git", an_equal_checkout_takes_the_path):
+            with self.assertRaises(HygieneError):
+                fx["apply"]()
+        self.assertNotEqual(git(fx["wt"], "symbolic-ref", "--quiet", "HEAD", check=False).returncode, 0)
+        self.assertNotIn("\nlocked", git(fx["repo"], "worktree", "list", "--porcelain").stdout, "apply left its lock")
+
+    def test_stash_promote_leaves_no_lock_behind(self) -> None:
+        real_run_git = hygiene_core.run_git
+        for fail in (False, True):
+            with self.subTest(add_reports_failure=fail):
+                fx = self.renumbered_stash_fixture()
+
+                def add_then_fail(root: Path, args: list, check: bool = False) -> object:
+                    result = real_run_git(root, args, check)
+                    if fail and list(args[:2]) == ["worktree", "add"]:
+                        return hygiene_core.CommandResult(result.args, 1, result.stdout, "post-checkout hook failed")
+                    return result
+
+                with patch.object(hygiene_core, "run_git", add_then_fail):
+                    with self.assertRaises(HygieneError) if fail else contextlib.nullcontext():
+                        fx["apply"]()
+                self.assertNotIn("\nlocked", git(fx["repo"], "worktree", "list", "--porcelain").stdout)
+
+    def test_stash_promote_refuses_to_reuse_a_recovery_branch_that_a_second_worktree_holds(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        fx["apply"]()
+        second = self.tempdir / f"second-{fx['repo'].name}"
+        git(fx["repo"], "worktree", "add", "--force", str(second), fx["branch"])
+        with self.assertRaisesRegex(HygieneError, "also checked out"):
+            fx["apply"]()
+
+    @unittest.skipUnless(os.name == "nt", "junctions are an NTFS feature")
+    def test_generated_report_with_an_unreadable_junction_is_retained(self) -> None:
+        import _winapi
+
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        target = self.tempdir / "junction-target"
+        target.mkdir()
+        _winapi.CreateJunction(str(target), str(old_run / "sub" / "cache"))
+        with patch.object(hygiene_core.os, "readlink", side_effect=PermissionError("denied")):
+            candidate = self.generated_candidate(repo, old_run)
+        self.assertEqual(candidate["decision"], "retain")
+
+    def test_inventory_does_not_open_a_special_file(self) -> None:
+        import stat as stat_module
+
+        run = self.tempdir / "special-run"
+        run.mkdir()
+        (run / "pipe").write_bytes(b"four")
+        real_lstat = Path.lstat
+
+        def as_fifo(target: Path) -> os.stat_result:
+            info = real_lstat(target)
+            if target.name != "pipe":
+                return info
+            return os.stat_result((stat_module.S_IFIFO | 0o600, *tuple(info)[1:]))
+
+        with patch.object(Path, "lstat", as_fifo), patch.object(hygiene_core, "file_digest") as digest:
+            inv = hygiene_core.path_inventory(run, contents=True)
+        digest.assert_not_called()
+        self.assertEqual(inv["unread"], 1)
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFOs are a POSIX feature")
+    def test_inventory_finishes_on_a_real_fifo(self) -> None:
+        run = self.tempdir / "fifo-run"
+        run.mkdir()
+        os.mkfifo(run / "pipe", 0o600)
+        self.assertEqual(hygiene_core.path_inventory(run, contents=True)["unread"], 1)
+
+    def test_inventory_does_not_read_a_file_that_replaced_the_one_it_looked_at(self) -> None:
+        real_lstat = Path.lstat
+        for kind in ("another_file", "link_out"):
+            with self.subTest(kind=kind):
+                run = self.tempdir / f"replaced-{kind}"
+                run.mkdir()
+                (run / "summary.md").write_bytes(b"four")
+                outside = self.tempdir / f"outside-{kind}"
+                outside.write_bytes(b"else")
+                if kind == "link_out":
+                    try:
+                        os.symlink(outside, self.tempdir / "link-out")
+                    except OSError as exc:
+                        self.skipTest(f"file symlinks are not available: {exc}")
+                replacement = self.tempdir / "link-out" if kind == "link_out" else outside
+
+                def replace_after_the_look(target: Path) -> os.stat_result:
+                    info = real_lstat(target)
+                    if target.name == "summary.md" and os.path.lexists(replacement):
+                        os.replace(replacement, target)
+                    return info
+
+                with patch.object(Path, "lstat", replace_after_the_look):
+                    inv = hygiene_core.path_inventory(run, contents=True)
+                self.assertEqual(inv["unread"], 1)
+
+    def test_inventory_names_are_distinct_for_distinct_paths(self) -> None:
+        # Oracle: the path's own parts. On POSIX a backslash is part of a name, not a separator.
+        parts = ("a", "b", "a\\b", "a\\", "\\b", " a", "a ")
+        paths = [(first,) for first in parts] + [(first, second) for first in parts for second in parts]
+        names = {hygiene_core.inventory_name(PurePosixPath(*path)) for path in paths}
+        self.assertEqual(len(names), len(paths))
+
+    @unittest.skipIf(os.name == "nt", "a name cannot hold a backslash on NTFS")
+    def test_inventory_digest_tells_a_backslash_name_from_a_nested_one(self) -> None:
+        run = self.tempdir / "backslash-run"
+        (run / "a").mkdir(parents=True)
+        (run / "a\\b").write_bytes(b"four")
+        first = hygiene_core.path_inventory(run, contents=True)
+        os.replace(run / "a\\b", run / "a" / "b")
+        self.assertNotEqual(hygiene_core.path_inventory(run, contents=True)["entries_digest"], first["entries_digest"])
+
+    def test_config_refuses_every_kind_of_control_character_in_a_path(self) -> None:
+        for code in (*range(32), 127, *range(128, 160)):
+            with self.subTest(code=code):
+                value = f".claude-state/night{chr(code)}shift"
+                problem = hygiene_core.validate_repo_relative_value(value, "state_root")
+                self.assertIn("control characters", str(problem))
+
+    def test_inventory_is_truncated_only_when_a_file_is_left_out(self) -> None:
+        cap = 3
+        for count in range(1, cap + 3):
+            for nested in (False, True):
+                with self.subTest(count=count, last_file_nested=nested):
+                    run = self.tempdir / f"cap-{count}-{int(nested)}"
+                    (run / "sub").mkdir(parents=True)
+                    for number in range(count):
+                        parent = run / "sub" if nested and number == count - 1 else run
+                        (parent / f"f{number}.txt").write_bytes(b"x")
+                    inv = hygiene_core.path_inventory(run, max_files=cap)
+                    self.assertEqual((inv["truncated"], inv["file_count"]), (count > cap, min(count, cap)))
+
+    def test_stash_promote_runs_the_post_checkout_hook_once(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        hooks = self.tempdir / f"hooks-{fx['repo'].name}"
+        hooks.mkdir()
+        log = self.tempdir / f"hook-{fx['repo'].name}.log"
+        hook = hooks / "post-checkout"
+        hook.write_text(f"#!/bin/sh\necho ran >> {shlex.quote(log.as_posix())}\n", encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+        git(fx["repo"], "config", "core.hooksPath", hooks.as_posix())
+        fx["apply"]()
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), ["ran"])
+
+    def test_stash_promote_refuses_a_recovery_branch_in_use_elsewhere_and_creates_nothing(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+        git(fx["repo"], "worktree", "add", str(self.tempdir / f"holder-{fx['repo'].name}"), fx["branch"])
+        before = self.recovery_destination_state(fx)
+        registered = git(fx["repo"], "worktree", "list", "--porcelain").stdout
+        with self.assertRaisesRegex(HygieneError, "already"):
+            fx["apply"]()
+        self.assertEqual(self.recovery_destination_state(fx), before)
+        self.assertEqual(git(fx["repo"], "worktree", "list", "--porcelain").stdout, registered)
+
+    def test_stash_promote_reports_created_or_reused_and_never_resets_a_dirty_worktree(self) -> None:
+        fx = self.renumbered_stash_fixture()
+
+        def reported(applied: dict) -> tuple:
+            outcome = applied["result"]["outcomes"][0]
+            return applied["result"]["status"], outcome.get("branch_created"), outcome.get("worktree_created")
+
+        self.assertEqual(reported(fx["apply"]()), ("applied", True, True))
+        (fx["wt"] / "code.py").write_text("print('local edit')\n", encoding="utf-8")
+        (fx["wt"] / "untracked.txt").write_text("mine\n", encoding="utf-8")
+        before = self.recovery_destination_state(fx)
+        self.assertEqual(reported(fx["apply"]()), ("no_change", False, False))
+        self.assertEqual(self.recovery_destination_state(fx), before)
+
+        git(fx["repo"], "worktree", "remove", "--force", str(fx["wt"]))
+        self.assertEqual(reported(fx["apply"]()), ("applied", False, True))
+        self.assertEqual(git(fx["wt"], "rev-parse", "HEAD").stdout.strip(), fx["a"])
 
     def approved_closeout(self, repo: Path) -> tuple[dict, str]:
         (repo / "work.py").write_text("print('work')\n", encoding="utf-8")
