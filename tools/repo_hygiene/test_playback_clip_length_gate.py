@@ -877,23 +877,51 @@ def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Pat
     return json.loads(proc.stdout)
 
 
-def _pwsh_cases(prelude: str, statements: list[str], *, timeout: int = 300) -> list:
+# CI-UBUNTU-PLAY-GATE-CLASS-COST-1: the driver of _pwsh_cases. One NEW RUNSPACE per case, so a case starts as a new process
+# does: no $script: / $global: variable, function or preference of an earlier one (adversary A1 on b1ef6313: a child scope
+# kept the gate's $script: state). The environment is the one thing runspaces share, and it is put back after every case.
+_CASE_DRIVER = r"""$ErrorActionPreference = 'Stop'
+$spec = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'cases.json') | ConvertFrom-Json
+$before = [Environment]::GetEnvironmentVariables()
+for ($i = 0; $i -lt $spec.cases.Count; $i++) {
+    $ps = [powershell]::Create()
+    try {
+        $null = $ps.AddScript($spec.cases[$i])
+        $running = $ps.BeginInvoke()
+        if (-not $running.AsyncWaitHandle.WaitOne([int]$spec.limitMs)) { $ps.Stop(); throw "no verdict within $($spec.limitMs) ms" }
+        $out = @($ps.EndInvoke($running))
+        $streams = $ps.Streams
+        $noise = @($streams.Error) + @($streams.Warning) + @($streams.Information) + @($streams.Verbose) + @($streams.Debug)
+        if ($noise.Count) { throw "wrote beside its verdict: $($noise[0])" }
+        if ($out.Count -ne 2 -or $out[0] -isnot [string] -or $out[1] -cne '__CASE_END__') { throw "gave $($out.Count) values, not one verdict and the end mark" }
+        "CASE $i OK $($out[0])"
+    }
+    catch { "CASE $i ERR $("$_" -replace '\s+', ' ')" }
+    finally {
+        $ps.Dispose()
+        foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { if (-not $before.ContainsKey($name)) { [Environment]::SetEnvironmentVariable($name, $null) } }
+        foreach ($name in @($before.Keys)) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
+    }
+}
+"""
+
+
+def _pwsh_cases(prelude: str, statements: list[str], *, case_timeout: int = 120) -> list:
     """CI-UBUNTU-PLAY-GATE-CLASS-COST-1: runs every statement in ONE pwsh process and returns one JSON value per statement.
 
-    Starting pwsh costs far more than judging a row. Each case still gets its own verdict: it runs in its own child scope
-    (nothing it sets reaches the next one) under $ErrorActionPreference = 'Stop', and its result is printed on its own
-    numbered line. A case that throws, a missing, extra or unnumbered line, or a non-zero exit is an AssertionError, as a
-    failed single-row process is. Nothing is kept between calls, so a mutated gate is always read and executed again."""
-    script = ["$ErrorActionPreference = 'Stop'", prelude]
-    for index, statement in enumerate(statements):
-        script.append(f"try {{ $json = & {{ {statement} }}; \"CASE {index} OK $json\" }} "
-                      f"catch {{ \"CASE {index} ERR $(\"$_\" -replace '\\s+', ' ')\" }}")
+    Starting pwsh costs far more than judging a row. Each case still gets its own verdict: it runs the script a process of
+    its own would run (Stop preference, the prelude, the statement) in its own runspace, under its own `case_timeout`
+    seconds, and its result is printed on its own numbered line. A case that throws, exits, gives anything but one
+    string, or writes to a stream, and a missing, extra or unnumbered line or a non-zero exit, is an AssertionError.
+    Nothing is kept between calls, so a mutated gate is always read and executed again."""
+    cases = [f"$ErrorActionPreference = 'Stop'; {prelude}; {statement}; '__CASE_END__'" for statement in statements]
     with tempfile.TemporaryDirectory(prefix="gate-cases-") as tmp:
-        path = Path(tmp) / "cases.ps1"
-        path.write_text("\n".join(script) + "\n", encoding="utf-8-sig")
+        (Path(tmp) / "cases.json").write_text(json.dumps({"limitMs": case_timeout * 1000, "cases": cases}), encoding="utf-8")
+        driver = Path(tmp) / "cases.ps1"
+        driver.write_text(_CASE_DRIVER, encoding="utf-8")
         proc = subprocess.run(
-            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(path)],
-            capture_output=True, text=True, timeout=timeout,
+            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver)],
+            capture_output=True, text=True, timeout=60 + case_timeout * len(statements),
         )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     lines = [line for line in proc.stdout.splitlines() if line.strip()]
@@ -1173,6 +1201,25 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                                            clip_frames=clip_frames, require_window_stop=require)])[0]
             self.assertEqual(batched, alone, name)
 
+    def test_a_batched_row_never_sees_what_an_earlier_row_left_behind(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1 adversary A1 on b1ef6313: a gate that keeps state between calls judged O7 as the
+        # standalone process does not, because an earlier row of the batch had left the state behind.
+        source = GATE.read_text(encoding="utf-8")
+        needle = "\n    $failures = @()\n    $paceRule = 'native'"
+        self.assertEqual(source.count(needle), 1)
+        index = next(i for i, row in enumerate(OVERRUN_CASES) if row[0] == "O7 23.976 one over")
+        _name, fields, window, launch_only, require, clip_frames, *_expected = OVERRUN_CASES[index]
+        for scope in ("script:", "global:", "env:"):
+            with self.subTest(scope):
+                leak = (f"\n    if (-not ${scope}ReviewSawVerdict -and $Summary.native_fps -eq 23.976) "
+                        f"{{ $RequireWindowStop = $false }}; ${scope}ReviewSawVerdict = '1'")
+                mutated = self.tmp_gate(source.replace(needle, leak + needle))
+                alone = _loop_verdict(_summary_line(**fields), window, launch_only, gate=mutated, clip_frames=clip_frames,
+                                      require_window_stop=require)
+                self.assertFalse(alone["invalid"], alone)
+                self.assertEqual(_overrun_outcomes(OVERRUN_CASES, mutated)[index][0][0], alone["invalid"])
+                self.assertEqual(_overrun_outcomes(OVERRUN_CASES[::-1], mutated)[::-1][index][0][0], alone["invalid"])
+
     def test_a_batched_case_that_gives_no_verdict_is_refused(self) -> None:
         # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: one process for many rows must not hide a row that throws, ends the process
         # or prints something else -- each of these was a failed process when the row had its own.
@@ -1180,10 +1227,18 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
         self.assertEqual(_pwsh_cases("", [good, good]), [{"a": 1}, {"a": 1}])
         for name, statement in (("a throw", "throw 'boom'"), ("a non-terminating error", "Write-Error 'boom'"),
                                 ("an exit", "exit 0"), ("a failed exit", "exit 3"), ("no output", "$null = 1"),
-                                ("a second value", f"{good}; {good}"), ("a host line", f"Write-Host 'noise'; {good}")):
+                                ("a second value", f"{good}; {good}"), ("a host line", f"Write-Host 'noise'; {good}"),
+                                # adversary A2 on b1ef6313: two strings were joined into one readable verdict
+                                ("one verdict split over two values", "'{\"invalid\":false,\"failures\":[\"alpha'; 'beta\"]}'"),
+                                ("an exit after the verdict", f"{good}; exit 3"), ("a warning", f"Write-Warning 'noise'; {good}")):
             with self.subTest(name):
                 with self.assertRaises((AssertionError, json.JSONDecodeError)):
                     _pwsh_cases("", [good, statement, good])
+        with self.subTest("each case has its own time limit, as each process had (adversary A3 on b1ef6313)"):
+            slow = f"Start-Sleep -Milliseconds 700; {good}"
+            self.assertEqual(_pwsh_cases("", [slow, slow, slow], case_timeout=2), [{"a": 1}] * 3)
+            with self.assertRaises(AssertionError):
+                _pwsh_cases("", [good, f"Start-Sleep -Seconds 8; {good}"], case_timeout=2)
         with self.subTest("a variable set by one case is not seen by the next"):
             self.assertEqual(_pwsh_cases("", ["$leak = 7; $leak | ConvertTo-Json", "[bool]$leak | ConvertTo-Json"]), [7, False])
         with self.subTest("a gate that cannot judge"):
