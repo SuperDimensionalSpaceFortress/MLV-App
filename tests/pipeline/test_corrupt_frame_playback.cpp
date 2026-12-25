@@ -134,12 +134,15 @@ struct LiveR4Ops
             [&] { return msSince( origin ); }, &chain,
             [&]
             {
-                if( onTimed ) onTimed();   // the injected stall's hold starts inside the visit's own clock
                 video->current_cached_frame_active = 1;
                 video->current_cached_frame = kSentinel;
                 probe.plant( out.data(), out.size() );
             },
-            [&] { getMlvRawFrameDebayered( video, frame, out.data() ); },
+            [&]
+            {
+                getMlvRawFrameDebayered( video, frame, out.data() );
+                if( onReturned ) onReturned();   // a reader paused between its return and the end stamp
+            },
             [&]
             {
                 // The whole read-back is one carried step (pass-9 A5 on 80d82fd1: the flag updates after it were work
@@ -186,7 +189,7 @@ struct LiveR4Ops
     r4policy::PictureProbe probe;   // pass-7 A1 / pass-8 A3: the picture bit, 64 canary words plus one scan of a zero-fill
     bool lastServed = false, lastShortcut = false, lastRendered = false, lastPicture = false;
     double lastCallMs = 0.0;
-    std::function<void()> onTimed;   // empty except in StalledWorkerOps
+    std::function<void()> onReturned;   // empty except in StalledWorkerOps
 };
 
 using FakeR4Ops = r4policy::FakeOps;
@@ -457,16 +460,26 @@ TEST(CorruptFramePlayback, R4_ZF1_TheRecordedRedRowsHold)
     }
 }
 
-// The live reader with a stall on good frame 5: once every worker is idle, frame 5 is asked for again of one new worker,
-// which is held just before it publishes, for seven clean renders plus 41.7 ms from the start of the visit. Only an attempt in
-// which the worker was parked and the reader's OWN call then took seven renders is a stall (adversary A1, A2 on f41ee547: a
-// pause before the call, or a worker that never started, is none); any other is made again, three times at most.
+// The live reader with a stall on good frame 5: once every worker is idle, frame 5 is asked for again of one new worker, which
+// is held just before it publishes. Its slot reads NOT CACHED while it is held, so a reader that misses it files a request
+// (cache_next = 5): the hold, seven clean renders plus 41.7 ms, starts only then. An attempt is a stall when the reader missed
+// the frame and a worker then served it: the reader's wait loop is the only way from the one to the other, so no duration is
+// judged (adversary A1, A3 on 3d4125c4; A1, A2 on f41ee547). An attempt that is no stall is made again: three attempts at
+// most after the injected faults.
 struct StalledWorkerOps : LiveR4Ops
 {
     using LiveR4Ops::LiveR4Ops;
-    int fault = 0;   // of the first attempt: 1 pauses the reader before its call past the hold, 2 starts no worker
-    bool held = false;
-    double cleanMs = 0.0;
+    enum Fault
+    {
+        None,
+        PublishedBeforeCall,   // no stall: the reader hits the cache and is paused for the hold before its end stamp (A1)
+        NoWorker,              // no stall: no worker was started
+        ReleaseEndedFirst,     // no stall: the release ran out before the worker was asked for (A2)
+        LastWorkerGone         // a stall: the worker publishes and leaves between two polls of the reader (A3)
+    };
+    std::vector<Fault> faults;   // of the first attempts
+    bool held = false, misjudged = false;
+    double cleanMs = 0.0, heldMs = 0.0;
     bool cleanRender( double *ms )
     {
         const bool ok = LiveR4Ops::cleanRender( ms );
@@ -476,68 +489,138 @@ struct StalledWorkerOps : LiveR4Ops
     double visit( uint64_t frame )
     {
         if( frame != 5 ) return LiveR4Ops::visit( frame );
-        double ms = 0.0;
-        for( int attempt = 0; attempt < 3 && !held; ++attempt ) ms = heldVisit( attempt == 0 ? fault : 0 );
-        return ms;
+        for( size_t attempt = 0; attempt < faults.size() + 3 && !held; ++attempt )
+            heldMs = heldVisit( attempt < faults.size() ? faults[attempt] : None );
+        return heldMs;
     }
-    double heldVisit( int inject )
+    void slot( uint8_t state )
+    {
+        pthread_mutex_lock( &video->g_mutexFind );
+        video->cached_frames[5] = state;
+        video->cache_next = 0;
+        pthread_mutex_unlock( &video->g_mutexFind );
+    }
+    bool reads( uint8_t state, uint64_t request )
+    {
+        pthread_mutex_lock( &video->g_mutexFind );
+        const bool same = video->cached_frames[5] == state && video->cache_next == request;
+        pthread_mutex_unlock( &video->g_mutexFind );
+        return same;
+    }
+    void countWorkers( int more )
+    {
+        pthread_mutex_lock( &video->g_mutexCount );
+        video->cache_thread_count += more;
+        pthread_mutex_unlock( &video->g_mutexCount );
+    }
+    double heldVisit( Fault fault )
     {
         const auto rest = []( double ms ) { std::this_thread::sleep_for( std::chrono::duration<double, std::milli>( ms ) ); };
-        const bool idle = waitCacheIdle( video, 20000 );
-        const double holdMs = 7.0 * cleanMs + 41.7;
-        const auto armed = std::chrono::steady_clock::now();
-        std::atomic<bool> begun( false );
-        std::thread release( [&]
+        const auto within = [&]( double ms, auto done )
         {
-            while( !begun && msSince( armed ) < 30000.0 ) rest( 1.0 );   // bounded: a launch that joins its worker ends (A3)
-            rest( holdMs );
-            mlvCacheSetWorkerBeforePublishPauseForTesting( 0 );
-        } );
-        mlvCacheSetWorkerBeforePublishPauseForTesting( 1 );
-        pthread_mutex_lock( &video->g_mutexFind );
-        video->cached_frames[5] = MLV_FRAME_NOT_CACHED;
-        pthread_mutex_unlock( &video->g_mutexFind );
-        if( inject != 2 ) add_mlv_cache_thread( video );
-        while( mlvCacheWorkerBeforePublishPausedForTesting() == 0 && msSince( armed ) < 5000.0 ) rest( 1.0 );
-        const bool parked = idle && mlvCacheWorkerBeforePublishPausedForTesting() != 0;
-        onTimed = [&]
-        {
-            begun = true;
-            if( inject == 1 ) rest( holdMs + 200.0 );
+            const auto start = std::chrono::steady_clock::now();
+            return r4policy::waitUntilIdle( done, [&] { return msSince( start ); }, [&] { rest( 1.0 ); }, ms );
         };
+        if( !waitCacheIdle( video, 20000 ) ) return LiveR4Ops::visit( 5 );   // a worker may still own frame 5 (A8)
+        const double holdMs = 7.0 * cleanMs + 41.7;
+        bool parked = false;   // written before asked, read after it
+        std::atomic<bool> asked( false ), missed( false ), returned( false );
+        struct Release   // joined and disarmed on every exit, an exception included (A6)
+        {
+            std::atomic<bool> &asked, &returned;
+            std::thread t;
+            ~Release()
+            {
+                asked = true;
+                returned = true;
+                if( t.joinable() ) t.join();
+                mlvCacheSetWorkerBeforePublishPauseForTesting( 0 );
+            }
+        } release{ asked, returned, {} };
+        slot( MLV_FRAME_NOT_CACHED );
+        mlvCacheSetWorkerBeforePublishPauseForTesting( 1 );   // before the thread that ends it exists, so never after it (A2)
+        release.t = std::thread( [&]
+        {
+            // Every wait is bounded, so a launch that joins its worker, or a reader that never misses, ends too.
+            const bool ready = within( fault == ReleaseEndedFirst ? 0.0 : 30000.0, [&] { return asked.load(); } ) && parked;
+            if( ready && fault != PublishedBeforeCall )
+                missed = within( 20000.0, [&] { return reads( MLV_FRAME_NOT_CACHED, 5 ); } );
+            if( missed )
+            {
+                rest( holdMs );
+                countWorkers( 2 );   // the reader's loop also ends on a count of 0: kept above it until the reader is back (A3)
+            }
+            if( ready ) slot( MLV_FRAME_BEING_CACHED );
+            const bool gone = missed && fault == LastWorkerGone;
+            if( gone )
+            {
+                pthread_mutex_lock( &video->g_mutexCount );   // the reader stops at its next look at the count
+                rest( 50.0 );
+            }
+            mlvCacheSetWorkerBeforePublishPauseForTesting( 0 );
+            if( gone )
+            {
+                within( 20000.0, [&] { return reads( MLV_FRAME_IS_CACHED, 0 ); } );
+                video->cache_thread_count -= 1;   // the worker's own exit, seen by the reader first
+                pthread_mutex_unlock( &video->g_mutexCount );
+            }
+            if( missed )
+            {
+                within( 20000.0, [&] { return returned.load(); } );
+                countWorkers( gone ? -1 : -2 );
+            }
+        } );
+        if( fault == ReleaseEndedFirst ) release.t.join();
+        if( fault != NoWorker ) add_mlv_cache_thread( video );
+        parked = within( 5000.0, [&] { return mlvCacheWorkerBeforePublishPausedForTesting() || !mlvCacheWorkerCount( video ); } ) &&
+                 mlvCacheWorkerBeforePublishPausedForTesting() && reads( MLV_FRAME_BEING_CACHED, 0 );
+        if( parked ) slot( MLV_FRAME_NOT_CACHED );
+        asked = true;
+        if( fault == PublishedBeforeCall )
+        {
+            waitCacheIdle( video, 20000 );
+            onReturned = [&] { rest( holdMs ); };
+        }
         const double ms = LiveR4Ops::visit( 5 );
-        onTimed = nullptr;
-        release.join();
-        held = parked && lastServed && lastCallMs >= 7.0 * cleanMs;
-        std::fprintf( stderr, "R4 ZF2 fault %d: worker parked %d, reading %.1f ms, the reader's call %.1f ms, a stall %d\n",
-                      inject, parked ? 1 : 0, ms, lastCallMs, held ? 1 : 0 );
+        onReturned = nullptr;
+        returned = true;
+        held = missed && lastServed;
+        misjudged = misjudged || ( ( fault == None || fault == LastWorkerGone ) ? ( missed && !held ) : held );
+        std::fprintf( stderr, "R4 ZF2 fault %d: worker parked %d, reader missed %d, served by a worker %d, reading %.1f ms, the "
+                      "reader's call %.1f ms, a stall %d\n", (int)fault, parked, missed.load(), lastServed, ms, lastCallMs, held );
         return ms;
     }
 };
 
 // CI-FLAKE-CORRUPT-FRAME-R4-FIXED-LIMIT-1 (live): the real reader behind a held worker fails all three trials. The first
-// attempt of trial 1 and of trial 2 has a fault that makes it no stall; it is not judged.
+// attempts have the faults above: one that is no stall is never judged, and the stall whose worker is gone still is.
 TEST(CorruptFramePlayback, R4_ZF2_AHeldCacheWorkerFailsEveryTrial)
 {
     Workspace ws;
     ASSERT_TRUE( ws.ready() );
     const std::string path = ws.build( Damage::C1_SoiOverwritten, 4 );
     ASSERT_TRUE( !path.empty() );
+    using Ops = StalledWorkerOps;
+    const std::vector<Ops::Fault> faults[kR4Trials] = {
+        { Ops::PublishedBeforeCall }, { Ops::NoWorker, Ops::ReleaseEndedFirst }, { Ops::LastWorkerGone } };
     r4policy::Reference reference;
     int stalled = 0;
     const int passing = r4policy::runRow( kR4Trials, [&]( int trial ) -> r4policy::Outcome
     {
         MlvPipelineFixture fixture;
         ASSERT_TRUE( openDamaged( &fixture, path ) );
-        StalledWorkerOps ops( &fixture );
-        ops.fault = trial + 1;   // 3: none
+        Ops ops( &fixture );
+        ops.faults = faults[trial];
         r4policy::EntrySample s;
         const r4policy::Outcome o = r4policy::runEntryTrial( ops, 4, &reference, &s );
         std::fprintf( stderr, "R4 ZF2 clean %.1f ms, held frame %.1f ms, reference %.1f ms; trial %d: %s\n", s.cleanMs,
-                      s.worstGoodMs, s.refMs, trial + 1, r4policy::outcomeName( o ) );
+                      ops.heldMs, s.refMs, trial + 1, r4policy::outcomeName( o ) );
         disableMlvCaching( ops.video );
+        ASSERT_TRUE( !ops.misjudged );
         ASSERT_TRUE( ops.held );   // no stall was injected: there is nothing to judge
-        if( o == r4policy::Outcome::OutOfBounds && s.worstGoodMs > 5.0 * s.refMs + 41.7 ) ++stalled;
+        // A later trial whose first visit took the other path is not counted by the row, and it does not pass either (A4).
+        ASSERT_TRUE( o == r4policy::Outcome::OutOfBounds || ( trial > 0 && o == r4policy::Outcome::NotComparable ) );
+        if( ops.heldMs > 5.0 * s.refMs + 41.7 ) ++stalled;
         return o;
     } );
     ASSERT_EQ( -1, passing );
