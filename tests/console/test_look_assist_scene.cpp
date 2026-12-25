@@ -6388,9 +6388,137 @@ TEST(LookAssistScene, ACalibrationPreviewAtOrAfterTheLimitIsLeftToTheTimeout)
     ASSERT_EQ( 1, handler.count( QStringLiteral("waitTimer->elapsed()") ) );
     ASSERT_TRUE( handler.contains( QStringLiteral(
         "const qint64 waitedMs = waitTimer->elapsed(); "
-        "if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, kAutoCalibrationWaitBoundMs ) ) return; "
+        "if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, waitBoundMs ) ) return; "
         "clearDynamicAutoCalibrationWait();") ) );
     ASSERT_TRUE( handler.contains( QStringLiteral(".arg( static_cast<qulonglong>( waitedMs ) )") ) );
+}
+
+// The same wait inside a preparation that ends sooner. Auto Next is refused at its deadline and its ticket is gone, so a preview
+// that restarted sampling after that would run with no deadline. For every time left at the start of the wait, and a preview one
+// step before, at and after each end, sampling restarts only when both the wait and the preparation still have time.
+TEST(LookAssistScene, ACalibrationPreviewAfterThePreparationEndedRestartsNothing)
+{
+    using namespace look_assist_lifecycle;
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::milliseconds;
+    constexpr int bound = 5000;
+    const Clock::time_point start = Clock::time_point( std::chrono::hours( 5 ) );
+    int points = 0, restarted = 0;
+    for( int left : { -1000, 0, 1, 2000, bound - 1, bound, bound + 1, 180000 } )
+    {
+        const int waitBound = calibrationWaitBoundMs( bound, start + Ms( left ), start );
+        const int expected = qBound( 0, left, bound );   // a value: qBound returns a reference to its arguments
+        ASSERT_EQ( expected, waitBound );
+        for( int preview : { 0, left - 1, left, left + 1, 3000, bound - 1, bound, bound + 1 } )
+        {
+            if( preview < 0 || preview > 2 * bound ) continue;
+            bool finished = false;
+            const bool taken = takeCalibrationPreview( finished, preview, waitBound );
+            ASSERT_EQ( preview < left && preview < bound, taken );
+            ASSERT_EQ( taken, finished );
+            ++points;
+            restarted += taken;
+        }
+    }
+    ASSERT_TRUE( points > 40 && restarted > 10 && restarted < points );
+    // The finding: 178 s into the 180 s of Auto Next, and a preview 3 s later.
+    bool finished = false;
+    ASSERT_FALSE( takeCalibrationPreview( finished, 3000, calibrationWaitBoundMs( bound, start + Ms( 2000 ), start ) ) );
+    // Ordinary editing has no deadline, and a part of a millisecond is no time to start in.
+    ASSERT_EQ( bound, calibrationWaitBoundMs( bound, Clock::time_point::max(), start ) );
+    ASSERT_EQ( 0, calibrationWaitBoundMs( bound, start + std::chrono::microseconds( 900 ), start ) );
+
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int from = src.indexOf( QStringLiteral("constexpr int kAutoCalibrationWaitBoundMs = 5000;") );
+    const int to = src.indexOf( QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\" );"), from );
+    ASSERT_TRUE( from > 0 && to > from );
+    const QString wait = src.mid( from, to - from );
+    ASSERT_TRUE( wait.contains( QStringLiteral(
+        "const int waitBoundMs = look_assist_lifecycle::calibrationWaitBoundMs( "
+        "kAutoCalibrationWaitBoundMs, automatedLookWorkDeadline(), std::chrono::steady_clock::now() );") ) );
+    ASSERT_EQ( 2, wait.count( QStringLiteral("kAutoCalibrationWaitBoundMs") ) );   // its definition and that one use
+    ASSERT_EQ( 1, wait.count( QStringLiteral("QTimer::singleShot( waitBoundMs, this,") ) );
+    ASSERT_TRUE( wait.indexOf( QStringLiteral("const int waitBoundMs =") ) < wait.indexOf( QStringLiteral("waitTimer->start();") ) );
+}
+
+// What a complete measurement of a cut can give: the anchor alone, or keys from its first to its last frame.
+TEST(LookAssistScene, AMeasuredCurveReachesBothEndsOfItsCutOrIsItsAnchor)
+{
+    using look_assist_lifecycle::measuredCurveFitsCut;
+    lookassist::LookAssistKeyframeCurve curve;
+    ASSERT_FALSE( measuredCurveFitsCut( curve, 0, 90, 30 ) );
+    for( int anchor : { 0, 1, 30, 89, 90, 91 } )
+    {
+        curve.keyframes = { { anchor, 0, 6000, 0 } };
+        ASSERT_EQ( anchor == 30, measuredCurveFitsCut( curve, 0, 90, 30 ) );
+    }
+    for( int first : { 0, 1, 30 } )
+        for( int last : { 91, 90, 89, 60 } )
+        {
+            curve.keyframes = { { first, 0, 6000, 0 }, { 45, 10, 6000, 0 }, { last, 20, 6000, 0 } };
+            ASSERT_EQ( first == 0 && last == 90, measuredCurveFitsCut( curve, 0, 90, 30 ) );
+        }
+    // The curves the builder makes from a full schedule do.
+    const lookassist::LookAssistDynamicConfig config;
+    const lookassist::LookAssistWhiteBalanceBounds bounds{ 2000, 10000, -100, 100 };
+    int constant = 0, dynamic = 0;
+    for( int last : { 1, 7, 90, 1441, 90000 } )
+        for( int step : { 0, 40, 160 } )
+        {
+            const lookassist::LookAssistKeyframe anchor{ last / 3, 0, 6000, 0 };
+            std::vector<lookassist::LookAssistDynamicSample> samples;
+            for( int frame : lookassist::lookAssistDynamicSampleFrames( 0, last, 24.0, config ) )
+            {
+                lookassist::LookAssistDynamicSample sample;
+                sample.frameIndex = frame;
+                sample.exposure = frame > last / 2 ? step : 0;
+                sample.temperature = 6000;
+                sample.valid = true;
+                samples.push_back( sample );
+            }
+            const auto built = lookassist::buildLookAssistKeyframeCurve( samples, anchor, bounds, config );
+            ASSERT_TRUE( measuredCurveFitsCut( built, 0, last, anchor.frameIndex ) );
+            ++( built.isDynamic() ? dynamic : constant );
+        }
+    ASSERT_TRUE( constant > 0 && dynamic > 0 );
+}
+
+// The landing: a measured curve has to be one of its cut, and the deadline is read again after the last thing that can wait.
+// Reading the grade on screen takes the lock that a render holds. Both lines a replay is judged by name what they belong to.
+TEST(LookAssistScene, ALateOrForeignMeasurementIsNotInstalledAndTheReplayLinesNameTheirRequest)
+{
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int from = src.indexOf( QStringLiteral("result.recordFields() );") );
+    const int install = src.indexOf( QStringLiteral("ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );"), from );
+    ASSERT_TRUE( from > 0 && install > from );
+    const QString landing = src.mid( from, install - from );
+    ASSERT_TRUE( landing.contains( QStringLiteral(
+        "|| ( result.allSamplesMeasured && !look_assist_lifecycle::measuredCurveFitsCut( "
+        "result.curve, cutIn0, cutOut0, sampledAnchor ) )") ) );
+    ASSERT_TRUE( landing.contains( QStringLiteral(
+        "const auto expired = [sampledDeadline]() { return std::chrono::steady_clock::now() >= sampledDeadline; };") ) );
+    ASSERT_EQ( 2, landing.count( QStringLiteral("expired()") ) );
+    const int grade = landing.indexOf( QStringLiteral("launchGrade != dynamicSamplingGrade()") );
+    const int last = landing.indexOf( QStringLiteral(
+        "if( expired() ) { logInteractionEvent( QStringLiteral(\"look_assist.dynamic.sample_rejected\"), "
+        "QStringLiteral(\"reason=deadline\") ); noteDynamicLookSampleRefused(); "
+        "resumeIfWaiting( result.receiptIdentity ); return; }") );
+    ASSERT_TRUE( grade > 0 && last > grade );
+    ASSERT_TRUE( landing.trimmed().endsWith( QStringLiteral("resumeIfWaiting( result.receiptIdentity ); return; }") ) );
+
+    // The completion names the inputs of its own sample_start.
+    const int complete = src.indexOf( QStringLiteral("QStringLiteral(\"look_assist.dynamic.sample_complete\"),"), install );
+    ASSERT_TRUE( complete > install );
+    ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral("open_generation=%14 inputs_sha256=%15\")") ) );
+    ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral(".arg( m_clipOpenGeneration ) .arg( inputsDigest ) );") ) );
+    // Play names the RAW levels on screen, which the visual state row before it must have shown.
+    const int play = src.indexOf( QStringLiteral("const auto replayEvidence = ") );
+    ASSERT_TRUE( play > 0 );
+    const QString evidence = src.mid( play, 1800 );
+    ASSERT_TRUE( evidence.contains( QStringLiteral("play_raw_black=%11 play_raw_white=%12 play_chroma=%13\")") ) );
+    ASSERT_TRUE( evidence.contains( QStringLiteral(
+        ".arg( ui->horizontalSliderRawBlack->value() ) .arg( ui->horizontalSliderRawWhite->value() ) "
+        ".arg( toolButtonChromaSmoothCurrentIndex() );") ) );
 }
 
 // A RAW edit after the delivery: the proof holds the grade the sample was measured on, and Play needs that same grade.
@@ -6451,7 +6579,7 @@ TEST(LookAssistScene, AGradeEditedAfterTheDeliveryIsNotTheMeasuredOne)
         "writer.writeAttribute( QStringLiteral(\"darkFrame\"), QString::fromLatin1( "
         "DynamicLookAssistSampler::darkFrameId( m_pMlvObject ) ) );") ) );
     ASSERT_TRUE( src.contains( QStringLiteral(
-        "job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject ); "
+        "job.checkDarkFrame = true; job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject ); "
         "job.rawStateMatches = rawMatches && !job.liveDarkFrame.isEmpty(); }") ) );
     // The sampler also gets the clip on screen, to refuse a private open that reads another index.
     ASSERT_TRUE( src.contains( QStringLiteral(

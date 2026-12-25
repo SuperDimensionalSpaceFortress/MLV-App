@@ -1,6 +1,8 @@
 """LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: the comparator that proves the analysis landed on the same look."""
+import hashlib
 import importlib.util
 import os
+import random
 import re
 import unittest
 
@@ -276,18 +278,34 @@ class CompareLookAssistApply(unittest.TestCase):
         self.assertEqual(compare.measures(compare.parse_log(timed))["timing"]["gui_block_max_ms"], "4.0")
 
 
+def digest(keys):
+    return hashlib.sha256((keys or "").encode("ascii")).hexdigest()
+
+
+def sampler_line(keys):
+    """The sampler's own record, which the player writes just before the completion."""
+    return line("10.949", "0x1", "look_assist.dynamic.sampler",
+                "mode=child fallback=none elapsed_ms=1840 curve_sha256=" + digest(keys))
+
+
+def completion(keys, /, **changed):
+    """Both lines of one landed measurement. A field given as None is left out."""
+    count = len(keys.split(";"))
+    values = {"keyframes": count, "dynamic": int(count > 1), "curve_source": "measured", "measured_keyframes": count,
+              "measured_dynamic": int(count > 1), "trim_exp": 0, "trim_temp": 0, "trim_tint": 0, "keys": keys,
+              "measured_keys": keys, "curve_sha256": digest(changed.get("keys", keys)), "measured": 1,
+              "binding_sha256": "c" * 64, "open_generation": 3, "inputs_sha256": "a" * 64, **changed}
+    text = " ".join(f"{key}={value}" for key, value in values.items() if value is not None)
+    return (sampler_line(values["measured_keys"]) + "\n"
+            + line("10.950", "0x1", "look_assist.dynamic.sample_complete", text))
+
+
 class DynamicCompletionTests(unittest.TestCase):
     start = line("09.100", "0x1", "look_assist.dynamic.sample_start",
                  "cut_in=0 cut_out=90 anchor=30 exp=0 temp=6000 tint=0 raw_fixes_enabled=1 inputs_sha256=" + "a" * 64)
     four_keys = "0:0:6000:0;30:10:5900:0;60:20:5800:1;90:30:5700:2"
-    done = line("10.950", "0x1", "look_assist.dynamic.sample_complete",
-                "keyframes=4 dynamic=1 curve_source=measured measured_keyframes=4 measured_dynamic=1"
-                " trim_exp=0 trim_temp=0 trim_tint=0 keys=" + four_keys + " measured_keys=" + four_keys
-                + " curve_sha256=" + "b" * 64
-                + " measured=1 binding_sha256=" + "c" * 64 + " open_generation=3")
-    # The same line for a clip whose samples collapsed to one key.
-    single = done.replace("keyframes=4", "keyframes=1").replace("dynamic=1", "dynamic=0").replace(
-        four_keys, "0:0:6000:0")
+    done = completion(four_keys)
+    single = completion("30:0:6000:0")   # a clip whose samples collapsed to the anchor
     refresh = line("10.951", "0x1", "frame_refresh.request",
                    "reason=look-assist-dynamic-ready reset_current=1 file_loaded=1 play_checked=0 position=0")
     toggle = line("11.000", "0x1", "play.toggled.begin", "checked=1 file_loaded=1 position=0 cut_in=1 cut_out=91")
@@ -297,6 +315,7 @@ class DynamicCompletionTests(unittest.TestCase):
     triggered = line("11.001", "0x1", "play.triggered.end", "checked=1 reason=no_audio action_checked=1 position=0"
                      + " play_raw=1 play_iso=1 play_interp=0 play_alias=0 play_fullres=1"
                      + " play_force_mean=1 play_disable_alias=0 play_scale=1"
+                     + " play_raw_black=20470 play_raw_white=16200 play_chroma=0"
                      + " binding_sha256=" + "c" * 64 + " open_generation=3")
     play = "\n".join((toggle, toggled, trigger, triggered))
 
@@ -445,7 +464,7 @@ class DynamicCompletionTests(unittest.TestCase):
             self.assertEqual(bool(result["failures"]), value == 2**64)
 
     def test_strict_completion_needs_a_non_anchor_sample(self):
-        done = self.single
+        done = completion("0:0:6000:0")
         for last in (0, 1):
             start = self.start.replace("anchor=30", "anchor=0").replace("cut_out=90", f"cut_out={last}")
             trace = self.trace(start, done, self.refresh, self.play.replace("cut_out=91", f"cut_out={last + 1}"))
@@ -624,7 +643,7 @@ class DynamicCompletionTests(unittest.TestCase):
         good = self.trace(self.start, self.done, self.refresh, self.play)
         for key, before, after in (("raw_fixes_enabled", "1", "0"),
                                    ("inputs_sha256", "a" * 64, "c" * 64),
-                                   ("curve_sha256", "b" * 64, "d" * 64)):
+                                   ("curve_sha256", digest(self.four_keys), "d" * 64)):
             field = key + "=" + before
             with self.subTest(key=key):
                 other = good.replace(field, key + "=" + after)
@@ -693,20 +712,21 @@ class DynamicCompletionTests(unittest.TestCase):
         keys = "0:10:6000:0;90:-20:5800:-3"
         values = {"keyframes": "2", "dynamic": "1", "curve_source": "measured", "measured_keyframes": "2",
                   "measured_dynamic": "1", "trim_exp": "0", "trim_temp": "0", "trim_tint": "0", "keys": keys,
-                  "measured_keys": keys, "curve_sha256": "b" * 64, "measured": "1", "binding_sha256": "c" * 64,
-                  "open_generation": "3"}
+                  "measured_keys": keys, "curve_sha256": digest(keys), "measured": "1", "binding_sha256": "c" * 64,
+                  "open_generation": "3", "inputs_sha256": "a" * 64}
         fields = re.findall(r"(\S+)=%(\d+)", form)
         self.assertEqual([(key, str(at)) for at, key in enumerate(values, 1)], fields)
         self.assertEqual(len(values), len(re.findall(r"(?m)^\s*\.arg\(", call)))
 
         def done(**changed):
             text = " ".join(f"{key}={value}" for key, value in {**values, **changed}.items())
-            return self.trace(self.start, line("10.950", "0x1", "look_assist.dynamic.sample_complete", text),
-                              self.refresh, self.play)
+            return self.trace(self.start, sampler_line(keys),
+                              line("10.950", "0x1", "look_assist.dynamic.sample_complete", text), self.refresh, self.play)
 
         good = done()
         self.assertEqual("identical", compare.run(good, good, require_dynamic=True)["verdict"])
-        trimmed = done(curve_source="live_trim", trim_exp="5", keys="0:15:6000:0;90:-15:5800:-3")
+        moved = "0:15:6000:0;90:-15:5800:-3"
+        trimmed = done(curve_source="live_trim", trim_exp="5", keys=moved, curve_sha256=digest(moved))
         self.assertFalse(compare.run(trimmed, trimmed, require_dynamic=True)["failures"])
         self.assertEqual("differs", compare.run(good, trimmed, require_dynamic=True)["verdict"])
         for changed in ({"measured": "0"}, {"curve_source": "saved_edit"}):
@@ -720,13 +740,100 @@ class DynamicCompletionTests(unittest.TestCase):
 
     def _keyed(self, **changed):
         """The player's completion line for a trim of +5 exposure, with some fields changed; None leaves one out."""
-        values = {"keyframes": "2", "dynamic": "1", "curve_source": "live_trim", "measured_keyframes": "2",
-                  "measured_dynamic": "1", "trim_exp": "5", "trim_temp": "0", "trim_tint": "0",
-                  "keys": "0:10:6000:0;90:-20:5800:-3", "measured_keys": "0:5:6000:0;90:-25:5800:-3",
-                  "curve_sha256": "b" * 64, "measured": "1", "binding_sha256": "c" * 64, "open_generation": "3"}
-        text = " ".join(f"{key}={value}" for key, value in {**values, **changed}.items() if value is not None)
-        return self.trace(self.start, line("10.950", "0x1", "look_assist.dynamic.sample_complete", text),
-                          self.refresh, self.play)
+        values = {"curve_source": "live_trim", "trim_exp": "5", "keys": "0:10:6000:0;90:-20:5800:-3",
+                  "measured_keys": "0:5:6000:0;90:-25:5800:-3", **changed}
+        return self.trace(self.start, completion("0:10:6000:0;90:-20:5800:-3", **values), self.refresh, self.play)
+
+    def _failures(self, *events):
+        trace = self.trace(*events)
+        return compare.run(trace, trace, require_dynamic=True)["failures"]
+
+    def test_a_measured_curve_is_its_anchor_or_reaches_both_ends_of_the_cut(self):
+        for frame in (0, 29, 30, 31, 90):
+            with self.subTest(frame=frame):
+                failures = self._failures(self.start, completion(f"{frame}:0:6000:0"), self.refresh, self.play)
+                self.assertEqual(frame == 30, not failures)
+        for first in (0, 1, 30):
+            for last in (60, 89, 90):
+                with self.subTest(first=first, last=last):
+                    keys = f"{first}:0:6000:0;45:10:5900:0;{last}:30:5700:2"
+                    failures = self._failures(self.start, completion(keys), self.refresh, self.play)
+                    self.assertEqual((first, last) == (0, 90), not failures)
+
+    def test_the_curve_digest_and_the_sampler_record_are_recomputed(self):
+        other = self.four_keys.replace("0:0:6000:0", "0:100:6000:0", 1)
+        for done in (completion(self.four_keys, curve_sha256="0" * 64),
+                     completion(self.four_keys, curve_sha256=digest(other)),
+                     completion(other, curve_sha256=digest(self.four_keys))):
+            self.assertTrue(self._failures(self.start, done, self.refresh, self.play))
+        record, landed = self.done.split("\n")
+        for before, after in ((digest(self.four_keys), "f" * 64), (digest(self.four_keys), "none"),
+                              ("mode=child", "mode=other"), ("mode=child ", ""), ("elapsed_ms=1840", "elapsed_ms=-1"),
+                              ("fallback=none", "fallback=clip_changed"), ("fallback=none", "fallback="),
+                              ("mode=child", "mode=child mode=child")):
+            with self.subTest(after=after):
+                self.assertIn(before, record)
+                self.assertTrue(self._failures(self.start, record.replace(before, after), landed, self.refresh, self.play))
+        for events in ((self.start, landed), (record, self.start, landed), (self.start, record, record, landed),
+                       (self.start, landed, record)):
+            self.assertTrue(self._failures(*events, self.refresh, self.play))
+        here = record.replace("mode=child fallback=none", "mode=inprocess fallback=clip_changed")
+        good = self.trace(self.start, self.done, self.refresh, self.play)
+        retried = self.trace(self.start, here, landed, self.refresh, self.play)
+        self.assertEqual("identical", compare.run(good, retried, require_dynamic=True)["verdict"])
+
+    def test_completion_and_play_belong_to_the_latest_request_and_the_raw_levels_shown(self):
+        later = self.start.replace("a" * 64, "d" * 64).replace("09.100", "10.200")
+        self.assertTrue(self._failures(self.start, later, self.done, self.refresh, self.play))
+        self.assertFalse(self._failures(later, self.start, self.done, self.refresh, self.play))
+        for value in (None, "", "a" * 63):
+            self.assertTrue(self._failures(self.start, completion(self.four_keys, inputs_sha256=value), self.refresh, self.play))
+        for before, after, shown in (("raw_black=20470", "raw_black=21000", "play_raw_black=20470"),
+                                     ("raw_white=16200", "raw_white=16000", "play_raw_white=16200"),
+                                     ("chroma_smooth=0", "chroma_smooth=2", "play_chroma=0")):
+            state = line("10.960", "0x1", "gui_smoke.visual_state", visual().replace(before, after))
+            with self.subTest(after=after):
+                self.assertTrue(self._failures(self.start, self.done, self.refresh, state, self.play))
+                played = self.play.replace(shown, shown.split("=")[0] + "=" + after.split("=")[1])
+                self.assertFalse(self._failures(self.start, self.done, self.refresh, state, played))
+                for bad in ("", shown.split("=")[0] + "=x", shown + " " + shown):
+                    self.assertTrue(self._failures(self.start, self.done, self.refresh, self.play.replace(shown, bad)))
+
+    def test_generated_records_are_accepted_exactly_when_every_part_agrees(self):
+        # The oracle knows how each record was made: it never reads the text the reader reads.
+        rng = random.Random(1089)
+        seen = {True: 0, False: 0}
+        for number in range(400):
+            last = rng.randrange(2, 5000)
+            anchor = rng.randrange(0, last + 1)
+            frames = [anchor] if rng.random() < 0.3 else sorted({0, last, *(rng.randrange(0, last + 1) for _ in range(3))})
+            keys = [[f, rng.randrange(-300, 300), rng.randrange(3000, 9000), rng.randrange(-50, 50)] for f in frames]
+            told = [list(key) for key in keys]      # what the record says, against what was measured
+            claimed = "a" * 64
+            damage = rng.randrange(6)
+            if damage == 1:
+                told[rng.randrange(len(told))][rng.randrange(1, 4)] += rng.choice((-1, 1))
+            elif damage == 2:
+                told[-1][0] -= 1
+            elif damage == 3:
+                told[0][0] += 1
+            elif damage == 4:
+                claimed = "e" * 64
+            legal = [key[0] for key in told] == sorted({key[0] for key in told}) and (
+                told[0][0] == anchor if len(told) == 1 else (told[0][0], told[-1][0]) == (0, last))
+            for sealed in (False, True):            # sealed: the digests were made again for the damaged keys
+                text = ";".join(":".join(map(str, key)) for key in told)
+                real = ";".join(":".join(map(str, key)) for key in keys)
+                mark = digest(text if sealed else real)
+                done = completion(text, curve_sha256=mark, inputs_sha256=claimed).replace(
+                    "elapsed_ms=1840 curve_sha256=" + digest(text), "elapsed_ms=1840 curve_sha256=" + mark)
+                start = self.start.replace("cut_out=90", f"cut_out={last}").replace("anchor=30", f"anchor={anchor}")
+                play = self.play.replace("cut_out=91", f"cut_out={last + 1}")
+                expected = legal and claimed == "a" * 64 and (sealed or told == keys)
+                with self.subTest(number=number, damage=damage, sealed=sealed):
+                    self.assertEqual(expected, not self._failures(start, done, self.refresh, play))
+                seen[expected] += 1
+        self.assertGreater(min(seen.values()), 200)
 
     def test_delivered_keys_must_be_the_measured_keys_plus_the_trim(self):
         good = self._keyed()

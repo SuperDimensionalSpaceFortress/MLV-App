@@ -27679,6 +27679,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         const quint64 expectedClipOpenGen = m_clipOpenGeneration;
         const uint64_t manualEditSerialAtDefer = m_lookAssistManualEditSerial;
         const int expectedAutoCorrection = liveCalibration.diso_auto_correction;
+        // An automated start is refused at its own deadline. The wait may not outlive it.
+        const int waitBoundMs = look_assist_lifecycle::calibrationWaitBoundMs(
+            kAutoCalibrationWaitBoundMs, automatedLookWorkDeadline(), std::chrono::steady_clock::now() );
         const auto waitTimer = std::make_shared<QElapsedTimer>();
         waitTimer->start();
         const auto finished = std::make_shared<bool>( false );
@@ -27691,7 +27694,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             QStringLiteral("look_assist.dynamic.auto_calibration_wait"),
             QStringLiteral("pending=%1 bound_ms=%2 seed=%3 open_generation=%4")
                 .arg( bool01( calibrationPending ) )
-                .arg( kAutoCalibrationWaitBoundMs )
+                .arg( waitBoundMs )
                 .arg( QString::fromLatin1( DynamicLookAssistSampler::calibrationId( liveCalibration ) ) )
                 .arg( expectedClipOpenGen ) );
 
@@ -27713,7 +27716,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         auto onFrameReady = [this, receipt, anchorFrame, wbBounds, isCalibrationSettled,
                              waitGen, expectedSamplerGen, expectedClipOpenGen,
                              manualEditSerialAtDefer, expectedAutoCorrection,
-                             waitTimer, finished, previewsSeen, lastPending, cancelWait]()
+                             waitTimer, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
         {
             if( *finished ) return;
             if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
@@ -27765,7 +27768,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             // The queue can hand over this preview after the limit and still before the timeout. Such a late one restarts
             // nothing: the wait stays open for the timeout below, which refuses the request.
             const qint64 waitedMs = waitTimer->elapsed();
-            if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, kAutoCalibrationWaitBoundMs ) ) return;
+            if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, waitBoundMs ) ) return;
             clearDynamicAutoCalibrationWait();
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.auto_calibration_resolved"),
@@ -27785,9 +27788,9 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         m_dynamicAutoCalibrationReadyConnection =
             connect( this, &MainWindow::frameReady, this, onFrameReady );
 
-        QTimer::singleShot( kAutoCalibrationWaitBoundMs, this,
+        QTimer::singleShot( waitBoundMs, this,
             [this, receipt, waitGen, expectedSamplerGen, expectedClipOpenGen,
-             manualEditSerialAtDefer, waitTimer, finished, previewsSeen, lastPending, cancelWait]()
+             manualEditSerialAtDefer, waitTimer, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
         {
             if( *finished ) return;
             if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
@@ -27823,7 +27826,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                     .arg( QString::fromLatin1( look_assist_lifecycle::dualIsoAutoCalibrationTimeoutReason(
                         *previewsSeen, *lastPending ) ) )
                     .arg( static_cast<qulonglong>( waitTimer->elapsed() ) )
-                    .arg( kAutoCalibrationWaitBoundMs )
+                    .arg( waitBoundMs )
                     .arg( *previewsSeen ) );
             noteDynamicLookSampleRefused();
             clearLookAssistProgress();
@@ -27851,7 +27854,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
     job.rawStateMatches = rawMatches;
     if( job.receipt.rawFixesEnabled() && job.receipt.darkFrameEnabled() == 1 )
     {
-        // The sampler opens the external dark frame again by its name. Without one on screen there is nothing to compare.
+        // The sampler opens the external dark frame again by its name, and refuses a sample taken with another one.
+        job.checkDarkFrame = true;
         job.liveDarkFrame = DynamicLookAssistSampler::darkFrameId( m_pMlvObject );
         job.rawStateMatches = rawMatches && !job.liveDarkFrame.isEmpty();
     }
@@ -27948,7 +27952,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         this,
         [this, launchExp, launchTemp, launchTint, cutIn0, cutOut0, sampledDeadline, sampledAnchor, sampledTarget,
          sampledTicket, savedCurve, totalFrames, sampledSourceStamp, sampledRequireSourceIdentity,
-         launchGrade, launchCalibration]( const DynamicLookAssistSampler::Result &result )
+         launchGrade, launchCalibration, inputsDigest]( const DynamicLookAssistSampler::Result &result )
         {
             logInteractionEvent( QStringLiteral("look_assist.dynamic.sampler"), result.recordFields() );
             const auto resumeIfWaiting = [this]( const void *identity )
@@ -27968,9 +27972,11 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             const bool sourceMismatch = !sourceVerified
                 || ( !sampledSourceStamp.isEmpty() && currentStampMatchesClip && !m_clipOpenSourceStamp.isEmpty()
                      && sampledSourceStamp != m_clipOpenSourceStamp );
-            if( result.cancelled || !result.success || sourceMismatch
-                || std::chrono::steady_clock::now() >= sampledDeadline
+            const auto expired = [sampledDeadline]() { return std::chrono::steady_clock::now() >= sampledDeadline; };
+            if( result.cancelled || !result.success || sourceMismatch || expired()
                 || ( !result.allSamplesMeasured && ( preparing || !result.curve.isDynamic() ) )
+                || ( result.allSamplesMeasured && !look_assist_lifecycle::measuredCurveFitsCut(
+                         result.curve, cutIn0, cutOut0, sampledAnchor ) )
                 || ( preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )
                                : !look_assist_lifecycle::savedCurveFitsClip( result.curve, totalFrames ) ) )
             {
@@ -28027,6 +28033,15 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             const QString curveSource = ( deliveredKeys == measuredKeys )
                 ? QStringLiteral("measured")
                 : ( keptSavedEdit ? QStringLiteral("saved_edit") : QStringLiteral("live_trim") );
+            // Reading the grade above can wait for a render that holds the RAW lock. The curve may still not land late.
+            if( expired() )
+            {
+                logInteractionEvent( QStringLiteral("look_assist.dynamic.sample_rejected"),
+                                     QStringLiteral("reason=deadline") );
+                noteDynamicLookSampleRefused();
+                resumeIfWaiting( result.receiptIdentity );
+                return;
+            }
             ACTIVE_RECEIPT->setLookAssistKeyframes( deliveredKeys );
             m_lookAssistAnalysisCache.updateKeyframes( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistKeyframes() );
             m_activeDynamicLookCurve = landedCurve;
@@ -28052,7 +28067,7 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             logInteractionEvent(
                 QStringLiteral("look_assist.dynamic.sample_complete"),
                 QStringLiteral("keyframes=%1 dynamic=%2 curve_source=%3 measured_keyframes=%4 measured_dynamic=%5 trim_exp=%6 trim_temp=%7 trim_tint=%8 keys=%9 measured_keys=%10"
-                               " curve_sha256=%11 measured=%12 binding_sha256=%13 open_generation=%14")
+                               " curve_sha256=%11 measured=%12 binding_sha256=%13 open_generation=%14 inputs_sha256=%15")
                     .arg( static_cast<int>( landedCurve.keyframes.size() ) )
                     .arg( bool01( landedCurve.isDynamic() ) )
                     .arg( curveSource )
@@ -28067,7 +28082,8 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                         ACTIVE_RECEIPT->lookAssistKeyframes().toUtf8(), QCryptographicHash::Sha256 ).toHex() ) )
                     .arg( bool01( result.allSamplesMeasured ) )
                     .arg( dynamicReplayBinding( &launchCalibration ) )
-                    .arg( m_clipOpenGeneration ) );
+                    .arg( m_clipOpenGeneration )
+                    .arg( inputsDigest ) );
             clearLookAssistProgress();
             requestFrameRefresh( true, "look-assist-dynamic-ready" );
             maybeResumeAutoPlayNextAfterLookAssist( ACTIVE_RECEIPT );
@@ -35257,7 +35273,8 @@ void MainWindow::on_actionPlay_triggered(bool checked)
         // The toggle has applied the runtime policy. Keep overrides separate
         // from selected controls and from the pre-Play grade binding.
         return QStringLiteral(" binding_sha256=%1 open_generation=%2 play_raw=%3 play_iso=%4 play_interp=%5"
-                              " play_alias=%6 play_fullres=%7 play_force_mean=%8 play_disable_alias=%9 play_scale=%10")
+                              " play_alias=%6 play_fullres=%7 play_force_mean=%8 play_disable_alias=%9 play_scale=%10"
+                              " play_raw_black=%11 play_raw_white=%12 play_chroma=%13")
             .arg( dynamicReplayBinding() ).arg( m_clipOpenGeneration )
             .arg( llrpGetFixRawMode( m_pMlvObject ) )
             .arg( llrpGetDualIsoMode( m_pMlvObject ) )
@@ -35266,7 +35283,10 @@ void MainWindow::on_actionPlay_triggered(bool checked)
             .arg( llrpGetDualIsoFullResBlendingMode( m_pMlvObject ) )
             .arg( llrpGetDualIsoPlaybackForceMean23( m_pMlvObject ) )
             .arg( llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject ) )
-            .arg( m_dualIsoPlaybackPolicyScale );
+            .arg( m_dualIsoPlaybackPolicyScale )
+            .arg( ui->horizontalSliderRawBlack->value() )
+            .arg( ui->horizontalSliderRawWhite->value() )
+            .arg( toolButtonChromaSmoothCurrentIndex() );
     };
     //If no audio, we have nothing to do here
     if( !doesMlvHaveAudio( m_pMlvObject ) )

@@ -677,7 +677,6 @@ private:
         Request request;
         request.job = job;
         request.generation = job.generation;
-        request.leftMs = Request::leftUntil(job.deadline);
         request.nonce = QUuid::createUuid().toByteArray(QUuid::Id128);
         const auto parts = Source::identity(openStamp);
         const auto packet = request.encode(parts, writer);

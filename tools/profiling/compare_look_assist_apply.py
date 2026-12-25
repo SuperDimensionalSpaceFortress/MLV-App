@@ -19,6 +19,7 @@ Exit 0 identical, 1 differs or a requirement failed, 2 usage or an unreadable lo
 compare fails: an arm with no analysis, or with Look Assist off, can never read as identical.
 """
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -74,9 +75,11 @@ _INPUT_CHOICES = {
 }
 _PLAY_RUNTIME = ("play_raw", "play_iso", "play_interp", "play_alias",
                  "play_fullres", "play_force_mean", "play_disable_alias", "play_scale")
+# The RAW controls on screen at Play, and the field of the visual state row that must have shown the same value.
+_PLAY_CONTROLS = {"play_raw_black": "raw_black", "play_raw_white": "raw_white", "play_chroma": "chroma_smooth"}
 _PLAY_EVENTS = ("play.toggled.begin", "play.toggled.end", "play.triggered.begin", "play.triggered.end")
 _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
-                   "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
+                   "look_assist.dynamic.sampler", "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
                    "frame_refresh.request") + _PLAY_EVENTS
 _SLIDER_LIMITS = {"exp": (-400, 400), "temp": (2000, 10000), "tint": (-100, 100)}
 _CURVE_KEY_RX = re.compile(r"(0|[1-9][0-9]{0,9})" + r":(0|-?[1-9][0-9]{0,9})" * 3)
@@ -99,6 +102,18 @@ def _curve_keys(text, first, last):
             return None
         keys.append(key)
     return keys
+
+
+def _fits_cut(keys, first, last, anchor):
+    """Mirrors measuredCurveFitsCut: a complete measurement is its anchor alone, or reaches both ends of the cut."""
+    if len(keys) == 1:
+        return keys[0][0] == anchor
+    return keys[0][0] == first and keys[-1][0] == last
+
+
+def _curve_sha256(text):
+    """The player's digest of a written curve: the text itself, which _curve_keys has found canonical."""
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
 
 
 def _trimmed(keys, trim):
@@ -298,7 +313,7 @@ def dynamic_replay(rows, arm):
     binding = generation = None
     cut_in = cut_out = None
     selected = play_selection = None
-    launch_raw = None
+    launch_raw = launch_inputs = sampler_digest = None
     launch = {}
     state = "idle"
     for number, _stamp, event, fields in rows:
@@ -346,7 +361,8 @@ def dynamic_replay(rows, arm):
             continue
         elif event == "look_assist.dynamic.sample_start":
             launch_raw = fields.get("raw_fixes_enabled")
-            keys = ("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
+            launch_inputs = fields.get("inputs_sha256")
+            keys =("cut_in", "cut_out", "anchor", "exp", "temp", "tint", "raw_fixes_enabled", "inputs_sha256")
             if fields.get("raw_fixes_enabled") not in ("0", "1"):
                 return events, f"{arm}: missing or invalid RAW correction status at line {number}"
             cut_in, anchor, cut_out = (_int_or_none(fields.get(k)) for k in ("cut_in", "anchor", "cut_out"))
@@ -355,9 +371,22 @@ def dynamic_replay(rows, arm):
                     or cut_in == cut_out):
                 return events, f"{arm}: invalid sample schedule at line {number}"
             state = "sampling"
+        elif event == "look_assist.dynamic.sampler":
+            # The sampler's own record of the curve it gave. How and how fast it sampled may differ between the arms.
+            if state in ("sampled", "completed", "refreshed", "starting", "toggled", "triggering", "played"):
+                return events, f"{arm}: a sampler record without its own request at line {number}"
+            sampler_digest = fields.get("curve_sha256")
+            mode, fallback = fields.get("mode"), fields.get("fallback")
+            if (mode not in ("child", "inprocess") or not fallback or (mode == "child" and fallback != "none")
+                    or not re.fullmatch(r"0|[1-9][0-9]{0,18}", fields.get("elapsed_ms") or "")
+                    or not re.fullmatch(r"none|[a-f0-9]{64}", sampler_digest or "")):
+                return events, f"{arm}: invalid sampler record at line {number}"
+            if state == "sampling":
+                state = "sampled"
+            continue
         elif event == "look_assist.dynamic.sample_complete":
             keys = ("keyframes", "dynamic", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
-                    "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256")
+                    "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256", "inputs_sha256")
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
             if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
@@ -368,7 +397,7 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: the delivered curve is a saved edit at line {number}"
             count = _int_or_none(fields.get("keyframes"))
             # GUI jobs use the default LookAssistDynamicConfig cap of 48.
-            if (state != "sampling" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
+            if (state != "sampled" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
                     or fields.get("dynamic") != str(int(count > 1))):
                 return events, f"{arm}: invalid dynamic completion at line {number}"
             delivered, sampled = (_curve_keys(fields.get(k), cut_in, cut_out) for k in ("keys", "measured_keys"))
@@ -376,6 +405,14 @@ def dynamic_replay(rows, arm):
                     or fields.get("measured_keyframes") != str(len(sampled))
                     or fields.get("measured_dynamic") != str(int(len(sampled) > 1))):
                 return events, f"{arm}: missing or invalid curve keys at line {number}"
+            if not _fits_cut(sampled, cut_in, cut_out, anchor):
+                return events, f"{arm}: the measured keys are neither the anchor nor the whole cut at line {number}"
+            if sampler_digest != _curve_sha256(fields["measured_keys"]):
+                return events, f"{arm}: the sampler record contradicts the measured keys at line {number}"
+            if fields.get("curve_sha256") != _curve_sha256(fields["keys"]):
+                return events, f"{arm}: curve_sha256 is not the digest of the keys at line {number}"
+            if fields.get("inputs_sha256") != launch_inputs:
+                return events, f"{arm}: the completion belongs to another request at line {number}"
             trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
             # The delivered curve can only be this measurement, moved by the trim the user made meanwhile.
             if None in trim or delivered != _trimmed(sampled, trim):
@@ -423,13 +460,15 @@ def dynamic_replay(rows, arm):
             state = "triggering"
         elif event == "play.triggered.end":
             # The triggered handler can wrap to the first frame after the toggle.
-            keys = ("position",) + _PLAY_RUNTIME
+            keys = ("position",) + _PLAY_RUNTIME + tuple(_PLAY_CONTROLS)
             for key in _PLAY_RUNTIME:
                 valid = {"play_iso": ("0", "1", "2"), "play_scale": ("1", "2", "4", "8")}.get(key, ("0", "1"))
                 if fields.get(key) not in valid:
                     return events, f"{arm}: invalid runtime {key} at line {number}"
             if not _runtime_matches_selection(play_selection, fields):
                 return events, f"{arm}: runtime Dual ISO contradicts selected controls at line {number}"
+            if any(fields.get(key) != play_selection.get(shown) for key, shown in _PLAY_CONTROLS.items()):
+                return events, f"{arm}: the RAW levels at Play are not those shown at line {number}"
             if (state != "triggering" or fields.get("play_raw") != launch_raw
                     or fields.get("binding_sha256") != binding or fields.get("open_generation") != generation
                     or _int_or_none(fields.get("position")) != play_position):

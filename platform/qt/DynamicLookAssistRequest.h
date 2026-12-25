@@ -23,16 +23,22 @@ struct DynamicLookAssistRequest
     Job job;
     QByteArray nonce;         // 32 hex characters, fresh per launch
     quint64 generation = 0;
-    qint64 leftMs = noDeadline;   // until job.deadline when the request was made: the two processes share no clock
 
+    using Clock = std::chrono::steady_clock;
     static constexpr qint64 noDeadline = -1;
-    static constexpr qint64 maxLeftMs = 24 * 3600 * 1000;
 
-    static qint64 leftUntil(std::chrono::steady_clock::time_point deadline)
+    /* job.deadline as the packet holds it: the reading of the monotonic clock itself, never a time left, which would start
+     * again when the child reads it. The child runs on the same computer, where every process reads that same clock. */
+    static qint64 deadlineNs(Clock::time_point deadline)
     {
-        if (deadline == std::chrono::steady_clock::time_point::max()) return noDeadline;
-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-        return qBound<qint64>(1, left.count(), maxLeftMs);
+        if (deadline == Clock::time_point::max()) return noDeadline;
+        return qMax<qint64>(1, std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count());
+    }
+
+    static Clock::time_point deadlineAt(qint64 ns)
+    {
+        if (ns == noDeadline) return Clock::time_point::max();
+        return Clock::time_point(std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(ns)));
     }
 
     /* The packet, or empty when the job is outside what the child accepts. parts: the clip identity (64 hex characters). */
@@ -61,7 +67,7 @@ struct DynamicLookAssistRequest
                << c.maxExposureExcursion << c.maxMiredExcursion << c.maxTintExcursion
                << linKind
                << cal.diso_pattern << cal.diso_auto_correction
-               << cal.diso_ev_correction << cal.diso_black_delta << leftMs;
+               << cal.diso_ev_correction << cal.diso_black_delta << deadlineNs(job.deadline);
         if (stream.status() != QDataStream::Ok) return {};
         if (linKind == 2) body += job.liveLinearisation;
         body += nonce;
@@ -92,6 +98,7 @@ struct DynamicLookAssistRequest
         auto &c = j.config;
         quint32 format = 0;
         quint8 linKind = 0;
+        qint64 deadline = 0;
         stream >> format >> next.generation
                >> j.cutIn0 >> j.cutOut0 >> j.downscaleFactor >> j.workerCount
                >> a.frameIndex >> a.exposure >> a.temperature >> a.tint
@@ -101,10 +108,11 @@ struct DynamicLookAssistRequest
                >> c.maxExposureExcursion >> c.maxMiredExcursion >> c.maxTintExcursion
                >> linKind
                >> j.calibration.diso_pattern >> j.calibration.diso_auto_correction
-               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> next.leftMs;
+               >> j.calibration.diso_ev_correction >> j.calibration.diso_black_delta >> deadline;
         if (format != version || stream.status() != QDataStream::Ok || linKind > 2
-            || !next.generation)
+            || !next.generation || (deadline != noDeadline && deadline < 1))
             return false;
+        j.deadline = deadlineAt(deadline);
         const qint64 linBytes = linKind == 2 ? 64 : 0;
         if (stream.device()->bytesAvailable() <= linBytes + 32) return false;
         if (linKind == 1) j.liveLinearisation = QByteArrayLiteral("none");
@@ -147,7 +155,6 @@ private:
         return !job.clipPath.isEmpty() && !job.clipPath.contains(QChar::Null)
             && job.cutIn0 >= 0 && job.cutIn0 < job.cutOut0
             && job.workerCount >= 1 && job.workerCount <= 4
-            && (leftMs == noDeadline || (leftMs >= 1 && leftMs <= maxLeftMs))
             && (job.downscaleFactor == 6 || job.downscaleFactor == 8
                 || job.downscaleFactor == 10 || job.downscaleFactor == 12)
             && a.frameIndex >= job.cutIn0 && a.frameIndex <= job.cutOut0

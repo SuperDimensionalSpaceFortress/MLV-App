@@ -315,6 +315,17 @@ inline bool constantSampleForCut( const Curve &curve, qint64 frames, qint64 firs
         && curve.keyframes.size() == 1 && curve.keyframes.front().frameIndex == anchor;
 }
 
+// What a fully measured cut gives: its anchor alone, or keys that reach from the first to the last frame of the cut. Both ends
+// are always sampled, and the curve builder keeps them.
+template<class Curve>
+inline bool measuredCurveFitsCut( const Curve &curve, qint64 first, qint64 last, int anchor )
+{
+    if( first < 0 || first >= last || curve.keyframes.empty() ) return false;
+    if( curve.keyframes.size() == 1 )
+        return first <= anchor && anchor <= last && curve.keyframes.front().frameIndex == anchor;
+    return curve.keyframes.front().frameIndex == first && curve.keyframes.back().frameIndex == last;
+}
+
 // A return to the same session row can reuse the receipt address. The clip
 // generation and the effective Look Assist mode belong to the request too.
 struct LookTarget
@@ -404,6 +415,15 @@ inline bool takeCalibrationPreview( bool &finished, qint64 waitedMs, qint64 boun
     if( finished || waitedMs >= boundMs ) return false;
     finished = true;
     return true;
+}
+
+// The limit of that wait: never past the deadline of the preparation that asked for the sample. Its owner is refused there and
+// gone, and a restart after it would have no deadline at all.
+inline int calibrationWaitBoundMs( int boundMs, std::chrono::steady_clock::time_point deadline,
+                                   std::chrono::steady_clock::time_point now )
+{
+    const qint64 left = std::chrono::duration_cast<std::chrono::milliseconds>( deadline - now ).count();
+    return static_cast<int>( qBound( qint64( 0 ), left, qint64( boundMs ) ) );
 }
 
 // The grade a sample was measured on, against the grade on screen now. Unknown: the live grade cannot be read, or its

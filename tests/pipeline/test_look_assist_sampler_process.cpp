@@ -436,37 +436,64 @@ TEST(LookAssistSamplerProcess, RequestCarriesCalibrationAndLinearisation)
     ASSERT_TRUE(bad.encode(parts, sampleXml).isEmpty());
 }
 
-TEST(LookAssistSamplerProcess, RequestCarriesTheTimeLeftOfTheJob)
+/* The child reads the packet some time after the player wrote it. The deadline in it is the player's own, so that time counts:
+ * whatever the time left and the hand-off were, the child's deadline is the same instant, also when it is over by then. */
+TEST(LookAssistSamplerProcess, RequestCarriesTheDeadlineOfTheJobWhateverTheHandOffTakes)
 {
     using Clock = std::chrono::steady_clock;
-    ASSERT_EQ(qint64(Request::noDeadline), Request::leftUntil(Clock::time_point::max()));
-    ASSERT_EQ(qint64(1), Request::leftUntil(Clock::now()));   // over: the child must still see a limit
-    ASSERT_EQ(qint64(1), Request::leftUntil(Clock::now() - std::chrono::seconds(5)));
-    ASSERT_EQ(qint64(Request::maxLeftMs), Request::leftUntil(Clock::now() + std::chrono::hours(48)));
-    const qint64 left = Request::leftUntil(Clock::now() + std::chrono::seconds(100));
-    ASSERT_TRUE(left > 90000 && left <= 100000);
+    using Ms = std::chrono::milliseconds;
+    ASSERT_EQ(qint64(Request::noDeadline), Request::deadlineNs(Clock::time_point::max()));
+    ASSERT_TRUE(Request::deadlineAt(Request::noDeadline) == Clock::time_point::max());
+    ASSERT_EQ(qint64(1), Request::deadlineNs(Clock::time_point()));   // never taken for "none"
 
     const QByteArray parts(64, 'b');
     std::vector<QByteArray> packets;
-    for (qint64 ms : {qint64(Request::noDeadline), qint64(1), qint64(180000), qint64(Request::maxLeftMs)})
-    {
-        auto request = sampleRequest();
-        request.leftMs = ms;
-        const auto packet = request.encode(parts, sampleXml);
-        ASSERT_FALSE(packet.isEmpty());
-        Request decoded;
-        ASSERT_TRUE(Request::decode(packet, request.job.clipPath, parts, sampleXml, decoded));
-        ASSERT_EQ(ms, decoded.leftMs);
-        ASSERT_TRUE(decoded.encode(parts, sampleXml) == packet);   // later too: nothing in it is read from a clock again
-        for (const QByteArray &other : packets) ASSERT_FALSE(other == packet);
-        packets.push_back(packet);
-    }
-    for (qint64 ms : {qint64(-2), qint64(0), qint64(Request::maxLeftMs + 1)})
-    {
-        auto request = sampleRequest();
-        request.leftMs = ms;
-        ASSERT_TRUE(request.encode(parts, sampleXml).isEmpty());
-    }
+    for (int left : {-5000, 0, 1, 50, 1000, 180000})
+        for (int handOff : {0, 1, 80})
+        {
+            auto request = sampleRequest();
+            const auto deadline = Clock::now() + Ms(left);
+            request.job.deadline = deadline;
+            const auto packet = request.encode(parts, sampleXml);
+            ASSERT_FALSE(packet.isEmpty());
+            QThread::msleep(static_cast<unsigned long>(handOff));
+            Request decoded;
+            ASSERT_TRUE(Request::decode(packet, request.job.clipPath, parts, sampleXml, decoded));
+            ASSERT_TRUE(decoded.job.deadline == deadline);
+            ASSERT_TRUE(decoded.encode(parts, sampleXml) == packet);
+            for (const QByteArray &other : packets) ASSERT_FALSE(other == packet);
+            packets.push_back(packet);
+        }
+    const auto unlimited = sampleRequest();
+    Request decoded;
+    ASSERT_TRUE(Request::decode(unlimited.encode(parts, sampleXml), unlimited.job.clipPath, parts, sampleXml, decoded));
+    ASSERT_TRUE(decoded.job.deadline == Clock::time_point::max());
+}
+
+/* Every sample of the cut was measured, and the first and the last frame are always among them. So keys that stop short of
+ * either end, or a constant look away from the anchor, are not what that measurement gives. */
+TEST(LookAssistSamplerProcess, AReplyThatDoesNotReachBothEndsOfTheCutIsRefused)
+{
+    const auto request = sampleRequest();   // cut 11..141
+    const QByteArray parts(64, 'b'), index(64, 'c');
+    const auto packet = request.encode(parts, sampleXml);
+    const auto taken = [&](const LookAssistKeyframeCurve &curve) {
+        const auto reply = Delivery::reply(packet, 47, 3, 2, 2, true, index, curve);
+        ASSERT_FALSE(reply.isEmpty());
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        Delivery::Measurement measurement;
+        return delivery.take(reply, request, parts, sampleXml, output, measurement);
+    };
+    ASSERT_TRUE(taken(sampleCurve()));
+    for (int first : {11, 12, 60})
+        for (int last : {141, 140, 100})
+        {
+            auto curve = sampleCurve();
+            curve.keyframes.front().frameIndex = first;
+            curve.keyframes.back().frameIndex = last;
+            ASSERT_EQ(first == 11 && last == 141, taken(curve));
+        }
 }
 
 TEST(LookAssistSamplerProcess, FramesReadProgressThenOneReply)
@@ -1745,8 +1772,8 @@ bool writeDarkFrame(const QString &path, const mlvObject_t *open, int above)
 } // namespace
 
 /* The external dark frame is opened by its name, once by the clip on screen and again by the sampler's private clip. Another
- * file under that name gives the samples another picture than the one on screen: such a curve is not measured. */
-TEST(LookAssistSamplerProcess, ADarkFrameReplacedAtTheSamePathIsNotMeasured)
+ * file under that name gives the samples another picture than the one on screen: there is no curve then, for editing neither. */
+TEST(LookAssistSamplerProcess, ADarkFrameReplacedAtTheSamePathIsRefused)
 {
     if (!QFile::exists(tinyClip())) SKIP_TEST("the clip fixture is not available");
     QTemporaryDir dir;
@@ -1768,14 +1795,24 @@ TEST(LookAssistSamplerProcess, ADarkFrameReplacedAtTheSamePathIsNotMeasured)
     Sampler::Job job = clipJob(tinyClip(), 2, 1);
     job.receipt.setDarkFrameFileName(dark);
     job.receipt.setDarkFrameEnabled(1);
+    job.checkDarkFrame = true;
     job.liveDarkFrame = shown;
     const Arm same = runArm(job, {});
     ASSERT_TRUE(same.result.success && same.result.allSamplesMeasured);
 
-    ASSERT_TRUE(writeDarkFrame(dark, open.clip, 1));
-    const Arm replaced = runArm(job, {});
-    ASSERT_EQ(1, replaced.deliveries);
-    ASSERT_FALSE(replaced.result.allSamplesMeasured);
+    const auto refused = [&]() {
+        const Arm arm = runArm(job, {});
+        ASSERT_EQ(1, arm.deliveries);
+        ASSERT_FALSE(arm.result.cancelled || arm.result.allSamplesMeasured);
+        return !arm.result.success && arm.result.curve.isEmpty();
+    };
+    job.liveDarkFrame.clear();                               // the clip on screen could not load it
+    ASSERT_TRUE(refused());
+    job.liveDarkFrame = shown;
+    ASSERT_TRUE(writeDarkFrame(dark, open.clip, 1));         // another picture under the name
+    ASSERT_TRUE(refused());
+    ASSERT_TRUE(QFile::remove(dark));                        // none under the name any more
+    ASSERT_TRUE(refused());
     ASSERT_TRUE(Sampler::darkFrameId(open.clip) == shown);   // the one on screen is still the first
 }
 

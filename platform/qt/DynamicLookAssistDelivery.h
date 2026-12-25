@@ -98,8 +98,7 @@ public:
         if (!Curve::parse(QString::fromLatin1(fields.last()), &curve) || curve.isEmpty())
             return false;
         if (curve.keyframes.size() > size_t(job.config.maxKeyframes)
-            || curve.keyframes.front().frameIndex < job.cutIn0
-            || curve.keyframes.back().frameIndex > job.cutOut0)
+            || !look_assist_lifecycle::measuredCurveFitsCut(curve, job.cutIn0, job.cutOut0, job.anchorKeyframe.frameIndex))
             return false;
         // Constant lighting collapses to the anchor as the curve builder quantizes and bounds it, not the raw slider values.
         if (!curve.isDynamic()
@@ -238,8 +237,6 @@ public:
         if (!Request::decode(packet, path, parts(path), writer, request)) return {};
         QObject receiver;
         request.job.receiptIdentity = &receiver;
-        if (request.leftMs != Request::noDeadline)
-            request.job.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(request.leftMs);
         Sampler sampler;
         uint64_t generation = 0;
         QByteArray response;
@@ -264,8 +261,10 @@ public:
         }, std::move(progress));
         const int status = QCoreApplication::exec();
         sampler.stopAndJoin();
-        // The clip is identified again: a file replaced while it was sampled gives no reply.
-        if (status != 0 || deliveries != 1 || request.encode(parts(path), writer) != packet)
+        // The clip is identified again: a file replaced while it was sampled gives no reply. Nor does a result that waited in
+        // the queue past the deadline, which is read last: identifying the clip takes time too.
+        if (status != 0 || deliveries != 1 || request.encode(parts(path), writer) != packet
+            || std::chrono::steady_clock::now() >= request.job.deadline)
             return {};
         return response;
     }

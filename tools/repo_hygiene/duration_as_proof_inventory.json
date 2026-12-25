@@ -4798,6 +4798,16 @@
     },
     {
       "path": "tests/console/test_look_assist_scene.cpp",
+      "anchor": "ASSERT_EQ ( 0 , calibrationWaitBoundMs ( bound , start + std :: chrono :: microseconds ( 900 ) , start ) ) ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r40 unit test: asserts that calibrationWaitBoundMs rounds 900 us of remaining preparation time down to 0 ms. The time points are literals; pure arithmetic check, no stage runs.",
+      "lines": [
+        6430
+      ]
+    },
+    {
+      "path": "tests/console/test_look_assist_scene.cpp",
       "anchor": "if ( waiting && t % previewMs == 0 && t >= settleMs && takeCalibrationPreview ( finished , t , boundMs ) )",
       "class": "not_run_proof_structural",
       "clock": "other",

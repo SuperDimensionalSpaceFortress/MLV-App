@@ -126,9 +126,11 @@ public:
         bool requireSourceIdentity = false;
         // Whether the receipt sampled is the RAW state on screen at launch. The player's own fact: it is not sent to a child.
         bool rawStateMatches = true;
-        // The player's own facts too. The clip on screen: a private open that reads another index is refused. The external
-        // dark frame on screen: a sample taken with another one is not measured. Null or empty when there is nothing to compare.
+        // The player's own facts too. The clip on screen: a private open that reads another index is refused; null when there
+        // is nothing to compare. The external dark frame on screen (darkFrameId(), empty when none is loaded): a sample taken
+        // with another one is refused; not checked when the grade uses none.
         std::shared_ptr<const ClipCopy> openClip;
+        bool checkDarkFrame = false;
         QByteArray liveDarkFrame;
         std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
@@ -774,9 +776,10 @@ private:
                 }
             }
             // The private clip loaded the external dark frame by its name while it was sampled. Another file under that name
-            // gave another picture than the one on screen. (With an external dark frame there is no extra clip.)
-            if( !task.job.liveDarkFrame.isEmpty() && darkFrameId( privateMlv ) != task.job.liveDarkFrame )
-                result.allSamplesMeasured = false;
+            // gave another picture than the one on screen, so its curve is no use for editing either. (With an external dark
+            // frame there is no extra clip.)
+            const bool sameDarkFrame = !task.job.checkDarkFrame
+                || ( !task.job.liveDarkFrame.isEmpty() && darkFrameId( privateMlv ) == task.job.liveDarkFrame );
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );
@@ -785,7 +788,7 @@ private:
             {
                 result.cancelled = true;
             }
-            else if( !sourceMatched )
+            else if( !sourceMatched || !sameDarkFrame )
             {
                 result.allSamplesMeasured = false;
                 result.sourceIdentityMatched = false;
