@@ -2482,6 +2482,7 @@ struct SettleTick
         ASSERT_EQ(opened, closed + int(members.size())); /* no handle leaks, none is closed twice */
         for (quint32 p : cut) ASSERT_TRUE(owed.contains(p));
         ASSERT_TRUE(lateCloses == 0 || !handedOver()); /* one or the other, never both */
+        if (handedOver()) ASSERT_EQ(2 * n, int(owed.size())); /* one list, handed over once (adversary 0358f282 A3) */
         for (quint32 p : pids)
             ASSERT_TRUE(owed.contains(p) || memberPids.contains(p) || openError == 87ul
                         || (openError == 0ul && member == OtherJob));

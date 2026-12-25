@@ -154,8 +154,9 @@ public:
      * pid join the tree's members (it closes the handle itself when it throws). Answers whether the pid was decided
      * (pidCheck). No open, membership read or keep starts once spent(), and one that ends after it decides nothing (r9,
      * adversary 58774617 A2). An opened handle that is not kept is closed, also when membership throws (advisory 58774617
-     * A4). r17 (sol key r16): that one close is the cleanup that may start after the deadline (settleTickSpent). A pid
-     * already held answers true without asking spent(); takeCensus asks it right after and then records nothing. */
+     * A4). r17 (sol key r16): that one close is the only call that may start after the deadline (settleTickSpent, which
+     * states the whole cleanup). A pid already held answers true without asking spent(); takeCensus asks it right after and
+     * then records nothing. */
     static bool holdPid( quint32 pid, const std::function<bool( quint32 pid )> &isHeld,
                          const std::function<void*( quint32 pid, unsigned long &error )> &open,
                          const std::function<bool( void *handle, bool &inJob )> &membership,
@@ -164,8 +165,9 @@ public:
                          const std::function<bool()> &spent );
     /* r11 (adversary f6ae05a8 A2): holdPid's keep in a census (trackMembers). The handle joins members, then its pid joins
      * memberPids; a throw closes the handle and leaves neither (r9, advisory 5b052375 A4). spent() is asked before each
-     * append, so no append starts once the wait is spent (an append that ends after it is the last step): a handle not
-     * kept is closed and leaves neither, and holdPid then answers not decided, so the pid stays owed (public for tests). */
+     * append, so no append starts once the wait is spent (one that ends after it is the last): a handle not kept is taken
+     * out of members if it was in, and closed, and holdPid then answers not decided, so the pid stays owed (public for
+     * tests). */
     static void keepMember( QVector<void*> &members, QVector<quint32> &memberPids, void *handle, quint32 pid,
                             const std::function<void( void *handle )> &close, const std::function<bool()> &spent );
     /* What is left of one child's stopAndWaitAll wait once elapsedMs of it are spent: the child's process wait and its
@@ -193,11 +195,15 @@ public:
      * bound: they end by settleTickMs (the deadline), plus the one step that started before it (a native call, or a lookup
      * or an allocation of the census's own), plus the cleanup of what that step left. No query, open, membership read or
      * handle wait starts after the deadline: spent() is asked right before each (a thread descheduled between the two
-     * starts it late, see waitProcess). The cleanup, beyond freeing the census's own temporary lists, is at most one of:
+     * starts it late, see waitProcess). The cleanup is one of these two, or neither, never both:
      *  - one CloseHandle, when an open, a membership read or a keep ended late or threw: its pid is already owed (holdPid,
      *    keepMember);
      *  - one append to owed of the pids already copied from the job's list, at most one list, when the reading or the
      *    uniting of that list met the deadline (handOver).
+     * r18 (adversary 0358f282 A1/A2): beside it runs only bookkeeping in memory, no native call, no lookup and no other
+     * append: a handle just appended whose pid will not follow is taken out of members again (keepMember), a list a late
+     * query wrote gets its bounds (trackMembers), the read position moves past the pids copied (readList), incomplete is
+     * set (runCensus), and the census's temporary lists are freed.
      * The shutdown wait's census has the same bound at its own deadline. A census cut short keeps every pid it had not
      * decided owed (takeCensus), and the next tick asks again. r12 (adversary ab7a74ac A3): the release that follows a tick
      * which confirmed the tree gone within its budget (closing the held handles and the job, then jobFinished) is not a

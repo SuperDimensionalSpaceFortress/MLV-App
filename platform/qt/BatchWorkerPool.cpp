@@ -952,9 +952,9 @@ void BatchWorkerPool::settle( const QString &jobId )
      * CI-FLAKE-BATCH-WORKER-POOL-STOP-ENCODER-WAIT-1: "nothing runs" is every census handle signaled, not only the job's
      * ActiveProcesses at 0 (the kernel lowers that first). No deadline for the slot, as before: it is held until then.
      * r12 (adversary a3864a6e A2): each tick has settleTickMs (settleTickSpent), so the UI thread starts no census step
-     * and no handle wait past it. r17 (sol key r16): the step then running ends, and what it left is cleaned up, at most one
-     * CloseHandle or one append of copied pids to owed. A tick cut short leaves the tree not gone, and the next tick asks
-     * again. r12 (adversary ab7a74ac A3): the release below is not a census step. It runs once per job, only after a tick
+     * and no handle wait past it. r17 (sol key r16): the step then running ends, and what it left is cleaned up
+     * (settleTickSpent states that cleanup). A tick cut short leaves the tree not gone, and the next tick asks again.
+     * r12 (adversary ab7a74ac A3): the release below is not a census step. It runs once per job, only after a tick
      * confirmed the tree gone within its budget (treeGone answers false once spent): one CloseHandle per census handle held
      * (this card's), then the job's close and jobFinished, which settle() ran before this card too. */
     QElapsedTimer tick;
