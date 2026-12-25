@@ -1145,13 +1145,23 @@ class HelperBehaviourTests(unittest.TestCase):
     # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: the module's own listing function still makes every listing (the baseline and each poll of the
     # stop); this keeps them in order. The last is the one the stop's verdict came from. $global:ffxOld is empty except under the seams below.
     _KEEP_LISTING = KILL_TRIAL_ROWS_PS + (
-        "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new(); $global:ffxClock = $null; $global:ffxSeenMs = $null\n"
-        "& $m { $script:realTable = (Get-Item function:Get-PinnedPayloadProcessTable).ScriptBlock\n"
-        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld; $global:ffxTables.Add($table); if ($global:ffxClock) { $global:ffxSeenMs = $global:ffxClock.ElapsedMilliseconds }; $table } }\n"
+        "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new(); $global:ffxSeenMs = $null\n"
+        "& $m { $script:realTable = (Get-Item function:Get-PinnedPayloadProcessTable).ScriptBlock; $script:realOrphans = (Get-Item function:Get-PinnedPayloadPossibleOrphans).ScriptBlock\n"
+        # $clock is the stop's own stopwatch, visible here because the stop itself calls these two; the second is the last step of a poll
+        "  function script:Save-SeenMs { $own = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($own) { $global:ffxSeenMs = $own.ElapsedMilliseconds } }\n"
+        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld; $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
+        "  function script:Get-PinnedPayloadPossibleOrphans { param([object[]]$Table, [hashtable]$FirstSeen, [System.Collections.Generic.HashSet[int]]$Counted) $found = @(& $script:realOrphans @PSBoundParameters); Save-SeenMs; $found } }\n"
     )
-    # The stop's time is when its LAST listing came back (the one its verdict rests on): a pause of this harness after the stop returned is no
-    # time of the stop. With no listing back since the clock started, the whole elapsed time.
-    _STOP_MS = "$stopMs = if ($null -ne $global:ffxSeenMs) { $global:ffxSeenMs } else { $global:ffxClock.ElapsedMilliseconds }\n"
+    # The stop's time is when its last poll was judged, on the stop's OWN clock: a harness pause before that clock started or after the stop
+    # returned is no time of the stop. Nothing read is never inside the budget.
+    _STOP_MS = "$stopMs = if ($null -ne $global:ffxSeenMs) { $global:ffxSeenMs } else { [int]::MaxValue }\n"
+    # The root's child: the first row of the query that was not listed before the root (an older process can name the root's id too).
+    _CHILD_OF_ROOT = (
+        "function global:Select-FixtureChild($Rows, $Baseline) {\n"
+        "    $old = @($Baseline | Where-Object { $null -ne $_ -and $null -ne $_.startUtc } | ForEach-Object { \"$($_.id)/$($_.startUtc.Ticks)\" })\n"
+        "    @($Rows | Where-Object { $null -ne $_ } | Where-Object { $t = $_.CreationDate.ToUniversalTime().Ticks; $old -notcontains \"$($_.ProcessId)/$($t - $t % 10)\" })[0]\n"
+        "}\n"
+    )
     # Seam, run once the root's id is known: four processes a day older than the root, in the listing taken before it and in every later one,
     # that name the root's id as their parent (the number their own dead parent had).
     _OLDER_CHILDREN = (
@@ -1167,6 +1177,7 @@ class HelperBehaviourTests(unittest.TestCase):
         script = (
             f"$m = Import-Module '{module}' -Force -PassThru\n"
             + self._KEEP_LISTING
+            + self._CHILD_OF_ROOT
             + self._REAL_ROOT
             + "$b = Get-PinnedPayloadBaseline\n"
             "$p = [System.Diagnostics.Process]::Start($psi)\n"
@@ -1175,13 +1186,11 @@ class HelperBehaviourTests(unittest.TestCase):
             + "$kid = $null\n"
             "if ($env:FFX_CHILD) {\n"
             "  $deadline = [System.Diagnostics.Stopwatch]::StartNew()\n"
-            "  do { [System.Threading.Thread]::Sleep(100); $kid = @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId = $($p.Id) AND Name = '$($env:FFX_CHILD)'\")[0] } "
+            "  do { [System.Threading.Thread]::Sleep(100); $kid = Select-FixtureChild @(Get-CimInstance -ClassName Win32_Process -Filter \"ParentProcessId = $($p.Id) AND Name = '$($env:FFX_CHILD)'\") $b } "
             "while (-not $kid -and $deadline.ElapsedMilliseconds -lt 10000)\n"
             "}\n"
             # The child's own handle, opened while it is known to be the root's child, proves it alive afterwards by identity (not by pid).
             "$kidHandle = if ($kid) { [System.Diagnostics.Process]::GetProcessById([int]$kid.ProcessId) } else { $null }\n"
-            # This clock starts before the stop's own, so a stop past its budget never reads as one inside it.
-            "$global:ffxSeenMs = $null; $global:ffxClock = [System.Diagnostics.Stopwatch]::StartNew()\n"
             f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
             + self._STOP_MS +
             "$kidAlive = if ($kidHandle) { -not $kidHandle.HasExited } else { $null }\n"
@@ -1274,19 +1283,21 @@ class HelperBehaviourTests(unittest.TestCase):
         self.assertTrue(self._stop_trial(result).is_void)
         self.assertFalse(self._stop_trial({**result, "stopMs": 4100}).is_void)
 
-    def test_the_stops_time_is_when_its_last_listing_came_back_not_when_the_harness_resumed(self) -> None:
-        # sol r1 B2: swept over the listing's return (-1: none came back) and the harness's pause, both sides of the budget; a fake clock, no sleeps.
+    def test_the_stops_time_is_read_from_its_own_clock_when_its_last_poll_was_judged(self) -> None:
+        # sol r1 B2, adversary fe29eacb-A1: swept over the last listing's return on the stop's clock (-1: none), the work that judges it, and a harness
+        # pause before that clock started ($before, which only a harness clock sees) and after the stop returned. Fake clocks, no sleeps.
         module = str(HELPER_MODULE).replace("'", "''")
         script = (
             f"$m = Import-Module '{module}' -Force -PassThru\n"
-            "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) } }\n"
+            "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) }; function script:Get-PinnedPayloadPossibleOrphans { } }\n"
             + self._KEEP_LISTING
-            + "@(foreach ($seen in -1, 0, 3200, 3999, 4000, 4001, 4100, 6000) { foreach ($pause in 0, 1, 800, 801, 900, 4001) {\n"
-            "$global:ffxSeenMs = $null; $global:ffxClock = [pscustomobject]@{ ElapsedMilliseconds = [math]::Max(0, $seen) }\n"
-            "if ($seen -ge 0) { $null = & $m { Get-PinnedPayloadProcessTable } }\n"
-            "$global:ffxClock.ElapsedMilliseconds += $pause\n"
+            + "@(foreach ($seen in -1, 0, 2900, 3050, 3200, 4000, 4001, 6000) { foreach ($work in 0, 1, 800, 801, 900) { foreach ($before in 0, 1200) { foreach ($after in 0, 900) {\n"
+            "$at = [math]::Max(0, $seen); $c = [pscustomobject]@{ ElapsedMilliseconds = $at }\n"
+            "$global:ffxSeenMs = $null; $global:ffxClock = [pscustomobject]@{ ElapsedMilliseconds = $before + $at }\n"
+            "if ($seen -ge 0) { & $m { param($c, $work) $clock = $c; $null = Get-PinnedPayloadProcessTable; $c.ElapsedMilliseconds += $work; $global:ffxClock.ElapsedMilliseconds += $work; $null = Get-PinnedPayloadPossibleOrphans } $c $work }\n"
+            "$global:ffxClock.ElapsedMilliseconds += $after\n"
             + self._STOP_MS
-            + "[ordered]@{ seen = $seen; pause = $pause; stopMs = $stopMs } } }) | ConvertTo-Json -Compress\n"
+            + "[ordered]@{ seen = $seen; work = $work; before = $before; after = $after; stopMs = $stopMs } } } } }) | ConvertTo-Json -Compress\n"
         )
         older = {"pid": 7860, "name": None, "parent": 5120, "created": 639000000000000010, "earlier": 639000000000000010, "earlier_parent": 5120}
         result = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "named": [older], "orphans": [],
@@ -1294,11 +1305,28 @@ class HelperBehaviourTests(unittest.TestCase):
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         rows = json.loads(proc.stdout)
-        self.assertEqual(len(rows), 48)
+        self.assertEqual(len(rows), 160)
         for row in rows:
             with self.subTest(**row):
-                took = row["seen"] if row["seen"] >= 0 else row["pause"]
-                self.assertEqual(self._stop_trial({**result, "stopMs": row["stopMs"]}).is_void, took <= self._CONFIRM_MS, row)
+                inside = row["seen"] >= 0 and row["seen"] + row["work"] <= self._CONFIRM_MS
+                self.assertEqual(self._stop_trial({**result, "stopMs": row["stopMs"]}).is_void, inside, row)
+
+    def test_the_child_the_harness_watches_is_never_an_older_process_that_names_the_roots_id(self) -> None:
+        # adversary fe29eacb-A3: rows are the query's answer, the older one first
+        module = str(HELPER_MODULE).replace("'", "''")
+        script = (
+            f"$m = Import-Module '{module}' -Force -PassThru\n"
+            + self._CHILD_OF_ROOT
+            + "$old = [datetime]::new(639000000000000017, 'Utc'); $new = [datetime]::new(639000000900000000, 'Utc')\n"
+            "$b = @([pscustomobject]@{ id = 4200; parentId = 5120; startUtc = [datetime]::new(639000000000000010, 'Utc') }, [pscustomobject]@{ id = 8; parentId = 4; startUtc = $null })\n"
+            "$row = { param($Id, $At) [pscustomobject]@{ ProcessId = $Id; CreationDate = $At.ToLocalTime() } }\n"
+            "[ordered]@{ first = (Select-FixtureChild @((& $row 4200 $old), (& $row 6440 $new)) $b).ProcessId\n"
+            "            none = (Select-FixtureChild @(& $row 4200 $old) $b).ProcessId\n"
+            "            reused = (Select-FixtureChild @(& $row 4200 $new) $b).ProcessId } | ConvertTo-Json -Compress\n"
+        )
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"first": 6440, "none": None, "reused": 4200})
 
     def test_a_child_whose_name_is_missing_or_in_another_case_still_fails_on_the_first_trial(self) -> None:
         # sol r1 B1: the name is for the message only

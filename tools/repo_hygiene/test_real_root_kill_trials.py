@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import shutil
+import subprocess
 import sys
 import unittest
 from collections.abc import Callable
@@ -32,6 +35,7 @@ MAX_TRIALS = 3
 KILL_TRIAL_ROWS_PS = (
     "function global:Get-KillTrialRows($Pids, $Rows, $Earlier) {\n"
     "    $ticksOf = { param($Row) if ($null -eq $Row.CreationDate) { $null } else { [int64]([datetime]$Row.CreationDate).ToUniversalTime().Ticks } }\n"
+    "    $live = $null\n"
     "    foreach ($wanted in @($Pids | Where-Object { $null -ne $_ })) {\n"
     "        $hits = @($Rows | Where-Object { $null -ne $_ -and $null -ne $_.ProcessId -and [int64]$_.ProcessId -eq [int64]$wanted })\n"
     "        if ($hits.Count -eq 0) { $hits = @([pscustomobject]@{ ProcessId = $wanted; ParentProcessId = $null; CreationDate = $null; Name = $null }) }\n"
@@ -39,7 +43,8 @@ KILL_TRIAL_ROWS_PS = (
     "        foreach ($hit in $hits) {\n"
     "            $created = & $ticksOf $hit; $name = $hit.Name\n"
     "            if (-not $name -and $null -ne $created) {\n"
-    "                $name = @(CimCmdlets\\Get-CimInstance -ClassName Win32_Process -Filter \"ProcessId = $wanted\" -ErrorAction SilentlyContinue | Where-Object { (& $ticksOf $_) -eq $created } | ForEach-Object { $_.Name })[0]\n"
+    "                if ($null -eq $live) { $live = @(CimCmdlets\\Get-CimInstance -ClassName Win32_Process -Property ProcessId, CreationDate, Name -OperationTimeoutSec 5 -ErrorAction SilentlyContinue) }\n"
+    "                $name = @($live | Where-Object { [int64]$_.ProcessId -eq [int64]$wanted -and (& $ticksOf $_) -eq $created } | ForEach-Object { $_.Name })[0]\n"
     "            }\n"
     "            [ordered]@{ pid = [int64]$wanted; name = $name; parent = $hit.ParentProcessId; created = $created\n"
     "                        earlier = $(if ($null -eq $before[0]) { $null } else { & $ticksOf $before[0] }); earlier_parent = $(if ($null -eq $before[0]) { $null } else { $before[0].ParentProcessId }) }\n"
@@ -183,6 +188,25 @@ class KillTrialRuleTests(unittest.TestCase):
         self.assertTrue(names_the_older_children(KillTrial((OLD, *injected, REAL))), "a real older row and a real child beside them")
         self.assertFalse(names_the_older_children(KillTrial(injected[:3])))
         self.assertFalse(names_the_older_children(KillTrial((*injected[:3], Survivor(OLDER_CHILD_PIDS[3], None, 5120, OLD.created, None, None)))))
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("pwsh"), "the listing rows are read by pwsh on Windows")
+    def test_the_names_for_the_message_cost_one_bounded_listing_however_many_survivors_lack_one(self) -> None:
+        # adversary fe29eacb-A2: one lookup per survivor, each unbounded, could outlast the caller's own timeout so that no trial was ever judged
+        script = KILL_TRIAL_ROWS_PS + (
+            "$at = [datetime]::new(639000000000000000, 'Utc')\n"
+            "function global:CimCmdlets\\Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [string]$Filter, [uint32]$OperationTimeoutSec)\n"
+            "    $global:bounds += $OperationTimeoutSec; 1..16 | ForEach-Object { [pscustomobject]@{ ProcessId = $_; CreationDate = $at; Name = \"n$_.exe\" } } }\n"
+            "@(foreach ($n in 1, 4, 16) { $global:bounds = @()\n"
+            "    $rows = @(1..$n | ForEach-Object { [pscustomobject]@{ ProcessId = $_; ParentProcessId = 4; CreationDate = $at; Name = $null } })\n"
+            "    $got = @(Get-KillTrialRows @(1..$n) $rows @())\n"
+            "    [ordered]@{ n = $n; bounds = @($global:bounds); names = @($got | ForEach-Object { $_.name }) } }) | ConvertTo-Json -Compress -Depth 4\n")
+        proc = subprocess.run([shutil.which("pwsh"), "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        for row in json.loads(proc.stdout):
+            with self.subTest(survivors=row["n"]):
+                self.assertEqual(len(row["bounds"]), 1, row)
+                self.assertIn(row["bounds"][0], range(1, 11), row)
+                self.assertEqual(row["names"], [f"n{i}.exe" for i in range(1, row["n"] + 1)])
 
     def test_the_same_pid_and_creation_time_under_another_parent_is_not_the_older_process(self) -> None:
         # adversary f503565e-A3: a process never changes its parent id, so after a clock step this is another process on a reused id
