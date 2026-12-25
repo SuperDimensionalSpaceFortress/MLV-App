@@ -2328,6 +2328,19 @@ function Invoke-SweepMergedLaneWorktrees {
         }
         $sum.considered = $cands.Count
 
+        # Fast repo-wide stash pre-check: Invoke-RetireLaneWorktree keeps EVERY candidate whenever the
+        # repository stash list is non-empty (:2050-2051). Check once up front so routine lane exits
+        # never spend minutes rebuilding the 14-day process/run-dir census only to retire 0 worktrees.
+        if ($cands.Count -gt 0) {
+            $stPre = @(& git.exe -C $RepoRoot stash list 2>&1 | ForEach-Object { "$_" })
+            if ($LASTEXITCODE -eq 0 -and @($stPre | Where-Object { $_ }).Count -gt 0) {
+                Add-Kept 'stash: repository stash list is not empty (sweep short-circuit)'
+                $sum.notReached = $cands.Count
+                $sum.elapsedMs = [int]$sw.ElapsedMilliseconds
+                return [pscustomobject]$sum
+            }
+        }
+
         # FAIR ORDER: least-recently-examined first (missing stamp = oldest; ties keep `git worktree
         # list` order). `git worktree list` order is stable, and a budgeted sweep in a stable order
         # starves its tail whenever the head is permanently kept (long-lived unmerged or dirty
