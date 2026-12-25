@@ -55,6 +55,54 @@ TEST(HubHostPlaybackGuard, VenuesAndOtherMachinesAreNotRefused)
     ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("MY-VIRTUAL-TEN"), noOverride()));
 }
 
+// PLAYBACK-SUMMARY-SELF-DESCRIBING-1: the label the run identity record prints for this host. The table is pinned to venues.json by
+// tools/repo_hygiene/test_hub_vm_no_local_playback.py.
+TEST(HubHostPlaybackGuard, TheHostLabelNamesAVenueOrTheHubAndNeverEchoesTheName)
+{
+    using hub_host_playback_guard::hostLabel;
+    const struct { const char * name; const char * label; } rows[] = {
+        { "BACHELOR", "bachelor" }, { "bachelor", "bachelor" }, { "  BaChElOr \r\n", "bachelor" },
+        { "ULTRA-MAGNUS", "ultra-magnus" }, { "Ultra-Magnus", "ultra-magnus" }, { "\tultra-magnus ", "ultra-magnus" },
+        { "VIRTUAL-TEN", "hub" }, { " virtual-ten ", "hub" },
+        { "", "unknown" }, { "  \t\r\n", "unknown" },
+        // whole names only
+        { "BACHELOR-2", "other" }, { "MY-BACHELOR", "other" }, { "ULTRA MAGNUS", "other" }, { "VIRTUAL-TEN-2", "other" },
+    };
+    for (const auto & row : rows)
+        ASSERT_EQ(std::string(row.label), hostLabel(QString::fromLatin1(row.name)).toStdString());
+    ASSERT_EQ(std::string("unknown"), hostLabel(QString()).toStdString());
+    // an unknown machine's name reaches no part of the label
+    for (const char * name : { "DESKTOP-ABC123", "bachelor=1", "hub", "PC-MINI2 session=9", "%1" })
+        ASSERT_EQ(std::string("other"), hostLabel(QString::fromLatin1(name)).toStdString());
+}
+
+// r3 (sol key on 75e72feb): a process started on ULTRA-MAGNUS with COMPUTERNAME=BACHELOR logged host=bachelor. The record's host is
+// the operating system's name; an environment that names another machine makes it unknown.
+TEST(HubHostPlaybackGuard, ARecordNeverTakesItsHostFromTheEnvironment)
+{
+    const struct { const char * os; const char * env; const char * label; } rows[] = {
+        // two different names, venue or not, in either direction
+        { "ULTRA-MAGNUS", "BACHELOR", "unknown" }, { "BACHELOR", "ULTRA-MAGNUS", "unknown" },
+        { "BACHELOR", "PC-MINI2 session=9", "unknown" }, { "DESKTOP-ABC123", "BACHELOR", "unknown" },
+        { "VIRTUAL-TEN", "BACHELOR", "unknown" }, { "BACHELOR", "VIRTUAL-TEN", "unknown" },
+        { "DESKTOP-ABC123", "DESKTOP-DEF456", "unknown" }, { "BACHELOR", "BACHELOR-2", "unknown" },
+        // the same name, also in another letter case or padded
+        { "BACHELOR", "BACHELOR", "bachelor" }, { "ULTRA-MAGNUS", "ULTRA-MAGNUS", "ultra-magnus" },
+        { "Ultra-Magnus", "ULTRA-MAGNUS", "ultra-magnus" }, { " bachelor\r\n", "\tBACHELOR ", "bachelor" },
+        { "Virtual-Ten", "VIRTUAL-TEN", "hub" }, { "Desktop-Abc123", "DESKTOP-ABC123", "other" },
+        // environment blank: the operating system's name stands alone
+        { "BACHELOR", "", "bachelor" }, { "Ultra-Magnus", " \t\r\n", "ultra-magnus" }, { "DESKTOP-ABC123", "", "other" },
+        // operating system name blank: the environment is never used in its place
+        { "", "BACHELOR", "unknown" }, { "  ", "ULTRA-MAGNUS", "unknown" }, { "", "VIRTUAL-TEN", "unknown" },
+        // both blank
+        { "", "", "unknown" }, { " \r\n", "\t", "unknown" },
+    };
+    for (const auto & row : rows)
+        ASSERT_EQ(std::string(row.os) + "|" + row.env + "|" + row.label,
+                  std::string(row.os) + "|" + row.env + "|"
+                      + hub_host_playback_guard::recordHostLabel(QString::fromLatin1(row.os), QByteArray(row.env)).toStdString());
+}
+
 TEST(HubHostPlaybackGuard, OnlyTheExactFixtureOverrideLiftsTheRefusal)
 {
     ASSERT_FALSE(hub_host_playback_guard::refuses(QStringLiteral("VIRTUAL-TEN"), fixtureOverride()));

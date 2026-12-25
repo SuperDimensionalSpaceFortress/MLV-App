@@ -689,6 +689,8 @@ private:
         if (cancelled()) return {};
         if (!Source::supportedPath(job.clipPath)) return fallback(QStringLiteral("unsupported_clip"));
         if (openStamp.isEmpty()) return fallback(QStringLiteral("no_open_stamp"));
+        if (!job.expectedSourceStamp.isEmpty() && openStamp != job.expectedSourceStamp)
+            return fallback(QStringLiteral("clip_changed"));
         // Before the clip's name is looked up, which could block for long when a folder on the way leads to a network share.
         if (!Source::openedOnItsDrive(job.clipPath, openStamp)) return fallback(QStringLiteral("unsupported_clip"));
         const Source::Hold clip(job.clipPath, openStamp);   // until the child is gone
@@ -811,6 +813,8 @@ private:
         outcome.workersStarted = measurement.workersStarted;
         outcome.workersSampled = measurement.workersSampled;
         outcome.allSamplesMeasured = measurement.allSamplesMeasured;
+        outcome.sourceIdentityMatched = !openStamp.isEmpty()
+            && (job.expectedSourceStamp.isEmpty() || openStamp == job.expectedSourceStamp);
         return outcome;
     }
 

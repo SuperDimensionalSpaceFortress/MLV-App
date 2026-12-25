@@ -19,7 +19,9 @@
 #include "../../src/batch/ReceiptApplier.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/mlv_include.h"
+#include "LookAssistLifecyclePolicy.h"
 #include "ReceiptSettings.h"
+#include "VisualCaptureSourceGuard.h"
 
 #include <QCryptographicHash>
 #include <QFileInfo>
@@ -28,6 +30,7 @@
 #include <QPointer>
 #include <QString>
 #include <QThread>
+#include <chrono>
 
 #include <algorithm>
 #include <atomic>
@@ -67,6 +70,9 @@ public:
         lookassist::LookAssistWhiteBalanceBounds wbBounds;
         lookassist::LookAssistDynamicConfig config;
         int downscaleFactor = 8;
+        QByteArray expectedSourceStamp;
+        bool requireSourceIdentity = false;
+        std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
         // Private clips metered in parallel. Part of the job, so that a child process uses the player's count.
         int workerCount = qBound( 1, QThread::idealThreadCount() / 4, 4 );
     };
@@ -126,10 +132,11 @@ public:
         const void *receiptIdentity = nullptr;
         bool success = false;
         bool cancelled = false;
+        bool allSamplesMeasured = false;
+        bool sourceIdentityMatched = false;
         lookassist::LookAssistKeyframeCurve curve;
         int workersStarted = 0;
         int workersSampled = 0;
-        bool allSamplesMeasured = false;
         int openedSamplerClips = 0;                         // private clips this process opened; 0 when a child sampled
         QByteArray clipIndex;                               // clipIndex() of all those private clips; empty when they differ or lack a part of the grade
         bool sampledInChild = false;
@@ -193,6 +200,7 @@ public:
         int workersStarted = 0;
         int workersSampled = 0;
         bool allSamplesMeasured = false;
+        bool sourceIdentityMatched = false;
     };
     /* Called on the worker thread, which it may block. It must return soon after the cancellation query turns true, and may
      * keep neither callback. */
@@ -531,6 +539,7 @@ private:
         auto isCancelled = [this, &task]() -> bool
         {
             return m_stopped->load( std::memory_order_acquire )
+                || std::chrono::steady_clock::now() >= task.job.deadline
                 || m_generation->load( std::memory_order_acquire ) != task.job.generation
                 || ( task.rawReceiver && task.receiverAlive
                      && !task.receiverAlive->load( std::memory_order_acquire ) );
@@ -539,10 +548,18 @@ private:
         Result result;
         result.generation = task.job.generation;
         result.receiptIdentity = task.job.receiptIdentity;
+        // Expiry is a terminal delivery for the current visit. Ordinary
+        // generation cancellation, teardown and receiver loss remain silent.
+        const auto reportExpiry = [&]() {
+            if( std::chrono::steady_clock::now() < task.job.deadline ) return;
+            result.success = false;
+            result.cancelled = true;
+            deliver( task, std::move( result ) );
+        };
 
         if( isCancelled() )
         {
-            result.cancelled = true;
+            reportExpiry();
             return;
         }
 
@@ -571,7 +588,11 @@ private:
         if( task.isolated )
         {
             IsolatedOutcome outcome = task.isolated( task.job, isCancelled, forwardProgress );
-            if( isCancelled() ) return;
+            if( isCancelled() )
+            {
+                reportExpiry();
+                return;
+            }
             if( !outcome.curve.isEmpty() )
             {
                 if( validMeasurementCounts( task.job,
@@ -581,6 +602,7 @@ private:
                 {
                     result.success = true;
                     result.sampledInChild = true;
+                    result.sourceIdentityMatched = outcome.sourceIdentityMatched;
                     result.workersStarted = outcome.workersStarted;
                     result.workersSampled = outcome.workersSampled;
                     result.allSamplesMeasured = true;
@@ -598,6 +620,15 @@ private:
             }
         }
 
+        const auto matchesExpectedSource = [&]( const mlvObject_t *obj ) -> bool
+        {
+            if( !obj || task.job.expectedSourceStamp.isEmpty() ) return false;
+            const QByteArray actual = visual_capture_source_difference::SourceWriteGuard::openStamp(
+                obj->file, obj->filenum );
+            return look_assist_lifecycle::sampleMatchesExpectedSource( task.job.expectedSourceStamp, actual );
+        };
+        const bool checkSourceIdentity = task.job.requireSourceIdentity || !task.job.expectedSourceStamp.isEmpty();
+
         const int samplerCores = qBound( 1, QThread::idealThreadCount() / 2, 8 );
         bool graded = false;
         mlvObject_t *privateMlv = openConfiguredClip( task.job, samplerCores, &graded );
@@ -606,7 +637,12 @@ private:
             deliver( task, std::move( result ) );
             return;
         }
-
+        if( checkSourceIdentity && !matchesExpectedSource( privateMlv ) )
+        {
+            closeConfiguredClip( privateMlv );
+            deliver( task, std::move( result ) );
+            return;
+        }
         if( !isCancelled() )
         {
             lookassist::LookAssistKeyframeCurve curve;
@@ -617,12 +653,19 @@ private:
             const int parallelWorkerCount = requested.darkFrameEnabled() == 1
                 ? 1 : qBound( 1, task.job.workerCount, 4 );
             std::vector<mlvObject_t *> extraMlvObjects;
-            for( int w = 1; w < parallelWorkerCount && !isCancelled(); ++w )
+            bool sourceMatched = !checkSourceIdentity || matchesExpectedSource( privateMlv );
+            for( int w = 1; w < parallelWorkerCount && sourceMatched && !isCancelled(); ++w )
             {
                 bool sameGrade = false;
                 mlvObject_t *extra = openConfiguredClip( task.job, qMax( 1, samplerCores / parallelWorkerCount ), &sameGrade );
                 if( extra && sameGrade == graded )
                 {
+                    if( checkSourceIdentity && !matchesExpectedSource( extra ) )
+                    {
+                        closeConfiguredClip( extra );
+                        sourceMatched = false;
+                        break;
+                    }
                     extraMlvObjects.push_back( extra );
                 }
                 else if( extra )
@@ -634,7 +677,7 @@ private:
             if( graded ) result.clipIndex = clipIndex( privateMlv );
             for( const mlvObject_t *extra : extraMlvObjects )
                 if( clipIndex( extra ) != result.clipIndex ) result.clipIndex.clear();
-            const bool ok = ReceiptApplier::sampleDynamicLookAssistCurve(
+            const bool ok = sourceMatched && !isCancelled() && ReceiptApplier::sampleDynamicLookAssistCurve(
                 privateMlv,
                 privateMlv->processing,
                 task.job.cutIn0,
@@ -651,6 +694,15 @@ private:
                 &result.workersStarted,
                 &result.workersSampled,
                 &result.allSamplesMeasured, &requested );
+            if( ok && checkSourceIdentity )
+            {
+                sourceMatched = matchesExpectedSource( privateMlv );
+                for( const mlvObject_t *extra : extraMlvObjects )
+                {
+                    if( !sourceMatched ) break;
+                    sourceMatched = matchesExpectedSource( extra );
+                }
+            }
             for( mlvObject_t *extra : extraMlvObjects )
             {
                 closeConfiguredClip( extra );
@@ -659,9 +711,15 @@ private:
             {
                 result.cancelled = true;
             }
+            else if( !sourceMatched )
+            {
+                result.allSamplesMeasured = false;
+                result.sourceIdentityMatched = false;
+            }
             else if( ok && result.allSamplesMeasured && !curve.isEmpty() )
             {
                 result.success = true;
+                result.sourceIdentityMatched = checkSourceIdentity;
                 result.curve = std::move( curve );
             }
         }
@@ -676,6 +734,7 @@ private:
         {
             deliver( task, std::move( result ) );
         }
+        else reportExpiry();
     }
 
     void deliver( const PendingTask &task, Result result )

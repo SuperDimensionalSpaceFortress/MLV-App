@@ -576,7 +576,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                 receipt->setDualIso( 0 );
             }
         }
-        else if( requestedDualIsoMode != 2 )
+        else if( requestedDualIsoMode != 2
+              && !( requestedDualIsoMode == DISO_20BIT && receipt->dualIsoForced() == DISO_FORCED ) )
         {
             receipt->setDualIso( 0 );
         }
@@ -602,8 +603,20 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         {
             mlvObject->llrawproc->diso_pattern = 0;
             mlvObject->llrawproc->diso_auto_correction = -2;
-            mlvObject->llrawproc->diso_ev_correction = 1;
-            mlvObject->llrawproc->diso_black_delta = -1;
+            const int evSliderVal = receipt->dualIsoEvCorrection();
+            const int bdSliderVal = receipt->dualIsoBlackDelta();
+            if( requestedDualIsoMode == DISO_20BIT
+             && ( evSliderVal == 1 || ( evSliderVal <= -100 && evSliderVal >= -1200 ) )
+             && bdSliderVal >= -1 && bdSliderVal <= 100 )
+            {
+                mlvObject->llrawproc->diso_ev_correction = evSliderVal == 1 ? 1.0 : evSliderVal / 200.0;
+                mlvObject->llrawproc->diso_black_delta = bdSliderVal;
+            }
+            else
+            {
+                mlvObject->llrawproc->diso_ev_correction = 1;
+                mlvObject->llrawproc->diso_black_delta = -1;
+            }
         }
     }
     else
@@ -2151,11 +2164,13 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
     LookAssistStats anchorStats;
+    double measuredAnchorMedian = 0.0;
     if( get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
         checkCorrections( mlvObject );
         anchorStats = analyzeDynamicLookAssistThumbnail( thumb.data(), width, height );
+        measuredAnchorMedian = anchorStats.median;
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
@@ -2198,6 +2213,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
+        sample.exposureFallback = !usableLookAssistExposure( sStats.median );
         int dExp = lookAssistExposureForTarget( sStats.median, anchorTargetMedian, 0 );
         if( dExp > 0 )
         {
@@ -2368,6 +2384,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     std::vector<LookAssistDynamicSample> samples;
     samples.reserve( orderedSamples.size() );
+    if( allSamplesMeasured )
+        *allSamplesMeasured = measuredLookAssistCut( measuredAnchorMedian, anchorFrame, sampleFrames, orderedSamples );
     for( const LookAssistDynamicSample &s : orderedSamples )
     {
         if( s.valid ) samples.push_back( s );

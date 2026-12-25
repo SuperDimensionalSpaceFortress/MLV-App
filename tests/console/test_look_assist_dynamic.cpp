@@ -343,17 +343,17 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     const int manualEdit = src.indexOf(QStringLiteral("void MainWindow::invalidateLookAssistAsyncOnManualEdit("));
     ASSERT_TRUE(manualEdit > 0 && src.mid(manualEdit, 1200).contains(QStringLiteral("clearLookAssistProgressIfUnowned();")));
     const int updateProgress = src.indexOf(QStringLiteral("void MainWindow::updateLookAssistProgress("));
-    const int clearStatus = src.indexOf(QStringLiteral("void MainWindow::clearLookAssistStatusBarMessage("));
     const int clearProgress = src.indexOf(QStringLiteral("void MainWindow::clearLookAssistProgress("));
-    ASSERT_TRUE(updateProgress > 0 && clearStatus > updateProgress && clearProgress > clearStatus);
-    ASSERT_TRUE(src.mid(updateProgress, clearStatus - updateProgress).contains(QStringLiteral("m_lookAssistStatusBarMessage = message;")));
-    ASSERT_TRUE(src.mid(clearStatus, clearProgress - clearStatus).contains(QStringLiteral("shouldClearLookAssistStatusMessage(")));
-    ASSERT_TRUE(src.mid(clearStatus, clearProgress - clearStatus).contains(QStringLiteral("m_lookAssistStatusBarMessage.clear();")));
-    ASSERT_TRUE(src.mid(clearProgress, 300).contains(QStringLiteral("clearLookAssistStatusBarMessage();")));
+    ASSERT_TRUE(updateProgress > 0 && clearProgress > updateProgress);
+    ASSERT_TRUE(src.mid(updateProgress, clearProgress - updateProgress).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), message );")));
+    ASSERT_TRUE(src.mid(clearProgress, 300).contains(QStringLiteral("m_lookAssistProgressMessage.clear( statusBar() );")));
     const int resumeAutoPlay = src.indexOf(QStringLiteral("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist("));
-    ASSERT_TRUE(resumeAutoPlay > 0 && src.mid(resumeAutoPlay, 500).contains(QStringLiteral("clearLookAssistStatusBarMessage();")));
+    ASSERT_TRUE(resumeAutoPlay > 0 && src.mid(resumeAutoPlay, 1200).contains(QStringLiteral("m_lookAssistProgressMessage.clear( statusBar() );")));
     const int scheduleAutoPlay = src.indexOf(QStringLiteral("void MainWindow::scheduleAutoPlayNextClip("));
-    ASSERT_TRUE(scheduleAutoPlay > 0 && src.mid(scheduleAutoPlay, 1400).contains(QStringLiteral("m_lookAssistStatusBarMessage = msg;")));
+    ASSERT_TRUE(scheduleAutoPlay > 0 && src.mid(scheduleAutoPlay, 1800).contains(QStringLiteral("m_lookAssistProgressMessage.show( statusBar(), msg );")));
+    QFile policyFile(repo_file_path(QStringLiteral("platform/qt/LookAssistLifecyclePolicy.h")));
+    ASSERT_TRUE(policyFile.open(QIODevice::ReadOnly | QIODevice::Text));
+    ASSERT_TRUE(QString::fromUtf8(policyFile.readAll()).contains(QStringLiteral("shouldClearLookAssistStatusMessage( bar->currentMessage(), previous )")));
 }
 
 TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedPlaybackPolicy)
@@ -1005,7 +1005,9 @@ TEST(LookAssistDynamic, ExportReadinessAndInFlightManualTrimWiring)
     const QString mwSource = QString::fromUtf8(mwFile.readAll());
     ASSERT_TRUE(mwSource.contains(QStringLiteral("m_dynamicLookAssistSampler.stopAndJoin();")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("startDynamicLookAssistSamplingForReceipt( activeReceipt, r.analysisFrame, m_lastLookAssistWbBounds );")));
-    ASSERT_TRUE(mwSource.contains(QStringLiteral("landedCurve.applyManualOffset( dExp, dTemp, dTint );")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("look_assist_lifecycle::deliveryCurve(")));
+    ASSERT_TRUE(mwSource.contains(QStringLiteral("dExp, dTemp, dTint, editedCurve, &keptSavedEdit );")));
+    ASSERT_FALSE(mwSource.contains(QStringLiteral("landedCurve.applyManualOffset(")));
     ASSERT_TRUE(mwSource.contains(QStringLiteral("export_receipt::shouldFreezeLookAssistWithDynamicReadiness(")));
 
     // Source-pin RenderFrameThread.cpp: must use mlvSetThreadLocalProcessingOverride, never mutate m_pMlvObject->processing.

@@ -315,6 +315,72 @@ TEST(LookAssistSamplerProcess, ReplyIsBoundToTheRequestAndUsedOnce)
     ASSERT_TRUE(rejects(reply));
 }
 
+// Unified #1089 + #1168 wire contract: only 10-field curve2| carrying verified worker/measurement
+// counts is accepted; legacy 7-field curve1|/curve2| replies and tampered fields all fail closed.
+TEST(LookAssistSamplerProcess, MeasuredFlagRoundTripsAndTamperedTagIsRefused)
+{
+    auto request = sampleRequest();
+    const QByteArray parts(64, 'b');
+    const auto packet = request.encode(parts, sampleXml);
+    const auto curve = sampleCurve();
+    const QByteArray index(64, 'c');
+
+    const QByteArray reqDigest = QCryptographicHash::hash(packet, QCryptographicHash::Sha256).toHex();
+    const QByteArray curveBytes = curve.serialize().toLatin1();
+    for (const QByteArray &legacyTag : {QByteArray("curve1|"), QByteArray("curve2|")})
+    {
+        const QByteArray body = legacyTag + QByteArray::number(47) + '|' + QByteArray::number(3) + '|'
+            + index + '|' + reqDigest + '|' + curveBytes;
+        const QByteArray legacyReply = QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex() + '|' + body;
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        Delivery::Measurement measurement;
+        ASSERT_FALSE(delivery.take(legacyReply, request, parts, sampleXml, output, measurement));
+        ASSERT_TRUE(output.isEmpty());
+        ASSERT_EQ(0, measurement.workersStarted);
+        ASSERT_EQ(0, measurement.workersSampled);
+        ASSERT_FALSE(measurement.allSamplesMeasured);
+    }
+
+    // Complete 10-field curve2 reply round-trips measurement counts; flipping tag or measured flag fails closed.
+    const auto measuredReply = Delivery::reply(packet, 47, 3, 2, 2, true, index, curve);
+    ASSERT_TRUE(measuredReply.contains("|curve2|"));
+    {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        Delivery::Measurement measurement;
+        ASSERT_TRUE(delivery.take(measuredReply, request, parts, sampleXml, output, measurement));
+        ASSERT_TRUE(output.keyframes == curve.keyframes);
+        ASSERT_EQ(2, measurement.workersStarted);
+        ASSERT_EQ(2, measurement.workersSampled);
+        ASSERT_TRUE(measurement.allSamplesMeasured);
+    }
+    auto tamperedToLegacy = measuredReply;
+    const int tag2Pos = tamperedToLegacy.indexOf("|curve2|");
+    ASSERT_TRUE(tag2Pos > 0);
+    tamperedToLegacy.replace(tag2Pos, 8, "|curve1|");
+    {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        Delivery::Measurement measurement;
+        ASSERT_FALSE(delivery.take(tamperedToLegacy, request, parts, sampleXml, output, measurement));
+        ASSERT_TRUE(output.isEmpty());
+        ASSERT_FALSE(measurement.allSamplesMeasured);
+    }
+    auto tamperedMeasured = measuredReply;
+    const int flagPos = tamperedMeasured.indexOf("|2|2|1|");
+    ASSERT_TRUE(flagPos > 0);
+    tamperedMeasured.replace(flagPos, 7, "|2|2|0|");
+    {
+        Delivery delivery(packet, 47, index);
+        LookAssistKeyframeCurve output;
+        Delivery::Measurement measurement;
+        ASSERT_FALSE(delivery.take(tamperedMeasured, request, parts, sampleXml, output, measurement));
+        ASSERT_TRUE(output.isEmpty());
+        ASSERT_FALSE(measurement.allSamplesMeasured);
+    }
+}
+
 // Constant lighting: the curve is the anchor as the builder bounds it, which need not be the anchor of the job.
 TEST(LookAssistSamplerProcess, ReplyAcceptsAConstantCurveOnlyAtTheBuiltAnchor)
 {
@@ -842,6 +908,7 @@ TEST(LookAssistSamplerProcess, ChildCurveEqualsTheInProcessCurve)
     ASSERT_TRUE(here.result.curve.isDynamic());   // a moving curve, not two copies of the anchor
     ASSERT_EQ(here.result.curve.serialize().toStdString(), child.result.curve.serialize().toStdString());
     ASSERT_TRUE(here.result.curve.keyframes == child.result.curve.keyframes);
+    ASSERT_EQ(here.result.allSamplesMeasured, child.result.allSamplesMeasured);
     ASSERT_TRUE(here.progress == child.progress);  // "Keyframing Look (n/m)" counts the same
     ASSERT_TRUE(child.progress.size() > 1);
     // The records differ in mode and time only.
@@ -890,12 +957,26 @@ TEST(LookAssistSamplerProcess, ChildOutcomeRequiresVerifiedMeasurementCounts)
         ASSERT_TRUE(bad.result.success && bad.result.allSamplesMeasured && bad.result.workersSampled > 0);
     }
 
-    // Valid child outcome within workerCount=1 preserves measurement counts on sampledInChild=true.
+    // Valid child outcome within workerCount=1 preserves measurement counts and explicit sourceIdentityMatched.
     const Arm verified1 = runChild(job, 1, 1, true);
     ASSERT_TRUE(verified1.result.success && verified1.result.sampledInChild);
     ASSERT_EQ(1, verified1.result.workersStarted);
     ASSERT_EQ(1, verified1.result.workersSampled);
     ASSERT_TRUE(verified1.result.allSamplesMeasured);
+    ASSERT_FALSE(verified1.result.sourceIdentityMatched);
+
+    Sampler::Job stampedJob = job;
+    stampedJob.expectedSourceStamp = QByteArrayLiteral("dummy-stamp");
+    const Arm unverifiedSource = runArm(stampedJob, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+        return Sampler::IsolatedOutcome{reference.result.curve, QString(), 1, 1, true, false};
+    });
+    ASSERT_TRUE(unverifiedSource.result.sampledInChild);
+    ASSERT_FALSE(unverifiedSource.result.sourceIdentityMatched);
+    const Arm verifiedSource = runArm(stampedJob, [&](const Sampler::Job &, const std::function<bool()> &, const Sampler::ProgressCallback &) {
+        return Sampler::IsolatedOutcome{reference.result.curve, QString(), 1, 1, true, true};
+    });
+    ASSERT_TRUE(verifiedSource.result.sampledInChild);
+    ASSERT_TRUE(verifiedSource.result.sourceIdentityMatched);
 
     // A 3-frame cut runs serially (sampleFrames.size() < 4), so 2/2 must be rejected even with workerCount=2.
     const Sampler::Job shortTwoWorkerJob = clipJob(path, 2, 2);
