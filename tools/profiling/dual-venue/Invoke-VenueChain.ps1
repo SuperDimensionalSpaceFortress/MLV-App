@@ -156,7 +156,7 @@ function Get-GateLogs {
     @(Get-ChildItem -Path (Join-Path $fr '*\gate.log') -File -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 }
 
-function Get-RateTable([Nullable[datetime]]$NotAfterUtc = $null, [ref]$DeadlineSeen = $null) {
+function Get-RateTable([Nullable[datetime]]$NotAfterUtc = $null, [ref]$DeadlineSeen = ([ref]$false)) {
     $logs = Get-GateLogs
     $records = ConvertFrom-VenueGateLog -Path $logs -Venue $Venue -NotAfterUtc $NotAfterUtc -DeadlineSeen $DeadlineSeen
     [pscustomobject]@{ logs = $logs; table = (Get-VenueQuietRateTable -Records $records) }
