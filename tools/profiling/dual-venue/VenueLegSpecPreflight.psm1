@@ -23,8 +23,12 @@
 Import-Module (Join-Path $PSScriptRoot 'DualVenueRunner.psm1')
 
 function Initialize-VenueLegSpecNative {
-    if ('VenueLegSpecNative' -as [type]) { return }
-    Add-Type -TypeDefinition @'
+    # The type is process-wide and is never replaced. VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8 (adversary A5 on 4d965a0a): a shell that loaded an older module keeps that type, whose
+    # read has no stop cause, so there the spec reader gets its own copy under a second name ($script:VenueLegSpecReader); every other caller goes on with the loaded type.
+    $native = 'VenueLegSpecNative'
+    foreach ($n in $native, 'VenueLegSpecNativeWithStop') { $t = $n -as [type]; if ($t -and $t.GetField('StopCap')) { $script:VenueLegSpecReader = $t; return } }
+    if ($native -as [type]) { $native = 'VenueLegSpecNativeWithStop' }
+    $source = @'
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -96,27 +100,40 @@ public static class VenueLegSpecNative {
         // r4 pass 7 A11 (and A3's "the worker keeps running"): STICKY. Once either end is seen passed, or the caller gave up waiting (WaitFor false), every later Over() and
         // Check() in the worker is over too, so a wall clock stepped back afterwards can never let the worker start a read or a census step its caller already timed out.
         volatile bool expired;
-        // VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8 (sol B1): the FIRST end seen to stop this bound, by the worker or by the waiting caller, set once and never changed (0 = none
-        // yet). When one sample finds both ends over, it is the absolute end. Set before expired, so whoever sees the bound over also sees its cause.
+        // VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8 (sol B1): the end that stopped this bound, set once and never changed (0 = none yet), before expired, so whoever sees the bound
+        // over also sees its cause. Adversary A1/A2 on 4d965a0a: it is the end that comes FIRST, read from the gap between the two (what is left of one less what is left of the
+        // other). Without a clock step that gap never changes, so the worker, the waiting caller and a thread that looks long after both ends name the same end. Ends less than 1 ms
+        // apart are a tie, the absolute end's (the wait counts whole milliseconds). A clock step is judged as it stands at the look that found the bound over.
         int cause;
         public int Cause { get { return System.Threading.Volatile.Read(ref cause); } }
-        void End(bool byDeadline) {
-            System.Threading.Interlocked.CompareExchange(ref cause, byDeadline ? StopDeadline : StopCap, 0);
+        void End(long cap, long wall) {
+            System.Threading.Interlocked.CompareExchange(ref cause, wall < cap + TimeSpan.TicksPerMillisecond ? StopDeadline : StopCap, 0);
             expired = true;
+        }
+        // one look at both clocks: the ticks left of the cap and before the absolute end. The Stopwatch is read on both sides of the wall clock, and a thread suspended between the
+        // reads looks again (at most ten times), so the gap is never taken from two different moments.
+        void Look(out long cap, out long wall) {
+            for (int i = 1; ; i++) {
+                long before = sw.Elapsed.Ticks;
+                wall = notAfter > 0 ? notAfter - DateTime.UtcNow.Ticks : long.MaxValue;
+                long now = sw.Elapsed.Ticks;
+                cap = capMs * TimeSpan.TicksPerMillisecond - now;
+                if (now - before < TimeSpan.TicksPerMillisecond || i >= 10) { return; }
+            }
         }
         public Bound(int timeoutMs, long notAfterTicks) { capMs = timeoutMs; notAfter = notAfterTicks; }
         public bool Over() {
             if (expired) { return true; }
-            bool cap = sw.ElapsedMilliseconds >= capMs, end = Past(notAfter);
-            if (cap || end) { End(end); return true; }
+            long cap, wall; Look(out cap, out wall);
+            if (cap <= 0 || wall <= 0) { End(cap, wall); return true; }
             return false;
         }
         public void Check(string why) { if (Over()) { throw new TimeoutException(why); } }
         public int LeftMs() {
-            long left = capMs - sw.ElapsedMilliseconds;
-            bool end = false;
-            if (notAfter > 0) { long wall = (notAfter - DateTime.UtcNow.Ticks) / TimeSpan.TicksPerMillisecond; end = wall <= 0; left = Math.Min(left, wall); }
-            if (left <= 0) { End(end); }   // r8: the term that ran out is the cause (WaitFor gives up on this answer)
+            long cap, wall; Look(out cap, out wall);
+            // whole ms, as before: the cap's rounded up (the wait never ends before the cap), the absolute end's rounded down (it never goes past the end)
+            long left = Math.Min(cap <= 0 ? 0 : (cap + TimeSpan.TicksPerMillisecond - 1) / TimeSpan.TicksPerMillisecond, wall / TimeSpan.TicksPerMillisecond);
+            if (left <= 0) { End(cap, wall); }   // WaitFor gives up on this answer
             return (int)Math.Max(0L, Math.Min((long)int.MaxValue, left));
         }
         // r4 (adversary pass 6 A5): one Task.Wait(LeftMs()) sampled the wall clock once, so a clock step across the absolute end left the caller waiting for the rest of the
@@ -391,6 +408,8 @@ public static class VenueLegSpecNative {
     }
 }
 '@
+    Add-Type -TypeDefinition $source.Replace('class VenueLegSpecNative {', "class $native {")
+    $script:VenueLegSpecReader = $native -as [type]
 }
 
 function Get-VenueLegSpecReadBoundSec {
@@ -431,7 +450,7 @@ function Read-VenueLegSpecBytesWithin {
     $b = $null; $e = $null
     $full = try { [IO.Path]::GetFullPath($Path) } catch { return [pscustomobject]@{ state = 'FAILED'; bytes = $null; error = ($_.Exception.Message -replace '\s+', ' '); stop = '' } }
     $id = $null; $stop = 0
-    $rc = [VenueLegSpecNative]::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id, [ref]$stop)
+    $rc = $script:VenueLegSpecReader::ReadWithin($full, $DelayMs, $ms, (ConvertTo-VenueNotAfterTicks $NotAfterUtc), [ref]$b, [ref]$e, [ref]$id, [ref]$stop)
     # identity: the file identity of the handle the bytes were read through (r2 adversary pass 2 A4: the caller protects the identity it judged, not only the one the census sees)
     [pscustomobject]@{ state = @('OK', 'FAILED', 'TIMEOUT')[$rc]; bytes = $b; error = $e; identity = [string]$id; stop = @('', 'cap', 'deadline')[$stop] }
 }

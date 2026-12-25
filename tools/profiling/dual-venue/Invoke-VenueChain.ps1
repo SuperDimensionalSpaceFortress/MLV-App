@@ -703,7 +703,9 @@ function Invoke-Supplementary([object]$Leg, [string]$Trigger) {
 }
 
 $rateTable = $null
-# (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, sol B2: a plan that already hit its deadline runs no leg, so it never starts the gate-log reads, which have no bound)
+# (VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8, sol B2: a plan that already hit its deadline runs no leg, so it never starts the gate-log reads, which have no bound. Adversary A3 on
+# 4d965a0a: the deadline is looked at here too, and what is seen is kept, so the leg loop ends that plan with exit 3 even if the wall clock steps back)
+if ($PreferQuietWindows -and [DateTime]::UtcNow -ge $deadline) { $planDeadlineHit = $true }
 if ($PreferQuietWindows -and -not $planDeadlineHit) {
     $rt = Get-RateTable
     $rateTable = $rt.table

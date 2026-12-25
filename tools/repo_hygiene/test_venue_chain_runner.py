@@ -680,11 +680,15 @@ class VenueChainRunnerTests(unittest.TestCase):
         """sol B2 on 564721d9: with -PreferQuietWindows the runner read the gate logs, with no bound, also when the plan had already recorded its deadline (a read or census cut
         by the wall end, the clock then stepped back), so a gate log on a stalled share held the chain past -DeadlineUtc. Such a plan now ends with exit 3 and never opens
         one. Both routes that set $planDeadlineHit are driven. Seam: the copied VenueChain.psm1 leaves a marker and stalls 3 s where it opens a gate log.
-        Control: the same copy with no deadline hit does open it, so the marker is wired."""
+        Control: the same copy with no deadline hit does open it, so the marker is wired.
+        Adversary A3 on 4d965a0a: the plan and the census finish in time and the deadline passes just before the gate-log read, so $planDeadlineHit is still false; the log then
+        holds a record whose stamp is no date (February 30), which threw before CHAIN_RESULT."""
         same = "\n$suppSpecReadCapSec = 30.0 "
         census = "    $og = Get-VenueChainOutputRefusal "
+        at_the_read = "\n$rateTable = $null\n"
         routes = {
             "control": (same, same, (), False),
+            "deadline-passed-after-a-good-census": (at_the_read, at_the_read + "$deadline = [DateTime]::UtcNow.AddMilliseconds(-1)\n", (), True),
             "census": (census, "    $og = [pscustomobject]@{ state = 'TIMEOUT'; reason = 'fixture: the absolute end cut the pass' }; $ogReal = Get-VenueChainOutputRefusal ", (), True),
             "plan-read": (self.PLAN_READ_LINE, "    $dvSaved = $deadline; $deadline = [DateTime]::UtcNow.AddSeconds(1.0)\n" + self.PLAN_READ_LINE + "    $deadline = $dvSaved\n",
                           ("-TestSpecReadDelaySec", "60"), True),
@@ -694,7 +698,8 @@ class VenueChainRunnerTests(unittest.TestCase):
             with self.subTest(route):
                 self.setUp()
                 log, marker = self.case / "stalled-gate.log", self.case / "gate-log-opened.marker"
-                log.write_text("PROBE venue-quiet-probe-20261008T091512345Z bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
+                stamp = "20260230T100000000Z" if route == "deadline-passed-after-a-good-census" else "20261008T091512345Z"
+                log.write_text(f"PROBE venue-quiet-probe-{stamp} bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
                 mut = self.mutated_runner(old, new, count=1)
                 vc = mut.parent / "VenueChain.psm1"
                 vtext = vc.read_text(encoding="utf-8")
@@ -1590,7 +1595,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         bound = text[text.index("sealed class Bound {"):text.index("static string HandleKey(")]
         self.assertIn("System.Diagnostics.Stopwatch.StartNew()", bound)
-        self.assertIn("sw.ElapsedMilliseconds >= capMs", bound)
+        self.assertIn("cap = capMs * TimeSpan.TicksPerMillisecond - now;", bound)   # (SUPP-REREAD-TIMEOUT-CLASS-1 r8: what is left of the cap, in the Stopwatch's own ticks)
         read = text[text.index("out byte[] bytes, out string error, out string identity) {"):text.index("static bool Past(")]
         self.assertRegex(read, r"b\.WaitFor\(t\)[^\n]*\n[^\n]*\n\s*if \(b\.Over\(\)\) \{ stop = b\.Cause; return 2; \}")   # (SUPP-REREAD-TIMEOUT-CLASS-1 r8: with its cause)
         collect = text[text.index("public static int CollectWithin("):]
@@ -1630,7 +1635,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         spec read checks it before every buffer read."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
         # the C# source only, with its // comments taken out (a comment may name what the code no longer calls)
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$source = @'"):text.index("'@")])
         for bare in ("Directory.EnumerateFiles(", ".CopyTo(", "SearchOption.AllDirectories"):
             self.assertNotIn(bare, native, f"an unguarded {bare} remains")
         self.assertRegex(native, r"Guarded<T>\(Func<IEnumerable<T>> open, Bound cutoff, string why, bool skipGone\) \{\s*cutoff\.Check\(why\);[\s\S]{0,300}?"
@@ -1647,7 +1652,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         before the worker's next Check let it start a read its caller had already timed out. Structural rows (neither interleaving can be scheduled from a test): the walk is
         our own stack, one TopDirectoryOnly listing per folder through Guarded; no built-in recursion remains; the reader checks before HandleKey; the bound is sticky."""
         text = (DV / "VenueLegSpecPreflight.psm1").read_text(encoding="utf-8")
-        native = re.sub(r"//[^\n]*", "", text[text.index("Add-Type -TypeDefinition @'"):text.index("'@")])
+        native = re.sub(r"//[^\n]*", "", text[text.index("$source = @'"):text.index("'@")])
         for bare in ("RecurseSubdirectories = true", "FileSystemEnumerable<", "ShouldRecursePredicate"):
             self.assertNotIn(bare, native)
         walk = native[native.index("static IEnumerable<string> FilesUnder("):native.index("public static int CollectWithin(")]
@@ -1657,10 +1662,11 @@ class VenueChainRunnerTests(unittest.TestCase):
                                  r"string key = RuntimeInformation\.IsOSPlatform\(OSPlatform\.Windows\) \? HandleKey\(")
         bound = native[native.index("sealed class Bound {"):native.index("static string HandleKey(")]
         self.assertIn("volatile bool expired;", bound)
-        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8: both ends are sampled, and End records which one before it sets the sticky flag
-        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*bool cap = sw\.ElapsedMilliseconds >= capMs, end = Past\(notAfter\);\s*"
-                                r"if \(cap \|\| end\) \{ End\(end\); return true; \}")
-        self.assertRegex(bound, r"void End\(bool byDeadline\) \{\s*System\.Threading\.Interlocked\.CompareExchange\(ref cause, byDeadline \? StopDeadline : StopCap, 0\);\s*expired = true;\s*\}")
+        # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r8: both ends are sampled, and End records which one came first before it sets the sticky flag
+        self.assertRegex(bound, r"public bool Over\(\) \{\s*if \(expired\) \{ return true; \}\s*long cap, wall; Look\(out cap, out wall\);\s*"
+                                r"if \(cap <= 0 \|\| wall <= 0\) \{ End\(cap, wall\); return true; \}")
+        self.assertRegex(bound, r"void End\(long cap, long wall\) \{\s*System\.Threading\.Interlocked\.CompareExchange\(ref cause, "
+                                r"wall < cap \+ TimeSpan\.TicksPerMillisecond \? StopDeadline : StopCap, 0\);\s*expired = true;\s*\}")
         self.assertRegex(bound, r"if \(left <= 0\) \{ expired = true; return false; \}")
 
     def test_r4_p7_a3_the_own_walk_skips_a_folder_that_vanished_and_follows_nesting(self) -> None:
@@ -3187,19 +3193,23 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     static long workerAt = -1; static long workerPre; static long workerPost;
     static System.Threading.ManualResetEventSlim gate = new System.Threading.ManualResetEventSlim(false);
     static System.Threading.Tasks.Task last;
+    static long lateAt = -1; static long lateBy;
+    // the caller's slice that reaches `at` returns `by` ticks late (the waiting thread was suspended); Reset clears it
+    public static void Late(long at, long by) { lateAt = at; lateBy = by; }
     public static long Mono { get { return mono; } }
     // the wall clock: the monotonic time plus the step in force (the last one whose time has come)
     public static DateTime UtcNow { get { long by = 0; for (int i = 0; i < stepAt.Length; i++) { if (mono >= stepAt[i]) { by = stepBy[i]; } } return Start.AddTicks(mono + by); } }
     public static void Advance(long ticks) { mono += ticks; }
     public static void Reset(long[] at, long[] by, long wAt, long wPre, long wPost) {
         gate.Set(); if (last != null) { try { last.Wait(); } catch (AggregateException) { } }
-        gate = new System.Threading.ManualResetEventSlim(false); last = null; mono = 0; stepAt = at; stepBy = by; workerAt = wAt; workerPre = wPre; workerPost = wPost;
+        gate = new System.Threading.ManualResetEventSlim(false); last = null; mono = 0; stepAt = at; stepBy = by; workerAt = wAt; workerPre = wPre; workerPost = wPost; lateAt = -1;
     }
     // the reader's worker stalls here until its time (workerAt), or until the next Reset
     public static void WorkerGate() { gate.Wait(); }
     // one wait slice: the time passes; at workerAt the clock moves on by workerPre, the worker runs to its end, and workerPost passes before the caller looks again
     public static bool Wait(System.Threading.Tasks.Task t, int ms) {
         last = t; mono += ms * 10000L;
+        if (lateAt >= 0 && mono >= lateAt) { lateAt = -1; mono += lateBy; }
         if (workerAt >= 0 && mono >= workerAt) { workerAt = -1; mono += workerPre; gate.Set(); try { t.Wait(); } catch (AggregateException) { } mono += workerPost; }
         return t.Wait(0);
     }
@@ -3241,6 +3251,7 @@ $block = [scriptblock]::Create($text)
 $Leg = [pscustomobject]@{ spec = $SpecPath }; $Trigger = 'after-leg'; $suppSpecReadCapSec = 30.0
 foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumerate)) {
     [VcClock]::Reset([long[]]@($p.at), [long[]]@($p.by), [long]$p.worker[0], [long]$p.worker[1], [long]$p.worker[2])
+    if ($p.late) { [VcClock]::Late([long]$p.late[0], [long]$p.late[1]) }
     $script:skips.Clear(); $sRead = $null
     if ($p.kind -ceq 'reread') {
         $deadline = [VcClock]::UtcNow.AddTicks([long]$p.room); $startDelay = [long]$p.startDelay; $resumeDelay = [long]$p.resumeDelay
@@ -3273,9 +3284,11 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
         return runner
 
     @staticmethod
-    def reread_point(room: int, start_delay: int = 0, resume_delay: int = 0, steps: tuple = ()) -> dict:
-        """One re-read: `room` ticks left when the bound is taken, `start_delay` before the native read starts, `resume_delay` after it returned, `steps` = (time, wall step)."""
-        return {"kind": "reread", "room": room, "startDelay": start_delay, "resumeDelay": resume_delay, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": [-1, 0, 0]}
+    def reread_point(room: int, start_delay: int = 0, resume_delay: int = 0, steps: tuple = (), worker: tuple = (-1, 0, 0), late: tuple = ()) -> dict:
+        """One re-read: `room` ticks left when the bound is taken, `start_delay` before the native read starts, `resume_delay` after it returned, `steps` = (time, wall step),
+        `worker` = (its time, clock moved on before it looks, and before the caller looks), `late` = (a time, how much later the caller's slice that reaches it returns)."""
+        return {"kind": "reread", "room": room, "startDelay": start_delay, "resumeDelay": resume_delay, "at": [a for a, _ in steps], "by": [b for _, b in steps],
+                "worker": list(worker), "late": list(late)}
 
     def fake_clock_answers(self, points: list[dict], edits: list[tuple[str, str]] | None = None) -> list[str]:
         """The driver's one line per point, from the committed runner and module (with `edits` applied to the runner)."""
@@ -3340,31 +3353,73 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
             with self.subTest(end=end, room_ms=room):
                 self.assertEqual(row["label"], want, row)
 
+    def test_supp_reread_r8_adv_a1_a2_the_cause_is_the_same_whoever_looks_and_however_late(self) -> None:
+        """Adversary A1 and A2 on 4d965a0a: no clock step, a stalled read, the full 30 s cap. A1: 30000.8 ms left at the native entry is a tie, the deadline's, whether the waiter or
+        the worker looks first (the worker looked at exactly 30000 ms and said cap). A2: with 32050 ms left the cap ends the wait at 30000 ms, and it stays the cap's when the
+        waiter's last slice, or the worker, looks only at 32100 ms, past both ends. The mirror: a wall end reached first stays the deadline's however late the look is."""
+        ms = 10_000
+        start, room = 20_492_000, 32_050 * ms
+        cases = {
+            "a1-the-waiter-looks-first": (self.reread_point(room, start), "DEADLINE_NEAR", "deadline"),
+            "a1-the-worker-looks-first": (self.reread_point(room, start, worker=(start + 1_000 * ms, 29_000 * ms, 0)), "DEADLINE_NEAR", "deadline"),
+            "a2-the-waiter-looks-late": (self.reread_point(room, late=(30_000 * ms, 2_100 * ms)), "SPEC_READ_TIMEOUT", "cap"),
+            "a2-the-worker-looks-late": (self.reread_point(room, worker=(1_000 * ms, 31_100 * ms, 0)), "SPEC_READ_TIMEOUT", "cap"),
+            "mirror-the-waiter-looks-late": (self.reread_point(room, 7_049 * ms, late=(8_049 * ms, 60_000 * ms)), "DEADLINE_NEAR", "deadline"),
+            "mirror-the-worker-looks-late": (self.reread_point(room, 7_049 * ms, worker=(8_049 * ms, 60_000 * ms, 0)), "DEADLINE_NEAR", "deadline"),
+        }
+        for (name, (_, label, stop)), row in zip(cases.items(), self.reread_labels([c[0] for c in cases.values()])):
+            with self.subTest(name):
+                self.assertEqual((row["label"], row["stop"]), (label, stop), row)
+
     def test_supp_reread_r8_b1_label_and_stop_cause_property(self) -> None:
-        """Generated: every timing input of the re-read (the room at the bound, the delay before the native wait, the delay before the caller looks) against an exact integer oracle of
-        the native wait: with w whole ms to the wall end and a bound of b ms at its start, the deadline ends it when w <= b (a tie is the deadline's), else the cap. The label is
-        SPEC_READ_TIMEOUT exactly when the bound is the whole cap and the cap ended the wait; the caller's delay never matters."""
+        """Generated: every timing input of the re-read (the room at the bound, the delay before the native wait, who looks at the clocks first and how late, the delay before the
+        caller looks) against an exact integer oracle of the native wait: with w whole ms to the wall end and a bound of b ms at its start, the deadline ends it when w <= b (a tie
+        is the deadline's), else the cap. The label is SPEC_READ_TIMEOUT exactly when the bound is the whole cap and the cap ended the wait; no later delay ever matters."""
         ms, rng = 10_000, random.Random(1136)
-        rows = []
+        rows = []   # (room, start delay, resume delay, who looks first, how long after the first end)
         for edge in (30_000, 29_999, 30_001):   # the tie and one ms on each side of it, at each fraction of a ms
             for frac in (0, 1, 5_000, 9_999):
                 for resume in (0, 1, 2_000 * ms, 60_000 * ms):
-                    rows.append((40_000 * ms, 40_000 * ms - edge * ms - frac, resume))
+                    rows += [(40_000 * ms, 40_000 * ms - edge * ms - frac, resume, who, resume) for who in ("on-time", "waiter", "worker")]
         for room in (32_000 * ms - 1, 32_000 * ms, 32_000 * ms + 1, 2_000 * ms, 2_000 * ms + 1, 2_001 * ms, 0, -1):   # the whole-cap edge, a bound of 0 and 1 ms, no room
-            rows += [(room, 0, 0), (room, 0, 5_000 * ms)]
-        for _ in range(200):
+            rows += [(room, 0, 0, "on-time", 0), (room, 0, 5_000 * ms, "on-time", 0)]
+        for i in range(200):
             room = rng.randint(-1_000 * ms, 70_000 * ms)
-            rows.append((room, rng.choice((0, rng.randint(0, 3_000 * ms), max(0, room - rng.randint(0, 31_000 * ms)))), rng.choice((0, rng.randint(0, 2 * ms), rng.randint(0, 60_000 * ms)))))
-        want = []
-        for room, start, _ in rows:
+            rows.append((room, rng.choice((0, rng.randint(0, 3_000 * ms), max(0, room - rng.randint(0, 31_000 * ms)))), rng.choice((0, rng.randint(0, 2 * ms), rng.randint(0, 60_000 * ms))),
+                         ("on-time", "waiter", "worker")[i % 3], rng.choice((0, rng.randint(0, 2 * ms), rng.randint(0, 60_000 * ms)))))
+        want, points, late_rows = [], [], 0
+        for room, start, resume, who, after in rows:
             bound = min(30.0, room / 10_000_000 - 2.0)
             bound_ms, wall = int(max(0.0, bound) * 1000.0), room - start
             stop = "deadline" if wall <= 0 or (bound_ms > 0 and wall // ms <= bound_ms) else "cap"
             want.append(("SPEC_READ_TIMEOUT" if bound >= 30.0 and stop == "cap" else "DEADLINE_NEAR", stop))
+            first, seams = min(bound_ms * ms, wall), {}   # the first end, in ticks after the native entry; the look comes in the first 50 ms slice, `after` ticks past that end
+            if who != "on-time" and first >= 100 * ms:
+                late_rows += 1
+                jump = first + after - 50 * ms
+                seams = {"late": (start + 50 * ms, jump)} if who == "waiter" else {"worker": (start + 50 * ms, jump, 0)}
+            points.append(self.reread_point(room, start, resume, **seams))
         self.assertGreater(min(want.count(w) for w in (("SPEC_READ_TIMEOUT", "cap"), ("DEADLINE_NEAR", "cap"), ("DEADLINE_NEAR", "deadline"))), 20, "the generator must reach every class")
-        got = [(g["label"], g["stop"]) for g in self.reread_labels([self.reread_point(*r) for r in rows])]
+        self.assertGreater(late_rows, 150, "the generator must reach the late looks")
+        got = [(g["label"], g["stop"]) for g in self.reread_labels(points)]
         bad = [(r, g, w) for r, g, w in zip(rows, got, want) if g != w]
         self.assertEqual(bad[:5], [], f"{len(bad)} of {len(rows)} re-reads disagree with the exact oracle")
+
+    def test_r8_adv_a5_the_reader_works_in_a_process_that_loaded_an_older_native_type(self) -> None:
+        """Adversary A5 on 4d965a0a: the native type is process-wide, so a shell that had imported an older module kept its type, whose ReadWithin has no stop cause, and every read
+        failed at overload resolution. The reader now answers OK, FAILED and TIMEOUT with its cause there, and the older type stays for the callers that use it."""
+        spec = self.specs[0]
+        old = ("public static class VenueLegSpecNative { "
+               "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e) { string i; return ReadWithin(p, d, t, n, out b, out e, out i); } "
+               "public static int ReadWithin(string p, int d, int t, long n, out byte[] b, out string e, out string i) { b = new byte[] { 7 }; e = null; i = \"old\"; return 0; } }")
+        got = pwsh_text(
+            f"Add-Type -TypeDefinition '{old}'; $out = @(); foreach ($round in 1, 2) {{ Import-Module '{DV / 'VenueLegSpecPreflight.psm1'}' -Force -DisableNameChecking; "
+            f"$a = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30; $b = Read-VenueLegSpecBytesWithin -Path '{spec}.gone' -BoundSec 30; "
+            f"$c = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 0; $d = Read-VenueLegSpecBytesWithin -Path '{spec}' -BoundSec 30 -NotAfterUtc ([datetime]'2000-01-01'); "
+            "$out += \"$($a.state)/$($a.stop)/$($a.bytes.Length) $($b.state)/$($b.stop) $($c.state)/$($c.stop) $($d.state)/$($d.stop)\" }; "
+            f"$x = $null; $y = $null; $out += [VenueLegSpecNative]::ReadWithin('{spec}', 0, 1000, 0, [ref]$x, [ref]$y); $out -join ';'")
+        one = f"OK//{spec.stat().st_size} FAILED/ TIMEOUT/cap TIMEOUT/deadline"
+        self.assertEqual(got, f"{one};{one};0")
 
     def test_supp_reread_r8_a3_the_real_bound_call_keeps_its_reserve(self) -> None:
         """Pass r7b A3: no row drove the re-read through its own Get-VenueLegSpecReadBoundSec call near the deadline, so a wrong -ReserveSec there changed no row. With 30.8 s left the
@@ -3384,6 +3439,13 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
             "cap-first-by-left": (1000, 5000 * ms, (), [1000 * ms, "left", "cause", 9000 * ms, "over", "left", "cause"], "0 1 True 0 1"),
             "end-first-by-over": (5000, 1000 * ms, (), [1000 * ms, "over", "cause", 9000 * ms, "over", "left", "cause"], "True 2 True 0 2"),
             "end-first-by-left-under-one-ms": (5000, 1000 * ms + 8_000, (), [1000 * ms, "over", "cause", "left", "cause", 9000 * ms, "over", "cause"], "False 0 0 2 True 2"),
+            # adversary A1/A2 on 4d965a0a: the end that came first, whoever looks and however late; ends less than 1 ms apart are a tie, the deadline's
+            "cap-first-seen-late-by-over": (1000, 5000 * ms, (), [9000 * ms, "over", "cause"], "True 1"),
+            "cap-first-seen-late-by-left": (1000, 5000 * ms, (), [9000 * ms, "left", "cause"], "0 1"),
+            "end-first-seen-late-by-over": (5000, 1000 * ms, (), [9000 * ms, "over", "cause"], "True 2"),
+            "tie-under-one-ms-by-over": (1000, 1000 * ms + 8_000, (), [1000 * ms, "over", "cause"], "True 2"),
+            "tie-under-one-ms-by-left": (1000, 1000 * ms + 8_000, (), [1000 * ms, "left", "cause"], "0 2"),
+            "one-whole-ms-apart-is-the-cap's": (1000, 1001 * ms, (), [1000 * ms, "over", "cause"], "True 1"),
             "both-at-once-by-over": (1000, 1000 * ms, (), [1000 * ms, "over", "cause"], "True 2"),
             "both-at-once-by-left": (1000, 1000 * ms, (), [1000 * ms, "left", "cause"], "0 2"),
             "no-absolute-end": (1000, None, (), [1000 * ms, "over", "cause"], "True 1"),
