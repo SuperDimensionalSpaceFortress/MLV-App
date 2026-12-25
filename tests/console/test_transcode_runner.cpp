@@ -1304,9 +1304,13 @@ TEST(TranscodeRunner, DestroyActiveRunnerWithDirectDeletingListenerDoesNotCrash)
     TranscodeJobRunner *runner = new TranscodeJobRunner();
     QPointer<TranscodeJobRunner> guard(runner);
     int callbackCount = 0;
+    int destroyedCount = 0;
     bool attemptedDeleteInTeardown = false;
     bool reentrantStartSucceeded = false;
 
+    QObject::connect(runner, &QObject::destroyed, [&]() {
+        ++destroyedCount;
+    });
     QObject::connect(runner, &TranscodeJobRunner::taskCompleted, runner, [&](int, bool, const QString &, const QString &) {
         ++callbackCount;
         reentrantStartSucceeded = runner->start({{shellExe(), exitArgs(0), QStringLiteral("reentrant.mlv")}});
@@ -1328,6 +1332,7 @@ TEST(TranscodeRunner, DestroyActiveRunnerWithDirectDeletingListenerDoesNotCrash)
     delete runner;
     QCoreApplication::processEvents();
     ASSERT_TRUE(guard.isNull());
+    ASSERT_EQ(destroyedCount, 1);
     ASSERT_EQ(callbackCount, 0);
     ASSERT_FALSE(attemptedDeleteInTeardown);
     ASSERT_FALSE(reentrantStartSucceeded);

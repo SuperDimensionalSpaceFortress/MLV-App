@@ -50,7 +50,9 @@ public:
     ~TranscodeJobRunner() override
     {
         m_destroying = true;
-        disconnect(this, nullptr, nullptr, nullptr);
+        disconnect(this, &TranscodeJobRunner::taskStarted, nullptr, nullptr);
+        disconnect(this, &TranscodeJobRunner::taskCompleted, nullptr, nullptr);
+        disconnect(this, &TranscodeJobRunner::finished, nullptr, nullptr);
         if (m_process) {
             m_process->disconnect(this);
         }
