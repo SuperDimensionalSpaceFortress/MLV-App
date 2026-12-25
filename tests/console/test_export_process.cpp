@@ -94,12 +94,13 @@ struct GatedEncoder
         return gate.rename( path( "gate" ) );
     }
 
-    // The reader holds the lock for as long as it runs.
-    bool readerEnded() const
+    // The reader holds the lock for as long as it runs. One try to take over the lock file of a killed reader can fail (2 of
+    // about 3400 did), so a test that expects the end tries for a while. That is less than any reader runs on its own.
+    bool readerEnded( int tryForMs = 0 ) const
     {
         QLockFile probe( path( "alive.lock" ) );
         probe.setStaleLockTime( 0 );
-        return probe.tryLock( 0 );
+        return probe.tryLock( tryForMs );
     }
 
     // Writes the frames in order and answers the index of the first one that was refused, -1 when none was.
@@ -365,7 +366,7 @@ TEST( ExportProcess, QueueLimitWaitEndsOnACancel )
     ASSERT_TRUE( encoder.pipeline.queuedBytes() + kFrameBytes > kQueueLimit ); // the refused frame did not fit
     ASSERT_FALSE( encoder.readerEnded() );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary 984a939c A2: the cancel arrives during the wait in which the encoder makes room. The first question opens the
@@ -396,7 +397,7 @@ TEST( ExportProcess, QueueLimitCancelWinsOverRoomFromTheSameWait )
     ASSERT_TRUE( frameTaken );
     ASSERT_EQ( 2, calls );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary f89cfd70 A1: the queue is full when the frame comes, and the first look at the pipe finds that the encoder
@@ -430,7 +431,7 @@ TEST( ExportProcess, QueueLimitCancelWinsOverRoomFoundByTheFirstLook )
     ASSERT_FALSE( encoder.pipeline.writeAll( late.constData(), late.size() ) );
     ASSERT_TRUE( encoder.pipeline.queueCounters().frames == static_cast<quint64>( sent ) );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary f89cfd70 A2: the first look itself can take long (output that keeps coming), and that is a wait too.
@@ -482,7 +483,7 @@ TEST( ExportProcess, QueueLimitCancelWinsOverASlowFirstLookOfAFrameThatFits )
         ASSERT_TRUE( counters.framesWaited == 1 );
         ASSERT_TRUE( counters.waitedMs >= 40.0 ); // a known part of the 80 ms, less the timer's grain
         encoder.pipeline.cancel();
-        ASSERT_TRUE( encoder.readerEnded() );
+        ASSERT_TRUE( encoder.readerEnded( 5000 ) );
     }
 }
 
@@ -565,7 +566,7 @@ TEST( ExportProcess, QueueLimitAsksAndCountsForEveryLengthOfTheFirstLook )
         }
     }
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary 688c04f5 A1: output that keeps coming holds the first look of a frame that fits, and the encoder takes no data
@@ -607,7 +608,7 @@ TEST( ExportProcess, QueueLimitCountsAFirstLookHeldByOutputAsNoData )
     QProcess &front = StreamingPipelineTestAccess::front( encoder.pipeline );
     ASSERT_TRUE( front.state() == QProcess::NotRunning || front.waitForFinished( kHangGuardMs ) );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary a42eecac A1: output that keeps coming cuts the wait into slices that last longer than 100 ms, and the stall
@@ -674,7 +675,7 @@ TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEverySliceHeldByOutput )
                               << " refused=" << refused << " accepted=" << accepted << " awake=" << awake << "\n";
                 }
                 encoder.pipeline.cancel();
-                ASSERT_TRUE( encoder.readerEnded() );
+                ASSERT_TRUE( encoder.readerEnded( 5000 ) );
             }
         }
     }
@@ -709,7 +710,7 @@ TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEveryQuietSlice )
         ASSERT_TRUE( slices <= point.mostSlices );
     }
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary 56bb482b A4: the first look finds room at once, and the stop question after it takes 5 ms. The encoder did not
@@ -748,7 +749,7 @@ TEST( ExportProcess, QueueLimitDoesNotCountTheQuestionAfterRoomAsAWait )
     if( counters.framesWaited != 0 ) std::cerr << "framesWaited=" << counters.framesWaited << " waitedMs=" << counters.waitedMs << "\n";
     ASSERT_TRUE( counters.framesWaited == 0 );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary a42eecac A3: with an empty queue there is nothing that the encoder could hold up, so a long first look (this
@@ -785,7 +786,7 @@ TEST( ExportProcess, QueueLimitCountsNoWaitWhileNothingIsQueued )
             ASSERT_TRUE( counters.framesWaited == ( queued ? 1u : 0u ) );
             if( queued ) ASSERT_TRUE( counters.waitedMs >= 80.0 );
             encoder.pipeline.cancel();
-            ASSERT_TRUE( encoder.readerEnded() );
+            ASSERT_TRUE( encoder.readerEnded( 5000 ) );
         }
     }
 
@@ -814,7 +815,7 @@ TEST( ExportProcess, QueueLimitCountsNoWaitWhileNothingIsQueued )
     }
     ASSERT_EQ( 0, wrong );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary 688c04f5 A2: the encoder takes a frame in the last slice of the stall limit, and output comes before Qt has
@@ -884,7 +885,7 @@ TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderClosedItsInput )
     const QByteArray later = numberedFrame( kFrames );
     ASSERT_FALSE( encoder.pipeline.writeAll( later.constData(), later.size() ) );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 // Adversary 984a939c A4: QProcess goes on waiting past its time for as long as the process has output to read. The
@@ -904,7 +905,7 @@ TEST( ExportProcess, QueueLimitSeesAStallBehindEndlessDiagnostics )
     encoder.pipeline.cancel();
     ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("still busy") ) );
     ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nthe encoder took no data for ") ) );
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 TEST( ExportProcess, QueueLimitReportsAnEncoderThatStopsReading )
@@ -917,7 +918,7 @@ TEST( ExportProcess, QueueLimitReportsAnEncoderThatStopsReading )
     const QRegularExpression stallLine( QStringLiteral("(^|\\n)the encoder took no data for [0-9]{4,} ms\\n") );
     ASSERT_TRUE( encoder.pipeline.diagnostics().contains( stallLine ) );
     encoder.pipeline.cancel();
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
 TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderDied )
@@ -937,5 +938,5 @@ TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderDied )
     for( int index = 0; index < 3; ++index )
         ASSERT_FALSE( encoder.pipeline.writeAll( later.constData(), later.size() ) );
     ASSERT_FALSE( encoder.pipeline.finish() );
-    ASSERT_TRUE( encoder.readerEnded() );
+    ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
