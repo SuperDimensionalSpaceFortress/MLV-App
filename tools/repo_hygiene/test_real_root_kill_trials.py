@@ -33,6 +33,11 @@ MAX_TRIALS = 3
 # earlier listing does not hold exactly once is emitted with nulls: the rule above then never reads it as an older process. A listing without
 # names gets the name of the process that still has this pid AND this creation time; the name is for the message only and decides nothing.
 KILL_TRIAL_ROWS_PS = (
+    # for the replaying fixtures: is the process a listing row named still running? By pid AND creation time (a listing keeps microseconds): a reused pid is another process
+    "function global:Test-ListedProcessRuns($Id, $Ticks) {\n"
+    "    $p = Get-Process -Id ([int]$Id) -ErrorAction SilentlyContinue\n"
+    "    ($null -ne $p) -and -not $p.HasExited -and ($null -ne $Ticks) -and ($null -ne $p.StartTime) -and [math]::Abs($p.StartTime.ToUniversalTime().Ticks - [int64]$Ticks) -lt 10\n"
+    "}\n"
     "function global:Get-KillTrialRows($Pids, $Rows, $Earlier) {\n"
     "    $ticksOf = { param($Row) if ($null -eq $Row.CreationDate) { $null } else { [int64]([datetime]$Row.CreationDate).ToUniversalTime().Ticks } }\n"
     "    $live = $null\n"

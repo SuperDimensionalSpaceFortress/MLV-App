@@ -1158,12 +1158,13 @@ class HelperBehaviourTests(unittest.TestCase):
         "    $tree = [System.Collections.Generic.HashSet[int]]::new(); [void]$tree.Add([int]$global:ffxRoot.Id)\n"
         "    do { $grew = $false; foreach ($r in $rows) { if ($tree.Contains([int]$r.parentId) -and $tree.Add([int]$r.id)) { $grew = $true } } } while ($grew)\n"
         "    $new = @($rows | Where-Object { $tree.Contains([int]$_.id) })\n"
-        "    $gone = @($new | Where-Object { -not (Get-Process -Id ([int]$_.id) -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited }) })\n"
+        "    $gone = @($new | Where-Object { -not (Test-ListedProcessRuns $_.id $(if ($null -ne $_.startUtc) { $_.startUtc.Ticks })) })\n"
         "    $gone.Count -eq 0 -and ($new.Count -gt 0) -eq $global:ffxChildLives\n"
         "}\n"
         "& $m { $script:realTable = (Get-Item function:Get-PinnedPayloadProcessTable).ScriptBlock; $script:realOrphans = (Get-Item function:Get-PinnedPayloadPossibleOrphans).ScriptBlock\n"
         # $clock is the stop's own stopwatch, visible here because the stop itself calls these two; the second is the last step of a poll
-        "  function script:Save-SeenMs { $own = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($own) { $global:ffxSeenMs = $own.ElapsedMilliseconds } }\n"
+        # rounded UP: ElapsedMilliseconds truncates, and 4000.8 ms is past a 4000 ms budget
+        "  function script:Save-SeenMs { $own = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($own) { $global:ffxSeenMs = [int][math]::Ceiling($own.Elapsed.TotalMilliseconds) } }\n"
         "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
         "    if ($null -ne $global:ffxReplay) { $table = $global:ffxReplay } else {\n"
         "      $exited = $null -ne $global:ffxRoot -and $global:ffxRoot.HasExited\n"
@@ -1312,11 +1313,14 @@ class HelperBehaviourTests(unittest.TestCase):
             f"$m = Import-Module '{module}' -Force -PassThru\n"
             "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) }; function script:Get-PinnedPayloadPossibleOrphans { } }\n"
             + self._KEEP_LISTING
-            + "@(foreach ($seen in -1, 0, 2900, 3050, 3200, 4000, 4001, 6000) { foreach ($work in 0, 1, 800, 801, 900) { foreach ($before in 0, 1200) { foreach ($after in 0, 900) {\n"
-            "$at = [math]::Max(0, $seen); $c = [pscustomobject]@{ ElapsedMilliseconds = $at }\n"
-            "$global:ffxSeenMs = $null; $global:ffxClock = [pscustomobject]@{ ElapsedMilliseconds = $before + $at }\n"
-            "if ($seen -ge 0) { & $m { param($c, $work) $clock = $c; $null = Get-PinnedPayloadProcessTable; $c.ElapsedMilliseconds += $work; $global:ffxClock.ElapsedMilliseconds += $work; $null = Get-PinnedPayloadPossibleOrphans } $c $work }\n"
-            "$global:ffxClock.ElapsedMilliseconds += $after\n"
+            # a clock as a Stopwatch reads: the exact time, and the truncated whole milliseconds
+            + "function global:New-FakeClock($At) { $c = [pscustomobject]@{ Elapsed = [pscustomobject]@{ TotalMilliseconds = [double]$At } }\n"
+            "    $c | Add-Member ScriptProperty ElapsedMilliseconds { [long][math]::Floor($this.Elapsed.TotalMilliseconds) } -PassThru }\n"
+            "@(foreach ($seen in -1, 0, 2900, 3050, 3200, 3998, 4000, 4001, 6000) { foreach ($work in 0, 1, 2, 2.8, 800, 801, 900) { foreach ($before in 0, 1200) { foreach ($after in 0, 900) {\n"
+            "$at = [math]::Max(0, $seen); $c = New-FakeClock $at\n"
+            "$global:ffxSeenMs = $null; $global:ffxClock = New-FakeClock ($before + $at)\n"
+            "if ($seen -ge 0) { & $m { param($c, $work) $clock = $c; $null = Get-PinnedPayloadProcessTable; $c.Elapsed.TotalMilliseconds += $work; $global:ffxClock.Elapsed.TotalMilliseconds += $work; $null = Get-PinnedPayloadPossibleOrphans } $c $work }\n"
+            "$global:ffxClock.Elapsed.TotalMilliseconds += $after\n"
             + self._STOP_MS
             + "[ordered]@{ seen = $seen; work = $work; before = $before; after = $after; stopMs = $stopMs } } } } }) | ConvertTo-Json -Compress\n"
         )
@@ -1326,7 +1330,7 @@ class HelperBehaviourTests(unittest.TestCase):
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         rows = json.loads(proc.stdout)
-        self.assertEqual(len(rows), 160)
+        self.assertEqual(len(rows), 252)
         for row in rows:
             with self.subTest(**row):
                 inside = row["seen"] >= 0 and row["seen"] + row["work"] <= self._CONFIRM_MS
@@ -1341,7 +1345,10 @@ class HelperBehaviourTests(unittest.TestCase):
             "$global:now = [datetime]::UtcNow; $global:queries = 0\n"
             "function global:Row($Id, $Parent, $At) { [pscustomobject]@{ id = $Id; parentId = $Parent; startUtc = $At } }\n"
             "$global:harness = Row 900101 4 $now.AddHours(-1); $global:rootRow = Row 900201 900101 $now.AddSeconds(-5)\n"
-            "$case = $env:FFX_CASE; $global:childRow = Row $(if ($case -eq 'dying') { 900011 } else { $PID }) 900201 $now.AddSeconds(-4)\n"
+            # the child is this process (running, its own creation time) where it lives; 'dying' is a number no process has; 'reused' is a
+            # running process's number with another creation time: the listed child is gone and its number taken
+            "$case = $env:FFX_CASE; $self = (Get-Process -Id $PID).StartTime.ToUniversalTime(); $global:rootRow = Row 900201 900101 $self.AddSeconds(-1)\n"
+            "$global:childRow = Row $(if ($case -eq 'dying') { 900011 } else { $PID }) 900201 $(if ($case -eq 'reused') { $self.AddSeconds(-0.5) } else { $self })\n"
             "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
             "    $global:queries++; $post = $global:queries - 2; $global:harness\n"
             "    if ($post -le 0) { if ($global:queries -eq 2) { $global:rootRow; if ($env:FFX_CHILD) { $global:childRow } }; return }\n"

@@ -4503,7 +4503,7 @@ PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
     "    $global:fixtureLast = @(foreach ($r in $all) { $id = [int64]$r.ProcessId; $t = $stamp[$id]; if (($global:fixtureKept.ContainsKey($id) -and $global:fixtureKept[$id] -eq $t) -or ($global:fixtureBase.ContainsKey($id) -and $global:fixtureBase[$id] -eq $t)) { $r } })\n"
     "    if ($global:fixtureInWait -and $global:fixtureOld.Count) {\n"
     "        $new = @($global:fixtureLast | Where-Object { $id = [int64]$_.ProcessId; -not ($global:fixtureBase.ContainsKey($id) -and $global:fixtureBase[$id] -eq $stamp[$id]) })\n"
-    "        $gone = @($new | Where-Object { -not (Get-Process -Id ([int]$_.ProcessId) -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited }) })\n"
+    "        $gone = @($new | Where-Object { -not (Test-ListedProcessRuns $_.ProcessId $stamp[[int64]$_.ProcessId]) })\n"
     "        if ($gone.Count -eq 0 -and ($new.Count -gt 0) -eq $global:fixtureChildLives) { $global:fixtureReplay = $global:fixtureLast }\n"
     "    }\n"
     "    $global:fixtureLast\n"
