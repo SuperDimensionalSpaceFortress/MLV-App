@@ -26032,6 +26032,26 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
                 self.assertNotIn("TEAM_PARTITION_INHERITED", v["reason"])
 
+    def test_r13_a3_the_unreadable_reason_names_the_cap_switch_and_its_value(self) -> None:
+        # r13-A3: the default split (12/6) under a cap switch that is not unset or 0 is no split the product makes, so it was refused as unreadable, and the
+        # reason did not say which field did it. The verdict is the same; the reason now names the field and its value.
+        cases = [({}, self.off_log(12, 6, switch)) for switch in ("2", "1", "true")]
+        cases.append(({}, self.off_log(12, 6, "0", start_tail=" env_disable_playback_thread_cap=0")))
+        # controls: a record unreadable for another reason, under a cap switch of 0, unset or none, names no cap switch
+        cases.extend(({}, self.off_log(16, 12, switch)) for switch in ("0", "unset", None))
+        wants = ["env_disable_playback_thread_cap=2", "env_disable_playback_thread_cap=1", "env_disable_playback_thread_cap=true",
+                 "env_disable_playback_thread_cap=(not one readable value)", None, None, None]
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for want, v in zip(wants, out, strict=True):
+            with self.subTest(want=want):
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+                self.assertIn("the team partition is unreadable", v["reason"])
+                if want is None:
+                    self.assertNotIn("env_disable_playback_thread_cap=", v["reason"])
+                else:
+                    self.assertIn(want, v["reason"])
+
     def test_r13_pass16_a1_a_team_below_its_count_in_the_summary_is_not_the_control_arm(self) -> None:
         # adversary pass 16 A1 on a6d5ff88, its input: the committed leg m16-1243-chainattr-t12-fullscreen-s1 under OMP_NUM_THREADS_ALL=1. libgomp starts every
         # team at one thread, yet env_omp_num_threads=unset and the off record's own fields are the normal ones. The summary's openmp_threads_last is the

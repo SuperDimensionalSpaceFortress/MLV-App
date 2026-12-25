@@ -2824,7 +2824,8 @@ function Get-DvTeamPartitionEvidence {
     override=1, thread_limit is below either count, dynamic=1 or max_active_levels=0 with a count above 1, the start line's
     env_disable_playback_thread_cap is anything but unset or 0, or the summary's openmp_threads_last is below recon_cpu_cores. A readable partition=off is recon_omp=0 prep_omp=0 and either
     equal counts, or the product's default split (Wave F4a, Get-DvDefaultPlaybackTeamPartition) for logical_cpus and the start line's worker_threads
-    (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1); a leg that asks for r+p and gets partition=off still blocks (ROUTE_NOT_ENGAGED). observed is the record's
+    (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1). The default split is not accepted under that cap switch, so there an unequal record is unreadable rather than
+    TEAM_PARTITION_INHERITED, and the reason names the switch and its value (r13-A3). A leg that asks for r+p and gets partition=off still blocks (ROUTE_NOT_ENGAGED). observed is the record's
     partition text ('off' or 'r+p') or $null. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
     #>
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
@@ -2962,10 +2963,20 @@ function Get-DvTeamPartitionEvidence {
     if ($records -ne 1 -or $mentions -ne 1 -or -not $consistent -or $startUnreadable) { $rec = $null }
     # observed is the EFFECTIVE split ("off", or "<recon_omp>+<prep_omp>"), never the request text (adversary A1 on 84d66a4b)
     if ($null -ne $rec) { $observed = $(if ($rec.part -ceq 'off') { 'off' } else { "$($rec.recon)+$($rec.prep)" }) }
+    # the start line's cap switch when it is anything but unset or 0, as the reasons name it
+    $capSwitch = $null
+    if ($null -ne $startRead) {
+        if (@($startRead.duplicates) -contains 'env_disable_playback_thread_cap') { $capSwitch = 'env_disable_playback_thread_cap=(not one readable value)' }
+        elseif ($startRead.fields.ContainsKey('env_disable_playback_thread_cap') -and -not (Test-DvOrdinalIn -Value ([string]$startRead.fields['env_disable_playback_thread_cap']) -Set @('unset', '0'))) {
+            $capSwitch = "env_disable_playback_thread_cap=$($startRead.fields['env_disable_playback_thread_cap'])"
+        }
+    }
     $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one (off = 0/0 with equal counts, or the product''s default split (Wave F4a) for logical_cpus and the start line''s worker_threads)'
     if ($teamUnreadable) { $unreadable = 'TEAM_RECORD_NOT_EXACT: a playback_smoke.omp_teams record that may name the measured session is not the app''s exact line shape, or there is more than one, so the team record is unreadable; ' + $unreadable }
     if ($startUnreadable -and $startRead.notExact) { $unreadable = 'START_RECORD_NOT_EXACT: the run log has a playback_smoke.start record that is not the app''s exact line shape, so the measured session''s start record is unreadable; ' + $unreadable }
     elseif ($startUnreadable) { $unreadable = 'the measured session''s playback_smoke.start record is unreadable (more than one, a repeated session key or a forbidden character); ' + $unreadable }
+    # r13-A3: under that switch no default split is read, so an unequal record was refused without a word about why
+    elseif ($null -ne $capSwitch) { $unreadable = "the start line says $capSwitch (not unset or 0), so the default split is not accepted; " + $unreadable }
     if ($requested) {
         $verdict = 'NOT_HONOURED'
         if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 20 (both or neither)" }
@@ -2994,10 +3005,7 @@ function Get-DvTeamPartitionEvidence {
             if ($rec.limit -lt $widest) { $changed.Add("thread_limit=$($rec.limit)") }
             if ($rec.dynamic -ne 0 -and $widest -gt 1) { $changed.Add("dynamic=$($rec.dynamic)") }
             if ($rec.levels -eq 0 -and $widest -gt 1) { $changed.Add("max_active_levels=$($rec.levels)") }
-            if (@($startRead.duplicates) -contains 'env_disable_playback_thread_cap') { $changed.Add('env_disable_playback_thread_cap=(not one readable value)') }
-            elseif ($startRead.fields.ContainsKey('env_disable_playback_thread_cap') -and -not (Test-DvOrdinalIn -Value ([string]$startRead.fields['env_disable_playback_thread_cap']) -Set @('unset', '0'))) {
-                $changed.Add("env_disable_playback_thread_cap=$($startRead.fields['env_disable_playback_thread_cap'])")
-            }
+            if ($null -ne $capSwitch) { $changed.Add($capSwitch) }
             # pass 16 A1 on a6d5ff88 (its input OMP_NUM_THREADS_ALL=1): libgomp can start every team below its count with no field above changed. The summary's
             # openmp_threads_last is the render thread's real team, the lower of the recon count and the runtime's maximum (mlvappApplyPlaybackOpenMpThreadCount),
             # and no split of the product has recon below prep, so one below recon_cpu_cores shows it for both. A build without the field is not read for it.
