@@ -956,7 +956,7 @@ function Get-VenueClaimShapeSource {
 $script:VenueBuildCheckWallSec = 90.0      # one call's wall limit, or what is left of the caller's budget when that is less
 $script:VenueBuildCheckReserveSec = 15.0   # the remote script ends itself this much before the local limit
 $script:VenueBuildCheckMinSec = 25.0       # with less left no call starts
-$script:VenueBuildCheckTailSec = 1.0       # kept of the caller's budget for ending the local process and reading the manifest facts
+$script:VenueBuildCheckTailSec = 3.0       # kept of the wall limit for ending the local process tree (2 s at most) and reading the manifest facts
 $script:VenueBuildCheckSshExe = 'C:\Windows\System32\OpenSSH\ssh.exe'
 $script:VenueBuildCheckRemoteScript = Join-Path $PSScriptRoot 'venue-staged-build-remote.ps1'
 
@@ -1033,17 +1033,20 @@ function Invoke-VenueBuildCheckSsh {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $end = { param($State, $Kind, $Detail) [pscustomobject]@{ state = $State; kind = $Kind; detail = "kind=$Kind $(([string]$Detail) -replace '\s+', ' ')".Trim(); answer = $null; bytes = $null; wallMs = [long]$sw.ElapsedMilliseconds } }
     $no = { param($Kind, $Detail) & $end 'BUILD_CHECK_NO_ANSWER' $Kind $Detail }
-    $left = $EndSec - $Clock.Elapsed.TotalSeconds
+    $b64 = { param($S) [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$S)) }
+    # read before the room is measured, so a slow read is never spent out of the call's own limit
+    try { $scriptB64 = & $b64 ([IO.File]::ReadAllText($script:VenueBuildCheckRemoteScript)) } catch { return (& $no 'launch' "the remote script could not be read: $($_.Exception.Message)") }
+    $left = $EndSec - $Clock.Elapsed.TotalSeconds; $sw.Restart()
     if (-not ($left -ge $script:VenueBuildCheckMinSec)) { return (& $no 'no-room' "$([Math]::Floor([Math]::Max(0.0, $left) * 100.0) / 100.0) s are left of the caller's budget, under the $($script:VenueBuildCheckMinSec) s a call needs; no ssh call was made") }
-    $wallSec = [Math]::Min([double]$script:VenueBuildCheckWallSec, $left - $script:VenueBuildCheckTailSec)
+    # the whole call, the end of its process tree included, fits in $limitSec; the wait for the answer ends the tail before that
+    $limitSec = [Math]::Min([double]$script:VenueBuildCheckWallSec, $left)
+    $wallSec = $limitSec - $script:VenueBuildCheckTailSec
     $names = Get-VenueStagedArtifactNames -SourceCommit $SourceCommit
     $nonce = [guid]::NewGuid().ToString('N')
     $request = [ordered]@{ nonce = $nonce; expectedHost = [string]$Check.expectedHost; agentRoot = [string]$Check.agentRoot; manifestName = $ManifestName
         artifacts = [ordered]@{ packageZip = $names.packageZip; exe = $names.exe; dll = $names.dll }; allowLeaseId = $AllowLeaseId; busyProcessNames = @($Check.busyProcessNames)
-        maxSec = [int][Math]::Max(1.0, [Math]::Floor($wallSec - $script:VenueBuildCheckReserveSec)) }
-    $b64 = { param($S) [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes([string]$S)) }
-    try { $line = "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$(& $b64 ([IO.File]::ReadAllText($script:VenueBuildCheckRemoteScript)))')))) -Request '$(& $b64 ($request | ConvertTo-Json -Compress -Depth 4))'`n" }
-    catch { return (& $no 'launch' "the remote script could not be read: $($_.Exception.Message)") }
+        maxSec = [int][Math]::Max(1.0, [Math]::Floor($limitSec - $script:VenueBuildCheckReserveSec)) }
+    $line = "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$scriptB64')))) -Request '$(& $b64 ($request | ConvertTo-Json -Compress -Depth 4))'`n"
     $leftMs = { [int][Math]::Max(0.0, $wallSec * 1000.0 - $sw.Elapsed.TotalMilliseconds) }
     $p = $null; $text = ''
     try {
@@ -1061,7 +1064,12 @@ function Invoke-VenueBuildCheckSsh {
             try { $p.StandardInput.Close() } catch { }
             $done = $p.WaitForExit((& $leftMs)) -and [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($ot, $et), (& $leftMs))
         }
-        if (-not $done) { return (& $no 'timeout' "ssh did not answer within $([Math]::Round($wallSec, 1)) s (its process tree was ended)") }
+        if (-not $done) {
+            # Kill(tree) reaches the children of a root that already exited too (one that holds the output open is what is waited for then), so it is never skipped for an exited root
+            $ended = $false; $endWhy = 'it had not ended 2 s after the kill'
+            try { $p.Kill($true); $ended = $p.WaitForExit(2000) } catch { $endWhy = $_.Exception.Message }
+            return (& $no 'timeout' "ssh did not answer within $([Math]::Round($wallSec, 1)) s ($(if ($ended) { 'its process tree was ended' } else { "its process tree may still run: $endWhy" }))")
+        }
         if ($p.ExitCode -ne 0) { return (& $no 'exit' "ssh exit $($p.ExitCode): $((@($et.Result -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 2) -join ' / ')") }
         $text = [string]$ot.Result
     } catch { return (& $no 'launch' "the ssh call failed: $($_.Exception.Message)") }
@@ -1076,8 +1084,8 @@ function Invoke-VenueBuildCheckSsh {
     if ($tagged.Count -eq 0) { return (& $no 'no-line' 'the answer carries no VENUE_STAGED_BUILD_REMOTE line') }
     if ($tagged.Count -gt 1) { return (& $no 'two-lines' "the answer carries $($tagged.Count) VENUE_STAGED_BUILD_REMOTE lines") }
     $a = $null
-    try { $a = $tagged[0].Substring($tag.Length) | ConvertFrom-Json -ErrorAction Stop } catch { $a = $null }
-    if ($a -isnot [System.Management.Automation.PSCustomObject] -or [string]$a.schema -cne 'mlv-app/venue-staged-build-remote/v1') { return (& $no 'unparsable' 'the VENUE_STAGED_BUILD_REMOTE line is not the answer object') }
+    try { $a = $tagged[0].Substring($tag.Length) | ConvertFrom-Json -NoEnumerate -ErrorAction Stop } catch { $a = $null }
+    if ($a -isnot [System.Management.Automation.PSCustomObject] -or $a.schema -isnot [string] -or $a.schema -cne 'mlv-app/venue-staged-build-remote/v1') { return (& $no 'unparsable' 'the VENUE_STAGED_BUILD_REMOTE line is not the answer object') }
     if (-not [string]::Equals([string]$a.nonce, $nonce, [StringComparison]::Ordinal)) { return (& $no 'wrong-nonce' 'the answer is not the answer to this request') }
     if (-not [string]::Equals([string]$a.host, [string]$Check.expectedHost, [StringComparison]::OrdinalIgnoreCase)) { return (& $no 'wrong-host' "host '$($a.host)' answered, not '$($Check.expectedHost)'") }
     switch -CaseSensitive ([string]$a.state) {
@@ -1089,12 +1097,12 @@ function Invoke-VenueBuildCheckSsh {
         'ERROR' { return (& $no 'remote-error' $a.error) }
         default { return (& $no 'unparsable' "the answer's state '$($a.state)' is not one this hub knows") }
     }
-    # an idle claim is taken only from the tests themselves: the first and the last are there, and every one read idle
-    $checks = @($a.busyChecks)
-    if ($checks.Count -lt 2 -or [string]$checks[0].at -cne 'before' -or [string]$checks[-1].at -cne 'end' -or @($checks | Where-Object { [string]$_.state -cne 'idle' }).Count) { return (& $no 'busy-unknown' 'the answer does not show an idle venue at every busy test') }
+    # an idle claim is taken only from the tests themselves: every one of them is there, in its order, and read idle
+    $wantChecks = $(if ([string]$a.manifest.state -ceq 'MISSING') { 'before=idle end=idle' } else { 'before=idle manifest=idle packageZip=idle exe=idle dll=idle end=idle' })
+    if ((@($a.busyChecks | ForEach-Object { "$($_.at)=$($_.state)" }) -join ' ') -cne $wantChecks) { return (& $no 'busy-unknown' 'the answer does not show an idle venue at every busy test') }
     if ([string]$a.manifest.name -cne $ManifestName -or [string]$a.manifest.state -cnotin @('OK', 'MISSING')) { return (& $no 'file-entry' "the manifest entry is not one of $ManifestName") }
-    $files = @($a.files | Where-Object { $null -ne $_ })
-    $r = & $end 'OK' 'ok' ''; $r.answer = $a
+    $files = @($a.files)
+    $r =& $end 'OK' 'ok' ''; $r.answer = $a
     if ([string]$a.manifest.state -ceq 'MISSING') {
         if ($files.Count) { return (& $no 'file-entry' 'the answer names files of a build whose manifest is missing') }
         return $r
@@ -1109,7 +1117,7 @@ function Invoke-VenueBuildCheckSsh {
         $e = @($files | Where-Object { [string]$_.label -ceq $k })
         if ($e.Count -ne 1) { return (& $no 'file-entry' "the answer has $($e.Count) entries for $k, not one") }
         if ([string]$e[0].name -cne [string]$names[$k]) { return (& $no 'file-entry' "the $k entry is '$($e[0].name)', not '$($names[$k])'") }
-        if ([string]$e[0].state -cnotin @('OK', 'MISSING') -or ([string]$e[0].state -ceq 'OK' -and ([string]$e[0].sha256 -cnotmatch $sha64 -or -not ($e[0].length -is [long] -or $e[0].length -is [int])))) { return (& $no 'file-entry' "the $k entry carries no digest and length") }
+        if ([string]$e[0].state -cnotin @('OK', 'MISSING') -or ([string]$e[0].state -ceq 'OK' -and ([string]$e[0].sha256 -cnotmatch $sha64 -or -not ($e[0].length -is [long] -or $e[0].length -is [int]) -or $e[0].length -lt 0))) { return (& $no 'file-entry' "the $k entry carries no digest and length") }
     }
     if ($files.Count -ne 3) { return (& $no 'file-entry' "the answer has $($files.Count) file entries, not three") }
     $r.bytes = [byte[]]$bytes

@@ -54,6 +54,11 @@ if mode == "hang":
     with open(log + ".pids", "w", encoding="utf-8") as f:
         f.write(f"{os.getpid()} {child.pid}")
     time.sleep(600)
+if mode == "orphan":   # ends at once with exit 0, while its child holds the output open
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    with open(log + ".pids", "w", encoding="utf-8") as f:
+        f.write(str(child.pid))
+    sys.exit(0)
 if mode == "exit255":
     sys.stderr.write("ssh: connect to host bachelor port 22: Connection timed out\n")
     sys.exit(255)
@@ -80,6 +85,11 @@ elif mode == "badmanifest": a["manifest"]["bytesBase64"] = base64.b64encode(b"{}
 elif mode == "nobusy": a["busyChecks"] = []
 elif mode == "schema": a["schema"] = "something/else"
 elif mode == "state": a["state"] = "FINE"
+elif mode == "rootarray": a = [a]
+elif mode == "schemalist": a["schema"] = [a["schema"]]
+elif mode == "fewchecks": a["busyChecks"] = [a["busyChecks"][0], a["busyChecks"][-1]]
+elif mode == "nullfile": a["files"].append(None)
+elif mode == "neglength": a["files"][1]["length"] = -1
 elif mode != "twolines": sys.exit("unknown mode " + mode)
 print(TAG + json.dumps(a))
 if mode == "twolines": print(TAG + json.dumps(a))
@@ -235,7 +245,8 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
 
     def test_a7_a8_an_answer_that_is_not_whole_or_not_to_this_request_is_no_answer(self) -> None:
         for mode, kind in {"nonce": "wrong-nonce", "host": "wrong-host", "extra": "file-entry", "dup": "file-entry", "absent": "file-entry", "wrongname": "file-entry", "nodigest": "file-entry",
-                           "badmanifest": "manifest-digest", "nobusy": "busy-unknown", "twolines": "two-lines", "schema": "unparsable", "state": "unparsable"}.items():
+                           "badmanifest": "manifest-digest", "nobusy": "busy-unknown", "twolines": "two-lines", "schema": "unparsable", "state": "unparsable",
+                           "rootarray": "unparsable", "schemalist": "unparsable", "fewchecks": "busy-unknown", "nullfile": "file-entry", "neglength": "file-entry"}.items():
             with self.subTest(mode):
                 self.assert_no_answer(self.call(mode), kind)
 
@@ -259,13 +270,14 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
             self.assertIn(f"file={self.names()['exe']} ", got["error"])
 
     def test_a9_a_program_that_never_answers_ends_at_the_wall_limit_with_its_whole_process_tree(self) -> None:
-        for mode in ("hang", "deaf"):
+        for mode in ("hang", "deaf", "orphan"):
             with self.subTest(mode):
                 self.fresh()
                 got = self.call(mode, limits={"VenueBuildCheckWallSec": 8.0, "VenueBuildCheckReserveSec": 2.0})
                 self.assert_no_answer(got, "timeout")
-                self.assertLess(got["sec"], 14, got)
-                if mode == "hang":
+                self.assertIn("(its process tree was ended)", got["error"])
+                self.assertLessEqual(got["wallMs"], 8000, "the end of the process tree is inside the wall limit too")
+                if mode != "deaf":
                     for pid in (self.case / "ssh-calls.jsonl.pids").read_text(encoding="utf-8").split():
                         self.assertTrue(vlb._wait_pid_gone(int(pid), 5), f"pid {pid} outlived the call")
 
@@ -279,7 +291,11 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         self.call(timeoutSec=30, artifactTimeoutSec=10)
         first, second = [c["maxSec"] for c in ssh_calls(self.case)]
         self.assertEqual(first, 75)
-        self.assertIn(second, (22, 23), "40 s less 1 s for the end of the call, less 15 s")
+        self.assertIn(second, (23, 24), "40 s less 15 s, and less what the call spent before it asked")
+        # the script is read before the room is measured: a slow read is then no part of a call that already has its limit
+        text = MODULE.read_text(encoding="utf-8")
+        body = text[text.index("function Invoke-VenueBuildCheckSsh"):text.index("function Get-VenueArtifactProblem")]
+        self.assertLess(body.index("ReadAllText($script:VenueBuildCheckRemoteScript)"), body.index("$left = $EndSec"))
 
     def test_a10_a_busy_venue_is_busy_and_no_build_file_is_opened(self) -> None:
         me, start = os.getpid(), process_start_ms(os.getpid())
@@ -310,6 +326,11 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         lease_record(self.root, "lease-own", me, start)
         self.assertEqual(self.call(allowLeaseId="lease-own")["state"], "STAGED")
         self.assertEqual(self.call(allowLeaseId="lease-other")["state"], "VENUE_BUSY")
+        # a record of another name that says it is the caller's lease is a foreign one
+        (self.root / "slot-holders" / "lease-own.lease.json").rename(self.root / "slot-holders" / "lease-foreign.lease.json")
+        got = self.call(allowLeaseId="lease-own")
+        self.assertEqual(got["state"], "VENUE_BUSY", got)
+        self.assertIn("active lease lease-foreign.lease.json", got["error"])
 
     def test_a11_a_venue_that_turns_busy_between_two_files_stops_the_hash_there(self) -> None:
         marker = str(self.root / "running" / "late.started.json").replace("'", "''")
@@ -395,7 +416,7 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
             zip_path.unlink()
         self.assert_no_answer(got, "remote-time-limit")
         self.assertIn(f"the remote limit of 1 s was reached in {zip_path.name} after ", got["error"])
-        self.assertLess(got["sec"], 38, "it ended by itself, not at the local 40 s limit")
+        self.assertLess(got["sec"], 35, "it ended by itself, not at the local limit (a 37 s wait)")
 
     def test_a20_the_remote_script_ends_itself_when_a_call_outside_the_file_reads_blocks(self) -> None:
         limits = {"VenueBuildCheckWallSec": 30.0, "VenueBuildCheckReserveSec": 29.0, **self.injected_remote("$m = & $readFile", "[Threading.Thread]::Sleep(600000)")}
@@ -487,6 +508,7 @@ class VenueBuildCheckBatchTests(vlb.VenueLeaseBatchLegPlanTests):
             (self.agent_root / "cache" / f"playback-attr-3-cuda-{self.commit_a[:12]}-build.json").unlink()
             r = self.ssh_run(self.one_item())
             self.assert_refused(r.returncode, r.stdout, r.stderr, "BUILD_NOT_STAGED")
+            self.assertNotIn("BUILD_NOT_STAGED", self.log_text(), "the share's manifest was not looked at: batch.log may be it")
 
     def test_a5_a_manifest_that_is_not_the_plans_is_refused(self) -> None:
         r = self.ssh_run(self.one_item(manifest="d" * 64))
@@ -572,6 +594,34 @@ class VenueBuildCheckBatchTests(vlb.VenueLeaseBatchLegPlanTests):
                 self.assertIn("LEG_PLAN_REFUSED reason=BUILD_CHECK_ROUTE_UNKNOWN venue=bachelor: ", r.stderr)
                 self.assertEqual((self.kinds(), ssh_calls(self.case)), ([], []))
                 self.assertFalse(self.claims.exists() and any(self.claims.iterdir()), "nothing is claimed")
+                self.assertNotIn("BUILD_CHECK_ROUTE_UNKNOWN", self.log_text(), "no manifest was looked at yet: batch.log may be one")
+
+    def patched_runner(self, old: str, new: str) -> None:
+        """The runner under test, copied with the tree it reads, with ONE text replaced (a delay at a point no seam reaches)."""
+        tree = self.case / "tree" / "profiling"
+        shutil.copytree(DV.parent, tree)
+        self.plan_runner = tree / "dual-venue" / "Invoke-VenueLeaseBatch.ps1"
+        self.addCleanup(delattr, self, "plan_runner")
+        text = self.plan_runner.read_text(encoding="utf-8")
+        self.assertEqual(text.count(old), 1, old)
+        self.plan_runner.write_text(text.replace(old, new), encoding="utf-8")
+
+    def test_a10_a_wait_that_wakes_too_late_for_another_call_still_says_the_venue_was_busy(self) -> None:
+        (self.agent_root / "running" / "j1.started.json").write_text("{}", encoding="utf-8")
+        self.patched_runner("Start-Sleep -Milliseconds ([int]($againSec * 1000.0))", "Start-Sleep -Seconds 12")
+        r = self.ssh_run(self.one_item(), "pass", "-ClaimTtlSec", "60", "-ClaimRenewSec", "25")
+        self.assert_refused(r.returncode, r.stdout, r.stderr, "VENUE_BUSY")
+        self.assertEqual(len(ssh_calls(self.case)), 2, "the preflight and one call of the claim guard")
+
+    def test_a15_the_open_guards_ssh_time_counts_from_the_opens_result_and_ends_before_the_agents_idle_bound(self) -> None:
+        # the running agent releases an idle lease after 38 s; less -ProbeIdleMarginSec 5 and the 10 s spent since the result, 23 s are left: under the 25 s a call needs
+        self.patched_runner("        $b.openOutcome = $op.outcome\n", "        $b.openOutcome = $op.outcome; Start-Sleep -Seconds 10\n")
+        r = self.ssh_run(self.one_item(), "pass", "-ProbeIdleMarginSec", "5", FAKE_IDLE_SEC="38")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("reason=BUILD_CHECK_NO_ANSWER ", r.stderr)
+        self.assertIn("kind=no-room ", r.stderr)
+        self.assertEqual(len(ssh_calls(self.case)), 2, "no call in the open guard")
+        self.assertEqual([k.split(":")[0] for k in self.kinds()], ["OPEN", "CLOSE"])
 
     def test_a17_the_share_route_is_said_and_makes_no_ssh_call(self) -> None:
         for label, extra, reason in (("setting", True, "seam"), ("another agent share", False, "agent-share-override")):

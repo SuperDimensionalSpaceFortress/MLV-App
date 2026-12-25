@@ -54,7 +54,8 @@ $testBusy = {
                 $rec = $null
                 try { $rec = $text | ConvertFrom-Json -ErrorAction Stop } catch { $rec = $null }
                 if ($rec -isnot [Management.Automation.PSCustomObject]) { $unknown = "lease record $leaf is not one JSON object"; continue }
-                if ($allowLeaseId -and $rec.id -is [string] -and [string]::Equals($rec.id, $allowLeaseId, [StringComparison]::Ordinal)) { continue }
+                # the caller's own lease: the agent names the file by the id it writes inside, so both must say so (a record of another name is never exempt for what it claims to be)
+                if ($allowLeaseId -and $rec.id -is [string] -and [string]::Equals($rec.id, $allowLeaseId, [StringComparison]::Ordinal) -and [string]::Equals($leaf, "$allowLeaseId.lease.json", [StringComparison]::OrdinalIgnoreCase)) { continue }
                 if (-not ($rec.pid -is [int] -or $rec.pid -is [long]) -or $rec.pid -le 0 -or $rec.pid -gt [int]::MaxValue) { $unknown = "lease record $leaf names no usable pid"; continue }
                 $proc = $null
                 try { $proc = [Diagnostics.Process]::GetProcessById([int]$rec.pid) }
