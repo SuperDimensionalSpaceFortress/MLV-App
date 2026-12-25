@@ -103,6 +103,8 @@ public:
         QString scene, wbSource, wbDecision, warning;
         int baseTemperature = 6000, baseTint = 0;
         bool processed = false, wbValid = false, autoChroma = false, fallback = false;
+        // Valid only for a fresh, fully measured dynamic cut. Saved keys are not measurements.
+        int measuredFirst = -1, measuredLast = -1, measuredAnchor = -1;
     };
     static bool applyHeadlessLookAssist(ReceiptSettings *receipt, mlvObject_t *video,
                                         processingObject_t *processing, uint32_t frame,
@@ -253,7 +255,8 @@ public:
                                              lookassist::LookAssistKeyframeCurve *outCurve,
                                              const std::function<bool()> &isCancelled = nullptr,
                                              const std::function<void(int completed, int total)> &progressCallback = nullptr,
-                                             const std::vector<mlvObject_t *> &parallelMlvObjects = {});
+                                             const std::vector<mlvObject_t *> &parallelMlvObjects = {},
+                                             bool *allSamplesMeasured = nullptr);
 
     /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
      * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff

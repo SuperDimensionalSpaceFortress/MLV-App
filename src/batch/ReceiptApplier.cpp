@@ -722,7 +722,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                 receipt->setDualIso( 0 );
             }
         }
-        else if( requestedDualIsoMode != 2 )
+        else if( requestedDualIsoMode != 2
+              && !( requestedDualIsoMode == DISO_20BIT && receipt->dualIsoForced() == DISO_FORCED ) )
         {
             receipt->setDualIso( 0 );
         }
@@ -748,8 +749,20 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         {
             mlvObject->llrawproc->diso_pattern = 0;
             mlvObject->llrawproc->diso_auto_correction = -2;
-            mlvObject->llrawproc->diso_ev_correction = 1;
-            mlvObject->llrawproc->diso_black_delta = -1;
+            const int evSliderVal = receipt->dualIsoEvCorrection();
+            const int bdSliderVal = receipt->dualIsoBlackDelta();
+            if( requestedDualIsoMode == DISO_20BIT
+             && ( evSliderVal == 1 || ( evSliderVal <= -100 && evSliderVal >= -1200 ) )
+             && bdSliderVal >= -1 && bdSliderVal <= 100 )
+            {
+                mlvObject->llrawproc->diso_ev_correction = evSliderVal == 1 ? 1.0 : evSliderVal / 200.0;
+                mlvObject->llrawproc->diso_black_delta = bdSliderVal;
+            }
+            else
+            {
+                mlvObject->llrawproc->diso_ev_correction = 1;
+                mlvObject->llrawproc->diso_black_delta = -1;
+            }
         }
     }
     else
@@ -1476,6 +1489,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                              bool masterScenePass, AnalysisResult *result,
                                              const QString &evidenceId)
 {
+    if( result ) *result = AnalysisResult{};
     static const bool s_noLookAssist =
         qEnvironmentVariableIntValue( "MLVAPP_NO_LOOK_ASSIST" ) != 0;
     if( s_noLookAssist || !receipt || !mlvObject || !processingObject || !receipt->lookAssistEnabled() )
@@ -2263,6 +2277,7 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
             anchorKeyframe.tint = finalTint;
             const LookAssistWhiteBalanceBounds wbBounds = lookAssistWhiteBalanceBounds( stats, scene );
             LookAssistKeyframeCurve dynamicCurve;
+            bool measuredCut = false;
             if( sampleDynamicLookAssistCurve( mlvObject,
                                               processingObject,
                                               cutIn0,
@@ -2272,9 +2287,15 @@ bool ReceiptApplier::applyHeadlessLookAssist(ReceiptSettings *receipt,
                                               colorDownscaleFactor,
                                               1,
                                               LookAssistDynamicConfig(),
-                                              &dynamicCurve )
+                                              &dynamicCurve, nullptr, nullptr, {}, &measuredCut )
                 && !dynamicCurve.isEmpty() )
             {
+                if( result && measuredCut )
+                {
+                    result->measuredFirst = cutIn0;
+                    result->measuredLast = cutOut0;
+                    result->measuredAnchor = frameIndex;
+                }
                 receipt->setLookAssistKeyframes( dynamicCurve.serialize() );
                 BatchLogger::out( QStringLiteral(
                     "[BATCH] LOOK_ASSIST dynamic_curve source=sampled keyframes=%1 dynamic=%2\n" )
@@ -2388,8 +2409,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                   lookassist::LookAssistKeyframeCurve *outCurve,
                                                   const std::function<bool()> &isCancelled,
                                                   const std::function<void(int completed, int total)> &progressCallback,
-                                                  const std::vector<mlvObject_t *> &parallelMlvObjects)
+                                                  const std::vector<mlvObject_t *> &parallelMlvObjects,
+                                                  bool *allSamplesMeasured)
 {
+    if( allSamplesMeasured ) *allSamplesMeasured = false;
     if( !mlvObject || !baseProcessing || !outCurve ) return false;
     outCurve->keyframes.clear();
 
@@ -2453,10 +2476,12 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
     // Render anchor frame once to establish the target midtone luminance.
     const int anchorFrame = qBound( 0, anchorKeyframe.frameIndex, totalFrames - 1 );
     double anchorTargetMedian = 96.0;
+    double measuredAnchorMedian = 0.0;
     if( get_area_average_downscale_thumnail_with_processing_cachefree(
             mlvObject, anchorFrame, ds, cores, clone, &settings, thumb.data() ) )
     {
         const LookAssistStats anchorStats = analyzeLookAssistThumbnail( thumb.data(), width, height );
+        measuredAnchorMedian = anchorStats.median;
         if( anchorStats.median >= 8.0 )
             anchorTargetMedian = anchorStats.median;
     }
@@ -2494,6 +2519,7 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
             return sample;
         }
 
+        sample.exposureFallback = !usableLookAssistExposure( sStats.median );
         int dExp = lookAssistExposureForTarget( sStats.median, anchorTargetMedian, 0 );
         if( dExp > 0 )
         {
@@ -2567,11 +2593,11 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                 cancelled.store( true, std::memory_order_release );
                 break;
             }
-            if( progressCallback )
+            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
+            if( progressCallback )   // after the sample, as the parallel workers report theirs
             {
                 progressCallback( static_cast<int>( idx + 1 ), totalSamples );
             }
-            orderedSamples[idx] = sampleSingleFrame( mlvObject, clone, thumb, cores, sampleFrames[idx] );
         }
     }
     else
@@ -2631,6 +2657,8 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
 
     std::vector<LookAssistDynamicSample> samples;
     samples.reserve( orderedSamples.size() );
+    if( allSamplesMeasured )
+        *allSamplesMeasured = measuredLookAssistCut( measuredAnchorMedian, anchorFrame, sampleFrames, orderedSamples );
     for( const LookAssistDynamicSample &s : orderedSamples )
     {
         if( s.valid ) samples.push_back( s );

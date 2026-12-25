@@ -64,6 +64,27 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath, ReceiptSettings *re
     /* One read of the file: the Look Assist opt-out scan re-reads these bytes, never the file
      * (ReceiptXmlWalk.h; r2 adversary A3). The walk sees the same tokens as from the file. */
     QByteArray receiptBytes = file.readAll();
+    return parseReceipt(receiptBytes, receiptPath, receipt, errorMsg, parsedSha256);
+}
+
+bool ReceiptLoader::loadFromBytes(QByteArray receiptBytes,
+                                  ReceiptSettings *receipt,
+                                  QString *errorMsg)
+{
+    return parseReceipt(receiptBytes, QStringLiteral("memory"), receipt, errorMsg);
+}
+
+bool ReceiptLoader::parseReceipt(QByteArray &receiptBytes,
+                                 const QString &receiptPath,
+                                 ReceiptSettings *receipt,
+                                 QString *errorMsg, QString *parsedSha256)
+{
+    if( !receipt )
+    {
+        if( errorMsg )
+            *errorMsg = QStringLiteral("No receipt to load %1 into").arg(receiptPath);
+        return false;
+    }
     QBuffer receiptBuffer( &receiptBytes );
     receiptBuffer.open( QIODevice::ReadOnly );
     QXmlStreamReader Rxml;
@@ -75,6 +96,11 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath, ReceiptSettings *re
     ReceiptSettings loaded = *receipt;
     const ReceiptXmlWalk::ReceiptDocument document = ReceiptXmlWalk::walkReceiptDocument( &Rxml, [&]()
     {
+        if( !Rxml.namespaceUri().isEmpty() )
+        {
+            Rxml.raiseError( QStringLiteral( "<receipt> element must not use an XML namespace" ) );
+            return;
+        }
         int versionReceipt = 0;
         if( Rxml.attributes().size() != 0 )
             versionReceipt = Rxml.attributes().at(0).value().toInt();
@@ -86,11 +112,8 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath, ReceiptSettings *re
         if( errorMsg )
             *errorMsg = QStringLiteral("XML parse error in %1: %2")
                             .arg(receiptPath, document.errorString);
-        file.close();
         return false;
     }
-
-    file.close();
 
     if( !document.found )
     {
@@ -200,6 +223,23 @@ static bool readRawLevelsElement( QXmlStreamReader *Rxml, ReceiptSettings *recei
         receipt->setRawBlack( static_cast<int>( clamped ) );
     }
     else receipt->setRawWhite( value );
+    return true;
+}
+
+/* Read a Dual ISO integer element strictly: invalid or overflowing text raises
+ * an XML error so loadFromFile refuses the receipt instead of substituting 0
+ * (which mimics an explicit black delta of 0 or a non-forced clip). */
+static bool readCheckedDualIsoIntElement( QXmlStreamReader *Rxml, int *value )
+{
+    const QString name = Rxml->name().toString();
+    bool ok = false;
+    const int parsed = Rxml->readElementText().trimmed().toInt( &ok );
+    if( !ok )
+    {
+        Rxml->raiseError( QStringLiteral( "<%1> is not an integer" ).arg( name ) );
+        return false;
+    }
+    *value = parsed;
     return true;
 }
 
@@ -580,57 +620,73 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
             receipt->setDeflickerTarget( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoForced" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoForced" ) )
         {
-            receipt->setDualIsoForced( Rxml->readElementText().toInt() );
+            int value = 0;
+            if( readCheckedDualIsoIntElement( Rxml, &value ) )
+            {
+                if( value < -1 || value > DISO_VALID )
+                    Rxml->raiseError( QStringLiteral( "<dualIsoForced> out of range: %1" ).arg( value ) );
+                else
+                    receipt->setDualIsoForced( value );
+            }
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIso" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIso" ) )
         {
-            receipt->setDualIso( Rxml->readElementText().toInt() );
+            int value = 0;
+            if( readCheckedDualIsoIntElement( Rxml, &value ) )
+            {
+                if( value < DISO_OFF || value > DISO_FAST )
+                    Rxml->raiseError( QStringLiteral( "<dualIso> out of range: %1" ).arg( value ) );
+                else
+                    receipt->setDualIso( value );
+            }
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoAutoCorrected" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoAutoCorrected" ) )
         {
             receipt->setDualIsoAutoCorrected( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoPattern" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoPattern" ) )
         {
             receipt->setDualIsoPattern( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoEvCorrection" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoEvCorrection" ) )
         {
             receipt->setDualIsoEvCorrection( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoBlackDelta" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoBlackDelta" ) )
         {
-            receipt->setDualIsoBlackDelta( Rxml->readElementText().toInt() );
+            int value = 0;
+            if( readCheckedDualIsoIntElement( Rxml, &value ) )
+                receipt->setDualIsoBlackDelta( value );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoInterpolation" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoInterpolation" ) )
         {
             receipt->setDualIsoInterpolation( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoAliasMap" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoAliasMap" ) )
         {
             receipt->setDualIsoAliasMap( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoFrBlending" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoFrBlending" ) )
         {
             receipt->setDualIsoFrBlending( Rxml->readElementText().toInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoWhite" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoWhite" ) )
         {
             receipt->setDualIsoWhite( Rxml->readElementText().toUInt() );
             Rxml->readNext();
         }
-        else if( Rxml->isStartElement() && Rxml->name() == QString( "dualIsoBlack" ) )
+        else if( Rxml->isStartElement() && Rxml->namespaceUri().isEmpty() && Rxml->name() == QString( "dualIsoBlack" ) )
         {
             receipt->setDualIsoBlack( Rxml->readElementText().toUInt() );
             Rxml->readNext();

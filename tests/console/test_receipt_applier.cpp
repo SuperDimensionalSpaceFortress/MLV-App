@@ -1,10 +1,12 @@
 #include "../common/minitest.h"
 #include "../common/hash_helpers.h"
+#include <QCryptographicHash>
 #include "../common/repo_paths.h"
 #include "../common/test_artifacts.h"
 
 #include "../../platform/qt/ReceiptSettings.h"
 #include "../../src/batch/ReceiptApplier.h"
+#include "../../src/batch/ReceiptSafety.h"
 #include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/ReceiptLoader.h"
 #include "../../src/batch/BatchContext.h"
@@ -79,6 +81,26 @@ static void destroy_runtime_objects(mlvObject_t * video)
     video->cached_frames = nullptr;
 }
 
+TEST(ReceiptApplier, FileDigestMatchesParsedBytesAndInMemoryGrade)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile file(dir.filePath(QStringLiteral("grade.mrp")));
+    const QByteArray xml("<receipt version=\"4\">\r\n<temperature>4610</temperature></receipt>\r\n");
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(xml.size(), file.write(xml));
+    file.close();
+    ReceiptSettings disk, memory;
+    QString digest, error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(file.fileName(), &disk, &error, &digest));
+    ASSERT_TRUE(ReceiptLoader::loadFromBytes(xml, &memory, &error));
+    ASSERT_EQ(4610, disk.temperature());
+    ASSERT_EQ(disk.temperature(), memory.temperature());
+    // QFile::Text normalizes CRLF before parsing, as does the exported receipt verifier.
+    const QByteArray parsed = QByteArray(xml).replace("\r\n", "\n");
+    ASSERT_TRUE(digest == QString::fromLatin1(QCryptographicHash::hash(parsed, QCryptographicHash::Sha256).toHex()));
+}
+
 TEST(ReceiptApplier, PrivateAnalysisStartsWithTheReceiptExrMode)
 {
     auto video = std::make_unique<mlvObject_t>();
@@ -113,6 +135,61 @@ TEST(ReceiptApplier, PrivateAnalysisStartsWithTheReceiptExrMode)
         }
         ASSERT_EQ(1 - initial, processing->exr_mode);
     }
+}
+
+TEST(ReceiptApplier, RenderedForcedHqUsesClipHistogramAndRejectsUnresolvedFrames)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile file(dir.filePath(QStringLiteral("forced.mrp")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    const QByteArray xml("<receipt version=\"4\"><dualIso>1</dualIso></receipt>");
+    ASSERT_EQ(xml.size(), file.write(xml));
+    file.close();
+
+    ReceiptSettings receipt;
+    QString error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(file.fileName(), &receipt, &error));
+    ASSERT_EQ(DISO_FORCED, receipt.dualIsoForced());
+    ASSERT_EQ(1, receipt.dualIsoEvCorrection());
+    ASSERT_EQ(-1, receipt.dualIsoBlackDelta());
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_runtime_objects(video.get(), raw.get(), processing.get());
+    raw->diso_auto_correction = -1;
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    ASSERT_EQ(DISO_FORCED, raw->diso_validity);
+    ASSERT_EQ(DISO_20BIT, raw->dual_iso);
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    ASSERT_EQ(-2, raw->diso_auto_correction);
+    ASSERT_EQ(1.0, raw->diso_ev_correction);
+    ASSERT_EQ(-1, raw->diso_black_delta);
+
+    receipt.setDualIsoEvCorrection(0);
+    receipt.setDualIsoBlackDelta(0);
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    receipt.setDualIsoEvCorrection(-99);
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    receipt.setDualIsoEvCorrection(-100);
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    ASSERT_EQ(-0.5, raw->diso_ev_correction);
+    ASSERT_EQ(0, raw->diso_black_delta);
+    receipt.setDualIsoEvCorrection(-1201);
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    receipt.setDualIsoEvCorrection(-1200);
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->fix_raw = 0;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->fix_raw = 1;
+    raw->dual_iso = DISO_OFF;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->dual_iso = DISO_FAST;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    raw->dual_iso = DISO_20BIT;
+    raw->diso_validity = DISO_VALID;
+    ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+    destroy_runtime_objects(video.get());
 }
 
 TEST(ReceiptApplier, FastProxyReceiptMapsToRuntimeState)
@@ -7157,4 +7234,176 @@ TEST(ReceiptApplier, IndoorTungstenRefineWiringParityAcrossGuiAndHeadless)
     ASSERT_TRUE(applierSrc.contains(QStringLiteral("wbRequest.rotated180 = ( processingObject && processingObject->transformation == TR_ROT180 );")));
     ASSERT_TRUE(applierSrc.contains(QStringLiteral("const LookAssistAutoWhiteBalancePatch &loggedAutoWbPatch =\n        ( wb.tungstenRefined && wb.tungstenPatch.valid ) ? wb.tungstenPatch : autoWbPatch;")));
     ASSERT_TRUE(applierSrc.contains(QStringLiteral("[BATCH] LOOK_ASSIST tungsten_refine frame=%1")));
+}
+
+TEST(ReceiptApplier, ForcedHqFrameOutcomeClassifiesKnownBadUnknownAsWarningOnly)
+{
+    ASSERT_EQ(FORCED_HQ_FRAME_OK,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_APPLIED, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_OK,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_APPLIED, 1));
+    ASSERT_EQ(FORCED_HQ_FRAME_WARN_UNREADABLE,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_UNKNOWN, 1));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_UNKNOWN, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_APPLIED, 1));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED, 0));
+    ASSERT_EQ(FORCED_HQ_FRAME_STOP,
+              receiptClassifyForcedHqFrameOutcome(LLRP_DUAL_ISO_OUTCOME_NOT_ATTEMPTED, 1));
+}
+
+TEST(ReceiptApplier, ForcedHqAutoEvXmlRejectsOverflowAndMalformedBlackDelta)
+{
+    QTemporaryDir tmpDir;
+    ASSERT_TRUE(tmpDir.isValid());
+    auto loadAndPrepare = [&](const QByteArray &xml, ReceiptSettings *receipt, mlvObject_t *clip, llrawprocObject_t *raw, bool *loadedOut) {
+        const QString path = tmpDir.filePath(QStringLiteral("forced-hq-check.mrp"));
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) return false;
+        if (f.write(xml) != xml.size()) return false;
+        f.close();
+        QString err;
+        *clip = {};
+        *raw = {};
+        clip->llrawproc = raw;
+        raw->fix_raw = 1;
+        raw->diso_validity = DISO_FORCED;
+        raw->dual_iso = DISO_20BIT;
+        const bool loaded = ReceiptLoader::loadFromFile(path, receipt, &err);
+        if (loadedOut) *loadedOut = loaded;
+        return loaded && receiptPrepareForcedHqRender(receipt, clip);
+    };
+
+    // Blocker A1: automatic EV with overflowing/malformed black delta must fail before encoding.
+    const char *const rejectedXml[] = {
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>2147483648</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>-2147483649</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>bad</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta></dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>2147483647</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>-2</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoBlackDelta>101</dualIsoBlackDelta></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoForced>true</dualIsoForced></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso><dualIsoForced>3</dualIsoForced></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced><dualIso>2147483648</dualIso></receipt>",
+        "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced><dualIso>3</dualIso></receipt>",
+        "<receipt xmlns=\"urn:receipt\" version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced><dualIso>1</dualIso><dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>",
+    };
+    for (const char *xml : rejectedXml)
+    {
+        ReceiptSettings receipt;
+        mlvObject_t clip = {};
+        llrawprocObject_t raw = {};
+        bool loaded = false;
+        ASSERT_FALSE(loadAndPrepare(QByteArray(xml), &receipt, &clip, &raw, &loaded));
+        ASSERT_EQ(0, raw.diso_auto_correction);
+    }
+
+    // Omitted black delta stays -1 (histogram auto), explicit 0 stays 0 (manual).
+    {
+        ReceiptSettings receipt;
+        mlvObject_t clip = {};
+        llrawprocObject_t raw = {};
+        bool loaded = false;
+        ASSERT_TRUE(loadAndPrepare(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso></receipt>"),
+            &receipt, &clip, &raw, &loaded));
+        ASSERT_TRUE(loaded);
+        ASSERT_EQ(-1, receipt.dualIsoBlackDelta());
+        ASSERT_EQ(-2, raw.diso_auto_correction);
+        ASSERT_NEAR(1.0, raw.diso_ev_correction, 1e-9);
+        ASSERT_EQ(-1, raw.diso_black_delta);
+    }
+    {
+        ReceiptSettings receipt;
+        mlvObject_t clip = {};
+        llrawprocObject_t raw = {};
+        bool loaded = false;
+        ASSERT_TRUE(loadAndPrepare(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"),
+            &receipt, &clip, &raw, &loaded));
+        ASSERT_TRUE(loaded);
+        ASSERT_EQ(0, receipt.dualIsoBlackDelta());
+        ASSERT_EQ(-2, raw.diso_auto_correction);
+        ASSERT_NEAR(1.0, raw.diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw.diso_black_delta);
+    }
+}
+
+TEST(ReceiptApplier, ForcedHqEqualIsoDetectedPairAndAutoCorrectedOffPreserveCalibration)
+{
+    // A1: equal ISO pair reports DISO_VALID in llrawproc.c:9538 but is NOT usable.
+    {
+        auto video = std::make_unique<mlvObject_t>();
+        auto raw = std::make_unique<llrawprocObject_t>();
+        auto processing = std::make_unique<processingObject_t>();
+        seed_runtime_objects(video.get(), raw.get(), processing.get());
+        video->EXPO.isoValue = 800;
+        video->DISO.blockType[0] = 'D';
+        video->DISO.dualMode = 1;
+        video->DISO.isoValue = 800;
+        raw->diso_validity = DISO_VALID;
+        raw->diso1 = 800;
+        raw->diso2 = 800;
+        ASSERT_EQ(DISO_VALID, llrpGetDualIsoValidity(video.get()));
+        ASSERT_FALSE(receiptHasUsableDetectedDualIsoPair(video.get()));
+
+        ReceiptSettings receipt;
+        receipt.setRawFixesEnabled(true);
+        receipt.setDualIsoForced(DISO_FORCED);
+        receipt.setDualIso(DISO_20BIT);
+        receipt.setDualIsoAutoCorrected(1);
+        receipt.setDualIsoEvCorrection(-200);
+        receipt.setDualIsoBlackDelta(0);
+        // BatchRunner promotes equal-ISO DISO_VALID to DISO_FORCED before applyToMlv.
+        llrpSetDualIsoValidity(video.get(), 1);
+        ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+        ASSERT_EQ(DISO_FORCED, raw->diso_validity);
+        ASSERT_EQ(DISO_20BIT, raw->dual_iso);
+        ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+        ASSERT_NEAR(-1.0, raw->diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw->diso_black_delta);
+
+        // Distinct valid ISO pair remains usable.
+        raw->diso_validity = DISO_VALID;
+        raw->diso1 = 100;
+        raw->diso2 = 800;
+        ASSERT_EQ(DISO_VALID, llrpGetDualIsoValidity(video.get()));
+        ASSERT_TRUE(receiptHasUsableDetectedDualIsoPair(video.get()));
+        destroy_runtime_objects(video.get());
+    }
+
+    // A2: explicit forced HQ with dualIsoAutoCorrected=0 preserves mode and usable manual calibration.
+    {
+        auto video = std::make_unique<mlvObject_t>();
+        auto raw = std::make_unique<llrawprocObject_t>();
+        auto processing = std::make_unique<processingObject_t>();
+        seed_runtime_objects(video.get(), raw.get(), processing.get());
+        ReceiptSettings receipt;
+        receipt.setRawFixesEnabled(true);
+        receipt.setDualIsoForced(DISO_FORCED);
+        receipt.setDualIso(DISO_20BIT);
+        receipt.setDualIsoAutoCorrected(0);
+        receipt.setDualIsoEvCorrection(-200);
+        receipt.setDualIsoBlackDelta(0);
+        ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+        ASSERT_EQ(DISO_20BIT, receipt.dualIso());
+        ASSERT_EQ(DISO_20BIT, raw->dual_iso);
+        ASSERT_EQ(DISO_FORCED, raw->diso_validity);
+        ASSERT_NEAR(-1.0, raw->diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw->diso_black_delta);
+        ASSERT_TRUE(receiptPrepareForcedHqRender(&receipt, video.get()));
+        ASSERT_NEAR(-1.0, raw->diso_ev_correction, 1e-9);
+        ASSERT_EQ(0, raw->diso_black_delta);
+
+        // Invalid EV (0) with autoCorrected=0 is still rejected by receiptPrepareForcedHqRender.
+        receipt.setDualIsoEvCorrection(0);
+        ASSERT_FALSE(receiptPrepareForcedHqRender(&receipt, video.get()));
+        destroy_runtime_objects(video.get());
+    }
 }

@@ -2665,6 +2665,57 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         self.assertIsNotNone(code)
         self.assertEqual(cfg["refusalExitCode"], int(code.group(1)))
 
+    @staticmethod
+    def _venue_label_problems(header_text: str, venues: dict) -> list:
+        """PLAYBACK-SUMMARY-SELF-DESCRIBING-1: kVenueLabels (host, label) against venues.json (expectedHost, venue id), both directions."""
+        block = re.search(r"kVenueLabels\[\]\s*=\s*\{(.*?)\n\};", header_text, re.DOTALL)
+        if block is None:
+            return ["kVenueLabels[] not found"]
+        # only what the compiler sees: a row in a comment is no row (no host or label holds a comment opener)
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", " ", block.group(1), flags=re.DOTALL)
+        table = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', body)
+        wanted = {(v["expectedHost"], venue_id) for venue_id, v in venues.items()}
+        problems = [f"in the app only: {row}" for row in sorted(set(table) - wanted)]
+        problems += [f"in venues.json only: {row}" for row in sorted(wanted - set(table))]
+        if len(table) != len(set(table)) or len(table) != body.count("{"):
+            problems.append("a kVenueLabels row is repeated or unreadable")
+        if re.search(r"^\s*#", body, re.MULTILINE):
+            problems.append("a preprocessor line inside kVenueLabels")
+        declared = len(re.findall(r"\bkVenueLabels\s*\[", header_text))
+        if declared != 1:
+            problems.append(f"kVenueLabels is declared {declared} times")
+        return problems
+
+    def test_the_host_label_table_equals_venues_json(self):
+        text = GUARD_HEADER.read_text(encoding="utf-8")
+        venues = json.loads(VENUES_JSON.read_text(encoding="utf-8"))["venues"]
+        self.assertTrue(venues)
+        self.assertEqual([], self._venue_label_problems(text, venues))
+        # the label the app gives the hub and the two fallbacks can never be a venue id
+        self.assertEqual(set(), {"hub", "other", "unknown"} & set(venues))
+        # and the comparison can fail: a venue added on one side only, or a changed host or id, is named
+        added = dict(venues, **{"new-venue": {"expectedHost": "NEW-HOST"}})
+        self.assertEqual(["in venues.json only: ('NEW-HOST', 'new-venue')"], self._venue_label_problems(text, added))
+        removed = {k: v for k, v in venues.items() if k != "bachelor"}
+        self.assertEqual(["in the app only: ('BACHELOR', 'bachelor')"], self._venue_label_problems(text, removed))
+        renamed = dict(venues, bachelor=dict(venues["bachelor"], expectedHost="BACHELOR-2"))
+        self.assertEqual(2, len(self._venue_label_problems(text, renamed)))
+        # a row that is only in a comment is not in the app
+        for row in ('    // { "NEW-HOST", "new-venue" },', '    /* { "NEW-HOST", "new-venue" }, */'):
+            commented = text.replace("kVenueLabels[] = {\n", "kVenueLabels[] = {\n" + row + "\n")
+            self.assertNotEqual(text, commented)
+            self.assertEqual(["in venues.json only: ('NEW-HOST', 'new-venue')"], self._venue_label_problems(commented, added), row)
+        # a row the preprocessor can drop is not proven to be in the app (sol key on 75e72feb)
+        bachelor = '    { "BACHELOR", "bachelor" },\n'
+        disabled = text.replace(bachelor, "#if 0\n" + bachelor + "#endif\n")
+        self.assertNotEqual(text, disabled)
+        self.assertEqual(["a preprocessor line inside kVenueLabels"], self._venue_label_problems(disabled, venues))
+        # nor is a whole table under #if 0 with another one, spelled differently, under #else (adversary 09a0f686:A4)
+        table = re.search(r"inline constexpr VenueLabel kVenueLabels\[\].*?\n\};\n", text, re.DOTALL).group(0)
+        other = table.replace("kVenueLabels[]", "kVenueLabels [ ]").replace('"bachelor"', '"shadow"')
+        shadowed = text.replace(table, "#if 0\n" + table + "#else\n" + other + "#endif\n")
+        self.assertEqual(["kVenueLabels is declared 2 times"], self._venue_label_problems(shadowed, venues))
+
     def test_every_launcher_guard_equals_the_file(self):
         cfg = _config()
         for name in GUARDED_LAUNCHERS:

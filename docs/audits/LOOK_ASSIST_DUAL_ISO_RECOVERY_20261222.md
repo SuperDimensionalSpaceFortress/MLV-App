@@ -709,3 +709,28 @@ partition checks each covered 10,220 tests across 934 classes.
 The allocation test covers optional analysis, where the caller checks
 for a missing processing object. Older unconditional batch initialization
 still assumes success. That separate limitation predates this change.
+
+### Integrate playback preparation and forced Dual ISO export
+
+The first integrated trial matched all three MP4 hashes, yet the GUI
+receipt missed both measured curves. Waiting for the second sampling
+pass alone still collapsed a five-key measurement into a single key.
+The GUI now carries forward a fresh private measurement after checking
+the handles, visit and sampler generation. The existing playback checks
+still require a matching cut, anchor and curve. A saved curve alone
+cannot satisfy those checks. Receipt evidence waits for readiness before
+timing the render and checks it again before serialization.
+
+The profile and batch verification now agree on the three sampled
+frames of every clip, with the same five keys for M25-1159 and the same
+constant key for M04-0830. M25-1256 uses the safety fallback. The three
+120-frame files match the previously verified exports byte for byte.
+The last profile markers preceded exit by 579, 229 and 397 ms for
+M04-0830, M25-1159 and M25-1256 respectively.
+
+The file loader returns the digest of its parsed XML, including newline
+normalization. The in-memory path shares the parser. Normal forced HQ
+exports keep the existing warning for a known unreadable frame. Evidence
+runs reject that placeholder. The targeted test suites passed 496 console
+cases and 254 Python cases. Both platform partitions covered 10,323 tests
+across 946 classes. All 13 pipeline tests passed against the existing references.

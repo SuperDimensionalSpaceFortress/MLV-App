@@ -8,6 +8,7 @@
 #include "BatchResume.h"
 #include "ReceiptLoader.h"
 #include "ReceiptApplier.h"
+#include "ReceiptSafety.h"
 #include "RawLevelsValidator.h"
 #include "ReceiptGradeApplier.h"
 #include "DebayerAdvisorClip.h"
@@ -1128,7 +1129,24 @@ int BatchRunner::exportRenderedVideoFile(
     /* ---- Receipt -> pipeline, the same call the CDNG runner makes ------- */
     knowReceiptStrings( receipt, mlvPath ); /* F5: dark-frame warnings and the GRADE transfer text below */
     const rawlevels::Policy rawLevelsPolicy = rawlevels::importPolicy( BatchContext::rawLevelsValidate() );
+    const bool requireForcedHq = receipt->dualIso() == DISO_20BIT
+                              && receipt->dualIsoForced() == DISO_FORCED
+                              && !receiptHasUsableDetectedDualIsoPair( mlvObject );
+    if( requireForcedHq && llrpGetDualIsoValidity( mlvObject ) == DISO_VALID )
+    {
+        /* Equal-ISO DISO blocks report DISO_VALID in llrawproc.c:9538; force
+         * validity before applyToMlv so the sanitizer preserves explicit
+         * forced-HQ calibration instead of turning reconstruction off. */
+        llrpSetDualIsoValidity( mlvObject, 1 );
+    }
     ReceiptApplier::applyToMlv( receipt, mlvObject, processingObject, &rawLevelsPolicy );
+    if( requireForcedHq && !receiptPrepareForcedHqRender( receipt, mlvObject ) )
+    {
+        BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_INVALID clip=%1 forced HQ requires raw fixes and valid or automatic calibration.\n").arg(baseName));
+        freeMlvObject( mlvObject );
+        freeProcessingObject( processingObject );
+        return 4;
+    }
 
     /* Look Assist, in the same state and on the same clip-wide anchor frame CDNG analyses
      * (exportSingleFile), so both routes reach the same verdict. Look Assist writes its
@@ -1400,6 +1418,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     const int workerThreads = mlvappEffectiveWorkerThreadCount();
     bool writeFailed = false;
+    bool reconstructionFailed = false;
     uint32_t framesWritten = 0;
     /* EXPORT-RENDER-PIPE-TIMING-1: under MLVAPP_STAGE_TIMING only (the flag read once, here), export_scale and
      * export_pipe_write per frame on the index processed16_total is noted with, export_pipe_drain and export_verify
@@ -1424,15 +1443,41 @@ int BatchRunner::exportRenderedVideoFile(
                 renderedDynamicCurve, processingObject, static_cast<int>( frameIndex ), &renderedDynamicState );
         }
 
+        bool warnUnreadableFrame = false;
         {
             ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                 renderedDynamicActive, processingObject );
+            /* A prior Look Assist sample or cached result cannot attest to this frame. */
+            if( requireForcedHq ) llrpResetLastRunTimingForCurrentThread();
             getMlvProcessedFrame16( mlvObject, frameIndex, frameBuffer, workerThreads );
-            if( mlvLastRenderDecodeFailed() )
+            if( requireForcedHq )
             {
-                BatchLogger::err( QStringLiteral("[BATCH] ERROR: Frame decode failed at %1\n").arg( frameIndex ) );
-                writeFailed = true;
-                break;
+                const int dualIsoOutcome = llrpGetLastDualIsoOutcome();
+                const int frameBad = mlvFrameIsKnownBad( mlvObject, frameIndex );
+                const ForcedHqFrameAction action =
+                    receiptClassifyForcedHqFrameOutcome( dualIsoOutcome, frameBad );
+                if( action == FORCED_HQ_FRAME_WARN_UNREADABLE )
+                {
+                    warnUnreadableFrame = true;
+                }
+                else if( action == FORCED_HQ_FRAME_STOP )
+                {
+                    BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_DUAL_ISO_NOT_APPLIED clip=%1 frame=%2\n")
+                        .arg(baseName, QString::number(frameIndex)));
+                    reconstructionFailed = true;
+                    break;
+                }
+            }
+            if( mlvLastRenderDecodeFailed() || warnUnreadableFrame )
+            {
+                // Preserve the forced-HQ placeholder policy only for ordinary exports.
+                // A placeholder cannot establish pixel parity, even if decode returned success.
+                if( evidenceMode || !warnUnreadableFrame )
+                {
+                    BatchLogger::err( QStringLiteral("[BATCH] ERROR: Frame decode failed at %1\n").arg( frameIndex ) );
+                    writeFailed = true;
+                    break;
+                }
             }
         }
 
@@ -1482,6 +1527,11 @@ int BatchRunner::exportRenderedVideoFile(
             writeFailed = true;
             break;
         }
+        if( warnUnreadableFrame )
+        {
+            BatchLogger::err(QStringLiteral("[BATCH] WARNING: RENDER_DUAL_ISO_UNREADABLE_FRAME clip=%1 frame=%2 outcome=UNKNOWN submitted=as-master\n")
+                .arg(baseName, QString::number(frameIndex)));
+        }
 
         framesWritten++;
         if( framesWritten == 1 && adviceOut ) *adviceOut = verdict; /* r13 B1: the pick has now rendered a frame */
@@ -1502,7 +1552,7 @@ int BatchRunner::exportRenderedVideoFile(
 
     const bool cancelled = BatchRenderCancelScope::cancelled();
     bool encoded = false;
-    if( cancelled || writeFailed )
+    if( cancelled || writeFailed || reconstructionFailed )
         pipeline.cancel();
     else
     {
@@ -1527,6 +1577,15 @@ int BatchRunner::exportRenderedVideoFile(
         return 4;
     };
     if( cancelled || BatchRenderCancelScope::cancelled() ) return cancelAfterEncode();
+
+    if( reconstructionFailed )
+    {
+        const QString removed = removeRenderedPartial( partialPath );
+        BatchLogger::err(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=%1 frames=%2/%3 partial_removed=%4\n")
+            .arg(baseName, QString::number(framesWritten), QString::number(framesToExport),
+                 removed.isEmpty() ? QStringLiteral("none") : removed));
+        return 4;
+    }
 
     if( writeFailed || !encoded )
     {
@@ -2213,11 +2272,15 @@ int BatchRunner::run(const QString &inputPath, const QString &outputPath)
                 }
                 else
                 {
-                    BatchLogger::err(QStringLiteral("[BATCH] WARNING default receipt failed to parse: %1 (using defaults)\n").arg(errMsg));
-                    /* r2 pass 3 A6 (f89f0590): "using defaults" means the defaults: a parse that failed part-way has
-                     * already written fields (RAW provenance among them) into the receipt, so it starts over. */
+                    /* Fail closed on an existing implicit default receipt that fails
+                     * validation, matching explicit --receipt and --default-receipt. */
+                    if( !jobRun )
+                    {
+                        BatchLogger::err(QStringLiteral("[BATCH] ERROR: default receipt failed to parse: %1\n").arg(errMsg));
+                        return 5;
+                    }
+                    jobReceiptError = QStringLiteral("default receipt failed to parse: %1").arg(errMsg);
                     receipt = ReceiptSettings();
-                    BatchLogger::out(QStringLiteral("[BATCH] RECEIPT source=none (using defaults)\n"));
                 }
             }
             else
