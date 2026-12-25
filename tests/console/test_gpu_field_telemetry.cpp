@@ -53,14 +53,24 @@ namespace
 {
 namespace core = GpuFieldTelemetryCore;
 
+// LOADER-GUARD-TOKENS-1 r3 (adversary ca0bf74b:A1): a source file with the line ends GCC reads: CRLF, LF, and a CR on its own.
+// QIODevice::Text drops a lone CR, which runs the live line after a `//` comment into the comment.
+QString readSourceFile(const QString & path)
+{
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    QTextStream stream(&file);
+    QString text = stream.readAll();
+    text.replace(QLatin1String("\r\n"), QLatin1String("\n"));
+    text.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    return text;
+}
+
 QString readRepoFile(const QString & relativePath)
 {
     const QString path = repo_file_path(relativePath);
     ASSERT_FALSE(path.isEmpty());
-    QFile file(path);
-    ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
-    QTextStream stream(&file);
-    return stream.readAll();
+    return readSourceFile(path);
 }
 
 std::string readFile(const std::filesystem::path & path)
@@ -1498,13 +1508,132 @@ TEST(GpuFieldTelemetry, TheSequenceWordIsTheNewestNotesCountWithNoLock)
 namespace
 {
 // The text from `signature` to the end of its function (the first "\n}\n" after it); empty when absent. Unlike functionText
-// above (which asserts), a mutant that loses the signature reads as empty here.
+// above (which asserts), a mutant that loses the signature reads as empty here. LOADER-GUARD-TOKENS-1 r3 (adversary
+// ca0bf74b:A4): both are looked for in `code`, codeOnly(source), so a brace in a comment does not end the function.
+QString functionTextOrEmpty(const QString & source, const QString & code, const QString & signature)
+{
+    const int at = code.indexOf(signature);
+    if (at < 0) return QString();
+    const int end = code.indexOf(QStringLiteral("\n}\n"), at);
+    return end < 0 ? QString() : source.mid(at, end + 3 - at);
+}
+
 QString functionTextOrEmpty(const QString & source, const QString & signature)
 {
-    const int at = source.indexOf(signature);
-    if (at < 0) return QString();
-    const int end = source.indexOf(QStringLiteral("\n}\n"), at);
-    return end < 0 ? QString() : source.mid(at, end + 3 - at);
+    return functionTextOrEmpty(source, codeOnly(source), signature);
+}
+
+// LOADER-GUARD-TOKENS-1 r3: a whole C identifier as GCC reads it: `$`, UTF-8 letters and \u escapes belong to it (adversary
+// ca0bf74b:A3).
+const QRegularExpression & cIdentifier()
+{
+    static const QRegularExpression re(QStringLiteral("(?:[A-Za-z0-9_$]|[^\\x00-\\x7F]|\\\\u[0-9A-Fa-f]{4}|\\\\U[0-9A-Fa-f]{8})+"));
+    return re;
+}
+
+// The identifier that ends right before `at` (blanks skipped), or empty.
+QString wordBefore(const QString & code, int at)
+{
+    static const QRegularExpression word(QStringLiteral("([A-Za-z0-9_$]+)\\s*\\z"));
+    return word.match(code.mid(qMax(0, at - 200), at - qMax(0, at - 200))).captured(1);
+}
+
+const QString kRawLookup = QStringLiteral("GetProcAddress");
+const QStringList kGatedLookups = {QStringLiteral("LLRAWPROC_GPU_LOOKUP"), QStringLiteral("LLRAWPROC_GPU_RESOLVE_TYPED"),
+                                   QStringLiteral("llrawproc_gpu_export_lookup"), QStringLiteral("llrawproc_gpu_export_resolve")};
+
+// r3 (sol r2 H3, adversary ca0bf74b:A2): whether `name`, a longer identifier that ends in a lookup's name, is only data in the
+// file `code`: declared there as an object, and nowhere called (name(...), (name)(...), (*name)(...)) or given a lookup's
+// address. A diagnostic variable (errorFromGetProcAddress) is; a wrapper function, macro or pointer is not, and neither is a
+// name this file does not declare.
+bool isOnlyData(const QString & code, const QString & name, QStringList seen = {})
+{
+    seen << name;
+    static const QStringList lookups = QStringList(kGatedLookups) << kRawLookup;
+    static const QRegularExpression notAType(QStringLiteral("\\A(?:return|else|do|case|goto|sizeof|define|undef|extern)?\\z"));
+    static const QRegularExpression control(QStringLiteral("\\A(?:if|while|for|switch)\\z"));
+    const auto skipBack = [&code](int i, const QString & skipped) {
+        while (i >= 0 && (code[i].isSpace() || skipped.contains(code[i]))) --i;
+        return i;
+    };
+    const auto skipAhead = [&code](int i) {
+        while (i < code.size() && code[i].isSpace()) ++i;
+        return i;
+    };
+    const auto at = [&code](int i) { return i >= 0 && i < code.size() ? code[i] : QChar(); };
+    bool declared = false;
+    for (QRegularExpressionMatchIterator it = cIdentifier().globalMatch(code); it.hasNext();)
+    {
+        const QRegularExpressionMatch use = it.next();
+        if (use.captured() != name) continue;
+        int left = skipBack(static_cast<int>(use.capturedStart()) - 1, QString());
+        int right = skipAhead(static_cast<int>(use.capturedEnd()));
+        const QChar next = at(right);
+        if (next == QLatin1Char('(')) return false;
+
+        // `type name` or `type * name`, or a further declarator, `, name =`
+        const int beforeStars = skipBack(left, QStringLiteral("*"));
+        const QString type = wordBefore(code, beforeStars + 1);
+        const int statement = qMax(code.lastIndexOf(QLatin1Char(';'), left), code.lastIndexOf(QLatin1Char('\n'), left)) + 1;
+        const bool isExtern = code.mid(statement, left + 1 - statement).trimmed().startsWith(QStringLiteral("extern"));
+        if (!isExtern && !notAType.match(type).hasMatch() && QStringLiteral("=;,[)").contains(next)) declared = true;
+        if (at(left) == QLatin1Char(',') && QStringLiteral("=;[").contains(next)) declared = true;
+
+        // `name = ... lookup ...;` with the lookup's name as a value
+        if (next == QLatin1Char('=') && at(right + 1) != QLatin1Char('='))
+        {
+            const int end = code.indexOf(QLatin1Char(';'), right);
+            const QString value = code.mid(right, end < 0 ? -1 : end - right);
+            for (QRegularExpressionMatchIterator v = cIdentifier().globalMatch(value); v.hasNext();)
+            {
+                const QRegularExpressionMatch m = v.next();
+                const QString other = m.captured();
+                if (seen.contains(other) || value.mid(m.capturedEnd()).trimmed().startsWith(QLatin1Char('('))) continue;
+                for (const QString & lookup : lookups)
+                    if (other == lookup || (other.endsWith(lookup) && !isOnlyData(code, other, seen))) return false;
+            }
+        }
+
+        // `(name)(`, `((*name))(`, `(WINAPI * name)(`, but not `if(name) (`
+        for (;;)
+        {
+            left = skipBack(left, QStringLiteral("*&"));
+            const QString word = wordBefore(code, left + 1);
+            const int beforeWord = skipBack(left - static_cast<int>(word.size()), QString());
+            if (at(left) != QLatin1Char('(') && at(beforeWord) == QLatin1Char('(')) left = beforeWord;
+            if (at(left) != QLatin1Char('(') || at(right) != QLatin1Char(')')) break;
+            left = skipBack(left - 1, QString());
+            right = skipAhead(right + 1);
+            if (at(right) != QLatin1Char('(')) continue;
+            if (!control.match(wordBefore(code, left + 1)).hasMatch()) return false;
+            break;
+        }
+    }
+    return declared;
+}
+
+// The uses in `code` of the names in `lookups`: each spelled exactly, in any form (call, parenthesized, value), and each longer
+// identifier that ends in one, unless the whole file `fileCode` shows it is only data.
+struct LookupUse { int at; bool call; QString name; };
+QList<LookupUse> lookupUses(const QString & code, const QString & fileCode, const QStringList & lookups)
+{
+    QList<LookupUse> uses;
+    for (QRegularExpressionMatchIterator it = cIdentifier().globalMatch(code); it.hasNext();)
+    {
+        const QRegularExpressionMatch m = it.next();
+        const QString name = m.captured();
+        for (const QString & lookup : lookups)
+        {
+            if (!name.endsWith(lookup)) continue;
+            int after = static_cast<int>(m.capturedEnd());
+            while (after < code.size() && code[after].isSpace()) ++after;
+            const bool call = after < code.size() && code[after] == QLatin1Char('(');
+            if (name == lookup || call || !isOnlyData(fileCode, name))
+                uses << LookupUse{static_cast<int>(m.capturedStart()), call, name};
+            break;
+        }
+    }
+    return uses;
 }
 
 // r7 pass 1 (adversary b6832e0f:A1): in the DLL loader, every export lookup (GetProcAddress) comes before the first DLL
@@ -1514,17 +1643,18 @@ QString functionTextOrEmpty(const QString & source, const QString & signature)
 QStringList loaderLookupOrderProblems(const QString & llrawproc)
 {
     QStringList problems;
-    const QString body = functionTextOrEmpty(llrawproc,
+    const QString fileCode = codeOnly(llrawproc);
+    const QString body = functionTextOrEmpty(llrawproc, fileCode,
         QStringLiteral("static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)"));
     if (body.isEmpty()) return {QStringLiteral("loader body not found")};
     // PLAYBACK-BACKEND-LOADER-GUARD-TOKENS-1 (sol r14 key on #1123): names are matched in code (`code`: comments and
-    // strings blanked, offsets kept), so spacing hides none; r2 (fable r1 H3) / r3 (sol r2): a longer name that ends in one
-    // counts only when called (followed by `(`), so diagnostic variables pass. The four lines that define and undefine the two
-    // lookup macros are pinned, each exactly once, and blanked. In the rest, a line splice is refused (it can cut any name in
-    // two), and so is a lookup name that is not a direct call (a function pointer calls it later under another name).
+    // strings blanked, offsets kept), so spacing hides none; r2 (fable r1 H3): a longer name that ends in one counts too, r3
+    // (sol r2 H3): unless the file shows it is only data (isOnlyData), such as a diagnostic variable. The four lines that define and
+    // undefine the two lookup macros are pinned, each exactly once, and blanked. In the rest, a line splice is refused (it can
+    // cut any name in two), and so is a lookup name that is not a direct call (a function pointer calls it later under another name).
     // No other preprocessor line may stand in the loader, so no macro defined there hides a lookup or holds the gate.
-    // Limits: this reads text, not preprocessed C. A lookup under a name that a macro defined elsewhere builds or renames,
-    // or code an #if removes in the resolver, is out of its reach.
+    // Limits: this reads text, not preprocessed C. A lookup under a name that does not end in a lookup's, or that a macro
+    // defined elsewhere builds or renames, or code an #if removes in the resolver, is out of its reach.
     QString text = body;
     QString code = codeOnly(body);
     for (const QString & line : {
@@ -1558,62 +1688,37 @@ QStringList loaderLookupOrderProblems(const QString & llrawproc)
         return c.count(QLatin1Char('{')) + c.count(QStringLiteral("<%")) == c.count(QLatin1Char('}')) + c.count(QStringLiteral("%>"));
     };
     if (!balanced(code)) problems << QStringLiteral("the loader's braces do not balance");
-    // r3 (sol r2 H3): a prefixed identifier ending in a guarded name counts only at a call site (`(`),
-    // while an exact match of the guarded name still counts in every form (value, parenthesized, or call).
-    const auto isIdentChar = [](QChar ch) {
-        return (ch >= QLatin1Char('A') && ch <= QLatin1Char('Z'))
-            || (ch >= QLatin1Char('a') && ch <= QLatin1Char('z'))
-            || (ch >= QLatin1Char('0') && ch <= QLatin1Char('9'))
-            || ch == QLatin1Char('_');
-    };
-    static const QRegularExpression lookupName(QStringLiteral(
-        "(?:LLRAWPROC_GPU_LOOKUP|LLRAWPROC_GPU_RESOLVE_TYPED|llrawproc_gpu_export_lookup|llrawproc_gpu_export_resolve)\\b(\\s*\\()?"));
     int lastLookup = -1;
-    for (QRegularExpressionMatchIterator it = lookupName.globalMatch(code); it.hasNext();)
+    for (const LookupUse & use : lookupUses(code, fileCode, kGatedLookups))
     {
-        const QRegularExpressionMatch use = it.next();
-        const int start = static_cast<int>(use.capturedStart());
-        const bool isCall = use.capturedStart(1) >= 0;
-        if (start > 0 && isIdentChar(code[start - 1]) && !isCall) continue;
-        lastLookup = start;
-        if (!isCall)
-            problems << QStringLiteral("a lookup name that is not a direct call: %1").arg(use.captured());
+        lastLookup = use.at;
+        if (!use.call)
+            problems << QStringLiteral("a lookup name that is not a direct call: %1").arg(use.name);
     }
     // r8 (adversary 301908d5:A1): no lookup in the loader calls GetProcAddress itself (spaced or not): each goes through the
     // gated lookup, whose body reads the deadline first, and the resolver goes through it too. A lookup refused there
     // abandons the module once the lookups end.
     // r8 pass 13 (adversary 8c37fd5a:A5): any use of the name in code (comments and strings blanked, length kept), so a
     // parenthesized (GetProcAddress)(...) or a function-pointer use is a raw lookup too.
-    const auto findRawLookup = [&isIdentChar](const QString & c) -> int {
-        static const QRegularExpression rawLookup(QStringLiteral("GetProcAddress\\b(\\s*\\()?"));
-        for (QRegularExpressionMatchIterator it = rawLookup.globalMatch(c); it.hasNext();)
-        {
-            const QRegularExpressionMatch m = it.next();
-            const int start = static_cast<int>(m.capturedStart());
-            const bool isCall = m.capturedStart(1) >= 0;
-            if (start > 0 && isIdentChar(c[start - 1]) && !isCall) continue;
-            return start;
-        }
-        return -1;
-    };
-    const int rawAt = findRawLookup(code);
-    if (rawAt >= 0)
+    const QList<LookupUse> raw = lookupUses(code, fileCode, {kRawLookup});
+    if (!raw.isEmpty())
+    {
+        const int line = static_cast<int>(body.lastIndexOf(QLatin1Char('\n'), raw.first().at)) + 1;
         problems << QStringLiteral("a lookup with no deadline read of its own: %1")
-                        .arg(body.mid(body.lastIndexOf(QLatin1Char('\n'), rawAt) + 1,
-                                      body.indexOf(QLatin1Char('\n'), rawAt) - body.lastIndexOf(QLatin1Char('\n'), rawAt) - 1)
-                                 .trimmed());
+                        .arg(body.mid(line, body.indexOf(QLatin1Char('\n'), line) - line).trimmed());
+    }
     const QString gatedLookup = QStringLiteral(
         "static FARPROC llrawproc_gpu_export_lookup(HMODULE dll, const char * name, int * refused)\n{\n"
         "    if(g_llrawproc_gpu_export_lookup_hook_for_testing) g_llrawproc_gpu_export_lookup_hook_for_testing(name);\n"
         "    if(*refused || llrpGpuPlaybackReconWedged()) { *refused = 1; return NULL; }\n"
         "    InterlockedIncrement(&g_llrawproc_gpu_export_lookups_made);\n"
         "    return GetProcAddress(dll, name);\n}\n");
-    if (functionTextOrEmpty(llrawproc, QStringLiteral("static FARPROC llrawproc_gpu_export_lookup(")) != gatedLookup)
+    if (functionTextOrEmpty(llrawproc, fileCode, QStringLiteral("static FARPROC llrawproc_gpu_export_lookup(")) != gatedLookup)
         problems << QStringLiteral("the lookup does not read the deadline before its GetProcAddress");
-    const QString resolver = functionTextOrEmpty(llrawproc, QStringLiteral("static FARPROC llrawproc_gpu_export_resolve("));
+    const QString resolver = functionTextOrEmpty(llrawproc, fileCode, QStringLiteral("static FARPROC llrawproc_gpu_export_resolve("));
     const QString resolverCode = codeOnly(resolver);
     if (!resolverCode.contains(QStringLiteral("FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);\n"))
-        || findRawLookup(resolverCode) >= 0)
+        || !lookupUses(resolverCode, fileCode, {kRawLookup}).isEmpty())
         problems << QStringLiteral("the resolver does not go through the gated lookup");
     if (splice.match(resolver).hasMatch()) problems << QStringLiteral("a line splice or trigraph in the resolver");
     if (!balanced(resolverCode)) problems << QStringLiteral("the resolver's braces do not balance");
@@ -1771,6 +1876,20 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
         mutant.replace(anchor, replacement);
         return mutant;
     };
+    // the same through a file, for text the reader could change
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto fromFile = [&dir](const QString & text) {
+        QFile file(dir.filePath(QStringLiteral("mutant.c")));
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(text.toUtf8());
+        file.close();
+        return readSourceFile(file.fileName());
+    };
+    // a file-scope wrapper, for the uses of it below
+    const QString resolverHead = QStringLiteral("static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name, int * refused)\n");
+    ASSERT_EQ(1, (int)llrawproc.count(resolverHead));
+    const QString wrapper = QStringLiteral("static FARPROC auditGetProcAddress(HMODULE dll, const char * name) { return GetProcAddress(dll, name); }\n");
     const QString afterCallback = QStringLiteral("a lookup after the first callback");
     const QString afterGate = QStringLiteral("no abandon after a refused lookup, before the mark");
     const QString spliced = QStringLiteral("a line splice or trigraph in the ");
@@ -1838,6 +1957,20 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
         {"prefixed helper call", with(lastCallback, lastCallback + QStringLiteral("        (void)my_llrawproc_gpu_export_lookup(g->dll, \"igpu_recon_describe\", &lookup_refused);\n")), afterCallback},
         {"raw lookup after diagnostic variable", with(lastCallback, lastCallback + QStringLiteral("        DWORD errorFromGetProcAddress = GetLastError(); (void)errorFromGetProcAddress;\n        (void)GetProcAddress(g->dll, \"igpu_recon_describe\");\n")), noDeadline},
         {"resolver raw lookup after diagnostic variable", with(resolverLookup, resolverLookup + QStringLiteral("    DWORD errorFromGetProcAddress = GetLastError(); (void)errorFromGetProcAddress;\n    if(!proc) proc = GetProcAddress(dll, name);\n")), QStringLiteral("the resolver does not go through the gated lookup")},
+        // (adversary ca0bf74b:A1) a lone CR ends a line for the compiler: what follows a line comment there is live
+        {"raw lookup after a lone CR", fromFile(with(lastCallback, lastCallback + QStringLiteral("        // note\r        (void)GetProcAddress(g->dll, \"igpu_recon_describe\");\n"))), noDeadline},
+        {"typed lookup after a lone CR", fromFile(with(lastCallback, lastCallback + QStringLiteral("        // note\r        LLRAWPROC_GPU_RESOLVE_TYPED(describe, llrawproc_gpu_describe_fn, \"igpu_recon_describe\");\n"))), afterCallback},
+        {"resolver raw lookup after a lone CR", fromFile(with(resolverLookup, resolverLookup + QStringLiteral("    // note\r    if(!proc) proc = GetProcAddress(dll, name);\n"))), QStringLiteral("the resolver does not go through the gated lookup")},
+        {"name spliced over a lone CR", fromFile(with(lastCallback, lastCallback + QStringLiteral("        (void)GetProc\\\rAddress(g->dll, \"igpu_recon_describe\");\n"))), spliced},
+        {"#if 0 after a lone CR", fromFile(with(gate, QStringLiteral("// note\r#if 0\n") + gate).replace(typedUndef, QStringLiteral("// note\r#endif\n") + typedUndef)), directive},
+        // (adversary ca0bf74b:A2) a wrapper called through parentheses, or its address taken
+        {"parenthesized wrapper in the resolver", with(resolverLookup, resolverLookup + QStringLiteral("    if(!proc) proc = (auditGetProcAddress)(dll, name);\n")).replace(resolverHead, wrapper + resolverHead), QStringLiteral("the resolver does not go through the gated lookup")},
+        {"parenthesized wrapper", with(lastCallback, lastCallback + QStringLiteral("        (void)(auditGetProcAddress)(g->dll, \"igpu_recon_describe\");\n")).replace(resolverHead, wrapper + resolverHead), noDeadline},
+        {"wrapper's address", with(lastCallback, lastCallback + QStringLiteral("        FARPROC (* late)(HMODULE, const char *) = auditGetProcAddress; (void)late(g->dll, \"igpu_recon_describe\");\n")).replace(resolverHead, wrapper + resolverHead), noDeadline},
+        {"parenthesized helper wrapper", with(lastCallback, lastCallback + QStringLiteral("        (void)(my_llrawproc_gpu_export_lookup)(g->dll, \"igpu_recon_describe\", &lookup_refused);\n")), notACall},
+        // (adversary ca0bf74b:A4) a column-0 brace in a comment does not end the function: what follows it is read
+        {"raw lookup past a brace in a comment", with(loaderEnd, QStringLiteral("/*\n}\n*/\n    (void)GetProcAddress(g->dll, \"igpu_recon_describe\");\n") + loaderEnd), noDeadline},
+        {"resolver raw lookup past a brace in a comment", with(resolverLookup, resolverLookup + QStringLiteral("/*\n}\n*/\n    if(!proc) proc = GetProcAddress(dll, name);\n")), QStringLiteral("the resolver does not go through the gated lookup")},
         // the same spacing on a callback, which moves the first callback the lookups are compared with
         {"spaced callback", with(firstCallbackIf, QStringLiteral("        if(sequence.typed) (void)sequence.typed ();\n") + firstCallbackIf),
          QStringLiteral("a callback spelled with spacing")},
@@ -1850,8 +1983,8 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
         if (!got.contains(row.problem))
             missed << QStringLiteral("\n  %1: %2").arg(QString::fromLatin1(row.name), got.isEmpty() ? QStringLiteral("ACCEPTED") : QStringLiteral("refused only for: ") + got);
     }
-    ASSERT_EQ(std::string(), missed.join(QString()).toStdString());
-    // r3 (sol r2 H3): harmless diagnostic variables whose names end in a guarded lookup name are not calls and must pass.
+    // r3: correct edits the guard must accept. (sol r2 H3) diagnostic variables whose names end in a lookup's; (adversary
+    // ca0bf74b:A3) the same with a letter outside ASCII; (ca0bf74b:A4) a column-0 brace in a comment.
     struct GoodRow { const char * name; QString source; };
     const std::vector<GoodRow> goodRows = {
         {"diagnostic variable ending in GetProcAddress",
@@ -1860,16 +1993,124 @@ TEST(GpuFieldTelemetry, NoSpellingHidesALoaderLookupFromTheOrderGuard)
          with(lookupDefine, lookupDefine + QStringLiteral("    int saved_llrawproc_gpu_export_lookup = 0; (void)saved_llrawproc_gpu_export_lookup;\n"))},
         {"resolver diagnostic variable ending in GetProcAddress",
          with(resolverLookup, resolverLookup + QStringLiteral("    DWORD errorFromGetProcAddress = GetLastError(); (void)errorFromGetProcAddress;\n"))},
+        {"UTF-8 variable ending in helper name",
+         fromFile(with(lastCallback, lastCallback + QStringLiteral("        int caf\u00e9llrawproc_gpu_export_lookup = 0; (void)caf\u00e9llrawproc_gpu_export_lookup;\n")))},
+        {"UTF-8 variable ending in GetProcAddress",
+         fromFile(with(lastCallback, lastCallback + QStringLiteral("        int caf\u00e9GetProcAddress = 0; (void)caf\u00e9GetProcAddress;\n")))},
+        {"brace in a loader comment", with(loaderEnd, QStringLiteral("/*\n}\n*/\n") + loaderEnd)},
+        {"brace in a resolver comment", with(resolverLookup, resolverLookup + QStringLiteral("/*\n}\n*/\n"))},
     };
-    QStringList falseRefusals;
     for (const GoodRow & row : goodRows)
     {
         ASSERT_TRUE(row.source != llrawproc);
         const QString got = loaderLookupOrderProblems(row.source).join(QStringLiteral("; "));
         if (!got.isEmpty())
-            falseRefusals << QStringLiteral("\n  %1: %2").arg(QString::fromLatin1(row.name), got);
+            missed << QStringLiteral("\n  %1: refused, and must pass: %2").arg(QString::fromLatin1(row.name), got);
     }
-    ASSERT_EQ(std::string(), falseRefusals.join(QString()).toStdString());
+    ASSERT_EQ(std::string(), missed.join(QString()).toStdString());
+}
+
+// PLAYBACK-BACKEND-LOADER-GUARD-TOKENS-1 r3 (sol r2 H3, adversary ca0bf74b:A2, A3): what a longer name is, over every pairing of
+// a prefix, a lookup's name, a declaration and a use. The oracle is the declaration: a name declared as data passes in every
+// use, and one that can stand for a function (or that the file does not declare) is refused in every use.
+TEST(GpuFieldTelemetry, ALongerNameIsALookupUnlessTheFileDeclaresItAsData)
+{
+    const QString llrawproc = readRepoFile(QStringLiteral("src/mlv/llrawproc/llrawproc.c"));
+    const QString lastCallback = QStringLiteral("                resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);\n");
+    const QString loaderEnd = QStringLiteral("    g->notch_configured = 0;\n\n    return 1;\n}\n");
+    const int from = llrawproc.indexOf(QStringLiteral("static FARPROC llrawproc_gpu_export_lookup("));
+    const int to = llrawproc.indexOf(loaderEnd);
+    ASSERT_TRUE(from >= 0 && to > from);
+    const QString part = llrawproc.mid(from, to + loaderEnd.size() - from);   // the lookup, the resolver and the loader
+    ASSERT_EQ(1, (int)part.count(lastCallback));
+    ASSERT_EQ(std::string(), loaderLookupOrderProblems(part).join(QStringLiteral("; ")).toStdString());
+
+    struct Declaration { QString fileScope; QString local; };
+    const std::vector<Declaration> data = {
+        {QString(), QStringLiteral("DWORD %1 = GetLastError();")},
+        {QString(), QStringLiteral("const char * %1 = NULL;")},
+        {QString(), QStringLiteral("int count = 0, %1 = 0;")},
+        {QString(), QStringLiteral("DWORD %1[2] = {0, 0};")},
+        {QStringLiteral("static volatile LONG %1;\n"), QString()},
+    };
+    const QStringList dataUses = {QStringLiteral("(void)%1;"), QStringLiteral("(void)(%1);"), QStringLiteral("if(%1) (void)0;"),
+                                  QStringLiteral("if((%1)) (void)0;"), QStringLiteral("if(g && %1) (void)0;"),
+                                  QStringLiteral("int copy = (int)%1; (void)copy;")};
+    const std::vector<Declaration> callable = {
+        {QStringLiteral("static FARPROC %1(HMODULE d, const char * n) { return 0; }\n"), QString()},
+        {QStringLiteral("static FARPROC (WINAPI * %1)(HMODULE, LPCSTR);\n"), QString()},
+        {QStringLiteral("#define %1 GetProcAddress\n"), QString()},
+        {QStringLiteral("static get_proc_fn %1 = GetProcAddress;\n"), QString()},
+        {QStringLiteral("static get_proc_fn %1;\nstatic void set_it(void) { %1 = &GetProcAddress; }\n"), QString()},
+        {QStringLiteral("extern get_proc_fn %1;\n"), QString()},
+        {QString(), QString()},   // declared in a header, if anywhere
+    };
+    const QStringList callableUses = {QStringLiteral("(void)%1(g->dll, \"x\");"), QStringLiteral("(void)(%1)(g->dll, \"x\");"),
+                                      QStringLiteral("(void)(*%1) (g->dll, \"x\");"), QStringLiteral("get_proc_fn late = %1; (void)late;"),
+                                      QStringLiteral("(void)(1 ? %1 : 0)(g->dll, \"x\");")};
+    int checked = 0;
+    int wrong = 0;
+    QStringList shown;
+    const auto check = [&](const Declaration & declaration, const QString & use, const QString & name, bool isData) {
+        QString source = part;
+        source.replace(lastCallback, lastCallback + QStringLiteral("        ") + QString(declaration.local).replace(QStringLiteral("%1"), name)
+                                         + QLatin1Char(' ') + QString(use).replace(QStringLiteral("%1"), name) + QLatin1Char('\n'));
+        source.prepend(QString(declaration.fileScope).replace(QStringLiteral("%1"), name));
+        ++checked;
+        const QString got = loaderLookupOrderProblems(source).join(QStringLiteral("; "));
+        if (got.isEmpty() == isData) return;
+        if (++wrong <= 12)
+            shown << QStringLiteral("\n  %1 | %2 | %3: %4").arg(declaration.fileScope.trimmed() + declaration.local, use, name, got.isEmpty() ? QStringLiteral("ACCEPTED") : got);
+    };
+    for (const QString & prefix : {QStringLiteral("my_"), QStringLiteral("audit"), QStringLiteral("caf\u00e9"), QStringLiteral("x$"), QStringLiteral("\\u00e9")})
+    {
+        for (const QString & lookup : {QStringLiteral("GetProcAddress"), QStringLiteral("llrawproc_gpu_export_lookup")})
+        {
+            for (const Declaration & declaration : data)
+                for (const QString & use : dataUses) check(declaration, use, prefix + lookup, true);
+            for (const Declaration & declaration : callable)
+                for (const QString & use : callableUses) check(declaration, use, prefix + lookup, false);
+        }
+    }
+    ASSERT_EQ(5 * 2 * (5 * 6 + 7 * 5), checked);
+    ASSERT_EQ(std::string(), shown.join(QString()).toStdString());
+    ASSERT_EQ(0, wrong);
+}
+
+// PLAYBACK-BACKEND-LOADER-GUARD-TOKENS-1 r3 (adversary ca0bf74b:A1): the reader ends a line where GCC does, at LF, CRLF and a CR on
+// its own, on every text of up to 6 characters over CR, LF and two others. The oracle reads one character at a time.
+TEST(GpuFieldTelemetry, TheSourceReaderEndsLinesWhereTheCompilerDoes)
+{
+    const QString alphabet = QStringLiteral("\r\n/a");
+    QString all;
+    QString want;
+    int texts = 0;
+    for (int length = 0, count = 1; length <= 6; ++length, count *= alphabet.size())
+    {
+        for (int k = 0; k < count; ++k)
+        {
+            QChar previous;
+            for (int i = 0, rest = k; i < length; ++i, rest /= alphabet.size())
+            {
+                const QChar c = alphabet[rest % alphabet.size()];
+                all += c;
+                if (c == QLatin1Char('\r')) want += QLatin1Char('\n');
+                else if (c != QLatin1Char('\n') || previous != QLatin1Char('\r')) want += c;   // the LF of a CRLF ended with its CR
+                previous = c;
+            }
+            all += QLatin1Char('|');
+            want += QLatin1Char('|');
+            ++texts;
+        }
+    }
+    ASSERT_EQ(5461, texts);   // 4^0 + ... + 4^6
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile file(dir.filePath(QStringLiteral("line-ends.c")));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write(all.toUtf8());
+    file.close();
+    ASSERT_TRUE(readSourceFile(file.fileName()) == want);
 }
 
 // PLAYBACK-BACKEND-LOADER-GUARD-TOKENS-1 r2 (fable r1 B1): codeOnly, which every source-text guard here reads through, blanks
