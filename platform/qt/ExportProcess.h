@@ -345,10 +345,11 @@ private:
                 const qint64 before = queued;
                 queued = queuedBytes();
                 // Counted in slices, never by the clock alone: a host that slept is not an encoder that stalled.
-                m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), nowMs() - m_sliceStartMs, qint64( sliceMs ) );
+                m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), nowMs() - m_sliceStartMs, kMaxSliceMs );
             }
-            // With nothing queued the encoder held nothing up, however long the look took.
-            if( encoderHadData ) m_counters.noteWait( lookMs + elapsedMs( waited ), stillFull );
+            // With nothing queued the encoder held nothing up, however long the look took. When the look found room, the
+            // time that the question took after it is not a wait either.
+            if( encoderHadData ) m_counters.noteWait( stillFull ? lookMs + elapsedMs( waited ) : lookMs, stillFull );
         }
         m_waiting = false;
         captureDiagnostics();
@@ -403,10 +404,9 @@ private:
             m_diagnosticTail = m_diagnosticTail.right( kMaxDiagnosticBytes );
     }
 
-    std::vector<std::unique_ptr<QProcess>> m_processes;
     QByteArray m_diagnosticTail;
     static constexpr int kSliceMs = 100;
-    // The most that one slice cut by output adds to the stall time. Such a slice ends at the first output from kSliceMs on,
+    // The most that one slice adds to the stall time. A slice that output cuts ends at the first output from kSliceMs on,
     // and QProcess waits at most kSliceMs for the next output, so on a host that is awake it lasts less than two of them.
     // A longer one is a host that slept, and that is not an encoder that stalled.
     static constexpr qint64 kMaxSliceMs = 2 * kSliceMs;
@@ -426,6 +426,8 @@ private:
     // took, in ms; the second answers for m_clock.
     std::function<double( const QElapsedTimer & )> m_firstLookClock;
     std::function<qint64()> m_testClock;
+    // The last member, so it is destroyed first: ending a process that still runs can call the handlers of start().
+    std::vector<std::unique_ptr<QProcess>> m_processes;
 };
 
 } // namespace export_process

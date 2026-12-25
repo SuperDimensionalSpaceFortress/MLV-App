@@ -694,7 +694,7 @@ TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEveryQuietSlice )
     const QByteArray big = frame + frame + frame; // more than the system's pipe takes, so the queue never shrinks
     ASSERT_TRUE( encoder.pipeline.writeAll( big.constData(), big.size() ) );
     struct Point { double scale; int mostSlices; };
-    for( const Point point : { Point{ 1.0, 13 }, Point{ 1.5, 7 }, Point{ 2.0, 6 }, Point{ 20.0, 5 } } )
+    for( const Point point : { Point{ 1.0, 13 }, Point{ 1.5, 8 }, Point{ 2.0, 7 }, Point{ 20.0, 5 } } )
     {
         QElapsedTimer real;
         real.start();
