@@ -153,9 +153,9 @@ struct QueueCounters
 
     static constexpr double kRealWaitMs = 1.0;
 
-    // For a frame that did not fit when it came, or whose first look at the pipe took kRealWaitMs or more: the time until
-    // it could go, and whether it still did not fit after that look. A short look that only notes a write that was already
-    // complete is not a wait.
+    // For a frame that found bytes in the queue, and that did not fit when it came or whose first look at the pipe took
+    // kRealWaitMs or more: the time until it could go, and whether it still did not fit after that look. A short look that
+    // only notes a write that was already complete is not a wait.
     void noteWait( double ms, bool stillFull )
     {
         if( !stillFull && ms < kRealWaitMs ) return;
@@ -212,6 +212,7 @@ public:
         QObject::connect( front, &QProcess::bytesWritten, [this]( qint64 bytes ) {
             m_unsentBytes -= bytes;
             m_stalledMs = 0;
+            m_sliceStartMs = nowMs(); // the slice is measured, so the time before this data must not count either
         } );
         QObject::connect( front, &QProcess::errorOccurred, [this]( QProcess::ProcessError error ) {
             if( error == QProcess::WriteError ) m_inputLost = true;
@@ -320,6 +321,7 @@ private:
         qint64 queued = queuedBytes();
         const auto full = [&]() { return queued > 0 && queued + size > m_counters.limitBytes; };
         const bool fullAtFirst = full();
+        const bool encoderHadData = queued > 0;
         QElapsedTimer waited;
         waited.start();
         front.waitForBytesWritten( 0 ); // until a completed write is noted here, bytesToWrite() still counts it
@@ -345,12 +347,15 @@ private:
                 // Counted in slices, never by the clock alone: a host that slept is not an encoder that stalled.
                 m_stalledMs = queued < before ? 0 : m_stalledMs + qBound( qint64( 1 ), nowMs() - m_sliceStartMs, qint64( sliceMs ) );
             }
-            m_counters.noteWait( lookMs + elapsedMs( waited ), stillFull );
+            // With nothing queued the encoder held nothing up, however long the look took.
+            if( encoderHadData ) m_counters.noteWait( lookMs + elapsedMs( waited ), stillFull );
         }
         m_waiting = false;
         captureDiagnostics();
         // After a failed write (the encoder closed its input) QProcess would still accept the next frame. On Windows
-        // the queue is then empty without a bytesWritten; on Unix it keeps its bytes and only the error tells.
+        // the queue is then empty without a bytesWritten; on Unix it keeps its bytes and only the error tells. All of it as
+        // far as Qt has noticed: the first frame to an encoder that has just ended still goes into the queue, as it does
+        // without a limit, and a later write, the drain or the check of the output reports the failure.
         return !m_waitRefused && !m_inputLost && front.state() != QProcess::NotRunning && m_unsentBytes <= queuedBytes();
     }
 
@@ -376,12 +381,14 @@ private:
     void checkWaitOnOutput()
     {
         const qint64 now = nowMs();
-        if( !m_waiting || now - m_sliceStartMs < kSliceMs ) return;
+        const qint64 sliceMs = now - m_sliceStartMs;
+        if( !m_waiting || sliceMs < kSliceMs ) return;
         m_sliceStartMs = now;
-        // Asked before this slice is added, so a stall ends the wait one slice late: by then QProcess has looked at its
-        // writer again, and data that the encoder took in the last slice has ended the wait instead.
+        // Asked before this slice is added: by the next one QProcess has looked at its writer again, and data that the
+        // encoder took in the last slice has ended the wait instead. So a stall ends the wait up to two slices past the
+        // limit, which is at most 2 * kMaxSliceMs; the part of a slice over kMaxSliceMs is not counted and comes on top.
         if( waitIsRefused() ) m_processes.front()->kill();
-        if( queuedBytes() > 0 ) m_stalledMs += kSliceMs;
+        if( queuedBytes() > 0 ) m_stalledMs += qMin( sliceMs, kMaxSliceMs );
     }
 
     void captureDiagnostics()
@@ -399,6 +406,10 @@ private:
     std::vector<std::unique_ptr<QProcess>> m_processes;
     QByteArray m_diagnosticTail;
     static constexpr int kSliceMs = 100;
+    // The most that one slice cut by output adds to the stall time. Such a slice ends at the first output from kSliceMs on,
+    // and QProcess waits at most kSliceMs for the next output, so on a host that is awake it lasts less than two of them.
+    // A longer one is a host that slept, and that is not an encoder that stalled.
+    static constexpr qint64 kMaxSliceMs = 2 * kSliceMs;
     QueueCounters m_counters;
     std::function<bool()> m_shouldStop;
     int m_stallTimeoutMs = 120000;
