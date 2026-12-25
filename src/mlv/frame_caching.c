@@ -9,6 +9,9 @@
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #if defined(__WIN32)
 #include <windows.h>
 #endif
@@ -58,6 +61,116 @@ static double mlv_debayer_timing_now_seconds(void)
 #else
 #define DEBUG(CODE)
 #endif
+
+/* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: frame-health registry. The array is allocated while the clip opens (single
+ * threaded) and freed by freeMlvObject after every worker has drained; entries and the count change atomically. */
+int mlvFrameHealthInit(mlvObject_t * video)
+{
+    if (!video) return 1;
+    free(video->frame_health);
+    video->frame_health = NULL;
+    video->frame_health_frames = 0;
+    video->frame_health_bad_count = 0;
+    const uint64_t frames = video->frames;
+    if (frames == 0) return 0;
+    video->frame_health = (uint8_t *)calloc((size_t)frames, sizeof(uint8_t));
+    if (!video->frame_health) return 1;
+    video->frame_health_frames = frames;
+    return 0;
+}
+
+void mlvFrameHealthFree(mlvObject_t * video)
+{
+    if (!video) return;
+    free(video->frame_health);
+    video->frame_health = NULL;
+    video->frame_health_frames = 0;
+    video->frame_health_bad_count = 0;
+}
+
+int mlvFrameIsKnownBad(mlvObject_t * video, uint64_t frameIndex)
+{
+    if (!video || !video->frame_health || frameIndex >= video->frame_health_frames) return 0;
+#if defined(__GNUC__)
+    return __atomic_load_n(&video->frame_health[frameIndex], __ATOMIC_ACQUIRE) == MLV_FRAME_HEALTH_BAD;
+#else
+    return video->frame_health[frameIndex] == MLV_FRAME_HEALTH_BAD;
+#endif
+}
+
+/* r2 G1 test hook: a pause (microseconds) at the start of mlvMarkFrameBad, so a race row can hold the window between a
+ * failed first decode and its BAD mark open. 0 (the default) = no pause. */
+static int g_mlv_mark_frame_bad_delay_us = 0;
+
+void mlvSetMarkFrameBadDelayForTesting(int microseconds)
+{
+#if defined(__GNUC__)
+    __atomic_store_n(&g_mlv_mark_frame_bad_delay_us, microseconds > 0 ? microseconds : 0, __ATOMIC_RELEASE);
+#else
+    g_mlv_mark_frame_bad_delay_us = microseconds > 0 ? microseconds : 0;
+#endif
+}
+
+int mlvMarkFrameBad(mlvObject_t * video, uint64_t frameIndex)
+{
+    if (!video || !video->frame_health || frameIndex >= video->frame_health_frames) return 0;
+#if defined(__GNUC__)
+    const int delay_us = __atomic_load_n(&g_mlv_mark_frame_bad_delay_us, __ATOMIC_ACQUIRE);
+    if (delay_us) usleep(delay_us);   /* the setter stores 0 or a positive pause */
+    const uint8_t previous = __atomic_exchange_n(&video->frame_health[frameIndex], (uint8_t)MLV_FRAME_HEALTH_BAD,
+                                                 __ATOMIC_ACQ_REL);
+    if (previous == MLV_FRAME_HEALTH_BAD) return 0;
+    __atomic_add_fetch(&video->frame_health_bad_count, 1, __ATOMIC_ACQ_REL);
+#else
+    if (video->frame_health[frameIndex] == MLV_FRAME_HEALTH_BAD) return 0;
+    video->frame_health[frameIndex] = MLV_FRAME_HEALTH_BAD;
+    ++video->frame_health_bad_count;
+#endif
+    return 1;
+}
+
+int64_t mlvBadFrameCount(mlvObject_t * video)
+{
+    if (!video || !video->frame_health) return 0;
+#if defined(__GNUC__)
+    return __atomic_load_n(&video->frame_health_bad_count, __ATOMIC_ACQUIRE);
+#else
+    return video->frame_health_bad_count;
+#endif
+}
+
+int mlvCopyBadFrames(mlvObject_t * video, uint64_t * out, int capacity)
+{
+    if (!video || !out || capacity <= 0 || !video->frame_health) return 0;
+    int written = 0;
+    for (uint64_t i = 0; i < video->frame_health_frames && written < capacity; ++i)
+    {
+        if (mlvFrameIsKnownBad(video, i)) out[written++] = i;
+    }
+    return written;
+}
+
+int64_t mlvResolveDisplayFrame(mlvObject_t * video, uint64_t requested)
+{
+    if (!video || video->frames == 0) return -1;
+    if (requested >= video->frames) requested = video->frames - 1;
+    if (!mlvFrameIsKnownBad(video, requested)) return (int64_t)requested;
+    for (uint64_t i = requested; i-- > 0; )
+    {
+        if (!mlvFrameIsKnownBad(video, i)) return (int64_t)i;
+    }
+    for (uint64_t i = requested + 1; i < video->frames; ++i)
+    {
+        if (!mlvFrameIsKnownBad(video, i)) return (int64_t)i;
+    }
+    return -1;
+}
+
+/* The cache state a reset leaves on a frame: BAD stays terminal, everything else becomes NOT_CACHED. */
+static uint8_t mlv_cache_reset_state(mlvObject_t * video, uint64_t frameIndex)
+{
+    return mlvFrameIsKnownBad(video, frameIndex) ? MLV_FRAME_BAD : MLV_FRAME_NOT_CACHED;
+}
 
 int mlvCacheWorkerCount(mlvObject_t * video)
 {
@@ -360,7 +473,7 @@ static void mlv_cache_ensure_window_admitted(mlvObject_t * video,
             || i < old_start
             || i >= old_end)
         {
-            video->cached_frames[i] = MLV_FRAME_NOT_CACHED;
+            video->cached_frames[i] = mlv_cache_reset_state(video, i);
         }
     }
     video->current_cached_frame_active = 0;
@@ -422,7 +535,8 @@ void mlv_cache_request_playback_preroll(mlvObject_t * video,
     for (uint64_t frame = requestStart; frame <= targetFrame; ++frame)
     {
         if (mlv_frame_in_cache_window(video, frame)
-            && video->cached_frames[frame] == MLV_FRAME_NOT_CACHED)
+            && video->cached_frames[frame] == MLV_FRAME_NOT_CACHED
+            && !mlvFrameIsKnownBad(video, frame))
         {
             requestFrame = frame;
             haveRequest = 1;
@@ -434,7 +548,8 @@ void mlv_cache_request_playback_preroll(mlvObject_t * video,
         && currentFrame > 0
         && currentFrame <= lastFrameInclusive
         && mlv_frame_in_cache_window(video, currentFrame)
-        && video->cached_frames[currentFrame] == MLV_FRAME_NOT_CACHED)
+        && video->cached_frames[currentFrame] == MLV_FRAME_NOT_CACHED
+        && !mlvFrameIsKnownBad(video, currentFrame))
     {
         requestFrame = currentFrame;
         haveRequest = 1;
@@ -564,7 +679,7 @@ static void mark_mlv_uncached_locked(mlvObject_t * video)
     video->cache_next = 0;
     invalidateMlvProcessedPreviewCache(video);
     for (uint64_t i = 0; i < getMlvFrames(video); ++i)
-        video->cached_frames[i] = MLV_FRAME_NOT_CACHED;
+        video->cached_frames[i] = mlv_cache_reset_state(video, i);
 }
 
 static int mlv_cache_resize_transactional(mlvObject_t * video,
@@ -781,7 +896,7 @@ int find_mlv_frame_to_cache(mlvObject_t * video, uint64_t * index) /* Outputs to
     {
         uint64_t requested = video->cache_next;
         video->cache_next = 0;
-        if (mlv_frame_in_cache_window(video, requested))
+        if (mlv_frame_in_cache_window(video, requested) && !mlvFrameIsKnownBad(video, requested))
         {
             *index = requested;
             pthread_mutex_unlock( &video->g_mutexFind );
@@ -793,9 +908,14 @@ int find_mlv_frame_to_cache(mlvObject_t * video, uint64_t * index) /* Outputs to
     uint64_t end = mlv_cache_window_end(video);
     for (uint64_t frame = start; frame < end; ++frame)
     {
-        /* Return index if it is not cached */
+        /* Return index if it is not cached (a known-bad frame is terminal: never picked again) */
         if (video->cached_frames[frame] == MLV_FRAME_NOT_CACHED)
         {
+            if (mlvFrameIsKnownBad(video, frame))
+            {
+                video->cached_frames[frame] = MLV_FRAME_BAD;
+                continue;
+            }
             *index = frame;
             pthread_mutex_unlock( &video->g_mutexFind );
             return 1;
@@ -1057,13 +1177,18 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
 
         if (!demosaic_succeeded)
         {
+            /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: a DATA failure (the decode marked the frame bad) is terminal
+             * for this frame only: mark it BAD and go on with the window. Before, the worker left and every
+             * restarted worker re-picked the same lowest NOT_CACHED frame, so nothing past it was ever cached. */
+            const int frame_is_bad = mlvFrameIsKnownBad(video, cache_frame);
             pthread_mutex_lock(&video->g_mutexFind);
             if (cache_generation == video->cache_generation
                 && video->cached_frames[cache_frame] == MLV_FRAME_BEING_CACHED)
             {
-                video->cached_frames[cache_frame] = MLV_FRAME_NOT_CACHED;
+                video->cached_frames[cache_frame] = frame_is_bad ? MLV_FRAME_BAD : MLV_FRAME_NOT_CACHED;
             }
             pthread_mutex_unlock(&video->g_mutexFind);
+            if (frame_is_bad) continue;
             /* A persistent worker/allocation failure would otherwise select
              * the same NOT_CACHED frame immediately and hot-spin forever.
              * Leave the cache thread; a later explicitly started worker may
@@ -1104,24 +1229,31 @@ static void run_mlv_cache_thread(mlvObject_t * video, int counter_already_claime
     mlv_cache_worker_count_release(video);
 }
 
-/* Post-acquisition tail of the debayered-16 render. On entry the first
- * Width * Height uint16 words of temp_memory hold the llrawproc'd Bayer (the
- * bit_shift widening not yet applied); temp_memory must be Width * Height *
- * sizeof(float). Writes Width * Height * 3 uint16 to output_frame, which must
- * not overlap temp_memory. Shared by get_mlv_raw_frame_debayered_checked and
- * getMlvRawFrameDebayeredFromReconnedRaw16 so the two cannot drift; it reads and
- * writes no frame cache. */
-int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
-                                                        uint64_t frame_index,
-                                                        float * temp_memory,
-                                                        uint16_t * output_frame,
-                                                        int debayer_type,
-                                                        int bit_shift,
-                                                        int debayer_threads,
-                                                        const char * capture_path_label )
+/* Post-acquisition tail of the debayered-16 render for explicit (width, height).
+ * On entry the first width * height uint16 words of temp_memory hold the
+ * llrawproc'd Bayer (the bit_shift widening not yet applied); temp_memory must
+ * be width * height * sizeof(float). Writes width * height * 3 uint16 to
+ * output_frame, which must not overlap temp_memory. Shared by full-resolution
+ * debayered-16 and reduced-scale debayered-16 so the two cannot drift; it reads
+ * and writes no frame cache. */
+int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video,
+                                                             uint64_t frame_index,
+                                                             int width,
+                                                             int height,
+                                                             float * temp_memory,
+                                                             uint16_t * output_frame,
+                                                             int debayer_type,
+                                                             int bit_shift,
+                                                             int debayer_threads,
+                                                             int zero_output_on_error,
+                                                             const char * capture_path_label )
 {
-    int width = getMlvWidth(video);
-    int height = getMlvHeight(video);
+    if (!video || !temp_memory || !output_frame || width <= 0 || height <= 0
+        || (size_t)width > SIZE_MAX / (size_t)height
+        || (size_t)width * (size_t)height > SIZE_MAX / (sizeof(uint16_t) * 3u))
+    {
+        return 0;
+    }
     const size_t frame_pixels = (size_t)width * (size_t)height;
 
     /* CPU-DUALISO-REDUCED-RECON-PLAYBACK-ONLY-1 r2 (Grok G1): this frame's debayer sets only the
@@ -1160,9 +1292,35 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
     /* uint16 -> float in place, from the end so no word is overwritten before it is read. */
     {
         const uint16_t * raw_frame_u16 = (const uint16_t *)temp_memory;
-        for (int64_t i = (int64_t)frame_pixels - 1; i >= 0; --i)
+        int64_t i = (int64_t)frame_pixels - 1;
+#ifdef __SSE2__
+        if (bit_shift >= 0 && bit_shift < 16)
         {
-            temp_memory[i] = (float)((uint32_t)raw_frame_u16[i] << bit_shift);
+            const __m128i zero = _mm_setzero_si128();
+            const __m128i shift_vec = _mm_cvtsi32_si128(bit_shift);
+            for (; i >= 15; i -= 8)
+            {
+                const __m128i u16_vec = _mm_loadu_si128((const __m128i *)(raw_frame_u16 + (i - 7)));
+                __m128i lo32 = _mm_unpacklo_epi16(u16_vec, zero);
+                __m128i hi32 = _mm_unpackhi_epi16(u16_vec, zero);
+                if (bit_shift > 0)
+                {
+                    lo32 = _mm_sll_epi32(lo32, shift_vec);
+                    hi32 = _mm_sll_epi32(hi32, shift_vec);
+                }
+                _mm_storeu_ps(temp_memory + (i - 3), _mm_cvtepi32_ps(hi32));
+                _mm_storeu_ps(temp_memory + (i - 7), _mm_cvtepi32_ps(lo32));
+            }
+        }
+#endif
+        for (; i >= 0; --i)
+        {
+            const uint32_t shifted = (bit_shift >= 0 && bit_shift < 32)
+                ? ((uint32_t)raw_frame_u16[i] << bit_shift)
+                : (bit_shift < 0 && bit_shift > -32)
+                    ? ((uint32_t)raw_frame_u16[i] >> (-bit_shift))
+                    : 0u;
+            temp_memory[i] = (float)shifted;
         }
     }
 
@@ -1181,13 +1339,16 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
         {
             const double ca_start = mlv_debayer_timing_now_seconds();
             /* 2d array for CA correction */
-            float ** __restrict imagefloat2d = (float **)malloc(height * sizeof(float *));
+            float ** __restrict imagefloat2d = (float **)malloc((size_t)height * sizeof(float *));
             if (!imagefloat2d)
             {
-                memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+                if (zero_output_on_error)
+                {
+                    memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+                }
                 return 0;
             }
-            for (int y = 0; y < height; ++y) imagefloat2d[y] = (float *)(temp_memory+(y*width));
+            for (int y = 0; y < height; ++y) imagefloat2d[y] = temp_memory + ((size_t)y * (size_t)width);
 
             /* the magic CA correction function */
             /*CA_correct_RT(imagefloat2d, 0, 0, width, height,
@@ -1217,7 +1378,10 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
                           debayer_threads,
                           getMlvBlackLevel(video)))
         {
-            memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+            if (zero_output_on_error)
+            {
+                memset(output_frame, 0, frame_pixels * 3u * sizeof(uint16_t));
+            }
             return 0;
         }
     }
@@ -1268,6 +1432,30 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
         mlv_pipeline_capture(frame_index, output_frame, &meta);
     }
     return 1;
+}
+
+int get_mlv_raw_frame_debayered_from_processed_raw_u16( mlvObject_t * video,
+                                                        uint64_t frame_index,
+                                                        float * temp_memory,
+                                                        uint16_t * output_frame,
+                                                        int debayer_type,
+                                                        int bit_shift,
+                                                        int debayer_threads,
+                                                        const char * capture_path_label )
+{
+    if (!video) return 0;
+    return get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
+        video,
+        frame_index,
+        getMlvWidth(video),
+        getMlvHeight(video),
+        temp_memory,
+        output_frame,
+        debayer_type,
+        bit_shift,
+        debayer_threads,
+        1,
+        capture_path_label);
 }
 
 static int get_mlv_raw_frame_debayered_checked( mlvObject_t * video,
@@ -1328,30 +1516,43 @@ int mlvRawDebayerCacheMayServeFrame( mlvObject_t * video, uint64_t frame_index )
     return (cache_running && cache_sized) || frame_cached;
 }
 
+int get_mlv_raw_frame_debayered_with_status( mlvObject_t * video,
+                                             uint64_t frame_index,
+                                             float * temp_memory,
+                                             uint16_t * output_frame,
+                                             int debayer_type ) /* 0=bilinear 1=amaze ... */
+{
+    return get_mlv_raw_frame_debayered_checked(video,
+                                               frame_index,
+                                               temp_memory,
+                                               output_frame,
+                                               debayer_type,
+                                               0);
+}
+
 void get_mlv_raw_frame_debayered( mlvObject_t * video,
                                   uint64_t frame_index,
                                   float * temp_memory,
                                   uint16_t * output_frame,
                                   int debayer_type ) /* 0=bilinear 1=amaze ... */
 {
-    (void)get_mlv_raw_frame_debayered_checked(video,
-                                              frame_index,
-                                              temp_memory,
-                                              output_frame,
-                                              debayer_type,
-                                              0);
+    (void)get_mlv_raw_frame_debayered_with_status(video,
+                                                  frame_index,
+                                                  temp_memory,
+                                                  output_frame,
+                                                  debayer_type);
 }
 
-void get_mlv_raw_frame_debayered_isolated_analysis( mlvObject_t * video,
-                                                    uint64_t frame_index,
-                                                    float * temp_memory,
-                                                    uint16_t * output_frame,
-                                                    int debayer_type ) /* 0=bilinear 1=amaze ... */
+int get_mlv_raw_frame_debayered_isolated_analysis( mlvObject_t * video,
+                                                   uint64_t frame_index,
+                                                   float * temp_memory,
+                                                   uint16_t * output_frame,
+                                                   int debayer_type ) /* 0=bilinear 1=amaze ... */
 {
-    (void)get_mlv_raw_frame_debayered_checked(video,
-                                              frame_index,
-                                              temp_memory,
-                                              output_frame,
-                                              debayer_type,
-                                              1);
+    return get_mlv_raw_frame_debayered_checked(video,
+                                               frame_index,
+                                               temp_memory,
+                                               output_frame,
+                                               debayer_type,
+                                               1);
 }

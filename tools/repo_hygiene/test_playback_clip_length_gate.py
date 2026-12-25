@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -72,6 +73,12 @@ def _pwsh(script: str, *, timeout: int = 120) -> subprocess.CompletedProcess:
         [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
         capture_output=True, text=True, timeout=timeout,
     )
+
+
+def src_slice(src: str, start: str, end: str, skip: int = 0) -> str:
+    """The text of src from the first `start` up to (not including) the first `end` found after it (skip characters past start)."""
+    a = src.index(start)
+    return src[a:src.index(end, a + skip)]
 
 
 def _gate(path: Path, window: float, start_frame: int = 0) -> dict:
@@ -1205,7 +1212,12 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             "RequireWindowStop default ignored": ("if ($RequireWindowStop -and ", "if ($true -and "),
             "presented-over-clip suppression dropped": (" -and -not $overranWithoutWrap", ""),
             # r8 (adversary A1): the exact double read and its 2^53 bound
-            "double counter read through a 15-digit decimal cast": ("$exact = [decimal][int64]$d }", "$exact = [decimal]$d }"),
+            # A direct [decimal]$d can preserve all 16 digits on newer runtimes.
+            # Force the intended precision loss even there. G15 may use an exponent.
+            "double counter read through a 15-digit decimal cast": (
+                "$exact = [decimal][int64]$d }",
+                "$exact = [decimal]::Parse($d.ToString('G15', [cultureinfo]::InvariantCulture), "
+                "[Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture) }"),
             "2^53 double accepted as exact": ("[Math]::Abs($d) -ge 9007199254740992.0", "[Math]::Abs($d) -gt 9007199254740992.0"),
             "a rounded fractional text read as an integer": ("-and (Test-GuiSmokeIntegerLiteral -Text ([string]$Value))", ""),
             "parser keeps a rounded fractional literal as a double": (
@@ -1639,6 +1651,885 @@ class SourceFramesOracleParityTests(unittest.TestCase):
         self.assertIn("exit 29", job[oracle_at:oracle_at + 4000])
         self.assertIn("result='SOURCE_FRAMES_INVALID'", job)
         self.assertEqual(job.count("sourceFrames = $sourceFramesBlock"), 2)   # evidence manifest and summary.json
+
+
+@requires_pwsh
+class LogRecordBodyParityTests(unittest.TestCase):
+    """ATTR-CUDA-SELFHEAL-RAW-LINE-PARSER-1 (r19 adversary af002fce A1, the length-gate sibling #811 left open): the gate's
+    Convert-PlaybackLogLineToObject tokenizes only the record BODY (Get-GuiSmokeLogRecordBody, a mirror of DualVenueRunner.psm1
+    Get-DvLogRecordBody), so a key=value inside the Qt location path CrashForensics::writeLogLine appends never overrides the record's own
+    field, and an unreadable tail supplies no field at all. The two carriers are executed on one table and must agree."""
+
+    DV_MODULE = PROFILING / "dual-venue" / "DualVenueRunner.psm1"
+    A1_NONCE = "0123456789abcdef0123456789abcdef"
+    A1_LINE = ("playback_smoke.summary session=7 run_nonce=0123456789abcdef0123456789abcdef source_advanced=1 required_source_frames=600 "
+               "native_fps=60 pace_fps=60 fps_override=0 wrapped=0 wrap_count=0 (C:/build source_advanced=600 x/MainWindow.cpp:1)")
+    QUOTED_PAREN = ('playback_smoke.gpu_dualiso_recon_scale_summary session=3 session_reason="preview scale 1 (full resolution)" '
+                    'scale=1 recon_ms=4.5 (C:/b x/MainWindow.cpp:12)')
+    CONFORMED = ('playback_smoke.summary session=4 gui_fps_status_text="Playback: 50 fps (59.94 -> 50)" source_advanced=600 '
+                 'required_source_frames=600 (C:/b x/MainWindow.cpp:9)')
+    UNREADABLE = "playback_smoke.summary session=5 run_nonce=0123456789abcdef0123456789abcdef source_advanced=600 required_source_frames=600 (C:/x)"
+    NO_LOCATION = ('playback_smoke.summary session=6 run_nonce=n42 source_advanced=600 required_source_frames=600 native_fps=59.940 '
+                   'wrapped=0 gui_fps_status_text="Playback: 24 fps"')
+
+    def _run(self, script_body: str, lines: list[str], *, timeout: int = 120) -> list:
+        """Runs script_body with $lines bound to the table (handed over in a JSON file, so no quoting reaches the command line); returns @($out)."""
+        with tempfile.TemporaryDirectory(prefix="log-record-body-") as tmp:
+            table = Path(tmp) / "lines.json"
+            table.write_text(json.dumps(lines), encoding="utf-8")
+            proc = _pwsh(f"$ErrorActionPreference = 'Stop'; $lines = @(Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json)\n"
+                         f"{script_body}\nConvertTo-Json -Compress -Depth 4 -InputObject @($out)", timeout=timeout)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def _convert(self, *lines: str) -> list[dict]:
+        return self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ Convert-PlaybackLogLineToObject -Line ([string]$l) }})", list(lines))
+
+    def test_red1_a_location_path_never_supplies_source_advanced_to_the_source_frame_oracle(self) -> None:
+        proc = _pwsh(
+            f". {_q(GATE)}; $s = Convert-PlaybackLogLineToObject {_q(self.A1_LINE)}; "
+            f"$v = Get-GuiSmokeSourceFramesVerdict -Summary $s -ExpectedRunNonce {_q(self.A1_NONCE)}; "
+            "[pscustomobject]@{ invalid = [bool]$v.invalid; advanced = $s.source_advanced; failures = @($v.failures) } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertEqual(got["advanced"], 1, got)
+        self.assertTrue(got["invalid"], got)
+        self.assertTrue(any("source_advanced=1 " in f for f in got["failures"]), got)
+
+    def test_red2_the_log_dir_reader_reads_the_record_body(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="log-record-body-dir-") as tmp:
+            log = Path(tmp) / "mlvapp-red2.log"
+            log.write_text("[2026-12-15T12:00:00.000Z] [INFO] [0x1a2b] playback_smoke.start session=7\n"
+                           "[2026-12-15T12:00:20.000Z] [INFO] [0x1a2b] " + self.A1_LINE + "\n", encoding="utf-8")
+            proc = _pwsh(f". {_q(GATE)}; $s = Read-GuiSmokePlaybackSummaryFromLogDir -LogDir {_q(tmp)}; "
+                         "[pscustomobject]@{ advanced = $s.source_advanced; required = $s.required_source_frames } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout), {"advanced": 1, "required": 600})
+
+    def test_guard_a_quoted_paren_value_keeps_every_body_field(self) -> None:
+        (got,) = self._convert(self.QUOTED_PAREN)
+        self.assertEqual(got, {"session": 3, "session_reason": "preview scale 1 (full resolution)", "scale": 1, "recon_ms": 4.5})
+
+    def test_guard_a_conformed_status_text_keeps_its_fields(self) -> None:
+        (got,) = self._convert(self.CONFORMED)
+        self.assertEqual(got, {"session": 4, "gui_fps_status_text": "Playback: 50 fps (59.94 -> 50)",
+                               "source_advanced": 600, "required_source_frames": 600})
+
+    def test_guard_an_unreadable_tail_supplies_no_field_and_fails_closed_without_throwing(self) -> None:
+        for line in (self.UNREADABLE, self.A1_LINE.replace("MainWindow.cpp:1)", "MainWindow.cpp:%3)"),
+                     self.A1_LINE + " trailing", self.A1_LINE.replace("(C:/build source_advanced=600 x/MainWindow.cpp:1)", "(settings_store=venue)")):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, {}, line)
+        # the fail-closed verdict, under Set-StrictMode -Version Latest (run-um-auto-smoke.ps1's mode), never throws
+        proc = _pwsh(
+            f"Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'; . {_q(GATE)}; "
+            f"$s = Convert-PlaybackLogLineToObject {_q(self.UNREADABLE)}; "
+            f"$v = Get-GuiSmokeSourceFramesVerdict -Summary $s -ExpectedRunNonce {_q(self.A1_NONCE)}; "
+            "[pscustomobject]@{ isNull = ($null -eq $s); invalid = [bool]$v.invalid; failures = @($v.failures) } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertFalse(got["isNull"], got)
+        self.assertTrue(got["invalid"], got)
+        self.assertTrue(any("RECEIPT_FIELD_ABSENT" in f for f in got["failures"]), got)
+
+    def test_guard_a_line_with_no_location_parses_as_before(self) -> None:
+        (got,) = self._convert(self.NO_LOCATION)
+        self.assertEqual(got, {"session": 6, "run_nonce": "n42", "source_advanced": 600, "required_source_frames": 600,
+                               "native_fps": 59.94, "wrapped": 0, "gui_fps_status_text": "Playback: 24 fps"})
+
+    PARITY_LINES = [
+        "",
+        "playback_smoke.summary session=1 source_advanced=600",
+        A1_LINE,
+        QUOTED_PAREN,
+        CONFORMED,
+        UNREADABLE,
+        NO_LOCATION,
+        "playback_smoke.summary session=1 source_advanced=1 (C:/b %1 x/MainWindow.cpp:%2)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/b x/MainWindow.cpp:%3)",
+        "playback_smoke.summary session=1 source_advanced=1 (:1)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/build (x/M.cpp:7)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/build x)/M.cpp:7)",
+        "playback_smoke.summary session=1 source_advanced=1 (C:/b x/M.cpp:1) trailing",
+        "playback_smoke.summary session=1 source_advanced=1 (settings_store=venue)",
+        'playback_smoke.summary session=1 note="unclosed ( value source_advanced=9 (C:/b x/M.cpp:3)',
+        'playback_smoke.summary session=1 note="x"y (z)" source_advanced=2 (C:/b x/M.cpp:3)',
+        'gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" (a:1)',
+        'playback_smoke.summary msg="x" (59.94 -> 24)" source_advanced=3 (C:/b x/M.cpp:3)',
+        'playback_smoke.summary xgui_fps_status_text="Playback: 24 fps (59.94 -> 24)" source_advanced=3 (C:/b x/M.cpp:3)',
+        'playback_smoke.summary gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" a=1 gui_fps_status_text="Playback: 24 fps (59.94 -> 24)" b=2 (C:/b x/M.cpp:3)',
+        "gpu.reject reason=transform (upside down) enabled source_advanced=4 (C:/b x/M.cpp:3)",
+        "gpu.reject gpu_preview_processing_reject_reason=transform (upside down) enabledx a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject xgpu_preview_processing_reject_reason=transform (upside down) enabled a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject playback_processing_reason=transform (upside down) enabledx a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject xplayback_processing_reason=transform (upside down) enabled a=1 (C:/b x/M.cpp:3)",
+        "gpu.reject a=1 (C:/b playback_processing_reason=transform (upside down) enabled source_advanced=9 x/M.cpp:3)",
+        "gpu.reject a=1 (C:/b gpu_preview_processing_reject_reason=transform (upside down) enabled source_advanced=9 x/M.cpp:3)",
+        'playback_smoke.summary session=1 a=1 (C:/b x="y (z" source_advanced=600 w/M.cpp:1)',
+        '="lead ( paren" a=1 (C:/b x/M.cpp:3)',
+        "trailing paren only )",
+        "a=1 (",
+    ]
+
+    # The two DECLARED divergences from Get-DvLogRecordBody (r1 pass 2, adversary A1 / A2 on 2faf8a1a; Get-GuiSmokeLocationOpenIndex documents
+    # them): the gate steps over a quoted value that holds `=` (its tokenizer reads `<key>="<text>"` as one token) and the app's one unquoted
+    # body group `gpu_preview_processing_reject_reason=transform (upside down) enabled`. Each row: line -> the gate's body (Dv cuts earlier).
+    A1_SCREENSHOT = ('interaction_trace event=gui_smoke.screenshot path="C:/shots/day (take=2)/clip.png" width=1920 height=1080 '
+                     'method=app_internal_presented_pixmap bytes=42 frame=7 serial=9 generation=1')
+    A2_VISUAL = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 scale_request=2 quality_mode=1 "
+                 "gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=cinematic")
+    SUFFIX = " (C:/build/MainWindow.cpp:1749)"
+    # r5 (fable r4 B1 and H1 on cd265aa1): the writer (MainWindow.cpp:11896-11911) prints the SAME upside-down reason under TWO keys, directly
+    # before one another (`playback_processing_reason=%46 gpu_preview_processing_reject_reason=%47`, both from GpuPreviewProcessing.cpp:3758's
+    # reject()), and prints the GL compute AMaZE renderer RAW as `OpenGL 4.3 Compute AMaZE (<GL_RENDERER>)` (GpuGlComputeAmaze.cpp:2048) before
+    # the fallback reason. Neither text is quoted, and both hold ` (`.
+    R5_PROCESSING = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 scale_request=4 quality_mode=2 "
+                     "gpu_amaze_texture_present_fallback_reason= gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 "
+                     "playback_processing_reason=transform (upside down) enabled gpu_preview_processing_reject_reason=transform (upside down) enabled "
+                     "look_assist_flavor=cinematic")
+    R5_PROCESSING_WANT = {"event": "gui_smoke.visual_state", "look_assist_enabled": 1, "look_assist_diagnostics_valid": 1, "scale_request": 4,
+                          "quality_mode": 2, "gpu_amaze_texture_present_cpu_readback_fallback_active": 0, "gpu_viewport_installed": 1,
+                          "playback_processing_reason": "transform", "gpu_preview_processing_reject_reason": "transform",
+                          "look_assist_flavor": "cinematic"}
+    R5_RENDERER = ("interaction_trace event=gui_smoke.visual_state quality_mode=2 gpu_amaze_texture_present_active=1 "
+                   "gpu_amaze_texture_present_renderer=OpenGL 4.3 Compute AMaZE (NVIDIA GeForce RTX 3090/PCIe/SSE2) "
+                   "gpu_amaze_texture_present_fallback_reason= gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 "
+                   "look_assist_flavor=cinematic")
+    R5_RENDERER_WANT = {"event": "gui_smoke.visual_state", "quality_mode": 2, "gpu_amaze_texture_present_active": 1,
+                        "gpu_amaze_texture_present_renderer": "OpenGL", "gpu_amaze_texture_present_cpu_readback_fallback_active": 0,
+                        "gpu_viewport_installed": 1, "look_assist_flavor": "cinematic"}
+    DIVERGENT = {
+        A1_SCREENSHOT: A1_SCREENSHOT,
+        A1_SCREENSHOT + SUFFIX: A1_SCREENSHOT,
+        A2_VISUAL: A2_VISUAL,
+        A2_VISUAL + SUFFIX: A2_VISUAL,
+        R5_PROCESSING: R5_PROCESSING,
+        R5_PROCESSING + SUFFIX: R5_PROCESSING,
+        R5_RENDERER: R5_RENDERER,
+        R5_RENDERER + SUFFIX: R5_RENDERER,
+        'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)" (C:/b x/M.cpp:3)':
+            'playback_due_wake armed=1 note="diagnostic ( fired=1 delivery_kind=post end)"',
+    }
+
+    def _bodies(self, lines: list[str]) -> list[dict]:
+        return self._run(
+            f". {_q(GATE)}; Import-Module {_q(self.DV_MODULE)} -Force -DisableNameChecking; "
+            "$out = @(foreach ($l in $lines) { [ordered]@{ line = [string]$l; gate = (Get-GuiSmokeLogRecordBody -Line ([string]$l)); "
+            "dv = (Get-DvLogRecordBody -Line ([string]$l)) } })", lines)
+
+    def test_parity_the_declared_divergences_are_exactly_these(self) -> None:
+        got = self._bodies(list(self.DIVERGENT))
+        self.assertEqual(len(got), len(self.DIVERGENT))
+        for row in got:
+            with self.subTest(line=row["line"]):
+                self.assertEqual(row["gate"], self.DIVERGENT[row["line"]], row)
+                self.assertNotEqual(row["dv"], row["gate"], "no longer a divergence: drop the row and the documented exception")
+
+    def test_red_a1_a_quoted_path_holding_an_equals_sign_keeps_every_screenshot_field(self) -> None:
+        """r1 pass 2 adversary A1 on 2faf8a1a, its input: the screenshot event lost method/frame/serial (the runner then said the capture
+        event was missing) because the quoted path's ` (` was taken for the location."""
+        want = {"event": "gui_smoke.screenshot", "path": "C:/shots/day (take=2)/clip.png", "width": 1920, "height": 1080,
+                "method": "app_internal_presented_pixmap", "bytes": 42, "frame": 7, "serial": 9, "generation": 1}
+        window = (self.A1_SCREENSHOT.replace("gui_smoke.screenshot", "gui_smoke.window_screenshot")
+                  + ' fps_status="Playback: 24 fps"' + self.SUFFIX)
+        for got in self._convert(self.A1_SCREENSHOT, self.A1_SCREENSHOT + self.SUFFIX, window):
+            with self.subTest(got=got):
+                self.assertEqual(got.get("path"), want["path"], got)
+                self.assertEqual(got.get("method"), want["method"], got)
+                self.assertEqual((got.get("frame"), got.get("serial"), got.get("generation")), (7, 9, 1), got)
+        self.assertEqual(self._convert(self.A1_SCREENSHOT)[0], want)
+        self.assertEqual(self._convert(window)[0].get("fps_status"), "Playback: 24 fps")
+
+    def test_red_a2_the_unquoted_reject_reason_keeps_the_visual_state_fields(self) -> None:
+        """r1 pass 2 adversary A2 on 2faf8a1a, its input: gui_smoke.visual_state read empty (quality_mode compared as 0) or lost
+        look_assist_flavor because the reject reason's ` (upside down)` was taken for the location."""
+        for line in (self.A2_VISUAL, self.A2_VISUAL + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got.get("quality_mode"), 1, got)
+                self.assertEqual(got.get("look_assist_flavor"), "cinematic", got)
+                self.assertEqual(got.get("gpu_preview_processing_reject_reason"), "transform", got)
+        # the group is recognised only in its place: a location path holding it is still the location and supplies nothing
+        (got,) = self._convert("gui_smoke.visual_state quality_mode=1 (C:/b gpu_preview_processing_reject_reason=transform (upside down) enabled "
+                               "quality_mode=0 x/M.cpp:3)")
+        self.assertEqual(got, {"quality_mode": 1})
+
+    def test_red_a3_the_ab_comparator_reads_the_same_body_as_the_producer(self) -> None:
+        """r1 pass 2 adversary A3 on 2faf8a1a, its input: a visual-state line whose location path holds build_tag=42. The producer (the gate's
+        converter) records no build_tag; the comparator's own converter must read the same fields, or it throws 'visual state differs'."""
+        source = (PROFILING / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
+        self.assertIn(". (Join-Path $PSScriptRoot 'gui-smoke-length-gate.ps1')", source, "the comparator no longer loads the body rule")
+        start = source.index("function Convert-PlaybackLogLineToObject {")
+        compare_fn = source[start:source.index("\nfunction ", start + 1)]
+        lines = [self.A2_VISUAL + " (C:/build build_tag=42 x/MainWindow.cpp:1749)",
+                 "playback_smoke.summary session=3 presented_frames=900 (C:/b presented_frames=0 x/M.cpp:1)",
+                 self.A1_SCREENSHOT + " (C:/b serial=0 x/M.cpp:1)",
+                 "playback_smoke.summary session=3 presented_frames=900 (C:/x)"]
+        with tempfile.TemporaryDirectory(prefix="ab-compare-fn-") as tmp:
+            fn = Path(tmp) / "compare-fn.ps1"
+            fn.write_text(compare_fn, encoding="utf-8")
+            got = self._run(
+                f". {_q(GATE)}; $producer = @(foreach ($l in $lines) {{ ConvertTo-Json -Compress -InputObject (Convert-PlaybackLogLineToObject -Line ([string]$l)) }}); "
+                f". {_q(fn)}; $out = @(for ($i = 0; $i -lt $lines.Count; $i++) {{ [ordered]@{{ producer = ($producer[$i] | ConvertFrom-Json); "
+                "comparator = (Convert-PlaybackLogLineToObject -Line ([string]$lines[$i])) } })", lines)
+        for line, row in zip(lines, got):
+            with self.subTest(line=line):
+                self.assertEqual(set(row["comparator"]), set(row["producer"]), row)
+                self.assertNotIn("build_tag", row["comparator"])
+        self.assertEqual(got[1]["comparator"]["presented_frames"], 900)
+        self.assertEqual(got[2]["comparator"]["serial"], 9)
+        self.assertEqual(got[3]["comparator"], {})
+
+    def test_red_a6_a7_the_conform_helper_is_bounded_and_never_throws(self) -> None:
+        """r1 pass 2 adversary A6 / A7 on 2faf8a1a: an index outside the line is no group (no throw), and a huge digit run is refused in O(1)."""
+        got = self._run(
+            f". {_q(GATE)}; $big = ' (' + ('9' * 200000) + ' -> 24)' + [char]34; "
+            "$conformed = 'gui_fps_status_text=' + [char]34 + 'Playback: 24 fps (59.94 -> 24)' + [char]34; "
+            "$out = @((Test-GuiSmokeConformStatusGroupAt -Line 'x' -Index -1), (Test-GuiSmokeConformStatusGroupAt -Line 'x' -Index 2), "
+            "(Test-GuiSmokeConformStatusGroupAt -Line $big -Index 0), (Test-GuiSmokeConformStatusGroupAt -Line $conformed -Index 37))", [])
+        self.assertEqual(got, [False, False, False, True])
+
+    def test_parity_the_gate_and_the_dual_venue_runner_cut_every_line_the_same(self) -> None:
+        got = self._bodies(self.PARITY_LINES)
+        self.assertEqual(len(got), len(self.PARITY_LINES))
+        classes = set()
+        for row in got:
+            with self.subTest(line=row["line"]):
+                self.assertEqual(row["gate"], row["dv"], row)
+            body = row["gate"]
+            classes.add("unreadable" if body.endswith(" (LOCATION_UNREADABLE)") else "unchanged" if body == row["line"] else "cut")
+        self.assertEqual(classes, {"unreadable", "unchanged", "cut"}, "the parity table no longer exercises every outcome")
+
+    def test_the_body_scan_is_linear_on_repeated_open_parens(self) -> None:
+        got = self._run(
+            f". {_q(GATE)}; $big = ' (' * 20000; "
+            "$out = @((Get-GuiSmokeLogRecordBody -Line ('playback_smoke.summary session=3 source_advanced=1' + $big + 'x:1)')), "
+            "(Convert-PlaybackLogLineToObject -Line ('playback_smoke.summary session=3 source_advanced=1' + $big)))", [], timeout=120)
+        self.assertEqual(got[0], "playback_smoke.summary session=3 source_advanced=1")
+        self.assertEqual(got[1], {})
+
+    # ---- r2 (sol r1 CHANGES_REQUESTED on 310c6f48) -------------------------------------------------------------------------------------
+    # B1: platform/qt/GpuDebayer.cpp:497 writes "GPU AMaZE debayer backend DLL load failed (<path>): <qt error>" and MainWindow.cpp:11897 prints
+    # it RAW (unquoted) as gpu_amaze_texture_present_fallback_reason=%34, mid-record, followed by the record's own later keys.
+    DLL_REASON = "GPU AMaZE debayer backend DLL load failed (C:/kit/amaze.dll): module missing"
+    B1_VISUAL = ("interaction_trace event=gui_smoke.visual_state quality_mode=1 gpu_amaze_texture_present_fallback_reason=" + DLL_REASON +
+                 " gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=cinematic")
+    B1_WANT = {"event": "gui_smoke.visual_state", "quality_mode": 1, "gpu_amaze_texture_present_fallback_reason": "GPU",
+               "gpu_preview_processing_reject_reason": "transform", "look_assist_flavor": "cinematic"}
+
+    # r3 (adversary pass 2 A3 on 82f03d20): MainWindow.cpp:11897-11899 ALWAYS prints the two-key anchor directly after the raw reason
+    # (`gpu_amaze_texture_present_cpu_readback_fallback_active=%35 gpu_viewport_installed=%36`, both bool01), so a writer-shaped line carries it.
+    ANCHOR = " gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1"
+    B1_WRITER = B1_VISUAL.replace(" gpu_preview_processing_reject_reason", ANCHOR + " gpu_preview_processing_reject_reason")
+    B1_WRITER_WANT = {**B1_WANT, "gpu_amaze_texture_present_cpu_readback_fallback_active": 0, "gpu_viewport_installed": 1}
+
+    def test_red_b1_a_parenthesized_cuda_dll_load_diagnostic_keeps_the_visual_state_fields(self) -> None:
+        """sol r1 B1, writer-shaped: the fields after `failed` (look_assist_flavor=cinematic) were lost to the DLL path's ` (`. r3 hub ruling: the
+        writer-shaped line keeps its FULL body; sol's literal B1 line lacks the anchor the writer always prints (MainWindow.cpp:11898-11899), so it is
+        cut at `failed`: the later fields are dropped and nothing is forged (DISTINGUISH B1-literal)."""
+        (got,) = self._convert(self.B1_WRITER + self.SUFFIX)
+        self.assertEqual(got, self.B1_WRITER_WANT)
+        self.assertEqual(self._bodies([self.B1_WRITER + self.SUFFIX])[0]["gate"], self.B1_WRITER)
+        (got,) = self._convert(self.B1_VISUAL + self.SUFFIX)
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1, "gpu_amaze_texture_present_fallback_reason": "GPU"})
+        # r5: playback_processing_reason carries only gpuPreviewProcessingIsSupported's reject texts (GpuPreviewProcessing.cpp:3688-3769); the one
+        # with a ` (` is "transform (upside down) enabled" (Test-GuiSmokeKnownBodyParenAt). A text the gate does not know, such as the box-blur
+        # text below (it is a fail() text of the blur helper, never a reject reason), still cuts the body -- fields dropped, never forged
+        processing = ("interaction_trace event=gui_smoke.visual_state quality_mode=1 playback_processing_reason=box blur radius exceeds the "
+                      "float32-exact limit (127) gpu_preview_processing_reject_reason=none look_assist_flavor=cinematic")
+        (got,) = self._convert(processing + self.SUFFIX)
+        self.assertEqual(got.get("quality_mode"), 1, got)
+        self.assertNotIn("look_assist_flavor", got)
+
+    def test_guard_b1_the_raw_text_rule_never_reads_a_location_path_as_a_body_field(self) -> None:
+        # the key text inside a LOCATION path is not a raw field: the location is still the first ` (` and supplies nothing
+        (got,) = self._convert("interaction_trace event=gui_smoke.visual_state quality_mode=1 (C:/b gpu_amaze_texture_present_fallback_reason=x "
+                               "(y gpu_preview_processing_reject_reason=a look_assist_flavor=evil z/M.cpp:3)")
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1})
+        # a raw field with no anchor after it: cut, never forged
+        for tail in (" (C:/b look_assist_flavor=evil x/M.cpp:3)", ""):
+            with self.subTest(tail=tail):
+                (got,) = self._convert("interaction_trace event=gui_smoke.visual_state quality_mode=1 gpu_amaze_texture_present_fallback_reason="
+                                       + self.DLL_REASON + tail)
+                self.assertNotIn("look_assist_flavor", got)
+        # the raw key in a record other than gui_smoke.visual_state is no raw field (the writer prints it only there)
+        (got,) = self._convert("playback_smoke.summary session=3 gpu_amaze_texture_present_fallback_reason=" + self.DLL_REASON + self.ANCHOR
+                               + " look_assist_flavor=x" + self.SUFFIX)
+        self.assertEqual(got, {"session": 3, "gpu_amaze_texture_present_fallback_reason": "GPU"})
+
+    # ---- r3 (adversary pass 2 on 82f03d20: A1, A2, A3, A5 introduced; A4 advisory), each input VERBATIM from adversary-82f03d20.json ----------
+    A1_INPUT = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 quality_mode=1 "
+                "gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (C:/kit/amaze.dll): module missing "
+                "gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 playback_processing_reason=none "
+                "gpu_preview_processing_reject_reason=none look_assist_flavor=cinematic")
+    A1_WANT = {"event": "gui_smoke.visual_state", "look_assist_enabled": 1, "look_assist_diagnostics_valid": 1, "quality_mode": 1,
+               "gpu_amaze_texture_present_fallback_reason": "GPU", "gpu_amaze_texture_present_cpu_readback_fallback_active": 0,
+               "gpu_viewport_installed": 1, "playback_processing_reason": "none", "gpu_preview_processing_reject_reason": "none",
+               "look_assist_flavor": "cinematic"}
+    A2_INPUT = ('interaction_trace event=gui_smoke.screenshot path="C:/shots/day gpu_amaze_texture_present_fallback_reason=x (take=2) '
+                'gpu_viewport_installed=1 (pick=3)/frame.png" width=1920 height=1080 method=app_internal_presented_pixmap bytes=42 frame=7 serial=9 '
+                'generation=1 (C:/src/MainWindow.cpp:13192)')
+    A3_WRITER = ("interaction_trace event=gui_smoke.visual_state quality_mode=1 gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend "
+                 "DLL load failed (C:/kit gpu_viewport_installed=9 (qa)/amaze.dll): module missing gpu_amaze_texture_present_cpu_readback_fallback_active=0 "
+                 "gpu_viewport_installed=1 playback_processing_reason=none gpu_preview_processing_reject_reason=none look_assist_flavor=cinematic "
+                 "(C:/src/MainWindow.cpp:11883)")
+    A3_UNBOUNDED = ("interaction_trace event=gui_smoke.visual_state quality_mode=1 gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend "
+                    "DLL load failed (C:/kit/amaze.dll): module missing (C:/src look_assist_flavor=evil (qa)/MainWindow.cpp:11883)")
+    A4_INPUT = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 look_assist_diagnostics_valid=1 "
+                "gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (C:/kit look_assist_enabled=0 bin/amaze.dll): "
+                "module missing gpu_amaze_texture_present_cpu_readback_fallback_active=0 look_assist_flavor=cinematic (C:/src/MainWindow.cpp:11883)")
+    A5_PROBES = ["playback_smoke.gl_probe session=7 index=1 active=1 texture_readback_ok=1 parity_checked=1 parity_match=1 texture_hash=a "
+                 "(C:/src/MainWindow.cpp:7920)",
+                 "playback_smoke.gl_probe_detail session=7 index=1 input_hash=a (C:/src/MainWindow.cpp:"]
+
+    def test_red_r3_a1_a_record_with_no_location_after_a_bounded_raw_reason_keeps_its_body(self) -> None:
+        got = self._run(f". {_q(GATE)}; $out = @([ordered]@{{ body = (Get-GuiSmokeLogRecordBody -Line ([string]$lines[0])); "
+                        "fields = (Convert-PlaybackLogLineToObject -Line ([string]$lines[0])); "
+                        "readable = (Test-GuiSmokeLogRecordReadable -Line ([string]$lines[0])) })", [self.A1_INPUT])
+        self.assertEqual(got[0]["body"], self.A1_INPUT)
+        self.assertEqual(got[0]["fields"], self.A1_WANT)
+        self.assertTrue(got[0]["readable"])
+        (got,) = self._convert(self.A1_INPUT + self.SUFFIX)
+        self.assertEqual(got, self.A1_WANT)
+
+    def test_red_r3_a2_a_quoted_screenshot_path_holding_the_raw_key_text_stays_one_value(self) -> None:
+        want = {"event": "gui_smoke.screenshot",
+                "path": "C:/shots/day gpu_amaze_texture_present_fallback_reason=x (take=2) gpu_viewport_installed=1 (pick=3)/frame.png",
+                "width": 1920, "height": 1080, "method": "app_internal_presented_pixmap", "bytes": 42, "frame": 7, "serial": 9, "generation": 1}
+        bare = self.A2_INPUT[:self.A2_INPUT.index(" (C:/src/MainWindow.cpp:13192)")]
+        # the same path in a visual_state record and with the full anchor inside the quotes: still one quoted value
+        anchored = bare.replace("gpu_viewport_installed=1 (pick=3)", "gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 (pick=3)")
+        for line in (self.A2_INPUT, bare, anchored + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, want if line != anchored + self.SUFFIX else {**want, "path": want["path"].replace(
+                    "gpu_viewport_installed=1 (pick=3)", "gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 (pick=3)")})
+
+    def test_red_r3_a3_neither_the_dll_path_nor_the_location_can_supply_the_delimiter_or_a_field(self) -> None:
+        (got,) = self._convert(self.A3_WRITER)
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1, "gpu_amaze_texture_present_fallback_reason": "GPU",
+                               "gpu_amaze_texture_present_cpu_readback_fallback_active": 0, "gpu_viewport_installed": 1,
+                               "playback_processing_reason": "none", "gpu_preview_processing_reject_reason": "none", "look_assist_flavor": "cinematic"})
+        (got,) = self._convert(self.A3_UNBOUNDED)
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1, "gpu_amaze_texture_present_fallback_reason": "GPU"})
+        # a DLL path or a Qt error that copies the WHOLE anchor: the body holds two anchors after the key, so the record is REFUSED, never guessed
+        forged_dll = self.B1_WRITER.replace("(C:/kit/amaze.dll)", "(C:/kit" + self.ANCHOR + " look_assist_flavor=evil x/amaze.dll)")
+        forged_error = self.B1_WRITER.replace("module missing", "module missing" + self.ANCHOR.replace("=1", "=0") + " look_assist_enabled=0")
+        for line in (forged_dll + self.SUFFIX, forged_dll, forged_error + self.SUFFIX, forged_error):
+            with self.subTest(line=line):
+                self.assertEqual(self._convert(line)[0], {})
+                self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
+        # a Qt location that copies it comes after the writer's anchor: r3 cut it off with the location; r6 (adversary A1 on d249ad9b) counts the
+        # anchor over the WHOLE LINE, so this is ambiguous like a raw text that copies it and is REFUSED (test_red_r6_a1_* pins the tie-break)
+        for location in (" (C:/src" + self.ANCHOR + " look_assist_flavor=evil (q/MainWindow.cpp:11883)",
+                         " (C:/src" + self.ANCHOR.replace("=1", "=0") + " look_assist_flavor=evil q/MainWindow.cpp:11883)"):
+            with self.subTest(location=location):
+                self.assertEqual(self._convert(self.B1_WRITER + location)[0], {})
+                self.assertEqual(self._bodies([self.B1_WRITER + location])[0]["gate"], " (LOCATION_UNREADABLE)")
+
+    def test_red_r3_a4_the_raw_reason_text_supplies_no_field(self) -> None:
+        (got,) = self._convert(self.A4_INPUT)
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "look_assist_enabled": 1, "look_assist_diagnostics_valid": 1,
+                               "gpu_amaze_texture_present_fallback_reason": "GPU"})
+        writer = self.B1_WRITER.replace("(C:/kit/amaze.dll)", "(C:/kit look_assist_enabled=0 quality_mode=7 bin/amaze.dll)")
+        (got,) = self._convert(writer + self.SUFFIX)
+        self.assertEqual(got, self.B1_WRITER_WANT)
+        # the A/B comparator reads the same fields (compare-release-gui-smoke-ab.ps1 Convert-PlaybackLogLineToObject)
+        source = (PROFILING / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
+        start = source.index("function Convert-PlaybackLogLineToObject {")
+        lines = [self.A4_INPUT, writer + self.SUFFIX, self.A1_INPUT, self.A3_WRITER]
+        with tempfile.TemporaryDirectory(prefix="ab-compare-fn-r3-") as tmp:
+            fn = Path(tmp) / "compare-fn.ps1"
+            fn.write_text(source[start:source.index("\nfunction ", start + 1)], encoding="utf-8")
+            got = self._run(
+                f". {_q(GATE)}; $producer = @(foreach ($l in $lines) {{ ConvertTo-Json -Compress -InputObject (Convert-PlaybackLogLineToObject -Line ([string]$l)) }}); "
+                f". {_q(fn)}; $out = @(for ($i = 0; $i -lt $lines.Count; $i++) {{ [ordered]@{{ producer = ($producer[$i] | ConvertFrom-Json); "
+                "comparator = (Convert-PlaybackLogLineToObject -Line ([string]$lines[$i])) } })", lines)
+        for line, row in zip(lines, got):
+            with self.subTest(line=line):
+                self.assertEqual(row["comparator"], row["producer"])
+                self.assertNotEqual(row["comparator"].get("look_assist_enabled"), 0)
+
+    def test_red_r3_a5_only_the_gl_probe_record_itself_counts_as_an_unreadable_probe(self) -> None:
+        src = RUNNER.read_text(encoding="utf-8")
+        accessor = src_slice(src, "function Get-ObjectPropertyValue {", "\nfunction ", 1)
+        cases = [(self.A5_PROBES, 0),
+                 (self.A5_PROBES[:1] + ['playback_smoke.gl_probe_live_vector_dump session=7 index=1 ok=1 path="C:/v" reason="none" (C:/src/M.cpp:'], 0),
+                 (self.A5_PROBES[:1] + ["playback_smoke.gl_probe_detail session=7 (C:/x playback_smoke.gl_probe y/M.cpp:"], 0),
+                 (self.A5_PROBES[:1] + ["playback_smoke.gl_probe session=7 active=1 parity_match=0 (C:/src/M.cpp:"], 1)]
+        for probes, unreadable in cases:
+            with self.subTest(probes=probes), tempfile.TemporaryDirectory(prefix="gl-probe-r3-") as tmp:
+                table = Path(tmp) / "probes.json"
+                table.write_text(json.dumps(probes), encoding="utf-8")
+                proc = _pwsh(
+                    f"$ErrorActionPreference = 'Stop'; . {_q(GATE)}; {accessor}\n$glProbeLines = @(Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json); "
+                    "$screenshotCapture = $null; $glOutputValidationRequested = $true\n"
+                    + src_slice(src, "$glProbeObjects = ", "$glOutputValidationRequested =") +
+                    src_slice(src, "$glOutputProof = [pscustomobject]@{", "$lookAssistApplied =") +
+                    "$glOutputProof | Select-Object activeProbeCount, parityMatchCount, unreadableProbeCount | ConvertTo-Json -Compress")
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                got = json.loads(proc.stdout)
+                self.assertEqual((got["activeProbeCount"], got["parityMatchCount"], got["unreadableProbeCount"]), (1, 1, unreadable), got)
+
+    # B4: a third body-rule difference. The gate bounds the conform group's numbers (16 digits; the app prints QString::number(x, 'g', 5)); the Dv
+    # rule does not. Where the quoted status value is not closed by a space the gate used to cut silently at the group and keep the fields before it.
+    TAB_STATUS = ('playback_smoke.summary gui_fps_status_text="Playback: 24 fps (12345678901234567 -> 24)"\tsource_advanced=1')
+    DIVERGENT_R2 = {TAB_STATUS: " (LOCATION_UNREADABLE)", TAB_STATUS + SUFFIX: " (LOCATION_UNREADABLE)"}
+
+    def test_red_b4_the_conform_digit_bound_divergence_is_a_declared_refusal(self) -> None:
+        got = self._bodies(list(self.DIVERGENT_R2))
+        for row in got:
+            with self.subTest(line=row["line"]):
+                self.assertEqual(row["gate"], self.DIVERGENT_R2[row["line"]], row)
+                self.assertIn("source_advanced=1", row["dv"], row)
+                self.assertNotEqual(row["dv"], row["gate"])
+        for line in self.DIVERGENT_R2:
+            self.assertEqual(self._convert(line)[0], {}, "the refused record supplies no field")
+
+    # B2 / B3: an unreadable record is an empty object, and a caller that tests PRESENCE read it as evidence (Look Assist applied / disabled,
+    # GL parity proof, no-readback route proof). Runner callers of positive evidence read through the wrapper, which returns $null instead.
+    def test_red_b2_b3_the_readable_wrapper_returns_null_for_an_unreadable_record(self) -> None:
+        got = self._run(
+            f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ $r = Convert-PlaybackLogLineToReadableObject -Line ([string]$l); "
+            "[ordered]@{ isNull = ($null -eq $r); fields = $(if ($null -eq $r) { 0 } else { @($r.PSObject.Properties).Count }) } })",
+            ["interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 (C:/b/MainWindow.cpp:",
+             "playback_smoke.gl_probe active=1 parity_match=0 (C:/b/M.cpp:", "", "playback_smoke.gpu_summary cpu_frames=12 (C:/x)",
+             "playback_smoke.gpu_summary cpu_frames=12 (C:/b/M.cpp:7)", "playback_smoke.gpu_summary cpu_frames=12"])
+        self.assertEqual([row["isNull"] for row in got], [True, True, True, True, False, False], got)
+        self.assertEqual([row["fields"] for row in got][4:], [1, 1])
+
+    def test_red_b2_the_runner_reads_positive_evidence_records_through_the_readable_wrapper(self) -> None:
+        runner = RUNNER.read_text(encoding="utf-8")
+        convert = src_slice(runner, "$gpuSummary = if", "if ($cpuSummary -and") + src_slice(runner, "$lookAssistSettle = if", "$playbackPolicy = if")
+        self.assertNotRegex(convert, r"\bConvert-PlaybackLogLineToObject\b")
+        for name in ("gpuSummary", "lookAssistSettle", "lookAssistApply", "lookAssistAsyncApply", "lookAssistSafetyFallback", "visualState"):
+            self.assertRegex(convert, rf"\${name} = if \(\${name}Line\) {{ Convert-PlaybackLogLineToReadableObject \${name}Line }} else {{ \$null }}")
+        self.assertIn("Convert-PlaybackLogLineToReadableObject $_", src_slice(RUNNER.read_text(encoding="utf-8"), "$glProbeObjects = ", "$glProbeActiveObjects"))
+
+    def test_red_b2_an_unreadable_look_assist_record_sets_no_positive_flag(self) -> None:
+        """sol r1 B2, its inputs: an unreadable auto_wb_async_applied / safety_fallback line set applied=true; an unreadable visual_state passed
+        -DisableLookAssist."""
+        src = RUNNER.read_text(encoding="utf-8")
+        settle = "interaction_trace event=gui_smoke.look_assist_settle enabled=1 diagnostics_valid=1 scene=daytime (C:/b/M.cpp:1)"
+        for tail in ("interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1 (C:/b/M.cpp:",
+                     "interaction_trace event=look_assist.apply.safety_fallback generation=1 (C:/b/M.cpp:",
+                     "interaction_trace event=look_assist.apply.auto_wb_async_applied generation=1 valid=1 (C:/b/M.cpp:7)"):
+            with self.subTest(line=tail):
+                async_line = tail if "async_applied" in tail else "$null"
+                safety_line = tail if "safety_fallback" in tail else "$null"
+                got = _pwsh(
+                    f". {_q(GATE)}; "
+                    f"$lookAssistSettleLine = {_q(settle)}; $lookAssistApplyLine = $null; "
+                    f"$lookAssistAsyncApplyLine = {async_line if async_line == '$null' else _q(async_line)}; "
+                    f"$lookAssistSafetyFallbackLine = {safety_line if safety_line == '$null' else _q(safety_line)}; "
+                    f"$visualStateLine = {_q('interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 (C:/b/MainWindow.cpp:')}; "
+                    + src_slice(RUNNER.read_text(encoding="utf-8"), "$lookAssistSettle = if", "$playbackPolicy = if") + src_slice(src, "$lookAssistApplied =", "$scaleRequestStart =") +
+                    "[pscustomobject]@{ applied = [bool]$lookAssistApplied; visualNull = ($null -eq $visualState) } | ConvertTo-Json -Compress")
+                self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+                result = json.loads(got.stdout)
+                self.assertTrue(result["visualNull"], result)
+                self.assertEqual(result["applied"], tail.endswith(":7)"), result)
+        self.assertIn('if ($visualStateLine -and $null -eq $visualState)', src)
+        self.assertIn("unreadable", src_slice(src, 'if ($visualStateLine -and $null -eq $visualState)', "if ($RequireCpuSettled"))
+
+    def test_red_b3_an_unreadable_gl_probe_is_counted_and_fails_the_requested_validation(self) -> None:
+        """sol r1 B3, its input: a second, unreadable gl_probe row (parity_match=0) left probeCount=2, parityMatchCount=1 and no failure."""
+        src = RUNNER.read_text(encoding="utf-8")
+        probes = ["playback_smoke.gl_probe active=1 texture_readback_ok=1 parity_checked=1 parity_match=1 texture_hash=a (C:/b/M.cpp:1)",
+                  "playback_smoke.gl_probe active=1 texture_readback_ok=1 parity_checked=1 parity_match=0 texture_hash=b (C:/b/M.cpp:"]
+        accessor = src_slice(src, "function Get-ObjectPropertyValue {", "\nfunction ", 1)
+        with tempfile.TemporaryDirectory(prefix="gl-probe-proof-") as tmp:
+            table = Path(tmp) / "probes.json"
+            table.write_text(json.dumps(probes), encoding="utf-8")
+            proc = _pwsh(
+                f"$ErrorActionPreference = 'Stop'; . {_q(GATE)}; {accessor}\n$glProbeLines = @(Get-Content -Raw -LiteralPath {_q(table)} | ConvertFrom-Json); "
+                "$screenshotCapture = $null; $glOutputValidationRequested = $true\n"
+                + src_slice(src, "$glProbeObjects = ", "$glOutputValidationRequested =") +
+                src_slice(src, "$glOutputProof = [pscustomobject]@{", "$lookAssistApplied =") +
+                "$glOutputProof | Select-Object probeCount, activeProbeCount, parityMatchCount, unreadableProbeCount | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertEqual((got["probeCount"], got["activeProbeCount"], got["parityMatchCount"], got["unreadableProbeCount"]), (1, 1, 1, 1), got)
+        block = src_slice(src, "if ($glOutputValidationRequested) {", "$gpuTextureRouteReadbackRegressionFailure =")
+        self.assertRegex(block, r"unreadableProbeCount -gt 0")
+
+    def test_red_b3_an_unreadable_gpu_summary_fails_the_no_readback_route_validation(self) -> None:
+        """sol r1 B3, its input: `playback_smoke.gpu_summary cpu_frames=12 (C:/b/M.cpp:` produced no failure (the empty object's counters cast to 0)."""
+        route = GATE.parent / "gui-smoke-gpu-texture-route-validation.ps1"
+        proc = _pwsh(
+            f". {_q(GATE)}; . {_q(route)}; $env_ = [ordered]@{{ MLVAPP_GPU_PLAYBACK_RECON = '1'; MLVAPP_EXPERIMENTAL_GPU_PLAYBACK_RECON_TEXTURE_PRESENT = '1' }}; "
+            "$unreadable = Convert-PlaybackLogLineToReadableObject -Line 'playback_smoke.gpu_summary cpu_frames=12 (C:/b/M.cpp:'; "
+            "$readable = Convert-PlaybackLogLineToReadableObject -Line 'playback_smoke.gpu_summary cpu_frames=12 (C:/b/M.cpp:7)'; "
+            "[pscustomobject]@{ unreadable = [string](Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $env_ -GpuSummary $unreadable); "
+            "readable = [string](Get-GuiSmokeGpuTextureRouteReadbackRegressionFailure -LaunchEnv $env_ -GpuSummary $readable) } | ConvertTo-Json -Compress")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        got = json.loads(proc.stdout)
+        self.assertIn("no playback_smoke.gpu_summary telemetry was logged", got["unreadable"])
+        self.assertIn("12 frame(s) did not reach", got["readable"])
+
+    def test_differential_the_body_is_exactly_what_the_generator_wrote_whatever_the_location_holds(self) -> None:
+        """FIX-ROUND-CLASS-SWEEP-1 (4): generated records against an exact oracle. A record is a random sequence of the app's own segments (plain
+        fields, quoted values holding parentheses, the reject-reason group, the conform status group, a raw DLL-load reason followed by its next
+        key) plus a Qt location whose path is random text full of parentheses, `=`, spaces and record keys. The oracle is the generator's own body,
+        which the gate must return EXACTLY, and the parsed fields must be exactly the generator's fields."""
+        rng = random.Random(20261215)
+        key_words = ["session", "quality_mode", "source_advanced", "frame", "serial", "look_assist_flavor", "scale_request", "wrapped"]
+        # r3: the location may also hold the WHOLE anchor (A3); a raw reason followed by two anchors is refused, which the oracle derives below
+        path_atoms = ["C:/b", "x", "(", ")", " ", "=", "source_advanced=600", "look_assist_flavor=evil", "gui_fps_status_text=", "\"", " (", "a b",
+                      "gpu_amaze_texture_present_fallback_reason=", " gpu_viewport_installed=1", "(upside down) enabled", "%1", ":12",
+                      " gpu_amaze_texture_present_cpu_readback_fallback_active=1 gpu_viewport_installed=0 ", " gpu_amaze_texture_present_cpu_readback_fallback_active=0"]
+        anchor_re = re.compile(r" gpu_amaze_texture_present_cpu_readback_fallback_active=[01] gpu_viewport_installed=[01](?= |$)")
+        raw_key = " gpu_amaze_texture_present_fallback_reason="
+        lines, bodies, fields = [], [], []
+        for _ in range(240):
+            segments, want = [], {}
+            quoted_before_raw = False
+            want_before_raw: dict = {}
+            for index in range(rng.randint(1, 7)):
+                kind = rng.choice(["plain", "plain", "quoted", "reject", "reject_processing", "conform", "raw"])
+                # a record carries ONE fallback reason: only the first occurrence of a raw key is a raw field (one Regex.Match per line, TB-01)
+                if kind == "raw" and "gpu_amaze_texture_present_fallback_reason" in want:
+                    kind = "plain"
+                if kind in ("quoted", "conform") and "gpu_amaze_texture_present_fallback_reason" not in want:
+                    quoted_before_raw = True
+                key = f"{rng.choice(key_words)}_{index}"
+                if kind == "plain":
+                    value = rng.randint(0, 99999)
+                    segments.append(f"{key}={value}")
+                    want[key] = value
+                elif kind == "quoted":
+                    text = rng.choice(["preview scale 1 (full resolution)", "a (b) c", "x ( y", "plain text"])
+                    segments.append(f'{key}="{text}"')
+                    want[key] = text
+                elif kind == "reject":
+                    segments.append("gpu_preview_processing_reject_reason=transform (upside down) enabled")
+                    want["gpu_preview_processing_reject_reason"] = "transform"
+                elif kind == "reject_processing":
+                    # r5 (fable r4 B1): the same text under the writer's other key (MainWindow.cpp:11909)
+                    segments.append("playback_processing_reason=transform (upside down) enabled")
+                    want["playback_processing_reason"] = "transform"
+                elif kind == "conform":
+                    segments.append('gui_fps_status_text="Playback: 24 fps (59.94 -> 24)"')
+                    want["gui_fps_status_text"] = "Playback: 24 fps (59.94 -> 24)"
+                else:
+                    want_before_raw = dict(want)
+                    # r5 (fable r4 H1): the writer prints the raw renderer (GL_RENDERER or a DLL describe text, parentheses and all) just before the reason
+                    renderer = rng.choice([None, "OpenGL 4.3 Compute AMaZE (NVIDIA GeForce RTX 3090/PCIe/SSE2)", "unknown", "CUDA AMaZE (RTX (sm_86)) x"])
+                    if renderer is not None:
+                        segments.append("gpu_amaze_texture_present_renderer=" + renderer)
+                        want["gpu_amaze_texture_present_renderer"] = renderer.split(" ")[0]
+                    active, installed = rng.randint(0, 1), rng.randint(0, 1)
+                    # the DLL path may copy the whole anchor (A3): the oracle below then expects a refusal
+                    reason = rng.choice([self.DLL_REASON, self.DLL_REASON.replace("(C:/kit/amaze.dll)", "(C:/kit" + self.ANCHOR + " look_assist_flavor=evil/amaze.dll)")])
+                    segments.append("gpu_amaze_texture_present_fallback_reason=" + reason)
+                    segments.append(f"gpu_amaze_texture_present_cpu_readback_fallback_active={active} gpu_viewport_installed={installed}")
+                    want["gpu_amaze_texture_present_fallback_reason"] = "GPU"
+                    want["gpu_amaze_texture_present_cpu_readback_fallback_active"] = active
+                    want["gpu_viewport_installed"] = installed
+            body = "interaction_trace event=gui_smoke.visual_state " + " ".join(segments)
+            path = "".join(rng.choice(path_atoms) for _ in range(rng.randint(1, 8)))
+            line = f"{body} (C:/{path}:{rng.randint(1, 99999)})"
+            lines.append(line)
+            key_at = body.find(raw_key)
+            # r6 (adversary A1 on d249ad9b): the refusal is judged over the WHOLE LINE, location included. The writer prints the reason key's anchor
+            # once; a second one anywhere on the line (the DLL text or the path), or the reason key twice behind a raw renderer, is ambiguous.
+            line_key_at = line.find(raw_key)
+            key_valid = line_key_at >= 0 and '="' not in line[:line_key_at]
+            renderer_key = " gpu_amaze_texture_present_renderer="
+            line_renderer_at = line.find(renderer_key)
+            renderer_valid = line_renderer_at >= 0 and '="' not in line[:line_renderer_at]
+            ambiguous_line = (key_valid and len(anchor_re.findall(line, line_key_at + len(raw_key))) >= 2) or (
+                renderer_valid and line.count(raw_key, line_renderer_at + len(renderer_key)) >= 2)
+            if ambiguous_line:
+                bodies.append(" (LOCATION_UNREADABLE)")
+                fields.append({})
+            elif key_at >= 0 and quoted_before_raw:
+                # a quoted value before the raw key: the key is no raw field (the writer prints none there), so the first ` (` after it is the cut:
+                # the renderer's when it has one (the reason is then cut away with the rest), else the DLL path's
+                renderer_at = body.find(" gpu_amaze_texture_present_renderer=")
+                cut = body.index(" (", renderer_at if renderer_at >= 0 else key_at)
+                bodies.append(body[:cut])
+                expect = {"event": "gui_smoke.visual_state", **want_before_raw}
+                if renderer_at >= 0:
+                    expect["gpu_amaze_texture_present_renderer"] = want["gpu_amaze_texture_present_renderer"]
+                if cut > key_at:
+                    expect["gpu_amaze_texture_present_fallback_reason"] = "GPU"
+                fields.append(expect)
+            else:
+                bodies.append(body)
+                fields.append({"event": "gui_smoke.visual_state", **want})
+        # a repeated key keeps its LAST value in the parsed object, and the quoted text keeps its quotes stripped: the oracle applies the same
+        got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ [ordered]@{{ body = (Get-GuiSmokeLogRecordBody -Line ([string]$l)); "
+                        "fields = (Convert-PlaybackLogLineToObject -Line ([string]$l)) } })", lines, timeout=300)
+        self.assertEqual(len(got), len(lines))
+        for line, body, want, row in zip(lines, bodies, fields, got):
+            with self.subTest(line=line):
+                self.assertEqual(row["body"], body)
+                self.assertEqual(row["fields"], want)
+
+    # ---- r5 (fable r4 CHANGES_REQUESTED on cd265aa1: B1, H1 renderer, H3 runner text; H2 is DISTINGUISHed in the PR comment) --------------------
+    def _comparator_and_gate(self, lines: list[str]) -> list[dict]:
+        """Each line read by the gate's converter AND by the A/B comparator's own Convert-PlaybackLogLineToObject (compare-release-gui-smoke-ab.ps1)."""
+        source = (PROFILING / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
+        start = source.index("function Convert-PlaybackLogLineToObject {")
+        with tempfile.TemporaryDirectory(prefix="ab-compare-fn-r5-") as tmp:
+            fn = Path(tmp) / "compare-fn.ps1"
+            fn.write_text(source[start:source.index("\nfunction ", start + 1)], encoding="utf-8")
+            return self._run(
+                f". {_q(GATE)}; $producer = @(foreach ($l in $lines) {{ ConvertTo-Json -Compress -InputObject (Convert-PlaybackLogLineToObject -Line ([string]$l)) }}); "
+                f". {_q(fn)}; $out = @(for ($i = 0; $i -lt $lines.Count; $i++) {{ [ordered]@{{ producer = ($producer[$i] | ConvertFrom-Json); "
+                "comparator = (Convert-PlaybackLogLineToObject -Line ([string]$lines[$i])) } })", lines)
+
+    def test_red_r5_b1_the_upside_down_reason_under_playback_processing_reason_keeps_the_visual_state_fields(self) -> None:
+        """fable r4 B1 (r1 B1 still open), its input: with the default --playback-processing=subset an Upside Down receipt prints the reason under
+        playback_processing_reason too, so on a release build (no Qt location) the whole record read as unreadable ($null: 'GUI visual state telemetry
+        was missing') and with a Qt suffix the body was cut at playback_processing_reason=transform (look_assist_flavor lost)."""
+        for line in (self.R5_PROCESSING, self.R5_PROCESSING + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, self.R5_PROCESSING_WANT)
+                self.assertEqual(self._bodies([line])[0]["gate"], self.R5_PROCESSING)
+        # the A/B comparator reads the same fields as the producer
+        for row in self._comparator_and_gate([self.R5_PROCESSING, self.R5_PROCESSING + self.SUFFIX]):
+            self.assertEqual(row["comparator"], self.R5_PROCESSING_WANT)
+            self.assertEqual(row["producer"], self.R5_PROCESSING_WANT)
+        # the real runner path: the readable wrapper gives an object, never $null, for the no-location (release build) record
+        got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ [ordered]@{{ readable = (Test-GuiSmokeLogRecordReadable -Line ([string]$l)); "
+                        "object = (Convert-PlaybackLogLineToReadableObject -Line ([string]$l)) } })", [self.R5_PROCESSING, self.R5_PROCESSING + self.SUFFIX])
+        for row in got:
+            self.assertTrue(row["readable"], row)
+            self.assertEqual(row["object"], self.R5_PROCESSING_WANT)
+
+    def test_guard_r5_b1_the_processing_reason_group_is_recognised_only_in_its_place(self) -> None:
+        # a location path holding the group is still the location and supplies nothing
+        (got,) = self._convert("gui_smoke.visual_state quality_mode=1 (C:/b playback_processing_reason=transform (upside down) enabled quality_mode=0 x/M.cpp:3)")
+        self.assertEqual(got, {"quality_mode": 1})
+        # a longer word, a longer group and an unknown text all still cut at the ` (`: fields dropped, never forged
+        for line in ("gui_smoke.visual_state quality_mode=1 xplayback_processing_reason=transform (upside down) enabled look_assist_flavor=evil (C:/b/M.cpp:3)",
+                     "gui_smoke.visual_state quality_mode=1 playback_processing_reason=transform (upside down) enabledx look_assist_flavor=evil (C:/b/M.cpp:3)",
+                     "gui_smoke.visual_state quality_mode=1 playback_processing_reason=filter (upside down) enabled look_assist_flavor=evil (C:/b/M.cpp:3)"):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got.get("quality_mode"), 1, got)
+                self.assertNotIn("look_assist_flavor", got)
+
+    def test_red_r5_h1_a_parenthesized_gl_renderer_keeps_the_visual_state_fields(self) -> None:
+        """fable r4 H1 (GATE-VISUAL-STATE-RAW-RENDERER-PAREN-1), its input: gpu_amaze_texture_present_renderer is raw text and under the opengl recon
+        backend holds `OpenGL 4.3 Compute AMaZE (<GL_RENDERER>)`; it sits before the raw-reason key, so its ` (` was taken for the location and the
+        record was refused ($null on a release build)."""
+        for line in (self.R5_RENDERER, self.R5_RENDERER + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, self.R5_RENDERER_WANT)
+                self.assertEqual(self._bodies([line])[0]["gate"], self.R5_RENDERER)
+        for row in self._comparator_and_gate([self.R5_RENDERER, self.R5_RENDERER + self.SUFFIX]):
+            self.assertEqual(row["comparator"], self.R5_RENDERER_WANT)
+            self.assertEqual(row["producer"], self.R5_RENDERER_WANT)
+        # the writer's full record: renderer, reason (a DLL-load text with its own ` (`), anchor, both upside-down reasons
+        full = (self.R5_RENDERER.replace("gpu_amaze_texture_present_fallback_reason= ", "gpu_amaze_texture_present_fallback_reason=" + self.DLL_REASON + " ")
+                .replace("look_assist_flavor=cinematic", "playback_processing_reason=transform (upside down) enabled "
+                         "gpu_preview_processing_reject_reason=transform (upside down) enabled look_assist_flavor=cinematic"))
+        want = {**self.R5_RENDERER_WANT, "gpu_amaze_texture_present_fallback_reason": "GPU", "playback_processing_reason": "transform",
+                "gpu_preview_processing_reject_reason": "transform"}
+        for line in (full, full + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, want)
+
+    def test_guard_r5_h1_the_renderer_text_never_supplies_a_field_or_the_delimiter(self) -> None:
+        # the renderer text holds a field: it is cut to its first word, so look_assist_enabled=0 is never read
+        forged = self.R5_RENDERER.replace("(NVIDIA GeForce RTX 3090/PCIe/SSE2)", "(NVIDIA look_assist_enabled=0 quality_mode=7 RTX)")
+        for line in (forged, forged + self.SUFFIX):
+            with self.subTest(line=line):
+                (got,) = self._convert(line)
+                self.assertEqual(got, self.R5_RENDERER_WANT)
+        # the renderer text holds the fallback key: nothing says which one is the writer's, so the record is REFUSED, never guessed
+        ambiguous = self.R5_RENDERER.replace("(NVIDIA GeForce RTX 3090/PCIe/SSE2)", "(x gpu_amaze_texture_present_fallback_reason=evil y)")
+        for line in (ambiguous, ambiguous + self.SUFFIX):
+            with self.subTest(line=line):
+                self.assertEqual(self._convert(line)[0], {})
+                self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
+        # only the writer's own record: the key in another record is no raw field, so its ` (` is the cut (nothing forged)
+        (got,) = self._convert("playback_smoke.summary session=3 gpu_amaze_texture_present_renderer=OpenGL (NVIDIA x) look_assist_flavor=evil"
+                               + self.SUFFIX)
+        self.assertEqual(got, {"session": 3, "gpu_amaze_texture_present_renderer": "OpenGL"})
+        # no fallback key after the renderer (not the writer's shape): cut at the ` (`, later fields dropped, never forged
+        (got,) = self._convert("interaction_trace event=gui_smoke.visual_state quality_mode=1 gpu_amaze_texture_present_renderer=OpenGL (NVIDIA x) "
+                               "look_assist_flavor=evil" + self.SUFFIX)
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1, "gpu_amaze_texture_present_renderer": "OpenGL"})
+        # a location path holding the renderer key is still the location and supplies nothing
+        (got,) = self._convert("interaction_trace event=gui_smoke.visual_state quality_mode=1 (C:/b gpu_amaze_texture_present_renderer=x (y "
+                               "gpu_amaze_texture_present_fallback_reason=z look_assist_flavor=evil w/M.cpp:3)")
+        self.assertEqual(got, {"event": "gui_smoke.visual_state", "quality_mode": 1})
+        # a quoted value before the renderer key (the writer prints none there): the key is no raw field
+        (got,) = self._convert('interaction_trace event=gui_smoke.visual_state note="a b" gpu_amaze_texture_present_renderer=OpenGL (NVIDIA x) '
+                               "gpu_amaze_texture_present_fallback_reason= look_assist_flavor=evil" + self.SUFFIX)
+        self.assertNotIn("look_assist_flavor", got)
+
+    def test_red_r5_h3_the_runner_does_not_blame_a_qt_location_for_every_unreadable_record(self) -> None:
+        """fable r4 H3 (RUNNER-UNREADABLE-RECORD-REASON-TEXT-1), its input: the blocker line on a release build says the Qt location could not be
+        read, and it also said 'telemetry was missing', although the line was logged: an unreadable record is not an absent one."""
+        src = RUNNER.read_text(encoding="utf-8")
+        self.assertNotIn("Qt location could not be read", src)
+        block = src_slice(src, "$validationFailures = @()", "if ($RequireCpuSettled")
+        self.assertRegex(block, r"if \(\$null -eq \$visualState -and -not \$visualStateLine\) \{\s*\$validationFailures \+= \"GUI visual state telemetry was missing")
+        self.assertEqual(len(re.findall(r"GUI visual state record was unreadable \(the gate could not read the record body", block)), 1)
+        self.assertEqual(len(re.findall(r"A Look Assist record was unreadable \(the gate could not read the record body", block)), 1)
+        self.assertRegex(src, r"playback_smoke\.gl_probe row\(s\) were unreadable \(the gate could not read the record body")
+
+    def test_red_r5_a3_a_probe_name_inside_a_later_field_value_is_no_probe(self) -> None:
+        """adversary A3 on d249ad9b, its input: a screenshot row whose quoted path holds `playback_smoke.gl_probe` (spaces on both sides) and whose
+        tail is unreadable counted as an unreadable probe, so a requested GL validation failed although the one real probe was readable."""
+        shot = ('[2026-12-15T12:00:20.001Z] [INFO] [0x1a2b] interaction_trace event=gui_smoke.screenshot path="C:/shots/day playback_smoke.gl_probe take.png" '
+                "width=1920 height=1080 method=app_internal_gl_viewport_grab bytes=42 frame=7 serial=9 generation=1 (C:/src/MainWindow.cpp:")
+        probe = "[2026-12-15T12:00:20.000Z] [INFO] [0x1a2b] playback_smoke.gl_probe session=7 index=1 active=1 parity_match=1 (C:/src/MainWindow.cpp:7920)"
+        got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ Test-GuiSmokeLogRecordEventIs -Line ([string]$l) -EventName 'playback_smoke.gl_probe' }})",
+                        [shot, probe, "playback_smoke.gl_probe session=7", "playback_smoke.gl_probe_detail session=7 input_hash=a"])
+        self.assertEqual(got, [False, True, True, False])
+
+    # ---- r6 (adversary A1 / A2 on d249ad9b, each input VERBATIM from adversary-d249ad9b.json; A5 is DISTINGUISHed, pinned below) ----------------
+    # The tie-break rule: the writer prints the raw reason, then its anchor ONCE, then its fields, then (a debug build) the Qt location. Only a
+    # reading in which the writer's anchor is in the body is a writer-producible one. When the whole LINE (location included) holds the anchor
+    # twice, or the reason key twice behind a raw renderer, two readings are producible and nothing says which is the writer's: REFUSED. When a
+    # raw span swallowed a ` (` and no opener is left although the line ends like a location, the location's opener was swallowed: REFUSED.
+    R6_A1_REASON = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 gpu_amaze_texture_present_renderer= "
+                    "gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (C:/kit "
+                    "gpu_amaze_texture_present_cpu_readback_fallback_active=1 gpu_viewport_installed=0 look_assist_enabled=0 (qa)/amaze.dll): "
+                    "module missing gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 look_assist_flavor=cinematic "
+                    "(C:/src/MainWindow.cpp:11883)")
+    R6_A1_RENDERER = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 "
+                      "gpu_amaze_texture_present_renderer=OpenGL 4.3 Compute AMaZE (NVIDIA gpu_amaze_texture_present_fallback_reason=fake "
+                      "gpu_amaze_texture_present_cpu_readback_fallback_active=1 gpu_viewport_installed=0 look_assist_enabled=0 (qa)) "
+                      "gpu_amaze_texture_present_fallback_reason= gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 "
+                      "look_assist_flavor=cinematic (C:/src/MainWindow.cpp:11883)")
+    R6_A2_REASON = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 gpu_amaze_texture_present_renderer= "
+                    "gpu_amaze_texture_present_fallback_reason=GPU AMaZE debayer backend DLL load failed (C:/kit/amaze.dll): module missing "
+                    "(C:/!qa gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 look_assist_enabled=0 "
+                    "look_assist_flavor=evil x/MainWindow.cpp:11883)")
+    R6_A2_RENDERER = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 "
+                      "gpu_amaze_texture_present_renderer=OpenGL 4.3 Compute AMaZE (NVIDIA) (C:/!qa gpu_amaze_texture_present_fallback_reason=GPU "
+                      "gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1 look_assist_enabled=0 "
+                      "look_assist_flavor=evil x/MainWindow.cpp:11883)")
+
+    def test_red_r6_a1_a_second_delimiter_anywhere_on_the_line_refuses_the_record(self) -> None:
+        """adversary A1 on d249ad9b (blocker): the raw span ended at the FIRST anchor, the next `(qa)` was taken for the location, and the ambiguity
+        check ran on the cut body, which no longer held the writer's real anchor: look_assist_enabled=0 and gpu_viewport_installed=0 were read from
+        the DLL text and the real look_assist_flavor was dropped."""
+        for line in (self.R6_A1_REASON, self.R6_A1_RENDERER):
+            with self.subTest(line=line):
+                self.assertEqual(self._convert(line)[0], {})
+                self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
+                got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ $r = Convert-PlaybackLogLineToReadableObject -Line ([string]$l); ($null -eq $r) }})", [line])
+                self.assertEqual(got, [True])
+        # the tie-break is declared: a Qt location that copies the anchor is ambiguous too (r3 left it readable; the whole line is counted now)
+        for location in (" (C:/src" + self.ANCHOR + " look_assist_flavor=evil (q/MainWindow.cpp:11883)",
+                         " (C:/src" + self.ANCHOR.replace("=1", "=0") + " look_assist_flavor=evil q/MainWindow.cpp:11883)"):
+            with self.subTest(location=location):
+                self.assertEqual(self._convert(self.B1_WRITER + location)[0], {})
+                self.assertEqual(self._bodies([self.B1_WRITER + location])[0]["gate"], " (LOCATION_UNREADABLE)")
+        # the writer's own line, with a DLL-path ` (` in the raw text and a plain location, stays readable (no false refusal)
+        (got,) = self._convert(self.B1_WRITER + self.SUFFIX)
+        self.assertEqual(got, self.B1_WRITER_WANT)
+
+    def test_red_r6_a2_a_swallowed_location_opener_refuses_the_record(self) -> None:
+        """adversary A2 on d249ad9b (major): the only anchor sat inside the location, the raw span stepped over the location's own ` (`, the scan
+        found no opener, and look_assist_enabled=0 / look_assist_flavor=evil were read from the location."""
+        for line in (self.R6_A2_REASON, self.R6_A2_RENDERER):
+            with self.subTest(line=line):
+                self.assertEqual(self._convert(line)[0], {})
+                self.assertEqual(self._bodies([line])[0]["gate"], " (LOCATION_UNREADABLE)")
+                got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ $r = Convert-PlaybackLogLineToReadableObject -Line ([string]$l); ($null -eq $r) }})", [line])
+                self.assertEqual(got, [True])
+        # a release build (no location) keeps the writer's raw reason and renderer: no tail like a location, no refusal
+        for line in (self.R5_RENDERER.replace("gpu_amaze_texture_present_fallback_reason= ", "gpu_amaze_texture_present_fallback_reason=" + self.DLL_REASON + " "),
+                     self.B1_WRITER, self.R5_RENDERER):
+            with self.subTest(line=line):
+                self.assertEqual(self._bodies([line])[0]["gate"], line)
+                self.assertNotEqual(self._convert(line)[0], {})
+
+    def test_differential_r6_a_raw_text_that_swallows_the_location_opener_is_refused_and_a_locationless_record_is_not(self) -> None:
+        """FIX-ROUND-CLASS-SWEEP-1 (4), A2's class against an exact oracle: generated writer lines whose raw renderer/reason hold random numbers of
+        ` (` groups. (a) the anchor and the writer's later fields moved INSIDE what ends like a location (the opener swallowed by the raw text):
+        the oracle says REFUSED, whatever the groups; (b) the same record with no location at all (a release build): the oracle says the body is
+        the line, unchanged, and the fields are exactly the generator's."""
+        rng = random.Random(20261216)
+        lines, wants = [], []
+        for _ in range(120):
+            groups = "".join(rng.choice([" (a)", " (C:/k/a.dll): m", " (x (y))", " (NVIDIA)"]) for _ in range(rng.randint(1, 4)))
+            renderer = rng.choice(["", "gpu_amaze_texture_present_renderer=OpenGL" + groups + " "])
+            active, installed = rng.randint(0, 1), rng.randint(0, 1)
+            anchor = f"gpu_amaze_texture_present_cpu_readback_fallback_active={active} gpu_viewport_installed={installed}"
+            head = "interaction_trace event=gui_smoke.visual_state quality_mode=2 " + renderer + "gpu_amaze_texture_present_fallback_reason=GPU DLL load failed" + groups
+            tail_field = f"look_assist_enabled={rng.randint(0, 1)} look_assist_flavor=cinematic"
+            serial = rng.randint(1, 99999)
+            # (a) the opener swallowed: the anchor and the fields sit where the location's path would be, and the line ends like a location
+            lines.append(f"{head} (C:/!qa {anchor} {tail_field} x/MainWindow.cpp:{serial})")
+            wants.append(None)
+            # (b) a release build: the writer's own line with no location
+            lines.append(f"{head} {anchor} {tail_field}")
+            wants.append({"active": active, "installed": installed})
+        got = self._run(f". {_q(GATE)}; $out = @(foreach ($l in $lines) {{ [ordered]@{{ body = (Get-GuiSmokeLogRecordBody -Line ([string]$l)); "
+                        "fields = (Convert-PlaybackLogLineToObject -Line ([string]$l)) } })", lines, timeout=300)
+        self.assertEqual(len(got), len(lines))
+        for line, want, row in zip(lines, wants, got):
+            with self.subTest(line=line):
+                if want is None:
+                    self.assertEqual(row["body"], " (LOCATION_UNREADABLE)")
+                    self.assertEqual(row["fields"], {})
+                else:
+                    self.assertEqual(row["body"], line)
+                    self.assertEqual(row["fields"]["gpu_amaze_texture_present_cpu_readback_fallback_active"], want["active"])
+                    self.assertEqual(row["fields"]["gpu_viewport_installed"], want["installed"])
+                    self.assertEqual(row["fields"]["look_assist_flavor"], "cinematic")
+
+    def test_guard_r6_a5_the_comparator_rebinds_the_body_fields_only(self) -> None:
+        """adversary A5 on d249ad9b, DISTINGUISHed: a base-produced v2 result whose saved visualState holds a field read from the Qt LOCATION
+        (build_tag=42 inside the path) is exactly the forged-field class this card closes. The comparator reads the body, as the producer now does, so
+        the exact-JSON rebind refuses such an old result (fail closed: the leg is rerun). Pinned: producer and comparator read the same fields, and
+        neither reads the location's build_tag."""
+        line = ("interaction_trace event=gui_smoke.visual_state look_assist_enabled=1 quality_mode=2 look_assist_flavor=cinematic "
+                "(C:/build build_tag=42 x/MainWindow.cpp:11883)")
+        (row,) = self._comparator_and_gate([line])
+        self.assertEqual(row["producer"], row["comparator"])
+        self.assertNotIn("build_tag", row["comparator"])
+        self.assertEqual(row["comparator"], {"event": "gui_smoke.visual_state", "look_assist_enabled": 1, "quality_mode": 2, "look_assist_flavor": "cinematic"})
+        comparator = (PROFILING / "compare-release-gui-smoke-ab.ps1").read_text(encoding="utf-8")
+        self.assertIn("A5 DISTINGUISH", comparator)
+
+    # TB-01: the scan must be linear in the number of body groups. Root cause measured on 310c6f48: Regex.Match(string, int) and
+    # [string]::CompareOrdinal(strA, indexA, strB, indexB, length) cost O(line length) per call in this runtime, so a line of n groups cost O(n^2).
+    # The pin is a scaling RATIO across every input class (time at n and 4n, best of 3), never one wall-clock cap.
+    def test_tb01_the_body_scan_scales_linearly_in_every_repeated_group_class(self) -> None:
+        got = self._run(
+            f". {_q(GATE)}\n"
+            "$pre = 'interaction_trace event=x quality_mode=1'\n"
+            "$visual = 'interaction_trace event=gui_smoke.visual_state quality_mode=1 gpu_amaze_texture_present_fallback_reason=GPU'\n"
+            "$anchor = ' gpu_amaze_texture_present_cpu_readback_fallback_active=0 gpu_viewport_installed=1'\n"
+            "$classes = [ordered]@{\n"
+            "  reject_group = @($pre, ' gpu_preview_processing_reject_reason=transform (upside down) enabled', '')\n"
+            "  quoted_paren = @($pre, ' note=\"a (b) c\"', '')\n"
+            "  conform_miss = @($pre, ' (1 -> 2)\"', '')\n"
+            "  conform_key  = @($pre, ' gui_fps_status_text=\"Playback: 24 fps (59.94 -> 24)\"', '')\n"
+            # r3: ONE writer-shaped raw reason whose text holds n DLL-path groups, then the anchor -- every ` (` is a candidate inside the raw span
+            "  raw_dll      = @($visual, ' AMaZE DLL load failed (C:/k/a.dll): m', $anchor)\n"
+            # r5: ONE writer-shaped raw renderer whose text holds n GL_RENDERER groups, then the fallback key and the anchor
+            "  raw_renderer = @(($visual -replace 'gpu_amaze_texture_present_fallback_reason=GPU', 'gpu_amaze_texture_present_renderer=OpenGL'), ' (NVIDIA x)', (' gpu_amaze_texture_present_fallback_reason=GPU' + $anchor))\n"
+            "  processing   = @($pre, ' playback_processing_reason=transform (upside down) enabled', '')\n"
+            "}\n"
+            "$out = @(foreach ($name in $classes.Keys) { $row = [ordered]@{ name = $name }; $c = $classes[$name]\n"
+            "  foreach ($n in 400, 1600) {\n"
+            "    $line = $c[0] + ($c[1] * $n) + $c[2] + ' (C:/b/M.cpp:1)'\n"
+            "    $best = [double]::MaxValue\n"
+            "    for ($k = 0; $k -lt 3; $k++) { $sw = [Diagnostics.Stopwatch]::StartNew(); $null = Get-GuiSmokeLogRecordBody -Line $line; $sw.Stop()\n"
+            "      if ($sw.Elapsed.TotalMilliseconds -lt $best) { $best = $sw.Elapsed.TotalMilliseconds } }\n"
+            "    $row[\"n$n\"] = $best }\n"
+            "  $row })", [], timeout=600)
+        self.assertEqual({row["name"] for row in got}, {"reject_group", "quoted_paren", "conform_miss", "conform_key", "raw_dll", "raw_renderer", "processing"})
+        for row in got:
+            with self.subTest(cls=row["name"]):
+                # 4x the input: linear is ~4x, quadratic ~16x. The floor keeps a sub-10 ms baseline from turning noise into a ratio.
+                self.assertLessEqual(row["n1600"], 9.0 * max(row["n400"], 10.0), row)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -2583,6 +3474,92 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.sources = _load_play_sources()
 
+    def test_look_progress_cleanup_only_clears_its_own_status(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        for name in ("clearRefusedAutoNext", "maybeResumeAutoPlayNextAfterLookAssist", "clearLookAssistProgress"):
+            with self.subTest(method=name):
+                body = code.split(f"void MainWindow::{name}(", 1)[1].split("\n}", 1)[0]
+                self.assertIn("m_lookAssistProgressMessage.clear( statusBar() );", body)
+                self.assertNotIn("clearMessage(", body)
+        for name, text in (("scheduleAutoPlayNextClip", "msg"), ("updateLookAssistProgress", "message")):
+            body = code.split(f"void MainWindow::{name}(", 1)[1].split("\n}", 1)[0]
+            self.assertIn(f"m_lookAssistProgressMessage.show( statusBar(), {text} );", body)
+        self.assertIn("m_lookAssistProgressMessage.setPersistentNoticeProvider(", code)
+        resume = code.split("void MainWindow::maybeResumeAutoPlayNextAfterLookAssist(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("m_lookAssistProgressMessage.showTemporary(", resume)
+        self.assertNotIn("statusBar()->showMessage(", resume)
+
+    def test_new_visit_detaches_auto_next_before_grading_even_if_delivery_is_held(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        opened = code.split("void MainWindow::markClipOpenSucceeded( quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        self.assertEqual(1, code.count("markClipOpenSucceeded();"))  # Fast Open cannot inherit a ticket
+        self.assertEqual(1, code.count("markClipOpenSucceeded( nextTicket );"))
+        self.assertIn("if( m_nextClipAdmission.rejectOnUnexpectedOpen( nextTicket ) )", opened)
+        self.assertLess(opened.index("++m_clipOpenGeneration;"), opened.index("rejectOnUnexpectedOpen( nextTicket )"))
+        self.assertLess(opened.index("rejectOnUnexpectedOpen( nextTicket )"), opened.index("clearRefusedAutoNext("))
+        clear = code.split("void MainWindow::clearRefusedAutoNext( const QString &reason )", 1)[1].split("\n}", 1)[0]
+        self.assertLess(clear.index("m_autoPlayNextWaitingForLookAssist = false;"),
+                        clear.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertLess(clear.index("m_autoPlayNextPendingReceipt = nullptr;"),
+                        clear.index("hideAutoPlayNextFullscreenOverlay();"))
+        self.assertEqual(1, clear.count("recordAutomatedLookRefusal("))
+        schedule = code.split("void MainWindow::scheduleAutoPlayNextClip( void )", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("expectNextOpen", code)
+        self.assertLess(schedule.index("openNextVisibleClip( ticket );"),
+                        schedule.index("m_autoPlayNextWaitingForLookAssist = true;"))
+        manual = code.split("void MainWindow::on_actionNext_Clip_triggered()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("openNextVisibleClip( 0 );", manual)
+        select = code.split("void MainWindow::openNextVisibleClip( quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        self.assertIn(".data( ROLE_REALINDEX ).toInt(), nextTicket );", select)
+        editor = code.split("int MainWindow::showFileInEditor( int row, quint64 nextTicket )", 1)[1].split("\n}", 1)[0]
+        call = editor.index("openMlv( GET_CLIP( row )->getPath(), nextTicket );")
+        refusal = editor.index("if( nextTicket && m_nextClipAdmission.reject( nextTicket ) )")
+        self.assertLess(call, refusal)
+        cleanup = editor.index("clearRefusedAutoNext(")
+        self.assertLess(refusal, cleanup)
+        self.assertLess(cleanup, editor.index("if( plan.reopenOld ) showFileInEditor( oldActive );"))
+        self.assertLess(cleanup, editor.index("retryClipReopenAfterPrepAbort("))
+
+    def test_manual_sampling_survives_a_changed_cut_but_automation_requires_the_sampled_cut(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        start = code.index("const bool preparing = sampledDeadline")
+        delivery = " ".join(code[start:code.index("m_failedAutomatedLookGeneration", start)].split())
+        self.assertIn("preparing ? !curveMatchesPlaybackCut( result.curve, cutIn0, cutOut0, sampledAnchor )"
+                      " : !look_assist_lifecycle::savedCurveFitsClip( result.curve,", delivery)
+        self.assertIn("first != sampledFirst || last != sampledLast", code)
+
+    def test_auto_next_fallback_clears_both_curves_and_syncs_before_inline_completion(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        for receipt, count in (("activeReceipt", 2), ("receipt", 1)):
+            starts = code.split(f"m_lookAssistSafetyFallbackReceipts.insert( {receipt} );")[1:]
+            branches = [s.split("return;", 1)[0] for s in starts
+                        if f"{receipt}->setLookAssistGradeLanded( true );" in s[:600]]
+            self.assertEqual(len(branches), count)
+            for branch in branches:
+                with self.subTest(receipt=receipt, site=branch[:100]):
+                    notify = branch.index(f"maybeResumeAutoPlayNextAfterLookAssist( {receipt} );")
+                    self.assertLess(branch.index("m_activeDynamicLookCurve.keyframes.clear();"), notify)
+                    self.assertLess(branch.index(f"{receipt}->setLookAssistKeyframes( QString() );"), notify)
+                    self.assertLess(branch.index(f"syncLookAssistDerivedUiToReceipt( {receipt} );"), notify)
+
+    def test_auto_next_retains_saved_keys_before_applying_new_offsets_and_recording_proof(self) -> None:
+        _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
+        launch = code.index("const auto sampledTarget = automatedLookTarget();")
+        begin = code.index("m_dynamicLookAssistSampler.start(", launch)
+        self.assertIn("receipt->lookAssistKeyframes()", code[launch:begin])
+        self.assertIn("m_nextClipAdmission.pending()", code[launch:begin])
+        apply = code.index("look_assist_lifecycle::deliveryCurve(", begin)
+        store = code.index("ACTIVE_RECEIPT->setLookAssistKeyframes(", apply)
+        self.assertIn("m_nextClipAdmission.current( sampledTicket )", code[apply:store])
+        self.assertIn("m_activeDynamicLookReceipt == ACTIVE_RECEIPT", code[begin:apply])
+        self.assertIn("m_activeDynamicLookCurve.serialize() == ACTIVE_RECEIPT->lookAssistKeyframes()", code[begin:apply])
+        self.assertIn("dExp, dTemp, dTint, editedCurve", code[apply:store])
+        self.assertNotIn("landedCurve.applyManualOffset(", code[apply:store])
+        proof = code.index("m_completedLookSample = { sampledTarget", store)
+        self.assertIn("const QString acceptedDeliveredKeys = m_nextClipAdmission.current( sampledTicket )", code[store:proof])
+        self.assertIn("sampledAnchor, measuredKeys, acceptedDeliveredKeys", code[proof:proof+200])
+        self.assertIn("curve_source=%3", code[proof:proof+1200])
+
     def test_the_real_sources_are_clean(self) -> None:
         self.assertEqual(scan_app_play_sources(self.sources), [])
 
@@ -2699,6 +3676,45 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
                 self.assertIn(anchor, body)
                 mutated = self._mutated(anchor, "true /* mutated */", count=1)
                 self._assert_caught(mutated, "programmaticPlay must")
+
+    def test_both_refusals_must_exit_unconditionally(self) -> None:
+        for stmt, condition in (
+            ("reportPlayRefusal( site, verdict, lookReady );", "lookReady"),
+            ('recordAutomatedLookRefusal( site, QStringLiteral("LOOK_ASSIST_TIMEOUT") );', "!lookReady"),
+        ):
+            anchor = stmt + "\n        "
+            with self.subTest(stmt=stmt):
+                self._assert_caught(self._mutated(anchor + "return false;",
+                                    anchor + f"if( {condition} ) return false;"),
+                                    "programmaticPlay must exit")
+
+    def test_failed_readiness_cannot_be_ignored_or_reversed(self) -> None:
+        prefix = "const bool alreadyPlaying = ui->actionPlay->isChecked();\n    "
+        header = prefix + "if( !lookReady )"
+        check = "if( alreadyPlaying && verdict.ok )"
+        for old, new in ((header, prefix + "if( !lookReady && false )"),
+                         (header, prefix + "if( false ) if( !lookReady )"),
+                         (check, "verdict.ok = true; " + check),
+                         (check, "auto &alias = verdict.ok; alias = true; " + check)):
+            with self.subTest(new=new):
+                self._assert_caught(self._mutated(old, new),
+                                    "programmaticPlay must preserve the readiness result")
+
+    def test_refusal_cannot_be_cleared_before_admission(self) -> None:
+        anchor = "const bool alreadyPlaying = ui->actionPlay->isChecked();"
+        for write in ("lookReady = true;", "(lookReady) = true;",
+                      "bool &readyAlias = lookReady; readyAlias = true;"):
+            with self.subTest(write=write):
+                self._assert_caught(self._mutated(anchor, write + " " + anchor),
+                                    "programmaticPlay must preserve the readiness result")
+
+    def test_missing_or_unconditional_post_look_window_check_is_caught(self) -> None:
+        after = "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );"
+        for replacement in ("", "verdict = checkPlayableWindow( site, requestedSeconds );",
+                            "if( false ) { " + after + " }", "if( false ) " + after,
+                            "return false; " + after):
+            with self.subTest(replacement=replacement):
+                self._assert_caught(self._mutated(after, replacement), "programmaticPlay must contain")
 
     def test_mutation_disabling_the_ledger_guard_with_false_and_is_caught(self) -> None:
         # sol hardening: `false &&` used to leave the substring the old scan looked for.
@@ -3495,8 +4511,15 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
 
     def test_b2_the_play_window_is_timed_from_the_moment_play_has_started(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
-        after_play = code[code.index('"gui-smoke-measured",'):]
-        self.assertIn("playbackClock.restart();", after_play[:2500])
+        # The paused window check uses this same site before grade preparation.
+        # Only the successful Play path can start the measurement clock.
+        trigger = 'if( !programmaticPlay( "gui-smoke-measured",'
+        self.assertEqual(code.count(trigger), 1)
+        after_play = code[code.index(trigger):][:2500]
+        checked = after_play.index("if( !ui->actionPlay->isChecked() )")
+        failure_end = after_play.index("}", checked)
+        self.assertIn("return 7;", after_play[checked:failure_end])
+        self.assertGreater(after_play.index("playbackClock.restart();"), failure_end)
 
     def test_b3_the_gate_measures_the_range_the_engine_plays(self) -> None:
         _, code = strip_cpp(self.sources[self.MAIN_WINDOW])
@@ -3683,7 +4706,11 @@ class AppPlayGateStaticClassTests(unittest.TestCase):
         self.assertEqual(REVIEWED_PLAY_STOPS["MainWindow::on_actionStop_triggered"], (1, 1, 0))
 
     def test_player_toolbar_transport_buttons_1_a_second_stop_in_the_stop_slot_fails_by_name(self) -> None:
+        # PLAYBACK-AV-SYNC-CONTINUOUS-1 r14: the anchor carries r13's sync-session fence, which sits between the brace and the stop
+        # (the fence is not a Play stop: the reviewed count stays (1, 1, 0); only the mutation's anchor text moved with the source)
         anchor = ("        else restartDropFrameRunCount( false );\n    }\n    if( ui->actionPlay->isChecked() )\n    {\n"
+                  "        // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1): the sync session is fenced before Play turns off\n"
+                  "        if( m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();\n"
                   "        ui->actionPlay->setChecked( false );")
         problems = scan_app_play_sources(self._mutated(anchor, anchor + "\n        ui->actionPlay->setChecked( false );"))
         self.assertTrue(any("MainWindow::on_actionStop_triggered" in p and "(2, 1, 0)" in p for p in problems), problems)

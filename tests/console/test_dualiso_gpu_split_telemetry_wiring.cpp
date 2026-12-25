@@ -115,11 +115,14 @@ TEST(DualIsoGpuSplitTelemetryWiring, BackendTimersBracketTheMutexWaitAndBothRunC
     const QString body = splitFunctionBody(source,
         QStringLiteral("static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * state,"));
     const int startAt = body.indexOf(QStringLiteral("const double split_lock_start_s = mlv_stage_timing_now();"));
-    const int lockAt = body.indexOf(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);"));
+    // PLAYBACK-BACKEND-SETTING-UI-1 r13 (adversary pass 22 A2): the run takes the mutex through the wedge-aware helper
+    const QString lock = QStringLiteral("if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;");
+    const int lockAt = body.indexOf(lock);
     const int acquiredAt = body.indexOf(QStringLiteral("split_lock_acquired_s = mlv_stage_timing_now();"));
     const int availableAt = body.indexOf(QStringLiteral("if(!llrawproc_gpu_export_backend_available(prefer_playback_dll))"));
     ASSERT_TRUE(startAt >= 0 && startAt < lockAt && lockAt < acquiredAt && acquiredAt < availableAt);
-    ASSERT_EQ(1, (int)body.count(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);")));
+    ASSERT_EQ(1, (int)body.count(lock));
+    ASSERT_EQ(0, (int)body.count(QStringLiteral("pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);")));
     // Both run calls start the run timer right before the call; one end stamp follows both branches.
     for (const char * call : {"rc = g->run_preuploaded(g->backend,", "rc = g->run(g->backend,"}) {
         const int callAt = body.indexOf(QString::fromLatin1(call));

@@ -1,4 +1,5 @@
 #include "../../src/mlv/llrawproc/llrawproc.h"
+#include "../../platform/qt/PlaybackBackend.h"
 
 #include <cstring>
 
@@ -49,6 +50,14 @@ extern "C" int processingGetShadowsHighlightsBlurData(
     if (curveIndexMask) {
         *curveIndexMask = 0;
     }
+    return 0;
+}
+
+/* Wave F4a: S/H blur generation counter used by GpuPreviewProcessing.cpp's attach cache.
+ * No engine is linked into the GUI harness, so no blur generation is ever active. */
+extern "C" uint64_t processingGetShadowsHighlightsBlurGeneration(
+    const processingObject_t *)
+{
     return 0;
 }
 
@@ -107,6 +116,11 @@ extern "C" int llrpGpuPlaybackReconResetGlTextureResources(void)
     return 0;
 }
 
+extern "C" int llrpGpuPlaybackReconDrainBroken(void)
+{
+    return 0;
+}
+
 extern "C" int llrpGpuPlaybackReconRunDeviceBayer16(
     const llrpGpuPlaybackReconState_t *,
     const uint16_t *,
@@ -152,6 +166,13 @@ extern "C" int llrpGpuCudaSuppressed(void)
     return 0;
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r11: GpuDebayer.cpp's CUDA AMaZE creates also refuse in a wedged session (a startup CUDA
+ * probe that timed out, llrawproc.c); the GUI harness runs no probe, so no session is ever wedged. */
+extern "C" int llrpGpuPlaybackReconWedged(void)
+{
+    return 0;
+}
+
 /* PLAYBACK-STARTUP-WAIT-S1-FIRST-PRESENT-WARM-OUTPUT-REUSE-1: GpuDisplayWindow.cpp's warm-output reuse gate reads the GPU
  * recon set_clip / set_luts counters (llrawproc.c); the GUI harness links no engine, so no recon was ever configured. */
 extern "C" uint64_t llrpGpuPlaybackReconSetClipCount(void)
@@ -186,4 +207,18 @@ extern "C" uint64_t mlvDualIsoPhaseTentShrinkFrames(void)
 extern "C" uint64_t mlvDualIsoPhaseTentShrinkMicros(void)
 {
     return 0;
+}
+
+extern "C" int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    return 0;
+}
+
+namespace playback_backend
+{
+const Decision &sessionDecision()
+{
+    static const Decision kDefaultDecision{};
+    return kDefaultDecision;
+}
 }

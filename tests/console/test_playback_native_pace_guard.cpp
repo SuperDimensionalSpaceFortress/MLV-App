@@ -841,8 +841,9 @@ TEST(PlaybackNativePaceWiring, EveryEngineAdvanceGoesThroughThePaceGuard)
     ASSERT_TRUE(handling.indexOf(QStringLiteral("const double paceNowMs = mlv_stage_timing_now() * 1000.0;")) < wrapGate);
     // drop-frame mode advances by the GRANTED share, never the raw fps x timeDiff
     // (PLAYBACK-FPS-METER-MONOTONIC-CLOCK-1 r6, sol r5 S1: that request is taken through the finite-request helper)
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin): the A/V drift catch-up joins that request INSIDE the grant
     ASSERT_TRUE(handling.contains(QStringLiteral(
-        "m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), paceNowMs, playbackPaceGuardFps() ),")));
+        "m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),")));
     ASSERT_FALSE(handling.contains(QStringLiteral("m_newPosDropMode, getPlaybackFramerate() * (double)timeDiff / 1000.0,")));
     ASSERT_FALSE(handling.contains(QStringLiteral("m_newPosDropMode, getFramerate() * (double)timeDiff / 1000.0,")));
     ASSERT_TRUE(handling.contains(QStringLiteral("const double paceNowMs = mlv_stage_timing_now() * 1000.0;")));
@@ -942,15 +943,19 @@ TEST(PlaybackUnpacedWiring, ReadOnceAndHonouredOnlyInAutomation)
     // the helper is only the guard's pace argument: the loop wrap, every-frame, drop-frame grant and present note
     ASSERT_EQ(1, source.count(QStringLiteral("if( !m_playbackPaceGuard.grantLoopWrap( paceNowMs, playbackPaceGuardFps() ) ) return;")));
     ASSERT_EQ(1, source.count(QStringLiteral("if( !m_playbackPaceGuard.grantWholeFrame( paceNowMs, playbackPaceGuardFps() ) ) return;")));
+    // PLAYBACK-AV-SYNC-CONTINUOUS-1 (deliberate re-pin): the grant's request carries the A/V drift catch-up
     ASSERT_EQ(1, source.count(QStringLiteral(
-        "m_playbackPaceGuard.grant( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), paceNowMs, playbackPaceGuardFps() ),")));
+        "m_playbackPaceGuard.grant( playback_av_sync::withCatchUp( playback_fps_meter::dropFrameRequestFrames( getPlaybackFramerate(), timeDiff ), playbackConformActive() ? 0.0 : m_avSync.takeCatchUpFrames(), playback_fps_meter::kMaxTickFrames ), paceNowMs, playbackPaceGuardFps() ),")));
     ASSERT_EQ(1, source.count(QStringLiteral("m_playbackPaceGuard.notePresent( mlv_stage_timing_now() * 1000.0, playbackPaceGuardFps() );")));
     // HFR-NATIVE-M16-1457-GUI-PRESENT-CADENCE-1: the due wake (arm and re-arm) reads the same pace, and only hands it to the guard's
     // msUntilCredit -- never unpaced (the arm refuses a pace that is not positive)
     ASSERT_EQ(2, source.count(QStringLiteral("const double paceFps = playbackPaceGuardFps();")));
     ASSERT_EQ(2, source.count(QStringLiteral("if( !( paceFps > 0.0 ) || !m_playbackPaceGuard.armed()")));
     ASSERT_EQ(2, source.count(QStringLiteral("m_playbackPaceGuard.msUntilCredit( framesNeeded, ")));
-    ASSERT_EQ(6, source.count(QStringLiteral("playbackPaceGuardFps()")));   // the four calls, the due wake's two, and no other caller
+    // the four calls, the due wake's two, and (PLAYBACK-AV-SYNC-CONTINUOUS-1, deliberate re-pin 6 -> 7) the A/V drift
+    // check's eligibility, which only reads whether the pace is positive (an unpaced guard is no catch-up ceiling)
+    ASSERT_EQ(7, source.count(QStringLiteral("playbackPaceGuardFps()")));
+    ASSERT_EQ(1, source.count(QStringLiteral("e.paced = playbackPaceGuardFps() > 0.0;")));
     ASSERT_EQ(1, source.count(QStringLiteral("double MainWindow::playbackPaceGuardFps( void )")));
 }
 

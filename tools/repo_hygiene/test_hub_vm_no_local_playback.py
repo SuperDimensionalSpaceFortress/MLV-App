@@ -72,6 +72,7 @@ GUARDED_LAUNCHERS = [
     "run-local-gpu-capability.ps1",
     SMOKE_SCRIPT,
     "run-release-playback-profile.ps1",
+    "run-um-auto-smoke.ps1",
     "start-release-cuda-playback.ps1",
     "test-app-play-gate-offscreen.ps1",
     "validate-visible-playback.ps1",
@@ -2663,6 +2664,57 @@ class CopiesArePinnedToTheFileTests(unittest.TestCase):
         code = re.search(r"kRefusalExitCode\s*=\s*(\d+)", text)
         self.assertIsNotNone(code)
         self.assertEqual(cfg["refusalExitCode"], int(code.group(1)))
+
+    @staticmethod
+    def _venue_label_problems(header_text: str, venues: dict) -> list:
+        """PLAYBACK-SUMMARY-SELF-DESCRIBING-1: kVenueLabels (host, label) against venues.json (expectedHost, venue id), both directions."""
+        block = re.search(r"kVenueLabels\[\]\s*=\s*\{(.*?)\n\};", header_text, re.DOTALL)
+        if block is None:
+            return ["kVenueLabels[] not found"]
+        # only what the compiler sees: a row in a comment is no row (no host or label holds a comment opener)
+        body = re.sub(r"/\*.*?\*/|//[^\n]*", " ", block.group(1), flags=re.DOTALL)
+        table = re.findall(r'\{\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\}', body)
+        wanted = {(v["expectedHost"], venue_id) for venue_id, v in venues.items()}
+        problems = [f"in the app only: {row}" for row in sorted(set(table) - wanted)]
+        problems += [f"in venues.json only: {row}" for row in sorted(wanted - set(table))]
+        if len(table) != len(set(table)) or len(table) != body.count("{"):
+            problems.append("a kVenueLabels row is repeated or unreadable")
+        if re.search(r"^\s*#", body, re.MULTILINE):
+            problems.append("a preprocessor line inside kVenueLabels")
+        declared = len(re.findall(r"\bkVenueLabels\s*\[", header_text))
+        if declared != 1:
+            problems.append(f"kVenueLabels is declared {declared} times")
+        return problems
+
+    def test_the_host_label_table_equals_venues_json(self):
+        text = GUARD_HEADER.read_text(encoding="utf-8")
+        venues = json.loads(VENUES_JSON.read_text(encoding="utf-8"))["venues"]
+        self.assertTrue(venues)
+        self.assertEqual([], self._venue_label_problems(text, venues))
+        # the label the app gives the hub and the two fallbacks can never be a venue id
+        self.assertEqual(set(), {"hub", "other", "unknown"} & set(venues))
+        # and the comparison can fail: a venue added on one side only, or a changed host or id, is named
+        added = dict(venues, **{"new-venue": {"expectedHost": "NEW-HOST"}})
+        self.assertEqual(["in venues.json only: ('NEW-HOST', 'new-venue')"], self._venue_label_problems(text, added))
+        removed = {k: v for k, v in venues.items() if k != "bachelor"}
+        self.assertEqual(["in the app only: ('BACHELOR', 'bachelor')"], self._venue_label_problems(text, removed))
+        renamed = dict(venues, bachelor=dict(venues["bachelor"], expectedHost="BACHELOR-2"))
+        self.assertEqual(2, len(self._venue_label_problems(text, renamed)))
+        # a row that is only in a comment is not in the app
+        for row in ('    // { "NEW-HOST", "new-venue" },', '    /* { "NEW-HOST", "new-venue" }, */'):
+            commented = text.replace("kVenueLabels[] = {\n", "kVenueLabels[] = {\n" + row + "\n")
+            self.assertNotEqual(text, commented)
+            self.assertEqual(["in venues.json only: ('NEW-HOST', 'new-venue')"], self._venue_label_problems(commented, added), row)
+        # a row the preprocessor can drop is not proven to be in the app (sol key on 75e72feb)
+        bachelor = '    { "BACHELOR", "bachelor" },\n'
+        disabled = text.replace(bachelor, "#if 0\n" + bachelor + "#endif\n")
+        self.assertNotEqual(text, disabled)
+        self.assertEqual(["a preprocessor line inside kVenueLabels"], self._venue_label_problems(disabled, venues))
+        # nor is a whole table under #if 0 with another one, spelled differently, under #else (adversary 09a0f686:A4)
+        table = re.search(r"inline constexpr VenueLabel kVenueLabels\[\].*?\n\};\n", text, re.DOTALL).group(0)
+        other = table.replace("kVenueLabels[]", "kVenueLabels [ ]").replace('"bachelor"', '"shadow"')
+        shadowed = text.replace(table, "#if 0\n" + table + "#else\n" + other + "#endif\n")
+        self.assertEqual(["kVenueLabels is declared 2 times"], self._venue_label_problems(shadowed, venues))
 
     def test_every_launcher_guard_equals_the_file(self):
         cfg = _config()
@@ -6198,10 +6250,11 @@ class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
     class Scripted:
         """A finished probe: what Popen.communicate() would hand back, and when it started and ended (time.monotonic())."""
 
-        def __init__(self, returncode: int, stdout: str, stderr: str, lasted: float = 0.9, name: str = "r13-pass-probe.ps1"):
+        def __init__(self, returncode: int, stdout: str, stderr: str, lasted: float = 0.9,
+                     name: str = "r13-pass-probe.ps1", *, started_at: float | None = None):
             self.args = ["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", name]
             self.returncode = returncode
-            self.started_at = time.monotonic()
+            self.started_at = time.monotonic() if started_at is None else started_at
             self.ended_at = self.started_at + lasted
             self._streams = (stdout, stderr)
 
@@ -6258,12 +6311,17 @@ class CollectCountsRuntimeLoadFaultTests(unittest.TestCase):
     def test_a_genuine_lint_failure_is_not_re_probed_and_keeps_the_generic_message(self):
         """Guard rows: each is a pwsh failure that is NOT a start fault, so it fails once, as before, with "lint probe failed"."""
         row = '[{"op":"lint","findings":[]}]'
+        # A real monotonic timestamp can round start + window down when it
+        # crosses a precision boundary. Give this synthetic boundary exact endpoints.
+        at_boundary = self.Scripted(
+            -6, "", self.REAL_STDERR, lasted=LINT_PROBE_START_WINDOW_SEC, started_at=0.0
+        )
         rows = (
             ("(a) lint output present", self.Scripted(-6, row, self.REAL_STDERR)),
             ("(a) lint output beside the banner", self.Scripted(-6, self.BANNER + "\n[1]", self.REAL_STDERR)),
             ("(b) a plain non-zero exit", self.Scripted(1, "", self.REAL_STDERR)),
             ("(b) exit 134", self.Scripted(134, "", self.REAL_STDERR)),
-            ("(c) at the start window", self.Scripted(-6, "", self.REAL_STDERR, lasted=5.0)),
+            ("(c) at the start window", at_boundary),
             ("(c) past the start window", self.Scripted(-6, "", self.REAL_STDERR, lasted=30.0)),
             ("(d) another stderr text", self.Scripted(-6, "", "Segmentation fault")),
             ("(d) a lint error", self.Scripted(1, "", "Get-LocalPlaybackPromptFindings : the term is not recognized")),

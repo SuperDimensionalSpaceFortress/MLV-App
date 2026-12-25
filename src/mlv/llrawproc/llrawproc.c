@@ -302,16 +302,35 @@ void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled)
     g_llrawproc_gpu_playback_texture_prepare_only_allowed = enabled != 0;
 }
 
+static MLV_THREAD_LOCAL int g_open_gl_recon_route = 0;
+
+int llrpSetOpenGlReconRouteForCurrentThread(int route)
+{
+    const int previous = g_open_gl_recon_route;
+    g_open_gl_recon_route = route;
+    return previous;
+}
+
+int llrpOpenGlReconRouteForCurrentThread(void)
+{
+    return g_open_gl_recon_route;
+}
+
 static int llrawproc_gpu_playback_recon_enabled(void)
 {
     if(llrpGpuCudaSuppressed()) return 0;
+    if (g_open_gl_recon_route)
+        return g_open_gl_recon_route > 0
+            && g_llrawproc_gpu_playback_recon_allowed
+            && g_llrawproc_gpu_playback_texture_prepare_only_allowed
+            && g_llrawproc_gpu_playback_texture_present_preferred;
     return g_llrawproc_gpu_playback_recon_allowed
         && llrawproc_env_truthy_value(getenv("MLVAPP_GPU_PLAYBACK_RECON"));
 }
 
 static int llrawproc_gpu_playback_retain_device_output_enabled(void)
 {
-    return llrawproc_env_truthy_value(
+    return !g_open_gl_recon_route && llrawproc_env_truthy_value(
         getenv("MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT"));
 }
 
@@ -728,6 +747,7 @@ static void llrawproc_gpu_playback_public_state_from_dualiso(
     out->fullres_curve = state->fullres_curve;
     out->randn05 = state->randn05;
     out->apply_dither = state->apply_dither;
+    out->reduced_iso_notch = state->reduced_iso_notch ? 1 : 0;
     out->lut_generation = state->lut_generation;
 }
 
@@ -763,6 +783,7 @@ static int llrawproc_gpu_playback_dualiso_state_from_public(
     out->fullres_curve = state->fullres_curve;
     out->randn05 = state->randn05;
     out->apply_dither = state->apply_dither;
+    out->reduced_iso_notch = state->reduced_iso_notch ? 1 : 0;
     out->lut_generation = state->lut_generation;
     return 1;
 }
@@ -783,6 +804,7 @@ static int llrawproc_gpu_playback_recon_state_matches_validated_config(
     if(state->use_alias_map != 0 && state->use_alias_map != 1) return 0;
     if(state->use_fullres != 1) return 0;
     if(state->chroma_smooth_method < 0 || state->chroma_smooth_method > 1) return 0;
+    if(g_open_gl_recon_route && state->chroma_smooth_method != 0) return 0;
 
     /* Within the HQ-config class, admit by DEFAULT for arbitrary
      * is_bright / ev_correction / black_delta. These vary per clip
@@ -922,6 +944,7 @@ typedef int (*llrawproc_gpu_set_amaze_frame_fn)(igpu_recon_backend*, const igpu_
 typedef int (*llrawproc_gpu_take_cuda_error_fn)(int, igpu_cuda_error_t*);
 typedef int (*llrawproc_gpu_drain_cuda_errors_fn)(int, igpu_cuda_error_t*, int, unsigned long long*);
 typedef const volatile long * (*llrawproc_gpu_cuda_error_pending_word_fn)(int);
+typedef const volatile unsigned long long * (*llrawproc_gpu_cuda_error_sequence_word_fn)(void);
 
 typedef struct
 {
@@ -977,6 +1000,11 @@ typedef struct
      * with one relaxed load at each captured call's entry (NULL: no check). */
     llrawproc_gpu_drain_cuda_errors_fn drain_cuda_errors;
     const volatile long * cuda_error_pending[2];
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 (adversary 4b0306a5:A1): optional igpu_recon_cuda_error_sequence_word,
+     * the address of the DLL's newest note sequence number (every queued note carries its own). Fetched with the pending
+     * words; read with one atomic load at a probe's mark only (llrawproc_gpu_probe_boundary_mark), so the mark makes no call
+     * into the DLL and takes none of its locks. r6 read igpu_recon_last_cuda_error there, under the slot's untimed mutex. */
+    const volatile unsigned long long * cuda_error_sequence;
     int clip_configured;
     igpu_recon_clip_t configured_clip;
     int luts_configured;
@@ -1029,6 +1057,7 @@ static volatile LONG g_llrawproc_gpu_recon_run_active = 0;
 static volatile LONG g_llrawproc_gpu_preupload_bypass_active = 0;
 /* GPU-DEVICE-LOSS-SELF-HEAL-1: see llrpSetGpuCudaSuppressed in llrawproc.h. */
 static volatile LONG g_llrawproc_gpu_cuda_suppressed = 0;
+static volatile LONG g_llrawproc_gpu_recon_drain_broken = 0;
 /* r10 (CoS #437): frames that passed run_backend's check before the lock and
  * are about to take the backend mutex; a test's pre-lock rendezvous. */
 static volatile LONG g_llrawproc_gpu_recon_lock_arrivals = 0;
@@ -1206,15 +1235,177 @@ static void llrawproc_gpu_recon_fill_backend_info(llrpGpuPlaybackReconBackendInf
              description ? description : "");
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r13 (adversary pass 22 A2 on 864085d3): the app's acquisition of the backend mutex. A
+ * caller that passed its wedge check just before a startup probe got stuck in create (holding this mutex) used to block in
+ * pthread_mutex_lock for good: setting the wedge could not wake it, and the dialog then waited for that render worker with no
+ * deadline. Each slice is now one non-blocking attempt; when the mutex is busy the latched wedge is read, a wedged session
+ * gives up with 0 (no lock taken), and otherwise the waiter pauses before the next slice: a yield for the first
+ * LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES slices (a short hold hands over at once), then Sleep(1) (one timer tick: 1 ms during
+ * Play, which raises the timer resolution, at most ~15.6 ms otherwise). r13 (adversary pass 23 A1 on 9927a2dd): every wait is
+ * relative and monotonic; the earlier pthread_mutex_timedlock slice took an absolute CLOCK_REALTIME deadline, so a wall clock
+ * stepped back after it was read stretched the slice by the step before the wedge was read again. So a waiter leaves at most
+ * one pause after the wedge is set; r16 (pass 28 A2): the slice that wins re-reads the wedge and lets go on it. 1: held. Tests replace one attempt with llrpSetGpuReconLockSliceForTesting
+ * (the slice index in, 0 acquired / non-zero busy back; no pause is taken under it), so the bound is swept without real time.
+ *
+ * r21 (Grok CoS G8 on 471437e3, option b): past the yield slices the pause is no longer Sleep(1). A Sleep(1) poller could
+ * miss the handoff (it slept through a release, and a worker that let go and took the mutex again won every time), and it
+ * paid up to one timer tick per slice on the playback path. It now sleeps on the release count with WaitOnAddress, which
+ * every release of the backend mutex and every wedge set bumps and wakes (llrawproc_gpu_recon_wake_waiters), as the old
+ * blocking pthread_mutex_lock was woken by the release, so a busy mutex is taken in the slice after its release. The count
+ * is read before each attempt and WaitOnAddress compares it atomically with going to sleep, so a release between the
+ * attempt and the wait ends the wait at once (no lost wake). The wake path takes no lock (adversary 48141834:A2: an SRW
+ * gate there let a waiter descheduled inside it hold up the GUI thread's wedge set). An ordinary waiter sleeps with no
+ * timeout (48141834:A1); only a probe thread, whose own deadline is a wedge that nothing sets, sleeps no longer than what is
+ * left of that deadline (llrawproc_gpu_recon_wait_timeout_ms, relative, no wall clock). Tests drive the wait past the yield
+ * slices with llrpSetGpuReconLockWaitForTesting (called where the wait would be, under the slice seam), cap an ordinary
+ * wait with llrpSetGpuReconLockBackstopMsForTesting (so a missed wake fails a test instead of hanging it), and read
+ * llrpGpuReconLockBusySlicesForTesting (busy slices, contended path only) and llrpGpuReconLockLastTimeoutMsForTesting. */
+#define LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES 64u
+typedef BOOL (WINAPI * llrawproc_wait_on_address_fn)(volatile VOID * address, PVOID compare, SIZE_T size, DWORD ms);
+typedef VOID (WINAPI * llrawproc_wake_by_address_fn)(PVOID address);
+static int (* volatile g_llrawproc_gpu_recon_lock_slice_for_testing)(unsigned slice) = NULL;
+static void (* volatile g_llrawproc_gpu_recon_lock_wait_for_testing)(unsigned slice) = NULL;
+static PVOID volatile g_llrawproc_gpu_recon_wait_on_address = NULL;   /* WaitOnAddress, resolved once from kernelbase */
+static PVOID volatile g_llrawproc_gpu_recon_wake_by_address = NULL;   /* WakeByAddressAll */
+static volatile LONG g_llrawproc_gpu_recon_address_wait_state = 0;    /* 0 unresolved, 1 resolved, -1 missing */
+static volatile LONG g_llrawproc_gpu_recon_release_epoch = 0;
+static volatile LONG g_llrawproc_gpu_recon_lock_test_cap_ms = 0;     /* test seam: 0 = an ordinary wait has no timeout */
+static volatile LONG g_llrawproc_gpu_recon_lock_last_timeout_ms = 0;
+static volatile LONG g_llrawproc_gpu_recon_lock_busy_slices = 0;
+static DWORD llrawproc_gpu_recon_wait_timeout_ms(void);   /* defined beside the probe deadline it reads */
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
+{
+    g_llrawproc_gpu_recon_lock_slice_for_testing = slice;
+}
+
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice));
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice))
+{
+    g_llrawproc_gpu_recon_lock_wait_for_testing = wait;
+}
+
+/* test seam: caps an ordinary waiter's sleep at ms (0 = no cap, the app's value) */
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms)
+{
+    InterlockedExchange(&g_llrawproc_gpu_recon_lock_test_cap_ms, (LONG)ms);
+}
+
+long llrpGpuReconLockBusySlicesForTesting(void);
+long llrpGpuReconLockBusySlicesForTesting(void)
+{
+    return InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_busy_slices, 0, 0);
+}
+
+/* the timeout the last wait computed before any test cap (INFINITE for an ordinary waiter) */
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void);
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void)
+{
+    return (unsigned long)(DWORD)InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_last_timeout_ms, 0, 0);
+}
+
+/* 1 when WaitOnAddress and WakeByAddressAll are there (Windows 8 and later; kernelbase is in every process) */
+static LONG llrawproc_gpu_recon_address_wait(void)
+{
+    const LONG state = InterlockedCompareExchange(&g_llrawproc_gpu_recon_address_wait_state, 0, 0);
+    if(state != 0) return state;
+    {
+        const HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+        FARPROC const wait = kernelbase ? GetProcAddress(kernelbase, "WaitOnAddress") : NULL;
+        FARPROC const wake = kernelbase ? GetProcAddress(kernelbase, "WakeByAddressAll") : NULL;
+        if(!wait || !wake) { InterlockedExchange(&g_llrawproc_gpu_recon_address_wait_state, -1); return -1; }
+        InterlockedExchangePointer(&g_llrawproc_gpu_recon_wait_on_address, (PVOID)wait);
+        InterlockedExchangePointer(&g_llrawproc_gpu_recon_wake_by_address, (PVOID)wake);
+        InterlockedExchange(&g_llrawproc_gpu_recon_address_wait_state, 1);
+        return 1;
+    }
+}
+
+/* r21 (adversary a60c26df:A1): the two lookups above take the loader lock, which a probe thread stuck inside a DLL load
+ * holds, so they run once at process start (C runtime init of the executable, one thread, before any probe exists) and
+ * never on the wake path. A waiter that still finds them unresolved (a build without constructor support) resolves them
+ * itself, before it sleeps. */
+#if defined(__GNUC__)
+__attribute__((constructor)) static void llrawproc_gpu_recon_resolve_address_wait_at_start(void)
+{
+    (void)llrawproc_gpu_recon_address_wait();
+}
+#endif
+
+/* r21 (G8): called after every release of the backend mutex, and by a wedge set. Takes no lock and makes no loader call
+ * (48141834:A2, a60c26df:A1): it bumps the release count, then, once WaitOnAddress is resolved, wakes every thread asleep
+ * on it. Unresolved, no thread can be asleep on the count: a waiter resolves before it sleeps, and the count it compares
+ * was read before this bump. */
+static void llrawproc_gpu_recon_wake_waiters(void)
+{
+    InterlockedIncrement(&g_llrawproc_gpu_recon_release_epoch);
+    if(InterlockedCompareExchange(&g_llrawproc_gpu_recon_address_wait_state, 0, 0) == 1)
+        ((llrawproc_wake_by_address_fn)InterlockedCompareExchangePointer(&g_llrawproc_gpu_recon_wake_by_address, NULL, NULL))(
+            (PVOID)&g_llrawproc_gpu_recon_release_epoch);
+}
+
+/* r21 (G8): one wait slice. Returns at a release or a wedge set after `released` was read (at once when one already
+ * happened), and a probe thread by its own deadline. Without WaitOnAddress it is the old one-tick poll, which reads the
+ * wedge (the probe's deadline included) first (a60c26df:A3). */
+static void llrawproc_gpu_recon_wait_for_release(LONG released)
+{
+    DWORD timeout;
+    LONG compare = released;
+    if(llrpGpuPlaybackReconWedged()) return;
+    if(llrawproc_gpu_recon_address_wait() != 1) { Sleep(1); return; }   /* no WaitOnAddress (before Windows 8): one tick */
+    timeout = llrawproc_gpu_recon_wait_timeout_ms();
+    InterlockedExchange(&g_llrawproc_gpu_recon_lock_last_timeout_ms, (LONG)timeout);
+    {
+        const DWORD cap = (DWORD)InterlockedCompareExchange(&g_llrawproc_gpu_recon_lock_test_cap_ms, 0, 0);
+        if(cap != 0 && cap < timeout) timeout = cap;
+    }
+    (void)((llrawproc_wait_on_address_fn)InterlockedCompareExchangePointer(&g_llrawproc_gpu_recon_wait_on_address, NULL, NULL))(
+        (volatile VOID *)&g_llrawproc_gpu_recon_release_epoch, &compare, sizeof(compare), timeout);
+}
+
+static int llrawproc_gpu_recon_lock_slice(unsigned slice)
+{
+    int (* const seam)(unsigned) = g_llrawproc_gpu_recon_lock_slice_for_testing;
+    if(seam) return seam(slice);
+    return pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex);
+}
+
+static int llrawproc_gpu_recon_lock_unless_wedged(void)
+{
+    unsigned slice = 0;
+    for(;;)
+    {
+        const LONG released = InterlockedCompareExchange(&g_llrawproc_gpu_recon_release_epoch, 0, 0);   /* r21 (G8): before the attempt */
+        if(llrawproc_gpu_recon_lock_slice(slice) == 0) { if(!llrpGpuPlaybackReconWedged()) return 1; pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); llrawproc_gpu_recon_wake_waiters(); return 0; }   /* 48141834:A3: a probe thread's own deadline wedges only it, so its give-back wakes the others too */
+        InterlockedIncrement(&g_llrawproc_gpu_recon_lock_busy_slices);
+        if(llrpGpuPlaybackReconWedged()) return 0;
+        if(!g_llrawproc_gpu_recon_lock_slice_for_testing)
+        {
+            if(slice < LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES) SwitchToThread();
+            else llrawproc_gpu_recon_wait_for_release(released);
+        }
+        else if(slice >= LLRAWPROC_GPU_RECON_LOCK_YIELD_SLICES && g_llrawproc_gpu_recon_lock_wait_for_testing)
+        {
+            g_llrawproc_gpu_recon_lock_wait_for_testing(slice);
+        }
+        ++slice;
+    }
+}
+
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info);
 int llrpGpuPlaybackReconGetBackendInfo(llrpGpuPlaybackReconBackendInfo_t * info)
 {
     if(!info) return 0;
+    /* r10 adversary A1: a wedged session never waits on the mutex a stuck probe holds (the field log's describe, the
+     * playback summary lines) */
+    if(llrpGpuPlaybackReconWedged()) return llrpGpuPlaybackReconGetBackendInfoWithin(info, 0);
     memset(info, 0, sizeof(*info));
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited, info zeroed */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -1229,16 +1420,65 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
     memset(info, 0, sizeof(*info));
     while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)
     {
-        if(GetTickCount64() >= deadline) return 0;
+        if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return 0;   /* r16 (pass 28 A6): never waits on a wedge */
         Sleep(1);
     }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_recon_fill_backend_info(info);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
-static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll)
+#ifndef LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+#define LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR 0x00000100
+#endif
+#ifndef LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
+#define LOAD_LIBRARY_SEARCH_DEFAULT_DIRS 0x00001000
+#endif
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r10 (fable B1 on da7f8727): the default DLL. The loader compares the POINTER below to know
+ * that no explicit path was set, and then loads igpu_recon_cuda.dll from the application directory only. The text is also
+ * the cache key (g->dll_path): r10 adversary A2 on 71e67f52, an explicit MLVAPP_GPU_PLAYBACK_RECON_DLL=igpu_recon_cuda.dll
+ * (loaded through the search path) had the same key as the default, so one reused the other's backend or cached miss.
+ * '<' and '>' cannot appear in a Windows path, so no explicit path can equal this key. */
+static const char g_llrawproc_gpu_recon_default_dll[] = "<application directory>\\igpu_recon_cuda.dll";
+
+/* r10 adversary A1 on 71e67f52: a startup probe that timed out may hold g_llrawproc_gpu_recon_backend_mutex for good (a
+ * driver stuck in create). PlaybackBackend marks the session wedged then, and the entry points the window's thread reaches
+ * in a CPU session stop waiting on that mutex: the info read takes it only if free, the availability checks, the preload
+ * and the GL reset answer "no backend" at once. r11 (adversary A1 on 115f56f4): latched for the session (a late return no
+ * longer clears it), so a backend a late create makes is never used under the session's CPU label. */
+static volatile LONG g_llrawproc_gpu_recon_wedged = 0; static volatile LONG g_llrawproc_gpu_recon_default_absence_pinned = 0;   /* r19 (4dd9315f:A1): 1 while the session's label says the default DLL is not installed: the loader refuses it until an install check sees it */ static volatile LONG g_llrawproc_gpu_recon_pinned_off = 0;   /* r19 (6a14e44d:A6): 1 while the session's label says CPU recon for a GPU safe start: every recon DLL is refused, a lifted safe start included, until the session observes CUDA again */
+static MLV_THREAD_LOCAL LONGLONG g_llrawproc_gpu_recon_probe_deadline_qpc = 0;   /* r18 (a3ad0e1d:A1): this probe thread's deadline (QPC ticks), 0 = none */
+void llrpGpuPlaybackReconSetWedged(int wedged)
+{
+    InterlockedExchange(&g_llrawproc_gpu_recon_wedged, wedged ? 1 : 0);
+    if(wedged) llrawproc_gpu_recon_wake_waiters();   /* r21 (G8): a waiter in the backend-lock wait reads the wedge now */
+}
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { LARGE_INTEGER freq; g_llrawproc_gpu_recon_probe_deadline_qpc = 0; if(QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) g_llrawproc_gpu_recon_probe_deadline_qpc = (LONGLONG)sampled_qpc + (LONGLONG)((double)remaining_us * (double)freq.QuadPart / 1000000.0); }   /* r18 (a3ad0e1d:A1; 6a14e44d:A1): what was left when the caller measured it, from a clock sampled BEFORE that measure, so a pause can only bring the deadline earlier */
+int llrpGpuPlaybackReconWedged(void)
+{
+    LARGE_INTEGER now; return InterlockedCompareExchange(&g_llrawproc_gpu_recon_wedged, 0, 0) != 0 || (g_llrawproc_gpu_recon_probe_deadline_qpc != 0 && QueryPerformanceCounter(&now) && now.QuadPart >= g_llrawproc_gpu_recon_probe_deadline_qpc);   /* r18 (a3ad0e1d:A1): past this probe thread's own deadline, every loader stage refuses as if wedged */
+}
+
+/* r21 (48141834:A1): an ordinary waiter sleeps until a release or a wedge set wakes it (INFINITE). A probe thread's own
+ * deadline is a wedge nothing sets, so it sleeps no longer than what is left of it, rounded DOWN to whole ms (a60c26df:A3:
+ * rounding up asked for 1 ms with 0.4 ms left; under 1 ms left it asks 0 and the loop re-reads the deadline). */
+static DWORD llrawproc_gpu_recon_wait_timeout_ms(void)
+{
+    LARGE_INTEGER now, freq;
+    LONGLONG left;
+    if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0) return INFINITE;
+    if(!QueryPerformanceCounter(&now) || !QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    left = g_llrawproc_gpu_recon_probe_deadline_qpc - now.QuadPart;
+    if(left <= 0) return 0;
+    left = left * 1000 / freq.QuadPart;
+    return left >= (LONGLONG)INFINITE ? INFINITE - 1 : (DWORD)left;
+}
+long long llrpGpuPlaybackReconProbeClockNow(void) { LARGE_INTEGER now; return QueryPerformanceCounter(&now) ? (long long)now.QuadPart : 0; }   /* r18 (6a14e44d:A1): the loader's clock, sampled by the probe worker before it measures what is left */
+/* The user's explicit DLL path, or NULL when none is set. */
+static const char * llrawproc_gpu_recon_backend_dll_env(int prefer_playback_dll)
 {
     const char * dll_path = NULL;
 
@@ -1254,7 +1494,59 @@ static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll
         if(!dll_path || !*dll_path) dll_path = getenv("MLVAPP_GPU_RECON_DLL");
     }
 
-    return (dll_path && *dll_path) ? dll_path : "igpu_recon_cuda.dll";
+    return (dll_path && *dll_path && strcmp(dll_path, g_llrawproc_gpu_recon_default_dll) != 0) ? dll_path : NULL;   /* r17 (62bcf2f0:A3): the default's own key text names the default, never a second explicit entry under that key */
+}
+
+static const char * llrawproc_gpu_recon_backend_dll_path(int prefer_playback_dll)
+{
+    const char * dll_path = llrawproc_gpu_recon_backend_dll_env(prefer_playback_dll);
+    return dll_path ? dll_path : g_llrawproc_gpu_recon_default_dll;
+}
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A4 on 115f56f4): what GetFileAttributesW said about the application
+ * directory's DLL. Only an observed absence (file or path not found) or a directory is "not there"; any other failure
+ * (access denied, a sharing violation, a network error) may hide a real DLL, so it reads as there and the loader tries the
+ * absolute path itself, whose failure is then reported as a failed load, not as "not installed". */
+static int llrawproc_gpu_recon_dll_attributes_present(DWORD attributes, DWORD last_error)
+{
+    if(attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    return last_error != ERROR_FILE_NOT_FOUND && last_error != ERROR_PATH_NOT_FOUND;
+}
+
+/* Test-only: the decision above for a given attributes word and GetLastError() value. */
+int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigned long last_error);
+int llrpGpuReconDllAttributesPresentForTesting(unsigned long attributes, unsigned long last_error)
+{
+    return llrawproc_gpu_recon_dll_attributes_present((DWORD)attributes, (DWORD)last_error);
+}
+
+/* r10 (fable B1): <application dir>\igpu_recon_cuda.dll, the directory of the running executable, into out (capacity in
+ * wide characters). 1 when that file is there (r11: or cannot be ruled out, see above); 0 when it is not; r11 (adversary A5
+ * on 73f48105): -1 when the path cannot be formed (GetModuleFileNameW failed or truncated, or the name does not fit), which
+ * is no observed absence either. The loader loads only on 1 (fail closed: nothing is loaded on 0 or -1). A file check only.
+ * A bare-name LoadLibrary searched the working directory and PATH as well, so a DLL of that name planted there was loaded
+ * and its DllMain run on every default start of a release that ships none. */
+static int llrawproc_gpu_recon_app_dir_dll_present(wchar_t * out, DWORD cap)
+{
+    static const wchar_t name[] = L"igpu_recon_cuda.dll";
+    const DWORD name_chars = (DWORD)(sizeof(name) / sizeof(name[0]));   /* with the terminating NUL */
+    DWORD n;
+    DWORD dir_end = 0;
+    DWORD i;
+    DWORD attributes;
+
+    if(!out || cap == 0) return -1;
+    n = GetModuleFileNameW(NULL, out, cap);
+    if(n == 0 || n >= cap) return -1;                                   /* failed or truncated: unknown */
+    for(i = 0; i < n; ++i)
+    {
+        if(out[i] == L'\\' || out[i] == L'/') dir_end = i + 1;
+    }
+    if(dir_end == 0 || dir_end + name_chars > cap) return -1;
+    memcpy(out + dir_end, name, sizeof(name));
+    attributes = GetFileAttributesW(out);
+    return llrawproc_gpu_recon_dll_attributes_present(attributes,
+                                                      attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0);
 }
 
 static const char * llrawproc_gpu_recon_backend_name(int prefer_playback_dll)
@@ -1276,8 +1568,8 @@ static const char * llrawproc_gpu_recon_backend_name(int prefer_playback_dll)
     return (backend_name && *backend_name) ? backend_name : "cuda";
 }
 
-static void llrawproc_gpu_stage_telemetry_keep_released(llrawprocGpuExportBackend_t * g);
-
+static void llrawproc_gpu_stage_telemetry_keep_released(llrawprocGpuExportBackend_t * g); static volatile LONG g_llrawproc_gpu_export_release_count = 0;   /* r22 (adversary 25cc9c1e:A1) test-only: teardowns run (each may call DLL code) */
+/* r23 (adversary 25cc9c1e:A1): a load or create that returned after the probe deadline is abandoned, never released: no destroy, no error drain, no FreeLibrary (each runs DLL code), whatever it returned. The module and any backend stay as a stuck driver leaves them; the loader keeps only its name, path and unavailable mark, so no later teardown reaches a stale DLL pointer. */ static void llrawproc_gpu_export_backend_abandon(llrawprocGpuExportBackend_t * g) { char name[sizeof(g->backend_name)]; char path[sizeof(g->dll_path)]; memcpy(name, g->backend_name, sizeof(name)); memcpy(path, g->dll_path, sizeof(path)); memset(g, 0, sizeof(*g)); memcpy(g->backend_name, name, sizeof(name)); memcpy(g->dll_path, path, sizeof(path)); g->attempted = 1; g->unavailable = 1; }
 static void llrawproc_gpu_export_backend_release(llrawprocGpuExportBackend_t * g)
 {
     /* A decoder may be submitting N+1 while the recon call owns the main
@@ -1299,7 +1591,7 @@ static void llrawproc_gpu_export_backend_release(llrawprocGpuExportBackend_t * g
     {
         FreeLibrary(g->dll);
     }
-    memset(g, 0, sizeof(*g));
+    memset(g, 0, sizeof(*g)); InterlockedIncrement(&g_llrawproc_gpu_export_release_count);
 }
 
 static void llrawproc_gpu_export_backend_mark_unavailable(llrawprocGpuExportBackend_t * g,
@@ -1422,7 +1714,10 @@ typedef struct
 } llrawprocFakeGpuCudaErrorRing_t;
 static llrawprocFakeGpuCudaErrorRing_t g_llrawproc_fake_gpu_backend_cuda_errors[2];
 static volatile long g_llrawproc_fake_gpu_backend_cuda_error_pending[2];
-static unsigned long long g_llrawproc_fake_gpu_backend_cuda_error_count = 0;
+static volatile unsigned long long g_llrawproc_fake_gpu_backend_cuda_error_count = 0;   /* r7: also the fake's sequence word */
+/* r7 test-only (adversary 4b0306a5:A1): calls into the fake's error exports that a real DLL serves under its error slot's
+ * mutex (take, drain), counted so a test can show what a probe calls before its create. */
+static volatile LONG g_llrawproc_fake_gpu_backend_locked_error_calls = 0;
 /* r5: notes a test arms to be noted INSIDE the fake's next call on a channel
  * (run for render, preupload_frame for preupload), before its injected
  * failure's own note: what a failing map and then its cleanup do. */
@@ -2024,6 +2319,7 @@ static int llrawproc_fake_gpu_backend_last_timing(igpu_recon_backend * b,
 static int llrawproc_fake_gpu_backend_take_cuda_error(int channel, igpu_cuda_error_t * out)
 {
     llrawprocFakeGpuCudaErrorRing_t * r;
+    InterlockedIncrement(&g_llrawproc_fake_gpu_backend_locked_error_calls);
     if(!out || channel < 0 || channel > 1) return -1;
     r = &g_llrawproc_fake_gpu_backend_cuda_errors[channel];
     memset(out, 0, sizeof(*out));
@@ -2043,6 +2339,7 @@ static int llrawproc_fake_gpu_backend_drain_cuda_errors(int channel,
 {
     llrawprocFakeGpuCudaErrorRing_t * r;
     int i, n;
+    InterlockedIncrement(&g_llrawproc_fake_gpu_backend_locked_error_calls);
     if(!out || capacity < LLRAWPROC_FAKE_GPU_CUDA_ERROR_PENDING || channel < 0 || channel > 1) return -1;
     r = &g_llrawproc_fake_gpu_backend_cuda_errors[channel];
     n = r->size;
@@ -2060,6 +2357,20 @@ static const volatile long * llrawproc_fake_gpu_backend_cuda_error_pending_word(
 {
     if(channel < 0 || channel > 1) return NULL;
     return &g_llrawproc_fake_gpu_backend_cuda_error_pending[channel];
+}
+
+/* r7: as igpu_cuda_error_slot.h's sequence_word(): the sequence number of the newest note (0 = none yet), no lock. */
+static const volatile unsigned long long * llrawproc_fake_gpu_backend_cuda_error_sequence_word(void)
+{
+    return &g_llrawproc_fake_gpu_backend_cuda_error_count;
+}
+
+/* r7 test-only: the fake's locked error-export calls so far; reset (non-zero) zeroes the count after reading it. */
+long llrpFakeGpuBackendLockedErrorCallsForTesting(int reset);
+long llrpFakeGpuBackendLockedErrorCallsForTesting(int reset)
+{
+    return reset ? InterlockedExchange(&g_llrawproc_fake_gpu_backend_locked_error_calls, 0)
+                 : InterlockedCompareExchange(&g_llrawproc_fake_gpu_backend_locked_error_calls, 0, 0);
 }
 
 /* Test-only: the fake's next run returns rc (non-zero) and, when cuda_code is
@@ -2196,12 +2507,24 @@ static int llrawproc_fake_gpu_backend_reset_gl_texture_resources(igpu_recon_back
     return 0;
 }
 
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 test-only (adversary faf16828:A1): called by the fake's destroy, which the
+ * create-for-testing route also uses, as igpu_recon_destroy's GL cache reset on a backend that holds a cached GL resource
+ * notes gl_cache:unregister while a backend replacement releases it. NULL in the app. */
+typedef void (*llrawproc_gpu_destroy_for_testing_fn)(void * backend);
+static llrawproc_gpu_destroy_for_testing_fn g_llrawproc_gpu_destroy_for_testing = NULL;
+int llrpSetGpuReconDestroyForTesting(void (*destroy)(void * backend));
+int llrpSetGpuReconDestroyForTesting(void (*destroy)(void * backend))
+{
+    g_llrawproc_gpu_destroy_for_testing = destroy;
+    return 1;
+}
+
 /* r6: as igpu_recon_destroy, whose GL cache reset can note gl_cache:unregister
  * just before the DLL is freed: it notes what the test armed. */
 static void llrawproc_fake_gpu_backend_destroy(igpu_recon_backend * b)
 {
-    (void)b;
     llrawproc_fake_gpu_backend_note_armed(IGPU_CUDA_ERROR_CHANNEL_RENDER);
+    if(g_llrawproc_gpu_destroy_for_testing) g_llrawproc_gpu_destroy_for_testing((void *)b);
 }
 
 /* Test-only hook: install (1) or remove (0) the fake backend above in place
@@ -2300,6 +2623,7 @@ int llrpInstallFakeGpuPlaybackReconBackendForTesting(int install)
         g_llrawproc_fake_gpu_backend_installed = 0;
     }
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2317,6 +2641,7 @@ int llrpFakeGpuBackendFailCreateForTesting(void)
     llrawproc_gpu_export_backend_create_failed(g, "<in-process-fake>", "fake-test-backend");
     g_llrawproc_fake_gpu_backend_installed = 0;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2331,7 +2656,7 @@ void llrpHoldGpuReconBackendMutexForTesting(int hold)
         pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
         llrawproc_gpu_recon_drain_deferred_releases_locked();
     }
-    else pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    else { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); llrawproc_gpu_recon_wake_waiters(); }
 }
 
 /* GPU-DEVICE-LOSS-SELF-HEAL-1 r10 test-only: how many frames have passed
@@ -2382,6 +2707,7 @@ int llrpSetFakeGpuBackendReducedIsoNotchSymbolForTesting(int present)
     /* DUALISO-CONFIGURE-CACHE-1: the symbol came or went, so what was last told to it is unknown. */
     g->notch_configured = 0;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2396,6 +2722,7 @@ int llrpSetFakeGpuBackendIsoPatternSymbolForTesting(int present)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     g->set_iso_pattern = present ? llrawproc_fake_gpu_backend_set_iso_pattern : NULL;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2410,6 +2737,7 @@ int llrpSetFakeGpuBackendAmazeFrameSymbolForTesting(int present)
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     g->set_amaze_frame = present ? llrawproc_fake_gpu_backend_set_amaze_frame : NULL;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return 1;
 }
 
@@ -2514,7 +2842,7 @@ int llrpResetGpuExportBackendForTesting(void);
 int llrpResetGpuExportBackendForTesting(void)
 {
     llrawproc_gpu_export_backend_release(&g_llrawproc_gpu_export_backend);
-    g_llrawproc_fake_gpu_backend_installed = 0;
+    g_llrawproc_fake_gpu_backend_installed = 0; InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0); InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, 0);   /* r19 (4dd9315f:A1, 6a14e44d:A6) */
     llrawproc_gpu_export_reset_last_run_state();
     return 1;
 }
@@ -2523,7 +2851,7 @@ int llrpGpuExportBackendAttemptedForTesting(void);
 int llrpGpuExportBackendAttemptedForTesting(void)
 {
     return g_llrawproc_gpu_export_backend.attempted;
-}
+} int llrpGpuExportBackendReleasesForTesting(void); int llrpGpuExportBackendReleasesForTesting(void) { return (int)InterlockedCompareExchange(&g_llrawproc_gpu_export_release_count, 0, 0); }   /* r22 (25cc9c1e:A1) */
 
 int llrpGpuExportBackendUnavailableForTesting(void);
 int llrpGpuExportBackendUnavailableForTesting(void)
@@ -2531,10 +2859,36 @@ int llrpGpuExportBackendUnavailableForTesting(void)
     return g_llrawproc_gpu_export_backend.unavailable;
 }
 
-static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name)
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r8 (adversary 301908d5:A1): every export lookup of the loader goes through here,
+ * so each GetProcAddress (it takes the loader lock) starts only after a fresh probe deadline read of its own, never on an
+ * earlier lookup's or callback's. Past the deadline it looks nothing up, returns NULL and sets *refused (it stays set, and
+ * every later lookup refuses too), and the loader abandons the module once the lookups end: a refused lookup is never read
+ * as a missing export of a live backend. Test-only: a hook called with each name just before the lookup's deadline read
+ * (the fake clock of PlaybackBackendApply.EveryLoaderLookupStartsBeforeTheDeadlineAcrossEveryLookupPosition), and the count of
+ * the lookups made. */
+static void (*g_llrawproc_gpu_export_lookup_hook_for_testing)(const char * name) = NULL;
+static volatile LONG g_llrawproc_gpu_export_lookups_made = 0;
+void llrpSetGpuExportLookupHookForTesting(void (*hook)(const char * name));
+void llrpSetGpuExportLookupHookForTesting(void (*hook)(const char * name)) { g_llrawproc_gpu_export_lookup_hook_for_testing = hook; }
+long llrpGpuExportLookupsMadeForTesting(int reset);
+long llrpGpuExportLookupsMadeForTesting(int reset)
 {
-    FARPROC proc = GetProcAddress(dll, name);
-    if(!proc)
+    return reset ? InterlockedExchange(&g_llrawproc_gpu_export_lookups_made, 0)
+                 : InterlockedCompareExchange(&g_llrawproc_gpu_export_lookups_made, 0, 0);
+}
+
+static FARPROC llrawproc_gpu_export_lookup(HMODULE dll, const char * name, int * refused)
+{
+    if(g_llrawproc_gpu_export_lookup_hook_for_testing) g_llrawproc_gpu_export_lookup_hook_for_testing(name);
+    if(*refused || llrpGpuPlaybackReconWedged()) { *refused = 1; return NULL; }
+    InterlockedIncrement(&g_llrawproc_gpu_export_lookups_made);
+    return GetProcAddress(dll, name);
+}
+
+static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name, int * refused)
+{
+    FARPROC proc = llrawproc_gpu_export_lookup(dll, name, refused);
+    if(!proc && !*refused)
     {
 #ifndef STDOUT_SILENT
         printf("MLVAPP_GPU_EXPORT: missing backend symbol %s\n", name);
@@ -2543,13 +2897,113 @@ static FARPROC llrawproc_gpu_export_resolve(HMODULE dll, const char * name)
     return proc;
 }
 
-static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2 test-only: stands in for LoadLibrary and the DLL's igpu_recon_create
+ * (device detection) while the backend name still comes from the real resolution below. NULL in the app. */
+typedef void * (*llrawproc_gpu_create_for_testing_fn)(const char * backend_name);
+static llrawproc_gpu_create_for_testing_fn g_llrawproc_gpu_create_for_testing = NULL;
+static volatile LONG g_llrawproc_gpu_recon_install_seen = 0;   /* r18 (383db220:A2): 1 when the latest install check saw the default DLL; r22 (a60c26df:A5): or checked an explicit path it cannot read */
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
+{
+    g_llrawproc_gpu_create_for_testing = create;
+    return 1;
+}
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 pass 1 test-only (adversary c32d2535:A3): with 1, the create-for-testing route
+ * also takes the in-process fake's error exports (take, drain, pending word), so the DLL's own notes, pending before the
+ * create included, are drained by the release as a real DLL's are. r5 pass 2 (69460492:A2): with 2, the same without the
+ * pending word, as a DLL that predates it. 0 (the default) keeps the route as it was. r6 (adversary 11788aac:A1): modes 1
+ * and 2 also take the fake's note count for the mark; with 3, take and drain alone, so the mark reads no note count. r7
+ * (adversary 4b0306a5:A1): that count is the fake's sequence word (igpu_recon_cuda_error_sequence_word), read with one
+ * atomic load; mode 3 stands for every DLL built before it (r6 read igpu_recon_last_cuda_error, a locked call). r8 (adversary
+ * 301908d5:A2): mode 3 is now a DLL with neither word (built before r5); mode 4, the pending words and no sequence word,
+ * stands for an r5 or r6 DLL, whose mark reads the pending counts (LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING). */
+static volatile LONG g_llrawproc_gpu_create_for_testing_fake_errors = 0;
+int llrpSetGpuReconCreateForTestingFakeErrors(int mode);
+int llrpSetGpuReconCreateForTestingFakeErrors(int mode)
+{
+    InterlockedExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, (mode >= 1 && mode <= 4) ? mode : 0);
+    return 1;
+}
+static int llrawproc_gpu_recon_note_install_check(int present) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, present == 1 ? 1 : 0); return present; }   /* r19: the default-absence pin is NOT lifted here (a render worker could load between this check and the label) */ void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_default_absence_pinned, pinned ? 1 : 0); } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_default_absence_pinned, 0, 0) != 0; }   /* r19 (4dd9315f:A1): see llrawproc.h */ void llrpGpuPlaybackReconPinOff(int pinned) { InterlockedExchange(&g_llrawproc_gpu_recon_pinned_off, pinned ? 1 : 0); } int llrpGpuPlaybackReconPinnedOff(void) { return InterlockedCompareExchange(&g_llrawproc_gpu_recon_pinned_off, 0, 0) != 0; }   /* r19 (6a14e44d:A6): see llrawproc.h */
+/* r10 (fable B1): see llrawproc.h. The two test seams stand in for an installed DLL, as they do in the loader. r18 (383db220:A2): each answer is noted for the loader's cached default miss (llrawproc_gpu_export_backend_available_named). */
+int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    wchar_t app_dll[4096];
+    if(g_llrawproc_fake_gpu_backend_installed || g_llrawproc_gpu_create_for_testing) return llrawproc_gpu_recon_note_install_check(1);
+    if(llrawproc_gpu_recon_backend_dll_env(1)) { InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 1); return -1; }   /* r22 (a60c26df:A5 = 48141834:A7): an explicit path cannot be read from here, so the next attempt re-observes its cached miss */
+    return llrawproc_gpu_recon_note_install_check(llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))));
+}
+
+/* r11 test-only (adversary A5 on 73f48105): the application-directory check with a buffer of cap wide characters, so a
+ * path that does not fit (GetModuleFileNameW truncates) is exercised: 1 there, 0 observed absent, -1 cannot be formed. */
+int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap);
+int llrpGpuReconAppDirDllPresentWithCapacityForTesting(unsigned long cap)
+{
+    wchar_t app_dll[4096];
+    if(cap > (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]))) cap = (unsigned long)(sizeof(app_dll) / sizeof(app_dll[0]));
+    return llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)cap);
+}
+
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 (adversary faf16828:A1): where the CUDA probe's own work starts in the released
+ * notes. The probe's guarded check (llrawproc_gpu_recon_backend_available_guarded, the one caller that names its backend)
+ * lends the loader its record through g_llrawproc_gpu_probe_boundary for the length of its check, under the backend mutex;
+ * every other check leaves it NULL. The loader marks each channel's released-notes count and drops immediately before the
+ * probe's own create (the test seam and the DLL route), so the release of a backend this check replaced (its destroy's
+ * gl_cache:unregister, kept by keep_released) and of a cached miss lie before the mark, and only what the create and its
+ * failure's cleanup noted lies after it. No mark (refused before any create): nothing is the probe's own.
+ * r5 pass 1 (adversary c32d2535:A3): a freshly loaded DLL can already hold notes on its channels before the create. The
+ * release after a failed create drains them ahead of the create's own, so they are older too.
+ * r6 (adversary 11788aac:A1): r5 counted them from the pending word, less the ring's evictions bounded by the drops drained
+ * after the mark; a ring that had already dropped notes before the mark over-counted the evictions and labelled an older
+ * note the probe's. Every note the DLL queues carries its sequence number (igpu_cuda_error_t.count, counted on both
+ * channels since the DLL loaded), so the mark reads the newest one. A note drained after the mark is the probe's exactly
+ * when its count is past that: no eviction or drop can move it. older_rule says how the appended notes split.
+ * r7 (adversary 4b0306a5:A1): r6 read that number with igpu_recon_last_cuda_error, a call that takes the DLL's error-slot
+ * mutex (untimed) between the loader's last deadline read and the create. The mark now reads the DLL's sequence word
+ * (igpu_recon_cuda_error_sequence_word, fetched with the pending words) with one atomic load: no call, no lock. */
+#define LLRAWPROC_GPU_PROBE_OLDER_NONE 0   /* the backend has no note queue (no take, no drain): nothing drained after the mark predates it */
+#define LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ 1 /* a note with count <= seq is older, one past it is the probe's */
+#define LLRAWPROC_GPU_PROBE_OLDER_ALL 2    /* a note queue but no count at the mark (no sequence word and, r8, no pending
+                                            * words: a DLL built before r5, or the deadline passed before they were
+                                            * fetched): no note is proven the
+                                            * probe's; r11 (sol r10 B2 sibling): nor
+                                            * older, so every appended note goes out
+                                            * unattributed, never charged to a clip */
+/* r8 (adversary 301908d5:A2): a DLL built before r7 (no sequence word) that has its pending words: the mark reads each
+ * channel's pending note count with one atomic load (no call, no lock, as the sequence word). A drain hands a channel's notes
+ * out oldest first, and the probe's create can only queue notes behind those pending at the mark, so on each channel the first
+ * pending[channel] notes drained after the mark are older and the rest are the probe's. A ring eviction after the mark
+ * removes older notes first, so the count can only call a probe's note older, never an older note the probe's: exact when
+ * the ring evicts nothing after the mark, and short of the probe's own (never past them) otherwise. r6's last-error read
+ * gave such a DLL the exact split with a locked call before the create (4b0306a5:A1); r7 sent all its notes out as older.
+ * r11 (sol r10 B2): "short of the probe's own" sent a probe's evicting note out as older, which charges the open clip. Only
+ * pending - (drops drained after the mark) notes are now older; the rest of the pending count goes out unattributed. */
+#define LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING 3
+typedef struct
+{
+    int marked;
+    int count[2];
+    unsigned long long dropped[2];
+    int older_rule;
+    unsigned long long seq;
+    long pending[2];   /* r8: LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING only, each channel's pending note count at the mark */
+} llrawprocGpuProbeBoundary_t;
+static llrawprocGpuProbeBoundary_t * g_llrawproc_gpu_probe_boundary = NULL;   /* guarded by the backend mutex */
+static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t * g);
+
+/* backend_name_override: NULL resolves the name from the environment (llrawproc_gpu_recon_backend_name). */
+static int llrawproc_gpu_export_backend_available_named(int prefer_playback_dll, const char * backend_name_override)
 {
     llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     const char * dll_path;
     const char * backend_name;
 
     (void)prefer_playback_dll;
+    /* PLAYBACK-BACKEND-SETTING-UI-1 r11 (adversary A2 on 73f48105): read again under the backend mutex, which every caller
+     * holds here. A caller that passed its check before the lock and waited there while a startup probe held it sees the
+     * session wedged once it gets the lock (the wedge is latched), and takes its no-backend refusal instead of the backend a
+     * late create left behind. */
+    if(llrpGpuPlaybackReconWedged()) return 0;
     if(g_llrawproc_fake_gpu_backend_installed)
     {
         /* llrpInstallFakeGpuPlaybackReconBackendForTesting() already
@@ -2560,7 +3014,8 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     }
 
     dll_path = llrawproc_gpu_recon_backend_dll_path(prefer_playback_dll);
-    backend_name = llrawproc_gpu_recon_backend_name(prefer_playback_dll);
+    backend_name = backend_name_override ? backend_name_override
+                                         : llrawproc_gpu_recon_backend_name(prefer_playback_dll); if(g_llrawproc_gpu_recon_probe_deadline_qpc == 0 && (llrpGpuPlaybackReconPinnedOff() || llrpGpuPlaybackReconDefaultAbsencePinned())) return 0;   /* r19 (4dd9315f:A1, 6a14e44d:A6): a DLL the session labelled "not installed" or "GPU safe start" runs no CUDA recon under that label; only the session's own probe (the one thread with a probe deadline) loads past the pin, and the session lifts it from that probe's answer. r24 (d7d4c8d1:A2): the "not installed" pin refuses every DLL key, as the safe-start pin does: an explicit export or playback DLL path ran CUDA recon under that CPU-recon label */
 
     if(g->backend)
     {
@@ -2570,21 +3025,77 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     }
     if(g->unavailable)
     {
-        if(strcmp(g->dll_path, dll_path) == 0
-        && strcmp(g->backend_name, backend_name) == 0) return 0;
+        if(strcmp(g->dll_path, dll_path) == 0   /* r18 (383db220:A2): a default miss is kept until an install check sees the DLL (the preset turned on after it was added); r22 (a60c26df:A5): an explicit path's miss until any install check of it */
+        && strcmp(g->backend_name, backend_name) == 0 && !InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0)) return 0;
         llrawproc_gpu_export_backend_release(g);
     }
 
-    g->attempted = 1;
+    g->attempted = 1; InterlockedExchange(&g_llrawproc_gpu_recon_install_seen, 0);   /* r18 (383db220:A2): this attempt is the re-observation */
     snprintf(g->backend_name, sizeof(g->backend_name), "%s", backend_name);
     snprintf(g->dll_path, sizeof(g->dll_path), "%s", dll_path);
 
-    g->dll = LoadLibraryA(dll_path);
+    if(g_llrawproc_gpu_create_for_testing)
+    {
+        /* the in-process fake's function table with the test's create: no DLL, the real name */
+        snprintf(g->dll_resolved_path, sizeof(g->dll_resolved_path), "%s", "<create-for-testing>");
+        g->abi_version = llrawproc_fake_gpu_backend_abi_version;
+        g->describe = llrawproc_fake_gpu_backend_describe;
+        g->set_clip = llrawproc_fake_gpu_backend_set_clip;
+        g->set_luts = llrawproc_fake_gpu_backend_set_luts;
+        g->run = llrawproc_fake_gpu_backend_run;
+        g->last_timing = llrawproc_fake_gpu_backend_last_timing;
+        g->destroy = llrawproc_fake_gpu_backend_destroy;
+        if(InterlockedCompareExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, 0, 0) != 0)
+        {
+            g->take_cuda_error = llrawproc_fake_gpu_backend_take_cuda_error;
+            g->drain_cuda_errors = llrawproc_fake_gpu_backend_drain_cuda_errors;
+            const LONG fake_errors = InterlockedCompareExchange(&g_llrawproc_gpu_create_for_testing_fake_errors, 0, 0);
+            if(fake_errors == 1 || fake_errors == 2)
+                g->cuda_error_sequence = llrawproc_fake_gpu_backend_cuda_error_sequence_word();
+            if(fake_errors == 1 || fake_errors == 4)   /* r8 (301908d5:A2): 4, the pending words and no sequence word */
+            {
+                g->cuda_error_pending[0] = llrawproc_fake_gpu_backend_cuda_error_pending_word(0);
+                g->cuda_error_pending[1] = llrawproc_fake_gpu_backend_cuda_error_pending_word(1);
+            }
+        }
+        llrawproc_gpu_probe_boundary_mark(g);   /* r5 (faf16828:A1): the probe's own codes start here */
+        g->backend = (igpu_recon_backend *)g_llrawproc_gpu_create_for_testing(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): as the DLL route below: a late create is never used; r23 (25cc9c1e:A1): a late NULL is abandoned too, never torn down */
+        if(!g->backend)
+        {
+            llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
+            return 0;
+        }
+        g->clip_configured = 0;
+        g->luts_configured = 0;
+        g->notch_configured = 0;
+        return 1;
+    }
+
+    if(dll_path == g_llrawproc_gpu_recon_default_dll)
+    {
+        /* r10 (fable B1 on da7f8727): no explicit path, so ONLY <application dir>\igpu_recon_cuda.dll, by its absolute
+         * path. Absent there: unavailable at once, with no search at all. Present: its own dependencies resolve from its
+         * directory and the default safe directories (application directory, System32), never the working directory or
+         * PATH. */
+        wchar_t app_dll[4096];
+        /* r11 (adversary A5 on 73f48105): only 1 loads; -1 (the path could not be formed) never loads a partial path */
+        if(llrawproc_gpu_recon_app_dir_dll_present(app_dll, (DWORD)(sizeof(app_dll) / sizeof(app_dll[0]))) != 1)
+        {
+            llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
+            return 0;
+        }
+        if(llrpGpuPlaybackReconWedged()) { return 0; } g->dll = LoadLibraryExW(app_dll, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    }
+    else
+    {
+        /* MLVAPP_GPU_EXPORT_DLL (pinned worker): UTF-8->UTF-16 full path + restricted LoadLibraryExW; standalone legacy overrides keep LoadLibraryA */
+        if(llrpGpuPlaybackReconWedged()) { return 0; } { const char *exp_sha = getenv("MLVAPP_GPU_EXPORT_EXPECTED_DLL_SHA256"); if(!prefer_playback_dll && exp_sha && exp_sha[0] != '\0') { wchar_t wd[4096], wf[4096]; int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, dll_path, -1, wd, 4096); DWORD fl = (wn > 0) ? GetFullPathNameW(wd, 4096, wf, NULL) : 0; g->dll = (fl > 0 && fl < 4096) ? LoadLibraryExW(wf, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) : NULL; } else { g->dll = LoadLibraryA(dll_path); } } /* r16 (aa73021f:A2) + IN-APP-BATCH-GPU-EXPORT-GATE-1 r17 */
+    }
     if(!g->dll)
     {
         llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
         return 0;
-    }
+    } if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; /* r19 (6a14e44d:A3): a load that returned after the deadline resolves no export and calls no DLL function; r23 (25cc9c1e:A1): nor its unload (process detach) */ }
     if(!GetModuleFileNameA(g->dll, g->dll_resolved_path, sizeof(g->dll_resolved_path)))
     {
         snprintf(g->dll_resolved_path,
@@ -2593,10 +3104,12 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
                  dll_path);
     }
 
+    int lookup_refused = 0;   /* r8 (adversary 301908d5:A1): set by the first lookup refused past the deadline */
+#define LLRAWPROC_GPU_LOOKUP(symbol) llrawproc_gpu_export_lookup(g->dll, symbol, &lookup_refused)
 #define LLRAWPROC_GPU_RESOLVE_TYPED(member, type, symbol) \
     do { \
         union { FARPROC raw; type typed; } resolved; \
-        resolved.raw = llrawproc_gpu_export_resolve(g->dll, symbol); \
+        resolved.raw = llrawproc_gpu_export_resolve(g->dll, symbol, &lookup_refused); \
         g->member = resolved.typed; \
     } while(0)
 
@@ -2610,99 +3123,108 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     LLRAWPROC_GPU_RESOLVE_TYPED(last_timing, llrawproc_gpu_last_timing_fn, "igpu_recon_last_timing");
     {
         union { FARPROC raw; llrawproc_gpu_preupload_frame_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_preupload_frame");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_preupload_frame");
         g->preupload_frame = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_run_preuploaded_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_run_preuploaded");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_run_preuploaded");
         g->run_preuploaded = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_last_preupload_status_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_last_preupload_status");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_last_preupload_status");
         g->last_preupload_status = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_last_device_output_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_last_device_output");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_last_device_output");
         g->last_device_output = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_retain_last_device_output_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_retain_last_device_output");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_retain_last_device_output");
         g->retain_last_device_output = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_release_retained_device_output_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_release_retained_device_output");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_release_retained_device_output");
         g->release_retained_device_output = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_copy_last_device_output_to_gl_texture_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_copy_last_device_output_to_gl_texture");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_copy_last_device_output_to_gl_texture");
         g->copy_last_device_output_to_gl_texture = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_allocated_bytes_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_allocated_bytes");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_allocated_bytes");
         g->allocated_bytes = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_reset_gl_texture_resources_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_reset_gl_texture_resources");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_reset_gl_texture_resources");
         g->reset_gl_texture_resources = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_set_reduced_iso_notch_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_set_reduced_iso_notch");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_set_reduced_iso_notch");
         g->set_reduced_iso_notch = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_set_iso_pattern_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_set_iso_pattern");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_set_iso_pattern");
         g->set_iso_pattern = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_set_amaze_frame_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_set_amaze_frame");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_set_amaze_frame");
         g->set_amaze_frame = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_take_cuda_error_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_take_cuda_error");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_take_cuda_error");
         g->take_cuda_error = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_drain_cuda_errors_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_drain_cuda_errors");
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_drain_cuda_errors");
         g->drain_cuda_errors = resolved.typed;
     }
     {
         union { FARPROC raw; llrawproc_gpu_cuda_error_pending_word_fn typed; } resolved;
-        resolved.raw = GetProcAddress(g->dll, "igpu_recon_cuda_error_pending_word");
-        if(resolved.typed && g->drain_cuda_errors)
-        {
+        union { FARPROC raw; llrawproc_gpu_cuda_error_sequence_word_fn typed; } sequence;
+        resolved.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_cuda_error_pending_word");
+        /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r7 (4b0306a5:A1): the sequence word's address, for the probe's mark. Its
+         * symbol is looked up with the others, before any callback (r7 pass 1, b6832e0f:A1: a lookup placed after the
+         * pending-word callbacks started with no deadline read before it); its callback, a lock-free address read, starts
+         * only after a fresh deadline read, as the pending words' do, and those stay the last step before the final gate. */
+        sequence.raw = LLRAWPROC_GPU_LOOKUP("igpu_recon_cuda_error_sequence_word");
+        if(sequence.typed && (g->drain_cuda_errors || g->take_cuda_error) && !llrpGpuPlaybackReconWedged())
+            g->cuda_error_sequence = sequence.typed();
+        if(resolved.typed && g->drain_cuda_errors && !llrpGpuPlaybackReconWedged())   /* r19 (6a14e44d:A3): no pending-word callback after the deadline */
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] =
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_RENDER);
+        if(resolved.typed && g->drain_cuda_errors && g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_RENDER] && !llrpGpuPlaybackReconWedged())   /* r8 (301908d5:A3): each callback reads the deadline itself, never on the one before it */
             g->cuda_error_pending[IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD] =
                 resolved.typed(IGPU_CUDA_ERROR_CHANNEL_PREUPLOAD);
-        }
     }
 
+#undef LLRAWPROC_GPU_LOOKUP
+    if(lookup_refused) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r8 (301908d5:A1): a lookup refused past the deadline; the module is left loaded and unused, as every late stage leaves it (r23, 25cc9c1e:A1) */
 #undef LLRAWPROC_GPU_RESOLVE_TYPED
 
     if(!g->create || !g->destroy || !g->abi_version || !g->describe ||
        !g->set_clip || !g->set_luts || !g->run || !g->last_timing)
     {
-        llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);
+        if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_mark_unavailable(g, dll_path, backend_name);   /* r23 (25cc9c1e:A1 sibling): the deadline passed while the exports were resolved: no unload */
         return 0;
     }
-
-    g->backend = g->create(backend_name);
-    if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION)
+    llrawproc_gpu_probe_boundary_mark(g); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r16 (aa73021f:A2): no fresh create after the wedge; r23 (25cc9c1e:A1 sibling): and no unload either; r5 (faf16828:A1): the probe's own codes start at this create; r7 (4b0306a5:A1): the mark is one atomic load of the sequence word, with no DLL call, and this read follows it */
+    g->backend = g->create(backend_name); if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; }   /* r19 (6a14e44d:A3): a create that returned after the deadline gets no ABI call, no destroy and no unload (each runs DLL code): the backend and its module are left as a stuck driver leaves them, never used; r23 (25cc9c1e:A1): a NULL it returned as well (create_failed drained and unloaded it) */
+    if(!g->backend || g->abi_version(g->backend) != IGPU_RECON_ABI_VERSION || llrpGpuPlaybackReconWedged())   /* r23 (25cc9c1e:A1 sibling): an ABI call that returned after the deadline */
     {
-        llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
+        if(llrpGpuPlaybackReconWedged()) { llrawproc_gpu_export_backend_abandon(g); return 0; } llrawproc_gpu_export_backend_create_failed(g, dll_path, backend_name);
         return 0;
     }
     /* DUALISO-CONFIGURE-CACHE-1: a new backend holds no clip, LUTs or notch flag. */
@@ -2713,29 +3235,26 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return 1;
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
+static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
 {
-    int available = 0;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
-    llrawproc_gpu_recon_drain_deferred_releases_locked();
-    /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
-     * call), so a suppressed session reads it as unavailable, under the lock. */
-    if(!llrpGpuCudaSuppressed())
-        available = llrawproc_gpu_export_backend_available(prefer_playback_dll);
-    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
-    return available;
+    return llrawproc_gpu_export_backend_available_named(prefer_playback_dll, NULL);
 }
+
+/* Defined after the stage-telemetry leftovers helpers (PLAYBACK-BACKEND-SETTING-UI-1 r3): it captures, scans and emits. */
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name);
 
 /* DUALISO-GPU-AMAZE-RECON-CUDA-1: the export backend resolved igpu_recon_set_amaze_frame. Resolved by
  * name, outside the required ABI-v2 set: an older DLL lacks it, and AMaZE then stays on the CPU. */
 static int llrawproc_gpu_export_amaze_symbol_present(void)
 {
     int present = 0;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1 */
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(!llrpGpuCudaSuppressed() && llrawproc_gpu_export_backend_available(0))
         present = g_llrawproc_gpu_export_backend.set_amaze_frame != NULL;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return present;
 }
 
@@ -2744,7 +3263,20 @@ static int llrawproc_gpu_export_amaze_symbol_present(void)
 int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
 {
     const double start_s = mlv_stage_timing_now();
-    const int available = llrawproc_gpu_recon_backend_available_guarded(1);
+    const int available = llrawproc_gpu_recon_backend_available_guarded(1, NULL);
+    if(load_ms) *load_ms = (mlv_stage_timing_now() - start_s) * 1000.0;
+    return available;
+}
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r2 (adversary A1, key3 H6 on d1312e56): the startup probe names its backend instead of
+ * reading MLVAPP_GPU_PLAYBACK_RECON_BACKEND / _RECON_BACKEND / _EXPORT_BACKEND, so an inherited value cannot make it
+ * examine a backend other than the one the applied bundle pins. Same DLL path and loader as the preload above. */
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms)
+{
+    const double start_s = mlv_stage_timing_now();
+    const int available = (backend_name && *backend_name)
+        ? llrawproc_gpu_recon_backend_available_guarded(1, backend_name)
+        : 0;
     if(load_ms) *load_ms = (mlv_stage_timing_now() - start_s) * 1000.0;
     return available;
 }
@@ -2767,6 +3299,11 @@ typedef struct
     double ms;
     llrawprocGpuCudaNotes_t orphans; /* pending at the call's entry: not this call's */
     llrawprocGpuCudaNotes_t noted;   /* noted during this failed call: [0] primary */
+    int probe_own_from; /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5: set by take_probe_refused only; orphans[probe_own_from,
+                         * count) are the refused probe's own, [0, probe_own_from) older (emit_checked) */
+    int probe_after_mark_from; /* r11 (sol r10 B1, B2): orphans[probe_own_from, probe_after_mark_from) cannot be placed on either
+                                * side of the mark (unattributed); from it on they lie provably after the mark, and each is the
+                                * probe's only by its create: site (llrawproc_gpu_note_is_the_creates) */
 } llrawprocGpuStageTelemetryEvent_t;
 
 /* GPU-LOSS-EMIT-BEFORE-UNLOCK-1: see llrpSetGpuDeviceLossClassifier in llrawproc.h.
@@ -2928,6 +3465,46 @@ static void llrawproc_gpu_stage_telemetry_keep_released(llrawprocGpuExportBacken
     }
 }
 
+/* PLAYBACK-BACKEND-SETTING-UI-1 r3 test-only: notes `code` on a released-notes channel, as a create that failed on a
+ * device would leave it. Called from a create-for-testing callback, which runs under the backend mutex. channel -1
+ * frees and empties both channels. */
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code)
+{
+    llrawprocGpuCudaNotes_t one;
+    if(channel == -1)
+    {
+        for(channel = 0; channel < 2; ++channel)
+        {
+            free(g_llrawproc_gpu_released_notes[channel].notes);
+            memset(&g_llrawproc_gpu_released_notes[channel], 0, sizeof(g_llrawproc_gpu_released_notes[channel]));
+        }
+        return 1;
+    }
+    if(channel < 0 || channel > 1) return 0;
+    memset(&one, 0, sizeof(one));
+    one.notes = (igpu_cuda_error_t *)calloc(1, sizeof(*one.notes));
+    if(!one.notes) return 0;
+    one.notes[0].code = code;
+    snprintf(one.notes[0].site, sizeof(one.notes[0].site), "%s", "create:device_count");
+    one.count = 1;
+    llrawproc_gpu_cuda_notes_append(&g_llrawproc_gpu_released_notes[channel], &one);
+    return 1;
+}
+
+/* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 pass 1 test-only (adversary c32d2535:A2): `dropped` notes a channel lost with
+ * no note kept (a full ring, or a failed append), as a release's drain reports them. Under the backend mutex, as above. */
+int llrpNoteReleasedCudaDropsForTesting(int channel, unsigned long long dropped);
+int llrpNoteReleasedCudaDropsForTesting(int channel, unsigned long long dropped)
+{
+    llrawprocGpuCudaNotes_t none;
+    if(channel < 0 || channel > 1) return 0;
+    memset(&none, 0, sizeof(none));
+    none.dropped = dropped;
+    llrawproc_gpu_cuda_notes_append(&g_llrawproc_gpu_released_notes[channel], &none);
+    return 1;
+}
+
 /* r5: at the entry of a captured call (sink installed). Codes still pending on
  * the call's channel were noted by a call nothing captured (GL copy, GL reset,
  * a retain after a successful run, ...): they are taken now, so they are
@@ -2980,6 +3557,11 @@ static void llrawproc_gpu_stage_telemetry_emit(llrpGpuStageTelemetrySink_t sink,
         sink("recon:uncaptured", 0, -1.0, e->code, e->name, e->site, "orphan",
              i == 0 ? ev->orphans.dropped : 0, e->utc_ms);
     }
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r6 (adversary 91a3d27e:A2 sibling): drops with no surviving note (a drain that
+     * returned none, after takes emptied a ring that had overflowed) go out on one code-0 record, as a failed call's drops
+     * with no noted code do ("primary" below), never discarded with an empty buffer. */
+    if(ev->orphans.count == 0 && ev->orphans.dropped != 0)
+        sink("recon:uncaptured", 0, -1.0, 0, NULL, NULL, "orphan", ev->orphans.dropped, 0.0);
     if(emit_call)
     {
         if(ev->rc == 0)
@@ -3040,10 +3622,256 @@ static void llrawproc_gpu_stage_telemetry_take_leftovers(llrawprocGpuExportBacke
 static int llrawproc_gpu_stage_telemetry_emit_leftovers(llrpGpuStageTelemetrySink_t sink,
                                                         llrawprocGpuStageTelemetryEvent_t ev[2])
 {
-    const int emitted = ev[0].orphans.count + ev[1].orphans.count;
+    /* r6 (91a3d27e:A2 sibling): a drop-only channel is one record */
+    const int emitted = (ev[0].orphans.count != 0 ? ev[0].orphans.count : (ev[0].orphans.dropped != 0 ? 1 : 0))
+                      + (ev[1].orphans.count != 0 ? ev[1].orphans.count : (ev[1].orphans.dropped != 0 ? 1 : 0));
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[0], 0);
     llrawproc_gpu_stage_telemetry_emit(sink, &ev[1], 0);
     return emitted;
+}
+
+/* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1, both passes): a refused availability check (create failed, or the DLL
+ * lacks a symbol) has released the backend, so the codes its create noted (create:device_count, ...) sit in the released
+ * notes. Take them under the backend mutex; the caller scans them for a device loss as its last statement before the
+ * unlock, and hands them to the sink after it, so the breaker hears of the loss now, not at the next terminal drain. */
+static void llrawproc_gpu_stage_telemetry_take_refused(llrawprocGpuStageTelemetryEvent_t ev[2])
+{
+    int channel;
+    memset(ev, 0, 2 * sizeof(*ev));
+    for(channel = 0; channel < 2; ++channel)
+    {
+        if(g_llrawproc_gpu_released_notes[channel].count != 0
+         || g_llrawproc_gpu_released_notes[channel].dropped != 0)
+            llrawproc_gpu_stage_telemetry_take_released(channel, &ev[channel].orphans);
+    }
+}
+
+/* r5 (adversary faf16828:A1): see g_llrawproc_gpu_probe_boundary. Caller holds the backend mutex; reads llrawproc's own
+ * released notes. Outside a probe's check it does nothing. r6 (adversary 11788aac:A1): a backend with a note queue also has
+ * its newest note sequence number read. r7 (adversary 4b0306a5:A1): with one atomic load of the DLL's sequence word, so the
+ * mark calls nothing in the DLL and waits on none of its locks; the loader's wedge check follows the mark before the create,
+ * as before. The load acquires: the DLL stores the word after it queues the note, so every note it numbers is queued. */
+static void llrawproc_gpu_probe_boundary_mark(const llrawprocGpuExportBackend_t * g)
+{
+    llrawprocGpuProbeBoundary_t * const b = g_llrawproc_gpu_probe_boundary;
+    int channel;
+    if(!b) return;
+    for(channel = 0; channel < 2; ++channel)
+    {
+        b->count[channel] = g_llrawproc_gpu_released_notes[channel].count;
+        b->dropped[channel] = g_llrawproc_gpu_released_notes[channel].dropped;
+        b->pending[channel] = 0;
+    }
+    b->seq = 0;
+    b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_NONE;
+    if(g->drain_cuda_errors || g->take_cuda_error)
+    {
+        b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_ALL;
+        if(g->cuda_error_sequence)
+        {
+            b->seq = __atomic_load_n(g->cuda_error_sequence, __ATOMIC_ACQUIRE);
+            b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ;
+        }
+        else if(g->drain_cuda_errors && g->cuda_error_pending[0] && g->cuda_error_pending[1])
+        {
+            /* r8 (adversary 301908d5:A2): see LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING; one atomic load per channel, no call */
+            for(channel = 0; channel < 2; ++channel)
+            {
+                const long pending = __atomic_load_n(g->cuda_error_pending[channel], __ATOMIC_ACQUIRE);
+                b->pending[channel] = pending < 0 ? 0 : pending;
+            }
+            b->older_rule = LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING;
+        }
+    }
+    b->marked = 1;
+}
+
+/* r5 (adversary faf16828:A1, A2): a refused probe check's take, split at the probe's mark. Each channel's released notes
+ * go, whole and in order, to ev[channel]; ev[channel].probe_own_from is where the probe's own start. Notes before it are
+ * older (a backend the check replaced, a released backend's kept codes); from it on they are the probe's (its create and
+ * its failure's cleanup). With no mark (refused before any create) every note is older. Caller holds the backend mutex.
+ * Makes no DLL call: what a loaded backend still holds pending stays on its channel for the next captured call (r4's
+ * pre-take drained it here with no deadline read).
+ * r5 pass 1/2 (adversary c32d2535, 69460492): one buffer per channel and an index, so the split allocates nothing and loses
+ * nothing (c32:A1), labels a known own note as the probe's (69460492:A3), and the channel's drops ride on its first emitted
+ * note as the base reported them (c32:A2; the drops a drain reports are the oldest notes the ring evicted). The DLL's notes
+ * pending at the mark (c32:A3) are older too. r6 (adversary 11788aac:A1): which appended notes those are is read from each
+ * note's own sequence number against the one the mark read (LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ), never from the pending count
+ * and the drops: a drain hands a channel's notes out oldest first, so the older ones are a prefix, and the probe's own
+ * start after the last note at or before the mark (a stray older count later in the run moves the start past it: unproven
+ * notes are never the probe's). A note queue with no count at the mark (LLRAWPROC_GPU_PROBE_OLDER_ALL) cannot show which
+ * notes its create made, so all its notes are older (69460492:A2): the startup key is booked only on proof. A backend with
+ * no note queue (LLRAWPROC_GPU_PROBE_OLDER_NONE) drains nothing, so what was appended after the mark is the probe's. */
+static void llrawproc_gpu_stage_telemetry_take_probe_refused(llrawprocGpuStageTelemetryEvent_t ev[4],
+                                                             const llrawprocGpuProbeBoundary_t * b)
+{
+    int channel;
+    memset(ev, 0, 4 * sizeof(*ev));
+    for(channel = 0; channel < 2; ++channel)
+    {
+        llrawprocGpuCudaNotes_t * const notes = &ev[channel].orphans;
+        int at;
+        int after;
+        int i;
+        *notes = g_llrawproc_gpu_released_notes[channel];
+        memset(&g_llrawproc_gpu_released_notes[channel], 0, sizeof(g_llrawproc_gpu_released_notes[channel]));
+        at = notes->count;
+        after = notes->count;
+        if(b->marked)
+        {
+            const int kept = b->count[channel] < 0 ? 0 : (b->count[channel] > notes->count ? notes->count : b->count[channel]);
+            at = kept;
+            after = kept;
+            if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_ALL)
+                after = notes->count;   /* r11 (sol r10 B2 sibling): no count at the mark, so no appended note is placed */
+            else if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_BY_SEQ)
+            {
+                for(i = kept; i < notes->count; ++i)
+                    if(notes->notes[i].count <= b->seq) at = i + 1;
+                after = at;
+            }
+            else if(b->older_rule == LLRAWPROC_GPU_PROBE_OLDER_BY_PENDING)   /* r8 (301908d5:A2) */
+            {
+                /* r11 (sol r10 B2): an eviction after the mark removes the oldest notes, so of the first `pending` appended
+                 * notes only pending - (drops drained after the mark) are surely older; the rest of them may be the create's
+                 * (unattributed), and every note past them was queued after the mark. A drop reported after the mark that
+                 * predates it only widens the unattributed share: it never sends a note out as older or as the probe's. */
+                const long pending = b->pending[channel] < 0 ? 0 : b->pending[channel];
+                const unsigned long long drops = notes->dropped > b->dropped[channel] ? notes->dropped - b->dropped[channel] : 0ULL;
+                const long sure = drops >= (unsigned long long)pending ? 0 : pending - (long)drops;
+                at = (long)(notes->count - kept) <= sure ? notes->count : kept + (int)sure;
+                after = (long)(notes->count - kept) <= pending ? notes->count : kept + (int)pending;
+            }
+        }
+        ev[channel].probe_own_from = at;
+        ev[channel].probe_after_mark_from = after < at ? at : after;
+    }
+}
+
+/* r11 (sol r10 B1; prior 4b0306a5:A2, b6832e0f:A2): the identity half of "the probe's own". Only igpu_recon_create notes a
+ * create: site (create:device_count, create:set_device, ...), and the loader calls it only under the backend mutex the probe
+ * holds, so a note of another operation queued after the mark never carries one.
+ * r14 (adversary 09272715:A1): a DLL built before r11 (which the loader still serves: the pending-word split is for it)
+ * notes create's CKN failures at the stringized call, as its CKN took no site. Those exact sites are the create's too: every
+ * fork/master igpu_recon_cuda.cu version notes them only inside igpu_recon_create (the r14 run's create-sites history scan),
+ * so its proven create loss books the startup key instead of going out unattributed. Matched whole, never as a prefix. */
+static int llrawproc_gpu_note_is_the_creates(const igpu_cuda_error_t * e)
+{
+    static const char * const legacy_create_sites[] = {
+        "cudaSetDevice(dev)", "cudaGetDeviceProperties(&prop, dev)", "stream_rc", "const_rc"
+    };
+    size_t i;
+    if(!e) return 0;
+    if(strncmp(e->site, "create:", 7) == 0) return 1;
+    for(i = 0; i < sizeof(legacy_create_sites) / sizeof(legacy_create_sites[0]); ++i)
+        if(strcmp(e->site, legacy_create_sites[i]) == 0) return 1;
+    return 0;
+}
+
+/* After the unlock: emitted as orphans, or freed when no sink is installed. */
+static void llrawproc_gpu_stage_telemetry_emit_refused(llrpGpuStageTelemetrySink_t sink,
+                                                       llrawprocGpuStageTelemetryEvent_t ev[2])
+{
+    if(sink)
+    {
+        llrawproc_gpu_stage_telemetry_emit_leftovers(sink, ev);
+        return;
+    }
+    free(ev[0].orphans.notes);
+    free(ev[1].orphans.notes);
+}
+
+/* The guarded availability check's emit, after the unlock. For a refused probe with a sink, ev[0..1] hold each channel's
+ * codes split at ev[channel].probe_own_from (llrawproc_gpu_stage_telemetry_take_probe_refused, r5); otherwise ev[2..3]
+ * hold the refused check's codes. PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4 (adversary 02665260:A1, bd22b3c0:A2): the
+ * older codes go first, both channels, as "recon:uncaptured"; a probe's own then go as LLRP_GPU_STAGE_PROBE_CREATE, so
+ * GpuDeviceLossBreaker books only those on the startup key, whatever thread delivers them and whatever their note times
+ * say. A channel's drops ride on its first emitted note. A check that is not the probe's emits as before. */
+static void llrawproc_gpu_stage_telemetry_emit_checked(llrpGpuStageTelemetrySink_t sink,
+                                                       llrawprocGpuStageTelemetryEvent_t ev[4],
+                                                       int probe)
+{
+    int channel;
+    int i;
+    if(!sink || !probe)
+    {
+        llrawproc_gpu_stage_telemetry_emit_refused(sink, ev);
+        llrawproc_gpu_stage_telemetry_emit_refused(sink, ev + 2);
+        return;
+    }
+    for(channel = 0; channel < 2; ++channel)
+    {
+        const llrawprocGpuCudaNotes_t * const n = &ev[channel].orphans;
+        for(i = 0; i < ev[channel].probe_own_from && i < n->count; ++i)
+            sink("recon:uncaptured", 0, -1.0, n->notes[i].code, n->notes[i].name, n->notes[i].site, "orphan",
+                 i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+        /* r6 (adversary 91a3d27e:A2): drops with no surviving note on the channel go out on one code-0 older record (no note
+         * proves them the probe's), never discarded with the empty share */
+        if(n->count == 0 && n->dropped != 0)
+            sink("recon:uncaptured", 0, -1.0, 0, NULL, NULL, "orphan", n->dropped, 0.0);
+    }
+    /* r11 (sol r10 B1, B2): what follows the older share goes out in order, each note as the probe's only when it lies provably
+     * after the mark and carries a create: site; any other (a note the split cannot place, or another operation's) goes out
+     * as LLRP_GPU_STAGE_PROBE_UNATTRIBUTED, which books no key and sets no safe start (GpuDeviceLossBreaker) */
+    for(channel = 0; channel < 2; ++channel)
+    {
+        const llrawprocGpuCudaNotes_t * const n = &ev[channel].orphans;
+        for(i = ev[channel].probe_own_from < 0 ? 0 : ev[channel].probe_own_from; i < n->count; ++i)
+        {
+            const int own = i >= ev[channel].probe_after_mark_from && llrawproc_gpu_note_is_the_creates(&n->notes[i]);
+            sink(own ? LLRP_GPU_STAGE_PROBE_CREATE : LLRP_GPU_STAGE_PROBE_UNATTRIBUTED, 0, -1.0, n->notes[i].code,
+                 n->notes[i].name, n->notes[i].site, "orphan", i == 0 ? n->dropped : 0, n->notes[i].utc_ms);
+        }
+    }
+    for(channel = 0; channel < 4; ++channel)
+    {
+        free(ev[channel].orphans.notes);
+        ev[channel].orphans.notes = NULL;
+    }
+}
+
+/* backend_name: NULL resolves the name from the environment. PLAYBACK-BACKEND-SETTING-UI-1 r3: the name is a parameter
+ * of this one body, not a second unlocking body. It captures (a refused check's released notes), scans them just before
+ * the unlock and emits after it, so the device-loss guard discovers it as a capturing section
+ * (GpuDeviceLossBreaker.EveryCapturingUnlockSuppressesOnADeviceLossBeforeReleasing). */
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
+{
+    int available = 0;
+    const llrpGpuStageTelemetrySink_t sink = g_llrawproc_gpu_stage_telemetry_sink;
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r4: only the CUDA probe (llrpGpuPlaybackReconProbeBackend) names its backend */
+    const int probe = backend_name != NULL;
+    /* [0..1] a refused probe's codes kept from before its own create, [2..3] the probe's own from that create on (a refused
+     * check that is not the probe's: all of them, emitted as before) */
+    llrawprocGpuStageTelemetryEvent_t refused[4];
+    llrawprocGpuProbeBoundary_t boundary;   /* r5 (faf16828:A1): marked by the loader right before the probe's create */
+    memset(refused, 0, sizeof(refused));
+    memset(&boundary, 0, sizeof(boundary));
+    /* r10 adversary A1: a wedged session (a startup probe stuck holding the mutex) has no backend: no wait */
+    if(llrpGpuPlaybackReconWedged()) return 0;
+    /* r13 (adversary pass 22 A2 on 864085d3): a render worker that passed the check above and then met a probe stuck in
+     * create no longer waits here for good: wedged while it waits, it refuses (the dialog's wait for render idle ends). */
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;
+    llrawproc_gpu_recon_drain_deferred_releases_locked();
+    /* PLAYBACK-BACKEND-STARTUP-LOSS-CLIP-KEY-1 r5 (adversary faf16828:A1, A2): a probe lends the loader its boundary record,
+     * which the loader marks right before the probe's own create, and its refused take splits the released notes there.
+     * r4's pre-take (take_leftovers before the check) is gone: it drained the loaded backend's channels, a DLL call with no
+     * read of the probe's deadline (A2), and a backend the check then replaced kept its destroy's codes after it, inside the
+     * probe's own share (A1). Without a sink nothing is split (nothing would be emitted). */
+    if(probe && sink) g_llrawproc_gpu_probe_boundary = &boundary;
+    /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the check can create the backend (a CUDA
+     * call), so a suppressed session reads it as unavailable, under the lock. */
+    if(!llrpGpuCudaSuppressed())
+    {
+        available = llrawproc_gpu_export_backend_available_named(prefer_playback_dll, backend_name);
+        if(!available && probe && sink) llrawproc_gpu_stage_telemetry_take_probe_refused(refused, &boundary);
+        else if(!available) llrawproc_gpu_stage_telemetry_take_refused(refused + 2);
+    }
+    g_llrawproc_gpu_probe_boundary = NULL;
+    llrawproc_gpu_suppress_on_device_loss_locked(refused, 4);
+    pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
+    llrawproc_gpu_stage_telemetry_emit_checked(sink, refused, probe);
+    return available;
 }
 
 int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms);
@@ -3057,13 +3885,14 @@ int llrpGpuPlaybackReconDrainCudaErrorsAtTeardown(int wait_ms)
     /* Bounded: a backend call stuck past the wait must not hold exit. */
     while(pthread_mutex_trylock(&g_llrawproc_gpu_recon_backend_mutex) != 0)
     {
-        if(GetTickCount64() >= deadline) return -1;
+        if(GetTickCount64() >= deadline || llrpGpuPlaybackReconWedged()) return -1;   /* r16 (pass 28 A6 sibling) */
         Sleep(1);
     }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_stage_telemetry_take_leftovers(g, leftovers);
     llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     llrawproc_gpu_recon_after_unlock_for_testing();
     return llrawproc_gpu_stage_telemetry_emit_leftovers(sink, leftovers);
 }
@@ -3090,7 +3919,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
     int telemetry_entered = 0;
     int telemetry_pending = 0;
     const uint64_t frame_token = llrpGpuPlaybackReconFrameToken(frame_id);
-    if(llrpGpuCudaSuppressed()) return 0;
+    if(llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged()) return 0;   /* r17 (adversary 43ca31af:A1): no fresh CUDA upload in a wedged session */
     if(!llrawproc_env_truthy_value(
            getenv("MLVAPP_GPU_PLAYBACK_RECON_ASYNC_H2D"))
      || !raw_input_bayer14
@@ -3128,7 +3957,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
     /* GPU-DEVICE-LOSS-SELF-HEAL-1 r6: the flag is read again once the lock (or
      * the bypass claim) is held: a loss delivered since the check above stops
      * this upload too. */
-    suppressed = llrpGpuCudaSuppressed();
+    suppressed = llrpGpuCudaSuppressed() || llrpGpuPlaybackReconWedged();   /* r17 (43ca31af:A1): the wedge is read again under the lock or claim */
     if(!suppressed
      && g->backend
      && g->clip_configured
@@ -3155,6 +3984,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
                                 raw_input_bayer14,
                                 raw_image_size,
                                 run_active);
+        if(rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
         /* GPU-FIELD-TELEMETRY-1: a failed preupload is reported here, on its
          * own thread; a later successful render would never read the slot.
          * Failure branch only: the success path is unchanged. */
@@ -3174,7 +4004,7 @@ int llrpGpuPlaybackReconPreuploadFrame(uint64_t frame_id,
         }
     }
     if(telemetry_entered) llrawproc_gpu_suppress_on_device_loss_locked(&telemetry_event, 1);
-    if(locked) pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(locked) { pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex); llrawproc_gpu_recon_wake_waiters(); }
     if(bypass_claimed)
     {
         InterlockedDecrement(&g_llrawproc_gpu_preupload_bypass_active);
@@ -3346,9 +4176,12 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     frame.playback_preview_scale_factor = state->playback_preview_scale_factor;
     frame.apply_dither = state->apply_dither;
 
+    /* PLAYBACK-BACKEND-SETTING-UI-1 r11 (Grok G4 on ac39795e): a wedged session (a startup probe stuck holding this mutex)
+     * has no backend, as the not-available refusal below answers: no wait. */
+    if(llrpGpuPlaybackReconWedged()) return 0;
     InterlockedIncrement(&g_llrawproc_gpu_recon_lock_arrivals);
     const double split_lock_start_s = mlv_stage_timing_now();
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     /* r6 (CoS #437, guard under the serializing lock): a caller that passed the
      * check above and then waited here through a loss must not reach CUDA. */
     if(llrpGpuCudaSuppressed())
@@ -3356,6 +4189,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         llrawproc_gpu_recon_drain_deferred_releases_locked();
         llrawproc_gpu_split_book_suppressed_wait(split_lock_start_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
         return 0;
     }
@@ -3371,14 +4205,23 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(!llrawproc_gpu_export_backend_available(prefer_playback_dll))
     {
+        /* PLAYBACK-BACKEND-SETTING-UI-1 r3 (adversary A1 sibling): the failed create's codes, taken, scanned just before
+         * the unlock and emitted after it (llrawproc_gpu_stage_telemetry_take_refused). */
+        const llrpGpuStageTelemetrySink_t refused_sink = g_llrawproc_gpu_stage_telemetry_sink;
+        llrawprocGpuStageTelemetryEvent_t refused[2];
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
+        llrawproc_gpu_stage_telemetry_take_refused(refused);
+        llrawproc_gpu_suppress_on_device_loss_locked(refused, 2);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
+        llrawproc_gpu_stage_telemetry_emit_refused(refused_sink, refused);
         return 0;
     }
     if(out_kind == IGPU_OUT_DEVICE_BAYER16 && !g->last_device_output)
     {
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = -3;
         return 0;
     }
@@ -3417,6 +4260,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         ++g->clip_dims_change_refusals;
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = LLRP_GPU_PLAYBACK_RECON_RC_CLIP_DIMS_BUSY;
         return 0;
     }
@@ -3425,6 +4269,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
         /* An older DLL: a reduced recon without the notch shows the ISO mesh. */
         llrawproc_gpu_split_book_held_refusal(split_lock_acquired_s);
         pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+        llrawproc_gpu_recon_wake_waiters();
         if(rc_out) *rc_out = LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH;
         return 0;
     }
@@ -3880,6 +4725,7 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     llrawproc_gpu_suppress_on_device_loss_locked(telemetry_events, telemetry_event_count);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     llrawproc_gpu_recon_after_unlock_for_testing();
 
     if(telemetry_sink)
@@ -3932,8 +4778,15 @@ static int llrawproc_gpu_recon_run_backend(const dualiso_gpu_recon_state_t * sta
      * callback (test hook, telemetry sink, event logger), so a run_backend() nested inside one of them on this
      * thread cannot leave its outcome where the caller reads this run's. */
     g_llrawproc_gpu_last_run_configure_outcome = configure_outcome;
+    if(rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
     if(rc_out) *rc_out = rc;
     return rc == 0;
+}
+
+int llrpGpuPlaybackReconDrainBroken(void);
+int llrpGpuPlaybackReconDrainBroken(void)
+{
+    return InterlockedCompareExchange(&g_llrawproc_gpu_recon_drain_broken, 0, 0) != 0 ? 1 : 0;
 }
 
 int llrpGpuPlaybackReconResetGlTextureResources(void);
@@ -3943,11 +4796,14 @@ int llrpGpuPlaybackReconResetGlTextureResources(void)
     int ok = 1;
     llrpGpuStageTelemetrySink_t telemetry_sink = NULL;
     llrawprocGpuStageTelemetryEvent_t leftovers[2];
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(llrpGpuPlaybackReconWedged()) return 0;   /* r10 adversary A1: the GPU window's teardown never waits on a stuck probe */
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return 0;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && g->reset_gl_texture_resources)
     {
-        ok = (g->reset_gl_texture_resources(g->backend) == 0) ? 1 : 0;
+        const int reset_rc = g->reset_gl_texture_resources(g->backend);
+        if(reset_rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
+        ok = (reset_rc == 0) ? 1 : 0;
     }
     /* r6: the GPU view releases its GL resources here, possibly after its
      * last render: the terminal drain, so the reset's own code is kept. */
@@ -3955,6 +4811,7 @@ int llrpGpuPlaybackReconResetGlTextureResources(void)
     if(telemetry_sink) llrawproc_gpu_stage_telemetry_take_leftovers(g, leftovers);
     if(telemetry_sink) llrawproc_gpu_suppress_on_device_loss_locked(leftovers, 2);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     llrawproc_gpu_recon_after_unlock_for_testing();
     if(telemetry_sink) llrawproc_gpu_stage_telemetry_emit_leftovers(telemetry_sink, leftovers);
     return ok;
@@ -4277,7 +5134,7 @@ int llrpGpuPlaybackReconRunGlTexture(const llrpGpuPlaybackReconState_t * state,
                                            NULL,
                                            NULL,
                                            NULL,
-                                           0);
+                                           (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 int llrpGpuPlaybackReconRunDeviceBayer16(const llrpGpuPlaybackReconState_t * state,
@@ -4324,7 +5181,7 @@ int llrpGpuPlaybackReconRunDeviceBayer16(const llrpGpuPlaybackReconState_t * sta
                                           width_out,
                                           height_out,
                                           NULL,
-                                          0);
+                                          (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 int llrpGpuPlaybackReconRunRetainedDeviceBayer16(
@@ -4351,7 +5208,8 @@ int llrpGpuPlaybackReconRunRetainedDeviceBayer16(
     llrpGpuPlaybackReconTiming_t * timing_out)
 {
     return llrawproc_gpu_playback_run_retained(state, raw_input_bayer14, raw_image_size,
-                                               retained_out, rc_out, timing_out, 0);
+                                               retained_out, rc_out, timing_out,
+                                               (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 /* DUALISO-CONFIGURE-CACHE-1 r3 test-only: one run exactly as the reduced route makes it (reduced_iso_notch=1,
@@ -4445,8 +5303,18 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
         return 0;
     }
     if(gl_texture_id == 0) return 0;
+    /* r11 (Grok G4): wedged, there is no backend (the -3 of the no-backend branch below), and no wait on a stuck probe */
+    if(llrpGpuPlaybackReconWedged())
+    {
+        if(rc_out) *rc_out = -3;
+        return 0;
+    }
 
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    if(!llrawproc_gpu_recon_lock_unless_wedged())   /* r13 (pass 22 A2): wedged while it waited, the same -3 */
+    {
+        if(rc_out) *rc_out = -3;
+        return 0;
+    }
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     /* r6: read again under the lock (see llrawproc_gpu_recon_run_backend). */
     if(llrpGpuCudaSuppressed())
@@ -4459,6 +5327,7 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
         if(telemetry_sink)
             llrawproc_gpu_stage_telemetry_enter(g, &copy_event, IGPU_CUDA_ERROR_CHANNEL_RENDER);
         rc = g->copy_last_device_output_to_gl_texture(g->backend, gl_texture_id);
+        if(rc == -3) InterlockedExchange(&g_llrawproc_gpu_recon_drain_broken, 1);
         if(telemetry_sink)
         {
             llrawproc_gpu_stage_telemetry_capture(g, &copy_event, "recon:copy_to_gl",
@@ -4475,6 +5344,7 @@ int llrpGpuPlaybackReconCopyLastDeviceBayer16ToGlTexture(unsigned int gl_texture
      * ahead of the unlock, as in every other capturing section. */
     if(copy_captured) llrawproc_gpu_suppress_on_device_loss_locked(&copy_event, 1);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     if(copy_captured)
         llrawproc_gpu_stage_telemetry_emit(telemetry_sink, &copy_event, rc != 0);
 
@@ -4497,6 +5367,7 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
             llrawproc_gpu_recon_drain_deferred_releases_locked();
             rc = llrawproc_gpu_recon_release_token_locked(token);
             pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+            llrawproc_gpu_recon_wake_waiters();
             InterlockedIncrement64(&g_llrawproc_gpu_release_sync);
             return rc == 0 || rc == 1;
         }
@@ -4508,16 +5379,21 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
             {
                 llrawproc_gpu_recon_drain_deferred_releases_locked();
                 pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+                llrawproc_gpu_recon_wake_waiters();
             }
             return 1;
         }
         /* Ring full: the blocking release below; the token is never dropped. */
     }
 
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): wedged, the release never waits on a stuck probe. The token is queued for the next holder (the probe
+     * itself drains it if it returns), whatever the lever says; a full ring answers 0 and the token stays outstanding. */
+    if(llrpGpuPlaybackReconWedged()) return llrawproc_gpu_recon_queue_release(token);
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return llrawproc_gpu_recon_queue_release(token);   /* r13 (pass 22 A2) */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     rc = llrawproc_gpu_recon_release_token_locked(token);
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     InterlockedIncrement64(&g_llrawproc_gpu_release_sync);
 
     return rc == 0 || rc == 1;
@@ -4526,21 +5402,28 @@ int llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(uint64_t token)
 int llrpGpuPlaybackReconRetainedOutstandingCount(void)
 {
     int count;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): the session summary reads this on the window's thread at every Stop; wedged, it answers
+     * LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN at once instead of waiting on the mutex a stuck probe holds. */
+    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_COUNT_UNKNOWN;   /* r13 (pass 22 A2) */
     /* r7: queued releases first, so the count is what the blocking release gave. */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     count = g_llrawproc_gpu_export_backend.retained_outstanding_count;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return count;
 }
 
 uint64_t llrpGpuPlaybackReconClipDimsChangeRefusals(void)
 {
     uint64_t refusals;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): as the outstanding count above: wedged, LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN and no wait */
+    if(llrpGpuPlaybackReconWedged()) return LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN;
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return LLRP_GPU_PLAYBACK_RECON_REFUSALS_UNKNOWN;   /* r13 (pass 22 A2) */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     refusals = g_llrawproc_gpu_export_backend.clip_dims_change_refusals;
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return refusals;
 }
 
@@ -4548,13 +5431,16 @@ int llrpGpuPlaybackReconReducedIsoNotchAvailable(void)
 {
     llrawprocGpuExportBackend_t * g = &g_llrawproc_gpu_export_backend;
     int available = -1;
-    pthread_mutex_lock(&g_llrawproc_gpu_recon_backend_mutex);
+    /* r11 (Grok G4): wedged, no backend is loaded as far as this session can see: -1, and no wait */
+    if(llrpGpuPlaybackReconWedged()) return available;
+    if(!llrawproc_gpu_recon_lock_unless_wedged()) return available;   /* r13 (pass 22 A2): wedged while it waited */
     llrawproc_gpu_recon_drain_deferred_releases_locked();
     if(g->backend && !g->unavailable)
     {
         available = g->set_reduced_iso_notch ? 1 : 0;
     }
     pthread_mutex_unlock(&g_llrawproc_gpu_recon_backend_mutex);
+    llrawproc_gpu_recon_wake_waiters();
     return available;
 }
 
@@ -4645,7 +5531,7 @@ int llrpGpuPlaybackReconRunCpu16Probe(const llrpGpuPlaybackReconState_t * state,
                                            NULL,
                                            NULL,
                                            NULL,
-                                           0);
+                                           (state && state->reduced_iso_notch) ? 1 : 0);
 }
 
 /* EXPORT-PROFILE-GPU-RECON-CACHE-COUNTERS-1 test-only: one trusted export run (llrawproc_gpu_export_try_trusted,
@@ -4671,8 +5557,9 @@ static int llrawproc_gpu_export_backend_available(int prefer_playback_dll)
     return 0;
 }
 
-static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll)
+static int llrawproc_gpu_recon_backend_available_guarded(int prefer_playback_dll, const char * backend_name)
 {
+    (void)backend_name;
     return llrawproc_gpu_export_backend_available(prefer_playback_dll);
 }
 
@@ -4687,17 +5574,84 @@ int llrpGpuPlaybackReconPreloadBackend(double * load_ms)
     return 0;
 }
 
+int llrpGpuPlaybackReconProbeBackend(const char * backend_name, double * load_ms)
+{
+    (void)backend_name;
+    if(load_ms) *load_ms = 0.0;
+    return 0;
+}
+
+int llrpGpuPlaybackReconBackendInstalled(void)
+{
+    return 0;
+}
+void llrpGpuPlaybackReconSetProbeDeadlineForThisThread(long long sampled_qpc, long long remaining_us) { (void)sampled_qpc; (void)remaining_us; } long long llrpGpuPlaybackReconProbeClockNow(void) { return 0; } void llrpGpuPlaybackReconPinDefaultAbsence(int pinned) { (void)pinned; } int llrpGpuPlaybackReconDefaultAbsencePinned(void) { return 0; } void llrpGpuPlaybackReconPinOff(int pinned) { (void)pinned; } int llrpGpuPlaybackReconPinnedOff(void) { return 0; }
+void llrpGpuPlaybackReconSetWedged(int wedged)
+{
+    (void)wedged;
+}
+
+int llrpGpuPlaybackReconWedged(void)
+{
+    return 0;
+}
+
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice));
+void llrpSetGpuReconLockSliceForTesting(int (*slice)(unsigned slice))
+{
+    (void)slice;
+}
+
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice));
+void llrpSetGpuReconLockWaitForTesting(void (*wait)(unsigned slice))
+{
+    (void)wait;
+}
+
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms);
+void llrpSetGpuReconLockBackstopMsForTesting(unsigned long ms)
+{
+    (void)ms;
+}
+
+long llrpGpuReconLockBusySlicesForTesting(void);
+long llrpGpuReconLockBusySlicesForTesting(void)
+{
+    return 0;
+}
+
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void);
+unsigned long llrpGpuReconLockLastTimeoutMsForTesting(void)
+{
+    return 0;
+}
+
 int llrpResetGpuExportBackendForTesting(void);
 int llrpResetGpuExportBackendForTesting(void)
 {
     return 1;
 }
 
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name));
+int llrpSetGpuReconCreateForTesting(void * (*create)(const char * backend_name))
+{
+    (void)create;
+    return 0;
+}
+
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code);
+int llrpNoteReleasedCudaErrorForTesting(int channel, int code)
+{
+    (void)channel;
+    (void)code;
+    return 0;
+}
+
 int llrpGpuExportBackendAttemptedForTesting(void);
 int llrpGpuExportBackendAttemptedForTesting(void)
 {
     return 0;
-}
+} int llrpGpuExportBackendReleasesForTesting(void); int llrpGpuExportBackendReleasesForTesting(void) { return 0; }   /* r22 (25cc9c1e:A1) */
 
 int llrpGpuExportBackendUnavailableForTesting(void);
 int llrpGpuExportBackendUnavailableForTesting(void)
@@ -4919,6 +5873,12 @@ int llrpGpuPlaybackReconGetBackendInfoWithin(llrpGpuPlaybackReconBackendInfo_t *
 
 int llrpGpuPlaybackReconResetGlTextureResources(void);
 int llrpGpuPlaybackReconResetGlTextureResources(void)
+{
+    return 0;
+}
+
+int llrpGpuPlaybackReconDrainBroken(void);
+int llrpGpuPlaybackReconDrainBroken(void)
 {
     return 0;
 }
@@ -6037,14 +6997,14 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         return;
     }
 
-    /* Read-only isolated analysis: from here on "shared" is this thread's private shadow. The worker's map versions are
-     * zeroed (0 is never a shared version) so it copies the shadow's maps; the isolated entry points pass a private
-     * worker they free afterwards. df_init() still reads the real object: a no-op once the live render that precedes
-     * any Look Assist analysis has settled the dark frame. */
+    /* Read-only isolated analysis: run df_init() and sync the worker's dark-frame copy from the real object BEFORE
+     * snapshotting the thread-private shadow, so a pending dark-frame reload can never leave the shadow pointing at a
+     * freed buffer. Map versions are zeroed (0 is never a shared version) so the worker copies the shadow's maps; the
+     * isolated entry points pass a private worker they free afterwards.
+     */
     const int shared_read_only = isolated_analysis && g_llrawproc_analysis_shared_read_only;
     if (shared_read_only)
     {
-        shared = llrawproc_read_only_shadow(shared);
         worker->focus_pixel_map_version = 0;
         worker->bad_pixel_map_version = 0;
     }
@@ -6073,7 +7033,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
         }
         dark_frame_ms += (mlv_stage_timing_now() - dark_frame_start) * 1000.0;
     }
-
+    if (shared_read_only) shared = llrawproc_read_only_shadow(shared);
     focus_pixels = shared->focus_pixels;
     fpi_method = shared->fpi_method;
     bad_pixels = shared->bad_pixels;
@@ -6524,7 +7484,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                 {
                     llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_EMPTY_RAW_IMAGE);
                 }
-                else if (!llrawproc_gpu_recon_backend_available_guarded(0))
+                else if (!llrawproc_gpu_recon_backend_available_guarded(0, NULL))
                 {
                     llrawproc_gpu_export_set_skip_code(LLRP_GPU_EXPORT_SKIP_BACKEND_UNAVAILABLE);
                 }
@@ -6670,10 +7630,11 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
                          * the backend deliberately rejects different bytes even
                          * when the frame token matches. The call copies into its
                          * pinned slot before this worker can reuse the buffer. */
-                        (void)llrpGpuPlaybackReconPreuploadFrame(
-                            gpu_playback_current_frame_index,
-                            gpu_playback_input,
-                            raw_image_size);
+                        if (!g_open_gl_recon_route)
+                            (void)llrpGpuPlaybackReconPreuploadFrame(
+                                gpu_playback_current_frame_index,
+                                gpu_playback_input,
+                                raw_image_size);
                         if (llrawproc_gpu_playback_retain_device_output_enabled())
                         {
                             llrpGpuPlaybackReconState_t public_gpu_playback_state;
@@ -6880,6 +7841,7 @@ void applyLLRawProcObjectWorker(mlvObject_t * video,
              && !gpu_playback_prepare_only_used
              && dual_iso_recon_ok
              && gpu_playback_input
+             && !g_open_gl_recon_route
              && g_llrawproc_gpu_playback_texture_present_preferred
              && capture_gpu_recon_state)
             {
@@ -7338,8 +8300,8 @@ int llrpSetIsolatedAnalysisSharedStateReadOnlyForCurrentThread(int enabled)
 {
     const int previous = g_llrawproc_analysis_shared_read_only;
     g_llrawproc_analysis_shared_read_only = enabled ? 1 : 0;
-    return previous;
-}
+    if (previous && !enabled) { free_pixel_maps(&g_llrawproc_read_only_shadow.focus_pixel_map, &g_llrawproc_read_only_shadow.bad_pixel_map); memset(&g_llrawproc_read_only_shadow.focus_pixel_map, 0, sizeof(g_llrawproc_read_only_shadow.focus_pixel_map)); memset(&g_llrawproc_read_only_shadow.bad_pixel_map, 0, sizeof(g_llrawproc_read_only_shadow.bad_pixel_map)); }
+    return previous; }
 
 void applyLLRawProcObject(mlvObject_t * video, uint16_t * raw_image_buff, size_t raw_image_size)
 {
@@ -7449,11 +8411,16 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     int retained_rc = -1;
 
     llrawproc_gpu_playback_reset_last_run_state();
+    if (llrpGpuCudaSuppressed())
+    {
+        g_llrawproc_gpu_playback_last_run_rc =
+            LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
+        return 0;
+    }
     if (!llrawproc_gpu_playback_recon_enabled()
      || !g_llrawproc_gpu_playback_texture_prepare_only_allowed
      || !g_llrawproc_gpu_playback_texture_present_preferred
      || llrawproc_gpu_playback_recon_output_validation_enabled()
-     || !llrawproc_gpu_playback_retain_device_output_enabled()
      || raw_image_size == 0)
     {
         return 0;
@@ -7487,49 +8454,105 @@ static int llrawproc_with_dims_gpu_playback_texture(mlvObject_t * video,
     /* CUDA-RECON-DUALISO-TIMER-SPLIT-1: inside the caller's dual_iso timer. */
     g_llrawproc_last_dual_iso_gpu_split.prepare_ms +=
         (mlv_stage_timing_now() - prepare_start) * 1000.0;
-    if (!prepared)
-    {
-        return 0;
-    }
-    g_llrawproc_gpu_playback_last_state_valid = gpu_playback_state.valid ? 1 : 0;
-    g_llrawproc_gpu_playback_last_prepared_state = gpu_playback_state;
-    if (!gpu_playback_state.valid
+    if (!prepared
+     || !gpu_playback_state.valid
      || !llrawproc_gpu_playback_recon_state_matches_validated_config(&gpu_playback_state))
     {
         return 0;
     }
+    gpu_playback_state.reduced_iso_notch = 1;
 
-    const double preupload_start = mlv_stage_timing_now();
-    (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);
-    g_llrawproc_last_dual_iso_gpu_split.preupload_ms +=
-        (mlv_stage_timing_now() - preupload_start) * 1000.0;
-    memset(&public_gpu_playback_state, 0, sizeof(public_gpu_playback_state));
-    memset(&retained_device, 0, sizeof(retained_device));
-    memset(&retained_timing, 0, sizeof(retained_timing));
-    llrawproc_gpu_playback_public_state_from_dualiso(&gpu_playback_state,
-                                                     &public_gpu_playback_state);
-    public_gpu_playback_state.frame_id = frame_index;
-    g_llrawproc_gpu_playback_last_run_attempted = 1;
-    /* r2: the reduced run ends with the same-colour ISO-period notch (the
-     * backend refuses it, LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH, on a
-     * DLL without the extension). */
-    const int retained_ok =
-        llrawproc_gpu_playback_run_retained(&public_gpu_playback_state,
-                                            raw_image_buff,
-                                            raw_image_size,
-                                            &retained_device,
-                                            &retained_rc,
-                                            &retained_timing,
-                                            1)
-        && retained_device.valid;
-    g_llrawproc_gpu_playback_last_preupload_status = retained_timing.preupload;
-    g_llrawproc_gpu_playback_last_run_rc = retained_rc;
-    if (!retained_ok)
+    if (g_open_gl_recon_route)
     {
-        return 0;
+        // The GL shader consumes the host Bayer directly and applies its own
+        // reduced notch. No CUDA DLL, preupload or retained device pointer.
+        if (g_open_gl_recon_route < 0 || llrpGpuCudaSuppressed()) return 0;
+        memset(&g_llrawproc_gpu_playback_last_retained_device_bayer16, 0,
+               sizeof(g_llrawproc_gpu_playback_last_retained_device_bayer16));
     }
-    g_llrawproc_gpu_playback_last_retained_device_bayer16 = retained_device;
-    g_llrawproc_gpu_playback_last_used = 1;
+    else if (llrawproc_gpu_playback_retain_device_output_enabled())
+    {
+        const double preupload_start = mlv_stage_timing_now();
+        (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);
+        g_llrawproc_last_dual_iso_gpu_split.preupload_ms +=
+            (mlv_stage_timing_now() - preupload_start) * 1000.0;
+        memset(&public_gpu_playback_state, 0, sizeof(public_gpu_playback_state));
+        memset(&retained_device, 0, sizeof(retained_device));
+        memset(&retained_timing, 0, sizeof(retained_timing));
+        llrawproc_gpu_playback_public_state_from_dualiso(&gpu_playback_state,
+                                                         &public_gpu_playback_state);
+        public_gpu_playback_state.frame_id = frame_index;
+        g_llrawproc_gpu_playback_last_run_attempted = 1;
+        /* r2: the reduced run ends with the same-colour ISO-period notch (the
+         * backend refuses it, LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH, on a
+         * DLL without the extension). */
+        const int retained_ok =
+            llrawproc_gpu_playback_run_retained(&public_gpu_playback_state,
+                                                raw_image_buff,
+                                                raw_image_size,
+                                                &retained_device,
+                                                &retained_rc,
+                                                &retained_timing,
+                                                1)
+            && retained_device.valid;
+        g_llrawproc_gpu_playback_last_preupload_status = retained_timing.preupload;
+        g_llrawproc_gpu_playback_last_run_rc = retained_rc;
+        if (!retained_ok)
+        {
+            return 0;
+        }
+        g_llrawproc_gpu_playback_last_retained_device_bayer16 = retained_device;
+        g_llrawproc_gpu_playback_last_used = 1;
+    }
+    else
+    {
+        /* CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 (Part A): normal GUI CUDA
+         * playback does not set MLVAPP_GPU_PLAYBACK_RECON_RETAIN_DEVICE_OUTPUT;
+         * mirror full-res applyLLRawProcObjectWorker by allowing prepare-only
+         * handoff to the presenter (direct_device_bayer16 / gl_r16_bridge) with
+         * reduced_iso_notch=1 on the prepared state. Fail closed here if CUDA
+         * is suppressed, the playback recon backend is unavailable, or the DLL
+         * lacks the reduced ISO notch, before publishing prepared state or
+         * letting the process stage skip CPU debayer. */
+        if (llrpGpuCudaSuppressed())
+        {
+            g_llrawproc_gpu_playback_last_run_rc =
+                LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
+            return 0;
+        }
+        if (!llrawproc_gpu_recon_backend_available_guarded(1, NULL))
+        {
+            g_llrawproc_gpu_playback_last_run_rc =
+                llrpGpuCudaSuppressed()
+                    ? LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED
+                    : -1;
+            return 0;
+        }
+        const int notch_available = llrpGpuPlaybackReconReducedIsoNotchAvailable();
+        if (notch_available != 1)
+        {
+            g_llrawproc_gpu_playback_last_run_rc =
+                (notch_available == 0)
+                    ? LLRP_GPU_PLAYBACK_RECON_RC_NO_REDUCED_ISO_NOTCH
+                    : -1;
+            return 0;
+        }
+        if (llrpGpuCudaSuppressed())
+        {
+            g_llrawproc_gpu_playback_last_run_rc =
+                LLRP_GPU_PLAYBACK_RECON_RC_CUDA_SUPPRESSED;
+            return 0;
+        }
+        const double preupload_start = mlv_stage_timing_now();
+        (void)llrpGpuPlaybackReconPreuploadFrame(frame_index, raw_image_buff, raw_image_size);
+        g_llrawproc_last_dual_iso_gpu_split.preupload_ms +=
+            (mlv_stage_timing_now() - preupload_start) * 1000.0;
+        memset(&g_llrawproc_gpu_playback_last_retained_device_bayer16,
+               0,
+               sizeof(g_llrawproc_gpu_playback_last_retained_device_bayer16));
+    }
+    g_llrawproc_gpu_playback_last_state_valid = gpu_playback_state.valid ? 1 : 0;
+    g_llrawproc_gpu_playback_last_prepared_state = gpu_playback_state;
     g_llrawproc_gpu_playback_last_prepare_only = 1;
     g_llrawproc_gpu_playback_last_run_rc = 0;
     return 1;

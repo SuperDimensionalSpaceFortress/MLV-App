@@ -57,6 +57,7 @@ REVIEWED_PROGRAMMATIC_STOP_SITES = {
     "profile-look-assist-settle": 1,       # after the hold loop: programmaticPlayState != Continue (source frames consumed)
     "gui-smoke-stress-switch": 1,          # only once programmaticPlayConsumed() (the engine counted the source frames)
     "gui-smoke-measured-early-end": 1,     # a Play that did not consume them is a typed failure, never a pass
+    "auto-session-smoke": 2,               # MLVAPP_AUTO_SESSION_SMOKE_DIR end-of-clip/session stop
 }
 
 # ENFORCE-3: EVERY place that stops a Play, by enclosing MainWindow function: (raw ``actionPlay->setChecked( false )``,
@@ -89,6 +90,7 @@ REVIEWED_PLAY_STOPS = {
     # measured state is Reached and its session is closed); stress switch; early-end
     "MainWindow::runGuiPlaybackSmoke": (2, 0, 2),
     "MainWindow::runHeadlessPlaybackProfile": (1, 0, 1),              # play-action post-hold stop; settle stop
+    "MainWindow::maybeStartAutoSessionSmokeFromEnv": (0, 0, 2),       # auto-session-smoke stops
     "MainWindow::programmaticPlay": (0, 0, 1),                        # a refused already-running Play is stopped
 }
 
@@ -182,9 +184,8 @@ PINNED_STOP_STATEMENTS = {
     "MainWindow::programmaticPlay": (
         "m_sourceAdvance = playback_frame_range::SourceFrameAdvanceCounter(); "
         "m_playRequiredSourceFrames = verdict.requiredFrames;",
-        "if( alreadyPlaying && verdict.ok ) { m_sourceAdvance = playback_frame_range::SourceFrameAdvanceCounter(); "
-        "m_sourceAdvance.begin( ui->horizontalSliderPosition->value() ); m_playRequiredSourceFrames = verdict.requiredFrames; "
-        "m_playRequestedSeconds = requestedSeconds; m_playPaceFps = verdict.paceFps; return true; }",
+        "const bool alreadyPlaying = ui->actionPlay->isChecked();",
+        'if( alreadyPlaying && verdict.ok ) { verdict.ok = false; verdict.reason = "PLAY_ALREADY_RUNNING"; }',
     ),
     "MainWindow::getFramerate": (
         "if( m_fpsOverride && !m_automationPacingIsolated ) return m_frameRate;",
@@ -239,6 +240,14 @@ PINNED_HELPER_BODIES = {
     "void MainWindow::forceLoopOffForAutomation(":
         '{ if( !ui->actionLoop->isChecked() ) return; logInteractionEvent( QStringLiteral("automation.loop_forced_off"), '
         'QStringLiteral("site=%1").arg( QString::fromLatin1( site ) ) ); ui->actionLoop->trigger(); }',
+    # Multi-clip sequential playback (AutoPlayNext across user session clips, AutoSessionSmoke across 5-66 clips)
+    # cannot call programmaticPlay() for clips 2..N because ProgrammaticPlayLedger enforces one play per process.
+    "void MainWindow::uncheckLoopForAutoPlayNext(":
+        '{ if( ui->actionLoop->isChecked() ) ui->actionLoop->setChecked( false ); }',
+    "void MainWindow::startPlayForAutoPlayNext(":
+        '{ if( !ui->actionPlay->isChecked() ) ui->actionPlay->trigger(); }',
+    "void MainWindow::startPlayForAutoSessionSmoke(":
+        '{ if( !ui->actionPlay->isChecked() ) ui->actionPlay->trigger(); }',
     # PLAYER-FULLSCREEN-CONTROL-BAR-1 r3 (reviewed; key3 owes a look): the fullscreen control bar's Play button. It is
     # USER input like the toolbar button and the context menu (_PLAY_SAFE_BEFORE): the trigger runs only for a mouse
     # event the bar took (the CPU bar widget's own events, or a GL-window event routed from eventFilter), mapped through
@@ -858,9 +867,65 @@ def scan_app_play_sources(sources: dict[str, str]) -> list[str]:
         # The gate, in order: evaluate the window, THEN (and only for a Play that is not already running with a
         # passing window) admit to the ledger, THEN trigger. Exact statements are pinned so a `false &&` or a
         # commented-out guard cannot survive.
-        ordered = ("checkPlayableWindow( site, requestedSeconds );",
+        # Distinguish the initial short-window refusal from the recheck after
+        # the GUI event pump. Either call alone would mask removal of the other.
+        ordered = ("auto verdict = checkPlayableWindow( site, requestedSeconds );",
+                   "if( verdict.ok ) { lookReady = waitForAutomatedLookAssist( site );",
+                   "if( lookReady ) verdict = checkPlayableWindow( site, requestedSeconds );",
                    "if( alreadyPlaying && verdict.ok ) {",
                    "if( !m_programmaticPlayLedger.admit( verdict ) )")
+        # Pin the continuous path from entry through the second check. Finding
+        # each line separately also matches a dead branch around either check.
+        entry = ("{ QScopedValueRollback<QElapsedTimer> playBudget( m_automatedLookWaitTimer ); "
+                 + ordered[0] + " bool lookReady = true; " + ordered[1] + " " + ordered[2])
+        # Match the continuous decision path. Counting assignments alone misses
+        # an unreachable refusal or a later write through an alias of verdict.ok.
+        admission = (entry
+                     + " if( lookReady && !m_preparedSmokeGrade.isEmpty()"
+                     " && m_preparedSmokeGrade != automatedGradeSnapshot() ) {"
+                     ' m_lastPlayGateRefusalMessage = QStringLiteral("LOOK_ASSIST_TARGET_CHANGED");'
+                     " lookReady = false; } if( lookReady && !automatedLookBudgetAvailable() ) {"
+                     ' m_lastPlayGateRefusalMessage = QStringLiteral("LOOK_ASSIST_TIMEOUT");'
+                     " lookReady = false; } } const bool alreadyPlaying = ui->actionPlay->isChecked();"
+                     ' if( !lookReady ) { verdict.ok = false; verdict.reason = "LOOK_ASSIST_NOT_READY"; } '
+                     + ordered[3] + ' verdict.ok = false; verdict.reason = "PLAY_ALREADY_RUNNING"; } '
+                     + ordered[4] + " {")
+        if not normalised.startswith(admission):
+            problems.append("programmaticPlay must preserve the readiness result through admission")
+        # A return token anywhere before Play cannot prove either refusal
+        # exits. Pin both branches and the path between them, including the
+        # synchronous reservation trace that can consume the remaining time.
+        refusals = _normalise("""
+            if( alreadyPlaying ) programmaticStop( site );
+            reportPlayRefusal( site, verdict, lookReady );
+            return false;
+        }
+        logInteractionEvent(
+            QStringLiteral("play_gate.reserved"),
+            QStringLiteral("site=%1 clip_seconds=%2 playable_seconds=%3 required_seconds=%4 position=%5 cut_in=%6 cut_out=%7 required_source_frames=%8 playable_frames=%9 pace_fps=%10 pace_mode=%11")
+                .arg( QString::fromLatin1( site ) )
+                .arg( verdict.clipSeconds, 0, 'f', 3 )
+                .arg( verdict.playableSeconds, 0, 'f', 3 )
+                .arg( verdict.requiredSeconds, 0, 'f', 3 )
+                .arg( ui->horizontalSliderPosition->value() )
+                .arg( ui->spinBoxCutIn->value() )
+                .arg( ui->spinBoxCutOut->value() )
+                .arg( static_cast<qlonglong>( verdict.requiredFrames ) )
+                .arg( verdict.playableFrames )
+                .arg( verdict.paceFps, 0, 'f', 3 )
+                .arg( automationPlayPaceMode() == playback_frame_range::PlayPaceMode::MeasuredInformational
+                      ? QStringLiteral( "informational" ) : QStringLiteral( "gated" ) ) );
+        if( !automatedLookBudgetAvailable() )
+        {
+            --m_programmaticPlayLedger.admitted;
+            recordAutomatedLookRefusal( site, QStringLiteral("LOOK_ASSIST_TIMEOUT") );
+            return false;
+        }
+        """)
+        if not normalised.startswith(admission + " " + refusals):
+            problems.append("programmaticPlay must exit both the ledger refusal and the final timeout")
+        if not normalised.startswith(entry):
+            problems.append("programmaticPlay must contain the live initial and post-wait window checks at entry")
         last = -1
         for needed in ordered:
             at = normalised.find(needed)
@@ -1073,7 +1138,7 @@ def _scan_stop_sites(blank: str, keep: str) -> list[str]:
 # engine_target, ``m_sourceAdvance.armed ? m_sourceAdvance.highWater : -1 )``, a prvalue (int64_t vs int) nothing can write through. Any other use of
 # them (a parenthesised or shift-assigned write included) stays unreviewed.
 PINNED_COUNTER_WRITES = {
-    "MainWindow::programmaticPlay": {"reset": 2, "begin": 1, "required": 2},   # the admitted Play + the adopted running Play
+    "MainWindow::programmaticPlay": {"reset": 1, "required": 1},   # only a newly admitted Play
     "MainWindow::on_actionPlay_toggled": {"begin": 1},                          # the FIRST Play start arms the counter
     "MainWindow::playbackHandling": {"tick": 3},                                # the three engine position advances
 }
@@ -1240,12 +1305,12 @@ def _scan_counter_writes(blank: str, keep: str) -> list[str]:
 
 # ENFORCE-4 (fable hardening COUNTER-PIN-SCOPE-1): the SAFETY BUDGET (m_playRequestedSeconds, which every wait derives
 # its wall-clock net from) and the engine pace (m_playPaceFps, which the admission and the receipt oracle read) are
-# written only at the two reviewed programmaticPlay sites (the adopted running Play, the admitted Play), each from the
+# written only for a newly admitted programmaticPlay request, each from the
 # gate's own values. Anywhere else -- a stray `m_playRequestedSeconds = 3600;` after the gate -- fails the scan.
 # member -> (the only allowed assignment, {function: count})
 PINNED_BUDGET_WRITES = {
-    "m_playRequestedSeconds": (re.compile(r"\s*=\s*requestedSeconds\s*;"), {"MainWindow::programmaticPlay": 2}),
-    "m_playPaceFps": (re.compile(r"\s*=\s*verdict\.paceFps\s*;"), {"MainWindow::programmaticPlay": 2}),
+    "m_playRequestedSeconds": (re.compile(r"\s*=\s*requestedSeconds\s*;"), {"MainWindow::programmaticPlay": 1}),
+    "m_playPaceFps": (re.compile(r"\s*=\s*verdict\.paceFps\s*;"), {"MainWindow::programmaticPlay": 1}),
 }
 _SCALAR_WRITE_AFTER = re.compile(_WRITE_OP)   # r31: the shared rule (a parenthesised budget write is a write too)
 
@@ -1352,8 +1417,10 @@ def _scan_verdict_latch(blank: str) -> list[str]:
 # main.cpp: the process-level pins. Each statement (comment-stripped, whitespace-normalised, literals kept) must occur
 # exactly once in main.cpp.
 PINNED_MAIN_STATEMENTS = (
-    # an automation run opens a RUN-SCOPED settings store before anything reads a setting (and fails closed without one)
+    # an automation run opens a RUN-SCOPED settings store before anything reads a setting (and fails closed without one);
+    # IN-APP-BATCH-PROCESSING-1: --receipt-parity builds a MainWindow, so it is an automation run too
     "const bool automationRun = hasPlaybackProfileFlag(argc, argv) || hasGuiPlaybackSmokeFlag(argc, argv) "
+    "|| hasReceiptParityFlag(argc, argv) "
     "|| qEnvironmentVariableIntValue(\"MLVAPP_AUTOPLAY_SECONDS\") > 0;",
     "automationSettingsDir = automation_settings::isolate( QString::fromLocal8Bit(qgetenv(\"MLVAPP_AUTOMATION_SETTINGS_DIR\")), "
     "&automationSettingsDirCreated);",

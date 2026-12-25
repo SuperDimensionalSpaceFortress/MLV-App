@@ -126,6 +126,24 @@ void processingSetBlackAndWhiteLevel(processingObject_t * processing,
     if (mlvWhiteLevel >= 0) {
         processing->white_level = static_cast<int>((mlvWhiteLevel << bits_shift) * 0.993);
     }
+    const double span = static_cast<double>(processing->white_level - processing->black_level);
+    if (span <= 0.0) {
+        for (int i = 0; i < 65536; ++i) {
+            processing->pre_calc_levels[i] = (static_cast<double>(i - processing->black_level) > 0.0) ? 65535 : 0;
+        }
+        return;
+    }
+    const double stretch = 65535.0 / span;
+    for (int i = 0; i < 65536; ++i) {
+        const double scaled = static_cast<double>(i - processing->black_level) * stretch;
+        if (scaled <= 0.0) {
+            processing->pre_calc_levels[i] = 0;
+        } else if (scaled >= 65535.0) {
+            processing->pre_calc_levels[i] = 65535;
+        } else {
+            processing->pre_calc_levels[i] = static_cast<uint16_t>(scaled);
+        }
+    }
 }
 
 void processingSetBlackLevel(processingObject_t * processing, float mlvBlackLevel, int mlvBitDepth)
@@ -210,7 +228,14 @@ int processingWhiteBalanceControlsForAsShotNeutral(const double[3], int *, int *
     return 0; /* console tests never open a clip; only WB_CUSTOM DNG sequences reach the fit (pipeline test covers it) */
 }
 
+int getMlvDngOpenTimeWbAnchor(const mlvObject_t *, int *, int *)
+{
+    return 0;
+}
+
 void getMlvRawFrameFloat(mlvObject_t *, uint64_t, float *) {}
+/* RAW-LEVELS-AUTO-DETECT-1: console tests feed the validator through its reader seam; the default reader reads nothing. */
+int getMlvRawFrameUint16Uncached(mlvObject_t *, uint64_t, uint16_t *) { return 1; }
 int getMlvRawFrameProcessedUint16(mlvObject_t *, uint64_t, uint16_t *, int * bit_shift)
 {
     if (bit_shift) {
@@ -265,6 +290,37 @@ int get_area_average_downscale_thumnail_with_processing_cachefree(mlvObject_t * 
     return 1;
 }
 
+int prepare_area_average_downscale_thumnail_source_cachefree(mlvObject_t * video, int, int downscale_factor, int,
+                                                             processingObject_t *, const mlv_processed_thumbnail_settings_t *,
+                                                             uint16_t * out_downscaled_rgb16)
+{
+    if (!out_downscaled_rgb16) {
+        return 0;
+    }
+    const int divisor = downscale_factor > 0 ? downscale_factor : 1;
+    const int width = video && video->RAWI.xRes > 0 ? video->RAWI.xRes / divisor : 1;
+    const int height = video && video->RAWI.yRes > 0 ? video->RAWI.yRes / divisor : 1;
+    const std::size_t count = static_cast<std::size_t>(width * height * 3);
+    for (std::size_t i = 0; i < count; ++i) {
+        out_downscaled_rgb16[i] = 32768u;
+    }
+    return 1;
+}
+
+int render_area_average_downscale_thumnail_from_prepared_rgb16(int, int raw_w, int raw_h, int downscale_factor, int,
+                                                               processingObject_t *, const processingObject_t *,
+                                                               const mlv_processed_thumbnail_settings_t *,
+                                                               const uint16_t *, unsigned char * out_buffer)
+{
+    if (!out_buffer || downscale_factor <= 0) {
+        return 0;
+    }
+    const int width = raw_w > 0 ? raw_w / downscale_factor : 1;
+    const int height = raw_h > 0 ? raw_h / downscale_factor : 1;
+    std::memset(out_buffer, 128, static_cast<std::size_t>(width * height * 3));
+    return 1;
+}
+
 void findMlvWhiteBalance(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
 {
     if (wbTemp) {
@@ -275,7 +331,7 @@ void findMlvWhiteBalance(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * 
     }
 }
 
-void findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
+int findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
 {
     if (wbTemp) {
         *wbTemp = 6000;
@@ -283,9 +339,10 @@ void findMlvWhiteBalanceAtAnalysisLevels(mlvObject_t *, uint64_t, int, int, int 
     if (wbTint) {
         *wbTint = 0;
     }
+    return 1;
 }
 
-void findMlvWhiteBalanceIsolated(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
+int findMlvWhiteBalanceIsolated(mlvObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
 {
     if (wbTemp) {
         *wbTemp = 6000;
@@ -293,6 +350,18 @@ void findMlvWhiteBalanceIsolated(mlvObject_t *, uint64_t, int, int, int * wbTemp
     if (wbTint) {
         *wbTint = 0;
     }
+    return 1;
+}
+
+int findMlvWhiteBalanceIsolatedWithProcessing(mlvObject_t *, const processingObject_t *, uint64_t, int, int, int * wbTemp, int * wbTint, int)
+{
+    if (wbTemp) {
+        *wbTemp = 6000;
+    }
+    if (wbTint) {
+        *wbTint = 0;
+    }
+    return 1;
 }
 
 void wb_convert(wb_convert_info_t * wb_info, float *, int, int, int)

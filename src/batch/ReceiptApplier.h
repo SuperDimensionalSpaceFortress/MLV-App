@@ -7,6 +7,7 @@
 #include "LookAssistAnalysis.h"
 
 class ReceiptSettings;
+namespace rawlevels { struct Policy; }
 
 /* Applies parsed ReceiptSettings to the runtime mlvObject_t / processingObject_t
  * using the same C API calls the GUI's setSliders() triggers through its
@@ -25,9 +26,22 @@ public:
      * applyToMlv and ReceiptGradeApplier::applyGrade; idempotent. */
     static void clampToGuiRanges(ReceiptSettings *receipt);
 
+    /* rawLevels (RAW-LEVELS-AUTO-DETECT-1): when given, the RAW levels are validated and fixed into the receipt by
+     * rawlevels::resolveReceiptRawLevels right after the dual-ISO sanitizer (as setSliders does) and logged as
+     * "[BATCH] RAW_LEVELS ..."; nullptr = no validation. */
     static void applyToMlv(ReceiptSettings *receipt,
                             mlvObject_t *mlvObject,
-                            processingObject_t *processingObject);
+                            processingObject_t *processingObject,
+                            const rawlevels::Policy *rawLevels = nullptr);
+
+    /* Canonical raw black/white level application from receipt to mlvObject + llrawproc + processingObject
+     * (native-range clamp, black/white pair clamp, 16-bit processing bit-depth scaling, DNG level reset).
+     * When resetUnsetToOriginal is true (e.g. Look Assist RevertBaseline), -1 receipt levels restore the
+     * clip's original header defaults instead of leaving a prior runtime override intact. */
+    static void applyRawLevelsToRuntime(ReceiptSettings *receipt,
+                                        mlvObject_t *mlvObject,
+                                        processingObject_t *processingObject,
+                                        bool resetUnsetToOriginal = false);
 
     /* Read back actual runtime state from mlvObject/processingObject and
      * print a structured [BATCH] FINGERPRINT line via BatchLogger.
@@ -99,7 +113,8 @@ public:
                                        int downscaleFactor,
                                        int cpuCores,
                                        lookassist::LookAssistStats *out,
-                                       int *validSamples = nullptr);
+                                       int *validSamples = nullptr,
+                                       const std::function<void(int completed, int total)> &progressCallback = nullptr);
 
     /* The same processed thumbnail at an explicit exposure AND white balance (temperature in K, tint in
      * receipt units), through a private clone: the exposure at the PLANNED stops (the preset's, without the
@@ -149,6 +164,77 @@ public:
                                                                                 int thumbWidth,
                                                                                 int thumbHeight,
                                                                                 int cpuCores);
+
+    /* 8-bit raw-thumbnail white ceiling (85% linear headroom below the thumbnail's actual output white level:
+     * HQ Dual-ISO dng output levels when llrpHQDualIso is active, otherwise unscaled RAWI levels). */
+    static double lookAssistRawThumbnailWhiteCeiling(mlvObject_t *mlvObject);
+
+    /* ---- LOOK-ASSIST-DYNAMIC-1: Dynamic / Time-Keyframed Look Assist ---- */
+    struct DynamicLookAssistFrameState
+    {
+        bool initialized = false;
+        int lastExposure = 0;
+        int lastTemperature = 6000;
+        int lastTint = 0;
+    };
+
+    /* Samples a clip across [cutIn0, cutOut0] using one cache-free processed thumbnail per sample
+     * frame (read-only on llrawproc), estimating highlight-protected exposure deltas and neutral-patch /
+     * balance WB updates, then builds a smooth anti-pump keyframe curve via buildLookAssistKeyframeCurve.
+     * Safe to run on a background worker thread with a private mlvObject_t / processingObject_t. */
+    static bool sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
+                                             const processingObject_t *baseProcessing,
+                                             int cutIn0,
+                                             int cutOut0,
+                                             const lookassist::LookAssistKeyframe &anchorKeyframe,
+                                             const lookassist::LookAssistWhiteBalanceBounds &wbBounds,
+                                             int downscaleFactor,
+                                             int cpuCores,
+                                             const lookassist::LookAssistDynamicConfig &cfg,
+                                             lookassist::LookAssistKeyframeCurve *outCurve,
+                                             const std::function<bool()> &isCancelled = nullptr,
+                                             const std::function<void(int completed, int total)> &progressCallback = nullptr,
+                                             const std::vector<mlvObject_t *> &parallelMlvObjects = {},
+                                             bool *allSamplesMeasured = nullptr);
+
+    /* Evaluates curve at frameIndex and pushes exposure + white balance to processingObject only when
+     * the quantized (exposure, temperature, tint) triple changed relative to *state. Returns true iff
+     * processingObject was updated. */
+    static bool applyDynamicLookAssistForFrame(const lookassist::LookAssistKeyframeCurve &curve,
+                                               processingObject_t *processingObject,
+                                               int frameIndex,
+                                               DynamicLookAssistFrameState *state);
+
+    /* Shared batch-export gate for Dynamic Look Assist (used by both rendered video and CinemaDNG
+     * export): returns true and populates *outCurve only when headless Look Assist actually applied
+     * (so MLVAPP_NO_LOOK_ASSIST=1 or safety fallback disables Dynamic keyframes consistently in both
+     * export paths), Look Assist + Dynamic are enabled on receipt, and the receipt holds a valid
+     * multi-keyframe dynamic curve. */
+    static bool resolveBatchDynamicLookAssistCurve(bool lookAssistApplied,
+                                                   ReceiptSettings *receipt,
+                                                   lookassist::LookAssistKeyframeCurve *outCurve);
+
+    /* RAII guard that binds an explicit Dynamic Look Assist processingObject_t as the
+     * active thread-local processing override during rendered export frame decode, so
+     * reopened Dynamic CinemaDNG sequences do not double-apply their embedded DNG
+     * BaselineExposure/AsShotNeutral on top of the active Dynamic Look Assist curve
+     * (1:1 parity with GUI preview). */
+    struct ScopedDynamicExportOverride
+    {
+        processingObject_t *prev = nullptr;
+        bool active = false;
+        ScopedDynamicExportOverride(bool enable, processingObject_t *proc)
+            : active(enable && proc != nullptr)
+        {
+            if( active ) prev = mlvSetThreadLocalProcessingOverride( proc );
+        }
+        ~ScopedDynamicExportOverride()
+        {
+            if( active ) mlvSetThreadLocalProcessingOverride( prev );
+        }
+        ScopedDynamicExportOverride(const ScopedDynamicExportOverride &) = delete;
+        ScopedDynamicExportOverride &operator=(const ScopedDynamicExportOverride &) = delete;
+    };
 
 private:
     ReceiptApplier() = delete; /* Pure static — no instances */

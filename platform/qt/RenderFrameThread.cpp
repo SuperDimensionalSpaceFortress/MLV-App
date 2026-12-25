@@ -7,10 +7,13 @@
 
 #include "RenderFrameThread.h"
 
+#include "BadFramePlaybackPolicy.h"
 #include "DecodeWorker.h"
 #include "Debayered16ReconReusePolicy.h"
 #include "GpuDebayer.h"
+#include "GpuDisplayWindow.h"
 #include "Phase3Breadcrumbs.h"
+#include "PlaybackBackend.h"
 #include "PlaybackFrameRange.h"
 #include "GpuPreviewHostRoute.h"
 #include "PlaybackQualityPolicy.h"
@@ -19,6 +22,7 @@
 #include "ReconWorkerSplit.h"
 #include "ResizeStillDrawingWait.h"
 
+#include "../../src/batch/ReceiptGradeMapping.h"
 #include "../../src/batch/WorkerThreadCount.h"
 #include "../../src/debayer/debayer.h"
 #include "../../src/mlv/llrawproc/llrawproc.h"
@@ -32,6 +36,64 @@
 #include <QDateTime>
 #include <QMutexLocker>
 #include <QStringList>
+
+namespace
+{
+struct ScopedThreadProcessingOverride
+{
+    processingObject_t *prev = nullptr;
+    bool active = false;
+
+    explicit ScopedThreadProcessingOverride( processingObject_t *overrideProc )
+    {
+        if( overrideProc )
+        {
+            prev = mlvSetThreadLocalProcessingOverride( overrideProc );
+            active = true;
+        }
+    }
+
+    ~ScopedThreadProcessingOverride()
+    {
+        if( active )
+        {
+            mlvSetThreadLocalProcessingOverride( prev );
+        }
+    }
+
+    ScopedThreadProcessingOverride( const ScopedThreadProcessingOverride & ) = delete;
+    ScopedThreadProcessingOverride &operator=( const ScopedThreadProcessingOverride & ) = delete;
+};
+
+bool releaseSlotRetainedDeviceBayer(
+    const uint16_t * &deviceBayer16,
+    int &width,
+    int &height,
+    uint64_t &token,
+    int &offloadSlot,
+    uint64_t &offloadLaunchSeq,
+    bool &inputUnverified )
+{
+    const bool retired = playback_amaze_offload::tryRetireRetainedBayerItem(
+        token,
+        offloadSlot,
+        offloadLaunchSeq,
+        inputUnverified,
+        []( int slot, uint64_t launchSeq ) {
+            return gpuAmazeDebayerWaitDeviceSlot( slot, launchSeq );
+        },
+        []( uint64_t t ) {
+            return llrpGpuPlaybackReconReleaseRetainedDeviceBayer16( t ) != 0;
+        } );
+    if( retired )
+    {
+        deviceBayer16 = nullptr;
+        width = 0;
+        height = 0;
+    }
+    return retired;
+}
+} // namespace
 
 #include <algorithm>
 #include <atomic>
@@ -127,53 +189,14 @@ qint64 stagePixelCount( int width, int height )
     return static_cast<qint64>( width ) * static_cast<qint64>( height );
 }
 
-bool playbackFrameWithinLookaheadWindow( uint32_t frameNumber,
-                                         int activePlaybackTarget,
-                                         int cutInFrame,
-                                         int cutOutFrame,
-                                         int lookaheadDepth,
-                                         bool loopEnabled )
-{
-    if( activePlaybackTarget < 0 || lookaheadDepth < 0 ) return true;
-
-    const int frame = static_cast<int>( frameNumber );
-    const int depth = std::max( 0, lookaheadDepth );
-    if( frame == activePlaybackTarget ) return true;
-
-    if( cutOutFrame < cutInFrame )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    const int cutIn = std::max( 0, cutInFrame );
-    const int cutOut = std::max( cutIn, cutOutFrame );
-    if( activePlaybackTarget < cutIn || activePlaybackTarget > cutOut
-     || frame < cutIn || frame > cutOut )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= activePlaybackTarget + depth;
-    }
-
-    if( !loopEnabled )
-    {
-        return frame >= activePlaybackTarget
-            && frame <= std::min( cutOut, activePlaybackTarget + depth );
-    }
-
-    const int loopSpan = cutOut - cutIn + 1;
-    if( loopSpan <= 0 ) return frame == activePlaybackTarget;
-
-    int distance = frame - activePlaybackTarget;
-    if( distance < 0 ) distance += loopSpan;
-    return distance >= 0 && distance <= depth;
-}
+// playbackFrameWithinLookaheadWindow lives in PlaybackSlotRelease.h (EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1 r2).
 
 bool isGpuPlaybackReconTimingTelemetryKey( const QString &key )
 {
     return key.startsWith( QStringLiteral("llrawproc_") )
         || key.startsWith( QStringLiteral("dual_iso_full20_") )
         || key.startsWith( QStringLiteral("cpu_dualiso_recon_") )
+        || key.startsWith( QStringLiteral("gpu_dualiso_recon_") )
         || key == QStringLiteral("render_thread_recon_worker_llrawproc_total_ms")
         || key == QStringLiteral("render_thread_recon_worker_llrawproc_dual_iso_ms")
         || key == QStringLiteral("gpu_playback_recon_env_enabled")
@@ -984,6 +1007,7 @@ bool assignGpuPlaybackReconTextureState(
         destination.isBright[i] = source.is_bright[i];
     }
     destination.applyDither = source.apply_dither != 0;
+    destination.reducedIsoNotch = source.reduced_iso_notch != 0;
     destination.processingGeneration = processingGeneration;
     destination.frameId = source.frame_id;
     destination.lutGeneration = source.lut_generation;
@@ -1058,12 +1082,25 @@ RenderFrameThread::~RenderFrameThread()
         delete m_reconWorker;
         m_reconWorker = nullptr;
     }
+    {
+        QMutexLocker locker( &m_mutex );
+        for( FrameSlot &slot : m_frameSlots )
+        {
+            enqueueSlotRetainedBayerReleaseLocked( slot );
+        }
+        drainPendingRetainedBayerReleasesLocked( locker );
+    }
 }
 
 //Init all objects
 void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageHeight)
 {
     QMutexLocker locker(&m_mutex);
+    for( FrameSlot &slot : m_frameSlots )
+    {
+        enqueueSlotRetainedBayerReleaseLocked( slot );
+    }
+    drainPendingRetainedBayerReleasesLocked( locker );
     m_frameReady = false;
     m_renderRequests.clear();
     m_decodeRequests.clear();
@@ -1120,6 +1157,7 @@ void RenderFrameThread::init(mlvObject_t *pMlvObject, int imageWidth, int imageH
         slot.resetMetadata();
         slot.state.store( SlotState::Idle, std::memory_order_release );
     }
+    gpuAmazeDebayerResetOffloadRing();
 }
 
 void RenderFrameThread::setGpuPlaybackReconTextureLutSnapshotGeneration(
@@ -1154,6 +1192,14 @@ void RenderFrameThread::setGpuPlaybackReconTextureLutSnapshotGeneration(
 }
 
 //Start rendering
+uint32_t RenderFrameThread::sourceFrameFor( uint32_t requested ) const
+{
+    if( !m_pMlvObject ) return requested;
+    const int64_t source = BadFramePlaybackPolicy::sourceFrameFor(
+        static_cast<int64_t>( requested ), mlvResolveDisplayFrame( m_pMlvObject, requested ) );
+    return static_cast<uint32_t>( source );
+}
+
 void RenderFrameThread::renderFrame(uint32_t frameNumber,
                                     OutputMode outputMode,
                                     bool useGpuBilinearDebayer,
@@ -1192,6 +1238,7 @@ void RenderFrameThread::renderFrame(uint32_t frameNumber,
     request.phase3Mode = phase3Mode();
     request.presentationContext = presentationContext;
     request.presentationPreparationOptions = presentationPreparation;
+    request.dynamicLookOverride = presentationContext.dynamicLookOverride;
     if( requestStateTelemetry )
     {
         request.renderThreadRenderingAtRequest = m_renderingFrame;
@@ -1634,11 +1681,13 @@ bool RenderFrameThread::hasReadyPlaybackLookaheadFrame( uint32_t frameNumber,
     {
         const FrameSlot &slot = m_frameSlots[i];
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
-        if( slot.frameNumber == frameNumber
-         && slot.presentationContext.playbackLookaheadRequest
-         && slot.presentationContext.presentationGeneration == activeGeneration )
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: published is slot.ready alone; Phase 3 off leaves the state Idle
+        if( playbackLookaheadSlotPublishedFor( slot.ready,
+                                               slot.presentationContext.playbackLookaheadRequest,
+                                               slot.presentationContext.presentationGeneration,
+                                               activeGeneration,
+                                               slot.frameNumber,
+                                               frameNumber ) )
         {
             return true;
         }
@@ -1705,9 +1754,9 @@ int RenderFrameThread::prunePlaybackLookaheadOutsideForwardWindow(
     for( int i = 0; i < static_cast<int>( m_frameSlots.size() ); ++i )
     {
         FrameSlot &slot = m_frameSlots[i];
+        // EVERY-FRAME-PHASE3-OFF-LOOKAHEAD-IDLE-STALL-1: a published slot is slot.ready alone (Phase 3 off leaves it Idle);
+        // acquireReadySlotLocked clears ready, so a presenting slot never passes this test
         if( !slot.ready ) continue;
-        if( slot.state.load( std::memory_order_acquire ) != SlotState::Ready )
-            continue;
         if( !slot.presentationContext.playbackLookaheadRequest
          || slot.presentationContext.presentationGeneration != activeGeneration )
         {
@@ -1771,9 +1820,17 @@ int RenderFrameThread::cancelPlaybackPresentationRequests( uint64_t presentation
         ++cancelled;
     }
 
+    drainPendingRetainedBayerReleasesLocked( locker );
+    if( cancelled > 0 ) gpuAmazeDebayerResetOffloadRing();
     m_frameReady = (findLatestReadySlotLocked() >= 0);
     m_waitCondition.wakeAll();
     return cancelled;
+}
+
+void RenderFrameThread::drainPendingRetainedBayerReleases( void )
+{
+    QMutexLocker locker( &m_mutex );
+    drainPendingRetainedBayerReleasesLocked( locker );
 }
 
 uint64_t RenderFrameThread::decodeRequestsIssuedCount() const
@@ -1851,15 +1908,7 @@ bool RenderFrameThread::acquireReadySlotLocked( ReadyFrame *frame,
                                  older.frameNumber,
                                  older.requestSerial,
                                  "phase3-stale-ready" );
-            if( older.gpuPlaybackReconTextureRetainedDeviceToken != 0 )
-            {
-                llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(
-                    older.gpuPlaybackReconTextureRetainedDeviceToken );
-                older.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
-                older.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
-                older.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
-                older.gpuPlaybackReconTextureRetainedDeviceToken = 0;
-            }
+            enqueueSlotRetainedBayerReleaseLocked( older );
             older.ready = false;
             older.presenting = false;
         }
@@ -2144,6 +2193,7 @@ bool RenderFrameThread::phase3WorkInFlightLocked( void ) const
     // (lock() and isIdle() wait it out before a clip change or a raw-level change). r3 (U-02): a clip close drops the
     // queued ones itself (detachClipBeforeFree)
     if( m_warmRunning ) return true;
+    if( m_retainedBayerDrainActive ) return true;
     const bool reconWorkQueued =
         std::any_of( m_reconRequests.begin(), m_reconRequests.end(),
                      []( const ReconQueueEntry &entry ) { return !entry.warm; } );
@@ -2253,6 +2303,7 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
                          entry.request.requestSerial,
                          "phase3-3b-decoding" );
 
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Decode, &overlapClock );
     FrameSlot &slot = m_frameSlots[entry.slotIndex];
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
@@ -2279,14 +2330,35 @@ void RenderFrameThread::decodeFrameForWorker( const DecodeQueueEntry &entry )
     if( rawPixelCount > 0 && m_pMlvObject )
     {
         const double rawStart = mlv_stage_timing_now();
-        slot.reconProvenance.acquisitionSucceeded =
-            getMlvRawFrameUint16( m_pMlvObject,
-                                  entry.request.frameNumber,
-                                  slot.rawImage16.data() ) == 0;
+        /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: decode the SOURCE frame (a known-bad request reads the previous good
+         * frame). A first-time failure marks the frame bad in the core, so a re-resolve gives the substitute; through
+         * a damaged span that repeats until an intact frame decodes. If nothing decodes the slot is zeroed: a stale
+         * slot is never shown as a new frame. */
+        /* r1 pass-2 A1: a damaged span may need several steps back; each step is a frame newly found bad (bounded).
+         * r2: the loop is BadFramePlaybackPolicy::acquireHeldFrame, which the pipeline row CorruptFramePlayback.
+         * R2_A1_DamagedSpanHoldsTheIntactFrame runs against the real reader. */
+        int64_t acquiredSource = entry.request.frameNumber;
+        slot.reconProvenance.acquisitionSucceeded = BadFramePlaybackPolicy::acquireHeldFrame(
+            static_cast<int64_t>( entry.request.frameNumber ),
+            [this]( int64_t requested ) -> int64_t
+            { return static_cast<int64_t>( sourceFrameFor( static_cast<uint32_t>( requested ) ) ); },
+            [this, &slot]( int64_t source ) -> bool
+            {
+                return getMlvRawFrameUint16( m_pMlvObject, static_cast<uint64_t>( source ),
+                                             slot.rawImage16.data() ) == 0;
+            },
+            &acquiredSource,
+            BadFramePlaybackPolicy::heldFrameStepBound( static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ) ) );
+        slot.rawImage16SourceFrame = static_cast<uint32_t>( acquiredSource );
+        if( !slot.reconProvenance.acquisitionSucceeded )
+        {
+            std::fill( slot.rawImage16.begin(), slot.rawImage16.end(), static_cast<uint16_t>( 0 ) );
+        }
         /* PLAYBACK-LJ92-DECODE-THROUGHPUT-1: these thread-locals live on THIS thread; drawFrame reads the snapshot. */
         captureRawUint16DecodeTelemetry( slot.rawDecodeTelemetry,
                                          ( mlv_stage_timing_now() - rawStart ) * 1000.0 );
     }
+    overlapWork.end();
     const double decodeEndStageTime = mlv_stage_timing_now();
     if( playbackSmokeTimelineTelemetryEnabled() )
     {
@@ -2349,12 +2421,21 @@ bool RenderFrameThread::takeReconRequestForWorker( ReconQueueEntry *entry )
     QMutexLocker locker( &m_mutex );
     const bool exclusive = playbackOverlapReconExclusiveEnabled();
     bool heldForRender = false;
-    while( !m_reconWorkerStop && !m_stop
-        && ( m_reconRequests.empty()
-          || !playback_overlap::reconMayStart( exclusive,
-                                               m_renderingFrame,
-                                               !m_processReadySlots.empty() ) ) )
+    uint64_t seenReleaseSeq = 0;
+    while( !m_reconWorkerStop && !m_stop )
     {
+        if( m_pendingRetainedBayerReleases.workerShouldDrainBeforeWait( seenReleaseSeq ) )
+        {
+            drainPendingRetainedBayerReleasesLocked( locker );
+            continue;
+        }
+        if( !m_reconRequests.empty()
+         && playback_overlap::reconMayStart( exclusive,
+                                              m_renderingFrame,
+                                              !m_processReadySlots.empty() ) )
+        {
+            break;
+        }
         if( !m_reconRequests.empty() ) heldForRender = true;
         m_reconWaitCondition.wait( &m_mutex );
     }
@@ -2410,6 +2491,12 @@ void RenderFrameThread::detachClipBeforeFree( void )
     // taken between the barrier and here: m_warmRunning is cleared before the worker's slot -1 completion wakes us
     while( m_warmRunning ) m_waitCondition.wait( &m_mutex );
     m_pMlvObject = nullptr;
+    for( FrameSlot &slot : m_frameSlots )
+    {
+        enqueueSlotRetainedBayerReleaseLocked( slot );
+    }
+    drainPendingRetainedBayerReleasesLocked( locker );
+    gpuAmazeDebayerResetOffloadRing();
 }
 
 /* PLAYBACK-STARTUP-WAIT-S1-RECON-WARM-RUN-1 Row W: the paused warm, on the recon worker that will run Play frame 0
@@ -2434,8 +2521,10 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
     }
     else
     {
+        // CPU-AMAZE-FULL-RES-OVERLAP-1: only here, so a warm that is skipped is no recon work
+        playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );
         done.outcome = playback_recon_warm_run::run( m_pMlvObject,
-                                                     entry.request.frameNumber,
+                                                     sourceFrameFor( entry.request.frameNumber ),
                                                      entry.warmScale,
                                                      m_imageWidth,
                                                      m_imageHeight,
@@ -2464,15 +2553,13 @@ void RenderFrameThread::warmReconForWorker( const ReconQueueEntry &entry,
 void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                                              llrawprocWorkerState_t *workerState )
 {
-    /* CPU-S1-FS-SPIKE-TEAM-PARTITION-1: the Phase-3 recon runs HERE, on the ReconWorker thread,
-     * whose OpenMP team is the libgomp default (nothing sets it; the render thread's
-     * omp_set_num_threads binds to the render thread only). Only when
-     * MLVAPP_PLAYBACK_RECON_OMP_THREADS is set is this thread's team sized (lower-only), before
-     * the frame's llrawproc; unset, no call and no change. */
-    const int reconTeamRequest = mlvappPlaybackReconTeamRequest();
-    if( reconTeamRequest > 0 )
+    /* CPU-S1-FS-SPIKE-TEAM-PARTITION-1 / Wave F4a: size the ReconWorker's OpenMP team to the
+     * recon-side count (lower-only) before llrawproc so ReconWorker and PlaybackPrepThread do
+     * not oversubscribe the CPU's logical threads concurrently. */
+    (void)mlvappApplyPlaybackOpenMpThreadCount( mlvappPlaybackReconWorkerThreadCount() );
     {
-        (void)mlvappApplyPlaybackOpenMpThreadCount( reconTeamRequest );
+        QMutexLocker locker( &m_mutex );
+        drainPendingRetainedBayerReleasesLocked( locker );
     }
     if( entry.warm )
     {
@@ -2531,6 +2618,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                          entry.request.frameNumber,
                          entry.request.requestSerial,
                          "phase3-3c-recon" );
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Recon, &overlapClock );
     stampReconStage( "phase3_recon_after_state_transitions_stage_time" );
 
     const size_t rawPixelCount =
@@ -2570,6 +2658,8 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                 QStringLiteral("GPU playback recon no-readback request was not armed");
         }
         stampReconStage( "phase3_recon_before_scope_setup_stage_time" );
+        const playback_backend::OpenGlReconScope glReconScope(
+            allowGpuPlaybackReconTexturePrepareOnly && GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread() );
         const GpuPlaybackReconScope gpuPlaybackReconScope(
             entry.request.presentationContext.playbackActive );
         const GpuPlaybackReconTexturePresentScope gpuPlaybackReconTexturePresentScope(
@@ -2660,9 +2750,11 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                                 .arg( llrpGpuPlaybackReconLastRunRcForTesting() );
                         if( reducedRc < 0 )
                         {
-                            (void)getMlvRawFrameUint16( m_pMlvObject,
-                                                        entry.request.frameNumber,
-                                                        slot.rawImage16.data() );
+                            slot.rawImage16SourceFrame = sourceFrameFor( entry.request.frameNumber );
+                            slot.reconProvenance.acquisitionSucceeded =
+                                getMlvRawFrameUint16( m_pMlvObject,
+                                                      slot.rawImage16SourceFrame,
+                                                      slot.rawImage16.data() ) == 0;
                         }
                     }
                 }
@@ -2704,8 +2796,15 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         else
         {
             mlvDualIsoPreviewScaleRecon_t reducedPlan;
+            /* CPU-SCALE8-CONSUMER-SCOPE-1 (G1): planned at the scale this frame's
+             * consumer accepts. processed8 keeps the playback scale; only an
+             * admitted debayered16 request maps x8 to the x4 recon. */
+            const int cpuReducedPlanScale = cpuReducedReconPlanScale(
+                entry.request.outputMode == OutputDebayered16
+                    && reconContext.cpuDebayered16HonourScaleAdmitted,
+                reconContext.playbackScaleFactor );
             if( mlvDualIsoPreviewScaleReconPlan( m_pMlvObject,
-                                                 reconContext.playbackScaleFactor,
+                                                 cpuReducedPlanScale,
                                                  &reducedPlan ) )
             {
                 const size_t reducedWords =
@@ -2748,9 +2847,11 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
                         {
                             /* The full-res fixes already ran in place: start the
                              * full-resolution recon from a fresh decode. */
-                            (void)getMlvRawFrameUint16( m_pMlvObject,
-                                                        entry.request.frameNumber,
-                                                        slot.rawImage16.data() );
+                            slot.rawImage16SourceFrame = sourceFrameFor( entry.request.frameNumber );
+                            slot.reconProvenance.acquisitionSucceeded =
+                                getMlvRawFrameUint16( m_pMlvObject,
+                                                      slot.rawImage16SourceFrame,
+                                                      slot.rawImage16.data() ) == 0;
                         }
                     }
                 }
@@ -3009,25 +3110,86 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
             stampReconStage( "phase3_recon_after_prepared_state_snapshot_stage_time" );
             stampReconStage( "phase3_recon_before_candidate_validation_stage_time" );
             if( gpuPlaybackReconTextureInputAvailable
+             && ( !playback_backend::openGlComputeRequested() || prepareOnlyUsed )
              && gpuPlaybackReconTextureStateSnapshotOk
              && gpuPlaybackReconTextureBayerSnapshotCopied )
             {
                 slot.gpuPlaybackReconTextureNoReadbackCandidate = true;
+                slot.gpuPlaybackReconAmazeOffloadSlot = -1;
+                slot.gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+                slot.gpuPlaybackReconAmazeInputUnverified = false;
+                if( entry.request.presentationContext.playbackActive
+                 && entry.request.presentationContext.gpuPlaybackReconAmazeTexturePresentAdmitted
+                 && !outputValidationRequired
+                 && slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
+                 && slot.gpuPlaybackReconTextureRetainedDeviceBayer16 != nullptr
+                 && gpuAmazeDebayerOffloadEnabledByEnvironment() )
+                {
+                    const int blackLevel =
+                        m_pMlvObject ? getMlvBlackLevel( m_pMlvObject ) : 0;
+                    const std::array<double, 3> wbMultipliers =
+                        normalizedWbMultipliers6500();
+                    const bool reducedTexture = playbackReconTextureIsReduced(
+                        slot.gpuPlaybackReconTextureRetainedDeviceWidth,
+                        slot.gpuPlaybackReconTextureRetainedDeviceHeight,
+                        m_imageWidth,
+                        m_imageHeight );
+                    const bool reducedHnyquist =
+                        playbackReducedHnyquistWanted( reducedTexture );
+                    int offloadSlot = -1;
+                    quint64 offloadLaunchSeq = 0;
+                    bool inputDrainVerified = true;
+                    QString offloadReason;
+                    if( gpuAmazeDebayerLaunchPostWbToDeviceSlot(
+                            slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
+                            entry.request.requestSerial,
+                            slot.gpuPlaybackReconTextureRetainedDeviceWidth,
+                            slot.gpuPlaybackReconTextureRetainedDeviceHeight,
+                            blackLevel,
+                            wbMultipliers.data(),
+                            reducedHnyquist,
+                            &offloadSlot,
+                            &offloadLaunchSeq,
+                            &offloadReason,
+                            &inputDrainVerified ) )
+                    {
+                        slot.gpuPlaybackReconAmazeOffloadSlot = offloadSlot;
+                        slot.gpuPlaybackReconAmazeOffloadLaunchSeq = offloadLaunchSeq;
+                    }
+                    else if( !inputDrainVerified )
+                    {
+                        slot.gpuPlaybackReconAmazeOffloadSlot = offloadSlot;
+                        slot.gpuPlaybackReconAmazeOffloadLaunchSeq = offloadLaunchSeq;
+                        slot.gpuPlaybackReconAmazeInputUnverified = true;
+                    }
+                }
             }
             else
             {
                 slot.gpuPlaybackReconTextureNoReadbackCandidate = false;
                 slot.gpuPlaybackReconTextureInputBayerFrame.clear();
                 slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16 = false;
-                if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0 )
+                if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
+                 || slot.gpuPlaybackReconAmazeOffloadSlot >= 0
+                 || slot.gpuPlaybackReconAmazeInputUnverified )
                 {
-                    llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(
-                        slot.gpuPlaybackReconTextureRetainedDeviceToken );
+                    if( !releaseSlotRetainedDeviceBayer(
+                            slot.gpuPlaybackReconTextureRetainedDeviceBayer16,
+                            slot.gpuPlaybackReconTextureRetainedDeviceWidth,
+                            slot.gpuPlaybackReconTextureRetainedDeviceHeight,
+                            slot.gpuPlaybackReconTextureRetainedDeviceToken,
+                            slot.gpuPlaybackReconAmazeOffloadSlot,
+                            slot.gpuPlaybackReconAmazeOffloadLaunchSeq,
+                            slot.gpuPlaybackReconAmazeInputUnverified ) )
+                    {
+                        overlapWork.end();
+                        {
+                            QMutexLocker locker( &m_mutex );
+                            enqueueSlotRetainedBayerReleaseLocked( slot );
+                        }
+                        overlapWork.begin();
+                    }
                 }
-                slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
-                slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
-                slot.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
-                slot.gpuPlaybackReconTextureRetainedDeviceToken = 0;
                 slot.gpuPlaybackReconTextureBayerFrame.clear();
                 slot.gpuPlaybackReconTextureState = GpuPlaybackReconTextureState();
                 if( gpuPlaybackReconTextureNoReadbackFallbackReason.isEmpty() )
@@ -3087,6 +3249,7 @@ void RenderFrameThread::reconFrameForWorker( const ReconQueueEntry &entry,
         }
         stampReconStage( "phase3_recon_after_metadata_insert_stage_time" );
     }
+    overlapWork.end();
 
     if( stageCsvEnabled )
     {
@@ -3260,11 +3423,13 @@ void RenderFrameThread::renderDecodedSlot( int slotIndex,
             mlv_stage_timing_now();
         m_activeRenderRequest = instrumentedRequest;
     }
+    playback_overlap::StageWorkSpan overlapWork( m_overlapMeter, playback_overlap::WorkStage::Render, &overlapClock );
     drawFrame( slotIndex,
                ( consumeDecodedRaw || consumeReconnedRaw )
                    ? m_frameSlots[slotIndex].rawImage16.data()
                    : nullptr,
                consumeReconnedRaw );
+    overlapWork.end();
     if( phase3Active )
     {
         m_frameSlots[slotIndex].phase3Mode = activePhase3Mode;
@@ -3607,6 +3772,14 @@ void RenderFrameThread::runPhase3( void )
         m_reconWorker->wait();
         delete m_reconWorker;
         m_reconWorker = nullptr;
+    }
+    {
+        QMutexLocker locker( &m_mutex );
+        for( FrameSlot &slot : m_frameSlots )
+        {
+            enqueueSlotRetainedBayerReleaseLocked( slot );
+        }
+        drainPendingRetainedBayerReleasesLocked( locker );
     }
 }
 
@@ -4020,19 +4193,62 @@ int RenderFrameThread::releaseRetiredPlaybackLookaheadSlotsLocked( uint64_t acti
     return released;
 }
 
+void RenderFrameThread::enqueueSlotRetainedBayerReleaseLocked( FrameSlot &slot )
+{
+    if( slot.gpuPlaybackReconTextureRetainedDeviceToken == 0
+     && slot.gpuPlaybackReconAmazeOffloadSlot < 0
+     && !slot.gpuPlaybackReconAmazeInputUnverified )
+    {
+        slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
+        slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
+        slot.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
+        slot.gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+        return;
+    }
+    PendingRetainedBayerRelease item;
+    item.deviceBayer16 = slot.gpuPlaybackReconTextureRetainedDeviceBayer16;
+    item.width = slot.gpuPlaybackReconTextureRetainedDeviceWidth;
+    item.height = slot.gpuPlaybackReconTextureRetainedDeviceHeight;
+    item.token = slot.gpuPlaybackReconTextureRetainedDeviceToken;
+    item.offloadSlot = slot.gpuPlaybackReconAmazeOffloadSlot;
+    item.offloadLaunchSeq = slot.gpuPlaybackReconAmazeOffloadLaunchSeq;
+    item.inputUnverified = slot.gpuPlaybackReconAmazeInputUnverified;
+    m_pendingRetainedBayerReleases.push( std::move( item ) );
+    m_reconWaitCondition.wakeOne();
+
+    slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
+    slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
+    slot.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
+    slot.gpuPlaybackReconTextureRetainedDeviceToken = 0;
+    slot.gpuPlaybackReconAmazeOffloadSlot = -1;
+    slot.gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+    slot.gpuPlaybackReconAmazeInputUnverified = false;
+}
+
+void RenderFrameThread::drainPendingRetainedBayerReleasesLocked( QMutexLocker<QMutex> &locker )
+{
+    m_pendingRetainedBayerReleases.drainSerialized(
+        locker,
+        m_retainedBayerDrainActive,
+        [&]() { m_waitCondition.wait( &m_mutex ); },
+        [&]() { m_waitCondition.wakeAll(); },
+        [&]( PendingRetainedBayerRelease &item ) {
+            return releaseSlotRetainedDeviceBayer(
+                item.deviceBayer16,
+                item.width,
+                item.height,
+                item.token,
+                item.offloadSlot,
+                item.offloadLaunchSeq,
+                item.inputUnverified );
+        } );
+}
+
 void RenderFrameThread::releaseSlotLocked( int slotIndex )
 {
     if( slotIndex < 0 || slotIndex >= static_cast<int>(m_frameSlots.size()) ) return;
     FrameSlot &slot = m_frameSlots[slotIndex];
-    if( slot.gpuPlaybackReconTextureRetainedDeviceToken != 0 )
-    {
-        llrpGpuPlaybackReconReleaseRetainedDeviceBayer16(
-            slot.gpuPlaybackReconTextureRetainedDeviceToken );
-        slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
-        slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
-        slot.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
-        slot.gpuPlaybackReconTextureRetainedDeviceToken = 0;
-    }
+    enqueueSlotRetainedBayerReleaseLocked( slot );
     const SlotState state = slot.state.load( std::memory_order_acquire );
     if( state == SlotState::Presenting )
     {
@@ -4112,6 +4328,9 @@ void RenderFrameThread::drawFrame( int slotIndex,
     int preservedGpuPlaybackReconTextureRetainedDeviceWidth = 0;
     int preservedGpuPlaybackReconTextureRetainedDeviceHeight = 0;
     uint64_t preservedGpuPlaybackReconTextureRetainedDeviceToken = 0;
+    int preservedGpuPlaybackReconAmazeOffloadSlot = -1;
+    uint64_t preservedGpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+    bool preservedGpuPlaybackReconAmazeInputUnverified = false;
     std::vector<uint16_t> preservedGpuPlaybackReconTextureBayerFrame;
     GpuPlaybackReconTextureState preservedGpuPlaybackReconTextureState;
     int preservedGpuPlaybackReconTextureBlackLevel = 0;
@@ -4172,10 +4391,19 @@ void RenderFrameThread::drawFrame( int slotIndex,
             slot.gpuPlaybackReconTextureRetainedDeviceHeight;
         preservedGpuPlaybackReconTextureRetainedDeviceToken =
             slot.gpuPlaybackReconTextureRetainedDeviceToken;
+        preservedGpuPlaybackReconAmazeOffloadSlot =
+            slot.gpuPlaybackReconAmazeOffloadSlot;
+        preservedGpuPlaybackReconAmazeOffloadLaunchSeq =
+            slot.gpuPlaybackReconAmazeOffloadLaunchSeq;
+        preservedGpuPlaybackReconAmazeInputUnverified =
+            slot.gpuPlaybackReconAmazeInputUnverified;
         slot.gpuPlaybackReconTextureRetainedDeviceBayer16 = nullptr;
         slot.gpuPlaybackReconTextureRetainedDeviceWidth = 0;
         slot.gpuPlaybackReconTextureRetainedDeviceHeight = 0;
         slot.gpuPlaybackReconTextureRetainedDeviceToken = 0;
+        slot.gpuPlaybackReconAmazeOffloadSlot = -1;
+        slot.gpuPlaybackReconAmazeOffloadLaunchSeq = 0;
+        slot.gpuPlaybackReconAmazeInputUnverified = false;
         preservedGpuPlaybackReconTextureBayerFrame =
             std::move( slot.gpuPlaybackReconTextureBayerFrame );
         preservedGpuPlaybackReconTextureState =
@@ -4239,6 +4467,12 @@ void RenderFrameThread::drawFrame( int slotIndex,
             preservedGpuPlaybackReconTextureRetainedDeviceHeight;
         slot.gpuPlaybackReconTextureRetainedDeviceToken =
             preservedGpuPlaybackReconTextureRetainedDeviceToken;
+        slot.gpuPlaybackReconAmazeOffloadSlot =
+            preservedGpuPlaybackReconAmazeOffloadSlot;
+        slot.gpuPlaybackReconAmazeOffloadLaunchSeq =
+            preservedGpuPlaybackReconAmazeOffloadLaunchSeq;
+        slot.gpuPlaybackReconAmazeInputUnverified =
+            preservedGpuPlaybackReconAmazeInputUnverified;
         slot.gpuPlaybackReconTextureBayerFrame =
             std::move( preservedGpuPlaybackReconTextureBayerFrame );
         slot.gpuPlaybackReconTextureState =
@@ -4732,7 +4966,22 @@ void RenderFrameThread::drawFrame( int slotIndex,
                 ( render_start - requestIssueStageTime ) * 1000.0 );
         }
     }
-    const uint32_t frameNumber = slot.frameNumber;
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: every core render below (raw float for the GPU bilinear/AMaZE uploads,
+     * debayered-16, the inline reduced recon, processed-8 from raw16 / reconned raw16 / scaled) reads the SOURCE
+     * frame; the slot (slot.frameNumber), ReadyFrame and presentation keep the requested one. */
+    uint32_t resolvedSourceFrame = sourceFrameFor( slot.frameNumber );
+    int64_t badFrameRedraws = 0;   /* r1 pass-2 A1: a damaged SPAN may need several steps back to an intact frame */
+bad_frame_redraw:
+    const uint32_t frameNumber = resolvedSourceFrame;
+    /* r1 adversary A4: the worker's raw is consumed only when it decoded successfully AND from this very source
+     * frame; otherwise this draw renders the source itself (no zeroed or foreign pixels under a good frame's key).
+     * Check the pre-resetMetadata() snapshot `reconProvenance` (resetMetadata() already cleared the slot copy). */
+    if( decodedRawFrame
+        && ( !reconProvenance.acquisitionSucceeded || slot.rawImage16SourceFrame != frameNumber ) )
+    {
+        decodedRawFrame = nullptr;
+        decodedRawFrameAlreadyReconned = false;
+    }
     const OutputMode outputMode = slot.outputMode;
     const bool useGpuBilinearDebayer = m_activeUseGpuBilinearDebayer;
     const bool useGpuAmazeDebayer = m_activeUseGpuAmazeDebayer;
@@ -4883,8 +5132,22 @@ void RenderFrameThread::drawFrame( int slotIndex,
     const bool gpuTexNrSkipRawAvailable = !slot.rawImage16.empty();
     const bool gpuTexNrSkipTextureRequested =
         m_activePresentationContext.gpuPlaybackReconTexturePresentRequested;
+    const bool gpuTexNrHasValidFullResNoReadbackTexture =
+        !slot.reducedReconOnGpu
+        && slot.reducedReconScale <= 1
+        && slot.gpuPlaybackReconTextureNoReadbackCandidate
+        && m_imageWidth > 0
+        && m_imageHeight > 0
+        && slot.gpuPlaybackReconTextureState.valid
+        && slot.gpuPlaybackReconTextureState.width == m_imageWidth
+        && slot.gpuPlaybackReconTextureState.height == m_imageHeight;
     const bool gpuTexNrSkipScaleEligible =
-        ( playbackScaleFactor == 1 && !slot.reducedReconOnGpu ) || gpuReducedReconSlot;
+        mainWindowGpuPlaybackReconTextureNoReadbackScaleEligible(
+            playbackScaleFactor,
+            slot.reducedReconOnGpu,
+            slot.reducedReconScale,
+            gpuReducedReconSlot,
+            gpuTexNrHasValidFullResNoReadbackTexture );
     const bool gpuTexNrSkipCandidate =
         slot.gpuPlaybackReconTextureNoReadbackCandidate;
     const size_t gpuTexNrInputWords =
@@ -4997,10 +5260,12 @@ void RenderFrameThread::drawFrame( int slotIndex,
             processingPlaybackAggressivePreviewModeEnabled();
         const int previousPreviewScaleFactor =
             processingPlaybackPreviewScaleFactor();
+        const int gpuTexNrShScaleFactor =
+            gpuReducedReconSlot ? playbackScaleFactor : 1;
         processingSetPlaybackPreviewMode( 1 );
         processingSetPlaybackAggressivePreviewMode(
             mlvPlaybackAggressivePreviewMode() != 0 ? 1 : 0 );
-        processingSetPlaybackPreviewScaleFactor( playbackScaleFactor );
+        processingSetPlaybackPreviewScaleFactor( gpuTexNrShScaleFactor );
         const int quarterRefreshed =
             processingRefreshShadowsHighlightsQuarterBlurFromBayer16(
                 m_pMlvObject->processing,
@@ -5071,10 +5336,12 @@ void RenderFrameThread::drawFrame( int slotIndex,
                 processingPlaybackAggressivePreviewModeEnabled();
             const int previousPreviewScaleFactor =
                 processingPlaybackPreviewScaleFactor();
+            const int gpuTexNrShScaleFactor =
+                gpuReducedReconSlot ? playbackScaleFactor : 1;
             processingSetPlaybackPreviewMode( 1 );
             processingSetPlaybackAggressivePreviewMode(
                 mlvPlaybackAggressivePreviewMode() != 0 ? 1 : 0 );
-            processingSetPlaybackPreviewScaleFactor( playbackScaleFactor );
+            processingSetPlaybackPreviewScaleFactor( gpuTexNrShScaleFactor );
             const int refreshed =
                 processingRefreshShadowsHighlightsBlurFromRgb16(
                     m_pMlvObject->processing,
@@ -5120,6 +5387,26 @@ void RenderFrameThread::drawFrame( int slotIndex,
     {
         skipCpuDebayerForGpuTextureNoReadback =
             r16AmazeTextureAvailability.available;
+    }
+    if( skipCpuDebayerForGpuTextureNoReadback
+     && ( renderedImageWidth != gpuReconTextureWidth
+       || renderedImageHeight != gpuReconTextureHeight ) )
+    {
+        /* CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1 (Part B): when an x2/x4
+         * OutputProcessed8 frame fell back to full-res GPU Tex NR, keep
+         * renderedImageWidth/Height aligned with the full-res recon texture
+         * handed to the presenter (MainWindow matches sourceWidth/Height
+         * against gpuPlaybackReconTextureState). */
+        renderedImageWidth = gpuReconTextureWidth;
+        renderedImageHeight = gpuReconTextureHeight;
+        slot.renderedImageWidth = renderedImageWidth;
+        slot.renderedImageHeight = renderedImageHeight;
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("render_thread_rendered_width"),
+            renderedImageWidth );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("render_thread_rendered_height"),
+            renderedImageHeight );
     }
     if( gpuReducedReconSlot && !skipCpuDebayerForGpuTextureNoReadback )
     {
@@ -5262,12 +5549,16 @@ void RenderFrameThread::drawFrame( int slotIndex,
         mlv_stage_timing_note_elapsed(outputMode == OutputProcessed8
                                           ? "render_thread_draw"
                                           : "render_thread_draw16_debayered",
-                                      frameNumber,
+                                      slot.frameNumber,   /* r1 A11: telemetry keeps the requested frame */
                                       0.0);
     }
     else if ( outputMode == OutputProcessed16 && !slot.rawImage16.empty() )
     {
         renderThreadProcessed16StageRan = true;
+        const ScopedThreadProcessingOverride dynamicOverrideGuard(
+            m_activeRenderRequest.dynamicLookOverride.active
+                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
+                : nullptr );
         getMlvProcessedFrame16Scaled( m_pMlvObject,
                                       frameNumber,
                                       slot.rawImage16.data(),
@@ -5276,7 +5567,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
-        mlv_stage_timing_note("render_thread_draw16", frameNumber, render_start);
+        mlv_stage_timing_note("render_thread_draw16", slot.frameNumber, render_start);
     }
     else if ( outputMode == OutputDebayered16 && !slot.rawImage16.empty() )
     {
@@ -5317,8 +5608,22 @@ void RenderFrameThread::drawFrame( int slotIndex,
                             getMlvBlackLevel( m_pMlvObject ) );
                 if ( useGpuAmazeTexturePresent )
                 {
-                    const GpuAmazeDebayerBackendAvailability availability =
-                        gpuAmazeDebayerProbeBackend();
+                    const bool openGlComputeAvailable = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
+                    GpuAmazeDebayerBackendAvailability availability;
+                    if ( openGlComputeAvailable )
+                    {
+                        availability.available = true;
+                        availability.rendererDescription = QStringLiteral("OpenGL 4.3+ Compute");
+                    }
+                    else if ( playback_backend::openGlComputeRequested() )
+                    {
+                        availability.available = false;
+                        availability.reason = QStringLiteral("OpenGL compute AMaZE unavailable");
+                    }
+                    else
+                    {
+                        availability = gpuAmazeDebayerProbeBackend();
+                    }
                     slot.stageTimingTelemetry.insert(
                         QStringLiteral("gpu_amaze_texture_present_preflight_available"),
                         availability.available );
@@ -5337,7 +5642,8 @@ void RenderFrameThread::drawFrame( int slotIndex,
                         slot.gpuAmazeTextureBlackLevel = getMlvBlackLevel( m_pMlvObject );
                         slot.gpuAmazeTextureWbMultipliers = normalizedWbMultipliers6500();
                         rendererDescription =
-                            QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
+                            openGlComputeAvailable ? QStringLiteral("pending OpenGL compute AMaZE texture present")
+                                                   : QStringLiteral("pending CUDA AMaZE post-WB GL texture present");
                         usedGpuAmazeDebayer = true;
                         slot.stageTimingTelemetry.insert(
                             QStringLiteral("gpu_amaze_texture_present_candidate"),
@@ -5358,8 +5664,8 @@ void RenderFrameThread::drawFrame( int slotIndex,
                 }
                 else
                 {
-                    usedGpuAmazeDebayer =
-                        gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
+                    usedGpuAmazeDebayer = !playback_backend::openGlComputeRequested()
+                        && gpuAmazeDebayerApplyGpuOffscreen( m_gpuAmazeDebayerRawFrame.data(),
                                                           slot.rawImage16.data(),
                                                           width,
                                                           height,
@@ -5502,7 +5808,10 @@ void RenderFrameThread::drawFrame( int slotIndex,
             inlineReduced.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted;
             inlineReduced.playbackActive = m_activePresentationContext.playbackActive;
-            inlineReduced.scale = playbackScaleFactor;
+            inlineReduced.scale =
+                inlineReduced.honourScaleAdmitted
+                    ? debayered16HonourScaleReducedReconScale( playbackScaleFactor )
+                    : playbackScaleFactor;
             inlineReduced.frameCacheMayServe =
                 !m_pMlvObject || mlvRawDebayerCacheMayServeFrame( m_pMlvObject, frameNumber ) != 0;
             if ( debayered16InlineReducedReconWanted( inlineReduced ) )
@@ -5514,7 +5823,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
                 inlineReducedRecon = debayered16RunInlineReducedRecon(
                     m_pMlvObject,
                     frameNumber,
-                    playbackScaleFactor,
+                    inlineReduced.scale,
                     qMax( 1, m_pMlvObject->cpu_cores ),
                     slot.rawImage16.data(),
                     slot.rawImage16.size(),
@@ -5564,7 +5873,7 @@ void RenderFrameThread::drawFrame( int slotIndex,
              * its request was admitted at the scale it was reconstructed at. */
             reuse.honourScaleAdmitted =
                 m_activePresentationContext.cpuDebayered16HonourScaleAdmitted
-                && slot.reducedReconScale == playbackScaleFactor
+                && slot.reducedReconScale == debayered16HonourScaleReducedReconScale( playbackScaleFactor )
                 && !slot.reducedReconOnGpu;
             const size_t reducedReconWords =
                 static_cast<size_t>( qMax( 0, slot.reducedReconWidth ) )
@@ -5744,12 +6053,16 @@ void RenderFrameThread::drawFrame( int slotIndex,
                 QStringLiteral("gpu_amaze_debayer_total_ms"),
                 gpuAmazeTiming.totalMs );
         }
-        mlv_stage_timing_note("render_thread_draw16_debayered", frameNumber, render_start);
+        mlv_stage_timing_note("render_thread_draw16_debayered", slot.frameNumber, render_start);
     }
     else if( !slot.rawImage8.empty() )
     {
         // Every path below reaches one getMlvProcessedFrame8* entry.
         renderThreadProcessed8StageRan = true;
+        const ScopedThreadProcessingOverride dynamicOverrideGuard(
+            m_activeRenderRequest.dynamicLookOverride.active
+                ? m_activeRenderRequest.dynamicLookOverride.processingClone.get()
+                : nullptr );
         bool renderedFromPhase3Raw = false;
         bool renderedFromReducedRecon = false;
         bool renderedFromGpuTextureNoReadbackStatePath = false;
@@ -5760,11 +6073,15 @@ void RenderFrameThread::drawFrame( int slotIndex,
             && playbackScaleFactor == 1
             && slot.gpuPlaybackReconTextureNoReadbackCandidate
             && slot.gpuPlaybackReconTextureState.valid;
-        if( decodedRawFrame && slot.reducedReconOnGpu )
+        if( decodedRawFrame
+         && ( slot.reducedReconOnGpu
+           || slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16 ) )
         {
-            /* PLAYBACK-CUDA-HONOUR-SCALE-1: neither rawImage16 nor
-             * reducedReconBayer is a reconstruction (the recon lives on the
-             * device); the full in-render pipeline below makes this frame. */
+            /* PLAYBACK-CUDA-HONOUR-SCALE-1 / CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1:
+             * neither rawImage16 nor reducedReconBayer holds a CPU
+             * reconstruction (reduced recon lives on the device, or full-res
+             * prepare-only left rawImage16 as un-reconstructed raw Bayer); the
+             * full in-render pipeline below makes this frame. */
             renderedFromPhase3Raw = false;
         }
         else if( decodedRawFrame )
@@ -5844,7 +6161,31 @@ void RenderFrameThread::drawFrame( int slotIndex,
         slot.dualIsoPreviewHistogramMs = llrpGetLastDualIsoPreviewHistogramMilliseconds();
         slot.dualIsoPreviewRegressionMs = llrpGetLastDualIsoPreviewRegressionMilliseconds();
         slot.dualIsoPreviewRowscaleMs = llrpGetLastDualIsoPreviewRowscaleMilliseconds();
-        mlv_stage_timing_note("render_thread_draw", frameNumber, render_start);
+        mlv_stage_timing_note("render_thread_draw", slot.frameNumber, render_start);
+    }
+
+    /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 r1 adversary A3: this draw's own decode found the source frame bad (it
+     * was UNKNOWN when resolved, so its picture is the zeroed failure image). Re-resolve and render the substitute
+     * once, so a first visit to a bad frame (play or seek) shows the held frame, never black. */
+    /* r3 (r2b adversary A1): the redraw bound is the decode worker's, BadFramePlaybackPolicy::heldFrameStepBound.
+     * r4 (CoS G7): the whole redraw step is BadFramePlaybackPolicy::nextBadFrameRedraw, which takes that bound and
+     * counts the redraw. Console rows R4_G7_* drive it over spans longer than 64, and
+     * R4_G7_BothRenderFrameThreadSitesTakeTheOneBound pins this site and the decode worker to it in this file. */
+    if( m_pMlvObject )
+    {
+        int64_t redrawSource = -1;
+        if( BadFramePlaybackPolicy::nextBadFrameRedraw(
+                &badFrameRedraws, static_cast<uint64_t>( getMlvFrames( m_pMlvObject ) ),
+                static_cast<int64_t>( frameNumber ),
+                [this]( int64_t f ) -> bool { return mlvFrameIsKnownBad( m_pMlvObject, static_cast<uint64_t>( f ) ) != 0; },
+                [this, &slot]() -> int64_t { return static_cast<int64_t>( sourceFrameFor( slot.frameNumber ) ); },
+                &redrawSource ) )
+        {
+            resolvedSourceFrame = static_cast<uint32_t>( redrawSource );
+            decodedRawFrame = nullptr;
+            decodedRawFrameAlreadyReconned = false;
+            goto bad_frame_redraw;
+        }
     }
 
     {
@@ -5939,6 +6280,15 @@ void RenderFrameThread::drawFrame( int slotIndex,
             && m_pMlvObject->llrawproc
             && ( m_pMlvObject->llrawproc->focus_pixels != 0
               || m_pMlvObject->llrawproc->bad_pixels != 0 );
+        bool postReconFocusMapReady = false;
+        bool postReconBadPixelMapReady = false;
+        if( m_pMlvObject && m_pMlvObject->llrawproc )
+        {
+            pthread_mutex_lock( &m_pMlvObject->llrawproc_mutex );
+            postReconFocusMapReady = ( m_pMlvObject->llrawproc->fpm_status == 2 );
+            postReconBadPixelMapReady = ( m_pMlvObject->llrawproc->bpm_status == 2 );
+            pthread_mutex_unlock( &m_pMlvObject->llrawproc_mutex );
+        }
         const bool outputValidationRequired =
             gpuPlaybackReconNoReadbackOutputValidationEnabled();
         const bool outputOracleAvailable =
@@ -5954,6 +6304,8 @@ void RenderFrameThread::drawFrame( int slotIndex,
             && gpuTexNrSkipScaleEligible
             && gpuReconTextureWidth > 0
             && gpuReconTextureHeight > 0
+            && renderedImageWidth == gpuReconTextureWidth
+            && renderedImageHeight == gpuReconTextureHeight
             && slot.gpuPlaybackReconTextureNoReadbackCandidate
             && ( slot.gpuPlaybackReconTextureInputBorrowedFromRawImage16
                  ? slot.rawImage16.size()
@@ -5992,15 +6344,24 @@ void RenderFrameThread::drawFrame( int slotIndex,
         slot.stageTimingTelemetry.insert(
             QStringLiteral("gpu_playback_recon_texture_present_post_recon_raw_fix_active"),
             postReconRawFixActive );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("gpu_playback_recon_post_recon_focus_map_ready"),
+            postReconFocusMapReady );
+        slot.stageTimingTelemetry.insert(
+            QStringLiteral("gpu_playback_recon_post_recon_bad_pixel_map_ready"),
+            postReconBadPixelMapReady );
         if( slot.gpuPlaybackReconTexturePresentCandidate )
         {
+            const bool glComputeReconBackend = GpuDisplayWindow::gl43ComputeAvailableIfActiveAnyThread();
             slot.stageTimingTelemetry.insert(
                 QStringLiteral("gpu_playback_recon_texture_present_source"),
                 noReadbackCandidate
                     && slot.gpuPlaybackReconTextureRetainedDeviceToken != 0
                     ? QStringLiteral("cuda_retained_device_bayer16_pending")
                 : noReadbackCandidate
-                    ? QStringLiteral("cuda_gl_r16_pending")
+                    ? ( glComputeReconBackend
+                            ? QStringLiteral("gl_compute_r16_pending")
+                            : QStringLiteral("cuda_gl_r16_pending") )
                     : QStringLiteral("cpu16_reconstructed_bayer") );
         }
     }
@@ -6017,11 +6378,13 @@ void RenderFrameThread::drawFrame( int slotIndex,
     }
     if( m_activePresentationContext.gpuPlaybackReconTexturePresentRequested
      && playbackScaleFactor > 1
-     && outputMode == OutputDebayered16 )
+     && ( outputMode == OutputDebayered16
+       || ( outputMode == OutputProcessed8 && skipCpuDebayerForGpuTextureNoReadback ) ) )
     {
-        /* PLAYBACK-CUDA-HONOUR-SCALE-1: report the scale actually
-         * reconstructed, so a frame that fell back to full resolution can
-         * never read as honoured. */
+        /* PLAYBACK-CUDA-HONOUR-SCALE-1 / CUDA-REDUCED-RECON-FALLBACK-TEX-NR-1:
+         * report the scale actually reconstructed, so a frame that fell back to
+         * full resolution (including a full-res GPU Tex NR fallback) can never
+         * read as honoured at the reduced session scale. */
         playbackScaleFactorActive =
             ( gpuReducedReconSlot && skipCpuDebayerForGpuTextureNoReadback )
                 ? slot.reducedReconScale
@@ -6029,10 +6392,13 @@ void RenderFrameThread::drawFrame( int slotIndex,
     }
     if( debayered16ReducedReconConsumed )
     {
-        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame was reconstructed
-         * at. A refused frame keeps the requested scale: the prep box-reduces it
-         * to that scale, as before this card. */
-        playbackScaleFactorActive = slot.reducedReconScale;
+        /* CPU-DEBAYERED16-HONOUR-SCALE-1: the scale the frame is presented at.
+         * A refused frame keeps the requested scale: the prep box-reduces it to
+         * that scale, as before this card. CPU-SCALE8-CONSUMER-SCOPE-1 (G2): an
+         * honoured x8 frame is an x4 recon the prep box-reduces x2 more, so it
+         * reports 8, not 4 (never "clamped"); cpu_dualiso_recon_scale keeps 4. */
+        playbackScaleFactorActive =
+            debayered16HonourScalePresentedScale( slot.reducedReconScale, playbackScaleFactor );
     }
     slot.playbackScaleFactorActive = playbackScaleFactorActive;
     slot.stageTimingTelemetry.insert(

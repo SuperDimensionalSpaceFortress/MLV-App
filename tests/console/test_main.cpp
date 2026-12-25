@@ -3,12 +3,17 @@
 #include "../common/test_artifacts.h"
 #include "../common/test_runtime.h"
 #include "../../platform/qt/PlaybackQualityPolicy.h"
+#include "../../platform/qt/BatchWorkerPool.h"
 
 #include <QCoreApplication>
+#include <QDir>
 #include <QFile>
+#include <QThread>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMap>
+#include <QProcess>
 #include <QSettings>
 #include <QStringList>
 #include <QVariant>
@@ -51,6 +56,116 @@ static int run_pipeline_match_helper()
     return 0;
 }
 
+/* INAPP-BATCH-SPLIT-C-GUI-1 r5 (adversary 09c50a6c A2): helpers of BatchWorkerPool.AChildDiesWithTheWindowThatStartedIt.
+ * --batch-pool-holder <dir> plays the window: it starts one batch child through BatchWorkerPool (this executable
+ * again), says HOLDING and waits to be killed. The child is the sleeper: it gets the pool's own arguments
+ * (--batch --job ... --progress-json) with MLVAPP_TEST_BATCH_SLEEPER set, and only sleeps. */
+static int run_batch_sleeper()
+{
+    const QByteArray mode = qgetenv("MLVAPP_TEST_BATCH_SLEEPER");
+    if (mode == "env_exit" || mode == "env_hold") {
+        const QByteArray gpu = qgetenv("MLVAPP_GPU_EXPORT");
+        const QByteArray trusted = qgetenv("MLVAPP_GPU_EXPORT_TRUSTED");
+        const QByteArray cvd = qgetenv("CUDA_VISIBLE_DEVICES");
+        std::cout << "{\"event\":\"test_env\",\"gpuExport\":\"" << gpu.toStdString()
+                  << "\",\"gpuTrusted\":\"" << trusted.toStdString()
+                  << "\",\"cudaVisible\":\"" << cvd.toStdString() << "\"}" << std::endl;
+        if (mode == "env_exit") {
+            return 0;
+        }
+        QThread::sleep(120);
+        return 0;
+    }
+    if (mode == "proof_ok") {
+        const QStringList args = QCoreApplication::arguments();
+        QString jobPath;
+        for (int i = 1; i + 1 < args.size(); ++i) {
+            if (args.at(i) == QStringLiteral("--job")) {
+                jobPath = args.at(i + 1);
+                break;
+            }
+        }
+        QFile jf(jobPath);
+        if (!jf.open(QIODevice::ReadOnly)) return 20;
+        const QJsonDocument doc = QJsonDocument::fromJson(jf.readAll());
+        const QJsonObject root = doc.object();
+        const QString outDir = root.value(QStringLiteral("output")).toString();
+        if (outDir.isEmpty()) return 21;
+        const QJsonArray clips = root.value(QStringLiteral("clips")).toArray();
+        const int fileBytes = qMax(64, qEnvironmentVariableIntValue("MLVAPP_TEST_PROOF_BYTES"));
+        const bool isGpu = qgetenv("MLVAPP_GPU_EXPORT") == "1";
+        for (const QJsonValue &cv : clips) {
+            QString clipName;
+            if (cv.isObject()) {
+                clipName = cv.toObject().value(QStringLiteral("outputName")).toString();
+                if (clipName.isEmpty())
+                    clipName = QFileInfo(cv.toObject().value(QStringLiteral("path")).toString()).completeBaseName();
+            } else if (cv.isString()) {
+                clipName = QFileInfo(cv.toString()).completeBaseName();
+            }
+            if (clipName.isEmpty()) clipName = QStringLiteral("clip");
+            const QString clipDir = QDir(outDir).filePath(clipName);
+            QDir().mkpath(clipDir);
+            for (int f = 1; f <= 2; ++f) {
+                QFile dng(QDir(clipDir).filePath(QStringLiteral("%1_%2.dng").arg(clipName).arg(f, 6, 10, QLatin1Char('0'))));
+                if (!dng.open(QIODevice::WriteOnly)) return 22;
+                dng.write(QByteArray(fileBytes, static_cast<char>('A' + f)));
+            }
+            const std::string cname = clipName.toStdString();
+            std::cout << "{\"event\":\"file\",\"clip\":\"" << cname << "\",\"frames\":2}" << std::endl;
+            std::cout << "{\"event\":\"frame\",\"clip\":\"" << cname << "\",\"frame\":2,\"total\":2}" << std::endl;
+            if (isGpu) {
+                if (qgetenv("MLVAPP_TEST_PROOF_ZERO_GPU") == "1") {
+                    std::cout << "{\"event\":\"gpu\",\"clip\":\"" << cname << "\",\"gpuFrames\":0,\"frames\":2}" << std::endl;
+                    QThread::sleep(120);
+                    return 0;
+                }
+                std::cout << "{\"event\":\"gpu\",\"clip\":\"" << cname << "\",\"gpuFrames\":2,\"frames\":2}" << std::endl;
+            }
+            std::cout << "{\"event\":\"done\",\"clip\":\"" << cname << "\",\"exported\":2,\"skipped\":0}" << std::endl;
+        }
+        return 0;
+    }
+    /* r6 (adversary b5b3d699 A3): "tree" stands for a rendered export. This child starts its own child (the encoder),
+     * says its pid as a progress event, and sleeps; the encoder only sleeps. */
+    if (mode == "tree") {
+        qputenv("MLVAPP_TEST_BATCH_SLEEPER", "1");
+        QProcess *encoder = new QProcess;
+        encoder->start(QString::fromLocal8Bit(qgetenv("MLVAPP_TEST_BATCH_EXE")), QStringList() << QStringLiteral("--batch"));
+        if (!encoder->waitForStarted(30000)) {
+            return 10;
+        }
+        std::cout << "{\"event\":\"encoder\",\"pid\":" << encoder->processId() << "}" << std::endl;
+    }
+    QThread::sleep(120);
+    return 0;
+}
+
+static int run_batch_pool_holder(const QString & dir)
+{
+    const QString job_file = QDir(dir).filePath(QStringLiteral("job.json"));
+    {
+        QFile file(job_file);
+        if (!file.open(QIODevice::WriteOnly)) {
+            return 8;
+        }
+        file.write("{}");
+    }
+    qputenv("MLVAPP_TEST_BATCH_SLEEPER", "1");
+    BatchWorkerPool pool;
+    QString error;
+    if (!pool.start(QStringLiteral("held"), job_file, &error)) {
+        std::cerr << "HOLD-FAILED:" << error.toStdString() << "\n";
+        return 9;
+    }
+    std::cout << "HOLDING" << std::endl;
+    QThread::sleep(120);
+    return 0;
+}
+
+// test_playback_rgb16_to_rgb8.cpp
+int run_playback_rgb16_to_rgb8_child(const std::string & mode);
+
 static bool compare_against_golden(const QString & golden_path, std::string * error_message)
 {
     QFile golden_file(golden_path);
@@ -88,8 +203,15 @@ static bool compare_against_golden(const QString & golden_path, std::string * er
 class PlaybackSettingsSnapshot
 {
 public:
+    static int & constructed()
+    {
+        static int count = 0;
+        return count;
+    }
+
     PlaybackSettingsSnapshot()
     {
+        ++constructed();
         QSettings set( QSettings::UserScope,
                        PlaybackQualitySettings::kOrganization(),
                        PlaybackQualitySettings::kApplication() );
@@ -119,20 +241,42 @@ private:
     QMap<QString, QVariant> m_values;
 };
 
+// A helper mode is always the first argument. Anywhere else the same text is the value of a suite option (--hash-output <file>).
+std::string console_helper_mode(int argc, char ** argv)
+{
+    return argc > 1 ? argv[1] : "";
+}
+
 int main(int argc, char ** argv)
 {
+    // Read before QCoreApplication: it removes its own options (-qmljsdebugger=...) from argv, which moves a later argument to the front.
+    const std::string helper = console_helper_mode(argc, argv);
+    const bool helper_has_value = argc > 2;
+    const std::string helper_value = helper_has_value ? argv[2] : "";
+
     test_runtime::force_single_threaded_pipeline();
     QCoreApplication app(argc, argv);
 
-    for (int index = 1; index < argc; ++index) {
-        if (std::string(argv[index]) == "--pipeline-noisy-helper") {
-            return run_noisy_pipeline_helper();
-        }
-        if (std::string(argv[index]) == "--pipeline-match-helper") {
-            return run_pipeline_match_helper();
-        }
+    if (helper == "--pipeline-noisy-helper") {
+        return run_noisy_pipeline_helper();
+    }
+    if (helper == "--pipeline-match-helper") {
+        return run_pipeline_match_helper();
+    }
+    if (helper == "--batch-pool-holder" && helper_has_value) {
+        return run_batch_pool_holder(QString::fromLocal8Bit(helper_value.c_str()));
+    }
+    if (helper == "--batch" && qEnvironmentVariableIsSet("MLVAPP_TEST_BATCH_SLEEPER")) {
+        return run_batch_sleeper();
+    }
+    if (helper == "--rgb16to8-child") {
+        const int code = run_playback_rgb16_to_rgb8_child(helper_value);
+        std::cout << "RGB16TO8_CHILD mode=" << helper_value << " exit=" << code
+                  << " settings_snapshots=" << PlaybackSettingsSnapshot::constructed() << std::endl;
+        return code;
     }
 
+    // Every mode that starts this executable again must return above: the destructor writes the user's settings back.
     PlaybackSettingsSnapshot playback_settings_snapshot;
 
     std::string hash_output_path;

@@ -651,7 +651,10 @@ inline bool playbackQualityWantsFastDualIsoHqPath( PlaybackQualityMode mode,
  * made by the cadence sampler; this returns the mode's *initial* scale
  * factor. */
 inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
-                                              bool dualIsoActive )
+                                              bool dualIsoActive,
+                                              bool cudaPlaybackAvailable = true,
+                                              int clipWidth = 0,
+                                              int clipHeight = 0 )
 {
     /* Env var takes precedence. */
     const char * env = std::getenv("MLVAPP_PLAYBACK_SCALE_FACTOR");
@@ -659,6 +662,15 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
     {
         const int v = std::atoi(env);
         if ( v == 1 || v == 2 || v == 4 || v == 8 ) return v;
+    }
+    int defaultScale = 4;
+    if ( !cudaPlaybackAvailable )
+    {
+        const bool smallOr1080p =
+            clipWidth > 0 && clipHeight > 0
+            && static_cast<long long>( clipWidth ) * static_cast<long long>( clipHeight )
+                   <= 1920LL * 1088LL;
+        defaultScale = smallOr1080p ? 1 : 2;
     }
     switch ( mode )
     {
@@ -682,13 +694,13 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
              * can set MLVAPP_PLAYBACK_SCALE_FACTOR=1 (handled above). */
             return dualIsoActive ? 8 : 4;
         case PlaybackQualityMode::HighQuality:
-            return 4;
+            return defaultScale;
         case PlaybackQualityMode::Auto:
-            return 4; /* start optimistic; sampler may downgrade */
+            return defaultScale; /* start optimistic; sampler may downgrade */
         case PlaybackQualityMode::Phase3Fast:
-            return 4;
+            return defaultScale;
         case PlaybackQualityMode::Phase3HQ:
-            return 4;
+            return defaultScale;
     }
     (void)dualIsoActive;
     return 1;
@@ -903,6 +915,136 @@ struct PlaybackQualityAutoSampler
 private:
     mutable std::mutex m_mutex;
     std::deque<double> m_window;
+};
+
+/* CPU-agnostic, future-proof auto-resolution controller for non-CUDA playback
+ * when ScaleFactorOverride == auto. Steps across 1 <-> 2 <-> 4 <-> 8 using
+ * actual CPU render/present work time vs. the clip's frame budget so:
+ *  - weaker CPUs step down (1 -> 2 -> 4 -> 8) until real-time holds,
+ *  - faster/future CPUs or lighter clips step up (8 -> 4 -> 2 -> 1) toward Full,
+ *  - failed upgrades lock m_minAllowedScale for the play session to prevent oscillation. */
+struct PlaybackQualityCpuAutoScaleController
+{
+    static constexpr size_t kDowngradeWindow = 10;
+    static constexpr size_t kUpgradeWindow = 24;
+    static constexpr int kWarmupFrames = 4;
+    static constexpr int kUpgradeCooldownFrames = 48;
+
+    void reset( int initialScale = 2 )
+    {
+        (void)initialScale;
+        m_workWindow.clear();
+        m_presentWindow.clear();
+        m_warmupRemaining = kWarmupFrames;
+        m_upgradeCooldown = 0;
+        m_minAllowedScale = 1;
+        m_lastUpgradedTargetScale = 0;
+    }
+
+    int recordFrameAndDecide( int currentScale,
+                              double workMs,
+                              double presentIntervalMs,
+                              double budgetMs )
+    {
+        if ( ( currentScale != 1 && currentScale != 2 && currentScale != 4 && currentScale != 8 )
+          || budgetMs <= 0.0
+          || workMs <= 0.0 )
+        {
+            return currentScale;
+        }
+        if ( m_warmupRemaining > 0 )
+        {
+            --m_warmupRemaining;
+            return currentScale;
+        }
+        if ( m_upgradeCooldown > 0 )
+        {
+            --m_upgradeCooldown;
+        }
+        m_workWindow.push_back( workMs );
+        if ( m_workWindow.size() > kUpgradeWindow )
+        {
+            m_workWindow.pop_front();
+        }
+        if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )
+        {
+            m_presentWindow.push_back( presentIntervalMs );
+            if ( m_presentWindow.size() > kUpgradeWindow )
+            {
+                m_presentWindow.pop_front();
+            }
+        }
+
+        const size_t workCount = m_workWindow.size();
+        if ( workCount >= kDowngradeWindow && currentScale < 8 )
+        {
+            double workSum = 0.0;
+            const size_t tailCount = kDowngradeWindow;
+            for ( size_t i = workCount - tailCount; i < workCount; ++i )
+            {
+                workSum += m_workWindow[i];
+            }
+            const double avgWorkMs = workSum / static_cast<double>( tailCount );
+            double avgPresentMs = 0.0;
+            if ( m_presentWindow.size() >= tailCount )
+            {
+                double presentSum = 0.0;
+                const size_t pCount = m_presentWindow.size();
+                for ( size_t i = pCount - tailCount; i < pCount; ++i )
+                {
+                    presentSum += m_presentWindow[i];
+                }
+                avgPresentMs = presentSum / static_cast<double>( tailCount );
+            }
+            if ( avgWorkMs > budgetMs * 0.95
+              || ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )
+            {
+                const int nextScale = currentScale * 2;
+                if ( nextScale > m_minAllowedScale )
+                {
+                    m_minAllowedScale = nextScale;
+                }
+                m_workWindow.clear();
+                m_presentWindow.clear();
+                m_warmupRemaining = kWarmupFrames;
+                m_upgradeCooldown = kUpgradeCooldownFrames;
+                return nextScale;
+            }
+        }
+
+        if ( workCount >= kUpgradeWindow
+          && m_upgradeCooldown == 0
+          && currentScale > m_minAllowedScale )
+        {
+            double workSum = 0.0;
+            for ( const double v : m_workWindow )
+            {
+                workSum += v;
+            }
+            const double avgWorkMs = workSum / static_cast<double>( workCount );
+            if ( avgWorkMs < budgetMs * 0.42 )
+            {
+                const int nextScale = currentScale / 2;
+                m_workWindow.clear();
+                m_presentWindow.clear();
+                m_warmupRemaining = kWarmupFrames;
+                m_lastUpgradedTargetScale = nextScale;
+                return nextScale;
+            }
+        }
+
+        return currentScale;
+    }
+
+    int minAllowedScale() const { return m_minAllowedScale; }
+
+private:
+    std::deque<double> m_workWindow;
+    std::deque<double> m_presentWindow;
+    int m_warmupRemaining = kWarmupFrames;
+    int m_upgradeCooldown = 0;
+    int m_minAllowedScale = 1;
+    int m_lastUpgradedTargetScale = 0;
 };
 
 struct PlaybackQualityAutoCapabilityTracker

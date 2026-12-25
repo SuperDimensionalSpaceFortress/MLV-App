@@ -2255,7 +2255,7 @@ $playbackStartLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.start*" } |
     Select-Object -Last 1
 $summaryLine = $recentLines |
-    Where-Object { $_ -like "*playback_smoke.summary*" } |
+    Where-Object { $_ -cmatch '(?:^|\s)playback_smoke\.summary(?:\s|$)' } |
     Select-Object -Last 1
 $cpuSummaryLine = $recentLines |
     Where-Object { $_ -like "*playback_smoke.cpu_summary *" } |
@@ -2356,7 +2356,10 @@ else {
 $playbackStart = if ($playbackStartLine) { Convert-PlaybackLogLineToObject $playbackStartLine } else { $null }
 $playbackSummary = if ($summaryLine) { Convert-PlaybackLogLineToObject $summaryLine } else { $null }
 $cpuSummary = if ($cpuSummaryLine) { Convert-PlaybackLogLineToObject $cpuSummaryLine } else { $null }
-$gpuSummary = if ($gpuSummaryLine) { Convert-PlaybackLogLineToObject $gpuSummaryLine } else { $null }
+# r2 (sol r1 B2/B3 on 310c6f48): the records below are read as POSITIVE evidence, so each goes through the readable wrapper, which returns $null
+# for an unreadable line (an empty object would pass every presence test). The other conversions keep the empty object: their oracles
+# require concrete fields and fail closed on RECEIPT_FIELD_ABSENT.
+$gpuSummary = if ($gpuSummaryLine) { Convert-PlaybackLogLineToReadableObject $gpuSummaryLine } else { $null }
 if ($cpuSummary -and $cpuSummaryExtLine) {
     $cpuSummaryExt = Convert-PlaybackLogLineToObject $cpuSummaryExtLine
     if ($cpuSummaryExt) {
@@ -2373,11 +2376,11 @@ $debayerDetailSummary = if ($debayerDetailSummaryLine) { Convert-PlaybackLogLine
 $rbfDetailSummary = if ($rbfDetailSummaryLine) { Convert-PlaybackLogLineToObject $rbfDetailSummaryLine } else { $null }
 $dualIsoFull20Summary = if ($dualIsoSummaryLine) { Convert-PlaybackLogLineToObject $dualIsoSummaryLine } else { $null }
 $dualIsoMixChromaSummary = if ($dualIsoMixChromaSummaryLine) { Convert-PlaybackLogLineToObject $dualIsoMixChromaSummaryLine } else { $null }
-$lookAssistSettle = if ($lookAssistSettleLine) { Convert-PlaybackLogLineToObject $lookAssistSettleLine } else { $null }
-$lookAssistApply = if ($lookAssistApplyLine) { Convert-PlaybackLogLineToObject $lookAssistApplyLine } else { $null }
-$lookAssistAsyncApply = if ($lookAssistAsyncApplyLine) { Convert-PlaybackLogLineToObject $lookAssistAsyncApplyLine } else { $null }
-$lookAssistSafetyFallback = if ($lookAssistSafetyFallbackLine) { Convert-PlaybackLogLineToObject $lookAssistSafetyFallbackLine } else { $null }
-$visualState = if ($visualStateLine) { Convert-PlaybackLogLineToObject $visualStateLine } else { $null }
+$lookAssistSettle = if ($lookAssistSettleLine) { Convert-PlaybackLogLineToReadableObject $lookAssistSettleLine } else { $null }
+$lookAssistApply = if ($lookAssistApplyLine) { Convert-PlaybackLogLineToReadableObject $lookAssistApplyLine } else { $null }
+$lookAssistAsyncApply = if ($lookAssistAsyncApplyLine) { Convert-PlaybackLogLineToReadableObject $lookAssistAsyncApplyLine } else { $null }
+$lookAssistSafetyFallback = if ($lookAssistSafetyFallbackLine) { Convert-PlaybackLogLineToReadableObject $lookAssistSafetyFallbackLine } else { $null }
+$visualState = if ($visualStateLine) { Convert-PlaybackLogLineToReadableObject $visualStateLine } else { $null }
 $playbackPolicy = if ($playbackPolicyLine) { Convert-PlaybackLogLineToObject $playbackPolicyLine } else { $null }
 $cpuSettle = if ($cpuSettleLine) { Convert-PlaybackLogLineToObject $cpuSettleLine } else { $null }
 $clipLifecycleStress = if ($clipLifecycleStressLine) { Convert-PlaybackLogLineToObject $clipLifecycleStressLine } else { $null }
@@ -2430,7 +2433,13 @@ $requestedPlaybackDurationMs = [int]([Math]::Max(100, $Seconds * 1000))
 $sustainedGuiFpsSample =
     "end-of-requested-duration window screenshot after ${Seconds}s playback"
 
-$glProbeObjects = @($glProbeLines | ForEach-Object { Convert-PlaybackLogLineToObject $_ })
+# r2 (sol r1 B3): an unreadable probe row is NOT a probe: it is counted apart (unreadableProbeCount) and fails a requested GL validation
+$glProbeObjects = @($glProbeLines | ForEach-Object { Convert-PlaybackLogLineToReadableObject $_ } | Where-Object { $null -ne $_ })
+# (adversary pass 2 A5): only the `playback_smoke.gl_probe` event itself, never the sibling gl_probe_detail / live-vector rows the substring filter admits
+#   r3: the record name is matched as the line's FIRST occurrence followed by a space (Test-GuiSmokeLogRecordEventIs), so a path holding it never counts
+$glUnreadableProbeCount = @($glProbeLines | Where-Object {
+    (Test-GuiSmokeLogRecordEventIs -Line $_ -EventName 'playback_smoke.gl_probe') -and -not (Test-GuiSmokeLogRecordReadable -Line $_)
+}).Count
 $glProbeActiveObjects = @($glProbeObjects | Where-Object {
     [int](Get-ObjectPropertyValue $_ "active") -eq 1
 })
@@ -2471,6 +2480,7 @@ $glOutputValidationRequested =
 $glOutputProof = [pscustomobject]@{
     requested = [bool]$glOutputValidationRequested
     probeCount = @($glProbeObjects).Count
+    unreadableProbeCount = $glUnreadableProbeCount
     activeProbeCount = @($glProbeActiveObjects).Count
     textureReadbackOkCount = $glTextureReadbackOkCount
     parityCheckedCount = $glParityCheckedCount
@@ -2606,8 +2616,18 @@ if ($processExitCode -ne 0) {
 if ($RequireLookAssist -and -not $lookAssistApplied) {
     $validationFailures += "Look Assist did not settle/apply before playback."
 }
-if ($null -eq $visualState) {
+# r5 (fable r4 H3): "missing" only when NO such line was logged; a logged line the gate could not read is "unreadable", and the reason is not always
+# a Qt location (a release build prints none): the body may hold a ` (` group the gate does not know, or the record was refused as ambiguous
+if ($null -eq $visualState -and -not $visualStateLine) {
     $validationFailures += "GUI visual state telemetry was missing."
+}
+# r2 (sol r1 B2): a visual_state / Look Assist line that was LOGGED but unreadable supplies no evidence; say so, never let it read as absent-by-chance
+if ($visualStateLine -and $null -eq $visualState) {
+    $validationFailures += "GUI visual state record was unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason): it supplies no evidence."
+}
+if ($RequireLookAssist -and (($lookAssistSettleLine -and $null -eq $lookAssistSettle) -or ($lookAssistApplyLine -and $null -eq $lookAssistApply) -or
+        ($lookAssistAsyncApplyLine -and $null -eq $lookAssistAsyncApply) -or ($lookAssistSafetyFallbackLine -and $null -eq $lookAssistSafetyFallback))) {
+    $validationFailures += "A Look Assist record was unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason): it supplies no evidence."
 }
 if ($RequireLookAssist -and
     $null -ne $visualState -and
@@ -2718,6 +2738,9 @@ if ($RequireFreshScreenshotRender -and
     $validationFailures += "Screenshot fresh-render provenance failed: $provenanceFailures."
 }
 if ($glOutputValidationRequested) {
+    if ($glOutputProof.unreadableProbeCount -gt 0) {
+        $validationFailures += "GL no-readback output validation was requested but $($glOutputProof.unreadableProbeCount) playback_smoke.gl_probe row(s) were unreadable (the gate could not read the record body: an unparsable Qt location, a parenthesised group it does not know, or an ambiguous raw reason), so they prove nothing."
+    }
     if ($glOutputProof.activeProbeCount -le 0) {
         $validationFailures += "GL no-readback output validation was requested but no active playback_smoke.gl_probe rows were logged."
     }

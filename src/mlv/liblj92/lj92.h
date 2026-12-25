@@ -47,6 +47,8 @@ int lj92_open(lj92* lj, // Return handle here
 
 /* Release a decoder object */
 void lj92_close(lj92 lj);
+/* Test hook (PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1 R6): handles opened by lj92_open and not yet closed. */
+long lj92_live_handles_for_testing(void);
 
 /*
  * Decode previously opened lossless JPEG (1992) into a 2D tile of memory
