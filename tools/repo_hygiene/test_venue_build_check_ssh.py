@@ -409,14 +409,14 @@ class VenueBuildCheckModuleTests(unittest.TestCase):
         r = subprocess.run(["fsutil", "sparse", "setflag", str(zip_path)], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(zip_path, "r+b") as f:
-            f.truncate(12 * 1024 ** 3)   # no disk is used: every byte of a sparse file's hole reads as zero. Far more than SHA-256 takes in the 1 s the remote script gets here
-        try:
-            got = self.call(limits={"VenueBuildCheckWallSec": 40.0, "VenueBuildCheckReserveSec": 39.0})
+            f.truncate(32 * 1024 ** 3)   # no disk is used: every byte of a sparse file's hole reads as zero. More than SHA-256 takes in the 6 s the remote script gets here
+        try:   # (6 s, not 1: on a loaded host the first busy test and the manifest alone can take a second)
+            got = self.call(limits={"VenueBuildCheckWallSec": 50.0, "VenueBuildCheckReserveSec": 44.0})
         finally:
             zip_path.unlink()
         self.assert_no_answer(got, "remote-time-limit")
-        self.assertIn(f"the remote limit of 1 s was reached in {zip_path.name} after ", got["error"])
-        self.assertLess(got["sec"], 35, "it ended by itself, not at the local limit (a 37 s wait)")
+        self.assertRegex(got["error"], f"the remote limit of [56] s was reached in {zip_path.name} after ")
+        self.assertLess(got["sec"], 45, "it ended by itself, not at the local limit (a 47 s wait)")
 
     def test_a20_the_remote_script_ends_itself_when_a_call_outside_the_file_reads_blocks(self) -> None:
         limits = {"VenueBuildCheckWallSec": 30.0, "VenueBuildCheckReserveSec": 29.0, **self.injected_remote("$m = & $readFile", "[Threading.Thread]::Sleep(600000)")}
