@@ -25,10 +25,21 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path, PurePosixPath
-
-from tools.repo_hygiene.test_real_root_kill_trials import KILL_TRIAL_ROWS_PS, KillTrial, first_valid_trial, survivors_from
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:  # run as a script, only this folder is on the path
+    sys.path.insert(0, str(ROOT))
+
+from tools.repo_hygiene.test_real_root_kill_trials import (  # noqa: E402
+    KILL_TRIAL_ROWS_PS,
+    OLDER_CHILD_PIDS,
+    KillTrial,
+    first_valid_trial,
+    names_the_older_children,
+    survivors_from,
+)
+
 JOB = ROOT / "tools" / "profiling" / "bachelor" / "export-stage-job.ps1"
 ASSEMBLER = ROOT / "tools" / "profiling" / "bachelor" / "playback-attr-3-cuda-assemble.ps1"
 ARTIFACTS = ROOT / "tools" / "profiling" / "bachelor" / "AttrCudaArtifacts.psm1"
@@ -1132,20 +1143,23 @@ class HelperBehaviourTests(unittest.TestCase):
     )
 
     # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: the module's own listing function still makes every listing (the baseline and each poll of the
-    # stop); this keeps the last one, which is the listing the stop's verdict came from. $global:ffxOld is empty except under _OLDER_CHILDREN.
+    # stop); this keeps them in order. The last is the one the stop's verdict came from. $global:ffxOld is empty except under the seams below.
     _KEEP_LISTING = KILL_TRIAL_ROWS_PS + (
-        "$global:ffxOld = @(); $global:ffxTable = @()\n"
+        "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new()\n"
         "& $m { $script:realTable = (Get-Item function:Get-PinnedPayloadProcessTable).ScriptBlock\n"
-        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) $global:ffxTable = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld; $global:ffxTable } }\n"
+        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld; $global:ffxTables.Add($table); $table } }\n"
     )
     # Seam, run once the root's id is known: four processes a day older than the root, in the listing taken before it and in every later one,
     # that name the root's id as their parent (the number their own dead parent had).
     _OLDER_CHILDREN = (
-        "$global:ffxOld = @(900004, 900008, 900012, 900016 | ForEach-Object { [pscustomobject]@{ id = $_; parentId = [int]$p.Id; startUtc = [datetime]::UtcNow.Date.AddDays(-1) } })\n"
+        "$global:ffxOld = @(" + ", ".join(map(str, OLDER_CHILD_PIDS)) + " | ForEach-Object { [pscustomobject]@{ id = $_; parentId = [int]$p.Id; startUtc = [datetime]::UtcNow.Date.AddDays(-1) } })\n"
         "$b = @($b) + $global:ffxOld\n"
     )
 
-    def _real_stop(self, exe: str, args: list[str], child_name: str | None, *, older_children: bool = False) -> dict:
+    # Seam: a process that is in no listing before the root and whose parent is gone, so it may be the root's orphaned descendant.
+    _LATE_ORPHAN = "$global:ffxOld += [pscustomobject]@{ id = 900020; parentId = 900019; startUtc = [datetime]::UtcNow }\n"
+
+    def _real_stop(self, exe: str, args: list[str], child_name: str | None, *, older_children: bool = False, late_orphan: bool = False) -> dict:
         module = str(HELPER_MODULE).replace("'", "''")
         script = (
             f"$m = Import-Module '{module}' -Force -PassThru\n"
@@ -1154,6 +1168,7 @@ class HelperBehaviourTests(unittest.TestCase):
             + "$b = Get-PinnedPayloadBaseline\n"
             "$p = [System.Diagnostics.Process]::Start($psi)\n"
             + (self._OLDER_CHILDREN if older_children else "")
+            + (self._LATE_ORPHAN if late_orphan else "")
             + "$kid = $null\n"
             "if ($env:FFX_CHILD) {\n"
             "  $deadline = [System.Diagnostics.Stopwatch]::StartNew()\n"
@@ -1168,9 +1183,18 @@ class HelperBehaviourTests(unittest.TestCase):
             "$named = if ($r.killError -match 'pid\\(s\\) ([0-9, ]+) (?:still running|not in the pre-start baseline)') { @($Matches[1] -split ', ' | ForEach-Object { [int]$_ }) } else { @() }\n"
             "$shape = { param($Row) [pscustomobject]@{ ProcessId = $Row.id; ParentProcessId = $Row.parentId; CreationDate = $Row.startUtc; Name = $null } }\n"
             "$earlier = @{}; foreach ($row in @($b)) { if ($null -ne $row -and $null -ne $row.startUtc) { $earlier[[int64]$row.id] = [int64]$row.startUtc.Ticks } }\n"
-            "$rows = @(Get-KillTrialRows $named @($global:ffxTable | ForEach-Object { & $shape $_ }) $earlier)\n"
+            "$last = @($(if ($global:ffxTables.Count) { $global:ffxTables[$global:ffxTables.Count - 1] }) | ForEach-Object { & $shape $_ })\n"
+            "$rows = @(Get-KillTrialRows $named $last $earlier)\n"
+            # adversary d473eecb-A2: a stop with survivors does not name the possible orphans of the same listing. The module's own rule names them
+            # here, over the stop's own listings in their order (0 = the baseline handed to the stop, then the one before the kill, then every poll).
+            "$orphans = @(if ($r.killError -match 'still running') {\n"
+            "  $listings = [System.Collections.Generic.List[object]]::new(); $listings.Add(@($b)); for ($n = 1; $n -lt $global:ffxTables.Count; $n++) { $listings.Add($global:ffxTables[$n]) }\n"
+            "  & $m { param($Listings, $Left) $first = @{}\n"
+            "    for ($n = 0; $n -lt $Listings.Count; $n++) { foreach ($row in $Listings[$n]) { $key = Get-PinnedPayloadIdentityKey $row; if ($null -ne $key -and -not $first.ContainsKey($key)) { $first[$key] = $n } } }\n"
+            "    Get-PinnedPayloadPossibleOrphans -Table $Listings[$Listings.Count - 1] -FirstSeen $first -Counted ([System.Collections.Generic.HashSet[int]]::new([int[]]$Left)) } $listings $named })\n"
+            "$orphanRows = @(Get-KillTrialRows @($orphans | ForEach-Object { $_.id }) $last $earlier)\n"
             "[ordered]@{ rootExited = $p.HasExited; kid = $(if ($kid) { [int]$kid.ProcessId } else { $null }); kidAlive = $kidAlive;"
-            " confirmed = $r.confirmed; exited = $r.exited; killError = $r.killError; named = $rows } | ConvertTo-Json -Compress -Depth 4\n"
+            " confirmed = $r.confirmed; exited = $r.exited; killError = $r.killError; named = $rows; orphans = $orphanRows } | ConvertTo-Json -Compress -Depth 4\n"
         )
         env = dict(os.environ, FFX_EXE=exe, FFX_ARGS="\n".join(args), FFX_CHILD=child_name or "")
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
@@ -1181,11 +1205,14 @@ class HelperBehaviourTests(unittest.TestCase):
     _STILL_RUNNING = re.compile(r"pid\(s\) [0-9, ]+ still running after the root-only kill \(a member, [^;]*\)")
 
     def _stop_trial(self, result: dict) -> KillTrial:
-        """The stop's survivors, for first_valid_trial. Possible orphans are not survivors: the caller judges them, as before."""
+        """The stop's survivors, for first_valid_trial. Possible orphans are not survivors. Alone they are the caller's to judge, as before; beside
+        survivors they are a fault wherever the caller would fail on them (CI)."""
         error = result["killError"]
         faults = [] if self._STILL_RUNNING.fullmatch(error) else [f"killError is more than its survivors: {error}"]
         faults += [name for name, bad in (("the root did not exit", not (result["rootExited"] and result["exited"])),
                                           ("the root's own child is alive", bool(result["kidAlive"]))) if bad]
+        if result["orphans"] and os.environ.get("CI"):
+            faults.append("possible orphans in the same listing: " + ", ".join(map(str, survivors_from(result["orphans"]))))
         return KillTrial(survivors_from(result["named"]) if "still running" in error else (), "; ".join(faults), result)
 
     def test_a_real_root_only_kill_leaves_a_live_child_and_the_stop_unconfirmed(self) -> None:
@@ -1203,34 +1230,48 @@ class HelperBehaviourTests(unittest.TestCase):
         self.assertIn(result["kid"], [row["pid"] for row in result["named"]], "the child is named, wherever it stands in the list")
         self._assert_fails_on_the_first_trial(result)
 
-    def _assert_fails_on_the_first_trial(self, result: dict) -> str:
+    def _assert_fails_on_the_first_trial(self, result: dict) -> None:
         """A stop that left the root's real child is no void trial: it fails at once, and the message names the child."""
         ran: list[int] = []
         with self.assertRaises(AssertionError) as failed:
             first_valid_trial(lambda number: ran.append(number) or self._stop_trial(result))
         self.assertEqual(ran, [1], "no second trial")
         self.assertRegex(str(failed.exception), rf"pid={result['kid']} name=PING\.EXE parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
-        return str(failed.exception)
 
     def test_older_rows_on_the_roots_id_never_hide_the_roots_real_child(self) -> None:
         # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: four older processes name the root's id AND its real child outlives it.
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
         result = self._real_stop(str(system32 / "cmd.exe"), ["/d", "/c", "ping", "-n", "12", "127.0.0.1"], "PING.EXE", older_children=True)
         self.assertTrue(result["kidAlive"], result)
-        why = self._assert_fails_on_the_first_trial(result)
-        self.assertEqual(why.count("in-the-listing-before-the-root=yes"), 4, why)
+        self._assert_fails_on_the_first_trial(result)
+        self.assertTrue(names_the_older_children(self._stop_trial(result)), result)
 
     def test_a_trial_whose_only_survivors_are_older_than_the_root_is_run_again_with_a_new_root(self) -> None:
         # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1 (run 51682677186): the exact state that failed the test below on 92a5065d. The module still
         # counts the four rows (its fail-closed rule is unchanged); the trial is void and a new root is judged.
         first = self._no_descendant_trial(older_children=True)
         self.assertFalse(first.result["confirmed"], first)
-        self.assertEqual([s.pid for s in first.survivors], [900004, 900008, 900012, 900016], first)
+        self.assertTrue(names_the_older_children(first), first)
         self.assertTrue(first.is_void, first)
         ran: list[int] = []
         self._assert_a_root_with_no_descendant_is_gone(
             first_valid_trial(lambda number: ran.append(number) or (first if number == 1 else self._no_descendant_trial())))
         self.assertGreaterEqual(len(ran), 2)
+
+    def test_a_possible_orphan_that_the_stop_does_not_name_beside_its_survivors_is_no_void_trial_on_ci(self) -> None:
+        # adversary d473eecb-A2: with survivors AND possible orphans in one listing the stop names the survivors only. On CI a possible orphan
+        # fails the test below on its own, so it must not be lost in a second trial. Off CI that test tolerates one, and so does the trial.
+        system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        result = self._real_stop(str(system32 / "PING.EXE"), ["-n", "12", "127.0.0.1"], None, older_children=True, late_orphan=True)
+        self.assertNotIn("900020", result["killError"], "the premise: the stop's own message does not name the orphan")
+        ran: list[int] = []
+        with mock.patch.dict(os.environ, CI="1"), self.assertRaises(AssertionError) as failed:
+            first_valid_trial(lambda number: ran.append(number) or self._stop_trial(result))
+        self.assertEqual(ran, [1], "no second trial")
+        self.assertRegex(str(failed.exception), r"possible orphans.*pid=900020 name=unknown parent=900019 created=\S+Z in-the-listing-before-the-root=no\b")
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CI", None)
+            self.assertTrue(self._stop_trial(result).is_void, result)
 
     def _no_descendant_trial(self, *, older_children: bool = False) -> KillTrial:
         system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"

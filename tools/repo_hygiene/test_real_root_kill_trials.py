@@ -46,6 +46,10 @@ KILL_TRIAL_ROWS_PS = (
     "}\n")
 
 
+# The older processes that the callers' injection seams put on a root's id: far above any id Windows gives, so they never meet a real one.
+OLDER_CHILD_PIDS = (900004, 900008, 900012, 900016)
+
+
 @dataclass(frozen=True)
 class Survivor:
     """One process a stop named. created and earlier are UTC ticks: its own creation time, and the one the earlier listing held on this pid."""
@@ -91,6 +95,12 @@ class KillTrial:
 def survivors_from(rows: list[dict]) -> tuple[Survivor, ...]:
     """The Get-KillTrialRows rows of one trial, as read from its JSON."""
     return tuple(Survivor(r["pid"], r["name"], r["parent"], r["created"], r["earlier"]) for r in rows)
+
+
+def names_the_older_children(trial: KillTrial) -> bool:
+    """Every injected older process was counted as a survivor and shown to be older than the root. A root that really got a reused number has more
+    older rows than those, so a regression case must never pin the exact list (adversary d473eecb-A3)."""
+    return set(OLDER_CHILD_PIDS) <= {s.pid for s in trial.survivors if s.ran_before_the_root}
 
 
 def first_valid_trial(run: Callable[[int], KillTrial]) -> KillTrial:
@@ -162,6 +172,13 @@ class KillTrialRuleTests(unittest.TestCase):
             with self.subTest(created=created, earlier=earlier):
                 got, ran, _ = self.settle(KillTrial((Survivor(7860, None, 5120, created, earlier),)), GONE)
                 self.assertEqual((got, ran), (None, 1))
+
+    def test_the_injected_older_children_are_found_among_real_older_rows(self) -> None:
+        injected = tuple(Survivor(p, "older.exe", 5120, OLD.created, OLD.created) for p in OLDER_CHILD_PIDS)
+        self.assertTrue(names_the_older_children(KillTrial(injected)))
+        self.assertTrue(names_the_older_children(KillTrial((OLD, *injected, REAL))), "a real older row and a real child beside them")
+        self.assertFalse(names_the_older_children(KillTrial(injected[:3])))
+        self.assertFalse(names_the_older_children(KillTrial((*injected[:3], Survivor(OLDER_CHILD_PIDS[3], None, 5120, OLD.created, None)))))
 
     def test_a_trial_with_another_fault_is_never_void(self) -> None:
         got, ran, why = self.settle(KillTrial((OLD,), fault="the kill threw"), GONE)

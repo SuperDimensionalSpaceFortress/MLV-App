@@ -32,7 +32,7 @@ from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from pathlib import Path
 
-from tools.repo_hygiene.test_real_root_kill_trials import KillTrial, first_valid_trial
+from tools.repo_hygiene.test_real_root_kill_trials import KillTrial, first_valid_trial, names_the_older_children
 from tools.repo_hygiene.venue_fixture_modules import copy_with_siblings, cross_tree_modules, sibling_modules
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2982,7 +2982,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
         """CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: the state that fails the clean-kill control above on 92a5065d. The helper still counts the four rows (its fail-closed rule is unchanged)."""
         first = self.clean_kill_trial(older_children=True)
         self.assertEqual((first.result["timedOut"], first.result["killConfirmed"]), (True, False), first)
-        self.assertEqual([s.pid for s in first.survivors], [900004, 900008, 900012, 900016], first)
+        self.assertTrue(names_the_older_children(first), first)
         self.assertTrue(first.is_void, first)
         ran: list[int] = []
         self.assert_a_clean_kill(first_valid_trial(lambda number: ran.append(number) or (first if number == 1 else self.clean_kill_trial())).result)

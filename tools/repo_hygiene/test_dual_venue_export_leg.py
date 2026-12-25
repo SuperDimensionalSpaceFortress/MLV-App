@@ -36,7 +36,7 @@ from tools.repo_hygiene.test_dual_venue_evidence import (
     run_pwsh,
     run_pwsh_json,
 )
-from tools.repo_hygiene.test_real_root_kill_trials import KILL_TRIAL_ROWS_PS, KillTrial, first_valid_trial, survivors_from
+from tools.repo_hygiene.test_real_root_kill_trials import KILL_TRIAL_ROWS_PS, OLDER_CHILD_PIDS, KillTrial, first_valid_trial, names_the_older_children, survivors_from
 
 CARD = "EXPORT-VENUE-LEG-1"
 EXPORT_LEGS = ("m16-1243-export-cdng-lossless", "m16-1243-export-prores", "m16-1456-export-cdng-lossless", "m16-1456-export-prores")
@@ -4471,7 +4471,7 @@ PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
     "function global:Get-FixtureKillTrialRows($Pids) { Get-KillTrialRows $Pids $global:fixtureLast $global:fixtureBase }\n"
     "function global:Add-FixtureOlderChildren($RootId, $Baseline) {\n"
     "    $at = [datetime]::UtcNow.Date.AddDays(-1)\n"
-    "    $global:fixtureOld = @(900004, 900008, 900012, 900016 | ForEach-Object { [pscustomobject]@{ ProcessId = $_; ParentProcessId = $RootId; CreationDate = $at; Name = 'older.exe' } })\n"
+    "    $global:fixtureOld = @(" + ", ".join(map(str, OLDER_CHILD_PIDS)) + " | ForEach-Object { [pscustomobject]@{ ProcessId = $_; ParentProcessId = $RootId; CreationDate = $at; Name = 'older.exe' } })\n"
     "    foreach ($o in $global:fixtureOld) { $Baseline[[int64]$o.ProcessId] = [int64[]]@($at.Ticks, [int64]$RootId); $global:fixtureBase[[int64]$o.ProcessId] = $at.Ticks }\n"
     "}\n"
     "function global:Get-CimInstance {\n"
@@ -4500,8 +4500,8 @@ PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
 
 def fixture_kill_trial(got: dict, faults: list[str]) -> KillTrial:
     """One real root stopped through Wait-AttrCudaProcessTreeGone under PROCESS_LISTING_FIXTURE, for first_valid_trial: got["named"] is Get-FixtureKillTrialRows of the wait's survivors and
-    got["treeError"] its error. Only the two errors a whole scan's survivors come with leave the survivors as the one reason."""
-    if got["treeError"] not in ("survivors", "scan-ended-past-the-bound"):
+    got["treeError"] its error. Only the error 'survivors' leaves them as the one reason (adversary d473eecb-A1)."""
+    if got["treeError"] != "survivors":
         faults = [*faults, f"the tree wait ended on {got['treeError']}"]
     return KillTrial(survivors_from(got["named"]), "; ".join(faults), got)
 
@@ -4588,28 +4588,39 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         return fixture_kill_trial(got, [name for name, bad in (("the root did not exit", not got["rootExited"]), ("the root's own child is alive", got["childAlive"]),
                                                                ("the kill threw", any("step export kill tree error" in line for line in got["trace"]))) if bad])
 
-    def assert_fails_on_the_first_trial(self, got: dict) -> str:
+    def assert_fails_on_the_first_trial(self, got: dict) -> None:
         """A kill that left the root's real child is no void trial: it fails at once, and the message names the child."""
         ran: list[int] = []
         with self.assertRaises(AssertionError) as failed:
             first_valid_trial(lambda number: ran.append(number) or self.export_trial(got))
         self.assertEqual(ran, [1], "no second trial")
         self.assertRegex(str(failed.exception), rf"pid={got['childPid']} name=pwsh\.exe parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
-        return str(failed.exception)
+
+    def test_only_a_wait_that_ended_on_its_survivors_alone_can_be_a_void_trial(self) -> None:
+        """Adversary d473eecb-A1: the wait writes scan-ended-past-the-bound over every other error of its last scan (an unreadable row included), so that error, like any other, is a fault of
+        its own and never a second trial."""
+        older = [{"pid": 7860, "name": "older.exe", "parent": 5120, "created": 639000000000000010, "earlier": 639000000000000010}]
+        self.assertTrue(fixture_kill_trial({"treeError": "survivors", "named": older}, []).is_void)
+        for error in ("scan-ended-past-the-bound", "descendant-unreadable parent=5120", "scan-failed: denied", "clock-stepped-back pid=5120", "tree-unknown: no snapshot", None):
+            with self.subTest(error=error):
+                trial = fixture_kill_trial({"treeError": error, "named": older}, [])
+                self.assertFalse(trial.is_void, trial)
+                with self.assertRaisesRegex(AssertionError, "^trial 1 of a real kill"):
+                    first_valid_trial(lambda number: trial)
 
     def test_older_rows_on_the_roots_id_never_hide_a_descendant_that_outlives_the_root(self) -> None:
         """CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: four older processes name the root's id as their parent AND the root's real child survives the kill (the root-only seam)."""
         got = self.export_kill_block(survivor=True, older_children=True)
         self.assertTrue(got["childAlive"], got)
-        why = self.assert_fails_on_the_first_trial(got)
-        self.assertEqual(why.count("in-the-listing-before-the-root=yes"), 4, why)
+        self.assert_fails_on_the_first_trial(got)
+        self.assertTrue(names_the_older_children(self.export_trial(got)), got)
 
     def test_a_trial_whose_only_survivors_are_older_than_the_root_is_run_again_with_a_new_root(self) -> None:
         """CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1 (run 51681622722): the exact state that failed the control below on 92a5065d. The helper still counts the four rows and the job still types the
         kill unconfirmed (that fail-closed rule is unchanged); the trial is void and a new root is judged."""
         first = self.export_trial(self.export_kill_block(survivor=False, older_children=True))
         self.assertEqual((first.result["result"], first.result["childAlive"]), ("EXPORT_KILL_UNCONFIRMED", False), first)
-        self.assertEqual([s.pid for s in first.survivors], [900004, 900008, 900012, 900016], first)
+        self.assertTrue(names_the_older_children(first), first)
         self.assertTrue(first.is_void, first)
         ran: list[int] = []
         self.assert_an_ordinary_timeout(first_valid_trial(lambda number: ran.append(number) or (first if number == 1 else self.export_trial(self.export_kill_block(survivor=False)))).result)
