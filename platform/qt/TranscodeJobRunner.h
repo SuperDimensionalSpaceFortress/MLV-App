@@ -302,7 +302,11 @@ private:
         }
         QProcess *proc = new QProcess(this);
         m_process = proc;
-        proc->setProcessChannelMode(QProcess::MergedChannels);
+        // Nothing consumes converter stdout/stderr; redirect both to nullDevice() so a
+        // chatty child cannot stall on a full pipe buffer or keep Unix waitForFinished()
+        // retrying ready pipe descriptors before terminate()/kill timer arming.
+        proc->setStandardOutputFile(QProcess::nullDevice());
+        proc->setStandardErrorFile(QProcess::nullDevice());
         QPointer<QProcess> procGuard(proc);
 
         connect(proc,

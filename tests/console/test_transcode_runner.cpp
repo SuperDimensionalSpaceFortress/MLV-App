@@ -974,3 +974,89 @@ TEST(TranscodeRunner, CancelAndWaitPositiveTimeoutRetainsExitedZeroChild)
     ASSERT_EQ(succeededOut.size(), 1);
     ASSERT_TRUE(succeededOut.at(0) == out);
 }
+
+TEST(TranscodeRunner, CancelWithContinuousOutputDoesNotBlock)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    const auto makeSpamTask = [&](const QString &name, const QString &readyFile, const QString &outPath, TranscodeTask *outTask) -> bool {
+#ifdef Q_OS_WIN
+        const QString scriptPath = QDir::toNativeSeparators(dir.filePath(name + QStringLiteral(".cmd")));
+        QFile f(scriptPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            return false;
+        }
+        const QByteArray body =
+            "@echo off\r\n"
+            "echo ready>\"%~1\"\r\n"
+            ":loop\r\n"
+            "echo SPAM_OUT\r\n"
+            "echo SPAM_ERR 1>&2\r\n"
+            "goto loop\r\n";
+        if (f.write(body) != body.size()) {
+            return false;
+        }
+        f.close();
+        outTask->command = shellExe();
+        outTask->args = {QStringLiteral("/c"), scriptPath, QDir::toNativeSeparators(readyFile)};
+        outTask->outputPath = outPath;
+        return true;
+#else
+        Q_UNUSED(name);
+        outTask->command = shellExe();
+        outTask->args = {QStringLiteral("-c"),
+                         QStringLiteral("trap '' TERM; printf ready > \"$1\"; while :; do echo SPAM_OUT; echo SPAM_ERR >&2; done"),
+                         QStringLiteral("sh"),
+                         readyFile};
+        outTask->outputPath = outPath;
+        return true;
+#endif
+    };
+
+    // 1. cancelAndWait(0) on a continuously writing child terminates cleanly without hanging.
+    {
+        const QString readyFile = dir.filePath(QStringLiteral("spam_cw0.ready"));
+        QFile::remove(readyFile);
+        TranscodeTask task;
+        ASSERT_TRUE(makeSpamTask(QStringLiteral("spam_cw0"), readyFile, QStringLiteral("spam_cw0.mlv"), &task));
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        bool cancelledOut = false;
+        QStringList succeededOut;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+            finishedFired = true;
+            succeededOut = s;
+            cancelledOut = c;
+        });
+        ASSERT_TRUE(runner.start({task}));
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); }));
+        runner.cancelAndWait(0);
+        ASSERT_TRUE(runner.succeededOutputs().isEmpty());
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+        ASSERT_TRUE(cancelledOut);
+        ASSERT_TRUE(succeededOut.isEmpty());
+    }
+
+    // 2. cancel() on a continuously writing child terminates cleanly without hanging.
+    {
+        const QString readyFile = dir.filePath(QStringLiteral("spam_c.ready"));
+        QFile::remove(readyFile);
+        TranscodeTask task;
+        ASSERT_TRUE(makeSpamTask(QStringLiteral("spam_c"), readyFile, QStringLiteral("spam_c.mlv"), &task));
+        TranscodeJobRunner runner;
+        bool finishedFired = false;
+        bool cancelledOut = false;
+        QStringList succeededOut;
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool c) {
+            finishedFired = true;
+            succeededOut = s;
+            cancelledOut = c;
+        });
+        ASSERT_TRUE(runner.start({task}));
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return QFile::exists(readyFile); }));
+        runner.cancel();
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+        ASSERT_TRUE(cancelledOut);
+        ASSERT_TRUE(succeededOut.isEmpty());
+    }
+}
