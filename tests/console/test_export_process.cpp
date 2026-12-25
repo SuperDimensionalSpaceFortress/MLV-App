@@ -561,7 +561,7 @@ TEST( ExportProcess, QueueLimitAsksAndCountsForEveryLengthOfTheFirstLook )
             ASSERT_TRUE( encoder.pipeline.queueCounters().framesWaited == 1 );
             const QRegularExpressionMatch match = stallLine.match( encoder.pipeline.diagnostics() );
             ASSERT_TRUE( match.hasMatch() );
-            ASSERT_EQ( stallMs, match.captured( 1 ).toInt() );
+            ASSERT_TRUE( match.captured( 1 ).toInt() >= stallMs ); // the measured time, so never less than the limit
         }
     }
     encoder.pipeline.cancel();
@@ -680,6 +680,76 @@ TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEverySliceHeldByOutput )
     }
     std::cerr << "points=" << points << " wrong=" << wrong << "\n";
     ASSERT_EQ( 0, wrong );
+}
+
+// Adversary 56bb482b A3: the same for an encoder that prints nothing. The clock runs `scale` times as fast as the host's, so
+// each 100 ms wait takes `scale` times as long. A slice counts for what it lasted, and for 200 ms at most. The number of
+// slices is what is checked: a slow host only makes them longer.
+TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEveryQuietSlice )
+{
+    GatedEncoder encoder; // its gate stays shut
+    ASSERT_TRUE( encoder.start() );
+    encoder.pinFirstLook( 0.0 );
+    const QByteArray frame = numberedFrame( 0 );
+    const QByteArray big = frame + frame + frame; // more than the system's pipe takes, so the queue never shrinks
+    ASSERT_TRUE( encoder.pipeline.writeAll( big.constData(), big.size() ) );
+    struct Point { double scale; int mostSlices; };
+    for( const Point point : { Point{ 1.0, 13 }, Point{ 1.5, 7 }, Point{ 2.0, 6 }, Point{ 20.0, 5 } } )
+    {
+        QElapsedTimer real;
+        real.start();
+        export_process::StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() { return static_cast<qint64>( real.elapsed() * point.scale ); } );
+        int asked = 0;
+        encoder.pipeline.setQueueLimit( 1, [&]() { ++asked; return false; }, 1000 );
+        ASSERT_FALSE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+        ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nthe encoder took no data for 1") ) );
+        const int slices = asked - 1; // asked before the first slice and after each one
+        if( slices < 5 || slices > point.mostSlices ) std::cerr << "scale=" << point.scale << " slices=" << slices << "\n";
+        ASSERT_TRUE( slices >= 5 ); // 1000 ms at 200 ms a slice
+        ASSERT_TRUE( slices <= point.mostSlices );
+    }
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
+}
+
+// Adversary 56bb482b A4: the first look finds room at once, and the stop question after it takes 5 ms. The encoder did not
+// hold that frame up.
+TEST( ExportProcess, QueueLimitDoesNotCountTheQuestionAfterRoomAsAWait )
+{
+    using export_process::StreamingPipelineTestAccess;
+    GatedEncoder encoder;
+    ASSERT_TRUE( encoder.start() );
+    encoder.pinFirstLook( 0.0 );
+    int asked = 0;
+    encoder.pipeline.setQueueLimit( kQueueLimit, [&]() { ++asked; QThread::msleep( 5 ); return false; } );
+    const QByteArray frame = numberedFrame( 0 );
+    int sent = 0;
+    while( sent < kFrames && encoder.pipeline.queuedBytes() + kFrameBytes <= kQueueLimit )
+    {
+        ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+        ++sent;
+    }
+    ASSERT_TRUE( sent >= 2 && sent < kFrames );
+    ASSERT_EQ( 0, asked );
+
+    bool gateOpened = false;
+    StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
+        gateOpened = encoder.openGate( "read" );
+        QElapsedTimer guard;
+        guard.start();
+        while( encoder.pipeline.queuedBytes() + kFrameBytes > kQueueLimit && guard.elapsed() < kHangGuardMs )
+            StreamingPipelineTestAccess::front( encoder.pipeline ).waitForBytesWritten( 100 );
+        return 0.25;
+    } );
+    ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+    ASSERT_TRUE( gateOpened );
+    ASSERT_EQ( 1, asked );
+    const export_process::QueueCounters counters = encoder.pipeline.queueCounters();
+    if( counters.framesWaited != 0 ) std::cerr << "framesWaited=" << counters.framesWaited << " waitedMs=" << counters.waitedMs << "\n";
+    ASSERT_TRUE( counters.framesWaited == 0 );
+    ASSERT_TRUE( counters.waitedMs == 0.0 );
+    encoder.pipeline.cancel();
+    ASSERT_TRUE( encoder.readerEnded() );
 }
 
 // Adversary a42eecac A3: with an empty queue there is nothing that the encoder could hold up, so a long first look (this
