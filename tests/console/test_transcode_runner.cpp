@@ -57,15 +57,30 @@ static bool pumpUntilDone(int timeoutMs, const std::function<bool()> &pred)
     if (pred()) {
         return true;
     }
+    QElapsedTimer deadline;
+    deadline.start();
     QEventLoop loop;
     QTimer timeout;
     timeout.setSingleShot(true);
-    QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
-    timeout.start(timeoutMs);
+    timeout.setTimerType(Qt::PreciseTimer);
+    QObject::connect(&timeout, &QTimer::timeout, &loop, [&]() {
+        if (pred()) {
+            loop.quit();
+            return;
+        }
+        const qint64 remaining = timeoutMs - deadline.elapsed();
+        if (remaining > 0) {
+            timeout.start(static_cast<int>(remaining));
+        } else {
+            loop.quit();
+        }
+    });
+    timeout.start(qMax(0, timeoutMs));
 
     QTimer poll;
+    poll.setTimerType(Qt::PreciseTimer);
     QObject::connect(&poll, &QTimer::timeout, &loop, [&]() {
-        if (pred()) {
+        if (pred() || deadline.elapsed() >= timeoutMs) {
             loop.quit();
         }
     });
@@ -1058,4 +1073,35 @@ TEST(TranscodeRunner, CancelWithContinuousOutputDoesNotBlock)
     runCancelArm(QStringLiteral("spam_cw0"), 0);
     runCancelArm(QStringLiteral("spam_c"), 1);
     runCancelArm(QStringLiteral("spam_cw2"), 2);
+}
+
+TEST(TranscodeRunner, DeleteRunnerInsidePositiveCancelWaitDoesNotCrash)
+{
+    // Deleting the runner inside a direct taskCompleted listener fired synchronously from
+    // proc->waitForFinished(halfWait) during cancelAndWait(2000) must not crash or touch
+    // freed runner/QProcess memory.
+    TranscodeJobRunner *runner = new TranscodeJobRunner();
+    QPointer<TranscodeJobRunner> guard(runner);
+    bool deletedInCallback = false;
+    bool okInCallback = true;
+
+    QObject::connect(runner, &TranscodeJobRunner::taskCompleted, runner, [&](int, bool ok, const QString &, const QString &) {
+        if (!deletedInCallback) {
+            deletedInCallback = true;
+            okInCallback = ok;
+            delete runner;
+        }
+    }, Qt::DirectConnection);
+
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_del_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    ASSERT_TRUE(runner->start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("del_during_cancel.mlv")}}));
+    ASSERT_TRUE(waitForChildReady(readyFile));
+    QFile::remove(readyFile);
+
+    runner->cancelAndWait(2000);
+    QCoreApplication::processEvents();
+    ASSERT_TRUE(deletedInCallback);
+    ASSERT_FALSE(okInCallback);
+    ASSERT_TRUE(guard.isNull());
 }

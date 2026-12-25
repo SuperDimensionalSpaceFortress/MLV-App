@@ -57,6 +57,10 @@ public:
             releaseRunningProcessNonBlocking();
             m_hasActiveProcess = false;
             m_slotBusy = false;
+        } else if (m_process) {
+            // Detach rather than synchronously destroying m_process in case a direct
+            // completion listener deleted this runner while waitForFinished() is on the stack.
+            detachProcess();
         }
     }
 
@@ -178,10 +182,15 @@ public:
             }
             proc->terminate();
             if (halfWait > 0) {
-                if (!proc->waitForFinished(halfWait)) {
-                    if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
-                        proc->kill();
-                        proc->waitForFinished(halfWait);
+                const bool finishedInTerminateWait = proc->waitForFinished(halfWait);
+                if (!self || m_batchGeneration != batchGen) {
+                    return;
+                }
+                if (!finishedInTerminateWait && proc && proc->state() != QProcess::NotRunning) {
+                    proc->kill();
+                    proc->waitForFinished(halfWait);
+                    if (!self || m_batchGeneration != batchGen) {
+                        return;
                     }
                 }
             } else {
@@ -292,6 +301,7 @@ private:
         QProcess *oldProc = m_process;
         m_process = nullptr;
         oldProc->disconnect(this);
+        oldProc->setParent(nullptr);
         oldProc->deleteLater();
     }
 
