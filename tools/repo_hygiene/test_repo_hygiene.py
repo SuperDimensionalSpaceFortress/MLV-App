@@ -202,6 +202,19 @@ CHECKOUT_STEP_MINUTES = 20
 # A job this short is itself the hard end; a shorter step limit would cut a checkout it allows.
 CHECKOUT_SHORT_JOB_MINUTES = 10
 CHECKOUT_STALL_ENV = {"GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "120"}
+# There is no YAML parser in the hygiene dependencies, so a checkout step is accepted in this one
+# written form and nothing else: any other key (`if`, `continue-on-error`, `ssh-key`, which would
+# leave HTTP) or spelling is refused rather than interpreted. A drift lint, not a YAML reader.
+CHECKOUT_STEP_FORM = re.compile(
+    r"(name: [^\n]+\n)?"
+    r"uses: actions/checkout@[0-9a-f]{40}( # v[0-9.]+)?\n"
+    r"with:\n"
+    r"  persist-credentials: false\n"
+    r"(  fetch-depth: [0-9]+\n)?"
+    r"(  ref: \$\{\{ env\.[A-Z_]+ \}\}\n)?"
+    r"(timeout-minutes: (?P<limit>[0-9]{1,4})\n)?"
+    r"env:\n" + "".join(f'  {name}: "{value}"\n' for name, value in CHECKOUT_STALL_ENV.items())
+)
 
 
 def checkout_bound_problems(workflow_text: str) -> list[str]:
@@ -210,22 +223,20 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
         "" if line.lstrip().startswith("#") else line.rstrip()
         for line in workflow_text.replace("\r\n", "\n").split("\n")
     ]
-
-    def indent_of(line: str) -> int:
-        return len(line) - len(line.lstrip(" "))
-
-    # Under `jobs:` every line at indent 2 is a job key, however it is quoted.
+    # A quoted key or a flow-style step can spell `uses` or any other key past a line search.
+    problems = [
+        f"line {index + 1}: quoted keys and flow-style steps are refused"
+        for index, line in enumerate(lines)
+        if re.match(r"^ *(- +)?(\"(\\.|[^\"\\])*\"|'[^']*') *:( |$)", line) or re.match(r"^ *- +\{", line)
+    ]
+    # Under `jobs:` every line at indent 2 is a job key.
     job_starts = [i for i, line in enumerate(lines) if re.match(r"^  [^ ]", line)]
-    problems: list[str] = []
-    sites = 0
     for index, line in enumerate(lines):
-        uses = re.match(r"^( *)(- +)?uses *: *[\"']?actions/checkout@", line)
-        if not uses:
+        if "actions/checkout@" not in line:
             continue
-        sites += 1
         where = f"line {index + 1}"
-        key_indent = len(uses.group(1)) + len(uses.group(2) or "")
-        # The step starts at the nearest `-` whose first key sits in this step's key column.
+        key_indent = len(re.match(r"^ *(- +)?", line).group(0))
+        # The step starts at the nearest `-` whose first key sits in this key column.
         start = next(
             (
                 i
@@ -237,55 +248,27 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
         if start is None:
             problems.append(f"{where}: the checkout step cannot be read")
             continue
-        end = index + 1
-        while end < len(lines) and (not lines[end] or indent_of(lines[end]) >= key_indent):
+        end = start + 1
+        while end < len(lines) and (not lines[end] or lines[end].startswith(" " * key_indent)):
             end += 1
-        # The step's own keys all at one indent, the `- ` of its first key read as indentation.
-        step = [lines[start].replace("-", " ", 1), *lines[start + 1 : end]]
-
-        keys: dict[str, list[tuple[str, list[str]]]] = {}
-        for position, entry in enumerate(step):
-            key = re.match(rf"^ {{{key_indent}}}[\"']?([A-Za-z-]+)[\"']? *:(.*)$", entry)
-            if not key:
-                continue
-            children: list[str] = []
-            for child in step[position + 1 :]:
-                if child and indent_of(child) <= key_indent:
-                    break
-                children.append(child)
-            keys.setdefault(key.group(1), []).append((key.group(2).split(" #")[0].strip(), children))
-
-        if "continue-on-error" in keys:
-            problems.append(f"{where}: a failed checkout must fail the job (continue-on-error)")
+        step = "".join(entry[key_indent:] + "\n" for entry in lines[start:end] if entry)
+        form = CHECKOUT_STEP_FORM.fullmatch(step)
+        if not form:
+            problems.append(f"{where}: the checkout step is not in the one accepted form (CHECKOUT_STEP_FORM)")
+            continue
 
         job_start = max((i for i in job_starts if i < start), default=0)
         job_end = min((i for i in job_starts if i > start), default=len(lines))
         job_limit = re.search(
             r"(?m)^    timeout-minutes: *([0-9]{1,4})(\s+#.*)?$", "\n".join(lines[job_start:job_end])
         )
-        declared = [value for value, _children in keys.get("timeout-minutes", [])]
         if job_limit is None:
             problems.append(f"{where}: the job needs its own literal timeout-minutes")
         elif int(job_limit.group(1)) <= CHECKOUT_SHORT_JOB_MINUTES:
-            if declared:
+            if form["limit"]:
                 problems.append(f"{where}: a step limit here would cut a checkout the short job allows")
-        elif declared != [str(CHECKOUT_STEP_MINUTES)] or int(job_limit.group(1)) <= CHECKOUT_STEP_MINUTES:
+        elif form["limit"] != str(CHECKOUT_STEP_MINUTES) or int(job_limit.group(1)) <= CHECKOUT_STEP_MINUTES:
             problems.append(f"{where}: needs timeout-minutes: {CHECKOUT_STEP_MINUTES}, under the job's own limit")
-
-        env = keys.get("env", [])
-        children = env[0][1] if len(env) == 1 and env[0][0] == "" else []
-        for name, wanted in CHECKOUT_STALL_ENV.items():
-            values = [
-                found.group(1)
-                for child in children
-                if (found := re.match(rf"^ {{{key_indent + 2}}}{name} *: *(.*?)( +#.*)?$", child))
-            ]
-            if values not in ([wanted], [f'"{wanted}"'], [f"'{wanted}'"]):
-                problems.append(f"{where}: the step's env needs {name}: \"{wanted}\"")
-
-    mentions = sum(line.count("actions/checkout@") for line in lines)
-    if mentions != sites:
-        problems.append(f"{mentions} checkout mentions but {sites} readable steps")
     return problems
 
 
@@ -2962,8 +2945,9 @@ class RepoHygieneTests(unittest.TestCase):
         exempt = {"factory-bridge.yml"}
         paths = [*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]
         self.assertLessEqual(exempt, {path.name for path in paths})
-        # A full-history checkout can fetch twice; both fetches' three stalled attempts (two
-        # 20 s backoffs each) and the slowest healthy checkout fit under the step limit.
+        # A full-history checkout can fetch twice. Both fetches' three stalled attempts (two
+        # 20 s backoffs each) fit under the step limit, and so does the slowest healthy checkout.
+        # Each on its own: stalls followed by a download that slow are cut by the limit.
         stalled = 2 * (3 * int(CHECKOUT_STALL_ENV["GIT_HTTP_LOW_SPEED_TIME"]) + 2 * 20)
         self.assertLess(max(stalled, 1015), CHECKOUT_STEP_MINUTES * 60)
         sites = 0
@@ -3015,7 +2999,20 @@ class RepoHygieneTests(unittest.TestCase):
             "jobs:\n", "jobs:\n  other:\n    timeout-minutes: 30\n    steps:\n      - run: echo\n"
         ).replace('  one:\n    timeout-minutes: 30', '  "one":\n    timeout-minutes: 6')
         self.assertNotEqual(checkout_bound_problems(quoted_job), [])
+        # Second pass A3, A4: YAML decodes an escaped key or value that no line search reads.
+        self.assertNotEqual(
+            checkout_bound_problems(
+                short_job.replace("        env:\n", '        "\\u0074imeout-minutes": 8\n        env:\n')
+            ),
+            [],
+        )
+        hidden = '      - "uses": "actions/\\u0063heckout@' + "a" * 40 + '"\n'
+        self.assertNotEqual(checkout_bound_problems(bounded + hidden), [])
         for label, old, new in (
+            ("escaped hidden failure", "        env:\n", '        "\\u0063ontinue-on-error": true\n        env:\n'),
+            # Second pass A5: over SSH the two HTTP variables do nothing.
+            ("ssh transfer", "          persist-credentials: false\n", "          persist-credentials: false\n          ssh-key: k\n"),
+            ("skipped checkout", "        env:\n", "        if: false\n        env:\n"),
             ("quoted hidden failure", "        env:\n", '        "continue-on-error": true\n        env:\n'),
             ("limit git cannot represent", '_LIMIT: "1000"', '_LIMIT: "9223372036854775808"'),
             ("limit too low to see a stall", '_LIMIT: "1000"', '_LIMIT: "1"'),
