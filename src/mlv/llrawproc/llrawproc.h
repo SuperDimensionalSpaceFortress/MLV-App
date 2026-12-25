@@ -69,6 +69,8 @@ int llrpSetDngExportForCurrentThread(int enabled);
  * 0 when no run completed for `video` since the last reset on this thread (e.g. the frame came from a cache). */
 void llrpResetLastOutputLevelsForCurrentThread(void);
 int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_depth, int * black_level, int * white_level);
+/* THUMBNAIL-RAW-REUSE-1: records the levels of an earlier run on this thread again, when its frame is served again. */
+void llrpSetLastOutputLevelsForCurrentThread(const mlvObject_t * video, int bit_depth, int black_level, int white_level);
 void llrpSetGpuPlaybackReconAllowedForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePresentPreferredForCurrentThread(int enabled);
 void llrpSetGpuPlaybackReconTexturePrepareOnlyForCurrentThread(int enabled);

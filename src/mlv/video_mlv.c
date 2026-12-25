@@ -25,6 +25,7 @@
 #include "raw.h"
 #include "mlv.h"
 #include "llrawproc/llrawproc.h"
+#include "analysis_frame_reuse_rule.h"
 #include "mcraw/mcraw.h"
 
 /* Debayering module */
@@ -5809,13 +5810,34 @@ int get_mlv_raw_frame_debayered_isolated_analysis_scaled(mlvObject_t * video,
     return 1;
 }
 
-/* THUMBNAIL-RAW-REUSE-1 (video_mlv.h): this thread's analysis scope and its one finished RAW-stage frame. */
+/* THUMBNAIL-RAW-REUSE-1 (video_mlv.h): what a RAW-stage frame depends on, beside the video itself. */
+typedef struct
+{
+    uint64_t frame_index;
+    int width;
+    int height;
+    uint64_t settings;
+    llrawproc_runtime_state_t state;
+} mlv_analysis_reuse_key_t;
+
+/* The levels a run recorded on this thread (llrpLastOutputLevelsForCurrentThread); noted 0: it recorded none. */
+typedef struct
+{
+    int noted;
+    int bit_depth;
+    int black_level;
+    int white_level;
+} mlv_analysis_reuse_levels_t;
+
+/* This thread's analysis scope and its one finished RAW-stage frame. */
 typedef struct
 {
     const mlvObject_t * video; /* NULL: no scope open */
     uint64_t max_bytes;
     uint16_t * frame;          /* NULL: nothing kept */
     uint64_t frame_bytes;
+    mlv_analysis_reuse_key_t key;
+    mlv_analysis_reuse_levels_t levels;
     uint64_t hits;
     uint64_t stores;
     uint64_t peak_bytes;
@@ -5868,6 +5890,95 @@ void mlvSetAnalysisFrameReuseMaxBytesForTesting(int64_t maxBytes)
     __atomic_store_n(&g_mlv_analysis_reuse_test_max_bytes, maxBytes, __ATOMIC_RELEASE);
 }
 
+static uint64_t mlv_analysis_reuse_max_bytes(void)
+{
+    const int64_t override = __atomic_load_n(&g_mlv_analysis_reuse_test_max_bytes, __ATOMIC_ACQUIRE);
+    return override >= 0 ? (uint64_t)override : g_mlv_analysis_reuse.max_bytes;
+}
+
+/* The first test is the whole cost on a thread with no scope. A stage capture must see every run, and a playback preview
+ * render is another picture (its thread-local switches are not in the key), so neither reuses. */
+static int mlv_analysis_reuse_applies(const mlvObject_t * video)
+{
+    return g_mlv_analysis_reuse.video == video && video
+        && mlv_analysis_reuse_max_bytes() > 0
+        && !mlv_pipeline_capture_enabled()
+        && !processingPlaybackPreviewModeEnabled();
+}
+
+static int mlv_analysis_reuse_read_key(mlvObject_t * video, uint64_t frameIndex, mlv_analysis_reuse_key_t * key)
+{
+    memset(key, 0, sizeof(*key));
+    key->frame_index = frameIndex;
+    key->width = video->RAWI.xRes;
+    key->height = video->RAWI.yRes;
+    key->settings = getMlvLlrawprocSettingsFingerprint(video);
+    return llrpGetSharedRuntimeState(video, &key->state);
+}
+
+static int mlv_analysis_reuse_key_equal(const mlv_analysis_reuse_key_t * a, const mlv_analysis_reuse_key_t * b)
+{
+    return a->frame_index == b->frame_index && a->width == b->width && a->height == b->height
+        && a->settings == b->settings && llrpSharedRuntimeStateEqual(&a->state, &b->state);
+}
+
+static mlv_analysis_reuse_levels_t mlv_analysis_reuse_noted_levels(const mlvObject_t * video)
+{
+    mlv_analysis_reuse_levels_t levels = { 0, 0, 0, 0 };
+    levels.noted = llrpLastOutputLevelsForCurrentThread(video, &levels.bit_depth, &levels.black_level, &levels.white_level);
+    return levels;
+}
+
+static void mlv_analysis_reuse_note_levels(const mlvObject_t * video, const mlv_analysis_reuse_levels_t * levels)
+{
+    if (levels->noted)
+        llrpSetLastOutputLevelsForCurrentThread(video, levels->bit_depth, levels->black_level, levels->white_level);
+}
+
+/* Returns 1 with the kept frame in outputFrame and its run's levels recorded, 0 when the RAW stage has to run. */
+static int mlv_analysis_reuse_serve(mlvObject_t * video, const mlv_analysis_reuse_key_t * key, uint16_t * outputFrame,
+                                    size_t frame_size)
+{
+    if (!g_mlv_analysis_reuse.frame || g_mlv_analysis_reuse.frame_bytes != frame_size
+        || !mlv_analysis_reuse_key_equal(&g_mlv_analysis_reuse.key, key)
+        || mlvFrameIsKnownBad(video, key->frame_index))
+        return 0;
+    memcpy(outputFrame, g_mlv_analysis_reuse.frame, frame_size);
+    mlv_analysis_reuse_note_levels(video, &g_mlv_analysis_reuse.levels);
+    ++g_mlv_analysis_reuse.hits;
+    return 1;
+}
+
+/* After a run on outputFrame under `key`: keeps the frame when a render with the same key would get the same one. */
+static void mlv_analysis_reuse_store(mlvObject_t * video, const mlv_analysis_reuse_key_t * key,
+                                     const mlv_analysis_reuse_levels_t * levels, const uint16_t * outputFrame,
+                                     size_t frame_size)
+{
+    mlv_analysis_reuse_key_t after;
+    const uint64_t bytes = key->width > 0 && key->height > 0
+        ? (uint64_t)key->width * (uint64_t)key->height * sizeof(uint16_t) : 0;
+    if (bytes == 0 || bytes != (uint64_t)frame_size || bytes > mlv_analysis_reuse_max_bytes()
+        || !mlv_analysis_reuse_run_is_repeatable(video, levels->noted)
+        || !mlv_analysis_reuse_read_key(video, key->frame_index, &after)
+        || !mlv_analysis_reuse_key_equal(key, &after))
+    {
+        mlv_analysis_reuse_drop_frame();
+        return;
+    }
+    if (g_mlv_analysis_reuse.frame_bytes != bytes)
+    {
+        mlv_analysis_reuse_drop_frame();
+        g_mlv_analysis_reuse.frame = (uint16_t *)malloc(frame_size);
+        if (!g_mlv_analysis_reuse.frame) return;
+        g_mlv_analysis_reuse.frame_bytes = bytes;
+    }
+    memcpy(g_mlv_analysis_reuse.frame, outputFrame, frame_size);
+    g_mlv_analysis_reuse.key = *key;
+    g_mlv_analysis_reuse.levels = *levels;
+    ++g_mlv_analysis_reuse.stores;
+    g_mlv_analysis_reuse.peak_bytes = MAX(g_mlv_analysis_reuse.peak_bytes, bytes);
+}
+
 int getMlvRawFrameProcessedUint16(mlvObject_t * video,
                                   uint64_t frameIndex,
                                   uint16_t * outputFrame,
@@ -5880,8 +5991,18 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
     g_mlv_last_llrawproc_ms = 0.0;
     g_mlv_last_raw_float_convert_ms = 0.0;
 
+    mlv_analysis_reuse_key_t reuse_key;
+    const int reuse = mlv_analysis_reuse_applies(video) && mlv_analysis_reuse_read_key(video, frameIndex, &reuse_key);
+    if (reuse && mlv_analysis_reuse_serve(video, &reuse_key, outputFrame, output_frame_size))
+    {
+        if (bit_shift) *bit_shift = llrpHQDualIso(video) ? 0 : (16 - video->RAWI.raw_info.bits_per_pixel);
+        return 0;
+    }
+
     const double unpack_start = mlv_stage_timing_now();
-    if(getMlvRawFrameUint16(video, frameIndex, outputFrame))
+    /* An analysis scope's clip is read a few times and dropped: no prefetch ring, so no read-ahead. */
+    if(reuse ? getMlvRawFrameUint16Uncached(video, frameIndex, outputFrame)
+             : getMlvRawFrameUint16(video, frameIndex, outputFrame))
     {
         memset(outputFrame, 0, output_frame_size);
         mlv_stage_timing_note("raw_uint16", frameIndex, unpack_start);
@@ -5901,10 +6022,20 @@ int getMlvRawFrameProcessedUint16(mlvObject_t * video,
     /* Make the frame index available to S1/S2 capture hooks inside
      * applyLLRawProcObject (which doesn't otherwise carry one). */
     mlv_pipeline_capture_set_current_frame(frameIndex);
+    /* In a scope: clear this clip's levels record for the run, so what stands after it is what this run recorded. */
+    const mlv_analysis_reuse_levels_t levels_before = reuse
+        ? mlv_analysis_reuse_noted_levels(video) : (mlv_analysis_reuse_levels_t){ 0, 0, 0, 0 };
+    if (levels_before.noted) llrpResetLastOutputLevelsForCurrentThread();
     applyLLRawProcObject(video, outputFrame, output_frame_size);
     const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
     mlv_note_llrawproc_stage_group(frameIndex, llrawproc_ms);
     g_mlv_last_llrawproc_ms = llrawproc_ms;
+    if (reuse)
+    {
+        const mlv_analysis_reuse_levels_t levels = mlv_analysis_reuse_noted_levels(video);
+        if (!levels.noted) mlv_analysis_reuse_note_levels(video, &levels_before);
+        mlv_analysis_reuse_store(video, &reuse_key, &levels, outputFrame, output_frame_size);
+    }
 
     if (bit_shift)
     {
