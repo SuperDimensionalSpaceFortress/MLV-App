@@ -587,6 +587,10 @@ void mlvSetProcessed8PrefetchPrepareFailuresForTesting(mlvObject_t * video, int 
 void mlvSetProcessed8PrefetchPauseBeforeStoreForTesting(mlvObject_t * video, int enabled);
 int mlvWaitForProcessed8PrefetchPausedBeforeStoreForTesting(mlvObject_t * video,
                                                             uint32_t timeout_ms);
+/* One reduced RGB16 render on the calling thread, with no cache around it
+ * (tests/pipeline/test_processed8_render_overlap.cpp). Returns 1 on success. */
+int mlvRenderScaledRgb16ForTesting(mlvObject_t * video, uint64_t frameIndex,
+                                   uint16_t * outputFrame, int scaleFactor, int threads);
 
 /* Phase 4B-v2/v3/v4 telemetry — for parity tests and diagnostics. Returns the
  * path taken on the most recent v2 entry on the calling thread:

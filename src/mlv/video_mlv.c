@@ -7969,6 +7969,12 @@ static int mlv_render_scaled_rgb16(mlvObject_t * video,
     return 1;
 }
 
+int mlvRenderScaledRgb16ForTesting(mlvObject_t * video, uint64_t frameIndex,
+                                   uint16_t * outputFrame, int scaleFactor, int threads)
+{
+    return mlv_render_scaled_rgb16(video, frameIndex, outputFrame, scaleFactor, threads);
+}
+
 static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameIndex, uint16_t * outputFrame, int *out_decoded_fresh)
 {
     if (out_decoded_fresh) *out_decoded_fresh = 0;
