@@ -1145,10 +1145,13 @@ class HelperBehaviourTests(unittest.TestCase):
     # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: the module's own listing function still makes every listing (the baseline and each poll of the
     # stop); this keeps them in order. The last is the one the stop's verdict came from. $global:ffxOld is empty except under the seams below.
     _KEEP_LISTING = KILL_TRIAL_ROWS_PS + (
-        "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new()\n"
+        "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new(); $global:ffxClock = $null; $global:ffxSeenMs = $null\n"
         "& $m { $script:realTable = (Get-Item function:Get-PinnedPayloadProcessTable).ScriptBlock\n"
-        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld; $global:ffxTables.Add($table); $table } }\n"
+        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld; $global:ffxTables.Add($table); if ($global:ffxClock) { $global:ffxSeenMs = $global:ffxClock.ElapsedMilliseconds }; $table } }\n"
     )
+    # The stop's time is when its LAST listing came back (the one its verdict rests on): a pause of this harness after the stop returned is no
+    # time of the stop. With no listing back since the clock started, the whole elapsed time.
+    _STOP_MS = "$stopMs = if ($null -ne $global:ffxSeenMs) { $global:ffxSeenMs } else { $global:ffxClock.ElapsedMilliseconds }\n"
     # Seam, run once the root's id is known: four processes a day older than the root, in the listing taken before it and in every later one,
     # that name the root's id as their parent (the number their own dead parent had).
     _OLDER_CHILDREN = (
@@ -1177,10 +1180,10 @@ class HelperBehaviourTests(unittest.TestCase):
             "}\n"
             # The child's own handle, opened while it is known to be the root's child, proves it alive afterwards by identity (not by pid).
             "$kidHandle = if ($kid) { [System.Diagnostics.Process]::GetProcessById([int]$kid.ProcessId) } else { $null }\n"
-            # This clock starts before the stop's own and is read after it, so a stop past its budget never reads as one inside it.
-            "$stopClock = [System.Diagnostics.Stopwatch]::StartNew()\n"
+            # This clock starts before the stop's own, so a stop past its budget never reads as one inside it.
+            "$global:ffxSeenMs = $null; $global:ffxClock = [System.Diagnostics.Stopwatch]::StartNew()\n"
             f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
-            "$stopMs = $stopClock.ElapsedMilliseconds\n"
+            + self._STOP_MS +
             "$kidAlive = if ($kidHandle) { -not $kidHandle.HasExited } else { $null }\n"
             # The pids the stop named (survivors, or possible orphans), each with its row in the stop's last listing and in the one before the root.
             "$named = if ($r.killError -match 'pid\\(s\\) ([0-9, ]+) (?:still running|not in the pre-start baseline)') { @($Matches[1] -split ', ' | ForEach-Object { [int]$_ }) } else { @() }\n"
@@ -1241,7 +1244,7 @@ class HelperBehaviourTests(unittest.TestCase):
         with self.assertRaises(AssertionError) as failed:
             first_valid_trial(lambda number: ran.append(number) or self._stop_trial(result))
         self.assertEqual(ran, [1], "no second trial")
-        self.assertRegex(str(failed.exception), rf"pid={result['kid']} name=PING\.EXE parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
+        self.assertRegex(str(failed.exception), rf"pid={result['kid']} name=[^\n]*? parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
 
     def test_older_rows_on_the_roots_id_never_hide_the_roots_real_child(self) -> None:
         # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: four older processes name the root's id AND its real child outlives it.
@@ -1270,6 +1273,40 @@ class HelperBehaviourTests(unittest.TestCase):
                   "killError": "pid(s) 7860 still running after the root-only kill (a member, or a row on a member's parent id that no clock-free fact places outside the tree)"}
         self.assertTrue(self._stop_trial(result).is_void)
         self.assertFalse(self._stop_trial({**result, "stopMs": 4100}).is_void)
+
+    def test_the_stops_time_is_when_its_last_listing_came_back_not_when_the_harness_resumed(self) -> None:
+        # sol r1 B2: swept over the listing's return (-1: none came back) and the harness's pause, both sides of the budget; a fake clock, no sleeps.
+        module = str(HELPER_MODULE).replace("'", "''")
+        script = (
+            f"$m = Import-Module '{module}' -Force -PassThru\n"
+            "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) } }\n"
+            + self._KEEP_LISTING
+            + "@(foreach ($seen in -1, 0, 3200, 3999, 4000, 4001, 4100, 6000) { foreach ($pause in 0, 1, 800, 801, 900, 4001) {\n"
+            "$global:ffxSeenMs = $null; $global:ffxClock = [pscustomobject]@{ ElapsedMilliseconds = [math]::Max(0, $seen) }\n"
+            "if ($seen -ge 0) { $null = & $m { Get-PinnedPayloadProcessTable } }\n"
+            "$global:ffxClock.ElapsedMilliseconds += $pause\n"
+            + self._STOP_MS
+            + "[ordered]@{ seen = $seen; pause = $pause; stopMs = $stopMs } } }) | ConvertTo-Json -Compress\n"
+        )
+        older = {"pid": 7860, "name": None, "parent": 5120, "created": 639000000000000010, "earlier": 639000000000000010, "earlier_parent": 5120}
+        result = {"rootExited": True, "exited": True, "kid": None, "kidAlive": None, "named": [older], "orphans": [],
+                  "killError": "pid(s) 7860 still running after the root-only kill (a member, or a row)"}
+        proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = json.loads(proc.stdout)
+        self.assertEqual(len(rows), 48)
+        for row in rows:
+            with self.subTest(**row):
+                took = row["seen"] if row["seen"] >= 0 else row["pause"]
+                self.assertEqual(self._stop_trial({**result, "stopMs": row["stopMs"]}).is_void, took <= self._CONFIRM_MS, row)
+
+    def test_a_child_whose_name_is_missing_or_in_another_case_still_fails_on_the_first_trial(self) -> None:
+        # sol r1 B1: the name is for the message only
+        for name in (None, "ping.exe"):
+            child = {"pid": 6440, "name": name, "parent": 5120, "created": 639000000900000000, "earlier": None, "earlier_parent": None}
+            with self.subTest(name=name):
+                self._assert_fails_on_the_first_trial({"rootExited": True, "exited": True, "kid": 6440, "kidAlive": True, "named": [child], "orphans": [], "stopMs": 3200,
+                                                       "killError": "pid(s) 6440 still running after the root-only kill (a member, or a row)"})
 
     def test_a_possible_orphan_that_the_stop_does_not_name_beside_its_survivors_is_no_void_trial_on_ci(self) -> None:
         # adversary d473eecb-A2: with survivors AND possible orphans in one listing the stop names the survivors only. On CI a possible orphan

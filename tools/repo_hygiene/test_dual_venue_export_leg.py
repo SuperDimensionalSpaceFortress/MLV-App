@@ -4597,7 +4597,14 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         with self.assertRaises(AssertionError) as failed:
             first_valid_trial(lambda number: ran.append(number) or self.export_trial(got))
         self.assertEqual(ran, [1], "no second trial")
-        self.assertRegex(str(failed.exception), rf"pid={got['childPid']} name=pwsh\.exe parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
+        self.assertRegex(str(failed.exception), rf"pid={got['childPid']} name=[^\n]*? parent=\d+ created=\S+Z in-the-listing-before-the-root=no\b")
+
+    def test_a_child_whose_name_is_missing_or_in_another_case_still_fails_on_the_first_trial(self) -> None:
+        """Sol r1 B1: the name is for the message only."""
+        for name in (None, "PWSH.EXE"):
+            child = {"pid": 6440, "name": name, "parent": 5120, "created": 639000000900000000, "earlier": None, "earlier_parent": None}
+            with self.subTest(name=name):
+                self.assert_fails_on_the_first_trial({"childPid": 6440, "treeError": "survivors", "named": [child], "rootExited": True, "childAlive": True, "trace": [], "confirmedBeforeTree": True})
 
     def test_a_kill_that_was_unconfirmed_before_the_tree_wait_is_no_void_trial(self) -> None:
         """Adversary f503565e-A2: a kill that threw, or a root still running after its 30 s wait, leaves the kill unconfirmed whatever the tree wait then says (the root may exit a moment later)."""
