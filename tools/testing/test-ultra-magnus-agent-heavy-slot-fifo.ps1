@@ -983,7 +983,16 @@ function Invoke-BoundedSuite([string]$Name, [string]$Script, [int]$TimeoutSec) {
         $outR = Read-CapturedResult $outF
         $errR = Read-CapturedResult $errF
         $text = (@((Get-DiagnosticTail $outR.Text), (Get-DiagnosticTail $errR.Text)) | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_ }) -join ' | '
-        if (-not $finished) { $fail = "$Name ($Script) exceeded its $TimeoutSec s bound${waitNote} (ran $([int]$clock.Elapsed.TotalSeconds) s) and $killNote; output so far: $text" }
+        if (-not $finished) {
+            $fail = "$Name ($Script) exceeded its $TimeoutSec s bound${waitNote} (ran $([int]$clock.Elapsed.TotalSeconds) s) and $killNote; output so far: $text"
+            # CI-FLAKE-STAGE-EXEMPT-120S-BOUND-1: the last step the suite announced, whole, taken from all of stderr and not from its tail. It
+            # also goes on a stderr line of its own, because the console error view wraps a long exception message in the middle of a line.
+            $last = @($errR.Text -split '\r?\n' | Where-Object { $_ -like 'SUITE-PROGRESS *' }) | Select-Object -Last 1
+            if ($last) {
+                $fail += "`nlast step: $last"
+                [Console]::Error.WriteLine("SUITE-STALLED $Name; last step: $last")
+            }
+        }
         # A finished suite's JSON is the result: a read error or a stalled read here must surface, not aggregate as an empty result.
         elseif (-not $outR.Ok) { $fail = "$Name ($Script) finished but its JSON result could not be read: $($outR.Text)" }
         # sol r8 B1: the stderr read is a step too. A suite that exited 0 with readable JSON must not keep PASS over an abandoned or failed

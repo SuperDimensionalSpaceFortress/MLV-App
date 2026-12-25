@@ -769,6 +769,9 @@ class BachelorAgentHeavySlotGateUnit(unittest.TestCase):
         self.assertIn("quiet-lease cases (", stdout)
         self.assertIn("exceeded its 45 s bound", stdout)
         self.assertRegex(stdout, r"output so far: .*SUITE-PROGRESS quiet-lease case=[a-z0-9-]+ elapsedMs=\d+")
+        # CI-FLAKE-STAGE-EXEMPT-120S-BOUND-1: the last step also stands whole, in the message and on a stderr line of its own.
+        self.assertRegex(stdout, r"(?m)^last step: SUITE-PROGRESS quiet-lease case=\S+ elapsedMs=\d+")
+        self.assertRegex(stderr, r"(?m)^SUITE-STALLED quiet-lease cases; last step: SUITE-PROGRESS quiet-lease case=\S+ elapsedMs=\d+")
         self.assertNotIn("stage-exempt cases (", stdout, "the run stops at the first suite that overran")
 
     def test_the_progress_tail_names_each_case_once_when_it_is_reached(self) -> None:
