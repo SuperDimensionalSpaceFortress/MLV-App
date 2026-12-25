@@ -6242,45 +6242,19 @@ static int mlv_phase4bv2_quality_allows_pre_recon(mlvObject_t * video,
     return 1;
 }
 
-typedef struct
+/* The reduced reconstruction of mid_bayer. fixes_applied: the caller already ran the coordinate-sensitive raw fixes
+ * (focus and bad pixels, vertical stripes, pattern noise) on the full-resolution frame, so their being enabled does
+ * not refuse the reduced call. The flags of the shared llrawproc object are only read here: another thread may be
+ * rendering, or the user editing, at the same time. */
+static int mlv_apply_reduced_llrawproc(mlvObject_t * video,
+                                       uint16_t * mid_bayer,
+                                       size_t mid_bytes,
+                                       int mid_w,
+                                       int mid_h,
+                                       int fixes_applied)
 {
-    int focus_pixels;
-    int bad_pixels;
-    int vertical_stripes;
-    int pattern_noise;
-} mlv_phase4bv2_receipt_flag_snapshot_t;
-
-static void mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(llrawprocObject_t * shared,
-                                                                   mlv_phase4bv2_receipt_flag_snapshot_t * snapshot)
-{
-    if (!shared || !snapshot)
-    {
-        return;
-    }
-
-    snapshot->focus_pixels = shared->focus_pixels;
-    snapshot->bad_pixels = shared->bad_pixels;
-    snapshot->vertical_stripes = shared->vertical_stripes;
-    snapshot->pattern_noise = shared->pattern_noise;
-
-    shared->focus_pixels = 0;
-    shared->bad_pixels = 0;
-    shared->vertical_stripes = 0;
-    shared->pattern_noise = 0;
-}
-
-static void mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(llrawprocObject_t * shared,
-                                                                     const mlv_phase4bv2_receipt_flag_snapshot_t * snapshot)
-{
-    if (!shared || !snapshot)
-    {
-        return;
-    }
-
-    shared->focus_pixels = snapshot->focus_pixels;
-    shared->bad_pixels = snapshot->bad_pixels;
-    shared->vertical_stripes = snapshot->vertical_stripes;
-    shared->pattern_noise = snapshot->pattern_noise;
+    return applyLLRawProcObjectWorker_with_dims(video, mid_bayer, mid_bytes, mid_w, mid_h, NULL,
+                                                fixes_applied ? LLRP_WITH_DIMS_FULLRES_FIXES_APPLIED : 0);
 }
 
 /* Phase 4B-v3/v4: telemetry — counts which path the most recent v2 entry took.
@@ -6544,6 +6518,7 @@ static int mlv_render_scaled_rgb16_v3_full_xy(mlvObject_t * video,
 static int mlv_render_scaled_rgb16_x2_full_xy_core(mlvObject_t * video,
                                                    uint64_t frameIndex,
                                                    const uint16_t * decodedRawFrame,
+                                                   int fixes_applied,
                                                    uint16_t * outputFrame,
                                                    int threads)
 {
@@ -6603,8 +6578,8 @@ static int mlv_render_scaled_rgb16_x2_full_xy_core(mlvObject_t * video,
     const double llraw_start = mlv_stage_timing_now();
     mlv_pipeline_capture_set_current_frame(frameIndex);
     const size_t mid_bytes = (size_t)mid_pixels * sizeof(uint16_t);
-    int llraw_ok = applyLLRawProcObject_with_dims(video, mid_bayer, mid_bytes,
-                                                  mid_w, mid_h);
+    int llraw_ok = mlv_apply_reduced_llrawproc(video, mid_bayer, mid_bytes,
+                                               mid_w, mid_h, fixes_applied);
     if (!llraw_ok)
     {
         mlv_phase4bv2_log_rejection("x2 applyLLRawProcObject_with_dims rejected");
@@ -6645,18 +6620,19 @@ static int mlv_render_scaled_rgb16_x2_full_xy(mlvObject_t * video,
                                               uint16_t * outputFrame,
                                               int threads)
 {
-    return mlv_render_scaled_rgb16_x2_full_xy_core(video, frameIndex, NULL,
+    return mlv_render_scaled_rgb16_x2_full_xy_core(video, frameIndex, NULL, 0,
                                                   outputFrame, threads);
 }
 
 static int mlv_render_scaled_rgb16_x2_full_xy_from_raw(mlvObject_t * video,
                                                        uint64_t frameIndex,
                                                        const uint16_t * decodedRawFrame,
+                                                       int fixes_applied,
                                                        uint16_t * outputFrame,
                                                        int threads)
 {
     if (!decodedRawFrame) return 0;
-    return mlv_render_scaled_rgb16_x2_full_xy_core(video, frameIndex, decodedRawFrame,
+    return mlv_render_scaled_rgb16_x2_full_xy_core(video, frameIndex, decodedRawFrame, fixes_applied,
                                                   outputFrame, threads);
 }
 
@@ -7007,6 +6983,7 @@ static int mlv_render_scaled_rgb16_x1_half_preview_core(mlvObject_t * video,
 static int mlv_render_scaled_rgb16_v3_full_xy_from_raw(mlvObject_t * video,
                                                        uint64_t frameIndex,
                                                        const uint16_t * decodedRawFrame,
+                                                       int fixes_applied,
                                                        uint16_t * outputFrame,
                                                        int threads,
                                                        int * out_dn_ms_x100);
@@ -7084,7 +7061,9 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
         (scaleFactor == 2 && !mlvPlaybackAggressivePreviewMode() && mlv_phase4bv2_x2_fullres_fix_via_env());
     const int x4FullResFixesActive =
         (scaleFactor == 4 && !mlvPlaybackAggressivePreviewMode() && mlv_phase4bv2_x4_fullres_fix_via_env());
-    if (!mlv_phase4bv2_receipt_compatible(video))
+    /* Read once: an edit during this render must not move it to another path halfway. */
+    const int receiptCompatible = mlv_phase4bv2_receipt_compatible(video);
+    if (!receiptCompatible)
     {
         if (!x2FullResFixesActive && !x4FullResFixesActive)
         {
@@ -7119,14 +7098,13 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
 
     if (scaleFactor == 2)
     {
-        if (x2FullResFixesActive && !mlv_phase4bv2_receipt_compatible(video))
+        if (x2FullResFixesActive && !receiptCompatible)
         {
             const int x2_full_w = (int)getMlvWidth(video);
             const int x2_full_h = (int)getMlvHeight(video);
             const uint64_t full_pixels = (uint64_t)x2_full_w * (uint64_t)x2_full_h;
             const size_t full_bytes = (size_t)full_pixels * sizeof(uint16_t);
             uint16_t * x2_fix_buffer = mlv_ensure_thread_u16_buffer(full_pixels);
-            mlv_phase4bv2_receipt_flag_snapshot_t x2_receipt_flags_snapshot = { 0 };
             if (!x2_fix_buffer)
             {
                 mlv_phase4bv2_log_rejection("x2 full-res fix buffer rejected");
@@ -7143,21 +7121,16 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
                     g_mlv_last_raw_uint16_ms = (mlv_stage_timing_now() - raw_start) * 1000.0;
                     mlv_stage_timing_note_elapsed("raw_uint16", frameIndex, g_mlv_last_raw_uint16_ms);
                     applyLLRawProcObjectPreDualIsoFixes(video, x2_fix_buffer, full_bytes);
-                    mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                           &x2_receipt_flags_snapshot);
                     if (mlv_render_scaled_rgb16_x2_full_xy_from_raw(video,
                                                                    frameIndex,
                                                                    x2_fix_buffer,
+                                                                   1,
                                                                    outputFrame,
                                                                    threads))
                     {
-                        mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                                 &x2_receipt_flags_snapshot);
                         mlv_phase4bv2_set_fallback_reason("none");
                         return 1;
                     }
-                    mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                             &x2_receipt_flags_snapshot);
                 }
             }
         }
@@ -7205,12 +7178,11 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
         return 0;
     }
 
-    const int x4ReceiptBypassActive = x4FullResFixesActive && !mlv_phase4bv2_receipt_compatible(video);
+    const int x4ReceiptBypassActive = x4FullResFixesActive && !receiptCompatible;
     const uint64_t full_pixels = (uint64_t)full_w * (uint64_t)full_h;
     const size_t full_bytes = (size_t)full_pixels * sizeof(uint16_t);
     const uint16_t * x4_source = NULL;
     uint16_t * x4_fix_buffer = NULL;
-    mlv_phase4bv2_receipt_flag_snapshot_t x4_receipt_flags_snapshot = { 0 };
 
     if (x4ReceiptBypassActive)
     {
@@ -7245,17 +7217,11 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
         int dn_x100 = 0;
         if (x4_source)
         {
-            mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                   &x4_receipt_flags_snapshot);
-            if (mlv_render_scaled_rgb16_v3_full_xy_from_raw(video, frameIndex, x4_source, outputFrame, threads, &dn_x100))
+            if (mlv_render_scaled_rgb16_v3_full_xy_from_raw(video, frameIndex, x4_source, 1, outputFrame, threads, &dn_x100))
             {
-                mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                         &x4_receipt_flags_snapshot);
                 g_mlv_phase4bv2_path_taken = 3;
                 return 1;
             }
-            mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                     &x4_receipt_flags_snapshot);
         }
         else if (mlv_render_scaled_rgb16_v3_full_xy(video, frameIndex, outputFrame, threads, &dn_x100))
         {
@@ -7317,12 +7283,8 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
     const double llraw_start = mlv_stage_timing_now();
     mlv_pipeline_capture_set_current_frame(frameIndex);
     const size_t mid_bytes = (size_t)mid_pixels * sizeof(uint16_t);
-    mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                           &x4_receipt_flags_snapshot);
-    int llraw_ok = applyLLRawProcObject_with_dims(video, mid_bayer, mid_bytes,
-                                                  mid_w, mid_h);
-    mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                             &x4_receipt_flags_snapshot);
+    int llraw_ok = mlv_apply_reduced_llrawproc(video, mid_bayer, mid_bytes,
+                                               mid_w, mid_h, 1);
     if (!llraw_ok)
     {
         mlv_phase4bv2_log_rejection("applyLLRawProcObject_with_dims rejected");
@@ -7356,6 +7318,7 @@ static int mlv_render_scaled_rgb16_v2(mlvObject_t * video,
 static int mlv_render_scaled_rgb16_v3_full_xy_from_raw(mlvObject_t * video,
                                                        uint64_t frameIndex,
                                                        const uint16_t * decodedRawFrame,
+                                                       int fixes_applied,
                                                        uint16_t * outputFrame,
                                                        int threads,
                                                        int * out_dn_ms_x100)
@@ -7398,8 +7361,8 @@ static int mlv_render_scaled_rgb16_v3_full_xy_from_raw(mlvObject_t * video,
     const double llraw_start = mlv_stage_timing_now();
     mlv_pipeline_capture_set_current_frame(frameIndex);
     const size_t mid_bytes = (size_t)mid_pixels * sizeof(uint16_t);
-    int llraw_ok = applyLLRawProcObject_with_dims(video, mid_bayer, mid_bytes,
-                                                  mid_w, mid_h);
+    int llraw_ok = mlv_apply_reduced_llrawproc(video, mid_bayer, mid_bytes,
+                                               mid_w, mid_h, fixes_applied);
     if (!llraw_ok)
     {
         mlv_phase4bv2_log_rejection("v3 applyLLRawProcObject_with_dims rejected");
@@ -7613,7 +7576,6 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                 const uint64_t full_pixels = (uint64_t)full_w * (uint64_t)full_h;
                 const size_t full_bytes = (size_t)full_pixels * sizeof(uint16_t);
                 uint16_t * x2_fix_buffer = mlv_ensure_thread_u16_buffer(full_pixels);
-                mlv_phase4bv2_receipt_flag_snapshot_t x2_receipt_flags_snapshot = { 0 };
                 if (!x2_fix_buffer)
                 {
                     mlv_phase4bv2_log_rejection("x2 full-res fix buffer rejected");
@@ -7630,21 +7592,16 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                         g_mlv_last_raw_uint16_ms = (mlv_stage_timing_now() - raw_start) * 1000.0;
                         mlv_stage_timing_note_elapsed("raw_uint16", frameIndex, g_mlv_last_raw_uint16_ms);
                         applyLLRawProcObjectPreDualIsoFixes(video, x2_fix_buffer, full_bytes);
-                        mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                               &x2_receipt_flags_snapshot);
                         if (mlv_render_scaled_rgb16_x2_full_xy_from_raw(video,
                                                                        frameIndex,
                                                                        x2_fix_buffer,
+                                                                       1,
                                                                        outputFrame,
                                                                        threads))
                         {
-                            mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                                     &x2_receipt_flags_snapshot);
                             mlv_phase4bv2_set_fallback_reason("none");
                             return 1;
                         }
-                        mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                                 &x2_receipt_flags_snapshot);
                     }
                 }
             }
@@ -7708,7 +7665,6 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
             const uint16_t * x4_source = decodedRawFrame;
             int x4FixesApplied = receiptCompatible;
             uint16_t * x4_fix_buffer = NULL;
-            mlv_phase4bv2_receipt_flag_snapshot_t x4_receipt_flags_snapshot = { 0 };
 
             if (x4FullResFixesActive && !receiptCompatible)
             {
@@ -7730,29 +7686,15 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
             if (x4FixesApplied && !mlv_phase4bv3_disabled_via_env() && full_h >= 16)
             {
                 int dn_x100 = 0;
-                if (x4FullResFixesActive)
-                {
-                    mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                           &x4_receipt_flags_snapshot);
-                }
                 if (mlv_render_scaled_rgb16_v3_full_xy_from_raw(video,
                                                                 frameIndex,
                                                                 x4_source,
+                                                                x4FullResFixesActive,
                                                                 outputFrame,
                                                                 threads,
                                                                 &dn_x100))
                 {
-                    if (x4FullResFixesActive)
-                    {
-                        mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                                 &x4_receipt_flags_snapshot);
-                    }
                     return 1;
-                }
-                if (x4FullResFixesActive)
-                {
-                    mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                             &x4_receipt_flags_snapshot);
                 }
             }
 
@@ -7778,18 +7720,8 @@ static int mlv_render_scaled_rgb16_from_raw(mlvObject_t * video,
                         const double llraw_start = mlv_stage_timing_now();
                         mlv_pipeline_capture_set_current_frame(frameIndex);
                         const size_t mid_bytes = (size_t)mid_pixels * sizeof(uint16_t);
-                        if (x4FullResFixesActive)
-                        {
-                            mlv_phase4bv2_clear_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                                   &x4_receipt_flags_snapshot);
-                        }
-                        int llraw_ok = applyLLRawProcObject_with_dims(video, mid_bayer, mid_bytes,
-                                                                      mid_w, mid_h);
-                        if (x4FullResFixesActive)
-                        {
-                            mlv_phase4bv2_restore_coordinate_sensitive_receipt_flags(video->llrawproc,
-                                                                                     &x4_receipt_flags_snapshot);
-                        }
+                        int llraw_ok = mlv_apply_reduced_llrawproc(video, mid_bayer, mid_bytes,
+                                                                   mid_w, mid_h, x4FullResFixesActive);
                         if (llraw_ok)
                         {
                             const double llrawproc_ms = (mlv_stage_timing_now() - llraw_start) * 1000.0;
