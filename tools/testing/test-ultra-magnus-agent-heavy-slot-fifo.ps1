@@ -147,7 +147,8 @@ $unit.ownerParenLabel = [ordered]@{ own = $oParen.ownLost; otherPid = $oParenOth
 
 # r2: sol's exact repro, through the agent's REAL Wait-HeavySlotAdmission / Get-HeavySlotHolderState /
 # Test-HeavySlotHolderHeld / Confirm-HeavySlotHeldForLaunch, with the holder process, status and feed mocked.
-foreach ($name in @('Read-JsonFile', 'Get-HeavySlotHolderState', 'Test-HeavySlotHolderHeld', 'Add-HeavySlotHolderLoss', 'Add-HeavySlotHolderLossToAdmission', 'Wait-HeavySlotAdmission', 'Confirm-HeavySlotHeldForLaunch', 'Invoke-ExemptJobsDuringWait', 'Get-HeavySlotLabel', 'ConvertFrom-HeavySlotHolderText', 'Format-HeavySlotHolderNote')) {
+foreach ($name in @('Read-JsonFile', 'Get-HeavySlotHolderState', 'Test-HeavySlotHolderHeld', 'Add-HeavySlotHolderLoss', 'Add-HeavySlotHolderLossToAdmission', 'Wait-HeavySlotAdmission', 'Confirm-HeavySlotHeldForLaunch', 'Invoke-ExemptJobsDuringWait', 'Get-HeavySlotLabel', 'ConvertFrom-HeavySlotHolderText', 'Format-HeavySlotHolderNote',
+        'Get-AgentMonotonicSec', 'Get-AgentMonotonicTicks', 'Get-AgentMonotonicFrequency')) {   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the wait's clock (r2: integer ticks)
     $fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     Assert-True ($null -ne $fn) "agent defines $name"
     . ([scriptblock]::Create($fn.Extent.Text))

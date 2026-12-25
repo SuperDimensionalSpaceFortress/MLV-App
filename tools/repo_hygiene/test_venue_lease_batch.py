@@ -2239,8 +2239,11 @@ class VenueLeaseBatchRunnerTests(unittest.TestCase):
         # 100 s job with a +90 s correction (endedUtc 12:03:40Z), observed at send+180, idleSec 300, margin 60, ProbeMaxWaitSec 600: the next wait ended at send+420, past the
         # release at send+400. For EVERY offset/step/queue on the grid, the next wait must end no later than the release less the margin, and the anchor no later than the true end.
         agent = AGENT.read_text(encoding="utf-8")
-        self.assertIn("Exit-HeavySlot\n                if ($null -ne $script:LeaseBatch) { $script:LeaseBatch.lastActivity = Get-Date }", agent.replace("\r\n", "\n"))
-        self.assertIn("$idle = ((Get-Date) - $b.lastActivity).TotalSeconds", agent)
+        # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the agent's idle clock is now its MONOTONIC clock (Get-AgentMonotonicSec), so a wall step during the job or the idle
+        # wait cannot move the release at all: still the job's real end plus idleSec, the premise this row holds the runner to.
+        # r2 (its adversary pass 1 A1, A3): integer Stopwatch ticks, read through the function drive.
+        self.assertIn("Exit-HeavySlot\n                if ($null -ne $script:LeaseBatch) { $script:LeaseBatch.lastActivity = & ${function:Get-AgentMonotonicTicks} }", agent.replace("\r\n", "\n"))
+        self.assertIn("$idleTicks = (& ${function:Get-AgentMonotonicTicks}) - [long]$b.lastActivity", agent)
         script = (
             f"{ps_parse_source(RUNNER)}\n"
             "foreach ($n in 'ConvertTo-AgentUtc', 'Get-AgentJobEndTs', 'Get-IdleAllowanceSec') { $d = $ast.Find({ param($x) $x -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $x.Name -eq $n }, $true); if ($d) { . ([scriptblock]::Create($d.Extent.Text)) } }\n"

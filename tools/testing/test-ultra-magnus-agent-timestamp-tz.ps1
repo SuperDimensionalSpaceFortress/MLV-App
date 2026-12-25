@@ -370,6 +370,11 @@ try {
 
     # ---------------------------------------------------------------- adopt
     . ([scriptblock]::Create((Get-AgentFunctionText 'Invoke-AdoptStartedJob')))
+    # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the adopt wait runs on the agent's monotonic clock helper
+    . ([scriptblock]::Create((Get-AgentFunctionText 'Get-AgentMonotonicSec')))
+    # r2 (pass 1 A1, A3): the adopt wait compares integer ticks at the helper's frequency
+    . ([scriptblock]::Create((Get-AgentFunctionText 'Get-AgentMonotonicTicks')))
+    . ([scriptblock]::Create((Get-AgentFunctionText 'Get-AgentMonotonicFrequency')))
     $PollSeconds = 0
     $script:Calls = [System.Collections.Generic.List[string]]::new()
     $script:IdentitySeq = $null

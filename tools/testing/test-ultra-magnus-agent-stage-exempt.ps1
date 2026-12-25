@@ -75,7 +75,9 @@ $lift = @('Resolve-HeavySlotPython', 'Get-ProcessIdentity', 'Test-EpochMillisClo
     # r4 (master merge of AGENT-TIMESTAMP-PARSE-TZ-1): Invoke-AdoptStartedJob now reads the marker's startedUtc through this helper
     'ConvertTo-UtcDateTime',
     # BACHELOR-THERMAL-GATE-AGENT-THRESHOLD-PARITY-1 r2: Invoke-QueuedJob calls it for the heat rule it publishes
-    'Get-AgentHeatRule')
+    'Get-AgentHeatRule',
+    # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the waits, the job deadline and the adopt deadline read the agent's monotonic clock helper
+    'Get-AgentMonotonicSec')
 foreach ($name in $lift) { $fn = Find-Function $name; Assert-True ($null -ne $fn) "agent defines $name"; . ([scriptblock]::Create($fn.Extent.Text)) }
 # HEAVY-SLOT-CLI-WAIT-MONOTONIC-1 r2 (pass 3 notes): Complete-HeavySlotCli bounds its wait on this helper, read through the function drive.
 # Lifted when present (r2 pass 1 A2), so a base agent, which waits on Get-Date and lacks it, still reaches every behavioural case.
@@ -97,10 +99,15 @@ $script:LeaseSnapshotProbeSec = 30
 # BACHELOR-LEASE-BATCH-LEGS-1 r5: Invoke-QueuedJob and the lease wait call the lease-batch block (no batch is open here); lifted when present.
 foreach ($name in @('Get-LeaseBatchToken', 'Test-LeaseBatchCloseJobId', 'Test-LeaseBatchClosePending', 'Get-QuietLeaseRemainingSec', 'Get-QuietLeaseRenewOkGapSec', 'ConvertTo-RenewGapCeilingSec',
         'Get-LeaseBatchAdmission', 'Open-LeaseBatch', 'Use-LeaseBatchForJob', 'Get-LeaseBatchJobStop', 'Complete-LeaseBatchJob', 'Write-LeaseBatchReceipt', 'Close-LeaseBatch',
-        'Close-LeaseBatchAfterRelease', 'Sync-LeaseBatchForJob')) {
+        'Close-LeaseBatchAfterRelease', 'Sync-LeaseBatchForJob',
+        'Get-QuietLeasePendingSec', 'Get-QuietLeasePendingTicks',   # BACHELOR-LEASE-MONOTONIC-CLOCK-1: the pending age (lifted when present, like the rest; r2: in ticks)
+        # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r9: the walk, the stops and the monitor call these (a stop through a held handle, what was alive before the launch, the exit instant)
+        'ConvertTo-ProcessIdentity', 'Get-LiveProcessKeys', 'Open-ProcessForStop', 'Stop-IdentifiedProcess', 'Get-AgentUtcNowTicks', 'Get-JobExitTicks',
+        'Initialize-RenewExitStamp', 'New-RenewExitStamp')) {   # BACHELOR-LEASE-MONOTONIC-CLOCK-1 r6: Invoke-QueuedJob stamps the job root's exit
     $fn = Find-Function $name
     if ($null -ne $fn) { . ([scriptblock]::Create($fn.Extent.Text)) }
 }
+if (Get-Command Initialize-RenewExitStamp -ErrorAction SilentlyContinue) { Assert-True (Initialize-RenewExitStamp) "the agent's RenewExitStamp type compiles and loads" }
 $script:LeaseBatch = $null
 $script:LeaseBatchKeep = $false
 $paramDefaults = @{}
