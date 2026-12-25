@@ -34,6 +34,7 @@
 #include "pixelproc.h"
 
 #define EV_RESOLUTION 65536
+#define EV2RAW_BLOCK 1024 /* divides EV_RESOLUTION; 8 KB of doubles on the stack of each thread */
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
@@ -78,11 +79,32 @@ int * get_ev2raw(int black)
     int * _ev2raw = (int *)malloc(24*EV_RESOLUTION*sizeof(int));
     int* ev2raw = _ev2raw + 10*EV_RESOLUTION;
 
-    int i;
+    /* Entry i is (int)(black + 2^(i/EV_RESOLUTION)). With i = k*EV_RESOLUTION + m, one pow() per m serves all 24
+     * octaves: the multiplication by 2^k is exact. Entry equality with one pow() per entry is proven by
+     * tests/pipeline/test_pixelproc_ev_lut.cpp. */
+    double scale[24];
+    int k;
+    for (k = 0; k < 24; k++) scale[k] = ldexp(1.0, k - 10);
+
+    int start;
     #pragma omp parallel for
-    for (i = -10*EV_RESOLUTION; i < 14*EV_RESOLUTION; i++)
+    for (start = 0; start < EV_RESOLUTION; start += EV2RAW_BLOCK)
     {
-        ev2raw[i] = black + pow(2, (float)i / EV_RESOLUTION);
+        double v[EV2RAW_BLOCK];
+        int j, octave;
+        for (j = 0; j < EV2RAW_BLOCK; j++)
+        {
+            v[j] = pow(2, (float)(start + j) / EV_RESOLUTION);
+        }
+        for (octave = 0; octave < 24; octave++)
+        {
+            int * out = _ev2raw + octave*EV_RESOLUTION + start;
+            const double octave_scale = scale[octave];
+            for (j = 0; j < EV2RAW_BLOCK; j++)
+            {
+                out[j] = black + v[j] * octave_scale;
+            }
+        }
     }
 
     return ev2raw;
