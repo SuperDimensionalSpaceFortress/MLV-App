@@ -195,11 +195,13 @@ def workflow_job_timeouts(workflow_text: str) -> dict[str, int | None]:
 # CI-CHECKOUT-STALL-BOUND-1. On 2026-12-25 three hosted jobs hung in the checkout's `git fetch`
 # until their 30 or 50 minute job limit cancelled them. actions/checkout repeats a fetch that
 # FAILS (three attempts, 10-20 s apart) but waits for ever on one that HANGS, so git itself has
-# to give up on a stalled transfer. The step limit is the backstop for any other wait. It stays
-# above the slowest successful checkout measured on 2026-12-25 (1015 s).
-CHECKOUT_MAX_STEP_MINUTES = 20
-CHECKOUT_FETCH_ATTEMPTS = 3
-CHECKOUT_MAX_RETRY_WAIT_SECONDS = 20
+# to give up on a stalled transfer. The step limit is the backstop for any other wait and for a
+# stall that begins too late to be retried. It stays above the slowest successful checkout
+# measured on 2026-12-25 (1015 s), so a slow but healthy download is not cut.
+CHECKOUT_STEP_MINUTES = 20
+# A job this short is itself the hard end; a shorter step limit would cut a checkout it allows.
+CHECKOUT_SHORT_JOB_MINUTES = 10
+CHECKOUT_STALL_ENV = {"GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "120"}
 
 
 def checkout_bound_problems(workflow_text: str) -> list[str]:
@@ -212,7 +214,8 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
     def indent_of(line: str) -> int:
         return len(line) - len(line.lstrip(" "))
 
-    job_starts = [i for i, line in enumerate(lines) if re.match(r"^  [A-Za-z0-9_-]+:(\s+#.*)?$", line)]
+    # Under `jobs:` every line at indent 2 is a job key, however it is quoted.
+    job_starts = [i for i, line in enumerate(lines) if re.match(r"^  [^ ]", line)]
     problems: list[str] = []
     sites = 0
     for index, line in enumerate(lines):
@@ -222,18 +225,27 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
         sites += 1
         where = f"line {index + 1}"
         key_indent = len(uses.group(1)) + len(uses.group(2) or "")
-        start = index
-        while not lines[start].lstrip().startswith("- ") or indent_of(lines[start]) != key_indent - 2:
-            start -= 1
+        # The step starts at the nearest `-` whose first key sits in this step's key column.
+        start = next(
+            (
+                i
+                for i in range(index, -1, -1)
+                if (dash := re.match(r"^ *- +", lines[i])) and len(dash.group(0)) == key_indent
+            ),
+            None,
+        )
+        if start is None:
+            problems.append(f"{where}: the checkout step cannot be read")
+            continue
         end = index + 1
         while end < len(lines) and (not lines[end] or indent_of(lines[end]) >= key_indent):
             end += 1
         # The step's own keys all at one indent, the `- ` of its first key read as indentation.
-        step = [lines[start].replace("- ", "  ", 1), *lines[start + 1 : end]]
+        step = [lines[start].replace("-", " ", 1), *lines[start + 1 : end]]
 
         keys: dict[str, list[tuple[str, list[str]]]] = {}
         for position, entry in enumerate(step):
-            key = re.match(rf"^ {{{key_indent}}}([A-Za-z-]+) *:(.*)$", entry)
+            key = re.match(rf"^ {{{key_indent}}}[\"']?([A-Za-z-]+)[\"']? *:(.*)$", entry)
             if not key:
                 continue
             children: list[str] = []
@@ -246,44 +258,30 @@ def checkout_bound_problems(workflow_text: str) -> list[str]:
         if "continue-on-error" in keys:
             problems.append(f"{where}: a failed checkout must fail the job (continue-on-error)")
 
-        minutes = None
-        declared = keys.get("timeout-minutes", [])
-        if len(declared) != 1 or not re.fullmatch(r"[1-9][0-9]*", declared[0][0]):
-            problems.append(f"{where}: the step needs one literal timeout-minutes")
-        else:
-            minutes = int(declared[0][0])
-            if minutes > CHECKOUT_MAX_STEP_MINUTES:
-                problems.append(f"{where}: timeout-minutes {minutes} exceeds {CHECKOUT_MAX_STEP_MINUTES}")
-            job_start = max((i for i in job_starts if i < start), default=None)
-            job_end = min((i for i in job_starts if i > start), default=len(lines))
-            job_limit = None
-            if job_start is not None:
-                job_limit = re.search(
-                    r"(?m)^    timeout-minutes: *([0-9]+)(\s+#.*)?$", "\n".join(lines[job_start:job_end])
-                )
-            if job_limit is None or minutes >= int(job_limit.group(1)):
-                problems.append(f"{where}: timeout-minutes {minutes} must be under the job's own limit")
+        job_start = max((i for i in job_starts if i < start), default=0)
+        job_end = min((i for i in job_starts if i > start), default=len(lines))
+        job_limit = re.search(
+            r"(?m)^    timeout-minutes: *([0-9]{1,4})(\s+#.*)?$", "\n".join(lines[job_start:job_end])
+        )
+        declared = [value for value, _children in keys.get("timeout-minutes", [])]
+        if job_limit is None:
+            problems.append(f"{where}: the job needs its own literal timeout-minutes")
+        elif int(job_limit.group(1)) <= CHECKOUT_SHORT_JOB_MINUTES:
+            if declared:
+                problems.append(f"{where}: a step limit here would cut a checkout the short job allows")
+        elif declared != [str(CHECKOUT_STEP_MINUTES)] or int(job_limit.group(1)) <= CHECKOUT_STEP_MINUTES:
+            problems.append(f"{where}: needs timeout-minutes: {CHECKOUT_STEP_MINUTES}, under the job's own limit")
 
         env = keys.get("env", [])
-        stall: dict[str, int] = {}
-        if len(env) == 1 and env[0][0] == "":
-            for name in ("GIT_HTTP_LOW_SPEED_LIMIT", "GIT_HTTP_LOW_SPEED_TIME"):
-                values = [
-                    found.group(1)
-                    for child in env[0][1]
-                    if (found := re.match(rf"^ {{{key_indent + 2}}}{name} *: *(.*?)( +#.*)?$", child))
-                ]
-                # git reads 0 as "never give up".
-                if len(values) == 1 and re.fullmatch(r"([\"']?)[1-9][0-9]*\1", values[0]):
-                    stall[name] = int(values[0].strip("\"'"))
-        if len(stall) != 2:
-            problems.append(f"{where}: the step's env needs positive GIT_HTTP_LOW_SPEED_LIMIT and _TIME")
-        elif minutes is not None:
-            worst = CHECKOUT_FETCH_ATTEMPTS * stall["GIT_HTTP_LOW_SPEED_TIME"] + (
-                CHECKOUT_FETCH_ATTEMPTS - 1
-            ) * CHECKOUT_MAX_RETRY_WAIT_SECONDS
-            if worst >= minutes * 60:
-                problems.append(f"{where}: {worst} s of stalled attempts do not fit in {minutes} min")
+        children = env[0][1] if len(env) == 1 and env[0][0] == "" else []
+        for name, wanted in CHECKOUT_STALL_ENV.items():
+            values = [
+                found.group(1)
+                for child in children
+                if (found := re.match(rf"^ {{{key_indent + 2}}}{name} *: *(.*?)( +#.*)?$", child))
+            ]
+            if values not in ([wanted], [f'"{wanted}"'], [f"'{wanted}'"]):
+                problems.append(f"{where}: the step's env needs {name}: \"{wanted}\"")
 
     mentions = sum(line.count("actions/checkout@") for line in lines)
     if mentions != sites:
@@ -2964,6 +2962,10 @@ class RepoHygieneTests(unittest.TestCase):
         exempt = {"factory-bridge.yml"}
         paths = [*workflow_dir.glob("*.yml"), *workflow_dir.glob("*.yaml")]
         self.assertLessEqual(exempt, {path.name for path in paths})
+        # A full-history checkout can fetch twice; both fetches' three stalled attempts (two
+        # 20 s backoffs each) and the slowest healthy checkout fit under the step limit.
+        stalled = 2 * (3 * int(CHECKOUT_STALL_ENV["GIT_HTTP_LOW_SPEED_TIME"]) + 2 * 20)
+        self.assertLess(max(stalled, 1015), CHECKOUT_STEP_MINUTES * 60)
         sites = 0
         for path in paths:
             if path.name in exempt:
@@ -2993,7 +2995,33 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertEqual(checkout_bound_problems(bounded), [])
         named = bounded.replace("      - uses:", "      - name: Check out\n        uses:")
         self.assertEqual(checkout_bound_problems(named), [])
+        # A job of 10 minutes or less is itself the hard end: a shorter step limit would cut a slow
+        # checkout that the job allows (adversary A1).
+        short_job = bounded.replace("    timeout-minutes: 30", "    timeout-minutes: 10").replace(
+            "        timeout-minutes: 20\n", ""
+        )
+        self.assertEqual(checkout_bound_problems(short_job), [])
+        self.assertNotEqual(
+            checkout_bound_problems(short_job.replace("        env:\n", "        timeout-minutes: 8\n        env:\n")), []
+        )
+        # A7: another spacing after the dash is the same step, never a traceback.
+        wide = bounded.replace("      - uses:", "      -  uses:")
+        for key in ("        with:", "        timeout-minutes: 20", "        env:"):
+            wide = wide.replace(key, " " + key)
+        wide = wide.replace("          persist", "           persist").replace("          GIT", "           GIT")
+        self.assertEqual(checkout_bound_problems(wide), [])
+        # A6: a quoted job key still starts that job.
+        quoted_job = bounded.replace(
+            "jobs:\n", "jobs:\n  other:\n    timeout-minutes: 30\n    steps:\n      - run: echo\n"
+        ).replace('  one:\n    timeout-minutes: 30', '  "one":\n    timeout-minutes: 6')
+        self.assertNotEqual(checkout_bound_problems(quoted_job), [])
         for label, old, new in (
+            ("quoted hidden failure", "        env:\n", '        "continue-on-error": true\n        env:\n'),
+            ("limit git cannot represent", '_LIMIT: "1000"', '_LIMIT: "9223372036854775808"'),
+            ("limit too low to see a stall", '_LIMIT: "1000"', '_LIMIT: "1"'),
+            ("stall time beyond the policy", '_TIME: "120"', '_TIME: "386"'),
+            ("unreadably long value", '_TIME: "120"', '_TIME: "' + "9" * 4301 + '"'),
+            ("limit inside the measured envelope", "timeout-minutes: 20", "timeout-minutes: 16"),
             ("no step limit", "        timeout-minutes: 20\n", ""),
             ("limit only in a comment", "        timeout-minutes: 20", "        # timeout-minutes: 20"),
             ("expression limit", "timeout-minutes: 20", "timeout-minutes: ${{ 20 }}"),
