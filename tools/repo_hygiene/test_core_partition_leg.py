@@ -863,7 +863,7 @@ class CorePartitionGeneratorTests(unittest.TestCase):
                 for planted in ("$CorePartitionHelperEncoded = 'x'", "$corepartitionhelperencoded += 'x'", "$cpPsi.Arguments = 'x'", "$cpPsi = $other",
                                 # sol r3 (81a1c34c): a braced, a scoped and an aliased receiver, another letter case, a backtick inside the name
                                 "${cpPsi}.Arguments = $other", "$script:cpPsi.Arguments = $other", "$launchInfo = $cpPsi",
-                                "$CPPSI.arguments = 'x'", "${cp`Psi}.Arguments = $other"):
+                                "${CPPSI}.ARGUMENTS = $other", "${cp`Psi}.Arguments = $other"):
                     self.assertNotEqual(helper_launch_faults(text.replace(HELPER_LAUNCH, planted + "\n" + HELPER_LAUNCH)), [], planted)
         emitted = self.tmp / "emitted-helper.ps1"
         emitted.write_bytes(base64.b64decode(blobs["a"][0]).decode("utf-16-le").encode("utf-8"))
