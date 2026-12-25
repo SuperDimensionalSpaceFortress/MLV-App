@@ -39,6 +39,7 @@
 #endif
 #include <vector>
 
+#include "AnalysisFrameReuseScope.h"
 #include "ReceiptSettings.h"
 #include "../src/batch/LookAssistAnalysis.h"
 #include "../src/batch/RawAspectStretchPolicy.h"
@@ -173,6 +174,12 @@ public:
         }
         if (outHStretch) *outHStretch = h;
         if (outVStretch) *outVStretch = v;
+    }
+
+    /*! Test seam: one job on the calling thread, exactly as a worker runs it. No callback: never cancelled. */
+    static Result runJobForTesting(const Job &job, const std::function<bool()> &isCancelled)
+    {
+        return isCancelled ? runJob(job, isCancelled) : runJob(job, []() { return false; });
     }
 
 private:
@@ -366,6 +373,7 @@ private:
         const int cores = 2;
         mlvObject_t *mlv = openPrivateClip(job.clipPath, cores);
         if (!mlv) return result;
+        const AnalysisFrameReuseScope rawFrameReuse(mlv);
 
         resolveThumbnailStretchFactors(mlv, result.gradedReceipt, &result.hStretch, &result.vStretch);
 

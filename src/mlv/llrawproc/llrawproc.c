@@ -9704,3 +9704,12 @@ int llrpValidateExtDarkFrame(mlvObject_t * video, char * df_filename, char * err
 {
     return df_validate(video, df_filename, error_message);
 }
+
+/* THUMBNAIL-RAW-REUSE-1. At the end of the file: DualVenueRunner.psm1 pins line ranges above. */
+void llrpSetLastOutputLevelsForCurrentThread(const mlvObject_t * video, int bit_depth, int black_level, int white_level)
+{
+    g_llrawproc_last_output_levels_video = video;
+    g_llrawproc_last_output_bit_depth = bit_depth;
+    g_llrawproc_last_output_black_level = black_level;
+    g_llrawproc_last_output_white_level = white_level;
+}

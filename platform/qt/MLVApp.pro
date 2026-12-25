@@ -403,6 +403,7 @@ HEADERS += MainWindow.h \
            LookAssistAnalysisPump.h \
            DynamicLookAssistSampler.h \
            SessionThumbnailLookAssistWorker.h \
+           AnalysisFrameReuseScope.h \
            CrashForensics.h \
            PlaybackConformPolicy.h \
            PlaybackSourceAdvanceTracker.h \
@@ -499,6 +500,7 @@ HEADERS += MainWindow.h \
     ../../src/mlv/mlv_object.h \
     ../../src/mlv/raw.h \
     ../../src/mlv/video_mlv.h \
+    ../../src/mlv/analysis_frame_reuse_rule.h \
     ../../src/mlv/mcraw/mcraw.h \
     ../../src/mlv/mcraw/cJSON.h \
     ../../src/mlv/liblj92/lj92.h \
