@@ -1153,12 +1153,16 @@ TEST(TranscodeRunner, Exit7BeforeCancelRetainsExactEarlierSuccess)
         int started = 0;
         bool finishedFired = false;
         QStringList succeededOut;
+        QStringList errorsOut;
+        bool cancelledOut = false;
         QObject::connect(&runner, &TranscodeJobRunner::taskStarted, &runner, [&](int, int, const QString &) {
             ++started;
         });
-        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &, bool) {
+        QObject::connect(&runner, &TranscodeJobRunner::finished, &runner, [&](const QStringList &s, const QStringList &e, bool c) {
             finishedFired = true;
             succeededOut = s;
+            errorsOut = e;
+            cancelledOut = c;
         });
         ASSERT_TRUE(runner.start({{shellExe(), exitArgs(0), out}, task2}));
         ASSERT_TRUE(pumpUntilDone(5000, [&]() { return started >= 2; }));
@@ -1173,31 +1177,37 @@ TEST(TranscodeRunner, Exit7BeforeCancelRetainsExactEarlierSuccess)
             runner.cancel();
         }
         ASSERT_TRUE(pumpUntilDone(5000, [&]() { return finishedFired && !runner.isRunning(); }));
+        ASSERT_TRUE(cancelledOut);
         ASSERT_EQ(succeededOut.size(), 1);
         ASSERT_TRUE(succeededOut.at(0) == out);
+        // Task 2 exited 7 before cancel: its failure error must be recorded, not "Cancelled".
+        ASSERT_EQ(errorsOut.size(), 1);
+        ASSERT_TRUE(errorsOut.at(0).contains(QStringLiteral("Exit code 7")));
     }
 }
 
 TEST(TranscodeRunner, MixedCancelDoesNotPostponeKillDeadline)
 {
-    TranscodeJobRunner runner;
-    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_mixed_%1").arg(QCoreApplication::applicationPid()));
-    QFile::remove(readyFile);
-    ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("mixed.mlv")}}));
-    ASSERT_TRUE(waitForChildReady(readyFile));
-    QFile::remove(readyFile);
+    const int offsets[] = {0, 700, 1300};
+    for (int offset : offsets) {
+        TranscodeJobRunner runner;
+        const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_mixed_%1_%2").arg(QCoreApplication::applicationPid()).arg(offset));
+        QFile::remove(readyFile);
+        ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("mixed.mlv")}}));
+        ASSERT_TRUE(waitForChildReady(readyFile));
+        QFile::remove(readyFile);
 
-    QElapsedTimer timer;
-    timer.start();
-    runner.cancel();
-    // Wait until ~1100 ms of the 1500 ms kill deadline has elapsed, then call cancelAndWait(2000).
-    // Without capping by the remaining deadline, cancelAndWait(2000) stops the timer and waits
-    // a fresh 1000 ms (~2100+ ms total) before requesting kill.
-    QThread::msleep(1100);
-    runner.cancelAndWait(2000);
-    const qint64 elapsedAfterMixed = timer.elapsed();
-    ASSERT_TRUE(elapsedAfterMixed < 1900);
-    ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+        QElapsedTimer timer;
+        timer.start();
+        runner.cancel();
+        if (offset > 0) {
+            QThread::msleep(offset);
+        }
+        runner.cancelAndWait(2000);
+        const qint64 elapsedAfterMixed = timer.elapsed();
+        ASSERT_TRUE(elapsedAfterMixed < 1900);
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+    }
 }
 
 TEST(TranscodeRunner, PumpUntilDoneRejectsLatePredicateAfterDeadline)
@@ -1215,21 +1225,24 @@ TEST(TranscodeRunner, PumpUntilDoneRejectsLatePredicateAfterDeadline)
 
 TEST(TranscodeRunner, DestructorPreservesArmedKillDeadline)
 {
-    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_dtor_cap_%1").arg(QCoreApplication::applicationPid()));
-    QFile::remove(readyFile);
-    QElapsedTimer timer;
-    {
-        TranscodeJobRunner runner;
-        ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("dtor_cap.mlv")}}));
-        ASSERT_TRUE(waitForChildReady(readyFile));
+    const int offsets[] = {0, 700, 1300};
+    for (int offset : offsets) {
+        const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_dtor_cap_%1_%2").arg(QCoreApplication::applicationPid()).arg(offset));
         QFile::remove(readyFile);
-        timer.start();
-        runner.cancel();
-        // Leave ~200 ms on the armed 1500 ms kill deadline; destroying the runner must cap
-        // its wait to the remaining budget instead of stopping the timer and waiting 1000 ms.
-        QThread::msleep(1300);
+        QElapsedTimer timer;
+        {
+            TranscodeJobRunner runner;
+            ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("dtor_cap.mlv")}}));
+            ASSERT_TRUE(waitForChildReady(readyFile));
+            QFile::remove(readyFile);
+            timer.start();
+            runner.cancel();
+            if (offset > 0) {
+                QThread::msleep(offset);
+            }
+        }
+        ASSERT_TRUE(timer.elapsed() < 1900);
     }
-    ASSERT_TRUE(timer.elapsed() < 1900);
 }
 
 TEST(TranscodeRunner, PumpUntilDoneRejectsSlowInitialPredicate)

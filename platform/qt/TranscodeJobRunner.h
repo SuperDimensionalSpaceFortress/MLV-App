@@ -38,7 +38,7 @@ public:
         m_killTimer.setTimerType(Qt::PreciseTimer);
         connect(&m_killTimer, &QTimer::timeout, this, [this]() {
             if (m_killGeneration == m_generation
-                && m_cancelled
+                && (m_cancelled || m_cancelRequested)
                 && m_hasActiveProcess
                 && m_process
                 && m_process->state() != QProcess::NotRunning) {
@@ -71,7 +71,7 @@ public:
     }
 
     bool isRunning() const { return m_slotBusy; }
-    bool isCancelled() const { return m_cancelled; }
+    bool isCancelled() const { return m_cancelled || m_cancelRequested; }
     Qt::TimerType killTimerType() const { return m_killTimer.timerType(); }
     bool isKillTimerActive() const { return m_killTimer.isActive(); }
     int killTimerRemainingMs() const { return m_killTimer.remainingTime(); }
@@ -91,6 +91,7 @@ public:
         ++m_batchGeneration;
         ++m_generation;
         m_cancelled = false;
+        m_cancelRequested = false;
         m_activeTaskCancelled = false;
         m_cancelBudgetSpent = false;
         m_hasActiveProcess = false;
@@ -116,7 +117,9 @@ public:
         QPointer<TranscodeJobRunner> self(this);
         QPointer<QProcess> proc(m_process);
         const quint64 batchGen = m_batchGeneration;
-        m_cancelled = true;
+        // Stop queued launches and mark emitted finished(..., cancelled=true) without setting
+        // m_cancelled until after the pre-cancel exit observation completes.
+        m_cancelRequested = true;
         if (proc && proc->state() != QProcess::NotRunning) {
 #ifndef Q_OS_WIN
             // On Unix (Linux CLONE_PIDFD and macOS forkfd SIGCHLD), collect an already-exited
@@ -131,6 +134,7 @@ public:
         if (proc && proc->state() != QProcess::NotRunning) {
             bool probedExitedZero = false;
             const bool alreadyExited = hasProcessAlreadyExited(proc.data(), &probedExitedZero);
+            m_cancelled = true;
             if (m_hasActiveProcess
                 && m_activeProcessStarted
                 && m_activeIndex >= 0 && m_activeIndex < m_tasks.size()
@@ -144,6 +148,8 @@ public:
             if (!timerActiveForCurrent) {
                 armKillTimer(1500);
             }
+        } else {
+            m_cancelled = true;
         }
     }
 
@@ -167,7 +173,7 @@ public:
         QPointer<QProcess> proc(m_process);
         const quint64 batchGen = m_batchGeneration;
         ++m_generation;
-        m_cancelled = true;
+        m_cancelRequested = true;
         if (proc && proc->state() != QProcess::NotRunning) {
 #ifndef Q_OS_WIN
             // On Unix (Linux CLONE_PIDFD and macOS forkfd SIGCHLD), collect an already-exited
@@ -190,6 +196,7 @@ public:
             && proc
             && hasProcessAlreadyExited(proc.data(), &probedExitedZero);
         const bool exitedZeroBeforeCancel = alreadyExitedBeforeCancel && probedExitedZero;
+        m_cancelled = true;
         if (m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
             if (!alreadyExitedBeforeCancel && hasActiveStarted) {
                 m_activeTaskCancelled = true;
@@ -325,7 +332,7 @@ private:
         // m_succeededOutputs/m_errors/m_cancelled before later listeners run.
         const QStringList succeeded = m_succeededOutputs;
         const QStringList errors = m_errors;
-        const bool cancelled = m_cancelled;
+        const bool cancelled = m_cancelled || m_cancelRequested;
         emit finished(succeeded, errors, cancelled);
     }
 
@@ -408,7 +415,7 @@ private:
                                      && exitCode == 0);
                     QString err;
                     if (!ok) {
-                        if (wasTaskCancelled || m_cancelled) {
+                        if (wasTaskCancelled) {
                             err = QStringLiteral("Cancelled");
                         } else if (exitStatus != QProcess::NormalExit) {
                             err = QStringLiteral("Process crashed (%1)").arg(task.outputPath);
@@ -421,7 +428,7 @@ private:
                         if (!m_succeededOutputs.contains(task.outputPath)) {
                             m_succeededOutputs.append(task.outputPath);
                         }
-                    } else if (!wasTaskCancelled && !m_cancelled) {
+                    } else if (!wasTaskCancelled) {
                         m_errors.append(err);
                     }
                     const quint64 batchGen = m_batchGeneration;
@@ -431,7 +438,7 @@ private:
                         return;
                     }
 
-                    if (m_cancelled || m_nextIndex >= m_tasks.size()) {
+                    if (m_cancelled || m_cancelRequested || m_nextIndex >= m_tasks.size()) {
                         m_slotBusy = false;
                         emitFinished();
                         return;
@@ -453,10 +460,10 @@ private:
                     m_activeTaskCancelled = false;
                     const int idx = m_activeIndex;
                     const TranscodeTask task = m_tasks.at(idx);
-                    const QString err = m_cancelled
+                    const QString err = (m_cancelled || m_cancelRequested)
                         ? QStringLiteral("Cancelled")
                         : QStringLiteral("Failed to start %1 (%2)").arg(task.command, task.outputPath);
-                    if (!m_cancelled) {
+                    if (!m_cancelled && !m_cancelRequested) {
                         m_errors.append(err);
                     }
                     const quint64 batchGen = m_batchGeneration;
@@ -466,7 +473,7 @@ private:
                         return;
                     }
 
-                    if (m_cancelled || m_nextIndex >= m_tasks.size()) {
+                    if (m_cancelled || m_cancelRequested || m_nextIndex >= m_tasks.size()) {
                         m_slotBusy = false;
                         emitFinished();
                         return;
@@ -489,7 +496,7 @@ private:
 
     void launchNext()
     {
-        if (m_cancelled || m_nextIndex >= m_tasks.size()) {
+        if (m_cancelled || m_cancelRequested || m_nextIndex >= m_tasks.size()) {
             m_slotBusy = false;
             emitFinished();
             return;
@@ -512,7 +519,7 @@ private:
         if (!self || m_batchGeneration != batchGen) {
             return;
         }
-        if (m_cancelled || !m_slotBusy || m_generation != launchGen) {
+        if (m_cancelled || m_cancelRequested || !m_slotBusy || m_generation != launchGen) {
             m_hasActiveProcess = false;
             m_activeProcessStarted = false;
             if (m_slotBusy) {
@@ -541,6 +548,7 @@ private:
     bool m_hasActiveProcess = false;
     bool m_activeProcessStarted = false;
     bool m_cancelled = false;
+    bool m_cancelRequested = false;
     bool m_activeTaskCancelled = false;
     bool m_cancelBudgetSpent = false;
 };
