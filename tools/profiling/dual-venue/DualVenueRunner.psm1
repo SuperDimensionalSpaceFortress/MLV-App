@@ -1855,11 +1855,14 @@ function Get-DvUnpacedEvidence {
     $verdict = 'NOT_REQUESTED'
     $reason = $null
     if ($requested) {
-        $f = Get-DvSmokeSessionLineFields -LogText $LogText -Marker 'pace_unpaced'
+        $read = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'pace_unpaced'
+        $f = $read.fields
         $active = ConvertTo-DvInt64 $f['active']
         $dropFrame = ConvertTo-DvInt64 $f['drop_frame']
         $verdict = 'NOT_HONOURED'
-        if ($f.Count -eq 0) { $reason = 'the run log has no playback_smoke.pace_unpaced line for the measured session, so the app never lifted its pace guard' }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second record or a repeated session key is refused by name, not as absent
+        if ($read.unreadable) { $reason = "the measured session's playback_smoke.pace_unpaced record is unreadable ($($read.count) records for the session, a repeated session key, or a cut record), so whether the app lifted its pace guard is unreadable" }
+        elseif ($f.Count -eq 0) { $reason = 'the run log has no playback_smoke.pace_unpaced line for the measured session, so the app never lifted its pace guard' }
         elseif ($active -ne 1) { $reason = "playback_smoke.pace_unpaced says active=$($f['active']) (the app did not lift its pace guard)" }
         elseif ($dropFrame -ne 0) { $reason = "playback_smoke.pace_unpaced says drop_frame=$($f['drop_frame']) (drop-frame mode skips frames instead of rendering them)" }
         else { $verdict = 'HONOURED' }
@@ -1998,11 +2001,20 @@ function Get-DvInheritedWorkerOverrides {
         # r24 (r24 adversary pass 2 A1 sibling): a start record refused whole (Get-DvSmokeSessionLineRead unreadable) makes every row unreadable
         if ($StartRead.unreadable -eq $true -or $StartRead.duplicates -contains $row[0]) { $unreadable.Add($row[1]); continue }
         $value = $StartRead.fields[$row[0]]
-        if ($null -ne $value -and $value -cnotin $row[2]) { $overrides.Add("$($row[1])=$value") }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (r2 pass 4 A5 sibling): an ORDINAL compare (Test-DvOrdinalIn), so `0`+U+FE0F is no "0"
+        if ($null -ne $value -and -not (Test-DvOrdinalIn -Value ([string]$value) -Set $row[2])) { $overrides.Add("$($row[1])=$value") }
     }
     $parts = [System.Collections.Generic.List[string]]::new()
     if ($overrides.Count -gt 0) { $parts.Add("the leg's spec does not name $($overrides -join ', '), yet the app saw it in its environment (worker_threads=$($StartRead.fields['worker_threads'])); the venue's variable, not the leg, set a thread count, so it is not the arm its spec describes") }
-    if ($unreadable.Count -gt 0) { $parts.Add("the measured session's playback_smoke.start line carries the field for $($unreadable -join ', ') more than once, so whether the leg ran under an inherited thread-count variable is unreadable") }
+    # r3 (hub ruling (a)): a start record with a forbidden character is named as such
+    if ($StartRead.character -eq $true) { $parts.Add("START_RECORD_UNREADABLE_CHARACTER: a playback_smoke.start record that may name the measured session holds whitespace other than a space, or a control or format character, so its fields cannot be split and whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
+    elseif ($StartRead.notExact -eq $true -or $StartRead.ambiguous -eq $true) {
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (hub ruling 20261214T0259Z): a record of the marker that is not the app's exact line shape is named as such
+        if ($StartRead.notExact -eq $true) { $parts.Add("START_RECORD_NOT_EXACT: the run log has a playback_smoke.start record that is not the app's exact line shape (playback_smoke.start session=<n> then only <key>=<value> tokens with no space, quote, parenthesis or = in a value, then at most a Qt location), so its session cannot be trusted and whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): an ambiguous start record (a second one, or a repeated session key) is named as such
+        if ($StartRead.ambiguous -eq $true) { $parts.Add("START_RECORD_AMBIGUOUS: the run log has $($StartRead.count) playback_smoke.start record(s) that name the measured session (the app writes one) or one that names a session more than once, so whether the leg ran under an inherited thread-count variable ($($unreadable -join ', ')) is unreadable") }
+    }
+    elseif ($unreadable.Count -gt 0) { $parts.Add("the measured session's playback_smoke.start line carries the field for $($unreadable -join ', ') more than once (or names it other than as one <key>=<value> field), so whether the leg ran under an inherited thread-count variable is unreadable") }
     @{ overrides = $overrides; unreadable = $unreadable; reason = $(if ($parts.Count -gt 0) { 'INHERITED_WORKER_OVERRIDE: ' + ($parts -join '; ') } else { $null }) }
 }
 
@@ -2040,7 +2052,17 @@ function Get-DvWorkerThreadsEvidence {
         $problems = [System.Collections.Generic.List[string]]::new()
         if ($null -eq $requested -or $requested -lt 1 -or $requested -gt 20) { $problems.Add("the spec's playbackMaxThreads '$raw' is not an integer from 1 to 20") }
         elseif (-not $read.found) { $problems.Add('the worker count is unreadable: the run log has no playback_smoke.start line for the measured session') }
-        elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once, so the worker count is unreadable (a second one can only come from a launcher env value)") }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a)): named as such, never as a cut record
+        elseif ($read.character) { $problems.Add("START_RECORD_UNREADABLE_CHARACTER: a playback_smoke.start record that may name the measured session holds whitespace other than a space, or a control or format character, so the worker count is unreadable") }
+        elseif ($read.notExact -or $read.ambiguous) {
+            # r7 (hub ruling 20261214T0259Z): a record of the marker that is not the app's exact line shape competes and is named as such
+            if ($read.notExact) { $problems.Add("START_RECORD_NOT_EXACT: the run log has $($read.count) playback_smoke.start record(s) that may name the measured session, and one is not the app's exact line shape (playback_smoke.start session=<n> then only <key>=<value> tokens with no space, quote, parenthesis or = in a value, then at most a Qt location), so the worker count is unreadable") }
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1 sibling): a second start record or a repeated session key is ambiguous
+            if ($read.ambiguous -and $read.count -ne 1) { $problems.Add("START_RECORD_AMBIGUOUS: the run log has $($read.count) playback_smoke.start records that name the measured session (the app writes one), so the worker count is unreadable") }
+            elseif ($read.ambiguous) { $problems.Add("START_RECORD_AMBIGUOUS: the measured session's playback_smoke.start record names a session more than once, so the worker count is unreadable") }
+        }
+        elseif ($read.unreadable) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start record is unreadable") }
+        elseif ($read.duplicates -contains 'worker_threads') { $problems.Add("DUPLICATE_START_FIELD: the measured session's playback_smoke.start line carries worker_threads= more than once (or names worker_threads other than as one worker_threads=<value> field), so the worker count is unreadable (a second one can only come from a launcher env value)") }
         elseif ($null -eq $observed) { $problems.Add("the worker count is unreadable: the measured session's playback_smoke.start line has no integer worker_threads= ('$($f['worker_threads'])')") }
         elseif ($observed -ne $requested) { $problems.Add("the measured session's playback_smoke.start says worker_threads=$observed, not the $requested the leg names") }
         if ($null -eq $Summary) { $problems.Add('the worker count is unreadable: the job published no summary.json to carry its proof') }
@@ -2111,6 +2133,42 @@ $script:DvLogRecordPrefix = '(\[[^\]]*\] \[[A-Za-z]+\] (\[0x[0-9A-Fa-f]+\] )?)?'
 # another record (a run_metadata command line, a path, a field value). Every reader that selects the measured session or reads a session record anchors on it.
 $script:DvRecordStart = '^(?:\[[^\]]*\] ){0,3}'
 
+# VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r8 (adversary pass 9 A1, A2): the ONE exact Qt location a record may end with, ` (<path>:<digits or %2>)`, where
+# the path holds no `=` (a field the cut lost could hide there) and no second ` (` (body text could pass as path). The start reader's exact shape ends with
+# the same group; the omp_teams reader requires the text Get-DvLogRecordDiscardedText returns to be this or nothing.
+$script:DvExactLocation = '\A \((?:(?! \()[^=])+:(?:[0-9]+|%2)\)\z'
+
+function Get-DvMarkerRecordIndex {
+    <#
+    .SYNOPSIS
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r12 (adversary passes 12 A2, 13 A1 and 14 A1, their inputs: a tab, U+034F and a lone `[` between the log prefix and
+    the marker of an inherited 12+6 split, each of which hid the record): the index of the marker when this line is a RECORD of it, else -1. The one record
+    finder of the start, omp_teams, pace and session-mention readers. It asks one question and lists no separator and no prefix shape: does an ASCII name
+    character ($script:DvNameChar) stand before the marker, outside every complete `[...]` group? If so the line is another record that quotes the marker
+    (`run_metadata={"command_line":"playback_smoke.start`) and is no record. If not it is a candidate, and the caller's exact shape then judges it, so a prefix the
+    app never writes makes the record unreadable, never skipped.
+    A `[` that is still open at the marker ends the search: the text behind it belongs to no complete group, so it proves no other record and the line stays a
+    candidate (fail closed). Only the FIRST marker counts: name text before it stands before every later one too.
+    MarkerRx is the marker's own pattern (its case rule and the character that ends it are the caller's). One pass, linear in the line.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Line, [Parameter(Mandatory)][regex]$MarkerRx)
+    if ([string]::IsNullOrEmpty($Line)) { return -1 }
+    $hit = $MarkerRx.Match($Line)
+    if (-not $hit.Success) { return -1 }
+    $end = $hit.Index
+    $at = 0
+    while ($at -lt $end) {
+        $open = $Line.IndexOf([char]'[', $at, $end - $at)
+        $stop = $(if ($open -lt 0) { $end } else { $open })
+        if ($stop -gt $at -and $script:DvNameCharRx.IsMatch($Line.Substring($at, $stop - $at))) { return -1 }
+        if ($open -lt 0) { break }
+        $close = $Line.IndexOf([char]']', $open, $end - $open)
+        if ($close -lt 0) { break }
+        $at = $close + 1
+    }
+    return $end
+}
+
 function Get-DvCanonicalRecordPattern {
     <#
     .SYNOPSIS
@@ -2137,9 +2195,20 @@ function Test-DvRecordMentionsSession {
     Pure; shared by the recon_release and prep_route readers.
     #>
     param([AllowNull()][AllowEmptyString()][string]$Body, [Parameter(Mandatory)][string]$Marker, [Parameter(Mandatory)][string]$Session,
-          [Parameter(Mandatory)][string]$Fields)
+          [Parameter(Mandatory)][string]$Fields, [switch]$AnchoredOnly)
     if ([string]::IsNullOrEmpty($Body)) { return $false }
-    if ($Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!\w))')) { return $false }
+    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (r4 adversary A2 on aa8bab95, its input `playback_smoke.omp_teams<U+0301> session=3 ... override=1`): at
+    # the RECORD START ($script:DvRecordStart) the marker ends at any non-NAME character ($script:DvNameChar, ASCII), never the Unicode word class, which
+    # holds combining marks and U+212A and so hid a competing record.
+    # r7 (adversary pass 7 A4 on 3850345e, its input `run_metadata={"command_line":"playback_smoke.omp_teams<U+0301>.<ext>"}`): that ASCII boundary is
+    # applied ONLY at the record start. Anywhere else in a body the marker counts only when the Unicode word class ends it (the reading before r4), so a
+    # file name in another record's text never adds a competitor. -AnchoredOnly (the omp_teams reader) counts the record start alone; prep_route and
+    # recon_release keep the anywhere tier, so their pinned "session before the marker" and embedded-record rows still count.
+    # r7 pass 8 (adversary A1 on c9c6c02d, its input: a FOURTH `[extra] ` prefix group before the marker): the anchored tier admits any number of
+    # leading `[...] ` groups, so a record the canonical pattern cannot read is still a mention (unreadable), never skipped
+    # r10-r12 (passes 12 A2, 13 A1, 14 A1): and anything else that is no name text (Get-DvMarkerRecordIndex)
+    $anchored = (Get-DvMarkerRecordIndex -Line $Body -MarkerRx ([regex]::new([regex]::Escape($Marker) + '(?!' + $script:DvNameChar + ')'))) -ge 0
+    if (-not $anchored -and ($AnchoredOnly -or $Body -cnotmatch ('^(?=.*' + [regex]::Escape($Marker) + '(?!\w))'))) { return $false }
     $other = [regex]::Match($Body, (Get-DvCanonicalRecordPattern -Marker $Marker -Session '(?<dvsign>[+\-]?)(?<dvdigits>[0-9]+)' -Fields $Fields))
     if (-not $other.Success) { return $true }
     $want = $(if ($Session -cmatch '^\d+$') { ConvertTo-DvSessionKey -Sign '' -Digits $Session } else { $Session })
@@ -2710,6 +2779,36 @@ function Get-DvDueWakeDeliveryEvidence {
     [ordered]@{ requested = $requested; observed = $observed; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED') }
 }
 
+function Get-DvDefaultPlaybackTeamPartition {
+    <#
+    .SYNOPSIS
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: the product's no-knob playback OpenMP split (Wave F4a, 286059d82), an exact port of
+    src/batch/WorkerThreadCount.h mlvappDefaultPlaybackTeamPartition with C++ integer division. Returns @{ recon; prep } for the run's logical CPU count and
+    its playback cap (the start line's worker_threads). tests/console/test_worker_thread_count.cpp's auto partition table pins both sides
+    (TeamPartitionEvidenceTests R4 parses it). Pure.
+    #>
+    param([Parameter(Mandatory)][long]$LogicalCpus, [Parameter(Mandatory)][long]$PlaybackCap)
+    # C++ integer division of non-negative operands, never PowerShell's rounding [long] cast of a fraction
+    # r3 pass 5 (advisory A7 on 4421f5d8): the dividend is DECIMAL, so budget * 2 + 1 never overflows Int64 for any [long] input
+    $div = { param([decimal]$a, [decimal]$b) [long][math]::Floor($a / $b) }
+    $bound = { param([long]$lo, [long]$v, [long]$hi) [long][math]::Max($lo, [math]::Min($v, $hi)) }
+    $cap = [long][math]::Max(1L, $PlaybackCap)
+    $cpus = $(if ($LogicalCpus -gt 0) { $LogicalCpus } else { $cap })
+    $recon = $cap
+    $prep = $cap
+    if ($cpus -ge 4) {
+        $reserve = $(if ($cpus -ge 8) { 2L } else { 1L })
+        $budget = [long][math]::Max(2L, $cpus - $reserve)
+        $recon = & $bound 1 (& $div ([decimal]$budget * 2 + 1) 3) $cap
+        $prep = & $bound 1 ($budget - $recon) $cap
+    }
+    elseif ($cpus -ge 2) {
+        $recon = & $bound 1 ($cpus - 1) $cap
+        $prep = & $bound 1 ($cpus - $recon) $cap
+    }
+    @{ recon = [long]$recon; prep = [long]$prep }
+}
+
 function Get-DvTeamPartitionEvidence {
     <#
     .SYNOPSIS
@@ -2721,8 +2820,12 @@ function Get-DvTeamPartitionEvidence {
     is no such record (a binary before this card emits none), the record is unreadable, not unique or internally inconsistent, or it reports anything but
     partition=r+p, recon_omp=r, prep_omp=p and override=0; or when the spec names only one of the two. A leg that does not ask blocks only when the app reports
     a partition (the control arm inherited a variable: TEAM_PARTITION_INHERITED) or a record is present but unreadable; with no record (a control binary
-    before this card, which reads neither variable), or a clean partition=off, it is unchanged. observed is the record's partition text ('off' or 'r+p') or
-    $null. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
+    before this card, which reads neither variable), or a clean partition=off, it is unchanged. r13: an off record also blocks as TEAM_PARTITION_INHERITED when
+    override=1, thread_limit is below either count, dynamic=1 or max_active_levels=0 with a count above 1, the start line's
+    env_disable_playback_thread_cap is anything but unset or 0, or the summary's openmp_threads_last is below recon_cpu_cores. A readable partition=off is recon_omp=0 prep_omp=0 and either
+    equal counts, or the product's default split (Wave F4a, Get-DvDefaultPlaybackTeamPartition) for logical_cpus and the start line's worker_threads
+    (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1); a leg that asks for r+p and gets partition=off still blocks (ROUTE_NOT_ENGAGED). observed is the record's
+    partition text ('off' or 'r+p') or $null. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
     #>
     param([Parameter(Mandatory)]$Spec, [AllowNull()][AllowEmptyString()][string]$LogText)
     $ga = Get-DvProp $Spec 'generatorArgs'
@@ -2748,29 +2851,95 @@ function Get-DvTeamPartitionEvidence {
     $mentions = 0
     $consistent = $false
     $rec = $null
+    $startRead = $null
+    $teamUnreadable = $false
+    $summaryRead = $null
     if (-not [string]::IsNullOrEmpty($LogText)) {
-        $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
+        $summaryRead = Get-DvSmokeSummaryFields -LogText $LogText
+        $session = $summaryRead.session
         if ($null -ne $session) {
             $n = '(?:0|[1-9][0-9]{0,8})'
             $p = '(?:[1-9][0-9]{0,8})'
             $fields = "partition=(?<part>off|(?<pr>$n)\+(?<pp>$n)) recon_omp=(?<r>$n) recon_cpu_cores=(?<rc>$p) prep_omp=(?<q>$n) prep_pointwise=(?<qp>$p)" +
-                " prefetch_decoders=$n logical_cpus=$p thread_limit=(?<tl>[1-9][0-9]{0,9}) max_active_levels=(?<ml>(?:0|[1-9][0-9]{0,9})) dynamic=(?<dy>[01]) override=(?<o>[01])"
+                " prefetch_decoders=$n logical_cpus=(?<lc>$p) thread_limit=(?<tl>[1-9][0-9]{0,9}) max_active_levels=(?<ml>(?:0|[1-9][0-9]{0,9})) dynamic=(?<dy>[01]) override=(?<o>[01])"
             $whole = Get-DvCanonicalRecordPattern -Marker 'playback_smoke.omp_teams' -Session ([regex]::Escape([string]$session)) -Fields $fields
-            foreach ($l in (Get-DvLogRecordBodies -LogText $LogText)) {
-                if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields)) { continue }
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1: the playback cap of the Wave F4a default split is the MEASURED session's start-line worker_threads
+            # (mlvappEffectivePlaybackWorkerThreadCount), readable only when the line is there, carries the key once, and its value is a canonical whole
+            # number >= 1; otherwise $null, and only the equal-counts off shape is available (fail closed).
+            # r2 (adversary r1b A1, A2): the cap comes from the session's ONE start record body (Get-DvSmokeSessionLineRead reads from the marker on and
+            # refuses a second record or a repeated session key as unreadable), so an ambiguous or prefix-supplied cap is no cap.
+            $playbackCap = $null
+            $maxThreads = $null
+            $startRead = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'start'
+            if ($startRead.found -and -not $startRead.unreadable -and $startRead.count -eq 1 -and @($startRead.duplicates) -notcontains 'worker_threads' -and
+                $startRead.fields.ContainsKey('worker_threads')) {
+                $rawCap = [string]$startRead.fields['worker_threads']
+                $capValue = ConvertTo-DvInt64 $rawCap
+                # r2 pass 3 (adversary A4 on 72be4cc3): the default split is the NO-override split, so the start record must show no team override
+                # variable (WorkerThreadCount.h: a positive MLVAPP_FORCE_THREADS, MLVAPP_FORCE_SINGLETHREAD or OMP_NUM_THREADS makes both counts the cap):
+                # each of those fields, where the build writes it, is exactly "unset" or "0" (Get-DvInheritedWorkerOverrides' accepted values)
+                # r3 (hub ruling (c); r2 pass 4 A3, A5 on 8bfb581e): MLVAPP_DISABLE_PLAYBACK_THREAD_CAP leaves the split too (WorkerThreadCount.h
+                # mlvappPlayback{Recon,Prep}WorkerThreadCount return the cap when it is enabled), and the compare is ORDINAL over printable ASCII
+                # (Test-DvOrdinalIn): `0`+U+FE0F passed the culture-linguistic -cnotin. MLVAPP_PLAYBACK_MAX_THREADS is not on the list: it only sets the
+                # cap (mlvappEffectivePlaybackWorkerThreadCount) that worker_threads already shows, and the default split runs under it.
+                $noOverride = $true
+                foreach ($k in @('env_force_threads', 'env_force_singlethread', 'env_omp_num_threads', 'env_disable_playback_thread_cap')) {
+                    # a duplicated (or quote-masked) field is unreadable, never absent
+                    if (@($startRead.duplicates) -contains $k) { $noOverride = $false }
+                    elseif ($startRead.fields.ContainsKey($k) -and -not (Test-DvOrdinalIn -Value ([string]$startRead.fields[$k]) -Set @('unset', '0'))) { $noOverride = $false }
+                }
+                if ($noOverride -and $rawCap -cmatch '\A[1-9][0-9]{0,8}\z' -and $null -ne $capValue -and $capValue -ge 1) { $playbackCap = [long]$capValue }
+                # r3 pass 5 (adversary A3 on 4421f5d8, its input worker_threads=20 with every variable unset beside logical_cpus=32 and a 20/10 off record):
+                # the claimed cap must be the one the product derives, never trusted as written. With no override, mlvappEffectivePlaybackWorkerThreadCount
+                # (WorkerThreadCount.h:38-85) is min(logical CPUs, MLVAPP_PLAYBACK_MAX_THREADS when it is a positive integer, else 16). The variable's field
+                # reads as exactly "unset" / "0" (the default 16) or a canonical whole number; anything else (duplicated, `0x14`, ` 20`) is unreadable and
+                # leaves no default split (fail closed). $maxThreads is $null for the default, -1 for unreadable.
+                $maxThreads = $null
+                if (@($startRead.duplicates) -contains 'env_playback_max_threads') { $maxThreads = -1L }
+                elseif ($startRead.fields.ContainsKey('env_playback_max_threads')) {
+                    $rawMax = [string]$startRead.fields['env_playback_max_threads']
+                    if (Test-DvOrdinalIn -Value $rawMax -Set @('unset', '0')) { $maxThreads = $null }
+                    elseif ($rawMax -cmatch '\A[1-9][0-9]{0,8}\z') { $maxThreads = [long]$rawMax }
+                    else { $maxThreads = -1L }
+                }
+            }
+            # r7 pass 8 (adversary A2 on c9c6c02d, its input: an off record ending ` (C:/Build !/override=1/MainWindow.cpp:1)`): a record whose cut location
+            # text holds `=` may have lost a field to the cut, so it is a mention but never the record (unreadable); the raw lines are index for index with
+            # the bodies. (The prep_route and recon_release readers have the same cut gap from before this card: OPEN, card=owed.)
+            $bodies = Get-DvLogRecordBodies -LogText $LogText
+            $rawLines = [string[]]($LogText -split $script:DvLogLineBreak)
+            # r8 (adversary pass 9 A1, A2 on cf7b9ff1): the discarded text must be EXACTLY one Qt location ($script:DvExactLocation: no `=`, no second ` (`),
+            # the start reader's rule, or nothing; and a record of the marker (any prefix depth) whose discarded text is not, competes BEFORE the session its
+            # cut body shows can exclude it (`session=4 ... (session=3 override=1/M.cpp:1)` and `override=0 (override:1 (C:/B/M.cpp:1)` are unreadable)
+            $ompMarkerRx = [regex]::new('playback_smoke\.omp_teams(?!' + $script:DvNameChar + ')', $script:DvCi)
+            for ($bi = 0; $bi -lt $bodies.Count; $bi++) {
+                $l = $bodies[$bi]
+                $discarded = Get-DvLogRecordDiscardedText -Line $rawLines[$bi]
+                $cleanLocation = ($discarded.Length -eq 0 -or $discarded -cmatch $script:DvExactLocation)
+                if (-not $cleanLocation -and (Get-DvMarkerRecordIndex -Line $rawLines[$bi] -MarkerRx $ompMarkerRx) -ge 0) { $mentions++; continue }
+                if (-not (Test-DvRecordMentionsSession -Body $l -Marker 'playback_smoke.omp_teams' -Session ([string]$session) -Fields $fields -AnchoredOnly)) { continue }
                 $mentions++
                 $m = [regex]::Match($l, $whole)
-                if ($m.Success) {
+                if ($m.Success -and $cleanLocation) {
                     $records++
                     $rec = [ordered]@{ part = $m.Groups['part'].Value; reconReq = $m.Groups['pr'].Value; prepReq = $m.Groups['pp'].Value
                                        recon = [long]$m.Groups['r'].Value; prep = [long]$m.Groups['q'].Value; cores = [long]$m.Groups['rc'].Value
                                        pointwise = [long]$m.Groups['qp'].Value; limit = [decimal]$m.Groups['tl'].Value; levels = [decimal]$m.Groups['ml'].Value
-                                       dynamic = [int]$m.Groups['dy'].Value; override = [int]$m.Groups['o'].Value }
-                    # adversary A2 on 84d66a4b: the record is read whole. off = no team effective (0 / 0) and both counts the one playback count; r+p = each
-                    # effective team at most its request and each named side's count exactly its request. Pass 2 on 95d5498e (A1, A3): each effective team
-                    # is also at most thread_limit, and at most 1 when max_active_levels=0 (OpenMP then runs every region on one thread).
+                                       dynamic = [int]$m.Groups['dy'].Value; override = [int]$m.Groups['o'].Value; logical = [long]$m.Groups['lc'].Value }
+                    # adversary A2 on 84d66a4b: the record is read whole. off = no team effective (0 / 0) and both counts the one playback count, or
+                    # (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1) the product's default split (Wave F4a) for logical_cpus and the start line's worker_threads;
+                    # r+p = each effective team at most its request and each named side's count exactly its request. Pass 2 on 95d5498e (A1, A3): each
+                    # effective team is also at most thread_limit, and at most 1 when max_active_levels=0 (OpenMP then runs every region on one thread).
                     $cap = $(if ($rec.levels -eq 0) { [decimal]1 } else { $rec.limit })
-                    $consistent = $(if ($rec.part -ceq 'off') { $rec.recon -eq 0 -and $rec.prep -eq 0 -and $rec.cores -eq $rec.pointwise }
+                    # r2 (adversary r1b A3): the default split is the product's NO-KNOB split; under override=1 (OMP_NUM_THREADS) both counts are the
+                    # playback cap, so an unequal override=1 off record contradicts itself and only the equal-counts shape can apply
+                    # r3 pass 5 (A3): and only when the start record's cap is the product's own for this record's logical_cpus
+                    $productCap = $(if ($null -eq $maxThreads) { [math]::Min($rec.logical, 16L) } elseif ($maxThreads -gt 0) { [math]::Min($rec.logical, $maxThreads) } else { $null })
+                    $defaultSplit = $(if ($null -ne $playbackCap -and $null -ne $productCap -and $playbackCap -eq $productCap -and $rec.override -eq 0) { Get-DvDefaultPlaybackTeamPartition -LogicalCpus $rec.logical -PlaybackCap $playbackCap } else { $null })
+                    $consistent = $(if ($rec.part -ceq 'off') {
+                                        $rec.recon -eq 0 -and $rec.prep -eq 0 -and ($rec.cores -eq $rec.pointwise -or
+                                            ($null -ne $defaultSplit -and $rec.cores -eq $defaultSplit.recon -and $rec.pointwise -eq $defaultSplit.prep))
+                                    }
                                     else {
                                         $rr = [long]$rec.reconReq; $pq = [long]$rec.prepReq
                                         ($rr -gt 0 -or $pq -gt 0) -and $rec.recon -le $rr -and $rec.prep -le $pq -and ($rr -eq 0 -or $rec.cores -eq $rr) -and ($pq -eq 0 -or $rec.pointwise -eq $pq) -and
@@ -2778,12 +2947,25 @@ function Get-DvTeamPartitionEvidence {
                                     })
                 }
             }
+            # r8 (adversary pass 10 A1-A3 on 60dbc397): the omp_teams record obeys the SAME exact-record rule as the start record (Get-DvSmokeSessionLineRead,
+            # hub ruling 20261214T0259Z): a record of the marker in any case and at any prefix depth that is not the app's exact line shape (an uppercase
+            # marker, a forbidden character anywhere in the raw line, prefix or location included, a non-canonical or above-uint64 session such as `03` or
+            # 18446744073709551616, an inexact location) competes, and an unreadable read makes the team evidence unreadable, never skipped as another session's
+            $teamRead = Get-DvSmokeSessionLineRead -LogText $LogText -Marker 'omp_teams'
+            if ($teamRead.found -and $teamRead.unreadable) { $teamUnreadable = $true; $mentions++ }
         }
     }
-    if ($records -ne 1 -or $mentions -ne 1 -or -not $consistent) { $rec = $null }
+    # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (hub ruling 20261214T0259Z): a start record that is there but unreadable (more than one competing record, a
+    # second session key, a forbidden character, or a record of the marker that is not the app's exact line shape) makes the team evidence unreadable,
+    # whatever the omp_teams record says: the measured session's start cannot be told apart from another, so no partition is read beside it
+    $startUnreadable = ($null -ne $startRead -and $startRead.found -and $startRead.unreadable)
+    if ($records -ne 1 -or $mentions -ne 1 -or -not $consistent -or $startUnreadable) { $rec = $null }
     # observed is the EFFECTIVE split ("off", or "<recon_omp>+<prep_omp>"), never the request text (adversary A1 on 84d66a4b)
     if ($null -ne $rec) { $observed = $(if ($rec.part -ceq 'off') { 'off' } else { "$($rec.recon)+$($rec.prep)" }) }
-    $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one'
+    $unreadable = 'the team partition is unreadable: the measured session''s playback_smoke.omp_teams record is not exactly one whole, self-consistent line of the form playback_smoke.omp_teams session=<n> partition=<off|r+p> recon_omp=<n> recon_cpu_cores=<n> prep_omp=<n> prep_pointwise=<n> prefetch_decoders=<n> logical_cpus=<n> thread_limit=<n> max_active_levels=<n> dynamic=<0|1> override=<0|1>, or there is more than one (off = 0/0 with equal counts, or the product''s default split (Wave F4a) for logical_cpus and the start line''s worker_threads)'
+    if ($teamUnreadable) { $unreadable = 'TEAM_RECORD_NOT_EXACT: a playback_smoke.omp_teams record that may name the measured session is not the app''s exact line shape, or there is more than one, so the team record is unreadable; ' + $unreadable }
+    if ($startUnreadable -and $startRead.notExact) { $unreadable = 'START_RECORD_NOT_EXACT: the run log has a playback_smoke.start record that is not the app''s exact line shape, so the measured session''s start record is unreadable; ' + $unreadable }
+    elseif ($startUnreadable) { $unreadable = 'the measured session''s playback_smoke.start record is unreadable (more than one, a repeated session key or a forbidden character); ' + $unreadable }
     if ($requested) {
         $verdict = 'NOT_HONOURED'
         if ($null -eq $requestedText) { $reason = "TEAM_PARTITION_SPEC_INVALID: the spec's reconOmpThreads ($(ConvertTo-Json -InputObject $rawRecon -Compress)) and prepOmpThreads ($(ConvertTo-Json -InputObject $rawPrep -Compress)) are not both whole numbers from 1 to 20 (both or neither)" }
@@ -2801,6 +2983,31 @@ function Get-DvTeamPartitionEvidence {
     elseif ($mentions -gt 0) {
         if ($null -eq $observed) { $verdict = 'NOT_HONOURED'; $reason = $unreadable }
         elseif ($observed -cne 'off') { $verdict = 'NOT_HONOURED'; $reason = "TEAM_PARTITION_INHERITED: the leg names no partition but the app reports partition=$observed (a variable came from the launcher's environment), so this run is not the control arm" }
+        else {
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r13 (sol B1, opus key3 B1 and B2 on 46ee7cb0): the counts of an off record are what the app asked for,
+            # not what ran. A variable of the launcher's environment can shrink a team below its count (OMP_THREAD_LIMIT, OMP_DYNAMIC, OMP_MAX_ACTIVE_LEVELS=0;
+            # the last two never below one thread) or replace the default split by equal counts (MLVAPP_FORCE_THREADS / MLVAPP_FORCE_SINGLETHREAD,
+            # MLVAPP_DISABLE_PLAYBACK_THREAD_CAP; the worker gate does not read those three on a capped leg). None of them is the leg's own.
+            $widest = [math]::Max($rec.cores, $rec.pointwise)
+            $changed = [System.Collections.Generic.List[string]]::new()
+            if ($rec.override -ne 0) { $changed.Add("override=$($rec.override)") }
+            if ($rec.limit -lt $widest) { $changed.Add("thread_limit=$($rec.limit)") }
+            if ($rec.dynamic -ne 0 -and $widest -gt 1) { $changed.Add("dynamic=$($rec.dynamic)") }
+            if ($rec.levels -eq 0 -and $widest -gt 1) { $changed.Add("max_active_levels=$($rec.levels)") }
+            if (@($startRead.duplicates) -contains 'env_disable_playback_thread_cap') { $changed.Add('env_disable_playback_thread_cap=(not one readable value)') }
+            elseif ($startRead.fields.ContainsKey('env_disable_playback_thread_cap') -and -not (Test-DvOrdinalIn -Value ([string]$startRead.fields['env_disable_playback_thread_cap']) -Set @('unset', '0'))) {
+                $changed.Add("env_disable_playback_thread_cap=$($startRead.fields['env_disable_playback_thread_cap'])")
+            }
+            # pass 16 A1 on a6d5ff88 (its input OMP_NUM_THREADS_ALL=1): libgomp can start every team below its count with no field above changed. The summary's
+            # openmp_threads_last is the render thread's real team, the lower of the recon count and the runtime's maximum (mlvappApplyPlaybackOpenMpThreadCount),
+            # and no split of the product has recon below prep, so one below recon_cpu_cores shows it for both. A build without the field is not read for it.
+            $lastTeam = $summaryRead.fields['openmp_threads_last']
+            if ($null -ne $lastTeam) {
+                $lastTeamValue = ConvertTo-DvInt64 $lastTeam
+                if ($null -eq $lastTeamValue -or $lastTeamValue -lt $rec.cores) { $changed.Add("openmp_threads_last=$lastTeam") }
+            }
+            if ($changed.Count -gt 0) { $verdict = 'NOT_HONOURED'; $reason = "TEAM_PARTITION_INHERITED: the leg names no partition and the app reports partition=off (recon_cpu_cores $($rec.cores), prep_pointwise $($rec.pointwise)), but its log shows $($changed -join ', ') (a variable came from the launcher's environment), so its teams are not the ones the app gives by default and this run is not the control arm" }
+        }
     }
     [ordered]@{ requested = $requestedText; observed = $observed; verdict = $verdict; reason = $reason; blocks = ($verdict -ceq 'NOT_HONOURED'); named = $named }
 }
@@ -3206,7 +3413,8 @@ function Get-DvLookKeyTokens {
     lookahead below). A mention followed by a plain `=` yields its value (`\S*`, empty included); any other mention -- a masked `=` (U+001A), a space,
     a colon, nothing -- yields the mask token, UNREADABLE and never an applied flavor. So a malformed key is a token, never absent; it never proves one.
     #>
-    param([AllowEmptyString()][string]$Body, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Key)
+    # r8 pass 9 (advisory A3 sibling): \A...\z, so a key with a trailing line feed is refused, never interpolated into the mention pattern
+    param([AllowEmptyString()][string]$Body, [Parameter(Mandatory)][ValidatePattern('\A[a-z_]+\z')][string]$Key)
     $mask = [string]$script:DvQuotedEqualsMask
     foreach ($m in [regex]::Matches($Body, ($script:DvLookKeyStart + $Key + '(?!(?-i:[A-Za-z0-9_]))(?<eq>=(?<v>\S*))?'), $script:DvCi)) {
         if ($m.Groups['eq'].Success) { $m.Groups['v'].Value } else { $mask }
@@ -3513,11 +3721,14 @@ function Get-DvLegSetPlan {
 function Get-DvSmokeSessionLineFields {
     <#
     .SYNOPSIS
-    The key=value fields of the LAST `playback_smoke.<Marker> session=<n>` line of the MEASURED session in the app's run log (the session Get-DvSmokeSummaryFields picks),
-    or an empty table. Marker is e.g. 'pace_summary' or 'cpu_summary'. A key the line carries more than once is left out (Get-DvSmokeSessionLineRead), so it
-    reads as absent: fail closed, never last-key-wins.
+    The key=value fields of the ONE `playback_smoke.<Marker> session=<n>` record of the MEASURED session in the app's run log (the session Get-DvSmokeSummaryFields
+    picks), or an empty table. Marker is e.g. 'pace_summary' or 'cpu_summary'. A key the line carries more than once is left out (Get-DvSmokeSessionLineRead), so it
+    reads as absent: fail closed, never last-key-wins; a second record for the session (or a repeated session key) leaves the table empty (F4A r2, A1).
     #>
-    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
+    # r8 (adversary pass 8 A7 on c9c6c02d): the app's marker spelling is lowercase and case-sensitive, so the validator is too (Options None, not the
+    # default IgnoreCase); `START` is refused, never interpolated into the case-sensitive exact pattern
+    # r8 pass 9 (advisory A3): \A...\z, since `$` admitted a trailing line feed (`start<LF>`)
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('\A[a-z_]+\z', Options = 'None')][string]$Marker)
     (Get-DvSmokeSessionLineRead -LogText $LogText -Marker $Marker).fields
 }
 
@@ -3528,46 +3739,153 @@ function Get-DvSmokeSessionLineRead {
     key=value tokens separated by single ASCII spaces. Returns @{ found = the line was there; fields = each key seen ONCE; duplicates = the keys seen more than
     once }. A launcher env value that an app before r2 let through with a CR/LF (or a Unicode space a \S+ reader splits on) could add a second worker_threads=
     after the genuine one, and the old reader kept the last; a duplicated key is now dropped from `fields` and named in `duplicates` so a caller can refuse it.
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r2 (adversary r1b A1, A2 on 3beb6e4a): the app writes ONE such record per session, so fields come from that one
+    record's body only: (A2) tokens are read from the marker on, never from the log prefix's bracket groups (`[fixture worker_threads=16 end]` supplied a
+    cap); (A1) a second record for the session, or a record that names its session more than once (`session=3 session=4`), is ambiguous and the read is
+    UNREADABLE whole (every key a duplicate, `unreadable` true), never last-record-wins. `count` is the number of records for the session.
+    r2 pass 2 (adversary A1, A2 on b60505cb): a record of the marker CONCERNS the session when ANY session declaration in its body names it, its value
+    compared as an integer (`03` is 3), so `session=4 session=3` is a competing record, not another session's; and the one record is read only when it is
+    exactly `<marker> session=<n>` with ONE declaration. `ambiguous` says the read is unreadable for one of those reasons (not for a cut record).
+    r3 (hub ruling on r2 pass 4 A1, A2, A4 on 8bfb581e): (a) a record of the marker with any whitespace but U+0020, or any control or format character
+    ($script:DvForbiddenRecordChar), competes and is UNREADABLE whole (`character` true); (b) a declaration is a TOKEN (Get-DvSessionDeclarations):
+    `session="3"` declares 3, an env value `x=session=3` declares nothing, and a declaration whose value is no integer may name any session (it competes).
+    r7 (HUB RULING 20261214T0259Z; adversary pass 7 A1-A3 on 3850345e): (b) is retired. A record of the marker counts as evidence only in the app's own
+    exact line shape, anchored at the record start (see the rule in the body); any other record of the marker competes and makes the read UNREADABLE
+    (`notExact` true, START_RECORD_NOT_EXACT). No quoted span, glued key or location text is interpreted.
+    r8 (adversary pass 8 A5-A7 on c9c6c02d): the forbidden-character test reads the whole RAW line, log prefix included (A5); the session is the app's
+    uint64_t counter, any canonical decimal from 0 to 18446744073709551615 (A6); the marker is validated case-sensitively, lowercase only (A7).
     #>
-    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('^[a-z_]+$')][string]$Marker)
+    param([AllowNull()][AllowEmptyString()][string]$LogText, [Parameter(Mandatory)][ValidatePattern('\A[a-z_]+\z', Options = 'None')][string]$Marker)
     $fields = @{}
     # keys compare case-insensitively, like the @{} table every caller indexes
     $duplicates = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     $unreadableRecord = $false
+    $ambiguous = $false
+    $characterUnreadable = $false
+    $notExact = $false
     $found = $null
+    $foundLocation = ''
+    $count = 0
     if (-not [string]::IsNullOrEmpty($LogText)) {
         $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
         if ($null -ne $session) {
-            # r3 (r2 adversary pass 6 A3): the record only where it starts the record body
-            $pattern = $script:DvRecordStart + 'playback_smoke\.' + $Marker + ' session=' + [regex]::Escape([string]$session) + '(\s|$)'
-            # r4 (r3 adversary A2 on #726): the marker is matched on each line's record body, so a later line whose build path holds
-            # `playback_smoke.<Marker> session=<n>` is never selected
-            # r13 (r12 adversary A1 sibling): culture-invariant ($script:DvCi)
-            foreach ($line in (Get-DvLogRecordBodies -LogText $LogText)) { if ([regex]::IsMatch($line, $pattern, $script:DvCi)) { $found = $line } }
+            # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z on adversary pass 7 A1-A3 on 3850345e; planned in r6): the reader
+            # fails CLOSED with ONE anchored line-shape rule and no tolerated spellings. It reads each RAW line (the Qt location included), never a cut
+            # or quote-masked body, so no location cut, quote pairing or glue skip decides what a record says.
+            # (1) A raw line is a RECORD of the marker when it holds `playback_smoke.<Marker>` (any case, culture-invariant) followed by a non-name
+            #     character or the end of the line, with no name text before it outside the `[...]` groups.
+            # (2) It is EXACT only when its prefix is at most 3 groups ($script:DvRecordStart), it holds no forbidden character
+            #     (Test-DvRecordHasForbiddenCharacter, judged on the whole raw line since r8), and the text from the marker on is, case-sensitively, `playback_smoke.<Marker> session=<canonical
+            #     int>` then only ` <key>=<value>` tokens (ASCII name keys; values hold no space, quote, parenthesis or `=`), then at most one Qt location
+            #     ` (<path without =>:<digits or %2>)`. A path holding `=` could hide a field the record lost, so that line is not exact.
+            # (3) An exact record of ANOTHER session with no second `session` key is skipped. Every other record of the marker competes: an exact one of
+            #     the measured session, an exact one with a second `session` key (ambiguous), and every non-exact one (`notExact`; its session cannot be
+            #     trusted). More than one competitor, or any ambiguous or non-exact one, makes the read UNREADABLE whole.
+            # This retires the r3/r4 declaration machinery (Get-DvSessionDeclarations, Test-DvIndexInClosedQuote, the cut-in-quote branch, the glue skip).
+            # r10-r12 (passes 12 A2, 13 A1, 14 A1): in (1), anything but name text may stand before the marker (Get-DvMarkerRecordIndex); (2) then refuses any
+            # prefix but the app's
+            $markerRx = [regex]::new('playback_smoke\.' + $Marker + '(?!' + $script:DvNameChar + ')', $script:DvCi)
+            $prefixRx = [regex]::new($script:DvRecordStart + '\z', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            # r7 pass 8 (adversary A4 on c9c6c02d, its input `worker_threads=16 (env_omp_num_threads:4 (C:/Build !/MainWindow.cpp:1)`): the location path
+            # holds no `=` and no second ` (`, so body text before a real location can never pass as part of the path (fail closed)
+            # r8 (pass 8 A6, its input `session=1000000000000000000`): up to 20 digits here, and a 20-digit value above 2^64-1 is not exact below
+            $exactRx = [regex]::new('\Aplayback_smoke\.' + $Marker + ' session=(?<s>0|[1-9][0-9]{0,19})(?<f>(?> [A-Za-z0-9_]+=[^ "''()=]*)*)(?<loc> \((?:(?! \()[^=])+:(?:[0-9]+|%2)\))?\z',
+                                    [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+            $sv = [regex]::Match([string]$session, '\A(?<s>[+\-]?)(?<d>[0-9]+)\z')
+            $want = $(if ($sv.Success) { ConvertTo-DvSessionKey -Sign $sv.Groups['s'].Value -Digits $sv.Groups['d'].Value } else { $null })
+            foreach ($raw in [string[]]($LogText -split $script:DvLogLineBreak)) {
+                $at = Get-DvMarkerRecordIndex -Line $raw -MarkerRx $markerRx
+                if ($at -lt 0) { continue }
+                $text = $raw.Substring($at)
+                # r8 (pass 8 A5, its input `[INFO<TAB>] playback_smoke.start session=3 worker_threads=16`): the RAW line, prefix included, is judged
+                $badCharacter = Test-DvRecordHasForbiddenCharacter -Text $raw
+                $exact = $null
+                if (-not $badCharacter -and $prefixRx.IsMatch($raw.Substring(0, $at))) {
+                    $m = $exactRx.Match($text)
+                    # A6: a 20-digit session above the uint64_t maximum is no session the app can write (equal-length digit strings compare ordinally)
+                    if ($m.Success -and -not ($m.Groups['s'].Length -eq 20 -and [string]::CompareOrdinal($m.Groups['s'].Value, '18446744073709551615') -gt 0)) { $exact = $m }
+                }
+                $secondSession = $false
+                if ($null -ne $exact) {
+                    $secondSession = [regex]::IsMatch($exact.Groups['f'].Value, ' session=', $script:DvCi)
+                    if (-not $secondSession -and $null -ne $want -and $exact.Groups['s'].Value -cne $want) { continue }
+                }
+                $count++
+                if ($badCharacter) { $characterUnreadable = $true }
+                if ($null -eq $exact) { $notExact = $true; $found = ''; continue }
+                if ($secondSession) { $ambiguous = $true }
+                # the fields are read from the exact record only, from the marker to the location (a build path never adds a token)
+                $found = 'playback_smoke.' + $Marker + ' session=' + $exact.Groups['s'].Value + $exact.Groups['f'].Value
+                $foundLocation = $exact.Groups['loc'].Value
+            }
         }
     }
     if ($null -ne $found) {
         $seen = @{}
         # r3 (sol ADV-A2 on #726): a key counts whatever its value, EMPTY included, so `worker_threads=8 worker_threads=` (either order, either case) is a
-        # duplicate too; $found is already the record body (no Qt location suffix), so a build path never adds a token.
+        # duplicate too; $found is the exact record from the marker to its location (r7), so a build path never adds a token.
         foreach ($m in [regex]::Matches($found, '(?<![^ ])(?<k>[A-Za-z0-9_]+)=(?<v>[^ ]*)')) {
             $k = $m.Groups['k'].Value
             if ($seen.ContainsKey($k)) { [void]$duplicates.Add($k) }
             else { $seen[$k] = $m.Groups['v'].Value }
         }
-        # HFR-NATIVE-M16-1457-FULLSCREEN-S1S2-PRESENT-GAP-1 r24 (r24 adversary A1 on c1b10b4f, its input: a start line whose
-        # env_playback_scope_interval_ms value is a lone `'`, so the mask hid the real env_omp_num_threads=1 after it and the inherited override read
-        # absent, HONOURED): a key written with a MASKED `=` (inside a quoted span, ConvertTo-DvQuoteMaskedBody) is UNREADABLE, never absent. It joins
-        # the duplicates, which every consumer already refuses (Get-DvInheritedWorkerOverrides names it unreadable; Get-DvSmokeSessionLineFields leaves
-        # it out, fail closed). The key is bounded by any non-name character, so a quote-glued key counts too.
-        foreach ($m in [regex]::Matches($found, '(?<![A-Za-z0-9_])(?<k>[A-Za-z0-9_]+)\x1A')) { [void]$duplicates.Add($m.Groups['k'].Value) }
-        # r24 (r24 adversary pass 2 A1 sibling): a record that lost its tail to the LOCATION_UNREADABLE sentinel may have named any key there, so it is
-        # UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as clean
-        # (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too
-        if ($found.EndsWith($script:DvLocationUnreadable, [StringComparison]::Ordinal)) { $unreadableRecord = $true; foreach ($k in @($seen.Keys)) { [void]$duplicates.Add($k) } }
-        foreach ($k in $seen.Keys) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (sol r3 B1 on a88c17bd, its inputs `worker_threads=16 env_playback_max_threads:8` and a bare
+        # `env_playback_max_threads`): a thread-count key ($script:DvStartThreadCountKeys) the record names anywhere but as the key of a `<key>=` field
+        # token (`key:8`, a bare word, `x.key=8`, a value `y=key`) is UNREADABLE, never absent: it joins the duplicates, which every consumer refuses
+        # (the team gate's cap and no-override checks, Get-DvInheritedWorkerOverrides, Get-DvWorkerThreadsEvidence). The mention is name-bounded, so a
+        # longer name that only contains the key (`env_playback_max_threads_x`) is another key.
+        # r7 pass 8 (adversary A4 sibling): a key named in the Qt location's path counts as a mention too, so a path never carries a thread-count key
+        # the body did not write as one field (fail closed)
+        foreach ($tk in $script:DvStartThreadCountKeys) {
+            $named = [regex]::Matches($found + $foundLocation, '(?<!' + $script:DvNameChar + ')' + $tk + '(?!' + $script:DvNameChar + ')', $script:DvCi).Count
+            if ($named -eq 0) { continue }
+            $asField = 0
+            foreach ($m in [regex]::Matches($found, '(?<![^ ])(?<k>[A-Za-z0-9_]+)=')) { if ([string]::Equals($m.Groups['k'].Value, $tk, [StringComparison]::OrdinalIgnoreCase)) { $asField++ } }
+            if ($named -gt $asField) { [void]$duplicates.Add($tk) }
+        }
+        # F4A r2 (A1): more than one competing record for the session, or an exact record with a second session key, is ambiguous; a non-exact
+        # competing record (r7: `notExact`, START_RECORD_NOT_EXACT; a cut location, a quote, a glued marker, a forbidden character) is unreadable. Either
+        # way the read is UNREADABLE whole: every key it shows is a duplicate (no field is read) and `unreadable` tells a reader that treats absence as
+        # clean (Get-DvInheritedWorkerOverrides) that every key it needs is unreadable too. A lone non-exact record is not ambiguous (pass 2 advisory A3).
+        if ($count -gt 1) { $ambiguous = $true }
+        # F4A r2 pass 2 (advisory A7, pre-existing): get_Keys(), never .Keys -- a `keys=` data key shadows Hashtable.Keys and dropped every other field
+        if ($ambiguous -or $characterUnreadable -or $notExact) { $unreadableRecord = $true; foreach ($k in @($seen.get_Keys())) { [void]$duplicates.Add($k) } }
+        foreach ($k in @($seen.get_Keys())) { if (-not $duplicates.Contains($k)) { $fields[$k] = $seen[$k] } }
     }
-    @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord }
+    @{ found = ($null -ne $found); fields = $fields; duplicates = @($duplicates | Sort-Object); unreadable = [bool]$unreadableRecord; ambiguous = [bool]$ambiguous; count = $count
+       character = [bool]$characterUnreadable; notExact = [bool]$notExact }
+}
+
+# VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a)): a character a record body may not hold -- any whitespace but U+0020 (tab, VT, FF, CR, LF, NEL,
+# NBSP, every Unicode space and line/paragraph separator), any control (Cc) or any format (Cf: zero-width space and joiners, BOM, soft hyphen, word joiner)
+# character. The app maps every space and C0 control in a value (log_line_field::fieldValue), so one of them in a record means the tokens cannot be trusted.
+# VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r4 (sol r3 B1): the start-record keys a thread-count gate reads (the team gate's cap and no-override checks,
+# Get-DvInheritedWorkerOverrides, Get-DvWorkerThreadsEvidence). Get-DvSmokeSessionLineRead names one of them UNREADABLE when the record mentions it other
+# than as one `<key>=<value>` field token. ASCII names only (each is used inside a regex as written).
+$script:DvStartThreadCountKeys = [string[]]@('worker_threads', 'env_playback_max_threads', 'env_force_threads', 'env_force_singlethread',
+    'env_disable_playback_thread_cap', 'env_omp_num_threads', 'env_playback_recon_omp_threads', 'env_playback_prep_omp_threads',
+    'env_disable_raw_uint16_prefetch', 'env_raw_uint16_prefetch_decoders')
+$script:DvForbiddenRecordChar = [regex]::new('[\s\p{Cc}\p{Cf}-[\x20]]', [System.Text.RegularExpressions.RegexOptions]::CultureInvariant)
+
+function Test-DvRecordHasForbiddenCharacter {
+    <#
+    .SYNOPSIS
+    VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a); pass 5 A2 on 4421f5d8): true when a record body holds a character $script:DvForbiddenRecordChar
+    names, judged per Unicode SCALAR: .NET regex classes see UTF-16 code units, so a supplementary-plane format character (U+E0001, U+1D173) is two
+    surrogates no class names. Each surrogate pair is decoded and its category checked; an unpaired surrogate is forbidden too. Linear.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    if ($script:DvForbiddenRecordChar.IsMatch($Text)) { return $true }
+    $bad = @([Globalization.UnicodeCategory]::Format, [Globalization.UnicodeCategory]::Control, [Globalization.UnicodeCategory]::SpaceSeparator,
+             [Globalization.UnicodeCategory]::LineSeparator, [Globalization.UnicodeCategory]::ParagraphSeparator)
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        if (-not [char]::IsSurrogate($Text[$i])) { continue }
+        if (-not ([char]::IsHighSurrogate($Text[$i]) -and $i + 1 -lt $Text.Length -and [char]::IsLowSurrogate($Text[$i + 1]))) { return $true }
+        if ($bad -contains [Globalization.CharUnicodeInfo]::GetUnicodeCategory([char]::ConvertToUtf32($Text[$i], $Text[$i + 1]))) { return $true }
+        $i++
+    }
+    $false
 }
 
 function Get-DvCpuReducedReconRead {
@@ -3673,6 +3991,7 @@ $script:DvLocationUnreadable = ' (LOCATION_UNREADABLE)'
 # matched case-sensitively even inside a (?i) pattern or a PowerShell -match. Under IgnoreCase .NET folds U+212A (Kelvin sign) and U+0130 into [A-Za-z],
 # so `<U+212A>session=4` hid the session mention; the inline (?-i:...) keeps every non-ASCII neighbour a non-name character.
 $script:DvNameChar = '(?-i:[A-Za-z0-9_])'
+$script:DvNameCharRx = [regex]::new($script:DvNameChar)
 # r12 (r12 adversary pass 13 A2 on bbfe69d1, its input: tr-TR culture and a first `PLAYBACK_SMOKE.MEASURED_SESSION id=3`): every case-insensitive
 # read of a record name, an identity word or a read key uses these options, never -match or (?i). Those take the CURRENT culture, where tr-TR folds
 # `I` to the dotless i (U+0131), so an upper-case marker or key was skipped (a later Play's marker chosen, DELIVERY_KIND= / DISABLED= ignored).
@@ -10323,7 +10642,7 @@ Export-ModuleMember -Function Test-DvOrdinalIn, Get-DvLastWrittenReceiptSha256, 
     ConvertTo-DvLfBytes, Get-DvLegSpecSha256, Get-DvDerivedBackend, Get-DvBackendNotDerivable, Read-DvContactFrames, Get-DvLegSpecShapeRefusal, Get-DvLegSpecTextRefusal, Get-DvPngImageProblem, Get-DvPairedSeekVerdict, Get-DvSubjectDigest,
     Get-DvVisualViewportPixels, Get-DvVisualMeanAbsDiff, Get-DvExposureMedian, Get-DvVisualExposureStats, Get-DvExposureBand, Get-DvVisualVerdict, Test-DvVisualCaptureSurfaceStale, Get-DvVisualSourceDifference, Get-DvFrameNumber, New-DvVisualStrip, Read-DvVisualCaptures, ConvertTo-DvOneLineText, Get-DvVisualCaptureRequest, Read-DvVenueTable, ConvertFrom-DvVenueTableText, Get-DvVenueRole, Get-DvProp, Get-DvCommittedFile, Resolve-DvAdmissionSources,
     Test-DvUnderClaudeState, Test-DvLocalReceiptRoot, Read-DvClipConsent, Get-DvClipAdmission, Get-DvSmokeSummaryFields, Get-DvConformPaceProof, Get-DvConformArmVerdict, Get-DvMinPlaySeconds, Get-DvPlaybackProblems,
-    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
+    Get-DvPlaybackEvidence, ConvertFrom-DvRunLogBytes, Get-DvScaleEvidence, Get-DvScaleLabel, Get-DvDisplayEvidence, Get-DvUnpacedEvidence, Get-DvLookLabelEvidence, Get-DvWorkerThreadsEvidence, Get-DvPrepConflatedMoveEvidence, Get-DvReconReleaseDeferredEvidence, Get-DvDueWakeDeliveryEvidence, Get-DvWindowToggleRequestEvidence, Get-DvWindowToggleReconcileEvidence, Get-DvTeamPartitionEvidence, Get-DvDefaultPlaybackTeamPartition, Get-DvPlaybackDebayerEvidence, Get-DvLookAssistEvidence, Test-DvLookFlavorSame, Test-DvAppliedLookFlavor, Get-DvLegSetPlan, Get-DvSmokeSessionLineFields, Get-DvSmokeSessionLineRead, Get-DvLogRecordBody, Get-DvMatrixRates, Get-DvMatrixRow, Test-DvMatrixRowMeasured, Test-DvHostLoadRowClean, Get-DvMatrixMeasuredCount, Get-DvMedian, ConvertTo-DvMatrixTable, ConvertTo-DvMatrixHostLoadTable,Get-DvBlobById, Find-DvCommittedLegSpec, Read-DvCommittedLookReceipt, Read-DvEvidenceSet, Test-DvJsonEquivalent, Test-DvReceiptValid, Get-DvJobNotAfter, Get-DvUmRunNotAfterArgs, Get-DvUmRunDropVisibleUtc, Get-DvUmRunDropNotAfter, Test-DvNotAfterCoversDrop, Get-DvHealthVerdict,
     New-DvHealthProbeJobText, ConvertFrom-DvProbeStdout,
     Get-DvResultToken, Resolve-DvJobOutcome, Get-DvExportEvidence, Get-DvExportOutcome, Test-DvCriteria, Get-DvPresentMonGapVerdict, Get-DvVerbatimMetrics, Get-DvCriteriaMetrics, Get-DvTailVisualEvidence, ConvertFrom-DvStrictJsonBytes, Get-DvTailCreditDetail, New-DvReceipt, Write-DvReceipt, Get-DvAcceptanceVerdict, Get-DvStoredPlaybackFieldProblems,
     Read-DvReceiptDisplayPath, New-DvDisplayPathBlock, New-DvDisplayStateProbeText, ConvertTo-DvEscapedText

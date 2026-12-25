@@ -80,10 +80,20 @@ class HostileEnvironmentRunLogTests(unittest.TestCase):
                 with self.subTest(prefix=prefix, variant=variant):
                     v = self.workers(CAP8, fixture(prefix, variant), TERMINAL)
                     self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r8 (forced companion of r7's HUB RULING 20261214T0259Z exact line shape: a value holds no space, quote,
+        # parenthesis or `=`, and no bare token): the LF fold's bare `|` token is START_RECORD_NOT_EXACT (still refused), the CR fold's second field a duplicate
         for variant in ("cr-worker", "lf-worker"):
             with self.subTest(duplicate=variant):
-                self.assertIn("DUPLICATE_START_FIELD", self.workers(CAP8, fixture("red", variant), TERMINAL)["reason"])
-        self.assertEqual(self.workers(CAP8, fixture("green", "cr-worker"), TERMINAL)["observed"], 12)
+                self.assertIn("START_RECORD_NOT_EXACT" if variant == "lf-worker" else "DUPLICATE_START_FIELD",
+                              self.workers(CAP8, fixture("red", variant), TERMINAL)["reason"])
+        # the green CR fold leaves `=` inside the env value (`env_force_singlethread=0_worker_threads=8`), so under the same rule its start record is not
+        # exact and the count is unreadable (fail closed, never the forged 8 nor a trusted 12)
+        green = self.workers(CAP8, fixture("green", "cr-worker"), TERMINAL)
+        self.assertEqual((green["observed"], green["verdict"], green["blocks"]), (None, "NOT_HONOURED", True), green)
+        self.assertIn("START_RECORD_NOT_EXACT", green["reason"])
+        # control: the same app record with a clean env value reads the genuine 12
+        clean = fixture("green", "cr-worker").replace("env_force_singlethread=0_worker_threads=8", "env_force_singlethread=0")
+        self.assertEqual(self.workers(CAP8, clean, TERMINAL)["observed"], 12)
 
 
 if __name__ == "__main__":
