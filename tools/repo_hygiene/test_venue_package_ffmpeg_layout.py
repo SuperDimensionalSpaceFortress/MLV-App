@@ -1158,8 +1158,8 @@ class HelperBehaviourTests(unittest.TestCase):
     # The root's child: the first row of the query that was not listed before the root (an older process can name the root's id too).
     _CHILD_OF_ROOT = (
         "function global:Select-FixtureChild($Rows, $Baseline) {\n"
-        "    $old = @($Baseline | Where-Object { $null -ne $_ -and $null -ne $_.startUtc } | ForEach-Object { \"$($_.id)/$($_.startUtc.Ticks)\" })\n"
-        "    @($Rows | Where-Object { $null -ne $_ } | Where-Object { $t = $_.CreationDate.ToUniversalTime().Ticks; $old -notcontains \"$($_.ProcessId)/$($t - $t % 10)\" })[0]\n"
+        "    $old = @($Baseline | Where-Object { $null -ne $_ -and $null -ne $_.startUtc } | ForEach-Object { \"$($_.id)/$($_.parentId)/$($_.startUtc.Ticks)\" })\n"
+        "    @($Rows | Where-Object { $null -ne $_ -and $null -ne $_.CreationDate } | Where-Object { $t = $_.CreationDate.ToUniversalTime().Ticks; $old -notcontains \"$($_.ProcessId)/$($_.ParentProcessId)/$($t - $t % 10)\" })[0]\n"
         "}\n"
     )
     # Seam, run once the root's id is known: four processes a day older than the root, in the listing taken before it and in every later one,
@@ -1318,15 +1318,17 @@ class HelperBehaviourTests(unittest.TestCase):
             f"$m = Import-Module '{module}' -Force -PassThru\n"
             + self._CHILD_OF_ROOT
             + "$old = [datetime]::new(639000000000000017, 'Utc'); $new = [datetime]::new(639000000900000000, 'Utc')\n"
-            "$b = @([pscustomobject]@{ id = 4200; parentId = 5120; startUtc = [datetime]::new(639000000000000010, 'Utc') }, [pscustomobject]@{ id = 8; parentId = 4; startUtc = $null })\n"
-            "$row = { param($Id, $At) [pscustomobject]@{ ProcessId = $Id; CreationDate = $At.ToLocalTime() } }\n"
+            "$b = @(@(4200, 5120), @(4300, 201) | ForEach-Object { [pscustomobject]@{ id = $_[0]; parentId = $_[1]; startUtc = [datetime]::new(639000000000000010, 'Utc') } }) + [pscustomobject]@{ id = 8; parentId = 4; startUtc = $null }\n"
+            "$row = { param($Id, $At) [pscustomobject]@{ ProcessId = $Id; ParentProcessId = 5120; CreationDate = $(if ($At) { $At.ToLocalTime() }) } }\n"
             "[ordered]@{ first = (Select-FixtureChild @((& $row 4200 $old), (& $row 6440 $new)) $b).ProcessId\n"
             "            none = (Select-FixtureChild @(& $row 4200 $old) $b).ProcessId\n"
-            "            reused = (Select-FixtureChild @(& $row 4200 $new) $b).ProcessId } | ConvertTo-Json -Compress\n"
+            "            reused = (Select-FixtureChild @(& $row 4200 $new) $b).ProcessId\n"
+            "            reparented = (Select-FixtureChild @(& $row 4300 $old) $b).ProcessId\n"
+            "            unreadable = (Select-FixtureChild @((& $row 4200 $null), (& $row 6440 $new)) $b).ProcessId } | ConvertTo-Json -Compress\n"
         )
         proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.assertEqual(json.loads(proc.stdout), {"first": 6440, "none": None, "reused": 4200})
+        self.assertEqual(json.loads(proc.stdout), {"first": 6440, "none": None, "reused": 4200, "reparented": 4300, "unreadable": 6440})
 
     def test_a_child_whose_name_is_missing_or_in_another_case_still_fails_on_the_first_trial(self) -> None:
         # sol r1 B1: the name is for the message only
