@@ -6346,10 +6346,12 @@ TEST(LookAssistScene, ACalibrationPreviewAtOrAfterTheLimitIsLeftToTheTimeout)
     do
     {
         for( qint64 preview : { bound - 1, bound, bound + 1 } )
-            for( qint64 timeout : { bound - 1, bound, bound + 1 } )   // a coarse timer can be early or late
+            for( qint64 timeout : { bound - 200, bound - 1, bound, bound + 1 } )   // a timer can be early or late
                 for( qint64 cancel : { bound - 1, bound, bound + 1 } )
                 {
-                    const qint64 at[] = { preview, timeout, cancel };
+                    // An early timeout ends nothing: it starts again for the time that is left.
+                    ASSERT_EQ( timeout >= bound, dualIsoAutoCalibrationWaitExpired( timeout, bound ) );
+                    const qint64 at[] = { preview, dualIsoAutoCalibrationWaitExpired( timeout, bound ) ? timeout : bound, cancel };
                     std::vector<int> events = order;
                     std::stable_sort( events.begin(), events.end(), [&]( int a, int b ) { return at[a] < at[b]; } );
                     bool finished = false;
@@ -6373,7 +6375,7 @@ TEST(LookAssistScene, ACalibrationPreviewAtOrAfterTheLimitIsLeftToTheTimeout)
                     ++( first == Preview ? restarted : first == Timeout ? timedOut : cancelled );
                 }
     } while( std::next_permutation( order.begin(), order.end() ) );
-    ASSERT_EQ( 162, restarted + timedOut + cancelled );
+    ASSERT_EQ( 216, restarted + timedOut + cancelled );
     ASSERT_TRUE( restarted > 0 && timedOut > 0 && cancelled > 0 );
     bool open = false;
     ASSERT_TRUE( takeCalibrationPreview( open, 0, bound ) && open );
@@ -6437,7 +6439,12 @@ TEST(LookAssistScene, ACalibrationPreviewAfterThePreparationEndedRestartsNothing
         "const int waitBoundMs = look_assist_lifecycle::calibrationWaitBoundMs( "
         "kAutoCalibrationWaitBoundMs, automatedLookWorkDeadline(), std::chrono::steady_clock::now() );") ) );
     ASSERT_EQ( 2, wait.count( QStringLiteral("kAutoCalibrationWaitBoundMs") ) );   // its definition and that one use
-    ASSERT_EQ( 1, wait.count( QStringLiteral("QTimer::singleShot( waitBoundMs, this,") ) );
+    ASSERT_EQ( 1, wait.count( QStringLiteral("} ); waitTimeoutTimer->start( waitBoundMs );") ) );
+    ASSERT_EQ( 1, wait.count( QStringLiteral(
+        "if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, waitBoundMs ) ) { "
+        "const int remainingMs = static_cast<int>( waitBoundMs - qMax<qint64>( 0, waitedMs ) ); "
+        "waitTimeoutTimer->start( qMax( 1, remainingMs ) ); return; } *finished = true;") ) );
+    ASSERT_EQ( 2, wait.count( QStringLiteral("waitTimeoutTimer->start(") ) );
     ASSERT_TRUE( wait.indexOf( QStringLiteral("const int waitBoundMs =") ) < wait.indexOf( QStringLiteral("waitTimer->start();") ) );
 }
 

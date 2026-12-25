@@ -228,6 +228,10 @@ TEST(LookAssistDynamic, PendingAutoCalibrationWaitsUntilResolvedBeforeSampling)
     ASSERT_EQ(std::string("no_preview"), std::string(dualIsoAutoCalibrationTimeoutReason(0, true)));
     ASSERT_EQ(std::string("still_pending"), std::string(dualIsoAutoCalibrationTimeoutReason(2, true)));
     ASSERT_EQ(std::string("ui_unsynced"), std::string(dualIsoAutoCalibrationTimeoutReason(1, false)));
+    ASSERT_FALSE(dualIsoAutoCalibrationWaitExpired(4999, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(5000, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(5001, 5000));
+    ASSERT_TRUE(dualIsoAutoCalibrationWaitExpired(0, 0));
 
     QFile file(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly | QIODevice::Text));
@@ -240,6 +244,9 @@ TEST(LookAssistDynamic, PendingAutoCalibrationWaitsUntilResolvedBeforeSampling)
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("kAutoCalibrationWaitBoundMs = 5000")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("look_assist.dynamic.auto_calibration_wait_timeout")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationTimeoutReason(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("dualIsoAutoCalibrationWaitExpired(")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("setTimerType( Qt::PreciseTimer )")));
+    ASSERT_TRUE(preLaunch.contains(QStringLiteral("waitTimeoutTimer->start( qMax( 1, remainingMs ) )")));
     ASSERT_TRUE(preLaunch.contains(QStringLiteral("requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\" );")));
     ASSERT_EQ(3, src.count(QStringLiteral("if( !dynamicSamplingStartedAsync && !isDynamicAutoCalibrationWaitActive() )")));
 }
@@ -523,6 +530,16 @@ TEST(LookAssistDynamic, StrictMeasurementRequiresTheActualTargetAndConsistentCor
         readings[1].exposureFallback = !usableLookAssistExposure(96.0);
         ASSERT_TRUE(finalizeDynamicLookAssistMeasurement(96.0, false, 0, frames, readings, 2, &measured));
         ASSERT_TRUE(measured);
+    }
+
+    // Regression (sol r40 #4): manual varying fallback curve (allSamplesMeasured=false)
+    // remains publishable as an editable estimate without certifying Play; singleton fallback drops.
+    {
+        QFile samplerFile(repo_file_path(QStringLiteral("platform/qt/DynamicLookAssistSampler.h")));
+        ASSERT_TRUE(samplerFile.open(QIODevice::ReadOnly | QIODevice::Text));
+        const QString samplerSrc = QString::fromUtf8(samplerFile.readAll());
+        ASSERT_TRUE(samplerSrc.contains(QStringLiteral("return ok && !curve.isEmpty() && ( allSamplesMeasured || curve.isDynamic() );")));
+        ASSERT_TRUE(samplerSrc.contains(QStringLiteral("else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured, curve ) )")));
     }
 }
 

@@ -27788,9 +27788,14 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         m_dynamicAutoCalibrationReadyConnection =
             connect( this, &MainWindow::frameReady, this, onFrameReady );
 
-        QTimer::singleShot( waitBoundMs, this,
+        // A coarse timer could fire up to 5 % early and lose a preview that still had time.
+        QTimer *waitTimeoutTimer = new QTimer( this );
+        waitTimeoutTimer->setTimerType( Qt::PreciseTimer );
+        waitTimeoutTimer->setSingleShot( true );
+        m_dynamicAutoCalibrationTimeoutTimer = waitTimeoutTimer;
+        connect( waitTimeoutTimer, &QTimer::timeout, this,
             [this, receipt, waitGen, expectedSamplerGen, expectedClipOpenGen,
-             manualEditSerialAtDefer, waitTimer, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
+             manualEditSerialAtDefer, waitTimer, waitTimeoutTimer, waitBoundMs, finished, previewsSeen, lastPending, cancelWait]()
         {
             if( *finished ) return;
             if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
@@ -27818,6 +27823,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "manual_edit" );
                 return;
             }
+            const qint64 waitedMs = waitTimer->elapsed();
+            if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, waitBoundMs ) )
+            {
+                const int remainingMs = static_cast<int>( waitBoundMs - qMax<qint64>( 0, waitedMs ) );
+                waitTimeoutTimer->start( qMax( 1, remainingMs ) );
+                return;
+            }
             *finished = true;
             clearDynamicAutoCalibrationWait();
             logInteractionEvent(
@@ -27825,13 +27837,14 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 QStringLiteral("reason=%1 waited_ms=%2 bound_ms=%3 previews=%4")
                     .arg( QString::fromLatin1( look_assist_lifecycle::dualIsoAutoCalibrationTimeoutReason(
                         *previewsSeen, *lastPending ) ) )
-                    .arg( static_cast<qulonglong>( waitTimer->elapsed() ) )
+                    .arg( static_cast<qulonglong>( waitedMs ) )
                     .arg( waitBoundMs )
                     .arg( *previewsSeen ) );
             noteDynamicLookSampleRefused();
             clearLookAssistProgress();
             maybeResumeAutoPlayNextAfterLookAssist( receipt );
         } );
+        waitTimeoutTimer->start( waitBoundMs );
 
         requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration" );
         return;

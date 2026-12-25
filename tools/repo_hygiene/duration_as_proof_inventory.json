@@ -4735,6 +4735,16 @@
       ]
     },
     {
+      "path": "platform/qt/LookAssistLifecyclePolicy.h",
+      "anchor": "return boundMs <= 0 || waitedMs >= boundMs ;",
+      "class": "not_run_proof_structural",
+      "clock": "other",
+      "justification": "LOOK-ASSIST-DYNAMIC-1 r40: dualIsoAutoCalibrationWaitExpired ends the Dual ISO auto-calibration wait once its monotonic bound (5000 ms or the preparation time left, whichever is less) is reached; deadline bound check, never proof that calibration ran.",
+      "lines": [
+        119
+      ]
+    },
+    {
       "path": "platform/qt/MainWindow.cpp",
       "anchor": "if ( automatedWait && remainingAutomatedMs ( ) <= 0 ) { finish ( ) ; return ; }",
       "class": "not_run_proof_structural",

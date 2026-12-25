@@ -1,6 +1,7 @@
 """LOOK-ASSIST-CLIP-OPEN-GUI-BLOCK-1: the comparator that proves the analysis landed on the same look."""
 import hashlib
 import importlib.util
+import itertools
 import os
 import random
 import re
@@ -666,10 +667,53 @@ class DynamicCompletionTests(unittest.TestCase):
                                 ("wrong_singleton_anchor", completion("0:0:6000:0")),
                                 ("missing_keys", completion(self.four_keys, keys=None)),
                                 ("missing_measured_keys", completion(self.four_keys, measured_keys=None)),
-                                ("diverged_measured_curve", completion(self.four_keys, keys=changed))):
+                                ("diverged_measured_curve", completion(self.four_keys, keys=changed)),
+                                ("live_trim_zero_changed", completion(self.four_keys, keys=changed, curve_source="live_trim")),
+                                ("unknown_curve_source", completion(self.four_keys, keys=changed, curve_source="unknown")),
+                                ("omitted_curve_source", completion(self.four_keys, keys=changed, curve_source=None)),
+                                ("wrong_measured_dynamic_without_count",
+                                 completion(self.four_keys, measured_keyframes=None, measured_dynamic=0))):
             with self.subTest(case=label):
                 trace = self.trace(self.start, bad_done, self.refresh, self.play)
                 self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_strict_replay_accepts_spanning_saved_edit_on_short_cut(self):
+        # sol r40 #2: cut 30..31 with saved keys 0;15;60 spans the cut (LookAssistLifecyclePolicy.h:273-304).
+        start = self.start.replace("cut_in=0 cut_out=90 anchor=30", "cut_in=30 cut_out=31 anchor=30")
+        measured = "30:0:6000:0;31:1:6000:0"
+        saved = "0:0:6000:0;15:1:6000:0;60:2:6000:0"
+        refresh = self.refresh.replace("position=0", "position=30")
+        play = (self.play.replace("position=0", "position=30")
+                         .replace("cut_in=1 cut_out=91", "cut_in=31 cut_out=32"))
+
+        def replay(keys, **changed):
+            values = {"keys": keys, "keyframes": len(keys.split(";")), "curve_source": "saved_edit", **changed}
+            return self.trace(start, completion(measured, **values), refresh, play)
+
+        trace = replay(saved)
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+        # The other arm keeps another edit, or none: both records are good and the looks differ.
+        for other in (replay(saved.replace("60:2:", "60:3:")), self.trace(start, completion(measured), refresh, play)):
+            self.assertFalse(compare.run(other, other, require_dynamic=True)["failures"])
+            self.assertEqual("differs", compare.run(trace, other, require_dynamic=True)["verdict"])
+        # curveSpansCut at each edge of the cut 30..31, for two keys.
+        for first, last in itertools.product((0, 29, 30, 31), (30, 31, 32, 60)):
+            if first < last:
+                keys = f"{first}:0:6000:0;{last}:2:6000:0"
+                with self.subTest(keys=keys):
+                    kept = replay(keys)
+                    self.assertEqual(first < 31 and last > 30,
+                                     not compare.run(kept, kept, require_dynamic=True)["failures"])
+        # The measurement under a kept edit is checked like any other, and so is the record of the edit itself.
+        long_curve = ";".join(f"{frame}:0:6000:0" for frame in range(257))
+        for bad in (replay("0:0:6000:0;29:2:6000:0"), replay("30:0:6000:0", dynamic=0), replay(measured), replay(long_curve),
+                    replay(saved, curve_sha256=digest(measured)), replay(saved, keyframes=2),
+                    replay(saved, measured_keys="30:0:6000:0", measured_keyframes=1),
+                    replay(saved, measured_keys="31:0:6000:0", measured_keyframes=1, measured_dynamic=0),
+                    replay(saved, inputs_sha256="d" * 64), replay(saved, trim_exp=None)):
+            self.assertTrue(compare.run(bad, bad, require_dynamic=True)["failures"])
+        longest = replay(long_curve.rsplit(";", 1)[0])
+        self.assertFalse(compare.run(longest, longest, require_dynamic=True)["failures"])
 
     def test_strict_replay_only_accepts_whole_field_names(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)
@@ -867,7 +911,7 @@ class DynamicCompletionTests(unittest.TestCase):
                         {"measured_keys": "0:5:6000;90:-25:5800:-3"}, {"measured_keyframes": "3"},
                         {"measured_keyframes": None}, {"measured_dynamic": "0"}, {"measured_dynamic": None},
                         {"keyframes": "3"}, {"trim_exp": "6"}, {"trim_temp": "10"}, {"trim_tint": "1"},
-                        {"curve_source": "measured"}, {"curve_source": "saved_edit"}, {"curve_source": "other"},
+                        {"curve_source": "measured"}, {"curve_source": "other"},
                         {"curve_source": None}):
             with self.subTest(changed=changed):
                 bad = self._keyed(**changed)

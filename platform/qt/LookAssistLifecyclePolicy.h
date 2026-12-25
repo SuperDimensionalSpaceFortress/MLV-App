@@ -114,6 +114,11 @@ inline const char *dualIsoAutoCalibrationTimeoutReason( int previewsSeen,
     return calibrationPending ? "still_pending" : "ui_unsynced";
 }
 
+inline bool dualIsoAutoCalibrationWaitExpired( qint64 waitedMs, qint64 boundMs )
+{
+    return boundMs <= 0 || waitedMs >= boundMs;
+}
+
 // Manual sampling stays useful after a trim. Keep the source bounds and
 // ordering strict, including a singleton produced by a constant scene.
 template<class Curve>
@@ -412,7 +417,7 @@ inline int deferredBaselineRetryDelayMs( bool automatedWaitActive, int remaining
 // in time: the wait is finished and sampling restarts. At the limit or later the wait stays open for its timeout.
 inline bool takeCalibrationPreview( bool &finished, qint64 waitedMs, qint64 boundMs )
 {
-    if( finished || waitedMs >= boundMs ) return false;
+    if( finished || dualIsoAutoCalibrationWaitExpired( waitedMs, boundMs ) ) return false;
     finished = true;
     return true;
 }

@@ -1352,6 +1352,7 @@ private:
     uint64_t m_dynamicAutoCalibrationWaitGeneration = 0;
     uint64_t m_dynamicAutoCalibrationWaitSamplerGeneration = 0;
     QMetaObject::Connection m_dynamicAutoCalibrationReadyConnection;
+    QPointer<QTimer> m_dynamicAutoCalibrationTimeoutTimer;
     bool isDynamicAutoCalibrationWaitActive() const
     {
         return m_dynamicAutoCalibrationWaitActive
@@ -1366,6 +1367,12 @@ private:
         {
             QObject::disconnect( m_dynamicAutoCalibrationReadyConnection );
             m_dynamicAutoCalibrationReadyConnection = QMetaObject::Connection();
+        }
+        if( QTimer *timer = m_dynamicAutoCalibrationTimeoutTimer )
+        {
+            m_dynamicAutoCalibrationTimeoutTimer = nullptr;
+            timer->stop();
+            timer->deleteLater();
         }
     }
     void clearLookAssistProgressIfUnowned()

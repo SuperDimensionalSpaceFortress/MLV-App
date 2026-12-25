@@ -2629,6 +2629,26 @@ TEST(LookAssistSamplerProcess, APixelMapJunctionOrReparseCwdFailsClosedWithoutTr
     ASSERT_EQ(std::string("pixel_map_file"), outcomeOf(child, job).fallback.toStdString());
 }
 
+// sol r40 #4: keep a multi-key manual fallback estimate (allSamplesMeasured=false) editable
+// without certifying Play; singleton unmeasured fallbacks and failed/empty runs stay dropped.
+TEST(LookAssistSamplerProcess, ManualFallbackEstimatePublishesWithoutCertifying)
+{
+    LookAssistKeyframeCurve emptyCurve;
+    ASSERT_FALSE(Sampler::shouldPublishSampledCurve(true, true, emptyCurve));
+    ASSERT_FALSE(Sampler::shouldPublishSampledCurve(false, true, sampleCurve()));
+
+    LookAssistKeyframeCurve singleton;
+    singleton.keyframes.push_back({0, 10, 6000, 0});
+    ASSERT_TRUE(Sampler::shouldPublishSampledCurve(true, true, singleton));
+    ASSERT_FALSE(Sampler::shouldPublishSampledCurve(true, false, singleton));
+
+    const LookAssistKeyframeCurve varying = sampleCurve();
+    ASSERT_TRUE(varying.isDynamic());
+    ASSERT_TRUE(Sampler::shouldPublishSampledCurve(true, true, varying));
+    ASSERT_TRUE(Sampler::shouldPublishSampledCurve(true, false, varying));
+    ASSERT_FALSE(Sampler::shouldPublishSampledCurve(false, false, varying));
+}
+
 int lookAssistSamplerTestChild(int argc, char **argv)
 {
     if (argc == 3 && qstrcmp(argv[1], testPlayerOption) == 0) return samplerTestPlayer(argc, argv);

@@ -392,16 +392,20 @@ def dynamic_replay(rows, arm):
             if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
                     or int(generation) >= 2**64):
                 return events, f"{arm}: incomplete sampling or missing clip generation at line {number}"
-            # Auto Next kept a saved curve over this measurement, so its keys are not the sampler's.
-            if fields.get("curve_source") == "saved_edit":
-                return events, f"{arm}: the delivered curve is a saved edit at line {number}"
+            if state != "sampled":
+                return events, f"{arm}: invalid dynamic completion at line {number}"
+            # Auto Next keeps an edited saved curve over the measurement. That curve can start before the cut, end after it,
+            # and have more keys than the cut has frames.
+            saved_edit = fields.get("curve_source") == "saved_edit"
             count = _int_or_none(fields.get("keyframes"))
-            # GUI jobs use the default LookAssistDynamicConfig cap of 48.
-            if (state != "sampled" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
+            # GUI jobs use the default LookAssistDynamicConfig cap of 48. A receipt can hold 256 keys.
+            measured_cap = min(48, cut_out - cut_in + 1)
+            if (not count or not 1 <= count <= (256 if saved_edit else measured_cap)
                     or fields.get("dynamic") != str(int(count > 1))):
                 return events, f"{arm}: invalid dynamic completion at line {number}"
-            delivered, sampled = (_curve_keys(fields.get(k), cut_in, cut_out) for k in ("keys", "measured_keys"))
-            if (not delivered or not sampled or len(delivered) != count
+            delivered = _curve_keys(fields.get("keys"), *((0, 2147483647) if saved_edit else (cut_in, cut_out)))
+            sampled = _curve_keys(fields.get("measured_keys"), cut_in, cut_out)
+            if (not delivered or not sampled or len(delivered) != count or len(sampled) > measured_cap
                     or fields.get("measured_keyframes") != str(len(sampled))
                     or fields.get("measured_dynamic") != str(int(len(sampled) > 1))):
                 return events, f"{arm}: missing or invalid curve keys at line {number}"
@@ -413,12 +417,18 @@ def dynamic_replay(rows, arm):
                 return events, f"{arm}: curve_sha256 is not the digest of the keys at line {number}"
             if fields.get("inputs_sha256") != launch_inputs:
                 return events, f"{arm}: the completion belongs to another request at line {number}"
-            trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
-            # The delivered curve can only be this measurement, moved by the trim the user made meanwhile.
-            if None in trim or delivered != _trimmed(sampled, trim):
-                return events, f"{arm}: the delivered keys are not the measured keys plus the trim at line {number}"
-            if fields.get("curve_source") != ("measured" if delivered == sampled else "live_trim"):
-                return events, f"{arm}: curve_source contradicts the keys at line {number}"
+            if saved_edit:
+                # Mirrors curveSpansCut. An edit that ends up as the measured curve is logged as measured.
+                if (count < 2 or not (delivered[0][0] < cut_out and delivered[-1][0] > cut_in)
+                        or delivered == sampled):
+                    return events, f"{arm}: the saved edit is not one the player keeps for this cut at line {number}"
+            else:
+                trim = [_int_or_none(fields.get("trim_" + k)) for k in _SLIDER_LIMITS]
+                # Any other delivered curve is this measurement, moved by the trim the user made meanwhile.
+                if None in trim or delivered != _trimmed(sampled, trim):
+                    return events, f"{arm}: the delivered keys are not the measured keys plus the trim at line {number}"
+                if fields.get("curve_source") != ("measured" if delivered == sampled else "live_trim"):
+                    return events, f"{arm}: curve_source contradicts the keys at line {number}"
             state = "completed"
         elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
             keys = ("position",)
