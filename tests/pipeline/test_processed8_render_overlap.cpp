@@ -129,7 +129,8 @@ struct ScopedWindowHook
     ~ScopedWindowHook() { mlvSetLlrawprocStageGroupWriteHookForTest(nullptr, nullptr); }
 };
 
-void rowFlagsStayPut(MlvPipelineFixture & fixture, int scale, const ReceiptFlags & receipt)
+// Only reads inside the render, so the picture it returns serves as the reference of frame 0.
+Picture rowFlagsStayPut(MlvPipelineFixture & fixture, int scale, const ReceiptFlags & receipt)
 {
     struct Seen { const mlvObject_t * video; ReceiptFlags flags; } seen = { fixture.video(), { -1, -1, -1, -1 } };
     WindowHook hook;
@@ -139,12 +140,14 @@ void rowFlagsStayPut(MlvPipelineFixture & fixture, int scale, const ReceiptFlags
         Seen * target = static_cast<Seen *>(context);
         target->flags = readFlags(target->video);
     };
+    Picture picture;
     {
         ScopedWindowHook scoped(&hook);
-        renderPicture(fixture, 0, scale);
+        picture = renderPicture(fixture, 0, scale);
     }
     report(1, scale, hook.fired && seen.flags == receipt,
            "flags_inside=" + describe(seen.flags) + " receipt=" + describe(receipt));
+    return picture;
 }
 
 // Thread A stays inside its render, after its reconstruction, until thread B has chosen its path and stands right before
@@ -254,6 +257,8 @@ const ChildResult & runRowsOnce()
         env.insert(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"), dir.filePath(QStringLiteral("stage-timing.log")));
         env.insert(QStringLiteral("MLVAPP_DISABLE_RAW_UINT16_PREFETCH"), QStringLiteral("1"));   // a ring hit skips the hold
         env.insert(QStringLiteral("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH"), QStringLiteral("0"));
+        // test_main.cpp sets this to 1 too late for its own process, so only a child would run on one OpenMP thread
+        env.remove(QStringLiteral("OMP_NUM_THREADS"));
         QProcess child;
         child.setProcessEnvironment(env);
         child.setProcessChannelMode(QProcess::MergedChannels);
@@ -312,7 +317,8 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
         // The first pass settles the Dual ISO match; the second one is the reference.
         renderPicture(fixture, 0, scale);
         renderPicture(fixture, 1, scale);
-        const Picture reference0 = renderPicture(fixture, 0, scale);
+        const Picture reference0 = rowFlagsStayPut(fixture, scale, receipt);
+        writeFlags(fixture.video(), receipt);
         const Picture reference1 = renderPicture(fixture, 1, scale);
         ASSERT_EQ(1, reference0.ok);
         ASSERT_EQ(1, reference1.ok);
@@ -320,8 +326,6 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
         ASSERT_EQ(reduced_path, reference0.path);
         ASSERT_EQ(reduced_path, reference1.path);
 
-        rowFlagsStayPut(fixture, scale, receipt);
-        writeFlags(fixture.video(), receipt);
         rowOverlap(fixture, scale, reference0, reference1);
         writeFlags(fixture.video(), receipt);
         rowEditIsKept(fixture, scale);
