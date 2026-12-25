@@ -71,7 +71,7 @@ public:
     }
 
     bool isRunning() const { return m_slotBusy; }
-    bool isCancelled() const { return m_cancelled || m_cancelRequested; }
+    bool isCancelled() const { return m_cancelled; }
     Qt::TimerType killTimerType() const { return m_killTimer.timerType(); }
     bool isKillTimerActive() const { return m_killTimer.isActive(); }
     int killTimerRemainingMs() const { return m_killTimer.remainingTime(); }
@@ -232,11 +232,17 @@ public:
                     }
                 }
             } else {
-                // Non-blocking cancel: arm the async kill timer (without restarting an already-running
-                // kill deadline on repeated calls) so an unresponsive child is still killed without
-                // calling waitForFinished(0) (which can block in Qt's Windows pipe cleanup).
+                // Non-blocking cancel: if an armed kill deadline has already expired, stop the
+                // timer and kill immediately instead of retagging it for a later event-loop turn.
                 if (wasKillTimerActive) {
-                    m_killGeneration = m_generation;
+                    if (savedKillDeadline.elapsed() >= savedKillBudgetMs) {
+                        stopKillTimer();
+                        if (self && m_batchGeneration == batchGen && proc && proc->state() != QProcess::NotRunning) {
+                            proc->kill();
+                        }
+                    } else {
+                        m_killGeneration = m_generation;
+                    }
                 } else {
                     armKillTimer(1500);
                 }

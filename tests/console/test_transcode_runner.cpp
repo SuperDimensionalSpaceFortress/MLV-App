@@ -1252,3 +1252,28 @@ TEST(TranscodeRunner, PumpUntilDoneRejectsSlowInitialPredicate)
         return true;
     }));
 }
+
+TEST(TranscodeRunner, ExpiredKillDeadlineKillsImmediatelyInCancelAndWait)
+{
+    // Both cancelAndWait(0) and cancelAndWait(2000) must stop an expired armed kill timer
+    // and kill immediately rather than retagging the timer for a later event-loop turn.
+    const int timeouts[] = {0, 2000};
+    for (int timeout : timeouts) {
+        TranscodeJobRunner runner;
+        const QString readyFile = QDir::temp().filePath(
+            QStringLiteral("mlv_tc_ready_exp_%1_%2").arg(QCoreApplication::applicationPid()).arg(timeout));
+        QFile::remove(readyFile);
+        ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("expired.mlv")}}));
+        ASSERT_TRUE(waitForChildReady(readyFile));
+        QFile::remove(readyFile);
+
+        runner.cancel();
+        // Advance past the 1500 ms kill deadline without pumping Qt's event loop so
+        // m_killTimer is still active with remaining budget == 0.
+        QThread::msleep(1600);
+        ASSERT_TRUE(runner.isKillTimerActive());
+        runner.cancelAndWait(timeout);
+        ASSERT_FALSE(runner.isKillTimerActive());
+        ASSERT_TRUE(pumpUntilDone(5000, [&]() { return !runner.isRunning(); }));
+    }
+}
