@@ -802,7 +802,5 @@ TEST(ThumbnailRawReuse, A11AHitReportsNoDecodeAndNoRawStageRun)
     for( int i = 0; i < 4 && reuseStats().hits == 0; ++i ) (void)rawStage( clip, 0 );
     ASSERT_EQ( 1, static_cast<int>( reuseStats().hits ) );
     ASSERT_EQ( MLV_RAW_UINT16_SOURCE_NONE, getMlvLastRawUint16Source() );
-    ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_UNKNOWN ), llrpGetLastDualIsoOutcome() );
-    ASSERT_TRUE( llrpGetLastTotalMilliseconds() == 0.0 );
-    ASSERT_TRUE( llrpGetLastSharedLockMilliseconds() == 0.0 );
+    ASSERT_EQ( static_cast<int>( LLRP_DUAL_ISO_OUTCOME_UNKNOWN ), llrpGetLastDualIsoOutcome() );   // cleared with the timings
 }

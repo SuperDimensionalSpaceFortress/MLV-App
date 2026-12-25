@@ -6269,14 +6269,6 @@ int llrpLastOutputLevelsForCurrentThread(const mlvObject_t * video, int * bit_de
     return 1;
 }
 
-void llrpSetLastOutputLevelsForCurrentThread(const mlvObject_t * video, int bit_depth, int black_level, int white_level)
-{
-    g_llrawproc_last_output_levels_video = video;
-    g_llrawproc_last_output_bit_depth = bit_depth;
-    g_llrawproc_last_output_black_level = black_level;
-    g_llrawproc_last_output_white_level = white_level;
-}
-
 /* HFR-NATIVE-M16-1457-RECON-LUT-KEEP-1: the runtime levels only. The worker's
  * raw2ev/ev2raw LUTs are left alone: they are a pure function of the black level
  * they were built for (get_raw2ev/get_ev2raw read nothing else but the
@@ -9711,4 +9703,13 @@ int llrpGetDarkFrameIntStatus(mlvObject_t * video)
 int llrpValidateExtDarkFrame(mlvObject_t * video, char * df_filename, char * error_message)
 {
     return df_validate(video, df_filename, error_message);
+}
+
+/* THUMBNAIL-RAW-REUSE-1. At the end of the file: DualVenueRunner.psm1 pins line ranges above. */
+void llrpSetLastOutputLevelsForCurrentThread(const mlvObject_t * video, int bit_depth, int black_level, int white_level)
+{
+    g_llrawproc_last_output_levels_video = video;
+    g_llrawproc_last_output_bit_depth = bit_depth;
+    g_llrawproc_last_output_black_level = black_level;
+    g_llrawproc_last_output_white_level = white_level;
 }
