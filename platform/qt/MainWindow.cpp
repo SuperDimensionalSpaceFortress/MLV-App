@@ -27767,9 +27767,13 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
         m_dynamicAutoCalibrationReadyConnection =
             connect( this, &MainWindow::frameReady, this, onFrameReady );
 
-        QTimer::singleShot( kAutoCalibrationWaitBoundMs, this,
+        QTimer *waitTimeoutTimer = new QTimer( this );
+        waitTimeoutTimer->setTimerType( Qt::PreciseTimer );
+        waitTimeoutTimer->setSingleShot( true );
+        m_dynamicAutoCalibrationTimeoutTimer = waitTimeoutTimer;
+        connect( waitTimeoutTimer, &QTimer::timeout, this,
             [this, receipt, waitGen, expectedSamplerGen, expectedClipOpenGen,
-             manualEditSerialAtDefer, waitTimer, finished, cancelWait, expireWait]()
+             manualEditSerialAtDefer, waitTimer, waitTimeoutTimer, finished, cancelWait, expireWait]()
         {
             if( *finished ) return;
             if( m_dynamicAutoCalibrationWaitGeneration != waitGen )
@@ -27797,8 +27801,16 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
                 cancelWait( "manual_edit" );
                 return;
             }
-            expireWait( waitTimer->elapsed() );
+            const qint64 waitedMs = waitTimer->elapsed();
+            if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, kAutoCalibrationWaitBoundMs ) )
+            {
+                const int remainingMs = static_cast<int>( kAutoCalibrationWaitBoundMs - qMax<qint64>( 0, waitedMs ) );
+                waitTimeoutTimer->start( qMax( 1, remainingMs ) );
+                return;
+            }
+            expireWait( waitedMs );
         } );
+        waitTimeoutTimer->start( kAutoCalibrationWaitBoundMs );
 
         requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration" );
         return;

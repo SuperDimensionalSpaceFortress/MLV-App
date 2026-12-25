@@ -363,49 +363,67 @@ def dynamic_replay(rows, arm):
             state = "sampling"
         elif event == "look_assist.dynamic.sample_complete":
             keys = ("keyframes", "dynamic", "trim_exp", "trim_temp", "trim_tint", "curve_sha256", "binding_sha256",
-                    "keys", "measured_keys")
+                    "curve_source", "keys", "measured_keys")
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
             if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
                     or int(generation) >= 2**64):
                 return events, f"{arm}: incomplete sampling or missing clip generation at line {number}"
-            count = _int_or_none(fields.get("keyframes"))
-            # GUI jobs use the default LookAssistDynamicConfig cap of 48.
-            if (state != "sampling" or not count or not 1 <= count <= min(48, cut_out - cut_in + 1)
-                    or fields.get("dynamic") != str(int(count > 1))):
-                return events, f"{arm}: invalid dynamic completion at line {number}"
             curve_source = fields.get("curve_source", "")
+            if curve_source not in ("measured", "saved_edit", "live_trim"):
+                return events, f"{arm}: missing or invalid curve_source at line {number}"
+            count = _int_or_none(fields.get("keyframes"))
             keys_text = fields.get("keys")
             measured_text = fields.get("measured_keys")
             parsed_keys = _parse_curve_keys(keys_text) if keys_text is not None else None
             parsed_measured = _parse_curve_keys(measured_text) if measured_text is not None else None
             if parsed_keys is None or parsed_measured is None:
                 return events, f"{arm}: missing or invalid serialized curve keys at line {number}"
-            if len(parsed_keys) != count:
-                return events, f"{arm}: keyframe count mismatch at line {number}"
+            if (state != "sampling" or not count or len(parsed_keys) != count
+                    or fields.get("dynamic") != str(int(count > 1))):
+                return events, f"{arm}: invalid dynamic completion at line {number}"
             if hashlib.sha256(keys_text.encode("utf-8")).hexdigest() != fields.get("curve_sha256"):
                 return events, f"{arm}: curve_sha256 does not match serialized keys at line {number}"
-            if any(not cut_in <= kf[0] <= cut_out for kf in parsed_measured):
-                return events, f"{arm}: measured key outside cut at line {number}"
+            if (not 1 <= len(parsed_measured) <= min(48, cut_out - cut_in + 1)
+                    or any(not cut_in <= kf[0] <= cut_out for kf in parsed_measured)):
+                return events, f"{arm}: measured key outside cut or count exceeded at line {number}"
             if len(parsed_measured) == 1 and parsed_measured[0][0] != anchor:
                 return events, f"{arm}: singleton measured key does not match anchor at line {number}"
             if "measured_keyframes" in fields:
                 mcount = _int_or_none(fields.get("measured_keyframes"))
-                if (not mcount or mcount != len(parsed_measured)
-                        or not 1 <= mcount <= min(48, cut_out - cut_in + 1)):
+                if not mcount or mcount != len(parsed_measured):
                     return events, f"{arm}: measured_keyframes mismatch at line {number}"
-                if "measured_dynamic" in fields and fields.get("measured_dynamic") != str(int(mcount > 1)):
-                    return events, f"{arm}: measured_dynamic mismatch at line {number}"
+            if "measured_dynamic" in fields and fields.get("measured_dynamic") != str(int(len(parsed_measured) > 1)):
+                return events, f"{arm}: measured_dynamic mismatch at line {number}"
             if curve_source == "saved_edit":
                 if len(parsed_keys) < 2 or not (parsed_keys[0][0] < cut_out and parsed_keys[-1][0] > cut_in):
                     return events, f"{arm}: saved_edit curve does not span cut at line {number}"
             else:
+                if not 1 <= count <= min(48, cut_out - cut_in + 1):
+                    return events, f"{arm}: invalid dynamic completion at line {number}"
                 if any(not cut_in <= kf[0] <= cut_out for kf in parsed_keys):
                     return events, f"{arm}: curve key outside cut at line {number}"
                 if len(parsed_keys) == 1 and parsed_keys[0][0] != anchor:
                     return events, f"{arm}: singleton curve key does not match anchor at line {number}"
-                if curve_source == "measured" and keys_text != measured_text:
-                    return events, f"{arm}: measured curve_source contradicts measured_keys at line {number}"
+                if curve_source == "measured":
+                    if keys_text != measured_text:
+                        return events, f"{arm}: measured curve_source contradicts measured_keys at line {number}"
+                else:
+                    trims = tuple(_int_or_none(fields.get(k)) for k in ("trim_exp", "trim_temp", "trim_tint"))
+                    if None in trims:
+                        return events, f"{arm}: invalid trim offset for live_trim at line {number}"
+                    d_exp, d_temp, d_tint = trims
+                    expected = [
+                        (
+                            f,
+                            max(_CURVE_BOUNDS["exp"][0], min(_CURVE_BOUNDS["exp"][1], e + d_exp)),
+                            max(_CURVE_BOUNDS["temp"][0], min(_CURVE_BOUNDS["temp"][1], t + d_temp)),
+                            max(_CURVE_BOUNDS["tint"][0], min(_CURVE_BOUNDS["tint"][1], ti + d_tint)),
+                        )
+                        for f, e, t, ti in parsed_measured
+                    ]
+                    if parsed_keys != expected or keys_text == measured_text:
+                        return events, f"{arm}: live_trim curve contradicts measured_keys and trims at line {number}"
             state = "completed"
         elif event == "frame_refresh.request" and fields.get("reason") == "look-assist-dynamic-ready":
             keys = ("position",)
@@ -462,7 +480,7 @@ def dynamic_replay(rows, arm):
         else:
             continue
         for key in keys:
-            if key in ("keys", "measured_keys"):
+            if key in ("curve_source", "keys", "measured_keys"):
                 continue
             if key in ("inputs_sha256", "curve_sha256", "binding_sha256"):
                 if not re.fullmatch(r"[a-f0-9]{64}", fields.get(key) or ""):

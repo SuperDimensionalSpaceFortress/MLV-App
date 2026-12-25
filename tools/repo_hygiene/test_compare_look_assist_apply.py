@@ -678,15 +678,60 @@ class DynamicCompletionTests(unittest.TestCase):
         # 5. Claimed curve_source=measured when keys != measured_keys.
         diverged_measured = (self.done.replace(f" keys={self.curve4}", f" keys={changed_curve}")
                                       .replace(self.curve4_sha, hashlib.sha256(changed_curve.encode("utf-8")).hexdigest()))
+        # 6. sol r40 #1: live_trim with zero trims and changed key, unknown/omitted curve_source,
+        #    and measured_dynamic=0 with 4 measured keys and no measured_keyframes.
+        live_trim_zero_changed = diverged_measured.replace("curve_source=measured", "curve_source=live_trim")
+        unknown_source = diverged_measured.replace("curve_source=measured", "curve_source=unknown")
+        omitted_source = diverged_measured.replace("curve_source=measured ", "")
+        wrong_measured_dyn = (self.done.replace("measured_keyframes=4 ", "")
+                                       .replace("measured_dynamic=1", "measured_dynamic=0"))
         for label, bad_done in (("stale_digest", stale_digest),
                                 ("off_cut_count_mismatch", off_cut),
                                 ("wrong_singleton_anchor", wrong_anchor),
                                 ("missing_keys", missing_keys),
                                 ("missing_measured_keys", missing_measured),
-                                ("diverged_measured_curve", diverged_measured)):
+                                ("diverged_measured_curve", diverged_measured),
+                                ("live_trim_zero_changed", live_trim_zero_changed),
+                                ("unknown_curve_source", unknown_source),
+                                ("omitted_curve_source", omitted_source),
+                                ("wrong_measured_dynamic_without_count", wrong_measured_dyn)):
             with self.subTest(case=label):
                 trace = self.trace(self.start, bad_done, self.refresh, self.play)
                 self.assertTrue(compare.run(trace, trace, require_dynamic=True)["failures"])
+
+    def test_strict_replay_accepts_spanning_saved_edit_on_short_cut(self):
+        # sol r40 #2: cut 30..31 with saved keys 0;15;60 spans the cut (LookAssistLifecyclePolicy.h:273-304).
+        start = self.start.replace("cut_in=0 cut_out=90 anchor=30", "cut_in=30 cut_out=31 anchor=30")
+        measured = "30:0:6000:0;31:1:6000:0"
+        saved = "0:0:6000:0;15:1:6000:0;60:2:6000:0"
+        saved_sha = hashlib.sha256(saved.encode("utf-8")).hexdigest()
+        done = (self.done.replace("keyframes=4 dynamic=1", "keyframes=3 dynamic=1")
+                         .replace("curve_source=measured", "curve_source=saved_edit")
+                         .replace("measured_keyframes=4 measured_dynamic=1", "measured_keyframes=2 measured_dynamic=1")
+                         .replace(f" keys={self.curve4}", f" keys={saved}")
+                         .replace(f" measured_keys={self.curve4}", f" measured_keys={measured}")
+                         .replace(self.curve4_sha, saved_sha))
+        refresh = self.refresh.replace("position=0", "position=30")
+        play = (self.play.replace("position=0", "position=30")
+                         .replace("cut_in=1 cut_out=91", "cut_in=31 cut_out=32"))
+        trace = self.trace(start, done, refresh, play)
+        self.assertEqual("identical", compare.run(trace, trace, require_dynamic=True)["verdict"])
+        # Non-spanning saved_edit (ends before cut_in) is still rejected.
+        bad_saved = "0:0:6000:0;29:2:6000:0"
+        bad_done = (done.replace("keyframes=3 dynamic=1", "keyframes=2 dynamic=1")
+                        .replace(f" keys={saved}", f" keys={bad_saved}")
+                        .replace(saved_sha, hashlib.sha256(bad_saved.encode("utf-8")).hexdigest()))
+        bad_trace = self.trace(start, bad_done, refresh, play)
+        self.assertTrue(compare.run(bad_trace, bad_trace, require_dynamic=True)["failures"])
+
+        # Valid live_trim matches measured_keys shifted by trims.
+        trimmed = "0:10:6000:0;30:20:6010:1;60:15:6020:0;90:10:6000:0"
+        trim_done = (self.done.replace("curve_source=measured", "curve_source=live_trim")
+                              .replace("trim_exp=0", "trim_exp=10")
+                              .replace(f" keys={self.curve4}", f" keys={trimmed}")
+                              .replace(self.curve4_sha, hashlib.sha256(trimmed.encode("utf-8")).hexdigest()))
+        trim_trace = self.trace(self.start, trim_done, self.refresh, self.play)
+        self.assertEqual("identical", compare.run(trim_trace, trim_trace, require_dynamic=True)["verdict"])
 
     def test_strict_replay_only_accepts_whole_field_names(self):
         good = self.trace(self.start, self.done, self.refresh, self.play)

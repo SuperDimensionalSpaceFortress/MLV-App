@@ -159,6 +159,14 @@ public:
     using CompletionCallback = std::function<void( const Result & )>;
     using ProgressCallback = std::function<void( int completed, int total )>;
 
+    // Keep an unmeasured multi-key estimate for manual editing while preserving
+    // allSamplesMeasured=false so automated Play and child replies never certify it.
+    static bool shouldPublishSampledCurve( bool ok, bool allSamplesMeasured,
+                                           const lookassist::LookAssistKeyframeCurve &curve )
+    {
+        return ok && !curve.isEmpty() && ( allSamplesMeasured || curve.isDynamic() );
+    }
+
     // Match ReceiptApplier::sampleDynamicLookAssistCurve(): fewer than 4 scheduled
     // samples always run serially on one worker, and external dark frames cap at 1.
     static int maxWorkersForSchedule( const Job &job, int64_t sampleCount = -1 )
@@ -726,7 +734,7 @@ private:
                 result.allSamplesMeasured = false;
                 result.sourceIdentityMatched = false;
             }
-            else if( ok && result.allSamplesMeasured && !curve.isEmpty() )
+            else if( shouldPublishSampledCurve( ok, result.allSamplesMeasured, curve ) )
             {
                 result.success = true;
                 result.sourceIdentityMatched = checkSourceIdentity;
