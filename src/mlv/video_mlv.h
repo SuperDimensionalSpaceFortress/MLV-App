@@ -588,7 +588,8 @@ void mlvSetProcessed8PrefetchPauseBeforeStoreForTesting(mlvObject_t * video, int
 int mlvWaitForProcessed8PrefetchPausedBeforeStoreForTesting(mlvObject_t * video,
                                                             uint32_t timeout_ms);
 /* One reduced RGB16 render on the calling thread, with no cache around it
- * (tests/pipeline/test_processed8_render_overlap.cpp). Returns 1 on success. */
+ * (tests/pipeline/test_processed8_render_overlap.cpp). scaleFactor is 2, 4 or 8;
+ * any other value renders nothing and returns 0. Returns 1 on success. */
 int mlvRenderScaledRgb16ForTesting(mlvObject_t * video, uint64_t frameIndex,
                                    uint16_t * outputFrame, int scaleFactor, int threads);
 
