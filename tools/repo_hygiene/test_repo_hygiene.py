@@ -1,3 +1,4 @@
+import contextlib
 import hashlib
 import json
 import os
@@ -4188,6 +4189,12 @@ class RepoHygieneTests(unittest.TestCase):
         def nested_directory(run: Path) -> None:
             (run / "sub" / "empty").mkdir()
 
+        def rewrite_and_restore_mtime(run: Path) -> None:
+            path = run / "sub" / "facts.json"
+            before = path.stat().st_mtime_ns
+            path.write_text("[]\n", encoding="utf-8")
+            os.utime(path, ns=(before, before))
+
         rows = {
             "changed file, same size": same_size_rewrite,
             "changed nested file, same size": nested_same_size_rewrite,
@@ -4197,6 +4204,8 @@ class RepoHygieneTests(unittest.TestCase):
             "removed file": lambda run: (run / "summary.md").unlink(),
             "renamed file": lambda run: (run / "summary.md").rename(run / "summary2.md"),
             "changed file mtime": lambda run: os.utime(run / "summary.md", (1_700_000_000, 1_700_000_000)),
+            "rewritten nested file with its mtime put back": rewrite_and_restore_mtime,
+            "changed nested directory mtime": lambda run: os.utime(run / "sub", (1_700_000_000, 1_700_000_000)),
             "changed directory mtime": None,
         }
         repo = self.init_repo()
@@ -5086,43 +5095,124 @@ class RepoHygieneTests(unittest.TestCase):
                 gone = git(fx["repo"], "rev-parse", "--verify", fx["ref"], check=False).returncode != 0
                 self.assertTrue(gone, "git made the branch again")
 
-    def test_stash_promote_refuses_a_recovery_branch_name_that_another_ref_would_answer_for(self) -> None:
+    def test_stash_promote_never_checks_out_another_ref_that_shares_the_branch_name(self) -> None:
         real_run_git = hygiene_core.run_git
-        # `worktree add` takes the short name, so these are what git would check out with the branch gone.
-        shadows = ("refs/{}", "refs/tags/{}", "refs/remotes/{}", "refs/remotes/{}/HEAD")
-        for shadow, had_branch in [(shadow, True) for shadow in shadows] + [("refs/remotes/{}", False)]:
-            with self.subTest(shadow=shadow, had_branch=had_branch):
-                fx = self.renumbered_stash_fixture()
-                if had_branch:
-                    git(fx["repo"], "update-ref", fx["ref"], fx["a"])
+        # Every place git looks for a short name ahead of, or instead of, the branch; the last is a ref file that no
+        # `show-ref` lists, directly under the git directory. Each names B while the recovery branch holds A.
+        shadows = ("refs/{}", "refs/tags/{}", "refs/remotes/{}", "refs/remotes/{}/HEAD", None)
+
+        def plant(fx: dict, shadow: object) -> None:
+            if shadow:
                 git(fx["repo"], "update-ref", shadow.format(fx["branch"]), fx["b"])
-                registered = git(fx["repo"], "worktree", "list", "--porcelain").stdout
+                return
+            loose = fx["repo"] / ".git" / Path(fx["branch"])
+            loose.parent.mkdir(parents=True, exist_ok=True)
+            loose.write_text(fx["b"] + "\n", encoding="utf-8", newline="\n")
 
-                def delete_before_the_add(root: Path, args: list, check: bool = False) -> object:
-                    if list(args[-4:-2]) == ["worktree", "add"]:
-                        git(fx["repo"], "update-ref", "-d", fx["ref"])
-                    return real_run_git(root, args, check)
+        for shadow in shadows:
+            for gone in (False, True):
+                with self.subTest(shadow=shadow, branch_deleted_during_apply=gone):
+                    fx = self.renumbered_stash_fixture()
 
-                with patch.object(hygiene_core, "run_git", delete_before_the_add):
-                    with self.assertRaisesRegex(HygieneError, "also names"):
-                        fx["apply"]()
-                self.assertFalse(os.path.lexists(fx["wt"]), "another ref was checked out")
-                self.assertEqual(git(fx["repo"], "worktree", "list", "--porcelain").stdout, registered)
-                kept = git(fx["repo"], "show-ref", "--verify", "--quiet", fx["ref"], check=False).returncode == 0
-                self.assertEqual(kept, had_branch, "nothing was changed")
+                    def around_the_add(root: Path, args: list, check: bool = False) -> object:
+                        adding = list(args[:2]) == ["worktree", "add"]
+                        if adding:
+                            plant(fx, shadow)  # after every look apply takes before the add
+                        result = real_run_git(root, args, check)
+                        if adding and gone:
+                            git(fx["repo"], "update-ref", "-d", fx["ref"])
+                        return result
 
-    def test_capped_inventory_takes_files_in_the_order_ntfs_lists_them(self) -> None:
-        # NTFS compares upcased names. A code-point sort puts every capital first and pushes a.bin past the cap.
-        run = self.tempdir / "capped-run"
-        run.mkdir()
-        for name in ("a.bin", "Z000.bin", "Z001.bin"):
-            (run / name).write_bytes(b"four")
-        first = hygiene_core.path_inventory(run, max_files=2)
-        self.assertEqual(first["sample"], ["a.bin", "Z000.bin"])
-        (run / "a.bin").write_bytes(b"five!")
-        later = hygiene_core.path_inventory(run, max_files=2)
-        self.assertEqual((first["bytes"], later["bytes"]), (8, 9))
-        self.assertNotEqual(later["entries_digest"], first["entries_digest"])
+                    with patch.object(hygiene_core, "run_git", around_the_add):
+                        if gone:
+                            with self.assertRaises(HygieneError):
+                                fx["apply"]()
+                        else:
+                            fx["apply"]()
+                    head = git(fx["wt"], "rev-parse", "HEAD").stdout.strip()
+                    self.assertEqual(head, fx["a"], "another ref was checked out")
+                    if not gone:
+                        self.assertEqual(git(fx["wt"], "symbolic-ref", "HEAD").stdout.strip(), fx["ref"])
+
+    def test_capped_inventory_takes_files_in_the_order_the_filesystem_lists_them(self) -> None:
+        # The oracle is the filesystem's own listing. No Python sort key is it: str.upper turns a sharp s into SS.
+        for index, names in enumerate((("a.bin", "Z000.bin", "Z001.bin"), ("a.bin", "T.bin", "\u00df.bin"))):
+            with self.subTest(names=names):
+                run = self.tempdir / f"capped-run-{index}"
+                run.mkdir()
+                for name in names:
+                    (run / name).write_bytes(b"four")
+                listed = os.listdir(run)[:2]
+                first = hygiene_core.path_inventory(run, max_files=2)
+                self.assertEqual(first["sample"], listed)
+                (run / listed[1]).write_bytes(b"five!")
+                later = hygiene_core.path_inventory(run, max_files=2)
+                self.assertEqual((first["bytes"], later["bytes"]), (8, 9))
+                self.assertNotEqual(later["entries_digest"], first["entries_digest"])
+
+    def test_generated_report_that_was_not_read_whole_is_never_offered_for_pruning(self) -> None:
+        repo = self.init_repo()
+        old_run = self.prunable_run(repo)
+        real_scandir = os.scandir
+
+        def too_many_files() -> contextlib.AbstractContextManager:
+            for number in range(501):
+                (old_run / f"f{number:03}.txt").write_text("x", encoding="utf-8")
+            return contextlib.nullcontext()
+
+        def unreadable_file() -> contextlib.AbstractContextManager:
+            return patch.object(hygiene_core, "file_digest", side_effect=OSError("locked"), create=True)
+
+        def unlistable_directory() -> contextlib.AbstractContextManager:
+            def scandir(target: object) -> object:
+                if Path(os.fspath(target)).name == "sub":
+                    raise PermissionError("denied")
+                return real_scandir(target)
+
+            return patch.object(hygiene_core.os, "scandir", scandir)
+
+        for build in (unreadable_file, unlistable_directory, too_many_files):
+            with self.subTest(case=build.__name__), build():
+                candidate = self.generated_candidate(repo, old_run)
+                self.assertNotIn("repo_hygiene_prune_old_runs", candidate["allowed_actions"])
+                self.assertEqual(candidate["decision"], "retain")
+
+    def test_config_refuses_a_control_character_in_a_path(self) -> None:
+        # Git prints a worktree path raw, so a newline in the state root is refused before anything is created.
+        repo = self.init_repo()
+        config_path = repo / "tools" / "repo-hygiene" / "hygiene.config.json"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["state_root"] = ".claude-state/night\nshift"
+        config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        with self.assertRaisesRegex(HygieneError, "control characters"):
+            load_config(repo)
+
+    def test_stash_promote_git_calls_write_no_inherited_trace(self) -> None:
+        fx = self.renumbered_stash_fixture()
+        fx["apply"]()
+        victim = fx["repo"] / "README.md"
+        before = victim.read_bytes()
+        names = ("GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF", "GIT_TRACE_SETUP")
+        with patch.dict(os.environ, {name: str(victim) for name in names}):
+            fx["apply"]()
+        self.assertEqual(victim.read_bytes(), before)
+
+    def test_stash_promote_refuses_a_checkout_swapped_in_after_the_branch_was_attached(self) -> None:
+        real_run_git = hygiene_core.run_git
+        fx = self.renumbered_stash_fixture()
+        other = self.tempdir / f"other-{fx['repo'].name}"
+
+        def swap_after_attach(root: Path, args: list, check: bool = False) -> object:
+            result = real_run_git(root, args, check)
+            if "switch" in args:
+                git(fx["repo"], "worktree", "move", str(fx["wt"]), str(fx["wt"].with_name("moved")))
+                git(fx["repo"], "worktree", "add", "--force", str(other), fx["branch"])
+                git(fx["repo"], "worktree", "move", str(other), str(fx["wt"]))
+            return result
+
+        with patch.object(hygiene_core, "run_git", swap_after_attach):
+            with self.assertRaisesRegex(HygieneError, "is not a registered worktree of this repository"):
+                fx["apply"]()
 
     @unittest.skipUnless(os.name == "nt", "junctions are an NTFS feature")
     def test_inventory_sees_a_retargeted_junction_without_walking_into_it(self) -> None:
