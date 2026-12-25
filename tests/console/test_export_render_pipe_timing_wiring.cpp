@@ -182,7 +182,8 @@ TEST(ExportRenderPipeTimingWiring, EveryBatchExportNoteGoesThroughTheGuardedHelp
 
 // EXPORT-PIPELINE-OVERLAP-PROFILE-1: the rendered export sets the encoder queue limit once, 4 frames of the size it pipes,
 // after the frame buffers are checked and before the frame loop, with the cancel check as shouldStop; and it writes the
-// pipe summary once, after the drain note, only when finish() answers true (every process ended with exit code 0).
+// pipe summary once, as the last thing before it answers success: a write that blocks must not hold the output back, so it
+// comes after the publication and after the lines that report it. A failed or cancelled export has returned before.
 TEST(ExportRenderPipeTimingWiring, TheRenderedExportBoundsTheEncoderQueueAndSummarisesItOnce)
 {
     const QString runner = readRepoFile(QStringLiteral("src/batch/BatchRunner.cpp"));
@@ -203,8 +204,16 @@ TEST(ExportRenderPipeTimingWiring, TheRenderedExportBoundsTheEncoderQueueAndSumm
     ASSERT_EQ(1, countOccurrences(runner, QStringLiteral("pipeSummary(")));
     const int drainNote = runner.indexOf(QStringLiteral("stageTiming.note( MLV_STAGE_EXPORT_PIPE_DRAIN, cutOut - 1, drainStart );"), loop);
     ASSERT_TRUE(drainNote > loop);
-    const QString afterDrain = runner.mid(runner.indexOf(QLatin1Char(';'), drainNote) + 1, 200).simplified();
-    ASSERT_TRUE(afterDrain.startsWith(QStringLiteral("if( encoded ) stageTiming.pipeSummary( pipeline.queueCounters() ); }")));
+    ASSERT_TRUE(runner.mid(runner.indexOf(QLatin1Char(';'), drainNote) + 1, 200).simplified().startsWith(QStringLiteral("} const QString diagnostics =")));
+    const int published = runner.indexOf(QStringLiteral("if( !BatchRunner::publishRenderedOutput( partialPath, finalPath ) )"), drainNote);
+    const int done = runner.indexOf(QStringLiteral("[BATCH] DONE %1 exported="), published);
+    const QString summary = QStringLiteral("stageTiming.pipeSummary( pipeline.queueCounters() );");
+    const int summaryAt = runner.indexOf(summary, function);
+    ASSERT_TRUE(published > drainNote);
+    ASSERT_TRUE(done > published);
+    if (summaryAt < done) std::cerr << "the pipe summary is written before the output is published and reported (BatchRunner.cpp)\n";
+    ASSERT_TRUE(summaryAt > done);
+    ASSERT_TRUE(runner.mid(summaryAt + summary.length(), 100).simplified().startsWith(QStringLiteral("return 0; }")));
 
     const QString helper = readRepoFile(QStringLiteral("src/batch/BatchRenderStageTiming.h"));
     ASSERT_TRUE(firstStatement(functionBody(helper, QStringLiteral("void pipeSummary("))) == QStringLiteral("if( !on ) return;"));

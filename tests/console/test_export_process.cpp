@@ -103,6 +103,31 @@ struct GatedEncoder
         return probe.tryLock( tryForMs );
     }
 
+    // Fills the system's pipe, so that every later write stays queued, and reports that filler as taken: the pipeline then
+    // knows only of what the test writes afterwards. For a gate that stays shut.
+    bool fillPipe()
+    {
+        QProcess &front = export_process::StreamingPipelineTestAccess::front( pipeline );
+        const QByteArray filler( static_cast<int>( kFrameBytes ), 'x' );
+        for( int block = 0; block < 64; ++block )
+        {
+            if( !pipeline.writeAll( filler.constData(), filler.size() ) ) return false;
+            front.waitForBytesWritten( 100 );
+            if( pipeline.queuedBytes() == 0 ) continue;
+            emit front.bytesWritten( pipeline.queuedBytes() );
+            return true;
+        }
+        return false;
+    }
+
+    // Ends the reader at once; cancel() alone first gives it 2 s to end by itself.
+    bool stopReader()
+    {
+        export_process::StreamingPipelineTestAccess::front( pipeline ).kill();
+        pipeline.cancel();
+        return readerEnded( 5000 );
+    }
+
     // Writes the frames in order and answers the index of the first one that was refused, -1 when none was.
     int firstRefusedFrame()
     {
@@ -506,7 +531,7 @@ TEST( ExportProcess, QueueLimitAsksAndCountsForEveryLengthOfTheFirstLook )
     const auto submit = [&]( double lookMs, qint64 limit, int stallMs, bool cancel ) {
         asked = 0;
         cancelled = false;
-        encoder.pipeline.setQueueLimit( limit, [&]() { ++asked; return cancelled; }, stallMs );
+        encoder.pipeline.setQueueLimit( limit, [&]() { ++asked; return cancelled; }, stallMs, 0 );
         export_process::StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&, lookMs, cancel]( const QElapsedTimer & ) {
             cancelled = cancel;
             return lookMs;
@@ -548,11 +573,11 @@ TEST( ExportProcess, QueueLimitAsksAndCountsForEveryLengthOfTheFirstLook )
     }
     std::cerr << "points=" << points << " wrong=" << wrong << "\n";
     ASSERT_EQ( 0, wrong );
-    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("took no data") ) );
+    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("no frame was taken") ) );
 
     // Without a cancel the frame that does not fit ends on the stall limit. The stall is counted in slices, not by the clock,
     // so a long look in which no output came adds nothing to it.
-    const QRegularExpression stallLine( QStringLiteral("the encoder took no data for ([0-9]+) ms") );
+    const QRegularExpression stallLine( QStringLiteral("no frame was taken completely for ([0-9]+) ms") );
     for( const int stallMs : { 1, 99, 100, 101, 150 } )
     {
         for( const double lookMs : { 0.0, 50.0, 120001.0 } )
@@ -571,7 +596,7 @@ TEST( ExportProcess, QueueLimitAsksAndCountsForEveryLengthOfTheFirstLook )
 
 // Adversary 688c04f5 A1: output that keeps coming holds the first look of a frame that fits, and the encoder takes no data
 // all that time. That is a stall as for any other frame: nothing else would ever end that look. Below the limit the frame
-// goes through, at the limit it is refused when the look ends, and past it the encoder is stopped.
+// goes through, at the limit it is refused when the look ends, and two outputs past it the encoder is stopped.
 TEST( ExportProcess, QueueLimitCountsAFirstLookHeldByOutputAsNoData )
 {
     using export_process::StreamingPipelineTestAccess;
@@ -588,7 +613,7 @@ TEST( ExportProcess, QueueLimitCountsAFirstLookHeldByOutputAsNoData )
         }
         return 120.0 * slices;
     } );
-    encoder.pipeline.setQueueLimit( 64 * kFrameBytes, {}, 300 );
+    encoder.pipeline.setQueueLimit( 64 * kFrameBytes, {}, 300, 0 );
     const QByteArray frame = numberedFrame( 0 );
     const QByteArray big = frame + frame + frame; // more than the system's pipe takes, so the queue stays in use
     // The queue is empty, so there is no data that the encoder could have taken.
@@ -598,12 +623,12 @@ TEST( ExportProcess, QueueLimitCountsAFirstLookHeldByOutputAsNoData )
 
     slices = 2;
     ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
-    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("took no data") ) );
+    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("no frame was taken") ) );
     slices = 3;
     ASSERT_FALSE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
-    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nthe encoder took no data for 360 ms\n") ) );
+    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nno frame was taken completely for 360 ms\n") ) );
     ASSERT_FALSE( encoder.readerEnded() );
-    slices = 4;
+    slices = 5;
     ASSERT_FALSE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
     QProcess &front = StreamingPipelineTestAccess::front( encoder.pipeline );
     ASSERT_TRUE( front.state() == QProcess::NotRunning || front.waitForFinished( kHangGuardMs ) );
@@ -631,7 +656,7 @@ TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEverySliceHeldByOutput )
                 GatedEncoder encoder; // its gate stays shut
                 ASSERT_TRUE( encoder.start() );
                 encoder.pinFirstLook( 0.0 );
-                encoder.pipeline.setQueueLimit( 64 * kFrameBytes, {}, limit );
+                encoder.pipeline.setQueueLimit( 64 * kFrameBytes, {}, limit, 0 );
                 ASSERT_TRUE( encoder.pipeline.writeAll( big.constData(), big.size() ) );
 
                 qint64 now = 0;
@@ -664,9 +689,9 @@ TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEverySliceHeldByOutput )
                     return static_cast<double>( now );
                 } );
                 const bool accepted = encoder.pipeline.writeAll( frame.constData(), frame.size() );
-                // Never before the limit, and at most two slices after it.
-                const bool right = refused && !accepted && dataTaken == dataInLastSlice && awake >= limit && awake <= limit + 2 * ( slice + 1 )
-                                   && encoder.pipeline.diagnostics().contains( QStringLiteral("\nthe encoder took no data for ") );
+                // Never before the limit, and at most three slices after it.
+                const bool right = refused && !accepted && dataTaken == dataInLastSlice && awake >= limit && awake <= limit + 3 * ( slice + 1 )
+                                   && encoder.pipeline.diagnostics().contains( QStringLiteral("\nno frame was taken completely for ") );
                 ++points;
                 if( !right )
                 {
@@ -701,9 +726,9 @@ TEST( ExportProcess, QueueLimitCountsTheMeasuredTimeOfEveryQuietSlice )
         real.start();
         export_process::StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() { return static_cast<qint64>( real.elapsed() * point.scale ); } );
         int asked = 0;
-        encoder.pipeline.setQueueLimit( 1, [&]() { ++asked; return false; }, 1000 );
+        encoder.pipeline.setQueueLimit( 1, [&]() { ++asked; return false; }, 1000, 0 );
         ASSERT_FALSE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
-        ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nthe encoder took no data for 1") ) );
+        ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nno frame was taken completely for 1") ) );
         const int slices = asked - 1; // asked before the first slice and after each one
         if( slices < 5 || slices > point.mostSlices ) std::cerr << "scale=" << point.scale << " slices=" << slices << "\n";
         ASSERT_TRUE( slices >= 5 ); // 1000 ms at 200 ms a slice
@@ -818,53 +843,353 @@ TEST( ExportProcess, QueueLimitCountsNoWaitWhileNothingIsQueued )
     ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
-// Adversary 688c04f5 A2: the encoder takes a frame in the last slice of the stall limit, and output comes before Qt has
-// noted that write. The encoder did take data: it is not stopped, and the stall time starts again.
+// Adversary 688c04f5 A2 and 56bb482b A1: the encoder takes a frame in the last slice of the stall limit, and output comes
+// before Qt has noted that write: on one channel, or on both in the same poll with a pause of this process between them. The
+// encoder did take data: it is not stopped, and the stall time starts again.
 TEST( ExportProcess, QueueLimitProgressInTheLastSliceIsNoStall )
 {
     using export_process::StreamingPipelineTestAccess;
-    GatedEncoder encoder;
-    ASSERT_TRUE( encoder.start() );
-    encoder.pinFirstLook( 0.0 );
-    encoder.pipeline.setQueueLimit( kQueueLimit, {}, 1000 );
-    const QByteArray frame = numberedFrame( 0 );
-    int sent = 0;
-    while( sent < kFrames && encoder.pipeline.queuedBytes() + kFrameBytes <= kQueueLimit )
+    for( const int outputs : { 1, 2 } )
     {
-        ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
-        ++sent;
-    }
-    ASSERT_TRUE( sent >= 2 && sent < kFrames );
-
-    bool gateOpened = false;
-    bool dataTaken = false;
-    bool noted = false;
-    int looks = 0;
-    StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
-        if( ++looks > 1 ) return 0.0;
-        QElapsedTimer guard;
-        guard.start();
-        gateOpened = encoder.openGate( "read" );
-        while( !dataTaken && guard.elapsed() < kHangGuardMs )
+        GatedEncoder encoder;
+        ASSERT_TRUE( encoder.start() );
+        encoder.pinFirstLook( 0.0 );
+        encoder.pipeline.setQueueLimit( kQueueLimit, {}, 1000, 0 );
+        const QByteArray frame = numberedFrame( 0 );
+        int sent = 0;
+        while( sent < kFrames && encoder.pipeline.queuedBytes() + kFrameBytes <= kQueueLimit )
         {
-            QThread::msleep( 120 ); // more than the 100 ms slice
-            dataTaken = QFile( encoder.path( "out" ) ).size() > 0;
+            ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+            ++sent;
         }
+        ASSERT_TRUE( sent >= 2 && sent < kFrames );
+
+        bool gateOpened = false;
+        bool dataTaken = false;
+        bool noted = false;
+        int looks = 0;
+        StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
+            if( ++looks > 1 ) return 0.0;
+            QElapsedTimer guard;
+            guard.start();
+            gateOpened = encoder.openGate( "read" );
+            while( !dataTaken && guard.elapsed() < kHangGuardMs )
+            {
+                QThread::msleep( 120 ); // more than the 100 ms slice
+                dataTaken = QFile( encoder.path( "out" ) ).size() > 0;
+            }
+            StreamingPipelineTestAccess::setStalledMs( encoder.pipeline, 900 );
+            for( int output = 0; output < outputs; ++output )
+            {
+                if( output > 0 ) QThread::msleep( 120 );
+                StreamingPipelineTestAccess::outputCame( encoder.pipeline );
+            }
+            // Qt looks at the writer again before it hands out more output
+            while( !noted && guard.elapsed() < kHangGuardMs && StreamingPipelineTestAccess::front( encoder.pipeline ).state() == QProcess::Running )
+                noted = StreamingPipelineTestAccess::front( encoder.pipeline ).waitForBytesWritten( 100 );
+            return 0.0;
+        } );
+        const bool accepted = encoder.pipeline.writeAll( frame.constData(), frame.size() );
+        if( !accepted ) std::cerr << "outputs=" << outputs << " noted=" << noted << "\n";
+        ASSERT_TRUE( gateOpened );
+        ASSERT_TRUE( dataTaken );
+        ASSERT_TRUE( accepted );
+        ASSERT_TRUE( noted );
+        ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("no frame was taken") ) );
+        ASSERT_TRUE( encoder.pipeline.finish() );
+        ASSERT_TRUE( QFile( encoder.path( "out" ) ).size() == ( sent + 1 ) * kFrameBytes );
+    }
+}
+
+// The same race over the time already counted and the time before each of the two outputs of one poll: after those two the
+// encoder still runs, whatever the times are, because Qt has not looked at its writer in between. The third output comes after
+// such a look, so without progress it ends the encoder.
+TEST( ExportProcess, QueueLimitTwoOutputsOfOnePollNeverEndTheEncoder )
+{
+    using export_process::StreamingPipelineTestAccess;
+    qint64 now = 0;
+    GatedEncoder encoder; // its gate stays shut
+    ASSERT_TRUE( encoder.start() );
+    ASSERT_TRUE( encoder.fillPipe() );
+    const QByteArray frame( 4096, 'x' );
+    ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+    encoder.pipeline.setQueueLimit( 64 * kFrameBytes, {}, 1000, 0 );
+    StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() { return now; } );
+
+    const qint64 gaps[] = { 0, 1, 99, 100, 101, 199, 200, 201, 60000 };
+    int points = 0;
+    for( const qint64 counted : { 0, 799, 800, 899, 900, 950, 999 } )
+    {
+        for( const qint64 firstGap : gaps )
+        {
+            for( const qint64 secondGap : gaps )
+            {
+                bool refused = false;
+                StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
+                    StreamingPipelineTestAccess::setStalledMs( encoder.pipeline, counted );
+                    now += firstGap;
+                    StreamingPipelineTestAccess::outputCame( encoder.pipeline );
+                    now += secondGap;
+                    StreamingPipelineTestAccess::outputCame( encoder.pipeline );
+                    refused = StreamingPipelineTestAccess::waitRefused( encoder.pipeline );
+                    emit StreamingPipelineTestAccess::front( encoder.pipeline ).bytesWritten( 0 ); // the write that had completed before
+                    return 1.0;
+                } );
+                const bool accepted = StreamingPipelineTestAccess::waitForRoom( encoder.pipeline, 1 );
+                ++points;
+                if( refused || !accepted )
+                    std::cerr << "point=" << points << " counted=" << counted << " gaps=" << firstGap << "," << secondGap << " refused=" << refused << "\n";
+                ASSERT_FALSE( refused );
+                ASSERT_TRUE( accepted );
+            }
+        }
+    }
+    std::cerr << "points=" << points << "\n";
+
+    bool refusedBySecond = false;
+    bool refusedByThird = false;
+    StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
         StreamingPipelineTestAccess::setStalledMs( encoder.pipeline, 900 );
-        StreamingPipelineTestAccess::outputCame( encoder.pipeline );
-        // Qt looks at the writer again before it hands out more output
-        while( !noted && guard.elapsed() < kHangGuardMs && StreamingPipelineTestAccess::front( encoder.pipeline ).state() == QProcess::Running )
-            noted = StreamingPipelineTestAccess::front( encoder.pipeline ).waitForBytesWritten( 100 );
-        return 0.0;
+        for( int output = 1; output <= 3; ++output )
+        {
+            now += 100;
+            StreamingPipelineTestAccess::outputCame( encoder.pipeline );
+            ( output < 3 ? refusedBySecond : refusedByThird ) = StreamingPipelineTestAccess::waitRefused( encoder.pipeline );
+        }
+        return 1.0;
     } );
-    const bool accepted = encoder.pipeline.writeAll( frame.constData(), frame.size() );
-    ASSERT_TRUE( gateOpened );
-    ASSERT_TRUE( dataTaken );
-    ASSERT_TRUE( accepted );
-    ASSERT_TRUE( noted );
-    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("took no data") ) );
-    ASSERT_TRUE( encoder.pipeline.finish() );
-    ASSERT_TRUE( QFile( encoder.path( "out" ) ).size() == ( sent + 1 ) * kFrameBytes );
+    ASSERT_FALSE( StreamingPipelineTestAccess::waitForRoom( encoder.pipeline, 1 ) );
+    ASSERT_FALSE( refusedBySecond );
+    ASSERT_TRUE( refusedByThird );
+    QProcess &front = StreamingPipelineTestAccess::front( encoder.pipeline );
+    ASSERT_TRUE( front.state() == QProcess::NotRunning || front.waitForFinished( kHangGuardMs ) );
+    ASSERT_TRUE( encoder.stopReader() );
+}
+
+// Key of PR 1176, B2: 3840x2160 RGB48, one frame every 10 s, and an encoder that takes the first one at 256 KiB/s. Qt tells of
+// a write only when all of it is taken, after 189.8 s here, and the fifth frame waits from 40 s on. With the limits that the
+// product sets it goes through, and an encoder that takes nothing is still ended.
+TEST( ExportProcess, QueueLimitLetsASlowEncoderFinishALargeFrame )
+{
+    using export_process::StreamingPipelineTestAccess;
+    const QByteArray frame( 3840 * 2160 * 6, 'x' );
+    const qint64 firstFrameTakenMs = 189844; // 49,766,400 bytes at 256 KiB/s
+    const qint64 limitMs = 120000 + 379688;  // and at 128 KiB/s
+    for( const bool reads : { true, false } )
+    {
+        qint64 now = 0;
+        GatedEncoder encoder;
+        ASSERT_TRUE( encoder.start() );
+        encoder.pinFirstLook( 0.0 );
+        StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() { return now; } );
+        encoder.pipeline.setQueueLimit( 4 * static_cast<qint64>( frame.size() ) );
+        for( int index = 0; index < 4; ++index )
+        {
+            ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+            now += 10000;
+        }
+
+        bool refused = false;
+        bool taken = false;
+        int looks = 0;
+        StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
+            if( ++looks > 1 ) return 0.0;
+            while( !refused && now < ( reads ? firstFrameTakenMs : 1000000 ) )
+            {
+                now += 200;
+                StreamingPipelineTestAccess::outputCame( encoder.pipeline );
+                refused = StreamingPipelineTestAccess::waitRefused( encoder.pipeline );
+            }
+            if( !reads || refused || !encoder.openGate( "read" ) ) return 0.0;
+            QElapsedTimer guard;
+            guard.start();
+            while( !taken && guard.elapsed() < kHangGuardMs )
+                taken = StreamingPipelineTestAccess::front( encoder.pipeline ).waitForBytesWritten( 100 );
+            return 0.0;
+        } );
+        const bool accepted = encoder.pipeline.writeAll( frame.constData(), frame.size() );
+        if( accepted != reads ) std::cerr << "reads=" << reads << " refused at " << now << " ms: " << encoder.pipeline.diagnostics().toStdString() << "\n";
+        ASSERT_TRUE( accepted == reads );
+        ASSERT_TRUE( taken == reads );
+        ASSERT_TRUE( refused != reads );
+        const qint64 waitedMs = now - 40000;
+        if( !reads && ( waitedMs < limitMs || waitedMs > limitMs + 600 ) ) std::cerr << "ended after " << waitedMs << " ms\n";
+        ASSERT_TRUE( reads || ( waitedMs >= limitMs && waitedMs <= limitMs + 600 ) ); // at most three slices late
+        ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nno frame was taken completely for ") ) != reads );
+        ASSERT_TRUE( encoder.stopReader() );
+    }
+}
+
+// The limit itself, on both sides of it to the millisecond: the time given to setQueueLimit plus the largest queued write at
+// 128 KiB/s, rounded up. The extra times are worked out by hand.
+TEST( ExportProcess, QueueLimitStallLimitGrowsWithTheQueuedFrame )
+{
+    using export_process::StreamingPipelineTestAccess;
+    struct Size { qint64 bytes; qint64 extraMs; };
+    const qint64 room = qint64( 1 ) << 40;
+    const QRegularExpression stallLine( QStringLiteral("\nno frame was taken completely for ([0-9]+) ms\n$") );
+    int points = 0;
+    int wrong = 0;
+    for( const Size size : { Size{ 1, 1 }, Size{ 4096, 32 }, Size{ 65536, 500 }, Size{ 131071, 1000 }, Size{ 131072, 1000 }, Size{ 131073, 1001 },
+                             Size{ 1048576, 8000 }, Size{ 12441600, 94922 }, Size{ 49766400, 379688 } } )
+    {
+        GatedEncoder encoder; // its gate stays shut
+        ASSERT_TRUE( encoder.start() );
+        ASSERT_TRUE( encoder.fillPipe() );
+        ASSERT_TRUE( encoder.pipeline.writeAll( QByteArray( static_cast<int>( size.bytes ), 'x' ).constData(), size.bytes ) );
+        qint64 stalled = 0;
+        StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
+            StreamingPipelineTestAccess::setStalledMs( encoder.pipeline, stalled );
+            return 1.0;
+        } );
+        for( const int given : { 1, 1000, 120000 } )
+        {
+            for( const bool extra : { true, false } )
+            {
+                const qint64 limit = given + ( extra ? size.extraMs : 0 );
+                for( const qint64 counted : { qint64( 0 ), limit / 2, limit - 1, limit, limit + 1, 2 * limit } )
+                {
+                    stalled = counted;
+                    if( extra ) encoder.pipeline.setQueueLimit( room, {}, given );
+                    else encoder.pipeline.setQueueLimit( room, {}, given, 0 );
+                    const bool accepted = StreamingPipelineTestAccess::waitForRoom( encoder.pipeline, 1 );
+                    const QString said = stallLine.match( encoder.pipeline.diagnostics() ).captured( 1 );
+                    ++points;
+                    if( accepted == ( counted < limit ) && ( accepted || said == QString::number( counted ) ) ) continue;
+                    if( ++wrong <= 5 )
+                        std::cerr << "bytes=" << size.bytes << " given=" << given << " extra=" << extra << " counted=" << counted << " accepted=" << accepted << "\n";
+                }
+            }
+        }
+        // A frame that does not fit, 1 ms before the limit: one short slice, then the refusal.
+        stalled = 120000 + size.extraMs - 1;
+        encoder.pipeline.setQueueLimit( 1 );
+        const bool accepted = StreamingPipelineTestAccess::waitForRoom( encoder.pipeline, 1 );
+        const qint64 said = stallLine.match( encoder.pipeline.diagnostics() ).captured( 1 ).toLongLong();
+        ++points;
+        if( accepted || said <= stalled || said > stalled + 200 )
+        {
+            ++wrong;
+            std::cerr << "bytes=" << size.bytes << " full: accepted=" << accepted << " said=" << said << "\n";
+        }
+        ASSERT_TRUE( encoder.stopReader() );
+    }
+    std::cerr << "points=" << points << " wrong=" << wrong << "\n";
+    ASSERT_EQ( 0, wrong );
+}
+
+// Only writes that are still queued count, and of a write that was taken in part only the rest (Unix reports parts). Checked
+// after every report against the sizes themselves, at 1000 bytes a second: one byte is one ms.
+TEST( ExportProcess, QueueLimitStallLimitForgetsWhatTheEncoderTook )
+{
+    using export_process::StreamingPipelineTestAccess;
+    GatedEncoder encoder; // its gate stays shut
+    ASSERT_TRUE( encoder.start() );
+    ASSERT_TRUE( encoder.fillPipe() );
+    qint64 stalled = 0;
+    StreamingPipelineTestAccess::setFirstLookClock( encoder.pipeline, [&]( const QElapsedTimer & ) {
+        StreamingPipelineTestAccess::setStalledMs( encoder.pipeline, stalled );
+        return 1.0;
+    } );
+    const QByteArray bytes( 1000, 'x' );
+    const qint64 sizes[] = { 300, 100, 200, 250 };
+    const qint64 total = 850;
+    int points = 0;
+    int wrong = 0;
+    for( const qint64 step : { 1, 50, 100, 299, 301, 400, 850 } )
+    {
+        encoder.pipeline.setQueueLimit( 0 );
+        for( const qint64 size : sizes ) ASSERT_TRUE( encoder.pipeline.writeAll( bytes.constData(), size ) );
+        encoder.pipeline.setQueueLimit( 64 * kFrameBytes, {}, 1000, 1000 );
+        for( qint64 taken = 0;; )
+        {
+            qint64 largest = 0;
+            qint64 end = 0;
+            for( const qint64 size : sizes )
+            {
+                end += size;
+                largest = qMax( largest, qMin( size, end - taken ) );
+            }
+            for( const bool atLimit : { false, true } )
+            {
+                stalled = 1000 + largest - ( atLimit ? 0 : 1 );
+                ++points;
+                if( StreamingPipelineTestAccess::waitForRoom( encoder.pipeline, 1 ) != atLimit ) continue;
+                if( ++wrong <= 5 ) std::cerr << "step=" << step << " taken=" << taken << " largest=" << largest << " atLimit=" << atLimit << "\n";
+            }
+            if( taken == total ) break;
+            const qint64 part = qMin( step, total - taken );
+            emit StreamingPipelineTestAccess::front( encoder.pipeline ).bytesWritten( part );
+            taken += part;
+        }
+    }
+    std::cerr << "points=" << points << " wrong=" << wrong << "\n";
+    ASSERT_EQ( 0, wrong );
+    ASSERT_TRUE( encoder.stopReader() );
+}
+
+// Key of PR 1176, B3: the wait ends when the queue is seen to have room. The stop question that is asked after that look is no
+// part of it, however long it takes and at whichever look the room came; a question before it is. The clock is the test's own:
+// the first look takes 0.25 ms and the encoder makes room 25 ms later.
+TEST( ExportProcess, QueueLimitCountsTheWaitUntilRoomWasSeen )
+{
+    using export_process::StreamingPipelineTestAccess;
+    const QByteArray frame = numberedFrame( 0 );
+    int points = 0;
+    int wrong = 0;
+    for( const int gateAt : { 1, 3 } ) // the question at which the encoder starts to read
+    {
+        for( const int beforeMs : { 0, 40 } )
+        {
+            for( const int afterMs : { 0, 1, 25, 10000 } )
+            {
+                qint64 now = 0;
+                int asked = 0;
+                bool gateOpened = false;
+                bool noted = false;
+                GatedEncoder encoder;
+                ASSERT_TRUE( encoder.start() );
+                encoder.pinFirstLook( 0.25 );
+                QProcess &front = StreamingPipelineTestAccess::front( encoder.pipeline );
+                const auto hasRoom = [&]() { return encoder.pipeline.queuedBytes() + kFrameBytes <= kQueueLimit; };
+                encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
+                    ++asked;
+                    now += hasRoom() ? afterMs : beforeMs;
+                    if( asked == gateAt ) gateOpened = encoder.openGate( "read" );
+                    return false;
+                } );
+                while( true )
+                {
+                    while( front.waitForBytesWritten( 100 ) ) {} // until nothing more is taken, so the first look finds no room
+                    if( !hasRoom() ) break;
+                    ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+                }
+                ASSERT_EQ( 0, asked );
+                StreamingPipelineTestAccess::setClock( encoder.pipeline, [&]() { return now; } );
+                QObject::connect( &front, &QProcess::bytesWritten, [&]( qint64 ) {
+                    if( !noted ) now += 25;
+                    noted = true;
+                } );
+
+                ASSERT_TRUE( encoder.pipeline.writeAll( frame.constData(), frame.size() ) );
+                ASSERT_TRUE( gateOpened );
+                ASSERT_TRUE( noted );
+                ASSERT_TRUE( asked > gateAt );
+                const export_process::QueueCounters counters = encoder.pipeline.queueCounters();
+                const double expected = 0.25 + 25.0 + beforeMs * ( asked - 1 );
+                ++points;
+                if( counters.framesWaited != 1 || qAbs( counters.waitedMs - expected ) > 1e-6 )
+                {
+                    ++wrong;
+                    std::cerr << "gateAt=" << gateAt << " before=" << beforeMs << " after=" << afterMs << " asked=" << asked
+                              << " waitedMs=" << counters.waitedMs << " expected=" << expected << "\n";
+                }
+                ASSERT_TRUE( encoder.pipeline.finish() );
+            }
+        }
+    }
+    std::cerr << "points=" << points << " wrong=" << wrong << "\n";
+    ASSERT_EQ( 0, wrong );
 }
 
 // Adversary 984a939c A3: the encoder closes its input and goes on running.
@@ -881,7 +1206,7 @@ TEST( ExportProcess, QueueLimitFailsTheFrameWhoseEncoderClosedItsInput )
     ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
     ASSERT_TRUE( gateOpened );
     ASSERT_FALSE( encoder.readerEnded() );
-    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("took no data") ) );
+    ASSERT_FALSE( encoder.pipeline.diagnostics().contains( QStringLiteral("no frame was taken") ) );
     const QByteArray later = numberedFrame( kFrames );
     ASSERT_FALSE( encoder.pipeline.writeAll( later.constData(), later.size() ) );
     encoder.pipeline.cancel();
@@ -898,13 +1223,13 @@ TEST( ExportProcess, QueueLimitSeesAStallBehindEndlessDiagnostics )
     encoder.pipeline.setQueueLimit( kQueueLimit, [&]() {
         if( !gateOpened ) gateOpened = encoder.openGate( "noise" );
         return false;
-    }, 1000 );
+    }, 1000, 0 );
 
     ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
     ASSERT_TRUE( gateOpened );
     encoder.pipeline.cancel();
     ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("still busy") ) );
-    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nthe encoder took no data for ") ) );
+    ASSERT_TRUE( encoder.pipeline.diagnostics().contains( QStringLiteral("\nno frame was taken completely for ") ) );
     ASSERT_TRUE( encoder.readerEnded( 5000 ) );
 }
 
@@ -912,10 +1237,10 @@ TEST( ExportProcess, QueueLimitReportsAnEncoderThatStopsReading )
 {
     GatedEncoder encoder;
     ASSERT_TRUE( encoder.start() );
-    encoder.pipeline.setQueueLimit( kQueueLimit, {}, 1000 );
+    encoder.pipeline.setQueueLimit( kQueueLimit, {}, 1000, 0 );
 
     ASSERT_TRUE( encoder.firstRefusedFrame() >= 1 );
-    const QRegularExpression stallLine( QStringLiteral("(^|\\n)the encoder took no data for [0-9]{4,} ms\\n") );
+    const QRegularExpression stallLine( QStringLiteral("(^|\\n)no frame was taken completely for [0-9]{4,} ms\\n") );
     ASSERT_TRUE( encoder.pipeline.diagnostics().contains( stallLine ) );
     encoder.pipeline.cancel();
     ASSERT_TRUE( encoder.readerEnded( 5000 ) );

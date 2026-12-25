@@ -179,12 +179,15 @@ public:
     // counts as stuck, whatever it prints. 0, the default, sets no limit. The limit is on the bytes queued in this process:
     // the caller's buffer holds the frame that waits, and the system's pipe (1 MiB on Windows) holds more. On Windows the
     // queue shrinks by whole frames, so the stall time is per frame.
-    void setQueueLimit( qint64 maxQueuedBytes, std::function<bool()> shouldStop = {}, int stallTimeoutMs = 120000 )
+    static constexpr qint64 kLowestBytesPerSecond = 128 * 1024;
+    void setQueueLimit( qint64 maxQueuedBytes, std::function<bool()> shouldStop = {}, int stallTimeoutMs = 120000,
+                        qint64 lowestBytesPerSecond = kLowestBytesPerSecond )
     {
         m_counters = QueueCounters();
         m_counters.limitBytes = maxQueuedBytes;
         m_shouldStop = std::move( shouldStop );
         m_stallTimeoutMs = stallTimeoutMs;
+        m_lowestBytesPerSecond = lowestBytesPerSecond;
     }
 
     qint64 queuedBytes() const { return m_processes.empty() ? 0 : m_processes.front()->bytesToWrite(); }
@@ -310,6 +313,7 @@ private:
     static double elapsedMs( const QElapsedTimer &timer ) { return static_cast<double>( timer.nsecsElapsed() ) / 1.0e6; }
 
     qint64 nowMs() const { return m_testClock ? m_testClock() : m_clock.elapsed(); }
+    double exactNowMs() const { return m_testClock ? static_cast<double>( m_testClock() ) : elapsedMs( m_clock ); }
 
     bool waitForQueueRoom( qint64 size )
     {
@@ -332,7 +336,7 @@ private:
         // The look goes on for as long as the encoder has output to read, so it can be a wait of a frame that fits too.
         if( fullAtFirst || lookMs >= QueueCounters::kRealWaitMs )
         {
-            waited.start();
+            const double loopStartMs = exactNowMs();
             const bool stillFull = full();
             // The question comes first, so it is asked after every look that made room: a cancel wins over room.
             while( !waitIsRefused() && full() )
@@ -349,7 +353,7 @@ private:
             }
             // With nothing queued the encoder held nothing up, however long the look took. When the look found room, the
             // time that the question took after it is not a wait either.
-            if( encoderHadData ) m_counters.noteWait( stillFull ? lookMs + elapsedMs( waited ) : lookMs, stillFull );
+            if( encoderHadData ) m_counters.noteWait( stillFull ? lookMs + exactNowMs() - loopStartMs : lookMs, stillFull );
         }
         m_waiting = false;
         captureDiagnostics();
@@ -413,6 +417,7 @@ private:
     QueueCounters m_counters;
     std::function<bool()> m_shouldStop;
     int m_stallTimeoutMs = 120000;
+    qint64 m_lowestBytesPerSecond = kLowestBytesPerSecond;
     qint64 m_unsentBytes = 0; // accepted by QProcess::write and not yet reported by bytesWritten
     bool m_inputLost = false;
     // of the wait in waitForQueueRoom
