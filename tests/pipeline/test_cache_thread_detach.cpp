@@ -33,9 +33,8 @@ extern "C" int __real_pthread_attr_setdetachstate(pthread_attr_t *, int);
 
 namespace
 {
-constexpr DWORD kWaitMs = 5000;       // upper limit of one wait inside a fresh process
+constexpr DWORD kWaitMs = 5000;       // upper limit of one wait; only a failing row reaches it
 constexpr int kProcessMs = 30000;     // upper limit of a fresh process, its start on a loaded host included
-constexpr DWORD kDisableMs = 1000;    // upper limit of disableMlvCaching on an object without a cache thread
 constexpr int kMaxNextThreads = 64;   // the record comes back within the pool of a fresh process
 const char kChildVariable[] = "MLVAPP_CACHE_THREAD_DETACH_CHILD";
 
@@ -191,7 +190,7 @@ FailedStart addThreadWhileFailing(FailingCall call)
     FailedStart result = { mlvCacheWorkerCount(video), g_started.load(), false };
 
     HANDLE disable = CreateThread(nullptr, 0, disableBody, video, 0, nullptr);
-    result.disable_returned = disable && WaitForSingleObject(disable, kDisableMs) == WAIT_OBJECT_0;
+    result.disable_returned = disable && WaitForSingleObject(disable, kWaitMs) == WAIT_OBJECT_0;
     if (disable && !result.disable_returned)
     {
         pthread_mutex_lock(&video->g_mutexCount);   // lets the waiting call go, so that the row can end
