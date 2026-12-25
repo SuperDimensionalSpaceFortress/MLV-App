@@ -818,12 +818,13 @@ TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
 namespace {
 
 /* Holds back every callback of the process's default thread pool, which is where Qt completes a QProcess's pipe reads:
- * each of its threads waits in one of these work items, and more of them are queued. An own wait on an event that is
- * already signaled (probe) shows it: its callback has not run while the hold is on. The items give up by themselves after
- * holdMs, so a shutdown that waits for a pipe callback still ends, and expired then says so. */
+ * each of its threads waits in one of these work items, and more of them are queued. The probe shows that the hold is
+ * real: it is a thread-pool wait on an event that is already signaled, and its callback does not run while the hold is on.
+ * The items give up by themselves after holdMs, so a shutdown that waits for a pipe callback still ends, and expired then
+ * says so. */
 struct HeldThreadPool
 {
-    enum { items = 700, holdMs = 10000 };
+    enum { items = 700, holdMs = 20000 };
     HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE probeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<int> entered{ 0 };
@@ -2449,7 +2450,7 @@ TEST(BatchWorkerPool, TheUnionAsksTheDeadlineBetweenEachLookupAndItsAppend)
 /* r12, adversary a3864a6e A1 (the json's input: stopAndWaitAll(3000), the budget sampled at 2990 ms, the thread
  * descheduled until 3005 ms before its wait starts). No code can stop a call its thread starts late, so the bound is on
  * what a late call may cost: each process wait is handed at most waitSliceMs, sampled right before it, so a wait that
- * starts late asks for at most waitSliceMs from then on (the fake waits below end when asked). The old single wait was handed all that was left: a
+ * starts late asks for at most waitSliceMs from then on (these fake waits end when asked). The old one was handed all: a
  * deschedule right after a sample at 0 ms ran it to twice the budget. TB-01 sweep: waitMs 100 and 3000; the clock at the
  * first sample 0, 50, waitMs-10 or waitMs-1; a deschedule of 0, 1, 5, 9, 10, 11, 15, 50, 500, waitMs or waitMs+100 ms
  * before the 1st, 2nd or 5th wait; the process ending never, at 5 ms, at waitMs-1 or at waitMs+5. Every wait asks at most
