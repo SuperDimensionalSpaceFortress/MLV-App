@@ -466,7 +466,7 @@ struct StalledWorkerOps : LiveR4Ops
     double cleanMs = 0.0;
     double visit( uint64_t frame )
     {
-        if( frame == 4 && cleanMs == 0.0 ) cleanMs = lastCallMs;   // the clean render was the call before the first visit
+        if( frame == 4 ) cleanMs = std::max( cleanMs, lastCallMs );   // the call before the first visit was the clean render
         if( frame != 5 || !waitCacheIdle( video, 20000 ) ) return LiveR4Ops::visit( frame );
         std::atomic<bool> begun( false );
         std::thread release( [&]
