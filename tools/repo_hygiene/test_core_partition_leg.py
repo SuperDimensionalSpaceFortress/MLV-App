@@ -2947,14 +2947,17 @@ $hb = $hb.Replace($cat, '$cpFakeCat')
 # exactly what it asked for: the helper's own poll sleep and the pauses this fixture injects. So its stamps and its verdict are the polls and stalls it
 # decided on, and time the host takes from it is in neither.
 # A clock read or wait the counted clock does not count would let uncounted time back in, and a list of refused ones always has one more spelling (a quoted
-# .'Join'(), a second stopwatch, the poll sleep inside a loop, a busy loop with no call at all: adversary 27cdb2ef A1-A3). So the body is allowed only as it
-# is: its text, CR stripped, must hash to the pin below, and it is checked before any fixture-only hold is added. A change to the helper is refused here:
-# check that every wait and clock read it adds is one the counted clock counts, then pin the digest the refusal prints.
+# .'Join'(), a second stopwatch, the poll sleep inside a loop, a busy loop with no call at all: adversary 27cdb2ef A1-A3). So the helper's generator text,
+# the three spliced functions (one of them could redefine Start-Sleep) and the body, is allowed only as it is: it must hash to the pin below, and it is
+# checked before any fixture-only hold is added. Only CRLF is read as LF: a lone CR ends a PowerShell line, so it stays in the text (adversary ea7fcedd
+# A1, A3). A change to any of the four is refused here: check that every wait and clock read it adds is one the counted clock counts, then pin the digest
+# the refusal prints.
 # $cpCounted $false leaves the helper on the host's clocks, for a test of those clocks themselves (R11_HELPER_BASE_DRIVER).
 $cpCounted = $true
+$cpFns = (@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n"
 if ($cpCounted) {
-    $hbSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($hb.Replace("`r", ''))))
-    if ($hbSha -cne 'A6B3371E0350749FB12E0C96C24D33B08EE431BFD2E8FD048CDEBFF16888C5AA') { throw "the helper body is not the pinned one (sha256 $hbSha)" }
+    $hbSha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($cpFns + "`n" + $hb).Replace("`r`n", "`n"))))
+    if ($hbSha -cne 'C76B82AD388FBE82877A3F1EADF09DF6EE8FE5CAC5EE2604E78B5F0B6CBAF279') { throw "the helper body is not the pinned one (sha256 $hbSha)" }
     $hb = ($hb -replace '\[DateTime\]::UtcNow|\$dt::UtcNow', '(Get-CpNow)').Replace('$cw = [Diagnostics.Stopwatch]::StartNew()', '$cw = New-CpWatch')
     if ($hb -match 'UtcNow|::Now\b|StartNew|Get-Date|TickCount' -or [regex]::Matches($hb, 'GetTimestamp').Count -ne 1 -or -not $hb.Contains('$cw = New-CpWatch')) { throw 'the helper reads a clock the counted clock does not replace' }
 }
@@ -3022,7 +3025,7 @@ $global:cpP | Add-Member -MemberType ScriptProperty -Name ProcessorAffinity -Val
     [int64]4095 }
 function Get-Process { [CmdletBinding()] param([string]$Name, [int]$Id) if ($PSBoundParameters.ContainsKey('Id')) { return (@($global:cpP, $global:cpQ) | Where-Object { $null -ne $_ -and $_.Id -eq $Id }) }; if (-not $global:cpF.stopped -and $global:cpF.sw.ElapsedMilliseconds -lt $global:cpF.exitAt) { if ($env:CP_ENUM_DELAY_MS -and -not $global:cpF.enumDelayed) { $global:cpF.enumDelayed = $true; Start-Sleep -Milliseconds ([int]$env:CP_ENUM_DELAY_MS) }; Wait-CpHost 'enum'; $global:cpP } }
 '@
-$src = $prelude + "`n" + ((@('Format-CorePartitionMask', 'Get-CorePartitionTopology', 'Test-CorePartitionMaskClass') | ForEach-Object { $fn[$_] }) -join "`n")
+$src = $prelude + "`n" + $cpFns
 $src = $src + "`n" + $hb
 $out = [ordered]@{}
 foreach ($mode in @('delayed', 'tight')) {
@@ -3664,22 +3667,32 @@ class CorePartitionR10Tests(unittest.TestCase):
         self.check_r14b_a1(self.drive("r14b-a1-host-pause", R14B_UNIDENTIFIED_DRIVER, True, {"CP_HOST_PAUSE": "birth=2500,alive-read=2500"}))
 
     def test_b1_rejects_an_uncounted_wait_in_the_helper_body(self) -> None:
-        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r2 (sol r1 blocker, catalogue 'explicit helper wait bypasses counted time'; adversary 27cdb2ef A1-A3): a
-        wait the counted clock does not count, a second real clock, or the poll sleep run more than once a poll would let B1 accept a tight case that
-        master catches. Each is put into the lifted helper body before the guard runs; the guard must refuse every one before launching a helper."""
-        hook = "$hb = $hb.Replace($cat, '$cpFakeCat')\n"
-        stop = "foreach ($mode in @('delayed', 'tight')) {"
-        self.assertEqual(B1_DRIVER.count(hook), 1, "B1_DRIVER changed shape near the category stub")
-        self.assertEqual(B1_DRIVER.count(stop), 1, "B1_DRIVER changed shape near the mode loop")
-        mutant = B1_DRIVER.replace(
-            hook,
-            hook
-            + "$wa = [string]$env:CP_MUTANT_AT\n"
-            + "if ([regex]::Matches($hb, [regex]::Escape($wa)).Count -ne 1) { throw 'the wait-mutant anchor changed' }\n"
-            + "$hb = $hb.Replace($wa, [string]$env:CP_MUTANT_AS)\n",
-        ).replace(stop, "throw 'GUARD_DID_NOT_REJECT'\n" + stop)
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 r2 (sol r1 blocker, catalogue 'explicit helper wait bypasses counted time'; adversary 27cdb2ef A1-A3 and
+        ea7fcedd A1, A3): a wait the counted clock does not count, a second real clock, the poll sleep run more than once a poll or cut short by a lone
+        CR, or a changed spliced function would let B1 accept a tight case that master catches. The driver's own guard block, sliced out of B1_DRIVER,
+        judges each in one process with no helper launched; the unchanged text, first, is the control it must accept."""
+        start = "$cpCounted = $true\n"
+        end = "# The load worker is a real thread."
+        self.assertEqual((B1_DRIVER.count(start), B1_DRIVER.count(end)), (1, 1), "B1_DRIVER changed shape around its guard block")
+        head, tail = B1_DRIVER.split(start)
+        judge = r"""
+$base = $hb; $baseFns = $fn.Clone()
+foreach ($m in ([IO.File]::ReadAllText($env:CP_MUTANTS) | ConvertFrom-Json)) {
+    $hb = $base; $fn = $baseFns.Clone()
+    if ($m.at) {
+        $text = if ($m.target) { [string]$fn[$m.target] } else { $hb }
+        if ([regex]::Matches($text, [regex]::Escape($m.at)).Count -ne 1) { throw "the wait-mutant anchor changed: $($m.at)" }
+        $text = $text.Replace($m.at, $m.becomes)
+        if ($m.target) { $fn[$m.target] = $text } else { $hb = $text }
+    }
+    try {
+""" + start + tail.split(end)[0] + r"""
+        'accepted'
+    } catch { ([string]$_.Exception.Message -split "`n")[0] }
+}
+"""
         script = self.tmp / "b1-uncounted-wait.ps1"
-        script.write_text(LIFT + mutant, encoding="utf-8")
+        script.write_text(LIFT + head + judge, encoding="utf-8")
         gone = "$q.r.goneUtcTicks = & $clk"
         waits = (
             "[Threading.Thread]::Sleep(1200); ",
@@ -3700,13 +3713,22 @@ class CorePartitionR10Tests(unittest.TestCase):
         mutants.append((clock, second))
         mutants += [(poll, f"foreach ($unused in 1..{n}) {{\n            {poll}\n        }}") for n in range(2, 7)]
         mutants.append((poll, "Start-Sleep -m 999"))
-        for at, becomes in mutants:
-            with self.subTest(becomes=becomes.strip()):
-                env = {"CP_GEN": str(GENERATOR), "CP_DIR": str(self.tmp), "CP_MUTANT_AT": at, "CP_MUTANT_AS": becomes}
-                proc = run_pwsh(["-File", str(script)], env_extra=env)
-                self.assertNotEqual(proc.returncode, 0, f"uncounted wait was accepted: {becomes!r}")
-                out = proc.stdout + proc.stderr
-                self.assertIn("the helper body is not the pinned one", out, f"wrong failure for {becomes!r}: {out[-1000:]}")
+        # a lone CR at every position of the poll statement: PowerShell ends the line there
+        mutants += [(poll, poll[:at] + "\r" + poll[at:]) for at in range(len(poll))]
+        rows = [{"at": "", "becomes": "", "target": ""}] + [{"at": at, "becomes": becomes, "target": ""} for at, becomes in mutants]
+        for name in ("Format-CorePartitionMask", "Get-CorePartitionTopology", "Test-CorePartitionMaskClass"):
+            rows.append({"at": f"function {name}", "becomes": f"[Threading.Thread]::Sleep(1200); function {name}", "target": name})
+        override = "function global:Start-Sleep([int]$Milliseconds) { [Threading.Thread]::Sleep($Milliseconds + 1200) }\n"
+        rows.append({"at": "function Get-CorePartitionTopology", "becomes": override + "function Get-CorePartitionTopology", "target": "Get-CorePartitionTopology"})
+        listed = self.tmp / "b1-uncounted-wait.json"
+        listed.write_text(json.dumps(rows), encoding="utf-8")
+        proc = run_pwsh(["-File", str(script)], env_extra={"CP_GEN": str(GENERATOR), "CP_DIR": str(self.tmp), "CP_MUTANTS": str(listed)})
+        said = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual((proc.returncode, len(said)), (0, len(rows)), f"the guard did not judge every row: {proc.stdout[-1500:]}{proc.stderr[-1500:]}")
+        self.assertEqual(said[0], "accepted", "the unchanged helper text was refused")
+        for row, verdict in zip(rows[1:], said[1:]):
+            with self.subTest(target=row["target"] or "body", becomes=row["becomes"].strip()):
+                self.assertTrue(verdict.startswith("the helper body is not the pinned one"), f"uncounted wait was not refused by the pin: {verdict}")
 
     def test_the_b1_doubles_exit_waits_for_the_load_worker_across_every_worker_delay_and_poll_phase(self) -> None:
         """CORE-PARTITION-R14B-A1A-TIMING-1 r2, TIMING_SWEEP over the double's exit gate on a fake clock: the worker's first-pass delay 0..36000 ms (500 ms
