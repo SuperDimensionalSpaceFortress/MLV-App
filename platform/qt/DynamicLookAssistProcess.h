@@ -678,8 +678,13 @@ private:
         if (job.openClip && openIndex != Sampler::clipIndex(&job.openClip->clip))
             return fallback(QStringLiteral("clip_changed"));
 
+        const int totalFrames = int(open.read->clip.frames);
+        if (totalFrames <= 0) return fallback(QStringLiteral("request_rejected"));
         Request request;
         request.job = job;
+        // The sampler bounds the cut to the clip. The child is asked for that cut, and its reply must fit it.
+        request.job.cutIn0 = qBound(0, job.cutIn0, totalFrames - 1);
+        request.job.cutOut0 = qBound(request.job.cutIn0, job.cutOut0, totalFrames - 1);
         request.generation = job.generation;
         request.nonce = QUuid::createUuid().toByteArray(QUuid::Id128);
         const auto parts = Source::identity(openStamp);
@@ -757,13 +762,9 @@ private:
         Delivery delivery(packet, pid, openIndex);
         if (!delivery.take(frames.replyBytes(), request, parts, writer, outcome.curve, measurement))
             return fallback(QStringLiteral("bad_reply"));
-        const int totalFrames = int(open.read->clip.frames);
-        if (totalFrames <= 0) return fallback(QStringLiteral("bad_reply"));
-        const int clampedCutIn = qBound(0, job.cutIn0, totalFrames - 1);
-        const int clampedCutOut = qBound(clampedCutIn, job.cutOut0, totalFrames - 1);
         const int anchorFrame = qBound(0, job.anchorKeyframe.frameIndex, totalFrames - 1);
-        const std::vector<int> sampleFrames =
-            lookassist::lookAssistDynamicSampleFrames(clampedCutIn, clampedCutOut, open.frameRate, job.config);
+        const std::vector<int> sampleFrames = lookassist::lookAssistDynamicSampleFrames(
+            request.job.cutIn0, request.job.cutOut0, open.frameRate, job.config);
         int64_t nonAnchorCount = 0;
         for (int f : sampleFrames)
             if (f != anchorFrame) ++nonAnchorCount;
