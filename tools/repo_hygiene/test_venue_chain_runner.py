@@ -755,6 +755,18 @@ class VenueChainRunnerTests(unittest.TestCase):
                 self.assert_deadline_fall_through(r)
                 self.assertNotIn("QUIET_RATE_TABLE", log)
 
+    def test_r9_the_gate_log_reader_takes_no_flag_and_an_end_of_any_kind(self) -> None:
+        """Adversary A1 and A2 on a73aa2a5. A1: PowerShell binds no $null to a [ref] parameter, a default included, so the exported reader refused every call without -DeadlineSeen. A2: the end was
+        compared by its raw ticks, so a Local time was off by the host's UTC offset. Every kind now names the same instant (one with no kind is UTC, as ConvertTo-VenueUtc reads it):
+        2 h ahead every record is read, 1 min ago none is and the flag says so. (A2 is RED only on a host whose zone is not UTC.)"""
+        log = self.case / "kinds-gate.log"
+        log.write_text("PROBE venue-quiet-probe-20261008T091512345Z bachelor samples=45/45/45 mean=45.0% state=BUSY x\n", encoding="utf-8")
+        got = pwsh_text(f"$ErrorActionPreference = 'Stop'; Import-Module '{MODULE}' -DisableNameChecking; $a = @{{ Venue = 'bachelor'; Path = '{log}' }}; $o = @(); "
+                        "$n = (ConvertFrom-VenueGateLog @a).Count; $o += \"no-end $n\"; $n = (ConvertFrom-VenueGateLog @a -NotAfterUtc ([DateTime]::UtcNow.AddHours(2))).Count; $o += \"no-flag $n\"; "
+                        "foreach ($min in 120, -1) { $u = [DateTime]::UtcNow.AddMinutes($min); foreach ($e in $u, $u.ToLocalTime(), [DateTime]::SpecifyKind($u, 'Unspecified')) { "
+                        "$f = $false; $n = (ConvertFrom-VenueGateLog @a -NotAfterUtc $e -DeadlineSeen ([ref]$f)).Count; $o += \"$min $($e.Kind) $n $f\" } }; $o -join '; '")
+        self.assertEqual(got, "no-end 1; no-flag 1; 120 Utc 1 False; 120 Local 1 False; 120 Unspecified 1 False; -1 Utc 0 True; -1 Local 0 True; -1 Unspecified 0 True")
+
     def instrumented_copy(self) -> Path:
         """A runner copy of this case's own (unmutated, its claim attempts counted), for a row that edits a module beside it."""
         return self.mutated_runner("\n$suppSpecReadCapSec = 30.0 ", "\n$suppSpecReadCapSec = 30.0 ", count=1)
@@ -1709,7 +1721,7 @@ class VenueChainRunnerTests(unittest.TestCase):
         # VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r9: the sticky flag and the stop cause are one record, published once by the look that finds the bound over (both clocks read
         # once, the wall clock last, no clock read before the record and no loop)
         self.assertRegex(bound, r"bool Ended\(long minTicks, out long left\) \{\s*left = 0;\s*if \(Cause != 0\) \{ return true; \}\s*long cap = capMs - sw\.ElapsedMilliseconds;\s*"
-                                r"long end = notAfter > 0 \? notAfter - DateTime\.UtcNow\.Ticks : long\.MaxValue;\s*if \(cap > 0 && end >= minTicks\) \{[^}]*return false; \}\s*"
+                                r"long end = notAfter > 0 \? notAfter - DateTime\.UtcNow\.Ticks : long\.MaxValue;\s*if \(cap > 0 && end >= minTicks && Cause == 0\) \{[^}]*return false; \}\s*"
                                 r"System\.Threading\.Interlocked\.CompareExchange\(ref state, end < TimeSpan\.TicksPerMillisecond \? StopDeadline : StopCap, 0\);\s*return true;\s*\}")
         self.assertRegex(bound, r"public bool Over\(\) \{ long left; return Ended\(1, out left\); \}")
         self.assertRegex(bound, r"public int LeftMs\(\) \{ long left; Ended\(TimeSpan\.TicksPerMillisecond, out left\); return ")
@@ -3258,7 +3270,8 @@ class VenueChainSupplementaryTests(unittest.TestCase):
     static void Meet() { if (raceSeen) { raceSeen = false; raceAt = -1; Raced = true; Finish(); } }
     // one tick passes and the worker runs to its end (the race, or the driver once the answer is back)
     public static void Finish() { mono += 1; gate.Set(); try { last.Wait(); } catch (AggregateException) { } }
-    public static long MonoRead() { Meet(); long m = mono; if (monoPauses > 0 && mono >= monoPauseAt) { monoPauses--; mono += monoPauseBy; } return m; }
+    public static Action Between;   // r9: runs once, inside the next Stopwatch read (another thread's work while this look is under way)
+    public static long MonoRead() { Meet(); Action act = Between; Between = null; if (act != null) { act(); } long m = mono; if (monoPauses > 0 && mono >= monoPauseAt) { monoPauses--; mono += monoPauseBy; } return m; }
     static long blipAt = -1; static long blipReads;
     // r9: from `at` on the next `reads` wall-clock reads show a clock one hour ahead, then it is back; EndBlip takes it back now
     public static void Blip(long at, long reads) { blipAt = at; blipReads = reads; }
@@ -3339,7 +3352,7 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
         "$($a.state)/$($a.stop)"
     } else {
         $b = [VenueLegSpecNative+Bound]::new([int]$p.cap, $(if ($null -eq $p.end) { [long]0 } else { [VcClock]::UtcNow.Ticks + [long]$p.end }))
-        @(foreach ($op in $p.ops) { if ($op -is [string]) { "$(if ($op -ceq 'over') { $b.Over() } elseif ($op -ceq 'left') { $b.LeftMs() } elseif ($op -ceq 'now') { [VcClock]::Mono / 10000 } else { $b.Cause })" } else { [VcClock]::Advance([long]$op) } }) -join ' '
+        @(foreach ($op in $p.ops) { if ($op -is [string]) { "$(if ($op -ceq 'over') { $b.Over() } elseif ($op -ceq 'left') { $b.LeftMs() } elseif ($op -ceq 'now') { [VcClock]::Mono / 10000 } elseif ($op -ceq 'other-sees-the-end') { [VcClock]::Between = { [VcClock]::Advance(1); $null = $b.Over(); [VcClock]::Advance(1) }; '-' } else { $b.Cause })" } else { [VcClock]::Advance([long]$op) } }) -join ' '
     }
 }
 """
@@ -3561,6 +3574,12 @@ foreach ($p in ([IO.File]::ReadAllText($PointsFile) | ConvertFrom-Json -NoEnumer
         }
         points = [{"kind": "bound", "cap": cap, "end": end, "at": [a for a, _ in steps], "by": [b for _, b in steps], "worker": [-1, 0, 0], "ops": ops}
                   for cap, end, steps, ops, _ in cases.values()]
+        # adversary A4 on a73aa2a5: this look has read "running"; the other thread then sees the end (the clock is an hour ahead for one tick), records it and gives up; this look's own
+        # clock readings are live again. It answers the record, not its readings.
+        for op, over in (("over", "True"), ("left", "0")):
+            cases[f"recorded-by-the-other-thread-during-this-look-{op}"] = (30_000, 120_000 * ms, ((1_000 * ms + 1, hour), (1_000 * ms + 2, 0)), (), f"- {over} 2 True 2")
+            points.append({"kind": "bound", "cap": 30_000, "end": 120_000 * ms, "at": [1_000 * ms + 1, 1_000 * ms + 2], "by": [hour, 0], "worker": [-1, 0, 0],
+                           "ops": [1_000 * ms, "other-sees-the-end", op, "cause", "over", "cause"]})
         # adversary A2 on 6c0b222f: "not over" is answered from ONE wall-clock read, the last thing before the answer. Suspended 2 ms after every read, a look that reads again and again
         # answered "not over" at 101 ms, past the end at 100 ms, from a reading taken at 99 ms.
         cases["not-over-comes-from-one-wall-read"] = (0, 0, (), (), "False 83")

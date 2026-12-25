@@ -817,8 +817,9 @@ function ConvertFrom-VenueGateLog {
     -DeadlineSeen (r9, adversary A5 on 41fa4fbd) is set to $true, and never back, once a look here finds that end passed: before each log and right after its read, also a read
     that throws (the error still goes to the caller). The records are then partial, and a clock that steps back later cannot make them look whole.
     #>
-    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [Nullable[datetime]]$NotAfterUtc = $null, [ref]$DeadlineSeen = $null)
-    $ended = { if ($null -eq $NotAfterUtc -or [DateTime]::UtcNow -lt $NotAfterUtc) { return $false }; if ($null -ne $DeadlineSeen) { $DeadlineSeen.Value = $true }; $true }
+    param([AllowEmptyCollection()][string[]]$Path = @(), [Parameter(Mandatory)][string]$Venue, [Nullable[datetime]]$NotAfterUtc = $null, [ref]$DeadlineSeen = ([ref]$false))
+    $NotAfterUtc = ConvertTo-VenueUtc $NotAfterUtc   # (a Local time is compared as the instant it names, not by its ticks)
+    $ended = { if ($null -eq $NotAfterUtc -or [DateTime]::UtcNow -lt $NotAfterUtc) { return $false }; $DeadlineSeen.Value = $true; $true }
     $rx = [regex]'^PROBE (venue-quiet-probe-(\d{8}T\d{6})\d{3}Z) (\S+) samples=\S+ mean=(\S+) state=(QUIET|BUSY|UNKNOWN)\b'
     $seen = @{}
     $records = [System.Collections.Generic.List[object]]::new()

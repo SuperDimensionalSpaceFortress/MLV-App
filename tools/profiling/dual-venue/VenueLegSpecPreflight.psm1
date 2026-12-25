@@ -100,7 +100,8 @@ public static class VenueLegSpecNative {
         // VENUE-CHAIN-SUPP-REREAD-TIMEOUT-CLASS-1 r9 (adversary A1-A3 on 41fa4fbd): ONE record says whether the bound is over and which end stopped it: 0 running, StopCap or
         // StopDeadline. One look (Ended) reads each clock once, the wall clock last, decides both from those two readings and publishes them in one compare-and-exchange; no clock is
         // read in between and nothing loops. The first published value never changes, so it is STICKY (r4 pass 7 A11: a wall clock stepped back afterwards never lets the worker
-        // start a read or a census step its caller already timed out). An end counts as seen from that publication on.
+        // start a read or a census step its caller already timed out). An end counts as seen from that publication on: a look
+        // whose own readings are live still answers a record another thread published meanwhile (it asks for the record again, last).
         // THE RULE: the look that finds the bound over names the cause. Both ends passed in that one sample (also a wall end less than 1 ms away: the wait counts whole
         // milliseconds) is the deadline's. A thread that sleeps across both ends before, or inside, its look cannot know which came first; the answer is then the deadline too.
         int state;
@@ -112,7 +113,7 @@ public static class VenueLegSpecNative {
             if (Cause != 0) { return true; }
             long cap = capMs - sw.ElapsedMilliseconds;
             long end = notAfter > 0 ? notAfter - DateTime.UtcNow.Ticks : long.MaxValue;
-            if (cap > 0 && end >= minTicks) { left = Math.Min(cap, end / TimeSpan.TicksPerMillisecond); return false; }
+            if (cap > 0 && end >= minTicks && Cause == 0) { left = Math.Min(cap, end / TimeSpan.TicksPerMillisecond); return false; }
             System.Threading.Interlocked.CompareExchange(ref state, end < TimeSpan.TicksPerMillisecond ? StopDeadline : StopCap, 0);
             return true;
         }
