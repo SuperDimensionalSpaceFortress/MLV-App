@@ -6387,9 +6387,9 @@ TEST(LookAssistScene, ACalibrationPreviewAtOrAfterTheLimitIsLeftToTheTimeout)
     const int to = src.indexOf( QStringLiteral("m_dynamicAutoCalibrationReadyConnection = connect("), from );
     ASSERT_TRUE( from > 0 && to > from );
     const QString handler = src.mid( from, to - from );
-    ASSERT_EQ( 1, handler.count( QStringLiteral("waitTimer->elapsed()") ) );
+    ASSERT_EQ( 1, handler.count( QStringLiteral("waited()") ) );
     ASSERT_TRUE( handler.contains( QStringLiteral(
-        "const qint64 waitedMs = waitTimer->elapsed(); "
+        "const qint64 waitedMs = waited(); "
         "if( !look_assist_lifecycle::takeCalibrationPreview( *finished, waitedMs, waitBoundMs ) ) return; "
         "clearDynamicAutoCalibrationWait();") ) );
     ASSERT_TRUE( handler.contains( QStringLiteral(".arg( static_cast<qulonglong>( waitedMs ) )") ) );
@@ -6436,16 +6436,70 @@ TEST(LookAssistScene, ACalibrationPreviewAfterThePreparationEndedRestartsNothing
     ASSERT_TRUE( from > 0 && to > from );
     const QString wait = src.mid( from, to - from );
     ASSERT_TRUE( wait.contains( QStringLiteral(
+        "const auto waitStart = std::chrono::steady_clock::now(); "
+        "const auto waitDeadline = automatedLookWorkDeadline(); "
         "const int waitBoundMs = look_assist_lifecycle::calibrationWaitBoundMs( "
-        "kAutoCalibrationWaitBoundMs, automatedLookWorkDeadline(), std::chrono::steady_clock::now() );") ) );
+        "kAutoCalibrationWaitBoundMs, waitDeadline, waitStart ); "
+        "const auto waited = [waitStart]() -> qint64 { "
+        "return look_assist_lifecycle::calibrationWaitedMs( waitStart, std::chrono::steady_clock::now() ); };") ) );
     ASSERT_EQ( 2, wait.count( QStringLiteral("kAutoCalibrationWaitBoundMs") ) );   // its definition and that one use
-    ASSERT_EQ( 1, wait.count( QStringLiteral("} ); waitTimeoutTimer->start( waitBoundMs );") ) );
+    ASSERT_EQ( 3, wait.count( QStringLiteral("waited()") ) );   // the preview, the timeout and the start of its timer
+    ASSERT_FALSE( wait.contains( QStringLiteral("QElapsedTimer") ) );
+    ASSERT_EQ( 1, wait.count( QStringLiteral(
+        "} ); waitTimeoutTimer->start( static_cast<int>( qMax<qint64>( 1, waitBoundMs - waited() ) ) );") ) );
     ASSERT_EQ( 1, wait.count( QStringLiteral(
         "if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, waitBoundMs ) ) { "
         "const int remainingMs = static_cast<int>( waitBoundMs - qMax<qint64>( 0, waitedMs ) ); "
         "waitTimeoutTimer->start( qMax( 1, remainingMs ) ); return; } *finished = true;") ) );
     ASSERT_EQ( 2, wait.count( QStringLiteral("waitTimeoutTimer->start(") ) );
-    ASSERT_TRUE( wait.indexOf( QStringLiteral("const int waitBoundMs =") ) < wait.indexOf( QStringLiteral("waitTimer->start();") ) );
+    // A preparation that was refused leaves this observer behind. It gives up before it reads the clock or takes the preview.
+    const int orphaned = wait.indexOf( QStringLiteral(
+        "if( look_assist_lifecycle::calibrationWaitOrphaned( waitDeadline, automatedLookWorkDeadline() ) ) "
+        "{ cancelWait( \"preparation_ended\" ); return; }") );
+    ASSERT_TRUE( orphaned > 0 && orphaned < wait.indexOf( QStringLiteral("takeCalibrationPreview(") ) );
+}
+
+// The thread can be held up anywhere between the start of the wait and the preview. Whatever the hold-up, and whatever part of a
+// millisecond each moment falls on, a preview is taken only strictly before the deadline.
+TEST(LookAssistScene, ACalibrationPreviewIsTakenOnlyBeforeTheDeadlineWhateverHoldsTheThreadUp)
+{
+    using namespace look_assist_lifecycle;
+    using Clock = std::chrono::steady_clock;
+    using Us = std::chrono::microseconds;
+    constexpr int bound = 5000;
+    const Clock::time_point start = Clock::time_point( std::chrono::hours( 5 ) ) + Us( 317 );
+    int taken = 0, late = 0;
+    for( const qint64 leftUs : { qint64( 1 ), qint64( 999 ), qint64( 1000 ), qint64( 1001 ), qint64( 100000 ), qint64( 100999 ),
+                                 qint64( 4999999 ), qint64( 5000000 ), qint64( 5000001 ), qint64( 180000000 ) } )
+    {
+        const Clock::time_point deadline = start + Us( leftUs );
+        const int waitBound = calibrationWaitBoundMs( bound, deadline, start );
+        for( const qint64 stallUs : { qint64( 0 ), qint64( 400 ), qint64( 50000 ), qint64( 200000 ) } )
+            for( const qint64 offsetUs : { qint64( -55000 ), qint64( -1001 ), qint64( -1000 ), qint64( -999 ), qint64( -1 ),
+                                           qint64( 0 ), qint64( 1 ), qint64( 5000 ) } )
+            {
+                const Clock::time_point preview = qMax( start + Us( stallUs ), deadline + Us( offsetUs ) );
+                bool finished = false;
+                if( takeCalibrationPreview( finished, calibrationWaitedMs( start, preview ), waitBound ) )
+                {
+                    ASSERT_TRUE( preview < deadline && preview < start + std::chrono::milliseconds( bound ) );
+                    ++taken;
+                }
+                else late += preview >= deadline;
+            }
+    }
+    ASSERT_TRUE( taken > 20 && late > 20 );
+    // The finding: 100 ms left, 50 ms lost before the first reading, a preview 5 ms after the deadline.
+    bool finished = false;
+    const int found = calibrationWaitBoundMs( bound, start + std::chrono::milliseconds( 100 ), start );
+    ASSERT_FALSE( takeCalibrationPreview( finished, calibrationWaitedMs( start, start + std::chrono::milliseconds( 105 ) ), found ) );
+    // Only a preparation that is gone orphans the wait: not editing, which never had a deadline, nor a request that took over.
+    constexpr auto none = Clock::time_point::max();
+    ASSERT_TRUE( calibrationWaitOrphaned( start, none ) );
+    ASSERT_FALSE( calibrationWaitOrphaned( start, start ) );
+    ASSERT_FALSE( calibrationWaitOrphaned( start, start + Us( 1 ) ) );
+    ASSERT_FALSE( calibrationWaitOrphaned( none, none ) );
+    ASSERT_FALSE( calibrationWaitOrphaned( none, start ) );
 }
 
 // What a complete measurement of a cut can give: the anchor alone, or keys from its first to its last frame.
@@ -6516,7 +6570,8 @@ TEST(LookAssistScene, ALateOrForeignMeasurementIsNotInstalledAndTheReplayLinesNa
     // The completion names the inputs of its own sample_start.
     const int complete = src.indexOf( QStringLiteral("QStringLiteral(\"look_assist.dynamic.sample_complete\"),"), install );
     ASSERT_TRUE( complete > install );
-    ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral("open_generation=%14 inputs_sha256=%15\")") ) );
+    ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral(
+        "open_generation=%14 inputs_sha256=%15\" \" raw_black=%16 raw_white=%17 chroma_smooth=%18\")") ) );
     ASSERT_TRUE( src.mid( complete, 1600 ).contains( QStringLiteral(".arg( m_clipOpenGeneration ) .arg( inputsDigest ) );") ) );
     // Play names the RAW levels on screen, which the visual state row before it must have shown.
     const int play = src.indexOf( QStringLiteral("const auto replayEvidence = ") );

@@ -295,7 +295,8 @@ def completion(keys, /, **changed):
     values = {"keyframes": count, "dynamic": int(count > 1), "curve_source": "measured", "measured_keyframes": count,
               "measured_dynamic": int(count > 1), "trim_exp": 0, "trim_temp": 0, "trim_tint": 0, "keys": keys,
               "measured_keys": keys, "curve_sha256": digest(changed.get("keys", keys)), "measured": 1,
-              "binding_sha256": "c" * 64, "open_generation": 3, "inputs_sha256": "a" * 64, **changed}
+              "binding_sha256": "c" * 64, "open_generation": 3, "inputs_sha256": "a" * 64,
+              "raw_black": 20470, "raw_white": 16200, "chroma_smooth": 0, **changed}
     text = " ".join(f"{key}={value}" for key, value in values.items() if value is not None)
     return (sampler_line(values["measured_keys"]) + "\n"
             + line("10.950", "0x1", "look_assist.dynamic.sample_complete", text))
@@ -410,6 +411,23 @@ class DynamicCompletionTests(unittest.TestCase):
         changed = good.replace("play_scale=1", "play_scale=2")
         self.assertTrue(compare.run(changed, changed, require_dynamic=True)["failures"])
         self.assertEqual("differs", compare.run(good, changed, require_dynamic=True)["verdict"])
+
+    def test_a_dark_frame_loaded_after_the_measurement_makes_the_binding_invalid(self):
+        # The id is seeded per process, so it is compared in the player and never written into the digest of two arms.
+        _, replay, _ = self._grade_bindings()
+        check = " ".join(replay.split())
+        self.assertIn("if( live.rawFixesEnabled() && live.darkFrameEnabled() == 1 "
+                      "&& DynamicLookAssistSampler::darkFrameId( m_pMlvObject ) != m_sampledDarkFrame ) "
+                      'return QStringLiteral("invalid");', check)
+        self.assertEqual(1, check.count("darkFrameId("))
+        with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
+            source = " ".join(stream.read().split())
+        self.assertEqual(1, source.count("m_sampledDarkFrame = "))
+        landing = source.split("m_sampledDarkFrame = launchDarkFrame;", 1)
+        self.assertIn("const auto launchDarkFrame = job.liveDarkFrame;", landing[0])
+        self.assertIn(".arg( dynamicReplayBinding( &launchCalibration ) )", landing[1])
+        invalid = self.play.replace("binding_sha256=" + "c" * 64, "binding_sha256=invalid")
+        self.assertTrue(self._failures(self.start, self.done, self.refresh, invalid))
 
     def test_play_scale_comes_from_the_applied_dual_iso_policy(self):
         with open(os.path.join(_ROOT, "platform", "qt", "MainWindow.cpp"), encoding="utf-8") as stream:
@@ -776,7 +794,8 @@ class DynamicCompletionTests(unittest.TestCase):
         values = {"keyframes": "2", "dynamic": "1", "curve_source": "measured", "measured_keyframes": "2",
                   "measured_dynamic": "1", "trim_exp": "0", "trim_temp": "0", "trim_tint": "0", "keys": keys,
                   "measured_keys": keys, "curve_sha256": digest(keys), "measured": "1", "binding_sha256": "c" * 64,
-                  "open_generation": "3", "inputs_sha256": "a" * 64}
+                  "open_generation": "3", "inputs_sha256": "a" * 64,
+                  "raw_black": "20470", "raw_white": "16200", "chroma_smooth": "0"}
         fields = re.findall(r"(\S+)=%(\d+)", form)
         self.assertEqual([(key, str(at)) for at, key in enumerate(values, 1)], fields)
         self.assertEqual(len(values), len(re.findall(r"(?m)^\s*\.arg\(", call)))
@@ -857,10 +876,58 @@ class DynamicCompletionTests(unittest.TestCase):
             state = line("10.960", "0x1", "gui_smoke.visual_state", visual().replace(before, after))
             with self.subTest(after=after):
                 self.assertTrue(self._failures(self.start, self.done, self.refresh, state, self.play))
+                # A change after the landing is not the grade that was measured, even when Play and the screen agree on it.
                 played = self.play.replace(shown, shown.split("=")[0] + "=" + after.split("=")[1])
-                self.assertFalse(self._failures(self.start, self.done, self.refresh, state, played))
+                self.assertTrue(self._failures(self.start, self.done, self.refresh, state, played))
+                landed = completion(self.four_keys, **dict([after.split("=")]))
+                self.assertFalse(self._failures(self.start, landed, self.refresh, state, played))
+                self.assertTrue(self._failures(self.start, landed, self.refresh, self.play))
                 for bad in ("", shown.split("=")[0] + "=x", shown + " " + shown):
                     self.assertTrue(self._failures(self.start, self.done, self.refresh, self.play.replace(shown, bad)))
+                for bad in ("", before.split("=")[0] + "=x", before + " " + before):
+                    done = self.done.replace(before, bad)
+                    self.assertNotEqual(self.done, done)
+                    self.assertTrue(self._failures(self.start, done, self.refresh, self.play))
+
+    def test_a_measured_curve_holds_what_the_builder_gives(self):
+        # One key is the anchor with its own exposure, and equal keys became that one key.
+        for launched, measured in itertools.product((-400, 0, 5, 400), repeat=2):
+            with self.subTest(launched=launched, measured=measured):
+                start = self.start.replace("exp=0", f"exp={launched}")
+                failures = self._failures(start, completion(f"30:{measured}:6000:0"), self.refresh, self.play)
+                self.assertEqual(launched == measured, not failures)
+        for middle in ("", "45:0:6000:0;"):
+            for last, good in (("0:6000:0", False), ("1:6000:0", True), ("0:6010:0", True), ("0:6000:1", True)):
+                with self.subTest(middle=middle, last=last):
+                    failures = self._failures(self.start, completion(f"0:0:6000:0;{middle}90:{last}"), self.refresh, self.play)
+                    self.assertEqual(good, not failures)
+
+    def test_a_play_follows_a_stop_and_keeps_its_grade_until_it_has_started(self):
+        good = (self.start, self.done, self.refresh, self.play)
+        stop = "\n".join(line(*at, "checked=0 action_checked=0 position=5") for at in (
+            ("11.100", "0x1", "play.toggled.begin"), ("11.100", "0x1", "play.toggled.end"),
+            ("11.101", "0x1", "play.triggered.begin"), ("11.101", "0x1", "play.triggered.end")))
+        self.assertTrue(self._failures(*good, self.play))
+        self.assertFalse(self._failures(*good, stop, self.play))
+        self.assertFalse(self._failures(*good, stop, *good))
+        self.assertTrue(self._failures(*good, *good))          # sampled again while it still plays
+        begun = [self.toggle, self.toggled, self.trigger]
+        endings = [line("11.010", "0x1", event, body) for event, body in (
+            ("look_assist.dynamic.toggle", "checked=0"), ("look_assist.toggle.begin", "checked=0"),
+            ("look_assist.toggle.end", "checked=0"), ("look_assist.setSliders.begin", "row=0"),
+            ("look_assist.setSliders.end", "row=0"), ("look_assist.setSliders.frame_ready_apply", "analysis_frame=0"),
+            ("look_assist.toggle.frame_ready_apply", "analysis_frame=0"),
+            ("look_assist.dynamic.sample_rejected", "reason=grade_changed"),
+            ("frame_refresh.request", "reason=look-assist-dynamic-off"),
+            ("frame_refresh.request", "reason=playback-scale-factor-change"),
+            ("frame_refresh.request", "reason=playback-quality-mode-change"))] + [self.start]
+        shown = line("11.011", "0x1", "gui_smoke.visual_state", visual())
+        for count in (1, 2, 3):
+            for ending in endings:
+                with self.subTest(count=count, ending=ending):
+                    cut_off = (self.start, self.done, self.refresh, *begun[:count], ending)
+                    found = [f for f in self._failures(*cut_off, shown, *good) if "during the start of a Play" in f]
+                    self.assertTrue(found)
 
     def test_generated_records_are_accepted_exactly_when_every_part_agrees(self):
         # The oracle knows how each record was made: it never reads the text the reader reads.
@@ -883,14 +950,15 @@ class DynamicCompletionTests(unittest.TestCase):
             elif damage == 4:
                 claimed = "e" * 64
             legal = [key[0] for key in told] == sorted({key[0] for key in told}) and (
-                told[0][0] == anchor if len(told) == 1 else (told[0][0], told[-1][0]) == (0, last))
+                told[0][:2] == [anchor, keys[0][1]] if len(told) == 1 else (told[0][0], told[-1][0]) == (0, last))
             for sealed in (False, True):            # sealed: the digests were made again for the damaged keys
                 text = ";".join(":".join(map(str, key)) for key in told)
                 real = ";".join(":".join(map(str, key)) for key in keys)
                 mark = digest(text if sealed else real)
                 done = completion(text, curve_sha256=mark, inputs_sha256=claimed).replace(
                     "elapsed_ms=1840 curve_sha256=" + digest(text), "elapsed_ms=1840 curve_sha256=" + mark)
-                start = self.start.replace("cut_out=90", f"cut_out={last}").replace("anchor=30", f"anchor={anchor}")
+                start = self.start.replace("cut_out=90", f"cut_out={last}").replace(
+                    "anchor=30 exp=0", f"anchor={anchor} exp={keys[0][1]}")
                 play = self.play.replace("cut_out=91", f"cut_out={last + 1}")
                 expected = legal and claimed == "a" * 64 and (sealed or told == keys)
                 with self.subTest(number=number, damage=damage, sealed=sealed):

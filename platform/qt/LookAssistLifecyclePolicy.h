@@ -431,6 +431,20 @@ inline int calibrationWaitBoundMs( int boundMs, std::chrono::steady_clock::time_
     return static_cast<int>( qBound( qint64( 0 ), left, qint64( boundMs ) ) );
 }
 
+// How long that wait has lasted, from the same reading its limit was made from. Both round down, so a wait that is not over by
+// this number has not reached the deadline either, however long the thread was held up in between.
+inline qint64 calibrationWaitedMs( std::chrono::steady_clock::time_point start, std::chrono::steady_clock::time_point now )
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>( now - start ).count();
+}
+
+// The preparation that asked for the sample has ended while the wait went on: it had a deadline, and now there is none.
+inline bool calibrationWaitOrphaned( std::chrono::steady_clock::time_point asked, std::chrono::steady_clock::time_point current )
+{
+    constexpr auto none = std::chrono::steady_clock::time_point::max();
+    return asked != none && current == none;
+}
+
 // The grade a sample was measured on, against the grade on screen now. Unknown: the live grade cannot be read, or its
 // Dual ISO calibration is still pending.
 enum class SampledGrade { Same, Unknown, Changed };

@@ -75,9 +75,11 @@ _INPUT_CHOICES = {
 }
 _PLAY_RUNTIME = ("play_raw", "play_iso", "play_interp", "play_alias",
                  "play_fullres", "play_force_mean", "play_disable_alias", "play_scale")
-# The RAW controls on screen at Play, and the field of the visual state row that must have shown the same value.
+# The RAW controls on screen at Play, and the field of both the completion and the visual state row that must hold the same value.
 _PLAY_CONTROLS = {"play_raw_black": "raw_black", "play_raw_white": "raw_white", "play_chroma": "chroma_smooth"}
 _PLAY_EVENTS = ("play.toggled.begin", "play.toggled.end", "play.triggered.begin", "play.triggered.end")
+# A Play that has begun and has not ended starting. Nothing may take the grade away from under it.
+_PLAY_STARTING = ("starting", "toggled", "triggering")
 _DYNAMIC_EVENTS = ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start", "look_assist.dynamic.sample_complete",
                    "look_assist.dynamic.sampler", "look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end",
                    "frame_refresh.request") + _PLAY_EVENTS
@@ -104,11 +106,15 @@ def _curve_keys(text, first, last):
     return keys
 
 
-def _fits_cut(keys, first, last, anchor):
-    """Mirrors measuredCurveFitsCut: a complete measurement is its anchor alone, or reaches both ends of the cut."""
+def _fits_cut(keys, first, last, anchor, anchor_exposure):
+    """Mirrors measuredCurveFitsCut: a complete measurement is its anchor alone, or reaches both ends of the cut.
+
+    And what buildLookAssistKeyframeCurve gives: the one key is the anchor with its own exposure, and keys that all hold the
+    same values became that one key. The white balance of the anchor stays unchecked: its clip bounds are not in the log.
+    """
     if len(keys) == 1:
-        return keys[0][0] == anchor
-    return keys[0][0] == first and keys[-1][0] == last
+        return keys[0][:2] == (anchor, anchor_exposure)
+    return keys[0][0] == first and keys[-1][0] == last and len({key[1:] for key in keys}) > 1
 
 
 def _curve_sha256(text):
@@ -315,6 +321,8 @@ def dynamic_replay(rows, arm):
     selected = play_selection = None
     launch_raw = launch_inputs = sampler_digest = None
     launch = {}
+    landed = {}
+    playing = False     # from the start of a Play to its Stop, whatever happens to the grade meanwhile
     state = "idle"
     for number, _stamp, event, fields in rows:
         # Reject ambiguous selectors BEFORE filtering for Play or a ready refresh.
@@ -327,26 +335,32 @@ def dynamic_replay(rows, arm):
             if event.startswith("play.triggered.") and fields.get("action_checked") != fields["checked"]:
                 return events, f"{arm}: mismatched Play action at line {number}"
             if fields["checked"] == "0":
-                if state in ("starting", "toggled", "triggering"):
+                if state in _PLAY_STARTING:
                     return events, f"{arm}: interrupted Play at line {number}"
+                playing = False
                 continue
         if event in ("look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end"):
             if fields.get("checked") not in ("0", "1"):
                 return events, f"{arm}: invalid {event}.checked at line {number}"
-            if fields["checked"] == "0":
-                state = "idle"
-        if event == "frame_refresh.request":
-            if not fields.get("reason"):
-                return events, f"{arm}: invalid refresh reason at line {number}"
-            if fields["reason"] in ("look-assist-dynamic-off", "playback-scale-factor-change",
-                                     "playback-quality-mode-change"):
-                state = "idle"
-        if event in ANALYSIS_START_EVENTS or event in ("look_assist.setSliders.begin", "look_assist.setSliders.end"):
+        if event == "frame_refresh.request" and not fields.get("reason"):
+            return events, f"{arm}: invalid refresh reason at line {number}"
+        analysis = event in ANALYSIS_START_EVENTS or event in ("look_assist.setSliders.begin", "look_assist.setSliders.end")
+        ended = (analysis or event in ("look_assist.dynamic.sample_rejected", "look_assist.dynamic.sample_start")
+                 or (event in ("look_assist.dynamic.toggle", "look_assist.toggle.begin", "look_assist.toggle.end")
+                     and fields["checked"] == "0")
+                 or (event == "frame_refresh.request"
+                     and fields["reason"] in ("look-assist-dynamic-off", "playback-scale-factor-change",
+                                              "playback-quality-mode-change")))
+        if ended:
+            # A later good chain cannot repair a Play that lost its grade while it started.
+            if state in _PLAY_STARTING:
+                return events, f"{arm}: {event} during the start of a Play at line {number}"
             state = "idle"
+        if analysis:
             selected = None
             continue
         if event == VISUAL_STATE_EVENT:
-            if state in ("starting", "toggled", "triggering"):
+            if state in _PLAY_STARTING:
                 return events, f"{arm}: ambiguous selection during Play at line {number}"
             selected = fields
             keys = DYNAMIC_INPUT_FIELDS
@@ -357,7 +371,6 @@ def dynamic_replay(rows, arm):
             if int(fields["raw_black"]) >= 10 * int(fields["raw_white"]):
                 return events, f"{arm}: invalid RAW level order at line {number}"
         elif event == "look_assist.dynamic.sample_rejected":
-            state = "idle"
             continue
         elif event == "look_assist.dynamic.sample_start":
             launch_raw = fields.get("raw_fixes_enabled")
@@ -386,7 +399,9 @@ def dynamic_replay(rows, arm):
             continue
         elif event == "look_assist.dynamic.sample_complete":
             keys = ("keyframes", "dynamic", "measured_keyframes", "measured_dynamic", "trim_exp", "trim_temp", "trim_tint",
-                    "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256", "inputs_sha256")
+                    "curve_source", "keys", "measured_keys", "curve_sha256", "binding_sha256", "inputs_sha256",
+                    ) + tuple(_PLAY_CONTROLS.values())
+            landed = fields
             binding = fields.get("binding_sha256")
             generation = fields.get("open_generation")
             if (fields.get("measured") != "1" or not re.fullmatch(r"0|[1-9][0-9]{0,19}", generation or "")
@@ -409,8 +424,8 @@ def dynamic_replay(rows, arm):
                     or fields.get("measured_keyframes") != str(len(sampled))
                     or fields.get("measured_dynamic") != str(int(len(sampled) > 1))):
                 return events, f"{arm}: missing or invalid curve keys at line {number}"
-            if not _fits_cut(sampled, cut_in, cut_out, anchor):
-                return events, f"{arm}: the measured keys are neither the anchor nor the whole cut at line {number}"
+            if not _fits_cut(sampled, cut_in, cut_out, anchor, launch["exp"]):
+                return events, f"{arm}: the measured keys are neither the anchor nor a curve over the cut at line {number}"
             if sampler_digest != _curve_sha256(fields["measured_keys"]):
                 return events, f"{arm}: the sampler record contradicts the measured keys at line {number}"
             if fields.get("curve_sha256") != _curve_sha256(fields["keys"]):
@@ -443,6 +458,9 @@ def dynamic_replay(rows, arm):
             keys = ("position",)
             if state not in ("refreshed", "played"):
                 return events, f"{arm}: Play at line {number} preceded dynamic completion or refresh request"
+            if playing:
+                return events, f"{arm}: Play at line {number} without a Stop after the one before"
+            playing = True
             position = _int_or_none(fields.get("position"))
             if (fields.get("file_loaded") != "1" or fields.get("cut_in") != str(cut_in + 1)
                     or fields.get("cut_out") != str(cut_out + 1)):
@@ -477,8 +495,8 @@ def dynamic_replay(rows, arm):
                     return events, f"{arm}: invalid runtime {key} at line {number}"
             if not _runtime_matches_selection(play_selection, fields):
                 return events, f"{arm}: runtime Dual ISO contradicts selected controls at line {number}"
-            if any(fields.get(key) != play_selection.get(shown) for key, shown in _PLAY_CONTROLS.items()):
-                return events, f"{arm}: the RAW levels at Play are not those shown at line {number}"
+            if any(not fields.get(key) == landed.get(shown) == play_selection.get(shown) for key, shown in _PLAY_CONTROLS.items()):
+                return events, f"{arm}: the RAW levels at Play are not those measured and shown at line {number}"
             if (state != "triggering" or fields.get("play_raw") != launch_raw
                     or fields.get("binding_sha256") != binding or fields.get("open_generation") != generation
                     or _int_or_none(fields.get("position")) != play_position):

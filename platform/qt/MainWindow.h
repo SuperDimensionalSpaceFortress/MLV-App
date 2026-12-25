@@ -1332,6 +1332,7 @@ private:
     // LOOK-ASSIST-DYNAMIC-1: active keyframe curve & background sampler for Dynamic Look Assist.
     lookassist::LookAssistKeyframeCurve m_activeDynamicLookCurve;
     const void *m_activeDynamicLookReceipt = nullptr;
+    QByteArray m_sampledDarkFrame;   // the external dark frame the landed curve was measured with; empty when it used none
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
     uint64_t m_failedAutomatedLookGeneration = 0;
     look_assist_lifecycle::CompletedLookSample m_completedLookSample;
