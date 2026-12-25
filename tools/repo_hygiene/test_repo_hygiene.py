@@ -4132,7 +4132,8 @@ class RepoHygieneTests(unittest.TestCase):
         self.assertFalse(old_run.exists())
 
     def test_generated_report_apply_ignores_the_clock_and_refuses_real_changes(self) -> None:
-        repo = self.init_repo()
+        # Resolved: the patched open and scandir below compare paths, and TEMP can be an 8.3 short name.
+        repo = self.init_repo().resolve()
         config_path = repo / "tools" / "repo-hygiene" / "hygiene.config.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
         config["thresholds"].update(generated_run_retention_days=0, generated_run_keep_latest=0)
