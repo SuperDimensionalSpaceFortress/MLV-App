@@ -7176,6 +7176,9 @@ function Test-DvExportReceiptValid {
             $derived = Get-DvExportOutcome -ResultToken ([string](Get-DvProp $umRun 'resultToken')) -ExitCode ([int]$exit) -Evidence $ev -Criteria $criteria
             if (-not (Test-DvOrdinalIn $derived.outcome @('PASS', 'FAIL'))) { $Invalid.Add("OUTCOME_NOT_DERIVABLE: the export evidence derives $($derived.outcome) ($($derived.detail)), which is not a PASS/FAIL signal") }
             elseif ($derived.outcome -cne $Outcome) { $Invalid.Add("OUTCOME_NOT_DERIVED: the export evidence and the leg's criteria derive $($derived.outcome) but the receipt says $Outcome") }
+            elseif (-not (Test-DvUnreadableNote -Detail ([string](Get-DvProp $Receipt 'outcomeDetail')) -DerivedNote $(if ($null -ne $derived.criteria) { $derived.criteria.unreadableNote } else { '' }))) {
+                $Invalid.Add("OUTCOME_DETAIL_UNREADABLE_NOTE_NOT_DERIVED: the receipt's outcomeDetail carries a METRICS_UNREADABLE note the export evidence and the leg's criteria do not derive")
+            }
         }
     }
     elseif ($Invalid.Count -eq 0 -and $Incomplete.Count -eq 0) {
@@ -7653,6 +7656,7 @@ function Test-DvReceiptValid {
         }
         if ($production -and $null -ne $spec -and $null -ne $resolved -and $invalid.Count -eq 0) {
             $expected = $resolved.outcome
+            $derivedNote = ''
             if ($expected -eq 'CAPTURED') {
                 $role = [string](Get-DvProp (Get-DvProp $Receipt 'venue') 'role')
                 # the criteria are selected by the backend the HASHED run used (== the receipt's, or this receipt is already INVALID above)
@@ -7670,6 +7674,7 @@ function Test-DvReceiptValid {
                 $tailNote = [string](Get-DvProp $validatorCriteriaMetrics 'conformTailInFlightCreditNote')
                 if ($tailUnreadable -ne '' -and $null -ne $validatorCriteriaMetrics.PSObject.Properties['conformTailUnpaintedAtCloseFrames'] -and $tailNote.StartsWith('TAIL_VISUAL_UNREADABLE', [StringComparison]::Ordinal)) { throw "DVE_TAIL_VISUAL_UNREADABLE the post-close tail evidence '$tailUnreadable' could not be re-read: $([string](Get-DvProp $tailVisual 'refused'))" }
                 $verdict = Test-DvCriteria -Criteria $criteria -Metrics $validatorCriteriaMetrics
+                $derivedNote = $verdict.unreadableNote
                 # r4 (adversary A8 on eabccd6c): a tail credit the criteria were judged with is on record in the stored outcomeDetail (Invoke-VenueLeg.ps1 appends
                 # Get-DvTailCreditDetail; the writer may only PREFIX it, ADVISORY), so a receipt that drops the suffix is refused, whatever its outcome
                 $tailCreditSuffix = Get-DvTailCreditDetail -CriteriaMetrics $validatorCriteriaMetrics
@@ -7694,6 +7699,9 @@ function Test-DvReceiptValid {
                 if (-not $scaleVerdict.honoured) { $expected = 'SCALE_NOT_HONOURED' }
             }
             if ($expected -cne $outcome) { $invalid.Add("OUTCOME_NOT_DERIVED: the evidence and the committed criteria derive $expected but the receipt says $outcome") }
+            elseif (-not (Test-DvUnreadableNote -Detail ([string](Get-DvProp $Receipt 'outcomeDetail')) -DerivedNote $derivedNote)) {
+                $invalid.Add("OUTCOME_DETAIL_UNREADABLE_NOTE_NOT_DERIVED: the receipt's outcomeDetail carries a METRICS_UNREADABLE note the evidence and the committed criteria do not derive")
+            }
         }
     }
 
@@ -8215,12 +8223,14 @@ function Test-DvCriteria {
     criteria" (informational), reported as such.
     CORE-PARTITION-NULL-METRIC-OUTCOME-1: `failures` holds every blocking line, measured or not. `unreadable` lists each metric that
     was absent or null once, as {metric, reason}: it was not measured, so its line is no missed target. `failureText` is what a
-    receipt detail says: the failures, then a note naming the unreadable metrics ('' when nothing failed).
+    receipt detail says: the failures, then `unreadableNote`, which names the unreadable metrics ('' when there are none). A name that
+    is no plain token is written as a JSON string (brackets as \u005b / \u005d), and failure text that spells the note's opening is
+    written with `(`, so the note reads back as exactly those names and is the only one in failureText.
     #>
     param($Criteria, $Metrics)
     # (An empty JSON array reaches here as $null; @($null) would be ONE null criterion.)
     $criteriaList = @($Criteria | Where-Object { $null -ne $_ })
-    if ($criteriaList.Count -eq 0) { return [pscustomobject]@{ pass = $true; informational = $true; failures = @(); unreadable = @(); failureText = '' } }
+    if ($criteriaList.Count -eq 0) { return [pscustomobject]@{ pass = $true; informational = $true; failures = @(); unreadable = @(); unreadableNote = ''; failureText = '' } }
     $failures = [System.Collections.Generic.List[string]]::new()
     # one {metric, reason} per unreadable metric, in criteria order (names compared without case, as the metric lookup does)
     $unreadable = [System.Collections.Generic.List[object]]::new()
@@ -8251,8 +8261,25 @@ function Test-DvCriteria {
         }
         if (-not $ok) { $failures.Add("$($c.metric) $($c.op) $want failed (actual $actual)") }
     }
-    $note = $(if ($unreadable.Count -gt 0) { " [METRICS_UNREADABLE (could not be measured, which is no missed target): $(@($unreadable | ForEach-Object { $_.metric }) -join ', ')]" } else { '' })
-    [pscustomobject]@{ pass = ($failures.Count -eq 0); informational = $false; failures = @($failures); unreadable = @($unreadable); failureText = ($failures -join '; ') + $note }
+    $names = @($unreadable | ForEach-Object {
+            if ($_.metric -cmatch '\A[A-Za-z0-9_.\-]+\z') { $_.metric }
+            else { (ConvertTo-Json -InputObject ([string]$_.metric) -Compress).Replace('[', '\u005b').Replace(']', '\u005d') }
+        })
+    $note = $(if ($unreadable.Count -gt 0) { " [METRICS_UNREADABLE (could not be measured, which is no missed target): $($names -join ', ')]" } else { '' })
+    [pscustomobject]@{ pass = ($failures.Count -eq 0); informational = $false; failures = @($failures); unreadable = @($unreadable); unreadableNote = $note
+        failureText = (($failures -join '; ') -replace '\[(?=METRICS_UNREADABLE)', '(') + $note }
+}
+
+function Test-DvUnreadableNote {
+    # CORE-PARTITION-NULL-METRIC-OUTCOME-1: may a stored outcomeDetail say what it says about unreadable metrics? No note at all: yes (a receipt written before the
+    # note existed). Otherwise it is the derived note, once; any other or further note is a claim the evidence does not make. Shared by both receipt validators.
+    param([string]$Detail, [string]$DerivedNote)
+    $opening = '[METRICS_UNREADABLE'
+    if ($Detail.IndexOf($opening, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $true }
+    if ($DerivedNote -eq '') { return $false }
+    $at = $Detail.IndexOf($DerivedNote, [StringComparison]::Ordinal)
+    if ($at -lt 0) { return $false }
+    $Detail.Remove($at, $DerivedNote.Length).IndexOf($opening, [StringComparison]::OrdinalIgnoreCase) -lt 0
 }
 
 # PRESENTMON-BACHELOR-CUDA-INTERNAL-GAP-1: the receipt-level PresentMon gap bound. It is the job's own temporal ceiling

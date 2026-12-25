@@ -22300,6 +22300,76 @@ class UnreadableMetricIsNotAMissedTargetTests(EvidenceFactory, unittest.TestCase
         self.expect(got[1], "ADVISORY", "a receipt with the note")
         self.expect(got[2], "INVALID", "a PASS over an unreadable metric", "OUTCOME_NOT_DERIVED")
 
+    def test_the_note_lists_exactly_the_unreadable_names_whatever_characters_they_hold(self) -> None:
+        """adversary r3 A1: metric names are free text in a leg spec. The note must read back as exactly the unreadable names (exact oracle: a reader of the note's
+        own grammar), and a name, a reason or a value that spells the marker must not start a second note."""
+        head = UNREADABLE_NOTE.split("{}")[0]
+        marker = "[metrics_unreadable"
+        atoms = ["a", "b", "Z", "7", "_", ".", "-", " ", ",", ", ", '"', "\\", "[", "]", "(", ")", ":", ";", "\n", "\t", "rows", "gpuFramesTotal",   # ASCII: the pwsh harness decodes stdout in the console code page
+                 "] " + head.strip(), "[METRICS_UNREADABLE (", "[metrics_unreadable ("]
+        rng = random.Random(20261225)
+        lists = {"one name that looks like two": ["rows, gpuFramesTotal"], "the two names": ["rows", "gpuFramesTotal"],
+                 "a name that spells a second note": ["x] " + head.strip() + " y"], "a quoted name": ['"rows"'], "an escape spelled out": ["\\u005b", "["]}
+        for case in range(40):
+            names = ["".join(rng.choice(atoms) for _ in range(rng.randint(1, 5))) for _ in range(rng.randint(1, 4))]
+            lists[f"random {case}"] = list({n.casefold(): n for n in names}.values())
+        cases = {name: ([{"metric": n, "op": "gt", "value": 0} for n in names], {}) for name, names in lists.items()}
+        cases["a reason that spells the marker"] = ([{"metric": "fps", "op": "gt", "value": 0}], {"fpsCouldNotCheck": head + "rows]"})
+        cases["a value that spells the marker"] = ([{"metric": "s", "op": "eq", "value": "x"}], {"s": head + "rows]"})
+        lists["a reason that spells the marker"], lists["a value that spells the marker"] = ["fps"], []
+        got = self.judge(cases)
+        for name, names in lists.items():
+            with self.subTest(case=name, names=names):
+                text = got[name]["failureText"]
+                self.assertEqual(text.casefold().count(marker), 1 if names else 0, text)
+                if names:
+                    self.assertEqual(read_note(text[text.index(head) + len(head):]), names, text)
+
+    def test_a_note_the_evidence_does_not_derive_is_refused(self) -> None:
+        """adversary r3 A2: the note is a claim about the evidence. A receipt may omit it (written before it existed); one it does carry is the derived one."""
+        self.make_harness()
+        repo = self.prod_repo()
+        unread = self.evidence("unread", summary={"rows": None, "gpuFramesTotal": 900})
+        missed = self.evidence("missed", summary={"rows": 0})
+        met = self.evidence("met")
+        base, note = "CAPTURED; criteria failed: rows: metric absent", UNREADABLE_NOTE.format
+        refused = "OUTCOME_DETAIL_UNREADABLE_NOTE_NOT_DERIVED"
+        # name: (evidence, outcome, outcomeDetail, believed)
+        table = {
+            "the derived note": (unread, "FAIL", base + note("rows"), True),
+            "the derived note inside a prefix and a suffix": (unread, "FAIL", f"ADVISORY (x): {base}{note('rows')}; more", True),
+            "another metric": (unread, "FAIL", base + note("gpuFramesTotal"), False),
+            "a second metric added": (unread, "FAIL", base + note("rows, gpuFramesTotal"), False),
+            "a second note": (unread, "FAIL", base + note("rows") + note("gpuFramesTotal"), False),
+            "the derived note twice": (unread, "FAIL", base + note("rows") + note("rows"), False),
+            "a second note in lower case": (unread, "FAIL", base + note("rows") + note("gpuFramesTotal").lower(), False),
+            "a note over a missed target": (missed, "FAIL", "CAPTURED; criteria failed: rows gt 0 failed (actual 0)" + note("rows"), False),
+            "a note on a pass": (met, "PASS", "CAPTURED; every criterion for this role/backend held" + note("rows"), False),
+        }
+        got = self.status_batch(repo, [(dict(self.receipt_for(repo, ev, outcome=outcome), outcomeDetail=detail), None) for ev, outcome, detail, _ in table.values()])
+        for (name, (_, _, _, believed)), verdict in zip(table.items(), got):
+            with self.subTest(case=name):
+                self.expect(verdict, "ADVISORY" if believed else "INVALID", name, None if believed else refused)
+
+
+def read_note(tail: str) -> list[str]:
+    """The names of an unreadable-metrics note, from the text after its head: plain tokens or JSON strings, joined by ', ' and closed by ']'."""
+    names, at, plain = [], 0, re.compile(r"[A-Za-z0-9_.\-]+")
+    while True:
+        if tail.startswith('"', at):
+            name, at = json.JSONDecoder().raw_decode(tail, at)
+        else:
+            found = plain.match(tail, at)
+            if not found:
+                raise AssertionError(f"not a name at {at}: {tail!r}")
+            name, at = found.group(0), found.end()
+        names.append(name)
+        if tail[at:] == "]":
+            return names
+        if not tail.startswith(", ", at):
+            raise AssertionError(f"not a separator at {at}: {tail!r}")
+        at += 2
+
 
 class EveryFrameOldestFirstLegSpecTests(unittest.TestCase):
     """EVERY-FRAME-PLAY-OLDEST-FIRST-UNPINNED-VENUE-LEG-1: the unpinned every-frame leg. Master acquires the oldest ready frame first on every drop-frame-off Play,
