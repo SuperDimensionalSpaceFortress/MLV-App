@@ -1523,7 +1523,6 @@ int BatchRunner::exportRenderedVideoFile(
         const double drainStart = stageTiming.start();
         encoded = pipeline.finish();
         stageTiming.note( MLV_STAGE_EXPORT_PIPE_DRAIN, cutOut - 1, drainStart );
-        if( encoded ) stageTiming.pipeSummary( pipeline.queueCounters() );
     }
 
     const QString diagnostics = pipeline.diagnostics().trimmed();
@@ -1758,6 +1757,8 @@ int BatchRunner::exportRenderedVideoFile(
         .arg(baseName, QString::number(framesWritten),
              QString::number(clipTimer.elapsed() / 1000.0, 'f', 1)));
 
+    /* Last: this write can block (a timing log that is a pipe), and the published output must not wait for it. */
+    stageTiming.pipeSummary( pipeline.queueCounters() );
     return 0;
 }
 

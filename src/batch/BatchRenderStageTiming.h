@@ -30,7 +30,7 @@ struct BatchRenderStageTiming
         mlv_stage_timing_note( stage, frameIndex, startTime );
     }
 
-    /* EXPORT-PIPELINE-OVERLAP-PROFILE-1: what the encoder queue limit did, one line per clip. `counters` is an
+    /* EXPORT-PIPELINE-OVERLAP-PROFILE-1: what the encoder queue limit did, one line per published clip. `counters` is an
      * export_process::QueueCounters (a template, so this header needs no Qt). The line does not carry the stage tag:
      * the evidence reader reads every line that does as a stage record, and this is not a stage. */
     template<class Counters>

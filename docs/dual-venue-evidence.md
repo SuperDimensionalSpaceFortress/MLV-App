@@ -480,7 +480,7 @@ playback generator's resolver, venue-table reader and owner-part path allowlist 
     `export_scale` and `export_pipe_write`, plus (drain + verify) / frames exported, must fit inside the batch wall per frame. `untimedPerFrameMs` is the wall per frame minus that
     sum, so what is left is clip open, receipt apply, frame plan and ffmpeg start, the diagnostics read and teardown between the drain and the verify, and the publish.
     From `EXPORT-PIPELINE-OVERLAP-PROFILE-1` the app queues at most 4 frames for the encoder, besides the one in the render buffer, so `export_pipe_write` includes the wait for the encoder; the untagged
-    `[mlv-export-pipe]` line after the drain is not read by the evidence reader, and its `pipe_empty_frames` counts the frames that found this app's own queue empty, not the system pipe, which suggests that the encoder was waiting but does not prove that it was idle.
+    `[mlv-export-pipe]` line, written once a clip is published, is not read by the evidence reader, and its `pipe_empty_frames` counts the frames that found this app's own queue empty, not the system pipe, which suggests that the encoder was waiting but does not prove that it was idle.
     `dualIsoClassAgrees` / `dualIsoActiveFrames` are read over `llrawproc_dual_iso` (from r3 they fail closed, see below), and `renderPipeTimed` is true when the pipe write is on every timed frame with one drain and one verify. Both ProRes legs gate
     `dualIsoClassAgrees eq true` and `renderPipeTimed eq true`. A stage log from a build before that card has none of these stages: both metrics are null with a
     `CouldNotCheck` naming that, no problem is added, and `untimedPerFrameMs` is the wall per frame minus `processed16_total` as before. **One exception
