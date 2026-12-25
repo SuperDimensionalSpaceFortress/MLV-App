@@ -2821,8 +2821,8 @@ function Get-DvTeamPartitionEvidence {
     partition=r+p, recon_omp=r, prep_omp=p and override=0; or when the spec names only one of the two. A leg that does not ask blocks only when the app reports
     a partition (the control arm inherited a variable: TEAM_PARTITION_INHERITED) or a record is present but unreadable; with no record (a control binary
     before this card, which reads neither variable), or a clean partition=off, it is unchanged. r13: an off record also blocks as TEAM_PARTITION_INHERITED when
-    override=1, thread_limit is below either count, dynamic=1 or max_active_levels=0 with a count above 1, or the start line's
-    env_disable_playback_thread_cap is anything but unset or 0. A readable partition=off is recon_omp=0 prep_omp=0 and either
+    override=1, thread_limit is below either count, dynamic=1 or max_active_levels=0 with a count above 1, the start line's
+    env_disable_playback_thread_cap is anything but unset or 0, or the summary's openmp_threads_last is below recon_cpu_cores. A readable partition=off is recon_omp=0 prep_omp=0 and either
     equal counts, or the product's default split (Wave F4a, Get-DvDefaultPlaybackTeamPartition) for logical_cpus and the start line's worker_threads
     (VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1); a leg that asks for r+p and gets partition=off still blocks (ROUTE_NOT_ENGAGED). observed is the record's
     partition text ('off' or 'r+p') or $null. Pure and shared: the runner gates on it and Test-DvReceiptValid re-derives it from the hashed run log.
@@ -2853,8 +2853,10 @@ function Get-DvTeamPartitionEvidence {
     $rec = $null
     $startRead = $null
     $teamUnreadable = $false
+    $summaryRead = $null
     if (-not [string]::IsNullOrEmpty($LogText)) {
-        $session = (Get-DvSmokeSummaryFields -LogText $LogText).session
+        $summaryRead = Get-DvSmokeSummaryFields -LogText $LogText
+        $session = $summaryRead.session
         if ($null -ne $session) {
             $n = '(?:0|[1-9][0-9]{0,8})'
             $p = '(?:[1-9][0-9]{0,8})'
@@ -2995,6 +2997,14 @@ function Get-DvTeamPartitionEvidence {
             if (@($startRead.duplicates) -contains 'env_disable_playback_thread_cap') { $changed.Add('env_disable_playback_thread_cap=(not one readable value)') }
             elseif ($startRead.fields.ContainsKey('env_disable_playback_thread_cap') -and -not (Test-DvOrdinalIn -Value ([string]$startRead.fields['env_disable_playback_thread_cap']) -Set @('unset', '0'))) {
                 $changed.Add("env_disable_playback_thread_cap=$($startRead.fields['env_disable_playback_thread_cap'])")
+            }
+            # pass 16 A1 on a6d5ff88 (its input OMP_NUM_THREADS_ALL=1): libgomp can start every team below its count with no field above changed. The summary's
+            # openmp_threads_last is the render thread's real team, the lower of the recon count and the runtime's maximum (mlvappApplyPlaybackOpenMpThreadCount),
+            # and no split of the product has recon below prep, so one below recon_cpu_cores shows it for both. A build without the field is not read for it.
+            $lastTeam = $summaryRead.fields['openmp_threads_last']
+            if ($null -ne $lastTeam) {
+                $lastTeamValue = ConvertTo-DvInt64 $lastTeam
+                if ($null -eq $lastTeamValue -or $lastTeamValue -lt $rec.cores) { $changed.Add("openmp_threads_last=$lastTeam") }
             }
             if ($changed.Count -gt 0) { $verdict = 'NOT_HONOURED'; $reason = "TEAM_PARTITION_INHERITED: the leg names no partition and the app reports partition=off (recon_cpu_cores $($rec.cores), prep_pointwise $($rec.pointwise)), but its log shows $($changed -join ', ') (a variable came from the launcher's environment), so its teams are not the ones the app gives by default and this run is not the control arm" }
         }

@@ -26032,6 +26032,29 @@ class TeamPartitionEvidenceTests(unittest.TestCase):
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
                 self.assertNotIn("TEAM_PARTITION_INHERITED", v["reason"])
 
+    def test_r13_pass16_a1_a_team_below_its_count_in_the_summary_is_not_the_control_arm(self) -> None:
+        # adversary pass 16 A1 on a6d5ff88, its input: the committed leg m16-1243-chainattr-t12-fullscreen-s1 under OMP_NUM_THREADS_ALL=1. libgomp starts every
+        # team at one thread, yet env_omp_num_threads=unset and the off record's own fields are the normal ones. The summary's openmp_threads_last is the
+        # render thread's real team (mlvappApplyPlaybackOpenMpThreadCount: the recon count, or the runtime's maximum when that is lower)
+        def with_last(log: str, last: int | None) -> str:
+            return log if last is None else log.replace("presented_frames=600", f"presented_frames=600 worker_threads_last=12 openmp_threads_last={last}")
+        capped12 = {"generatorArgs": {"playbackMaxThreads": 12}}
+        cases = [(capped12, with_last(self.off_log(12, 6, "unset", workers="12", start_tail=" env_playback_max_threads=12 env_omp_num_threads=unset"), 1))]
+        wants, names = [(True, 1)], ["the reported input"]
+        # the recon count is never below the prep count in a split the product makes, so the one comparison covers both teams
+        for (cores, pointwise), last in itertools.product(((12, 6), (16, 16), (1, 1)), (None, *range(0, 21))):
+            cases.append(({}, with_last(self.off_log(cores, pointwise), last)))
+            wants.append((last is not None and last < cores, last))
+            names.append(f"{cores}/{pointwise} openmp_threads_last={last}")
+        proc, out = run_pwsh_evidence_cases("Get-DvTeamPartitionEvidence", cases)
+        self.assertIsNotNone(out, proc.stdout + proc.stderr)
+        for name, v, (blocks, last) in zip(names, out, wants, strict=True):
+            with self.subTest(case=name):
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), ("off", "NOT_HONOURED" if blocks else "NOT_REQUESTED", blocks), v)
+                if blocks:
+                    self.assertIn("TEAM_PARTITION_INHERITED", v["reason"])
+                    self.assertIn(f"openmp_threads_last={last}", v["reason"])
+
     def test_r13_property_every_combination_of_the_runtime_fields_matches_the_rule(self) -> None:
         # FIX-ROUND-CLASS-SWEEP-1 item 4: every combination of the four fields and the cap switch, over the default split and equal counts, against the rule
         # written once more here. An unequal record under override=1 or a switched-off cap is no split the product makes, so it is unreadable (observed None).
