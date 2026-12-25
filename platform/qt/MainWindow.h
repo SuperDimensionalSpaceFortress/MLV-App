@@ -39,6 +39,7 @@
 #include "ExportReceiptClone.h"
 #include <QHash>
 #include <QSet>
+#include "LogLineField.h"                           // log_line_field::RunSizes member below
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
 #include "ViewerCursorSurfaces.h"                   // PLAYER-CURSOR-AUTOHIDE-1 viewer_idle members below
@@ -1621,6 +1622,20 @@ private:
     // session begin in beginPlaybackSmokeTelemetry() and again (fresh, not reused) at the
     // gate in finishPlaybackSmokeTelemetry() -- see playbackSmokeViewportSize().
     bool m_playbackSmokeFullscreenAtBegin = false;
+    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1: Look Assist as the run identity record reports it: 1, 0, or -1 when it could not be read,
+    // with the clip it was read for (compared, never dereferenced). The Play-time copy is taken in LIGHT runs too.
+    struct PlaybackSmokeLookAssistState
+    {
+        const ClipInformation *clip = nullptr;
+        int on = -1;
+        int landed = -1;
+        int dynamic = -1;
+    };
+    PlaybackSmokeLookAssistState m_playbackSmokeLookAssistAtBegin;
+    // A clip dropped on the window is loaded before Play stops for it: the played clip's frame rate is taken at Play, and its last
+    // presented sizes are kept when an open clears them.
+    double m_playbackSmokeNativeFpsAtBegin = 0.0;
+    log_line_field::RunSizes m_playbackSmokeSizesKeptAtClipOpen;
     int m_playbackSmokeViewportWidthAtBegin = 0;
     int m_playbackSmokeViewportHeightAtBegin = 0;
     // Mid-session fullscreen-loss latch (CUDA-PLAYBACK-FULLSCREEN-UI-2): the end-of-loop
@@ -1750,6 +1765,8 @@ private:
     // is presenting (reset at its entry); notePlaybackSmokePresentedFrame reads it for that same frame.
     GpuPresentTailTiming m_lastPresentTailTiming;
     bool m_lastPresentTailTimingKnown = false;
+    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1 r4: that same frame was taken by a GPU present call (never an RGB8 image the CPU graded); not yet drawn.
+    bool m_lastFramePresentedByGpu = false;
     // PLAYBACK-STARTUP-WAIT-PREWARM-1: where the Play -> first-present wait goes (playback_smoke.startup_split);
     // fed only while m_playbackSmokeActive, reset at every smoke session start.
     playback_startup_split::StartupSplit m_playbackStartupSplit;
@@ -2283,6 +2300,7 @@ private:
     int m_playbackSmokeRawPrefetchHits = 0;
     int m_playbackSmokeGpuStatusCpuFrames = 0;
     int m_playbackSmokeGpuStatusPreviewFrames = 0;
+    log_line_field::GpuPreviewPaints m_playbackSmokeGpuPreviewPaints;   // of those, the ones a GPU surface drew (playback_smoke.run_identity)
     int m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;
@@ -2533,6 +2551,8 @@ private:
     bool enterPlaybackSmokeFullscreen( QScreen *target );
     void leavePlaybackSmokeFullscreen( void );
     QSize playbackSmokeViewportSize( void ) const;
+    PlaybackSmokeLookAssistState playbackSmokeLookAssistState( void ) const;
+    log_line_field::RunSizes playbackSmokeRunSizes( void ) const;
     // UM-DISPLAY-SELECT-AND-LOG-1 (--gui-smoke-playback only): a GUI smoke leg must never
     // silently benchmark whatever screen the window's persisted geometry happened to leave
     // it on -- log every attached QScreen, choose the one with the most physical pixels

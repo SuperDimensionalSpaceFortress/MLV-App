@@ -576,7 +576,8 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
                 receipt->setDualIso( 0 );
             }
         }
-        else if( requestedDualIsoMode != 2 )
+        else if( requestedDualIsoMode != 2
+              && !( requestedDualIsoMode == DISO_20BIT && receipt->dualIsoForced() == DISO_FORCED ) )
         {
             receipt->setDualIso( 0 );
         }
@@ -602,8 +603,20 @@ void ReceiptApplier::applyToMlv(ReceiptSettings *receipt,
         {
             mlvObject->llrawproc->diso_pattern = 0;
             mlvObject->llrawproc->diso_auto_correction = -2;
-            mlvObject->llrawproc->diso_ev_correction = 1;
-            mlvObject->llrawproc->diso_black_delta = -1;
+            const int evSliderVal = receipt->dualIsoEvCorrection();
+            const int bdSliderVal = receipt->dualIsoBlackDelta();
+            if( requestedDualIsoMode == DISO_20BIT
+             && ( evSliderVal == 1 || ( evSliderVal <= -100 && evSliderVal >= -1200 ) )
+             && bdSliderVal >= -1 && bdSliderVal <= 100 )
+            {
+                mlvObject->llrawproc->diso_ev_correction = evSliderVal == 1 ? 1.0 : evSliderVal / 200.0;
+                mlvObject->llrawproc->diso_black_delta = bdSliderVal;
+            }
+            else
+            {
+                mlvObject->llrawproc->diso_ev_correction = 1;
+                mlvObject->llrawproc->diso_black_delta = -1;
+            }
         }
     }
     else
