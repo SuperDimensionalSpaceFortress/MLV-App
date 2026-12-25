@@ -663,11 +663,13 @@ class LiveStubClockTests(unittest.TestCase):
                     self.assertEqual(self.real_launch_problems(test, launch_s), [])
 
     def test_the_real_launch_tests_pass_under_post_return_delay_and_clock_steps(self) -> None:
-        # sol r6: a released stub with 115 s launch + 4 s parent descheduling, and short budget runs across forward and backward clock adjustments (including DST-sized jumps)
-        for launch_s, delay_s in ((0.05, 4.0), (115.0, 4.0), (115.0, 60.0)):
-            with self.subTest(launch_s=launch_s, post_return_delay_s=delay_s):
-                self.assertEqual(self.real_launch_problems(self.RELEASE_TEST, launch_s, post_return_delay_s=delay_s), [])
-        for jump_s in (-3600.0, -2.0, -1.01, -0.01, 1.0, 2.0, 4.0, 3600.0):
+        # sol r6, TIMING_SWEEP: a released stub across launch cost x parent descheduling (both sides of the old 119 s bound: 115 s + 4 s), and the short budget runs across one clock step, forward
+        # and backward, every 50 ms from -5 to +5 s (both sides of each of the 1, 2 and 4 s budgets and their 50 ms margin) plus DST- and day-sized steps
+        for launch_s in (0.0, 0.05, 10.0, 60.0, 114.99, 115.0):
+            for delay_s in (0.0, 3.99, 4.0, 4.01, 60.0, 600.0):
+                with self.subTest(launch_s=launch_s, post_return_delay_s=delay_s):
+                    self.assertEqual(self.real_launch_problems(self.RELEASE_TEST, launch_s, post_return_delay_s=delay_s), [])
+        for jump_s in [step / 20 for step in range(-100, 101)] + [-43200.0, -3600.0, -10.0, 9.99, 10.0, 10.01, 3600.0, 43200.0]:
             with self.subTest(clock_jump_s=jump_s):
                 self.assertEqual(self.real_launch_problems(self.BUDGET_TEST, 0.05, clock_jump_s=jump_s), [])
 
@@ -679,6 +681,11 @@ class LiveStubClockTests(unittest.TestCase):
         for short_s, passes in ((0.04, True), (0.06, False), (0.5, False), (1.0, False)):
             with self.subTest(short_s=short_s):
                 self.assertEqual(self.real_launch_problems(self.BUDGET_TEST, 0.0, short_s=short_s) == [], passes)
+        # a BACKWARD step does not hide an early exit (the monotonic time is the larger one). A forward step can, in that one live run: the limit is then held by the fake-clock sweep below
+        for short_s in (0.5, 1.0):
+            for jump_s in (-3600.0, -1.0, -0.05):
+                with self.subTest(short_s=short_s, clock_jump_s=jump_s):
+                    self.assertNotEqual(self.real_launch_problems(self.BUDGET_TEST, 0.0, short_s=short_s, clock_jump_s=jump_s), [])
 
     def test_sweep_the_stub_loop_against_a_fake_clock(self) -> None:
         # TIMING_SWEEP (the real loop in cmd.exe, no sleep): budget x time per poll (fastest to past the per-poll cap) x start (midnight wrap), then clock steps both ways. Oracle: exact polls
@@ -700,6 +707,7 @@ class LiveStubClockTests(unittest.TestCase):
         driver = self.tmp / "driver.cmd"
         driver.write_text("@echo off\r\n" + "".join(f"echo row\r\ncall .\\row{index}.cmd\r\n" for index in range(len(rows))), encoding="ascii")
         done = subprocess.run(["cmd", "/d", "/c", ".\\driver.cmd"], cwd=self.tmp, check=True, capture_output=True, text=True, timeout=600)
+        self.assertNotIn("released", done.stdout.split(), "no row has a release flag: the word comes only from the release path, never from the time limit")
         reads = [chunk.split().count("read") for chunk in done.stdout.split("row")[1:]]
         self.assertEqual(len(reads), len(rows))
         for (limit, step, start, jump, at), got in zip(rows, reads):
