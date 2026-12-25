@@ -93,6 +93,12 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A7): ValidateSet binds -Backend CPU as it was typed; everything below reads the one spelling the specs and receipts use
+if ($Backend) {
+    # (a regex, not ValidateSet alone: the set ignores a soft hyphen, so c<U+00AD>pu bound as cpu and kept its spelling)
+    if ($Backend -notmatch '\A(?:cuda|cpu)\z') { throw "DVE_BACKEND_INVALID -Backend '$Backend' is not cuda or cpu" }
+    $Backend = $Backend.ToLowerInvariant()
+}
 $here = $PSScriptRoot
 Import-Module (Join-Path $here 'DualVenueRunner.psm1') -Force
 
@@ -322,6 +328,9 @@ $spec = [Text.Encoding]::UTF8.GetString($specBytes) | ConvertFrom-Json -NoEnumer
 # refuses is refused here, typed and naming the field, before anything is generated or submitted.
 $shapeRefusal = Get-DvLegSpecShapeRefusal -Spec $spec
 if ($null -ne $shapeRefusal) { throw "DVE_LEG_SPEC_INVALID $shapeRefusal" }
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1 r3 (adversary on 3770689d A9): a repeated member is refused here as the batch and the chain refuse it, by the same strict reader
+$specTextRefusal = Get-DvLegSpecTextRefusal -SpecText ([Text.Encoding]::UTF8.GetString($specBytes))
+if ($null -ne $specTextRefusal) { throw "DVE_LEG_SPEC_INVALID $specTextRefusal" }
 # (VENUE-CHAIN-PLAN-PREFLIGHT-PARITY-1 r2 adversary A7: the schema is ONE string; a collection on the left of -ne filters instead of comparing)
 if ($spec.schema -isnot [string] -or $spec.schema -ne 'mlv-app/dual-venue-leg/v1') { throw "DVE_LEG_SPEC_INVALID schema is '$($spec.schema)', expected mlv-app/dual-venue-leg/v1" }
 if ([string]::IsNullOrWhiteSpace($Backend)) { $Backend = [string]@($spec.backends)[0] }
@@ -610,6 +619,8 @@ try {
         if ($spec.generatorArgs.PSObject.Properties['cpuQuiescenceThresholdPercent']) { $gen['CpuQuiescenceThresholdPercent'] = [double]$spec.generatorArgs.cpuQuiescenceThresholdPercent }
         # CPU-DUALISO-REDUCED-ISO-NOTCH-1: the app's playback processing ('receipt' lets a cpu leg reach the CPU reduced dual-ISO recon).
         if ($spec.generatorArgs.PSObject.Properties['playbackProcessing']) { $gen['PlaybackProcessing'] = [string]$spec.generatorArgs.playbackProcessing }
+        # VENUE-LEG-PLAYBACK-DEBAYER-ARG-1: the debayer the app plays with (refused above unless it is "bilinear" or "amaze" on a backend that can run it).
+        if ($spec.generatorArgs.PSObject.Properties['playbackDebayer']) { $gen['PlaybackDebayer'] = [string]$spec.generatorArgs.playbackDebayer }
         # CPU-DUALISO-PREVIEW-SCALE-VERIFY-1: the app's quality mode ('hq' runs the default mode, Phase 3 Disabled, on a cpu leg).
         if ($spec.generatorArgs.PSObject.Properties['qualityMode']) { $gen['QualityMode'] = [string]$spec.generatorArgs.qualityMode }
         # PLAYBACK-VSYNC-DEFAULT-1: the vsync A/B arm, any leg type (the app reads MLVAPP_SWAP_INTERVAL).
@@ -827,7 +838,7 @@ $token = Get-DvResultToken $stdout
 $artifactsShare = $null
 if ($stdout -match 'ARTIFACTS=(?<p>\S+)') { $artifactsShare = ConvertTo-ShareSidePath $Matches['p'] }
 $summary = $null; $manifest = $null
-$resultJson = $null; $runLogText = $null; $runLogSha = $null
+$resultJson = $null; $runLogText = $null; $runLogSha = $null; $runLogStrictUtf8 = $false
 $evidenceDir = Join-Path $evidenceBase $receipt.receiptId
 # --- EXPORT-VENUE-LEG-1: an export leg is decided HERE, before any playback evidence gate. The job published only summary.json, batch.log, the stage profile
 # (export-profile.json) or stage-timing log, and output-manifest.json (the exported footage stayed on the venue and was deleted there). Each is copied into
@@ -961,7 +972,10 @@ if ($artifactsShare -and (Test-Path -LiteralPath $artifactsShare -PathType Conta
         $logBytes = [byte[]](Invoke-DvCollect 'read' $logLocal { , [IO.File]::ReadAllBytes($logLocal) })
         $runLogSha = Get-DvSha256OfBytes $logBytes
         $receipt.evidence.logSha256 = $runLogSha
-        $runLogText = [Text.Encoding]::UTF8.GetString($logBytes)
+        # CPU-REDUCED-RECON-FRAMES-CRITERION-1 r4 (sol r3 B3): the one shared decode (the same text as before, plus whether the bytes are strict UTF-8)
+        $runLogRead = ConvertFrom-DvRunLogBytes -Bytes $logBytes
+        $runLogText = $runLogRead.text
+        $runLogStrictUtf8 = [bool]$runLogRead.strictUtf8
     }
 }
 if ($null -ne $summary) { $receipt.metrics = Get-DvVerbatimMetrics -Summary $summary -EvidenceManifest $manifest }
@@ -970,7 +984,7 @@ if ($null -ne $summary) { $receipt.metrics = Get-DvVerbatimMetrics -Summary $sum
 $playback = $null
 if ($null -ne $summary -or $null -ne $runLogText) {
     $playback = Get-DvPlaybackEvidence -Summary $summary -EvidenceManifest $manifest -ResultJson $resultJson -LogText $runLogText -LogSha256 $runLogSha -ExpectedClipId ([string]$spec.clipId) `
-        -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform'))
+        -RequestedConform ([string](Get-DvProp (Get-DvProp $spec 'generatorArgs') 'playbackConform')) -LogNotStrictUtf8:(-not $runLogStrictUtf8)
     $receipt.playback = $playback
 }
 # The scale the app RENDERED at, from its own run log (never from the spec): the receipt carries both numbers and the leg cannot PASS under a scale it did not render at.
@@ -1275,6 +1289,14 @@ $teamPartitionVerdict = Get-DvTeamPartitionEvidence -Spec $spec -LogText $runLog
 if ($teamPartitionVerdict.named) { $receipt['teamPartition'] = [ordered]@{ requested = $teamPartitionVerdict.requested; observed = $teamPartitionVerdict.observed; verdict = $teamPartitionVerdict.verdict } }
 if ($outcome -in @('PASS', 'FAIL') -and $teamPartitionVerdict.blocks) {
     $detail = "INVALID: the job result was $outcome ($detail) but TEAM_PARTITION_NOT_HONOURED: $($teamPartitionVerdict.reason). A run whose OpenMP team partition is not the one its leg names (r+p when it asks, otherwise off) is no measurement of that arm"
+    $outcome = 'INVALID'
+}
+# VENUE-LEG-PLAYBACK-DEBAYER-ARG-1, FAIL CLOSED: a leg that names a debayer counts only when the app's own run log says it was forced, is the one asked for, and that every
+# measured frame took the leg's route at full resolution with no trace of another debayer (Get-DvPlaybackDebayerEvidence: what the log can and cannot prove, one typed reason per refusal). A leg that names none is unchanged.
+$debayerVerdict = Get-DvPlaybackDebayerEvidence -Spec $spec -Backend $Backend -LogText $runLogText -NotStrictUtf8:(-not $runLogStrictUtf8)
+if ($debayerVerdict.named) { $receipt['playbackDebayer'] = [ordered]@{ requested = $debayerVerdict.requested; forced = $debayerVerdict.forced; effective = $debayerVerdict.effective; engineMode = $debayerVerdict.engineMode; reducedFrames = $debayerVerdict.reducedFrames; verdict = $debayerVerdict.verdict; reasonCode = $debayerVerdict.reasonCode } }
+if ($outcome -in @('PASS', 'FAIL') -and $debayerVerdict.blocks) {
+    $detail = "INVALID: the job result was $outcome ($detail) but PLAYBACK_DEBAYER_NOT_HONOURED: $($debayerVerdict.reason). A run that did not play with the debayer its leg names is no measurement of it"
     $outcome = 'INVALID'
 }
 # PLAYBACK-CPU-VISUAL-CAPTURE-TIMING-2 r2 (D4b), FAIL CLOSED: a leg whose spec says Look Assist ON (a look leg, or generatorArgs.forceLookAssist) but whose run log does

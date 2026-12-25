@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 import shutil
@@ -107,15 +108,21 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "New-Item -ItemType Directory -Force $env:MLVAPP_CRASH_FORENSICS_LOG_DIR | Out-Null",
     "$suiteOutput = Join-Path $env:RUNNER_TEMP \"pipeline-tests-output.txt\"",
     "New-Item -ItemType File -Force $suiteOutput | Out-Null",
-    "$testNames = @(",
+    # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r13 (sol r12 blocker 1): names are compared by exact case, as the executable compares them.
+    "$testNames = @([Linq.Enumerable]::Distinct([string[]]@(",
     "foreach ($file in Get-ChildItem tests\\pipeline -Filter *.cpp) {",
     "$text = Get-Content -LiteralPath $file.FullName -Raw",
     "foreach ($match in [regex]::Matches($text, 'TEST(?:_[FP])?\\(\\s*([A-Za-z0-9_]+)\\s*,\\s*([A-Za-z0-9_]+)')) {",
     "\"{0}.{1}\" -f $match.Groups[1].Value.Trim(), $match.Groups[2].Value.Trim()",
     "}",
     "}",
-    ") | Sort-Object -Unique",
+    # r19 (sol r18 blockers 1 and 2): the sort names its culture, and names that differ only by case are refused.
+    ")) | Sort-Object -CaseSensitive -Culture en-US)",
     "if ($testNames.Count -eq 0) { throw \"pipeline test registry discovery returned no tests\" }",
+    "$seenNames = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::OrdinalIgnoreCase)",
+    "foreach ($testName in $testNames) {",
+    "if (-not $seenNames.TryAdd($testName, $testName)) { throw \"pipeline test names differ only by letter case: $($seenNames[$testName]) and $testName\" }",
+    "}",
     TESTS_PER_SHARD_PLACEHOLDER,
     SOLO_PLACEHOLDER,
     "$shards = @()",
@@ -123,19 +130,18 @@ EXPECTED_STEP_BODY: tuple[str, ...] = (
     "$end = [Math]::Min($offset + $testsPerShard, $testNames.Count)",
     "$window = @($testNames[$offset..($end - 1)])",
     "$windowIndex = [int]($offset / $testsPerShard)",
-    "$shared = @($window | Where-Object { $_ -notmatch $soloPattern })",
+    "$shared = @($window | Where-Object { $_ -cnotmatch $soloPattern })",
     "if ($shared.Count -gt 0) {",
     "$shards += @{ Name = (\"exact-{0:D2}\" -f $windowIndex); Filter = ($shared -join ':'); Index = $shards.Count }",
     "}",
-    "$solo = @($window | Where-Object { $_ -match $soloPattern })",
+    "$solo = @($window | Where-Object { $_ -cmatch $soloPattern })",
     "for ($i = 0; $i -lt $solo.Count; $i++) {",
     "$shards += @{ Name = (\"exact-{0:D2}-solo{1}\" -f $windowIndex, ($i + 1)); Filter = $solo[$i]; Index = $shards.Count }",
     "}",
     "}",
     "$shardedNames = @($shards | ForEach-Object { $_.Filter -split ':' })",
-    "if ($shardedNames.Count -ne $testNames.Count -or",
-    "@($shardedNames | Sort-Object -Unique).Count -ne $testNames.Count -or",
-    "@(Compare-Object $testNames ($shardedNames | Sort-Object -Unique)).Count -ne 0) {",
+    "$sharded = [Collections.Generic.HashSet[string]]::new([string[]]$shardedNames)",
+    "if ($shardedNames.Count -ne $testNames.Count -or $sharded.Count -ne $testNames.Count -or -not $sharded.SetEquals([string[]]$testNames)) {",
     "throw \"pipeline shards do not cover each test exactly once (tests=$($testNames.Count) sharded=$($shardedNames.Count))\"",
     "}",
     "Write-Output (\"pipeline shard plan: tests={0} shards={1}\" -f $testNames.Count, $shards.Count)",
@@ -438,6 +444,7 @@ def _solo_pattern(part_job: str) -> str:
     """The regex the mirror uses: read from the one line the body pin lets through by shape."""
     found = [m.group(1) for m in map(_SOLO_SHAPE.fullmatch, _step_code_lines(part_job)) if m]
     assert len(found) == 1, "the pipeline step must set $soloPattern exactly once, from the allowed characters"
+    _solo_spellings(found[0])  # r19 (sol r18 hardening): too deep a pattern is refused with its reason, before re.compile overflows
     return found[0]
 
 
@@ -711,11 +718,17 @@ class PipelinePartBudgetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.load_weights_from_text(base.replace("[1, 2, 3]", "[1, 2, 9223372036854775808]") % (1400, 3000))
 
-    def test_the_solo_match_is_case_insensitive_like_powershell(self) -> None:
-        # adversary pass 2 A3: PowerShell -match ignores case, so does the mirror.
+    def test_the_solo_match_is_case_sensitive_like_the_executable(self) -> None:
+        # adversary pass 2 A3 had the mirror ignore case because the workflow's -match does. CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1
+        # pass 2 A2: the executable selects tests by exact case, so a spelling that differs only by case is a different test and
+        # must not be taken for a solo one; the workflow now uses -cmatch / -cnotmatch and the mirror follows it.
         pattern = _solo_pattern(self.part_job)
         shards = plan.build_shards(["lookassistfixturescene.A", "lookassistfixturescene.B"], 12, pattern)
+        self.assertEqual([shard.name for shard in shards], ["exact-00"])
+        shards = plan.build_shards(["LookAssistFixtureScene.A", "LookAssistFixtureScene.B"], 12, pattern)
         self.assertEqual([shard.name for shard in shards], ["exact-00-solo1", "exact-00-solo2"])
+        self.assertIn("-cmatch $soloPattern", self.part_job)
+        self.assertIn("-cnotmatch $soloPattern", self.part_job)
 
     def test_the_mirror_reproduces_the_window_cut(self) -> None:
         # Windows are consecutive slices of the sorted names; a solo test leaves its window's
@@ -743,6 +756,348 @@ class PipelinePartBudgetTests(unittest.TestCase):
                 self.assertEqual(len(owners), 1)
                 self.assertEqual(tuple(owners[0].tests), (name,))
                 self.assertIn("-solo", owners[0].name)
+
+    def test_the_two_longest_amaze_export_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1 r17: the merge queue of PR 1090 killed exact-28 at 240 s (exit 124). Its 12
+        # DualIsoGpuAmazeExport and DualIsoGpuConfigureCache tests take about 176 s on an ordinary hosted runner; these two are
+        # the longest (45 and 37 s locally). Only they are solo: the class's other tests stay in shared shards.
+        solos = {
+            "DualIsoGpuAmazeExport.PlaybackWithExportEnvNeverRunsAmazeOnTheGpu",
+            "DualIsoGpuAmazeExport.GpuExportAmazeKillSwitchFallsBackToCpu",
+        }
+        self.assertLessEqual(solos, set(self.test_names))
+        alone = {shard.tests[0] for shard in self.shards if "-solo" in shard.name}
+        self.assertEqual({name for name in alone if name.startswith("DualIsoGpuAmazeExport.")}, solos)
+
+    def test_a_later_amaze_test_that_starts_with_a_solo_name_stays_shared(self) -> None:
+        # r18 (sol r17 hardening, AMAZE-SOLO-ANCHOR-REGRESSION-1): GpuExportAmazeKillSwitchFallsBackToCpuLite is another test, so
+        # it stays in the shared group, whether or not the registry has such a name yet (adversary r18 pass 1 A1).
+        group = "^DualIsoGpuAmazeExport\\.(PlaybackWithExportEnvNeverRunsAmazeOnTheGpu|GpuExportAmazeKillSwitchFallsBackToCpu)"
+        longer = {
+            "DualIsoGpuAmazeExport.PlaybackWithExportEnvNeverRunsAmazeOnTheGpuLite",
+            "DualIsoGpuAmazeExport.GpuExportAmazeKillSwitchFallsBackToCpuLite",
+        }
+        names =sorted(set(self.test_names) | longer)
+
+        def made_solo(solo_pattern: str) -> set[str]:
+            shards = plan.build_shards(names, _tests_per_shard(self.part_job), solo_pattern)
+            return {name for shard in shards if "-solo" in shard.name for name in shard.tests} & longer
+
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(made_solo(solo_pattern), set())
+        self.assertIn(group + "$", solo_pattern)
+        self.assertEqual(made_solo(solo_pattern.replace(group + "$", group, 1)), longer)
+
+    def test_the_two_heavy_thread_identity_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT69-BUDGET-1: jobs 158781547335 and 158793276388 killed shard exact-69 at 240 s (exit 124).
+        # The three LookAssistAnalysisThreadIdentity tests are 116 s of its 166 s on a median runner, and two of them do that work.
+        for name in THREAD_IDENTITY_SOLOS:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual([shard.tests for shard in owners], [(name,)])
+                self.assertIn("-solo", owners[0].name)
+        # Only those two leave the window: the OpenMP settings test and the Clone and DynamicPipeline tests stay shared.
+        classes = ("LookAssistAnalysisThreadIdentity.", "LookAssistClone.", "LookAssistDynamicPipeline.")
+        alone = {shard.tests[0] for shard in self.shards if "-solo" in shard.name}
+        self.assertEqual({name for name in alone if name.startswith(classes)}, set(THREAD_IDENTITY_SOLOS))
+
+    def test_a_later_thread_identity_test_that_starts_with_a_solo_name_stays_shared(self) -> None:
+        # The end anchor, for each of the two in turn: a longer name is another test and stays shared, and every test, these
+        # included, is in exactly one shard. Without the anchor the longer name would get a shard of its own.
+        solo_pattern = _solo_pattern(self.part_job)
+        group = "^LookAssistAnalysisThreadIdentity\\.(" + "|".join(name.split(".", 1)[1] for name in THREAD_IDENTITY_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        later = {name + "Lite" for name in THREAD_IDENTITY_SOLOS} | {"LookAssistAnalysisThreadIdentity.EachPrimitiveIsListed"}
+        names = sorted(set(self.test_names) | later)
+
+        def made_solo(pattern: str) -> set[str]:
+            shards = plan.build_shards(names, _tests_per_shard(self.part_job), pattern)
+            self.assertEqual(sorted(name for shard in shards for name in shard.tests), names)
+            return {name for shard in shards if "-solo" in shard.name for name in shard.tests} & later
+
+        self.assertEqual(made_solo(solo_pattern), set())
+        for name in THREAD_IDENTITY_SOLOS:
+            with self.subTest(unanchored=name):
+                kept = [other.split(".", 1)[1] for other in THREAD_IDENTITY_SOLOS if other != name]
+                open_ended = "^LookAssistAnalysisThreadIdentity\\.(" + "|".join(kept) + ")$|^" + name.replace(".", "\\.")
+                self.assertEqual(made_solo(solo_pattern.replace(group, open_ended, 1)), {name + "Lite"})
+
+    def test_no_cut_of_the_windows_brings_the_thread_identity_group_near_the_bound(self) -> None:
+        # A test added earlier in the alphabet moves every later window by one name, so the group is priced for each of the 12
+        # ways a window can fall on it, on the slowest job measured. On 7eac4017 the worst cut was over the bound.
+        width = _tests_per_shard(self.part_job)
+        classes = ("LookAssistAnalysisThreadIdentity.", "LookAssistDynamicPipeline.")
+
+        def worst_seconds(pattern: str) -> float:
+            worst = 0
+            for shift in range(width):
+                names = [f"AAA.Pad{number:02d}" for number in range(shift)] + self.test_names
+                for shard in plan.build_shards(names, width, pattern):
+                    if any(name.startswith(classes) for name in shard.tests):
+                        worst = max(worst, plan.shard_millis(shard, self.weights))
+            return worst / 1000 * SLOWEST_MEASURED_JOB
+
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertLess(worst_seconds(solo_pattern), SHARD_BOUND_SECONDS)
+        # The same weights with the two tests back in their window are over it, so the check above can fail.
+        group = "|^LookAssistAnalysisThreadIdentity\\.(" + "|".join(name.split(".", 1)[1] for name in THREAD_IDENTITY_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        self.assertGreater(worst_seconds(solo_pattern.replace(group, "", 1)), SHARD_BOUND_SECONDS)
+
+    def test_the_raw_levels_look_assist_tests_each_run_alone(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1: merge_group runs 50014137357 and 50030892010 killed shard exact-94 (the 12
+        # RawLevelsPipeline tests P5..R6A5) at 240 s (exit 124); six green runs took 97-184 s. Six of its tests run headless Look
+        # Assist over the tiny dual-ISO fixture (9 renders together), so each runs alone and the six that only set levels stay shared.
+        look_assist = RAW_LEVELS_LOOK_ASSIST_SOLOS
+        for name in look_assist:
+            with self.subTest(test=name):
+                self.assertIn(name, self.test_names)
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertEqual(tuple(owners[0].tests), (name,))
+                self.assertIn("-solo", owners[0].name)
+        # The tests that only set levels do not render, so they are not solo: they stay in shared shards.
+        for name in (
+            "RawLevelsPipeline.P7_NoRawLevelsValidateMeansNoMeasurement",
+            "RawLevelsPipeline.R10S7_AShortUncompressedExtentIsNotAMeasuredSample",
+            "RawLevelsPipeline.R17A12_RawFixOffAppliesTheOriginalPairUnclamped",
+            "RawLevelsPipeline.R2A11_RawFixOffAppliesTheHeaderLikeTheGui",
+            "RawLevelsPipeline.R5G6_AMixedReceiptPairFailsTheR3A9Contract",
+            "RawLevelsPipeline.R6A5_TheLiteralHeaderPairReachesTheRuntimeUnchanged",
+        ):
+            with self.subTest(shared=name):
+                owners = [shard for shard in self.shards if name in shard.tests]
+                self.assertEqual(len(owners), 1)
+                self.assertNotIn("-solo", owners[0].name)
+
+    def test_a_later_raw_levels_test_that_shares_a_prefix_with_a_solo_one_stays_shared(self) -> None:
+        # Adversary pass 1 A1 (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1): the six Look Assist tests are solo by EXACT name. A
+        # prefix match (P5_, R13B1_ ...) would send a light test added later under the same prefix to a shard of its own.
+        # Adversary pass 2: the same holds for a longer name that starts with a solo one (the end anchor), and for a spelling that
+        # differs only by case (the executable selects by exact case, so it is another test).
+        # r2 (EXACT94-SOLO-GUARD-END-ANCHOR-ALL-SIX-1, three r1 seats): the longer name is fed for EACH of the six, not two.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), solo_pattern), [])
+        self.assertEqual(len(RAW_LEVELS_NEIGHBOURS), 4 + 3 * len(RAW_LEVELS_LOOK_ASSIST_SOLOS))
+        # A9: a solo alternative added for a first-letter case variant is caught by that neighbour.
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            with self.subTest(case_alternative=name):
+                variant = name.split(".", 1)[0] + "." + name.split(".", 1)[1][0].lower() + name.split(".", 1)[1][1:]
+                mutated = solo_pattern + "|^" + variant.replace(".", "\\.") + "$"
+                made_solo = _raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), mutated)
+                self.assertIn(variant, made_solo)
+
+    def test_dropping_the_end_anchor_of_any_one_solo_name_is_caught(self) -> None:
+        # The mutation the hardening exists for: the end anchor dropped on ONE of the six names (that name moved to its own
+        # alternative with no `$`) must turn the guard red, for each of the six in turn.
+        solo_pattern = _solo_pattern(self.part_job)
+        group = "^RawLevelsPipeline\\.(" + "|".join(name.split(".", 1)[1] for name in RAW_LEVELS_LOOK_ASSIST_SOLOS) + ")$"
+        self.assertIn(group, solo_pattern)
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            with self.subTest(unanchored=name):
+                kept = [other.split(".", 1)[1] for other in RAW_LEVELS_LOOK_ASSIST_SOLOS if other != name]
+                mutated = solo_pattern.replace(group, "^RawLevelsPipeline\\.(" + "|".join(kept) + ")$|^" + name.replace(".", "\\."), 1)
+                self.assertNotEqual(mutated, solo_pattern)
+                made_solo = _raw_levels_neighbours_made_solo(self.test_names, _tests_per_shard(self.part_job), mutated)
+                self.assertIn(name + "_HeaderOnly", made_solo)
+
+    def test_no_one_letter_case_variant_of_a_solo_name_is_solo(self) -> None:
+        # Adversary r2 A9: the case neighbours covered the all-lower-case and first-letter spellings only, so a pattern that also
+        # admitted `...P5_HandSetLevelsSurviveReopenAndLookAssisT` passed. Every spelling that differs from one of the six in the
+        # case of ONE letter (class or test part) is another gtest name, and the solo pattern must admit none of them.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_one_letter_case_variants_made_solo(solo_pattern), [])
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+            for position in (len(name) - 1, len(name) // 2, len("RawLevelsPipeline.")):
+                with self.subTest(case_alternative=name, position=position):
+                    variant = name[:position] + name[position].swapcase() + name[position + 1 :]
+                    mutated = solo_pattern + "|^" + variant.replace(".", "\\.") + "$"
+                    self.assertEqual(_one_letter_case_variants_made_solo(mutated), [variant])
+
+    def test_the_solo_pattern_admits_no_raw_levels_name_but_the_six(self) -> None:
+        # r7 (adversary r7 pass 6c2618d7 A8; f6328e0a A5): the neighbour list above is a list of names a later card COULD add,
+        # so a rule shaped for a name not on it (`|AssistL$` for a later `...LookAssistL`) passed. The pattern's shape allows only
+        # literals, `\.`, groups, `|`, `^` and `$`, so every name it admits is spelled out here and checked instead: each
+        # alternative starts with `^`, and the only RawLevelsPipeline names it can admit are the six, each by its exact name.
+        solo_pattern = _solo_pattern(self.part_job)
+        self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern), [])
+        for added in (
+            "AssistL$", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssistL$", "^RawLevels", "^Raw",
+            "^RawLevelsPipeline\\.P5_", "(^RawLevelsPipeline\\.X$)", "", "^(Raw|Look)LevelsPipeline\\.", "Pipeline\\.P5_",
+            # r8 (adversary f6977241 A10): a case variant of the suite prefix, open or exact.
+            "^raWLevels", "^rawlevelspipeline\\.", "^RAWLEVELSPIPELINE\\.P5_HandSetLevelsSurviveReopenAndLookAssist$",
+        ):
+            with self.subTest(added=added):
+                self.assertNotEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + added), [], added)
+        for kept in ("^OtherClass\\.", "^RawLevelsPipelineX\\.", "^RawLevelsPipeline\\.P5_HandSetLevelsSurviveReopenAndLookAssist$"):
+            with self.subTest(kept=kept):
+                self.assertEqual(_solo_alternatives_beyond_the_six(solo_pattern + "|" + kept), [], kept)
+        # r7 pass 2 (adversary 74b9f100 A9): a pattern that spells too many names is refused, not expanded (30 groups of two
+        # would be 2**30 spellings).
+        blown = solo_pattern + "|^OtherClass\\." + "(A|B)" * 30 + "$"
+        self.assertNotEqual(_solo_alternatives_beyond_the_six(blown), [])
+        # r10 (adversary bc764dfd A5): 600 nested groups around one spelling raised RecursionError; they are refused with a
+        # reason. 50 nested groups are still read (r10 pass 58314be1 A3), and 51 are refused.
+        deep = solo_pattern + "|" + "(" * 600 + "^OtherClass\\." + ")" * 600
+        self.assertEqual(_solo_alternatives_beyond_the_six(deep), ["the solo pattern nests groups deeper than 50"])
+        with self.assertRaisesRegex(ValueError, "nests groups deeper than 50"):
+            _solo_pattern(self.part_job.replace(solo_pattern, deep, 1))
+        for groups, expected in ((1, []), (50, []), (51, ["the solo pattern nests groups deeper than 50"])):
+            with self.subTest(groups=groups):
+                nested = solo_pattern + "|" + "(" * groups + "^OtherClass\\." + ")" * groups
+                self.assertEqual(_solo_alternatives_beyond_the_six(nested), expected)
+        # One of the six dropped is caught too: the six are solo, each by its exact name.
+        dropped = solo_pattern.replace("P5_HandSetLevelsSurviveReopenAndLookAssist|", "", 1)
+        self.assertNotEqual(dropped, solo_pattern)
+        self.assertNotEqual(_solo_alternatives_beyond_the_six(dropped), [])
+
+
+_SOLO_SPELLINGS_CAP = 10000
+# r10 (adversary bc764dfd A5): groups nested deeper than this are refused with a reason, before Python's recursion limit.
+_SOLO_GROUP_DEPTH_CAP = 50
+
+
+def _solo_spellings(pattern: str) -> list[str]:
+    """Every string the solo pattern spells, `^` and `$` kept as characters (its shape: literals, `\\.`, groups, `|`, `^`, `$`)."""
+    # The open groups around the alternation being read: the whole pattern is read at -1 + 1 = 0 (r10 pass 58314be1 A3: it
+    # started at 0, so the pattern itself took one level and 50 nested groups were refused).
+    depth = -1
+
+    def alternation(index: int) -> tuple[list[str], int]:
+        nonlocal depth
+        depth += 1
+        if depth > _SOLO_GROUP_DEPTH_CAP:
+            raise ValueError(f"the solo pattern nests groups deeper than {_SOLO_GROUP_DEPTH_CAP}")
+        try:
+            return alternatives(index)
+        finally:
+            depth -= 1
+
+    def alternatives(index: int) -> tuple[list[str], int]:
+        options, index = sequence(index)
+        while index < len(pattern) and pattern[index] == "|":
+            more, index = sequence(index + 1)
+            options += more
+            if len(options) > _SOLO_SPELLINGS_CAP:
+                raise ValueError(f"the solo pattern spells more than {_SOLO_SPELLINGS_CAP} names")
+        return options, index
+
+    def sequence(index: int) -> tuple[list[str], int]:
+        spelled = [""]
+        while index < len(pattern) and pattern[index] not in "|)":
+            if pattern[index] == "(":
+                inner, index = alternation(index + 1)
+                if index >= len(pattern) or pattern[index] != ")":
+                    raise ValueError("unbalanced group in the solo pattern")
+                index += 1
+                # r7 pass 2 (adversary 74b9f100 A9): refuse a pattern that spells too many names instead of expanding it.
+                if len(spelled) * len(inner) > _SOLO_SPELLINGS_CAP:
+                    raise ValueError(f"the solo pattern spells more than {_SOLO_SPELLINGS_CAP} names")
+                spelled = [head + tail for head in spelled for tail in inner]
+            elif pattern[index] == "\\":
+                spelled = [head + pattern[index + 1] for head in spelled]
+                index += 2
+            else:
+                spelled = [head + pattern[index] for head in spelled]
+                index += 1
+        return spelled, index
+
+    spelled, end = alternation(0)
+    if end != len(pattern):
+        raise ValueError("unbalanced group in the solo pattern")
+    return spelled
+
+
+def _solo_alternatives_beyond_the_six(pattern: str) -> list[str]:
+    """Why the solo pattern could admit a RawLevelsPipeline name other than the six, or miss one of them; [] if it cannot."""
+    reasons: list[str] = []
+    exact: set[str] = set()
+    try:
+        spellings = _solo_spellings(pattern)
+    except ValueError as error:
+        return [str(error)]
+    for spelling in spellings:
+        body = spelling.lstrip("^")
+        anchored = body != spelling
+        literal = body.rstrip("$")
+        whole = literal != body
+        if "^" in literal or "$" in literal:
+            continue  # an anchor inside a name never matches
+        if not anchored:
+            reasons.append(f"{spelling!r}: no ^, so it matches inside any name")
+        # r8 (adversary f6977241 A10): the suite prefix is compared without case, so `^raWLevels` (a case variant of the suite
+        # that a legal test name can carry) is read as a RawLevelsPipeline prefix too.
+        elif whole:
+            if literal.lower().startswith("rawlevelspipeline."):
+                exact.add(literal)
+                if literal not in RAW_LEVELS_LOOK_ASSIST_SOLOS:
+                    reasons.append(f"{spelling!r}: a RawLevelsPipeline name that is not one of the six")
+        elif literal.lower().startswith("rawlevelspipeline.") or "rawlevelspipeline.".startswith(literal.lower()):
+            reasons.append(f"{spelling!r}: no $, so it admits every later RawLevelsPipeline name with this prefix")
+    missing = sorted(set(RAW_LEVELS_LOOK_ASSIST_SOLOS) - exact)
+    if missing:
+        reasons.append(f"not solo by exact name: {missing}")
+    return reasons
+
+
+def _one_letter_case_variants_made_solo(solo_pattern: str) -> list[str]:
+    """Each spelling of the six solo names with ONE letter's case swapped that `solo_pattern` matches (as `-cmatch` does)."""
+    solo = re.compile(solo_pattern)
+    return [
+        variant
+        for name in RAW_LEVELS_LOOK_ASSIST_SOLOS
+        for position, char in enumerate(name)
+        if char.isalpha()
+        for variant in (name[:position] + char.swapcase() + name[position + 1 :],)
+        if solo.search(variant)
+    ]
+
+
+# The two heavy LookAssistAnalysisThreadIdentity tests that run alone, in the order $soloPattern names them
+# (CI-FLAKE-PIPELINE-SHARD-EXACT69-BUDGET-1).
+THREAD_IDENTITY_SOLOS = (
+    "LookAssistAnalysisThreadIdentity.EachPrimitiveGivesTheSameBytesOnTheWorkerAtFourThreads",
+    "LookAssistAnalysisThreadIdentity.EachPrimitiveGivesTheSameBytesOnTheWorkerAtOneThread",
+)
+# The bound on one shard's process, and the slowest of 784 green part jobs (2026-12-17..24) against the median job.
+SHARD_BOUND_SECONDS = 240
+SLOWEST_MEASURED_JOB = 1.91
+
+# The six Look Assist RawLevelsPipeline tests that run alone (CI-FLAKE-PIPELINE-SHARD-EXACT94-BUDGET-1).
+RAW_LEVELS_LOOK_ASSIST_SOLOS = (
+    "RawLevelsPipeline.P5_HandSetLevelsSurviveReopenAndLookAssist",
+    "RawLevelsPipeline.P6_AutoCorrectedLevelsSurviveLookAssistAndBecomeTheBaseline",
+    "RawLevelsPipeline.R3A9_RawFixOffLookAssistLeavesTheHeaderLevels",
+    "RawLevelsPipeline.R13B1_AnAbstainingValidatorLeavesLookAssistsCanonicalBlack",
+    "RawLevelsPipeline.R13B1_APartialVerdictOwnsOnlyTheDecidedLevel",
+    "RawLevelsPipeline.R13B1_ADecidedVerdictKeepsOwnershipUnderLookAssist",
+)
+# Names a later card could add that must stay shared: a shared prefix (adversary pass 1 A1), a longer name that starts with a
+# solo one, for every one of the six (the end anchor; pass 2, widened to all six in r2), and a case variant (pass 2).
+RAW_LEVELS_NEIGHBOURS = (
+    "RawLevelsPipeline.P5_HeaderOnly",
+    "RawLevelsPipeline.P6_HeaderOnly",
+    "RawLevelsPipeline.R3A9_HeaderOnly",
+    "RawLevelsPipeline.R13B1_HeaderOnly",
+    *(name + "_HeaderOnly" for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+    *(name.lower() for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+    # Adversary r2 pass 1 A9: the spelling that differs only in the test name's first letter (RawLevelsPipeline.p5_...).
+    *(name.split(".", 1)[0] + "." + name.split(".", 1)[1][0].lower() + name.split(".", 1)[1][1:] for name in RAW_LEVELS_LOOK_ASSIST_SOLOS),
+)
+
+
+def _raw_levels_neighbours_made_solo(test_names: list[str], tests_per_shard: int, solo_pattern: str) -> list[str]:
+    """The RAW_LEVELS_NEIGHBOURS that the plan, with these names added, would put in a shard of their own."""
+    names = sorted(set(test_names) | set(RAW_LEVELS_NEIGHBOURS))
+    shards = plan.build_shards(names, tests_per_shard, solo_pattern)
+    made_solo = []
+    for name in RAW_LEVELS_NEIGHBOURS:
+        owners = [shard for shard in shards if name in shard.tests]
+        assert len(owners) == 1, f"{name} is in {len(owners)} shards"
+        if "-solo" in owners[0].name:
+            made_solo.append(name)
+    return made_solo
 
 
 def _insert_before(part_job: str, anchor: str, new_line: str) -> str:
@@ -1072,6 +1427,203 @@ class PartDispatchGuardTests(unittest.TestCase):
         self.assertIn("${{ strategy.job-index }}", code)
 
 
+def _plan_code(part_job: str) -> str:
+    """The pipeline step's run lines from `$testNames = ` to the shard-plan report: discovery, windows and coverage check."""
+    lines = _ps_lines(part_job)
+    _first, run, last = _step_span(lines)
+    body = [line[10:] for line in lines[run + 1 : last + 1] if line.startswith("          ")]
+    start = next(i for i, line in enumerate(body) if line.startswith("$testNames = "))
+    end = next(i for i, line in enumerate(body) if line.startswith('Write-Output ("pipeline shard plan'))
+    return "\n".join(body[start:end])
+
+
+def _coverage_code(part_job: str) -> str:
+    """The coverage check alone: the lines of _plan_code from `$shardedNames = `."""
+    code = _plan_code(part_job)
+    return code[code.index("$shardedNames = ") :]
+
+
+class PipelineDiscoveryCaseTests(unittest.TestCase):
+    """r13 (sol r12 blocker 1): the executable selects a test by exact case. `Sort-Object -Unique` and `Compare-Object` folded two
+    names that differ only by case: one was never run. r19 (sol r18): such a pair is refused, by both names, because one of the
+    two can be a comment; and every part cuts the same plan, whatever the culture of its runner."""
+
+    # The runner's culture, and cultures that order I and i, aa, or ch and h differently from en-US.
+    CULTURES = ("en-US", "tr-TR", "da-DK", "cs-CZ")
+    # Runs the step's own planning lines over every row folder under every culture: one `culture|row|result` line each.
+    PLAN_SCRIPT = (
+        "param([string]$Root, [int]$Rows, [string]$Cultures)\n"
+        "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
+        "foreach ($culture in $Cultures.Split(',')) {\n"
+        "  [Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($culture)\n"
+        "  for ($row = 0; $row -lt $Rows; $row++) {\n"
+        "    Set-Location -LiteralPath (Join-Path $Root ('row{0:D2}' -f $row))\n"
+        "    $result = try { 'PLAN ' + (@(& $code | ForEach-Object { $_.Name + '=' + $_.Filter }) -join ' ') } catch { \"REFUSED $($_.Exception.Message)\" }\n"
+        "    \"$([Globalization.CultureInfo]::CurrentCulture.Name)|$row|$result\"\n"
+        "  }\n"
+        "}\n"
+        "Set-Location -LiteralPath $Root\n"
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.part_job = _workflow_job(_read_workflow(), "windows-product-oracles-part")
+
+    def _results(self, sources: list[str]) -> list[str]:
+        """What the step makes of each source text (`PLAN ...` or `REFUSED ...`), after checking that no culture changes it."""
+        files = {"code.txt": _plan_code(self.part_job)}
+        files.update({f"row{number:02d}/tests/pipeline/test_row.cpp": source for number, source in enumerate(sources)})
+        lines = self._run(self.PLAN_SCRIPT, files, [str(len(sources)), ",".join(self.CULTURES)])
+        self.assertEqual(len(lines), len(sources) * len(self.CULTURES))
+        by_culture = {culture: [] for culture in self.CULTURES}
+        for line in lines:
+            culture, _row, result = line.split("|", 2)
+            by_culture[culture].append(result)
+        for culture, results in by_culture.items():
+            for number, (result, reference) in enumerate(zip(results, by_culture["en-US"], strict=True)):
+                with self.subTest(culture=culture, source=sources[number][:120]):
+                    self.assertEqual(result, reference)
+        return by_culture["en-US"]
+
+    def _mirrored(self, source: str) -> str:
+        """The same for the mirror, in the same words."""
+        with tempfile.TemporaryDirectory() as scratch:
+            (Path(scratch) / "test_row.cpp").write_text(source, encoding="utf-8")
+            try:
+                names = plan.discover_test_names(Path(scratch))
+            except ValueError as error:
+                return f"REFUSED {error}"
+        shards = plan.build_shards(names, _tests_per_shard(self.part_job), _solo_pattern(self.part_job))
+        return "PLAN " + " ".join(f"{shard.name}={shard.filter}" for shard in shards)
+
+    @staticmethod
+    def _declared(names: list[str]) -> str:
+        return "".join(f"TEST({name.replace('.', ', ')}) {{}}\n" for name in names)
+
+    @staticmethod
+    def _run(script: str, files: dict[str, str], arguments: list[str]) -> list[str]:
+        with tempfile.TemporaryDirectory() as scratch:
+            folder = Path(scratch)
+            for name, content in files.items():
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            (folder / "run.ps1").write_text(script, encoding="utf-8")
+            result = subprocess.run(
+                [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(folder / "run.ps1"), str(folder), *arguments],
+                capture_output=True, text=True, encoding="utf-8", timeout=240,
+            )
+        assert result.returncode == 0, result.stderr
+        return result.stdout.splitlines()
+
+    @staticmethod
+    def _registries() -> list[list[str]]:
+        rng = random.Random(20261222)
+        solo = RAW_LEVELS_LOOK_ASSIST_SOLOS[0]
+        fill = [f"CaseProbe.A{number:02d}" for number in range(11)]
+        rows = [
+            ["CaseProbe.Name", "CaseProbe.name"],  # sol's literal input (r12)
+            [*fill[:6], "CaseProbe.I", "CaseProbe.i"],  # sol's literal input (r18)
+            ["CaseProbe.Name", "caseprobe.Name", "CASEPROBE.NAME"],
+            [solo, solo.lower(), solo.upper()],
+            ["Shell.A", "Shell.A", "Shell.a"],
+            ["Shell.A", "Shell.A"],  # declared twice: one test, as before
+            [*fill, "CaseProbe.IB", "CaseProbe.ia"],  # no twins: tr-TR alone puts IB first, in the window of the 11
+        ]
+        # Half of the generated rows leave out the twins, so that both outcomes are common.
+        for number in range(60):
+            names: list[str] = []
+            for _ in range(rng.randint(1, 30)):
+                name = ".".join("".join(rng.choice("aAbBcChHiI19_") for _ in range(rng.randint(1, 4))) for _ in range(2))
+                if number % 2 == 0 and name not in names and name.lower() in {other.lower() for other in names}:
+                    continue
+                names.append(name)
+                if number % 2 == 1 and rng.random() < 0.3:
+                    names.append("".join(rng.choice((char.lower(), char.upper())) for char in name))
+            rows.append(names)
+        return rows
+
+    def _check(self, sources: list[str], found: list[list[str]]) -> tuple[int, int]:
+        """Exact oracle, `found` being the names each source holds: a registry with case twins is refused by two of their names,
+        and any other is planned with every name once. The mirror says the same. Returns the counts of both outcomes."""
+        planned = refused = 0
+        for source, names, result in zip(sources, found, self._results(sources), strict=True):
+            with self.subTest(source=source[:120]):
+                if len({name.lower() for name in names}) < len(set(names)):
+                    refused += 1
+                    match = re.fullmatch(r"REFUSED pipeline test names differ only by letter case: (\S+) and (\S+)", result)
+                    self.assertIsNotNone(match, result)
+                    pair = set(match.groups())
+                    self.assertEqual((len(pair), len({name.lower() for name in pair})), (2, 1), result)
+                    self.assertLessEqual(pair, set(names))
+                else:
+                    planned += 1
+                    self.assertTrue(result.startswith("PLAN "), result)
+                    self.assertEqual(sorted(name for entry in result.split(" ")[1:] for name in entry.split("=", 1)[1].split(":")), sorted(set(names)))
+                mirrored = self._mirrored(source)
+                self.assertEqual(mirrored.split(" ", 1)[0], result.split(" ", 1)[0])
+                if os.name == "nt":  # the step runs on windows-latest; the collation data is the host's
+                    self.assertEqual(mirrored, result)
+        return planned, refused
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's discovery")
+    def test_case_twins_are_refused_and_every_other_registry_has_one_plan_in_every_culture(self) -> None:
+        registries = self._registries()
+        planned, refused = self._check([self._declared(names) for names in registries], registries)
+        self.assertGreater(min(planned, refused), 20)
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's discovery")
+    def test_a_comment_that_misspells_a_test_name_by_case_is_refused(self) -> None:
+        # sol r18 blocker 2: discovery reads comments too, so the comment's name was planned as a test that does not exist.
+        found = ["CaseProbe.Name", "CaseProbe.name"]
+        test = "TEST(CaseProbe, Name) {}\n"
+        sources = [test + "// TEST(CaseProbe, name)\n", "// TEST(CaseProbe, name)\n" + test, test + "/* TEST_F(CaseProbe, name) */\n"]
+        self.assertEqual(self._check(sources, [found] * len(sources)), (0, len(sources)))
+
+    @unittest.skipUnless(PWSH and os.name == "nt", "the step's sort order is pinned on Windows, where it runs")
+    def test_the_real_registry_is_cut_as_the_mirror_cuts_it(self) -> None:
+        shards = plan.build_shards(plan.discover_test_names(), _tests_per_shard(self.part_job), _solo_pattern(self.part_job))
+        for culture in ("en-US", "tr-TR"):
+            with self.subTest(culture=culture):
+                lines = self._run(
+                    "param([string]$Root, [string]$Repo, [string]$Culture)\nSet-Location -LiteralPath $Repo\n"
+                    "[Globalization.CultureInfo]::CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo($Culture)\n"
+                    "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')) + \"`n`$shards\")\n"
+                    "& $code | ForEach-Object { $_.Name + '=' + $_.Filter }\n",
+                    {"code.txt": _plan_code(self.part_job)}, [str(plan.REPO_ROOT), culture],
+                )
+                self.assertEqual(lines, [f"{shard.name}={shard.filter}" for shard in shards])
+
+    @unittest.skipUnless(PWSH, "pwsh is required to run the workflow's coverage check")
+    def test_the_coverage_check_compares_names_by_exact_case(self) -> None:
+        # Exact oracle: accepted iff the sharded names are the discovered names, each exactly once, compared as Python compares them.
+        rng = random.Random(1126)
+        pool = ["S.Foo", "S.foo", "s.Foo", "S.Bar", "S.BAR", "T.x"]
+        cases = [(["S.Foo", "S.foo"], ["S.Foo", "S.foo"]), (["S.Foo", "S.foo"], ["S.Foo", "S.Foo"]), (["S.Foo"], ["S.foo"])]
+        for _ in range(300):
+            names = rng.sample(pool, rng.randint(1, len(pool)))
+            sharded = rng.sample(names, len(names))
+            if rng.random() < 0.6:
+                sharded[rng.randrange(len(sharded))] = rng.choice(pool)
+            if rng.random() < 0.2:
+                sharded.append(rng.choice(pool))
+            cases.append((names, sharded))
+        lines = self._run(
+            "param([string]$Root)\n"
+            "$code = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $Root 'code.txt')))\n"
+            "foreach ($case in [IO.File]::ReadAllLines((Join-Path $Root 'cases.txt'))) {\n"
+            "  $testNames = @($case.Split('|')[0].Split(':')); $shards = @(@{ Filter = $case.Split('|')[1] })\n"
+            "  try { & $code; 'ACCEPT' } catch { 'REFUSE' }\n"
+            "}\n",
+            {"code.txt": _coverage_code(self.part_job), "cases.txt": "\n".join(":".join(names) + "|" + ":".join(sharded) for names, sharded in cases)}, [],
+        )
+        expected = ["ACCEPT" if sorted(names) == sorted(sharded) else "REFUSE" for names, sharded in cases]
+        wrong = [(case, got) for case, got, want in zip(cases, lines, expected) if got != want]
+        self.assertEqual(len(lines), len(cases))
+        self.assertEqual(wrong[:5], [], f"{len(wrong)} of {len(cases)} cases disagree with the oracle")
+        self.assertGreater(min(expected.count("ACCEPT"), expected.count("REFUSE")), 50)
+
+
 class PartJobStructureTests(unittest.TestCase):
     """r2, adversary pass 3 A1 and A2: owned work and the part-naming lines are found by YAML value and position."""
 
@@ -1358,17 +1910,24 @@ class PartSeedHeadSkewTests(unittest.TestCase):
             plan.assign_parts(self.shards, self.weights, self.part_count),
         )
 
-    def test_the_exact_table_before_the_split_plans_like_the_current_one(self) -> None:
+    def test_the_exact_table_before_the_split_plans_as_it_does_with_every_seed_written_out(self) -> None:
+        # CI-FLAKE-PIPELINE-SHARD-EXACT69-BUDGET-1: this compared the older table's plan with the current table's, so no test weight
+        # could ever be refitted. What the padding promises is about the seeds: the same table, seeds padded or written out, is one plan.
         text = _pre_split_bytes()
         if text is None:
             self.skipTest(f"git history with {FIVE_PARTS_COMMIT}^ is not available")
         older = plan.load_weights_from_text(text)
         self.assertEqual(older["partSeedMillis"], SEEDS_BEFORE_FIVE_PARTS)
         self.assertEqual(plan.part_seeds(older, self.part_count), self.weights["partSeedMillis"])
+        padded_part_of, padded_load = plan.assign_parts(self.shards, older, self.part_count)
         self.assertEqual(
-            plan.assign_parts(self.shards, older, self.part_count),
-            plan.assign_parts(self.shards, self.weights, self.part_count),
+            (padded_part_of, padded_load),
+            plan.assign_parts(self.shards, dict(older, partSeedMillis=self.weights["partSeedMillis"]), self.part_count),
         )
+        # A head that still carries the older table runs every shard, on every part, inside the budget.
+        self.assertEqual(set(padded_part_of), {shard.name for shard in self.shards})
+        self.assertEqual(set(padded_part_of.values()), set(range(1, self.part_count + 1)))
+        self.assertEqual(parts_over_budget(padded_load), [])
 
     def test_a_table_with_no_seed_too_many_seeds_or_a_negative_seed_is_still_refused(self) -> None:
         base = {"defaultTestMillis": 1, "testMillis": {}}

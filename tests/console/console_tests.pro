@@ -9,6 +9,10 @@ TARGET = console_tests
 # MLVApp.pro never defines it, so the app build carries none of the seam
 DEFINES += MLV_PLAYBACK_DUE_WAKE_TIMING_SEAM
 
+# CPU-CONVERT-ACTUAL-TEAM-COVERAGE-1060-1: the converter's actual-team observation seam (PlaybackRgb16ToRgb8.h) is compiled only
+# here; MLVApp.pro never defines it
+DEFINES += MLV_PLAYBACK_RGB16_TO_RGB8_TEAM_SEAM
+
 SOURCES += \
     $$REPO_ROOT/tests/console/test_fpm_name_validator.cpp \
     $$REPO_ROOT/tests/console/test_atomic_file_replace.cpp \
@@ -20,6 +24,7 @@ SOURCES += \
     $$REPO_ROOT/platform/qt/DownloadManager.cpp \
     $$REPO_ROOT/platform/qt/Updater/Updater.cpp \
     $$REPO_ROOT/tests/console/test_updater_async.cpp \
+    $$REPO_ROOT/tests/console/test_transcode_runner.cpp \
     $$REPO_ROOT/src/mlv/frame_caching.c \
     $$REPO_ROOT/src/mlv/pipeline_stage_capture.c \
     $$REPO_ROOT/src/batch/BatchContext.cpp \
@@ -43,6 +48,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_corrupt_frame_resilience.cpp \
     $$REPO_ROOT/tests/console/test_avx_golden.cpp \
     $$REPO_ROOT/tests/console/test_worker_thread_count.cpp \
+    $$REPO_ROOT/tests/console/test_playback_rgb16_to_rgb8.cpp \
     $$REPO_ROOT/tests/console/test_env_flags.cpp \
     $$REPO_ROOT/tests/console/test_dual_iso_playback_policy.cpp \
     $$REPO_ROOT/tests/console/test_dual_iso_level_sync_policy.cpp \
@@ -124,6 +130,8 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_playback_due_wake_native.cpp \
     $$REPO_ROOT/platform/qt/PlaybackDueWake.cpp \
     $$REPO_ROOT/tests/console/test_playback_slip_histogram.cpp \
+    $$REPO_ROOT/tests/console/test_look_assist_sampler_process_wiring.cpp \
+    $$REPO_ROOT/tests/console/test_playback_blur_upload_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_texture_present_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_startup_split.cpp \
     $$REPO_ROOT/tests/console/test_playback_audio_start_policy.cpp \
@@ -139,6 +147,7 @@ SOURCES += \
     $$REPO_ROOT/tests/console/test_windows_fullscreen_border_wiring.cpp \
     $$REPO_ROOT/tests/console/test_windows_fullscreen_border_policy.cpp \
     $$REPO_ROOT/tests/console/test_log_line_field.cpp \
+    $$REPO_ROOT/tests/console/test_playback_run_identity_wiring.cpp \
     $$REPO_ROOT/tests/console/test_playback_first_present_identity.cpp \
     $$REPO_ROOT/tests/console/test_playback_route_prewarm_policy.cpp \
     $$REPO_ROOT/tests/console/test_playback_route_staged_slot_policy.cpp \
@@ -185,6 +194,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/SyncDownloadWaiter.h \
     $$REPO_ROOT/platform/qt/DownloadManager.h \
     $$REPO_ROOT/platform/qt/Updater/Updater.h \
+    $$REPO_ROOT/platform/qt/TranscodeJobRunner.h \
     $$REPO_ROOT/platform/qt/GpuExportProof.h \
     $$REPO_ROOT/platform/qt/BatchWorkerPool.h \
     $$REPO_ROOT/platform/qt/BatchManager.h \
@@ -234,6 +244,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/GuiHopWaitSplit.h \
     $$REPO_ROOT/platform/qt/PlaybackNativePaceGuard.h \
     $$REPO_ROOT/platform/qt/PlaybackDueWake.h \
+    $$REPO_ROOT/platform/qt/PlaybackRgb16ToRgb8.h \
     $$REPO_ROOT/platform/qt/PlaybackDueWakeSamples.h \
     $$REPO_ROOT/platform/qt/PlaybackPresentTrace.h \
     $$REPO_ROOT/platform/qt/PlaybackSwapInterval.h \
@@ -242,6 +253,7 @@ HEADERS += \
     $$REPO_ROOT/platform/qt/ViewerMouseRetrievalHook.h \
     $$REPO_ROOT/platform/qt/PlaybackScopesDuringPlayback.h \
     $$REPO_ROOT/platform/qt/PlaybackSlipHistogram.h \
+    $$REPO_ROOT/platform/qt/PlaybackBlurUploadSplit.h \
     $$REPO_ROOT/platform/qt/PresentSetupSampleReader.h \
     $$REPO_ROOT/platform/qt/PlaybackTexturePresentSplit.h \
     $$REPO_ROOT/platform/qt/PlaybackStrideSampler.h \

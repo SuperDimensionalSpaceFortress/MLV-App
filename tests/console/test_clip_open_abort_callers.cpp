@@ -130,10 +130,10 @@ TEST(ClipOpenAbortCallersWiring, ShowFileInEditorRestoresTheOldActiveRowBeforeAn
 {
     const QString source = mainWindowSource();
     ASSERT_FALSE(source.isEmpty());
-    const QString body = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor(int row)"),
+    const QString body = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor( int row, quint64 nextTicket )"),
                                      QStringLiteral("bool MainWindow::addClipToExportQueue(int row, QString fileName)"));
     ASSERT_FALSE(body.isEmpty());
-    const int open = body.indexOf(QStringLiteral("const int openResult = openMlv( GET_CLIP( row )->getPath() );"));
+    const int open = body.indexOf(QStringLiteral("const int openResult = openMlv( GET_CLIP( row )->getPath(), nextTicket );"));
     const int plan = body.indexOf(QStringLiteral("showFileOpenFailurePlan("));
     const int restore = body.indexOf(QStringLiteral("if( plan.restoreOldActive ) SET_ACTIVE_CLIP_IDX( oldActive );"));
     const int reopen = body.indexOf(QStringLiteral("if( plan.reopenOld ) showFileInEditor( oldActive );"));
@@ -311,7 +311,7 @@ TEST(ClipOpenAbortR5Wiring, BothOpenPathsRefuseBeforeTheLoaderTouchesTheClip)
     const QString source = mainWindowSource();
     const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
                                         QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
-    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                      QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
     for (const QString & body : {preview, full})
     {
@@ -331,7 +331,7 @@ TEST(ClipOpenAbortCallersWiring, BothOpenPathsReturnTheRefusalCodesNotACorruptFi
     const QString source = mainWindowSource();
     const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
                                         QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
-    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                      QStringLiteral("//Calculate shutter flavors"));
     ASSERT_FALSE(preview.isEmpty());
     ASSERT_FALSE(full.isEmpty());
@@ -476,7 +476,7 @@ TEST(ClipOpenAbortR4, SlidersStayAttachedOnlyWhenTheOldClipIsActiveAndStillLoade
 TEST(ClipOpenAbortR4Wiring, ShowFileInEditorDetachesTheSlidersAndRetriesOnceFromThePlan)
 {
     const QString source = mainWindowSource();
-    const QString body = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor(int row)"),
+    const QString body = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor( int row, quint64 nextTicket )"),
                                      QStringLiteral("bool MainWindow::addClipToExportQueue(int row, QString fileName)"));
     ASSERT_FALSE(body.isEmpty());
     const int restore = body.indexOf(QStringLiteral("if( plan.restoreOldActive ) SET_ACTIVE_CLIP_IDX( oldActive );"));
@@ -504,17 +504,20 @@ TEST(ClipOpenAbortR4Wiring, OnlyASuccessfulOpenReattachesTheSliders)
     ASSERT_EQ(source.count(QStringLiteral("m_slidersDetachedFromReceipt = false;")), 2);
     const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
                                         QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
-    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                      QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
     for (const QString & body : {preview, full})
     {
         ASSERT_FALSE(body.isEmpty());
-        ASSERT_EQ(body.count(QStringLiteral("markClipOpenSucceeded();")), 1);
-        const int attach = body.indexOf(QStringLiteral("markClipOpenSucceeded();"));
+        const auto hook = body == full ? QStringLiteral("markClipOpenSucceeded( nextTicket );")
+                                       : QStringLiteral("markClipOpenSucceeded();");
+        ASSERT_EQ(body.count(QStringLiteral("markClipOpenSucceeded(")), 1);
+        const int attach = body.indexOf(hook);
+        ASSERT_TRUE(attach >= 0);
         ASSERT_TRUE(attach > body.indexOf(QStringLiteral("return kClipOpenAbortedPrepBusyAfterFree;")));
         ASSERT_TRUE(attach < body.lastIndexOf(QStringLiteral("return MLV_ERR_NONE;")));
     }
-    const QString mark = bodyBetween(source, QStringLiteral("void MainWindow::markClipOpenSucceeded( void )"),
+    const QString mark = bodyBetween(source, QStringLiteral("void MainWindow::markClipOpenSucceeded( quint64 nextTicket )"),
                                      QStringLiteral("void MainWindow::retryClipReopenAfterPrepAbort( int row )"));
     ASSERT_TRUE(mark.contains(QStringLiteral("m_slidersDetachedFromReceipt = false;")));
     ASSERT_TRUE(mark.contains(QStringLiteral("++m_clipOpenGeneration;")));
@@ -617,7 +620,7 @@ TEST(ClipOpenAbortR4Wiring, EveryEmptyObjectInstallDetachesTheSliders)
     ASSERT_TRUE(deleteClip.contains(QStringLiteral("m_slidersDetachedFromReceipt = true;")));
     const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
                                         QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
-    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                      QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
     for (const QString & body : {preview, full})
     {
@@ -923,10 +926,10 @@ TEST(ClipOpenAbortR5Wiring, EveryDirectActiveReceiptWriteConsultsTheOwnershipPre
     ASSERT_TRUE(predicate.contains(QStringLiteral("m_loadedClipFileName == ACTIVE_CLIP->getPath()")));
     const QString preview = bodyBetween(source, QStringLiteral("int MainWindow::openMlvForPreview(QString fileName)"),
                                         QStringLiteral("void MainWindow::on_actionOpen_triggered()"));
-    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName )"),
+    const QString full = bodyBetween(source, QStringLiteral("int MainWindow::openMlv( QString fileName, quint64 nextTicket )"),
                                      QStringLiteral("void MainWindow::playbackHandling(int timeDiff)"));
-    for (const QString & body : {preview, full})
-        ASSERT_TRUE(body.contains(QStringLiteral("m_loadedClipFileName = fileName;\n    markClipOpenSucceeded();")));
+    ASSERT_TRUE(preview.contains(QStringLiteral("m_loadedClipFileName = fileName;\n    markClipOpenSucceeded();")));
+    ASSERT_TRUE(full.contains(QStringLiteral("m_loadedClipFileName = fileName;\n    markClipOpenSucceeded( nextTicket );")));
 }
 
 // adversary 4b41aa22 A1: session [A,B], A active and loaded; drop C, whose prep drain times out. importNewMlv
@@ -1112,7 +1115,7 @@ TEST(ClipOpenAbortR7Wiring, RefusedImportFindsItsRowAndThePreviousClipByPathAndR
     ASSERT_TRUE(kept > found);
     ASSERT_TRUE(retry > kept);
 
-    const QString show = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor(int row)"),
+    const QString show = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor( int row, quint64 nextTicket )"),
                                      QStringLiteral("bool MainWindow::addClipToExportQueue(int row, QString fileName)"));
     ASSERT_TRUE(show.contains(QStringLiteral("oldClipStillLoaded, m_slidersDetachedFromReceipt );")));
 
@@ -1231,10 +1234,10 @@ TEST(ClipOpenAbortR6, ASameRowFailureThatKeepsTheClipLoadedLeavesTheSlidersAttac
 TEST(ClipOpenAbortR6Wiring, ShowFileInEditorTellsThePlanWhetherTheOldClipIsStillLoaded)
 {
     const QString source = mainWindowSource();
-    const QString body = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor(int row)"),
+    const QString body = bodyBetween(source, QStringLiteral("int MainWindow::showFileInEditor( int row, quint64 nextTicket )"),
                                      QStringLiteral("bool MainWindow::addClipToExportQueue(int row, QString fileName)"));
     ASSERT_FALSE(body.isEmpty());
-    const int open = body.indexOf(QStringLiteral("const int openResult = openMlv( GET_CLIP( row )->getPath() );"));
+    const int open = body.indexOf(QStringLiteral("const int openResult = openMlv( GET_CLIP( row )->getPath(), nextTicket );"));
     const int loadedIsOld = body.indexOf(QStringLiteral("const bool oldClipStillLoaded = loadedClipIsRow( oldActive );"));
     const int plan = body.indexOf(QStringLiteral("showFileOpenFailurePlan("));
     ASSERT_TRUE(open >= 0);
