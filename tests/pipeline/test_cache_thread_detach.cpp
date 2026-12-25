@@ -14,6 +14,7 @@
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QStringList>
@@ -34,7 +35,7 @@ extern "C" int __real_pthread_attr_setdetachstate(pthread_attr_t *, int);
 namespace
 {
 constexpr DWORD kWaitMs = 5000;       // upper limit of one wait; only a failing row reaches it
-constexpr int kProcessMs = 30000;     // upper limit of a fresh process, its start on a loaded host included
+constexpr int kProcessMs = 30000;     // upper limit of a fresh process, counted from before its start; ending it may take kWaitMs more
 constexpr int kMaxNextThreads = 64;   // the record comes back within the pool of a fresh process
 const char kChildVariable[] = "MLVAPP_CACHE_THREAD_DETACH_CHILD";
 
@@ -75,7 +76,7 @@ void WINAPI onLeave(void * value)
     if (WaitForSingleObject(thread->look, kWaitMs) != WAIT_OBJECT_0) return;
     thread->id_while_leaving = pthread_self();
     SetEvent(thread->looked);
-    Sleep(kWaitMs);   // stays alive until the process ends
+    Sleep(INFINITE);   // stays alive until endProcess, which the waits of the main thread always reach
 }
 
 void * leavingBody(void * opaque)
@@ -92,7 +93,7 @@ void * nextBody(void * opaque)
     thread->record = pthread_getclean();
     thread->id = pthread_self();
     SetEvent(thread->ready);
-    Sleep(kWaitMs);   // stays alive until the process ends
+    Sleep(INFINITE);   // stays alive until endProcess
     return nullptr;
 }
 
@@ -143,26 +144,47 @@ template <typename Start>
                    + " shared=" + (shared ? "1" : "0"));
 }
 
-bool isFreshProcess() { return qEnvironmentVariableIsSet(kChildVariable); }
+const char kRecordRow[] = "CacheThreadDetach.ALeavingCacheThreadNeverSharesItsRecordWithTheNextThread";
+const char kControlRow[] = "CacheThreadDetach.ControlAPlainThreadDetachedAfterItsStartSharesItsRecord";
+
+// The variable names the row, so an inherited value of another kind does not turn the test program itself into a fresh process.
+bool isFreshProcess(const char * row) { return qgetenv(kChildVariable) == row; }
+
+// What is left of the limit of a fresh process, elapsed ms after the moment before its start.
+int leftOfProcessLimit(qint64 elapsed) { return elapsed < kProcessMs ? static_cast<int>(kProcessMs - elapsed) : 0; }
+
+// An exit code counts only with the line that endProcess prints for it: a process that something else ended has no such line.
+int verdictOf(int exit_code, const std::string & output)
+{
+    if (exit_code == Shared && output.find(" shared=1") != std::string::npos) return Shared;
+    if (exit_code == Separate && output.find(" shared=0") != std::string::npos) return Separate;
+    return SeamFailed;
+}
 
 // Runs the named row in a process of its own: the pool of thread records is small there, and a broken record harms no other row.
 int runInFreshProcess(const char * row, std::string * output)
 {
+    QElapsedTimer clock;
+    clock.start();
     QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
-    environment.insert(QString::fromLatin1(kChildVariable), QStringLiteral("1"));
-    QProcess child;
-    child.setProcessEnvironment(environment);
-    child.setProcessChannelMode(QProcess::MergedChannels);
-    child.start(QCoreApplication::applicationFilePath(), { QStringLiteral("--gtest_filter=") + QString::fromLatin1(row) });
-    if (!child.waitForFinished(kProcessMs))
+    environment.insert(QString::fromLatin1(kChildVariable), QString::fromLatin1(row));
+    QProcess * child = new QProcess;
+    child->setProcessEnvironment(environment);
+    child->setProcessChannelMode(QProcess::MergedChannels);
+    child->start(QCoreApplication::applicationFilePath(), { QStringLiteral("--gtest_filter=") + QString::fromLatin1(row) });
+    const bool finished = child->waitForFinished(leftOfProcessLimit(clock.elapsed()));
+    if (!finished || clock.elapsed() > kProcessMs)
     {
-        child.kill();
-        child.waitForFinished(static_cast<int>(kWaitMs));
         *output = "the fresh process did not start or did not end within the limit";
-        return -1;
+        child->kill();
+        // A process that cannot be ended keeps its QProcess: the destructor would wait for it again.
+        if (child->state() == QProcess::NotRunning || child->waitForFinished(static_cast<int>(kWaitMs))) delete child;
+        return SeamFailed;
     }
-    *output = child.readAll().trimmed().toStdString();
-    return child.exitCode();
+    *output = child->readAll().trimmed().toStdString();
+    const int exit_code = child->exitCode();
+    delete child;
+    return verdictOf(exit_code, *output);
 }
 
 mlvObject_t * activeObjectWithoutFrames()
@@ -191,14 +213,8 @@ FailedStart addThreadWhileFailing(FailingCall call)
 
     HANDLE disable = CreateThread(nullptr, 0, disableBody, video, 0, nullptr);
     result.disable_returned = disable && WaitForSingleObject(disable, kWaitMs) == WAIT_OBJECT_0;
-    if (disable && !result.disable_returned)
-    {
-        pthread_mutex_lock(&video->g_mutexCount);   // lets the waiting call go, so that the row can end
-        video->cache_thread_count = 0;
-        pthread_mutex_unlock(&video->g_mutexCount);
-        if (WaitForSingleObject(disable, kWaitMs) != WAIT_OBJECT_0) return result;   // the object is left to the waiting thread
-    }
     if (disable) CloseHandle(disable);
+    if (disable && !result.disable_returned) return result;   // the row has failed: the object is left to the call that still waits
     freeMlvObject(video);
     return result;
 }
@@ -231,9 +247,9 @@ extern "C" int __wrap_pthread_attr_setdetachstate(pthread_attr_t * attr, int sta
 
 TEST(CacheThreadDetach, ALeavingCacheThreadNeverSharesItsRecordWithTheNextThread)
 {
-    if (isFreshProcess()) reportSharedRecord([]() { add_mlv_cache_thread(activeObjectWithoutFrames()); });
+    if (isFreshProcess(kRecordRow)) reportSharedRecord([]() { add_mlv_cache_thread(activeObjectWithoutFrames()); });
     std::string output;
-    const int verdict = runInFreshProcess("CacheThreadDetach.ALeavingCacheThreadNeverSharesItsRecordWithTheNextThread", &output);
+    const int verdict = runInFreshProcess(kRecordRow, &output);
     minitest::note_assertion();
     if (verdict == Shared) FAIL_WITH("two live threads share one thread record", output);
     if (verdict != Separate) FAIL_WITH("the seam did not work", output);
@@ -243,7 +259,7 @@ TEST(CacheThreadDetach, ALeavingCacheThreadNeverSharesItsRecordWithTheNextThread
 // above proves nothing on this toolchain.
 TEST(CacheThreadDetach, ControlAPlainThreadDetachedAfterItsStartSharesItsRecord)
 {
-    if (isFreshProcess())
+    if (isFreshProcess(kControlRow))
     {
         reportSharedRecord([]() {
             pthread_t thread;
@@ -251,7 +267,7 @@ TEST(CacheThreadDetach, ControlAPlainThreadDetachedAfterItsStartSharesItsRecord)
         });
     }
     std::string output;
-    const int verdict = runInFreshProcess("CacheThreadDetach.ControlAPlainThreadDetachedAfterItsStartSharesItsRecord", &output);
+    const int verdict = runInFreshProcess(kControlRow, &output);
     minitest::note_assertion();
     if (verdict != Shared) FAIL_WITH("the control does not show the shared record: the seam proves nothing on this toolchain", output);
 }
@@ -275,11 +291,29 @@ TEST(CacheThreadDetach, AThreadThatCannotBeCreatedDetachedIsNotStarted)
     }
 }
 
+// The two rules the record rows rest on, checked without a process: the limit holds however late the wait begins, and an exit code
+// without the line of endProcess is no verdict.
+TEST(CacheThreadDetach, AFreshProcessKeepsItsLimitAndNeedsItsOwnVerdictLine)
+{
+    for (qint64 begun = 0; begun <= 2 * kProcessMs; begun += 25)
+    {
+        const qint64 end = begun + leftOfProcessLimit(begun);
+        ASSERT_TRUE(end == (begun < kProcessMs ? kProcessMs : begun));
+    }
+    ASSERT_EQ(static_cast<int>(Shared), verdictOf(Shared, "x shared=1"));
+    ASSERT_EQ(static_cast<int>(Separate), verdictOf(Separate, "x shared=0"));
+    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(Shared, ""));
+    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(Separate, ""));
+    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(Separate, "x shared=1"));
+    ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(0, "x shared=1"));
+}
+
 #else
 
 TEST(CacheThreadDetach, ALeavingCacheThreadNeverSharesItsRecordWithTheNextThread) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, ControlAPlainThreadDetachedAfterItsStartSharesItsRecord) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AFailedThreadStartLowersTheCountAndDisableReturns) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AThreadThatCannotBeCreatedDetachedIsNotStarted) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, AFreshProcessKeepsItsLimitAndNeedsItsOwnVerdictLine) { SKIP_TEST("winpthreads only"); }
 
 #endif
