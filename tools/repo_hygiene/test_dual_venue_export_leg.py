@@ -4466,10 +4466,15 @@ TREE_ROOT_COMMAND = ("$c = Start-Process -FilePath (Get-Process -Id $PID).Path -
 # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: $global:fixtureLast keeps the rows of the last scan (the one a stop's verdict came from), Get-FixtureKillTrialRows gives each pid a stop named
 # its row there and in the first scan (fixtureFirst), and Add-FixtureOlderChildren is the seam for a root that got a number four older processes still name as their parent: they join the
 # listing taken before the root ($Baseline, the table the helper made of it, fixtureBase and fixtureFirst) and every later scan. $global:fixtureOld is empty unless a test calls it.
+# r4 (pass r3b A3): rows that never go hold a wait to the end of its window, where one slow listing reads as late. So under that seam, once the wait has begun (fixtureInWait: after the
+# kill), the first listing that shows the tree as it will stay is kept and every later one answers with it, with no process query. As it will stay: after a tree kill nothing new since
+# the baseline is listed; after a root-only kill (ChildLives) what is new is listed and still running. A listing from before the kill is never kept.
 PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
     "$global:fixtureBase = $null; $global:fixtureHarnessPid = $PID; $global:fixtureScans = 0; $global:fixtureKept = @{}; $global:fixtureOld = @(); $global:fixtureLast = @(); $global:fixtureFirst = @()\n"
+    "$global:fixtureInWait = $false; $global:fixtureChildLives = $false; $global:fixtureReplay = $null\n"
     "function global:Get-FixtureKillTrialRows($Pids) { Get-KillTrialRows $Pids $global:fixtureLast $global:fixtureFirst }\n"
-    "function global:Add-FixtureOlderChildren($RootId, $Baseline) {\n"
+    "function global:Add-FixtureOlderChildren($RootId, $Baseline, $ChildLives) {\n"
+    "    $global:fixtureChildLives = [bool]$ChildLives\n"
     "    $at = [datetime]::UtcNow.Date.AddDays(-1)\n"
     "    $global:fixtureOld = @(" + ", ".join(map(str, OLDER_CHILD_PIDS)) + " | ForEach-Object { [pscustomobject]@{ ProcessId = $_; ParentProcessId = $RootId; CreationDate = $at; Name = 'older.exe' } })\n"
     "    foreach ($o in $global:fixtureOld) { $Baseline[[int64]$o.ProcessId] = [int64[]]@($at.Ticks, [int64]$RootId); $global:fixtureBase[[int64]$o.ProcessId] = $at.Ticks }\n"
@@ -4477,6 +4482,7 @@ PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
     "}\n"
     "function global:Get-CimInstance {\n"
     "    [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [uint32]$OperationTimeoutSec)\n"
+    "    if ($ClassName -eq 'Win32_Process' -and $null -ne $global:fixtureReplay) { $global:fixtureScans++; return $global:fixtureReplay }\n"
     "    $all = @(CimCmdlets\\Get-CimInstance @PSBoundParameters)\n"
     "    if ($ClassName -ne 'Win32_Process') { return $all }\n"
     "    $all += $global:fixtureOld\n"
@@ -4495,6 +4501,11 @@ PROCESS_LISTING_FIXTURE = KILL_TRIAL_ROWS_PS + (
     "    foreach ($kp in @($global:fixtureKept.Keys)) { if ($stamp.ContainsKey($kp) -and $stamp[$kp] -eq $global:fixtureKept[$kp]) { $queue.Enqueue($kp) } }\n"
     "    while ($queue.Count -gt 0) { $p = $queue.Dequeue(); if ($kids.ContainsKey($p)) { foreach ($c in $kids[$p]) { $cid = [int64]$c.ProcessId; if (-not $global:fixtureKept.ContainsKey($cid) -or $global:fixtureKept[$cid] -ne $stamp[$cid]) { $global:fixtureKept[$cid] = $stamp[$cid]; $queue.Enqueue($cid) } } } }\n"
     "    $global:fixtureLast = @(foreach ($r in $all) { $id = [int64]$r.ProcessId; $t = $stamp[$id]; if (($global:fixtureKept.ContainsKey($id) -and $global:fixtureKept[$id] -eq $t) -or ($global:fixtureBase.ContainsKey($id) -and $global:fixtureBase[$id] -eq $t)) { $r } })\n"
+    "    if ($global:fixtureInWait -and $global:fixtureOld.Count) {\n"
+    "        $new = @($global:fixtureLast | Where-Object { $id = [int64]$_.ProcessId; -not ($global:fixtureBase.ContainsKey($id) -and $global:fixtureBase[$id] -eq $stamp[$id]) })\n"
+    "        $gone = @($new | Where-Object { -not (Get-Process -Id ([int]$_.ProcessId) -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited }) })\n"
+    "        if ($gone.Count -eq 0 -and ($new.Count -gt 0) -eq $global:fixtureChildLives) { $global:fixtureReplay = $global:fixtureLast }\n"
+    "    }\n"
     "    $global:fixtureLast\n"
     "}\n")
 
@@ -4528,7 +4539,8 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
             self.assertEqual(block.count("try { $app.Kill($true) }"), 1, "the survivor seam must apply")
             block = block.replace("try { $app.Kill($true) }", "try { $app.Kill() }")
         if older_children:
-            for anchor, seam in (("    $app = [Diagnostics.Process]::Start($psi)\n", "    $app = [Diagnostics.Process]::Start($psi)\n    Add-FixtureOlderChildren $app.Id $exportBaseline\n"),
+            for anchor, seam in (("    $app = [Diagnostics.Process]::Start($psi)\n",
+                                  f"    $app = [Diagnostics.Process]::Start($psi)\n    Add-FixtureOlderChildren $app.Id $exportBaseline ${str(survivor).lower()}\n"),
                                  # rows that never go would hold the wait for its whole 15 s: 4 s hold the same verdict
                                  ("Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 15000", "Wait-AttrCudaProcessTreeGone -Snapshot $exportTree -WaitMs 4000")):
                 self.assertEqual(block.count(anchor), 1, f"the older-children seam must apply: {anchor}")
@@ -4551,7 +4563,7 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
                 "$traceLines = [System.Collections.Generic.List[string]]::new()\n"
                 "function Write-JobTrace([string]$Message) { $traceLines.Add($Message) }\n"
                 # the block's own verdict on the kill and the root's wait, as it stands when the tree wait starts (a function reads its caller's $killConfirmed); the wait itself is the module's
-                "function Wait-AttrCudaProcessTreeGone { $global:confirmedBeforeTree = $killConfirmed; AttrCudaArtifacts\\Wait-AttrCudaProcessTreeGone @args }\n"
+                "function Wait-AttrCudaProcessTreeGone { $global:confirmedBeforeTree = $killConfirmed; $global:fixtureInWait = $true; AttrCudaArtifacts\\Wait-AttrCudaProcessTreeGone @args }\n"
                 "function Get-AttrCudaFileSha256Blocks { param($Path, $TracePath, $Label) [pscustomobject]@{ sha256 = 'stub' } }\n"
                 f"$Format = 'prores'; $MaxFrames = 24; $ExportTimeoutSec = 6; $outDir = '{out_dir}'\n"
                 f"$batchLog = '{work / 'batch.log'}'; $profilePath = '{work / 'export-profile.json'}'; $stageLog = '{work / 'stage-timing.log'}'; $Trace = '{work / 'trace.txt'}'\n"
@@ -4642,6 +4654,56 @@ class ExportKillDescendantConfirmTests(unittest.TestCase):
         ran: list[int] = []
         self.assert_an_ordinary_timeout(first_valid_trial(lambda number: ran.append(number) or (first if number == 1 else self.export_trial(self.export_kill_block(survivor=False)))).result)
         self.assertGreaterEqual(len(ran), 2)
+
+    def test_under_the_older_rows_no_listing_after_the_settled_one_can_change_the_wait(self) -> None:
+        """r4 (pass r3b A3). The real wait over PROCESS_LISTING_FIXTURE, with a fake process query, a fake clock and fake sleeps: how long the first listing after the kill takes, how long
+        every later query would take, and the two windows the callers grant (export 4 s, venue 5 s). The wait must end on its survivors alone whenever that first listing fits."""
+        script = PROCESS_LISTING_FIXTURE + (
+            "$global:t = [double]0\n"
+            "function global:Start-Sleep { param([int]$Milliseconds) $global:t += $Milliseconds }\n"
+            "function global:CimCmdlets\\Get-CimInstance { [CmdletBinding()] param([string]$ClassName, [string[]]$Property, [uint32]$OperationTimeoutSec)\n"
+            "    $global:calls++; $post = $global:calls - 2\n"
+            "    if ($post -eq 1) { $global:t += $global:first } elseif ($post -gt 1) { $global:t += $global:later }\n"
+            "    if ($post -le 0) { if ($global:calls -eq 1) { $global:harness } else { $global:harness; $global:root; $global:child } }\n"
+            "    elseif ($post -eq 1) { $global:harness; $global:shown } else { $global:harness; $global:stays } }\n"
+            "function global:Row($Id, $Parent, $At) { [pscustomobject]@{ ProcessId = $Id; ParentProcessId = $Parent; CreationDate = $At; Name = 'x.exe' } }\n"
+            "function global:Run($Case, $First, $Later, $Window) {\n"
+            "    $now = [datetime]::UtcNow; $old = $now.AddHours(-1); $global:first = $First; $global:later = $Later; $global:calls = 0\n"
+            "    $global:fixtureBase = $null; $global:fixtureHarnessPid = 900101; $global:fixtureKept = @{}; $global:fixtureOld = @(); $global:fixtureInWait = $false; $global:fixtureReplay = $null\n"
+            "    $global:harness = Row 900101 4 $old; $global:root = Row 900201 900101 $now.AddSeconds(-5)\n"
+            # the child is this process (running) where it is meant to live, and a number no process has where it is on its way out
+            "    $childId = if ($Case -eq 'dying') { 900011 } else { $PID }; $global:child = Row $childId 900201 $now.AddSeconds(-4)\n"
+            "    $global:shown = if ($Case -eq 'gone') { @() } else { @($global:child) }; $global:stays = if ($Case -eq 'lives') { @($global:child) } else { @() }\n"
+            "    $snap = [pscustomobject]@{ ok = $true; rootProcessId = [int64]900201; rootCreationTicks = [int64]$global:root.CreationDate.Ticks\n"
+            "                              members = @([pscustomobject]@{ processId = [int64]$childId; creationTicks = [int64]$global:child.CreationDate.Ticks })\n"
+            "                              others = @{}; baseline = @{ [int64]900101 = [int64[]]@($old.Ticks, 4) }; error = $null }\n"
+            "    $null = Get-CimInstance -ClassName Win32_Process\n"
+            "    Add-FixtureOlderChildren 900201 $snap.baseline ($Case -eq 'lives')\n"
+            "    $null = Get-CimInstance -ClassName Win32_Process\n"
+            "    $atKill = $global:calls; $global:t = [double]0; $global:fixtureInWait = $true\n"
+            # each read ticks 1 ms: in the wait's last 100 ms it sleeps 0 ms, so a clock that only sleeps and queries move would stand still
+            "    $wait = Wait-AttrCudaProcessTreeGone -Snapshot $snap -WaitMs $Window -Clock { $global:t += 1; $global:t }\n"
+            "    [ordered]@{ case = $Case; first = $First; later = $Later; window = $Window; error = $wait.error; queries = $global:calls - $atKill; childNamed = ($wait.survivors -contains $childId)\n"
+            "                survivors = @($wait.survivors).Count }\n"
+            "}\n"
+            "@(foreach ($window in 4000, 5000) { foreach ($first in 0, 500, 2900, 3900, 4100) { foreach ($later in 0, 500, 1000, 1500, 2000, 2900, 4000, 6000, 20000) {\n"
+            "    foreach ($case in 'gone', 'lives') { Run $case $first $later $window } } } }\n"
+            "  foreach ($later in 0, 500) { Run 'dying' 500 $later 5000 }) | ConvertTo-Json -Compress\n"
+        )
+        proc = run_pwsh(["-Command", f"$ErrorActionPreference = 'Stop'; Import-Module '{ARTIFACTS_MODULE}' -Force -DisableNameChecking\n" + script], timeout=600)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(len(rows), 182)
+        for row in rows:
+            with self.subTest(**{k: row[k] for k in ("case", "first", "later", "window")}):
+                if row["first"] > row["window"]:
+                    # what is left of pass r3b A3: the one listing that is still made after the kill has to end inside the window
+                    self.assertEqual(row["error"], "scan-ended-past-the-bound", row)
+                    continue
+                self.assertEqual(row["error"], "survivors", row)
+                # a child on its way out in the first listing is not kept: the next one is asked for too, and only that
+                self.assertEqual(row["queries"], 2 if row["case"] == "dying" else 1, row)
+                self.assertEqual((row["childNamed"], row["survivors"]), (True, 5) if row["case"] == "lives" else (False, 4), row)
 
     def test_control_a_tree_that_is_all_gone_is_an_ordinary_timeout(self) -> None:
         # a trial whose every survivor ran before the root (the root or its child got a number they still name as their parent) says nothing and is run again: test_real_root_kill_trials

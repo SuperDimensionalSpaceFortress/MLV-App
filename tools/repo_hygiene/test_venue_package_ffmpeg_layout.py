@@ -1144,12 +1144,32 @@ class HelperBehaviourTests(unittest.TestCase):
 
     # CI-FLAKE-REAL-ROOT-REUSED-PARENT-PID-1: the module's own listing function still makes every listing (the baseline and each poll of the
     # stop); this keeps them in order. The last is the one the stop's verdict came from. $global:ffxOld is empty except under the seams below.
+    # r4 (pass r3b A3): the older rows never go, so the stop polls to the end of its budget, where one slow listing reads as a failed one. Under
+    # that seam (ffxRoot), the first listing begun after the root exited that shows the tree as it will stay is kept and every later poll gets
+    # it, with no process query. As it will stay: of the root and its descendants since the baseline, a childless root leaves none listed; a
+    # root-only kill of a root with a child (ffxChildLives) leaves them listed and still running.
     _KEEP_LISTING = KILL_TRIAL_ROWS_PS + (
         "$global:ffxOld = @(); $global:ffxTables = [System.Collections.Generic.List[object]]::new(); $global:ffxSeenMs = $null\n"
+        "$global:ffxRoot = $null; $global:ffxBase = @(); $global:ffxChildLives = $false; $global:ffxReplay = $null\n"
+        "function global:Test-FixtureSettled($Table) {\n"
+        "    $before = [System.Collections.Generic.HashSet[string]]::new()\n"
+        "    foreach ($r in $global:ffxBase) { if ($null -ne $r.startUtc) { [void]$before.Add(\"$($r.id)/$($r.startUtc.Ticks)\") } }\n"
+        "    $rows = @($Table | Where-Object { -not $before.Contains(\"$($_.id)/$($_.startUtc.Ticks)\") })\n"
+        "    $tree = [System.Collections.Generic.HashSet[int]]::new(); [void]$tree.Add([int]$global:ffxRoot.Id)\n"
+        "    do { $grew = $false; foreach ($r in $rows) { if ($tree.Contains([int]$r.parentId) -and $tree.Add([int]$r.id)) { $grew = $true } } } while ($grew)\n"
+        "    $new = @($rows | Where-Object { $tree.Contains([int]$_.id) })\n"
+        "    $gone = @($new | Where-Object { -not (Get-Process -Id ([int]$_.id) -ErrorAction SilentlyContinue | Where-Object { -not $_.HasExited }) })\n"
+        "    $gone.Count -eq 0 -and ($new.Count -gt 0) -eq $global:ffxChildLives\n"
+        "}\n"
         "& $m { $script:realTable = (Get-Item function:Get-PinnedPayloadProcessTable).ScriptBlock; $script:realOrphans = (Get-Item function:Get-PinnedPayloadPossibleOrphans).ScriptBlock\n"
         # $clock is the stop's own stopwatch, visible here because the stop itself calls these two; the second is the last step of a poll
         "  function script:Save-SeenMs { $own = Get-Variable -Name clock -ValueOnly -ErrorAction Ignore; if ($own) { $global:ffxSeenMs = $own.ElapsedMilliseconds } }\n"
-        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30) $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld; $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
+        "  function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
+        "    if ($null -ne $global:ffxReplay) { $table = $global:ffxReplay } else {\n"
+        "      $exited = $null -ne $global:ffxRoot -and $global:ffxRoot.HasExited\n"
+        "      $table = @(& $script:realTable -TimeoutSec $TimeoutSec) + $global:ffxOld\n"
+        "      if ($exited -and (Test-FixtureSettled $table)) { $global:ffxReplay = $table } }\n"
+        "    $global:ffxTables.Add($table); Save-SeenMs; $table }\n"
         "  function script:Get-PinnedPayloadPossibleOrphans { param([object[]]$Table, [hashtable]$FirstSeen, [System.Collections.Generic.HashSet[int]]$Counted) $found = @(& $script:realOrphans @PSBoundParameters); Save-SeenMs; $found } }\n"
     )
     # The stop's time is when its last poll was judged, on the stop's OWN clock: a harness pause before that clock started or after the stop
@@ -1167,6 +1187,7 @@ class HelperBehaviourTests(unittest.TestCase):
     _OLDER_CHILDREN = (
         "$global:ffxOld = @(" + ", ".join(map(str, OLDER_CHILD_PIDS)) + " | ForEach-Object { [pscustomobject]@{ id = $_; parentId = [int]$p.Id; startUtc = [datetime]::UtcNow.Date.AddDays(-1) } })\n"
         "$b = @($b) + $global:ffxOld\n"
+        "$global:ffxRoot = $p; $global:ffxBase = $b; $global:ffxChildLives = [bool]$env:FFX_CHILD\n"
     )
 
     # Seam: a process that is in no listing before the root and whose parent is gone, so it may be the root's orphaned descendant.
@@ -1310,6 +1331,43 @@ class HelperBehaviourTests(unittest.TestCase):
             with self.subTest(**row):
                 inside = row["seen"] >= 0 and row["seen"] + row["work"] <= self._CONFIRM_MS
                 self.assertEqual(self._stop_trial({**result, "stopMs": row["stopMs"]}).is_void, inside, row)
+
+    def test_under_the_older_rows_no_listing_after_the_settled_one_is_queried(self) -> None:
+        # r4 (pass r3b A3): the real stop with a fake root and a fake process query. Every query after the one that shows the tree as it will stay
+        # FAILS here, as a listing past its bound does; the stop must still end on its survivors, because it never makes one.
+        module = str(HELPER_MODULE).replace("'", "''")
+        script = (
+            f"$m = Import-Module '{module}' -Force -PassThru\n"
+            "$global:now = [datetime]::UtcNow; $global:queries = 0\n"
+            "function global:Row($Id, $Parent, $At) { [pscustomobject]@{ id = $Id; parentId = $Parent; startUtc = $At } }\n"
+            "$global:harness = Row 900101 4 $now.AddHours(-1); $global:rootRow = Row 900201 900101 $now.AddSeconds(-5)\n"
+            "$case = $env:FFX_CASE; $global:childRow = Row $(if ($case -eq 'dying') { 900011 } else { $PID }) 900201 $now.AddSeconds(-4)\n"
+            "& $m { function script:Get-PinnedPayloadProcessTable { param([int]$TimeoutSec = 30)\n"
+            "    $global:queries++; $post = $global:queries - 2; $global:harness\n"
+            "    if ($post -le 0) { if ($global:queries -eq 2) { $global:rootRow; if ($env:FFX_CHILD) { $global:childRow } }; return }\n"
+            "    $good = if ($env:FFX_CASE -eq 'dying') { 2 } else { 1 }\n"
+            "    if ($post -gt $good -and $env:FFX_CASE -ne 'root-runs') { throw 'listing past its bound' }\n"
+            "    if ($env:FFX_CASE -eq 'lives' -or ($env:FFX_CASE -eq 'dying' -and $post -eq 1)) { $global:childRow } } }\n"
+            + self._KEEP_LISTING
+            + "$b = Get-PinnedPayloadBaseline\n"
+            "$p = [pscustomobject]@{ Id = 900201; StartTime = $global:rootRow.startUtc; HasExited = $false }\n"
+            "$p | Add-Member ScriptMethod Kill { param($Tree) if ($env:FFX_CASE -ne 'root-runs') { $this.HasExited = $true } }\n"
+            "$p | Add-Member ScriptMethod WaitForExit { param($Ms) $this.HasExited }\n"
+            + self._OLDER_CHILDREN
+            + f"$r = & $m {{ param($q, $s) Stop-PinnedPayloadChild -Process $q -Baseline $s -ConfirmMs {self._CONFIRM_MS} }} $p $b\n"
+            "[ordered]@{ killError = $r.killError; queries = $global:queries; polls = $global:ffxTables.Count; child = $global:childRow.id } | ConvertTo-Json -Compress\n"
+        )
+        for case, child, queries in (("gone", "", 3), ("lives", "PING.EXE", 3), ("dying", "", 4), ("root-runs", "", None)):
+            with self.subTest(case=case):
+                proc = subprocess.run([PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True,
+                                      timeout=120, env=dict(os.environ, FFX_CASE=case, FFX_CHILD=child))
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                got = json.loads(proc.stdout)
+                self.assertRegex(got["killError"], self._STILL_RUNNING, got)
+                self.assertGreater(got["polls"], 4, f"the older rows hold the stop to the end of its budget: {got}")
+                # a root that is still running proves no listing is from after the kill, so none is kept
+                self.assertEqual(got["queries"], got["polls"] if queries is None else queries, got)
+                self.assertEqual(str(got["child"]) in re.findall(r"\d+", got["killError"].split("still running")[0]), case == "lives", got)
 
     def test_the_child_the_harness_watches_is_never_an_older_process_that_names_the_roots_id(self) -> None:
         # adversary fe29eacb-A3: rows are the query's answer, the older one first

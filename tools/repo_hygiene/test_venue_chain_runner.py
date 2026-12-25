@@ -2968,7 +2968,7 @@ class VenueChainSupplementaryTests(unittest.TestCase):
             "& (Get-Module VenueChain) { $script:realSnap = (Get-Item function:Get-AttrCudaProcessTreeSnapshot).ScriptBlock; $script:realWait = (Get-Item function:Wait-AttrCudaProcessTreeGone).ScriptBlock\n"
             "  function script:Get-AttrCudaProcessTreeSnapshot { param($RootProcessId, $OperationTimeoutSec, $Baseline, [double]$BudgetMs, $Clock, [switch]$BaselineOnly)\n"
             "    if ($global:olderChildren -and -not $BaselineOnly) { Add-FixtureOlderChildren $RootProcessId $Baseline }; & $script:realSnap @PSBoundParameters }\n"
-            "  function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) $global:treeWait = & $script:realWait @PSBoundParameters; " + ("Start-Sleep -Milliseconds 2500; " if late else "") + "if ($global:treeWait.error -ceq 'survivors') { [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } } else { $global:treeWait } } }\n"
+            "  function script:Wait-AttrCudaProcessTreeGone { param($Snapshot, $WaitMs, $Clock) $global:fixtureInWait = $true; $global:treeWait =& $script:realWait @PSBoundParameters; " + ("Start-Sleep -Milliseconds 2500; " if late else "") + "if ($global:treeWait.error -ceq 'survivors') { [pscustomobject]@{ confirmed = $true; survivors = @(); error = $null } } else { $global:treeWait } } }\n"
             # r2: 6 s granted, so the listing before the root and the record before the bound exist (under 5 s no census runs)
             f"$r = Invoke-VenueBoundedProcess -FilePath '{PWSH}' -ArgumentList @('-NoProfile','-Command','Start-Sleep 60') -TimeoutSec 6 -CleanupWaitMs 5000\n"
             "$named = @(Get-FixtureKillTrialRows $global:treeWait.survivors)\n"
