@@ -860,7 +860,10 @@ class CorePartitionGeneratorTests(unittest.TestCase):
         for key, text in jobs.items():
             with self.subTest(job=key):
                 self.assertEqual(helper_launch_faults(text), [])
-                for planted in ("$CorePartitionHelperEncoded = 'x'", "$corepartitionhelperencoded += 'x'", "$cpPsi.Arguments = 'x'", "$cpPsi = $other"):
+                for planted in ("$CorePartitionHelperEncoded = 'x'", "$corepartitionhelperencoded += 'x'", "$cpPsi.Arguments = 'x'", "$cpPsi = $other",
+                                # sol r3 (81a1c34c): a braced, a scoped and an aliased receiver, another letter case, a backtick inside the name
+                                "${cpPsi}.Arguments = $other", "$script:cpPsi.Arguments = $other", "$launchInfo = $cpPsi",
+                                "$CPPSI.arguments = 'x'", "${cp`Psi}.Arguments = $other"):
                     self.assertNotEqual(helper_launch_faults(text.replace(HELPER_LAUNCH, planted + "\n" + HELPER_LAUNCH)), [], planted)
         emitted = self.tmp / "emitted-helper.ps1"
         emitted.write_bytes(base64.b64decode(blobs["a"][0]).decode("utf-16-le").encode("utf-8"))
@@ -2999,17 +3002,44 @@ HELPER_LAUNCH = ('$cpPsi = [Diagnostics.ProcessStartInfo]::new("$env:ProgramFile
                  '-ExecutionPolicy Bypass -EncodedCommand $CorePartitionHelperEncoded")')
 
 
+# Every line of a generated job that names the start info, in order, as the generator emits them: the same for every partition arm.
+HELPER_START_INFO_LINES = [
+    HELPER_LAUNCH,
+    "$cpPsi.UseShellExecute = $false",
+    "$cpPsi.CreateNoWindow = $true",
+    "$cpPsi.Environment['MLV_CP_EXE'] = $exePath",
+    "$cpPsi.Environment['MLV_CP_STOP'] = $corePartitionStopFile",
+    "$cpPsi.Environment['MLV_CP_READY'] = $corePartitionReadyFile",
+    "$cpPsi.Environment['MLV_CP_LAUNCH'] = $corePartitionLaunchFile",
+    "$cpPsi.Environment['MLV_CP_MEASURED'] = $corePartitionMeasuredFile",
+    "$cpPsi.Environment['MLV_CP_OUT'] = $corePartitionHelperOut",
+    "$cpPsi.Environment['MLV_CP_BENCH'] = [string]$CorePartitionBenchMask",
+    "$cpPsi.Environment['MLV_CP_LOAD'] = [string]$CorePartitionLoadMask",
+    "$cpPsi.Environment['MLV_CP_HELPER'] = [string]$CorePartitionHelperAffinity",
+    "$cpPsi.Environment['MLV_CP_THREADS'] = [string]$CorePartitionLoadThreads",
+    "$cpPsi.Environment['MLV_CP_NONCE'] = $corePartitionHelperNonce",
+    "$cpPsi.Environment['MLV_CP_DEADLINE_MS'] = [string][int64](30000 + [double]$SmokeProcessTimeoutMs + 60000)",
+    "$corePartitionHelper = [Diagnostics.Process]::Start($cpPsi)",
+]
+
+
 def helper_launch_faults(job: str) -> list[str]:
-    """Why a generated job may not hand its helper the payload it was emitted with: the variable is named exactly twice (its one literal and the launch
-    line, so nothing rebinds it), the launch line is the known one, and the start info is bound once and its arguments never rewritten."""
+    """Why a generated job may not hand its helper the payload it was emitted with. An allow-list (sol r3 on 81a1c34c: a list of refused rewrites
+    always has one more spelling): the lines naming the payload variable, and the lines naming the start info (any letter case; backticks are dropped
+    to ask that question only), must be exactly the emitted ones, in order, compared as written but for leading and trailing blanks.
+    A line that reaches either without writing its name out (one built at run time, Get-Variable ('cp' + 'Psi'), or a wildcard) stays outside."""
+    def naming(name: str) -> list[str]:
+        return [line.strip(" \t") for line in job.split("\n") if name in line.replace("`", "").casefold()]
+
     faults = []
-    if len(re.findall("CorePartitionHelperEncoded", job, re.I)) != 2:
-        faults.append("the payload variable is named other than twice")
-    if job.count(HELPER_LAUNCH) != 1:
-        faults.append("the launch line changed")
-    if len(re.findall(r"\$cpPsi\s*[-+]?=", job, re.I)) != 1 or re.search(r"\$cpPsi\.Arg", job, re.I):
-        faults.append("the start info is rebound or its arguments rewritten")
+    # The literal's value is the payload itself, which the caller compares with the lifted helper.
+    payload = [re.sub(r"^(\$CorePartitionHelperEncoded = )'[A-Za-z0-9+/=]+'$", r"\1<payload>", line) for line in naming("corepartitionhelperencoded")]
+    if payload != ["$CorePartitionHelperEncoded = <payload>", HELPER_LAUNCH]:
+        faults.append("the lines that name the payload variable changed")
+    if naming("cppsi") != HELPER_START_INFO_LINES:
+        faults.append("the lines that name the start info changed")
     return faults
+
 
 # r10 B1 (sol r9 B1), the real helper body with a process double for the measured app (never MLVApp) and a stub counter category (the counters are not
 # under test; a real read can take hundreds of ms inside a poll). 2.5 s after its first sighting the double's affinity read, which the helper makes after
@@ -3728,9 +3758,9 @@ class CorePartitionR10Tests(unittest.TestCase):
         self.check_b1(self.drive("b1-starved-load", B1_DRIVER, True, {"CP_LOAD_STARVE_MS": "6000"}))
 
     def test_b1_a_host_pause_between_the_last_alive_read_and_the_gone_read_is_not_the_helpers_endpoint_gap(self) -> None:
-        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 (merge_group run 46856620660, heavy shard 4/23: endpointMs 7493, aliveMs 4993, goneMs 12486): the
-        hosted runner stopped the tight control for 7 s between its last alive poll and the poll that saw it gone, and the helper, correctly, refused
-        the gap it had measured on the host's clock. 7000 ms of host time injected there must change nothing."""
+        """CORE-PARTITION-R10-B1-ENDPOINT-GAP-1 (merge_group run 46856620660, heavy shard 4/23: endpointMs 7493, aliveMs 4993, goneMs 12486): a 7493 ms
+        gap was observed between the tight control's last alive poll and the poll that saw it gone, its cause was not isolated, and the helper,
+        correctly, refused the gap it had measured on the host's clock. 7000 ms of host time injected there must change nothing."""
         self.check_b1(self.drive("b1-host-pause", B1_DRIVER, True, {"CP_HOST_PAUSE": "alive-read=7000"}))
 
     def test_b1_a_host_pause_at_any_other_read_of_the_double_changes_nothing(self) -> None:
