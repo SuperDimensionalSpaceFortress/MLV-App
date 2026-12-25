@@ -2639,6 +2639,55 @@ class BoundedCaptureIoTests(unittest.TestCase):
         self.assertRegex(rows["HUNG"], r"^THROW\|\d{1,5}\|FAIL: case-x \(C:\\s\.ps1\) exceeded its 5 s bound", rows["HUNG"])
         self.assertRegex(rows["DONE"], r"^THROW\|\d{1,5}\|FAIL: case-x \(C:\\s\.ps1\) finished but its JSON result is larger than 262144 characters", rows["DONE"])
 
+    @unittest.skipUnless(PWSH is not None, "pwsh is not on PATH")
+    def test_the_last_step_of_a_hung_suite_is_the_last_progress_line_and_finding_it_stays_bounded(self) -> None:
+        # CI-FLAKE-STAGE-EXEMPT-120S-BOUND-1 r2: the last step is searched from the end of stderr instead of by splitting all of it. RED on
+        # 319d82a1: the huge row takes more than 3 s and the very long line reaches the message whole.
+        cases = {
+            "NONE": "'out only' + [char]10",
+            "EMPTY": "''",
+            "INDEX0": "'SUITE-PROGRESS a case=only elapsedMs=1' + [char]10 + 'tail' + [char]10",
+            "NOEND": "'x' + [char]10 + 'SUITE-PROGRESS a case=open elapsedMs=2'",
+            "MIDLINE": "'SUITE-PROGRESS a case=real elapsedMs=3' + [char]10 + 'echo SUITE-PROGRESS a case=quoted' + [char]10",
+            "MIDONLY": "'echo SUITE-PROGRESS a case=quoted' + [char]10",
+            "CRLF": "'SUITE-PROGRESS a case=first elapsedMs=4' + [char]13 + [char]10 + 'SUITE-PROGRESS a case=crlf elapsedMs=5' + [char]13 + [char]10",
+            "LONG": "'SUITE-PROGRESS ' + ('y' * 1000000) + [char]10",
+            "TRIES99": "'SUITE-PROGRESS a case=near elapsedMs=6' + [char]10 + ('echo SUITE-PROGRESS q' + [char]10) * 99",
+            "TRIES": "'SUITE-PROGRESS a case=far elapsedMs=6' + [char]10 + ('echo SUITE-PROGRESS q' + [char]10) * 100",
+            "HUGE": "'SUITE-PROGRESS a case=before-flood elapsedMs=7' + [char]10 + (('x' + [char]10) * 2000000)",
+        }
+        script = (self._suite_stub_script() +
+                  "function Read-CapturedResult([string]$Path) { $script:reads++\n"
+                  "  [pscustomobject]@{ Ok = $true; Text = $(if ($script:reads -eq 2) { $script:err } else { '' }) } }\n"
+                  "function Case($label, $err) {\n"
+                  "  $script:err = $err; $script:finish = $false; $script:cleanupNote = ''; $script:reads = 0; $script:removed = 0\n"
+                  "  $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+                  "  try { $null = Invoke-BoundedSuite 'case-x' 'C:\\s.ps1' 5 3>$null; $m = 'NO-THROW' } catch { $m = $_.Exception.Message }\n"
+                  "  $step = [regex]::Match($m, '(?s)\\nlast step: (.*)$')\n"
+                  "  $shown = if ($step.Success) { $step.Groups[1].Value.Replace([string][char]13, '<CR>').Replace([string][char]10, '<LF>') } else { '<none>' }\n"
+                  "  Write-Output \"$label|$($sw.Elapsed.TotalSeconds -lt 3)|$shown\" }\n"
+                  + "".join(f"Case '{label}' ({text})\n" for label, text in cases.items()))
+        proc = self._pwsh(script)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        rows = {line.split("|", 2)[0]: line.split("|", 2)[1:] for line in proc.stdout.splitlines() if line.split("|", 1)[0] in cases}
+        self.assertEqual({label: row[1] for label, row in rows.items()}, {
+            "NONE": "<none>",
+            "EMPTY": "<none>",
+            "INDEX0": "SUITE-PROGRESS a case=only elapsedMs=1",
+            "NOEND": "SUITE-PROGRESS a case=open elapsedMs=2",
+            "MIDLINE": "SUITE-PROGRESS a case=real elapsedMs=3",
+            "MIDONLY": "<none>",
+            "CRLF": "SUITE-PROGRESS a case=crlf elapsedMs=5",
+            "LONG": "SUITE-PROGRESS " + "y" * 385,
+            "TRIES99": "SUITE-PROGRESS a case=near elapsedMs=6",  # the 100th try is the real line
+            "TRIES": "<none>",  # 100 mid-line hits use up the fixed number of tries
+            "HUGE": "SUITE-PROGRESS a case=before-flood elapsedMs=7",
+        })
+        self.assertEqual(rows["HUGE"][0], "True", "finding the last step must not scale with the captured size")
+        stalled = [line for line in proc.stderr.splitlines() if line.startswith("SUITE-STALLED ")]
+        self.assertEqual(len(stalled), 7, proc.stderr[-2000:])
+        self.assertIn("SUITE-STALLED case-x; last step: SUITE-PROGRESS a case=crlf elapsedMs=5", stalled)
+
     # ---- Dot B1 (PR #717 comments 6620616030, 6620858041): capture initialization must never replace the suite-named verdict -------------
     @staticmethod
     def _init_injection_script(fail_from_suite_too: bool) -> str:

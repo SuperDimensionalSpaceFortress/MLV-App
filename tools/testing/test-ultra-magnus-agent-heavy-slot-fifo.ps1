@@ -985,9 +985,23 @@ function Invoke-BoundedSuite([string]$Name, [string]$Script, [int]$TimeoutSec) {
         $text = (@((Get-DiagnosticTail $outR.Text), (Get-DiagnosticTail $errR.Text)) | ForEach-Object { $_ -split '\r?\n' } | Where-Object { $_ }) -join ' | '
         if (-not $finished) {
             $fail = "$Name ($Script) exceeded its $TimeoutSec s bound${waitNote} (ran $([int]$clock.Elapsed.TotalSeconds) s) and $killNote; output so far: $text"
-            # CI-FLAKE-STAGE-EXEMPT-120S-BOUND-1: the last step the suite announced, whole, taken from all of stderr and not from its tail. It
-            # also goes on a stderr line of its own, because the console error view wraps a long exception message in the middle of a line.
-            $last = @($errR.Text -split '\r?\n' | Where-Object { $_ -like 'SUITE-PROGRESS *' }) | Select-Object -Last 1
+            # CI-FLAKE-STAGE-EXEMPT-120S-BOUND-1: the last step the suite announced, taken from all of stderr and not from its tail. It also
+            # goes on a stderr line of its own, because the console error view wraps a long exception message in the middle of a line.
+            # r2 (adversary r11 A1 again): splitting the capture into lines scaled with what the suite printed. This searches ordinally from
+            # the END: a hit counts only at the start of a line, at most 100 hits are tried, and the line is cut at its end or at 400 chars.
+            $errText = [string]$errR.Text
+            $last = ''
+            $at = $errText.Length - 1
+            for ($try = 0; $try -lt 100 -and $at -ge 0; $try++) {
+                $at = $errText.LastIndexOf('SUITE-PROGRESS ', $at, [StringComparison]::Ordinal)
+                if ($at -eq 0 -or ($at -gt 0 -and $errText[$at - 1] -eq [char]10)) {
+                    $count = [Math]::Min(400, $errText.Length - $at)
+                    $end = $errText.IndexOfAny([char[]]@([char]13, [char]10), $at, $count)
+                    $last = $errText.Substring($at, $(if ($end -lt 0) { $count } else { $end - $at }))
+                    break
+                }
+                $at--   # look before a mid-line hit; after a miss (-1) this ends the loop
+            }
             if ($last) {
                 $fail += "`nlast step: $last"
                 [Console]::Error.WriteLine("SUITE-STALLED $Name; last step: $last")
