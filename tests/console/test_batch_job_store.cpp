@@ -818,13 +818,15 @@ TEST(BatchWorkerPool, AJobThatCountsNoProcessesIsNotSettledWhileOneStillRuns)
 namespace {
 
 /* Holds back every callback of the process's default thread pool, which is where Qt completes a QProcess's pipe reads:
- * each of its threads waits in one of these work items, and more of them are queued. The probe shows that the hold is
- * real: it is a thread-pool wait on an event that is already signaled, and its callback does not run while the hold is on.
- * The items give up by themselves after holdMs, so a shutdown that waits for a pipe callback still ends, and expired then
- * says so. */
+ * the pool is at its thread limit, each of its threads waits in one of these work items, and more of them are queued. Below
+ * the limit nothing is held back: the pool adds a thread for a signaled wait even while items are queued. Each item says
+ * that it runs long, so the pool gets to the limit in about a second (r23: 768 threads measured; without it, one thread per
+ * 0.16 s). The probe shows that the hold is real: it is a thread-pool wait on an event that is already signaled, and its
+ * callback does not run while the hold is on. The items give up by themselves after holdMs, so a shutdown that waits for a
+ * pipe callback still ends, and expired then says so. */
 struct HeldThreadPool
 {
-    enum { items = 700, holdMs = 20000 };
+    enum { items = 3000, holdMs = 20000 };
     HANDLE release = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HANDLE probeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<int> entered{ 0 };
@@ -833,9 +835,10 @@ struct HeldThreadPool
     PTP_WORK work = CreateThreadpoolWork(&HeldThreadPool::hold, this, nullptr);
     PTP_WAIT probe = CreateThreadpoolWait(&HeldThreadPool::ran, this, nullptr);
 
-    static void CALLBACK hold(PTP_CALLBACK_INSTANCE, void *self, PTP_WORK)
+    static void CALLBACK hold(PTP_CALLBACK_INSTANCE instance, void *self, PTP_WORK)
     {
         HeldThreadPool *pool = static_cast<HeldThreadPool *>(self);
+        CallbackMayRunLong(instance); /* its answer does not matter: at the limit it is FALSE */
         ++pool->entered;
         if (WaitForSingleObject(pool->release, holdMs) == WAIT_OBJECT_0) return;
         pool->expired = true;
@@ -845,18 +848,21 @@ struct HeldThreadPool
     {
         static_cast<HeldThreadPool *>(self)->probeRan = true;
     }
-    /* Whether items are left over that no thread took: the pool is then full. */
+    /* Whether the pool is full: no thread was added for a while, items are left over, and the probe got no thread either. */
     bool fill()
     {
         for (int i = 0; i < items; ++i) SubmitThreadpoolWork(work);
         for (int before = -1; before != entered.load();)
         {
             before = entered.load();
-            Sleep(250);
+            Sleep(500);
         }
         SetThreadpoolWait(probe, probeEvent, nullptr);
         SetEvent(probeEvent);
-        return entered.load() < items;
+        Sleep(500);
+        std::printf("[INFO] held thread pool: threads=%d items=%d probe_ran=%d\n", entered.load(), items, probeRan.load());
+        std::fflush(stdout);
+        return entered.load() < items && !probeRan;
     }
     ~HeldThreadPool()
     {
