@@ -54,11 +54,11 @@ static QStringList termIgnoringArgs(int seconds, const QString &readyFile)
 
 static bool pumpUntilDone(int timeoutMs, const std::function<bool()> &pred)
 {
-    if (pred()) {
-        return true;
-    }
     QElapsedTimer deadline;
     deadline.start();
+    if (pred()) {
+        return deadline.elapsed() < timeoutMs;
+    }
     QEventLoop loop;
     QTimer timeout;
     timeout.setSingleShot(true);
@@ -89,7 +89,7 @@ static bool pumpUntilDone(int timeoutMs, const std::function<bool()> &pred)
     if (deadline.elapsed() >= timeoutMs) {
         return false;
     }
-    return pred();
+    return pred() && deadline.elapsed() < timeoutMs;
 }
 
 static bool waitForChildReady(const QString &readyFile)
@@ -1211,4 +1211,31 @@ TEST(TranscodeRunner, PumpUntilDoneRejectsLatePredicateAfterDeadline)
         return timer.elapsed() >= 20;
     });
     ASSERT_FALSE(ok);
+}
+
+TEST(TranscodeRunner, DestructorPreservesArmedKillDeadline)
+{
+    const QString readyFile = QDir::temp().filePath(QStringLiteral("mlv_tc_ready_dtor_cap_%1").arg(QCoreApplication::applicationPid()));
+    QFile::remove(readyFile);
+    QElapsedTimer timer;
+    {
+        TranscodeJobRunner runner;
+        ASSERT_TRUE(runner.start({{shellExe(), termIgnoringArgs(10, readyFile), QStringLiteral("dtor_cap.mlv")}}));
+        ASSERT_TRUE(waitForChildReady(readyFile));
+        QFile::remove(readyFile);
+        timer.start();
+        runner.cancel();
+        // Leave ~200 ms on the armed 1500 ms kill deadline; destroying the runner must cap
+        // its wait to the remaining budget instead of stopping the timer and waiting 1000 ms.
+        QThread::msleep(1300);
+    }
+    ASSERT_TRUE(timer.elapsed() < 1900);
+}
+
+TEST(TranscodeRunner, PumpUntilDoneRejectsSlowInitialPredicate)
+{
+    ASSERT_FALSE(pumpUntilDone(10, []() {
+        QThread::msleep(50);
+        return true;
+    }));
 }

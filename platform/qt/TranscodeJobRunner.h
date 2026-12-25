@@ -49,11 +49,16 @@ public:
 
     ~TranscodeJobRunner() override
     {
+        int dtorWaitMs = 2000;
+        if (m_killTimer.isActive() && m_killGeneration == m_generation && m_killDeadline.isValid()) {
+            const qint64 remainingMs = qMax<qint64>(0, m_killBudgetMs - m_killDeadline.elapsed());
+            dtorWaitMs = qMin(dtorWaitMs, static_cast<int>(remainingMs));
+        }
+        if (!m_cancelBudgetSpent) {
+            cancelAndWait(dtorWaitMs);
+        }
         stopKillTimer();
         ++m_generation;
-        if (!m_cancelBudgetSpent) {
-            cancelAndWait();
-        }
         if (m_process && m_process->state() != QProcess::NotRunning) {
             releaseRunningProcessNonBlocking();
             m_hasActiveProcess = false;
@@ -150,19 +155,17 @@ public:
         int effectiveWaitMs = qMax(0, timeoutMs);
         const bool wasKillTimerActive =
             m_killTimer.isActive() && m_killGeneration == m_generation && m_killDeadline.isValid();
+        const QElapsedTimer savedKillDeadline = m_killDeadline;
+        const qint64 savedKillBudgetMs = m_killBudgetMs;
         if (wasKillTimerActive) {
             // Never let a mixed cancel() -> cancelAndWait(timeoutMs) sequence postpone
             // force-kill past the already-running kill timer deadline.
-            const qint64 remainingMs = qMax<qint64>(0, m_killBudgetMs - m_killDeadline.elapsed());
+            const qint64 remainingMs = qMax<qint64>(0, savedKillBudgetMs - savedKillDeadline.elapsed());
             effectiveWaitMs = qMin(effectiveWaitMs, static_cast<int>(remainingMs));
         }
-        const int halfWait = effectiveWaitMs / 2;
         QPointer<TranscodeJobRunner> self(this);
         QPointer<QProcess> proc(m_process);
         const quint64 batchGen = m_batchGeneration;
-        if (halfWait > 0) {
-            stopKillTimer();
-        }
         ++m_generation;
         m_cancelled = true;
         if (proc && proc->state() != QProcess::NotRunning) {
@@ -193,16 +196,32 @@ public:
                 m_succeededOutputs.removeAll(m_tasks.at(m_activeIndex).outputPath);
             }
             proc->terminate();
+            // Recompute the remaining budget immediately before waiting so any delay in
+            // probing or terminate() cannot spend past an armed kill deadline.
+            int waitBudget = effectiveWaitMs;
+            if (wasKillTimerActive) {
+                const qint64 rem = qMax<qint64>(0, savedKillBudgetMs - savedKillDeadline.elapsed());
+                waitBudget = qMin(waitBudget, static_cast<int>(rem));
+            }
+            const int halfWait = waitBudget / 2;
             if (halfWait > 0) {
+                stopKillTimer();
                 const bool finishedInTerminateWait = proc->waitForFinished(halfWait);
                 if (!self || m_batchGeneration != batchGen) {
                     return;
                 }
                 if (!finishedInTerminateWait && proc && proc->state() != QProcess::NotRunning) {
                     proc->kill();
-                    proc->waitForFinished(halfWait);
-                    if (!self || m_batchGeneration != batchGen) {
-                        return;
+                    int killWait = halfWait;
+                    if (wasKillTimerActive) {
+                        const qint64 remAfterTerm = qMax<qint64>(0, savedKillBudgetMs - savedKillDeadline.elapsed());
+                        killWait = qMin(killWait, static_cast<int>(remAfterTerm));
+                    }
+                    if (killWait > 0) {
+                        proc->waitForFinished(killWait);
+                        if (!self || m_batchGeneration != batchGen) {
+                            return;
+                        }
                     }
                 }
             } else {
