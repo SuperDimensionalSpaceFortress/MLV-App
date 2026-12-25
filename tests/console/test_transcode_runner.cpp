@@ -3603,6 +3603,30 @@ TEST(TranscodeRunner, LinuxMountCaseSensitivityHandlesVfatCheckOptionsAndUnknown
         "4 2 8:48 / /mnt/exfat/strict rw - exfat /dev/sdd1 rw\n";
     ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/exfat/strict/clip.mlv"), exfatCaseCollision)
                 == CsState::Unknown);
+    // Trailing-dot/space alias on a CaseInsensitive parent with child mounts fails closed to
+    // Unknown (never returning the parent's CaseInsensitive), and vfat iocharset=utf8 without
+    // an explicit check= option fails closed to Unknown.
+    const QByteArray fatTrailingDotChild =
+        "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "2 1 8:16 / /mnt/fat rw - vfat /dev/sdb1 rw,fmask=0022\n"
+        "3 2 8:32 / /mnt/fat/strict rw - vfat /dev/sdc1 rw,check=s\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/fat/strict./clip.mlv"), fatTrailingDotChild)
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/exfat/strict./clip.mlv"), exfatParentStrictChild)
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/fat/strict /clip.mlv"), fatTrailingDotChild)
+                == CsState::Unknown);
+    const QByteArray vfatUtf8NoCheck =
+        "1 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+        "2 1 8:16 / /mnt/utf8 rw - vfat /dev/sdb1 rw,iocharset=utf8\n"
+        "3 1 8:32 / /mnt/utf8_strict rw - vfat /dev/sdc1 rw,iocharset=utf8,check=s\n"
+        "4 1 8:48 / /mnt/utf8_normal rw - vfat /dev/sdd1 rw,iocharset=utf8,check=n\n";
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/utf8/clip.mlv"), vfatUtf8NoCheck)
+                == CsState::Unknown);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/utf8_strict/clip.mlv"), vfatUtf8NoCheck)
+                == CsState::CaseSensitive);
+    ASSERT_TRUE(TranscodeJobRunner::classifyLinuxMountCaseSensitivity(QStringLiteral("/mnt/utf8_normal/clip.mlv"), vfatUtf8NoCheck)
+                == CsState::CaseInsensitive);
 
     // Runner-level confirmation: volatileInode + Unknown (unverified VFAT/check=s) treats
     // case twins conservatively as CaseSensitive and keeps the intact twin when the other fails.

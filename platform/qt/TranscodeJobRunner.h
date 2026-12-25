@@ -291,6 +291,15 @@ public:
             QByteArray superOptions;
             size_t order = 0;
         };
+        const auto hasFatTrailingDotOrSpace = [](const QString &tail) -> bool {
+            const QStringList segments = tail.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            for (const QString &seg : segments) {
+                if (seg.endsWith(QLatin1Char('.')) || seg.endsWith(QLatin1Char(' '))) {
+                    return true;
+                }
+            }
+            return false;
+        };
         const auto classifyEntry = [](const MountInfoEntry &entry) -> FallbackCaseSensitivityState {
             if (entry.fsType == "exfat") {
                 return FallbackCaseSensitivityState::CaseInsensitive;
@@ -298,13 +307,21 @@ public:
             if (entry.fsType == "vfat" || entry.fsType == "msdos") {
                 // Linux fat_show_options omits default check=n (case-insensitive) and emits
                 // check=s (strict/case-sensitive) or check=r (relaxed/case-insensitive) in
-                // mountinfo super_options. Honor the last check= option; return Unknown otherwise.
+                // mountinfo super_options. Honor the last check= option; return Unknown for
+                // unrecognized check= values or vfat iocharset=utf8 without an explicit check=.
                 FallbackCaseSensitivityState state = FallbackCaseSensitivityState::CaseInsensitive;
+                bool hasExplicitCheck = false;
+                bool hasIoCharsetUtf8 = false;
                 const QList<QByteArray> opts = entry.superOptions.split(',');
                 for (const QByteArray &opt : opts) {
+                    if (opt.toLower() == "iocharset=utf8") {
+                        hasIoCharsetUtf8 = true;
+                        continue;
+                    }
                     if (!opt.startsWith("check=")) {
                         continue;
                     }
+                    hasExplicitCheck = true;
                     const QByteArray mode = opt.mid(6);
                     if (mode == "s" || mode == "strict") {
                         state = FallbackCaseSensitivityState::CaseSensitive;
@@ -313,6 +330,9 @@ public:
                     } else {
                         state = FallbackCaseSensitivityState::Unknown;
                     }
+                }
+                if (entry.fsType == "vfat" && hasIoCharsetUtf8 && !hasExplicitCheck) {
+                    return FallbackCaseSensitivityState::Unknown;
                 }
                 return state;
             }
@@ -469,6 +489,10 @@ public:
                 (classifyEntry(cur) == FallbackCaseSensitivityState::CaseInsensitive)
                 ? Qt::CaseInsensitive
                 : Qt::CaseSensitive;
+            const int curPrefixLen = (cur.mountPoint == QLatin1String("/")) ? 1 : cur.mountPoint.size() + 1;
+            const bool dirHasFatAlias = (curCs == Qt::CaseInsensitive)
+                && normalizedDir.size() >= curPrefixLen
+                && hasFatTrailingDotOrSpace(normalizedDir.mid(curPrefixLen));
             bool haveChild = false;
             bool ambiguousChild = false;
             size_t childIdx = 0;
@@ -476,6 +500,14 @@ public:
                 const MountInfoEntry &c = entries[i];
                 if (c.parentId != cur.mountId || c.mountId == cur.mountId) {
                     continue;
+                }
+                if (curCs == Qt::CaseInsensitive
+                    && (dirHasFatAlias
+                        || (c.mountPoint.size() >= curPrefixLen
+                            && hasFatTrailingDotOrSpace(c.mountPoint.mid(curPrefixLen))))) {
+                    // Fail closed when a FAT/exFAT parent with child mounts sees trailing
+                    // dots or spaces in a relative segment (alias cannot be ruled out safely).
+                    return FallbackCaseSensitivityState::Unknown;
                 }
                 if (!childMatchesUnderParent(normalizedDir, cur.mountPoint, c.mountPoint, curCs)) {
                     continue;
