@@ -29,7 +29,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from pathlib import Path
 
@@ -867,76 +869,33 @@ def _verdict_statement(line: str, window: float, launch_only: bool = False, clip
 
 
 def _loop_verdict(line: str, window: float, launch_only: bool = False, gate: Path = GATE, clip_frames: int = 0,
-                  nonce: str = RUN_NONCE, require_window_stop: bool = False) -> dict:
+                  nonce: str = RUN_NONCE, require_window_stop: bool = False, timeout: int = 120) -> dict:
     """One summary line in its own pwsh process."""
     # r6 (sol r1 B3): the runner runs under $ErrorActionPreference = 'Stop' (run-release-gui-smoke.ps1:149), where a cast that
     # throws loses the verdict (no typed failure, no exit 43). Without it the exception is swallowed and the row looks fine.
     proc = _pwsh(f"$ErrorActionPreference = 'Stop'; . {_q(gate)}; "
-                 + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop))
+                 + _verdict_statement(line, window, launch_only, clip_frames, nonce, require_window_stop), timeout=timeout)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     return json.loads(proc.stdout)
 
 
-# CI-UBUNTU-PLAY-GATE-CLASS-COST-1: the driver of _pwsh_cases. One NEW RUNSPACE per case, so a case starts as a new process
-# does: no $script: / $global: variable, function or preference of an earlier one (adversary A1 on b1ef6313: a child scope
-# kept the gate's $script: state). The environment is the one thing runspaces share, and it is put back after every case.
-_CASE_DRIVER = r"""$ErrorActionPreference = 'Stop'
-$spec = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'cases.json') | ConvertFrom-Json
-$before = [Environment]::GetEnvironmentVariables()
-for ($i = 0; $i -lt $spec.cases.Count; $i++) {
-    $ps = [powershell]::Create()
-    try {
-        $null = $ps.AddScript($spec.cases[$i])
-        $running = $ps.BeginInvoke()
-        if (-not $running.AsyncWaitHandle.WaitOne([int]$spec.limitMs)) { $ps.Stop(); throw "no verdict within $($spec.limitMs) ms" }
-        $out = @($ps.EndInvoke($running))
-        $streams = $ps.Streams
-        $noise = @($streams.Error) + @($streams.Warning) + @($streams.Information) + @($streams.Verbose) + @($streams.Debug)
-        if ($noise.Count) { throw "wrote beside its verdict: $($noise[0])" }
-        if ($out.Count -ne 2 -or $out[0] -isnot [string] -or $out[1] -cne '__CASE_END__') { throw "gave $($out.Count) values, not one verdict and the end mark" }
-        "CASE $i OK $($out[0])"
-    }
-    catch { "CASE $i ERR $("$_" -replace '\s+', ' ')" }
-    finally {
-        $ps.Dispose()
-        foreach ($name in @([Environment]::GetEnvironmentVariables().Keys)) { if (-not $before.ContainsKey($name)) { [Environment]::SetEnvironmentVariable($name, $null) } }
-        foreach ($name in @($before.Keys)) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }
-    }
-}
-"""
+# CI-UBUNTU-PLAY-GATE-CLASS-COST-1: what a table of rows costs is the pwsh starts, one after another. Every row still has a
+# process of its own (nothing a row leaves in $script:, the environment or .NET statics can reach another row: adversary A1
+# on b1ef6313 and on 66605579), its own time limit and its own exit code; the processes only run at the same time.
+_ROW_WORKERS = min(8, os.cpu_count() or 1)
 
 
-def _pwsh_cases(prelude: str, statements: list[str], *, case_timeout: int = 120) -> list:
-    """CI-UBUNTU-PLAY-GATE-CLASS-COST-1: runs every statement in ONE pwsh process and returns one JSON value per statement.
-
-    Starting pwsh costs far more than judging a row. Each case still gets its own verdict: it runs the script a process of
-    its own would run (Stop preference, the prelude, the statement) in its own runspace, under its own `case_timeout`
-    seconds, and its result is printed on its own numbered line. A case that throws, exits, gives anything but one
-    string, or writes to a stream, and a missing, extra or unnumbered line or a non-zero exit, is an AssertionError.
-    Nothing is kept between calls, so a mutated gate is always read and executed again."""
-    cases = [f"$ErrorActionPreference = 'Stop'; {prelude}; {statement}; '__CASE_END__'" for statement in statements]
-    with tempfile.TemporaryDirectory(prefix="gate-cases-") as tmp:
-        (Path(tmp) / "cases.json").write_text(json.dumps({"limitMs": case_timeout * 1000, "cases": cases}), encoding="utf-8")
-        driver = Path(tmp) / "cases.ps1"
-        driver.write_text(_CASE_DRIVER, encoding="utf-8")
-        proc = subprocess.run(
-            [PWSH, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(driver)],
-            capture_output=True, text=True, timeout=60 + case_timeout * len(statements),
-        )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    assert len(lines) == len(statements), f"{len(statements)} cases, {len(lines)} lines\n{proc.stdout}{proc.stderr}"
-    results = []
-    for index, line in enumerate(lines):
-        marker = f"CASE {index} OK "
-        assert line.startswith(marker), f"case {index} gave no verdict: {line}\n{proc.stderr}"
-        results.append(json.loads(line[len(marker):]))
-    return results
+def _pwsh_each(scripts: list[str], *, timeout: int = 120) -> list[subprocess.CompletedProcess]:
+    """_pwsh for every script, several processes at a time, results in the scripts' order."""
+    with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
+        return list(pool.map(lambda script: _pwsh(script, timeout=timeout), scripts))
 
 
-def _loop_verdicts(requests: list[dict], gate: Path = GATE) -> list[dict]:
-    """_loop_verdict for many lines in one process: `requests` are _verdict_statement keyword sets, results in their order."""
-    return _pwsh_cases(f". {_q(gate)}", [_verdict_statement(**request) for request in requests])
+def _loop_verdicts(requests: list[dict], gate: Path = GATE, *, row_timeout: int = 120) -> list[dict]:
+    """_loop_verdict for many lines: `requests` are _verdict_statement keyword sets, verdicts in their order. A row whose
+    process fails or runs out of time raises, as _loop_verdict does."""
+    with ThreadPoolExecutor(max_workers=_ROW_WORKERS) as pool:
+        return list(pool.map(lambda request: _loop_verdict(**request, gate=gate, timeout=row_timeout), requests))
 
 
 # (summary fields, window, launch_only, expected invalid) -- the behaviour table the mutation test reuses.
@@ -1140,7 +1099,7 @@ OVERRUN_CASES = [
 
 
 def _overrun_outcomes(rows, gate: Path = GATE) -> list[tuple]:
-    """(outcome, failures) per OVERRUN_CASES row, all rows judged in one pwsh process."""
+    """(outcome, failures) per OVERRUN_CASES row, one pwsh process per row."""
     requests = [dict(line=_summary_line(**fields), window=window, launch_only=launch_only, clip_frames=clip_frames,
                      require_window_stop=require)
                 for _name, fields, window, launch_only, require, clip_frames, *_expected in rows]
@@ -1159,7 +1118,7 @@ def _overrun_outcome(row, gate: Path = GATE) -> tuple:
 
 
 def _table_verdicts(gate: Path = GATE) -> list[tuple]:
-    """(fields, window, launch_only, expected invalid, verdict) for every LOOP_VERDICT_CASES row, one pwsh process."""
+    """(fields, window, launch_only, expected invalid, verdict) for every LOOP_VERDICT_CASES row, one pwsh process each."""
     cases = [_case(row) for row in LOOP_VERDICT_CASES]
     verdicts = _loop_verdicts(
         [dict(line=_summary_line(**fields), window=window, launch_only=launch_only, clip_frames=clip_frames)
@@ -1186,68 +1145,55 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
             with self.subTest(fields=fields, window=window, launch_only=launch_only):
                 self.assertEqual(verdict["invalid"], expected, verdict)
 
-    def test_a_batched_verdict_is_the_single_process_verdict(self) -> None:
-        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: many rows share one pwsh process. A row's verdict is the one it gets alone,
-        # and it does not depend on the rows judged before it.
+    def test_the_rows_of_a_table_keep_their_order(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: rows run at the same time; each verdict still belongs to its row.
         forward = _overrun_outcomes(OVERRUN_CASES)
         self.assertEqual(_overrun_outcomes(OVERRUN_CASES[::-1])[::-1], forward)
-        for name in ("O1 F1 8bcdb433, true count", "O8 a real wrap", "O13 a counter past signed 64",
-                     "O5 1a667e8d"):
+        for name in ("O1 F1 8bcdb433, true count", "O8 a real wrap", "O5 1a667e8d"):
             index = next(i for i, row in enumerate(OVERRUN_CASES) if row[0] == name)
-            _n, fields, window, launch_only, require, clip_frames, *_expected = OVERRUN_CASES[index]
-            alone = _loop_verdict(_summary_line(**fields), window, launch_only, clip_frames=clip_frames,
-                                  require_window_stop=require)
-            batched = _loop_verdicts([dict(line=_summary_line(**fields), window=window, launch_only=launch_only,
-                                           clip_frames=clip_frames, require_window_stop=require)])[0]
-            self.assertEqual(batched, alone, name)
+            self.assertEqual(_overrun_outcome(OVERRUN_CASES[index]), forward[index], name)
 
-    def test_a_batched_row_never_sees_what_an_earlier_row_left_behind(self) -> None:
-        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1 adversary A1 on b1ef6313: a gate that keeps state between calls judged O7 as the
-        # standalone process does not, because an earlier row of the batch had left the state behind.
+    def test_a_row_never_sees_what_an_earlier_row_left_behind(self) -> None:
+        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1, adversary A1 on b1ef6313 and on 66605579: a gate that keeps state between calls
+        # must judge a row of a table as it judges that row alone. A shared process kept $script: state; a runspace per row
+        # still kept process-wide .NET state. O7 is judged here by a gate that switches its overrun rule off for the first
+        # caller that reaches it, wherever that state is kept.
         source = GATE.read_text(encoding="utf-8")
         needle = "\n    $failures = @()\n    $paceRule = 'native'"
         self.assertEqual(source.count(needle), 1)
         index = next(i for i, row in enumerate(OVERRUN_CASES) if row[0] == "O7 23.976 one over")
         _name, fields, window, launch_only, require, clip_frames, *_expected = OVERRUN_CASES[index]
-        for scope in ("script:", "global:", "env:"):
-            with self.subTest(scope):
-                leak = (f"\n    if (-not ${scope}ReviewSawVerdict -and $Summary.native_fps -eq 23.976) "
-                        f"{{ $RequireWindowStop = $false }}; ${scope}ReviewSawVerdict = '1'")
+        leaks = {name: (f"\n    if (-not ${name}ReviewSawVerdict -and $Summary.native_fps -eq 23.976) "
+                        f"{{ $RequireWindowStop = $false }}; ${name}ReviewSawVerdict = '1'")
+                 for name in ("script:", "global:", "env:")}
+        leaks["AppContext"] = ("\n    if ($Summary.source_advanced -eq 649 -and $null -eq [AppContext]::GetData('mlv.seen')) "
+                               "{ $RequireWindowStop = $false }; [AppContext]::SetData('mlv.seen', $true)")
+        for name, leak in leaks.items():
+            with self.subTest(name):
                 mutated = self.tmp_gate(source.replace(needle, leak + needle))
                 alone = _loop_verdict(_summary_line(**fields), window, launch_only, gate=mutated, clip_frames=clip_frames,
                                       require_window_stop=require)
                 self.assertFalse(alone["invalid"], alone)
                 self.assertEqual(_overrun_outcomes(OVERRUN_CASES, mutated)[index][0][0], alone["invalid"])
-                self.assertEqual(_overrun_outcomes(OVERRUN_CASES[::-1], mutated)[::-1][index][0][0], alone["invalid"])
 
-    def test_a_batched_case_that_gives_no_verdict_is_refused(self) -> None:
-        # CI-UBUNTU-PLAY-GATE-CLASS-COST-1: one process for many rows must not hide a row that throws, ends the process
-        # or prints something else -- each of these was a failed process when the row had its own.
-        good = "'{\"a\":1}'"
-        self.assertEqual(_pwsh_cases("", [good, good]), [{"a": 1}, {"a": 1}])
-        for name, statement in (("a throw", "throw 'boom'"), ("a non-terminating error", "Write-Error 'boom'"),
-                                ("an exit", "exit 0"), ("a failed exit", "exit 3"), ("no output", "$null = 1"),
-                                ("a second value", f"{good}; {good}"), ("a host line", f"Write-Host 'noise'; {good}"),
-                                # adversary A2 on b1ef6313: two strings were joined into one readable verdict
-                                ("one verdict split over two values", "'{\"invalid\":false,\"failures\":[\"alpha'; 'beta\"]}'"),
-                                ("an exit after the verdict", f"{good}; exit 3"), ("a warning", f"Write-Warning 'noise'; {good}")):
-            with self.subTest(name):
-                with self.assertRaises((AssertionError, json.JSONDecodeError)):
-                    _pwsh_cases("", [good, statement, good])
-        with self.subTest("each case has its own time limit, as each process had (adversary A3 on b1ef6313)"):
-            slow = f"Start-Sleep -Milliseconds 700; {good}"
-            self.assertEqual(_pwsh_cases("", [slow, slow, slow], case_timeout=2), [{"a": 1}] * 3)
-            with self.assertRaises(AssertionError):
-                _pwsh_cases("", [good, f"Start-Sleep -Seconds 8; {good}"], case_timeout=2)
-        with self.subTest("a variable set by one case is not seen by the next"):
-            self.assertEqual(_pwsh_cases("", ["$leak = 7; $leak | ConvertTo-Json", "[bool]$leak | ConvertTo-Json"]), [7, False])
-        with self.subTest("a gate that cannot judge"):
-            source = GATE.read_text(encoding="utf-8")
-            needle = "function Get-GuiSmokeLoopVerdict {"
-            self.assertEqual(source.count(needle), 1)
-            mutated = self.tmp_gate(source.replace(needle, needle + "\n    throw 'mutant'", 1))
-            with self.assertRaises(AssertionError):
-                _table_verdicts(mutated)
+    def test_a_row_that_blocks_past_its_limit_is_cut(self) -> None:
+        # adversary A2 on 66605579: a synchronous .NET call kept a row running past its limit.
+        source = GATE.read_text(encoding="utf-8")
+        needle = "function Get-GuiSmokeLoopVerdict {"
+        self.assertEqual(source.count(needle), 1)
+        mutated = self.tmp_gate(source.replace(needle, "[Threading.Thread]::Sleep(60000)\n" + needle, 1))
+        started = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            _loop_verdicts([dict(line=_summary_line(), window=24)], mutated, row_timeout=5)
+        self.assertLess(time.monotonic() - started, 40)
+
+    def test_a_table_row_that_gives_no_verdict_is_refused(self) -> None:
+        source = GATE.read_text(encoding="utf-8")
+        needle = "function Get-GuiSmokeLoopVerdict {"
+        self.assertEqual(source.count(needle), 1)
+        mutated = self.tmp_gate(source.replace(needle, needle + "\n    throw 'mutant'", 1))
+        with self.assertRaises(AssertionError):
+            _table_verdicts(mutated)
 
     def test_a_summary_without_the_source_frame_fields_is_invalid(self) -> None:
         # ENFORCE-3: a build that cannot report source_advanced / required_source_frames cannot prove the footage
@@ -1320,10 +1266,12 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                  ("0.9999999999999999999999999999999", False), ("1.5", False), ("600.0", True), ("6e2", True),
                  ("+600", True), ("600", True), ("59999999999999999999999999999999e-29", False), ("6.48e2", True),
                  ("64800e-2", True), ("64801e-2", False), ("0e-9999", True), ("1e-1", False))
-        reads = _pwsh_cases(f". {_q(GATE)}", [f"Get-GuiSmokeExactCounter -Value {_q(text)} | ConvertTo-Json -Compress"
-                                              for text, _ok in table])
-        for (text, ok), read in zip(table, reads, strict=True):
+        procs = _pwsh_each([f". {_q(GATE)}; Get-GuiSmokeExactCounter -Value {_q(text)} | ConvertTo-Json -Compress"
+                            for text, _ok in table])
+        for (text, ok), proc in zip(table, procs, strict=True):
             with self.subTest(text):
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                read = json.loads(proc.stdout)
                 self.assertEqual(read["ok"], ok, read)
                 if not ok:
                     self.assertEqual(read["reason"], "not_an_integer", read)

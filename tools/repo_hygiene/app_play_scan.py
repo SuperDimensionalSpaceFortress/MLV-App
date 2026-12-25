@@ -283,7 +283,8 @@ def _word(word: str) -> str:
 
     CI-UBUNTU-PLAY-GATE-CLASS-COST-1: a leading ``\b`` hides the literal from the regex engine, which then tries every
     offset of a 2 MB text. ``word(?<!\wword)`` matches at exactly the same offsets and lets it search for the literal."""
-    return word + r"(?<!\w" + word + ")"
+    literal = re.escape(word)
+    return literal + r"(?<!\w" + literal + ")"
 
 
 # Safe, reviewed forms: what may follow an occurrence of the action name.
