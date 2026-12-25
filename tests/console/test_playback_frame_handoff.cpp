@@ -166,8 +166,9 @@ TEST(PlaybackFrameHandoff, CpuObservationFollowsOneFullSizeAttemptOnThisThread)
     auto video = std::make_unique<mlvObject_t>();
     video->RAWI.xRes = video->RAWI.yRes = 64;
     auto draw = [&](int method, int size, uint64_t source) {
-        std::vector<float> scratch(size * size, 0.0f);
-        std::vector<uint16_t> out(3 * size * size);
+        const size_t pixels = size_t(size) * size_t(size);
+        std::vector<float> scratch(pixels, 0.0f);
+        std::vector<uint16_t> out(3 * pixels);
         return get_mlv_raw_frame_debayered_from_processed_raw_u16_dims(
             video.get(), source, size, size, scratch.data(), out.data(),
             method, 0, 1, 0, "synthetic");
