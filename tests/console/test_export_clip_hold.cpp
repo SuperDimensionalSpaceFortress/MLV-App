@@ -531,7 +531,7 @@ TEST(ExportClipHold, AGiveUpThatASessionHeldAsksAboutTheExportAgain)
         {
             waits.push_back( ms );
             timers.push_back( std::move( work ) );
-        }, 1234, [&due]() { ++due; } );
+        }, 1234, export_clip_hold::AfterExport::WaitAgain, [&due]() { ++due; } );
     ASSERT_EQ( 1, static_cast<int>( timers.size() ) );
     pump.beginSession( &worker );
     fire( 0 );
@@ -570,6 +570,7 @@ struct BaselineRun
 {
     int resetsDuringExport = 0;
     int resets = 0;
+    int firstResetAtMs = -1;
     int applied = 0;
     bool gaveUp = false;
     int abandonedAtMs = 0;   // only when gaveUp
@@ -611,13 +612,16 @@ BaselineRun runBaselineWait( const std::vector<ExportInterval> &exports, int ren
         const int remainingMs = std::max( 0, budgetMs - nowMs );
         const int nextMs = look_assist_lifecycle::deferredBaselineRetryDelayMs( automated, remainingMs );
         if( isFirst ? ( automated && remainingMs <= 0 ) : nextMs == 0 ) { giveUp(); return; }
-        ++run.resets;
+        if( ++run.resets == 1 ) run.firstResetAtMs = nowMs;
         if( exportInProgress ) ++run.resetsDuringExport;
         framePending = true;
         frameDueMs = nowMs + renderMs;
-        export_clip_hold::armBaselineWait( pump, exportInProgress, schedule, automated ? nextMs : export_clip_hold::kBaselineRetryMs, retry );
+        export_clip_hold::armBaselineWait( pump, exportInProgress, schedule, automated ? nextMs : export_clip_hold::kBaselineRetryMs,
+                                           automated ? export_clip_hold::AfterExport::RunWhenDue : export_clip_hold::AfterExport::WaitAgain,
+                                           retry );
     };
-    export_clip_hold::armBaselineWait( pump, exportInProgress, schedule, export_clip_hold::kBaselineRetryMs, retry );
+    export_clip_hold::armBaselineWait( pump, exportInProgress, schedule, export_clip_hold::kBaselineRetryMs,
+                                       export_clip_hold::AfterExport::RunWhenDue, retry );
 
     std::unique_ptr<export_clip_hold::DialogHold> dialog;
     size_t nextExport = 0;
@@ -681,6 +685,15 @@ std::vector<int> sweepPoints( int fromMs, int toMs, int stepMs )
     return points;
 }
 
+// The first retry never comes later than without the hold: at the end of its wait, or when the export that is open then closes.
+int firstRetryDueMs( const std::vector<ExportInterval> &exports )
+{
+    int dueMs = export_clip_hold::kBaselineRetryMs;
+    for( const ExportInterval &interval : exports )
+        if( interval.openMs <= dueMs && dueMs < interval.closeMs ) dueMs = interval.closeMs;
+    return dueMs;
+}
+
 } // namespace
 
 // Case 6, sol blocker, and the timing sweep over both 3 s timeouts: whenever an export opens and closes, the retry never
@@ -693,6 +706,7 @@ static void sweepBaselineWait( ExportKind kind )
     int resetsDuringExport = 0;
     int gradesLost = 0;
     int badGiveUps = 0;
+    int lateRetries = 0;
     const auto check = [&]( const std::vector<ExportInterval> &exports )
     {
         const int lastCloseMs = exports.empty() ? 0 : exports.back().closeMs;
@@ -713,6 +727,7 @@ static void sweepBaselineWait( ExportKind kind )
         const BaselineRun never = runBaselineWait( exports, 1000000, kind );
         ++points;
         resetsDuringExport += never.resetsDuringExport;
+        if( never.firstResetAtMs != firstRetryDueMs( exports ) ) ++lateRetries;
         const bool givenUp = never.applied == 0 && never.resets == 1 && never.gaveUp && never.abandonedAtMs >= 2 * wait
             && never.abandonedAtMs <= std::max( 2 * wait, lastCloseMs + 2 * wait );
         if( !givenUp && ++badGiveUps <= 5 )
@@ -733,11 +748,12 @@ static void sweepBaselineWait( ExportKind kind )
                     const int secondOpen = openMs + lengthMs + gapMs;
                     check( { { openMs, openMs + lengthMs }, { secondOpen, secondOpen + secondMs } } );
                 }
-    std::fprintf( stderr, "[baseline-sweep] %s points=%d resets_during_export=%d grades_lost=%d bad_give_ups=%d\n",
-                  kind == ExportKind::Dialog ? "single-frame" : "batch", points, resetsDuringExport, gradesLost, badGiveUps );
+    std::fprintf( stderr, "[baseline-sweep] %s points=%d resets_during_export=%d grades_lost=%d bad_give_ups=%d late_retries=%d\n",
+                  kind == ExportKind::Dialog ? "single-frame" : "batch", points, resetsDuringExport, gradesLost, badGiveUps, lateRetries );
     ASSERT_EQ( 0, resetsDuringExport );
     ASSERT_EQ( 0, gradesLost );
     ASSERT_EQ( 0, badGiveUps );
+    ASSERT_EQ( 0, lateRetries );
 }
 
 TEST(ExportClipHold, BaselineRetrySweepNoExportTimingDropsTheGrade)
@@ -760,6 +776,7 @@ TEST(ExportClipHold, BaselineRetrySweepNoExportTimingDropsAnAutomatedGrade)
     int resetsDuringExport = 0;
     int gradesLost = 0;
     int badGiveUps = 0;
+    int lateRetries = 0;
     for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
         for( const int openMs : sweepPoints( 0, budget + 500, 100 ) )
             for( const int lengthMs : { 1, 700, 1500, wait - 1, wait, wait + 1, 2 * wait, 3 * wait } )
@@ -776,19 +793,41 @@ TEST(ExportClipHold, BaselineRetrySweepNoExportTimingDropsAnAutomatedGrade)
                 const BaselineRun never = runBaselineWait( exports, 1000000, kind, budget );
                 ++points;
                 resetsDuringExport += never.resetsDuringExport;
+                if( never.firstResetAtMs != firstRetryDueMs( exports ) ) ++lateRetries;
                 if( never.applied != 0 || !never.gaveUp || never.abandonedAtMs < budget
-                    || never.abandonedAtMs > std::max( budget, closeMs + wait ) )
+                    || never.abandonedAtMs > std::max( budget, closeMs ) )
                 {
                     if( ++badGiveUps <= 5 )
                         std::fprintf( stderr, "[baseline-sweep] automated give-up at %d ms, export %d..%d ms\n",
                                       never.abandonedAtMs, openMs, closeMs );
                 }
             }
-    std::fprintf( stderr, "[baseline-sweep] automated points=%d resets_during_export=%d grades_lost=%d bad_give_ups=%d\n",
-                  points, resetsDuringExport, gradesLost, badGiveUps );
+    std::fprintf( stderr, "[baseline-sweep] automated points=%d resets_during_export=%d grades_lost=%d bad_give_ups=%d late_retries=%d\n",
+                  points, resetsDuringExport, gradesLost, badGiveUps, lateRetries );
     ASSERT_EQ( 0, resetsDuringExport );
     ASSERT_EQ( 0, gradesLost );
     ASSERT_EQ( 0, badGiveUps );
+    ASSERT_EQ( 0, lateRetries );
+}
+
+// Adversary 86ab0536 A1: the first wait begins 4 s before the budget ends and a short export opens during it. The one retry
+// that the budget has room for still comes at 3 s, on both sides of the last frame time that is in time.
+TEST(ExportClipHold, AShortExportDoesNotCostAnAutomatedWaitItsLastRetry)
+{
+    const int wait = export_clip_hold::kBaselineRetryMs;
+    const int budget = wait + 1000;
+    for( const ExportKind kind : { ExportKind::Dialog, ExportKind::Batch } )
+    {
+        const BaselineRun inTime = runBaselineWait( { { 100, 600 } }, 999, kind, budget );
+        ASSERT_EQ( wait, inTime.firstResetAtMs );
+        ASSERT_EQ( 1, inTime.applied );
+        ASSERT_FALSE( inTime.gaveUp );
+        const BaselineRun late = runBaselineWait( { { 100, 600 } }, 1001, kind, budget );
+        ASSERT_EQ( 1, late.resets );
+        ASSERT_EQ( 0, late.applied );
+        ASSERT_TRUE( late.gaveUp );
+        ASSERT_EQ( budget, late.abandonedAtMs );
+    }
 }
 
 // Controls for the sweep: without an export the two waits are the 3 s they always were, on both sides of the bound.

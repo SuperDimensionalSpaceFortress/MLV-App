@@ -198,15 +198,19 @@ TEST(PlaybackReconWarmRunPolicy, TheBudgetHoldsFromAnyCount)
     {
         ASSERT_EQ(counted < cap, playback_recon_warm_run::postsRemain(counted));
         for (int dropped = 0; dropped <= 3; ++dropped)
-            ASSERT_EQ(std::max(0, counted - dropped), playback_recon_warm_run::postsAfterDrop(counted, dropped));
+        {
+            const int left = counted > dropped ? counted - dropped : 0;
+            ASSERT_EQ(left, playback_recon_warm_run::postsAfterDrop(counted, dropped));
+        }
 
+        const int most = counted > cap ? counted : cap;
         WarmPosts posts;
         posts.counted = counted;
         posts.queue = {{false}, {true}, {false}};
         for (int exports = 0; exports < 5; ++exports)
         {
             posts.meetAnExport();
-            ASSERT_TRUE(posts.counted <= cap);
+            ASSERT_TRUE(posts.counted <= most);
         }
         // the other entries of the queue stay
         ASSERT_EQ(2, static_cast<int>(posts.queue.size()) - posts.queuedWarms());

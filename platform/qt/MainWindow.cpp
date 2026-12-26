@@ -21116,10 +21116,13 @@ void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)
                 : export_clip_hold::kBaselineRetryMs;
             if( nextDelayMs == 0 ) { finish(); return; }
             export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
-                                               nextDelayMs, [retry]() { if( *retry ) (*retry)(); } );
+                                               nextDelayMs, automatedWait ? export_clip_hold::AfterExport::RunWhenDue
+                                                                          : export_clip_hold::AfterExport::WaitAgain,
+                                               [retry]() { if( *retry ) (*retry)(); } );
         };
         export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
-                                           export_clip_hold::kBaselineRetryMs, [retry]() { if( *retry ) (*retry)(); } );
+                                           export_clip_hold::kBaselineRetryMs, export_clip_hold::AfterExport::RunWhenDue,
+                                           [retry]() { if( *retry ) (*retry)(); } );
         requestFrameRefresh( true, "look-assist-baseline-load" );
     }
     else
@@ -43254,10 +43257,13 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
                 : export_clip_hold::kBaselineRetryMs;
             if( nextDelayMs == 0 ) { finish(); return; }
             export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
-                                               nextDelayMs, [retry]() { if( *retry ) (*retry)(); } );
+                                               nextDelayMs, automatedWait ? export_clip_hold::AfterExport::RunWhenDue
+                                                                          : export_clip_hold::AfterExport::WaitAgain,
+                                               [retry]() { if( *retry ) (*retry)(); } );
         };
         export_clip_hold::armBaselineWait( m_lookAssistPump, m_exportInProgress, export_clip_hold::preciseSingleShot( this ),
-                                           export_clip_hold::kBaselineRetryMs, [retry]() { if( *retry ) (*retry)(); } );
+                                           export_clip_hold::kBaselineRetryMs, export_clip_hold::AfterExport::RunWhenDue,
+                                           [retry]() { if( *retry ) (*retry)(); } );
         requestFrameRefresh( true, "look-assist-toggle-baseline" );
         return;
     }

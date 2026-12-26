@@ -114,12 +114,17 @@ std::function<void( const typename Sampler::Result & )> heldSamplerLanding( look
 
 constexpr int kBaselineRetryMs = 3000;
 
+// What a baseline wait does when an export (single frame or batch) was open during it. No wait ends while one is open.
+enum class AfterExport
+{
+    RunWhenDue,   // a retry, or a wait that a deadline bounds: at its time, or right after an export that is open by then
+    WaitAgain     // a give-up: an export draws no preview, so the frame gets the whole wait again after it
+};
+
 // One wait of Look Assist for a settled baseline frame. `due` then asks for one more render and waits again, or gives the
-// grade up. An export draws no preview, so a wait that met one, wherever in the wait it began or ended, starts again in full
-// after it. That holds for a batch export too, which sets only the flag. A wait that an analysis session held asks all of
-// this again when it comes back.
+// grade up. A wait that an analysis session held asks all of this again when it comes back.
 inline void armBaselineWait( look_assist_pump::AnalysisPump &pump, const bool &exportInProgress,
-                             const std::function<void( int, std::function<void()> )> &schedule, int waitMs,
+                             const std::function<void( int, std::function<void()> )> &schedule, int waitMs, AfterExport afterExport,
                              std::function<void()> due )
 {
     struct Wait
@@ -128,6 +133,7 @@ inline void armBaselineWait( look_assist_pump::AnalysisPump &pump, const bool &e
         const bool &exportInProgress;
         std::function<void( int, std::function<void()> )> schedule;
         int waitMs;
+        AfterExport afterExport;
         std::function<void()> due;
 
         void arm() const
@@ -140,13 +146,14 @@ inline void armBaselineWait( look_assist_pump::AnalysisPump &pump, const bool &e
         void elapsed( unsigned long long exportsEnded ) const
         {
             const Wait self = *this;
-            if( exportInProgress ) pump.hold( [self]() { self.arm(); } );
-            else if( pump.externalHoldsEnded() != exportsEnded ) self.arm();
-            else if( pump.sessionOpen() ) pump.hold( [self, exportsEnded]() { self.elapsed( exportsEnded ); } );
+            const bool waitAgain = afterExport == AfterExport::WaitAgain;
+            if( waitAgain && exportInProgress ) pump.hold( [self]() { self.arm(); } );
+            else if( waitAgain && pump.externalHoldsEnded() != exportsEnded ) self.arm();
+            else if( exportInProgress || pump.sessionOpen() ) pump.hold( [self, exportsEnded]() { self.elapsed( exportsEnded ); } );
             else due();
         }
     };
-    Wait{ pump, exportInProgress, schedule, waitMs, std::move( due ) }.arm();
+    Wait{ pump, exportInProgress, schedule, waitMs, afterExport, std::move( due ) }.arm();
 }
 
 // The schedule MainWindow gives armBaselineWait. Qt's default coarse timer may fire up to 5% early, 150 ms of the 3 s, and
