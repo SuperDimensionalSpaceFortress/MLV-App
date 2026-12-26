@@ -2491,6 +2491,40 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                         with self.assertRaises(AssertionError):
                             check(p)
 
+    def test_the_log_is_not_read_between_the_ticket_listing_and_its_open(self) -> None:
+        # adversary A1 on 06aa4ff3: the name check built its message, so it read batch.log, before every open. That time fell after the deadline sample, and a refused LOG read was retried as a ticket's
+        name, events, refusals = "0000000000000000101-p1-1.ticket.json", [], []
+        class Ticket:
+            def __init__(self, name: str) -> None:
+                self.name = name
+            def read_text(self, encoding: str) -> str:
+                events.append("open")
+                if refusals:
+                    raise refusals.pop()
+                return '{"phase": "cooldown"}'
+        class Listing:
+            there = name
+            def exists(self) -> bool:
+                return True
+            def glob(self, pattern: str) -> list:
+                events.append("list")
+                return [Ticket(self.there)]
+        def counted_log(p: object) -> str:
+            events.append("log")
+            return f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        self.batch_log, self.ticket_dir = counted_log, Listing()   # type: ignore[assignment, method-assign]
+        for case, refused, want in (("read at once", [], ["list", "open"]), ("refused once", [PermissionError(13, "held")], ["list", "open", "list", "open"])):
+            events.clear()
+            refusals[:] = refused
+            with self.subTest(case):
+                self.assertEqual(self.taken_ticket(None), {"phase": "cooldown"})
+                self.assertEqual(events[events.index("list"):], want)   # the log is read for the ticket's name before the first listing
+        events.clear()
+        self.ticket_dir.there = "0000000000000000102-p1-1.ticket.json"
+        with self.subTest("another ticket"), self.assertRaisesRegex(AssertionError, r"(?s)0000000000000000102.*not the ticket the batch took for its cooldown\nT TICKET_TAKEN batch=2 "):
+            self.taken_ticket(None)
+        self.assertNotIn("open", events)
+
     def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
         def no_sleep(sec: float) -> None:
             raise AssertionError("it read again")
