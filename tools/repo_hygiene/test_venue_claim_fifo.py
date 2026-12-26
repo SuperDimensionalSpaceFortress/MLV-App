@@ -60,16 +60,26 @@ def utc_iso(dt: datetime) -> str:
 TICKET_READ_LIMIT_SEC = 5.0
 
 
+def quoted(read) -> str:
+    """What a failure message quotes from a live file: a refused read is said in the message, never raised in place of the failure."""
+    try:
+        return read()
+    except OSError as exc:
+        return f"(the log was not read: {exc!r})"
+
+
+def refuse_event_words(case_dir: Path) -> None:
+    """The venue logs print run dirs as they are and many checks here look for an event word anywhere in a line, so no fixture path may carry one."""
+    if re.search(r"(TICKET|CLAIM|BATCH|CHAIN|GATE)_", str(case_dir)):
+        raise AssertionError(f"the temp root carries a log event word, so a path line would read as that event: {case_dir}")
+
+
 def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TICKET_READ_LIMIT_SEC, clock=time.monotonic, sleep=time.sleep, read=lambda f: f.read_text(encoding="utf-8"), name: str | None = None) -> dict:
     """The one ticket in ticket_dir, whose live owner may be replacing it (a heartbeat): Windows can refuse that one read. Listed and read again, every 50 ms, only on a sharing violation or on a file gone
     since the listing; it gives up with that error once a read that started at or past limit_sec was refused. Everything else is raised at once, broken JSON too (the writer publishes with a move).
     name is the file the ticket must be. A wrong count or name fails at that listing, and context() is read for the message only, outside the retry: its own OSError is quoted, never retried."""
     def fail(what: str):
-        try:
-            more = context()
-        except OSError as exc:
-            more = f"(the log was not read: {exc!r})"
-        raise AssertionError(f"{what}\n{more}")
+        raise AssertionError(f"{what}\n{quoted(context)}")
     end = clock() + limit_sec
     while True:
         files = list(ticket_dir.glob("*.ticket.json")) if ticket_dir.exists() else []
@@ -111,6 +121,7 @@ class VenueClaimFifoTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        refuse_event_words(self.case)
         self.claims = self.case / "claims"
         self.claim_path = self.claims / "bachelor.claim.json"
         self.ticket_dir = self.claims / "bachelor.tickets"
@@ -428,7 +439,7 @@ $plain = Request-VenueClaim -Venue bachelor -RunDir 'run-L2' -ClaimDir $d
         try:
             outs = [self.finish(p, 240) for p in (px, pa, pb)]
         except subprocess.TimeoutExpired:
-            logs = {rd.name: (rd / "chain.log").read_text(encoding="utf-8") if (rd / "chain.log").exists() else "(no chain.log)" for rd in (rd_x, rd_a, rd_b)}
+            logs = {rd.name: quoted(lambda f=rd / "chain.log": f.read_text(encoding="utf-8") if f.exists() else "(no chain.log)") for rd in (rd_x, rd_a, rd_b)}
             tickets = sorted(f.name for f in self.ticket_dir.glob("*.ticket.json")) if self.ticket_dir.exists() else []
             self.fail("a chain did not finish in 240 s\n" + "\n----\n".join(f"{k}:\n{v}" for k, v in logs.items()) + f"\nclaim exists={self.claim_path.exists()} tickets={tickets} legs={self.leg_starts()}")
         self.assertEqual([p.returncode for p in (px, pa, pb)], [0, 0, 0], "\n----\n".join(outs))
@@ -2201,6 +2212,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
 
     def setUp(self) -> None:
         self.case = Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp))
+        refuse_event_words(self.case)
         self.claims = self.case / "claims"
         self.claim_path = self.claims / "bachelor.claim.json"
         self.ticket_dir = self.claims / "bachelor.tickets"
@@ -2265,7 +2277,7 @@ class VenueLeaseBatchFifoTests(unittest.TestCase):
         import re
         m = re.search(r"CLAIM_TAKEN batch=1 nonce=\S+ expiresUtc=(\S+)", self.batch_log(p))
         if m is None:   # an assert's message argument is built even when it passes: the live files are read on a failure only
-            self.fail(f"no CLAIM_TAKEN line:\n{self.batch_log(p)}\n{Path(p.out_path).read_text(encoding='utf-8', errors='replace')}")   # type: ignore[attr-defined]
+            self.fail(f"no CLAIM_TAKEN line:\n{quoted(lambda: self.batch_log(p))}\n{quoted(lambda: Path(p.out_path).read_text(encoding='utf-8', errors='replace'))}")   # type: ignore[attr-defined]
         return datetime.fromisoformat(m.group(1).replace("Z", "+00:00")[:26] + "+00:00" if "+" not in m.group(1)[-6:] else m.group(1))
 
     def test_a_lease_batch_that_waited_longer_takes_the_claim_before_a_later_one_that_polls_faster(self) -> None:
@@ -2333,14 +2345,14 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         self.assertEqual(r["phaseA"], "cooldown", "the phase is stored in its one spelling")
         self.assertEqual((r["b1"], r["b1Granted"]), ("TAKEN", True), "a cooldown ticket, however spelled, never blocks a ready waiter behind it")
 
-    COOLDOWN_TICKET_TAKEN = r"TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown "
+    COOLDOWN_TICKET_TAKEN = r"(?m)^\S+ TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown "   # the event, after its stamp: a run dir printed on another line can spell the same words
 
     def wait_for_cooldown_ticket(self, p: subprocess.Popen) -> None:
         # BATCH_WAIT is logged BEFORE the ticket is taken (the ticket call is a bounded read on its own thread), so wait for the TICKET_TAKEN line: the ticket file exists once it is logged
         try:
             self.wait_for(lambda: re.search(self.COOLDOWN_TICKET_TAKEN, self.batch_log(p)), "batch 2's cooldown ticket taken")
         except AssertionError as exc:
-            self.fail(f"{exc}\n{self.batch_log(p)}")
+            self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
 
     def test_a_slow_ticket_worker_leaves_no_ticket_at_batch_wait_and_the_helper_waits_for_ticket_taken(self) -> None:
         # Grok CoS G2(b) (#878): the r4 race was a heartbeat test that waited for BATCH_WAIT, logged before the cooldown ticket is taken. The ticket worker is made SLOW here (a copy of
@@ -2362,10 +2374,10 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
         try:
             self.wait_for(lambda: "BATCH_WAIT batch=2" in self.batch_log(p), "batch 2's BATCH_WAIT line")
         except AssertionError as exc:
-            self.fail(f"{exc}\n{self.batch_log(p)}")
+            self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
         early = tickets()
         if early:
-            self.fail(f"a ticket exists at BATCH_WAIT although the worker is slow: the slow-worker seam did not bite: {early}\n{self.batch_log(p)}")
+            self.fail(f"a ticket exists at BATCH_WAIT although the worker is slow: the slow-worker seam did not bite: {early}\n{quoted(lambda: self.batch_log(p))}")
         self.wait_for_cooldown_ticket(p)
         self.assert_the_taken_ticket_is_there(p)
         log = self.batch_log(p)
@@ -2410,17 +2422,19 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         t2 = self.taken_ticket(p)
         self.assert_the_wait_beat(t1, t2)
         p.wait(timeout=180)
+        self.taken_ticket_name(p)   # a retake's file is there before its log line, so the finished log is asked once more
 
     def assert_the_taken_ticket_is_there(self, p: subprocess.Popen) -> None:
         there = [f.name for f in self.ticket_dir.glob("*.ticket.json")]
         name = self.taken_ticket_name(p)
         if there != [name]:   # the log is read again for the message only, so only on a failure
-            self.fail(f"TICKET_TAKEN is logged but the ticket file it names is not there: named {name}, found {there}\n{self.batch_log(p)}")
+            self.fail(f"TICKET_TAKEN is logged but the ticket file it names is not there: named {name}, found {there}\n{quoted(lambda: self.batch_log(p))}")
 
     def taken_ticket_name(self, p: subprocess.Popen) -> str:
         log = self.batch_log(p)   # one read: the message quotes what was searched
         names = re.findall(self.COOLDOWN_TICKET_TAKEN, log)
         self.assertEqual(len(names), 1, f"the log names no one ticket taken for batch 2's cooldown\n{log}")
+        self.assertNotRegex(log, r"(?m)^\S+ TICKET_RETAKEN batch=2 ", "batch 2's ticket was taken anew: the one there now is not the one it took for its cooldown")
         return names[0]
 
     def taken_ticket(self, p: subprocess.Popen) -> dict:
@@ -2636,6 +2650,63 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
                     else:   # the limit ended before the other ticket was there
                         self.assertIsInstance(got, PermissionError, case)
         self.assertGreater(points, 5000)
+
+    def test_a_path_that_carries_a_ticket_record_is_not_one(self) -> None:
+        # adversary A1 on 057f5b17: BATCH_RUN_START prints runDir as it is, and the unanchored pattern read a take record out of it
+        from types import SimpleNamespace
+        p, name = SimpleNamespace(run_dir=self.case), "0000000000000000101-p1-1.ticket.json"
+        start = "2026-12-26T20:00:00Z BATCH_RUN_START runDir=C:\\t\\TICKET_TAKEN batch=2 ticket=x phase=cooldown y\\run-W\n"
+        taken = f"2026-12-26T20:00:01Z TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+        self.a_ticket_file(name=name.removesuffix(".ticket.json"))
+        (self.case / "batch.log").write_text(start + taken, encoding="utf-8")
+        self.assertEqual(self.taken_ticket(p), {"phase": "cooldown"})
+        (self.case / "batch.log").write_text(start, encoding="utf-8")
+        for f in self.ticket_dir.iterdir():
+            f.rename(self.ticket_dir / "x.ticket.json")
+        for check in (self.assert_the_taken_ticket_is_there, self.taken_ticket):
+            with self.subTest(check=check.__name__), self.assertRaisesRegex(AssertionError, "names no one ticket taken"):
+                check(p)
+        for word in ("TICKET_TAKEN batch=2", "CLAIM_HELD", "BATCH_WAIT"):   # every other match of a log line is a substring one: no fixture path may carry an event word
+            with self.subTest(word=word), self.assertRaises(AssertionError):
+                refuse_event_words(Path(f"C:/t/{word} y/case-1"))
+        refuse_event_words(self.case)
+
+    def test_a_ticket_taken_anew_is_not_the_one_taken_for_the_cooldown_though_it_has_its_name(self) -> None:
+        # adversary A4 on 057f5b17: a retake can get the same name (the same ticks, pid and start) with a new nonce, and only the log says it happened
+        from types import SimpleNamespace
+        p, name = SimpleNamespace(run_dir=self.case), "0000000000000000101-p1-1.ticket.json"
+        self.a_ticket_file(name=name.removesuffix(".ticket.json"))
+        (self.case / "batch.log").write_text(f"T TICKET_TAKEN batch=2 ticket={name} phase=cooldown (before the wait)\n"
+                                             f"T TICKET_RETAKEN batch=2 ticket={name} phase=cooldown (the ticket was removed during the wait: back of the line)\n", encoding="utf-8")
+        for check in (self.taken_ticket_name, self.assert_the_taken_ticket_is_there, self.taken_ticket):
+            with self.subTest(check=check.__name__), self.assertRaisesRegex(AssertionError, "was taken anew"):
+                check(p)
+
+    def test_a_refused_log_read_never_takes_the_place_of_a_failure(self) -> None:
+        # adversary A2 on 057f5b17: the failure messages read the live log, and a refused read was raised instead of the failure
+        from types import SimpleNamespace
+        name, other = "0000000000000000101-p1-1", "0000000000000000102-p1-1"
+        p, reads = SimpleNamespace(run_dir=self.case, out_path=self.case / "no-such-out"), []
+        def log(p: object) -> str:
+            reads.append(1)
+            if len(reads) > refused_from:
+                raise PermissionError(13, "held")
+            return f"T TICKET_TAKEN batch=2 ticket={name}.ticket.json phase=cooldown (before the wait)\n"
+        self.batch_log = log   # type: ignore[assignment, method-assign]
+        self.wait_for = lambda predicate, what, timeout=0: self.fail(f"timed out waiting for {what}")   # type: ignore[assignment, method-assign]
+        for there in (other, None):
+            for f in self.ticket_dir.glob("*"):
+                f.unlink()
+            if there:
+                self.a_ticket_file(name=there)
+            reads.clear()
+            refused_from = 1
+            with self.subTest("there-check", there=there), self.assertRaisesRegex(AssertionError, r"(?s)TICKET_TAKEN is logged but.*the log was not read"):
+                self.assert_the_taken_ticket_is_there(p)
+        for check, refused_from, want in ((self.wait_for_cooldown_ticket, 0, "timed out waiting for"), (self.claim_taken_utc, 1, "no CLAIM_TAKEN line")):
+            reads.clear()
+            with self.subTest(check=check.__name__), self.assertRaisesRegex(AssertionError, rf"(?s){want}.*the log was not read"):
+                check(p)
 
     def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
         def no_sleep(sec: float) -> None:
@@ -3106,7 +3177,7 @@ foreach ($shape in @('null', 'missing', 'trailing-space', 'other', 'array', 'sof
         try:
             self.wait_for(lambda: "CLAIM_TAKEN batch=2" in self.batch_log(p), "batch 2's claim", timeout=170)
         except AssertionError as exc:
-            self.fail(f"{exc}\n{self.batch_log(p)}")
+            self.fail(f"{exc}\n{quoted(lambda: self.batch_log(p))}")
         log = self.batch_log(p)
         self.assertIn("TICKET_UNAVAILABLE batch=2", log, f"the slow-creation seam did not bite\n{log}")
         def at(pattern: str) -> datetime:
