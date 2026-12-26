@@ -4140,8 +4140,9 @@ $ids = @(1..40 | ForEach-Object {{ New-VenueCapsProbeId }})
 
 # LEASE-BATCH-MULTI-BUILD-1: a wrapper around fake-leg.ps1 that records the build, backend and spec each leg was called with, then runs the fake leg unchanged.
 FAKE_LEG_ARGS = r"""
-param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$LeaseBatch = '', [string]$ExpectSpecSha256 = '')
-Add-Content -LiteralPath $env:FAKE_LEG_ARGS -Value (([ordered]@{ leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec); sourceCommit = $SourceCommit; buildManifestSha256 = $BuildManifestSha256; backend = $Backend; leaseBatch = $LeaseBatch }) | ConvertTo-Json -Compress)
+param([string]$Venue, [string]$LegSpec, [string]$SourceCommit, [string]$BuildManifestSha256, [string]$Backend = '', [string]$SheetCopyDir = '', [string]$LeaseBatch = '', [string]$ExpectSpecSha256 = '', [switch]$FrameHandoffs)
+Add-Content -LiteralPath $env:FAKE_LEG_ARGS -Value (([ordered]@{ leaf = [IO.Path]::GetFileNameWithoutExtension($LegSpec); sourceCommit = $SourceCommit; buildManifestSha256 = $BuildManifestSha256; backend = $Backend; leaseBatch = $LeaseBatch; frameHandoffs = $PSBoundParameters.ContainsKey('FrameHandoffs') }) | ConvertTo-Json -Compress)
+$null = $PSBoundParameters.Remove('FrameHandoffs')   # the wrapped fake leg has no such parameter
 & (Join-Path $PSScriptRoot 'fake-leg.ps1') @PSBoundParameters
 exit $LASTEXITCODE
 """
@@ -4258,6 +4259,17 @@ class VenueLeaseBatchLegPlanTests(VenueLeaseBatchRunnerTests):
         kept = json.loads((self.run_dir / "leg-plan.json").read_text(encoding="utf-8"))
         self.assertEqual([x["arm"] for x in kept["legs"]], ["A", "B", "A", "B"])
         self.assertEqual(sorted((s["sourceCommit"], s["state"]) for s in kept["builds"]), [(a, "STAGED"), (b, "STAGED")])
+
+    def test_the_frame_handoff_switch_reaches_every_leg_of_the_plan_and_its_retry_only_when_asked(self) -> None:
+        # PLAYBACK-FRAME-HANDOFF-LAND-1: -FrameHandoffs is handed to every leg, an in-lease retry included; without it no leg sees the argument at all
+        for extra, want in (((), False), (("-FrameHandoffs",), True)):
+            with self.subTest(extra=extra):
+                self._init_case(Path(tempfile.mkdtemp(prefix="case-", dir=self.tmp)))
+                self._stage_case()
+                plan = self.write_plan([self.item(self.specs[0], "A", self.commit_a), self.item(self.specs[1], "B", self.commit_b)])
+                r = self.run_plan(plan, *extra, FAKE_LEG_OUTCOMES="VENUE_NOT_QUIESCENT,PASS,PASS")
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual([c["frameHandoffs"] for c in self.leg_calls()], [want] * 3)
 
     def test_the_plan_runs_as_given_without_the_interleave_option(self) -> None:
         r = self.run_plan(self.ab_block_plan())

@@ -1941,6 +1941,8 @@ if (-not [string]::IsNullOrWhiteSpace($GpuPlaybackReconBackend)) {
 else {
     [void]$envBlock.Remove("MLVAPP_GPU_PLAYBACK_RECON_BACKEND")
 }
+# PLAYBACK-FRAME-HANDOFF-LAND-1: only -ExtraEnvironment turns the frame hand-off record on, never an inherited value.
+[void]$envBlock.Remove("MLVAPP_PLAYBACK_FRAME_HANDOFFS")
 Add-EnvironmentPairs -Target $envBlock -Pairs $ExtraEnvironment
 # VENUE-SMOKE-PROCESS-TIMEOUT-BOUND-1 r3 (adversary 797947a7 A3): re-assert the log directory the watchdog watches (see the $launchEnv path above).
 $envBlock["MLVAPP_CRASH_FORENSICS_LOG_DIR"] = $logRoot

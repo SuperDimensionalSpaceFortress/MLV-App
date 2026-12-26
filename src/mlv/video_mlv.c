@@ -8040,7 +8040,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
             video->cache_next = frameIndex;
     }
     pthread_mutex_unlock(&video->g_mutexFind);
-    if (copied_from_cache) return 1;
+    if (copied_from_cache)
+    {
+        mlvNoteCpuDebayerCacheHit(video, frameIndex);
+        return 1;
+    }
 
     /* PLAYBACK-CORRUPT-FRAME-SKIP-AND-SEEK-1: no wait for a frame known bad (the cache never publishes it), and the
      * wait ends the moment a worker marks this frame BAD. */
@@ -8060,7 +8064,11 @@ static int getMlvRawFrameDebayeredChecked(mlvObject_t * video, uint64_t frameInd
                 copied_from_cache = 1;
             }
             pthread_mutex_unlock(&video->g_mutexFind);
-            if (copied_from_cache) return 1;
+            if (copied_from_cache)
+            {
+                mlvNoteCpuDebayerCacheHit(video, frameIndex);
+                return 1;
+            }
             usleep(100);
         }
     }
@@ -9173,6 +9181,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                 memcpy(outputFrame, video->rgb_processed_current_frame, (size_t)rgb_frame_size * sizeof(uint16_t));
             }
 
+            mlvNoteCpuDebayerCacheHit(video, frameIndex);
             g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
             mlv_stage_timing_note("processed16_total", frameIndex, total_start);
             return;
@@ -9213,6 +9222,7 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                     video->current_processed_frame_signature = 0;
                 }
 
+                mlvNoteCpuDebayerCacheHit(video, frameIndex);
                 g_mlv_last_processed16_total_ms = (mlv_stage_timing_now() - total_start) * 1000.0;
                 mlv_stage_timing_note("processed16_total", frameIndex, total_start);
                 return;
@@ -9672,6 +9682,8 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                                    &cached_phase4b_path,
                                                    &cached_phase4b_y_crop_rows))
     {
+        /* One note per attempt: below this return a finished processed16 frame notes its own cache hit. */
+        mlvNoteCpuDebayerCacheHit(video, frameIndex);
         g_mlv_last_processed8_cache_hit = 1;
         g_mlv_last_processed8_cache_hit_scale_factor = normalizedScale;
         g_mlv_last_processed8_prefetch_hit = prefetched_hit;

@@ -65,12 +65,14 @@ TEST(GpuWindowSwapWiring, ManualCaptureSwapPathAlsoCallsTheRecorder)
     // manual swap site; see ForcedCapturePaintReusesTheOneManualSwapSite below), which runs
     // outside Qt's own paint-event cycle so frameSwapped() never fires for it.
     const int swapBuffersCalls = countOccurrences(source, QStringLiteral("glContext->swapBuffers(win)"));
-    const int noteRealSwapCalls = countOccurrences(source, QStringLiteral("win->noteRealSwap()"));
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r15: its clock is read right after the swap, so it is recorded as a return time.
+    const QString record = QStringLiteral("win->noteRealSwapAt( mlv_stage_timing_now() )");
+    const int noteRealSwapCalls = countOccurrences(source, record);
     ASSERT_EQ(1, swapBuffersCalls);
     ASSERT_EQ(1, noteRealSwapCalls);
 
     const int swapBuffersAt = source.indexOf(QStringLiteral("glContext->swapBuffers(win)"));
-    const int noteRealSwapAt = source.indexOf(QStringLiteral("win->noteRealSwap()"));
+    const int noteRealSwapAt = source.indexOf(record);
     ASSERT_TRUE(swapBuffersAt >= 0 && noteRealSwapAt > swapBuffersAt);
 }
 
@@ -221,7 +223,7 @@ TEST(GpuWindowSwapWiring, TelemetryOffSessionEndDoesNoWork)
 TEST(GpuWindowSwapWiring, TelemetryOffCaptureSwapNeverEntersTheRecorder)
 {
     const QString source = readRepoFile(QStringLiteral("platform/qt/GpuDisplayWindow.cpp"));
-    ASSERT_TRUE(source.contains(QStringLiteral("if ( swapTelemetryEnabled() ) win->noteRealSwap();")));
+    ASSERT_TRUE(source.contains(QStringLiteral("if ( swapTelemetryEnabled() ) win->noteRealSwapAt( mlv_stage_timing_now() );")));
 }
 
 TEST(GpuWindowSwapWiring, GuiTestsLinkTheOpenMpRuntimeTheSwapClockNeeds)
@@ -247,7 +249,7 @@ TEST(GpuWindowSwapWiring, ForcedCapturePaintReusesTheOneManualSwapSite)
         QStringLiteral("bool GpuDisplayWindow::grabPresentedFramebufferIfActive("));
     ASSERT_FALSE(helper.isEmpty());
     const int swapAt = helper.indexOf(QStringLiteral("glContext->swapBuffers(win);"));
-    const int noteAt = helper.indexOf(QStringLiteral("if ( swapTelemetryEnabled() ) win->noteRealSwap();"));
+    const int noteAt = helper.indexOf(QStringLiteral("if ( swapTelemetryEnabled() ) win->noteRealSwapAt( mlv_stage_timing_now() );"));
     ASSERT_TRUE(swapAt >= 0);
     ASSERT_TRUE(noteAt > swapAt);
 
@@ -817,7 +819,8 @@ TEST(GpuWindowSwapWiring, ReconAmazeSubmitPaintsSynchronouslyBehindTheExposedVal
     ASSERT_TRUE(guardAt >= 0);
     const int paintAt = body.indexOf(QStringLiteral("paintGL();"), guardAt);
     const int swapAt = body.indexOf(QStringLiteral("glContext->swapBuffers(this);"), guardAt);
-    const int noteAt = body.indexOf(QStringLiteral("noteRealSwap();"), guardAt);
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r13 (A6): recorded with the time read when this swap returned
+    const int noteAt = body.indexOf(QStringLiteral("noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);"), guardAt);
     ASSERT_TRUE(paintAt > guardAt);
     ASSERT_TRUE(swapAt > paintAt);
     ASSERT_TRUE(noteAt > swapAt);

@@ -386,13 +386,18 @@ private:
         double qpcMs = 0.0;
         quint64 presentedSerial = 0;
         bool presentedSerialValid = false;
+        bool atReturn = false; // qpcMs was read when the swap returned, not in the later frameSwapped() slot
     };
     // Bounded, preallocated once at construction -- never grows, never reallocates, so a
     // long playback session costs no more memory than a short one. Oldest entries are
     // overwritten (ring index = swapSerial % capacity); the running aggregates below (not
     // a ring scan) answer the session-summary questions (count/fps/max gap).
     static const int kSwapTelemetryRingCapacity = 2048;
+    /* The frameSwapped() slot. Qt gives no time at its swap's return, so this one is read here, after it, and marked so. */
     void noteRealSwap(void);
+    /* The same record for a swap whose return was already read on the stage clock (seconds): paint-per-submit reads it
+     * right after swapBuffers(), and the tail bookkeeping between must not move the row. */
+    void noteRealSwapAt(double stageTime, bool atReturn = true);
     /* The ONE manual swap site (real swap path 2 of 3): swaps a frame painted outside Qt's paint-event cycle
      * (grabPresentedFramebufferIfActive, paintPendingNowIfActive) and records it. Context already current. */
     static void swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOpenGLContext *glContext);

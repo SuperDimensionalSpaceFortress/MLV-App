@@ -2908,6 +2908,10 @@ MainWindow::MainWindow(int &argc, char **argv, QWidget *parent) :
     QLoggingCategory::setFilterRules(QStringLiteral("qt.network.ssl=false"));
 #endif
 
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r15: before any thread renders, and only when the record can be written, so with the frame
+    // telemetry on as well. While it is off no thread touches the observation state
+    mlvSetCpuDebayerObservation( playbackSmokeFrameTelemetryEnabled() && playback_frame_handoff::requested() );
+
     //Set Render Thread
     m_pRenderThread = new RenderFrameThread();
     m_pRenderThread->start();
@@ -35594,6 +35598,7 @@ void MainWindow::beginPlaybackSmokeTelemetry( void )
     m_playbackSmokeStartAvSyncSuppressed = m_avSyncSuppressed;
     m_avSyncMaxAbsDriftMs = 0.0;
     m_avSyncLastDriftMs = 0.0;
+    m_playbackHandoffs.begin( m_playbackSmokeFrameTelemetry && playback_frame_handoff::requested() );
     m_playbackSmokeStartSample = mlv_stage_timing_sample();
     m_playbackSmokeStartTime = m_playbackSmokeStartSample.seconds;
     m_playbackPresentTrace.begin( m_playbackSmokeStartTime * 1000.0, 4096 );   // r7 present trace (no-op when off)
@@ -37275,6 +37280,27 @@ void MainWindow::notePlaybackSmokePresentedFrame(
         ++m_playbackSmokeProcessed8PrefetchHits;
     if( telemetryBoolValue( timing, "raw_uint16_prefetch_hit" ) )
         ++m_playbackSmokeRawPrefetchHits;
+    if( m_playbackHandoffs.enabled() )
+    {
+        m_playbackHandoffs.note( {
+            readyFrame.requestSerial, displayFrame, readyFrame.frameNumber, readyFrame.renderInputFrame,
+            readyFrame.renderedImageWidth, readyFrame.renderedImageHeight,
+            gpuAmazeTexturePresentActive ? readyFrame.gpuAmazeTextureWidth : readyFrame.gpuPlaybackReconTextureWidth,
+            gpuAmazeTexturePresentActive ? readyFrame.gpuAmazeTextureHeight : readyFrame.gpuPlaybackReconTextureHeight,
+            readyFrame.playbackScaleFactorActive, static_cast<int>( gpuPlaybackPipelineStatus ),
+            debayerEngineMode,
+            playback_frame_handoff::presenter(
+                gpuAmazeTexturePresentActive,
+                gpuPlaybackReconTexturePresentActive, gpuPlaybackReconTexturePresentNoReadbackActive,
+                readyFrame.usedGpuAmazeDebayer
+                    && telemetryBoolValue( timing, "gpu_playback_recon_amaze_texture_present_active" ),
+                readyFrame.usedGpuBilinearDebayer,
+                timing.value( QStringLiteral("gpu_playback_recon_texture_present_handoff_mode") ).toString() ),
+            readyFrame.cpuDebayerObservation,
+            playback_frame_handoff::microseconds( m_lastPlaybackPresentEndStageTime ),   // this frame's own hand-over, stamped before its finish
+            playback_frame_handoff::isSwapReturn( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming.swap_return_stage_time )
+        } );
+    }
     m_playbackSmokeGpuPreviewPaints.noteHandOff(
         readyFrame.requestSerial, m_lastFramePresentedByGpu && gpuPlaybackPipelineStatus == GpuPlaybackPipelineStatus::GpuPreview );
     switch( gpuPlaybackPipelineStatus )
@@ -40022,6 +40048,26 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         qInfo().noquote() << m_playbackBlurUploadSplit.line( static_cast<quint64>( m_playbackSmokeSessionId ) );
     }
 
+    // PLAYBACK-FRAME-HANDOFF-LAND-1: the opt-in frame hand-off record, also written only now.
+    if( m_playbackHandoffs.enabled() )
+    {
+        using Handoffs = playback_frame_handoff::Recorder;
+        const auto session = static_cast<qulonglong>( m_playbackSmokeSessionId );
+        // Share the original Play interval with the swap audit. Closed is the
+        // summary's own end. The swap summary gate comes later still.
+        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6 closed_qpc_ms=%7 closed_cut_in=%8 cut_in_moved=%9" )
+            .arg( session ).arg( static_cast<qulonglong>( m_playbackHandoffs.seen() ) )
+            .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) )
+            .arg( m_playbackSmokeStartTime * 1000.0, 0, 'f', 3 )
+            .arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 )
+            .arg( ui->spinBoxCutIn->value() )   // the toolbar Stop seeks here, not to the cut-in of the start line
+            .arg( m_playbackHandoffs.cutInMoved() ? 1 : 0 );   // a cut-in moved and moved back closes on the start's value
+        for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )
+            qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )
+                .arg( session ).arg( static_cast<qulonglong>( first ) )
+                .arg( QString::fromStdString( m_playbackHandoffs.batch( first ) ) );
+    }
+
     // PLAYBACK-STARTUP-CATCHUP-BURST-1 r7: the opt-in per-present trace, written only now that the Play has stopped.
     if( m_playbackPresentTrace.enabled() )
     {
@@ -41353,6 +41399,9 @@ bool MainWindow::primePlaybackCacheOnPlayStart( void )
 //Play button toggled (by program)
 void MainWindow::on_actionPlay_toggled(bool checked)
 {
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r13: the one Play stop stamp. Every way to stop switches the action off, which lands here at once,
+    // before anything here that can wait (the lock in setPaused(), the fence below for up to 5 ms). With the record off no clock is read
+    if( !checked && m_playbackHandoffs.enabled() ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );
     if( checked ) m_sessionPlayOrigin.started();
     m_sessionThumbnailLookAssistWorker.setPaused( checked );
     if( checked && !m_dynamicLookAssistSampler.isSamplingInFlight() )
@@ -41360,7 +41409,7 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         clearLookAssistProgress();
     }
     // PLAYBACK-AV-SYNC-CONTINUOUS-1 r13 (adversary pass r13 A1 on 662f165c): the stop's sync-session fence is the FIRST thing the
-    // toggle does (no GUI work between Play turning off and it); a handover already past its check opens a fenced gate (silent)
+    // toggle does (no GUI work between Play turning off and it, only the stop's clock read); a handover already past its check opens a fenced gate (silent)
     if( !checked && m_pAudioPlayback ) m_pAudioPlayback->invalidateSyncSession();
     invalidatePlaybackPrepForDisplayChange(
         checked ? "play-start" : "play-stop" );
@@ -41438,6 +41487,10 @@ void MainWindow::on_actionPlay_toggled(bool checked)
         // line) BEFORE the smoke end's barrier waits out a committed sync: a late-open retry it waits for is stale and opens no new PCM
         // after Play was unchecked (Stop and the clip end both reach here first; on_actionPlay_triggered's stop() queues the silence)
         if( m_pRenderThread ) m_pRenderThread->drainPendingRetainedBayerReleases();
+        // PLAYBACK-FRAME-HANDOFF-LAND-1 r11: a frame on the screen whose own finish ticked Play into this stop still has no row
+        m_playbackHandoffUnrecorded.writeTo( [this]( uint64_t frame, const RenderFrameThread::ReadyFrame &ready,
+                                                    const PresentationRequestContext &context )
+            { notePlaybackSmokePresentedFrame( frame, ready, context ); } );
         finishPlaybackSmokeTelemetry( "play-stop" );
         m_conformDropDebtFrames = 0.0;   // r30 (Dot D1): a stop clears it only after the conform line printed it (carried_debt)
         // CPU-SCOPE-LIVE-HEAP-CORRUPTION-1 F2: selectDebayerAlgorithm and applyEffectiveDualIsoPlaybackSettings
@@ -44578,8 +44631,10 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                 m_playbackTimelineSourceDrawBeginStageTime = displayStart;
             }
             const int tailAdvancePositionBefore = ui->horizontalSliderPosition->value();
+            if( m_playbackHandoffs.enabled() ) m_playbackHandoffUnrecorded.hold( displayFrame, readyFrame, requestContext );
             timerFrameEvent();
             m_playbackTailAdvanceMovedFrame = ui->horizontalSliderPosition->value() != tailAdvancePositionBefore;
+            m_playbackHandoffUnrecorded.drop();   // Play goes on: the call below writes the row
             const double advance_return = mlv_stage_timing_now();
             m_lastDrawFrameReadyAdvanceMs =
                 (advance_return - advance_start) * 1000.0;
@@ -46487,6 +46542,7 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
     // r9 (sol DC-07): setSliders (Reset Receipt) also calls this directly with an unchanged cut, so focus alone is not an edit:
     // the box's own value is observed on every run, and only a moved one restarts the run.
     const bool cutInMoved = m_cutInSeen.moved( ui->spinBoxCutIn->value() );
+    if( cutInMoved ) m_playbackHandoffs.noteCutInMoved();
     if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Refresh Timecode Label

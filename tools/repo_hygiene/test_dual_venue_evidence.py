@@ -512,7 +512,8 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
                       *(["-CudaLaunchTimingMinMs", ms] for ms in ("0", "2", "2.5")), ["-SwapInterval", "1", "-CudaLaunchTimingMinMs", "2"],
                       ["-PresentTrace"], ["-GpuFaultInject", "702@120"], ["-GpuSafeStart", "clear"], heavy, store,
                       [*store, "-GpuPreLaunches", "702@120,702@120,none", "-GpuSafeStart", "clear"], ["-FirstPresentCapture"], ["-Unpaced"],
-                      ["-Unpaced", "-PresentTrace", "-SwapInterval", "0"], ["-Backend", "cpu", *cs4], ["-Backend", "cpu", *cs4, "-PlaybackProcessing", "receipt"],
+                      ["-Unpaced", "-PresentTrace", "-SwapInterval", "0"], ["-FrameHandoffs"], ["-Unpaced", "-PresentTrace", "-SwapInterval", "0", "-FrameHandoffs"],
+                      ["-Backend", "cpu", *cs4], ["-Backend", "cpu", *cs4, "-PlaybackProcessing", "receipt"],
                       ["-Backend", "cpu", *cs4, "-PlaybackProcessing", ""], cpu1, [*cpu1, "-DisableLookAssist"],
                       [*cpu1, "-DisplayMode", "windowed", "-DisableLookAssist"], scope_base, [*scope_base, "-Scope", "none"], [*scope_base, "-Scope", "histogram"],
                       [*scope_base, "-Scope", "histogram", "-ScopeIntervalMs", "0"],
@@ -1044,6 +1045,20 @@ class GeneratorByteIdentityAndVariantTests(unittest.TestCase):
         self.assertIn(mapping, runner)
         self.assertLess(runner.index(mapping), runner.index("if (-not $isLook -and $spec.generatorArgs.PSObject.Properties['forceLookAssist']"),
                         "the mapping must sit outside the forceLookAssist branch")
+
+    def test_the_frame_handoff_record_reaches_the_apps_env_only_when_asked(self) -> None:
+        """PLAYBACK-FRAME-HANDOFF-LAND-1: -FrameHandoffs adds MLVAPP_PLAYBACK_FRAME_HANDOFFS=1 to the app's env list, on its own and beside the present
+        trace; absent, the job is the text it was."""
+        line = "    'MLVAPP_PLAYBACK_FRAME_HANDOFFS=1',\n"
+        for name, base in (("plain", []), ("traced", ["-Unpaced", "-PresentTrace", "-SwapInterval", "0"])):
+            with self.subTest(base=name):
+                off = self.generate(GENERATOR, f"fh-{name}-off.job.ps1", base).read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertNotIn("FRAME_HANDOFFS", off)
+                job = self.generate(GENERATOR, f"fh-{name}-on.job.ps1", [*base, "-FrameHandoffs"])
+                self.assertEqual(self.parse_errors(job), 0)
+                on = job.read_text(encoding="utf-8").replace("\r\n", "\n")
+                self.assertEqual(on.count(line), 1)
+                self.assertEqual(on.replace(line, ""), off, "the flag is the only difference")
 
     def test_the_util_sample_mapping_is_armed_only_by_a_json_true(self) -> None:
         """CUDA-HEADROOM-UTIL-SAMPLER-1: the runner maps generatorArgs.utilSample to the generator's -UtilSample only when it is a JSON true (the
@@ -1719,7 +1734,7 @@ switch ($cfg.mainMode) {
 # The stub records every named argument it was handed (so a test can see that the runner passed a clip ID and a play
 # window, and never a path), and can be told to refuse the way the real generator does.
 STUB_GENERATOR = r"""
-param($SourceCommit,$BuildManifestSha256,$ClipId,$FixtureSha256,$OutFile,$RepoRoot,$Venue,$Backend,$ScaleFactor,$TelemetryArm,$CpuQuiescenceThresholdPercent,[switch]$ContactSheet,$ContactSheetFrames,[switch]$ForceLookAssist,$LookFlavor,$VenueTablePath,$PlaySeconds,$ExpectedScaleRequest,$DisplayMode,$PlaybackConform,[switch]$VisualCapture,$AutomationSettingsDir,$GpuPreLaunches)
+param($SourceCommit,$BuildManifestSha256,$ClipId,$FixtureSha256,$OutFile,$RepoRoot,$Venue,$Backend,$ScaleFactor,$TelemetryArm,$CpuQuiescenceThresholdPercent,[switch]$ContactSheet,$ContactSheetFrames,[switch]$ForceLookAssist,$LookFlavor,$VenueTablePath,$PlaySeconds,$ExpectedScaleRequest,$DisplayMode,$PlaybackConform,[switch]$VisualCapture,[switch]$FrameHandoffs,$AutomationSettingsDir,$GpuPreLaunches)
 $cfg = Get-Content -LiteralPath $env:DVE_STUB -Raw | ConvertFrom-Json
 Add-Content -LiteralPath $cfg.genLog -Value (($PSBoundParameters.Keys | Sort-Object | ForEach-Object { $_ + '=' + $PSBoundParameters[$_] }) -join ';')
 if ($cfg.genRefusal) { throw $cfg.genRefusal }
@@ -1992,6 +2007,19 @@ class RunnerReceiptTests(RunnerHarness, unittest.TestCase):
         self.assertEqual(receipt["health"]["pwshColdStartMs"], 9000)
         self.assertEqual(len(submitted), 1, f"only the health probe may be submitted, got {submitted}")
         self.assertTrue(submitted[0].endswith("-health"))
+
+    def test_the_frame_handoff_switch_reaches_the_generator_and_nothing_else_changes(self) -> None:
+        """PLAYBACK-FRAME-HANDOFF-LAND-1: -FrameHandoffs on the leg hands the generator exactly one more argument. Without it the call is what it was."""
+        spec = self.write_spec()
+        calls = []
+        for extra in ([], ["-FrameHandoffs"]):
+            proc, receipt, _ = self.run_leg("ultra-magnus", spec, extra=extra)
+            self.assertIsNotNone(receipt, proc.stdout + proc.stderr)
+            [call] = self.generator_calls()
+            calls.append([a for a in call.split(";") if not a.startswith("OutFile=")])   # the job file's name carries the run's own time stamp
+        off, on = calls
+        self.assertFalse(any("FrameHandoffs" in a for a in off), off)
+        self.assertEqual(sorted(on), sorted([*off, "FrameHandoffs=True"]))
 
     def test_an_unanswered_health_probe_is_unhealthy_not_healthy(self) -> None:
         proc, receipt, submitted = self.run_leg("ultra-magnus", self.write_spec(), health_mode="unresolved")

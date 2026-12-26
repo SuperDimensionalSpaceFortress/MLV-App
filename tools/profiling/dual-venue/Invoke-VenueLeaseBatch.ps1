@@ -199,6 +199,8 @@ param(
     [Parameter(ParameterSetName = 'Scalar', Mandatory = $true)][ValidatePattern('^[0-9a-f]{64}$')][string]$BuildManifestSha256,
     # LEASE-BATCH-MULTI-BUILD-1 (item 9): an ordered leg plan, each leg with its own build, backend and arm, run in ONE batched lease series
     [Parameter(ParameterSetName = 'Plan', Mandatory = $true)][string]$LegPlan,
+    # PLAYBACK-FRAME-HANDOFF-LAND-1: hand -FrameHandoffs to every leg of the plan (the app records each frame hand-off after its Play). Absent: no argument is added.
+    [Parameter(ParameterSetName = 'Plan')][switch]$FrameHandoffs,
     [Parameter(ParameterSetName = 'Plan')][ValidateSet('AsGiven', 'Interleave', 'ThermalSpread')][string]$PlanOrder = 'AsGiven',
     # BACHELOR-THERMAL-GATE-WAIT-1 (item 10): the earlier lease-batch run dirs whose receipts measure which legs are heavy (-PlanOrder ThermalSpread)
     [Parameter(ParameterSetName = 'Plan')][string[]]$HeatFrom = @(),
@@ -3196,6 +3198,7 @@ while ($pending.Count -gt 0 -and $null -eq $stopReason) {
                 $b.legsAttempted++
                 $lArgs = @('-NoProfile', '-NonInteractive', '-File', $LegScript, '-Venue', $Venue, '-LegSpec', $leg.spec, '-SourceCommit', $leg.sourceCommit, '-BuildManifestSha256', $leg.buildManifestSha256, '-LeaseBatch', $token)
                 if ($leg.backend) { $lArgs += @('-Backend', $leg.backend) }
+                if ($FrameHandoffs) { $lArgs += '-FrameHandoffs' }   # PLAYBACK-FRAME-HANDOFF-LAND-1: the one leg call site, so an in-lease retry forwards it too
                 # r19 (sol r18 B1): the leg itself compares the bytes IT reads with the ones the export-budget preflight judged, and refuses before anything is generated or submitted
                 # r3 (adversary pass 2 A2 class): THIS entry's own judged sha256 (every form carries it, and the plan check above proved it is the one its path was bound to)
                 # R10 (key r10 B1): unconditional. Get-UnjudgedSpecRefusal refused an entry with no digest before any claim; a leg is never launched without the bound hash (an empty one fails the leg's own 64-hex pattern)

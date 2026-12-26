@@ -39,6 +39,82 @@ static MLV_DEBAYER_THREAD_LOCAL double g_mlv_last_debayer_ca_ms = 0.0;
 static MLV_DEBAYER_THREAD_LOCAL double g_mlv_last_debayer_kernel_ms = 0.0;
 static MLV_DEBAYER_THREAD_LOCAL double g_mlv_last_debayer_wb_undo_ms = 0.0;
 
+/* A worker filling the cache has its own TLS. Never lend its kernel
+ * to the render thread consuming the cached RGB data. No file I/O. */
+static MLV_DEBAYER_THREAD_LOCAL struct {
+    const mlvObject_t *video;
+    uint64_t frame;
+    int observed;
+    int completed;
+} g_cpu_observation;
+
+/* The switch, one plain value for the whole process. Every function below that
+ * touches g_cpu_observation asks it first: on MinGW each access to that state is
+ * a call to __emutls_get_address, and the first one on a thread allocates. */
+static int g_cpu_observation_on = 0;
+
+void mlvSetCpuDebayerObservation(int on)
+{
+    g_cpu_observation_on = on != 0;
+}
+
+void mlvBeginCpuDebayerObservation(const mlvObject_t *video, uint64_t frame)
+{
+    if (!g_cpu_observation_on) return;
+    g_cpu_observation.video = video;
+    g_cpu_observation.frame = frame;
+    g_cpu_observation.observed = MLV_CPU_UNOBSERVED;
+    g_cpu_observation.completed = 0;
+}
+
+/* Every completed kernel and every cache hit comes here, also the ones with no
+ * code of their own (MLV_CPU_UNOBSERVED). Two in one attempt are a mix, and no
+ * single name describes the frame. */
+static void note_cpu_debayer(const mlvObject_t *video, uint64_t frame, int route)
+{
+    if (!g_cpu_observation_on) return;
+    if (!g_cpu_observation.video) return;
+    if (video != g_cpu_observation.video || frame != g_cpu_observation.frame
+        || g_cpu_observation.completed)
+        route = MLV_CPU_AMBIGUOUS;
+    g_cpu_observation.observed = route;
+    g_cpu_observation.completed = 1;
+}
+
+/* Only a full-size bilinear or AMaZE kernel has a name here. */
+static void note_cpu_debayer_kernel(const mlvObject_t *video, uint64_t frame, int debayer_type, int width, int height)
+{
+    const int full_size = width == getMlvWidth(video) && height == getMlvHeight(video);
+    note_cpu_debayer(video, frame,
+                     !full_size ? MLV_CPU_UNOBSERVED
+                     : debayer_type == 0 ? MLV_CPU_BILINEAR
+                     : debayer_type == 1 ? MLV_CPU_AMAZE
+                     : MLV_CPU_UNOBSERVED);
+}
+
+/* For a bilinear kernel that was not dispatched below. It belongs to the attempt
+ * open on this thread. Without one it is not recorded. */
+void mlvNoteCpuBilinearKernel(int width, int height)
+{
+    if (!g_cpu_observation_on) return;
+    if (g_cpu_observation.video)
+        note_cpu_debayer_kernel(g_cpu_observation.video, g_cpu_observation.frame, 0, width, height);
+}
+
+void mlvNoteCpuDebayerCacheHit(const mlvObject_t *video, uint64_t frame)
+{
+    note_cpu_debayer(video, frame, MLV_CPU_CACHE);
+}
+
+int mlvEndCpuDebayerObservation(void)
+{
+    if (!g_cpu_observation_on) return MLV_CPU_UNOBSERVED;
+    const int result = g_cpu_observation.observed;
+    g_cpu_observation.video = NULL;
+    g_cpu_observation.observed = MLV_CPU_UNOBSERVED;
+    return result;
+}
+
 static double mlv_debayer_timing_now_seconds(void)
 {
 #if defined(_OPENMP)
@@ -274,6 +350,7 @@ void debayerBasicU16RecordingKernelMilliseconds(uint16_t * output_frame, uint16_
     const double debayer_kernel_start = mlv_debayer_timing_now_seconds();
     debayerBasicU16(output_frame, raw_frame, width, height, threads, bit_shift);
     g_mlv_last_debayer_kernel_ms = (mlv_debayer_timing_now_seconds() - debayer_kernel_start) * 1000.0;
+    mlvNoteCpuBilinearKernel(width, height);
 }
 
 void invalidateMlvProcessedPreviewCache(mlvObject_t * video)
@@ -1272,6 +1349,7 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
                         debayer_threads,
                         bit_shift);
         g_mlv_last_debayer_kernel_ms = (mlv_debayer_timing_now_seconds() - debayer_kernel_start) * 1000.0;
+        note_cpu_debayer_kernel(video, frame_index, debayer_type, width, height);
         return 1;
     }
 
@@ -1286,6 +1364,7 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
                        debayer_threads,
                        bit_shift);
         g_mlv_last_debayer_kernel_ms = (mlv_debayer_timing_now_seconds() - debayer_kernel_start) * 1000.0;
+        note_cpu_debayer_kernel(video, frame_index, debayer_type, width, height);
         return 1;
     }
 
@@ -1400,6 +1479,7 @@ int get_mlv_raw_frame_debayered_from_processed_raw_u16_dims( mlvObject_t * video
         debayerBasic(output_frame, temp_memory, width, height, 1);
     }
     g_mlv_last_debayer_kernel_ms = (mlv_debayer_timing_now_seconds() - debayer_kernel_start) * 1000.0;
+    note_cpu_debayer_kernel(video, frame_index, debayer_type, width, height);
 
     /* WB conversion undo for ideal debayer result */
     if( !( debayer_type == 0 || debayer_type == 2 || debayer_type == 3 ) )
