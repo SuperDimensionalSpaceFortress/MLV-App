@@ -63,7 +63,9 @@ TEST(LogLineField, NoCodePointLeavesASpaceOrAQuoteInAField)
     int wrong = 0;
     for (char32_t u = 0; u <= 0x10ffff; ++u)
     {
-        const QString value = fieldValue(QStringLiteral("a") + QString::fromUcs4(&u, 1) + QStringLiteral("b"));
+        // by code unit below U+10000: fromUcs4 takes a U+FEFF for a byte order mark and drops it
+        const QString one = u < 0x10000 ? QString(QChar(static_cast<ushort>(u))) : QString::fromUcs4(&u, 1);
+        const QString value = fieldValue(QStringLiteral("a") + one + QStringLiteral("b"));
         if (value.size() < 3 || !value.startsWith(QLatin1Char('a')) || !value.endsWith(QLatin1Char('b'))) ++wrong;
         for (const QChar c : value)
             if (ends.contains(c)) ++wrong;
