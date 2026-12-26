@@ -974,6 +974,12 @@ TEST(BatchProgressJson, WithoutAKnownClipTheRunnerGrammarNamesTheClip)
         exact("RENDER_CANCELLED", o);
         if( o.value("partial_removed").toString() != QStringLiteral("D:/o/") + name + QStringLiteral(".mlvapp-partial.mov") )
             wrong += at + "RENDER_CANCELLED-path ";
+        /* BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1: the record of a render stopped by a frame that did not merge */
+        o = BatchProgressJson::translate(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED ") + name
+            + QStringLiteral(" frames=3/4 partial_removed=D:/o/") + name + QStringLiteral(".mlvapp-partial.mov"));
+        exact("RENDER_DUAL_ISO_ABORTED", o);
+        if( o.value("partial_removed").toString() != QStringLiteral("D:/o/") + name + QStringLiteral(".mlvapp-partial.mov") )
+            wrong += at + "RENDER_DUAL_ISO_ABORTED-path ";
         exact("RENDER_VERIFIED", BatchProgressJson::translate(
             QStringLiteral("[BATCH] RENDER_VERIFIED ") + name + QStringLiteral(" decoded_frames=4 decoded_duration=0.2 "
             "decoded_frame_bytes=12 dimensions=2x2 bytes=99 container_probe=C:/Program Files/ffprobe probe_source=ffprobe "
@@ -1047,16 +1053,18 @@ TEST(BatchProgressJson, RenderCancelledKeepsItsPartialPathWhole)
                                  QStringLiteral(" frames=1/2"), QStringLiteral(" partial_removed=x"), QStringLiteral(" 3/4") };
     std::string wrong;
     int checked = 0;
+    /* BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1: RENDER_DUAL_ISO_ABORTED has the same fields and is read the same way */
+    for( const QString &tag : { QStringLiteral("RENDER_CANCELLED"), QStringLiteral("RENDER_DUAL_ISO_ABORTED") } )
     for( const QString &name : piecesUpTo(pieces, 3) )
     {
         const QString partial = QStringLiteral("D:/o/") + name + QStringLiteral(".mlvapp-partial.mov");
-        const QString line = QStringLiteral("[BATCH] RENDER_CANCELLED ") + name + QStringLiteral(" frames=3/4 partial_removed=") + partial;
+        const QString line = QStringLiteral("[BATCH] ") + tag + QLatin1Char(' ') + name + QStringLiteral(" frames=3/4 partial_removed=") + partial;
         for( const QString &clip : { QString(), name } )
         {
             BatchProgressJson::resetForTests();
             BatchProgressJson::setCurrentClip(clip);
             o = BatchProgressJson::translate(line);
-            const std::string at = "[" + s(name) + "|" + s(clip) + "] ";
+            const std::string at = "[" + s(tag) + " " + s(name) + "|" + s(clip) + "] ";
             const bool marked = o.value("clipAmbiguous").toBool();
             if( marked && ( !clip.isEmpty() || !name.contains(QStringLiteral(" partial_removed=")) ) ) wrong += at + "mark ";
             if( !marked && ( o.value("clip").toString() != name || o.value("partial_removed").toString() != partial
@@ -1067,7 +1075,7 @@ TEST(BatchProgressJson, RenderCancelledKeepsItsPartialPathWhole)
         ++checked;
     }
     ASSERT_EQ(std::string(), wrong);
-    ASSERT_EQ(6 + 36 + 216, checked);
+    ASSERT_EQ(2 * (6 + 36 + 216), checked);
     BatchProgressJson::resetForTests();
 }
 

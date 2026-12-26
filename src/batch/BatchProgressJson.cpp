@@ -126,12 +126,14 @@ static QString withoutLineEnding( const QString &lineIn )
 
 /* INAPP-BATCH-SPLIT-A-ENGINE-1 r3 (sol r1 B1, adversary r2b A1): the runner's record grammar, the text after
  * "[BATCH] <TAG> " as BatchRunner.cpp and CdngSequenceExport.cpp print it. A tag with a fixed tail after the clip
- * (FILE, DONE, FRAME, RENDER_PROGRESS, RENDER_CANCELLED, RENDER_VERIFIED, RESUME) names its clip as group 1, so the
- * clip is everything before that tail, whole, even with no current clip set. The framing check (translateText) uses
- * the same grammar to ask whether a piece of text could be a genuine record. A tag not listed is free text. */
+ * (FILE, DONE, FRAME, RENDER_PROGRESS, RENDER_CANCELLED, RENDER_DUAL_ISO_ABORTED, RENDER_VERIFIED, RESUME) names its
+ * clip as group 1, so the clip is everything before that tail, whole, even with no current clip set. The framing check
+ * (translateText) uses the same grammar to ask whether a piece of text could be a genuine record. A tag not listed is
+ * free text. */
 static const QRegularExpression *recordGrammar( const QString &tag )
 {
     static const QRegularExpression::PatternOptions dot = QRegularExpression::DotMatchesEverythingOption;
+    static const QRegularExpression stoppedRender( QStringLiteral("^(.*) frames=(\\d+/\\d+) partial_removed=(.*)$"), dot );
     static const QHash<QString, QRegularExpression> grammar = {
         { QStringLiteral("FILE"), QRegularExpression( QStringLiteral("^(.+) frames=(\\S+)$"), dot ) },
         { QStringLiteral("DONE"), QRegularExpression( QStringLiteral("^(.+) exported=(\\S+) skipped=(\\S+) elapsed=(\\S+)$"), dot ) },
@@ -142,7 +144,8 @@ static const QRegularExpression *recordGrammar( const QString &tag )
          * (BatchRunner.cpp:614, BatchRenderedVideoPlan.cpp:3173-3188), last on the line: it runs to the end, spaces and
          * all; the counts are the runner's two integers. r10 (adversary 7a8cdc46 A1): the clip may be empty (a job clip
          * whose source base name is empty), and that record is genuine too */
-        { QStringLiteral("RENDER_CANCELLED"), QRegularExpression( QStringLiteral("^(.*) frames=(\\d+/\\d+) partial_removed=(.*)$"), dot ) },
+        { QStringLiteral("RENDER_CANCELLED"), stoppedRender },
+        { QStringLiteral("RENDER_DUAL_ISO_ABORTED"), stoppedRender },
         /* r3 (adversary 07b6b322 A1): container_probe is the probe executable's path (BatchRunner.cpp:810), spaces and all */
         { QStringLiteral("RENDER_VERIFIED"), QRegularExpression( QStringLiteral(
               "^(.+) decoded_frames=\\S+ decoded_duration=\\S+ decoded_frame_bytes=\\S+ dimensions=\\S+ bytes=\\S+ "
@@ -318,7 +321,7 @@ static QString clipOf( const QString &tag, const QString &rest, bool restStartsW
 {
     static const QStringList fixedTail = { QStringLiteral("FILE"), QStringLiteral("DONE"), QStringLiteral("GPU_EXPORT"),
                                            QStringLiteral("RENDER_PROGRESS"), QStringLiteral("RENDER_CANCELLED"),
-                                           QStringLiteral("RENDER_VERIFIED") };
+                                           QStringLiteral("RENDER_DUAL_ISO_ABORTED"), QStringLiteral("RENDER_VERIFIED") };
     if( !restStartsWithClip && fixedTail.contains( tag ) )
     {
         const QRegularExpressionMatch m = recordGrammar( tag )->match( rest );
@@ -582,13 +585,15 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         if( tag == QStringLiteral("RENDER_START") ) { tailKey = QStringLiteral("out"); separator = QStringLiteral(" codec="); }
         else if( tag == QStringLiteral("RENDER_AUDIO_DROPPED") ) { tailKey = QStringLiteral("reason"); separator = QStringLiteral(" reason="); }
         /* r5 (fable r4 B1): RENDER_CANCELLED ends with partial_removed=<path>, and that path carries the clip name
-         * (BatchRunner.cpp:614), so it runs to the end of the line; a " key=" inside it is never a field */
-        else if( tag == QStringLiteral("RENDER_CANCELLED") ) tailKey = QStringLiteral("partial_removed");
+         * (BatchRunner.cpp:614), so it runs to the end of the line; a " key=" inside it is never a field.
+         * RENDER_DUAL_ISO_ABORTED has the same fields after its clip and is read the same way. */
+        const bool stoppedRender = tag == QStringLiteral("RENDER_CANCELLED") || tag == QStringLiteral("RENDER_DUAL_ISO_ABORTED");
+        if( stoppedRender ) tailKey = QStringLiteral("partial_removed");
         /* r5 (fable r4 B1, face 1): with no current clip, the clip ends where the record's fixed fields
          * " frames=<n>/<m> partial_removed=" start. Where they occur more than once (the clip name holds them, and so does
          * the path, which carries the clip), the boundary is a guess the event names (clipAmbiguous): the last place whose
          * path carries the clip before it, else the last place. */
-        if( tag == QStringLiteral("RENDER_CANCELLED") && !restStartsWithClip )
+        if( stoppedRender && !restStartsWithClip )
         {
             static const QRegularExpression fixedFields( QStringLiteral(" frames=\\d+/\\d+ partial_removed=") );
             QVector<QPair<int, int>> places; /* start, end */

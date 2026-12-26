@@ -82,9 +82,9 @@ public:
      * name takes it whole as the clip, so a name holding " event=done" or " frames=1/2" is never read as
      * keys. Keys parsed from a line also never replace the event's own fields (event, clip, state, stage,
      * kind). Empty (the default): r3 (adversary r2b A1) a record with a fixed tail (FILE, DONE, FRAME,
-     * RENDER_PROGRESS, RENDER_CANCELLED, RENDER_VERIFIED, RESUME) takes everything before that tail as the clip,
-     * whole; a record whose clip is followed by free text cuts at its first field and marks a guess clipAmbiguous;
-     * any other line falls back to "the text before the first key". */
+     * RENDER_PROGRESS, RENDER_CANCELLED, RENDER_DUAL_ISO_ABORTED, RENDER_VERIFIED, RESUME) takes everything before that
+     * tail as the clip, whole; a record whose clip is followed by free text cuts at its first field and marks a guess
+     * clipAmbiguous; any other line falls back to "the text before the first key". */
     static void setCurrentClip( const QString &clipName );
 
     /* sol r4b A9: the input, output and ffmpeg paths of the START line the runner prints next. A START line
