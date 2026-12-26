@@ -1453,6 +1453,15 @@ int BatchRunner::exportRenderedVideoFile(
                     break;
                 }
             }
+            /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame whose render failed (no memory for the debayer or a buffer)
+             * is black, not a picture: it refuses the clip the way a missing reconstruction does. */
+            if( mlvLastFrameRenderFailed() )
+            {
+                BatchLogger::err(QStringLiteral("[BATCH] ERROR: RENDER_FRAME_FAILED clip=%1 frame=%2\n")
+                    .arg(baseName, QString::number(frameIndex)));
+                reconstructionFailed = true;
+                break;
+            }
         }
 
         if( scaled )

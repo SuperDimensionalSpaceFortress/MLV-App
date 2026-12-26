@@ -17413,6 +17413,7 @@ void MainWindow::startExportPipe(QString fileName)
 
         export_process::StreamingPipeline stabPipeline;
         bool stabWriteFailed = false;
+        qint64 stabRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
         if( !stabPipeline.start( stabStages ) )
         {
             QMessageBox::critical( this, tr( "File export failed" ), tr( "Could not export with ffmpeg." ) );
@@ -17466,8 +17467,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) stabRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( stabRenderFailedFrame >= 0 ) { stabWriteFailed = true; break; }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -17500,8 +17503,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             stabDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) stabRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( stabRenderFailedFrame >= 0 ) { stabWriteFailed = true; break; }
 
                     //Write to pipe
                     if( !stabPipeline.writeAll(
@@ -17540,8 +17545,11 @@ void MainWindow::startExportPipe(QString fileName)
                 staberr = true;
                 QMessageBox::critical(
                     this, tr( "File export failed" ),
-                    tr( "FFmpeg closed unexpectedly during stabilization.\n\nFile %1 was not exported completely.\n\nFFmpeg diagnostics:\n%2" )
-                        .arg( fileName, stabPipeline.diagnostics().trimmed() ) );
+                    stabRenderFailedFrame >= 0
+                        ? tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                              .arg( QString::number( stabRenderFailedFrame + 1 ), fileName )
+                        : tr( "FFmpeg closed unexpectedly during stabilization.\n\nFile %1 was not exported completely.\n\nFFmpeg diagnostics:\n%2" )
+                              .arg( fileName, stabPipeline.diagnostics().trimmed() ) );
             }
             free( imgBufferScaled );
             free( imgBuffer );
@@ -18040,6 +18048,7 @@ void MainWindow::startExportPipe(QString fileName)
         exportStages << finalInvocation;
         bool processStarted = false;
         bool streamWriteFailed = false;
+        qint64 streamRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
         processStarted = exportPipeline.start( exportStages );
         if( !processStarted )
         {
@@ -18099,8 +18108,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) streamRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( streamRenderFailedFrame >= 0 ) { streamWriteFailed = true; break; }
 
                     avir_scale_thread_pool scaling_pool;
                     avir::CImageResizerVars vars; vars.ThreadPool = &scaling_pool;
@@ -18130,8 +18141,10 @@ void MainWindow::startExportPipe(QString fileName)
                         ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                             pipeDynamicActive, m_pProcessingObject );
                         getMlvProcessedFrame16( m_pMlvObject, i, imgBuffer, QThread::idealThreadCount() );
+                        if( mlvLastFrameRenderFailed() ) streamRenderFailedFrame = i;
                     }
                     m_pRenderThread->unlock();
+                    if( streamRenderFailedFrame >= 0 ) { streamWriteFailed = true; break; }
 
                     //Write to pipe
                     if( !writeFrame( imgBuffer, frameSize ) ) streamWriteFailed = true;
@@ -18187,11 +18200,14 @@ void MainWindow::startExportPipe(QString fileName)
                 QMessageBox::critical(
                     this,
                     tr( "File export failed" ),
-                    tr( "FFmpeg closed unexpectedly during export.\n\nFile %1 was not exported completely.%2" )
-                        .arg( fileName,
-                              diagnostics.isEmpty()
-                                  ? QString()
-                                  : tr( "\n\nFFmpeg diagnostics:\n%1" ).arg( diagnostics ) ) );
+                    streamRenderFailedFrame >= 0
+                        ? tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                              .arg( QString::number( streamRenderFailedFrame + 1 ), fileName )
+                        : tr( "FFmpeg closed unexpectedly during export.\n\nFile %1 was not exported completely.%2" )
+                              .arg( fileName,
+                                    diagnostics.isEmpty()
+                                        ? QString()
+                                        : tr( "\n\nFFmpeg diagnostics:\n%1" ).arg( diagnostics ) ) );
             }
             free( imgBufferScaled );
             free( imgBuffer );
@@ -18637,6 +18653,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                m_exportQueue.first()->lookAssistKeyframes(), &avfDynamicCurve )
         && avfDynamicCurve.isDynamic();
     ReceiptApplier::DynamicLookAssistFrameState avfDynamicState;
+    qint64 avfRenderFailedFrame = -1; //RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: 0-based, -1 = every render worked
 
     //Encoder frames
     for( uint64_t frame = ( m_exportQueue.first()->cutIn() - 1 ); frame < m_exportQueue.first()->cutOut(); frame++ )
@@ -18653,7 +18670,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
                 ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                     avfDynamicActive, m_pProcessingObject );
                 getMlvProcessedFrame8( m_pMlvObject, frame, m_pRawImage, QThread::idealThreadCount() );
+                if( mlvLastFrameRenderFailed() ) avfRenderFailedFrame = static_cast<qint64>( frame );
             }
+            if( avfRenderFailedFrame >= 0 ) break;
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -18680,7 +18699,9 @@ void MainWindow::startExportAVFoundation(QString fileName)
                 ReceiptApplier::ScopedDynamicExportOverride dynamicExportOverride(
                     avfDynamicActive, m_pProcessingObject );
                 getMlvProcessedFrame16( m_pMlvObject, frame, imgBuffer, QThread::idealThreadCount() );
+                if( mlvLastFrameRenderFailed() ) avfRenderFailedFrame = static_cast<qint64>( frame );
             }
+            if( avfRenderFailedFrame >= 0 ) break;
             if( scaled )
             {
                 avir_scale_thread_pool scaling_pool;
@@ -18720,9 +18741,15 @@ void MainWindow::startExportAVFoundation(QString fileName)
     free( imgBuffer );
     endWritingVideoFile(encoder);
     freeAVEncoder(encoder);
+    if( avfRenderFailedFrame >= 0 )
+    {
+        QMessageBox::critical( this, tr( "File export failed" ),
+                               tr( "Frame %1 could not be rendered (out of memory?). File %2 was not exported completely." )
+                                   .arg( QString::number( avfRenderFailedFrame + 1 ), fileName ) );
+    }
 
     //Audio
-    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed )
+    if( m_audioExportEnabled && doesMlvHaveAudio( m_pMlvObject ) && !m_exportAbortPressed && avfRenderFailedFrame < 0 )
     {
         QString wavFileName = QString( "%1.wav" ).arg( fileName.left( fileName.lastIndexOf( "." ) ) );
         writeMlvAudioToWaveCut( m_pMlvObject, wavFileName.toUtf8().data(), m_exportQueue.first()->cutIn(), m_exportQueue.first()->cutOut() );

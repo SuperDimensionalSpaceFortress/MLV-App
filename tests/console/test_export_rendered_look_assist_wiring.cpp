@@ -806,6 +806,129 @@ TEST(ExportRenderedLookAssistWiring, TheCurvePushAllocatesBeforeAnyTableMoves)
     ASSERT_EQ(-1, body.indexOf(QStringLiteral("BatchLogger::")));   // the warning goes through the noexcept helper
 }
 
+// ---- RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: every writer asks mlvLastFrameRenderFailed() after its render and stops
+// before its write. The GUI exports are not linked into console_tests (and AVFoundation is macOS only), so this reads
+// their source; one TEST per writer branch.
+
+namespace
+{
+
+QString mainWindowBody(const QString & signature, const QString & nextSignature)
+{
+    return collapseSpaces(stripComments(functionBody(
+        readRepoFile(QStringLiteral("platform/qt/MainWindow.cpp")), signature, nextSignature)));
+}
+
+QString exportPipeBody()
+{
+    return mainWindowBody(QStringLiteral("void MainWindow::startExportPipe(QString fileName)"),
+                          QStringLiteral("void MainWindow::startExportCdng(QString fileName)"));
+}
+
+QString exportAvFoundationBody()
+{
+    return mainWindowBody(QStringLiteral("void MainWindow::startExportAVFoundation(QString fileName)"),
+                          QStringLiteral("int MainWindow::askToSaveCurrentSession()"));
+}
+
+// The nth (0-based) `render` after `anchor` is followed by `read`, then `stop`, then `write`, all before the next render.
+bool writerStopsOnAFailedRender(const QString & body, const QString & anchor, const QString & render, int nth,
+                                const QString & read, const QString & stop, const QString & write)
+{
+    int at = body.indexOf(anchor);
+    if (at < 0) return false;
+    for (int i = 0; i <= nth; ++i) {
+        at = body.indexOf(render, at + 1);
+        if (at < 0) return false;
+    }
+    const int next = body.indexOf(render, at + 1);
+    const int readAt = body.indexOf(read, at);
+    const int stopAt = body.indexOf(stop, readAt);
+    const int writeAt = body.indexOf(write, at);
+    return readAt > at && stopAt > readAt && writeAt > stopAt && (next < 0 || writeAt < next);
+}
+
+const QString kRender16 = QStringLiteral("getMlvProcessedFrame16(m_pMlvObject,");
+
+bool stabilizationBranchStops(int branch)
+{
+    return writerStopsOnAFailedRender(exportPipeBody(), QStringLiteral("stabPipeline.start("), kRender16, branch,
+        QStringLiteral("if(mlvLastFrameRenderFailed())stabRenderFailedFrame=i;"),
+        QStringLiteral("if(stabRenderFailedFrame>=0){stabWriteFailed=true;break;}"),
+        QStringLiteral("stabPipeline.writeAll("));
+}
+
+bool pipeBranchStops(int branch)
+{
+    return writerStopsOnAFailedRender(exportPipeBody(), QStringLiteral("exportPipeline.start("), kRender16, branch,
+        QStringLiteral("if(mlvLastFrameRenderFailed())streamRenderFailedFrame=i;"),
+        QStringLiteral("if(streamRenderFailedFrame>=0){streamWriteFailed=true;break;}"),
+        QStringLiteral("writeFrame("));
+}
+
+bool avFoundationBranchStops(const QString & render, const QString & write)
+{
+    return writerStopsOnAFailedRender(exportAvFoundationBody(), QStringLiteral("voidMainWindow::startExportAVFoundation("), render, 0,
+        QStringLiteral("if(mlvLastFrameRenderFailed())avfRenderFailedFrame=static_cast<qint64>(frame);"),
+        QStringLiteral("if(avfRenderFailedFrame>=0)break;"),
+        write);
+}
+
+} // namespace
+
+TEST(ExportRenderFailureWiring, BatchStopsBeforeThePipeWrite)
+{
+    ASSERT_TRUE(writerStopsOnAFailedRender(collapseSpaces(renderedBody()), QStringLiteral("for(uint32_tframeIndex=cutIn-1;"),
+        QStringLiteral("getMlvProcessedFrame16("), 0,
+        QStringLiteral("if(mlvLastFrameRenderFailed())"),
+        QStringLiteral("reconstructionFailed=true;break;"),
+        QStringLiteral("pipeline.writeAll(")));
+}
+
+TEST(ExportRenderFailureWiring, StabilizationScaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(stabilizationBranchStops(0));
+}
+
+TEST(ExportRenderFailureWiring, StabilizationUnscaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(stabilizationBranchStops(1));
+}
+
+TEST(ExportRenderFailureWiring, PipeScaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(pipeBranchStops(0));
+}
+
+TEST(ExportRenderFailureWiring, PipeUnscaledBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(pipeBranchStops(1));
+}
+
+TEST(ExportRenderFailureWiring, AvFoundation8BitBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(avFoundationBranchStops(QStringLiteral("getMlvProcessedFrame8(m_pMlvObject,"),
+                                        QStringLiteral("addFrameToVideoFile8bit(")));
+}
+
+TEST(ExportRenderFailureWiring, AvFoundation16BitBranchStopsBeforeItsWrite)
+{
+    ASSERT_TRUE(avFoundationBranchStops(kRender16, QStringLiteral("addFrameToVideoFile(")));
+}
+
+TEST(ExportRenderFailureWiring, SingleFrameExportStopsBeforeItsSave)
+{
+    const QString body = collapseSpaces(stripComments(functionBody(
+        readRepoFile(QStringLiteral("platform/qt/SingleFrameExportDialog.cpp")),
+        QStringLiteral("void SingleFrameExportDialog::exportViaQt()"),
+        QStringLiteral("void SingleFrameExportDialog::exportDng()"))));
+    ASSERT_TRUE(writerStopsOnAFailedRender(body, QStringLiteral("voidSingleFrameExportDialog::exportViaQt()"),
+        QStringLiteral("getMlvProcessedFrame8(m_pMlvObject,"), 0,
+        QStringLiteral("if(mlvLastFrameRenderFailed()){free(pRawImage);QMessageBox::critical("),
+        QStringLiteral("return;}"),
+        QStringLiteral(".save(fileName,")));
+}
+
 // (5)
 TEST(ExportRenderedLookAssistWiring, CdngExportLookAssistIsUnchanged)
 {

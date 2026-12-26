@@ -18,9 +18,13 @@ extern "C" {
 }
 #include "../common/minitest.h"
 #include "../common/repo_paths.h"
+#include "mlv_pipeline_fixture.h"
+#include "../../src/batch/ReceiptSafety.h"
 
 #include <QByteArray>
 #include <QCommandLineParser>
+#include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -35,15 +39,19 @@ extern "C" {
 #include <QTemporaryDir>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
+#include <vector>
 
 #ifdef Q_OS_WIN
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <cerrno>
 #include <sys/stat.h>
@@ -2687,4 +2695,464 @@ TEST(BatchRunnerCli, R19_LookAssistExportAndResumePreserveFrozenLevels)
                                                     QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite, 2));
     ASSERT_TRUE(BatchRunner::postExportDngLevelsOk(out, QStringLiteral("levels"), mlvObj, 1, 2, true, oracleBlack, oracleWhite));
     freeMlvObject(mlvObj);
+}
+
+/* ---- RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: a frame whose render failed is reported, never cached, never exported ------
+ * The clip's bytes are written here: plain 14-bit RAW, no DISO block, 48x40, 3 frames, varied non-zero pixels. Under 66
+ * rows AMaZE is called once per rendered frame, so amazeDemosaicSetAllocationFailureForTesting(k + 1) fails the k-th
+ * rendered frame and no other (RenderFailureRefusesTheFrameThatFailed proves the count). The encoder is this executable
+ * started again (renderFailureEncoderStandIn): it keeps the raw frames it is sent, so a test can read what was published. */
+
+static const char kEncoderStandInVar[] = "MLVAPP_TEST_ENCODER_STANDIN"; /* "<width>x<height>@<fps>" */
+
+/* Called first in test_main.cpp's main(): plays ffmpeg for BatchRunner when the variable is set, else returns -1. */
+int renderFailureEncoderStandIn(int argc, char **argv)
+{
+    const char *spec = std::getenv(kEncoderStandInVar);
+    if( !spec || !*spec ) return -1;
+    int width = 0;
+    int height = 0;
+    int fps = 0;
+    if( std::sscanf(spec, "%dx%d@%d", &width, &height, &fps) != 3 || fps <= 0 || argc < 3 ) return 97;
+#ifdef Q_OS_WIN
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    const auto has = [&](const char *word) {
+        for( int i = 1; i < argc; ++i ) if( std::strcmp(argv[i], word) == 0 ) return true;
+        return false;
+    };
+    std::vector<char> block(1 << 16);
+    if( has("-y") ) /* the encode: frames on stdin, the output path last */
+    {
+        FILE *out = std::fopen(argv[argc - 1], "wb");
+        if( !out ) return 96;
+        size_t got = 0;
+        while( (got = std::fread(block.data(), 1, block.size(), stdin)) > 0 ) std::fwrite(block.data(), 1, got, out);
+        return std::fclose(out) == 0 ? 0 : 95;
+    }
+    const char *input = nullptr;
+    for( int i = 1; i + 1 < argc; ++i ) if( std::strcmp(argv[i], "-i") == 0 ) input = argv[i + 1];
+    FILE *in = input ? std::fopen(input, "rb") : nullptr;
+    if( !in ) return 94;
+    long long bytes = 0;
+    for( size_t got = 0; (got = std::fread(block.data(), 1, block.size(), in)) > 0; ) bytes += static_cast<long long>(got);
+    std::fclose(in);
+    const long long frames = bytes / (static_cast<long long>(width) * height * 6);
+    if( has("-progress") )
+    {
+        std::printf("frame=%lld\nout_time_us=%lld\nprogress=end\n", frames, frames * 1000000 / fps);
+        return 0;
+    }
+    if( has("-frames:v") )
+    {
+        const std::vector<char> rgb24(static_cast<size_t>(width) * height * 3, 1);
+        std::fwrite(rgb24.data(), 1, rgb24.size(), stdout);
+        return 0;
+    }
+    std::fprintf(stderr, "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '%s':\n"
+                         "  Stream #0:0: Video: h264 (High), yuv420p, %dx%d [SAR 1:1 DAR 6:5], %d fps\n",
+                 input, width, height, fps);
+    return 1; /* as ffmpeg -i without an output does */
+}
+
+namespace {
+
+const int kPlainWidth = 48;
+const int kPlainHeight = 40;
+const int kPlainFrames = 3;
+const int kPlainFrameBytes = kPlainWidth * kPlainHeight * 3 * 2; /* one rgb48 frame as the encoder gets it */
+
+/* emptyFrame: that frame's VIDF has no payload, which the open marks known bad (mlvFrameIsKnownBad). */
+bool writePlainClip(const QString &path, int emptyFrame = -1)
+{
+    mlv_file_hdr_t mlvi;
+    std::memset(&mlvi, 0, sizeof mlvi);
+    std::memcpy(mlvi.fileMagic, "MLVI", 4);
+    mlvi.blockSize = static_cast<uint32_t>(sizeof mlvi);
+    std::memcpy(mlvi.versionString, "v2.0", 4);
+    mlvi.fileCount = 1;
+    mlvi.videoClass = MLV_VIDEO_CLASS_RAW;
+    mlvi.videoFrameCount = kPlainFrames;
+    mlvi.sourceFpsNom = 25000;
+    mlvi.sourceFpsDenom = 1000;
+
+    const int packedBytes = kPlainWidth * kPlainHeight * 14 / 8;
+    mlv_rawi_hdr_t rawi;
+    std::memset(&rawi, 0, sizeof rawi);
+    std::memcpy(rawi.blockType, "RAWI", 4);
+    rawi.blockSize = static_cast<uint32_t>(sizeof rawi);
+    rawi.timestamp = 1000;
+    rawi.xRes = kPlainWidth;
+    rawi.yRes = kPlainHeight;
+    rawi.raw_info.api_version = 1;
+    rawi.raw_info.width = kPlainWidth;
+    rawi.raw_info.height = kPlainHeight;
+    rawi.raw_info.pitch = kPlainWidth * 14 / 8;
+    rawi.raw_info.frame_size = packedBytes;
+    rawi.raw_info.bits_per_pixel = 14;
+    rawi.raw_info.black_level = 512;
+    rawi.raw_info.white_level = 15000;
+    rawi.raw_info.active_area.y2 = kPlainHeight;
+    rawi.raw_info.active_area.x2 = kPlainWidth;
+    rawi.raw_info.cfa_pattern = 0x02010100;
+    rawi.raw_info.calibration_illuminant1 = 21;
+
+    QByteArray bytes;
+    bytes.append(reinterpret_cast<const char *>(&mlvi), sizeof mlvi);
+    bytes.append(reinterpret_cast<const char *>(&rawi), sizeof rawi);
+    for( int frame = 0; frame < kPlainFrames; ++frame )
+    {
+        QByteArray payload;
+        if( frame != emptyFrame )
+            for( int i = 0; i < packedBytes; ++i )
+                payload.append(static_cast<char>(0x20 + (i * 37 + (i / 84) * 11 + frame * 29) % 0x50));
+        mlv_vidf_hdr_t vidf;
+        std::memset(&vidf, 0, sizeof vidf);
+        std::memcpy(vidf.blockType, "VIDF", 4);
+        vidf.blockSize = static_cast<uint32_t>(sizeof vidf + payload.size());
+        vidf.timestamp = 2000 + frame * 1000u;
+        vidf.frameNumber = static_cast<uint32_t>(frame);
+        bytes.append(reinterpret_cast<const char *>(&vidf), sizeof vidf);
+        bytes.append(payload);
+    }
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly) && f.write(bytes) == bytes.size();
+}
+
+/* The fixture receipt for that clip: all three frames, AMaZE, no dual ISO, no focus pixel map, the clip's own levels. */
+bool writePlainReceipt(const QString &path)
+{
+    QString text = readText(tinyReceipt());
+    const QString amaze = QString::number(static_cast<int>(ReceiptSettings::AMaZE));
+    const QStringList edits = {
+        QStringLiteral("<cutOut>2</cutOut>"), QStringLiteral("<cutOut>3</cutOut>"),
+        QStringLiteral("<debayer>2</debayer>"), QStringLiteral("<debayer>") + amaze + QStringLiteral("</debayer>"),
+        QStringLiteral("<dualIso>2</dualIso>"), QStringLiteral("<dualIso>0</dualIso>"),
+        QStringLiteral("<focusPixels>1</focusPixels>"), QStringLiteral("<focusPixels>0</focusPixels>"),
+        QStringLiteral("<rawBlack>20470</rawBlack>"), QStringLiteral("<rawBlack>-1</rawBlack>"),
+        QStringLiteral("<rawWhite>2840</rawWhite>"), QStringLiteral("<rawWhite>-1</rawWhite>") };
+    for( int i = 0; i < edits.size(); i += 2 )
+    {
+        if( text.count(edits.at(i)) != 1 ) return false;
+        text.replace(edits.at(i), edits.at(i + 1));
+    }
+    QFile f(path);
+    return f.open(QIODevice::WriteOnly) && f.write(text.toUtf8()) > 0;
+}
+
+/* Every failure seam these tests use, off again on every way out. */
+struct RenderFailureScope
+{
+    ~RenderFailureScope() { off(); }
+    static void off()
+    {
+        amazeDemosaicSetAllocationFailureForTesting(0);
+        debayerAmazeSetAllocationFailureForTesting(0);
+        mlvCacheSetRawAcquisitionFailureForTesting(0);
+    }
+};
+
+struct EncoderStandInScope
+{
+    EncoderStandInScope()
+    {
+        qputenv(kEncoderStandInVar, QStringLiteral("%1x%2@25").arg(kPlainWidth).arg(kPlainHeight).toLatin1());
+    }
+    ~EncoderStandInScope() { qunsetenv(kEncoderStandInVar); }
+};
+
+/* The playback entry at scale 1 renders at full resolution, not through the half-size proxy. */
+struct FullPlaybackResolutionScope
+{
+    const int level = mlvPlaybackProxyLevel();
+    FullPlaybackResolutionScope() { mlvSetPlaybackProxyLevel(0); }
+    ~FullPlaybackResolutionScope() { mlvSetPlaybackProxyLevel(level); }
+};
+
+struct PlainExport
+{
+    int exitCode = -1;
+    QString log;
+    int finals = 0;
+    int partials = 0;
+    QByteArray bytes; /* what the encoder received, read back from the published file */
+};
+
+QByteArray frameOf(const QByteArray &bytes, int frame) { return bytes.mid(frame * kPlainFrameBytes, kPlainFrameBytes); }
+
+/* One value in every sample: a frame without a picture. */
+bool isFlat(const QByteArray &rgb48)
+{
+    for( int i = 2; i + 1 < rgb48.size(); i += 2 )
+        if( rgb48.at(i) != rgb48.at(0) || rgb48.at(i + 1) != rgb48.at(1) ) return false;
+    return rgb48.size() >= 2;
+}
+
+bool isFlat(const std::vector<uint16_t> &samples)
+{
+    for( const uint16_t v : samples ) if( v != samples.front() ) return false;
+    return !samples.empty();
+}
+
+std::string sha1Of(const void *data, size_t size)
+{
+    return QCryptographicHash::hash(QByteArray(static_cast<const char *>(data), static_cast<qsizetype>(size)),
+                                    QCryptographicHash::Sha1).toHex().toStdString();
+}
+
+/* failedCall: 1-based AMaZE call that fails, 0 for none. */
+PlainExport exportPlainClip(int failedCall, int emptyFrame = -1)
+{
+    PlainExport r;
+    QTemporaryDir dir;
+    const QString clip = fixtureCopyNamed(dir, QStringLiteral("plain")); /* a named copy; its bytes are replaced below */
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("plain.marxml"));
+    const QString out = QDir(dir.path()).filePath(QStringLiteral("out"));
+    const QString log = QDir(dir.path()).filePath(QStringLiteral("run.log"));
+    ASSERT_TRUE(!clip.isEmpty() && QDir().mkpath(out));
+    ASSERT_TRUE(writePlainClip(clip, emptyFrame) && writePlainReceipt(receipt));
+    {
+        BatchCliScope scope(log);
+        EncoderStandInScope standIn;
+        RenderFailureScope failure;
+        useRenderedH264(QCoreApplication::applicationFilePath());
+        BatchContext::setReceiptPath(receipt);
+        if( failedCall > 0 ) amazeDemosaicSetAllocationFailureForTesting(failedCall + 1);
+        r.exitCode = BatchRunner::run(clip, out);
+    }
+    r.log = readText(log);
+    r.partials = partialMarkersUnder(out);
+    const QFileInfoList finals = QDir(out).entryInfoList(QStringList() << QStringLiteral("plain.mp4"), QDir::Files);
+    r.finals = static_cast<int>(finals.size());
+    if( r.finals == 1 )
+    {
+        QFile f(finals.first().absoluteFilePath());
+        if( f.open(QIODevice::ReadOnly) ) r.bytes = f.readAll();
+    }
+    std::printf("[RENDER-FAILURE] export failedCall=%d emptyFrame=%d exit=%d finals=%d partials=%d bytes=%d flat=%d%d%d sha1=%s\n",
+                failedCall, emptyFrame, r.exitCode, r.finals, r.partials, static_cast<int>(r.bytes.size()),
+                isFlat(frameOf(r.bytes, 0)) ? 1 : 0, isFlat(frameOf(r.bytes, 1)) ? 1 : 0, isFlat(frameOf(r.bytes, 2)) ? 1 : 0,
+                sha1Of(r.bytes.constData(), static_cast<size_t>(r.bytes.size())).c_str());
+    if( r.exitCode != 0 )
+        for( const QString &line : r.log.split(QLatin1Char('\n')) )
+            if( line.contains(QStringLiteral("ERROR")) || line.contains(QStringLiteral("ABORTED")) )
+                std::printf("[RENDER-FAILURE]   %s\n", line.trimmed().toUtf8().constData());
+    return r;
+}
+
+void assertRefusedAt(const PlainExport &r, int frameIndex)
+{
+    ASSERT_EQ(4, r.exitCode);
+    ASSERT_EQ(0, r.finals);
+    ASSERT_EQ(0, r.partials);
+    ASSERT_EQ(1, static_cast<int>(r.log.count(QStringLiteral("RENDER_FRAME_FAILED"))));
+    ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] ERROR: RENDER_FRAME_FAILED clip=plain frame=%1").arg(frameIndex)));
+    ASSERT_TRUE(r.log.contains(QStringLiteral("[BATCH] RENDER_DUAL_ISO_ABORTED clip=plain frames=%1/3 ").arg(frameIndex)));
+}
+
+enum class RenderEntry { Frame16, Frame8, Frame8Scaled1 };
+enum class FailingStep { AmazeOnce, RawRead };
+
+std::vector<uint16_t> renderBy(MlvPipelineFixture &fixture, RenderEntry entry, uint64_t frame)
+{
+    if( entry == RenderEntry::Frame16 ) return fixture.renderFrame16(frame, 1);
+    const std::vector<uint8_t> frame8 = entry == RenderEntry::Frame8 ? fixture.renderFrame8(frame, 1)
+                                                                     : fixture.renderFrame8Scaled(frame, 1, 1);
+    return std::vector<uint16_t>(frame8.begin(), frame8.end());
+}
+
+/* direct8 false: sharpening on, which the direct 8-bit route does not take. The clip has a neutral extension, as
+ * corrupt_clip_fixture.h's generated clips do (the open does not look at it). */
+void openPlainFixture(MlvPipelineFixture &fixture, const QTemporaryDir &dir, bool direct8)
+{
+    const QString clip = QDir(dir.path()).filePath(QStringLiteral("engine.plainbin"));
+    const QString receipt = QDir(dir.path()).filePath(QStringLiteral("engine.marxml"));
+    QString error;
+    ASSERT_TRUE(writePlainClip(clip) && writePlainReceipt(receipt));
+    ASSERT_TRUE(fixture.openClipFile(clip, &error));
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(receipt, &fixture.receipt(), &error));
+    ASSERT_TRUE(fixture.applyReceipt(&error));
+    ASSERT_EQ(1, static_cast<int>(doesMlvAlwaysUseAmaze(fixture.video())));
+    ASSERT_EQ(kPlainWidth, fixture.width());
+    ASSERT_EQ(kPlainHeight, fixture.height());
+    if( !direct8 ) processingSetSharpening(fixture.processing(), 0.5);
+    ASSERT_EQ(direct8 ? 1 : 0, processingCanUseDirect8BitOutput(fixture.processing()) != 0 ? 1 : 0);
+}
+
+/* Fails frame 1 once, renders it again, and compares that with a clip object that never saw a failure. The picture is
+ * checked before the flag, so on a tree without the flag the black frame out of the cache is what fails the row. */
+void assertAFailedFrameIsRenderedAgain(const char *row, RenderEntry entry, bool direct8, FailingStep step)
+{
+    QTemporaryDir controlDir;
+    QTemporaryDir dir;
+    ASSERT_TRUE(controlDir.isValid() && dir.isValid());
+    FullPlaybackResolutionScope fullResolution;
+    MlvPipelineFixture untouched;
+    openPlainFixture(untouched, controlDir, direct8);
+    const std::vector<uint16_t> control = renderBy(untouched, entry, 1);
+    const int controlFlag = mlvLastFrameRenderFailed();
+    const int controlDirect = getMlvLastProcessed8DirectPathActive();
+
+    MlvPipelineFixture fixture;
+    openPlainFixture(fixture, dir, direct8);
+    RenderFailureScope failure;
+    if( step == FailingStep::AmazeOnce ) amazeDemosaicSetAllocationFailureForTesting(2);
+    else mlvCacheSetRawAcquisitionFailureForTesting(1);
+    const std::vector<uint16_t> first = renderBy(fixture, entry, 1);
+    const int firstFlag = mlvLastFrameRenderFailed();
+    RenderFailureScope::off();
+    const std::vector<uint16_t> second = renderBy(fixture, entry, 1);
+    const int secondFlag = mlvLastFrameRenderFailed();
+    const int secondHit = getMlvLastProcessed8CacheHit();
+    const int secondDirect = getMlvLastProcessed8DirectPathActive();
+    std::printf("[RENDER-FAILURE] %s first flat=%d flag=%d; second flat=%d flag=%d equalsControl=%d cacheHit8=%d direct8=%d; "
+                "control flat=%d flag=%d direct8=%d sha1=%s\n",
+                row, isFlat(first) ? 1 : 0, firstFlag, isFlat(second) ? 1 : 0, secondFlag, second == control ? 1 : 0, secondHit,
+                secondDirect, isFlat(control) ? 1 : 0, controlFlag, controlDirect,
+                sha1Of(control.data(), control.size() * sizeof(uint16_t)).c_str());
+
+    ASSERT_FALSE(isFlat(control));
+    ASSERT_TRUE(isFlat(first));
+    if( entry != RenderEntry::Frame16 ) ASSERT_EQ(direct8 ? 1 : 0, controlDirect);
+    ASSERT_EQ(0, mlvFrameIsKnownBad(fixture.video(), 1));
+    ASSERT_TRUE(second == control);
+    ASSERT_EQ(1, firstFlag);
+    ASSERT_EQ(0, secondFlag);
+    ASSERT_EQ(0, controlFlag);
+    if( entry != RenderEntry::Frame16 ) ASSERT_EQ(direct8 ? 1 : 0, secondDirect);
+}
+
+} // namespace
+
+/* R1: the second of three frames runs out of memory once. The export used to publish it black with exit 0. */
+TEST(BatchRunnerCli, RenderFailureRefusesTheExport)
+{
+    assertRefusedAt(exportPlainClip(2), 1);
+}
+
+/* The count the other rows stand on: call k is frame k, and three frames make exactly three calls. */
+TEST(BatchRunnerCli, RenderFailureRefusesTheFrameThatFailed)
+{
+    const PlainExport fourth = exportPlainClip(4); /* there is no fourth call */
+    ASSERT_EQ(0, fourth.exitCode);
+    ASSERT_EQ(1, fourth.finals);
+    assertRefusedAt(exportPlainClip(1), 0);
+    assertRefusedAt(exportPlainClip(3), 2);
+}
+
+/* G1: without a failure the encoder gets three pictures, the same ones each time. */
+TEST(BatchRunnerCli, RenderWithoutAFailureExportsEveryFrame)
+{
+    const PlainExport one = exportPlainClip(0);
+    const PlainExport two = exportPlainClip(0);
+    ASSERT_EQ(0, one.exitCode);
+    ASSERT_EQ(1, one.finals);
+    ASSERT_EQ(kPlainFrames * kPlainFrameBytes, static_cast<int>(one.bytes.size()));
+    for( int frame = 0; frame < kPlainFrames; ++frame ) ASSERT_FALSE(isFlat(frameOf(one.bytes, frame)));
+    ASSERT_TRUE(one.bytes == two.bytes);
+    ASSERT_FALSE(one.log.contains(QStringLiteral("RENDER_FRAME_FAILED")));
+    ASSERT_FALSE(one.log.contains(QStringLiteral("RENDER_LOOK applied=true"))); /* Look Assist renders no extra frame */
+}
+
+/* G2: a frame already known to be unreadable is still exported black, as before; it is not a failed render. */
+TEST(BatchRunnerCli, AKnownBadFrameIsNotARenderFailure)
+{
+    const PlainExport clean = exportPlainClip(0);
+    const PlainExport bad = exportPlainClip(0, 1);
+    ASSERT_EQ(0, bad.exitCode);
+    ASSERT_EQ(kPlainFrames * kPlainFrameBytes, static_cast<int>(bad.bytes.size()));
+    ASSERT_TRUE(isFlat(frameOf(bad.bytes, 1)));
+    ASSERT_TRUE(frameOf(bad.bytes, 0) == frameOf(clean.bytes, 0));
+    ASSERT_TRUE(frameOf(bad.bytes, 2) == frameOf(clean.bytes, 2));
+
+    FullPlaybackResolutionScope fullResolution;
+    for( const bool direct8 : { true, false } )
+    {
+        QTemporaryDir dir;
+        ASSERT_TRUE(dir.isValid());
+        MlvPipelineFixture fixture;
+        openPlainFixture(fixture, dir, direct8);
+        ASSERT_EQ(1, mlvMarkFrameBad(fixture.video(), 1));
+        for( const RenderEntry entry : { RenderEntry::Frame16, RenderEntry::Frame8, RenderEntry::Frame8Scaled1 } )
+        {
+            ASSERT_TRUE(isFlat(renderBy(fixture, entry, 1)));
+            ASSERT_EQ(0, mlvLastFrameRenderFailed());
+        }
+    }
+}
+
+/* R2 */
+TEST(BatchRunnerCli, RenderFailureIsNotCached16Bit)
+{
+    assertAFailedFrameIsRenderedAgain("R2 16-bit", RenderEntry::Frame16, true, FailingStep::AmazeOnce);
+}
+
+/* R3 */
+TEST(BatchRunnerCli, RenderFailureIsNotCachedDirect8Bit)
+{
+    assertAFailedFrameIsRenderedAgain("R3 8-bit direct", RenderEntry::Frame8, true, FailingStep::AmazeOnce);
+}
+
+/* R4 */
+TEST(BatchRunnerCli, RenderFailureIsNotCachedIndirect8Bit)
+{
+    assertAFailedFrameIsRenderedAgain("R4 8-bit indirect", RenderEntry::Frame8, false, FailingStep::AmazeOnce);
+}
+
+/* R5 */
+TEST(BatchRunnerCli, RenderFailureIsNotCachedPlaybackEntry)
+{
+    assertAFailedFrameIsRenderedAgain("R5 8-bit scaled entry at 1", RenderEntry::Frame8Scaled1, true, FailingStep::AmazeOnce);
+}
+
+/* R6: the raw read fails and the frame is not known bad. */
+TEST(BatchRunnerCli, RenderFailureRawReadIsNotCached16Bit)
+{
+    assertAFailedFrameIsRenderedAgain("R6 raw 16-bit", RenderEntry::Frame16, true, FailingStep::RawRead);
+}
+
+TEST(BatchRunnerCli, RenderFailureRawReadIsNotCachedDirect8Bit)
+{
+    assertAFailedFrameIsRenderedAgain("R6 raw 8-bit direct", RenderEntry::Frame8, true, FailingStep::RawRead);
+}
+
+TEST(BatchRunnerCli, RenderFailureRawReadIsNotCachedIndirect8Bit)
+{
+    assertAFailedFrameIsRenderedAgain("R6 raw 8-bit indirect", RenderEntry::Frame8, false, FailingStep::RawRead);
+}
+
+/* R7: a forced-HQ frame whose merge was applied and whose debayer then failed. The merge outcome alone accepts it. */
+TEST(BatchRunnerCli, RenderFailureAfterAnAppliedForcedHqMerge)
+{
+    MlvPipelineFixture fixture;
+    QString error;
+    ASSERT_TRUE(fixture.openTinyDualIso(&error));
+    ASSERT_TRUE(fixture.loadReceipt(QStringLiteral("tests/fixtures/receipts/tiny_dual_iso_hq.marxml"), &error));
+    fixture.receipt().setDualIsoForced(DISO_FORCED);
+    llrpSetDualIsoValidity(fixture.video(), 1);
+    ASSERT_TRUE(fixture.applyReceipt(&error));
+    ASSERT_TRUE(receiptPrepareForcedHqRender(&fixture.receipt(), fixture.video()));
+    setMlvAlwaysUseAmaze(fixture.video());
+
+    RenderFailureScope failure;
+    debayerAmazeSetAllocationFailureForTesting(1);
+    llrpResetLastRunTimingForCurrentThread();
+    const std::vector<uint16_t> first = fixture.renderFrame16(0, 1);
+    const int firstFlag = mlvLastFrameRenderFailed();
+    const int firstOutcome = llrpGetLastDualIsoOutcome();
+    const int firstBad = mlvFrameIsKnownBad(fixture.video(), 0);
+    RenderFailureScope::off();
+    llrpResetLastRunTimingForCurrentThread();
+    const std::vector<uint16_t> second = fixture.renderFrame16(0, 1);
+    const int secondFlag = mlvLastFrameRenderFailed();
+    std::printf("[RENDER-FAILURE] R7 forced HQ first flat=%d flag=%d outcome=%d; second flat=%d flag=%d outcome=%d\n",
+                isFlat(first) ? 1 : 0, firstFlag, firstOutcome, isFlat(second) ? 1 : 0, secondFlag, llrpGetLastDualIsoOutcome());
+
+    ASSERT_TRUE(isFlat(first));
+    ASSERT_EQ(static_cast<int>(LLRP_DUAL_ISO_OUTCOME_APPLIED), firstOutcome);
+    ASSERT_EQ(static_cast<int>(FORCED_HQ_FRAME_OK), static_cast<int>(receiptClassifyForcedHqFrameOutcome(firstOutcome, firstBad)));
+    ASSERT_FALSE(isFlat(second)); /* the black frame did not come back out of the cache */
+    ASSERT_EQ(1, firstFlag);
+    ASSERT_EQ(0, secondFlag);
 }
