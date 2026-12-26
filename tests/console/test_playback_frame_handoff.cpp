@@ -302,7 +302,10 @@ TEST(PlaybackFrameHandoff, EveryFunctionThatNamesTheObservationAsksTheSwitchFirs
     ASSERT_EQ(1, cache.count(QStringLiteral("g_cpu_observation_on = on")));
 
     const QString gui = source(QStringLiteral("platform/qt/MainWindow.cpp"));
-    const int set = gui.indexOf(QStringLiteral("mlvSetCpuDebayerObservation( playback_frame_handoff::requested() );"));
+    // The record needs the frame telemetry as well as its own switch. Without either there is nothing to observe for.
+    const int set = gui.indexOf(QStringLiteral(
+        "mlvSetCpuDebayerObservation( playbackSmokeFrameTelemetryEnabled() && playback_frame_handoff::requested() );"));
+    ASSERT_TRUE(gui.contains(QStringLiteral("m_playbackSmokeFrameTelemetry = playbackSmokeFrameTelemetryEnabled();")));
     const int thread = gui.indexOf(QStringLiteral("m_pRenderThread = new RenderFrameThread();"));
     ASSERT_TRUE(set >= 0 && set < thread);
     ASSERT_EQ(1, gui.count(QStringLiteral("mlvSetCpuDebayerObservation(")));

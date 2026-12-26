@@ -34,7 +34,8 @@ the stop and its hand-over before it. The finish-part timings of that one frame 
 presentation_window runs from the first hand-over to Play stop, and its presented rate counts the hand-overs in it. Both use
 handoff_us, the time in each row at which the presenter returned. The app's own first_present_ms, paced_elapsed_ms and rates
 run from the time a frame was counted, which is later; they are checked, not reported.
-submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out.
+submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out. When a hand-over falls in the
+microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null.
 A log without handoff_us gives null for all of these, whatever other times it holds.
 timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
 the first wait at that count. It is null where the travel, read when the session closes, need not be the travel up to the
@@ -60,7 +61,9 @@ Count intervals spanning at least two native periods separately from skipped
 source IDs. source_jump_timing counts missing IDs across each long interval,
 on the next new frame if its interval is shorter, or elsewhere. The first
 largest forward jump includes both intervals when available. Repaints and
-the stop tail have no source transition. This diagnostic excludes startup and logging and has no pass threshold.
+the stop tail have no source transition. The log gives the native rate to 0.001 fps and the times to 0.001 ms. An interval so
+close to two periods that this rounding decides makes the count of long intervals null, and the three counts of missing IDs
+when one of them depends on it. This diagnostic excludes startup and logging and has no pass threshold.
 
 For matched comparisons pass --expect-play START NATIVE_FPS DROP_FRAME using
 the planned frame, three-decimal source rate and intended drop mode (0 or 1).
@@ -232,15 +235,18 @@ def presentation_window(summary, timing, n, clock, handed, cut_in):
         start, stop, _ = clock
         lead, window = handed[0] - start, stop - handed[0]
         require(window > 1, "Play stopped before the first present")
-        # One microsecond is what two separately rounded clock reads can be apart.
-        after = sum(t > stop + 1 for t in handed)
-        presented = round((n - after - 1) * 1_000_000 / window, 3)
+        # The two times are rounded on their own. Of a hand-over in the microsecond of the stop, or the next one, the log does not
+        # say on which side it was.
+        near = any(stop <= t <= stop + 1 for t in handed)
+        if not near:
+            after = sum(t > stop for t in handed)
+            presented = round((n - after - 1) * 1_000_000 / window, 3)
         # The travel is read when the session closes, after the stop. In the app one unbroken call leads from the stop to
         # that read. Only the toolbar Stop moves the slider, to cut-in, just before it switches Play off. A slider that
         # stands there says nothing.
         counted = stop - start - first
         position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
-        if (not after and counted > 1 and cut_in is not None and position is not None
+        if (after == 0 and counted > 1 and cut_in is not None and position is not None
                 and cut_in != number(position) >= number(last)):
             timeline = round(max(0, moved - catchup) * 1_000_000 / counted, 3)
     return dict(play_to_first_present_ms=lead / 1000 if handed else None, first_present_to_stop_ms=window / 1000 if handed else None,
@@ -278,14 +284,24 @@ def ring_events(header, take):
 
 
 def long_frame_gap(interval_us, native_mfps):
-    # Microseconds times milli-fps give billionths of a native period.
-    return interval_us * native_mfps >= 2_000_000_000
+    """Whether an interval spans two native periods. None when the rounding leaves it open: both ends of the interval were rounded
+    to 1 us, and the rate to 0.001 fps."""
+    # Microseconds times milli-fps give billionths of a native period, so two periods of twice the rate are 4e9.
+    if (interval_us - 1) * (2 * native_mfps - 1) >= 4_000_000_000:
+        return True
+    return False if (interval_us + 1) * (2 * native_mfps + 1) < 4_000_000_000 else None
+
+
+def long_frame_gaps(intervals, native_mfps):
+    spans = [long_frame_gap(gap, native_mfps) for gap in intervals]
+    return None if None in spans else sum(spans)
 
 
 def source_jump_timing(sources, intervals, native_mfps):
-    """Group forward skips by their timing, without inferring a cause."""
+    """Group forward skips by their timing, without inferring a cause. The groups are None when the group of a skip is open."""
     require(len(sources) == len(intervals) + 1, "unpaired source and interval")
     across = following = elsewhere = unknown = 0
+    undecided = False
     largest = None
     for i, gap in enumerate(intervals):
         before, after = sources[i], sources[i + 1]
@@ -296,9 +312,13 @@ def source_jump_timing(sources, intervals, native_mfps):
         if skipped <= 0:
             continue
         # Consecutive long intervals each take priority over the preceding one.
-        if long_frame_gap(gap, native_mfps):
+        here = long_frame_gap(gap, native_mfps)
+        earlier = long_frame_gap(intervals[i - 1], native_mfps) if i else False
+        if here is None or not here and earlier is None:
+            undecided = True
+        elif here:
             across += skipped
-        elif i and long_frame_gap(intervals[i - 1], native_mfps):
+        elif earlier:
             following += skipped
         else:
             elsewhere += skipped
@@ -306,6 +326,8 @@ def source_jump_timing(sources, intervals, native_mfps):
             largest = dict(before_source=before, after_source=after, skipped=skipped,
                            interval_ms=gap / 1000,
                            previous_interval_ms=intervals[i - 1] / 1000 if i else None)
+    if undecided:
+        across = following = elsewhere = None
     return dict(skipped_across_long_gap=across, skipped_on_next_frame=following,
                 skipped_elsewhere=elsewhere, unknown_transitions=unknown, largest_jump=largest)
 
@@ -419,7 +441,7 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
         extra["playback_window"].update(known(dict(
             last_new_frame_to_play_stop_ms=play_tail / 1000,
             max_gap_ms=longest / 1000, p95_gap_ms=p95(play_gaps) / 1000,
-            gaps_at_least_two_native_periods=sum(long_frame_gap(gap, native_mfps) for gap in play_gaps),
+            gaps_at_least_two_native_periods=long_frame_gaps(play_gaps, native_mfps),
             longest_gap=dict(end="play_stop" if terminal else "new_frame",
                              before_request=serials[first], before_source=sources[first],
                              after_request=None if terminal else serials[first + 1],

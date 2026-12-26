@@ -283,16 +283,18 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         for rows, us in cases:
             stop = 87_000 + us
             app = audit(self.stopped(rows, f"{stop // 1000}.{stop % 1000:03d}"), require_stop_clock=True)["presentation_window"]
-            # One microsecond is what three separately rounded clock reads can be apart.
-            handed = sum(13_000 + 41_000 * i <= us + 1 for i in range(rows))
+            # A hand-over in the microsecond of the stop or the next one: the log does not say which came first.
+            open_ = any(0 <= 13_000 + 41_000 * i - us <= 1 for i in range(rows))
+            handed = sum(13_000 + 41_000 * i <= us for i in range(rows))
             span = us - 13_000
             with self.subTest(rows=rows, us=us):
                 self.assertEqual(app["window_end"], "play_stop")
-                self.assertEqual(app["presented_fps_after_first_present"], round(float(Fraction((handed - 1) * 10**6, span)), 3))
+                self.assertEqual(app["presented_fps_after_first_present"],
+                                 None if open_ else round(float(Fraction((handed - 1) * 10**6, span)), 3))
                 # The travel is read at the close. With a frame handed over after the stop it is not the travel up to the stop.
                 self.assertEqual(app["timeline_fps_after_first_present"],
-                                 round(float(Fraction((rows - 1) * 10**6, span)), 3) if handed == rows else None)
-                self.assertEqual(app["submitted_after_play_stop"], rows - handed)
+                                 round(float(Fraction((rows - 1) * 10**6, span)), 3) if handed == rows and not open_ else None)
+                self.assertEqual(app["submitted_after_play_stop"], None if open_ else rows - handed)
 
     def test_a_figure_the_log_cannot_date_is_not_reported(self):
         # The rows date a paced run too, without a timing trace. A log whose rows carry no hand-over time dates nothing, even
@@ -334,8 +336,10 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
                 window = stop - handed[0]
                 self.assertEqual(app["first_present_to_stop_ms"], window / 1000)
                 self.assertEqual(app["play_to_first_present_ms"], (handed[0] - 87_000) / 1000)
-                self.assertEqual(app["submitted_after_play_stop"], 0)
-                self.assertEqual(app["presented_fps_after_first_present"], round(float(Fraction((rows - 1) * 10**6, window)), 3))
+                open_ = stop == handed[-1]      # the log does not say which came first
+                self.assertEqual(app["submitted_after_play_stop"], None if open_ else 0)
+                self.assertEqual(app["presented_fps_after_first_present"],
+                                 None if open_ else round(float(Fraction((rows - 1) * 10**6, window)), 3))
 
     def test_impossible_hand_over_times_are_refused(self):
         good = [100_000, 141_000, 182_000]
