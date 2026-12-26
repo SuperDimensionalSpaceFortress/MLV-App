@@ -26,27 +26,27 @@ inline bool dualIsoPatternIsLive( int uiIndex, int corePattern )
     return dualIsoUiPatternIndexFromCorePattern( corePattern ) == uiIndex;
 }
 
-// Both resets request automatic matching. Resetting either control
-// again must leave matching enabled and preserve the selected algorithm.
-inline int dualIsoMethodForReset( int method )
+// The matching method after a reset of the EV or black delta slider. A negative method is the normal state, with matching done or
+// still to do. With Dynamic on a second reset keeps matching enabled. With Dynamic off it flips the sign each time, as it always did.
+inline int dualIsoMethodForReset( int method, bool dynamicLook )
 {
-    return method > 0 ? -method : method;
+    return dynamicLook && method < 0 ? method : -method;
 }
 
-// A negative method means a previous reset is still pending. A new
-// dark frame changes the black reference even during that interval.
+// Another dark frame asks for a new black delta. With Dynamic off only when the method is positive, as it always did.
 template<class Calibration>
-inline void dualIsoResetForDarkFrame( Calibration &raw )
+inline void dualIsoResetForDarkFrame( Calibration &raw, bool dynamicLook )
 {
-    if( raw.diso_auto_correction == 0 ) return;
-    raw.diso_auto_correction = dualIsoMethodForReset( raw.diso_auto_correction );
+    if( dynamicLook ? raw.diso_auto_correction == 0 : raw.diso_auto_correction <= 0 ) return;
+    raw.diso_auto_correction = dualIsoMethodForReset( raw.diso_auto_correction, dynamicLook );
     raw.diso_black_delta = -1;
 }
 
+// Other rows ask for a new matching by method 2. With Dynamic off only when that method is positive, as it always did.
 template<class Calibration>
-inline void dualIsoResetForPattern( Calibration &raw, bool forced )
+inline void dualIsoResetForPattern( Calibration &raw, bool forced, bool dynamicLook )
 {
-    if( !forced && dualIsoMethodForReset( raw.diso_auto_correction ) != -2 ) return;
+    if( !forced && raw.diso_auto_correction != 2 && !( dynamicLook && raw.diso_auto_correction == -2 ) ) return;
     raw.diso_auto_correction = -2;
     raw.diso_ev_correction = 1;
     raw.diso_black_delta = -1;

@@ -863,7 +863,9 @@ private:
             return true;
         }
 
-        // Sets stopped and starts nothing when the caller has cancelled, or its deadline has passed, while this was made ready.
+        /* Asked directly before the launch: when the caller has cancelled, or its deadline has passed, nothing is started. The launch
+         * takes time of its own, so it is asked again directly after it. Then the child is there, and the caller has to end it and
+         * may use nothing of it. Both set stopped, also when that late launch failed. */
         bool start(QProcess &child, const std::function<bool()> &cancelled, bool &stopped)
         {
             handle = CreateJobObjectW(nullptr, nullptr);
@@ -891,11 +893,15 @@ private:
                                                                UpdateProcThreadAttribute, startup, a);
                 });
                 stopped = cancelled();
-                if (!stopped) child.start();
+                if (!stopped)
+                {
+                    child.start();
+                    stopped = cancelled();
+                }
                 child.setCreateProcessArgumentsModifier({});
             }
             DeleteProcThreadAttributeList(list);
-            return ready && handleListReady && child.state() == QProcess::Running && child.processId() > 0;
+            return !stopped && ready && handleListReady && child.state() == QProcess::Running && child.processId() > 0;
         }
     };
 

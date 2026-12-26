@@ -2397,8 +2397,10 @@ bool ReceiptApplier::sampleDynamicLookAssistCurve(mlvObject_t *mlvObject,
                                                samples.size(), allSamplesMeasured ) )
         return false;
     *outCurve = buildLookAssistKeyframeCurve( samples, anchorKeyframe, wbBounds, cfg );
-    if( outCurve->isEmpty() )
+    // Asked a last time directly before the curve is handed over: one that was not ready in time is dropped.
+    if( outCurve->isEmpty() || stopped() )
     {
+        outCurve->keyframes.clear();
         if( allSamplesMeasured ) *allSamplesMeasured = false;
         return false;
     }

@@ -454,6 +454,40 @@ inline RefreshStep boundedRefreshStep( bool fileLoaded, bool mayStart, bool busy
     return busy ? RefreshStep::Wait : RefreshStep::Draw;
 }
 
+// The question that such a refresh asks for the calibration wait: whether that wait is still the current one, with time left.
+inline bool calibrationRefreshMayStart( quint64 waitGeneration, quint64 currentGeneration, qint64 waitedMs, int boundMs )
+{
+    return waitGeneration == currentGeneration && calibrationWaitLeftMs( waitedMs, boundMs ) > 0;
+}
+
+// A click on Dynamic changes the mode and the grade together, or neither. A grade that depends on the mode is made again, which can
+// start only when no render is running. So that render is waited for first, and a click that cannot have it is taken back.
+template<class RenderIdle, class TakeBack, class Change, class Regrade>
+inline bool applyDynamicClick( bool regradeNeeded, RenderIdle renderIdle, TakeBack takeBack, Change change, Regrade regrade )
+{
+    if( regradeNeeded && !renderIdle() )
+    {
+        takeBack();
+        return false;
+    }
+    change();
+    if( regradeNeeded ) regrade();
+    return true;
+}
+
+// The measurement of the picture after the look. Refused: the preparation had no time left for the render, or for its answer.
+enum class PostRender { Refused, Failed, Done };
+
+// What such a render leaves as the measurement. With Dynamic off a refused one leaves the earlier measurement as it was.
+template<class Stats>
+inline bool takePostMeasurement( PostRender render, bool dynamicLook, const Stats &fresh, Stats *stats, bool *rendered )
+{
+    if( render == PostRender::Refused && !dynamicLook ) return false;
+    *rendered = render == PostRender::Done;
+    *stats = *rendered ? fresh : Stats();
+    return *rendered;
+}
+
 // The preparation that asked for the sample has ended while the wait went on: it had a deadline, and now there is none.
 inline bool calibrationWaitOrphaned( std::chrono::steady_clock::time_point asked, std::chrono::steady_clock::time_point current )
 {

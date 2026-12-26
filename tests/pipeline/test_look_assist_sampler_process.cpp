@@ -2123,13 +2123,14 @@ TEST(LookAssistSamplerProcess, CancellingStopsTheChildAndDoesNotFallBack)
 
     /* A4 of the review of dcf2bd72: the deadline can pass while the request is made ready. A run that is over at one of its first
      * three questions has made no folder for the child, then or later. The fifth comes when all is ready, and directly before the
-     * launch: over there, no child was started either. A child writes its line soon, so that question gives it time to. */
+     * launch: over there, no child was started either. A child writes its line soon, so that question gives it time to. The sixth
+     * comes directly after the launch, which can take time: over there, that child is ended. */
     const auto child = childFor(path);
     QTemporaryDir logDir;
     ASSERT_TRUE(logDir.isValid());
     const QString log = logDir.filePath(QStringLiteral("children.txt"));
     const ScopedEnv logName(childLogName, log.toLocal8Bit());
-    for (int last = 1; last <= 5; ++last)
+    for (int last = 1; last <= 6; ++last)
     {
         QTemporaryDir dir;
         ASSERT_TRUE(dir.isValid());
@@ -2139,15 +2140,29 @@ TEST(LookAssistSamplerProcess, CancellingStopsTheChildAndDoesNotFallBack)
         std::vector<bool> made;   // at each question
         const auto outcome = outcomeOf(child, job, [&] {
             made.push_back(!empty());
-            for (int i = 0; made.size() == 5 && i < 100 && !QFile::exists(log); ++i) QThread::msleep(20);
+            for (int i = 0; made.size() == size_t(last) && last >= 5 && i < (last == 5 ? 100 : 1500) && !QFile::exists(log); ++i)
+                QThread::msleep(20);
             return int(made.size()) >= last;
         });
         ASSERT_TRUE(outcome.curve.isEmpty() && outcome.fallback.isEmpty());
         ASSERT_EQ(size_t(last), made.size());
         for (int question = 1; question <= last; ++question) ASSERT_EQ(question >= 4, bool(made[size_t(question - 1)]));
         ASSERT_TRUE(empty());
-        ASSERT_FALSE(QFile::exists(log));
+        ASSERT_EQ(last == 6, QFile::exists(log));
     }
+    Arm late;
+    QFile file(log);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    late.childPids.push_back(ChildId::fromLine(file.readAll()));
+    ASSERT_TRUE(late.childrenGone());
+
+    // A launch that fails after the end is no failed launch: the run was over, and nothing samples in its place.
+    Process::Options missing;
+    missing.program = logDir.filePath(QStringLiteral("none.exe"));
+    int asked = 0;
+    const auto over = outcomeOf(childFor(path, missing), job, [&] { return ++asked >= 6; });
+    ASSERT_EQ(6, asked);
+    ASSERT_TRUE(over.curve.isEmpty() && over.fallback.isEmpty());
 }
 
 TEST(LookAssistSamplerProcess, TheSwitchKeepsSamplingInProcess)
@@ -2646,6 +2661,34 @@ TEST(LookAssistSamplerProcess, JobObjectFailsClosedWhenHandleListAttributeUpdate
     ASSERT_TRUE(args.inheritHandles);
     ASSERT_TRUE(okInherited[0] == base.hStdInput && okInherited[1] == base.hStdOutput && okInherited[2] == base.hStdError);
     DeleteProcThreadAttributeList(list);
+}
+
+// The end passes inside the launch itself. QProcess tells that it is starting before it hands the arguments to the modifier and Windows
+// makes the child, so the last question before the launch was answered in time and the child is there. It is not taken, and it is ended.
+TEST(LookAssistSamplerProcess, AChildThatStartsTooLateIsNotTaken)
+{
+    for (const bool late : {false, true})
+    {
+        LookAssistTempFolderTestAccess::JobObject job;
+        QProcess child;
+        child.setProgram(QStringLiteral("cmd.exe"));
+        child.setArguments({QStringLiteral("/c"), QStringLiteral("pause")});   // until its input is closed or it is ended
+        bool over = false, stopped = false;
+        int asked = 0;
+        QObject::connect(&child, &QProcess::stateChanged,
+                         [&](QProcess::ProcessState state) { if (state == QProcess::Starting) over = late; });
+        const bool taken = job.start(child, [&] { ++asked; return over; }, stopped);
+        ASSERT_TRUE(child.processId() > 0);
+        const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, DWORD(child.processId()));
+        ASSERT_TRUE(process != nullptr);
+        job.close();
+        ASSERT_EQ(DWORD(WAIT_OBJECT_0), WaitForSingleObject(process, 30000));
+        CloseHandle(process);
+        child.waitForFinished(30000);
+        ASSERT_EQ(2, asked);
+        ASSERT_EQ(late, stopped);
+        ASSERT_EQ(!late, taken);
+    }
 }
 
 TEST(LookAssistSamplerProcess, APixelMapJunctionOrReparseCwdFailsClosedWithoutTraversing)

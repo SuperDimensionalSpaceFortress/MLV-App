@@ -1411,6 +1411,8 @@ private:
     // Landed grades that the other Dynamic mode would make differently, each with the sliders it left (LookAssistPreset::dependsOnDynamic).
     QHash<const void *, QString> m_lookAssistDependsOnDynamic;
     bool m_lastLookAssistDependsOnDynamic = false;
+    bool m_lookToggleRenderIdle = false;   // only during the regrade of a click on Dynamic, which has waited for the render already
+    bool activeLookIsDynamic() const;
     QString lookAssistSliderState() const;
     QSet<const void *> m_lookAssistFallbackRetryAttemptedReceipts;
     QHash<const void *, QVector<int>> m_lookAssistFallbackRetryQueues;

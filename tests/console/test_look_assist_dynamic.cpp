@@ -336,7 +336,7 @@ TEST(LookAssistDynamic, CancellingPendingAutoCalibrationWaitReleasesOrphanedProg
     ASSERT_EQ(2, preLaunch.count(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
     const int toggleDynamic = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistDynamic_clicked("));
     ASSERT_TRUE(toggleDynamic > 0);
-    ASSERT_TRUE(src.mid(toggleDynamic, 400).contains(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
+    ASSERT_TRUE(src.mid(toggleDynamic, src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLutEnable_clicked("), toggleDynamic) - toggleDynamic).contains(QStringLiteral("releaseDynamicAutoCalibrationWaitProgress();")));
     const int toggleLook = src.indexOf(QStringLiteral("void MainWindow::on_checkBoxLookAssistEnable_clicked("));
     ASSERT_TRUE(toggleLook > 0);
     const QString toggleLookBody = src.mid(toggleLook, 3000);
@@ -499,8 +499,8 @@ TEST(LookAssistDynamic, ReplayChecksWorkerInputsBeforeLandingAndReadsTheAppliedP
     ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoAliasMapMode( m_pMlvObject )")));
     ASSERT_TRUE(src.mid(applied, 1600).contains(QStringLiteral("llrpGetDualIsoPlaybackForceDisableAliasMap( m_pMlvObject )")));
     ASSERT_EQ(2, src.count(QStringLiteral("replayEvidence()")));
-    ASSERT_EQ(2, src.count(QStringLiteral("dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction )")));
-    ASSERT_EQ(1, src.count(QStringLiteral("dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc );")));
+    ASSERT_EQ(2, src.count(QStringLiteral("dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction,")));
+    ASSERT_EQ(1, src.count(QStringLiteral("dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc,")));
     ASSERT_EQ(1, src.count(QStringLiteral("dualIsoResetForPattern( *m_pMlvObject->llrawproc,")));
 }
 

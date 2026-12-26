@@ -11683,6 +11683,14 @@ look_assist_lifecycle::LookTarget MainWindow::automatedLookTarget() const
              receipt->lookAssistDynamic() };
 }
 
+// The mode of the active receipt, also while its clip is being opened. Steps that a repair for Dynamic changed ask it: with Dynamic
+// off they do what they did before.
+bool MainWindow::activeLookIsDynamic() const
+{
+    auto *receipt = SESSION_CLIP_COUNT > 0 && SESSION_ACTIVE_CLIP_ROW >= 0 ? ACTIVE_RECEIPT : nullptr;
+    return receipt && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv();
+}
+
 QElapsedTimer MainWindow::currentLookTimer() const
 {
     if( !m_automatedLookWaitTimer.isValid() && m_startupLookWaitTimer.isValid()
@@ -24321,10 +24329,13 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
     // when canAnalyzeProcessedColor holds.
     const int minColorBalanceSamples = qMax( 32, ( colorWidth * colorHeight ) / 100 );
     bool lastPostRendered = false;
+    using look_assist_lifecycle::PostRender;
+    PostRender postRender = PostRender::Refused;   // what became of the last render that measurePostLook was asked for
     auto measurePostLook = [&]( int testTemperature, int testTint, LookAssistStats *out ) -> bool
     {
         // A failed render must never reuse the previous measurement.
         *out = LookAssistStats();
+        postRender = PostRender::Refused;
         QByteArray postProcessedThumbnail;
         postProcessedThumbnail.resize( colorWidth * colorHeight * 3 );
         int postRendered = 0;
@@ -24350,16 +24361,20 @@ void MainWindow::applyLookAssistToReceipt( ReceiptSettings *receipt,
                 processingFreeClone( postClone );
             }
         } ) ) return false;
+        postRender = PostRender::Failed;
         if( !postRendered ) return false;
         *out = analyzeLookAssistThumbnail(
                     reinterpret_cast<const unsigned char *>( postProcessedThumbnail.constData() ),
                     colorWidth, colorHeight );
+        postRender = PostRender::Done;
         return true;
     };
     auto analyzePostAppliedLook = [&]() -> bool
     {
-        lastPostRendered = measurePostLook( 0, 0, &postColorStats );
-        return lastPostRendered && postColorStats.median > 0.0
+        LookAssistStats fresh;
+        measurePostLook( 0, 0, &fresh );
+        return look_assist_lifecycle::takePostMeasurement( postRender, preset.dynamicLook, fresh, &postColorStats, &lastPostRendered )
+            && postColorStats.median > 0.0
             && postColorStats.balanceSamples >= minColorBalanceSamples;
     };
     if( canAnalyzeProcessedColor )
@@ -27891,10 +27906,12 @@ void MainWindow::startDynamicLookAssistSamplingForReceipt(
             return;
         }
         waitTimeoutTimer->start( leftMs );
-        // Read again directly before the render. With nothing left none is asked for, and the timeout refuses the request.
+        // Read again directly before the render. With nothing left none is asked for, and the timeout refuses the request. The queued
+        // refresh asks for the time and for this wait: one that Dynamic off, another clip or its own result has ended draws nothing.
         if( look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0 )
-            requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration", [waited, waitBoundMs]() {
-                return look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0; } );
+            requestFrameRefresh( calibrationPending, "look-assist-dynamic-auto-calibration", [this, waitGen, waited, waitBoundMs]() {
+                return look_assist_lifecycle::calibrationRefreshMayStart(
+                    waitGen, isDynamicAutoCalibrationWaitActive() ? m_dynamicAutoCalibrationWaitGeneration : 0, waited(), waitBoundMs ); } );
         return;
     }
     const QByteArray launchGrade = dynamicSamplingGrade( &job.calibration );
@@ -28324,6 +28341,8 @@ void MainWindow::requestFrameRefresh( bool resetCurrentFrameCache, const char *r
             // Busy: everything that would make timerFrameEvent() leave the frame marked and undrawn.
             const bool busy = m_frameStillDrawing || m_lookAssistPump.sessionOpen() || m_dontDraw || m_inOpeningProcess
                 || !m_exportQueue.empty();
+            // The last question before the draw below. A frame that slips through after it is an ordinary picture of the grade as it is:
+            // the wait that asked for it takes no preview once it is over.
             const auto step = look_assist_lifecycle::boundedRefreshStep( m_fileLoaded, mayStart(), busy );
             if( step == look_assist_lifecycle::RefreshStep::Drop ) return;
             if( step == look_assist_lifecycle::RefreshStep::Draw )
@@ -29460,7 +29479,7 @@ void MainWindow::on_horizontalSliderDualIsoEvCorrection_valueChanged(int positio
         if( !m_fileLoaded ) return;
         drainLookAssistWorkers( "dual_iso_ev_correction_edit" );
         m_pMlvObject->llrawproc->diso_auto_correction =
-            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction );
+            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction, activeLookIsDynamic() );
     }
 
     if( !m_fileLoaded ) return;
@@ -29488,7 +29507,7 @@ void MainWindow::on_horizontalSliderDualIsoBlackDelta_valueChanged(int position)
         if( !m_fileLoaded ) return;
         drainLookAssistWorkers( "dual_iso_black_delta_edit" );
         m_pMlvObject->llrawproc->diso_auto_correction =
-            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction );
+            dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction, activeLookIsDynamic() );
     }
 
     if( !m_fileLoaded ) return;
@@ -34219,6 +34238,7 @@ void MainWindow::deleteFileFromSession( void )
         if( row < 0 ) continue;
         int delrow = m_pProxyModel->mapFromSource( m_pModel->index( row, 0, QModelIndex() ) ).row();
         //Remove item from Session List & Remove slider memory
+        m_lookAssistDependsOnDynamic.remove( GET_RECEIPT( row ) );
         m_pModel->removeRow( row, QModelIndex() );
         //influences actual loaded clip?
         if( currentRow > delrow ) currentRow--;
@@ -42564,7 +42584,7 @@ void MainWindow::on_DualIsoPatternComboBox_currentIndexChanged(int index)
         dualIsoCorePatternFromUiIndex( index );
 
     dualIsoResetForPattern( *m_pMlvObject->llrawproc,
-                            m_pMlvObject->llrawproc->diso_validity == DISO_FORCED );
+                            m_pMlvObject->llrawproc->diso_validity == DISO_FORCED, activeLookIsDynamic() );
 
     llrpResetFpmStatus(m_pMlvObject);
     llrpResetBpmStatus(m_pMlvObject);
@@ -42653,7 +42673,7 @@ void MainWindow::toolButtonDarkFrameSubtractionChanged( bool checked )
         ui->toolButtonDarkFrameSubtractionFile->setEnabled( true );
     }
 
-    dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc );
+    dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc, activeLookIsDynamic() );
 
     //Force bad pixels and stripes calculation b/c dark frame processing happens before
     llrpResetBpmStatus(m_pMlvObject);
@@ -43503,7 +43523,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
           && look_assist_lifecycle::shouldRestoreBaselineOnToggleOff(
                  ACTIVE_RECEIPT->lookAssistBaselineValid(),
                  hadLandedGradeBeforeToggle ) );
-    if( needsBaselineRestore )
+    if( needsBaselineRestore && !m_lookToggleRenderIdle )   // idle: already waited
     {
         constexpr int kToggleDrainBoundMs = 2000;
         int toggleWaitMs = 0;
@@ -43524,7 +43544,7 @@ void MainWindow::on_checkBoxLookAssistEnable_clicked( bool checked )
     invalidateLookAssistAsyncOnDisable( ACTIVE_RECEIPT, "toggle_off" );   // r15 (sol r14 B1): no-op when checked
     // Off, on, or a new flavor: an async result dispatched before this no longer describes what the user asked for.
     ++m_lookAssistAsyncGeneration;
-    m_lookAssistAsyncTarget = nullptr;
+    if( activeLookIsDynamic() ) m_lookAssistAsyncTarget = nullptr;   // off: kept, as before
     ui->checkBoxLookAssistDynamic->setEnabled( m_fileLoaded && checked );
     m_dynamicLookAssistSampler.cancel();
     releaseDynamicAutoCalibrationWaitProgress();
@@ -43816,33 +43836,43 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
     if( !m_fileLoaded || !ACTIVE_RECEIPT || !receiptOwnedByLoadedClip( "look-assist-dynamic-toggle" ) )
         return;
 
-    m_dynamicLookAssistSampler.cancel();
-    releaseDynamicAutoCalibrationWaitProgress();
-    clearDynamicPendingTrim();
-    ACTIVE_RECEIPT->setLookAssistDynamic( checked );
-    logInteractionEvent(
-        QStringLiteral("look_assist.dynamic.toggle"),
-        QStringLiteral("checked=%1 look_assist_enabled=%2 frame=%3")
-            .arg( bool01( checked ) )
-            .arg( bool01( ACTIVE_RECEIPT->lookAssistEnabled() ) )
-            .arg( ui->horizontalSliderPosition->value() ) );
-
     // A grade that a Dynamic-only step shapes, landed and not edited since, or one still being made: again for this mode, on the
     // path of a flavor change. An edited grade stays as the user left it.
-    const bool gradeDependsOnMode = m_lookAssistAsyncTarget == ACTIVE_RECEIPT
-        || m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ) == lookAssistSliderState();
-    ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
-    m_activeDynamicLookCurve.keyframes.clear();
-    m_activeDynamicLookReceipt = nullptr;
-    if( gradeDependsOnMode && m_lookAssistApplied.flavorChanged( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistEnabled() ) )
+    const bool dependsOnMode = ACTIVE_RECEIPT->lookAssistEnabled()
+        && ( m_lookAssistAsyncTarget == ACTIVE_RECEIPT
+             || m_lookAssistDependsOnDynamic.value( ACTIVE_RECEIPT ) == lookAssistSliderState() );
+    constexpr int kToggleDrainBoundMs = 2000;   // as for the Look Assist check box
+    int waitedMs = 0;
+    const auto renderIdle = [&]()
     {
-        m_lookAssistFlavorOutcome.clear();
-        on_checkBoxLookAssistEnable_clicked( true );
-        return;
-    }
-
-    if( !checked )
+        return automatedLookBudgetAvailable( kToggleDrainBoundMs )
+            && drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &waitedMs )
+            && automatedLookBudgetAvailable();
+    };
+    const auto takeBack = [&]()
     {
+        const QSignalBlocker blocker( ui->checkBoxLookAssistDynamic );
+        ui->checkBoxLookAssistDynamic->setChecked( ACTIVE_RECEIPT->lookAssistDynamic() );
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.render_wait_timeout_skip"),
+            QStringLiteral("waited_ms=%1 bound_ms=%2").arg( waitedMs ).arg( kToggleDrainBoundMs ) );
+    };
+    const auto change = [this, checked]()
+    {
+        m_dynamicLookAssistSampler.cancel();
+        releaseDynamicAutoCalibrationWaitProgress();
+        clearDynamicPendingTrim();
+        ACTIVE_RECEIPT->setLookAssistDynamic( checked );
+        logInteractionEvent(
+            QStringLiteral("look_assist.dynamic.toggle"),
+            QStringLiteral("checked=%1 look_assist_enabled=%2 frame=%3")
+                .arg( bool01( checked ) )
+                .arg( bool01( ACTIVE_RECEIPT->lookAssistEnabled() ) )
+                .arg( ui->horizontalSliderPosition->value() ) );
+        ACTIVE_RECEIPT->setLookAssistKeyframes( QString() );
+        m_activeDynamicLookCurve.keyframes.clear();
+        m_activeDynamicLookReceipt = nullptr;
+        if( checked ) return;
         waitForRenderThreadIdleBeforeCoreMutation( "look-assist-dynamic-off" );
         if( m_pProcessingObject )
         {
@@ -43854,8 +43884,17 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
         }
         invalidateGpuPreviewProcessingConfigCache();
         requestFrameRefresh( true, "look-assist-dynamic-off" );
-        return;
-    }
+    };
+    const auto regrade = [this]()
+    {
+        m_lookAssistApplied.flavorChanged( ACTIVE_RECEIPT, true );
+        m_lookAssistAsyncTarget = nullptr;   // the analysis of the other mode, which the handler below ends
+        m_lookAssistFlavorOutcome.clear();
+        const QScopedValueRollback<bool> idle( m_lookToggleRenderIdle, true );
+        on_checkBoxLookAssistEnable_clicked( true );
+    };
+    if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, renderIdle, takeBack, change, regrade )
+     || dependsOnMode || !checked ) return;
 
     if( !export_receipt::shouldStartDynamicLookAssistOnToggle(
             checked,
@@ -43864,6 +43903,14 @@ void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )
             export_receipt::isLookAssistDisabledByEnv() ) )
         return;
 
+    // Until now the pattern control could show another pattern than the one the decoder found (drawFrameReady).
+    llrawproc_runtime_state_t live{};
+    if( m_pendingDualIsoPattern < 0 && toolButtonDualIsoCurrentIndex() > 0
+     && llrpGetSharedRuntimeState( m_pMlvObject, &live ) && live.diso_pattern < 0 )
+    {
+        const QSignalBlocker blocker( ui->DualIsoPatternComboBox );
+        ui->DualIsoPatternComboBox->setCurrentIndex( dualIsoUiPatternIndexFromCorePattern( live.diso_pattern ) );
+    }
     startDynamicLookAssistSamplingForReceipt(
         ACTIVE_RECEIPT,
         ui->horizontalSliderPosition->value(),
@@ -46140,8 +46187,10 @@ void MainWindow::drawFrameReady()
              && m_dualIsoPlaybackUiCache.autoCorrection == readyFrame.dualIsoAutoCorrection
              && m_dualIsoPlaybackUiCache.evCorrection == readyFrame.dualIsoEvCorrection
              && m_dualIsoPlaybackUiCache.blackDelta == readyFrame.dualIsoBlackDelta;
-            // The cache outlives an edit and a change of the clip, so the control can show another pattern on a hit.
-            if( !dualIsoWidgetCacheHit || !dualIsoPatternIsLive( ui->DualIsoPatternComboBox->currentIndex(), readyFrame.dualIsoPattern ) )
+            // The cache outlives an edit and a change of the clip, so the control can show another pattern on a hit. A Dynamic sample
+            // needs the two to agree (captureCalibration). With Dynamic off the control is set as it always was.
+            if( !dualIsoWidgetCacheHit || ( activeLookIsDynamic()
+                && !dualIsoPatternIsLive( ui->DualIsoPatternComboBox->currentIndex(), readyFrame.dualIsoPattern ) ) )
             {
                 ui->DualIsoPatternComboBox->blockSignals( true );
                 ui->DualIsoPatternComboBox->setCurrentIndex( uiPattern );

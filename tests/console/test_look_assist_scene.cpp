@@ -20,6 +20,7 @@
 #include "../../src/batch/RawLevelsValidator.h"
 #include "../../platform/qt/ExportReceiptClone.h"
 #include "../../platform/qt/LookAssistAnalysisCache.h"
+#include "../../platform/qt/DualIsoPatternMapping.h"
 #include "../../platform/qt/LookAssistLifecyclePolicy.h"
 #include "../../platform/qt/LookAssistAnalysisPump.h"
 #include "../../platform/qt/VisualCaptureSourceGuard.h"
@@ -6452,7 +6453,8 @@ TEST(LookAssistScene, ACalibrationPreviewAfterThePreparationEndedRestartsNothing
         "QStringLiteral(\"look_assist.dynamic.auto_calibration_wait_cancelled\"), QStringLiteral(\"reason=no_time_left\") ); "
         "noteDynamicLookSampleRefused(); clearLookAssistProgress(); return; } "
         "waitTimeoutTimer->start( leftMs ); "
-        "// Read again directly before the render. With nothing left none is asked for, and the timeout refuses the request. "
+        "// Read again directly before the render. With nothing left none is asked for, and the timeout refuses the request. The queued "
+        "// refresh asks for the time and for this wait: one that Dynamic off, another clip or its own result has ended draws nothing. "
         "if( look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0 )") ) );
     ASSERT_EQ( 1, wait.count( QStringLiteral(
         "if( !look_assist_lifecycle::dualIsoAutoCalibrationWaitExpired( waitedMs, waitBoundMs ) ) { "
@@ -6573,8 +6575,228 @@ TEST(LookAssistScene, ACalibrationRefreshStartsNothingAtOrAfterTheDeadline)
         "else if( !m_frameStillDrawing ) { timerFrameEvent(); return; }") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral(
         "if( look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0 ) "
-        "requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\", [waited, waitBoundMs]() { "
-        "return look_assist_lifecycle::calibrationWaitLeftMs( waited(), waitBoundMs ) > 0; } ); return;") ) );
+        "requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\", [this, waitGen, waited, waitBoundMs]() {") ) );
+}
+
+// A wait that is over before its deadline asks for nothing any more either: Dynamic was switched off, the clip changed, or the
+// calibration was there. On a fake clock, for each moment of the request, delay of the callback, end of another frame, moment at which
+// the wait is over, and foreign refresh: the refresh of the wait is dropped from that moment on, and the foreign one is always drawn.
+TEST(LookAssistScene, ACalibrationRefreshOfAWaitThatIsOverDrawsNothing)
+{
+    using namespace look_assist_lifecycle;
+    constexpr int D = 5000;
+    int points = 0, drawn = 0, dropped = 0, foreignDrawn = 0;
+    for( int asked : { 0, D - 100, D - 40, D - 20, D - 1 } )
+        for( int delay : { 0, 1, 5, 25 } )
+            for( int busyUntil : { 0, D - 50, D - 15, D - 1, D + 30 } )
+                for( int over : { asked, asked + 1, asked + 5, D - 50, D - 20, D - 15, D - 1, D, D + 500 } )
+                    for( int foreign : { -1, asked, asked + 3, D - 18, D + 2 } )
+                    {
+                        if( over < asked || ( foreign >= 0 && foreign < asked ) ) continue;
+                        const quint64 wait = 7;
+                        quint64 current = wait;   // the window's number of the wait, which every way out of a wait raises
+                        bool frameChanged = false;
+                        int own = -1, any = -1, ownLook = asked + delay, foreignLook = foreign < 0 ? -1 : foreign + delay;
+                        for( int now = asked; now <= D + 100; ++now )
+                        {
+                            if( now == over ) ++current;
+                            if( now == foreign ) frameChanged = true;
+                            if( now == ownLook )
+                            {
+                                const RefreshStep step = boundedRefreshStep(
+                                    true, calibrationRefreshMayStart( wait, current, now, D ), now < busyUntil );
+                                if( step == RefreshStep::Draw ) { own = any = now; frameChanged = false; }
+                                if( step == RefreshStep::Wait ) ownLook += 5;
+                            }
+                            if( now == foreignLook && frameChanged )
+                            {
+                                if( now < busyUntil ) foreignLook += 5;
+                                else { any = now; frameChanged = false; }
+                            }
+                        }
+                        int first = asked + delay;   // the first look that finds nothing drawing
+                        while( first < busyUntil ) first += 5;
+                        ASSERT_EQ( first < D && first < over ? first : -1, own );
+                        ASSERT_TRUE( foreign < 0 || any >= foreign );
+                        ++points;
+                        drawn += own >= 0;
+                        dropped += own < 0 && first < D;
+                        foreignDrawn += foreign >= 0 && own < 0;
+                    }
+    ASSERT_TRUE( points > 1000 && drawn > 100 && dropped > 100 && foreignDrawn > 100 );
+    // The finding: cancelled 20 ms before the end, with the next try 5 ms later. And one that ended before its callback came.
+    ASSERT_TRUE( RefreshStep::Drop == boundedRefreshStep( true, calibrationRefreshMayStart( 7, 8, D - 15, D ), false ) );
+    ASSERT_TRUE( RefreshStep::Drop == boundedRefreshStep( true, calibrationRefreshMayStart( 7, 8, 1, D ), true ) );
+
+    // The window hands its own number of the wait to that question, none when the wait is not active or its sampler has moved on.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "requestFrameRefresh( calibrationPending, \"look-assist-dynamic-auto-calibration\", [this, waitGen, waited, waitBoundMs]() { "
+        "return look_assist_lifecycle::calibrationRefreshMayStart( waitGen, "
+        "isDynamicAutoCalibrationWaitActive() ? m_dynamicAutoCalibrationWaitGeneration : 0, waited(), waitBoundMs ); } ); return;") ) );
+}
+
+// A click on Dynamic whose grade has to be made again, while a render runs for each of these times: at 2000 ms and later the click is
+// taken back and nothing has changed, in both directions; before that the mode and the grade change together. A click that needs no new
+// grade waits for nothing here.
+TEST(LookAssistScene, ADynamicClickChangesTheModeAndTheGradeTogetherOrNeither)
+{
+    struct Window
+    {
+        bool box = false, flag = false, marker = true;
+        QString curve = QStringLiteral("0:20:5400:0");
+        int slider = 40, processing = 90, refreshes = 0;
+        bool gradeOf = false;   // the mode that the grade on the sliders was made for
+    };
+    int refused = 0, regraded = 0;
+    for( const bool checked : { false, true } )
+        for( const bool dependsOnMode : { false, true } )
+            for( int busyMs : { 0, 1, 100, 1999, 2000, 2001, 60000 } )
+            {
+                Window w;
+                w.flag = w.gradeOf = !checked;
+                w.box = checked;   // the click has already moved it
+                int waits = 0;
+                const bool applied = look_assist_lifecycle::applyDynamicClick( dependsOnMode,
+                    [&] { ++waits; return busyMs < 2000; },
+                    [&] { w.box = w.flag; },
+                    [&] {
+                        w.flag = checked;
+                        w.curve.clear();
+                        if( !checked ) { w.processing = w.slider; ++w.refreshes; }
+                    },
+                    [&] { w.marker = false; w.slider = checked ? 60 : 50; w.gradeOf = checked; ++w.refreshes; } );
+                const bool mayRefuse = dependsOnMode && busyMs >= 2000;
+                ASSERT_EQ( !mayRefuse, applied );
+                ASSERT_EQ( dependsOnMode ? 1 : 0, waits );
+                ASSERT_EQ( w.flag, w.box );
+                ASSERT_EQ( mayRefuse ? !checked : checked, w.flag );
+                if( dependsOnMode ) ASSERT_EQ( w.flag, w.gradeOf );   // no session can hold one mode with the grade of the other
+                ASSERT_EQ( mayRefuse, !w.curve.isEmpty() );
+                ASSERT_EQ( !dependsOnMode || mayRefuse, w.marker );
+                if( mayRefuse ) ASSERT_TRUE( w.slider == 40 && w.processing == 90 && w.refreshes == 0 );
+                else if( !checked ) ASSERT_TRUE( w.processing == 40 && w.refreshes == 1 + int( dependsOnMode ) );
+                refused += mayRefuse;
+                regraded += dependsOnMode && applied;
+            }
+    ASSERT_TRUE( refused == 6 && regraded == 8 );
+
+    // Read only, because the window cannot be run here: what it puts into those four steps.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    const int from = src.indexOf( QStringLiteral("void MainWindow::on_checkBoxLookAssistDynamic_clicked( bool checked )") );
+    const int to = src.indexOf( QStringLiteral("void MainWindow::on_checkBoxLutEnable_clicked("), from );
+    ASSERT_TRUE( from > 0 && to > from );
+    const QString click = src.mid( from, to - from );
+    ASSERT_TRUE( click.contains( QStringLiteral(
+        "return automatedLookBudgetAvailable( kToggleDrainBoundMs ) "
+        "&& drainRenderAndPrepBoundedNoPump( kToggleDrainBoundMs, &waitedMs ) && automatedLookBudgetAvailable(); };") ) );
+    const int takeBack = click.indexOf( QStringLiteral(
+        "const QSignalBlocker blocker( ui->checkBoxLookAssistDynamic ); "
+        "ui->checkBoxLookAssistDynamic->setChecked( ACTIVE_RECEIPT->lookAssistDynamic() );") );
+    const int change = click.indexOf( QStringLiteral("const auto change = [this, checked]() { m_dynamicLookAssistSampler.cancel();") );
+    const int regrade = click.indexOf( QStringLiteral("const auto regrade = [this]() {") );
+    const int decided = click.indexOf( QStringLiteral(
+        "if( !look_assist_lifecycle::applyDynamicClick( dependsOnMode, renderIdle, takeBack, change, regrade ) "
+        "|| dependsOnMode || !checked ) return;") );
+    ASSERT_TRUE( takeBack > 0 && change > takeBack && regrade > change && decided > regrade );
+    const QString before = click.left( change ), changes = click.mid( change, regrade - change );
+    for( const char *step : { "setLookAssistDynamic(", "keyframes.clear()", ".cancel();", "flavorChanged(", "setLookAssistKeyframes(" } )
+        ASSERT_FALSE( before.contains( QString::fromLatin1( step ) ) );
+    // The reset to the sliders and the refresh belong to every click to off, as on the merge base.
+    ASSERT_TRUE( changes.contains( QStringLiteral(
+        "if( checked ) return; waitForRenderThreadIdleBeforeCoreMutation( \"look-assist-dynamic-off\" );") ) );
+    ASSERT_TRUE( changes.contains( QStringLiteral("requestFrameRefresh( true, \"look-assist-dynamic-off\" ); };") ) );
+}
+
+// The time of an automated start ends between two measurements after the look. The merge base left the first one and its flag in place,
+// and the safety step reads them. With Dynamic off that is what happens; a render that ran and failed clears them in both modes.
+TEST(LookAssistScene, AMeasurementRefusedAtTheDeadlineKeepsTheEarlierOneWithDynamicOff)
+{
+    using namespace look_assist_lifecycle;
+    LookAssistStats first, second;
+    first.median = 61.0;
+    first.visibleSamples = 200;
+    second.median = 72.0;
+    second.visibleSamples = 150;
+    for( const bool dynamicLook : { false, true } )
+        for( const PostRender next : { PostRender::Refused, PostRender::Failed, PostRender::Done } )
+        {
+            LookAssistStats stats;
+            bool rendered = false;
+            ASSERT_TRUE( takePostMeasurement( PostRender::Done, dynamicLook, first, &stats, &rendered ) );
+            ASSERT_TRUE( rendered && stats.median == 61.0 && stats.visibleSamples == 200 );
+            ASSERT_EQ( next == PostRender::Done,
+                       takePostMeasurement( next, dynamicLook, next == PostRender::Done ? second : LookAssistStats(), &stats, &rendered ) );
+            const bool kept = next == PostRender::Refused && !dynamicLook;
+            ASSERT_EQ( kept || next == PostRender::Done, rendered );
+            ASSERT_EQ( kept ? 200 : next == PostRender::Done ? 150 : LookAssistStats().visibleSamples, stats.visibleSamples );
+            ASSERT_EQ( kept ? 61 : next == PostRender::Done ? 72 : int( LookAssistStats().median ), int( stats.median ) );
+        }
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "LookAssistStats fresh; measurePostLook( 0, 0, &fresh ); "
+        "return look_assist_lifecycle::takePostMeasurement( postRender, preset.dynamicLook, fresh, &postColorStats, &lastPostRendered ) "
+        "&& postColorStats.median > 0.0") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("} ) ) return false; postRender = PostRender::Failed; if( !postRendered ) return false;") ) );
+}
+
+// The Dual ISO calibration resets, with Dynamic off, against the rules of the merge base written out here. A negative method is the
+// normal state after an automatic matching, and also after a hand-set EV or black delta: the values next to it are the user's.
+TEST(LookAssistScene, DualIsoResetsWithDynamicOffAreThoseOfTheMergeBase)
+{
+    struct Raw
+    {
+        int diso_auto_correction;
+        double diso_ev_correction;
+        int diso_black_delta;
+        bool operator==( const Raw &o ) const
+        {
+            return diso_auto_correction == o.diso_auto_correction && diso_ev_correction == o.diso_ev_correction
+                && diso_black_delta == o.diso_black_delta;
+        }
+    };
+    int points = 0, unchanged = 0, dynamicDiffers = 0;
+    for( int method = -3; method <= 3; ++method )
+        for( const double ev : { 1.0, 0.0, -2.0, -3.0 } )
+            for( const int delta : { -1, 0, 7, 40, 64 } )
+                for( const bool forced : { false, true } )
+                {
+                    const Raw start{ method, ev, delta };
+                    Raw dark = start, darkBefore = start, pattern = start, patternBefore = start, dynamicDark = start;
+                    if( darkBefore.diso_auto_correction > 0 )
+                    {
+                        darkBefore.diso_auto_correction = -darkBefore.diso_auto_correction;
+                        darkBefore.diso_black_delta = -1;
+                    }
+                    if( forced || patternBefore.diso_auto_correction == 2 ) patternBefore = { -2, 1.0, -1 };
+                    dualIsoResetForDarkFrame( dark, false );
+                    dualIsoResetForPattern( pattern, forced, false );
+                    ASSERT_TRUE( dark == darkBefore );
+                    ASSERT_TRUE( pattern == patternBefore );
+                    ASSERT_EQ( -method, dualIsoMethodForReset( method, false ) );   // the two sliders
+                    dualIsoResetForDarkFrame( dynamicDark, true );
+                    dynamicDiffers += !( dynamicDark == dark );
+                    unchanged += dark == start && pattern == start;
+                    ++points;
+                }
+    ASSERT_TRUE( points == 280 && unchanged > 50 && dynamicDiffers > 50 );
+    // The findings: a measured and a hand-set black delta over a dark frame switched on, and a hand-set pair over another row pattern.
+    Raw measured{ -1, -3.0, 7 }, byHand{ -1, -3.0, 40 }, pair{ -2, -2.0, 64 };
+    dualIsoResetForDarkFrame( measured, false );
+    dualIsoResetForDarkFrame( byHand, false );
+    dualIsoResetForPattern( pair, false, false );
+    ASSERT_TRUE( measured == ( Raw{ -1, -3.0, 7 } ) && byHand == ( Raw{ -1, -3.0, 40 } ) && pair == ( Raw{ -2, -2.0, 64 } ) );
+
+    // Read only: the four callers and the pattern control hand over the mode of the active receipt, and so does the async target.
+    const QString src = readRepoFile( QStringLiteral("platform/qt/MainWindow.cpp") ).simplified();
+    ASSERT_EQ( 2, src.count( QStringLiteral(
+        "dualIsoMethodForReset( m_pMlvObject->llrawproc->diso_auto_correction, activeLookIsDynamic() );") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("dualIsoResetForDarkFrame( *m_pMlvObject->llrawproc, activeLookIsDynamic() );") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "m_pMlvObject->llrawproc->diso_validity == DISO_FORCED, activeLookIsDynamic() );") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "return receipt && receipt->lookAssistEnabled() && receipt->lookAssistDynamic() && !export_receipt::isLookAssistDisabledByEnv();") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral("if( activeLookIsDynamic() ) m_lookAssistAsyncTarget = nullptr;") ) );
 }
 
 // A4 again, for the steps that these programs cannot run up to their deadline: the question stands directly before each of them.
@@ -6588,7 +6810,8 @@ TEST(LookAssistScene, EachPreparationStepAsksForItsTimeDirectlyBeforeItStarts)
     ASSERT_EQ( 1, process.count( QStringLiteral("if (cancelled()) return {}; Leftovers::ofThisThread().tryAgain();") ) );
     ASSERT_EQ( 1, process.count( QStringLiteral(
         "if (cancelled()) return {}; if (!TempFolder::createUnique(tempPath, settingsPath, settingsId, &settingsHandle))") ) );
-    ASSERT_EQ( 1, process.count( QStringLiteral("stopped = cancelled(); if (!stopped) child.start(); child.setCreateProcess") ) );
+    ASSERT_EQ( 1, process.count( QStringLiteral(
+        "stopped = cancelled(); if (!stopped) { child.start(); stopped = cancelled(); } child.setCreateProcess") ) );
     // A3 of the same review, here because it reads the same file: one progress record for each frame of the schedule, no fewer.
     ASSERT_EQ( 1, process.count( QStringLiteral(
         "if (frames.records() != sampleFrames.size() || !Sampler::validMeasurementCounts(job, measurement.workersStarted,") ) );
@@ -6617,13 +6840,18 @@ TEST(LookAssistScene, APatternChosenDuringARenderReachesTheDecoderWhenThatRender
     ASSERT_EQ( 1, src.count( QStringLiteral(
         "m_frameStillDrawing = renderThreadBusyForPlaybackAdvance( currentPlaybackAdvanceTarget() ); applyPendingDualIsoPattern();") ) );
     ASSERT_EQ( 1, src.count( QStringLiteral( "if( !m_exportQueue.empty() ) return; applyPendingDualIsoPattern();") ) );
-    // Another receipt has patterns of its own, and a detected pattern is shown whenever the control shows another one.
+    // Another receipt has patterns of its own. With Dynamic on, a detected pattern is shown whenever the control shows another one, and
+    // a click to on puts it there first: with Dynamic off the control is set as on the merge base.
     const int sliders = src.indexOf( QStringLiteral("void MainWindow::setSliders(ReceiptSettings *receipt, bool paste)") );
     const int cleared = src.indexOf( QStringLiteral("m_pendingDualIsoPattern = -1;"), sliders );
     ASSERT_TRUE( sliders > 0 && cleared > sliders );
     ASSERT_TRUE( cleared < src.indexOf( QStringLiteral(" void MainWindow::"), sliders + 1 ) );
     ASSERT_EQ( 1, src.count( QStringLiteral(
-        "if( !dualIsoWidgetCacheHit || !dualIsoPatternIsLive( ui->DualIsoPatternComboBox->currentIndex(), readyFrame.dualIsoPattern ) )") ) );
+        "if( !dualIsoWidgetCacheHit || ( activeLookIsDynamic() "
+        "&& !dualIsoPatternIsLive( ui->DualIsoPatternComboBox->currentIndex(), readyFrame.dualIsoPattern ) ) )") ) );
+    ASSERT_EQ( 1, src.count( QStringLiteral(
+        "ui->DualIsoPatternComboBox->setCurrentIndex( dualIsoUiPatternIndexFromCorePattern( live.diso_pattern ) ); } "
+        "startDynamicLookAssistSamplingForReceipt(") ) );
 }
 
 // The thread can be held up anywhere between the start of the wait and the preview. Whatever the hold-up, and whatever part of a
@@ -11203,7 +11431,7 @@ TEST(LookAssistScene, RawPatchClippedHighlightRejectedAndGlobalBlueCastGuardPres
             const int syncAnalyzeEnd = window.indexOf( QStringLiteral("\n    if( canAnalyzeProcessedColor )"), syncAnalyzeAt );
             ASSERT_TRUE( syncAnalyzeEnd > syncAnalyzeAt );
             const QString syncAnalyzeBody = window.mid( syncAnalyzeAt, syncAnalyzeEnd - syncAnalyzeAt );
-            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("lastPostRendered = measurePostLook( 0, 0, &postColorStats );") ) );
+            ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("measurePostLook( 0, 0, &fresh );") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("if( !postRendered )") ) );
             ASSERT_TRUE( syncAnalyzeBody.contains( QStringLiteral("processingSetWhiteBalance( postClone, testTemperature, testTint / 10.0 );") ) );
             ASSERT_EQ( 2, window.count( QStringLiteral("lookAssistTryBaselineWhiteBalance(") ) );
@@ -12150,8 +12378,10 @@ TEST(LookAssistScene, WhiteBalanceRetreatKeepsGradeOnlyOnFreshCleanMeasurement)
     ASSERT_EQ( 1, window.count( QStringLiteral("m_lastLookAssistDependsOnDynamic = r.preset.dependsOnDynamic;") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral("m_lastLookAssistDependsOnDynamic = preset.dependsOnDynamic;") ) );
     ASSERT_EQ( 1, window.count( QStringLiteral(
-        "if( gradeDependsOnMode && m_lookAssistApplied.flavorChanged( ACTIVE_RECEIPT, ACTIVE_RECEIPT->lookAssistEnabled() ) ) "
-        "{ m_lookAssistFlavorOutcome.clear(); on_checkBoxLookAssistEnable_clicked( true ); return; }") ) );
+        "const auto regrade = [this]() { m_lookAssistApplied.flavorChanged( ACTIVE_RECEIPT, true ); m_lookAssistAsyncTarget = nullptr; "
+        "// the analysis of the other mode, which the handler below ends m_lookAssistFlavorOutcome.clear(); "
+        "const QScopedValueRollback<bool> idle( m_lookToggleRenderIdle, true ); on_checkBoxLookAssistEnable_clicked( true ); };") ) );
+    ASSERT_EQ( 1, window.count( QStringLiteral("if( needsBaselineRestore && !m_lookToggleRenderIdle )") ) );
     for( int failure = 0; failure < 7; ++failure )
     {
         auto in = risk;

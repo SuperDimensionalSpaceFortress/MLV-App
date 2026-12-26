@@ -248,22 +248,22 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
     }
     // A second edit can arrive before the decoder consumes the first reset.
     llrawproc_runtime_state_t modeChange{1,-1,1.0,15,0,0,0};
-    dualIsoResetForDarkFrame( modeChange );
+    dualIsoResetForDarkFrame( modeChange, true );
     ASSERT_EQ(-1, modeChange.diso_auto_correction);
     ASSERT_EQ(-1, modeChange.diso_black_delta);
     ASSERT_EQ(1.0, modeChange.diso_ev_correction);
     llrawproc_runtime_state_t patternChange{2,-2,-3.0,-1,0,0,0};
-    dualIsoResetForPattern( patternChange, false );
+    dualIsoResetForPattern( patternChange, false, true );
     ASSERT_EQ(-2, patternChange.diso_auto_correction);
     ASSERT_EQ(1.0, patternChange.diso_ev_correction);
     ASSERT_EQ(-1, patternChange.diso_black_delta);
     llrawproc_runtime_state_t manual{1,1,-3.0,64,0,0,0};
-    dualIsoResetForPattern( manual, false );
+    dualIsoResetForPattern( manual, false, true );
     ASSERT_EQ(64, manual.diso_black_delta);
-    dualIsoResetForDarkFrame( manual );
+    dualIsoResetForDarkFrame( manual, true );
     ASSERT_EQ(-3.0, manual.diso_ev_correction);
     ASSERT_EQ(-1, manual.diso_black_delta);
-    dualIsoResetForPattern( manual, true );
+    dualIsoResetForPattern( manual, true, true );
     ASSERT_EQ(-2, manual.diso_auto_correction);
     ASSERT_EQ(1.0, manual.diso_ev_correction);
     // The selected method must be armed exactly once even if the user
@@ -272,8 +272,8 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
     raw->diso2 = 1600;
     for (int method : {1, 2})
     {
-        ASSERT_EQ(-method, dualIsoMethodForReset(method));
-        ASSERT_EQ(-method, dualIsoMethodForReset(-method));
+        ASSERT_EQ(-method, dualIsoMethodForReset(method, true));
+        ASSERT_EQ(-method, dualIsoMethodForReset(-method, true));
         for (const auto &bad : std::vector<llrawproc_runtime_state_t>{
                  {1,method,-3.0,-1,0,0,0}, {1,method,1.0,64,0,0,0}, {1,method,1.0,-1,0,0,0}})
         {
@@ -290,7 +290,7 @@ TEST(LookAssistDynamicPipeline, FastToHqAndRecalibrationUseDecoderInsteadOfStale
     for (const auto &pending : std::vector<llrawproc_runtime_state_t>{
              {1,-1,-3.0,-1,0,0,0}, {1,-1,1.0,64,0,0,0}, {1,-1,1.0,-1,0,0,0}})
     {
-        raw->diso_auto_correction = dualIsoMethodForReset(pending.diso_auto_correction);
+        raw->diso_auto_correction = dualIsoMethodForReset(pending.diso_auto_correction, true);
         raw->diso_ev_correction = pending.diso_ev_correction;
         raw->diso_black_delta = pending.diso_black_delta;
         llrawproc_runtime_state_t captured{};
@@ -493,6 +493,14 @@ TEST(LookAssistDynamicPipeline, MissingSampleCannotPublishAnAnchorOnlyCurve)
         ASSERT_EQ(inTime, done);
         ASSERT_EQ(inTime ? 2 : 0, total);
     }
+    // It passes while the curve is built from all of them: that curve is not handed over.
+    measured = true;
+    const bool built = ReceiptApplier::sampleDynamicLookAssistCurve(
+        clip, proc, 0, 1, LookAssistKeyframe{0, 140, 5600, 0}, LookAssistWhiteBalanceBounds{},
+        8, 1, config, &curve, [&] { return !curve.isEmpty(); }, nullptr, {}, nullptr, nullptr, &measured);
+    ASSERT_FALSE(built);
+    ASSERT_FALSE(measured);
+    ASSERT_TRUE(curve.isEmpty());
     // Change only the in-memory index of this private handle.
     clip->video_index[1].frame_offset = uint64_t(1) << 40;
     const bool ok = sample();

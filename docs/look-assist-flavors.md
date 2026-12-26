@@ -28,8 +28,14 @@ With Dynamic off, a grade has the values and the number of renders it had before
 batch. Three steps of the initial look run only with Dynamic on: the night shadow protection of Cinematic (below), the
 warmer second try after a tungsten solve that came out slightly too blue, and the check of the original white balance
 (see Reporting). A click on Dynamic makes the grade again when one of these steps matters for it and the sliders are as
-the grade left them. An edited grade, or one that came with a session file, keeps its sliders. One repair counts for
-both modes: with Fast Dual ISO and rows picked by hand, the analysis reads the picture with those rows, as shown.
+the grade left them. That click waits up to two seconds for a running render first. If the render is still busy then, the
+check box goes back and nothing has changed: mode, keyframes and sliders always change together. An edited grade, or one
+that came with a session file, keeps its sliders.
+
+Two repairs count for both modes. With Fast Dual ISO and rows picked by hand, the analysis reads the picture with those
+rows, as shown. A row pattern that is picked while a frame is drawing reaches the decoder when that render ends. The
+resets of the HQ Dual ISO calibration (another dark frame, another row pattern, the two sliders) do with Dynamic off what
+they always did.
 
 The initial look is a preview. During the last 30% of analysis, private workers sample
 the clip with the same RAW corrections, Dual ISO settings and exposure anchor. The
