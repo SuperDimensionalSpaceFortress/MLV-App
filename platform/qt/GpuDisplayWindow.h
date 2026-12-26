@@ -393,6 +393,9 @@ private:
     // a ring scan) answer the session-summary questions (count/fps/max gap).
     static const int kSwapTelemetryRingCapacity = 2048;
     void noteRealSwap(void);
+    /* The same record for a swap whose return was already read on the stage clock (seconds): paint-per-submit reads it
+     * right after swapBuffers(), and the tail bookkeeping between must not move the row. */
+    void noteRealSwapAt(double returnedStageTime);
     /* The ONE manual swap site (real swap path 2 of 3): swaps a frame painted outside Qt's paint-event cycle
      * (grabPresentedFramebufferIfActive, paintPendingNowIfActive) and records it. Context already current. */
     static void swapOutsidePaintEventAndRecord(GpuDisplayWindow *win, QOpenGLContext *glContext);

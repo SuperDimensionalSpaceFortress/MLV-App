@@ -389,8 +389,15 @@ void GpuDisplayWindow::noteRealSwap()
     // Closed session (past the gate, or no session begun yet): a queued or
     // screenshot-capture swap must not be attributed to a finished session.
     if ( !g_swapTelemetrySessionActive ) return;
+    noteRealSwapAt( mlv_stage_timing_now() );
+}
 
-    const double qpcMs = mlv_stage_timing_now() * 1000.0;
+void GpuDisplayWindow::noteRealSwapAt(double returnedStageTime)
+{
+    if ( !swapTelemetryEnabled() ) return;
+    if ( !g_swapTelemetrySessionActive ) return;
+
+    const double qpcMs = returnedStageTime * 1000.0;
     const quint64 swapSerial = ++m_swapTelemetryCounters.swapCount;
     const QString utc = QDateTime::currentDateTimeUtc().toString( Qt::ISODateWithMs );
 
@@ -1987,7 +1994,7 @@ bool GpuDisplayWindow::setPresentedAmazePostWbTexture(
         if ( swapTelemetryEnabled() )
         {
             noteSwapCall(swapCallMs);
-            noteRealSwap();
+            noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);
         }
         paintedSynchronously = true;
     }
@@ -2679,7 +2686,7 @@ bool GpuDisplayWindow::setPresentedGpuPlaybackReconAmazePostWbTexture(
         if ( swapTelemetryEnabled() )
         {
             noteSwapCall(swapCallMs);
-            noteRealSwap();
+            noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);
         }
         paintedSynchronously = true;
     }

@@ -132,6 +132,23 @@ TEST(PlaybackFrameHandoff, TheFirstStopOfASessionCountsAndAnOpenPlayEndsWhenItsS
     ASSERT_TRUE( trace.stopMs( 300.0 ) == 300.0 );
 }
 
+TEST(PlaybackFrameHandoff, ACutInThatMovedStaysMovedUntilTheNextSession)
+{
+    Recorder trace;
+    trace.noteCutInMoved();
+    ASSERT_FALSE( trace.cutInMoved() );
+    trace.begin( true );
+    ASSERT_FALSE( trace.cutInMoved() );
+    trace.noteCutInMoved();
+    trace.noteCutInMoved();   // moved back
+    ASSERT_TRUE( trace.cutInMoved() );
+    trace.begin( false );
+    trace.noteCutInMoved();
+    ASSERT_FALSE( trace.cutInMoved() );
+    trace.begin( true );
+    ASSERT_FALSE( trace.cutInMoved() );
+}
+
 TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
 {
     Recorder trace;

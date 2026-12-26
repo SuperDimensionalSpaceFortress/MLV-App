@@ -47,7 +47,7 @@ def dated(text, handed=None, stop=427, closed=427):
             head, data = line.rstrip("\r\n").split(" data=")
             line = head + " data=" + ";".join(f"{row},0,{next(times)}" for row in data.split(";")) + "\r\n"
         out.append(line.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 "
-                                                       f"closed_qpc_ms={closed}.000 closed_cut_in=1 "))
+                                                       f"closed_qpc_ms={closed}.000 closed_cut_in=1 cut_in_moved=0 "))
     return "".join(out)
 
 
@@ -682,6 +682,92 @@ class LogsOfTheRealApp(unittest.TestCase):
             else:
                 with self.assertRaises(ValueError):
                     record_fields(line, 3)
+
+
+def painted(swaps, ring, stop=160, gate=216):
+    """A Play of the frames 14 and 15 from 86 ms, with these swaps (ms, serial) and the totals the app derives from them: a swap
+    is a new frame when its serial is above every one before it (GpuWindowSwapTelemetryPolicy::isNewFrameSwap)."""
+    base = retime(log(2), stop - 86).replace(
+        "handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 closed_qpc_ms={stop}.000 ")
+    prefix = base.split("playback_smoke.", 1)[0]
+    times = [t for t, _ in swaps]
+    fresh = [t for i, (t, s) in enumerate(swaps) if all(s > old for _, old in swaps[:i])]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    frame_gaps = [b - a for a, b in zip(fresh, fresh[1:])] + [gate - fresh[-1]]
+    at = gaps.index(max(gaps)) + 1
+    totals = (f"playback_smoke.gpu_window_swaps session=1 window_active=1 telemetry_enabled=1 swaps={len(swaps)} max_gap_ms={max(gaps)}.000 "
+              f"max_gap_before_serial={at} max_gap_after_serial={at + 1} frames_presented=2 swaps_minus_frames_presented={len(swaps) - 2} "
+              f"head_gap_ms={times[0] - 80}.000 tail_gap_ms={gate - times[-1]}.000 swap_fps={1000 * len(gaps) / (times[-1] - times[0]):.3f} "
+              f"new_frame_swap_fps={1000 * len(fresh) / (gate - fresh[0]):.3f} "
+              f"new_frame_p95_gap_ms={sorted(frame_gaps)[(95 * len(frame_gaps) - 1) // 100]}.000 superseded_before_paint=0 "
+              f"new_frame_swaps={len(fresh)} new_frame_max_gap_ms={max(frame_gaps)}.000")
+    if ring:
+        rows = [f"{i},{t}.000,{s},1" for i, (t, s) in enumerate(swaps, 1)]
+        tags = [f"playback_smoke.swap_ring session=1 seen={len(rows)} rows={len(rows)} cols=serial,qpc_ms,presented_serial,valid"]
+        tags += [f"playback_smoke.swap_batch session=1 first={i} data=" + ";".join(rows[i:i + 8]) for i in range(0, len(rows), 8)]
+        return base + "".join(prefix + tag + "\r\n" for tag in (*tags, totals))
+    first, rest = base.split("\r\n", 1)
+    events = "".join(f"{prefix}gpu_window.swap session=1 serial={i} qpc_ms={t}.000 utc=2026-12-23T00:44:57.705Z presented_serial={s} "
+                     "presented_serial_valid=1\r\n" for i, (t, s) in enumerate(swaps, 1))
+    return first + "\r\n" + events + rest + prefix + totals + "\r\n"
+
+
+class ARepaintOfTheFrameFromBeforePlay(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r13, review finding A4. Play starts with the paused frame (13) still in the window, and its
+    serials begin at 14."""
+
+    OPTIONS = dict(require_swap_trace=True, require_stop_clock=True)
+
+    def swaps_of(self, swaps, ring, **times):
+        return inspect(painted(swaps, ring, **times), **self.OPTIONS)["window_swap_trace"]
+
+    def test_it_is_left_out_of_the_counts_and_the_join(self):
+        for ring in (False, True):
+            with self.subTest(ring=ring):
+                trace = self.swaps_of([(92, 13), (100, 14), (150, 15)], ring)
+                self.assertEqual(trace.pop("repaints_before_first_frame"), 1)
+                self.assertEqual(trace, self.swaps_of([(100, 14), (150, 15)], ring))
+                self.assertEqual((trace["swaps"], trace["repaints"], trace["playback_window"]["play_to_first_swap_ms"]), (2, 0, 14))
+
+    def test_every_figure_is_the_one_of_the_play_alone(self):
+        import random
+        rng = random.Random(1185)
+        for _ in range(400):
+            ring, stop = rng.random() < .5, rng.randint(180, 300)
+            early = sorted(rng.sample(range(86, 120), rng.randint(1, 9)))
+            serials = sorted(rng.choices((11, 13), k=len(early)))
+            later = sorted(rng.sample(range(121, stop), rng.randint(2, 20)))
+            second = rng.randint(1, len(later) - 1)
+            play = [(t, 14 if i < second else 15) for i, t in enumerate(later)]
+            times = dict(stop=stop, gate=stop + rng.randint(0, 300))
+            with self.subTest(early=early, play=play, **times):
+                trace = self.swaps_of([*zip(early, serials), *play], ring, **times)
+                self.assertEqual(trace.pop("repaints_before_first_frame"), len(early))
+                self.assertEqual(trace, self.swaps_of(play, ring, **times))
+
+    def test_everything_else_is_still_refused(self):
+        good = [(92, 13), (100, 14), (150, 15)]
+        for ring in (False, True):
+            text = painted(good, ring)
+            for name, bad in dict(
+                    repainted_later=painted([(92, 13), (100, 14), (120, 13), (150, 15)], ring),
+                    only_later=painted([(100, 14), (120, 13), (150, 15)], ring),
+                    older_after_newer=painted([(90, 13), (92, 12), (100, 14), (150, 15)], ring),
+                    a_frame_nobody_submitted=painted([(100, 14), (120, 16), (150, 17)], ring),
+                    not_below_the_floor=text.replace("start_serial=14", "start_serial=13"),
+                    a_frame_missing=painted([(92, 13), (100, 14), (150, 14)], ring),
+                    count_without_it=text.replace("new_frame_swaps=3", "new_frame_swaps=2"),
+                    count_of_none=painted(good[1:], ring).replace("new_frame_swaps=2", "new_frame_swaps=3"),
+                    totals_of_the_play_alone=text.replace("swaps=3 ", "swaps=2 "),
+                    before_play=painted([(85, 13), (100, 14), (150, 15)], ring)).items():
+                with self.subTest(name=name, ring=ring), self.assertRaises(ValueError):
+                    inspect(bad, **self.OPTIONS)
+
+    def test_a_stale_row_of_this_play_is_still_an_issue_and_still_joined(self):
+        for ring in (False, True):
+            result = inspect(painted([(100, 14), (150, 15)], ring).replace("start_serial=14", "start_serial=15"), **self.OPTIONS)
+            self.assertEqual(result["issue_counts"], {"stale_serial": 1})
+            self.assertEqual(result["window_swap_trace"], self.swaps_of([(100, 14), (150, 15)], ring))
 
 
 class RecordsThatCannotHoldTogether(unittest.TestCase):

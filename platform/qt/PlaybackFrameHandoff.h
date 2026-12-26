@@ -116,6 +116,7 @@ public:
         m_seen = 0;
         m_enabled = enabled;
         m_stopped = false;
+        m_cutInMoved = false;
         if( enabled ) m_rows.reserve( limit );
     }
 
@@ -128,6 +129,10 @@ public:
         m_stopMs = qpcMs;
     }
     double stopMs( double closedMs ) const { return m_stopped ? m_stopMs : closedMs; }
+
+    // The cut-in changed during the session. It stays set, also when the user puts the old value back.
+    void noteCutInMoved() { if( m_enabled ) m_cutInMoved = true; }
+    bool cutInMoved() const { return m_cutInMoved; }
 
     bool enabled() const { return m_enabled; }
     std::uint64_t seen() const { return m_seen; }
@@ -169,6 +174,7 @@ private:
     bool m_enabled = false;
     std::uint64_t m_seen = 0;
     bool m_stopped = false;
+    bool m_cutInMoved = false;
     double m_stopMs = 0.0;
     std::vector<Row> m_rows;
 };

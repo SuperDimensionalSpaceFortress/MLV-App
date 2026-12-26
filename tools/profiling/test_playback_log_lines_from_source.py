@@ -157,41 +157,63 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
             self.assertEqual(audit(lines, **self.CPU), audit(run(), **self.CPU))
 
     STAMP = "m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );"
-    # Each way to stop that can wait before Play is off: where its code starts and ends, the condition of its stamp, and
-    # the calls that can wait. The fence waits up to 5 ms, setPaused() takes a lock, and the seek runs its slots.
-    STOPS = {"toggle": ("void MainWindow::on_actionPlay_toggled(bool checked)", "\n}\n", "if( !checked ) ",
-                        ("m_sessionThumbnailLookAssistWorker.setPaused(", "invalidateSyncSession()")),
-             "stop button": ("void MainWindow::on_actionStop_triggered()", "\n}\n", "if( stopWasPlaying ) ",
-                             ("ui->horizontalSliderPosition->setValue(", "invalidateSyncSession()")),
-             "clip end": ("//Stop on last frame of clip", "ui->actionPlay->setChecked( false );", "", ("invalidateSyncSession()",))}
+    OFF = "ui->actionPlay->setChecked( false );"
+    TOGGLE = "void MainWindow::on_actionPlay_toggled(bool checked)"
+    # What a way to stop does before it switches Play off, up to OFF. The pause button switches it off at once.
+    WAYS = {"pause": None, "stop button": "void MainWindow::on_actionStop_triggered()", "clip end": "//Stop on last frame of clip"}
+    # The calls that can wait: the fence up to 5 ms, setPaused() for a lock, and the seek runs its slots.
+    WAITS = ("m_sessionThumbnailLookAssistWorker.setPaused(", "invalidateSyncSession()", "ui->horizontalSliderPosition->setValue(")
 
-    def stop_code(self, name):
-        first, last, condition, waits = self.STOPS[name]
-        body = MAIN[MAIN.index(first):]
-        body = body[:body.index(last)]
-        self.assertEqual(body.count(condition + self.STAMP), 1, "no stamp on this way to stop")
-        return body, body.index(condition + self.STAMP), waits
+    def toggle_code(self):
+        body = MAIN[MAIN.index(self.TOGGLE):]
+        return body[:body.index("\n}\n")]
 
-    def test_the_stop_is_stamped_before_the_work_that_stopping_does(self):
-        for name in self.STOPS:
-            with self.subTest(stop=name):
-                body, stamp, waits = self.stop_code(name)
-                later = waits + (("invalidatePlaybackPrepForDisplayChange(", "drainPendingRetainedBayerReleases()",
-                                  "finishPlaybackSmokeTelemetry(") if name == "toggle" else ())
-                for call in later:
-                    self.assertLess(stamp, body.index(call), call)
+    def recorded_stop(self, way, wait):
+        """(the stop the app records, the moment Play is off), in microseconds. The order of the calls comes from the source;
+        every call that can wait takes `wait`, and the first stamp of a session is kept."""
+        before = MAIN[MAIN.index(self.WAYS[way]):] if self.WAYS[way] else self.OFF
+        before = before[:before.index(self.OFF)]
+        clock, stamp, off = 0, None, None
+        for code in (before, self.toggle_code()):
+            if code is not before:
+                off = clock
+            calls = sorted((m.start(), text) for text in ("m_playbackHandoffs.noteStop(", *self.WAITS) for m in re.finditer(re.escape(text), code))
+            for _, text in calls:
+                if text in self.WAITS:
+                    clock += wait
+                elif stamp is None:
+                    stamp = clock
+        return stamp, off
+
+    def test_the_recorded_stop_is_the_moment_play_is_switched_off_whatever_waits(self):
+        # Review finding A3. Each wait takes 0 to 6 ms (the fence allows 5), before the switch-off and after it.
+        for way in self.WAYS:
+            with self.subTest(way=way):
+                stops = [self.recorded_stop(way, wait) for wait in range(0, 6_001, 250)]
+                self.assertEqual([stamp - off for stamp, off in stops], [0] * 25)
+
+    def test_there_is_one_stop_stamp_and_with_the_record_off_it_reads_no_clock(self):
+        # Review finding A1. The arguments of a call are evaluated before the recorder can refuse it.
+        self.assertEqual(re.findall(r"[^\n]*m_playbackHandoffs\.noteStop\([^\n]*", MAIN),
+                         ["    if( !checked && m_playbackHandoffs.enabled() ) " + self.STAMP])
+        toggle = self.toggle_code()
+        for call in (*self.WAITS[:2], "invalidatePlaybackPrepForDisplayChange(", "drainPendingRetainedBayerReleases()",
+                     "finishPlaybackSmokeTelemetry("):
+            self.assertLess(toggle.index(self.STAMP), toggle.index(call), call)
         self.assertIn(".arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 )\n", MAIN)
 
-    def test_no_wait_while_stopping_turns_a_short_pause_into_a_long_gap(self):
-        # The order of the calls comes from the source; the clock is made up. The last frame is 78 to 88 ms old when the stop
-        # begins (two periods at 23.976 fps are 83.4 ms) and each call that can wait takes 0 to 6 ms (the fence allows 5).
-        for name in self.STOPS:
-            with self.subTest(stop=name):
-                body, stamp, waits = self.stop_code(name)
-                before = sum(body.index(call) < stamp for call in waits)
-                wrong = [(age, wait) for age in range(78_000, 88_001, 250) for wait in range(0, 6_001, 250)
-                         if handoffs.long_frame_gap(age + before * wait, 23_976) != handoffs.long_frame_gap(age, 23_976)]
-                self.assertEqual(wrong, [])
+    def test_a_swap_painted_at_the_submission_is_dated_when_it_returned(self):
+        # Review finding A6. Between the return of the swap and the record lies the app's own bookkeeping, which can wait.
+        sites = [WINDOW[m.end():][:1600] for m in re.finditer(re.escape("glContext->swapBuffers(this);\n"), WINDOW)]
+        self.assertEqual(len(sites), 2)
+        for site in sites:
+            record = re.search(r"noteRealSwap(?:At)?\([^\n]*\);", site)
+            self.assertEqual(record[0], "noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);")
+            self.assertRegex(site, r"^\s*m_lastPresentTailTiming\.swap_return_stage_time = mlv_stage_timing_now\(\);")
+        body = WINDOW[WINDOW.index("void GpuDisplayWindow::noteRealSwapAt(double returnedStageTime)"):]
+        body = body[:body.index("\n}\n")]
+        self.assertIn("const double qpcMs = returnedStageTime * 1000.0;", body)
+        self.assertNotIn("mlv_stage_timing_now()", body)
 
     def test_the_smoke_runner_starts_the_app_without_an_inherited_switch(self):
         runner = (QT.parents[1] / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
@@ -318,8 +340,20 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         self.assertIsNone(travel(log("closed_cut_in=7", 8, 9)))     # moved, and the slider stands elsewhere
         self.assertIsNone(travel([line.replace(" closed_cut_in=1", "") for line in log("closed_cut_in=1", 8, 9)]))
         self.assertEqual(travel(log("closed_cut_in=1", 8, 9)), round(8_000_000 / 327_900, 3))
-        # The app prints the live box, which is where the toolbar Stop seeks to.
-        self.assertIn(".arg( ui->spinBoxCutIn->value() );", MAIN[MAIN.index("closed_cut_in=%8"):][:900])
+        # Review finding A2 of r12: moved and moved back. It stands where it stood, and only the app's flag tells.
+        line = log("closed_cut_in=1", 8, 9)
+        self.assertIsNone(travel([part.replace(" cut_in_moved=0", " cut_in_moved=1") for part in line]))
+        self.assertIsNone(travel([part.replace(" cut_in_moved=0", "") for part in line]))
+        for flag in ("2", "", "00", "yes"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "invalid cut-in flag"):
+                travel([part.replace(" cut_in_moved=0", " cut_in_moved=" + flag) for part in line])
+        # The app prints the live box, which is where the toolbar Stop seeks to, and the flag that every move of the box sets.
+        printed = MAIN[MAIN.index("closed_cut_in=%8 cut_in_moved=%9"):][:1100]
+        self.assertRegex(printed, r"\.arg\( ui->spinBoxCutIn->value\(\) \)[^\n]*\n\s*\.arg\( m_playbackHandoffs\.cutInMoved\(\) \? 1 : 0 \);")
+        handler = MAIN[MAIN.index("void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)"):]
+        handler = handler[:handler.index("\n}\n")]
+        self.assertRegex(handler, r"const bool cutInMoved = m_cutInSeen\.moved\( ui->spinBoxCutIn->value\(\) \);\s*"
+                                  r"if\( cutInMoved \) m_playbackHandoffs\.noteCutInMoved\(\);")
 
     def test_the_frame_whose_own_finish_stops_play_gets_its_row(self):
         # Review finding A1. The tail tick of finishPresentedFrame() can stop Play, and the stop closes the session, so the
@@ -349,10 +383,10 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         self.assertIsNone(app["timeline_fps_after_first_present"])
 
     def test_after_the_seek_of_the_toolbar_stop_the_travel_is_unknown(self):
-        # on_actionStop_triggered() stamps the stop, then puts the slider on cut-in. The position can then be at or past the
+        # on_actionStop_triggered() puts the slider on cut-in, then switches Play off. The position can then be at or past the
         # last frame shown: two frames of source 0, or a Play that began before cut-in. Neither is travel of that Play.
         body = MAIN[MAIN.index("void MainWindow::on_actionStop_triggered()"):]
-        self.assertLess(body.index("m_playbackHandoffs.noteStop("), body.index("ui->horizontalSliderPosition->setValue( cutInFrame );"))
+        self.assertLess(body.index("ui->horizontalSliderPosition->setValue( cutInFrame );"), body.index("ui->actionPlay->setChecked( false );"))
         for name, cut_in, shown, moved in (("both frames are source 0", 1, 0, 0), ("Play began before cut-in", 100, 1, 99)):
             rate = f"{1000 * max(0, moved - 1) / 41:.3f}"
             lines = []

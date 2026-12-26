@@ -15384,7 +15384,6 @@ void MainWindow::playbackHandling(int timeDiff)
                     && hasNextVisibleClipInSession();
                 //Stop on last frame of clip
                 // r13 (pass r13 A1): the sync session is fenced before Play turns off (the toggle fences again)
-                m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );   // before the fence, which can wait
                 m_pAudioPlayback->invalidateSyncSession();
                 ui->actionPlay->setChecked( false );
                 m_pAudioPlayback->stop(); //Stop audio immediately, that is faster on Linux
@@ -29381,7 +29380,6 @@ void MainWindow::on_actionStop_triggered()
         // keeps its count across Stop's own seek to cut-in (its valueChanged restarts the run); pressed while stopped it is a plain
         // seek, restarted disarmed even when the slider is already on cut-in (no valueChanged).
         const bool stopWasPlaying = ui->actionPlay->isChecked();
-        if( stopWasPlaying ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );   // before the seek and the fence, which can wait
         const playback_info_label::DropFrameRunCount runBeforeStopSeek = m_dropFrameRun;
         const int cutInFrame = PlayerTransportToolbar::stopTargetFrame( ui->spinBoxCutIn->value(), getMlvFrames( m_pMlvObject ) );
         ui->horizontalSliderPosition->setValue( cutInFrame );
@@ -40052,12 +40050,13 @@ void MainWindow::finishPlaybackSmokeTelemetry( const char *reason )
         const auto session = static_cast<qulonglong>( m_playbackSmokeSessionId );
         // Share the original Play interval with the swap audit. Closed is the
         // summary's own end. The swap summary gate comes later still.
-        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6 closed_qpc_ms=%7 closed_cut_in=%8" )
+        qInfo().noquote() << QStringLiteral( "playback_smoke.handoffs session=%1 seen=%2 rows=%3 cols=%4 start_qpc_ms=%5 stop_qpc_ms=%6 closed_qpc_ms=%7 closed_cut_in=%8 cut_in_moved=%9" )
             .arg( session ).arg( static_cast<qulonglong>( m_playbackHandoffs.seen() ) )
             .arg( static_cast<qulonglong>( m_playbackHandoffs.size() ) ).arg( QLatin1String( Handoffs::columns() ) )
             .arg( m_playbackSmokeStartTime * 1000.0, 0, 'f', 3 )
             .arg( m_playbackHandoffs.stopMs( now * 1000.0 ), 0, 'f', 3 ).arg( now * 1000.0, 0, 'f', 3 )
-            .arg( ui->spinBoxCutIn->value() );   // the toolbar Stop seeks here, not to the cut-in of the start line
+            .arg( ui->spinBoxCutIn->value() )   // the toolbar Stop seeks here, not to the cut-in of the start line
+            .arg( m_playbackHandoffs.cutInMoved() ? 1 : 0 );   // a cut-in moved and moved back closes on the start's value
         for( size_t first = 0; first < m_playbackHandoffs.size(); first += Handoffs::batchSize )
             qInfo().noquote() << QStringLiteral( "playback_smoke.handoff_batch session=%1 first=%2 data=%3" )
                 .arg( session ).arg( static_cast<qulonglong>( first ) )
@@ -41395,9 +41394,9 @@ bool MainWindow::primePlaybackCacheOnPlayStart( void )
 //Play button toggled (by program)
 void MainWindow::on_actionPlay_toggled(bool checked)
 {
-    // PLAYBACK-FRAME-HANDOFF-LAND-1 r5: the Play stop is stamped before anything that can wait (the lock in setPaused(), the fence below
-    // for up to 5 ms). It is stored here directly: noteStop() keeps one number, the first of a session, and never waits, locks or allocates
-    if( !checked ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r13: the one Play stop stamp. Every way to stop switches the action off, which lands here at once,
+    // before anything here that can wait (the lock in setPaused(), the fence below for up to 5 ms). With the record off no clock is read
+    if( !checked && m_playbackHandoffs.enabled() ) m_playbackHandoffs.noteStop( mlv_stage_timing_now() * 1000.0 );
     if( checked ) m_sessionPlayOrigin.started();
     m_sessionThumbnailLookAssistWorker.setPaused( checked );
     if( checked && !m_dynamicLookAssistSampler.isSamplingInFlight() )
@@ -46538,6 +46537,7 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
     // r9 (sol DC-07): setSliders (Reset Receipt) also calls this directly with an unchanged cut, so focus alone is not an edit:
     // the box's own value is observed on every run, and only a moved one restarts the run.
     const bool cutInMoved = m_cutInSeen.moved( ui->spinBoxCutIn->value() );
+    if( cutInMoved ) m_playbackHandoffs.noteCutInMoved();
     if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
 
     //Refresh Timecode Label

@@ -26,7 +26,8 @@ For new GPU runs use --require-swap-trace --require-stop-clock. The nested
 playback_window measures first swap through Play stop, including a genuine
 terminal pause. The original gate-based metrics also include summary overhead.
 Play stop is the moment Play was switched off, or the moment the session closed when Play went on
-for window captures. Work the app does between the two is in the gate time, not in the pause.
+for window captures. Work the app does between the two is in the gate time, not in the pause. What it does before it
+switches Play off (the toolbar Stop's seek, the audio fence) is still in the pause, as Play is then still on.
 A frame first painted after Play stop is outside playback_window; painted_after_play_stop counts such frames.
 A tick of the last frame's own finish can stop Play. The app then still writes that frame's row, so its count time lies after
 the stop and its hand-over before it. The finish-part timings of that one frame are missing from the app's averages.
@@ -38,7 +39,10 @@ A log without handoff_us gives null for all of these, whatever other times it ho
 timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
 the first wait at that count. It is null where the travel, read when the session closes, need not be the travel up to the
 stop: a frame was handed over after the stop, the slider stands before the last frame shown or on cut-in, where the toolbar
-Stop puts it, or cut-in moved during Play. A log that does not say where cut-in stood at the close gives null too.
+Stop puts it, or cut-in moved during Play, also when it was put back. A log that does not say so, or does not say where
+cut-in stood at the close, gives null too.
+Qt can repaint the frame of before Play until the first new one is painted. Its serial is below start_serial. Such swaps
+are checked with the app's totals and then left out of every figure; repaints_before_first_frame counts them.
 A null figure is unknown; take it from no other field.
 These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
@@ -225,7 +229,8 @@ def presentation_window(summary, timing, n, clock, handed, cut_in):
         after = sum(t > stop + 1 for t in handed)
         presented = round((n - after - 1) * 1_000_000 / window, 3)
         # The travel is read when the session closes, after the stop. In the app one unbroken call leads from the stop to
-        # that read, and only the toolbar Stop moves the slider in it, to cut-in. A slider that stands there says nothing.
+        # that read. Only the toolbar Stop moves the slider, to cut-in, just before it switches Play off. A slider that
+        # stands there says nothing.
         counted = stop - start - first
         position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
         if (not after and counted > 1 and cut_in is not None and position is not None
@@ -295,15 +300,15 @@ def source_jump_timing(sources, intervals, native_mfps):
                 skipped_elsewhere=elsewhere, unknown_transitions=unknown, largest_jump=largest)
 
 
-def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
+def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, floor):
     require(totals.get("window_active") == totals.get("telemetry_enabled") == "1",
             "inactive swap telemetry")
     count = len(events)
     require(count >= len(serials) and totals.get("swaps") == str(count)
-            and totals.get("frames_presented") == totals.get("new_frame_swaps") == str(len(serials))
+            and totals.get("frames_presented") == str(len(serials))
             and totals.get("swaps_minus_frames_presented") == str(count - len(serials))
             and totals.get("superseded_before_paint") == "0", "swap totals disagree")
-    frames, times, gaps = [], [], []
+    frames, times, gaps, early = [], [], [], 0
     for i, event in enumerate(events, 1):
         require(event.get("serial") == str(i) and event.get("presented_serial_valid") == "1",
                 "missing or invalid swap")
@@ -317,8 +322,13 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
         serial = number(event.get("presented_serial", ""))
         if not frames or serial != frames[-1][0]:
             frames.append((serial, now))
-    require([s for s, _ in frames] == serials and serials[0] > 0
-            and all(a < b for a, b in zip(serials, serials[1:])), "swap and request serials disagree")
+        early += serial < min(floor, serials[0])
+    # The app counts the first swap of a serial above all before it as a new frame, also one from before this Play.
+    painted = [serial for serial, _ in frames]
+    old = sum(serial < min(floor, serials[0]) for serial in painted)
+    require(totals.get("new_frame_swaps") == str(len(serials) + old), "swap totals disagree")
+    require(painted[old:] == serials and painted[0] > 0
+            and all(a < b for a, b in zip(painted, painted[1:])), "swap and request serials disagree")
     if not compact:
         # The summary copies its first and last time from these events. A ring carries no such time to compare.
         for key, event in (("first_swap_utc", events[0]), ("last_swap_utc", events[-1])):
@@ -331,22 +341,32 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
             "inconsistent swap gap")
     # The published new-frame maximum also includes the interval to the stop gate.
     intervals = [b[1] - a[1] for a, b in zip(frames, frames[1:])]
-    worst = max(intervals)
-    idx = intervals.index(worst)
     last_to_gate = thousandths(totals.get("tail_gap_ms", ""))
     tail = last_to_gate + times[-1] - frames[-1][1]
     gated = thousandths(totals.get("new_frame_max_gap_ms", ""))
-    require(abs(max(worst, tail) - gated) <= 2, "inconsistent new frame gap")
+    require(abs(max(intervals + [tail]) - gated) <= 2, "inconsistent new frame gap")
     gated_p95 = thousandths(totals.get("new_frame_p95_gap_ms", ""))
     require(abs(p95(intervals + [tail]) - gated_p95) <= 2, "inconsistent new frame p95")
     span = times[-1] - times[0]
     swap_rate = checked_fps(totals.get("swap_fps", ""), count - 1, span, 1)
     gated_rate = checked_fps(totals.get("new_frame_swap_fps", ""), len(frames),
                              span + last_to_gate, 2)
+    extra = {}
+    began = times[0]
+    reset = began - thousandths(totals.get("head_gap_ms", ""))
+    if early:
+        # The app's totals are checked. What is reported starts at the first frame of this Play.
+        frames, intervals, times, gaps = frames[old:], intervals[old:], times[early:], gaps[early:]
+        count = len(times)
+        extra["repaints_before_first_frame"] = early
     interior = frames[-1][1] - frames[0][1]
     require(interior > 1, "indeterminate new frame span")
-    extra = {}
-    reset = times[0] - thousandths(totals.get("head_gap_ms", ""))
+    if early:
+        maximum, gated, gated_p95 = max(gaps), max(intervals + [tail]), p95(intervals + [tail])
+        swap_rate = round((count - 1) * 1_000_000 / (times[-1] - times[0]), 3)
+        gated_rate = round(len(frames) * 1_000_000 / (times[-1] + last_to_gate - times[0]), 3)
+    worst = max(intervals)
+    idx = intervals.index(worst)
     if clock is not None:
         start, stop, closed = clock
         # The app resets the swap counters just before Play. Three rounded values can disagree by one microsecond.
@@ -355,7 +375,7 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps):
         # Subtracting independently rounded millisecond values can leave
         # one microsecond of disagreement at an exactly coincident gate.
         gate = times[-1] + last_to_gate
-        require(start <= times[0] and times[-1] <= closed <= gate + 1,
+        require(start <= began and times[-1] <= closed <= gate + 1,
                 "swap events outside Play or stop after summary gate")
         overhead = gate - stop
         # A last frame can still be painted while the app handles the stop. It is no part of the Play window.
@@ -490,8 +510,11 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     required = {"session", "rows", "seen", "cols"}
     clock, handed = None, []
     # Where the toolbar Stop seeks to is the cut-in of that moment. The start line holds the one of the Play start.
-    cut_in = low if number(header.get("closed_cut_in", "0")) == low + 1 else None
-    if set(header) - {"closed_cut_in"} == required | {"start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"}:
+    # One moved and moved back stands where it stood, so the app also says whether it moved.
+    moved = header.get("cut_in_moved")
+    require(moved in (None, "0", "1"), "invalid cut-in flag")
+    cut_in = low if number(header.get("closed_cut_in", "0")) == low + 1 and moved == "0" else None
+    if set(header) - {"closed_cut_in", "cut_in_moved"} == required | {"start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"}:
         clock = tuple(thousandths(header[key]) for key in ("start_qpc_ms", "stop_qpc_ms", "closed_qpc_ms"))
         require(clock[0] < clock[1] <= clock[2] and
                 abs(clock[2] - clock[0] - thousandths(summary.get("elapsed_ms", ""))) <= 1,
@@ -612,7 +635,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         extra["trace_source"] = "post_stop_ring" if compact else "verbose"
         require(pipeline == "gpu_texture_no_readback" and tag == "gpu_window_swaps", "missing GPU swap trace")
         extra["window_swap_trace"] = swap_trace(
-            events, trace, serials, sources, compact, clock, thousandths(summary["native_fps"]))
+            events, trace, serials, sources, compact, clock, thousandths(summary["native_fps"]), floor)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     check_side_records(side, shown, summary)

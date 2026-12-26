@@ -817,7 +817,8 @@ TEST(GpuWindowSwapWiring, ReconAmazeSubmitPaintsSynchronouslyBehindTheExposedVal
     ASSERT_TRUE(guardAt >= 0);
     const int paintAt = body.indexOf(QStringLiteral("paintGL();"), guardAt);
     const int swapAt = body.indexOf(QStringLiteral("glContext->swapBuffers(this);"), guardAt);
-    const int noteAt = body.indexOf(QStringLiteral("noteRealSwap();"), guardAt);
+    // PLAYBACK-FRAME-HANDOFF-LAND-1 r13 (A6): recorded with the time read when this swap returned
+    const int noteAt = body.indexOf(QStringLiteral("noteRealSwapAt(m_lastPresentTailTiming.swap_return_stage_time);"), guardAt);
     ASSERT_TRUE(paintAt > guardAt);
     ASSERT_TRUE(swapAt > paintAt);
     ASSERT_TRUE(noteAt > swapAt);
