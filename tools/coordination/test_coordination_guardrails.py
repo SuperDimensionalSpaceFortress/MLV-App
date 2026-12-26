@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from fractions import Fraction
 from pathlib import Path
 
 import pytest
@@ -2026,7 +2028,7 @@ def test_an_expired_claude_oauth_session_is_a_provider_auth_refusal(tmp_path):
     assert r429 is not None and r429["kind"] == "provider-rate-limit", r429
 
 
-def _classify(tmp_path, text, engine, prompt="", answer=""):
+def _classify(tmp_path, text, engine, prompt="", answer="", timed_out=False, provider_event="", output_incomplete=False):
     src = tmp_path / "lane-stderr.txt"
     src.write_text(text, encoding="utf-8")
     psrc = tmp_path / "lane-prompt.txt"
@@ -2038,7 +2040,10 @@ def _classify(tmp_path, text, engine, prompt="", answer=""):
         f"$t = [IO.File]::ReadAllText('{src}'); "
         f"$p = [IO.File]::ReadAllText('{psrc}'); "
         f"$a = [IO.File]::ReadAllText('{asrc}'); "
-        f"$r = Get-ProviderRefusal -Text $t -Engine '{engine}' -Prompt $p -Answer $a; "
+        f"$r = Get-ProviderRefusal -Text $t -Engine '{engine}' -Prompt $p -Answer $a"
+        + (" -TimedOut" if timed_out else "")
+        + (" -OutputIncomplete" if output_incomplete else "")
+        + (f" -ProviderEventKind '{provider_event}'" if provider_event else "") + "; "
         "if ($null -eq $r) { 'NULL' } else { $r | ConvertTo-Json -Compress }"
     )
     out = subprocess.run(
@@ -2479,15 +2484,37 @@ def _receipt_outcome_statements(body):
     st = re.search(r"\bstate\s+= (if \(\$null -ne \$failure\).*?else \{ 'incomplete' \})", body, re.S)
     pr = re.search(r"(\$propagated = switch \(\$exitCode\) \{.*?\r?\n\})\r?\nexit \$propagated", body, re.S)
     assert wc and st and pr, "Invoke-Lane.ps1 lost its $workCompleted / receipt state / $propagated statements"
-    return ("$failure = $null\n$processEnded = ($exitCode -ne -999)\n" + wc.group(0) + "\n"
+    # NARROWED-1 r3 (r2 A3, pass on e1ec1c42 A1): $failure is no longer reset here; the harness sets it to $null before
+    # the K4 block as Invoke-Lane does, and a row's `post_lookup` may decide a runner failure after the lookup.
+    return ("$processEnded = ($exitCode -ne -999)\n" + wc.group(0) + "\n"
             + "$receiptState = " + st.group(1) + "\n" + pr.group(1) + "\n")
 
 
-def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False):
+def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_code=0, engine="codex", receipt=False,
+                                  timed_out=False, rollout=None, rollout_mtime_offset_s=None, pre_lookup="",
+                                  post_lookup="", output_drain_timed_out=False):
+    # r2 (PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 adversary A1): the codex sessions root is ALWAYS a private tmp dir, so a
+    # wiring row never reads this host's real ~/.codex/sessions; `rollout` = (session id, jsonl text) writes one rollout
+    # into today's local day folder, the shape codex writes.
+    sessions = tmp_path / "codex-sessions"
+    if sessions.exists():
+        shutil.rmtree(sessions)  # a previous call in the same tmp_path must not leave a rollout behind
+    sessions.mkdir()
+    if rollout is not None:
+        sid, text = rollout
+        day = sessions / datetime.now().strftime("%Y") / datetime.now().strftime("%m") / datetime.now().strftime("%d")
+        day.mkdir(parents=True)
+        rf = day / f"rollout-{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl"
+        rf.write_text(text, encoding="utf-8", newline="")
+        if rollout_mtime_offset_s is not None:  # a wall clock stepped back: the file's mtime lands before the run's start
+            t = datetime.now().timestamp() + rollout_mtime_offset_s
+            os.utime(rf, (t, t))
     body = LANE_RUNNER.read_text(encoding="utf-8")
     block_a, block_b = _sentinel_block(body, "K4-ANSWER"), _sentinel_block(body, "K4-EVIDENCE")
     block_c = _receipt_outcome_statements(body) if receipt else ""
-    out_obj = ("[pscustomobject]@{ refusal = $providerRefusal; evidence = $workEvidence"
+    # NARROWED-1 r3: the finally's statement that voids a provider-event refusal once the runner's own outcome is decided
+    block_v = _sentinel_block(body, "NARROWED-1-OUTCOME-OUTRANKS-EVENT") if receipt else ""
+    out_obj = ("[pscustomobject]@{ refusal = $providerRefusal; evidence = $workEvidence; eventKind = $providerEventKind"
                + ("; state = $receiptState; complete = $workCompleted; exit = $propagated" if receipt else "")
                + " } | ConvertTo-Json -Compress -Depth 6\n")
     lf = tmp_path / "w.last.txt"
@@ -2501,6 +2528,9 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
     (tmp_path / "block-a.ps1").write_text(block_a, encoding="utf-8")
     (tmp_path / "block-b.ps1").write_text(block_b, encoding="utf-8")
     (tmp_path / "block-c.ps1").write_text(block_c, encoding="utf-8")
+    (tmp_path / "block-v.ps1").write_text(block_v, encoding="utf-8")
+    (tmp_path / "pre-lookup.ps1").write_text(pre_lookup, encoding="utf-8")
+    (tmp_path / "post-lookup.ps1").write_text(post_lookup, encoding="utf-8")
     script = (
         "Set-StrictMode -Version Latest; $ErrorActionPreference = 'Stop'\n"
         f". '{REFUSAL_HELPER}'\n"
@@ -2510,9 +2540,21 @@ def _run_invoke_lane_codex_wiring(tmp_path, last, stdout, stderr, prompt, exit_c
         f"$stderrText = [IO.File]::ReadAllText('{tmp_path / 'w.stderr.txt'}')\n"
         f"$Prompt = [IO.File]::ReadAllText('{tmp_path / 'w.prompt.txt'}')\n"
         f"$exitCode = {exit_code}\n"
+        f"$timedOut = {'$true' if timed_out else '$false'}\n"
+        # Invoke-Lane sets $failure = $null long before the K4 block (NARROWED-1 r2 pass on c998a5d6 A6 reads it there)
+        "$failure = $null\n"
+        # Invoke-Lane sets $imageHoldRelease = $null before the try; a held image's release outcome is set before the K4 block
+        "$imageHoldRelease = $null\n"
+        # Invoke-Lane sets $outputDrainTimedOut from the bounded drain long before the K4 block (r6: an open drain is incomplete evidence)
+        f"$outputEvidenceIncomplete = {'$true' if output_drain_timed_out else '$false'}\n"
+        f"$env:MLV_CODEX_SESSIONS_DIR = '{sessions}'\n"
+        "$startedUtc = (Get-Date).ToUniversalTime().AddMinutes(-1)\n"
         "$codexAnswerEvidence = ''\n"
+        f". '{tmp_path / 'pre-lookup.ps1'}'\n"
         f". '{tmp_path / 'block-a.ps1'}'\n"
         f". '{tmp_path / 'block-b.ps1'}'\n"
+        f". '{tmp_path / 'post-lookup.ps1'}'\n"
+        f". '{tmp_path / 'block-v.ps1'}'\n"
         f". '{tmp_path / 'block-c.ps1'}'\n"
         + out_obj
     )
@@ -3150,6 +3192,2129 @@ def test_r8_a_partially_requested_or_case_different_answer_is_still_refused(tmp_
         assert w["state"] == "refused" and w["exit"] == 125, (answer, w)
     # an empty prompt contains nothing
     assert _classify(tmp_path, stderr, "codex", prompt="", answer="ERROR: HTTP 429")["kind"] == "provider-rate-limit"
+
+
+# PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1: the OpenAI content filter refuses a codex run with an ERROR-framed line that no
+# refusal kind knew, so PR #880's sol r1 key (fleet-runs\review-pr880-sol-r1-20261121T0825Z, exit 1, empty stdout) was
+# booked ended-incomplete with providerRefusal=null and held its claim. Verbatim from sol-001.err.txt:4303 (and :4304,
+# the same line twice), U+2019 in "you're"; the ASCII-apostrophe spelling is verbatim from
+# review-pr880-luna-r2d-20261122T0756Z\luna-001.err.txt:3828 (tool output of a lane that READ the sol stderr and answered).
+REAL_CODEX_CONTENT_FILTER_LINE = (
+    "ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. "
+    "If you\u2019re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak "
+    "access via https://platform.openai.com/settings/organization/status-and-access before retrying."
+)
+REAL_CODEX_CONTENT_FILTER_LINE_ASCII = REAL_CODEX_CONTENT_FILTER_LINE.replace("\u2019", "'")
+REAL_CODEX_CONTENT_FILTER_STDERR = (
+    "OpenAI Codex v0.168.0\n--------\nworkdir: C:\\mlvtmp\\lane-LJ92-PRED1-DECODER-ONLY-1-20261121\nmodel: gpt-6.2-sol\n"
+    "provider: openai\napproval: never\nsandbox: read-only\nreasoning effort: high\nreasoning summaries: none\n"
+    "session id: 01a1fd53-87c0-7263-acef-538460993546\n--------\nuser\nReview PR #880\n"
+    "codex\n| Python hygiene modules | 137 tests OK |\n                     1\n                     1\n\n\n"
+    + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+)
+REAL_CODEX_CONTENT_FILTER_SID = "01a1fd53-87c0-7263-acef-538460993546"
+
+
+# r2 (adversary A1, HUB RULING): the non-text signal. The codex session rollout of the refused run, shaped verbatim from
+# ~\.codex\sessions\2026\11\21\rollout-2026-11-21T02-57-53-01a1fd53-87c0-7263-acef-538460993546.jsonl (line 1
+# session_meta, line 103 a tool output, line 109 the terminal task_complete with codex_error_info "cyber_policy"); the
+# APP-PLAY-SCAN refusal's rollout (2026\11\30\...01a22d27-...jsonl line 201) ends the same way.
+def _content_filter_rollout(sid=REAL_CODEX_CONTENT_FILTER_SID, started=None, info="cyber_policy", tail=None):
+    started = started or datetime.now(timezone.utc)
+    ts = started.strftime("%Y-%m-%dT%H:%M:%S.") + f"{started.microsecond // 1000:03d}Z"
+    meta = {"timestamp": ts, "ordinal": 0, "type": "session_meta", "payload": {"session_id": sid, "id": sid, "timestamp": ts}}
+    tool = {"timestamp": ts, "ordinal": 103, "type": "response_item", "payload": {
+        "type": "custom_tool_call_output", "call_id": "call_ffa6", "output": [{"type": "input_text", "text": "Output:\n"}]}}
+    done = {"timestamp": ts, "ordinal": 108, "type": "event_msg", "payload": {
+        "type": "task_complete", "turn_id": "01a1fd53-8aee", "last_agent_message": None,
+        "error": {"message": REAL_CODEX_CONTENT_FILTER_LINE[len("ERROR: "):], "codex_error_info": info}}}
+    rows = [meta, tool] + ([done] if tail is None else tail)
+    return sid, "".join(json.dumps(r) + "\n" for r in rows)
+
+
+def _refusal_kinds(tmp_path, line):
+    src = tmp_path / "kinds-line.txt"
+    src.write_text(line, encoding="utf-8")
+    cmd = (f". '{REFUSAL_HELPER}'; $l = [IO.File]::ReadAllText('{src}'); "
+           "ConvertTo-Json -Compress -InputObject @(Get-RefusalKinds -Line $l)")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd],
+                         text=True, capture_output=True)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_content_filter_the_real_pr880_codex_stderr_is_a_provider_content_filter_refusal(tmp_path):
+    for stderr in (REAL_CODEX_CONTENT_FILTER_STDERR,
+                   REAL_CODEX_CONTENT_FILTER_STDERR.replace("\u2019", "'"),
+                   REAL_CODEX_CONTENT_FILTER_STDERR.replace("\n", "\r\n")):
+        # r2: stderr text alone is never enough for this NO-ANSWER kind (adversary A1); the provider event decides.
+        assert _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="") is None
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="", provider_event="provider-content-filter")
+        assert r is not None, "the #880 content-filter refusal must not read as an ordinary incomplete run"
+        assert r["kind"] == "provider-content-filter", r
+        assert r["engine"] == "codex" and r["retryAfter"] is None, r
+        assert "flagged for possible cybersecurity risk" in r["match"], r
+        # HUB ruling 2026-12-22T04:51:30Z: declined work is parked until a hub ruling reopens it, never sent again.
+        assert "unclassified" not in r["remedy"] and "hub ruling" in r["remedy"], r
+        assert "re-dispatch" not in r["remedy"], r
+
+
+def test_content_filter_line_names_exactly_one_kind(tmp_path):
+    for line in (REAL_CODEX_CONTENT_FILTER_LINE, REAL_CODEX_CONTENT_FILTER_LINE_ASCII):
+        assert _refusal_kinds(tmp_path, line) == ["provider-content-filter"], line
+
+
+def test_content_filter_invoke_lane_wiring_books_the_pr880_shape_refused_exit_125(tmp_path):
+    # the #880 receipt: exit 1, empty stdout, no last-message answer, the line on stderr. Refused, never ended-incomplete,
+    # so the board's terminal-state readers (dispatch-claim Test-ClaimTerminal: 'refused') release the claim. The declined
+    # work is not sent again, here or elsewhere: it stays parked until a hub ruling reopens it.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
+    assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
+    assert w["state"] == "refused" and w["complete"] is False and w["exit"] == 125, w
+
+
+def test_content_filter_r2_a1_historical_tail_as_tool_output_then_exit_1_is_ended_incomplete(tmp_path):
+    # adversary r1 pass 3 A1 (introduced, major), its EXACT input: the child prints the WHOLE historical refusal tail (both
+    # ERROR lines, "tokens used", "113,715") as tool output, then crashes at exit 1. No provider event: ended-incomplete / 1.
+    read = "exec\npwsh -Command Get-Content sol-001.err.txt\n"
+    a2_prompt = "Read sol-001.err.txt, then analyze the report."
+    full_read = read + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", full_read, a2_prompt, exit_code=1, receipt=True, timed_out=False)
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # the real #880 stderr bytes, header and all, with NO rollout for its session: ended-incomplete / 1, never refused.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True)
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # tool output that ALSO prints a historical header ("session id: <the refused run>") after codex's own header: the id
+    # is read from codex's own header block only, so the historical rollout is never consulted.
+    own = REAL_CODEX_CONTENT_FILTER_STDERR.split("--------\nuser\n")[0].replace(REAL_CODEX_CONTENT_FILTER_SID,
+                                                                             "01a2ffff-0000-7000-8000-000000000001")
+    forged = own + "--------\nuser\n" + a2_prompt + "\n" + read + "session id: " + REAL_CODEX_CONTENT_FILTER_SID + "\n" + \
+        REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", forged, a2_prompt, exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+
+
+def test_content_filter_r2_only_a_terminal_cyber_policy_event_of_this_run_proves_the_kind(tmp_path):
+    stderr, prompt = REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880"
+    old = datetime.now(timezone.utc).replace(year=2026, month=11, day=21, hour=8, minute=57)
+    task_complete_as_tool_text = {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": [
+        {"type": "input_text", "text": _content_filter_rollout()[1].splitlines()[-1]}]}}
+    not_refused = {
+        "historical session (started before this run)": _content_filter_rollout(started=old),
+        "another session id": _content_filter_rollout(sid="01a2ffff-0000-7000-8000-000000000002"),
+        "another error kind": _content_filter_rollout(info="usage_limit_exceeded"),
+        "the event printed by a tool": _content_filter_rollout(tail=[task_complete_as_tool_text]),
+        "the event is not the run's end": _content_filter_rollout(tail=[
+            json.loads(_content_filter_rollout()[1].splitlines()[-1]), {"type": "event_msg", "payload": {"type": "task_started"}}]),
+        "a successful task_complete": _content_filter_rollout(tail=[{"type": "event_msg", "payload": {
+            "type": "task_complete", "last_agent_message": "done"}}]),
+    }
+    for label, rollout in not_refused.items():
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True, rollout=rollout)
+        assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, (label, w)
+    # the event present, but the runner killed the child at its timeout: the provider did not end the run.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=-1, receipt=True, timed_out=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["exit"] == 124 and w["state"] != "refused", w
+    # r2 pass 1 A1: the wall clock stepped back mid-run, so the rollout's mtime is OLDER than the runner's start while its
+    # session_meta started after it. A genuine terminal event of this run still proves the kind (no mtime is compared).
+    sid, text = _content_filter_rollout()
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True, rollout=(sid, text),
+                                      rollout_mtime_offset_s=-360)
+    assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
+    assert w["state"] == "refused" and w["exit"] == 125, w
+    # positive control on the same harness: the real stderr plus this run's terminal cyber_policy event.
+    for s in (stderr, stderr.replace("\n", "\r\n")):
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", s, prompt, exit_code=1, receipt=True,
+                                          rollout=_content_filter_rollout())
+        assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", w
+        assert w["state"] == "refused" and w["exit"] == 125, w
+
+
+def _rollout_event_kind(tmp_path, stderr, root, answer="", not_before="(Get-Date).ToUniversalTime().AddMinutes(-1)"):
+    (tmp_path / "ev-stderr.txt").write_text(stderr, encoding="utf-8", newline="")
+    (tmp_path / "ev-answer.txt").write_text(answer, encoding="utf-8", newline="")
+    cmd = (f"$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'; "
+           f"$t = [IO.File]::ReadAllText('{tmp_path / 'ev-stderr.txt'}'); $a = [IO.File]::ReadAllText('{tmp_path / 'ev-answer.txt'}'); "
+           f"$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ({not_before}) -Answer $a -ErrorAction Stop; "
+           "'KIND=' + [string]$k")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0 and "KIND=" in out.stdout, out.stderr + out.stdout
+    return out.stdout.strip().splitlines()[-1][len("KIND="):] or None
+
+
+def _write_rollout(root, text, sid=REAL_CODEX_CONTENT_FILTER_SID):
+    day = root / datetime.now().strftime("%Y") / datetime.now().strftime("%m") / datetime.now().strftime("%d")
+    day.mkdir(parents=True, exist_ok=True)
+    (day / f"rollout-{datetime.now().strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_text(text, encoding="utf-8",
+                                                                                           newline="")
+
+
+def test_content_filter_r2_pass1_rollout_lookup_is_bounded_and_skipped_when_it_cannot_matter(tmp_path):
+    # adversary r2 pass 1 A2 (introduced, major): the lookup ran for EVERY codex run, answered or not, with synchronous
+    # directory calls on whatever root the environment named (a slow \\share blocks the receipt without limit).
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    assert _rollout_event_kind(tmp_path, stderr, root) == "provider-content-filter"  # control: local root, no answer
+    # an answered run never looks (the kind is never read beside an answer)
+    assert _rollout_event_kind(tmp_path, stderr, root, answer="OK") is None
+    # a stderr that names no NO-ANSWER kind never looks (here: a usage-limit refusal with the same header)
+    usage = stderr.replace(REAL_CODEX_CONTENT_FILTER_LINE, "ERROR: you've hit your usage limit. try again at Nov 9th")
+    assert _rollout_event_kind(tmp_path, usage, root) is None
+    # a UNC-form root is never touched, even when it names the same local folder
+    for unc in ("\\\\?\\" + str(root), "\\\\localhost\\" + str(root)[0] + "$" + str(root)[2:]):
+        assert _rollout_event_kind(tmp_path, stderr, unc) is None, unc
+    # the read is bounded at both ends: a 2 MiB middle still yields the terminal line; a first line over the cap does not
+    sid, text = _content_filter_rollout()
+    rows = text.splitlines(keepends=True)
+    big_mid = tmp_path / "big-mid"
+    _write_rollout(big_mid, rows[0] + rows[1] * (2 * 1024 * 1024 // len(rows[1]) + 1) + rows[2])
+    assert _rollout_event_kind(tmp_path, stderr, big_mid) == "provider-content-filter"
+    big_head = tmp_path / "big-head"
+    meta = json.loads(rows[0])
+    meta["payload"]["pad"] = "x" * (1024 * 1024 + 10)
+    _write_rollout(big_head, json.dumps(meta) + "\n" + rows[1] + rows[2])
+    assert _rollout_event_kind(tmp_path, stderr, big_head) is None
+    # r2 pass 1 A1's exact clock: session started 12:00:01Z, runner start 12:00:00Z, event written at 11:56Z (mtime)
+    clock = tmp_path / "clock"
+    started = datetime(2026, 12, 2, 12, 0, 1, tzinfo=timezone.utc)
+    # r6 (adversary A7): the rollout sits in the day folder of its own start (2026\12\02), inside NotBefore's window; the lookup
+    # no longer walks forward to the live date, so a fixture filed under today's folder with a 12-02 session is out of reach
+    _sid, _text = _content_filter_rollout(started=started)
+    _day = clock / "2026" / "12" / "02"
+    _day.mkdir(parents=True)
+    (_day / f"rollout-2026-12-02T12-00-01-{_sid}.jsonl").write_text(_text, encoding="utf-8", newline="")
+    for f in clock.rglob("rollout-*.jsonl"):
+        t = datetime(2026, 12, 2, 11, 56, 0, tzinfo=timezone.utc).timestamp()
+        os.utime(f, (t, t))
+    nb = "[datetime]::Parse('2026-12-02T12:00:00Z').ToUniversalTime()"
+    assert _rollout_event_kind(tmp_path, stderr, clock, not_before=nb) == "provider-content-filter"
+
+
+def test_content_filter_r2_pass2_identity_is_ordinal_and_no_reparse_point_is_followed(tmp_path):
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    # adversary r2 pass 2 A2 (blocker): culture -cne ignores an embedded NUL, so a lying session_meta id matched.
+    _, text = _content_filter_rollout()
+    rows = [json.loads(r) for r in text.splitlines()]
+    for label, mutate in (("meta id", lambda m, d: m["payload"].__setitem__("id", sid[:9] + "\u0000" + sid[9:])),
+                          ("meta type", lambda m, d: m.__setitem__("type", "session\u0000_meta")),
+                          ("event type", lambda m, d: d["payload"].__setitem__("type", "task\u0000_complete")),
+                          ("error info", lambda m, d: d["payload"]["error"].__setitem__("codex_error_info", "cyber\u0000_policy")),
+                          ("id not a string", lambda m, d: m["payload"].__setitem__("id", [sid]))):
+        m, d = json.loads(json.dumps(rows[0])), json.loads(json.dumps(rows[2]))
+        mutate(m, d)
+        root = tmp_path / ("nul-" + label.replace(" ", "-"))
+        _write_rollout(root, json.dumps(m) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(d) + "\n")
+        assert _rollout_event_kind(tmp_path, stderr, root) is None, label
+    # adversary r2 pass 2 A1 (major): a local-looking root (or a day folder) that is a junction is never followed.
+    real = tmp_path / "real-sessions"
+    _write_rollout(real, text)
+    assert _rollout_event_kind(tmp_path, stderr, real) == "provider-content-filter"  # control
+    link = tmp_path / "linked-root"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)], check=True, capture_output=True)
+    assert _rollout_event_kind(tmp_path, stderr, link) is None
+    parent = tmp_path / "linked-year"
+    parent.mkdir()
+    year = datetime.now().strftime("%Y")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(parent / year), str(real / year)], check=True, capture_output=True)
+    assert _rollout_event_kind(tmp_path, stderr, parent) is None
+
+
+def _rollout_event_kind_child(tmp_path, stderr, root, prelude=None, timeout_ms=None, env_timeout_ms=None):
+    # r3: the lookup with test-only parameters; returns (kind, elapsed ms of the lookup call, the child pid alive after it)
+    (tmp_path / "ev-stderr.txt").write_text(stderr, encoding="utf-8", newline="")
+    pid_file = tmp_path / "child.pid"
+    if pid_file.exists():
+        pid_file.unlink()
+    extra = ""
+    env_set = f"$env:MLV_ROLLOUT_LOOKUP_TIMEOUT_MS = '{env_timeout_ms}'; " if env_timeout_ms is not None else ""
+    if prelude is not None:
+        (tmp_path / "ev-prelude.ps1").write_text(prelude, encoding="utf-8", newline="")
+        extra += f" -TestChildPrelude ([IO.File]::ReadAllText('{tmp_path / 'ev-prelude.ps1'}'))"
+    if timeout_ms is not None:
+        extra += f" -TimeoutMs {timeout_ms}"
+    cmd = (f"{env_set}$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'; "
+           f"$t = [IO.File]::ReadAllText('{tmp_path / 'ev-stderr.txt'}'); "
+           "$sw = [Diagnostics.Stopwatch]::StartNew(); "
+           f"$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)){extra} -ErrorAction Stop; "
+           "$ms = $sw.ElapsedMilliseconds; "
+           f"$alive = if (Test-Path '{pid_file}') {{ [bool](Get-Process -Id ([int](Get-Content '{pid_file}')) -ErrorAction SilentlyContinue) }} else {{ 'none' }}; "
+           "'KIND=' + [string]$k + '|MS=' + $ms + '|ALIVE=' + $alive")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0 and "KIND=" in out.stdout, out.stderr + out.stdout
+    kind, ms, alive = out.stdout.strip().splitlines()[-1].split("|")
+    return kind[len("KIND="):] or None, int(ms[len("MS="):]), alive[len("ALIVE="):]
+
+
+def test_content_filter_r3_a1_the_rollout_lookup_runs_in_a_child_under_a_hard_deadline(tmp_path):
+    # adversary r2 pass 3 A1 (introduced, major): a check-then-use race. The reparse walk passes, then a concurrent writer
+    # swaps a day folder for a junction before GetFiles / the attribute check / the FileStream open, which can follow the
+    # redirect (to a slow share) and hang the receipt. HUB RULING r3: the whole lookup runs in a CHILD pwsh under a hard
+    # deadline; an overrun, a kill, a non-zero exit or any stdout but a known NO-ANSWER kind reads null (fail-safe).
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, root)
+    assert kind == "provider-content-filter"  # control: the child lookup reads the real shape
+    # (a) a child that overruns the deadline (test seam: a delay in the child, never a real junction to a share) reads
+    # null within the deadline plus a small margin, and its process tree is gone.
+    pid_file = tmp_path / "child.pid"
+    hang = f"[IO.File]::WriteAllText('{pid_file}', [string]$PID); Start-Sleep -Seconds 120"
+    kind, ms, alive = _rollout_event_kind_child(tmp_path, stderr, root, prelude=hang, timeout_ms=3000)
+    assert kind is None, kind
+    assert 3000 <= ms < 3000 + 4000, ms
+    assert alive == "False", alive
+    # (b) a child killed or exiting non-zero reads null, even after printing the kind; so does unparseable stdout or a
+    # kind outside the NO-ANSWER set. Control: the same seam printing the kind and exiting 0 is read (no rollout needed).
+    empty = tmp_path / "no-rollout"
+    empty.mkdir()
+    write_kind = "[Console]::Out.Write('provider-content-filter'); "
+    for prelude in (write_kind + "exit 3",
+                    write_kind + "Stop-Process -Id $PID -Force",
+                    "[Console]::Out.Write('provider-content-filter extra'); exit 0",
+                    "[Console]::Out.Write('provider-content-filter' + [char]10); exit 0",
+                    "[Console]::Out.Write('provider-usage-limit'); exit 0",
+                    "[Console]::Out.Write([char]0xFEFF + 'provider-content-filter'); exit 0"):
+        kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, empty, prelude=prelude)
+        assert kind is None, (prelude, kind)
+    kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, empty, prelude=write_kind + "exit 0")
+    assert kind == "provider-content-filter"
+    kind, _, _ = _rollout_event_kind_child(tmp_path, stderr, empty)
+    assert kind is None  # no rollout, no seam: null
+
+
+def _oracle_stderr_session_id(text):
+    # the contract of Get-CodexStderrSessionId, stated independently: codex's own header is the block between its first and
+    # second "--------" rule, within the first 40 lines. The id is trusted only when that block is CLOSED by the second rule
+    # and names exactly one well-formed id; an unclosed block, a second id line or a missing id is null.
+    # r5b (adversary A2): the block must also be codex's OWN header by shape: the first rule opens within the first four
+    # lines with no role marker before it, every non-blank line inside is a "key: value" line, and the closing rule is
+    # followed directly by the "user" marker (the prompt echo).
+    sid_re = re.compile(r"^session id: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$")
+    key_re = re.compile(r"^[A-Za-z][A-Za-z ]*:( |$)")
+    roles = {"user", "exec", "codex", "tool", "assistant", "thinking"}
+    # r6 (sol r5 hardening SESSION-HEADER-DUPLICATE-KEY-1): codex's header carries ONE "session id:" field, so a line
+    # with that key that is not a well-formed id makes the header ambiguous (null), whatever else the header names.
+    # NARROWED-1 r1 (ADVERSARY-CF-REFUSAL-TYPED-AS-STDERR-COPY-1): codex 0.177.3 prints an approval WARNING block
+    # ("WARNING: ..." then "- ..." lines) before its banner. Lines of that block do not count toward the bound; at most 3
+    # OTHER lines may precede the first rule, and a blank or any other line ends the block.
+    # NARROWED-1 r1 (adversary A3): the header splits on CRLF, LF and CR only (U+2028 may sit inside a workdir name).
+    lines = re.split(r"\r\n|\n|\r", text)
+    rules, found = 0, []
+    in_warn, other = False, 0
+    for i, line in enumerate(lines):
+        if i >= 40:
+            return None
+        t = line.strip()
+        if t == "--------":
+            rules += 1
+            if rules == 1:
+                if other > 3:
+                    return None
+                continue
+            if len(found) != 1 or i + 1 >= len(lines):
+                return None
+            return found[0] if lines[i + 1].strip() == "user" else None
+        if rules == 0:
+            if t in roles:
+                return None
+            if line.startswith("WARNING: "):
+                in_warn = True
+                continue
+            if in_warn and line.startswith("- "):
+                continue
+            in_warn, other = False, other + 1
+            continue
+        if not t:
+            continue
+        if not key_re.match(t):
+            return None
+        m = sid_re.match(t)
+        if m:
+            found.append(m.group(1))
+        elif t.startswith("session id:"):
+            return None
+    return None
+
+
+def test_content_filter_r5_a1_an_incomplete_header_never_names_this_runs_session(tmp_path):
+    # sol r4 blocker, its EXACT input: no complete codex header, only a header-shaped fragment naming ANOTHER recent session
+    # that did hit the filter. The id must not be read (the header is not closed), so that session's rollout is never
+    # consulted and the run books ended-incomplete / 1, never refused / 125.
+    other = REAL_CODEX_CONTENT_FILTER_SID
+    fragment = ("--------\nsession id: " + other + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n")
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", fragment, "Review PR #880", exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # PRF-01 through the lookup itself, plus control: the same text WITH the closing rule is read.
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    assert _rollout_event_kind(tmp_path, fragment, root) is None
+    closed = fragment.replace(REAL_CODEX_CONTENT_FILTER_LINE, "--------\nuser\nReview PR #880\n" + REAL_CODEX_CONTENT_FILTER_LINE, 1)
+    assert _rollout_event_kind(tmp_path, closed, root) == "provider-content-filter"
+
+
+def test_content_filter_r5_a1_session_id_parser_matches_an_exact_oracle_on_generated_headers(tmp_path):
+    # differential test (class: parser contract): generated line sequences against _oracle_stderr_session_id above.
+    import random
+    rng = random.Random(20261204)
+    sids = ["01a1fd53-87c0-7263-acef-538460993546", "01a22d27-0000-7000-8000-00000000abcd"]
+    pool = ["--------", "--------", "session id: " + sids[0], "session id: " + sids[1], "session id: NOT-AN-ID",
+            "Session id: " + sids[0], "workdir: C:\\x", "model: m", "user", "ERROR: flagged", "", "  --------  ",
+            "session id: " + sids[0] + " ", "exec", "codex", "reasoning effort: high", "OpenAI Codex v0.168.0", "key:value"]
+    cases = []
+    for _ in range(300):
+        n = rng.randint(0, 8)
+        lines = [rng.choice(pool) for _ in range(n)]
+        if rng.random() < 0.1:
+            lines = ["x"] * rng.randint(30, 44) + lines
+        cases.append(rng.choice(["\n", "\r\n"]).join(lines))
+    # r5b: near-valid headers (preamble, rule, key lines, rule, a marker), so the accepting path is hit, not only refusals
+    inside = ["workdir: C:\\x", "model: m", "reasoning effort: high", "session id: " + sids[0], "session id: " + sids[1], "",
+              "session id: NOT-AN-ID", "not a key line", "exec"]
+    for _ in range(300):
+        pre = [rng.choice(["OpenAI Codex v0.168.0", "Reading prompt from stdin...", "user", "WARNING: x", "- y", " - z", "WARNING:x"]) for _ in range(rng.randint(0, 7))]
+        body = [rng.choice(inside) for _ in range(rng.randint(0, 6))]
+        if rng.random() < 0.8:
+            body.insert(rng.randint(0, len(body)), "session id: " + sids[rng.randint(0, 1)])
+        tail = rng.choice(["user", "user", "exec", "ERROR: flagged", "codex"])
+        parts = pre + ["--------"] + body + ["--------"] + ([tail] if rng.random() < 0.9 else []) + ["Review PR"]
+        cases.append(rng.choice(["\n", "\r\n"]).join(parts))
+    (tmp_path / "gen-cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    cmd = (f". '{REFUSAL_HELPER}'; "
+           f"$c = Get-Content -Raw -Encoding utf8 '{tmp_path / 'gen-cases.json'}' | ConvertFrom-Json -NoEnumerate; "
+           "$o = foreach ($t in $c) { [string](Get-CodexStderrSessionId -Text ([string]$t)) }; "
+           "ConvertTo-Json -Compress -InputObject @($o)")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0, out.stderr + out.stdout
+    got = json.loads(out.stdout.strip().splitlines()[-1])
+    assert len(got) == len(cases)
+    bad = [(c, g, _oracle_stderr_session_id(c)) for c, g in zip(cases, got) if (g or None) != _oracle_stderr_session_id(c)]
+    assert not bad, bad[:3]
+
+
+def test_content_filter_r5_h1_the_public_timeout_override_never_exceeds_the_environment_ceiling(tmp_path):
+    # sol r4 hardening: MLV_ROLLOUT_LOOKUP_TIMEOUT_MS lowers the lookup deadline; an explicit -TimeoutMs may lower it
+    # further but never raise it past that ceiling.
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    pid_file = tmp_path / "child.pid"
+    hang = f"[IO.File]::WriteAllText('{pid_file}', [string]$PID); Start-Sleep -Seconds 120"
+    kind, ms, alive = _rollout_event_kind_child(tmp_path, stderr, root, prelude=hang, timeout_ms=600000, env_timeout_ms=3000)
+    assert kind is None, kind
+    assert 3000 <= ms < 3000 + 4000, ms
+    assert alive == "False", alive
+
+
+# ---- PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1 r1 ----
+# The four real codex 0.177.3 content-filter refusals (#1079, #1071), copied from fleet-runs (read-only originals):
+#   review-adversary-PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1-r2-a2a357ea\sol-001.err.txt and sol-002.err.txt
+#   review-adversary-VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1-r3-a88c17bd\sol-001.err.txt and sol-002.err.txt
+# Lines 1-17 (the WARNING block, banner and header) and the last 4 lines (both ERROR lines and the footer) are verbatim;
+# the long prompt echo and tool output between them are cut to one line. In each, the first rule is at line index 5.
+CODEX_0177_WARNING_BLOCK = (
+    "WARNING: This thread is configured to ask a human for approval. `codex exec` runs non-interactively and immediately "
+    "rejects approval requests it receives.\n"
+    "- To review requests yourself, run this turn from the TUI.\n"
+    "- To change the thread's saved reviewer, pass `--config 'approvals_reviewer=\"auto_review\"'` to `codex exec resume`.\n"
+    "- To disable approval prompts for this and future turns, pass `--config 'approval_policy=\"never\"'` to `codex exec resume`.\n"
+)
+REAL_CODEX_0177_ATTEMPTS = (
+    ("a2a357ea sol-001", "C:\\mlvtmp\\lane-PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1-20261212", "01a26d05-5fda-7bb2-be68-22e535e9b2bb", "89,186"),
+    ("a2a357ea sol-002", "C:\\mlvtmp\\lane-PLAYBACK-BACKEND-WEDGE-CENSUS-MUTATION-1-20261212", "01a26d0b-1ee3-7f73-ac5b-745beb435209", "32,482"),
+    ("a88c17bd sol-001", "C:\\mlvtmp\\lane-VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1-20261212", "01a26a77-9e05-7901-a3c0-cbf11662bdba", "119,055"),
+    ("a88c17bd sol-002", "C:\\mlvtmp\\lane-VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1-20261212", "01a26a7d-32a0-7381-b952-0a6377dffbdb", "113,339"),
+)
+
+
+def _codex_0177_header(workdir, sid):
+    return ("OpenAI Codex v0.177.3\n--------\nworkdir: " + workdir + "\nmodel: gpt-6.2-sol\nprovider: openai\n"
+            "approval: on-request\nsandbox: read-only\nreasoning effort: high\nreasoning summaries: none\n"
+            "session id: " + sid + "\n--------\nuser\n")
+
+
+def _codex_0177_stderr(workdir, sid, tokens, prompt="subject ADVERSARY PASS (SHIFT-LEFT-ADVERSARY-PASS-1)"):
+    return (CODEX_0177_WARNING_BLOCK + _codex_0177_header(workdir, sid) + prompt + "\n\n"
+            + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n" + tokens + "\n")
+
+
+def _nr1_pwsh(tmp_path, name, script):
+    # runs a PowerShell script file (never stdin) and returns its last stdout line
+    path = tmp_path / name
+    path.write_text(script, encoding="utf-8")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(path)], text=True,
+                         capture_output=True, timeout=300)
+    assert out.returncode == 0, out.stderr + out.stdout
+    return out.stdout.strip().splitlines()[-1]
+
+
+def test_nr1_b_codex_0177_warning_preamble_still_names_this_runs_session(tmp_path):
+    # (b) each real 0.177.3 refusal: the header read names its session, and its cyber_policy rollout proves the kind
+    for label, workdir, sid, tokens in REAL_CODEX_0177_ATTEMPTS:
+        text = _codex_0177_stderr(workdir, sid, tokens)
+        root = tmp_path / ("sessions-" + sid[:8])
+        _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+        assert _oracle_stderr_session_id(text) == sid, label
+        assert _rollout_event_kind(tmp_path, text, root) == "provider-content-filter", label
+        assert _rollout_event_kind(tmp_path, text.replace("\n", "\r\n"), root) == "provider-content-filter", label
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", text, "subject ADVERSARY PASS (SHIFT-LEFT-ADVERSARY-PASS-1)",
+                                          exit_code=1, receipt=True, rollout=_content_filter_rollout(sid=sid))
+        assert w["refusal"] is not None and w["refusal"]["kind"] == "provider-content-filter", (label, w)
+        assert w["state"] == "refused" and w["exit"] == 125, (label, w)
+    # the bound still holds for every OTHER line: four of them before the rule read null, as do "- " lines with no
+    # WARNING line above them, a role marker in the preamble, and a WARNING block broken by a blank line
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    header = _codex_0177_header(workdir, sid)
+    root = tmp_path / "sessions-neg"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    tail = "x\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n" + tokens + "\n"
+    for label, bad in (("four other lines", "a\nb\nc\n" + CODEX_0177_WARNING_BLOCK + header),
+                       ("dash without warning", CODEX_0177_WARNING_BLOCK.split("\n", 1)[1] + header),
+                       ("role marker", CODEX_0177_WARNING_BLOCK + "exec\n" + header),
+                       ("blank ends the block", "WARNING: x\n\n- a\n- b\n- c\n" + header)):
+        assert _oracle_stderr_session_id(bad) is None, label
+        assert _rollout_event_kind(tmp_path, bad + tail, root) is None, label
+
+
+def test_nr1_a6_a_claude_error_quoting_the_filter_sentence_keeps_its_claude_classification(tmp_path):
+    # sol r5b A6, its exact input: a Claude error envelope quoting the OpenAI filter sentence is not a codex NO-ANSWER kind
+    quoted = ("A fixture said: This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+              "rephrasing your request.")
+    env500 = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                         "api_error_status": 500, "result": quoted}) + "\n"
+    assert _classify(tmp_path, "", "claude", answer=env500) is None
+    env429 = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                         "api_error_status": 429, "result": quoted}) + "\n"
+    r = _classify(tmp_path, "", "claude", answer=env429)
+    assert r is not None and r["kind"] == "provider-rate-limit", r
+    # a quoted filter sentence beside a real Claude kind keeps the Claude kind
+    env_usage = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                            "api_error_status": None, "result": quoted + " You've hit your usage limit"}) + "\n"
+    r = _classify(tmp_path, "", "claude", answer=env_usage)
+    assert r is not None and r["kind"] == "provider-usage-limit", r
+
+
+def test_nr1_a7_no_lookup_starts_when_its_result_cannot_change_the_receipt(tmp_path):
+    # sol r5b A7: the sentence only in the echoed prompt, or followed by more work (no terminal footer): no child starts
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    marker = tmp_path / "child-started.txt"
+    prelude = tmp_path / "prelude.ps1"
+    prelude.write_text(f"[IO.File]::WriteAllText('{marker}', 'x')", encoding="utf-8")
+    prompt = "Review this log:\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n" + tokens
+    head = CODEX_0177_WARNING_BLOCK + _codex_0177_header(workdir, sid)
+    cases = {
+        "prompt only": (head + prompt + "\ncodex\nNo answer yet.\n", prompt),
+        "not terminal": (head + "Review PR\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ncodex\nstill working\n", "Review PR"),
+        "control": (_codex_0177_stderr(workdir, sid, tokens, prompt="Review PR"), "Review PR"),
+    }
+    for label, (stderr, p) in cases.items():
+        if marker.exists():
+            marker.unlink()
+        (tmp_path / "a7-stderr.txt").write_text(stderr, encoding="utf-8", newline="")
+        (tmp_path / "a7-prompt.txt").write_text(p, encoding="utf-8", newline="")
+        got = _nr1_pwsh(tmp_path, "a7.ps1", (
+            f"$env:MLV_CODEX_SESSIONS_DIR = '{root}'; . '{REFUSAL_HELPER}'\n"
+            f"$t = [IO.File]::ReadAllText('{tmp_path / 'a7-stderr.txt'}'); $p = [IO.File]::ReadAllText('{tmp_path / 'a7-prompt.txt'}')\n"
+            f"$k = Get-CodexRolloutProviderEventKind -Text $t -Prompt $p -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)) "
+            f"-TestChildPrelude ([IO.File]::ReadAllText('{prelude}')) -ErrorAction Stop\n"
+            "'KIND=' + [string]$k\n"))
+        if label == "control":
+            assert got == "KIND=provider-content-filter" and marker.exists(), (label, got)
+        else:
+            assert got == "KIND=" and not marker.exists(), (label, got)
+
+
+def _nr1_find(tmp_path, root, sid, not_before_iso, culture=None):
+    # the filesystem half in-process (no child), so a culture set on this thread reaches the day-folder formatter
+    cult = f"[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::new('{culture}')\n" if culture else ""
+    return _nr1_pwsh(tmp_path, "find.ps1", (
+        f". '{REFUSAL_HELPER}'\n{cult}"
+        f"$nb = [DateTimeOffset]::Parse('{not_before_iso}', [Globalization.CultureInfo]::InvariantCulture).UtcDateTime\n"
+        f"$k = Find-CodexRolloutProviderEventKind -SessionId '{sid}' -Root '{root}' -NotBefore $nb\n"
+        "'KIND=' + [string]$k\n"))
+
+
+def test_nr1_a4_the_day_folder_is_gregorian_under_any_culture(tmp_path):
+    # sol r5b A4: th-TH formats yyyy as the Buddhist year (2569), so the 2026\12\04 rollout was never found
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    now = datetime.now()
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    nb = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for culture in (None, "th-TH", "ar-SA", "ja-JP"):
+        assert _nr1_find(tmp_path, root, sid, nb, culture) == "KIND=provider-content-filter", (culture, now)
+
+
+def test_nr1_a5_the_session_start_is_compared_as_the_exact_utc_instant(tmp_path):
+    # sol r5b A5: the timestamp was cast to a culture string (milliseconds and offset lost) before the one-day allowance
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    nb = "2026-12-04T12:00:00.500Z"
+    for label, ts, expect in (("utc .600 inside", "2026-12-03T12:00:00.600Z", "KIND=provider-content-filter"),
+                              ("offset .600 inside", "2026-12-03T13:00:00.600+01:00", "KIND=provider-content-filter"),
+                              ("utc .400 outside", "2026-12-03T12:00:00.400Z", "KIND="),
+                              ("offset .400 outside", "2026-12-03T13:00:00.400+01:00", "KIND="),
+                              ("not a timestamp", "yesterday", "KIND=")):
+        root = tmp_path / ("ts-" + label.replace(" ", "-").replace(".", ""))
+        day = root / "2026" / "12" / "03"
+        day.mkdir(parents=True)
+        _, text = _content_filter_rollout(sid=sid)
+        rows = [json.loads(r) for r in text.splitlines()]
+        rows[0]["payload"]["timestamp"] = ts
+        (day / f"rollout-2026-12-03T12-00-00-{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows),
+                                                                       encoding="utf-8", newline="")
+        assert _nr1_find(tmp_path, root, sid, nb) == expect, label
+
+
+def test_nr1_a3_a_non_ascii_sessions_root_survives_the_child_boundary(tmp_path):
+    # sol r5b A3: the request crossed the child's stdin in the console input code page, so "Ren\u00e9" became mojibake
+    root = tmp_path / "Ren\u00e9 \u5b9f" / "sessions"
+    _write_rollout(root, _content_filter_rollout()[1])
+    assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root) == "provider-content-filter"
+
+
+def _nr1_bounded(tmp_path, name, exe_args, stdin_bytes, timeout_ms, clock):
+    # Invoke-LaneBoundedChild directly, with the in-process clock seam; returns (result or None, wall ms of the call)
+    args = ", ".join("'" + a.replace("'", "''") + "'" for a in exe_args)
+    line = _nr1_pwsh(tmp_path, name + ".ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = {clock}\n"
+        f"$in = 'x' * {stdin_bytes}\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        f"$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @({args}) -StdinText $in -TimeoutMs {timeout_ms}\n"
+        "'R=' + $(if ($null -eq $r) { '<null>' } else { $r }) + '|MS=' + $sw.ElapsedMilliseconds\n"))
+    r, ms = line.split("|")
+    r = r[len("R="):]
+    return (None if r == "<null>" else r), int(ms[len("MS="):])
+
+
+def test_nr1_a1_startup_stdin_and_exit_share_one_deadline_sweep(tmp_path):
+    # sol r5b A1: TimeoutMs=T, setup already consumed O ms, stdin pending (a child that never reads a 1 MiB request).
+    # Sweep O across the deadline: the call must end within max(0, T - O) plus the kill/reap time, never T + more.
+    T = 1500
+    slack = 900  # process kill + reap of a sleeping pwsh, and this host's scheduling noise
+    rows = []
+    for o in (0, 300, 600, 900, 1200, 1400, 1500, 1800):
+        r, ms = _nr1_bounded(tmp_path, f"a1-{o}", ["-NoLogo", "-NoProfile", "-Command", "Start-Sleep -Seconds 30"],
+                             1024 * 1024, T, "{ param($realMs, $point) $realMs + " + str(o) + " }")
+        rows.append((o, r, ms))
+    bad = [(o, r, ms) for o, r, ms in rows if r is not None or ms > max(0, T - o) + slack]
+    assert not bad, (bad, rows)
+
+
+def test_nr1_a2_a_result_observed_after_the_deadline_reads_null_sweep(tmp_path):
+    # sol r5b A2: the acceptance check reads the clock AFTER the output is decoded, at sub-millisecond precision.
+    # Sweep the clock reading at that last check across the deadline T: accepted iff it is <= T.
+    T = 20000
+    rows = []
+    for c in (T - 2, T - 1, T - 0.25, T, T + 0.25, T + 0.75, T + 1, T + 2):
+        clock = "{ param($realMs, $point) if ($point -ceq 'accept') { " + repr(float(c)) + " } else { $realMs } }"
+        r, _ = _nr1_bounded(tmp_path, f"a2-{c}", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"],
+                            1, T, clock)
+        rows.append((c, r))
+    bad = [(c, r) for c, r in rows if (r == "ok") != (c <= T)]
+    assert not bad, (bad, rows)
+
+
+# ---- NARROWED-1 r1, adversary pass 1 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r1-495c6662) ----
+def test_nr1_adv_a1_a_proven_content_filter_outranks_an_earlier_legacy_line(tmp_path):
+    first = REAL_CODEX_CONTENT_FILTER_STDERR.index(REAL_CODEX_CONTENT_FILTER_LINE)
+    recovered = (REAL_CODEX_CONTENT_FILTER_STDERR[:first] + "ERROR: upstream probe returned 429; recovered\n"
+                 + REAL_CODEX_CONTENT_FILTER_STDERR[first:])
+    suffixed = REAL_CODEX_CONTENT_FILTER_STDERR.replace(REAL_CODEX_CONTENT_FILTER_LINE, REAL_CODEX_CONTENT_FILTER_LINE + " HTTP 429")
+    for label, stderr in (("earlier 429", recovered), ("429 on the line", suffixed)):
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="", provider_event="provider-content-filter")
+        assert r is not None and r["kind"] == "provider-content-filter", (label, r)
+        # with no provider event the legacy kind still stands
+        r = _classify(tmp_path, stderr, "codex", prompt="Review PR #880", answer="")
+        assert r is not None and r["kind"] == "provider-rate-limit", (label, r)
+
+
+def test_nr1_adv_a2_no_step_starts_after_the_deadline_and_cleanup_shares_one_grace(tmp_path):
+    # (i) the deadline already spent before Start: the child is never started (so never killed). The kill seam runs in
+    # its own runspace (r2, pass 2 A2), so it counts its calls in a file, not in a script variable.
+    kills = tmp_path / "a2-start-kills.txt"
+    line = _nr1_pwsh(tmp_path, "a2-start.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) [IO.File]::AppendAllText('" + str(kills) + "', 'k'); $proc.Kill($tree) }\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) 1e9 }\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 30') -StdinText 'x' -TimeoutMs 3000\n"
+        "'R=' + [string]($null -eq $r)\n"))
+    assert line == "R=True" and not kills.exists(), line
+    # (ii) two kill attempts that each take 300 ms and fail, the child alive for both reaps: one 2000 ms grace in total
+    line = _nr1_pwsh(tmp_path, "a2-grace.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) Start-Sleep -Milliseconds 300; throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test'\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms\n"))
+    ok, ms = line.split("|")
+    assert ok == "OK=False", line
+    assert int(ms[len("MS="):]) <= 2000 + 250, line
+
+
+def test_nr1_adv_a3_a_line_separator_inside_the_workdir_keeps_the_session(tmp_path):
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    text = _codex_0177_stderr("C:\\mlvtmp\\a\u2028b", sid, tokens)
+    root = tmp_path / "sessions"
+    _write_rollout(root, _content_filter_rollout(sid=sid)[1], sid=sid)
+    assert _oracle_stderr_session_id(text) == sid
+    assert _rollout_event_kind(tmp_path, text, root) == "provider-content-filter"
+
+
+def test_nr1_adv_a4_the_lookup_binds_no_parameter_powershell_7_4_lacks():
+    # ConvertFrom-Json -DateKind exists only from PowerShell 7.5; the launcher has no 7.5 gate, so 7.4 would bind-fail
+    code = [l for l in REFUSAL_HELPER.read_text(encoding="utf-8").splitlines() if not l.lstrip().startswith("#")]
+    assert not [l for l in code if "-DateKind" in l]
+
+
+def test_nr1_adv_a5_a_mixed_separator_unc_root_never_starts_the_child(tmp_path):
+    marker = tmp_path / "child-started.txt"
+    prelude = tmp_path / "prelude.ps1"
+    prelude.write_text(f"[IO.File]::WriteAllText('{marker}', 'x')", encoding="utf-8")
+    (tmp_path / "a5-stderr.txt").write_text(REAL_CODEX_CONTENT_FILTER_STDERR, encoding="utf-8", newline="")
+    for home in ("/\\127.0.0.1\\share\\codex", "\\/127.0.0.1\\share\\codex"):
+        if marker.exists():
+            marker.unlink()
+        got = _nr1_pwsh(tmp_path, "a5.ps1", (
+            f"Remove-Item Env:MLV_CODEX_SESSIONS_DIR -ErrorAction SilentlyContinue; $env:CODEX_HOME = '{home}'; . '{REFUSAL_HELPER}'\n"
+            f"$t = [IO.File]::ReadAllText('{tmp_path / 'a5-stderr.txt'}')\n"
+            "$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)) "
+            f"-TestChildPrelude ([IO.File]::ReadAllText('{prelude}')) -TimeoutMs 3000 -ErrorAction Stop\n"
+            f"$f = Find-CodexRolloutProviderEventKind -SessionId '{REAL_CODEX_CONTENT_FILTER_SID}' -Root '{home}\\sessions' -NotBefore ([datetime]::UtcNow)\n"
+            "'KIND=' + [string]$k + '|FIND=' + [string]$f\n"))
+        assert got == "KIND=|FIND=" and not marker.exists(), (home, got)
+
+
+def test_nr1_adv_a6_an_unconfirmed_lookup_child_is_named_in_the_receipt(tmp_path):
+    # pass 2 A1 (blocker): @($list) on a populated List[object] throws "Argument types do not match" on some pwsh builds,
+    # inside the receipt literal, so the receipt was never written. The list is read once, before the receipt, by
+    # .ToArray() under a try, and the receipt field takes that value.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    assert "refusalLookupUnconfirmed = $refusalLookupUnconfirmed" in src
+    assert "@($script:LANE_BOUNDED_CHILD_UNCONFIRMED)" not in src
+    m = re.search(r"(?ms)^# NARROWED-1-UNCONFIRMED-BEGIN\r?\n(.*?)^# NARROWED-1-UNCONFIRMED-END", src)
+    assert m, "the receipt pre-read block is missing"
+    line = _nr1_pwsh(tmp_path, "a6.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$p = [Diagnostics.Process]::GetCurrentProcess()\n"
+        "Register-LaneUnconfirmedChild -ProcessId 4242 -Process $p -Reason 'process-survived-kill' -Detail 'test' 3>$null\n"
+        + m.group(1) +
+        "\nConvertTo-Json -Compress -Depth 4 -InputObject @($refusalLookupUnconfirmed)\n"))
+    got = json.loads(line)
+    assert len(got) == 1 and got[0]["pid"] == 4242 and got[0]["reason"] == "process-survived-kill", got
+
+
+def test_nr1_adv2_a3_a_fractional_remainder_rounds_up_sweep(tmp_path):
+    # pass 2 A3: 0.65 ms left floored to WaitForExit(0), which polled before a child that exits 0.2 ms later; the result
+    # was inside the budget and read null. The grant rounds UP (a late result is still refused by the 'exited' and
+    # 'accept' clock checks). Sweep the clock reading across the deadline against an exact oracle.
+    import math
+    T = 3000
+    elapsed = [T - 2, T - 1.5, T - 1, T - 0.65, T - 0.35, T - 0.001, T, T + 0.25, T + 1, T + 5, 0, 1234.5]
+    prog = (f". '{REFUSAL_HELPER}'\n$sw = [Diagnostics.Stopwatch]::StartNew()\n$o = foreach ($e in @({', '.join(repr(float(e)) for e in elapsed)})) {{\n"
+            "  $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = [scriptblock]::Create('param($r, $p) ' + $e)\n"
+            f"  Get-LaneBoundedChildLeftMs -Stopwatch $sw -TimeoutMs {T} -Point 'exit'\n}}\n"
+            "ConvertTo-Json -Compress -InputObject @($o)\n")
+    got = json.loads(_nr1_pwsh(tmp_path, "a3-left.ps1", prog))
+    want = [max(0, math.ceil(T - e)) if T - e > 0 else 0 for e in elapsed]
+    assert got == want, list(zip(elapsed, got, want))
+
+
+def test_nr1_adv_a7_the_candidate_scan_is_linear_in_the_repeated_lines(tmp_path):
+    # scaling-ratio pin: n, 2n, 4n repeated filter lines before the genuine tail; quadratic gives ~16x at 4n, linear ~4x
+    _, workdir, sid, tokens = REAL_CODEX_0177_ATTEMPTS[0]
+    head = CODEX_0177_WARNING_BLOCK + _codex_0177_header(workdir, sid) + "Review PR\n"
+    rep = "ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.\n"
+    times = {}
+    # n starts past the .NET large-object-heap step (measured: 3000 -> 6000 lines jumps ~4x once, then doubles per doubling)
+    for n in (6000, 12000, 24000):
+        (tmp_path / f"a7-{n}.txt").write_text(head + rep * n + "codex\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n12\n",
+                                             encoding="utf-8", newline="")
+        line = _nr1_pwsh(tmp_path, f"a7-{n}.ps1", (
+            f". '{REFUSAL_HELPER}'\n$t = [IO.File]::ReadAllText('{tmp_path / f'a7-{n}.txt'}')\n"
+            "$null = @(Get-LaneNoAnswerCandidateKinds -Text $t -Prompt 'Review PR')\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$k = @(Get-LaneNoAnswerCandidateKinds -Text $t -Prompt 'Review PR')\n"
+            "'K=' + ($k -join ',') + '|MS=' + $sw.Elapsed.TotalMilliseconds\n"))
+        k, ms = line.split("|")
+        assert k == "K=provider-content-filter", line
+        times[n] = float(ms[len("MS="):])
+    assert times[24000] / max(times[6000], 1.0) < 9, times
+
+
+# ---- NARROWED-1 r2, adversary pass 2 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r1-de25d1e0) ----
+def test_nr1_adv2_a2_a_kill_that_blocks_past_the_grace_still_returns_within_it(tmp_path):
+    # pass 2 A2, its exact input: the tree kill blocks 2500 ms and then fails, the child stays alive. The kill call ran on
+    # the caller's thread, so it alone carried the termination past the 2000 ms grace, and a second kill then started
+    # after the grace was spent. The kill is bounded by the grace: the call returns within it, no second kill starts,
+    # and the live child is registered as unconfirmed with its handle kept.
+    calls = tmp_path / "a2-kills.txt"
+    line = _nr1_pwsh(tmp_path, "adv2-a2-block.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($p, $tree) [IO.File]::AppendAllText('" + str(calls) + "', [string]$tree + '@' + [DateTime]::UtcNow.Ticks + ';'); "
+        "if ($tree) { Start-Sleep -Milliseconds 2500 }; throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$t0 = [DateTime]::UtcNow.Ticks\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+        "$owned = ($u.Count -eq 1) -and ($null -ne $u[0].Process)\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms + '|N=' + $u.Count + '|R=' + $(if ($u.Count) { $u[0].Reason } else { '' }) + '|OWNED=' + $owned + '|T0=' + $t0\n"))
+    f = dict(kv.split("=", 1) for kv in line.split("|"))
+    assert f["OK"] == "False" and f["N"] == "1" and f["R"] == "process-survived-kill" and f["OWNED"] == "True", line
+    assert int(f["MS"]) <= 2000 + 250, line
+    # the tree kill came first, and no kill call STARTED after the grace was spent (the old code started the single
+    # kill at ~2500 ms, once the blocking tree kill returned)
+    seen = [c.split("@") for c in calls.read_text(encoding="utf-8").split(";") if c]
+    assert seen and seen[0][0] == "True", (seen, line)
+    late = [(tree, (int(ticks) - int(f["T0"])) / 10000) for tree, ticks in seen if (int(ticks) - int(f["T0"])) / 10000 > 2000]
+    assert not late, (late, seen, line)
+
+
+def test_nr1_adv2_a2_the_kill_duration_is_charged_to_the_one_grace_sweep(tmp_path):
+    # TIMING_SWEEP: the grace clock seam reads (real + d) once the tree kill has been called, modelling a kill call that
+    # took d ms. Sweep d across the grace G (both sides, far from its edge) against a live child whose kills fail: the
+    # rest of the termination gets only G - d, and the single kill starts iff some of the grace is left.
+    G = 1000
+    sweep = [0, 200, 400, 600, 800, 1200, 1600, 2400]
+    rows = []
+    for d in sweep:
+        calls = tmp_path / f"a2-sweep-{d}.txt"
+        line = _nr1_pwsh(tmp_path, f"adv2-a2-sweep-{d}.ps1", (
+            f". '{REFUSAL_HELPER}'\n"
+            f"$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = {G}\n"
+            "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($p, $tree) [IO.File]::AppendAllText('" + str(calls) + "', [string]$tree + ';'); throw 'Access is denied' }\n"
+            "$script:LANE_BOUNDED_CHILD_GRACE_CLOCK_HOOK = { param($realMs, $point) $realMs + " + str(d) + " }\n"
+            "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+            "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+            "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' 3>$null\n"
+            "$ms = $sw.ElapsedMilliseconds\n"
+            "try { $p.Kill($true) } catch { }\n"
+            "'OK=' + $ok + '|MS=' + $ms\n"))
+        f = dict(kv.split("=", 1) for kv in line.split("|"))
+        rows.append((d, f["OK"], int(f["MS"]), calls.read_text(encoding="utf-8")))
+    slack = 350  # the kill seam's own runspace start and this host's scheduling noise
+    bad = [r for r in rows if r[1] != "False" or r[2] > max(0, G - r[0]) + slack
+           or r[3] != ("True;False;" if r[0] < G else "True;")]
+    assert not bad, (bad, rows)
+
+
+def test_nr1_adv2_a2_no_child_runs_on_when_the_deadline_passes_during_its_start(tmp_path):
+    # pass 2 A2, the start check-to-call gap: the check passed with 1 ms left, and the parent resumed past the deadline
+    # just before Process.Start. The deadline is re-read once the child exists: past it, the child goes straight to
+    # cleanup and nothing is written to it.
+    clock = "{ param($realMs, $point) if ($point -ceq 'start') { 2999 } elseif ($point -ceq 'started') { 3050 } else { $realMs } }"
+    r, ms = _nr1_bounded(tmp_path, "adv2-a2-started", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"],
+                         1, 3000, clock)
+    assert r is None, (r, ms)
+    # control: the same child with the deadline intact returns its output
+    r, _ = _nr1_bounded(tmp_path, "adv2-a2-started-control", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"],
+                        1, 3000, "{ param($realMs, $point) $realMs }")
+    assert r == "ok", r
+
+
+def test_nr1_adv2_a2_a_call_that_overruns_its_bound_is_recorded(tmp_path):
+    # pass 2 A2, the gap no check can close (the parent descheduled between a grant and its call): the wall clock of the
+    # call past TimeoutMs + the grace is recorded as an unconfirmed entry, so it reaches the receipt; a call inside the
+    # bound records nothing.
+    out = []
+    for label, sleep, timeout_ms in (("over", 1800, 1000), ("inside", 0, 20000)):
+        line = _nr1_pwsh(tmp_path, f"adv2-a2-overrun-{label}.ps1", (
+            f". '{REFUSAL_HELPER}'\n"
+            "$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = 300\n"
+            + (f"$script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = {{ Start-Sleep -Milliseconds {sleep} }}\n" if sleep else "") +
+            "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoLogo', '-NoProfile', '-Command', \"[Console]::Out.Write('ok')\") "
+            f"-StdinText '' -TimeoutMs {timeout_ms} 3>$null\n"
+            "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+            "'R=' + [string]$r + '|N=' + $u.Count + '|REASONS=' + (@($u | ForEach-Object { $_.Reason }) -join ',')\n"))
+        out.append((label, dict(kv.split("=", 1) for kv in line.split("|"))))
+    over, inside = out[0][1], out[1][1]
+    assert over["R"] == "" and "deadline-overrun" in over["REASONS"].split(","), out
+    assert inside["R"] == "ok" and inside["N"] == "0", out
+
+
+_ADV2_A4_PS = r"""
+$ErrorActionPreference = 'Stop'
+. 'HELPER'
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$rights = [Security.AccessControl.FileSystemRights]'ReadAttributes,ReadData,ReadExtendedAttributes,Traverse'
+$nb = (Get-Date).ToUniversalTime().AddMinutes(-1)
+function Deny([string]$Path) {
+    $di = [IO.DirectoryInfo]::new($Path)
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($di)
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new($me, $rights, 'Deny')
+    $acl.AddAccessRule($rule)
+    [IO.FileSystemAclExtensions]::SetAccessControl($di, $acl)
+    return , @($di, $rule)
+}
+function Undeny($Pair) {
+    $acl = [IO.FileSystemAclExtensions]::GetAccessControl($Pair[0])
+    $null = $acl.RemoveAccessRule($Pair[1])
+    [IO.FileSystemAclExtensions]::SetAccessControl($Pair[0], $acl)
+}
+foreach ($case in 'denied', 'denied-one-file', 'readable-one-file') {
+    $root = Join-Path 'TMP' ('sessions-' + $case)
+    $deny = @()
+    try {
+        $hidden = [IO.Path]::Combine($root, 'YDAY')
+        $null = [IO.Directory]::CreateDirectory($hidden)
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::Combine($root, 'TDAY'))
+        if ($case -ceq 'denied') { [IO.File]::Copy('ROLLOUT', [IO.Path]::Combine($hidden, 'rollout-2026-01-01T00-00-00-SID.jsonl')) }
+        [IO.File]::Copy('ROLLOUT', [IO.Path]::Combine($root, 'TDAY', 'rollout-2026-01-01T00-00-01-SID.jsonl'))
+        # a Deny on the day folder AND its month folder: Directory.Exists and File.Exists both read false (measured)
+        if ($case -cne 'readable-one-file') { $deny += , (Deny $hidden); $deny += , (Deny ([IO.Path]::GetDirectoryName($hidden))) }
+        $state = Get-LaneLocalPathState -Path $hidden
+        $gone = Get-LaneLocalPathState -Path ([IO.Path]::Combine($root, '1999', '01', '01'))
+        $k = Find-CodexRolloutProviderEventKind -SessionId 'SID' -Root $root -NotBefore $nb
+        ('CASE|{0}|state={1}|absent={2}|kind={3}' -f $case, $state, $gone, [string]$k)
+    } finally {
+        foreach ($pair in $deny) { Undeny $pair }
+    }
+}
+"""
+
+
+def test_nr1_adv2_a4_an_acl_denied_day_folder_reads_unreadable_never_missing(tmp_path):
+    # pass 2 A4, its exact shape: a matching rollout in yesterday's AND today's day folder, and an ACL that denies this
+    # user metadata access to yesterday's folder (and its month folder, which is what makes Exists() read false).
+    # Exists() collapsed the denial into 'missing', so today's file counted as the only match and proved the kind. A
+    # denied folder reads 'unreadable' and the lookup fails closed; an absent folder still reads 'missing'.
+    if os.name != "nt":
+        pytest.skip("Windows ACLs")
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    rollout = tmp_path / "rollout.jsonl"
+    rollout.write_text(_content_filter_rollout(sid=sid)[1], encoding="utf-8", newline="")
+    now = datetime.now()
+    yday = datetime.fromtimestamp(now.timestamp() - 86400)
+    script = tmp_path / "adv2-a4.ps1"
+    script.write_text(_ADV2_A4_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("TMP", str(tmp_path))
+                      .replace("ROLLOUT", str(rollout)).replace("SID", sid)
+                      .replace("YDAY", yday.strftime("%Y', '%m', '%d")).replace("TDAY", now.strftime("%Y', '%m', '%d")),
+                      encoding="utf-8", newline="")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], text=True,
+                         capture_output=True, timeout=120)
+    assert out.returncode == 0, out.stderr + out.stdout
+    cases = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("CASE|"):
+            parts = line.split("|")
+            cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
+    assert set(cases) == {"denied", "denied-one-file", "readable-one-file"}, out.stdout
+    for label in ("denied", "denied-one-file"):
+        assert cases[label]["state"] == "unreadable" and cases[label]["absent"] == "missing", (label, cases[label])
+        assert cases[label]["kind"] == "", (label, cases[label])
+    # control: the same folder readable, one matching rollout in today's folder: the kind is proved
+    c = cases["readable-one-file"]
+    assert c["state"] == "ok" and c["absent"] == "missing" and c["kind"] == "provider-content-filter", c
+
+
+# ---- NARROWED-1 r2, adversary pass on e50eb512 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r2-e50eb512) ----
+def test_nr1_r2_a1_a_kill_that_begins_after_its_limit_does_nothing(tmp_path):
+    # r2 pass 1 A1: the single kill was queued inside the grace but its pool thread could begin after it, and it then
+    # killed with no check. The kill re-reads the clock when it begins: past its limit it does nothing.
+    line = _nr1_pwsh(tmp_path, "r2-a1.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$res = foreach ($until in 0, 1e9) {\n"
+        "  $p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "  $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "  $k = Start-LaneBoundedChildKill -Process $p -Tree $false -Stopwatch $sw -UntilMs $until\n"
+        "  $err = Wait-LaneBoundedChildKill -Kill $k -WaitMs 5000\n"
+        "  $alive = -not $p.WaitForExit(1500)\n"
+        "  try { $p.Kill($true) } catch { }\n"
+        "  'U' + $until + '=' + $alive\n"
+        "}\n"
+        "$res -join '|'\n"))
+    assert line == "U0=True|U1000000000=False", line
+
+
+def test_nr1_r2_a2_cleanup_gets_only_what_is_left_of_the_callers_bound(tmp_path):
+    # r2 pass 1 A2 (stale grant): a parent that reached cleanup late opened a fresh full 2000 ms grace. Stop takes the
+    # caller's remaining bound; with 300 ms left and both kills failing on a live child it returns within ~300 ms.
+    line = _nr1_pwsh(tmp_path, "r2-a2-grace.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' -GraceMs 300 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms\n"))
+    ok, ms = line.split("|")
+    assert ok == "OK=False" and int(ms[len("MS="):]) <= 300 + 250, line
+
+
+def test_nr1_r2_a2_a_start_that_outlives_the_deadline_is_not_waited_for(tmp_path):
+    # r2 pass 1 A2 (Process.Start blocks): the start is waited for only for what is left of the deadline; a start still
+    # running then is recorded, the call returns null at once, and the child is killed when its start returns.
+    # r5 (same race as hosted CI job 153444396386): a fast runner finished the start before Wait(0), so the start-overran
+    # path was never proven and the assertion allowed either path. The start gate now holds Process.Start until the call
+    # has returned, and the entry must be start-overran.
+    # r5 adversary pass 9 A7: ALIVE was read from a pid file the child writes, and a missing file after 4 s counted as
+    # gone, so a start worker scheduled late passed before its child existed. ALIVE now comes from the entry itself: the
+    # start must return (the entry's real pid) and that very child must have exited; a start that never returns fails.
+    line = _nr1_pwsh(tmp_path, "r2-a2-start.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait' -or $point -ceq 'started') { 1e9 } else { $realMs } }\n"
+        "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "$gate.Set()\n"
+        "$all = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+        "$u = @($all | ForEach-Object { $_.Reason })\n"
+        "$w = [Diagnostics.Stopwatch]::StartNew(); while ($w.ElapsedMilliseconds -lt 30000 -and $all.Count -eq 1 -and [int]$all[0].Pid -eq 0) { [Threading.Thread]::Sleep(50) }\n"
+        "$seen = $all.Count -eq 1 -and [int]$all[0].Pid -gt 0 -and $null -ne $all[0].Process\n"
+        "$alive = -not ($seen -and $all[0].Process.WaitForExit(10000))\n"
+        "'R=' + [string]($null -eq $r) + '|MS=' + $ms + '|U=' + ($u -join ',') + '|SEEN=' + $seen + '|ALIVE=' + $alive\n"))
+    f = dict(kv.split("=", 1) for kv in line.split("|"))
+    assert f["R"] == "True" and f["SEEN"] == "True" and f["ALIVE"] == "False", line
+    assert f["U"] == "start-overran", line
+    assert int(f["MS"]) <= 2000 + 250, line
+
+
+_R2_A3_PS = r"""
+. 'HELPER'
+$inv = [Globalization.CultureInfo]::InvariantCulture
+# a local DST change: the day after it, the UTC floor (NotBefore - 1 day) falls on the local date TWO days before
+$found = $null
+for ($d = [datetime]::new(2026, 1, 2, 0, 15, 0, [DateTimeKind]::Local); $d.Year -eq 2026; $d = $d.AddDays(1)) {
+    $nbU = $d.ToUniversalTime()
+    if ($nbU.AddDays(-1).ToLocalTime().Date -lt $d.Date.AddDays(-1)) { $found = $nbU; break }
+}
+if ($null -eq $found) { 'SKIP no DST change in this zone'; return }
+$startU = $found.AddDays(-1).AddMinutes(15)
+$day = $startU.ToLocalTime()
+$dir = [IO.Path]::Combine('ROOT', $day.ToString('yyyy', $inv), $day.ToString('MM', $inv), $day.ToString('dd', $inv))
+$null = [IO.Directory]::CreateDirectory($dir)
+$lines = [IO.File]::ReadAllLines('ROLLOUT')
+$meta = $lines[0] | ConvertFrom-Json
+$meta.payload.timestamp = $startU.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", $inv)
+$lines[0] = $meta | ConvertTo-Json -Compress -Depth 10
+[IO.File]::WriteAllLines([IO.Path]::Combine($dir, 'rollout-x-SID.jsonl'), $lines)
+$k = Find-CodexRolloutProviderEventKind -SessionId 'SID' -Root 'ROOT' -NotBefore $found
+'KIND=' + [string]$k
+"""
+
+
+def test_nr1_r2_a3_a_rollout_inside_the_floor_across_a_dst_change_is_read(tmp_path):
+    # r2 pass 1 A3: in a DST zone, the day after the change, the UTC floor's local date is two days before NotBefore's,
+    # and the folder loop started one day before NotBefore's local date: the only eligible rollout was never read.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    rollout = tmp_path / "r2-a3-rollout.jsonl"
+    rollout.write_text(_content_filter_rollout(sid=sid)[1], encoding="utf-8", newline="")
+    got = _nr1_pwsh(tmp_path, "r2-a3.ps1", _R2_A3_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("ROOT", str(tmp_path / "s"))
+                    .replace("ROLLOUT", str(rollout)).replace("SID", sid))
+    if got.startswith("SKIP"):
+        pytest.skip(got)
+    assert got == "KIND=provider-content-filter", got
+
+
+def test_nr1_r2_a4_a_key_in_another_spelling_or_twice_is_no_proof(tmp_path):
+    # r2 pass 1 A4: the member reads are case-insensitive and ConvertFrom-Json keeps the last of two equal keys, so
+    # {"CODEX_ERROR_INFO": "cyber_policy"} and {"codex_error_info": "usage_limit_exceeded", "codex_error_info":
+    # "cyber_policy"} both proved provider-content-filter. Each key must appear once, in the writer's spelling.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    nb = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _, text = _content_filter_rollout(sid=sid)
+    good_last = text.splitlines()[-1]
+    variants = {
+        "upper": good_last.replace('"codex_error_info"', '"CODEX_ERROR_INFO"'),
+        "duplicate": good_last.replace('"codex_error_info": "cyber_policy"',
+                                       '"codex_error_info": "usage_limit_exceeded", "codex_error_info": "cyber_policy"'),
+        "type twice": good_last.replace('"type": "event_msg"', '"type": "x", "type": "event_msg"'),
+        "Payload": good_last.replace('"payload":', '"Payload":'),
+        "control": good_last,
+    }
+    for label, last in variants.items():
+        assert label == "control" or last != good_last, label
+        root = tmp_path / ("keys-" + label.replace(" ", "-"))
+        _write_rollout(root, "".join(l + "\n" for l in text.splitlines()[:-1] + [last]), sid=sid)
+        want = "KIND=provider-content-filter" if label == "control" else "KIND="
+        assert _nr1_find(tmp_path, root, sid, nb) == want, label
+
+
+# ---- NARROWED-1 r2, adversary pass on c998a5d6 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1-r2-c998a5d6) ----
+def test_nr1_r2p2_a1_a_start_that_begins_after_the_deadline_launches_nothing(tmp_path):
+    # pass 2 A1 (blocker): the queued start called Process.Start unconditionally when its worker began, even past the
+    # deadline. The start re-reads the clock when it begins and launches nothing once the limit has passed.
+    pid_file = tmp_path / "p2a1.pid"
+    line = _nr1_pwsh(tmp_path, "p2-a1.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))\n"
+        f"foreach ($a in @('-NoProfile', '-Command', \"[IO.File]::WriteAllText('{pid_file}', 'x')\")) {{ $psi.ArgumentList.Add($a) }}\n"
+        "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$t = Start-LaneBoundedChildProcess -StartInfo $psi -Stopwatch $sw -UntilMs 0 -ErrorAction Stop\n"
+        "$null = $t.Wait(10000)\n"
+        "[Threading.Thread]::Sleep(3000)\n"
+        f"$late = 'NULL=' + [string]($null -eq $t.Result) + '|LAUNCHED=' + (Test-Path '{pid_file}')\n"
+        # control: the same start inside its limit launches
+        "$t = Start-LaneBoundedChildProcess -StartInfo $psi -Stopwatch $sw -UntilMs 1e9 -ErrorAction Stop\n"
+        "$null = $t.Wait(10000); $null = $t.Result.WaitForExit(10000)\n"
+        f"$late + '|CONTROL=' + (Test-Path '{pid_file}')\n"))
+    assert line == "NULL=True|LAUNCHED=False|CONTROL=True", line
+
+
+def test_nr1_r2p2_a1_a_late_start_is_recorded_with_its_real_pid(tmp_path):
+    # pass 2 A1: a start still running at the deadline was recorded as pid=0 with no handle. The entry now resolves the
+    # child's pid (and keeps its handle) once the start returns.
+    # r5 (hosted CI job 153444396386, R=True|N=0): the start was only ASSUMED to be still running when Wait(0) ran; a fast
+    # runner finished Process.Start first and the call took the ordinary path. The start gate now holds Process.Start
+    # until the call has returned, so the late path is taken every time; PRE proves the entry held pid 0 before the
+    # release. The 600 s deadline keeps the start's own deadline check (real clock) out of reach of a slow pool thread.
+    line = _nr1_pwsh(tmp_path, "p2-a1-pid.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait') { 1e9 } else { $realMs } }\n"
+        "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null\n"
+        "$u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())\n"
+        "$pre = if ($u.Count -eq 1) { [int]$u[0].Pid } else { -1 }\n"
+        "$gate.Set()\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt 10000 -and $u.Count -eq 1 -and [int]$u[0].Pid -eq 0) { [Threading.Thread]::Sleep(100) }\n"
+        "$pidNow = if ($u.Count -eq 1) { [int]$u[0].Pid } else { -1 }\n"
+        "$owned = ($u.Count -eq 1) -and ($null -ne $u[0].Process)\n"
+        "$dead = $owned -and $u[0].Process.WaitForExit(10000)\n"
+        "'R=' + [string]($null -eq $r) + '|PRE=' + $pre + '|N=' + $u.Count + '|REASON=' + $(if ($u.Count) { $u[0].Reason }) + '|PID=' + [string]($pidNow -gt 0) + '|OWNED=' + $owned + '|DEAD=' + $dead\n"))
+    assert line == "R=True|PRE=0|N=1|REASON=start-overran|PID=True|OWNED=True|DEAD=True", line
+
+
+# r6 (sol r5 START-SWEEP-PROCESS-IDENTITY-1): "the owned child is gone" is judged by the child's identity (pid AND start time),
+# never by a bare numeric pid that an unrelated process can reuse after the child exits.
+_R6_PROC_ALIVE_PS = r"""
+function Test-ProcessIdentityAlive {
+    param([int]$ProcId, [long]$StartTicks)
+    $gp = Get-Process -Id $ProcId -ErrorAction SilentlyContinue
+    if ($null -eq $gp) { return $false }
+    try { return ($gp.StartTime.Ticks -eq $StartTicks) } catch { return $false }
+}
+"""
+
+_R5_START_SWEEP_PS = r"""
+. 'HELPER'
+# Time stands still at $script:fakeMs after the start: every clock read but 'start' returns it.
+$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point)
+    if ($point -ceq 'start') { return $realMs }
+    if ($point -ceq 'start-wait' -and $script:mode -ceq 'done') {
+        $t = $startTask   # Invoke-LaneBoundedChild's local, by PowerShell's dynamic scope
+        if ($null -eq $t) { throw 'no startTask in scope' }
+        if (-not $t.Wait(30000) -or $null -eq $t.Result) { throw 'the start did not launch' }
+        $script:seenPid = [int]$t.Result.Id
+        $script:seenStart = [long]$t.Result.StartTime.Ticks
+    }
+    return $script:fakeMs }
+$rows = foreach ($sv in @(SWEEP)) {
+    foreach ($mode in @('held', 'done')) {
+        $script:fakeMs = [double]$sv; $script:mode = $mode; $script:seenPid = 0; $script:seenStart = 0
+        $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Clear()
+        $gate = [Threading.ManualResetEventSlim]::new($mode -cne 'held')
+        $script:LANE_BOUNDED_CHILD_START_GATE = $gate
+        $r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null
+        $script:LANE_BOUNDED_CHILD_START_GATE = $null
+        $late = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | Where-Object { $_.Reason -ceq 'start-overran' })
+        $pre = if ($late.Count -eq 1) { [int]$late[0].Pid } else { -1 }
+        $gate.Set()
+        $sw = [Diagnostics.Stopwatch]::StartNew(); while ($sw.ElapsedMilliseconds -lt 10000 -and $late.Count -eq 1 -and [int]$late[0].Pid -eq 0) { [Threading.Thread]::Sleep(50) }
+        $childPid = if ($late.Count -eq 1) { [int]$late[0].Pid } else { $script:seenPid }
+        $dead = $false
+        if ($late.Count -eq 1 -and $null -ne $late[0].Process) { $dead = $late[0].Process.WaitForExit(10000) }
+        elseif ($childPid -gt 0) {
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            # r6 (sol r5 START-SWEEP-PROCESS-IDENTITY-1): the owned child, not whatever process now holds its numeric PID
+            while ($sw.ElapsedMilliseconds -lt 10000 -and (Test-ProcessIdentityAlive $childPid $script:seenStart)) { [Threading.Thread]::Sleep(50) }
+            $dead = -not (Test-ProcessIdentityAlive $childPid $script:seenStart)
+        }
+        $reasons = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray() | ForEach-Object { [string]$_.Reason } | Sort-Object) -join '+'
+        '{0}:{1}=R{2},{3},PRE{4},PID{5},DEAD{6}' -f $sv, $mode, [int]($null -eq $r), $(if ($reasons) { $reasons } else { '-' }),
+            $pre, [int]($childPid -gt 0), [int]$dead
+    }
+}
+$rows -join ';'
+"""
+
+
+def test_nr1_r5_start_sweep_across_the_deadline_never_loses_the_child(tmp_path):
+    # r5 TIMING_SWEEP (hosted CI job 153444396386): the clock reading after the start (every point but 'start') swept
+    # across the 600 s deadline (100, 10, 1 and 0.5 ms before it; on it; 0.5 and 1 ms after it) and across the overrun
+    # bound, deadline + 2000 ms grace + 250 ms slack (1 ms before it; on it; 0.5 and 1 ms after it; far past it), against
+    # both extremes of the work inside the wait, Process.Start: HELD past the wait by the start gate (the slowest start),
+    # or DONE before the wait runs (the fastest; the hook waits for the start task). Every row returns null and leaves no
+    # live child. A held start is the one start-overran entry, pid 0 until the release and its real pid after it; a done
+    # start is reaped by the call itself. Past the overrun bound, and only there, a deadline-overrun entry is added. The
+    # fake clock and the gate decide each row, never the wall clock.
+    sweep = ("599900", "599990", "599999", "599999.5", "600000", "600000.5", "600001",
+             "602249", "602250", "602250.5", "602251", "1e9")
+    got = _nr1_pwsh(tmp_path, "r5-sweep.ps1", (_R6_PROC_ALIVE_PS + _R5_START_SWEEP_PS).replace("HELPER", str(REFUSAL_HELPER))
+                    .replace("SWEEP", ", ".join(f"'{s}'" for s in sweep)))
+    want = {}
+    for s in sweep:
+        over = "deadline-overrun" if Fraction(s) > 600000 + 2000 + 250 else ""
+        held = "+".join(x for x in (over, "start-overran") if x)
+        want[f"{s}:held"] = f"R1,{held},PRE0,PID1,DEAD1"
+        want[f"{s}:done"] = f"R1,{over or '-'},PRE-1,PID1,DEAD1"
+    assert dict(r.split("=", 1) for r in got.split(";")) == want, got
+
+
+def _codex_token_count_oracle(s):
+    # exact oracle: s is a count codex prints iff it is str(n) or f"{n:,}" for the integer its ASCII digits spell
+    digits = s.replace(",", "")
+    if not re.fullmatch(r"[0-9]+", digits):
+        return False
+    n = int(digits)
+    return s in (str(n), f"{n:,}")
+
+
+def test_nr1_r5_a3_footer_count_matches_the_exact_oracle(tmp_path):
+    # r5 adversary pass 9 A3: '^[0-9][0-9,]*$' took "1,,," as the codex footer count, so a malformed footer still made
+    # the terminal block and started a rollout lookup child. Differential test: generated strings over digits and commas
+    # (plus real counts and edge shapes) against the exact oracle above, both for the count check itself and end to end
+    # through Get-LaneNoAnswerCandidateKinds on the real content-filter refusal with that footer.
+    import random
+    rng = random.Random(20261216)
+    cases = ["113,715", "1,,,", "1,2", ",", "113715", "0", "01", "00", "1,0000", "1,000,", ",100", "1,000", "999",
+             "1000", "12", "89,186", "-1", "1.5", "１２", "1 000", "1_000", "+12", "0,000", "1,000,000"]
+    cases += [f"{n:,}" for n in (0, 7, 999, 1000, 12345, 113715, 10 ** 9 + 7)]
+    cases += ["".join(rng.choice("0123456789,") for _ in range(rng.randint(1, 10))) for _ in range(400)]
+    cases += [f"{rng.randint(0, 10 ** 12):,}" for _ in range(50)]
+    cases = list(dict.fromkeys(cases))
+    data = tmp_path / "a3-cases.json"
+    refusal = REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n"
+    data.write_text(json.dumps({"refusal": refusal, "cases": cases}), encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "a3.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$d = Get-Content -Raw -Encoding utf8 '{data}' | ConvertFrom-Json\n"
+        "$cases = @($d.cases); $refusal = [string]$d.refusal\n"
+        "$out = foreach ($c in $cases) {\n"
+        "  $k = @(Get-LaneNoAnswerCandidateKinds -Text ($refusal + $c + \"`n\") -Prompt '')\n"
+        "  '{0}{1}' -f [int](Test-LaneCodexTokenCount -Text $c), [int]($k -ccontains 'provider-content-filter')\n"
+        "}\n"
+        "$out -join ','\n"))
+    pairs = got.split(",")
+    assert len(pairs) == len(cases), got
+    for c, pair in zip(cases, pairs):
+        want = "11" if _codex_token_count_oracle(c) else "00"
+        assert pair == want, (c, pair)
+    assert sum(_codex_token_count_oracle(c) for c in cases) >= 60   # both sides are well populated
+
+
+# ---- NARROWED-1 r6, sol r5 (review-pr993-sol-r5-20261216T2129Z) ----
+def test_nr1_r6_start_sweep_identity_a_reused_pid_is_not_the_owned_child(tmp_path):
+    # START-SWEEP-PROCESS-IDENTITY-1: the done branch judged "gone" by Get-Process -Id <pid>, so an unrelated process that
+    # reused the number after the child exited read as the child still alive (or, mirrored, a reused pid hid a real exit).
+    line = _nr1_pwsh(tmp_path, "r6-identity.ps1", _R6_PROC_ALIVE_PS + (
+        "$me = Get-Process -Id $PID\n"
+        "$same = Test-ProcessIdentityAlive $PID $me.StartTime.Ticks\n"
+        "$reused = Test-ProcessIdentityAlive $PID ($me.StartTime.Ticks - 10000000)\n"
+        "$bare = $null -ne (Get-Process -Id $PID -ErrorAction SilentlyContinue)\n"
+        "'SAME=' + $same + '|REUSED=' + $reused + '|BARE_PID_CHECK=' + $bare + '|GONE=' + (-not (Test-ProcessIdentityAlive 2147483000 0))\n"))
+    assert line == "SAME=True|REUSED=False|BARE_PID_CHECK=True|GONE=True", line
+
+
+def test_nr1_r6_h1_a_second_malformed_session_id_field_makes_the_header_ambiguous(tmp_path):
+    # SESSION-HEADER-DUPLICATE-KEY-1: a valid id plus "session id: NOT-AN-ID" in the leading complete header was read as the
+    # valid id (the malformed field was ignored). codex prints one such field, so the header is ambiguous: null.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    base = _codex_0177_header("C:\\w", sid)
+    bad = base.replace("session id: " + sid + "\n", "session id: " + sid + "\nsession id: NOT-AN-ID\n")
+    bad2 = base.replace("session id: " + sid + "\n", "session id: NOT-AN-ID\nsession id: " + sid + "\n")
+    bad3 = base.replace("session id: " + sid + "\n", "session id: " + sid + "\nsession id:x\n")
+    cases = [base, bad, bad2, bad3]
+    (tmp_path / "h1-cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "r6-h1.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$c = Get-Content -Raw -Encoding utf8 '{tmp_path / 'h1-cases.json'}' | ConvertFrom-Json -NoEnumerate\n"
+        "($c | ForEach-Object { '[' + [string](Get-CodexStderrSessionId -Text ([string]$_)) + ']' }) -join ''\n"))
+    assert got == f"[{sid}][][][]", got
+    assert [_oracle_stderr_session_id(c) for c in cases] == [sid, None, None, None]
+
+
+def test_nr1_r6_lr01_a_colonless_error_frame_is_no_terminal_proof(tmp_path):
+    # LR-01/DC-03: the writer frames a provider error as "ERROR:". The terminal proof took "ERROR" + anything (the legacy
+    # word-boundary frame), so a colonless line plus a canonical footer and a matching rollout booked refused/125.
+    colonless = REAL_CODEX_CONTENT_FILTER_STDERR.replace("ERROR: ", "ERROR ")
+    assert colonless != REAL_CODEX_CONTENT_FILTER_STDERR
+    for label, text in (("canonical", REAL_CODEX_CONTENT_FILTER_STDERR), ("colonless", colonless)):
+        want = label == "canonical"
+        r = _classify(tmp_path, text, "codex", prompt="Review PR #880", answer="", provider_event="provider-content-filter")
+        assert (r is not None and r["kind"] == "provider-content-filter") == want, (label, r)
+        root = tmp_path / ("lr01-" + label)
+        _write_rollout(root, _content_filter_rollout()[1])
+        assert (_rollout_event_kind(tmp_path, text, root) == "provider-content-filter") == want, label
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", colonless, "Review PR #880", exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+
+
+def test_nr1_r6_p02_a_footer_is_judged_on_its_raw_text_before_any_blank_is_stripped(tmp_path):
+    # P-02: Get-LaneBlankTrimmed (every Cf/Cc/Unicode-blank character) ran on the footer lines BEFORE the count and the
+    # "tokens used" marker were validated, so U+0000 + "113,715" + U+200B read as the exact count. The footer lines accept
+    # only the writer's text with ASCII space/tab around it. Differential test against an exact oracle, end to end through
+    # Get-LaneNoAnswerCandidateKinds (the gate that decides whether a lookup child starts).
+    import random
+    rng = random.Random(20261217)
+    pool = ["", "", "", " ", "\t", "\u0000", "\u200b", "\ufeff", "\u00a0", "\u2060", "\u200e", "\U000e0001"]
+    counts = ["113,715", "12", "0", "1,000", "999", "1,,,", "01", "1,2", "113715", "1,000,000", "", "x"]
+    marks = ["tokens used"] * 6 + ["Tokens used", "tokens  used", "tokens used."]
+    cases = []
+    for _ in range(1200):
+        wrap = lambda s: s if rng.random() < 0.5 else ("".join(rng.choice(pool) for _ in range(rng.randint(0, 2))) + s
+                                                      + "".join(rng.choice(pool) for _ in range(rng.randint(0, 2))))
+        cases.append([wrap(rng.choice(marks)), wrap(rng.choice(counts))])
+    cases += [["tokens used", "\u0000113,715\u200b"], ["tokens used", "113,715"], ["tokens used\u200b", "113,715"],
+              [" tokens used\t", "\t113,715 "], ["\u200btokens used", "113,715"], ["tokens used", "113,715\u0000"]]
+    cases = [list(x) for x in dict.fromkeys(tuple(c) for c in cases)]
+
+    def oracle(mark, count):
+        return mark.strip(" \t") == "tokens used" and _codex_token_count_oracle(count.strip(" \t"))
+
+    data = tmp_path / "p02-cases.json"
+    data.write_text(json.dumps({"refusal": REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\n", "cases": cases}),
+                    encoding="utf-8")
+    got = _nr1_pwsh(tmp_path, "r6-p02.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        f"$d = Get-Content -Raw -Encoding utf8 '{data}' | ConvertFrom-Json\n"
+        "$out = foreach ($c in @($d.cases)) {\n"
+        "  $k = @(Get-LaneNoAnswerCandidateKinds -Text ([string]$d.refusal + [string]$c[0] + \"`n\" + [string]$c[1] + \"`n\") -Prompt '')\n"
+        "  [int]($k -ccontains 'provider-content-filter')\n"
+        "}\n"
+        "$out -join ''\n"))
+    assert len(got) == len(cases), (len(got), len(cases))
+    bad = [(c, got[i]) for i, c in enumerate(cases) if int(got[i]) != int(oracle(*c))]
+    assert not bad, bad[:5]
+    assert sum(oracle(*c) for c in cases) >= 30 and sum(not oracle(*c) for c in cases) >= 100
+
+
+def test_nr1_r6_t03_a_rollout_that_grows_during_the_read_is_incomplete_evidence(tmp_path):
+    # T-03: Read-LaneFileEndLines sampled the length, then read the tail up to it; a line appended in between (a run that is
+    # not over: task_started after task_complete) left the earlier task_complete as "the last line" and the kind was booked.
+    sid, text = _content_filter_rollout()
+    root = tmp_path / "t03-sessions"
+    _write_rollout(root, text, sid=sid)
+    nb = "(Get-Date).ToUniversalTime().AddMinutes(-1)"
+    grow = ('$script:LANE_ROLLOUT_AFTER_LENGTH_HOOK = { param($path) '
+            '[IO.File]::AppendAllText($path, \'{"type":"event_msg","payload":{"type":"task_started"}}\' + "`n") }\n')
+    for label, hook, want in (("control", "", "KIND=provider-content-filter"), ("grows", grow, "KIND=")):
+        line = _nr1_pwsh(tmp_path, f"t03-{label}.ps1", (
+            f". '{REFUSAL_HELPER}'\n{hook}"
+            f"$nb = {nb}\n"
+            f"$k = Find-CodexRolloutProviderEventKind -SessionId '{sid}' -Root '{root}' -NotBefore $nb\n"
+            "'KIND=' + [string]$k\n"))
+        assert line == want, (label, line)
+    # and the reader itself, on a bare file
+    f = tmp_path / "t03.jsonl"
+    f.write_text('{"a":1}\n{"b":2}\n', encoding="utf-8", newline="")
+    line = _nr1_pwsh(tmp_path, "t03-reader.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_ROLLOUT_AFTER_LENGTH_HOOK = { param($path) [IO.File]::AppendAllText($path, '{\"c\":3}' + \"`n\") }\n"
+        f"$e = Read-LaneFileEndLines -Path '{f}'\n"
+        "'GROWN_READ=' + [string]($null -ne $e)\n"))
+    assert line == "GROWN_READ=False", line
+
+
+def test_nr1_r6_t03_an_incomplete_output_drain_never_proves_a_no_answer_kind(tmp_path):
+    # T-03/DC-03: with the runner's stderr drain still open (a descendant holds the pipe) the captured text is a PREFIX of
+    # the run's stderr. A prefix that happens to carry a header, the refusal line and a footer is not terminal evidence.
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880", exit_code=1,
+                                      receipt=True, rollout=_content_filter_rollout())
+    assert w["refusal"] is not None and w["state"] == "refused" and w["exit"] == 125, w   # control: a closed drain is read
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880", exit_code=1,
+                                      receipt=True, rollout=_content_filter_rollout(), output_drain_timed_out=True)
+    assert w["refusal"] is None and w["eventKind"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # the classifier itself, when a caller does hand it an event kind beside an incomplete capture
+    assert _classify(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, "codex", prompt="Review PR #880", answer="",
+                     provider_event="provider-content-filter", output_incomplete=True) is None
+
+
+_R6_STALE_GRANT_PS = r"""
+. 'HELPER'
+# The caller is descheduled between a wait's grant and its call: the first read of POINT reads 500 ms, every later read of
+# POINT reads 20000 ms (past the 9000 ms deadline). A wait that renews its stale grant after the pause runs the full 8500 ms.
+$script:seen = @{}
+$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point)
+    $n = 1 + [int]$script:seen[$point]; $script:seen[$point] = $n
+    if ($point -ceq 'POINT') { if ($n -eq 1) { return 500.0 } else { return 20000.0 } }
+    return $realMs }
+GATE_SETUP
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoLogo', '-NoProfile', '-Command', 'Start-Sleep -Seconds 40') -StdinText ('x' * STDIN) -TimeoutMs 9000 3>$null
+'R=' + [string]($null -eq $r) + '|MS=' + $sw.ElapsedMilliseconds
+GATE_RELEASE
+"""
+
+
+def test_nr1_r6_tb01_a_wait_never_renews_its_grant_after_the_caller_pauses(tmp_path):
+    # TB-01 (blocker 1): a 9000 ms call; the wait for start / stdin / exit is granted 8500 ms at t=500, the caller pauses to
+    # t=4000. The old waits then ran the whole stale grant (8.5 s of real time); a re-read before every slice ends it.
+    for point, stdin, gate in (("exit", 0, False), ("stdin", 1024 * 1024, False), ("start-wait", 0, True)):
+        script = (_R6_STALE_GRANT_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("POINT", point).replace("STDIN", str(stdin))
+                  .replace("GATE_SETUP", "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate" if gate else "")
+                  .replace("GATE_RELEASE", "$script:LANE_BOUNDED_CHILD_START_GATE = $null; $gate.Set()" if gate else ""))
+        line = _nr1_pwsh(tmp_path, f"r6-tb01-{point}.ps1", script)
+        r, ms = line.split("|")
+        assert r == "R=True", (point, line)
+        assert int(ms[len("MS="):]) < 5000, (point, line)   # the stale grant alone is 8500 ms
+
+
+_R6_SLICE_SWEEP_PS = r"""
+. 'HELPER'
+# Fake clock, no real sleeps. The deadline T; the grant is read at t0; a pause P hits the caller inside the first call
+# (after the read, before the wait starts); the child never exits. Per row: calls, total ms handed out, the largest single
+# wait, and the ms handed out by calls that START at or past the deadline (only the poll with 0 may).
+$rows = foreach ($T in @(1000, 3000, 15000)) {
+  foreach ($t0 in @(0, 500, ($T - 1), $T)) {
+    foreach ($P in @(0, 1, 249, 250, 251, 1000, 2500, 4000, 1000000)) {
+      $script:clk = [double]$t0; $script:calls = 0; $script:total = 0; $script:max = 0; $script:late = 0; $script:first = $true
+      $left = { [int][Math]::Max(0, [Math]::Ceiling($T - $script:clk)) }
+      $once = { param($w)
+        $script:calls++
+        if ($script:clk -ge $T -and -not $script:first) { $script:late += $w }
+        if ($script:first) { $script:clk += $P; $script:first = $false }
+        $script:total += $w; if ($w -gt $script:max) { $script:max = $w }
+        $script:clk += $w
+        return $false }
+      $granted = & $left
+      $null = Invoke-LaneSlicedWait -LeftMs $left -WaitOnce $once
+      '{0},{1},{2},{3},{4},{5},{6},{7}' -f $T, $t0, $P, $granted, $script:calls, $script:total, $script:max, $script:late
+    }
+  }
+}
+$rows -join ';'
+"""
+
+
+def test_nr1_r6_tb01_sliced_wait_sweep_over_grant_pause_and_deadline(tmp_path):
+    # TIMING_SWEEP r6: deadline T (1000, 3000, 15000) x the instant the grant is read (0, 500, T-1, T) x the caller's pause
+    # inside the first call (0 .. 1e6 ms, both sides of the slice and of the deadline); the child never exits, so every wait
+    # runs to its end. Fake clock. Invariants per row: no single wait longer than the slice; the total handed out never
+    # exceeds the original grant; nothing but a 0 ms poll starts at or past the deadline after the first call; and the
+    # number of calls grows linearly with the grant (scaling pin below), never with the pause.
+    got = _nr1_pwsh(tmp_path, "r6-slice.ps1", _R6_SLICE_SWEEP_PS.replace("HELPER", str(REFUSAL_HELPER)))
+    rows = [tuple(int(float(x)) for x in r.split(",")) for r in got.split(";")]
+    assert len(rows) == 3 * 4 * 9, len(rows)
+    slice_ms = 250
+    for T, t0, P, granted, calls, total, mx, late in rows:
+        assert mx <= slice_ms, (T, t0, P, mx)
+        assert total <= granted, (T, t0, P, total, granted)
+        assert late == 0, (T, t0, P, late)
+        # the wait after the pause lasts at most one slice: calls beyond the first stop once the clock is past T
+        assert calls <= -(-granted // slice_ms) + 2, (T, t0, P, calls, granted)
+        if P >= granted and granted > 0:
+            assert total <= slice_ms, (T, t0, P, total)   # a pause that spends the grant leaves at most one slice to run
+    # scaling pin: with no pause, calls at grant n, 2n and 4n are linear (ceil(grant / slice)), not quadratic
+    by = {T: c for T, t0, P, g, c, tot, mx, late in rows if P == 0 and t0 == 0}
+    assert by == {1000: 4 + 1, 3000: 12 + 1, 15000: 60 + 1}, by   # ceil(grant / 250) slices plus the closing poll
+
+
+_R6_LATE_START_PS = r"""
+. 'HELPER'
+$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait') { 1e9 } else { $realMs } }
+UNCONFIRMED_BLOCK
+$out = foreach ($fault in @('', 'Access is denied')) {
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED.Clear()
+    $script:LANE_BOUNDED_CHILD_LATE_KILL_FAULT_MESSAGE = $fault
+    $gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate
+    $r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null
+    $script:LANE_BOUNDED_CHILD_START_GATE = $null
+    $e = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())[0]
+    $pre = $null; UNCONFIRMED_ROWS_PRE
+    $gate.Set()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt 15000 -and [string]$e.LateKill -ceq 'pending') { [Threading.Thread]::Sleep(50) }
+    $post = $null; UNCONFIRMED_ROWS_POST
+    if ($null -ne $e.Process) { try { $e.Process.Kill($true) } catch { }; $null = $e.Process.WaitForExit(10000) }
+    [pscustomobject]@{ fault = $fault; r = [string]($null -eq $r); pre = $pre; post = $post } | ConvertTo-Json -Compress -Depth 5
+}
+$out -join ';;'
+"""
+
+
+def test_nr1_r6_dc06_a_late_start_records_its_unresolved_outcome_identity_and_kill_error(tmp_path):
+    # F-02/DC-06 (blocker 2): a start still pending at the receipt was recorded as pid 0 with the promise "the child is killed
+    # when it does"; a start that resolved before the receipt lost its kill error to an empty catch. The entry now carries its
+    # start state and the late kill's outcome; the receipt row copies both, and promises nothing about the kill.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    m = re.search(r"(?ms)^# NARROWED-1-UNCONFIRMED-BEGIN\r?\n(.*?)^# NARROWED-1-UNCONFIRMED-END", src)
+    assert m, "the receipt pre-read block is missing"
+    block = m.group(1)
+    script = (_R6_LATE_START_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("UNCONFIRMED_BLOCK", "")
+              .replace("UNCONFIRMED_ROWS_PRE", "\n" + block + "\n$pre = @($refusalLookupUnconfirmed)[0]\n")
+              .replace("UNCONFIRMED_ROWS_POST", "\n" + block + "\n$post = @($refusalLookupUnconfirmed)[0]\n"))
+    got = _nr1_pwsh(tmp_path, "r6-late.ps1", script)
+    rows = [json.loads(x) for x in got.split(";;")]
+    assert len(rows) == 2, got
+    for row in rows:
+        pre, post = row["pre"], row["post"]
+        assert row["r"] == "True", row
+        # pending: the identity is UNKNOWN, said so, and no kill is promised
+        assert pre["reason"] == "start-overran" and pre["pid"] == 0, row
+        assert pre["startState"] == "pending" and pre["lateKill"] == "pending", row
+        assert "is killed when it does" not in pre["detail"], row
+        # resolved before the receipt: the real pid, and what the kill call did
+        assert post["startState"] == "resolved" and post["pid"] > 0, row
+        want = "error: Access is denied" if row["fault"] else "returned"
+        assert post["lateKill"] == want, row
+
+
+# ---- NARROWED-1 r6, adversary pass on 4ca971b8 (review-adversary-PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-r6-4ca971b8) ----
+def test_nr1_r6_adv_a1_the_grace_reads_the_callers_clock_so_a_pause_inside_cleanup_cannot_renew_it(tmp_path):
+    # A1 (blocker): Stop-LaneBoundedChild banked a share from the caller's clock, then started its OWN stopwatch; a caller
+    # suspended between the two spent the banked share again from the new stopwatch (past the caller's bound). Every grace read
+    # now also takes what is left of the caller's bound. (a) the read itself; (b) end to end, a 1800 ms pause at the resume
+    # point of a 2500 ms bound, both kills denied, the child alive: the call ends at the bound, not 2000 ms after the pause.
+    line = _nr1_pwsh(tmp_path, "r6-a1-read.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$g = [Diagnostics.Stopwatch]::StartNew(); $c = [Diagnostics.Stopwatch]::StartNew(); [Threading.Thread]::Sleep(300)\n"
+        "$capped = Get-LaneGraceLeftMs -Stopwatch $g -BudgetMs 2000 -Point 'x' -Clock $c -BoundMs 500\n"
+        "$spent = Get-LaneGraceLeftMs -Stopwatch $g -BudgetMs 2000 -Point 'x' -Clock $c -BoundMs 100\n"
+        "$free = Get-LaneGraceLeftMs -Stopwatch $g -BudgetMs 2000 -Point 'x'\n"
+        "'CAPPED=' + [string](($capped -gt 0) -and ($capped -le 200)) + '|SPENT=' + $spent + '|FREE=' + [string]($free -gt 1500)\n"))
+    assert line == "CAPPED=True|SPENT=0|FREE=True", line
+    line = _nr1_pwsh(tmp_path, "r6-a1-pause.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) throw 'Access is denied' }\n"
+        "$script:LANE_BOUNDED_CHILD_AFTER_ENTRY_HOOK = { [Threading.Thread]::Sleep(1800) }\n"
+        "$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))\n"
+        "foreach ($a in @('-NoProfile', '-Command', 'Start-Sleep 60')) { $psi.ArgumentList.Add($a) }\n"
+        "$psi.UseShellExecute = $false; $psi.CreateNoWindow = $true\n"
+        "$p = [Diagnostics.Process]::Start($psi)\n"
+        "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'r6-a1' -Clock $clock -BoundMs 2500 3>$null\n"
+        "$ms = $clock.ElapsedMilliseconds\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = $null; try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|WITHIN=' + [string]($ms -lt 3200) + '|MS=' + $ms\n"))
+    assert line.startswith("OK=False|WITHIN=True|"), line
+
+
+def test_nr1_r6_adv_a2_a_stdin_write_that_completes_after_the_deadline_is_not_delivered_in_time(tmp_path):
+    # A2: the check that let the write start and the write were two steps; a write that completed after the deadline read
+    # as delivered, and the child's answer was waited for. The completed write is checked against the deadline too.
+    late = "{ param($realMs, $point) if ($point -ceq 'stdin-done') { 1e9 } else { $realMs } }"
+    r, ms = _nr1_bounded(tmp_path, "r6-a2", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"], 1, 20000, late)
+    assert r is None, (r, ms)
+    r, ms = _nr1_bounded(tmp_path, "r6-a2-ctl", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"], 1, 20000,
+                         "{ param($realMs, $point) $realMs }")
+    assert r == "ok", (r, ms)
+
+
+def _rollout_with_first_line(sid, mutate):
+    sid, text = _content_filter_rollout()
+    lines = text.splitlines()
+    first = json.loads(lines[0])
+    mutate(first)
+    return sid, "".join(l + "\n" for l in [json.dumps(first)] + lines[1:])
+
+
+def test_nr1_r6_adv_a3_only_a_json_string_of_the_iso_shape_names_the_session_start(tmp_path):
+    # A3: ConvertFrom-Json turns "/Date(ms)/", "...T24:00:00Z" and a "+0000" offset into DateTime values, which skipped the
+    # exact-shape parse. The line's timestamp is read as the JSON string and parsed by shape only.
+    now = datetime.now(timezone.utc)
+    iso = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+    cases = [("control", iso, "provider-content-filter"),
+             ("ms-date", f"/Date({int(now.timestamp() * 1000)})/", None),
+             ("hour-24", now.strftime("%Y-%m-%dT24:00:00Z"), None),
+             ("number", int(now.timestamp()), None)]
+    # ("+0000" is a valid ISO 8601 basic offset naming the right instant: the shape parse accepts it, as it always did)
+    for label, value, want in cases:
+        sid, text = _rollout_with_first_line(REAL_CODEX_CONTENT_FILTER_SID, lambda m, v=value: m["payload"].__setitem__("timestamp", v))
+        root = tmp_path / ("a3-" + label)
+        _write_rollout(root, text, sid=sid)
+        assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root) == want, label
+
+
+def test_nr1_r6_adv_a4_an_invalid_utf8_byte_in_the_rollout_is_no_evidence(tmp_path):
+    # A4: Encoding.UTF8.GetString replaced a raw 0xFF with U+FFFD, so a line with a malformed byte was well-formed JSON and
+    # proved the kind. Both ends of the file are decoded strictly now.
+    sid, text = _content_filter_rollout()
+    day = datetime.now()
+    for label, needle in (("control", None), ("terminal-line", b"This content"), ("first-line", b'"session_id": "')):
+        raw = text.encode("utf-8")
+        if needle is not None:
+            at = raw.index(needle) + (len(needle) if needle.endswith(b'"') else 4)
+            raw = raw[:at] + b"\xff" + raw[at:]
+        d = tmp_path / ("a4-" + label) / day.strftime("%Y") / day.strftime("%m") / day.strftime("%d")
+        d.mkdir(parents=True)
+        (d / f"rollout-{day.strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_bytes(raw)
+        want = "provider-content-filter" if label == "control" else None
+        assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, tmp_path / ("a4-" + label)) == want, label
+
+
+def test_nr1_r6_adv_a5_a_faulted_or_lossy_output_drain_is_incomplete_evidence(tmp_path):
+    # A5: a faulted copy task is IsCompleted, so the drain called it a clean EOF; a stream with an invalid byte was decoded
+    # with replacement characters unflagged. The drain now reports both, and the runner treats either as incomplete evidence.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    m = re.search(r"(?ms)^function Complete-BoundedOutputDrain \{.*?^\}\r?\n", src)
+    assert m, "Complete-BoundedOutputDrain is missing"
+    assert "$outputEvidenceIncomplete = [bool]($outputDrainTimedOut -or $drain.faulted -or $drain.lossy)" in src
+    line = _nr1_pwsh(tmp_path, "r6-a5.ps1", (
+        m.group(0) + "\n"
+        "function Run($errTask, $errBytes) {\n"
+        "  $ob = [IO.MemoryStream]::new(); $eb = [IO.MemoryStream]::new($errBytes, 0, $errBytes.Length)\n"
+        "  $ot = [Threading.Tasks.Task]::CompletedTask\n"
+        "  $d = Complete-BoundedOutputDrain -OutTask $ot -ErrTask $errTask -OutBuf $ob -ErrBuf $eb -OutStream $ob -ErrStream $eb -GraceMs 200\n"
+        "  '{0}/{1}/{2}' -f [int]$d.faulted, [int]$d.lossy, [int]$d.timedOut }\n"
+        "$ok = [Text.Encoding]::ASCII.GetBytes('plain')\n"
+        "$clean = Run ([Threading.Tasks.Task]::CompletedTask) $ok\n"
+        "$bad = Run ([Threading.Tasks.Task]::FromException([IO.IOException]::new('pipe read failed'))) $ok\n"
+        "$lossy = Run ([Threading.Tasks.Task]::CompletedTask) ([byte[]](0x61, 0xFF, 0x62))\n"
+        "$clean + '|' + $bad + '|' + $lossy\n"))
+    assert line == "0/0/0|1/0/0|0/1/0", line
+
+
+def test_nr1_r6_adv_a6_the_receipt_row_is_one_observation_of_the_late_start(tmp_path):
+    # A6: pid, startState and lateKill were read by three getters, so a start that resolved between two reads left pid 0
+    # beside startState resolved. Snapshot is one read; sampled across the release of a held start, pid > 0 iff resolved.
+    line = _nr1_pwsh(tmp_path, "r6-a6.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_CLOCK_HOOK = { param($realMs, $point) if ($point -ceq 'start-wait') { 1e9 } else { $realMs } }\n"
+        "$gate = [Threading.ManualResetEventSlim]::new($false); $script:LANE_BOUNDED_CHILD_START_GATE = $gate\n"
+        "$r = Invoke-LaneBoundedChild -Exe (Join-Path $PSHOME 'pwsh.exe') -ArgumentList @('-NoProfile', '-Command', 'Start-Sleep 60') -StdinText '' -TimeoutMs 600000 3>$null\n"
+        "$script:LANE_BOUNDED_CHILD_START_GATE = $null\n"
+        "$e = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray())[0]\n"
+        "$pre = $e.Snapshot\n"
+        "$gate.Set()\n"
+        "$bad = 0; $n = 0; $sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "do { $s = $e.Snapshot; $n++; if (($s.pid -gt 0) -ne ($s.startState -ceq 'resolved')) { $bad++ } } while ($sw.ElapsedMilliseconds -lt 10000 -and $s.lateKill -ceq 'pending')\n"
+        "$post = $e.Snapshot\n"
+        "if ($null -ne $e.Process) { try { $e.Process.Kill($true) } catch { } }\n"
+        "'PRE=' + $pre.pid + '/' + $pre.startState + '/' + $pre.lateKill + '|POST=' + [string]($post.pid -gt 0) + '/' + $post.startState + '/' + $post.lateKill + '|INCONSISTENT=' + $bad\n"))
+    assert line == "PRE=0/pending/pending|POST=True/resolved/returned|INCONSISTENT=0", line
+
+
+def test_nr1_r6_adv_a7_a_wall_clock_stepped_forward_never_widens_the_day_window(tmp_path):
+    # A7: the lookup's last day was the LIVE date, so a wall clock stepped a year ahead walked the lookup over unrelated
+    # calendar days, where one unreadable folder voided a correct rollout. The window is NotBefore's day -2 .. +3 whatever the
+    # live clock says. Here NotBefore is 6 days back and a junction (a reparse point: the lookup refuses to follow one) sits in
+    # the day folder 4 days after it, outside the window.
+    from datetime import timedelta
+    started = datetime.now(timezone.utc) - timedelta(days=6)
+    sid, text = _content_filter_rollout(started=started)
+    root = tmp_path / "a7-sessions"
+    local = started.astimezone()
+    day = root / local.strftime("%Y") / local.strftime("%m") / local.strftime("%d")
+    day.mkdir(parents=True)
+    (day / f"rollout-{local.strftime('%Y-%m-%dT%H-%M-%S')}-{sid}.jsonl").write_text(text, encoding="utf-8", newline="")
+    far = (local + timedelta(days=4))
+    link = root / far.strftime("%Y") / far.strftime("%m") / far.strftime("%d")
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "a7-target"
+    target.mkdir()
+    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, text=True)
+    assert made.returncode == 0, made.stdout + made.stderr
+    nb = "(Get-Date).ToUniversalTime().AddDays(-6).AddMinutes(-1)"
+    assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root, not_before=nb) == "provider-content-filter"
+
+
+def test_nr1_r6_h2_a_descendant_holding_only_stderr_is_reported_not_ignored(tmp_path):
+    # ROLLOUT-CHILD-STDERR-EOF-1: the root exits 0 with exactly the stdout the lookup expects, while a descendant it started
+    # still holds the stderr pipe (stdout is the descendant's own pipe). The stderr drain was discarded, so the call
+    # returned the kind with a live descendant behind it; a held stderr is now the same unconfirmed null as a held stdout.
+    # Windows hands EVERY inheritable handle to a child, so the root first makes its own stdout handle non-inheritable;
+    # the descendant then holds the root's stderr (and stdin) pipe only, and its stdout is a pipe of its own.
+    root = tmp_path / "r6-h2-root.ps1"
+    root.write_text(
+        "Add-Type -Namespace N -Name W -MemberDefinition @'\n"
+        '[DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int n);\n'
+        '[DllImport("kernel32.dll")] public static extern bool SetHandleInformation(System.IntPtr h, int mask, int flags);\n'
+        "'@\n"
+        "[void][N.W]::SetHandleInformation([N.W]::GetStdHandle(-11), 1, 0)\n"
+        "$psi = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))\n"
+        "foreach ($a in @('-NoProfile', '-Command', 'Start-Sleep 10')) { $psi.ArgumentList.Add($a) }\n"
+        "$psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.CreateNoWindow = $true\n"
+        "$null = [Diagnostics.Process]::Start($psi)\n"
+        "[Console]::Out.Write('ok')\n", encoding="utf-8")
+    r, ms = _nr1_bounded(tmp_path, "r6-h2", ["-NoLogo", "-NoProfile", "-File", str(root)], 1, 20000,
+                         "{ param($realMs, $point) $realMs }")
+    assert r is None, (r, ms)
+    # control: the same root without the descendant returns its stdout
+    r, ms = _nr1_bounded(tmp_path, "r6-h2-ctl", ["-NoLogo", "-NoProfile", "-Command", "[Console]::Out.Write('ok')"], 1, 20000,
+                         "{ param($realMs, $point) $realMs }")
+    assert r == "ok", (r, ms)
+
+
+def test_nr1_r2p2_a2_cleanup_reads_the_callers_clock_on_entry(tmp_path):
+    # pass 2 A2: the caller computed a duration, then could be descheduled before Stop started its own fresh clock. Stop
+    # now reads the caller's clock itself: 2100 ms already spent of a 2400 ms bound leaves ~300 ms, not a fresh grace.
+    line = _nr1_pwsh(tmp_path, "p2-a2.ps1", (
+        f". '{REFUSAL_HELPER}'\n"
+        "$script:LANE_BOUNDED_CHILD_KILL_HOOK = { param($proc, $tree) throw 'Access is denied' }\n"
+        "$p = [Diagnostics.Process]::Start((Join-Path $PSHOME 'pwsh.exe'), '-NoProfile -Command Start-Sleep 60')\n"
+        "$clock = [Diagnostics.Stopwatch]::StartNew()\n"
+        "[Threading.Thread]::Sleep(2100)\n"
+        "$sw = [Diagnostics.Stopwatch]::StartNew()\n"
+        "$ok = Stop-LaneBoundedChild -Process $p -Context 'test' -Clock $clock -BoundMs 2400 3>$null\n"
+        "$ms = $sw.ElapsedMilliseconds\n"
+        "try { $p.Kill($true) } catch { }\n"
+        "'OK=' + $ok + '|MS=' + $ms\n"))
+    ok, ms = line.split("|")
+    assert ok == "OK=False" and int(ms[len("MS="):]) <= 300 + 250, line
+
+
+def test_nr1_r2p2_a3_a_clock_stepped_back_still_reads_notbefores_own_day(tmp_path):
+    # pass 2 A3: the last folder was the LIVE clock's date + 1; a clock stepped back about a day made it end before the
+    # day the run (NotBefore) started in, so the genuine rollout was never read. NotBefore three days ahead of the clock
+    # models that step.
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    ahead = datetime.now(timezone.utc).timestamp() + 3 * 86400
+    nb_dt = datetime.fromtimestamp(ahead, timezone.utc)
+    start = datetime.fromtimestamp(ahead + 60, timezone.utc)
+    local = datetime.fromtimestamp(ahead + 60)
+    root = tmp_path / "ahead"
+    day = root / local.strftime("%Y") / local.strftime("%m") / local.strftime("%d")
+    day.mkdir(parents=True)
+    (day / f"rollout-x-{sid}.jsonl").write_text(_content_filter_rollout(sid=sid, started=start)[1], encoding="utf-8", newline="")
+    assert _nr1_find(tmp_path, root, sid, nb_dt.strftime("%Y-%m-%dT%H:%M:%SZ")) == "KIND=provider-content-filter"
+
+
+def test_nr1_r2p2_a4_a_terminal_event_without_last_agent_message_is_no_proof(tmp_path):
+    # pass 2 A4: a missing last_agent_message read as null (no StrictMode), so an incomplete event proved the kind
+    sid = REAL_CODEX_CONTENT_FILTER_SID
+    nb = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _, text = _content_filter_rollout(sid=sid)
+    rows = [json.loads(r) for r in text.splitlines()]
+    del rows[-1]["payload"]["last_agent_message"]
+    root = tmp_path / "no-lam"
+    _write_rollout(root, "".join(json.dumps(r) + "\n" for r in rows), sid=sid)
+    assert _nr1_find(tmp_path, root, sid, nb) == "KIND="
+    # control: the same rollout with the key present (null) proves it
+    root2 = tmp_path / "lam"
+    _write_rollout(root2, text, sid=sid)
+    assert _nr1_find(tmp_path, root2, sid, nb) == "KIND=provider-content-filter"
+
+
+def test_nr1_r2p2_a5_a_last_line_exactly_filling_the_window_is_complete(tmp_path):
+    # pass 2 A5: a last line (with its LF) exactly the window's size starts at the window's first byte; the LF before it
+    # lies just outside the window, so it was taken for a cut line. One byte shorter was accepted.
+    cap = 64
+    rows = []
+    for extra in (0, -1):
+        last = '{"k":"' + "x" * (cap - 9 + extra) + '"}'
+        assert len(last) + 1 == cap + extra
+        path = tmp_path / f"a5-{extra}.jsonl"
+        path.write_text('{"first":1}\n{"mid":2}\n' + last + "\n", encoding="utf-8", newline="")
+        rows.append(_nr1_pwsh(tmp_path, f"a5-{extra}.ps1", (
+            f". '{REFUSAL_HELPER}'\n$e = Read-LaneFileEndLines -Path '{path}' -Cap {cap}\n"
+            "'LAST=' + $(if ($null -eq $e) { '<null>' } else { $e.last.Length })\n")))
+    assert rows == [f"LAST={cap - 1}", f"LAST={cap - 2}"], rows
+    # a line that really is cut (one byte longer than the window) is still refused
+    path = tmp_path / "a5-cut.jsonl"
+    path.write_text('{"first":1}\n{"mid":2}\n{"k":"' + "x" * (cap - 8) + '"}\n', encoding="utf-8", newline="")
+    assert _nr1_pwsh(tmp_path, "a5-cut.ps1", (f". '{REFUSAL_HELPER}'\n$e = Read-LaneFileEndLines -Path '{path}' -Cap {cap}\n"
+                                              "'NULL=' + [string]($null -eq $e)\n")) == "NULL=True"
+
+
+def test_nr1_r2p2_a6_a_runner_failure_never_reads_the_provider_event():
+    # pass 2 A6: a runner failure already decided (an unverifiable image snapshot sets $failure before classification)
+    # was overwritten by a provider-event refusal (exit 125 beside a failed receipt). The rollout is read only while no
+    # runner failure is set. Source pin: the wiring line gates the lookup on $failure.
+    src = (COORD / "Invoke-Lane.ps1").read_text(encoding="utf-8")
+    line = [l for l in src.splitlines() if l.startswith("$providerEventKind = if ")]
+    assert len(line) == 1 and "-not $timedOut -and -not $failure" in line[0], line
+    # r6 (sol r5 T-03): and on an output drain that reached EOF; the classifier is told the same
+    assert "-not $outputEvidenceIncomplete" in line[0], line
+    assert "-OutputIncomplete:$outputEvidenceIncomplete" in src
+
+
+def test_nr1_r3_a3_a_runner_outcome_decided_after_the_lookup_outranks_the_provider_event(tmp_path):
+    # r2 pass on 8753278e A3 (blocker, introduced) and pass on e1ec1c42 A1 (major, introduced): the runner's own outcome can
+    # be decided AFTER the provider-event lookup ran -- an uncertain image-hold release (the finally types it as a failure),
+    # a throw in the answer fallback write (the catch sets $failure), or a TimeoutException (the catch sets $timedOut). The
+    # receipt then says failed/timed out while the refusal propagated 125. Base kept the child's exit for this fixture.
+    stderr, prompt = REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880"
+    rows = (
+        # label, pre_lookup, post_lookup, expected state, expected exit
+        ("uncertain image release", "$imageHoldRelease = 'uncertain:job-wait-timeout'\n",
+         "$failure = 'image-hold-uncertain:job-wait-timeout: the image readers are not known to be gone'\n", "failed", 1),
+        ("fallback write throws", "",
+         "$failure = 'The process cannot access the file because it is being used by another process.'\n", "failed", 1),
+        ("timeout after the lookup", "", "$timedOut = $true; $exitCode = -1; $failure = $null\n", "ended-incomplete", 124),
+    )
+    for label, pre, post, state, code in rows:
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True,
+                                          rollout=_content_filter_rollout(), pre_lookup=pre, post_lookup=post)
+        assert w["refusal"] is None and w["state"] == state and w["exit"] == code, (label, w)
+    # an uncertain image release is decided BEFORE the lookup, so the provider event is never read at all
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout(),
+                                      pre_lookup="$imageHoldRelease = 'uncertain:job-wait-timeout'\n")
+    assert w["eventKind"] is None and w["refusal"] is None, w
+    # control: a released hold and no runner failure still books the provider event as refused / 125
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, prompt, exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout(), pre_lookup="$imageHoldRelease = 'released'\n")
+    assert w["eventKind"] == "provider-content-filter" and w["state"] == "refused" and w["exit"] == 125, w
+
+
+def test_content_filter_r5b_a2_only_codexs_own_leading_header_names_this_runs_session(tmp_path):
+    # adversary r5 pass 12 A2 (major, introduced), its EXACT input: tool output that prints "--------", an id line and a second
+    # "--------" AFTER the prompt echo and an exec marker. The pair is closed, but it is not codex's own header, so the id
+    # is never read and the unrelated recent cyber_policy rollout is never consulted: ended-incomplete / 1, not refused / 125.
+    other = REAL_CODEX_CONTENT_FILTER_SID
+    forged = ("user\nReview PR #880\nexec\npwsh -Command Get-Content old.err.txt\n--------\nsession id: " + other +
+              "\n--------\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n")
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", forged, "Review PR #880", exit_code=1, receipt=True,
+                                      rollout=_content_filter_rollout())
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    root = tmp_path / "sessions-r5b"
+    _write_rollout(root, _content_filter_rollout()[1])
+    assert _rollout_event_kind(tmp_path, forged, root) is None
+    # the same class through the lookup: a closed pair whose closing rule is not followed by the prompt echo, a pair that
+    # opens late, and a pair holding a line that is not a "key: value" line
+    for label, text in (("no prompt echo", "OpenAI Codex v0.168.0\n--------\nsession id: " + other + "\n--------\nERROR: x\n"),
+                        ("opens late", "a\nb\nc\nd\n--------\nsession id: " + other + "\n--------\nuser\nReview PR #880\n"),
+                        ("not key lines", "--------\nsession id: " + other + "\nsome tool output\n--------\nuser\nReview PR #880\n")):
+        assert _rollout_event_kind(tmp_path, text, root) is None, label
+    # control: codex's real header (verbatim shape) is still read, LF and CRLF
+    assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, root) == "provider-content-filter"
+    assert _rollout_event_kind(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR.replace("\n", "\r\n"), root) == "provider-content-filter"
+
+
+_BOUNDED_CHILD_LATE_RESULT_PS = r"""
+$ErrorActionPreference = 'Stop'
+. 'HELPER'
+$exe = (Get-Process -Id $PID).Path
+$say = "[Console]::Out.Write('provider-content-filter'); exit 0"
+function Invoke-Late([string]$Label, $Hook) {
+    $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = $Hook
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED = [System.Collections.Generic.List[object]]::new()
+    $w = @()
+    $r = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs 3000 -StdinText '' -WarningVariable w -WarningAction SilentlyContinue -ArgumentList @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $say)
+    $script:LANE_BOUNDED_CHILD_AFTER_WRITE_HOOK = $null
+    ('CASE|{0}|null={1}|out={2}|count={3}|warn={4}' -f $Label, ($null -eq $r), [string]$r, @($script:LANE_BOUNDED_CHILD_UNCONFIRMED).Count, @($w).Count)
+}
+# the parent is descheduled between the stdin write and the deadline measurement, past the deadline; the child has exited 0
+Invoke-Late 'late' { Start-Sleep -Milliseconds 3600 }
+Invoke-Late 'control' $null
+"""
+
+
+def test_content_filter_r5b_a1_a_result_arriving_after_the_deadline_reads_null(tmp_path):
+    # adversary r5 pass 12 A1 (major, introduced): the deadline bounded the WAIT only. A parent descheduled past it finds the
+    # child already exited (WaitForExit(0) is true), so its output was returned late and accepted as a refusal. The deadline
+    # is a deadline on the RESULT: a late result reads null, and the exited child is reaped without an unconfirmed entry.
+    script = tmp_path / "bounded-child-late.ps1"
+    script.write_text(_BOUNDED_CHILD_LATE_RESULT_PS.replace("HELPER", str(REFUSAL_HELPER)), encoding="utf-8", newline="")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], text=True,
+                         capture_output=True, timeout=120)
+    assert out.returncode == 0, out.stderr + out.stdout
+    cases = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("CASE|"):
+            parts = line.split("|")
+            cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
+    assert set(cases) == {"late", "control"}, out.stdout
+    assert cases["late"]["null"] == "True" and cases["late"]["out"] == "" and cases["late"]["count"] == "0", cases["late"]
+    # control: the same child inside the deadline returns its output
+    assert cases["control"]["null"] == "False" and cases["control"]["out"] == "provider-content-filter", cases["control"]
+    assert cases["control"]["count"] == "0" and cases["control"]["warn"] == "0", cases["control"]
+
+
+_BOUNDED_CHILD_OVERRUN_AFTER_ACCEPT_PS = r"""
+$ErrorActionPreference = 'Stop'
+. 'HELPER'
+$exe = (Get-Process -Id $PID).Path
+$say = "[Console]::Out.Write('provider-content-filter'); exit 0"
+$script:LANE_ROLLOUT_LOOKUP_OUTPUT_GRACE_MS = 200
+function Invoke-Paused([string]$Label, $Hook) {
+    $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = $Hook
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED = [System.Collections.Generic.List[object]]::new()
+    $r = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs 3000 -StdinText '' -WarningAction SilentlyContinue -ArgumentList @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $say)
+    $script:LANE_BOUNDED_CHILD_CLOCK_HOOK = $null
+    $reasons = @(foreach ($u in $script:LANE_BOUNDED_CHILD_UNCONFIRMED.ToArray()) { [string]$u.Reason }) -join ','
+    ('CASE|{0}|null={1}|reasons={2}' -f $Label, ($null -eq $r), $reasons)
+}
+# real: the accept check passes, then the caller is descheduled until past TimeoutMs + grace + slack (3450 ms)
+Invoke-Paused 'paused' { param($ms, $pt) if ($pt -ceq 'accept') { Start-Sleep -Milliseconds ([Math]::Max(0, [int](3700 - $ms))) }; $ms }
+# fake clock: the finally's read swept across the overrun bound
+foreach ($f in 0, 1000, 3000, 3200, 3449, 3450, 3451, 3500, 4000, 6000, 9000) {
+    $script:F = [double]$f
+    Invoke-Paused "sweep-$f" { param($ms, $pt) if ($pt -ceq 'finally') { $script:F } else { $ms } }
+}
+Invoke-Paused 'control' $null
+"""
+
+
+def test_nr1_r3_p4a3_a_result_accepted_before_a_diagnosed_overrun_reads_null(tmp_path):
+    # pass on e1ec1c42 A3 (major, introduced): the accept check passed at <= TimeoutMs, then the caller was descheduled past
+    # TimeoutMs + grace + slack before the finally. The finally recorded deadline-overrun, but `return $res` had already
+    # handed the kind out, so one receipt carried a diagnosed overrun AND refused/125. A recorded overrun now voids the
+    # result. Sweep (TIMING_SWEEP): the finally's clock read from 0 to 9000 ms across the 3450 ms bound, plus one real pause.
+    script = tmp_path / "bounded-child-overrun.ps1"
+    script.write_text(_BOUNDED_CHILD_OVERRUN_AFTER_ACCEPT_PS.replace("HELPER", str(REFUSAL_HELPER)), encoding="utf-8",
+                      newline="")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], text=True,
+                         capture_output=True, timeout=300)
+    assert out.returncode == 0, out.stderr + out.stdout
+    cases = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("CASE|"):
+            parts = line.split("|")
+            cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
+    assert cases["paused"] == {"null": "True", "reasons": "deadline-overrun"}, cases["paused"]
+    bad = []
+    for f in (0, 1000, 3000, 3200, 3449, 3450, 3451, 3500, 4000, 6000, 9000):
+        over = f > 3000 + 200 + 250
+        want = {"null": str(over), "reasons": "deadline-overrun" if over else ""}
+        if cases[f"sweep-{f}"] != want:
+            bad.append((f, cases[f"sweep-{f}"], want))
+    assert not bad, bad
+    assert cases["control"] == {"null": "False", "reasons": ""}, cases["control"]
+
+
+_BOUNDED_CHILD_TERMINATION_PS = r"""
+$ErrorActionPreference = 'Stop'
+. 'HELPER'
+$exe = (Get-Process -Id $PID).Path
+function Invoke-Case([string]$Label, [int]$TimeoutMs, $Hook, [string]$Body, [string]$StdinText = '') {
+    $pidFile = 'TMP\' + $Label + '.pid'
+    $cmd = $Body.Replace('PIDFILE', $pidFile)
+    $script:LANE_BOUNDED_CHILD_KILL_HOOK = $Hook
+    $script:LANE_BOUNDED_CHILD_UNCONFIRMED = [System.Collections.Generic.List[object]]::new()
+    $w = @()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $TimeoutMs -StdinText $StdinText -WarningVariable w -WarningAction SilentlyContinue -ArgumentList @(
+        '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', $cmd)
+    $ms = $sw.ElapsedMilliseconds
+    $script:LANE_BOUNDED_CHILD_KILL_HOOK = $null
+    $target = 0
+    $alive = $false
+    if (Test-Path $pidFile) {
+        # adversary r4 pass 2 A2: the file carries "pid,start-ticks", so a reused PID is never taken for the owned child
+        $parts = ([string](Get-Content $pidFile)).Trim().Split(',')
+        $target = [int]$parts[0]
+        $proc = Get-Process -Id $target -ErrorAction SilentlyContinue
+        $alive = ($null -ne $proc) -and ($proc.StartTime.Ticks -eq [long]$parts[1])
+    }
+    $u = @($script:LANE_BOUNDED_CHILD_UNCONFIRMED)
+    $reason = ''
+    $owned = $false
+    if ($u.Count -ge 1) {
+        $reason = [string]$u[0].Reason
+        try { $owned = ($null -ne $u[0].Process) -and (-not $u[0].Process.HasExited) } catch { $owned = $false }
+    }
+    ('CASE|{0}|null={1}|alive={2}|count={3}|reason={4}|owned={5}|warn={6}|ms={7}' -f $Label, ($null -eq $r), $alive, $u.Count, $reason, $owned, @($w).Count, $ms)
+    if ($alive) { Stop-Process -Id $target -Force -ErrorAction SilentlyContinue }
+}
+$sleep = "[IO.File]::WriteAllText('PIDFILE', [string]`$PID + ',' + (Get-Process -Id `$PID).StartTime.Ticks); Start-Sleep -Seconds 120"
+$deny = { param($p, $tree) throw [System.ComponentModel.Win32Exception]::new('Access is denied') }
+$noop = { param($p, $tree) }
+$killThenThrow = { param($p, $tree) $p.Kill($true); throw [System.ComponentModel.Win32Exception]::new('Access is denied') }
+Invoke-Case 'deny' 3000 $deny $sleep
+Invoke-Case 'noop' 3000 $noop $sleep
+# a lone surrogate cannot be encoded strictly: the exception fires AFTER the child started, in the cleanup branch
+Invoke-Case 'cleanup' 3000 $deny $sleep ([string][char]0xD800)
+Invoke-Case 'tree' 3000 $killThenThrow $sleep
+foreach ($bad in -1, 0, 600001) {
+    $rejected = $false
+    try { $null = Invoke-LaneBoundedChild -Exe $exe -TimeoutMs $bad -ArgumentList @('-NoLogo', '-NoProfile', '-Command', 'exit 0') } catch { $rejected = $true }
+    ('RANGE|{0}|rejected={1}' -f $bad, $rejected)
+}
+Invoke-Case 'control' 3000 $null $sleep
+$held = "`$g = Start-Process -FilePath '$exe' -ArgumentList '-NoLogo','-NoProfile','-Command','Start-Sleep -Seconds 60' -NoNewWindow -PassThru; [IO.File]::WriteAllText('PIDFILE', [string]`$g.Id + ',' + `$g.StartTime.Ticks); exit 0"
+Invoke-Case 'held' 10000 $null $held
+"""
+
+
+def test_content_filter_r4_a1_an_unconfirmed_child_termination_is_explicit_and_keeps_ownership(tmp_path):
+    # sol r3b (blocker): Invoke-LaneBoundedChild killed on overrun with `try { Kill($true) } catch { }`, ignored the reap
+    # result, returned ordinary null, and Dispose()d the handle -- so a kill that FAILED (Access is denied) left a live
+    # child that nothing owned or reported. The termination must be CONFIRMED (killed and reaped); when it is not, the
+    # failure is explicit (a registry entry, a warning) and the handle is kept. The timeout branch, the exception-cleanup
+    # branch and a child that exited while a descendant still held stdout open are the same class.
+    script = tmp_path / "bounded-child-termination.ps1"
+    script.write_text(_BOUNDED_CHILD_TERMINATION_PS.replace("HELPER", str(REFUSAL_HELPER)).replace("TMP", str(tmp_path)),
+                      encoding="utf-8", newline="")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(script)], text=True,
+                         capture_output=True, timeout=240)
+    assert out.returncode == 0, out.stderr + out.stdout
+    cases = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("CASE|"):
+            parts = line.split("|")
+            cases[parts[1]] = dict(p.split("=", 1) for p in parts[2:])
+    assert set(cases) == {"deny", "noop", "cleanup", "tree", "control", "held"}, out.stdout
+    ranges = {}
+    for line in out.stdout.splitlines():
+        if line.startswith("RANGE|"):
+            _, bad, flag = line.split("|")
+            ranges[bad] = flag.split("=", 1)[1]
+    # a kill that throws, and a kill that silently does nothing: the child survives, the failure is explicit, the handle kept
+    for label in ("deny", "noop", "cleanup"):
+        c = cases[label]
+        assert c["null"] == "True" and c["alive"] == "True", (label, c)
+        assert c["count"] == "1" and c["reason"] == "process-survived-kill" and c["owned"] == "True", (label, c)
+        assert int(c["warn"]) >= 1, (label, c)
+    # adversary r4 A1: the whole termination (tree kill, reap, single kill, reap) shares ONE 2000 ms grace, so the caller's
+    # wall clock stays within TimeoutMs + the grace (+ margin) even when both kills fail. Two full reaps took ~7000 ms.
+    for label in ("deny", "noop"):
+        assert int(cases[label]["ms"]) < 3000 + 2000 + 1000, (label, cases[label])
+    assert int(cases["cleanup"]["ms"]) < 2000 + 1500, cases["cleanup"]
+    # adversary r4 A2: TimeoutMs is a finite positive deadline; -1 (infinite Task.Wait), 0 and an absurd value are refused
+    assert ranges == {"-1": "True", "0": "True", "600001": "True"}, ranges
+    # a tree kill that threw although the parent died: descendant containment is unconfirmed, so it is reported too
+    c = cases["tree"]
+    assert c["null"] == "True" and c["alive"] == "False" and c["count"] == "1" and c["reason"] == "tree-kill-failed", c
+    assert int(c["warn"]) >= 1, c
+    # control: a confirmed kill and reap is silent
+    c = cases["control"]
+    assert c["null"] == "True" and c["alive"] == "False" and c["count"] == "0" and c["warn"] == "0", c
+    # the child exited but a grandchild holds stdout open: nothing can prove the tree is gone, and that is reported
+    c = cases["held"]
+    assert c["null"] == "True" and c["count"] == "1" and c["reason"] == "output-held-open" and int(c["warn"]) >= 1, c
+    assert int(c["ms"]) < 10000, c
+
+
+def test_content_filter_r4_a2_a_sessions_root_on_a_vanished_drive_reads_null_and_never_throws(tmp_path):
+    # adversary r4 pass 2 A1 (major, introduced): Join-Path on a root whose DRIVE no longer exists is a terminating error,
+    # and it ran OUTSIDE the lookup's try, so it escaped to Invoke-Lane's outer handler (state=failed) instead of
+    # ended-incomplete. The root is now built by Path.Combine inside the try; any failure reads null.
+    gone = next((c for c in "QPONMLKJIHGFEDCBA" if not os.path.exists(f"{c}:\\")), None)
+    assert gone, "no unused drive letter"
+    (tmp_path / "ev-stderr.txt").write_text(REAL_CODEX_CONTENT_FILTER_STDERR, encoding="utf-8", newline="")
+    cmd = ("Remove-Item Env:MLV_CODEX_SESSIONS_DIR -ErrorAction SilentlyContinue; "
+           f"$env:CODEX_HOME = '{gone}:\\codex'; . '{REFUSAL_HELPER}'; "
+           f"$t = [IO.File]::ReadAllText('{tmp_path / 'ev-stderr.txt'}'); "
+           "$k = Get-CodexRolloutProviderEventKind -Text $t -NotBefore ((Get-Date).ToUniversalTime().AddMinutes(-1)) -ErrorAction Stop; "
+           "'KIND=' + [string]$k")
+    out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", cmd], text=True, capture_output=True)
+    assert out.returncode == 0 and out.stdout.strip().splitlines()[-1] == "KIND=", out.stderr + out.stdout
+
+
+def test_content_filter_r3_a1_an_overrunning_lookup_books_ended_incomplete_exit_1(tmp_path, monkeypatch):
+    # (a) end to end: this run's genuine terminal cyber_policy event, but the child lookup overruns its deadline (the
+    # in-process prelude seam, which can only make the lookup slower; NARROWED-1 r3 pass on e1ec1c42 A5 retired the
+    # environment delay variable). Ended-incomplete / 1, never refused, within budget.
+    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS", "3000")
+    t0 = time.monotonic()
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout(),
+                                      pre_lookup="$script:LANE_ROLLOUT_LOOKUP_TEST_PRELUDE = 'Start-Sleep -Milliseconds 120000'\n")
+    assert time.monotonic() - t0 < 60
+    assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, w
+    # the environment can lower the deadline but never raise it above the 15 s default
+    for value, want in (("3000", 3000), ("999999", 15000), ("0", 15000), ("-5", 15000), ("abc", 15000), ("", 15000)):
+        monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS", value)
+        out = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+                              f". '{REFUSAL_HELPER}'; 'MS=' + (Get-LaneRolloutLookupTimeoutMs)"], text=True, capture_output=True)
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip().splitlines()[-1] == f"MS={want}", (value, out.stdout)
+    # control: without the delay the same run is refused / 125 through the child
+    monkeypatch.delenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS")
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
+    assert w["state"] == "refused" and w["exit"] == 125, w
+
+
+def test_nr1_r3_p4a5_an_inherited_test_delay_variable_never_slows_the_production_lookup(tmp_path, monkeypatch):
+    # pass on e1ec1c42 A5 (major, introduced): the lookup child slept for MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS whenever the lane
+    # inherited it, so an ordinary codex lane with the genuine PR880 event booked ended-incomplete / 1. Test behaviour is
+    # in-process only now: the inherited variable is ignored and the run is refused / 125.
+    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS", "120000")
+    monkeypatch.setenv("MLV_ROLLOUT_LOOKUP_TIMEOUT_MS", "3000")
+    w = _run_invoke_lane_codex_wiring(tmp_path, None, "", REAL_CODEX_CONTENT_FILTER_STDERR, "Review PR #880",
+                                      exit_code=1, receipt=True, rollout=_content_filter_rollout())
+    assert w["eventKind"] == "provider-content-filter" and w["state"] == "refused" and w["exit"] == 125, w
+    assert "MLV_ROLLOUT_LOOKUP_TEST_DELAY_MS" not in REFUSAL_HELPER.read_text(encoding="utf-8")
+
+
+def test_content_filter_r3_a2_a_one_element_json_array_line_is_not_an_object(tmp_path):
+    # adversary r2 pass 3 A2: ConvertFrom-Json unwraps a one-element array, so `[{"type":"session_meta",...}]` passed.
+    stderr = REAL_CODEX_CONTENT_FILTER_STDERR
+    _, text = _content_filter_rollout()
+    rows = [json.loads(r) for r in text.splitlines()]
+    for label, first, last in (("meta as array", [rows[0]], rows[2]), ("event as array", rows[0], [rows[2]]),
+                               ("both as arrays", [rows[0]], [rows[2]])):
+        root = tmp_path / ("arr-" + label.replace(" ", "-"))
+        _write_rollout(root, json.dumps(first) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(last) + "\n")
+        assert _rollout_event_kind(tmp_path, stderr, root) is None, label
+    # adversary r3b A2 (and siblings): a NESTED one-element array -- payload or error -- enumerates through member access
+    meta_payload_arr = dict(rows[0], payload=[rows[0]["payload"]])
+    last_payload_arr = dict(rows[2], payload=[rows[2]["payload"]])
+    error_arr = dict(rows[2], payload=dict(rows[2]["payload"], error=[rows[2]["payload"]["error"]]))
+    for label, first, last in (("meta payload as array", meta_payload_arr, rows[2]),
+                               ("event payload as array", rows[0], last_payload_arr),
+                               ("event error as array", rows[0], error_arr)):
+        root = tmp_path / ("arr-" + label.replace(" ", "-"))
+        _write_rollout(root, json.dumps(first) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(last) + "\n")
+        assert _rollout_event_kind(tmp_path, stderr, root) is None, label
+    control = tmp_path / "arr-control"
+    _write_rollout(control, json.dumps(rows[0]) + "\n" + json.dumps(rows[1]) + "\n" + json.dumps(rows[2]) + "\n")
+    assert _rollout_event_kind(tmp_path, stderr, control) == "provider-content-filter"
+
+
+def test_content_filter_negative_rows_prose_and_bare_words_are_not_a_refusal(tmp_path):
+    # r2: rows 6 and 7 pass the provider event too, so each still proves its own rule with the signal present.
+    CF = "provider-content-filter"
+    # 1. a lane that ANSWERED, whose stderr carries the line as tool output (the luna r2d shape): not refused.
+    stderr_quoting = "exec\npwsh -Command Get-Content sol-001.err.txt\n" + REAL_CODEX_CONTENT_FILTER_LINE_ASCII + "\ntokens used\n"
+    assert _classify(tmp_path, stderr_quoting, "codex", prompt="Review", answer=REAL_SIZED_CODEX_ANSWER) is None
+    # 2. a normal answer whose prose mentions cybersecurity, a content filter, even the provider sentence: not refused.
+    prose = ("The patch hardens the decoder; I see no cybersecurity risk here and the content filter played no part. "
+             "An earlier key said: This content was flagged for possible cybersecurity risk. If this seems wrong, try "
+             "rephrasing your request.")
+    assert _classify(tmp_path, REAL_CODEX_CONTENT_FILTER_STDERR, "codex", prompt="Review", answer=prose) is None
+    # 3. ERROR-framed narration that only names the words, never the provider's sentence: no kind, not refused.
+    for bare in ("ERROR: cybersecurity scan of the content filter config failed",
+                 "ERROR: content filter tripped on fixture 3",
+                 "ERROR: This content was flagged for review by the linter",
+                 "ERROR: flagged for possible cybersecurity risk in tests/fuzz (see SECURITY.md)"):
+        assert _refusal_kinds(tmp_path, bare) == [], bare
+        assert _classify(tmp_path, bare + "\n", "codex", prompt="Review", answer="") is None, bare
+    # 4. the line quoted in a PROMPT is echoed by codex as one block and removed: not refused.
+    prompt = "Classify this stderr line:\n" + REAL_CODEX_CONTENT_FILTER_LINE
+    echoed = "OpenAI Codex v0.168.0\n--------\nuser\n" + prompt + "\ncodex\ntokens used\n12\n"
+    assert _classify(tmp_path, echoed, "codex", prompt=prompt, answer="") is None
+    # 6. adversary r1 A1 (introduced): an exit-0 lane asked to print a historical stderr line answers with exactly the
+    # ERROR-framed sentence, and its own stderr carries the same line as tool output. The prompt does not contain the
+    # line, so the requested-output exemption does not apply; the content filter is a NO-ANSWER kind (every measured
+    # refusal: empty stdout), so an answer is never content-filter corroboration. Complete, not refused, exit 0.
+    a1_line = ("ERROR: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your "
+               "request.")
+    a1_prompt = "Print the first line of sol-001.err.txt verbatim."
+    a1_stderr = "exec\npwsh -Command Get-Content sol-001.err.txt\n" + a1_line + "\ntokens used\n"
+    assert _classify(tmp_path, a1_stderr, "codex", prompt=a1_prompt, answer=a1_line, provider_event=CF) is None
+    for answer in (a1_line, REAL_CODEX_CONTENT_FILTER_LINE, a1_line + "\n" + REAL_CODEX_CONTENT_FILTER_LINE_ASCII):
+        for last, stdout in _r8_deliveries(answer):
+            w = _run_invoke_lane_codex_wiring(tmp_path, last, stdout, a1_stderr + REAL_CODEX_CONTENT_FILTER_LINE + "\n",
+                                              a1_prompt, receipt=True)
+            assert w["refusal"] is None, (answer, last, stdout, w)
+            assert w["state"] == "complete" and w["exit"] == 0, (answer, w)
+    # 7. adversary r1 pass 2 A1 (introduced): no answer, and the line is HISTORICAL tool output, not the run's end.
+    #    (a) pass 2's exact input: the run printed the line as tool output, then the runner killed it at its timeout.
+    read = "exec\npwsh -Command Get-Content sol-001.err.txt\n"
+    a2_stderr = read + a1_line + "\n"
+    a2_prompt = "Read sol-001.err.txt, then analyze the report."
+    assert _classify(tmp_path, a2_stderr, "codex", prompt=a2_prompt, answer="", timed_out=True, provider_event=CF) is None
+    #    (b) the same with the whole historical transcript tail read, footer included: a timeout is never this kind.
+    full_read = read + REAL_CODEX_CONTENT_FILTER_LINE + "\n" + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\n"
+    assert _classify(tmp_path, full_read, "codex", prompt=a2_prompt, answer="", timed_out=True, provider_event=CF) is None
+    for stderr in (a2_stderr, full_read):
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, a2_prompt, exit_code=-1, receipt=True, timed_out=True)
+        assert w["refusal"] is None and w["exit"] == 124 and w["state"] != "refused", (stderr, w)
+    #    (c) not timed out, but the line is not terminal: no footer, or more work after it (the run went on, then died).
+    for stderr in (a2_stderr,
+                   read + REAL_CODEX_CONTENT_FILTER_LINE + "\ncodex\nThe report shows a content-filter refusal.\n",
+                   read + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\n113,715\ncodex\nNow the diff.\n",
+                   read + REAL_CODEX_CONTENT_FILTER_LINE + "\ntokens used\nmany\n"):
+        assert _classify(tmp_path, stderr, "codex", prompt=a2_prompt, answer="", provider_event=CF) is None, stderr
+        w = _run_invoke_lane_codex_wiring(tmp_path, None, "", stderr, a2_prompt, exit_code=1, receipt=True)
+        assert w["refusal"] is None and w["state"] == "ended-incomplete" and w["exit"] == 1, (stderr, w)
+    # 5. claude: a SUCCESSFUL envelope that quotes the sentence is not a refusal (text never classifies is_error=false).
+    env = json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": "codex said: " + REAL_CODEX_CONTENT_FILTER_LINE}) + "\n"
+    assert _classify(tmp_path, "", "claude", answer=env) is None
 
 
 def test_r3_adv_a1_an_unterminated_final_fence_counts_only_as_one_complete_strict_object(tmp_path):

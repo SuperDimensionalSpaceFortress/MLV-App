@@ -4317,6 +4317,18 @@ ENCODED_LAUNCH_SITES = {
          "the codex image job host (pwsh -EncodedCommand $codexHostSource) is not a driver: it runs with the lane's worktree as its cwd and waits on its codex child, "
          "whose argv names <RunDir> through -o <RunDir>\\<lane>-NNN.last.txt and each -i snapshot under <RunDir>"),
     ],
+    "tools/coordination/lane-provider-refusal.ps1": [
+        ("'-ExecutionPolicy', 'Bypass', '-EncodedCommand', $encoded)",
+         "PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r3 (adversary r2 pass 3 A1, HUB RULING; classified r3b, adversary r3b A1): "
+         "Get-CodexRolloutProviderEventKind runs the codex session-rollout lookup in a SYNCHRONOUS child pwsh through "
+         "Invoke-LaneBoundedChild (System.Diagnostics.Process, every stream redirected, WaitForExit under a 15 s deadline, "
+         "Kill($true) on overrun). The decoded program is the single-quoted here-string $child in the same function: it reads "
+         "its request on stdin, dot-sources this file, calls Find-CodexRolloutProviderEventKind (directory listing and one "
+         "file read under the codex sessions root) and writes the kind or nothing. It is waited for or killed before the "
+         "runner goes on; a child whose kill cannot be confirmed is named in the receipt's refusalLookupUnconfirmed list "
+         "(NARROWED-1 r1, adversary A6). It launches nothing, takes no lane worktree and is never a lane driver the retire "
+         "guard has to find"),
+    ],
     "tools/profiling/bachelor/playback-attr-3-cuda-job.ps1": [
         ("-EncodedCommand $CorePartitionHelperEncoded",
          "BACHELOR-CORE-PARTITION-AB-1: the venue-side core-partition telemetry helper (a bounded pwsh the playback job spawns, killed by pid "
@@ -4411,6 +4423,24 @@ UNRESOLVED_EXECUTED_SITES = {
         ('[scriptblock]::Create("[CmdletBinding()] param()`n" + $fragment)',
          "the -Command build fragment its caller hands build-guard (mingw32-make / qmake lines), run in-process and waited on under the host "
          "memory guard; a tracked caller passes it as a literal, which rule S scans in the caller's own file"),
+    ],
+    "tools/coordination/lane-provider-refusal.ps1": [
+        (". ([scriptblock]::Create([string]$q.prelude))",
+         "PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1 r3 (classified r3b, adversary r3b A1): inside the single-quoted here-string "
+         "$child (the bounded rollout-lookup child, classified in ENCODED_LAUNCH_SITES). $q.prelude is the -TestChildPrelude "
+         "parameter of Get-CodexRolloutProviderEventKind, else the in-process $script:LANE_ROLLOUT_LOOKUP_TEST_PRELUDE (reset to "
+         "$null at load, never read from the environment; NARROWED-1 r3), a test-only seam: '' in production (the one production "
+         "caller, Invoke-Lane.ps1, passes neither, and the child guards it with `if ($q.prelude)`); only test_coordination_guardrails.py "
+         "passes a literal, to make the child hang, exit non-zero, kill itself or print a chosen stdout. It runs inside the "
+         "synchronous child, under the same deadline"),
+        ("& ([scriptblock]::Create($body)) $p $tree",
+         "PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1 r3 (r2 pass on 8753278e A2): inside the single-quoted .AddScript literal "
+         "of Start-LaneBoundedChildKill. $body is [string]$script:LANE_BOUNDED_CHILD_KILL_HOOK, the kill test seam: the file resets "
+         "it to $null at load and only test_coordination_guardrails.py sets it, to a { } literal that stands in for Process.Kill "
+         "(sleeps, throws or kills). It is re-created in the kill's own runspace so a seam that blocks is bounded like the real "
+         "kill; the production path (hook $null) runs a compiled Process.Kill delegate and builds no string. No production "
+         "caller (Invoke-Lane.ps1) sets the hook "
+         "(test_launcher_census_the_refusal_kill_seam_is_classified_per_site_and_a_third_executed_string_still_fails)"),
     ],
     "tests/coordination/heavy_slot_stub/heavy-slot.ps1": [
         ("& $command[0] -NoProfile -NonInteractive -Command \"Set-Content -LiteralPath '$ready'",
@@ -4645,6 +4675,25 @@ def test_launcher_census_the_lease_batch_probe_seams_are_classified_per_site_and
     worker = text.index("$script:GuardWorker = {")
     assert worker < text.index("[void]$ps.AddScript($script:GuardWorker.ToString())")
     assert text.count("$script:GuardWorker = ") == 1, "the guard worker literal has one writer"
+    third = text + "\n$extra = [scriptblock]::Create([IO.File]::ReadAllText($LegScript))\n& $extra\n"
+    problems = _census_problems({path: third}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
+    assert len(problems) == 1 and "unclassified launch site" in problems[0] and "($LegScript)" in problems[0], problems
+
+
+def test_launcher_census_the_refusal_kill_seam_is_classified_per_site_and_a_third_executed_string_still_fails():
+    """PROVIDER-REFUSAL-CONTENT-FILTER-KIND-1-NARROWED-1 r3 (r2 pass on 8753278e A2, blocker): the kill seam's nested
+    [scriptblock]::Create is classified on its own, beside the child prelude; one more executed string in the file fails."""
+    path = "tools/coordination/lane-provider-refusal.ps1"
+    text = (REPO / path).read_text(encoding="utf-8")
+    inventory = {path: UNRESOLVED_EXECUTED_SITES[path]}
+    assert len(inventory[path]) == 2, inventory[path]
+    assert not _census_problems({path: text}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
+    # the classification rests on the seam being test-only: one reset to $null, one read, and no production writer
+    assert text.count("LANE_BOUNDED_CHILD_KILL_HOOK") == 2
+    assert "$script:LANE_BOUNDED_CHILD_KILL_HOOK = $null" in text
+    assert "if ($null -ne $hook) {" in text[text.index("$hook = $script:LANE_BOUNDED_CHILD_KILL_HOOK"):][:80]
+    for prod in ("tools/coordination/Invoke-Lane.ps1",):
+        assert "LANE_BOUNDED_CHILD_KILL_HOOK" not in (REPO / prod).read_text(encoding="utf-8"), prod
     third = text + "\n$extra = [scriptblock]::Create([IO.File]::ReadAllText($LegScript))\n& $extra\n"
     problems = _census_problems({path: third}, {}, {}, kinds=("unresolved",), unresolved_inventory=inventory)
     assert len(problems) == 1 and "unclassified launch site" in problems[0] and "($LegScript)" in problems[0], problems
