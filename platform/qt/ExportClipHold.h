@@ -110,6 +110,20 @@ private:
     std::vector<std::unique_ptr<Job>> m_jobs;
 };
 
+// What the end of a batch export does. The post-export script works on the exported clips, so it runs only when every job may
+// have written its own. An abort says so first, whatever failed before it. MainWindow translates the notice.
+struct BatchEnding
+{
+    bool runPostExportScript;
+    const char *notice;
+};
+inline BatchEnding batchEnding( bool aborted, bool jobFailed )
+{
+    if( aborted ) return { false, QT_TRANSLATE_NOOP( "MainWindow", "Export aborted." ) };
+    if( jobFailed ) return { false, QT_TRANSLATE_NOOP( "MainWindow", "Export finished, but not every clip was exported." ) };
+    return { true, QT_TRANSLATE_NOOP( "MainWindow", "Export is ready." ) };
+}
+
 // Whether `write` made this file: it was not there before and is there now. For a writer that does not say if it opened it.
 inline bool createsFile( const QString &path, const std::function<void()> &write )
 {

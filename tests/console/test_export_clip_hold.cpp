@@ -1196,6 +1196,11 @@ TEST(ExportClipHoldWiring, EveryPathToTheClipWaitsForTheExport)
         ASSERT_TRUE( !body.isEmpty() );
         ASSERT_EQ( site.count, static_cast<int>( body.count( QString::fromLatin1( site.guard ) ) ) );
     }
+    // Nothing before that guard returns or opens anything.
+    const QString open = codeOnly( functionBody( source, "bool MainWindow::event(" ) );
+    ASSERT_TRUE( open.startsWith( QStringLiteral( "bool MainWindow::event(QEvent *event) { if (event->type() == QEvent::FileOpen) { "
+        "QFileOpenEvent *openEvent = static_cast<QFileOpenEvent *>(event); QString fileName = openEvent->file(); "
+        "if( m_exportInProgress || m_lookAssistPump.clipIsHeld() ) {" ) ) );
     const QString close = codeOnly( functionBody( source, "void MainWindow::closeEvent(" ) );
     ASSERT_TRUE( close.startsWith( QStringLiteral( "void MainWindow::closeEvent(QCloseEvent *event) { if( m_exportInProgress ||" ) ) );
     // r20 (sol key, point 3): the redraw after the GL fallback has no way round the hold.
@@ -1466,12 +1471,14 @@ TEST(ExportClipHoldWiring, AFailedBatchJobCleansUpAsAFinishedOneDoes)
     ASSERT_TRUE( pipe.indexOf( QStringLiteral( "} else { stabPassStarted = true;" ), stabStart ) > stabStart );
     ASSERT_EQ( 2, static_cast<int>( pipe.count( QStringLiteral( "wavFileIsThisJobs = " ) ) ) );
     ASSERT_EQ( 2, static_cast<int>( pipe.count( QStringLiteral( "stabPassStarted = " ) ) ) );
-    ASSERT_TRUE( pipe.contains( QStringLiteral( "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); };" ) ) );
+    ASSERT_TRUE( pipe.contains( QStringLiteral(
+        "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_exportJobFailed = true; m_dontDraw = false; emit exportReady(); };" ) ) );
     ASSERT_EQ( 4, static_cast<int>( pipe.count( QStringLiteral( "); endFailedJob(); return; }" ) ) ) );
     const QString mlv = codeOnly( functionBody( source, "void MainWindow::startExportMlv(" ) );
     const int unopened = mlv.indexOf( QStringLiteral( "if (!mlvOut) { if( QMessageBox::critical( this," ) );
     ASSERT_TRUE( unopened > 0 );
-    ASSERT_TRUE( mlv.indexOf( QStringLiteral( "exportAbort(); m_dontDraw = false; emit exportReady(); return; }" ), unopened ) > unopened );
+    ASSERT_TRUE( mlv.indexOf( QStringLiteral(
+        "exportAbort(); m_exportJobFailed = true; m_dontDraw = false; emit exportReady(); return; }" ), unopened ) > unopened );
     // r20 (sol key, point 4): every abort goes through exportAbort, which hands the receipts over, and the batch's next step
     // destroys them before it looks at the queue. The other clear() is the constructor's, of a queue that is still empty.
     const QString abort = codeOnly( functionBody( source, "void MainWindow::exportAbort( void )" ) );
@@ -1485,5 +1492,24 @@ TEST(ExportClipHoldWiring, AFailedBatchJobCleansUpAsAFinishedOneDoes)
     ASSERT_TRUE( handler.indexOf( QStringLiteral( "m_exportQueue.takeFirst();" ) ) > destroyed );
     const QString mac = codeOnly( functionBody( source, "void MainWindow::startExportAVFoundation(" ) );
     ASSERT_EQ( 2, static_cast<int>( mac.count( QStringLiteral(
-        "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_dontDraw = false; emit exportReady(); return; }" ) ) ) );
+        "{ setMlvDontAlwaysUseAmaze( m_pMlvObject ); } m_exportJobFailed = true; m_dontDraw = false; emit exportReady(); return; }" ) ) ) );
+}
+
+// r21 (sol key, point 5): the early ends that this PR added record that their job failed, no other place does, a new batch starts
+// without the record, and the batch end asks batchEnding, and nothing else, about the script and the notice.
+TEST(ExportClipHoldWiring, ABatchEndKnowsThatAJobFailed)
+{
+    const QString source = readSource( "platform/qt/MainWindow.cpp" );
+    ASSERT_EQ( 4, static_cast<int>( source.count( QStringLiteral( "m_exportJobFailed = true;" ) ) ) );
+    ASSERT_EQ( 6, static_cast<int>( source.count( QStringLiteral( "m_exportJobFailed" ) ) ) );
+    const QString handler = codeOnly( functionBody( source, "void MainWindow::exportHandler( void )" ) );
+    ASSERT_TRUE( handler.contains( QStringLiteral( "m_exportAbortPressed = false; m_exportJobFailed = false; jobNumber = 0;" ) ) );
+    ASSERT_TRUE( handler.contains( QStringLiteral(
+        "m_exportInProgress = false; "
+        "const export_clip_hold::BatchEnding ending = export_clip_hold::batchEnding( m_exportAbortPressed, m_exportJobFailed ); "
+        "if( ending.runPostExportScript ) m_pScripting->executePostExportScript(); "
+        "if( ui->actionNotificationExportFinished->isChecked() ) "
+        "QMessageBox::information( this, tr( \"\" ), tr( ending.notice ) );" ) ) );
+    ASSERT_EQ( 1, static_cast<int>( source.count( QStringLiteral( "executePostExportScript" ) ) ) );
+    ASSERT_EQ( 0, static_cast<int>( source.count( QStringLiteral( "\"Export is ready.\"" ) ) ) );
 }

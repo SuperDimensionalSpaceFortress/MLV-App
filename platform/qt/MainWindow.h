@@ -1094,6 +1094,7 @@ private:
     bool m_audioExportEnabled;
     bool m_hdrExport;
     bool m_exportAbortPressed;
+    bool m_exportJobFailed = false;   // a job of this batch ended early and wrote no clip (export_clip_hold::batchEnding)
     // r3: an export job whose open a busy prep task refused is retried, not dropped.
     bool m_exportRetryHeadJob = false;
     int m_exportOpenAbortRetries = 0;

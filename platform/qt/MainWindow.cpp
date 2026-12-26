@@ -4085,14 +4085,9 @@ bool MainWindow::event(QEvent *event)
         QString fileName = openEvent->file();
         // r4 (adversary A4 class): a FileOpen event is delivered during an export's event pump (a disabled GUI
         // does not stop it); importing or opening a session there would free the clip the export holds.
-        if( m_exportInProgress )
-        {
-            logInteractionEvent( QStringLiteral("playback_prep.file_open_skipped"), QStringLiteral("reason=export-in-progress") );
-            return true;
-        }
-        // Importing can replace the clip under the analysis (the barrier wait would never return from a pump turn). The
-        // request runs at landing.
-        if( m_lookAssistPump.sessionOpen() )
+        // Importing can also replace the clip under the analysis (the barrier wait would never return from a pump turn). The
+        // request is posted again once, after the export (single frame or batch) or at landing, and asks this again.
+        if( m_exportInProgress || m_lookAssistPump.clipIsHeld() )
         {
             QEvent *const heldOpen = look_assist_pump::heldCopy( event );
             if( heldOpen ) m_lookAssistPump.hold( [this, heldOpen]() { QCoreApplication::postEvent( this, heldOpen ); } );
@@ -17311,6 +17306,7 @@ void MainWindow::startExportPipe(QString fileName)
         if( wavFileIsThisJobs ) QFile::remove( wavFileName );
         if( stabPassStarted ) QFile::remove( QString( vidstabFile ).remove( QLatin1Char( '"' ) ) );
         if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+        m_exportJobFailed = true;
         m_dontDraw = false;
         emit exportReady();
     };
@@ -18431,6 +18427,7 @@ void MainWindow::startExportMlv(QString fileName)
                                    tr( "Abort current export" ),
                                    tr( "Abort batch export" ),
                                    0, 1 ) ) exportAbort();
+        m_exportJobFailed = true;
         m_dontDraw = false;
         emit exportReady();
         return;
@@ -18625,6 +18622,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                                    tr( "File export failed" ),
                                    tr( "Rendered stretch dimensions are invalid or too large." ) );
             if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+            m_exportJobFailed = true;
             m_dontDraw = false;
             emit exportReady();
             return;
@@ -18657,6 +18655,7 @@ void MainWindow::startExportAVFoundation(QString fileName)
                                tr( "File export failed" ),
                                tr( "Rendered output dimensions are invalid or too large." ) );
         if( !ui->actionAlwaysUseAMaZE->isChecked() ) { setMlvDontAlwaysUseAmaze( m_pMlvObject ); }
+        m_exportJobFailed = true;
         m_dontDraw = false;
         emit exportReady();
         return;
@@ -34641,6 +34640,7 @@ void MainWindow::exportHandler( void )
         //If not running save number of jobs
         numberOfJobs = m_exportQueue.size();
         m_exportAbortPressed = false;
+        m_exportJobFailed = false;
         jobNumber = 0;
         // r4 (adversary A3/A4): a new batch starts with a full retry budget, and no earlier batch's retry
         // timer drives it; the export holds a clip until its final reopen.
@@ -34858,15 +34858,11 @@ void MainWindow::exportHandler( void )
         resetExportOpenAbortRetries();
         m_exportInProgress = false;
 
-        if( !m_exportAbortPressed )
-        {
-            //Start export script when ready
-            m_pScripting->executePostExportScript();
-            if( ui->actionNotificationExportFinished->isChecked() )
-                QMessageBox::information( this, tr( "Export" ), tr( "Export is ready." ) );
-        }
-        else if( ui->actionNotificationExportFinished->isChecked() )
-            QMessageBox::information( this, tr( "Export" ), tr( "Export aborted." ) );
+        const export_clip_hold::BatchEnding ending = export_clip_hold::batchEnding( m_exportAbortPressed, m_exportJobFailed );
+        //Start export script when ready
+        if( ending.runPostExportScript ) m_pScripting->executePostExportScript();
+        if( ui->actionNotificationExportFinished->isChecked() )
+            QMessageBox::information( this, tr( "Export" ), tr( ending.notice ) );
 
         //Caching is in which state? Set it!
         if( ui->actionCaching->isChecked() ) on_actionCaching_triggered();
