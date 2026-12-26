@@ -1732,7 +1732,12 @@ class RuntimeBackstopBehaviourTests(unittest.TestCase):
                 f"$p = Start-Process -NoNewWindow -PassThru -FilePath {_q(PWSH)} -ArgumentList "
                 "'-NoLogo','-NoProfile','-NonInteractive','-Command','\"Start-Sleep -Seconds 120\"'; "
                 f"[IO.File]::WriteAllText({_q(pidfile)}, [string]$p.Id){tail}"))
-        settled = _pwsh_each([script for _pidfile, script in rows.values()], timeout=15)
+        # A row has to have started its child before its limit cuts it. A slow machine that had not is given the longer
+        # limits in turn, up to the most a row may have; only a run with both children started is judged.
+        for limit in (15, 60, _ROW_LIMIT_S):
+            settled = _pwsh_each([script for _pidfile, script in rows.values()], timeout=limit)
+            if all(pidfile.is_file() and pidfile.read_text(encoding="utf-8") for pidfile, _script in rows.values()):
+                break
         for (name, (pidfile, _script)), (_proc, error) in zip(rows.items(), settled, strict=True):
             with self.subTest(name):
                 self.assertIsInstance(error, subprocess.TimeoutExpired, (_proc, error))
