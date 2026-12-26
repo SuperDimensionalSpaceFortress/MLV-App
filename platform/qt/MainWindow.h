@@ -33,11 +33,13 @@
 #include "../../src/batch/LookAssistAnalysis.h"   // LookAssistFlavor, and the LookAssistAppliedMarker member below
 #include "../../src/batch/RawLevelsValidator.h"   // rawlevels::Policy (RAW-LEVELS-AUTO-DETECT-1)
 #include "LookAssistAnalysisPump.h"
+#include "LookAssistLifecyclePolicy.h"
 #include "DynamicLookAssistSampler.h"
 #include "SessionThumbnailLookAssistWorker.h"
 #include "ExportReceiptClone.h"
 #include <QHash>
 #include <QSet>
+#include "LogLineField.h"                           // log_line_field::RunSizes member below
 #include "LookLabelPolicy.h"                        // look_label::LabelGrade member below (r16)
 #include "PlaybackInfoLabelPolicy.h"                // playback_info_label::Toggles member below
 #include "ViewerCursorSurfaces.h"                   // PLAYER-CURSOR-AUTOHIDE-1 viewer_idle members below
@@ -55,6 +57,7 @@
 #include "PlaybackScopesDuringPlayback.h"
 #include "PlaybackAutoHideEditPanelPolicy.h"
 #include "PlaybackSlipHistogram.h"
+#include "PlaybackBlurUploadSplit.h"
 #include "PlaybackStartupSplit.h"
 #include "PlaybackGpuClockKickPolicy.h"
 #include "PlaybackFirstPresentIdentity.h"
@@ -121,6 +124,9 @@ class MainWindow : public QMainWindow
 public:
     explicit MainWindow(int &argc, char **argv, QWidget *parent = 0);
     ~MainWindow();
+
+    // A receipt as the XML a receipt file holds, for the Keyframed Look Assist sampler child (DynamicLookAssistRequest.h).
+    static QByteArray lookAssistSamplerReceiptXml( ReceiptSettings receipt );
 
     enum class PlaybackProfileScope
     {
@@ -1223,17 +1229,23 @@ private:
     uint64_t m_lookAssistManualEditSerial = 0;
     uint64_t m_lookAssistDeferredGeneration = 0;
     ReceiptSettings *m_lookAssistPendingAfterPlayReceipt = nullptr;
+    // The GUI thread owns these checks. A Stop, held callback or modal edit
+    // must not give an old automated preparation a fresh clock.
+    using LookAdmission = std::function<bool()>;
+    LookAdmission m_pendingAfterPlayAllowed;
+    LookAdmission m_suppressedResumeAllowed;
+    LookAdmission m_asyncResumeAllowed;
     uint64_t m_lookAssistPendingAfterPlayManualEditSerial = 0;
     void applyLookAssistFromFrameReady( ReceiptSettings *receipt, int analysisFrame );
     bool drainRenderAndPrepBoundedNoPump( int boundMs, int *waitedMs = nullptr );
     void invalidateLookAssistAsyncOnManualEdit( const char *control );
     void markManualRawLevelsUserOwned();
-    void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial );
+    void scheduleLookAssistAfterPlay( ReceiptSettings *receipt, uint64_t manualEditSerial, LookAdmission allowed );
     void clearLookAssistPendingAfterPlay();
     void resumePendingLookAssistAfterPlayStop();
     void executePendingLookAssistResume( ReceiptSettings *targetReceipt,
                                          uint64_t resumeGen,
-                                         uint64_t expectedManualEditSerial );
+                                         uint64_t expectedManualEditSerial, LookAdmission allowed );
     bool m_lastLookAssistDiagnosticsValid = false;
     QString m_lastWarnedLookAssistFlavorValue;
     lookassist::LookAssistFlavorOutcome m_lookAssistFlavorOutcome;   // how the last analysis ended: telemetry and setReceipt read it
@@ -1319,6 +1331,20 @@ private:
     lookassist::LookAssistKeyframeCurve m_activeDynamicLookCurve;
     const void *m_activeDynamicLookReceipt = nullptr;
     DynamicLookAssistSampler m_dynamicLookAssistSampler;
+    uint64_t m_failedAutomatedLookGeneration = 0;
+    look_assist_lifecycle::CompletedLookSample m_completedLookSample;
+    bool m_waitingForAutomatedLook = false;
+    int m_profileLookStartFrame = -1;
+    QElapsedTimer m_automatedLookWaitTimer;
+    QElapsedTimer m_startupLookWaitTimer;
+    look_assist_lifecycle::LookTarget m_startupLookTarget;
+    QElapsedTimer currentLookTimer() const;
+    bool hasMeasuredLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
+    bool canReuseLookCurve( const lookassist::LookAssistKeyframeCurve &curve ) const;
+    look_assist_lifecycle::AutomatedLook automatedLookState();
+    bool curveMatchesPlaybackCut( const lookassist::LookAssistKeyframeCurve &curve,
+                                  int sampledFirst = -1, int sampledLast = -1, int sampledAnchor = -1 ) const;
+    bool waitForAutomatedLookAssist( const char *site, int *waitMs = nullptr, bool refreshDiagnostics = false );
     SessionThumbnailLookAssistWorker m_sessionThumbnailLookAssistWorker;
     bool m_sessionThumbnailLookAssistCallbackWired = false;
     QSet<quintptr> m_preGradedThumbnailClips;
@@ -1338,14 +1364,20 @@ private:
     void storeLookAssistAnalysisCache( ReceiptSettings *receipt, int requestedFrame, int representativeFrame, bool safetyFallback, int baseTemp, int baseTint );
     bool tryApplyCachedLookAssist( ReceiptSettings *receipt, int analysisFrame );
     bool m_autoPlayNextWaitingForLookAssist = false;
+    look_assist_lifecycle::NextClipAdmission m_nextClipAdmission;
+    look_assist_lifecycle::LookTarget m_nextClipTarget;
+    look_assist_lifecycle::SessionPlayOrigin m_sessionPlayOrigin;
+    look_assist_lifecycle::LookTarget automatedLookTarget() const;
+    void recordAutomatedLookRefusal( const char *site, const QString &detail );
     const ReceiptSettings *m_autoPlayNextPendingReceipt = nullptr;
     QWidget *m_autoPlayNextFullscreenOverlay = nullptr;
     QLabel *m_autoPlayNextFullscreenLabel = nullptr;
     QProgressBar *m_autoPlayNextFullscreenProgressBar = nullptr;
     QProgressBar *m_lookAssistProgressBar = nullptr;
+    look_assist_lifecycle::ProgressMessage m_lookAssistProgressMessage;
     void showAutoPlayNextFullscreenOverlay( const QString &text );
     void hideAutoPlayNextFullscreenOverlay( void );
-    void scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, int attemptsLeft = 4 );
+    void scheduleAutoPlayNextSafetyTimeout( const ReceiptSettings *pendingReceipt, quint64 ticket );
     void maybeStartAutoSessionSmokeFromEnv( void );
     void updateLookAssistProgress( int percent, const QString &message );
     void clearLookAssistProgress( void );
@@ -1546,6 +1578,20 @@ private:
     // session begin in beginPlaybackSmokeTelemetry() and again (fresh, not reused) at the
     // gate in finishPlaybackSmokeTelemetry() -- see playbackSmokeViewportSize().
     bool m_playbackSmokeFullscreenAtBegin = false;
+    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1: Look Assist as the run identity record reports it: 1, 0, or -1 when it could not be read,
+    // with the clip it was read for (compared, never dereferenced). The Play-time copy is taken in LIGHT runs too.
+    struct PlaybackSmokeLookAssistState
+    {
+        const ClipInformation *clip = nullptr;
+        int on = -1;
+        int landed = -1;
+        int dynamic = -1;
+    };
+    PlaybackSmokeLookAssistState m_playbackSmokeLookAssistAtBegin;
+    // A clip dropped on the window is loaded before Play stops for it: the played clip's frame rate is taken at Play, and its last
+    // presented sizes are kept when an open clears them.
+    double m_playbackSmokeNativeFpsAtBegin = 0.0;
+    log_line_field::RunSizes m_playbackSmokeSizesKeptAtClipOpen;
     int m_playbackSmokeViewportWidthAtBegin = 0;
     int m_playbackSmokeViewportHeightAtBegin = 0;
     // Mid-session fullscreen-loss latch (CUDA-PLAYBACK-FULLSCREEN-UI-2): the end-of-loop
@@ -1605,6 +1651,7 @@ private:
     // MERGE-MASTER r11 (ADV-A1b): the pace this Play has demonstrated, noted by programmaticPlayState() on every
     // observation, so a recovered startup wait or stall is paid once and not projected onto every remaining frame.
     playback_frame_range::PlayPaceHistory m_playPaceHistory;
+    QElapsedTimer m_lastProgrammaticPlayStartClock;
     // PLAYBACK-CUDA-NATIVE-PACE-1: the ceiling on every engine advance in playbackHandling() -- the timeline never
     // runs faster than getFramerate() (native, or the explicit fpsOverride). Reset on every Play start and stop.
     playback_native_pace::NativePaceGuard m_playbackPaceGuard;
@@ -1663,10 +1710,19 @@ private:
     // HFR-NATIVE-M16-1457-GUI-TEXTURE-PRESENT-OFFLOAD-1 K1: the texture-present split per path
     // (playback_smoke.texture_present_split); fed and reset exactly like m_playbackSlipHistogram.
     playback_texture_split::Aggregator m_playbackTextureSplit;
+    // PLAYBACK-CUDA-BLUR-UPLOAD-STALL-CODE-1: the session's slowest steady blur upload, and the present on hand's own.
+    playback_blur_split::Slowest m_playbackBlurUploadSplit;
+    playback_blur_split::Sample m_lastPresentBlurUpload;
+    // Notes the blur upload of the setup that m_playbackSlipHistogram was given last, when that was a steady one.
+    void noteSteadyBlurUpload( playback_blur_split::Sample sample, int displayFrame );
+    // Notes the one the GPU window just made on its AMaZE or RGB16 route, whose setups m_playbackSlipHistogram is never given.
+    void noteWindowBlurUpload( playback_blur_split::Sampling sampling, int displayFrame );
     // PLAYBACK-PRESENT-TAIL-TIMING-1: the GpuDisplayWindow recon present tail of the frame presentPlaybackPreparedFrame
     // is presenting (reset at its entry); notePlaybackSmokePresentedFrame reads it for that same frame.
     GpuPresentTailTiming m_lastPresentTailTiming;
     bool m_lastPresentTailTimingKnown = false;
+    // PLAYBACK-SUMMARY-SELF-DESCRIBING-1 r4: that same frame was taken by a GPU present call (never an RGB8 image the CPU graded); not yet drawn.
+    bool m_lastFramePresentedByGpu = false;
     // PLAYBACK-STARTUP-WAIT-PREWARM-1: where the Play -> first-present wait goes (playback_smoke.startup_split);
     // fed only while m_playbackSmokeActive, reset at every smoke session start.
     playback_startup_split::StartupSplit m_playbackStartupSplit;
@@ -1760,6 +1816,7 @@ private:
     uint64_t m_playbackSmokeStartAvSyncAudioResyncs = 0;
     uint64_t m_playbackSmokeStartAvSyncSuppressed = 0;
     double m_playbackSmokeStartTime = 0.0;
+    mlv_stage_timing_sample_t m_playbackSmokeStartSample = {};   // the same clock read, with the counter itself
     double m_playbackSmokeLastPresentedTime = 0.0;
     double m_playbackSmokeFirstPresentMs = 0.0;
     int m_playbackSmokeFirstPresentTimelineDeltaAbs = 0; // slider travel from Play, sampled at the first present
@@ -2199,6 +2256,7 @@ private:
     int m_playbackSmokeRawPrefetchHits = 0;
     int m_playbackSmokeGpuStatusCpuFrames = 0;
     int m_playbackSmokeGpuStatusPreviewFrames = 0;
+    log_line_field::GpuPreviewPaints m_playbackSmokeGpuPreviewPaints;   // of those, the ones a GPU surface drew (playback_smoke.run_identity)
     int m_playbackSmokeGpuStatusReconReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureReadbackFrames = 0;
     int m_playbackSmokeGpuStatusTextureNoReadbackFrames = 0;
@@ -2449,6 +2507,8 @@ private:
     bool enterPlaybackSmokeFullscreen( QScreen *target );
     void leavePlaybackSmokeFullscreen( void );
     QSize playbackSmokeViewportSize( void ) const;
+    PlaybackSmokeLookAssistState playbackSmokeLookAssistState( void ) const;
+    log_line_field::RunSizes playbackSmokeRunSizes( void ) const;
     // UM-DISPLAY-SELECT-AND-LOG-1 (--gui-smoke-playback only): a GUI smoke leg must never
     // silently benchmark whatever screen the window's persisted geometry happened to leave
     // it on -- log every attached QScreen, choose the one with the most physical pixels
@@ -2522,7 +2582,7 @@ private:
     QString playbackProcessingLabel( void ) const;
     bool importNewMlv(QString fileName);
     int openMlvForPreview(QString fileName);
-    int openMlv(QString fileName);
+    int openMlv( QString fileName, quint64 nextTicket = 0 );
     void playbackHandling( int timeDiff );
     void initGui( void );
     void showPerformanceProfilingDialog( void );
@@ -2545,7 +2605,8 @@ private:
     void initPlaybackPreviewModeFromSettings( void );
     void initPlaybackPreviewResolutionFromSettings( void );
     void drainLookAssistWorkers( const char *reason );
-    void recordSuppressedLookAssistResume( ReceiptSettings *receipt, uint64_t expectedManualEditSerial );
+    void recordSuppressedLookAssistResume( ReceiptSettings *receipt, uint64_t expectedManualEditSerial,
+                                          LookAdmission allowed );
     void invalidateLookAssistAsyncOnDisable( ReceiptSettings *receipt, const char *reason );
     bool freeActiveMlvObjectAfterLifecycleBarrier( const char *reason );
     void initPlaybackScaleFactorFromSettings( void );
@@ -2573,6 +2634,8 @@ private:
     bool gpuPlaybackReconTextureRouteEligibleAtScaleOne( void ) const;
     bool hasNextVisibleClipInSession( void ) const;
     void scheduleAutoPlayNextClip( void );
+    void openNextVisibleClip( quint64 nextTicket );
+    void clearRefusedAutoNext( const QString &reason );
     void maybeResumeAutoPlayNextAfterLookAssist( const ReceiptSettings *receipt );
     bool tryRetryLookAssistOnBrighterProcessedFrame( ReceiptSettings *receipt, int failedFrame );
     Phase3Mode effectivePhase3ModeForPlayback( PlaybackQualityMode mode ) const;
@@ -2610,17 +2673,18 @@ private:
     void clearPresentationForClipOpen( const char *reason );
     void requestFrameRefresh( bool resetCurrentFrameCache, const char *reason = nullptr );
     void readXmlElementsFromFile(QXmlStreamReader *Rxml, ReceiptSettings *receipt , int version);
-    void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
+    static void writeXmlElementsToFile( QXmlStreamWriter *xmlWriter, ReceiptSettings *receipt );
     void deleteSession( void );
     bool isFileInSession( QString fileName );
     void pasteReceiptFromClipboardTo( int row );
     void setSliders(ReceiptSettings *sliders , bool paste);
     void resetSliders( void );
     void setReceipt( ReceiptSettings *sliders );
+    void captureReceiptControls( ReceiptSettings *receipt );
     void replaceReceipt(ReceiptSettings *receiptTarget, ReceiptSettings *receiptSource , bool paste);
     void resetReceiptWithDefault( ReceiptSettings *receipt );
-    int showFileInEditor(int row);
-    void markClipOpenSucceeded( void );
+    int showFileInEditor( int row, quint64 nextTicket = 0 );
+    void markClipOpenSucceeded( quint64 nextTicket = 0 );
     bool loadedClipIsRow( int row ) const;
     void recordLoadedClipReceipt( const QString &fileName, int openerRow = -1 );
     bool receiptOwnedByLoadedClip( const char *site );
@@ -2705,11 +2769,18 @@ private:
     // exercise modes, GUI-smoke measured Play) goes through programmaticPlay(); user input handlers
     // (on_actionPlay_triggered, the Loop menu) are never gated. See PlaybackFrameRange.h.
     playback_frame_range::PlayableWindowVerdict checkPlayableWindow( const char *site, double requestedSeconds );
+    void reportPlayRefusal( const char *site, const playback_frame_range::PlayableWindowVerdict &verdict,
+                            bool lookReady );
     // PLAYBACK-CLIP-LENGTH-HFR-10S-1: the loaded clip's NATIVE fps (0 when no clip: the 20 s floor) and the play floor
     // derived from it (playback_frame_range::minPlayWindowSeconds).
     double playGateNativeFps() const;
     double playGateMinPlayWindowSeconds() const;
     bool programmaticPlay( const char *site, double requestedSeconds );
+    QByteArray m_preparedSmokeGrade;
+    QByteArray automatedGradeSnapshot();
+    bool automatedLookBudgetAvailable( int requiredMs = 1 ) const;
+    std::chrono::steady_clock::time_point automatedLookWorkDeadline() const;
+    std::function<bool()> captureBaselineAdmission() const;
     void programmaticStop( const char *site );
     void forceLoopOffForAutomation( const char *site );
     void uncheckLoopForAutoPlayNext();

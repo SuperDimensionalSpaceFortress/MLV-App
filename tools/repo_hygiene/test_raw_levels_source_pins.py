@@ -172,10 +172,19 @@ class RawLevelsSourcePins(unittest.TestCase):
 
     # ---- r3: adversary pass 3 (f89f0590), GUI / batch wiring findings pinned at the source ----
     def test_r3_a6_failed_auto_default_receipt_starts_over_from_defaults(self):
+        # sol r3 A4 (PR #1171 r4): refusing a corrupt auto-default receipt supersedes silent fallback-to-defaults.
         batch = _read("src", "batch", "BatchRunner.cpp")
-        at = batch.index('"[BATCH] WARNING default receipt failed to parse: %1 (using defaults)\\n"')
-        source_none = batch.index('"[BATCH] RECEIPT source=none (using defaults)\\n"', at)
-        self.assertIn("receipt = ReceiptSettings();", batch[at:source_none])
+        auto_default = batch.index('"[BATCH] RECEIPT source=auto-default path=%1\\n"')
+        else_at = batch.index("else", auto_default)
+        next_else = batch.index("else", else_at + 4)
+        block = batch[else_at:next_else]
+        err_at = block.index('"[BATCH] ERROR: default receipt failed to parse: %1\\n"')
+        ret_at = block.index("return 5;", err_at)
+        self.assertIn("if( !jobRun )", block[:err_at])
+        self.assertIn('jobReceiptError = QStringLiteral("default receipt failed to parse: %1").arg(errMsg);', block[ret_at:])
+        self.assertIn("receipt = ReceiptSettings();", block[ret_at:])
+        self.assertNotIn("WARNING default receipt failed to parse", block)
+        self.assertNotIn("RECEIPT source=none (using defaults)", block)
 
     def test_r3_a9_headless_look_assist_leaves_levels_alone_with_raw_fix_off(self):
         body = _function_body(_read("src", "batch", "ReceiptApplier.cpp"),

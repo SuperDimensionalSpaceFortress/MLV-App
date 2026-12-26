@@ -1,6 +1,8 @@
 include(../common/test_defaults.pri)
 
 QT += core gui opengl
+# test_look_assist_sampler_process.cpp counts file lookups through a QAbstractFileEngineHandler
+win32:greaterThan(QT_MAJOR_VERSION, 5): QT += core-private
 
 TEMPLATE = app
 TARGET = pipeline_tests
@@ -172,6 +174,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_sh_frame_state_proxy.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_render_race.cpp \
     $$REPO_ROOT/tests/pipeline/test_look_assist_analysis_thread_identity.cpp \
+    $$REPO_ROOT/tests/pipeline/test_look_assist_sampler_process.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_ring.cpp \
     $$REPO_ROOT/tests/pipeline/test_corrupt_frame_playback.cpp \
     $$REPO_ROOT/tests/pipeline/test_raw_uint16_prefetch_parallel.cpp \
@@ -190,6 +193,7 @@ SOURCES += \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_configure_cache.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_amaze_partition.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_static_ev_lut.cpp \
+    $$REPO_ROOT/tests/pipeline/test_pixelproc_ev_lut.cpp \
     $$REPO_ROOT/tests/pipeline/test_dualiso_gpu_amaze_export.cpp \
     $$REPO_ROOT/tests/pipeline/test_lj92_pred1_reader.cpp \
     $$REPO_ROOT/tests/pipeline/test_receipt_grade_engine.cpp \
@@ -244,6 +248,11 @@ HEADERS += \
     $$REPO_ROOT/tests/pipeline/backend_parametric_fixture.h \
     $$REPO_ROOT/tests/pipeline/playback_path_test_state.h \
     $$REPO_ROOT/platform/qt/DynamicLookAssistSampler.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistDelivery.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistProcess.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistRequest.h \
+    $$REPO_ROOT/platform/qt/DynamicLookAssistSource.h \
+    $$REPO_ROOT/tests/pipeline/look_assist_sampler_test_child.h \
     $$REPO_ROOT/src/batch/BatchRenderedVideoPlan.h \
     $$REPO_ROOT/src/batch/CdngSequenceExport.h \
     $$REPO_ROOT/src/batch/DebayerAdvisor.h \

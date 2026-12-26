@@ -2,9 +2,419 @@
 #define LOOKASSISTLIFECYCLEPOLICY_H
 
 #include <QString>
+#include <chrono>
+#include <functional>
+#include <utility>
 
 namespace look_assist_lifecycle
 {
+
+inline constexpr int automatedLookTimeoutMs = 180000;
+
+// The status bar is shared with decoder and GPU warnings. Never displace an
+// active persistent GPU notice, restore it if progress cleanup leaves the bar
+// blank, and only remove the progress text we actually displayed (even if the
+// UI language has changed).
+class ProgressMessage
+{
+public:
+    void setPersistentNoticeProvider( std::function<QString()> provider )
+    {
+        m_persistentNotice = std::move( provider );
+    }
+
+    template<class StatusBar>
+    void show( StatusBar *bar, const QString &text )
+    {
+        if( !bar || text.isEmpty() ) return;
+        const QString persistent = persistentNotice();
+        if( !persistent.isEmpty() )
+        {
+            m_text.clear();
+            if( bar->currentMessage() != persistent )
+                bar->showMessage( persistent, 0 );
+            return;
+        }
+        m_text = text;
+        bar->showMessage( text, 0 );
+    }
+
+    template<class StatusBar>
+    void showTemporary( StatusBar *bar, const QString &text, int timeoutMs )
+    {
+        if( !bar || text.isEmpty() ) return;
+        const QString persistent = persistentNotice();
+        m_text.clear();
+        if( !persistent.isEmpty() )
+        {
+            if( bar->currentMessage() != persistent )
+                bar->showMessage( persistent, 0 );
+            return;
+        }
+        bar->showMessage( text, timeoutMs );
+    }
+
+    template<class StatusBar>
+    void clear( StatusBar *bar )
+    {
+        // Retire ownership before clearMessage emits messageChanged.
+        QString previous;
+        previous.swap( m_text );
+        if( !bar ) return;
+        if( !previous.isEmpty() && bar->currentMessage() == previous )
+            bar->clearMessage();
+        const QString persistent = persistentNotice();
+        if( !persistent.isEmpty() && bar->currentMessage().isEmpty() )
+            bar->showMessage( persistent, 0 );
+    }
+
+private:
+    QString persistentNotice() const
+    {
+        return m_persistentNotice ? m_persistentNotice() : QString();
+    }
+
+    std::function<QString()> m_persistentNotice;
+    QString m_text;
+};
+
+// Spend only time still available. Recompute after every event pump, including
+// any nested callback. No elapsed interval ever establishes readiness.
+inline int automatedLookSlice( qint64 elapsedMs, int requestedMs )
+{
+    if( elapsedMs < 0 || elapsedMs >= automatedLookTimeoutMs || requestedMs <= 0 ) return 0;
+    return qMin( requestedMs, automatedLookTimeoutMs - static_cast<int>( elapsedMs ) );
+}
+
+// A duration that must fit before the deadline needs the number of complete
+// milliseconds left. Rounding elapsed time down would lend the operation time.
+inline int wholeLookBudgetMs( qint64 elapsedNs )
+{
+    constexpr qint64 budgetNs = qint64( automatedLookTimeoutMs ) * 1000000;
+    return elapsedNs < 0 || elapsedNs >= budgetNs ? 0 : int( ( budgetNs - elapsedNs ) / 1000000 );
+}
+
+// A shared preparation can be constrained by both clocks. Negative
+// remaining time is never treated as an unlimited budget.
+inline bool mayStartLookWork( qint64 available, int transitionRemaining, int required )
+{
+    return required > 0 && available >= required && transitionRemaining >= required;
+}
+
+// The deferred observer captured the position at setup. A profile can seek
+// before that first frame arrives. Only a presentation at the paused target
+// is eligible. Serial, clip and generation guards remain the caller's job.
+inline bool pausedBaseline( int target, int presented, int *analysisFrame )
+{
+    if( target < 0 || target != presented ) return false;
+    if( analysisFrame ) *analysisFrame = target;
+    return true;
+}
+
+// Check again when the delayed observer actually runs. A seek away and
+// back can keep the frame number while replacing the presentation.
+inline bool currentPausedSample( int frame, int target, quint64 recorded, quint64 current, bool settled )
+{
+    return settled && frame >= 0 && frame == target && recorded == current;
+}
+
+// Receipts can originate on a longer clip. A parsed curve whose second
+// key is beyond EOF would evaluate as a constant across this entire clip.
+template<class Curve>
+inline bool applicableDynamicCurve( const Curve &curve, qint64 frameCount )
+{
+    if( frameCount < 2 || !curve.isDynamic() ) return false;
+    qint64 previous = -1;
+    for( const auto &key : curve.keyframes )
+    {
+        if( key.frameIndex <= previous || key.frameIndex >= frameCount ) return false;
+        previous = key.frameIndex;
+    }
+    return true;
+}
+
+// Fresh samples must belong to this source. A previously saved edit
+// can come from a longer source and has its own reuse policy.
+template<class Curve>
+inline bool savedCurveFitsClip( const Curve &curve, qint64 frames )
+{
+    if( curve.keyframes.size() == 1 )
+        return curve.keyframes.front().frameIndex >= 0 && curve.keyframes.front().frameIndex < frames;
+    return applicableDynamicCurve( curve, frames );
+}
+
+// A cut wholly before or after the curve clamps every frame to one endpoint.
+// Interior cuts can interpolate between keys even if neither key is inside.
+template<class Curve>
+inline bool curveSpansCut( const Curve &curve, qint64 frames, qint64 first, qint64 last )
+{
+    return first >= 0 && first < last && last < frames && applicableDynamicCurve( curve, frames )
+        && curve.keyframes.front().frameIndex < last && curve.keyframes.back().frameIndex > first;
+}
+
+// A slider can hit a limit, then return to its starting point. The
+// edited keys already include every clamped step, even for zero net
+// movement. Only the same ticket and original key positions qualify.
+template<class Curve>
+inline Curve deliveryCurve( const Curve &measured, const Curve &saved, bool sameNextTicket,
+                            qint64 frames, int first, int last, int dExp,
+                            int dTemp, int dTint, const Curve *edited,
+                            bool *keptSaved = nullptr )
+{
+    if( keptSaved ) *keptSaved = false;
+    const bool keep = sameNextTicket && curveSpansCut( saved, frames, first, last );
+    if( keep && edited && edited->keyframes.size() == saved.keyframes.size() )
+    {
+        bool sameKeys = true;
+        for( size_t i = 0; i < saved.keyframes.size(); ++i )
+        {
+            if( edited->keyframes[i].frameIndex != saved.keyframes[i].frameIndex )
+            {
+                sameKeys = false;
+                break;
+            }
+        }
+        if( sameKeys )
+        {
+            if( keptSaved ) *keptSaved = true;
+            return *edited;
+        }
+    }
+    // An invalid or replaced receipt must not resurrect the launch snapshot.
+    Curve result = measured;
+    if( dExp || dTemp || dTint ) result.applyManualOffset( dExp, dTemp, dTint );
+    return result;
+}
+
+// A successful sample can collapse to its anchor when lighting stays
+// constant. A single key from a saved receipt has no such provenance.
+template<class Curve>
+inline bool constantSampleForCut( const Curve &curve, qint64 frames, qint64 first, qint64 last, int anchor )
+{
+    return first >= 0 && first < last && last < frames && first <= anchor && anchor <= last
+        && curve.keyframes.size() == 1 && curve.keyframes.front().frameIndex == anchor;
+}
+
+// A return to the same session row can reuse the receipt address. The clip
+// generation and the effective Look Assist mode belong to the request too.
+struct LookTarget
+{
+    quint64 generation = 0;
+    const void *receipt = nullptr;
+    bool enabled = false;
+    bool dynamic = false;
+
+    // A profile may intentionally change the look while applying a receipt,
+    // but a different open (even on the same row) cannot own the request.
+    bool sameVisit( const LookTarget &now ) const
+    {
+        return receipt && receipt == now.receipt && generation == now.generation;
+    }
+
+    // With no clip at either end, report the original window error.
+    // A real visit appearing or disappearing must still refuse immediately.
+    bool changedAtStartup( const LookTarget &now ) const
+    {
+        return ( receipt || now.receipt ) && !matches( now );
+    }
+
+    bool matches( const LookTarget &now ) const
+    {
+        return sameVisit( now ) && enabled == now.enabled && ( !enabled || dynamic == now.dynamic );
+    }
+};
+
+// Session smoke may observe a running Play after Auto Next, but cannot
+// inherit one started manually, even on a second visit to the same row.
+struct SessionPlayOrigin
+{
+    quint64 starts = 0;
+    quint64 automatic = 0;
+    LookTarget target;
+
+    void started() { ++starts; }
+    void confirmNext( quint64 before, const LookTarget &visit, bool playing )
+    {
+        if( playing && starts == before + 1 )
+        {
+            target = visit;
+            automatic = starts;
+        }
+    }
+    bool ownsNext( const LookTarget &now ) const
+    {
+        return automatic && automatic == starts && target.matches( now );
+    }
+};
+
+// A private reopen must prove it opened the exact file(s) the clip visit
+// loaded. An empty expected stamp never proves identity when proof is required.
+inline bool sampleMatchesExpectedSource( const QByteArray &expectedStamp,
+                                         const QByteArray &actualStamp )
+{
+    return !expectedStamp.isEmpty() && actualStamp == expectedStamp;
+}
+
+// File-backed sources (hasFileHandles == true) must carry a non-empty expected
+// stamp and prove the reopened worker handles matched; an unreadable metadata
+// read on a file-backed clip fails closed instead of skipping verification.
+// Formats without stampable handles (MotionCam RAW filenum == 0, CinemaDNG
+// file[0] == nullptr) rely on the visit, generation, receipt and cut guards.
+inline bool sourceIdentityAccepted( bool hasFileHandles,
+                                    const QByteArray &expectedStamp,
+                                    bool workerMatched )
+{
+    if( hasFileHandles ) return !expectedStamp.isEmpty() && workerMatched;
+    return expectedStamp.isEmpty() || workerMatched;
+}
+
+// Normal interactive baseline waits stop retrying after the 6s fallback timer.
+// An automated preparation keeps its frame-ready observer alive until either a
+// valid frame lands, its target/generation changes, or its remaining budget ends.
+inline int deferredBaselineRetryDelayMs( bool automatedWaitActive, int remainingBudgetMs )
+{
+    if( !automatedWaitActive || remainingBudgetMs <= 0 ) return 0;
+    return qMin( 3000, remainingBudgetMs );
+}
+
+// Transient evidence only. Never restore this from a saved or cached receipt.
+// `keys` always holds the raw unedited measurement from this visit.
+// `deliveredKeys` is set only for the current Auto Play Next ticket when every
+// scheduled sample succeeded and the source was verified; ticket-less sites
+// (gui-smoke, startup autoplay, profile) still require `keys`.
+struct CompletedLookSample
+{
+    LookTarget target;
+    quint64 generation = 0;
+    int first = -1, last = -1, anchor = -1;
+    QString keys;
+    QString deliveredKeys;
+
+    template<class Curve>
+    bool matches( const LookTarget &current, quint64 sampler, const Curve &curve,
+                  qint64 frames, int cutIn, int cutOut, bool allowDelivered = false ) const
+    {
+        const QString serialized = curve.serialize();
+        const bool curveOk = ( !keys.isEmpty() && keys == serialized )
+            || ( allowDelivered && !deliveredKeys.isEmpty() && deliveredKeys == serialized );
+        return generation && generation == sampler && target.enabled && target.dynamic
+            && target.matches( current ) && first == cutIn && last == cutOut
+            && first <= anchor && anchor <= last
+            && ( constantSampleForCut( curve, frames, first, last, anchor )
+                 || curveSpansCut( curve, frames, first, last ) )
+            && curveOk;
+    }
+};
+
+// GUI-thread only. A held delivery can outlive both its timer and its clip.
+// A fresh ticket distinguishes two visits to the same receipt.
+class NextClipAdmission
+{
+public:
+    using Clock = std::chrono::steady_clock;
+    using Now = std::function<Clock::time_point()>;
+    explicit NextClipAdmission( Now now = Clock::now ) : m_now( now ) {}
+
+    quint64 begin()
+    {
+        m_until = m_now() + std::chrono::milliseconds( automatedLookTimeoutMs );
+        m_pending = true;
+        m_opened = false;
+        m_refused = false;
+        return ++m_ticket;
+    }
+
+    // Only the scheduled invocation carries a ticket. A recursive recovery
+    // or a manual open inside an error dialog never inherits that identity.
+    bool rejectOnUnexpectedOpen( quint64 openedFor = 0 )
+    {
+        if( !m_pending ) return false;
+        if( openedFor && current( openedFor ) && !m_opened )
+        {
+            m_opened = true;
+            return false;
+        }
+        return reject( m_ticket );
+    }
+
+    bool pending() const { return m_pending; }
+    bool refused() const { return m_refused; }
+    bool deferWhileBusy( bool sameTarget, bool busy, bool failed ) const
+    {
+        // The safety timer deliberately stops polling after a failure. Its
+        // last callback must still complete even during the worker tail.
+        return sameTarget && busy && !failed && remainingMs() > 0;
+    }
+    bool reject( quint64 id )
+    {
+        if( !current( id ) ) return false;
+        m_pending = false;
+        m_refused = true;
+        return true;
+    }
+    quint64 ticket() const { return m_ticket; }
+    bool current( quint64 id ) const { return m_pending && id == m_ticket; }
+    bool canContinue( quint64 id ) const { return current( id ) && remainingMs() > 0; }
+    int remainingMs() const
+    {
+        const auto left = m_until - m_now();
+        if( !m_pending || left <= Clock::duration::zero() ) return 0;
+        return int( std::chrono::duration_cast<std::chrono::milliseconds>( left ).count() );
+    }
+
+    template<class Pump, class Ready, class Play, class Refuse>
+    void complete( Pump &pump, quint64 id, Ready ready, Play play, Refuse refuse )
+    {
+        pump.runOrHold( [this, id, ready, play, refuse]()
+        {
+            if( !current( id ) ) return;
+            // Clearing the overlay and rechecking the target can take time.
+            // Check the original deadline immediately before invoking Play.
+            const bool prepared = ready();
+            if( !current( id ) ) return;
+            m_pending = false;
+            if( prepared && m_now() < m_until ) play();
+            else { m_refused = true; refuse(); }
+        } );
+    }
+
+private:
+    Now m_now;
+    Clock::time_point m_until{};
+    quint64 m_ticket = 0;
+    bool m_pending = false;
+    bool m_opened = false;
+    bool m_refused = false;
+};
+
+// A valid initial analysis can precede the keyframe delivery by seconds.
+// A previous curve is not usable while a replacement is being computed.
+struct AutomatedLook
+{
+    bool enabled = false;
+    bool gradeLanded = false;
+    bool busy = false;
+    bool needsCurve = false;
+    bool curveApplied = false;
+    bool safetyFallback = false;
+    bool failed = false;
+
+    bool ready() const
+    {
+        return !enabled || ( gradeLanded && !busy && !failed
+                              && ( !needsCurve || safetyFallback || curveApplied ) );
+    }
+
+    // Only used after an enabled look was requested. A deadline never grants Play.
+    const char *refusal( bool sameTarget, qint64 elapsedMs, bool alreadyPlaying ) const
+    {
+        if( failed ) return "LOOK_ASSIST_FAILED";
+        if( !enabled || !sameTarget ) return "LOOK_ASSIST_TARGET_CHANGED";
+        if( elapsedMs >= automatedLookTimeoutMs ) return "LOOK_ASSIST_TIMEOUT";
+        if( alreadyPlaying && !ready() ) return "LOOK_ASSIST_ALREADY_PLAYING";
+        return nullptr;
+    }
+};
 
 /*! True when Look Assist analysis / async landing must skip rather than mutating
  *  live processing or reading m_pMlvObject concurrently with active playback. */

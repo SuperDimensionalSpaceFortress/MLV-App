@@ -1088,7 +1088,9 @@ TEST(ReceiptLoader, EveryReceiptLoadsCompactAsIndented)
         for (int i = 0; i < names.size(); ++i)
         {
             const QByteArray name = names[i].toLatin1();
-            generated += "<" + name + ">" + QByteArray::number(i % 5 + 1) + "</" + name + ">";
+            // dualIsoForced and dualIso enforce their documented { -1..2 } / { 0..2 } domains.
+            const int value = (name == "dualIsoForced" || name == "dualIso") ? (i % 3) : (i % 5 + 1);
+            generated += "<" + name + ">" + QByteArray::number(value) + "</" + name + ">";
         }
         generated += QByteArrayLiteral("</receipt>");
         ReceiptSettings receipt;
@@ -1896,5 +1898,265 @@ TEST(ReceiptLoader, LoadsLookAssistBaselineChromaSmooth)
         ASSERT_EQ(expectedCs, receipt.lookAssistBaselineChromaSmooth());
         ASSERT_EQ(2048, receipt.lookAssistBaselineRawBlack());
         ASSERT_EQ(15000, receipt.lookAssistBaselineRawWhite());
+    }
+}
+
+TEST(ReceiptLoader, DualIsoBlackDeltaAndForcedRejectMalformedValuesAndPreserveSentinels)
+{
+    // Omitted black delta stays -1 (auto), omitted EV stays 1 (auto), omitted forced stays DISO_FORCED (1).
+    {
+        ReceiptSettings omitted;
+        omitted.setDualIsoBlackDelta(55);
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso></receipt>"), &omitted));
+        ASSERT_EQ(-1, omitted.dualIsoBlackDelta());
+        ASSERT_EQ(1, omitted.dualIsoEvCorrection());
+        ASSERT_EQ(1, omitted.dualIsoForced());
+    }
+
+    // Explicit valid black deltas survive unchanged, including 0 (distinct from omitted -1).
+    const struct { const char *text; int expected; } validBlack[] = {
+        { "0", 0 },
+        { " 0 ", 0 },
+        { "-1", -1 },
+        { "100", 100 },
+        { "-2", -2 },
+        { "101", 101 },
+        { "2147483647", 2147483647 },
+    };
+    for (const auto &c : validBlack)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoBlackDelta(55);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>") + c.text + QByteArrayLiteral("</dualIsoBlackDelta></receipt>");
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(c.expected, receipt.dualIsoBlackDelta());
+    }
+
+    // Malformed or overflowing black delta fails with XML parse error and leaves caller state untouched.
+    const char *const badBlack[] = {
+        "<dualIsoBlackDelta>2147483648</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>-2147483649</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>bad</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta></dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>   </dualIsoBlackDelta>",
+        "<dualIsoBlackDelta/>",
+        "<dualIsoBlackDelta>1.5</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>0x1</dualIsoBlackDelta>",
+        "<dualIsoBlackDelta>0<x/></dualIsoBlackDelta>",
+    };
+    for (const char *element : badBlack)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoBlackDelta(55);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>")
+            + element + QByteArrayLiteral("</receipt>");
+        ASSERT_TRUE(loadReceiptTextStoppedByError(xml, &receipt));
+        ASSERT_EQ(55, receipt.dualIsoBlackDelta());
+    }
+
+    // First-receipt semantics remain intact.
+    {
+        ReceiptSettings firstValid;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<root><receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>2147483648</dualIsoBlackDelta></receipt></root>"), &firstValid));
+        ASSERT_EQ(0, firstValid.dualIsoBlackDelta());
+
+        ReceiptSettings firstBad;
+        firstBad.setDualIsoBlackDelta(55);
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArrayLiteral(
+            "<root><receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>2147483648</dualIsoBlackDelta></receipt>"
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta></receipt></root>"), &firstBad));
+        ASSERT_EQ(55, firstBad.dualIsoBlackDelta());
+    }
+
+    // A1 / A3: malformed or out-of-domain dualIsoForced fails with XML parse error instead of silently bypassing forced HQ.
+    const char *const badForced[] = {
+        "<dualIsoForced>true</dualIsoForced>",
+        "<dualIsoForced>false</dualIsoForced>",
+        "<dualIsoForced>bad</dualIsoForced>",
+        "<dualIsoForced></dualIsoForced>",
+        "<dualIsoForced>   </dualIsoForced>",
+        "<dualIsoForced/>",
+        "<dualIsoForced>2147483648</dualIsoForced>",
+        "<dualIsoForced>-2147483649</dualIsoForced>",
+        "<dualIsoForced>3</dualIsoForced>",
+        "<dualIsoForced>-2</dualIsoForced>",
+        "<dualIsoForced>2147483647</dualIsoForced>",
+        "<dualIsoForced>-2147483648</dualIsoForced>",
+    };
+    for (const char *element : badForced)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIsoForced(2);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>")
+            + element + QByteArrayLiteral("</receipt>");
+        ASSERT_TRUE(loadReceiptTextStoppedByError(xml, &receipt));
+        ASSERT_EQ(2, receipt.dualIsoForced());
+    }
+    for (int validForced : { -1, 0, 1, 2 })
+    {
+        ReceiptSettings receipt;
+        const QByteArray xml = QStringLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIso>1</dualIso>"
+            "<dualIsoForced>%1</dualIsoForced></receipt>").arg(validForced).toUtf8();
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(validForced, receipt.dualIsoForced());
+    }
+
+    // A3: malformed, overflowing, or out-of-domain dualIso fails with XML parse error instead of silently disabling Dual ISO.
+    const char *const badDualIso[] = {
+        "<dualIso>2147483648</dualIso>",
+        "<dualIso>-2147483649</dualIso>",
+        "<dualIso>bad</dualIso>",
+        "<dualIso></dualIso>",
+        "<dualIso>   </dualIso>",
+        "<dualIso/>",
+        "<dualIso>1.5</dualIso>",
+        "<dualIso>-1</dualIso>",
+        "<dualIso>3</dualIso>",
+        "<dualIso>2147483647</dualIso>",
+        "<dualIso>-2147483648</dualIso>",
+    };
+    for (const char *element : badDualIso)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIso(1);
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced>")
+            + element + QByteArrayLiteral("</receipt>");
+        ASSERT_TRUE(loadReceiptTextStoppedByError(xml, &receipt));
+        ASSERT_EQ(1, receipt.dualIso());
+    }
+    for (int validMode : { 0, 1, 2 })
+    {
+        ReceiptSettings receipt;
+        const QByteArray xml = QStringLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled><dualIsoForced>1</dualIsoForced>"
+            "<dualIso>%1</dualIso></receipt>").arg(validMode).toUtf8();
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(validMode, receipt.dualIso());
+    }
+
+    // A5: namespaced metadata extensions matching checked Dual ISO local names are skipped, not parsed or rejected.
+    const char *const nsExtensions[] = {
+        "<m:dualIsoForced>metadata</m:dualIsoForced>",
+        "<m:dualIso>metadata</m:dualIso>",
+        "<m:dualIsoBlackDelta>metadata</m:dualIsoBlackDelta>",
+    };
+    for (const char *ext : nsExtensions)
+    {
+        ReceiptSettings receipt;
+        const QByteArray xml = QByteArrayLiteral(
+            "<receipt version=\"4\" xmlns:m=\"urn:metadata\">")
+            + ext
+            + QByteArrayLiteral(
+                "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+                "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>");
+        ASSERT_TRUE(loadReceiptText(xml, &receipt));
+        ASSERT_EQ(1, receipt.dualIsoForced());
+        ASSERT_EQ(1, receipt.dualIso());
+        ASSERT_EQ(-200, receipt.dualIsoEvCorrection());
+        ASSERT_EQ(0, receipt.dualIsoBlackDelta());
+    }
+
+    // r6 (sol r5 / luna r5 A1): a namespaced <receipt> root must fail atomically instead of silently dropping
+    // namespace-guarded Dual ISO fields while keeping unguarded fields like dualIsoEvCorrection.
+    const char *const nsRoots[] = {
+        "<receipt xmlns=\"urn:receipt\" version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+        "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+        "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>",
+        "<root xmlns=\"urn:receipt\"><receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+        "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+        "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt></root>",
+        "<r:receipt xmlns:r=\"urn:receipt\" version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+        "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+        "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></r:receipt>",
+    };
+    for (const char *xml : nsRoots)
+    {
+        ReceiptSettings receipt;
+        receipt.setDualIso(2);
+        receipt.setDualIsoEvCorrection(77);
+        receipt.setDualIsoBlackDelta(55);
+        ASSERT_TRUE(loadReceiptTextStoppedByError(QByteArray(xml), &receipt));
+        ASSERT_EQ(2, receipt.dualIso());
+        ASSERT_EQ(77, receipt.dualIsoEvCorrection());
+        ASSERT_EQ(55, receipt.dualIsoBlackDelta());
+    }
+
+    // Plain root with explicit empty xmlns="" still loads; a child in a foreign default xmlns is skipped (#1008 R17bA4).
+    {
+        ReceiptSettings emptyNsRoot;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt xmlns=\"\" version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+            "<dualIsoEvCorrection>-200</dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"),
+            &emptyNsRoot));
+        ASSERT_EQ(1, emptyNsRoot.dualIsoForced());
+        ASSERT_EQ(1, emptyNsRoot.dualIso());
+        ASSERT_EQ(-200, emptyNsRoot.dualIsoEvCorrection());
+        ASSERT_EQ(0, emptyNsRoot.dualIsoBlackDelta());
+
+        ReceiptSettings foreignChild;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso>"
+            "<dualIsoBlackDelta xmlns=\"urn:other\">0</dualIsoBlackDelta></receipt>"),
+            &foreignChild));
+        ASSERT_EQ(1, foreignChild.dualIsoForced());
+        ASSERT_EQ(1, foreignChild.dualIso());
+        ASSERT_EQ(-1, foreignChild.dualIsoBlackDelta());
+    }
+
+    // r7 (luna r6 A1): ALL remaining Dual ISO child handlers ignore prefixed/namespaced extensions so none can override
+    // plain Dual ISO calibration or settings (even when placed after the plain element).
+    {
+        ReceiptSettings receipt;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\" xmlns:m=\"urn:metadata\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso><dualIsoAutoCorrected>1</dualIsoAutoCorrected>"
+            "<dualIsoPattern>0</dualIsoPattern><dualIsoEvCorrection>-200</dualIsoEvCorrection>"
+            "<dualIsoBlackDelta>0</dualIsoBlackDelta><dualIsoInterpolation>0</dualIsoInterpolation>"
+            "<dualIsoAliasMap>0</dualIsoAliasMap><dualIsoFrBlending>1</dualIsoFrBlending>"
+            "<dualIsoWhite>0</dualIsoWhite><dualIsoBlack>0</dualIsoBlack>"
+            "<m:dualIsoAutoCorrected>0</m:dualIsoAutoCorrected>"
+            "<m:dualIsoPattern>3</m:dualIsoPattern>"
+            "<m:dualIsoEvCorrection>-1200</m:dualIsoEvCorrection>"
+            "<m:dualIsoInterpolation>1</m:dualIsoInterpolation>"
+            "<m:dualIsoAliasMap>1</m:dualIsoAliasMap>"
+            "<m:dualIsoFrBlending>0</m:dualIsoFrBlending>"
+            "<m:dualIsoWhite>12345</m:dualIsoWhite>"
+            "<m:dualIsoBlack>6789</m:dualIsoBlack></receipt>"), &receipt));
+        ASSERT_EQ(1, receipt.dualIsoForced());
+        ASSERT_EQ(1, receipt.dualIso());
+        ASSERT_EQ(1, receipt.dualIsoAutoCorrected());
+        ASSERT_EQ(0, receipt.dualIsoPattern());
+        ASSERT_EQ(-200, receipt.dualIsoEvCorrection());
+        ASSERT_EQ(0, receipt.dualIsoBlackDelta());
+        ASSERT_EQ(0, receipt.dualIsoInterpolation());
+        ASSERT_EQ(0, receipt.dualIsoAliasMap());
+        ASSERT_EQ(1, receipt.dualIsoFrBlending());
+        ASSERT_EQ(0u, receipt.dualIsoWhite());
+        ASSERT_EQ(0u, receipt.dualIsoBlack());
+
+        // Exact luna r6 A1 repro: omitted EV stays 1 (auto), not -1200 from <m:dualIsoEvCorrection>.
+        ReceiptSettings evAuto;
+        ASSERT_TRUE(loadReceiptText(QByteArrayLiteral(
+            "<receipt version=\"4\" xmlns:m=\"urn:metadata\"><rawFixesEnabled>1</rawFixesEnabled>"
+            "<dualIsoForced>1</dualIsoForced><dualIso>1</dualIso><dualIsoAutoCorrected>1</dualIsoAutoCorrected>"
+            "<m:dualIsoEvCorrection>-1200</m:dualIsoEvCorrection><dualIsoBlackDelta>0</dualIsoBlackDelta></receipt>"),
+            &evAuto));
+        ASSERT_EQ(1, evAuto.dualIsoEvCorrection());
+        ASSERT_EQ(0, evAuto.dualIsoBlackDelta());
     }
 }
