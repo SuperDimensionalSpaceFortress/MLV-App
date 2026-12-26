@@ -4161,23 +4161,42 @@ def test_codex_selected_model_is_recorded_before_resolved_model_is_ever_proven()
 
 def test_resolve_codex_model_tier_ok_check_uses_the_strictmode_safe_indexer():
     """CODEX-RESOLVER-UNTYPED-EDGE-1 (fable hardening): the ok-check and error extraction must
-    use the `.PSObject.Properties[name]` indexer -- the same idiom this file's own modelUsage
-    comment (see test above referencing 'PSObject.Properties[' usage) documents as safe
-    unconditionally -- never bare `.ok` dot access or `.PSObject.Properties.Name -contains`,
-    both of which throw under this file's `Set-StrictMode -Version Latest` on a resolver result
-    that is valid JSON but lacks the expected shape (e.g. '{}' or JSON without 'ok')."""
+    use an indexer that answers $null for an absent name, never bare `.ok` dot access or
+    `.PSObject.Properties.Name -contains`, both of which throw under this file's
+    `Set-StrictMode -Version Latest` on a resolver result that is valid JSON but lacks the
+    expected shape (e.g. '{}' or JSON without 'ok'). The answer is read in one place,
+    ConvertFrom-CodexTierResult, whose `$kinds`/`$strings` are hashtables."""
     body = LANE_RUNNER.read_text(encoding="utf-8")
-    fn_start = body.index("function Resolve-CodexModelTier")
-    fn_end = body.index("\n}\n", fn_start)
-    fn_body = body[fn_start:fn_end]
-    assert "$resolverParsed.PSObject.Properties['ok']" in fn_body
-    assert "$resolverParsed.PSObject.Properties['error']" in fn_body
-    assert "-not $resolverParsed.ok" not in fn_body, (
-        "bare dot access on a possibly-absent 'ok' property throws under Set-StrictMode Latest"
-    )
-    assert "$resolverParsed.PSObject.Properties.Name -contains" not in fn_body, (
-        "enumerating .Name over a zero-property PSMemberInfoCollection throws under Set-StrictMode Latest"
-    )
+
+    def refusals(text):
+        def code_of(name):
+            start = text.find("function " + name + " {")
+            if start < 0:
+                return ""
+            lines = text[start:text.index("\n}\n", start)].splitlines()
+            return "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+
+        reader, caller = code_of("ConvertFrom-CodexTierResult"), code_of("Resolve-CodexModelTier")
+        both = reader + caller
+        return [why for why, bad in (
+            ("the caller does not use the reader",
+             "$resolved = ConvertFrom-CodexTierResult -Text $resolverOutputText -Tier $Tier" not in caller),
+            ("$kinds is no hashtable", "$kinds = @{}" not in reader),
+            ("$strings is no hashtable", "$strings = @{}" not in reader),
+            ("ok is not read by the indexer", "if ($kinds['ok'] -cne 'True')" not in reader),
+            ("error is not read by the indexer", "Error = $strings['error']" not in reader),
+            ("the parsed document is read by dot access", "$resolverParsed" in both or "ConvertFrom-Json" in both),
+            ("a zero-property member list is enumerated", ".PSObject.Properties.Name -contains" in both),
+        ) if bad]
+
+    assert refusals(body) == []
+    # The guard goes red when the reader, its call or either indexer is taken out.
+    for old, new in (("function ConvertFrom-CodexTierResult {", "function Removed-Reader {"),
+                     ("$resolved = ConvertFrom-CodexTierResult -Text", "$resolved = ConvertFrom-Json -InputObject"),
+                     ("if ($kinds['ok'] -cne 'True')", "if (-not $resolverParsed.ok)"),
+                     ("Error = $strings['error']", "Error = $resolverParsed.error")):
+        assert body.count(old) == 1, old
+        assert refusals(body.replace(old, new)), old
 
 
 def test_astra_is_absent_from_the_timer_reachable_lane_lists():

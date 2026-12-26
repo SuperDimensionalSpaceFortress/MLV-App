@@ -29,7 +29,8 @@ Promotion gate, in order; the first failure refuses with its exit code and write
   5. one real `codex exec` PER MODEL in the read-only sandbox, MCP servers disabled exactly as
      Invoke-Lane does for a review key, each classified EXEC_OK by the codex-exec-health rule (at
      least one shell exec ran). MODEL-POSTURE-R16-1: the models probed are the ones the resolver
-     currently picks for EVERY lane tier (-Tiers, default sol, luna, astra), because a pinned CLI
+     currently picks for the tiers in -Tiers (default sol, luna, astra; not terra, whose lane runs
+     on the global CLI until a promotion with -Tiers sol,luna,astra,terra), because a pinned CLI
      can silently exclude a newer model (the sol tier moved to gpt-6.1-sol while the pin had only
      ever run luna). Every probed model must pass or nothing is promoted. -Model probes that one
      explicit slug instead. This step spends tokens: one short call per model.
@@ -70,8 +71,8 @@ param(
     # Exec probe model. Default: none -- every tier in -Tiers is resolved by resolve-codex-tier.py,
     # as a lane would, and each resolved model is probed. -Model probes this one slug only.
     [string]$Model = '',
-    # MODEL-POSTURE-R16-1: the lane tiers whose current model the pin must have proven (Invoke-Lane's
-    # codex lanes: sol, luna, astra).
+    # MODEL-POSTURE-R16-1: the lane tiers whose current model the pin must have proven. terra, the
+    # fourth codex lane, is not among them: its lane reads PIN_MODEL_UNPROBED.
     [string[]]$Tiers = @('sol', 'luna', 'astra'),
     # Models cache the resolver reads (default: ~/.codex/models_cache.json); tests point it at a fixture.
     [string]$ModelsCache = '',
@@ -120,6 +121,8 @@ function ConvertFrom-CodexTierResult {
     try {
         if ([string]$doc.RootElement.ValueKind -cne 'Object') { throw 'resolver result is not a JSON object' }
         foreach ($property in $doc.RootElement.EnumerateObject()) {
+            # @{} compares names without case, so this refuses a second spelling of a key as well as a repeated one.
+            if ($kinds.ContainsKey($property.Name)) { throw "resolver result names '$($property.Name)' more than once" }
             $kinds[$property.Name] = [string]$property.Value.ValueKind
             $strings[$property.Name] = if ($kinds[$property.Name] -ceq 'String') { $property.Value.GetString() } else { $null }
         }
@@ -129,6 +132,7 @@ function ConvertFrom-CodexTierResult {
     if ($kinds['ok'] -cne 'True') {
         return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
     }
+    if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
     if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
         throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
     }
@@ -481,8 +485,14 @@ $pin = [ordered]@{
 }
 # The pin being replaced stays as `previous`, so a host that has not installed $Version yet keeps its proven private
 # codex (Invoke-Lane's PINNED_PREVIOUS). A second promotion of the same version keeps the entry it already has.
+function Read-PinText {
+    if (-not [System.IO.File]::Exists($PinFile)) { return '' }
+    return [System.IO.File]::ReadAllText($PinFile)
+}
+# An old pin that is there but cannot be read is a refusal: its entry must not be lost without a word.
+try { $replacedText = Read-PinText } catch { Stop-Promotion 16 "the pin to replace could not be read, nothing was written: $($_.Exception.Message)" }
 try {
-    $replaced = Get-Content -LiteralPath $PinFile -Raw -ErrorAction Stop | ConvertFrom-Json
+    $replaced = $replacedText | ConvertFrom-Json
     if ([string]$replaced.version -ceq $Version) { $replaced = $replaced.previous }
     $replacedVersion = [string]$replaced.version
     $replacedSandbox = [string]$replaced.windowsSandbox
@@ -494,8 +504,11 @@ try {
 try {
     $tmp = "$PinFile.tmp$PID"
     [System.IO.File]::WriteAllText($tmp, (($pin | ConvertTo-Json -Depth 4) + "`n"), [System.Text.UTF8Encoding]::new($false))
+    # `previous` names the pin read above, so that pin must still be the one this move replaces.
+    if ((Read-PinText) -cne $replacedText) { throw 'the pin changed during this promotion; promote again' }
     Move-Item -LiteralPath $tmp -Destination $PinFile -Force
 } catch {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
     Stop-Promotion 16 "pin write failed: $($_.Exception.Message)"
 }
 $evidence.result = "PROMOTED codex $Version ($chosen sandbox, models: $(@($probeModels) -join ', ')) -> $PinFile"; $evidence.exitCode = 0

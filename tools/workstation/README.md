@@ -201,8 +201,8 @@ run for a dry run. The new-machine phases refuse to run on VIRTUAL-TEN unless yo
    Lanes use only the version in `tools/coordination/codex-pin.json`, whatever `-CodexPinVersion` says.
    After a pin move, a host that has only the old version keeps using it (its receipts say `PINNED_PREVIOUS`,
    and a model that version never proved runs on the global CLI). Install the new version there, in the pin
-   folder that its lanes use, and check that the installed `codex.cmd --version` prints it; `-Phase Verify`
-   reports whether it is there.
+   folder that its lanes use. `-Phase Verify` runs the installed `codex.cmd --version` and says OK only when
+   it prints the pinned version.
 5. Tailscale sign-in, then `tailscale ping bachelor.tail47abfa.ts.net`.
 6. BACHELOR: append `C:\Users\obabalola\.ssh\id_ed25519_bachelor.pub` to user `layib`'s authorized keys
    there, then `ssh bachelor hostname`. If `\\bachelor\mlv-agent` asks for credentials, enter them

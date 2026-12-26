@@ -345,6 +345,8 @@ function ConvertFrom-CodexTierResult {
     try {
         if ([string]$doc.RootElement.ValueKind -cne 'Object') { throw 'resolver result is not a JSON object' }
         foreach ($property in $doc.RootElement.EnumerateObject()) {
+            # @{} compares names without case, so this refuses a second spelling of a key as well as a repeated one.
+            if ($kinds.ContainsKey($property.Name)) { throw "resolver result names '$($property.Name)' more than once" }
             $kinds[$property.Name] = [string]$property.Value.ValueKind
             $strings[$property.Name] = if ($kinds[$property.Name] -ceq 'String') { $property.Value.GetString() } else { $null }
         }
@@ -354,6 +356,7 @@ function ConvertFrom-CodexTierResult {
     if ($kinds['ok'] -cne 'True') {
         return [pscustomobject]@{ Ok = $false; Error = $strings['error']; Model = $null; FetchedAt = $null; ClientVersion = $null }
     }
+    if ([string]$strings['tier'] -cne $Tier) { throw "resolver answered for tier '$($strings['tier'])', not '$Tier'" }
     if ([string]$strings['resolvedModel'] -cnotmatch ('\Agpt-[0-9]+(\.[0-9]+)*-' + [regex]::Escape($Tier) + '\z')) {
         throw "resolvedModel '$($strings['resolvedModel'])' is not a '$Tier' model slug"
     }
@@ -591,11 +594,14 @@ function Get-CodexCliVersion {
 # The entry the tracked pin replaced. A host that has not installed the new version yet keeps its proven private
 # codex, and that codex's sandbox, instead of dropping to the global CLI. Fills $Stamp and returns the exe only
 # when the entry is well formed, installed and reports its own version; otherwise returns $null. Never throws.
+# Its version check runs on $Clock, the lane's own stopwatch, and gets at most what is left of $BudgetMs.
 function Use-PreviousCodexPin {
     param(
         [Parameter(Mandatory = $true)]$Stamp,
         [Parameter(Mandatory = $true)]$Pin,
-        [Parameter(Mandatory = $true)][string]$PinRoot
+        [Parameter(Mandatory = $true)][string]$PinRoot,
+        [Parameter(Mandatory = $true)]$Clock,
+        [Parameter(Mandatory = $true)][double]$BudgetMs
     )
     $previousProp = $Pin.PSObject.Properties['previous']
     $previous = if ($null -ne $previousProp) { $previousProp.Value } else { $null }
@@ -607,7 +613,12 @@ function Use-PreviousCodexPin {
     $sandbox = if ($null -ne $sandboxProp) { [string]$sandboxProp.Value } else { '' }
     if ($version -notmatch $CODEX_PIN_VERSION_PATTERN -or $CODEX_PIN_WINDOWS_SANDBOXES -cnotcontains $sandbox) { return $null }
     $exe = [System.IO.Path]::Combine($PinRoot, $version, $CODEX_PIN_EXE_RELATIVE)
-    if ((Get-CodexCliVersion -CodexExe $exe) -cne $version) { return $null }
+    $Clock.Start()
+    try {
+        $probeMs = [int][math]::Floor([math]::Min(15000.0, [math]::Max(0.0, $BudgetMs - $Clock.Elapsed.TotalMilliseconds)))
+        $actual = Get-CodexCliVersion -CodexExe $exe -TimeoutMs $probeMs
+    } finally { $Clock.Stop() }
+    if ($actual -cne $version) { return $null }
     $Stamp.detail = "previous pin codex $version ($sandbox sandbox), because $($Stamp.pinState): $($Stamp.detail)"
     $Stamp.pinState = 'PINNED_PREVIOUS'; $Stamp.path = $exe; $Stamp.version = $version
     $Stamp.pinVersion = $version; $Stamp.pinWindowsSandbox = $sandbox
@@ -621,7 +632,9 @@ function Resolve-CodexExe {
         [Parameter(Mandatory = $true)][string]$RealExe,
         [Parameter(Mandatory = $true)][bool]$ReadLane,
         [Parameter(Mandatory = $true)][string]$PinFile,
-        [Parameter(Mandatory = $true)][string]$PinRoot
+        [Parameter(Mandatory = $true)][string]$PinRoot,
+        [Parameter(Mandatory = $true)]$Clock,
+        [Parameter(Mandatory = $true)][double]$BudgetMs
     )
     $r = [ordered]@{
         path = $ConfiguredExe; version = $null; pinState = $null; pinVersion = $null
@@ -674,7 +687,7 @@ function Resolve-CodexExe {
                 }
             }
             if (@('PIN_EXE_MISSING', 'PIN_VERSION_MISMATCH') -ccontains $r.pinState) {
-                $pinnedExe = Use-PreviousCodexPin -Stamp $r -Pin $pin -PinRoot $PinRoot
+                $pinnedExe = Use-PreviousCodexPin -Stamp $r -Pin $pin -PinRoot $PinRoot -Clock $Clock -BudgetMs $BudgetMs
             }
         }
     }
@@ -2295,9 +2308,11 @@ $CodexModelsClientVersion = $null
 # applies to it; a fallback leaves both variables exactly as declared above.
 $CodexExeStamp = $null
 $CODEX_EXE_GLOBAL = $null
+# The lane's clock. It runs only during the previous pin's version check here, and for good from the receipt slot on.
+$sw = [System.Diagnostics.Stopwatch]::new()
 if ($cfg.engine -eq 'codex') {
     $CodexExeStamp = Resolve-CodexExe -ConfiguredExe $CODEX_EXE -RealExe $REAL_CODEX_EXE `
-        -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot
+        -ReadLane (-not $AllowEdits) -PinFile $CODEX_PIN_FILE -PinRoot $CodexPinRoot -Clock $sw -BudgetMs ($TimeoutSec * 1000.0)
     if ($CODEX_PIN_IN_FORCE_STATES -ccontains $CodexExeStamp.pinState) {
         # MODEL-POSTURE-R16-1: the one [codex-pin] line for a pinned lane is written once the model
         # is resolved (the codex branch below), because a pinned exe that never probed that model
@@ -2371,8 +2386,8 @@ Write-Utf8NoBom $rcptPath (([ordered]@{
 # receipt and a failed run was indistinguishable from one that never ran. That
 # is the exact defect this runner's own card list called SWEEP-RECEIPT-1.
 $startedUtc = (Get-Date).ToUniversalTime()
-$sw         = [System.Diagnostics.Stopwatch]::StartNew()
-$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0)
+$sw.Start()
+$script:CodexShimDeadline = Get-CodexShimDeadline -Ms ($TimeoutSec * 1000.0 - $sw.Elapsed.TotalMilliseconds)
 $exitCode   = -999
 $timedOut   = $false
 $final      = ''

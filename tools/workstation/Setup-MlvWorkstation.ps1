@@ -753,6 +753,15 @@ function Install-WingetPackage {
     }
 }
 
+# The version an installed codex.cmd reports itself, or '' when it is absent or gives no answer. The folder name and the file prove no version.
+function Get-CodexCmdVersion {
+    param([Parameter(Mandatory = $true)][string]$Exe)
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return '' }
+    try { $out = (Invoke-GitTraceScrubbed { & $Exe --version 2>$null }) -join "`n" } catch { return '' }
+    if ($LASTEXITCODE -eq 0 -and $out -match '(?m)^codex-cli\s+(\S+)\s*$') { return $Matches[1] }
+    return ''
+}
+
 function Invoke-PhasePackages {
     if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
         Write-Log 'winget missing: install "App Installer" from the Microsoft Store, then re-run' 'MANUAL'
@@ -787,7 +796,7 @@ function Invoke-PhasePackages {
             else { Invoke-Step "npm install -g $pkg" { [void](Invoke-Native -Exe 'npm' -Arguments @('install', '-g', $pkg)) } }
         }
         $pinDir = Join-Path $MlvTmp "codex-pin\$CodexPinVersion"
-        if (-not (Test-Path -LiteralPath (Join-Path $pinDir 'node_modules\.bin\codex.cmd'))) {
+        if ((Get-CodexCmdVersion -Exe (Join-Path $pinDir 'node_modules\.bin\codex.cmd')) -cne $CodexPinVersion) {
             Invoke-Step "codex lane pin $CodexPinVersion into $pinDir (promotion probe stays owner-run after sign-in)" {
                 [void][IO.Directory]::CreateDirectory($pinDir)
                 [void](Invoke-Native -Exe 'npm' -Arguments @('install', '--prefix', $pinDir, "@openai/codex@$CodexPinVersion"))
@@ -4385,8 +4394,9 @@ function Get-CodexLanePinReport {
         return [pscustomobject]@{ Installed = $false; Line = "tracked codex lane pin: unreadable ($PinFile)" }
     }
     $exe = [System.IO.Path]::Combine($LanePinRoot, $version, 'node_modules\.bin\codex.cmd')
-    $installed = Test-Path -LiteralPath $exe -PathType Leaf
-    return [pscustomobject]@{ Installed = $installed; Line = "tracked codex lane pin $version (lanes use this) : $installed  [$exe]" }
+    $reported = Get-CodexCmdVersion -Exe $exe
+    $installed = $reported -ceq $version
+    return [pscustomobject]@{ Installed = $installed; Line = "tracked codex lane pin $version (lanes use this) : $installed  [$exe reports '$reported']" }
 }
 
 function Invoke-PhaseVerify {
@@ -4402,7 +4412,7 @@ function Invoke-PhaseVerify {
     $hookPy = Join-Path $env:LOCALAPPDATA 'Python\bin\python.exe'
     Write-Log "hook python $hookPy : $(if (Test-Path -LiteralPath $hookPy) { 'present' } else { 'MISSING (user + project hooks call this exact path)' })" $(if (Test-Path -LiteralPath $hookPy) { 'OK' } else { 'WARN' })
     Write-Log "qmake  $(Test-Path (Join-Path $QtRoot "$QtVersion\mingw_64\bin\qmake.exe"))   mingw32-make $(Test-Path (Join-Path $MingwDir 'bin\mingw32-make.exe'))"
-    Write-Log "codex lane pin $CodexPinVersion : $(Test-Path (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd"))"
+    Write-Log "codex lane pin $CodexPinVersion : $((Get-CodexCmdVersion -Exe (Join-Path $MlvTmp "codex-pin\$CodexPinVersion\node_modules\.bin\codex.cmd")) -ceq $CodexPinVersion)"
     $lanePin = Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\coordination\codex-pin.json')
     Write-Log $lanePin.Line $(if ($lanePin.Installed) { 'OK' } else { 'WARN' })
     Write-Log '--- host'

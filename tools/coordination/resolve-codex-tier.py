@@ -33,7 +33,7 @@ import sys
 
 SLUG_RE = re.compile(r"^gpt-(?P<version>[0-9]+(?:\.[0-9]+)*)-(?P<tier>[a-z0-9]+)$")
 
-FETCHED_AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?[+-][0-9]{2}:[0-9]{2}")
+FETCHED_AT_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](?:\.[0-9]+)?[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]")
 
 REQUIRED_VISIBILITY = "list"
 REQUIRED_REASONING_LEVEL = "high"
@@ -60,7 +60,8 @@ def _parse_fetched_at(value):
     # datetime.fromisoformat accepts at most 6 fractional digits on the supported Pythons; the
     # Codex CLI writes 9. The extra digits are below the precision any age check needs.
     text = re.sub(r"(\.[0-9]{6})[0-9]+", r"\1", text)
-    # fromisoformat also takes week dates, basic forms and any one-character separator; the CLI writes none of them.
+    # fromisoformat also takes week dates, basic forms and any one-character separator, and it turns a zone of +00:60
+    # into +01:00; the CLI writes none of them.
     if not FETCHED_AT_RE.fullmatch(text):
         return None
     try:
@@ -111,7 +112,7 @@ def resolve_with_meta(tier, cache_path, now=None):
         slug = entry.get("slug") if isinstance(entry, dict) else None
         if not isinstance(slug, str):
             continue
-        match = SLUG_RE.match(slug)
+        match = SLUG_RE.fullmatch(slug)  # fullmatch: '$' alone also matches before a final line feed
         if not match or match.group("tier") != tier:
             continue
         # MODEL-POSTURE-R16-1: only models the catalogue lists AND that can run at high effort.

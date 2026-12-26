@@ -4694,7 +4694,14 @@ def _tier_result_cases():
     refused = [json.dumps([good]), json.dumps(dict(good, resolvedModel="gpt-6.3-astra")), json.dumps(dict(good, resolvedModel=None)),
                json.dumps(dict(good, resolvedModel=["gpt-6-luna"])), json.dumps(dict(good, resolvedModel="gpt-6-luna\n")),
                json.dumps(dict(good, resolvedModel="GPT-6-LUNA")), json.dumps(dict(good, fetchedAt=12)),
-               json.dumps(dict(good, clientVersion={"v": 1})), "{broken", "", "null", '"text"']
+               json.dumps(dict(good, clientVersion={"v": 1})), "{broken", "", "null", '"text"',
+               # r24 (A7): a second spelling of a key, a repeated key, and an answer for another tier or for none.
+               '{"ok":false,"OK":true,"tier":"luna","resolvedModel":"gpt-6-luna"}',
+               '{"OK":false,"ok":true,"tier":"luna","resolvedModel":"gpt-6-luna"}',
+               '{"ok":false,"ok":true,"tier":"luna","resolvedModel":"gpt-6-luna"}',
+               '{"ok":true,"tier":"luna","resolvedModel":"gpt-6-luna","ResolvedModel":"gpt-9-luna"}',
+               json.dumps(dict(good, tier="astra")), json.dumps(dict(good, tier="LUNA")), json.dumps(dict(good, tier=None)),
+               json.dumps({k: v for k, v in good.items() if k != "tier"})]
     cases += [{"text": t, "tier": "luna", "want": "throws"} for t in refused]
     not_ok = [json.dumps(dict(good, ok=v)) for v in ("false", "true", 1, 0, False, None)] + ["{}"]
     cases += [{"text": t, "tier": "luna", "want": "not-ok"} for t in not_ok]
@@ -4759,7 +4766,7 @@ def _previous_entry(**over):
 
 
 def _previous_pin_case(fixture_tree, previous, current_exe=False, current_reports=PIN_VERSION,
-                       previous_exe=True, previous_reports=PREVIOUS_VERSION, current=None):
+                       previous_exe=True, previous_reports=PREVIOUS_VERSION, current=None, version_delay_sec=0):
     pin = {"schema": "mlv-app/codex-pin/v1", "version": PIN_VERSION, "windowsSandbox": "elevated",
            "probedModels": ["gpt-6-sol"], "previous": previous}
     pin.update(current or {})
@@ -4770,7 +4777,7 @@ def _previous_pin_case(fixture_tree, previous, current_exe=False, current_report
         old.parent.mkdir(parents=True)
         child = root / "previous-child.ps1"
         child.write_text(
-            f"if($args.Count -ge 1 -and $args[0] -eq '--version'){{[Console]::Out.Write(\"codex-cli {previous_reports}`n\"); exit 0}}\n"
+            f"if($args.Count -ge 1 -and $args[0] -eq '--version'){{Start-Sleep -Seconds {version_delay_sec}; [Console]::Out.Write(\"codex-cli {previous_reports}`n\"); exit 0}}\n"
             "'previous'|Set-Content -Encoding ascii -LiteralPath $env:MLV_FIXTURE_VIA\n"
             + fixture_tree["child"].read_text(encoding="ascii"), encoding="ascii")
         old.write_text(f'@echo off\r\n"{PWSH}" -NoProfile -NonInteractive -File "{child}" %*\r\n', encoding="ascii")
@@ -4818,6 +4825,64 @@ def test_codex_pin_previous_entry_never_widens_what_was_proven(fixture_tree, cas
     assert q["authority"]["windowsSandbox"] == "unelevated"
 
 
+def test_codex_pin_previous_version_check_is_part_of_the_lane_time(fixture_tree):
+    # r24 (A4): the check ran before the lane's clock started, so its wait was in no budget and in no receipt.
+    # The copy writes down what the clock says right after it was started for the launch.
+    cmd, env, receipt, old = _previous_pin_case(fixture_tree, _previous_entry(), version_delay_sec=6)
+    launcher = Path(cmd[cmd.index("-File") + 1]); text = launcher.read_text(encoding="utf-8")
+    seen = fixture_tree["root"] / "clock.txt"; anchor = "\n$exitCode   = -999\n"
+    assert text.count(anchor) == 1
+    launcher.write_text(text.replace(anchor, "\n[IO.File]::WriteAllText('%s', [string][int]$sw.Elapsed.TotalMilliseconds)%s" % (
+        str(seen).replace("'", "''"), anchor)), encoding="utf-8")
+    r, q = _run_pin_case(cmd, env, receipt)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    assert q["codexExe"]["pinState"] == "PINNED_PREVIOUS", q["codexExe"]
+    assert int(seen.read_text(encoding="utf-8")) >= 6000 and q["durationSec"] >= 6
+
+
+def test_codex_pin_previous_version_check_never_outlives_the_lane_budget(tmp_path):
+    # A fake clock and a fake version check: every budget, time already spent and check duration, on both sides of each bound.
+    budgets = [0, 1, 500, 1000, 3999, 4000, 4001, 14999, 15000, 15001, 30000, 900000, 2147483000]
+    spents = [0, 1, 999, 1000, 1001, 14000, 15000, 16000, 899999, 900001]
+    durations = [0, 1, 999, 1000, 1001, 4000, 14999, 15000, 15001, 60000]
+    cases = [[b, s, d] for b in budgets for s in spents for d in durations]
+    (tmp_path / "cases.json").write_text(json.dumps(cases), encoding="utf-8")
+    launcher = ROOT / "tools" / "coordination" / "Invoke-Lane.ps1"
+    driver = tmp_path / "driver.ps1"
+    driver.write_text(
+        "$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n"
+        "$CODEX_PIN_VERSION_PATTERN='^[0-9]+\\.[0-9]+\\.[0-9]+$'; $CODEX_PIN_WINDOWS_SANDBOXES=@('elevated'); $CODEX_PIN_EXE_RELATIVE='codex.cmd'\n"
+        + _ps_function(launcher, "Use-PreviousCodexPin")
+        + "function Get-CodexCliVersion { param([string]$CodexExe,[int]$TimeoutMs=15000)\n"
+        "  $script:given=$TimeoutMs; $took=[math]::Min($script:duration,$TimeoutMs)\n"
+        "  if($script:clock.Running){$script:clock.Elapsed=$script:clock.Elapsed.Add([timespan]::FromMilliseconds($took))}\n"
+        "  if($script:duration -lt $TimeoutMs){'1.0.0'} else {$null} }\n"
+        "$pin=[pscustomobject]@{previous=[pscustomobject]@{version='1.0.0';windowsSandbox='elevated';probedModels=@('gpt-6-sol')}}\n"
+        "$out=foreach($c in (Get-Content -LiteralPath $args[0] -Raw | ConvertFrom-Json)){\n"
+        # A launcher whose check takes no clock runs too, so that it fails on the numbers.
+        "  $timed=(Get-Command Use-PreviousCodexPin).Parameters.ContainsKey('Clock')\n"
+        "  $script:clock=[pscustomobject]@{Elapsed=[timespan]::FromMilliseconds($c[1]);Running=$false}\n"
+        "  $script:clock | Add-Member ScriptMethod Start {$this.Running=$true}; $script:clock | Add-Member ScriptMethod Stop {$this.Running=$false}\n"
+        "  $script:duration=$c[2]; $script:given=$null\n"
+        "  $stamp=[ordered]@{pinState='PIN_EXE_MISSING';detail='';path='';version=$null;pinVersion=$null;pinWindowsSandbox=$null;probedModels=@()}\n"
+        "  $time=if($timed){@{Clock=$script:clock;BudgetMs=$c[0]}}else{@{}}\n"
+        "  $exe=Use-PreviousCodexPin -Stamp $stamp -Pin $pin -PinRoot 'C:\\x' @time\n"
+        "  ,@($script:given,$script:clock.Elapsed.TotalMilliseconds,[int]$script:clock.Running,[int]($null -ne $exe))\n}\n"
+        "[IO.File]::WriteAllText($args[1], (ConvertTo-Json -InputObject @($out) -Compress))\n", encoding="ascii")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path / "cases.json"),
+                        str(tmp_path / "out.json")], text=True, capture_output=True, timeout=180)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    got = json.loads((tmp_path / "out.json").read_text(encoding="utf-8-sig"))
+    assert len(got) == len(cases) == 1300
+    for (budget, spent, duration), (given, elapsed, running, used) in zip(cases, got):
+        left = max(0, budget - spent)
+        case = (budget, spent, duration, given, elapsed)
+        assert given == min(15000, left), case
+        assert elapsed == spent + min(duration, given) and not running, case
+        assert elapsed <= max(budget, spent), case
+        assert used == (duration < given), case
+
+
 def test_codex_pin_tracked_pin_keeps_the_entry_it_replaced():
     pin = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))
     previous = pin["previous"]
@@ -4843,6 +4908,52 @@ def test_codex_pin_promoter_keeps_the_replaced_pin_as_previous(tmp_path, case):
     assert written.get("previous") == want, written
 
 
+def test_codex_pin_promoter_refuses_when_the_old_pin_cannot_be_read(tmp_path):
+    # r24 (A3): a reader that held the pin for a moment made the promoter drop `previous` and still say PROMOTED. The
+    # copy opens the pin exclusively just before the read and lets go again before the write.
+    old = json.dumps({"version": "8.8.8", "windowsSandbox": "elevated", "probedModels": ["gpt-6-luna"]})
+    (tmp_path / "codex-pin.json").write_text(old, encoding="utf-8")
+    text = PROMOTER.read_text(encoding="utf-8")
+    before, after = "# The pin being replaced stays as `previous`", "try {\n    $tmp = "
+    assert text.count(before) == 1 and text.count(after) == 1
+    text = text.replace(before, "$held = [IO.File]::Open($PinFile, 'Open', 'Read', 'None')\n" + before).replace(after, "$held.Dispose()\n" + after)
+    copy = tmp_path / "Promote-CodexPin.ps1"; copy.write_text(text, encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy)
+    assert code == 16 and "could not be read" in ev["result"], log
+    assert pin.read_text(encoding="utf-8") == old, "the old pin stays as it was"
+
+
+def test_codex_pin_promoter_refuses_when_another_promotion_published_in_between(tmp_path):
+    # r24 (A3): the pin that is read must be the pin that is replaced, or `previous` names the wrong one.
+    (tmp_path / "codex-pin.json").write_text(json.dumps({"version": "7.7.7", "windowsSandbox": "elevated", "probedModels": ["gpt-6-sol"]}),
+                                             encoding="utf-8")
+    other = json.dumps({"version": "8.8.8", "windowsSandbox": "elevated", "probedModels": ["gpt-6-luna"]})
+    (tmp_path / "other.json").write_text(other, encoding="utf-8")
+    text = PROMOTER.read_text(encoding="utf-8")
+    anchor = "try {\n    $tmp = "
+    assert text.count(anchor) == 1
+    copy = tmp_path / "Promote-CodexPin.ps1"
+    copy.write_text(text.replace(anchor, "[IO.File]::Copy((Join-Path $PSScriptRoot 'other.json'), $PinFile, $true)\n" + anchor), encoding="utf-8")
+    code, log, ev, step, pin, _ = _promote(tmp_path, "deny", promoter=copy)
+    assert code == 16 and "changed during this promotion" in ev["result"], log
+    assert pin.read_text(encoding="utf-8") == other, "the other promotion's pin stays"
+    assert not list(tmp_path.glob("codex-pin.json.tmp*"))
+
+
+def test_codex_pin_claims_only_the_tiers_that_were_probed():
+    # r24 (A8): terra is a codex lane too, and no promotion has probed it. The promoter must say so while that is true.
+    launcher = CANDIDATE.read_text(encoding="utf-8")
+    promoter = PROMOTER.read_text(encoding="utf-8")
+    lanes = set(re.findall(r"engine = 'codex';\s+tier = '([a-z]+)'", launcher))
+    default = re.search(r"\[string\[\]\]\$Tiers = @\(([^)]*)\)", promoter).group(1)
+    probed_by_default = set(re.findall(r"'([a-z]+)'", default))
+    pin = json.loads((ROOT / "tools" / "coordination" / "codex-pin.json").read_text(encoding="utf-8"))
+    recorded = {tier for tiers in pin["probedTiers"].values() for tier in tiers}
+    assert recorded == probed_by_default == {"sol", "luna", "astra"} and lanes - recorded == {"terra"}
+    assert "EVERY lane tier" not in promoter
+    assert "default sol, luna, astra; not terra" in promoter
+
+
 def _workstation_pin_install_lines(setup):
     return [l for l in setup.splitlines()
             if re.match(r"""\s*\[void\]\(Invoke-Native -Exe 'npm' -Arguments @\('install', '--prefix', \$pinDir, "@openai/codex@\$CodexPinVersion"\)\)\s*$""", l)]
@@ -4850,12 +4961,15 @@ def _workstation_pin_install_lines(setup):
 
 def _egress_verdicts(doc):
     table = doc[doc.index("| Probe | Unsandboxed control |"):].split("\n\n", 1)[0].splitlines()
-    return [tuple(cell.strip().split()[0].rstrip(",;:") for cell in row.split("|")[2:6]) for row in table[2:]]
+    return [(row.split("|")[1].strip(),) + tuple(cell.strip().split()[0].rstrip(",;:") for cell in row.split("|")[2:6])
+            for row in table[2:]]
 
 
-# control, elevated, unelevated, measured on the pinned version -- DNS, TCP 443, HTTPS, HTTPS no-proxy, HTTP 80.
-EGRESS_VERDICTS = [("OK", "OK", "OK", "yes"), ("OK", "BLOCKED", "OK", "yes"), ("200", "BLOCKED", "fails", "yes"),
-                   ("200", "BLOCKED", "fails", "yes"), ("200", "BLOCKED", "200", "yes")]
+# probe, control, elevated, unelevated, measured on the pinned version.
+EGRESS_VERDICTS = [("DNS resolve", "OK", "OK", "OK", "yes"), ("TCP 443 connect", "OK", "BLOCKED", "OK", "yes"),
+                   ("HTTPS GET, default client", "200", "BLOCKED", "fails", "yes"),
+                   ('HTTPS GET, proxy bypassed (`curl --noproxy "*"`)', "200", "BLOCKED", "fails", "yes"),
+                   ("HTTP GET :80, proxy bypassed", "200", "BLOCKED", "200", "yes")]
 
 
 def test_codex_pin_guards_see_the_installer_call_and_every_measured_cell():
@@ -4868,21 +4982,29 @@ def test_codex_pin_guards_see_the_installer_call_and_every_measured_cell():
     # Each guard refuses the edit it exists for.
     call = _workstation_pin_install_lines(setup)[0]
     assert not _workstation_pin_install_lines(setup.replace(call, "# " + call.strip()))
-    for old, new in (("| BLOCKED (curl exit 7) | 200 |", "| 200 | 200 |"), ("(A records returned) | yes |", "(A records returned) | no |")):
+    for old, new in (("| BLOCKED (curl exit 7) | 200 |", "| 200 | 200 |"), ("(A records returned) | yes |", "(A records returned) | no |"),
+                     ("| HTTP GET :80, proxy bypassed |", "| HTTPS GET :443, proxy bypassed |")):
         assert doc.count(old) == 1, old
         assert _egress_verdicts(doc.replace(old, new)) != EGRESS_VERDICTS, new
 
 
-@pytest.mark.parametrize("case", ["installed", "only-previous-installed", "unreadable-pin"])
+SETUP_SCRIPT = ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1"
+# r24 (A2): what the installed file does when asked for its version.
+CODEX_CMD_ANSWERS = {"installed": "@echo codex-cli 2.0.0\r\n", "older-version-in-the-folder": "@echo codex-cli 1.0.0\r\n",
+                     "no-answer": "@echo off\r\n", "fails": "@echo codex-cli 2.0.0\r\n@exit /b 3\r\n"}
+
+
+@pytest.mark.parametrize("case", ["installed", "older-version-in-the-folder", "no-answer", "fails", "only-previous-installed", "unreadable-pin"])
 def test_workstation_verify_reports_the_tracked_lane_pin(tmp_path, case):
     root = tmp_path / "lane-pins"
-    exe = root / ("2.0.0" if case == "installed" else "1.0.0") / "node_modules" / ".bin" / "codex.cmd"
-    exe.parent.mkdir(parents=True); exe.write_text("@echo off\r\n", encoding="ascii")
+    exe = root / ("2.0.0" if case in CODEX_CMD_ANSWERS else "1.0.0") / "node_modules" / ".bin" / "codex.cmd"
+    exe.parent.mkdir(parents=True); exe.write_text(CODEX_CMD_ANSWERS.get(case, "@echo codex-cli 1.0.0\r\n"), encoding="ascii")
     pin = tmp_path / "codex-pin.json"
     pin.write_text("{broken" if case == "unreadable-pin" else json.dumps({"version": "2.0.0"}), encoding="utf-8")
     driver = tmp_path / "driver.ps1"
     driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n"
-                      + _ps_function(ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1", "Get-CodexLanePinReport")
+                      + "".join(_ps_function(SETUP_SCRIPT, name) for name in ("Invoke-GitTraceScrubbed", "Get-CodexCmdVersion", "Get-CodexLanePinReport")
+                                if "function %s {" % name in SETUP_SCRIPT.read_text(encoding="utf-8").splitlines())
                       + "Get-CodexLanePinReport -PinFile $args[0] -LanePinRoot $args[1] | ConvertTo-Json -Compress\n", encoding="ascii")
     r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(pin), str(root)],
                        text=True, capture_output=True, timeout=60)
@@ -4890,8 +5012,34 @@ def test_workstation_verify_reports_the_tracked_lane_pin(tmp_path, case):
     report = json.loads(r.stdout)
     assert report["Installed"] is (case == "installed"), report
     assert ("unreadable" if case == "unreadable-pin" else "2.0.0") in report["Line"], report
-    setup = (ROOT / "tools" / "workstation" / "Setup-MlvWorkstation.ps1").read_text(encoding="utf-8")
+    setup = SETUP_SCRIPT.read_text(encoding="utf-8")
     assert "Get-CodexLanePinReport -PinFile (Join-Path $Repo 'tools\\coordination\\codex-pin.json')" in setup
+
+
+@pytest.mark.parametrize("case", sorted(CODEX_CMD_ANSWERS))
+def test_workstation_packages_and_the_named_pin_line_read_the_installed_version(tmp_path, case):
+    # The two lines are run as they stand in the setup, with npm and the log replaced.
+    setup = SETUP_SCRIPT.read_text(encoding="utf-8").splitlines()
+    first = next(i for i, l in enumerate(setup) if l.strip() == '$pinDir = Join-Path $MlvTmp "codex-pin\\$CodexPinVersion"')
+    last = next(i for i in range(first, len(setup)) if setup[i].strip().startswith("} else { Write-Log \"present: codex pin"))
+    named = [l for l in setup if l.strip().startswith('Write-Log "codex lane pin $CodexPinVersion :')]
+    assert len(named) == 1
+    exe = tmp_path / "codex-pin" / "2.0.0" / "node_modules" / ".bin" / "codex.cmd"
+    exe.parent.mkdir(parents=True); exe.write_text(CODEX_CMD_ANSWERS[case], encoding="ascii")
+    names = [n for n in ("Invoke-GitTraceScrubbed", "Get-CodexCmdVersion") if "function %s {" % n in setup]
+    driver = tmp_path / "driver.ps1"
+    driver.write_text("$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest\n"
+                      "function Write-Log { param($m,$l) Write-Output \"LOG $m\" }\n"
+                      "function Invoke-Step { param($n,[scriptblock]$b) & $b }\n"
+                      "function Invoke-Native { param($Exe,$Arguments) [Console]::Out.WriteLine('NPM ' + ($Arguments -join ' ')); 0 }\n"
+                      + "".join(_ps_function(SETUP_SCRIPT, n) for n in names)
+                      + "$MlvTmp=$args[0]; $CodexPinVersion='2.0.0'\n" + "\n".join(setup[first:last + 1] + named) + "\n", encoding="utf-8")
+    r = subprocess.run([PWSH, "-NoProfile", "-NonInteractive", "-File", str(driver), str(tmp_path)], text=True, capture_output=True, timeout=60)
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    good = case == "installed"
+    assert ("LOG present: codex pin 2.0.0" in r.stdout) is good, r.stdout
+    assert ("@openai/codex@2.0.0" in r.stdout) is not good, r.stdout
+    assert ("LOG codex lane pin 2.0.0 : %s" % good) in r.stdout, r.stdout
 
 
 # PR #339 r2: Promote-CodexPin.ps1 against a fake private codex (no npm, no tokens). The fake
@@ -5033,7 +5181,7 @@ def _models_cache_for_promoter(tmp_path, slugs):
     return cache
 
 
-def test_codex_pin_promoter_probes_every_lane_tier_and_records_each_model(tmp_path):
+def test_codex_pin_promoter_probes_its_default_tiers_and_records_each_model(tmp_path):
     # MODEL-POSTURE-R16-1: with no -Model, the promoter resolves sol, luna and astra exactly as a lane
     # does (newest listed model per tier, here sol -> gpt-6.1-sol) and exec-probes each one.
     cache = _models_cache_for_promoter(tmp_path, ("gpt-6-sol", "gpt-6.1-sol", "gpt-6-luna", "gpt-6-astra", "gpt-5.6-luna"))
@@ -5388,9 +5536,9 @@ def test_setup_origin_and_expired_budget_are_deterministic(fixture_tree, elapsed
     def clocks(text):
         text = text.replace("$startedUtc = (Get-Date).ToUniversalTime()",
             "$startedUtc = [datetime]::Parse('2000-01-01T00:00:00Z').ToUniversalTime()", 1)
-        old = "$sw         = [System.Diagnostics.Stopwatch]::StartNew()"
+        old = "\n$sw.Start()\n"
         assert text.count(old) == 1
-        text = text.replace(old, "$sw = [pscustomobject]@{Elapsed=[timespan]::FromMilliseconds(%d)}\n$sw | Add-Member ScriptMethod Stop {}" % elapsed_ms)
+        text = text.replace(old, "\n$sw = [pscustomobject]@{Elapsed=[timespan]::FromMilliseconds(%d)}\n$sw | Add-Member ScriptMethod Stop {}\n" % elapsed_ms)
         old = "$proc = [Diagnostics.Process]::Start($psi)"
         assert text.count(old) == 2
         return text.replace(old, "Write-Utf8NoBom '%s' 'start'\n    %s" % (str(marker).replace("'", "''"), old))
