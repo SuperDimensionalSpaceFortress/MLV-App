@@ -586,8 +586,12 @@ TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause)
     {
         ASSERT_EQ(kWaitSliceMs, nextWaitMs(kRowLimit, elapsed));
     }
-    ASSERT_EQ(0u, nextWaitMs(kRowLimit, kRowLimit));
-    ASSERT_EQ(0u, nextWaitMs(kRowLimit, (nanoseconds::max)()));
+    for (const nanoseconds elapsed : { kRowLimit, (nanoseconds::max)() })   // no wait begins once the limit has passed
+    {
+        bool waited = false;
+        ASSERT_FALSE(endsWithin(kRowLimit, [&]() { return elapsed; }, [&](DWORD) -> DWORD { waited = true; return WAIT_OBJECT_0; }));
+        ASSERT_FALSE(waited);
+    }
 }
 
 namespace
