@@ -1179,11 +1179,22 @@ int ReceiptApplier::lookAssistRecoveryIso(mlvObject_t *mlvObject)
     return mlvObject->llrawproc->diso2;
 }
 
-// An imported baseline may use the receipt's as-shot sentinel. Resolve it
-// before either restoration, so a safety fallback hands off actual controls.
+// Resolve the as-shot sentinel before capture as well as restoration. A
+// first batch solve on a manual Dual ISO clip has no setSliders() pass.
 void ReceiptApplier::resolveLookAssistBaselineWhiteBalance(ReceiptSettings *receipt, mlvObject_t *clip)
 {
-    if( !receipt || !clip || !receipt->lookAssistBaselineValid() ) return;
+    if( !receipt || !clip ) return;
+    if( !receipt->lookAssistBaselineValid() )
+    {
+        if( receipt->temperature() == -1 && useManualDualIsoAnchor( clip ) )
+        {
+            int temperature = 6000, tint = 0;
+            asShotWhiteBalanceControls( clip, &temperature, &tint );
+            receipt->setTemperature( qBound( 2000, temperature, 10000 ) );
+            receipt->setTint( qBound( -100, tint, 100 ) );
+        }
+        return;
+    }
     int kelvin = receipt->lookAssistBaselineTemperature();
     int tint = receipt->lookAssistBaselineTint();
     if( kelvin == -1 ) asShotWhiteBalanceControls( clip, &kelvin, &tint );

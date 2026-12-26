@@ -424,18 +424,28 @@ def verify(metadata, log, reports, rendered_file):
 
     # The outer START uses the command-line names. RENDER_START uses
     # FFmpeg's codec and container names and an absolute output path.
+    path_type = PurePosixPath if posix else PureWindowsPath
+    cwd = export.get("working_directory")
+    if "working_directory" in export and (
+            not isinstance(cwd, str) or "\0" in cwd or not path_type(cwd).is_absolute()):
+        raise ValueError("Invalid batch working directory")
+
     def same_argument(arg, absolute):
-        value = posixpath.normpath(source_path(arg))
+        # An unqualified name or a shared suffix cannot establish identity.
+        # Resolve the decoder and both START arguments from the recorded
+        # batch directory, never from the verifier's current directory.
+        value = source_path(arg)
         goal = source_path(absolute)
-        path_type = PurePosixPath if posix else PureWindowsPath
+        if not value or "\0" in value:
+            return False
         if value == goal:
             return True
-        if path_type(value).is_absolute():
+        path = path_type(value)
+        if path.is_absolute():
+            return posixpath.normpath(value) == goal
+        if not cwd or path.drive or path.root:
             return False
-        # The launch directory is not recorded. Compare all known components.
-        while value.startswith("../"):
-            value = value[3:]
-        return bool(value) and goal.endswith("/" + value)
+        return posixpath.normpath(posixpath.join(source_path(cwd), value)) == goal
 
     def matches_invocation(line):
         codec_name = "h265" if interval[1] == "hevc" else interval[1]

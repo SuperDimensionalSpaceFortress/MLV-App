@@ -35,8 +35,11 @@ public:
         }
     public:
         explicit AnalysisIoScope(std::function<bool()> check)
-            : stop(std::move(check)), previous(mlvSwapAnalysisBudget({stopped, this})) {}
-        ~AnalysisIoScope() { mlvSwapAnalysisBudget(previous); }
+            : stop(std::move(check)), previous{}
+        {
+            if (stop) previous = mlvSwapAnalysisBudget({stopped, this});
+        }
+        ~AnalysisIoScope() { if (stop) mlvSwapAnalysisBudget(previous); }
         AnalysisIoScope(const AnalysisIoScope &) = delete;
         AnalysisIoScope &operator=(const AnalysisIoScope &) = delete;
     };

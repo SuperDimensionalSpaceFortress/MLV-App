@@ -596,7 +596,8 @@ static int mlv_dual_iso_scale8_prefetch_expected(const mlvObject_t * video)
 
 static int mlv_raw_uint16_prefetch_allowed_for_request(const mlvObject_t * video)
 {
-    if (!mlv_raw_uint16_prefetch_enabled())
+    /* A private deadline belongs to this caller, not a prefetch worker. */
+    if (analysis_budget.stop || !mlv_raw_uint16_prefetch_enabled())
     {
         return 0;
     }
@@ -3896,6 +3897,7 @@ static int mlv_jpeg2k_decode_bayer_quarters(const uint8_t * frame, size_t frame_
                                             uint32_t * quarter_width, uint32_t * quarter_height)
 {
     for(int c = 0; c < 4; c++) quarter_bufs[c] = NULL;
+    if (mlvAnalysisStopped()) return 2;
     if(!frame || frame_size < MLV_JPEG2K_BAYER_HEADER_BYTES) return 1;
 
     /* Parse bayer JPEG2K header: version + 8 u32s (offset/size for 4 channels) */
@@ -3939,12 +3941,15 @@ static int mlv_jpeg2k_decode_bayer_quarters(const uint8_t * frame, size_t frame_
 
     /* Decode 4 channels in parallel into separate buffers */
     int decode_errors[4] = { 0, 0, 0, 0 };
-    #pragma omp parallel for num_threads(4)
+    /* Private analysis must observe its calling thread's cancellation
+     * callback at every quarter, including the gap after the probe. */
+    #pragma omp parallel for num_threads(4) if(!analysis_budget.stop)
     for(int c = 0; c < 4; c++)
     {
         const uint8_t *encoded = frame + offsets[c];
         uint32_t enc_size = sizes[c];
 
+        if (mlvAnalysisStopped()) { decode_errors[c] = 2; continue; }
         void *decoder = ojph_decoder_new();
         if(!decoder)
         {
@@ -3955,6 +3960,7 @@ static int mlv_jpeg2k_decode_bayer_quarters(const uint8_t * frame, size_t frame_
 
         uint32_t dw = 0, dh = 0, nc = 0, bd = 0;
         int is_signed = 0;
+        if (mlvAnalysisStopped()) { ojph_decoder_free(decoder); decode_errors[c] = 2; continue; }
         int ret = ojph_decoder_probe(decoder, encoded, enc_size,
                                      &dw, &dh, &nc, &bd, &is_signed);
         if(ret != 0)
@@ -3979,6 +3985,7 @@ static int mlv_jpeg2k_decode_bayer_quarters(const uint8_t * frame, size_t frame_
         }
 
         size_t pix_count = quarter_pixels;
+        if (mlvAnalysisStopped()) { ojph_decoder_free(decoder); decode_errors[c] = 2; continue; }
         size_t decoded = ojph_decoder_decode_into(decoder, encoded, enc_size,
                                                    quarter_bufs[c], quarter_pixels,
                                                    &dw, &dh, &nc);
@@ -4639,7 +4646,7 @@ static processingObject_t * mlv_create_dng_frame_processing_override(const mlvOb
 #define MLV_RAW_DECODE_RESOURCE_FAILURE 2
 /* r1 adversary A5: a short read (EOF: the file is shorter than the index says) is the frame's data; a read error
  * (sharing violation, network) is not, and the next request tries again. */
-#define MLV_RAW_READ_FAILURE_STATUS(f) (feof(f) ? MLV_RAW_DECODE_DATA_FAILURE : MLV_RAW_DECODE_RESOURCE_FAILURE)
+#define MLV_RAW_READ_FAILURE_STATUS(f) (!mlvAnalysisStopped() && feof(f) ? MLV_RAW_DECODE_DATA_FAILURE : MLV_RAW_DECODE_RESOURCE_FAILURE)
 
 static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameIndex, uint16_t * unpackedFrame);
 
@@ -4683,6 +4690,7 @@ static int getMlvRawFrameUint16Direct(mlvObject_t * video, uint64_t frameIndex, 
                 }
                 continue;
             }
+            if (mlvAnalysisStopped()) return 1;
             usleep(100);   /* PROBING: another reader's first decode of this frame is in flight */
         }
     }
@@ -4716,6 +4724,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
     if (isDngFolderLoaded(video))
     {
         const double disk_read_start = mlv_stage_timing_now();
+        if (mlvAnalysisStopped()) return MLV_RAW_DECODE_RESOURCE_FAILURE;
         int ret = dng_sequence_get_bayer16_with_meta((const dng_sequence_t *)video->dng_sequence,
                                                      (uint32_t)frameIndex, unpackedFrame, NULL);
         g_mlv_last_raw_uint16_disk_read_ms = (mlv_stage_timing_now() - disk_read_start) * 1000.0;
@@ -4878,6 +4887,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
         g_mlv_last_raw_uint16_disk_read_ms = (mlv_stage_timing_now() - disk_read_start) * 1000.0;
 
         const double decompress_start = mlv_stage_timing_now();
+        if (mlvAnalysisStopped()) { free(raw_frame); return MLV_RAW_DECODE_RESOURCE_FAILURE; }
         int64_t ret = mr_decode_video_frame((uint8_t*)unpackedFrame, raw_frame, frame_size, width, height, video->compression_type);
         g_mlv_last_raw_uint16_decompress_execute_ms = (mlv_stage_timing_now() - decompress_start) * 1000.0;
         g_mlv_last_raw_uint16_decompress_ms = g_mlv_last_raw_uint16_decompress_execute_ms;
@@ -4995,6 +5005,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             lj92 decoder_object;
             const double decompress_start = mlv_stage_timing_now();
             const double decompress_prepare_start = mlv_stage_timing_now();
+            if (mlvAnalysisStopped()) { free(raw_frame); return MLV_RAW_DECODE_RESOURCE_FAILURE; }
             int ret = lj92_open(&decoder_object, raw_frame, frame_size, &width, &height, &bitdepth, &components);
             g_mlv_last_raw_uint16_decompress_prepare_ms =
                 (mlv_stage_timing_now() - decompress_prepare_start) * 1000.0;
@@ -5019,6 +5030,12 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
                     return 1;
                 }
                 const double decompress_execute_start = mlv_stage_timing_now();
+                if (mlvAnalysisStopped())
+                {
+                    lj92_close(decoder_object);
+                    free(raw_frame);
+                    return MLV_RAW_DECODE_RESOURCE_FAILURE;
+                }
                 ret = lj92_decode(decoder_object, unpackedFrame, pixels_count, 0, NULL, 0);
                 g_mlv_last_raw_uint16_decompress_execute_ms =
                     (mlv_stage_timing_now() - decompress_execute_start) * 1000.0;
@@ -5166,6 +5183,7 @@ static int getMlvRawFrameUint16DirectStatus(mlvObject_t * video, uint64_t frameI
             g_mlv_last_raw_uint16_disk_read_ms = (mlv_stage_timing_now() - disk_read_start) * 1000.0;
 
             const double unpack_start = mlv_stage_timing_now();
+            if (mlvAnalysisStopped()) { free(raw_frame); return MLV_RAW_DECODE_RESOURCE_FAILURE; }
             dng_unpack_image_bits(unpackedFrame, (uint16_t *)raw_frame,
                                   width, height, (uint32_t)bitdepth);
             g_mlv_last_raw_uint16_unpack_ms = (mlv_stage_timing_now() - unpack_start) * 1000.0;
@@ -5248,7 +5266,7 @@ static int mlv_lj92_decoded_picture_hash(uint8_t * payload, size_t length, size_
     if (!payload || !hashOut || length < 4 || length > (size_t)INT_MAX || capacity < length) return 1;
     lj92 decoder;
     int width = 0, height = 0, bitdepth = 0, components = 0;
-    if (lj92_open(&decoder, payload, (int)length, &width, &height, &bitdepth, &components) != LJ92_ERROR_NONE)
+    if (mlvAnalysisStopped() || lj92_open(&decoder, payload, (int)length, &width, &height, &bitdepth, &components) != LJ92_ERROR_NONE)
         return 1;
     /* getMlvRawFrameUint16Direct's checks on what lj92_open reports, so a frame the display refuses has no identity. */
     int ok = width > 0 && height > 0 && (components == 1 || components == 2)
@@ -5274,6 +5292,7 @@ static int mlv_lj92_decoded_picture_hash(uint8_t * payload, size_t length, size_
         return 1;
     }
     /* The display decode's call: one row of every sample, no skip, no linearisation table. */
+    if (mlvAnalysisStopped()) { lj92_close(decoder); free(picture); return 1; }
     const int ret = lj92_decode(decoder, picture, (int)samples, 0, NULL, 0);
     lj92_close(decoder);
     if (ret != LJ92_ERROR_NONE)
@@ -5307,6 +5326,7 @@ int mlvLj92FrameSourceHash64(const uint8_t * data, size_t length, uint64_t * has
     memcpy(probe, data, length);
     lj92 decoder;
     int width = 0, height = 0, bitdepth = 0, components = 0;
+    if (mlvAnalysisStopped()) { free(probe); return 1; }
     const int opened = lj92_open(&decoder, probe, (int)length, &width, &height, &bitdepth, &components);
     if (opened == LJ92_ERROR_NONE) lj92_close(decoder);
     free(probe);
@@ -5441,7 +5461,7 @@ int getMlvFrameSourceHash64(mlvObject_t * video, uint64_t frameIndex, uint64_t *
         pthread_mutex_unlock(video->main_file_mutex + chunk);
         /* payload is this function's own buffer: liblj92 may write into it, as it writes into raw_frame. The
          * expected size and bit depth are the display decode's (RAWI), so a frame it refuses has no identity. */
-        const int lj92Failed = seekFailed || got != byte_count
+        const int lj92Failed = seekFailed || got != byte_count || mlvAnalysisStopped()
             || mlv_lj92_decoded_picture_hash(payload, byte_count, lj92_capacity, video->RAWI.xRes, video->RAWI.yRes,
                                              video->RAWI.raw_info.bits_per_pixel, video->linearise_lut, hashOut) != 0;
         free(payload);
@@ -5462,7 +5482,7 @@ int getMlvFrameSourceHash64(mlvObject_t * video, uint64_t frameIndex, uint64_t *
         const int seekFailed = file_set_pos(video->file[chunk], entry->frame_offset, SEEK_SET) != 0;
         const size_t got = seekFailed ? 0 : mlvAnalysisRead(payload, 1, byte_count, video->file[chunk]);
         pthread_mutex_unlock(video->main_file_mutex + chunk);
-        const int jpeg2kFailed = seekFailed || got != byte_count
+        const int jpeg2kFailed = seekFailed || got != byte_count || mlvAnalysisStopped()
             || mlv_jpeg2k_decoded_picture_hash(payload, byte_count, video->RAWI.xRes, video->RAWI.yRes, video->linearise_lut,
                                                hashOut) != 0;
         free(payload);
@@ -5498,10 +5518,11 @@ int getMlvFrameSourceHash64(mlvObject_t * video, uint64_t frameIndex, uint64_t *
         const int seekFailed = file_set_pos(video->file[chunk], entry->frame_offset, SEEK_SET) != 0;
         const size_t got = seekFailed ? 0 : mlvAnalysisRead(raw, 1, packed_frame_size, video->file[chunk]);
         pthread_mutex_unlock(video->main_file_mutex + chunk);
-        const int readFailed = seekFailed || got != packed_frame_size;
+        const int readFailed = seekFailed || got != packed_frame_size || mlvAnalysisStopped();
         uint64_t hash = 0xcbf29ce484222325ull; /* FNV-1a 64 offset basis */
         if (!readFailed)
         {
+            if (mlvAnalysisStopped()) { free(picture); free(raw); return 1; }
             dng_unpack_image_bits(picture, (uint16_t *)raw, width, height, (uint32_t)bitdepth);
             for (size_t i = 0; i < pixels; ++i)
             {
@@ -11596,6 +11617,9 @@ void freeMlvObject(mlvObject_t * video)
 /* Save MLV App map file (.MAPP) */
 static int save_mapp(mlvObject_t * video)
 {
+    /* A v4 map has no slot for CURV. Never substitute an incomplete
+     * index for the source on the next private or batch open. */
+    if (video->linearise_lut) return 1;
     int mapp_name_len = strlen(video->path);
     char * mapp_filename = alloca(mapp_name_len + 4);
     memset(mapp_filename, 0x00, mapp_name_len + 4);

@@ -1228,6 +1228,7 @@ private:
     int m_lookAssistForceSyncDepth = 0;
     uint64_t m_lookAssistManualEditSerial = 0;
     uint64_t m_lookAssistDeferredGeneration = 0;
+    uint64_t m_cutInLookPending = 0;
     ReceiptSettings *m_lookAssistPendingAfterPlayReceipt = nullptr;
     // The GUI thread owns these checks. A Stop, held callback or modal edit
     // must not give an old automated preparation a fresh clock.

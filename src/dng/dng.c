@@ -2258,12 +2258,18 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
          * host-path-dependent — see
          * .claude/profiling/20260422-clipgolden-investigation/findings.md.
          */
-        char * last_fwd = strrchr(mlv_data->path, '/');
-        char * last_bck = strrchr(mlv_data->path, '\\');
-        char * reel_name = (last_fwd > last_bck) ? last_fwd : last_bck;
-        (!reel_name) ? (reel_name = mlv_data->path) : ++reel_name;
-        char * ext_dot = strrchr(reel_name, '.');
-        if(ext_dot) *ext_dot = '\000';
+        /* The viewer still owns the original path after a frame export. */
+        const char *base = mlv_data->path;
+        const char *slash = strrchr(base, '/');
+        if (slash) base = slash + 1;
+        slash = strrchr(base, '\\');
+        if (slash) base = slash + 1;
+        const char *dot = strrchr(base, '.');
+        size_t length = dot ? (size_t)(dot - base) : strlen(base);
+        char reel_name[256];
+        if (length >= sizeof(reel_name)) length = sizeof(reel_name) - 1;
+        memcpy(reel_name, base, length);
+        reel_name[length] = '\0';
 
 
         /* Fill up IFD structs */

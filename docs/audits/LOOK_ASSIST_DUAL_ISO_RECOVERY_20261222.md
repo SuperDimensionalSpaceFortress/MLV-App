@@ -869,3 +869,42 @@ not artistic quality at a different cut.
 At the original cut the three 120-frame rerenders matched the private
 review copies byte for byte. Nine comparisons covered 110,714,688 RGB16
 samples. Last trace marker to process exit was 326 ms, 248 ms and 223 ms.
+
+### Cut changes, camera white balance and file identity
+
+A busy renderer could leave a new Cut In paired with an old grade.
+The viewer now retires the previous request immediately and retries
+after playback and rendering settle. It checks the clip, cut, user
+edits and any original time limit on each retry. In an instrumented
+GUI test I changed Cut In from 1 to 20 to 60 while simulating a busy
+renderer for 2.25 seconds. All three clips landed on frame 59, matched
+the one-frame batch exports in exposure and temperature, and returned
+to frame 0 and the previous settings when I removed the cut.
+
+A first batch solve on a missing-aperture Dual ISO MLV now resolves
+the camera white balance before saving its baseline. With a 4300 K
+camera setting the old batch path saved 6000 K. The tests cover a new
+receipt, a saved baseline, a daylight preset and manual overrides.
+The profile choices and the recovery model are unchanged.
+
+Exporting one DNG no longer strips the extension from the open clip.
+The reel tag uses a local copy of the basename up to 255 bytes.
+Version 4 indexes cannot store camera curves. New opens skip creating
+that index for clips with a CURV table. Existing indexes are untouched.
+Private analysis checks for cancellation again when a read returns
+and before it starts decompression. A running system read can still
+take time to finish. Timing out no longer marks the frame as corrupt.
+The verifier resolves relative source names from the batch working
+directory and rejects ambiguous matches.
+
+The ownership and label tests now catch an extra unguarded write and
+spaced member calls. The pipeline tests reproduced a late read, loss of
+the camera curve on reopening, the DNG path change and the incorrect
+first white balance before the fixes. The corrected version passed
+635 console cases, 22 pipeline cases and 279 focused Python tests.
+All four partition checks accounted for 10,326 Python tests. The new
+120-frame renders matched the private review copies byte for byte.
+The nine frame comparisons covered 110,714,688 RGB16 samples. Times
+from the last trace entry to process exit were 268, 231 and 240 ms.
+These are processing measurements on Ultra Magnus. Interactive fleet
+playback is a separate release check.

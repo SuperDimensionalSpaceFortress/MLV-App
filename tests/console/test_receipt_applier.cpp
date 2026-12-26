@@ -94,7 +94,47 @@ TEST(ReceiptApplier, CutInRegradesTheActiveManualDualIsoReceipt)
     ASSERT_TRUE(cut.contains("!m_setSliders"));
     const auto set = cut.indexOf("ACTIVE_RECEIPT->setCutIn(");
     const auto clear = cut.indexOf("m_lookAssistApplied.clearIf(");
-    ASSERT_TRUE(set >= 0 && clear > set && cut.indexOf("on_checkBoxLookAssistEnable_clicked( true )") > clear);
+    const auto toggle = cut.indexOf("on_checkBoxLookAssistEnable_clicked( true )");
+    ASSERT_TRUE(set >= 0 && clear > set && toggle > clear);
+    ASSERT_TRUE(cut.contains("generation != m_lookAssistDeferredGeneration"));
+    ASSERT_TRUE(cut.contains("serial != m_lookAssistManualEditSerial"));
+    ASSERT_TRUE(cut.contains("target.matches( automatedLookTarget() )"));
+    ASSERT_TRUE(cut.contains("!drainRenderAndPrepBoundedNoPump( 1, nullptr )"));
+    ASSERT_TRUE(cut.indexOf("retry->start();") < toggle);
+    ASSERT_TRUE(cut.indexOf("if( generation == m_lookAssistDeferredGeneration ) retry->start();", toggle) > toggle);
+}
+
+TEST(ReceiptApplier, FirstManualDualIsoSolveCapturesViewerWhiteBalance)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    video->llrawproc = raw.get();
+    char path[] = "manual.mlv";
+    video->path = path;
+    raw->diso_validity = DISO_VALID;
+    video->WBAL.kelvin = 4300;
+    ReceiptSettings grade;
+    grade.setLookAssistEnabled(true);
+    ASSERT_FALSE(grade.lookAssistBaselineValid());
+    for (int mode : {9, 1, 0})
+    {
+        video->WBAL.wb_mode = mode;
+        grade.setTemperature(-1);
+        grade.setTint(42);
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+        ASSERT_EQ(mode == 9 ? 4300 : mode == 1 ? 5200 : 6000, grade.temperature());
+        ASSERT_EQ(0, grade.tint());
+        ASSERT_FALSE(grade.lookAssistBaselineValid());
+    }
+    grade.setTemperature(4910);
+    grade.setTint(-13);
+    ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+    ASSERT_EQ(4910, grade.temperature());
+    ASSERT_EQ(-13, grade.tint());
+    video->LENS.aperture = 280;
+    grade.setTemperature(-1);
+    ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+    ASSERT_EQ(-1, grade.temperature());
 }
 
 TEST(ReceiptApplier, RestoredLookResolvesAsShotBaselineBeforeFallback)

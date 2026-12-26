@@ -1861,6 +1861,7 @@ int BatchRunner::exportRenderedVideoFile(
             { "dynamic_active", renderedDynamicActive },
             { "run_id", evidenceId },
             { "open_path", mlvPath },
+            { "working_directory", QDir::currentPath() },
             { "input_clip", QFileInfo( mlvPath ).absoluteFilePath() },
             { "output", QFileInfo( finalPath ).absoluteFilePath() },
             { "sha256", exportDigest },

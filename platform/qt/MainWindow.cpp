@@ -11919,6 +11919,7 @@ look_assist_lifecycle::AutomatedLook MainWindow::automatedLookState()
     if( !look.enabled ) return look;
     look.gradeLanded = receipt->lookAssistGradeLanded();
     look.busy = m_lookAssistPump.sessionOpen()
+        || ( m_cutInLookPending && m_cutInLookPending == m_lookAssistDeferredGeneration )
         || m_lookAssistWorkersInFlight.load( std::memory_order_acquire ) > 0
         || m_lookAssistFallbackRetryInProgress
         || m_dynamicLookAssistSampler.isSamplingInFlight();
@@ -46966,9 +46967,50 @@ void MainWindow::on_spinBoxCutIn_valueChanged(int arg1)
         // setReceipt during the deferred baseline restore reads both cuts.
         ACTIVE_RECEIPT->setCutIn( uint32_t( ui->spinBoxCutIn->value() ) );
         ACTIVE_RECEIPT->setCutOut( uint32_t( ui->spinBoxCutOut->value() ) );
+        // Retire the previous anchor immediately. A busy renderer can reject
+        // the toggle before it starts a solve, so keep this cut pending until
+        // the handler accepts it or the user supersedes it.
+        const auto generation = ++m_lookAssistDeferredGeneration;
+        ++m_lookAssistAsyncGeneration;
+        m_lookAssistAsyncTarget = nullptr;
+        clearLookAssistPendingAfterPlay();
+        m_dynamicLookAssistSampler.cancel();
         m_lookAssistApplied.clearIf( ACTIVE_RECEIPT );
-        m_lookAssistFlavorOutcome.clear();
-        on_checkBoxLookAssistEnable_clicked( true );
+        m_cutInLookPending = generation;
+        auto *retry = new QTimer( this );
+        retry->setSingleShot( true );
+        retry->setInterval( 80 );
+        auto refresh = [this, retry, generation, target = automatedLookTarget(),
+                        serial = m_lookAssistManualEditSerial, allowed = captureBaselineAdmission(), arg1]()
+        {
+            const auto finish = [this, retry, generation]() {
+                if( m_cutInLookPending == generation ) m_cutInLookPending = 0;
+                retry->deleteLater();
+            };
+            if( generation != m_lookAssistDeferredGeneration || serial != m_lookAssistManualEditSerial
+                || !target.enabled || !target.matches( automatedLookTarget() ) || !allowed()
+                || !ui->checkBoxLookAssistEnable->isChecked() || ui->spinBoxCutIn->value() != arg1
+                || !receiptOwnedByLoadedClip( "look-assist-cut-in" ) )
+            {
+                finish();
+                return;
+            }
+            // Poll without pumping events or repeatedly waiting two seconds.
+            if( m_inOpeningProcess || m_exportInProgress || m_setSliders || m_lookAssistPump.sessionOpen()
+                || ui->actionPlay->isChecked() || !drainRenderAndPrepBoundedNoPump( 1, nullptr ) )
+            {
+                retry->start();
+                return;
+            }
+            m_lookAssistFlavorOutcome.clear();
+            on_checkBoxLookAssistEnable_clicked( true );
+            // The toggle advances the generation only after a successful
+            // drain. Handle a render starting between the probe and the call.
+            if( generation == m_lookAssistDeferredGeneration ) retry->start();
+            else finish();
+        };
+        connect( retry, &QTimer::timeout, this, refresh );
+        refresh();
     }
     if( playback_info_label::cutBoxChangeRestartsDropRun( m_fileLoaded, ui->spinBoxCutIn->hasFocus(), cutInMoved ) ) restartDropFrameRunCount( ui->actionPlay->isChecked() );
 

@@ -613,6 +613,27 @@ class LookAssistParityTest(unittest.TestCase):
         log = log.replace(" sample ", "  ")
         self.check_export(gui, self.capture(gui, log, dest), [dict(self.report, clip=source)], complete=True)
 
+    def test_relative_paths_require_recorded_working_directory(self):
+        body, row = self.log.rsplit(" render ", 1)
+        for relative in ("../Day/sample.MLV", "sample.MLV", "C:sample.MLV", "/Day/sample.MLV"):
+            for cwd in (None, "../Run", "C:/Other/Run", "D:/Day", "C:/other/Day"):
+                record = dict(json.loads(row), open_path=relative)
+                if cwd is not None:
+                    record["working_directory"] = cwd
+                with self.subTest(relative=relative, cwd=cwd), self.assertRaises(ValueError):
+                    self.check_export(self.gui, body + " render " + json.dumps(record), [self.report])
+        record = dict(json.loads(row), open_path="../Day/sample.MLV", working_directory="C:/Run")
+        log = self.capture(self.gui, body + " render " + json.dumps(record))
+        self.check_export(self.gui, log, [self.report], complete=True)
+        for name in ("input=C:/Day/sample.MLV", "output=C:/out/sample.mp4"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.check_export(self.gui, log.replace(name, name.replace("C:/", "../../Other/../Other/"), 1),
+                                  [self.report], complete=True)
+        for old, new in (("input=C:/Day/sample.MLV", "input=sample.MLV"),
+                         ("output=C:/out/sample.mp4", "output=sample.mp4")):
+            with self.assertRaises(ValueError):
+                self.check_export(self.gui, log.replace(old, new, 1), [self.report], complete=True)
+
     def test_relative_decoder_paths_with_markers(self):
         relative = "Day\n[BATCH] DONE archive/sample.MLV"
         source, dest = "/tmp/" + relative, "/private/sample.mp4"
@@ -620,7 +641,7 @@ class LookAssistParityTest(unittest.TestCase):
         report = dict(self.report, clip=source)
         log = self.log.replace("C:/Day/sample.MLV", json.dumps(source)[1:-1]).replace("C:/out/sample.mp4", dest)
         body, export = log.rsplit(" render ", 1)
-        record = dict(json.loads(export), open_path=relative)
+        record = dict(json.loads(export), open_path=relative, working_directory="/tmp")
         log = self.capture(gui, body + " render " + json.dumps(record), dest)
         start, rest = log.split("\n[BATCH] FILE ", 1)
         framed = "[BATCH] LOOK_ASSIST multiline " + json.dumps([start.replace(source, relative)])
