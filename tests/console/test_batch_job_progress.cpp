@@ -18,6 +18,7 @@
 #include <QList>
 #include <QString>
 #include <QStringList>
+#include <QVector>
 
 #include <cstdio>
 #include <string>
@@ -1049,6 +1050,24 @@ TEST(BatchProgressJson, RenderCancelledKeepsItsPartialPathWhole)
     ASSERT_EQ(std::string("My Clip"), s(events.at(0).value("clip").toString()));
     ASSERT_EQ(std::string("/tmp/My Clip.mlvapp-partial.mov"), s(events.at(0).value("partial_removed").toString()));
 
+    /* BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1 (adversary 0db221bd A1): an explicit output path can hold the fixed fields
+     * without carrying the clip. With no current clip set, the runner's own fields still name the clip, the counts and the
+     * whole path. */
+    const QStringList stoppedTags = { QStringLiteral("RENDER_CANCELLED"), QStringLiteral("RENDER_DUAL_ISO_ABORTED") };
+    const QString leftPath = QStringLiteral("C:/tmp/Out frames=99/88 partial_removed=left/take.partial-4216-1.mp4");
+    for( const QString &tag : stoppedTags )
+        for( const QString &name : { QString(), QStringLiteral("clip 7") } )
+        {
+            BatchProgressJson::resetForTests();
+            o = BatchProgressJson::translate(QStringLiteral("[BATCH] ") + tag + QLatin1Char(' ') + name
+                                             + QStringLiteral(" frames=0/1 partial_removed=") + leftPath);
+            ASSERT_EQ(s(name), s(o.value("clip").toString()));
+            ASSERT_EQ(0, o.value("frame").toInt(-1));
+            ASSERT_EQ(1, o.value("total").toInt(-1));
+            ASSERT_EQ(s(leftPath), s(o.value("partial_removed").toString()));
+            ASSERT_TRUE(o.value("clipAmbiguous").toBool());
+        }
+
     const QStringList pieces = { QStringLiteral("A"), QStringLiteral(" "), QStringLiteral(" frames=0"),
                                  QStringLiteral(" frames=1/2"), QStringLiteral(" partial_removed=x"), QStringLiteral(" 3/4") };
     std::string wrong;
@@ -1076,6 +1095,83 @@ TEST(BatchProgressJson, RenderCancelledKeepsItsPartialPathWhole)
     }
     ASSERT_EQ(std::string(), wrong);
     ASSERT_EQ(2 * (6 + 36 + 216), checked);
+    BatchProgressJson::resetForTests();
+}
+
+/* BATCH-FORCED-DUAL-ISO-METER-CALIBRATION-1 r2 (adversary 0db221bd A1, the class): the output path of a stopped render
+ * holds the record's own fixed fields 0 to 3 times, with the same counts as the record or other ones, in full and in
+ * relative paths, and it may carry the clip's name. The oracle is the values each record is built from.
+ * With the clip known, and with an empty clip, every record is read exactly; with copies in the path and the clip not
+ * known, it also carries clipAmbiguous.
+ * What the text cannot decide: a clip that is not known, a relative output path, and later in it a full path that
+ * repeats everything before it. The same bytes are then the record of a longer clip. Such a record carries clipAmbiguous
+ * and names the clip or no clip, never another one. The runner always makes a clip that has a name known. */
+TEST(BatchProgressJson, AStoppedRenderWhosePathHoldsItsFixedFieldsNeverInventsAClip)
+{
+    const QStringList segments = { QStringLiteral("/a"), QStringLiteral("/clip 7"), QStringLiteral("b ") };
+    const QStringList copies = { QStringLiteral(" frames=0/1 partial_removed="), QStringLiteral(" frames=99/88 partial_removed=") };
+    struct Path { QString text; QVector<int> copyStarts; QVector<int> copyEnds; };
+    QVector<Path> paths;
+    QVector<Path> level;
+    for( const QString &segment : segments ) level.append( Path{ segment, {}, {} } );
+    for( int held = 0; held <= 3; ++held )
+    {
+        paths += level;
+        QVector<Path> next;
+        for( const Path &p : level )
+            for( const QString &copy : copies )
+                for( const QString &segment : segments )
+                {
+                    Path q = p;
+                    q.copyStarts.append( p.text.size() );
+                    q.text += copy;
+                    q.copyEnds.append( q.text.size() );
+                    q.text += segment;
+                    next.append( q );
+                }
+        level = next;
+    }
+    ASSERT_EQ(3 + 18 + 108 + 648, (int)paths.size());
+
+    std::string wrong;
+    int checked = 0;
+    int undecided = 0;
+    for( const QString &tag : { QStringLiteral("RENDER_CANCELLED"), QStringLiteral("RENDER_DUAL_ISO_ABORTED") } )
+      for( const QString &name : { QString(), QStringLiteral("clip 7") } )
+        for( const Path &p : paths )
+        {
+            const QString path = p.text + QStringLiteral("/take.mp4");
+            const QString before = name + QStringLiteral(" frames=0/1 partial_removed=");
+            bool sameBytes = false; /* the record is also that of a longer clip */
+            if( !name.isEmpty() && !path.startsWith(QLatin1Char('/')) )
+                for( int i = 0; i < p.copyStarts.size(); ++i )
+                {
+                    const QString later = path.mid(p.copyEnds.at(i));
+                    if( later.startsWith(QLatin1Char('/')) && later.contains(before + path.left(p.copyStarts.at(i))) ) sameBytes = true;
+                }
+            for( const QString &current : { QString(), name, QStringLiteral("other") } )
+            {
+                BatchProgressJson::resetForTests();
+                BatchProgressJson::setCurrentClip(current);
+                const QJsonObject o = BatchProgressJson::translate(QStringLiteral("[BATCH] ") + tag + QLatin1Char(' ') + before + path);
+                const bool known = !name.isEmpty() && current == name;
+                const bool marked = o.value("clipAmbiguous").toBool();
+                const bool exact = o.value("clip").toString() == name && o.value("partial_removed").toString() == path
+                                && o.value("frame").toInt(-1) == 0 && o.value("total").toInt(-1) == 1;
+                bool ok = exact && marked == ( !known && !p.copyStarts.isEmpty() ) && o.size() == ( marked ? 7 : 6 );
+                if( !known && sameBytes )
+                {
+                    ok = marked && ( exact || o.value("clip").toString().isEmpty() );
+                    ++undecided;
+                }
+                if( !ok && wrong.size() < 600 )
+                    wrong += "[" + s(tag) + " " + s(name) + "|" + s(current) + "|" + s(path) + "] clip=" + s(o.value("clip").toString()) + " ";
+                ++checked;
+            }
+        }
+    ASSERT_EQ(std::string(), wrong);
+    ASSERT_EQ(2 * 2 * 777 * 3, checked);
+    ASSERT_EQ(2 * 2 * 22, undecided);
     BatchProgressJson::resetForTests();
 }
 

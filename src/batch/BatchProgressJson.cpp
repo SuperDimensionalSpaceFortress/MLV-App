@@ -590,9 +590,9 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
         const bool stoppedRender = tag == QStringLiteral("RENDER_CANCELLED") || tag == QStringLiteral("RENDER_DUAL_ISO_ABORTED");
         if( stoppedRender ) tailKey = QStringLiteral("partial_removed");
         /* r5 (fable r4 B1, face 1): with no current clip, the clip ends where the record's fixed fields
-         * " frames=<n>/<m> partial_removed=" start. Where they occur more than once (the clip name holds them, and so does
-         * the path, which carries the clip), the boundary is a guess the event names (clipAmbiguous): the last place whose
-         * path carries the clip before it, else the first place. */
+         * " frames=<n>/<m> partial_removed=" start. Where they occur more than once, the event says so (clipAmbiguous). The
+         * fields hold a '/', which no source base name can, so the runner's own fields are the first ones and the others
+         * are text of the output path (adversary 0db221bd A1). */
         if( stoppedRender && !restStartsWithClip )
         {
             static const QRegularExpression fixedFields( QStringLiteral(" frames=\\d+/\\d+ partial_removed=") );
@@ -606,17 +606,28 @@ QJsonObject BatchProgressJson::translate( const QString &lineIn )
             if( !places.isEmpty() )
             {
                 int pick = 0;
+                bool clipUnknown = false;
                 if( places.size() > 1 )
                 {
-                    /* r10: a path always "carries" an empty clip, so the place at 0 is never evidence. With no better place
-                     * the first one stands (adversary 0db221bd A1): the fields hold a '/', which no source base name can,
-                     * and an explicit output path can hold them without carrying the clip */
-                    for( int i = places.size() - 1; i >= 0; --i )
-                        if( places.at( i ).first > 0
-                         && rest.mid( places.at( i ).second ).contains( rest.left( places.at( i ).first ) ) ) { pick = i; break; }
+                    static const QRegularExpression fullPath( QStringLiteral("^(?:[A-Za-z]:)?[/\\\\]") );
+                    auto pathAt = [&]( int i ) { return rest.mid( places.at( i ).second ); };
+                    /* "none" is the runner's word for no path, and a partial file's name ends with its extension, so it
+                     * is never the tail of a path: these are the runner's own fields */
+                    if( pathAt( places.size() - 1 ) == QStringLiteral("none") ) pick = places.size() - 1;
+                    /* Text before the first fields that is followed by no full path is a clip with a relative output path,
+                     * or a longer text whose own path carries it. The bytes can be the same, so then the later fields are
+                     * read but no clip is named. An empty clip is never such a text (it is the one clip name the runner
+                     * cannot make known). */
+                    else if( places.at( 0 ).first > 0 && !fullPath.match( pathAt( 0 ) ).hasMatch() )
+                        for( int i = places.size() - 1; i > 0 && pick == 0; --i )
+                            if( fullPath.match( pathAt( i ) ).hasMatch() && pathAt( i ).contains( rest.left( places.at( i ).first ) ) )
+                            {
+                                pick = i;
+                                clipUnknown = true;
+                            }
                     o.insert( QStringLiteral("clipAmbiguous"), true );
                 }
-                clip = rest.left( places.at( pick ).first );
+                clip = clipUnknown ? QString() : rest.left( places.at( pick ).first );
                 afterClip = rest.mid( places.at( pick ).first + 1 );
             }
         }
