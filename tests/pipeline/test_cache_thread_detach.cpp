@@ -32,8 +32,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -61,7 +63,8 @@ enum Verdict { Shared = 40, Separate, SeamFailed, Kept, NotKept };
 enum Fault
 {
     NoFault, NoChannel,
-    HoldBeforeStart, HoldInStart, HoldBeforeResume,   // the launcher thread stops there
+    HoldBeforeStart, HoldInStart, HoldBeforeResume,   // the launcher stops: right before the creation, before it says that this returned, before the resume
+    NoMemoryInSetup, NoMemoryInLauncher,              // an allocation fails there
     StallInSetup, LifecyclePauseLeftOn,               // the body of a failed-start row stops there
     NoResult, CutOffResult, ForeignResult, TwoResults
 };
@@ -171,11 +174,23 @@ bool endsWithin(std::chrono::nanoseconds limit, Elapsed elapsed, Wait wait)
     return false;
 }
 
+// Each native handle and the view have one of these owners from the moment they exist, so an exception leaks none.
+struct Handle
+{
+    HANDLE raw;
+    Handle(HANDLE handle = nullptr) : raw(handle == INVALID_HANDLE_VALUE ? nullptr : handle) {}
+    Handle(const Handle &) = delete;
+    ~Handle() { if (raw) CloseHandle(raw); }
+    Handle & operator=(HANDLE handle) { if (raw) CloseHandle(raw); raw = handle; return *this; }
+    operator HANDLE() const { return raw; }
+};
+struct Unmap { void operator()(Channel * view) const { UnmapViewOfFile(view); } };
+
 // Runs the body of the named row in a child process and gives its verdict; SeamFailed when there is none within the limit.
 //
 // Windows gives the start of a process no limit, so a launcher thread does it. The child is created suspended and already inside a
-// job that ends it when the last handle of the job closes, at the latest with this process. It is resumed only while the row still
-// waits: the row and the launcher settle that on one atomic state, so a child that is started late never runs.
+// job that ends it when the last handle of the job closes, at the latest with this process. It is created, and then resumed, only
+// while the row still waits and the limit has not passed: the launcher reads the clock and the state right before each of the two.
 struct ChildRow : std::enable_shared_from_this<ChildRow>
 {
     using Clock = std::chrono::steady_clock;
@@ -186,14 +201,15 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
     DWORD cleanup_ms = kWaitMs;       // limit of each of the two waits after the row has given up
     Fault fault;
     Token token = {};
-    HANDLE section = nullptr;
-    Channel * channel = nullptr;
-    HANDLE job = nullptr;
-    HANDLE launcher = nullptr;
-    HANDLE created = CreateEventW(nullptr, TRUE, FALSE, nullptr);   // the start of the process has returned
-    HANDLE let_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);    // ends a hold of the launcher
-    std::atomic<HANDLE> process{ nullptr };
+    Handle section;
+    std::unique_ptr<Channel, Unmap> channel;
+    Handle job, launcher;
+    Handle created = CreateEventW(nullptr, TRUE, FALSE, nullptr);   // the start of the process has returned, or there is none
+    Handle let_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);    // ends a hold of the launcher
+    Handle process;                   // the launcher sets it before created
     std::atomic<int> state{ Waiting };
+    int creations = 0, resumes = 0;   // calls that the launcher made
+    std::function<std::chrono::nanoseconds()> clock;   // of a test, instead of the real one
     std::wstring command, environment;
     DWORD exit_code = 0;
     bool gone = false;                // proven: the child has ended, or none was and none will be started
@@ -204,7 +220,7 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
         token = { QRandomGenerator::system()->generate64(), QRandomGenerator::system()->generate64() };
         SECURITY_ATTRIBUTES inherited = { sizeof inherited, nullptr, TRUE };
         if (fault != NoChannel) section = CreateFileMappingW(INVALID_HANDLE_VALUE, &inherited, PAGE_READWRITE, 0, sizeof(Channel), nullptr);
-        if (section) channel = static_cast<Channel *>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Channel)));
+        if (section) channel.reset(static_cast<Channel *>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Channel))));
         if (!channel) return;
         channel->token = token;
         channel->fault = fault;
@@ -213,12 +229,9 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
         job = CreateJobObjectW(nullptr, nullptr);
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION ends_with_us = {};
         ends_with_us.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (job && !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &ends_with_us, sizeof ends_with_us))
-        {
-            CloseHandle(job);
-            job = nullptr;
-        }
+        if (job && !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &ends_with_us, sizeof ends_with_us)) job = nullptr;
 
+        allocate(NoMemoryInSetup);
         command = L"\"" + QDir::toNativeSeparators(QCoreApplication::applicationFilePath()).toStdWString() + L"\" --gtest_filter="
                   + QString::fromLatin1(row).toStdWString();
         QProcessEnvironment variables = QProcessEnvironment::systemEnvironment();
@@ -229,17 +242,12 @@ struct ChildRow : std::enable_shared_from_this<ChildRow>
         environment.push_back(L'\0');
     }
 
-    ~ChildRow()
-    {
-        if (channel) UnmapViewOfFile(channel);
-        for (const HANDLE handle : { section, job, launcher, created, let_go, process.load() }) if (handle) CloseHandle(handle);
-    }
-
-    QByteArray setting() const { return settingOf(reinterpret_cast<UINT_PTR>(section), token); }
+    QByteArray setting() const { return settingOf(reinterpret_cast<UINT_PTR>(section.raw), token); }
 
     // A fault that has been reached puts the clock past the limit, so its test does not wait for the real one.
     std::chrono::nanoseconds elapsed() const
     {
+        if (clock) return clock();
         return Clock::now() - begin + (channel->at_fault ? limit : std::chrono::nanoseconds(0));
     }
 
@@ -279,7 +287,8 @@ private:
     static DWORD WINAPI launcherBody(void * opaque)
     {
         const std::unique_ptr<std::shared_ptr<ChildRow>> self(static_cast<std::shared_ptr<ChildRow> *>(opaque));
-        (*self)->launch();
+        try { (*self)->launch(); }
+        catch (...) { SetEvent((*self)->created); }   // before any creation: the row finds no process and gives SeamFailed
         return 0;
     }
 
@@ -290,35 +299,34 @@ private:
         WaitForSingleObject(let_go, 2 * kWaitMs);
     }
 
+    void allocate(Fault here) const { if (fault == here) throw std::bad_alloc(); }   // the next allocation fails
+    // Whether the call that follows may be made: the limit has not passed and the row has not given up.
+    bool may(int from, int to) { return elapsed() < limit && state.compare_exchange_strong(from, to); }
+
     void launch()
     {
-        hold(HoldBeforeStart);
-        int expected = Waiting;
-        if (!state.compare_exchange_strong(expected, Starting)) return;
-        hold(HoldInStart);
         PROCESS_INFORMATION child = {};
         if (createSuspended(&child))
         {
             channel->process = child.dwProcessId;
             process = child.hProcess;
         }
+        const Handle thread = child.hThread;
+        hold(HoldInStart);
         SetEvent(created);
-        if (!child.hProcess) return;
+        if (!process) return;
         hold(HoldBeforeResume);
-        expected = Starting;
-        if (!state.compare_exchange_strong(expected, Running) || ResumeThread(child.hThread) == static_cast<DWORD>(-1))
-        {
-            TerminateProcess(child.hProcess, SeamFailed);
-        }
-        CloseHandle(child.hThread);
+        if (may(Starting, Running) && ++resumes && ResumeThread(thread) != static_cast<DWORD>(-1)) return;
+        TerminateProcess(process, SeamFailed);
+        WaitForSingleObject(process, kWaitMs);
     }
 
     // The child gets two handles, the channel and the null device: it cannot keep an output pipe of this process open.
     bool createSuspended(PROCESS_INFORMATION * child)
     {
         SECURITY_ATTRIBUTES inherited = { sizeof inherited, nullptr, TRUE };
-        const HANDLE nothing = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherited, OPEN_EXISTING, 0, nullptr);
-        if (nothing == INVALID_HANDLE_VALUE) return false;
+        const Handle nothing = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherited, OPEN_EXISTING, 0, nullptr);
+        if (!nothing) return false;
         constexpr DWORD_PTR kInsideJobs = ProcThreadAttributeValue(13, FALSE, TRUE, FALSE);   // PROC_THREAD_ATTRIBUTE_JOB_LIST, not in this toolchain
         HANDLE handles[] = { section, nothing };
         STARTUPINFOEXW with = {};
@@ -327,19 +335,21 @@ private:
         with.StartupInfo.hStdInput = with.StartupInfo.hStdOutput = with.StartupInfo.hStdError = nothing;
         SIZE_T size = 0;
         InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+        allocate(NoMemoryInLauncher);
         std::vector<char> storage(size);
         with.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
         bool started = false;
+        hold(HoldBeforeStart);
         if (InitializeProcThreadAttributeList(with.lpAttributeList, 2, 0, &size))
         {
             started = UpdateProcThreadAttribute(with.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles, sizeof handles, nullptr, nullptr)
-                      && UpdateProcThreadAttribute(with.lpAttributeList, 0, kInsideJobs, &job, sizeof job, nullptr, nullptr)
+                      && UpdateProcThreadAttribute(with.lpAttributeList, 0, kInsideJobs, &job.raw, sizeof job.raw, nullptr, nullptr)
+                      && may(Waiting, Starting) && ++creations
                       && CreateProcessW(nullptr, &command[0], nullptr, nullptr, TRUE,
                                         CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
                                         &environment[0], nullptr, &with.StartupInfo, child);
             DeleteProcThreadAttributeList(with.lpAttributeList);
         }
-        CloseHandle(nothing);
         return started;
     }
 };
@@ -625,7 +635,8 @@ TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow)
         ASSERT_EQ(1, child->channel->at_fault);
         ASSERT_EQ(fault != HoldInStart, child->gone);
         ASSERT_TRUE(leavesNothing(*child));
-        ASSERT_EQ(fault == HoldBeforeStart, child->process == nullptr);
+        ASSERT_EQ(fault == HoldBeforeStart ? 0 : 1, child->creations);
+        ASSERT_EQ(fault == StallInSetup || fault == LifecyclePauseLeftOn ? 1 : 0, child->resumes);
         ASSERT_EQ(fault == StallInSetup || fault == LifecyclePauseLeftOn, child->channel->entered == 1);
     }
     // Without a fault: a limit that passes at any point of the start or of the body.
@@ -636,6 +647,56 @@ TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow)
         const int verdict = child->run();
         ASSERT_TRUE(verdict == Kept || verdict == SeamFailed);
         ASSERT_TRUE(leavesNothing(*child));
+    }
+}
+
+// Here the launcher runs first: run() waits for its end before it reads the clock. The launcher reads at_creation, then at_resume, and
+// the row gives up at the reading with the number gives_up_at.
+void checkLauncherFirst(std::chrono::nanoseconds limit, std::chrono::nanoseconds at_creation, std::chrono::nanoseconds at_resume, int gives_up_at = 0)
+{
+    const auto child = std::make_shared<ChildRow>(kFailedStartRow);
+    child->limit = limit;
+    child->clock = [=, row = child.get(), row_thread = GetCurrentThreadId(), readings = 0]() mutable {
+        if (GetCurrentThreadId() == row_thread) return WaitForSingleObject(row->launcher, 6 * kWaitMs), (std::max)(limit, at_resume) + std::chrono::milliseconds(100);
+        if (++readings == gives_up_at) row->state = ChildRow::GivenUp;
+        return readings == 1 ? at_creation : at_resume;
+    };
+    ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
+    const int creations = at_creation < limit && gives_up_at != 1, resumes = creations && at_resume < limit && gives_up_at != 2;
+    ASSERT_EQ(creations, child->creations);
+    ASSERT_EQ(resumes, child->resumes);
+    ASSERT_TRUE(child->gone && child->channel->entered <= resumes);
+}
+
+TEST(CacheThreadDetach, NothingIsCreatedOrResumedPastTheLimitWhoeverRunsFirst)
+{
+    using std::chrono::nanoseconds;
+    std::vector<nanoseconds> times = { nanoseconds(0), kRowLimit - nanoseconds(1), kRowLimit + nanoseconds(1) };
+    for (int ms = -1000; ms <= 1000; ms += 250) times.push_back(kRowLimit + std::chrono::milliseconds(ms));
+    for (const nanoseconds at_creation : times)
+        for (const nanoseconds at_resume : times) if (at_resume >= at_creation) checkLauncherFirst(kRowLimit, at_creation, at_resume);
+    checkLauncherFirst(nanoseconds(0), nanoseconds(0), nanoseconds(0));
+    for (const int gives_up_at : { 1, 2 }) checkLauncherFirst(kRowLimit, nanoseconds(0), nanoseconds(0), gives_up_at);
+}
+
+// A leak shows in every try. A try in which another thread of this process opens or closes a handle is repeated.
+TEST(CacheThreadDetach, AFailedAllocationLeaksNoHandleAndEndsNothing)
+{
+    for (const Fault fault : { NoMemoryInSetup, NoMemoryInLauncher })
+    {
+        DWORD before = 0, after = 1;
+        for (int i = 0; i < 10 && before != after; ++i)
+        {
+            ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &before));
+            try
+            {
+                const auto child = std::make_shared<ChildRow>(kFailedStartRow, fault);
+                ASSERT_TRUE(fault == NoMemoryInLauncher && child->run() == SeamFailed && child->gone && child->creations == 0 && leavesNothing(*child));
+            }
+            catch (const std::bad_alloc &) { ASSERT_TRUE(fault == NoMemoryInSetup); }
+            ASSERT_TRUE(GetProcessHandleCount(GetCurrentProcess(), &after));
+        }
+        ASSERT_EQ(before, after);
     }
 }
 
@@ -655,16 +716,15 @@ TEST(CacheThreadDetach, OnlyTheChildOfARowEntersChildMode)
         child.channel->process = GetCurrentProcessId();
     }
     const QByteArray old_name = QByteArray(kRecordRow) + ".foreign";   // the name of a live event was enough before
-    const HANDLE foreign = CreateEventA(nullptr, TRUE, FALSE, old_name.constData());
+    const Handle foreign = CreateEventA(nullptr, TRUE, FALSE, old_name.constData());
     const Token other = { child.token.a, child.token.b + 1 };
-    const unsigned long long section = reinterpret_cast<UINT_PTR>(child.section);
+    const unsigned long long section = reinterpret_cast<UINT_PTR>(child.section.raw);
     for (const QByteArray & value : { QByteArray("1"), QByteArray(kRecordRow), old_name, QByteArray("0.0.0"), settingOf(section, other), settingOf(~0ull, child.token),
-                                      settingOf(reinterpret_cast<UINT_PTR>(foreign), child.token), child.setting() + " ", child.setting() + ".1" })
+                                      settingOf(reinterpret_cast<UINT_PTR>(foreign.raw), child.token), child.setting() + " ", child.setting() + ".1" })
     {
         const Setting made_up(kChildVariable, value);
         ASSERT_TRUE(openChannel(kRecordRow) == nullptr);
     }
-    if (foreign) CloseHandle(foreign);
 
     const auto without_channel = std::make_shared<ChildRow>(kRecordRow, NoChannel);
     ASSERT_EQ(static_cast<int>(SeamFailed), without_channel->run());
@@ -678,6 +738,18 @@ TEST(CacheThreadDetach, OnlyOneWholeResultOfTheChildCounts)
         const auto child = std::make_shared<ChildRow>(kRecordRow, fault);
         ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
         ASSERT_TRUE(child->gone && (child->exit_code == Shared || child->exit_code == Separate));   // refused for its result only
+    }
+}
+
+TEST(CacheThreadDetach, AWholeResultCountsOnlyWithItsOwnExitCode)
+{
+    const Token token = { 1, 2 };
+    for (const int verdict : { Shared - 1, static_cast<int>(Shared), static_cast<int>(Separate), NotKept + 1 })
+    {
+        const Channel channel = { token, 0, "", NoFault, 0, 1, 1, verdict, "", token };   // one whole result
+        const bool known = verdict == Shared || verdict == Separate;                       // control: these two count
+        ASSERT_EQ(known ? verdict : static_cast<int>(SeamFailed), verdictOf(static_cast<DWORD>(verdict), channel, token));
+        ASSERT_EQ(static_cast<int>(SeamFailed), verdictOf(verdict == Separate ? Shared : Separate, channel, token));
     }
 }
 
@@ -700,8 +772,11 @@ TEST(CacheThreadDetach, AFailedThreadStartLowersTheCountAndDisableReturns) { SKI
 TEST(CacheThreadDetach, AThreadThatCannotBeCreatedDetachedIsNotStarted) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, NothingIsCreatedOrResumedPastTheLimitWhoeverRunsFirst) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, AFailedAllocationLeaksNoHandleAndEndsNothing) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, OnlyTheChildOfARowEntersChildMode) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, OnlyOneWholeResultOfTheChildCounts) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, AWholeResultCountsOnlyWithItsOwnExitCode) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AChildWritesNoCrashForensicsFile) { SKIP_TEST("winpthreads only"); }
 
 #endif
