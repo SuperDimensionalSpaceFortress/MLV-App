@@ -854,13 +854,16 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
                 "$vc = Get-Module VenueChain; "
                 f"$a = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(60)); Write-Output ('A=' + $a.state + '/' + $a.provisional); "   # the control's end is far: a slow read is no failure
                 "& $vc { $script:VenueTestPostReadDelayMs = 6000 }; "
-                f"$b = Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(5));Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); "
+                "$t = [Diagnostics.Stopwatch]::StartNew(); "
+                f"$b =Get-VenueLegHostLoad -ReceiptPath '{path}' -PlannedLegType 'playback' -ReadTimeoutSec 20 -CallDeadlineUtc ([DateTime]::UtcNow.AddSeconds(5));Write-Output ('B=' + $b.state + '/' + $b.provisional); Write-Output ('BWHY=' + $b.reason); Write-Output ('BMS=' + $t.ElapsedMilliseconds); "
                 "& $vc { $script:VenueTestPostReadDelayMs = 0 }")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         got = dict(l.split("=", 1) for l in p.stdout.splitlines() if "=" in l)
         self.assertEqual(got["A"], "quiet/False", p.stdout)
         self.assertEqual(got["B"], "unknown/True", "an answer seen after the absolute deadline is not acted on: " + p.stdout)
         self.assertIn("an answer seen after the caller's absolute end", got["BWHY"], "a read that only timed out proves nothing here: " + p.stdout)
+        # the bounded read's own UTC check words it the same way; only a call that sat out the whole 6 s stall got past that one and was refused after the seam
+        self.assertGreaterEqual(int(got["BMS"]), 5900, "the answer was refused before the stall ran: " + p.stdout)
 
     def test_r2res_a2_bytes_that_reach_classification_after_the_absolute_end_are_never_quiet_or_exempt(self) -> None:
         # adversary-3be19c39.json A2, its input: a valid PASS receipt and matching quiet result.json, -CallDeadlineUtc 5 s away (the input's 2.5), and the caller suspended 6 s (the input's 3) AFTER the read's own end check and
@@ -919,9 +922,9 @@ class PlannedLegTypeExemptionTests(unittest.TestCase):
         self.assertEqual(got["A"], "quiet/False", "no stall: reads quiet: " + p.stdout)
         self.assertEqual(got["X"], "not-applicable/False", "no stall: a planned export is exempt: " + p.stdout)
         self.assertEqual(got["B"], "unknown/True", "bytes classified after the read budget are never quiet: " + p.stdout)
-        self.assertIn("read budget", got["BWHY"], p.stdout)
+        self.assertIn("classified after the caller's absolute end or its read budget", got["BWHY"], p.stdout)
         self.assertEqual(got["Y"], "unknown/True", "an export answer seen after the read budget is not exempt: " + p.stdout)
-        self.assertIn("read budget", got["YWHY"], p.stdout)
+        self.assertIn("classified after the caller's absolute end or its read budget", got["YWHY"], p.stdout)
         for label, script in (("chain", "Invoke-VenueChain.ps1"), ("batch", "Invoke-VenueLeaseBatch.ps1")):
             text = (DV_DIR / script).read_text(encoding="utf-8")
             # R2-NARROW-1 r7 (sol r7 A3): the inline guard became the one shared Limit-VenueHostLoadToDeadline (its body is pinned by the r7 tests); the same position and the same -DeadlineUtc
