@@ -65,10 +65,10 @@ def read_one_ticket(ticket_dir: Path, context=lambda: "", limit_sec: float = TIC
     since the listing; it gives up with that error once a read that started at or past limit_sec was refused. Everything else is raised at once, broken JSON too (the writer publishes with a move)."""
     end = clock() + limit_sec
     while True:
-        last = clock() >= end
         files = list(ticket_dir.glob("*.ticket.json")) if ticket_dir.exists() else []
         if len(files) != 1:
             raise AssertionError(f"one cooldown ticket expected, found {files}\n{context()}")
+        last = clock() >= end   # asked right before the read: the listing takes time too
         try:
             text = read(files[0])
         except (PermissionError, FileNotFoundError) as exc:
@@ -2353,8 +2353,8 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
             self.fail(f"{exc}\n{self.batch_log(p)}")
         self.assertEqual(tickets(), [], f"a ticket exists at BATCH_WAIT although the worker is slow: the slow-worker seam did not bite\n{self.batch_log(p)}")
         self.wait_for_cooldown_ticket(p)
-        self.assertEqual(len(tickets()), 1, f"TICKET_TAKEN is logged but the ticket file is not there\n{self.batch_log(p)}")
-        log = self.batch_log(p)
+        there, log = [f.name for f in tickets()], self.batch_log(p)
+        self.assertEqual(there, re.findall(r"TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown", log), f"TICKET_TAKEN is logged but the ticket file it names is not there\n{log}")
         self.assertLess(log.index("BATCH_WAIT batch=2"), log.index("TICKET_TAKEN batch=2"))
         p.wait(timeout=180)
 
@@ -2400,6 +2400,7 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         p.wait(timeout=180)
 
     def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
+        self.assertEqual((t2["phase"], t2["nonce"]), ("cooldown", t1["nonce"]), "the second read is not the same ticket still in its cooldown: its heartbeatUtc says nothing about the wait's heartbeat")
         self.assertNotEqual(t1["heartbeatUtc"], t2["heartbeatUtc"], "the wait refreshed no heartbeat: a long cooldown outlives its ticket")
 
     # ---- CI-FLAKE-VENUE-FIFO-TICKET-READ-SHARING-1: the reader of a ticket that its live owner replaces (hosted job 159515497237: PermissionError on the test above's one read) ----
