@@ -42,6 +42,12 @@ def pytest_runtest_makereport(item, call):
     return _hosted_windows_skips.fail_machine_skip((yield))
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_make_collect_report(collector):
+    # r4: the same for a module-level skip, which happens during collection and never reaches the hook above.
+    return _hosted_windows_skips.fail_machine_skip((yield))
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_doctrine_brief(monkeypatch):
     monkeypatch.setenv("MLV_DOCTRINE_FIXTURE_ROOT", str(DOCTRINE_FIXTURE_ROOT))

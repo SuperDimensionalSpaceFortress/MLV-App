@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -34,9 +35,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def _skip_or_fail_in_hosted_ci(case: unittest.TestCase, message: str) -> None:
-    """CI-MQ-SELF-HOSTED-RUNNERS-1 r3, the pattern of test_safety_lint_parity.py: hosted runners can create symlinks, so in a
-    GitHub Actions job a missing privilege is a broken runner and fails; elsewhere the test skips."""
-    if os.environ.get("GITHUB_ACTIONS") == "true":
+    """CI-MQ-SELF-HOSTED-RUNNERS-1 r3: hosted Windows runners can create symlinks, so in a GitHub Actions job on Windows a
+    missing privilege is a broken runner and fails; elsewhere, the ubuntu jobs included (r4), the test skips."""
+    if sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true":
         case.fail(f"{message} -- CI must not skip this test: the runner's account needs the symlink privilege")
     case.skipTest(message)
 
@@ -926,6 +927,20 @@ class ReleaseEvidenceTests(unittest.TestCase):
             framework_links["Contents/Frameworks/QtCore.framework/Resources"]["resolved_path"],
             "Contents/Frameworks/QtCore.framework/Versions/A/Resources",
         )
+
+    def test_a_refused_symlink_fails_only_a_windows_actions_job(self) -> None:
+        # CI-MQ-SELF-HOSTED-RUNNERS-1 r4 (sol r3 blocker 4): on b89bb540 the three linux rows with GITHUB_ACTIONS=true failed.
+        file_test = "test_relative_in_tree_file_symlink_is_bound_without_following"
+        directory_test = "test_macos_framework_directory_symlinks_are_bound"
+        for name, links in ((file_test, OSError(1, "file")), (directory_test, OSError(95, "first")), (directory_test, [None, OSError(95, "second")])):
+            for platform, actions, outcome in (("linux", "true", (0, 1)), ("win32", "true", (1, 0)), ("win32", "", (0, 1))):
+                with self.subTest(name=name, links=links, platform=platform, actions=actions):
+                    result = unittest.TestResult()
+                    with mock.patch.object(sys, "platform", platform), mock.patch.dict(os.environ, {"GITHUB_ACTIONS": actions}), \
+                            mock.patch.object(Path, "symlink_to", side_effect=links):
+                        type(self)(name).run(result)
+                    self.assertEqual((len(result.failures), len(result.skipped)), outcome, result.failures + result.errors)
+                    self.assertEqual(result.errors, [])
 
     def test_output_inside_inventory_is_rejected(self) -> None:
         product = self._directory_product()

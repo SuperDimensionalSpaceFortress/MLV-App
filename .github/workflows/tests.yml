@@ -188,8 +188,9 @@ jobs:
 
   repo-hygiene-python-windows-shard:
     # The runs-on of the nine Windows jobs (CI-MQ-SELF-HOSTED-RUNNERS-1): the repository variable
-    # CI_MQ_SELF_HOSTED is a switch, not a label list. The value `on` sends merge_group runs to the
-    # self-hosted labels written in the line; every other value, and every other event, stays hosted.
+    # CI_MQ_SELF_HOSTED is a switch, not a label list. The value `on`, in any letter case (GitHub compares
+    # strings without case, so `ON` too), sends merge_group runs to the self-hosted labels written in the
+    # line; every other value, and every other event, stays hosted.
     # Off: delete the variable, then cancel a run whose jobs already wait for a self-hosted runner.
     # test_repo_hygiene pins the nine jobs and this one expression.
     name: Repo Hygiene Python windows shard ${{ matrix.shard }}/8

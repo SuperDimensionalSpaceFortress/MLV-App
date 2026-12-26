@@ -28,6 +28,7 @@ from collections.abc import Mapping
 MARKER = "WINDOWS_CI_MACHINE_SKIP"
 
 _TOOL = "the tool named in the reason, on the PATH of the runner's account"
+_PWSH = "PowerShell 7 (pwsh) on the PATH of the runner's account"
 _LINK = "an account that may create symbolic links and junctions (Developer Mode or elevated)"
 _SHORT = "8.3 short names on the volume that holds TEMP"
 _DRIVE = "at least one free drive letter, and subst"
@@ -47,6 +48,15 @@ MACHINE_SKIPS: tuple[tuple[str, str], ...] = (
     ("PowerShell 7 is", _TOOL),
     ("(PowerShell 7) is required", _TOOL),
     ("no PowerShell on PATH", _TOOL),
+    ("needs PowerShell 7", _TOOL),
+    ("Windows PowerShell 7 tool", _TOOL),
+    # The reason names Windows, but on Windows the skip happens only when pwsh is missing.
+    ("(SetErrorMode / GetErrorMode) exists only on the Windows venue", _PWSH),
+    ("fsmonitor daemon and the PowerShell helpers are exercised on the Windows venue only", _PWSH),
+    ("named pipes and pwsh are Windows-only here", _PWSH),
+    ("a read-only attribute blocks File.Delete only on Windows", _PWSH),
+    ("the step's sort order is pinned on Windows", _PWSH),
+    ("the venue stage chain stages Windows builds", _PWSH),
     ("Windows PowerShell 5.1 is not installed", _TOOL),
     ("Windows PowerShell 5.1 (powershell.exe) not installed", _TOOL),
     ("requires Windows PowerShell 5.1", _TOOL),
@@ -109,7 +119,6 @@ MACHINE_SKIPS: tuple[tuple[str, str], ...] = (
     ("TEMP sits under a .claude-state directory", _PATHS),
     ("a real merge-enqueue/refresh-hook-receipt process is alive", "no board merge process on the machine while the job runs"),
     ("could not remove git from PATH in this environment", "a PATH from which the git directories can be taken out"),
-    ("this host's own zone is India Standard Time", "a time zone other than India Standard Time"),
 )
 
 
@@ -134,7 +143,7 @@ def refusal(reason: str, environ: Mapping[str, str] | None = None, platform: str
 
 
 def fail_machine_skip(report):
-    """Turn a pytest report of a listed skip into a failure; every other report passes through unchanged."""
+    """Turn a pytest test or collection report of a listed skip into a failure; every other report passes through unchanged."""
     if report.outcome != "skipped" or hasattr(report, "wasxfail"):
         return report
     where = report.longrepr

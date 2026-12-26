@@ -525,6 +525,7 @@ SLOT_HEAVY_PATHS = [
 class WindowsRunnerSelectorTests(unittest.TestCase):
     """CI-MQ-SELF-HOSTED-RUNNERS-1 r3: which runner each job of tests.yml can reach, for every switch value and event."""
 
+    # `on` in any letter case is the contract, not an accident (r4): GitHub compares strings without case.
     # The last six rows are the values of the r2 reviews: a bare word failed to parse, `[]` passed an empty
     # label list, and the arrays and the quoted label sent Windows jobs to any runner they named.
     SWITCH_VALUES = (
@@ -545,7 +546,8 @@ class WindowsRunnerSelectorTests(unittest.TestCase):
                         # Both names: the row is about what a value of the workflow's own variable can do.
                         variables = {} if value is None else {"CI_MQ_SELF_HOSTED": value, "CI_RUNS_ON": value}
                         want = SELF_HOSTED_LABELS if switched_on and event == "merge_group" else "windows-latest"
-                        self.assertEqual(evaluate_runs_on(runners[job][0], event, variables), want)
+                        self.assertEqual(evaluate_runs_on(runners[job][0], event, variables), want,
+                                         "contract: `on` in any letter case switches merge_group runs on, and nothing else does")
 
     def test_exactly_nine_jobs_carry_the_windows_selector_and_every_other_job_is_ubuntu(self) -> None:
         self.assertEqual(windows_runner_problems(self.workflow), [])

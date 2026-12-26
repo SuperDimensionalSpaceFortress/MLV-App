@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib.util
 import io
 import os
 import re
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.repo_hygiene import ci_unittest_shard as shard
 from tools.repo_hygiene import hosted_windows_skips as skips
@@ -19,6 +21,7 @@ from tools.repo_hygiene import hosted_windows_skips as skips
 ROOT = Path(__file__).resolve().parents[2]
 CI = {"GITHUB_ACTIONS": "true"}
 MACHINE_REASON = "every drive letter is in use"
+MODULE_SKIP = "tests/coordination/test_heavy_slot_exclusive_short_order.py"
 
 # Skips that hosted Windows runners take themselves (runs 51926877827, 51928445772, 51901725865): the
 # unittest reasons as logged, the pytest ones read from the skipped tests' source. None may become a failure.
@@ -57,6 +60,20 @@ VERDICT_SKIPS = (
     "this host failed the TEST-NET UNC stat fast; no resolution timeout happened",
     "too close to the top of the hour for a deterministic window",
 )
+# r4 (sol r3 blocker 2 and its siblings): skips that on Windows happen only because PowerShell 7 is missing.
+NO_PWSH_SKIPS = (
+    "needs PowerShell 7",
+    "the build guard is a Windows PowerShell 7 tool",
+    "the build logs are written by Windows PowerShell 7 tools",
+    "the heavy-slot A/B tools are Windows PowerShell 7 tools",
+    "the dispatch log is written by a Windows PowerShell 7 tool",
+    "the Windows error mode (SetErrorMode / GetErrorMode) exists only on the Windows venue",
+    "the builtin fsmonitor daemon and the PowerShell helpers are exercised on the Windows venue only",
+    "named pipes and pwsh are Windows-only here",
+    "a read-only attribute blocks File.Delete only on Windows; on POSIX the delete succeeds and nothing is left behind",
+    "the step's sort order is pinned on Windows, where it runs",
+    "the venue stage chain stages Windows builds (Bachelor, Ultra-Magnus); its sibling chain tests",
+)
 
 
 class RefusalTests(unittest.TestCase):
@@ -80,6 +97,12 @@ class RefusalTests(unittest.TestCase):
         for reason in HOSTED_SKIPS + VERDICT_SKIPS:
             with self.subTest(reason=reason):
                 self.assertIsNone(skips.refusal(reason, CI, "win32"))
+
+    def test_every_skip_for_a_missing_powershell_7_is_refused_on_windows_only(self) -> None:
+        for reason in NO_PWSH_SKIPS:
+            with self.subTest(reason=reason):
+                self.assertIn(skips.MARKER, skips.refusal(reason, CI, "win32") or "no refusal")
+                self.assertIsNone(skips.refusal(reason, CI, "linux"))
 
     def test_every_row_still_names_the_text_of_a_real_skip(self) -> None:
         # A reworded skip reason would take its test out of the table without a sound.
@@ -115,7 +138,10 @@ class ShardRunnerTests(unittest.TestCase):
             def test_never_runs(self) -> None:
                 raise AssertionError("the class is skipped")
 
-        members = [t for case in (InTest, InSetUpClass, Decorated) for t in unittest.defaultTestLoader.loadTestsFromTestCase(case)]
+        return self.run_classes(environ, InTest, InSetUpClass, Decorated)
+
+    def run_classes(self, environ: dict[str, str], *cases: type[unittest.TestCase]) -> tuple[int, str]:
+        members = [t for case in cases for t in unittest.defaultTestLoader.loadTestsFromTestCase(case)]
         stream = io.StringIO()
         with contextlib.redirect_stdout(io.StringIO()):
             code = shard.run_shard(members, "windows", 1, 1, environ=environ, stream=stream)
@@ -127,6 +153,19 @@ class ShardRunnerTests(unittest.TestCase):
         self.assertEqual(code, 1, log)
         self.assertRegex(log, r"FAILED \(failures=4\)")
         self.assertEqual(log.count(f"AssertionError: {skips.MARKER}"), 4, log)
+
+    @unittest.skipUnless(sys.platform == "win32", "the rule is for Windows jobs; the platform row above covers the rest")
+    def test_the_real_cuda_guard_classes_fail_the_shard_without_powershell_7(self) -> None:
+        # sol r3 blocker 2, exact input: on b89bb540 these two classes gave skips and exit code 0.
+        spec = importlib.util.spec_from_file_location("cuda_package_without_pwsh", ROOT / "tools/repo_hygiene/test_windows_release_cuda_dll_package.py")
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.object(shutil, "which", return_value=None):
+            spec.loader.exec_module(module)
+        cases = (module.BuildScriptCudaRootGuardTests, module.AmazeBuildScriptCudaRootGuardTests)
+        code, log = self.run_classes(CI, *cases)
+        self.assertEqual((code, "skipped=" in log), (1, False), log)
+        self.assertIn(f"AssertionError: {skips.MARKER}", log)
+        self.assertEqual(self.run_classes({}, *cases)[0], 0)
 
     def test_the_same_skips_pass_on_a_developer_machine(self) -> None:
         code, log = self.run_shard({}, MACHINE_REASON)
@@ -166,11 +205,15 @@ class PytestJobTests(unittest.TestCase):
                 shutil.copyfile(ROOT / name, root / name)
             probe = root / folder / "test_probe.py"
             probe.write_text(self.PROBE, encoding="utf-8")
+            # sol r3 blocker 2: a real module whose module-level skip for a missing pwsh happens during collection. The
+            # option below only lets the probe's own rows run too; without it pytest stops at the collection error.
+            module = root / folder / "test_module_skip.py"
+            module.write_text("import shutil\nshutil.which = lambda *a, **k: None\n" + (ROOT / MODULE_SKIP).read_text(encoding="utf-8"), encoding="utf-8")
             env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_ACTIONS", "PYTEST_ADDOPTS")}
             if ci:
                 env["GITHUB_ACTIONS"] = "true"
             done = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "--rootdir", str(root), str(probe)],
+                [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider", "--continue-on-collection-errors", "--rootdir", str(root), str(probe), str(module)],
                 cwd=root, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
             )
         return done.returncode, done.stdout + done.stderr
@@ -180,7 +223,7 @@ class PytestJobTests(unittest.TestCase):
             with self.subTest(folder=folder, ci=False):
                 code, out = self.run_probe(folder, ci=False)
                 self.assertEqual(code, 0, out)
-                self.assertRegex(out, r"1 passed, 5 skipped, 1 xfailed")
+                self.assertRegex(out, r"1 passed, 6 skipped, 1 xfailed")
             with self.subTest(folder=folder, ci=True):
                 code, out = self.run_probe(folder, ci=True)
                 if sys.platform != "win32":
@@ -189,8 +232,8 @@ class PytestJobTests(unittest.TestCase):
                 self.assertEqual(code, 1, out)
                 counts = {kind: int(n) for n, kind in re.findall(r"(\d+) (failed|passed|skipped|xfailed|errors?)\b", out.strip().splitlines()[-1])}
                 self.assertEqual((counts.get("failed", 0) + counts.get("errors", 0) + counts.get("error", 0), counts["passed"], counts["skipped"], counts["xfailed"]),
-                                 (4, 1, 1, 1), out)
-                self.assertIn(skips.MARKER, out)
+                                 (5, 1, 1, 1), out)
+                self.assertIn(f"{skips.MARKER}: this runner would skip the test: pwsh is not on PATH, so the installed heavy-slot", out)
 
 
 if __name__ == "__main__":
