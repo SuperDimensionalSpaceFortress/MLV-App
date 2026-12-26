@@ -352,11 +352,14 @@ if ($Model) {
     # `pwsh -File ... -Tiers sol,luna` arrives as ONE string, so each entry is split on commas.
     $tierList = @($Tiers | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
     if ($tierList.Count -eq 0) { Add-Step 'model' 'FAILED: no tiers'; Stop-Promotion 18 '-Tiers is empty and no -Model was given: nothing to probe' }
+    # Keep fetchedAt as the text the catalogue holds (pwsh 7.5+): without -DateKind a short stamp becomes a
+    # [datetime], and a real pin then recorded '12/04/2026 03:25:08' with no zone and no fraction.
+    $stampAsText = if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { @{ DateKind = 'String' } } else { @{} }
     foreach ($tierName in $tierList) {
         $resolverArgs = $pyArgs + @($resolver, '--tier', $tierName)
         if ($ModelsCache) { $resolverArgs += @('--cache', $ModelsCache) }
         $mr = Invoke-Bounded -Step "model-$tierName" -Exe $py -Cwd $WorkDir -TimeoutSec 30 -ArgList $resolverArgs
-        try { $mj = $mr.out | ConvertFrom-Json } catch { $mj = $null }
+        try { $mj = $mr.out | ConvertFrom-Json @stampAsText } catch { $mj = $null }
         $okProp = if ($null -ne $mj) { $mj.PSObject.Properties['ok'] } else { $null }
         if ($null -eq $okProp -or -not [bool]$okProp.Value) {
             $errProp = if ($null -ne $mj) { $mj.PSObject.Properties['error'] } else { $null }

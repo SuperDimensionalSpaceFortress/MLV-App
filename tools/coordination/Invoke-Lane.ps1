@@ -353,8 +353,11 @@ function Resolve-CodexModelTier {
         throw "codex-tier-resolution-failed: interpreter invocation threw for tier '$Tier': $($_.Exception.Message)"
     }
     $resolverOutputText = ($resolverOutput -join "`n")
+    # Keep fetchedAt as the text the catalogue holds (pwsh 7.5+): without -DateKind a short stamp becomes a
+    # [datetime], and the receipt then says '12/04/2026 03:25:08' with no zone and no fraction.
+    $stampAsText = if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { @{ DateKind = 'String' } } else { @{} }
     try {
-        $resolverParsed = $resolverOutputText | ConvertFrom-Json
+        $resolverParsed = $resolverOutputText | ConvertFrom-Json @stampAsText
     } catch {
         throw "codex-tier-resolution-failed: unparseable resolver output for tier '$Tier' (exit $resolverExit): $resolverOutputText"
     }
