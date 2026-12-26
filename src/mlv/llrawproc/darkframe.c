@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "darkframe.h"
+#include "../analysis_io.h"
 
 #define MIN(a,b) (((a)<(b))?(a):(b))
 #define MAX(a,b) (((a)>(b))?(a):(b))
@@ -31,6 +32,7 @@
 
 static uint64_t file_set_pos(FILE *stream, uint64_t offset, int whence)
 {
+    if (mlvAnalysisStopped()) return (uint64_t)-1;
 #if defined(__WIN32)
     return fseeko64(stream, offset, whence);
 #else
@@ -132,6 +134,19 @@ static void df_unload( mlvObject_t* df_mlv )
     pthread_mutex_destroy(&df_mlv->llrawproc_worker_mutex);
 }
 
+/* Build the calibration privately. Cancellation after a successful read
+ * or during allocation must leave an existing live calibration intact. */
+static uint16_t *df_unpack_candidate(uint8_t *packed, uint32_t width, uint32_t height, uint32_t bits)
+{
+    const uint64_t bytes = (uint64_t)width * height * 2;
+    if (!bytes || bytes > UINT32_MAX - 4u || mlvAnalysisStopped()) return NULL;
+    uint16_t *pixels = calloc((size_t)bytes + 4, 1);
+    if (!pixels || mlvAnalysisStopped()) { free(pixels); return NULL; }
+    dng_unpack_image_bits(pixels, (uint16_t *)packed, width, height, bits);
+    if (mlvAnalysisStopped()) { free(pixels); return NULL; }
+    return pixels;
+}
+
 /* load dark frame from external averaged MLV file */
 static int df_load_ext(mlvObject_t * video, char * error_message)
 {
@@ -205,7 +220,7 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     }
     /* Load dark frame data to the allocated buffer */
     file_set_pos(df_mlv.file[0], df_mlv.video_index[0].frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
+    if ( mlvAnalysisRead(df_packed_buf, df_mlv.video_index[0].frame_size, 1, df_mlv.file[0]) != 1 )
     {
         sprintf(err_msg, "Could not read dark frame from the file:\n\n%s", video->llrawproc->dark_frame_filename);
 #ifndef STDOUT_SILENT
@@ -215,6 +230,13 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
         free(df_packed_buf);
         /* Close darkframe MLV */
         df_unload( &df_mlv );
+        return 1;
+    }
+    uint16_t *pixels = df_unpack_candidate(df_packed_buf, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel);
+    if (!pixels)
+    {
+        free(df_packed_buf);
+        df_unload(&df_mlv);
         return 1;
     }
     /* Free all data related to the dark frame if needed */
@@ -243,10 +265,8 @@ static int df_load_ext(mlvObject_t * video, char * error_message)
     video->llrawproc->dark_frame_hdr.skipping_x = df_mlv.RAWC.skipping_x;
     video->llrawproc->dark_frame_hdr.binning_y = df_mlv.RAWC.binning_y;
     video->llrawproc->dark_frame_hdr.skipping_y = df_mlv.RAWC.skipping_y;
-    /* Allocate the dark frame 16bit buffer */
-    video->llrawproc->dark_frame_size = df_mlv.RAWI.xRes * df_mlv.RAWI.yRes * 2;
-    video->llrawproc->dark_frame_data = calloc(video->llrawproc->dark_frame_size + 4, 1);
-    dng_unpack_image_bits(video->llrawproc->dark_frame_data, (uint16_t*)df_packed_buf, df_mlv.RAWI.xRes, df_mlv.RAWI.yRes, df_mlv.RAWI.raw_info.bits_per_pixel);
+    video->llrawproc->dark_frame_size = (uint32_t)df_mlv.RAWI.xRes * df_mlv.RAWI.yRes * 2u;
+    video->llrawproc->dark_frame_data = pixels;
     video->llrawproc->dark_frame_loaded_mode = DF_EXT;
     df_set_loaded_filename(video, video->llrawproc->dark_frame_filename);
     df_bump_version(video);
@@ -278,7 +298,7 @@ static int df_load_int(mlvObject_t * video)
     }
     /* Load dark frame data to the allocated buffer */
     file_set_pos(video->file[0], video->dark_frame_offset, SEEK_SET);
-    if ( fread(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
+    if ( mlvAnalysisRead(df_packed_buf, df_packed_size, 1, video->file[0]) != 1 )
     {
 #ifndef STDOUT_SILENT
         printf("DF: could not read frame: %s\n", video->llrawproc->dark_frame_filename);
@@ -286,14 +306,18 @@ static int df_load_int(mlvObject_t * video)
         free(df_packed_buf);
         return 1;
     }
+    uint16_t *pixels = df_unpack_candidate(df_packed_buf, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel);
+    if (!pixels)
+    {
+        free(df_packed_buf);
+        return 1;
+    }
     /* Free all data related to the dark frame if needed */
     df_free(video);
     /* Copy DARK block header */
     memcpy(&video->llrawproc->dark_frame_hdr, &video->DARK, sizeof(mlv_dark_hdr_t));
-    /* Allocate the dark frame 16bit buffer */
-    video->llrawproc->dark_frame_size = video->DARK.xRes * video->DARK.yRes * 2;
-    video->llrawproc->dark_frame_data = calloc(video->llrawproc->dark_frame_size + 4, 1);
-    dng_unpack_image_bits(video->llrawproc->dark_frame_data, (uint16_t*)df_packed_buf, video->DARK.xRes, video->DARK.yRes, video->DARK.bits_per_pixel);
+    video->llrawproc->dark_frame_size = (uint32_t)video->DARK.xRes * video->DARK.yRes * 2u;
+    video->llrawproc->dark_frame_data = pixels;
     video->llrawproc->dark_frame_loaded_mode = DF_INT;
     df_set_loaded_filename(video, NULL);
     df_bump_version(video);

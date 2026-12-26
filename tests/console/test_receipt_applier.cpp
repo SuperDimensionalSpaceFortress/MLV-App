@@ -1,5 +1,6 @@
 #include "../common/minitest.h"
 #include "../common/hash_helpers.h"
+#include <QCryptographicHash>
 #include "../common/repo_paths.h"
 #include "../common/test_artifacts.h"
 
@@ -78,6 +79,243 @@ static void destroy_runtime_objects(mlvObject_t * video)
     pthread_mutex_destroy(&video->g_mutexFind);
     std::free(video->cached_frames);
     video->cached_frames = nullptr;
+}
+
+TEST(ReceiptApplier, CutInRegradesTheActiveManualDualIsoReceipt)
+{
+    QFile src(repo_file_path(QStringLiteral("platform/qt/MainWindow.cpp")));
+    ASSERT_TRUE(src.open(QIODevice::ReadOnly));
+    const auto gui = src.readAll();
+    const auto start = gui.indexOf("void MainWindow::on_spinBoxCutIn_valueChanged(");
+    const auto end = gui.indexOf("void MainWindow::on_spinBoxCutOut_valueChanged(", start);
+    ASSERT_TRUE(start >= 0 && end > start);
+    const auto cut = gui.mid(start, end - start);
+    ASSERT_TRUE(cut.contains("ReceiptApplier::useManualDualIsoAnchor"));
+    ASSERT_TRUE(cut.contains("!m_setSliders"));
+    const auto set = cut.indexOf("ACTIVE_RECEIPT->setCutIn(");
+    const auto clear = cut.indexOf("m_lookAssistApplied.clearIf(");
+    const auto toggle = cut.indexOf("on_checkBoxLookAssistEnable_clicked( true )");
+    ASSERT_TRUE(set >= 0 && clear > set && toggle > clear);
+    ASSERT_TRUE(cut.contains("generation != m_lookAssistDeferredGeneration"));
+    ASSERT_TRUE(cut.contains("serial != m_lookAssistManualEditSerial"));
+    ASSERT_TRUE(cut.contains("target.matches( automatedLookTarget() )"));
+    ASSERT_TRUE(cut.contains("!drainRenderAndPrepBoundedNoPump( 1, nullptr )"));
+    ASSERT_TRUE(cut.indexOf("retry->start();") < toggle);
+    ASSERT_TRUE(cut.indexOf("if( generation == m_lookAssistDeferredGeneration ) retry->start();", toggle) > toggle);
+}
+
+TEST(ReceiptApplier, FirstManualDualIsoSolveCapturesViewerWhiteBalance)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    video->llrawproc = raw.get();
+    char path[] = "manual.mlv";
+    video->path = path;
+    raw->diso_validity = DISO_VALID;
+    video->WBAL.kelvin = 4300;
+    ReceiptSettings grade;
+    grade.setLookAssistEnabled(true);
+    ASSERT_FALSE(grade.lookAssistBaselineValid());
+    for (int mode : {9, 1, 0})
+    {
+        video->WBAL.wb_mode = mode;
+        grade.setTemperature(-1);
+        grade.setTint(42);
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+        ASSERT_EQ(mode == 9 ? 4300 : mode == 1 ? 5200 : 6000, grade.temperature());
+        ASSERT_EQ(0, grade.tint());
+        ASSERT_FALSE(grade.lookAssistBaselineValid());
+    }
+    grade.setTemperature(4910);
+    grade.setTint(-13);
+    ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+    ASSERT_EQ(4910, grade.temperature());
+    ASSERT_EQ(-13, grade.tint());
+    video->LENS.aperture = 280;
+    grade.setTemperature(-1);
+    ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+    ASSERT_EQ(-1, grade.temperature());
+}
+
+TEST(ReceiptApplier, RestoredLookResolvesAsShotBaselineBeforeFallback)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    ReceiptSettings grade;
+    grade.setLookAssistBaselineValid(true);
+    for (int kelvin : {6000, 4300})
+    {
+        video->WBAL.wb_mode = 9;
+        video->WBAL.kelvin = kelvin;
+        grade.setLookAssistBaselineTemperature(-1);
+        grade.setLookAssistBaselineTint(60);
+        ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+        ASSERT_EQ(kelvin, grade.lookAssistBaselineTemperature());
+        ASSERT_EQ(0, grade.lookAssistBaselineTint());
+    }
+    grade.setLookAssistBaselineTemperature(5520);
+    grade.setLookAssistBaselineTint(-17);
+    ReceiptApplier::resolveLookAssistBaselineWhiteBalance(&grade, video.get());
+    ASSERT_EQ(5520, grade.lookAssistBaselineTemperature());
+    ASSERT_EQ(-17, grade.lookAssistBaselineTint());
+}
+
+TEST(ReceiptApplier, DeadlineStopsBeforePrivateReceiptAnalysis)
+{
+    ReceiptSettings grade;
+    grade.setLookAssistEnabled(true);
+    ReceiptApplier::AnalysisResult result;
+    result.measuredAnchor = 5;
+    int checks = 0;
+    ASSERT_FALSE(ReceiptApplier::applyHeadlessLookAssist(&grade, nullptr, nullptr, 0, false, &result,
+                                                        QString(), [&] { ++checks; return true; }));
+    ASSERT_EQ(1, checks);
+    ASSERT_EQ(-1, result.measuredAnchor);
+}
+
+TEST(ReceiptApplier, ManualDualIsoKeepsTheExportAnchorAfterDaylight)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    video->llrawproc = raw.get();
+    char path[] = "manual.MLV";
+    video->path = path;
+    raw->diso_validity = DISO_VALID;
+    video->LENS.aperture = 0;
+    for (int hour : {12, 17, 22})
+    {
+        video->RTCI.tm_hour = hour;
+        ASSERT_TRUE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+        ASSERT_EQ(0u, BatchRunner::lookAssistAnalysisFrameIndex(1, 60));
+        ASSERT_EQ(21u, BatchRunner::lookAssistAnalysisFrameIndex(22, 60));
+    }
+    video->LENS.aperture = 560;
+    ASSERT_FALSE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+    video->LENS.aperture = 0;
+    raw->diso_validity = DISO_INVALID;
+    ASSERT_FALSE(ReceiptApplier::useManualDualIsoAnchor(video.get()));
+}
+
+TEST(ReceiptApplier, OnlyEvidenceRejectsAnOrdinaryUnreadableFrame)
+{
+    for( bool failed : { false, true } )
+        for( bool placeholder : { false, true } )
+        {
+            ASSERT_FALSE(receiptRejectDecodeEvidence(false, failed, placeholder));
+            ASSERT_EQ(failed || placeholder, receiptRejectDecodeEvidence(true, failed, placeholder));
+        }
+}
+
+TEST(ReceiptApplier, ExternalDarkFrameRequiresActualMatchingCalibration)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    video->llrawproc = raw.get();
+    pthread_mutex_init(&video->llrawproc_mutex, nullptr);
+    uint16_t pixels[] = {2148, 2126};
+    char path[] = "dark.MLV";
+    video->RAWI.xRes = 2;
+    video->RAWI.yRes = 1;
+    raw->fix_raw = 1;
+    raw->dark_frame = raw->dark_frame_loaded_mode = 1;
+    raw->dark_frame_filename = raw->dark_frame_loaded_filename = path;
+    raw->dark_frame_size = sizeof(pixels);
+    raw->dark_frame_hdr.black_level = 2048;
+    const auto digest = [&] { return ReceiptApplier::loadedDarkFrameDigest(video.get()); };
+    ASSERT_TRUE(digest().isEmpty());
+    raw->dark_frame_data = pixels;
+    const auto retained = digest();
+    ASSERT_EQ(32, retained.size());
+    ReceiptSettings grade;
+    grade.setRawFixesEnabled(false);
+    grade.setDarkFrameEnabled(0);
+    ASSERT_TRUE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QStringLiteral("dark.MLV")));
+    ASSERT_TRUE(grade.rawFixesEnabled());
+    ASSERT_EQ(1, grade.darkFrameEnabled());
+    ASSERT_TRUE(grade.darkFrameFileName() == QStringLiteral("dark.MLV"));
+    grade.setDarkFrameDigest(QString::fromLatin1(retained.toHex()));
+    ASSERT_TRUE(ReceiptApplier::matchesDarkFrame(grade, video.get()));
+    pixels[0] = 2248;
+    ASSERT_TRUE(retained != digest());
+    ASSERT_FALSE(ReceiptApplier::matchesDarkFrame(grade, video.get()));
+    pixels[0] = 2148;
+    ASSERT_TRUE(retained == digest());
+    ++raw->dark_frame_hdr.black_level;
+    ASSERT_TRUE(retained != digest());
+    raw->dark_frame = 0;
+    ASSERT_TRUE(digest().isEmpty());
+    ASSERT_FALSE(ReceiptApplier::matchesDarkFrame(grade, video.get()));
+    ASSERT_FALSE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QStringLiteral("moved.MLV")));
+    ASSERT_EQ(0, grade.darkFrameEnabled());
+    ASSERT_TRUE(grade.darkFrameFileName().isEmpty() && grade.darkFrameDigest().isEmpty());
+    raw->dark_frame = 2;
+    ASSERT_FALSE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QString()));
+    ASSERT_EQ(2, grade.darkFrameEnabled());
+    raw->fix_raw = 0;
+    raw->dark_frame = 1;
+    ASSERT_FALSE(ReceiptApplier::snapshotLiveDarkFrame(grade, video.get(), QStringLiteral("dark.MLV")));
+    ASSERT_FALSE(grade.rawFixesEnabled());
+    pthread_mutex_destroy(&video->llrawproc_mutex);
+}
+
+TEST(ReceiptApplier, FileDigestMatchesParsedBytesAndInMemoryGrade)
+{
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    QFile file(dir.filePath(QStringLiteral("grade.mrp")));
+    const QByteArray pin(64, 'a');
+    const QByteArray xml = QByteArray("<receipt version=\"4\">\r\n<darkFrameEnabled>1</darkFrameEnabled>"
+                                      "<darkFrameDigest>") + pin +
+                           "</darkFrameDigest><temperature>4610</temperature></receipt>\r\n";
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(xml.size(), file.write(xml));
+    file.close();
+    ReceiptSettings disk, memory;
+    QString digest, error;
+    ASSERT_TRUE(ReceiptLoader::loadFromFile(file.fileName(), &disk, &error, &digest));
+    ASSERT_TRUE(ReceiptLoader::loadFromBytes(xml, &memory, &error));
+    ASSERT_EQ(4610, disk.temperature());
+    ASSERT_EQ(disk.temperature(), memory.temperature());
+    ASSERT_TRUE(disk.darkFrameDigest() == QString::fromLatin1(pin));
+    ASSERT_TRUE(disk.darkFrameDigest() == memory.darkFrameDigest());
+    // QFile::Text normalizes CRLF before parsing, as does the exported receipt verifier.
+    const QByteArray parsed = QByteArray(xml).replace("\r\n", "\n");
+    ASSERT_TRUE(digest == QString::fromLatin1(QCryptographicHash::hash(parsed, QCryptographicHash::Sha256).toHex()));
+}
+
+TEST(ReceiptApplier, PrivateAnalysisStartsWithTheReceiptExrMode)
+{
+    auto video = std::make_unique<mlvObject_t>();
+    auto raw = std::make_unique<llrawprocObject_t>();
+    auto processing = std::make_unique<processingObject_t>();
+    seed_runtime_objects(video.get(), raw.get(), processing.get());
+    ReceiptSettings receipt;
+    receipt.setLookAssistEnabled(true);
+    receipt.setExrMode(false);
+    ReceiptApplier::applyToMlv(&receipt, video.get(), processing.get());
+    destroy_runtime_objects(video.get());
+    ASSERT_EQ(0, processing->exr_mode);
+    for (bool checked : {false, true})
+    {
+        receipt.setExrMode(checked);
+        processing->exr_mode = checked ? 1 : 0;
+        const int initial = processing->exr_mode;
+        {
+            const ReceiptApplier::RecoveryMeterExr ordinary(processing.get(), false, receipt.exrMode());
+            ASSERT_EQ(initial, processing->exr_mode);
+        }
+        {
+            const ReceiptApplier::RecoveryMeterExr recovery(processing.get(), true, receipt.exrMode());
+            ASSERT_EQ(1 - initial, processing->exr_mode);
+        }
+        ASSERT_EQ(initial, processing->exr_mode);
+        {
+            ReceiptApplier::RecoveryMeterExr recovery(processing.get(), true, receipt.exrMode());
+            recovery.restore();
+            ASSERT_EQ(initial, processing->exr_mode);
+            processing->exr_mode = 1 - initial;
+        }
+        ASSERT_EQ(1 - initial, processing->exr_mode);
+    }
 }
 
 TEST(ReceiptApplier, RenderedForcedHqUsesClipHistogramAndRejectsUnresolvedFrames)

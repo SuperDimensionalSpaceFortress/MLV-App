@@ -1339,6 +1339,63 @@ static double lookAssistCoolFraction( const LookAssistRenderedPicture &picture )
     return static_cast<double>( coolCount ) / static_cast<double>( totalPixels );
 }
 
+bool lookAssistManualDaytimeCandidate( const LookAssistStats &raw, int captureHour )
+{
+    // At f/1 the metered exposure is already at least EV 8. The second ISO
+    // is for recovery, not a measurement of the ambient light.
+    return captureHour >= 8 && captureHour < 17
+        && !raw.hasSceneEv100 && raw.hasSceneEv100Bound && raw.sceneEv100Bound >= 8.0
+        && raw.sceneRecoveryStops >= 2.0 && lookAssistIsFlatFloorRawThumbnail( raw )
+        && ( !raw.hasAsShotWb || raw.asShotTemperature >= 4800 )
+        && raw.processedGreenArtifactRatio < 0.12 && raw.processedMagentaArtifactRatio < 0.03;
+}
+
+bool hasRecoverableFloorSignal( const LookAssistStats &raw, const LookAssistStats &meter )
+{
+    return lookAssistIsFlatNoiseFloorThumbnail( LookAssistScene::Night, raw )
+        && lookAssistIsFlatFloorRawThumbnail( raw ) && raw.sceneRecoveryStops >= 2.0
+        && raw.clipHigh <= 0.002 && meter.median == 0.0
+        && meter.p95 > 0.0 && meter.p99 >= meter.p95 && meter.p99 <= 12.0
+        && meter.aboveVideoWhite <= 0.002;
+}
+
+bool lookAssistDaytimeMixedLight( const LookAssistStats &raw, const LookAssistStats &meter,
+                                  const LookAssistRenderedPicture &picture )
+{
+    const auto &shown = picture.stats;
+    return hasRecoverableFloorSignal( raw, meter ) && raw.processedGreenArtifactRatio < 0.04
+        && shown.visibleSamples >= 32 && shown.median >= 8.0 && shown.p95 >= 40.0
+        && shown.p95 > shown.p05
+        && shown.greenArtifactRatio < 0.04 && shown.magentaArtifactRatio < 0.03
+        && lookAssistWarmLocusFraction( picture ) < kTungstenMinWarmLocusFraction;
+}
+
+LookAssistScene lookAssistResolveNightWithDaylightPatch(
+    LookAssistStats &raw, const LookAssistStats &meter,
+    const LookAssistWhiteBalanceResolution &wb, const LookAssistStats &post )
+{
+    // Grass and reflected foliage can dominate an outdoor frame. Distinguish
+    // that from a green illuminant using agreement across the neutral pixels.
+    const double neutralGreen = post.balanceG - ( post.balanceR + post.balanceB ) * 0.5;
+    const bool neutralDaylight = post.visibleSamples >= 32
+                              && post.balanceSamples >= post.visibleSamples / 4
+                              && std::abs( neutralGreen ) <= 4.0
+                              && std::abs( post.balanceB - post.balanceR ) <= 8.0
+                              && ( raw.processedGreenArtifactRatio < 0.04
+                                   || std::abs( post.visibleMeanG - ( post.visibleMeanR + post.visibleMeanB ) * 0.5 ) < 8.0 );
+    const bool confirmed = lookAssistExposureBoundExcludesNight( raw ) && meter.median > 1.0
+        && wb.autoValid && wb.source == QStringLiteral("processed-neutral-patch")
+        && wb.decision == QStringLiteral("accepted") && wb.candidateTemperature >= 4900
+        && wb.temperature >= 4900 && !wb.tungstenRefined
+        && post.balanceSamples >= 32 && post.median >= 40.0 && post.p95 >= 70.0
+        && ( ( post.greenArtifactRatio < 0.04 && raw.processedGreenArtifactRatio < 0.04 )
+             || ( neutralDaylight && raw.processedGreenArtifactRatio < 0.12 ) )
+        && post.magentaArtifactRatio < 0.03;
+    if( !confirmed ) return LookAssistScene::Night;
+    raw.manualLensDaylightEvidence = true;
+    return classifyLookAssistScene( raw );
+}
+
 static double lookAssistSurfaceCast( const LookAssistAutoWhiteBalancePatch &surface );
 
 static void refineTungstenFromRenderedPicture( const LookAssistWhiteBalanceRequest &request,
@@ -4549,7 +4606,7 @@ static bool gradationTokenIsNumber( const QString &token )
 int lookAssistParseGradationCurve( const QString &curve, std::vector<LookAssistGradationPoint> lines[4],
                                    bool *wellFormed )
 {
-    // The same walk as Curves::setConfiguration: a line ends at '?', a value at ';', numbers by toFloat.
+    // As in Curves and ReceiptGradeApplier, the last ';' is optional.
     QString config = curve;
     int read = 0;
     bool formed = true;
@@ -4559,23 +4616,20 @@ int lookAssistParseGradationCurve( const QString &curve, std::vector<LookAssistG
         if( config.size() <= 0 ) break;
         while( config.size() > 0 && !config.startsWith( QLatin1Char('?') ) )
         {
-            const int xEnd = config.indexOf( QLatin1Char(';') );
-            if( xEnd < 0 ) { config.clear(); formed = false; break; }   // malformed tail: the widget would spin on it
+            auto takeValue = [&config]() {
+                const int sep = config.indexOf( QLatin1Char(';') );
+                const int mark = config.indexOf( QLatin1Char('?') );
+                const bool terminated = sep >= 0 && ( mark < 0 || sep < mark );
+                const int end = terminated ? sep : ( mark < 0 ? config.size() : mark );
+                const QString value = config.left( end );
+                config.remove( 0, end + ( terminated ? 1 : 0 ) );
+                return value;
+            };
             LookAssistGradationPoint point;
-            const QString xText = config.left( xEnd );
+            const QString xText = takeValue();
+            const QString yText = takeValue();
             point.x = xText.toFloat();
-            config.remove( 0, xEnd + 1 );
-            // An x with no y before the line ends ('?') or the string does: an odd count of tokens (r2 adversary A4).
-            const int lineEnd = config.indexOf( QLatin1Char('?') );
-            const int yEnd = config.indexOf( QLatin1Char(';') );
-            if( yEnd < 0 || ( lineEnd >= 0 && lineEnd < yEnd ) )
-            {
-                formed = false;
-                if( yEnd < 0 ) { config.clear(); break; }
-            }
-            const QString yText = config.left( yEnd );
             point.y = yText.toFloat();
-            config.remove( 0, yEnd + 1 );
             if( !gradationTokenIsNumber( xText ) || !gradationTokenIsNumber( yText ) ) formed = false;
             lines[i].push_back( point );
         }
@@ -5481,6 +5535,64 @@ bool lookAssistRetreatMeasurementHasVisibleCoverage( bool rendered,
     return rendered
         && stats.median > 0.0
         && stats.visibleSamples >= qMax( 32, minVisibleSamples );
+}
+
+static bool floorProbeSafe( const LookAssistStats &shown, int minSamples, int temperature )
+{
+    if( !lookAssistRetreatMeasurementHasVisibleCoverage( true, shown, minSamples )
+     || !( shown.median >= 8.0 && shown.p95 >= 40.0 && shown.p95 - shown.p05 >= 20.0
+           && shown.p99 <= 230.0 && shown.aboveVideoWhite <= 0.002 && shown.channelClipHigh <= 0.002 ) )
+        return false;
+    const double green = shown.visibleMeanG - ( shown.visibleMeanR + shown.visibleMeanB ) * 0.5;
+    return std::isfinite( green ) && lookAssistColorCastWarning(
+        true, shown, green, temperature, shown.balanceB - shown.balanceR ) == QStringLiteral("none");
+}
+
+bool lookAssistFloorBalanceImproves( const LookAssistStats &before, const LookAssistStats &after,
+                                     int minSamples, int temperature )
+{
+    if( !( before.visibleMeanB > 0 && after.visibleMeanB > 0
+        && after.visibleMeanR >= after.visibleMeanB
+        && after.visibleMeanR * before.visibleMeanB < 0.9 * before.visibleMeanR * after.visibleMeanB
+        && after.median >= 0.75 * before.median && after.median <= 1.25 * before.median
+        && after.p95 >= 0.75 * before.p95 && after.greenArtifactRatio < 0.04
+        && after.magentaArtifactRatio < 0.03 ) ) return false;
+    return floorProbeSafe( after, minSamples, temperature );
+}
+
+bool lookAssistFloorToneImproves( const LookAssistStats &before, const LookAssistStats &after,
+                                   int minSamples, int temperature )
+{
+    // Open blocked shadows only if another measured render moves them toward
+    // the midtone band without washing out blacks or discarding bright detail.
+    return before.median < 40.0 && after.median > before.median && after.median <= 64.0
+        && after.p05 <= before.p05 + 12.0 && after.p95 >= before.p95
+        && floorProbeSafe( after, minSamples, temperature );
+}
+
+int lookAssistRecoverFloorExposure( const LookAssistStats &raw, const LookAssistStats &meter,
+                                    const LookAssistPostSafetyInput &input, const QString &warning,
+                                    int baseline, int minSamples,
+                                    const std::function<bool( int, LookAssistStats * )> &render )
+{
+    if( warning != QStringLiteral("processed-floor-lifted-post-invalid")
+     || baseline != 0 || !input.floorLiftedNight || !input.chromaSmoothAutoApplied
+     || input.autoWhiteBalanceValid || input.autoWhiteBalanceDecision != QStringLiteral("none")
+     || input.rawWhite <= 0 || input.rawWhite > input.originalRawWhite
+     || input.postBalanceVerificationRequired || !hasRecoverableFloorSignal( raw, meter ) || !render )
+        return baseline;
+
+    // A zero median cannot drive the usual logarithmic exposure estimate. Verify
+    // actual display pixels at the restored white level, including individual
+    // channels. Step down if a highlight or colour warning vetoes the top rung.
+    for( int exposure : { 400, 350, 300, 250, 200 } )
+    {
+        LookAssistStats shown;
+        if( !render( exposure, &shown ) ) return baseline;
+        if( floorProbeSafe( shown, minSamples, input.baseTemperature ) ) return exposure;
+        if( shown.median < 8.0 || shown.p95 < 40.0 ) break;
+    }
+    return baseline;
 }
 
 LookAssistPostSafetyDecision evaluateLookAssistPostSafety( const LookAssistPostSafetyInput &input,

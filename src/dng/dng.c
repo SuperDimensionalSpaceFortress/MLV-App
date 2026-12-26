@@ -2123,17 +2123,8 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
             }
         }
 
-        //we get the active area of the original raw source, not the recorded data, so overwrite the active area if the recorded data does
-        //not contain the OB areas
-        if(mlv_data->RAWI.xRes < mlv_data->RAWI.raw_info.active_area.x2 ||
-           mlv_data->RAWI.yRes < mlv_data->RAWI.raw_info.active_area.y2)
-        {
-            mlv_data->RAWI.raw_info.active_area.x1 = 0;
-            mlv_data->RAWI.raw_info.active_area.y1 = 0;
-            mlv_data->RAWI.raw_info.active_area.x2 = mlv_data->RAWI.xRes;
-            mlv_data->RAWI.raw_info.active_area.y2 = mlv_data->RAWI.yRes;
-        }
-        
+        /* Clamp the DNG tag in the local dng_active_area below. A single-frame
+         * export borrows the viewer's RAWI, including its source identity. */
         /* FPS stuff*/
         int32_t frame_rate[2] = {mlv_data->MLVI.sourceFpsNom, mlv_data->MLVI.sourceFpsDenom};
         if(dng_data->fps_float > 0)
@@ -2267,12 +2258,18 @@ static void dng_fill_header(mlvObject_t * mlv_data, dngObject_t * dng_data, uint
          * host-path-dependent — see
          * .claude/profiling/20260422-clipgolden-investigation/findings.md.
          */
-        char * last_fwd = strrchr(mlv_data->path, '/');
-        char * last_bck = strrchr(mlv_data->path, '\\');
-        char * reel_name = (last_fwd > last_bck) ? last_fwd : last_bck;
-        (!reel_name) ? (reel_name = mlv_data->path) : ++reel_name;
-        char * ext_dot = strrchr(reel_name, '.');
-        if(ext_dot) *ext_dot = '\000';
+        /* The viewer still owns the original path after a frame export. */
+        const char *base = mlv_data->path;
+        const char *slash = strrchr(base, '/');
+        if (slash) base = slash + 1;
+        slash = strrchr(base, '\\');
+        if (slash) base = slash + 1;
+        const char *dot = strrchr(base, '.');
+        size_t length = dot ? (size_t)(dot - base) : strlen(base);
+        char reel_name[256];
+        if (length >= sizeof(reel_name)) length = sizeof(reel_name) - 1;
+        memcpy(reel_name, base, length);
+        reel_name[length] = '\0';
 
 
         /* Fill up IFD structs */

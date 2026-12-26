@@ -7,6 +7,7 @@
 #include "../../platform/qt/ReceiptSettings.h"
 
 #include <QBuffer>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QXmlStreamReader>
@@ -38,6 +39,12 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
                                  ReceiptSettings *receipt,
                                  QString *errorMsg)
 {
+    return loadFromFile(receiptPath, receipt, errorMsg, nullptr);
+}
+
+bool ReceiptLoader::loadFromFile(const QString &receiptPath, ReceiptSettings *receipt,
+                                 QString *errorMsg, QString *parsedSha256)
+{
     QFileInfo fi(receiptPath);
     if( !fi.exists() || !fi.isFile() )
     {
@@ -57,7 +64,7 @@ bool ReceiptLoader::loadFromFile(const QString &receiptPath,
     /* One read of the file: the Look Assist opt-out scan re-reads these bytes, never the file
      * (ReceiptXmlWalk.h; r2 adversary A3). The walk sees the same tokens as from the file. */
     QByteArray receiptBytes = file.readAll();
-    return parseReceipt(receiptBytes, receiptPath, receipt, errorMsg);
+    return parseReceipt(receiptBytes, receiptPath, receipt, errorMsg, parsedSha256);
 }
 
 bool ReceiptLoader::loadFromBytes(QByteArray receiptBytes,
@@ -70,7 +77,7 @@ bool ReceiptLoader::loadFromBytes(QByteArray receiptBytes,
 bool ReceiptLoader::parseReceipt(QByteArray &receiptBytes,
                                  const QString &receiptPath,
                                  ReceiptSettings *receipt,
-                                 QString *errorMsg)
+                                 QString *errorMsg, QString *parsedSha256)
 {
     if( !receipt )
     {
@@ -115,6 +122,9 @@ bool ReceiptLoader::parseReceipt(QByteArray &receiptBytes,
         return false;
     }
 
+    // Bind parity reports to exactly the XML bytes the parser saw, without reopening the file.
+    if( parsedSha256 )
+        *parsedSha256 = QString::fromLatin1( QCryptographicHash::hash( receiptBytes, QCryptographicHash::Sha256 ).toHex() );
     *receipt = loaded;
     receipt->setLoaded();
     return true;
@@ -684,6 +694,11 @@ void ReceiptLoader::parseXmlElements(QXmlStreamReader *Rxml,
         else if( Rxml->isStartElement() && Rxml->name() == QString( "darkFrameFileName" ) )
         {
             receipt->setDarkFrameFileName( Rxml->readElementText() );
+            Rxml->readNext();
+        }
+        else if( Rxml->isStartElement() && Rxml->name() == QString( "darkFrameDigest" ) )
+        {
+            receipt->setDarkFrameDigest( Rxml->readElementText() );
             Rxml->readNext();
         }
         else if( Rxml->isStartElement() && Rxml->name() == QString( "darkFrameEnabled" ) )
