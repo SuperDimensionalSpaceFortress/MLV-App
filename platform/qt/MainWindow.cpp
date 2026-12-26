@@ -5270,6 +5270,16 @@ void MainWindow::enqueuePlaybackPrepTask( PlaybackPrepTask &&task, double handof
 {
     PlaybackPrepTask ownedTask = std::move( task );
     ownedTask.rebindOwnedImagePointers();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A2, r3 A3): the GUI work from the enqueue stamp (end of
+    // playback_prep_pre_enqueue_ms) to here -- the owned RGB16 / texture copies -- stamped BEFORE the pending mutex,
+    // so lock contention (a wait) is not counted as work.
+    if( ownedTask.enqueueTime > 0.0 )
+    {
+        const double dispatchTailEnd = mlv_stage_timing_now();
+        ownedTask.readyFrame.stageTimingTelemetry.insert(
+            QStringLiteral("playback_prep_dispatch_tail_ms"),
+            dispatchTailEnd >= ownedTask.enqueueTime ? ( dispatchTailEnd - ownedTask.enqueueTime ) * 1000.0 : 0.0 );
+    }
 
     const uint64_t activeGeneration =
         m_playbackPresentationGeneration.load( std::memory_order_acquire );
@@ -5608,10 +5618,12 @@ MainWindow::PlaybackPrepResult MainWindow::buildPlaybackPrepResult( const Playba
                                                                     PlaybackPrepThreadState *threadState )
 {
     PlaybackPrepResult result;
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 A2): the build span opens before the task copy (it deep-copies
+    // the owned RGB16 frame), so that copy is counted in imageBuildMs.
+    const double image_start = mlv_stage_timing_now();
     result.task = task;
     result.task.rebindOwnedImagePointers();
 
-    const double image_start = mlv_stage_timing_now();
     // Per-span attribution of imageBuildMs (QElapsedTimer ns, like the present
     // region below); the session averages land on playback_smoke.prep_summary.
     QElapsedTimer prepSpanClock;
@@ -8773,6 +8785,12 @@ void MainWindow::presentPlaybackPreparedFrame( const PlaybackPrepResult &result 
     // presented-colour analysis read it at its own dims, never the source's.
     const int scopeSourceWidth = result.processedWidth > 0 ? result.processedWidth : sourceWidth;
     const int scopeSourceHeight = result.processedHeight > 0 ? result.processedHeight : sourceHeight;
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A3; r1b A2/A3): the scale this frame was actually developed at, measured
+    // (clip width / developed width) on every route, so the CPU auto-scale controller retires a rung it cannot get.
+    m_cpuAutoScaleAchievedScale =
+        ( task.mlvWidth > 0 && scopeSourceWidth > 0 && task.mlvWidth >= scopeSourceWidth )
+            ? task.mlvWidth / scopeSourceWidth
+            : 0;
     const bool useScopeSourceImage =
         scopeSourceImage != nullptr
         && scopeSourceImageSize >= static_cast<size_t>( scopeSourceWidth ) * static_cast<size_t>( scopeSourceHeight ) * 3u;
@@ -9351,6 +9369,13 @@ void MainWindow::drawFrame( bool updateTimecodeLabel )
          * reduced debayer's output, which the prep must reduce by 2 more). */
         honourScale.prepFactor = playbackPrepHonourScaleOverallFactor(
             prepInputs, debayered16HonourScaleReducedReconScale( requestContext.playbackScaleFactor ) );
+        /* CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A4): the reduced AMaZE consumer's geometry and CA inputs. */
+        honourScale.fullWidth = m_pMlvObject ? static_cast<int>( getMlvWidth( m_pMlvObject ) ) : 0;
+        honourScale.fullHeight = m_pMlvObject ? static_cast<int>( getMlvHeight( m_pMlvObject ) ) : 0;
+        honourScale.amazeManualCa =
+            m_pMlvObject
+            && ( m_pMlvObject->ca_red <= -0.1 || m_pMlvObject->ca_red >= 0.1
+                 || m_pMlvObject->ca_blue <= -0.1 || m_pMlvObject->ca_blue >= 0.1 );
         const Debayered16HonourScaleRefusal honourScaleRefusal =
             debayered16HonourScaleRefusal( honourScale );
         requestContext.cpuDebayered16HonourScaleRefusal = honourScaleRefusal;
@@ -26613,7 +26638,7 @@ void MainWindow::applyPlaybackConformSettings( bool persist )
     {
         killTimer( m_timerId );
         m_timerId = mlvappStartPlaybackTimer( this, getPlaybackFramerate() );
-        resetPlaybackQualityAutoRunState();
+        resetPlaybackQualityAutoRunState( true );
     }
     refreshPlaybackFpsStatus();
     // INFO-2 r2 (adversary pass 1 A8): the corner label shows the effective conform rate "(60->24)" and relabels when it changes,
@@ -30270,6 +30295,7 @@ void MainWindow::applyPlaybackPreviewMode( int mode, bool persist, bool forceRef
     m_playbackPreviewMode = mode;
 
     const PlaybackPreviewMode previewMode = playbackPreviewModeFromInt( mode );
+    const int effectiveAggressiveBefore = mlvPlaybackAggressivePreviewMode();
     mlvSetPlaybackAggressivePreviewMode(
         previewMode == PlaybackPreviewMode::AggressivePerformance ? 1 : 0 );
 
@@ -30295,7 +30321,11 @@ void MainWindow::applyPlaybackPreviewMode( int mode, bool persist, bool forceRef
 
     if( changed )
     {
-        resetPlaybackQualityAutoRunState();
+        // CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A5 sibling): an env preview-mode override keeps the effective
+        // aggressive mode, so the ignored GUI change keeps the learned floor.
+        resetPlaybackQualityAutoRunState(
+            playbackPreviewModeChangeKeepsCpuAutoScaleFloor( effectiveAggressiveBefore,
+                                                             mlvPlaybackAggressivePreviewMode() ) );
         logInteractionEvent(
             QStringLiteral("playback_preview_mode.change"),
             QStringLiteral("mode=%1->%2 effective_aggressive=%3 file_loaded=%4 still_drawing=%5 latest_serial=%6 next_serial=%7 generation_before=%8")
@@ -30343,7 +30373,14 @@ void MainWindow::applyPlaybackPreviewResolution( int res, bool persist, bool for
 
     const PlaybackPreviewResolution previewRes =
         static_cast<PlaybackPreviewResolution>( res );
+    // r2b (adversary r2 A3): the proxy cores' effective state before and after the pick decides the reset kind.
+    const QByteArray disableHalfresX1Env = qgetenv( "MLVAPP_DISABLE_HALFRES_X1_PREVIEW" );
+    const QByteArray disableQuarterresX2Env = qgetenv( "MLVAPP_DISABLE_QUARTERRES_X2_PREVIEW" );
+    const int proxyCoresBefore = playbackProxyCoresEffectiveMask(
+        mlvPlaybackProxyLevel(), disableHalfresX1Env.constData(), disableQuarterresX2Env.constData() );
     mlvSetPlaybackProxyLevel( playbackPreviewResolutionToProxyLevel( previewRes ) );
+    const int proxyCoresAfter = playbackProxyCoresEffectiveMask(
+        mlvPlaybackProxyLevel(), disableHalfresX1Env.constData(), disableQuarterresX2Env.constData() );
 
     if( ui->actionPlaybackPreviewResAuto )
         ui->actionPlaybackPreviewResAuto->setChecked(
@@ -30383,7 +30420,8 @@ void MainWindow::applyPlaybackPreviewResolution( int res, bool persist, bool for
 
     if( changed )
     {
-        resetPlaybackQualityAutoRunState();
+        // r2b (adversary r2 A3): a pick that leaves both proxy cores' effective state unchanged keeps the floor.
+        resetPlaybackQualityAutoRunState( proxyCoresBefore == proxyCoresAfter );
         logInteractionEvent(
             QStringLiteral("playback_preview_resolution.change"),
             QStringLiteral("res=%1->%2 proxy_level=%3 file_loaded=%4 still_drawing=%5 latest_serial=%6 next_serial=%7 generation_before=%8")
@@ -30456,19 +30494,39 @@ void MainWindow::seedPlaybackQualityActiveStateForCurrentContext( void )
         m_playbackQualityActiveScale = 4;
         m_playbackQualityActiveHq = false;
     }
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r3 A4): SuppressFast keeps the x4 diagnostic control scale too
+    // (the resolution-aware non-CUDA seed would start it at x1 until the first Auto decision).
+    if( pqMode == PlaybackQualityMode::Auto
+     && playback_auto_fast_path_diag_mode()
+        == PlaybackAutoFastPathDiagnosticMode::SuppressFast )
+    {
+        m_playbackQualityActiveScale = 4;
+    }
     g_playbackQualityActiveHqMirror.store(
         m_playbackQualityActiveHq ? 1 : 0,
         std::memory_order_release );
 }
 
-void MainWindow::resetPlaybackQualityAutoRunState( void )
+void MainWindow::resetPlaybackQualityAutoRunState( bool keepCpuAutoScaleFloor )
 {
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A6): a mid-play change that keeps the workload (a conform pick) keeps the
+    // controller's failed-upgrade floor; the controller itself re-opens every rung when the frame budget changes.
+    const int activeScaleBefore = m_playbackQualityActiveScale;
     seedPlaybackQualityActiveStateForCurrentContext();
     m_playbackQualityFrameCounter = 0;
     m_playbackQualityLastPresentedTime = 0.0;
     m_playbackQualitySampler.reset();
-    m_cpuAutoScaleController.reset( m_playbackQualityActiveScale );
+    if( keepCpuAutoScaleFloor && ui->actionPlay->isChecked() && !cudaPlaybackReconBackendUsable() )
+    {
+        m_cpuAutoScaleController.resetWindows();
+        m_playbackQualityActiveScale = activeScaleBefore;
+    }
+    else
+    {
+        m_cpuAutoScaleController.reset();
+    }
     m_cpuAutoScaleLastPresentTime = 0.0;
+    m_cpuAutoScalePendingTailAdvanceMs = 0.0;
     m_playbackQualityAutoCapabilityTracker.reset();
     m_playbackQualityAutoDecisionBudgetMs =
         1000.0 / static_cast<double>( m_playbackAutoTargetFps > 0
@@ -30543,7 +30601,10 @@ void MainWindow::applyPlaybackScaleFactorOverride( int scaleFactor, bool persist
     if ( changed )
     {
         m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );   // PLAYBACK-AV-SYNC-CONTINUOUS-1
-        resetPlaybackQualityAutoRunState();
+        // CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A5): an env scale override keeps the effective policy, so the
+        // ignored GUI change keeps the learned floor.
+        resetPlaybackQualityAutoRunState(
+            playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( playback_scale_factor_env_override() ) );
         const int newEffectiveScale = effectivePlaybackScaleFactorForRequest();
         logInteractionEvent(
             QStringLiteral("playback_scale.change"),
@@ -30594,7 +30655,9 @@ void MainWindow::applyPlaybackQualityMode( int mode, bool persist, bool forceRef
         playbackQualityTierWriteToSettings(
             pqMode, PlaybackQualityTier::Dev, QDateTime::currentMSecsSinceEpoch() );
     }
-    resetPlaybackQualityAutoRunState();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1b (A6): re-selecting the active mode keeps the controller's session floor; a
+    // real mode change is a new workload and starts the controller over.
+    resetPlaybackQualityAutoRunState( mode == previousMode );
 
     if ( persist )
     {
@@ -30674,7 +30737,9 @@ void MainWindow::applyPlaybackAutoTargetFps( int targetFps, bool persist )
         targetFps = 30;
     }
     m_playbackAutoTargetFps = targetFps;
-    resetPlaybackQualityAutoRunState();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1b (A6): the Auto sampler's target is not the CPU controller's budget (the clip
+    // rate) nor its workload, so the controller keeps its session floor here.
+    resetPlaybackQualityAutoRunState( true );
     if ( ui->actionPlaybackAutoTarget24 )
         ui->actionPlaybackAutoTarget24->setChecked( targetFps == 24 );
     if ( ui->actionPlaybackAutoTarget30 )
@@ -31348,6 +31413,20 @@ int MainWindow::effectivePlaybackScaleFactorForRequest( void ) const
     return effectiveScale;
 }
 
+// CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A11): the one Fast Dual ISO x8 pin, read by the request policy below and by
+// the CPU auto-scale ownership gate in finishPresentedFrame, so the controller never steps a scale the request ignores.
+bool MainWindow::playbackScalePolicyPinsFastDualIsoX8Now( void ) const
+{
+    const int envScale = playback_scale_factor_env_override();
+    if ( envScale == 1 || envScale == 2 || envScale == 4 || envScale == 8 ) return false;
+    const bool scalePolicyAuto = ( envScale == -1 || m_playbackScaleFactorOverride == 0 );
+    return playbackScalePolicyPinsFastDualIsoX8(
+        scalePolicyAuto,
+        static_cast<PlaybackQualityMode>( m_playbackQualityMode ),
+        mlvPlaybackAggressivePreviewMode() != 0,
+        m_fileLoaded && m_pMlvObject && llrpGetDualIsoMode( m_pMlvObject ) );
+}
+
 int MainWindow::playbackScaleFactorPolicyDecision( void ) const
 {
     const int envScale = playback_scale_factor_env_override();
@@ -31355,14 +31434,7 @@ int MainWindow::playbackScaleFactorPolicyDecision( void ) const
     {
         return envScale;
     }
-    const bool scalePolicyAuto = ( envScale == -1 || m_playbackScaleFactorOverride == 0 );
-    if( scalePolicyAuto
-     && ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Fast )
-       || ( m_playbackQualityMode == static_cast<int>( PlaybackQualityMode::Auto )
-         && mlvPlaybackAggressivePreviewMode() != 0 ) )
-     && m_fileLoaded
-     && m_pMlvObject
-     && llrpGetDualIsoMode( m_pMlvObject ) )
+    if( playbackScalePolicyPinsFastDualIsoX8Now() )
     {
         return 8;
     }
@@ -44325,6 +44397,21 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     {
         m_phase3LastPresentedStageTime = 0.0;
     }
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r1 (A1 / Dot a / G8, A4, A11): one ownership predicate for the CPU auto-scale
+    // controller, Auto quality included; when it owns the scale the Auto sampler below keeps only its HQ choice.
+    // r2b (adversary r2 A6): the explicit Auto fast-path diagnostics (ForceFast / SuppressFast) keep their own x4
+    // control scale, so the controller does not own the scale under them.
+    const bool autoFastPathDiagnosticActive =
+        m_playbackQualityMode == 2
+        && playback_auto_fast_path_diag_mode() != PlaybackAutoFastPathDiagnosticMode::Normal;
+    const bool cpuAutoScaleOwnsScale =
+        !autoFastPathDiagnosticActive
+        && playbackCpuAutoScaleControllerOwnsScale(
+            ui->actionPlay->isChecked(),
+            cudaPlaybackReconBackendUsable(),
+            playback_scale_factor_env_override(),
+            m_playbackScaleFactorOverride,
+            playbackScalePolicyPinsFastDualIsoX8Now() );
     if( ui->actionPlay->isChecked() && m_playbackQualityMode == 2 )
     {
         const PlaybackAutoFastPathDiagnosticMode fastDiagMode =
@@ -44406,6 +44493,10 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
                         decision.useHqMean23 = true;
                         decision.reason = PlaybackQualityAutoDecisionReason::SteadyHq;
                         fastDecisionSuppressed = true;
+                    }
+                    if( cpuAutoScaleOwnsScale )
+                    {
+                        decision.scaleFactor = m_playbackQualityActiveScale;
                     }
                     effectiveQualityChanged =
                         decision.scaleFactor != m_playbackQualityActiveScale
@@ -44496,27 +44587,56 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     {
         m_playbackQualityLastPresentedTime = 0.0;
     }
-    if( ui->actionPlay->isChecked()
-     && m_playbackQualityMode != static_cast<int>( PlaybackQualityMode::Auto )
-     && m_playbackScaleFactorOverride == 0
-     && playback_scale_factor_env_override() == 0
-     && !cudaPlaybackReconBackendUsable() )
+    if( cpuAutoScaleOwnsScale )
     {
+        // r1 (A5): cadence from the presenter's hand-off of this frame, not the draw-ready stamp taken before the
+        // asynchronous prep; work is active render + prep build + present + finish, never the queue wait.
+        const double presentStamp =
+            m_lastPlaybackPresentEndStageTime > 0.0 ? m_lastPlaybackPresentEndStageTime : displayStart;
         const double presentIntervalMs =
-            ( m_cpuAutoScaleLastPresentTime > 0.0 && displayStart >= m_cpuAutoScaleLastPresentTime )
-                ? ( displayStart - m_cpuAutoScaleLastPresentTime ) * 1000.0
+            ( m_cpuAutoScaleLastPresentTime > 0.0 && presentStamp >= m_cpuAutoScaleLastPresentTime )
+                ? ( presentStamp - m_cpuAutoScaleLastPresentTime ) * 1000.0
                 : 0.0;
-        m_cpuAutoScaleLastPresentTime = displayStart;
-        const double workMs =
-            readyFrame.stageTimingTelemetry.value( QStringLiteral("render_thread_work_ms") ).toDouble()
-            + m_lastDrawFrameReadyTotalMs;
-        const double paceFps =
-            getPlaybackFramerate() > 1.0 ? static_cast<double>( getPlaybackFramerate() ) : 24.0;
-        const double budgetMs = 1000.0 / paceFps;
+        m_cpuAutoScaleLastPresentTime = presentStamp;
+        // r1b (A4), r2 (r1c A2): every active stage counts -- the Phase3 workers' decode and recon, the render,
+        // the GUI pre-enqueue work, the prep build, the prep setup / GPU (non-CUDA RGB16 present call) / image
+        // regions timed before the present span, the present, the finish up to this decision, and the previous
+        // frame's tail advance.
+        const QJsonObject & stageTiming = readyFrame.stageTimingTelemetry;
+        PlaybackCpuAutoScaleWorkSpans workSpans;
+        workSpans.phase3DecodeMs = stageTiming.value( QStringLiteral("phase3_decode_active_ms") ).toDouble();
+        workSpans.phase3ReconMs = stageTiming.value( QStringLiteral("phase3_recon_active_ms") ).toDouble();
+        // r3 (adversary r3 pass 2 A1/A2): the render span from drawFrame entry, minus every render-thread wait
+        // inside it (r4, pass 3 A2/A4/A5); render_thread_work_ms only when a frame carries no such span.
+        workSpans.renderWorkMs =
+            stageTiming.contains( QStringLiteral("cpu_auto_render_active_ms") )
+                ? stageTiming.value( QStringLiteral("cpu_auto_render_active_ms") ).toDouble()
+                : stageTiming.value( QStringLiteral("render_thread_work_ms") ).toDouble();
+        workSpans.preEnqueueMs = stageTiming.value( QStringLiteral("playback_prep_pre_enqueue_ms") ).toDouble();
+        workSpans.prepBuildMs = stageTiming.value( QStringLiteral("playback_prep_worker_build_ms") ).toDouble();
+        workSpans.prepSetupMs = stageTiming.value( QStringLiteral("playback_prep_region_setup_ms") ).toDouble();
+        workSpans.prepGpuMs = stageTiming.value( QStringLiteral("playback_prep_region_gpu_ms") ).toDouble();
+        workSpans.imageHandOffMs = stageTiming.value( QStringLiteral("playback_prep_region_image_ms") ).toDouble();
+        workSpans.presentMs = m_lastDrawFrameReadyPresentMs;
+        workSpans.finishMs = ( mlv_stage_timing_now() - splitFinishEntry ) * 1000.0;
+        workSpans.tailAdvanceMs = m_cpuAutoScalePendingTailAdvanceMs;
+        // r3 (adversary r2 A2): the early advance before display_start and the owned copies after the enqueue stamp.
+        workSpans.drawReadyEarlyMs =
+            stageTiming.value( QStringLiteral("playback_draw_ready_early_window_ms") ).toDouble();
+        workSpans.dispatchTailMs = stageTiming.value( QStringLiteral("playback_prep_dispatch_tail_ms") ).toDouble();
+        // r4 (adversary r3 pass 3 A6): the prefetch worker's decode of a raw the frame took as a prefetch hit.
+        workSpans.rawProducerMs = stageTiming.value( QStringLiteral("cpu_auto_raw_producer_ms") ).toDouble();
+        m_cpuAutoScalePendingTailAdvanceMs = 0.0;
+        const double workMs = playbackCpuAutoScaleWorkMs( workSpans );
+        // r1 (A7): the clip's own playback rate.
+        const double budgetMs =
+            playbackCpuAutoScaleBudgetMs( static_cast<double>( getPlaybackFramerate() ) );
         const int previousScale = m_playbackQualityActiveScale;
+        // r1 (A3; r1b A2/A3): a rung the route presents finer than requested is retired, measured per frame.
         const int nextScale =
             m_cpuAutoScaleController.recordFrameAndDecide(
-                previousScale, workMs, presentIntervalMs, budgetMs );
+                previousScale, workMs, presentIntervalMs, budgetMs,
+                m_cpuAutoScaleAchievedScale );
         if( nextScale != previousScale )
         {
             qInfo().noquote()
@@ -44539,6 +44659,7 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
     else
     {
         m_cpuAutoScaleLastPresentTime = 0.0;
+        m_cpuAutoScalePendingTailAdvanceMs = 0.0;
     }
     splitStep( playback_startup_split::StepAuto );
     notePlayToFirstFramePresentation( displayFrame );
@@ -44583,6 +44704,10 @@ void MainWindow::finishPresentedFrame( uint64_t displayFrame,
             const double advance_return = mlv_stage_timing_now();
             m_lastDrawFrameReadyAdvanceMs =
                 (advance_return - advance_start) * 1000.0;
+            // CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A2): the tail advance runs after the CPU auto-scale decision;
+            // the next decision counts it.
+            if( cpuAutoScaleOwnsScale )
+                m_cpuAutoScalePendingTailAdvanceMs = m_lastDrawFrameReadyAdvanceMs;
             const bool timelineRequestIssued =
                 timelineTelemetry
                 && m_playbackTimelineIssuedRequestSerial == expectedRequestSerial;
@@ -45376,6 +45501,13 @@ void MainWindow::drawFrameReady()
     }
 
     const double display_start = mlv_stage_timing_now();
+    // CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A2): the draw-ready work before display_start (the early-advance
+    // decision and its timerFrameEvent), at every telemetry level; task.readyFrame copies it below.
+    readyFrame.stageTimingTelemetry.insert(
+        QStringLiteral("playback_draw_ready_early_window_ms"),
+        display_start >= drawReadyBeforeEarlyAdvanceStageTime
+            ? ( display_start - drawReadyBeforeEarlyAdvanceStageTime ) * 1000.0
+            : 0.0 );
     if( m_playbackSmokeTimelineTelemetry )
     {
         readyFrame.stageTimingTelemetry.insert(

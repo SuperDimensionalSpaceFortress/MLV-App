@@ -32,7 +32,9 @@
  * mode if there is headroom.
  */
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -657,11 +659,27 @@ inline int playbackQualityScaleFactorForMode( PlaybackQualityMode mode,
                                               int clipHeight = 0 )
 {
     /* Env var takes precedence. */
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r1c (A6): the same acceptance as MainWindow's playback_scale_factor_env_override
+     * -- surrounding whitespace trimmed, the WHOLE value one of 1/2/4/8 -- so "4junk" is ignored here as it is
+     * there, and the resolution-aware seed below applies. */
     const char * env = std::getenv("MLVAPP_PLAYBACK_SCALE_FACTOR");
     if ( env && *env )
     {
-        const int v = std::atoi(env);
-        if ( v == 1 || v == 2 || v == 4 || v == 8 ) return v;
+        /* r3 (adversary r3 A5): QString::trimmed().toInt() also accepts one leading '+' ("+4") and trims \v / \f. */
+        const auto space = []( char c ) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+        const char * p = env;
+        while ( space( *p ) ) ++p;
+        if ( *p == '+' ) ++p;
+        int v = 0;
+        bool digits = false;
+        while ( *p >= '0' && *p <= '9' && v < 1000 )
+        {
+            v = v * 10 + ( *p - '0' );
+            digits = true;
+            ++p;
+        }
+        while ( space( *p ) ) ++p;
+        if ( digits && *p == '\0' && ( v == 1 || v == 2 || v == 4 || v == 8 ) ) return v;
     }
     int defaultScale = 4;
     if ( !cudaPlaybackAvailable )
@@ -918,39 +936,151 @@ private:
 };
 
 /* CPU-agnostic, future-proof auto-resolution controller for non-CUDA playback
- * when ScaleFactorOverride == auto. Steps across 1 <-> 2 <-> 4 <-> 8 using
- * actual CPU render/present work time vs. the clip's frame budget so:
+ * when the scale is automatic (GUI Auto with no fixed env value, or the env
+ * auto alias). Steps across 1 <-> 2 <-> 4 <-> 8 using actual CPU render/prep/
+ * present work time and the presented cadence vs. the clip's frame budget so:
  *  - weaker CPUs step down (1 -> 2 -> 4 -> 8) until real-time holds,
- *  - faster/future CPUs or lighter clips step up (8 -> 4 -> 2 -> 1) toward Full,
- *  - failed upgrades lock m_minAllowedScale for the play session to prevent oscillation. */
+ *  - faster/future CPUs or lighter scenes step up (8 -> 4 -> 2 -> 1) toward Full,
+ *  - a transient overload steps down and recovers once headroom is sustained,
+ *    never inside the kUpgradeCooldownFrames hysteresis window,
+ *  - only a FAILED upgrade (a downgrade from the rung just upgraded to, within
+ *    kUpgradeProbationFrames) locks minAllowedScale, for this play session and
+ *    this frame budget (CPU-AUTO-RESOLUTION-CADENCE-1 r1: A2, A13, Dot b, G10).
+ * A rung whose presented frames stay finer than requested (achievedScale) is
+ * retired for the session (r1 A3; r1b A2/A3 -- measured, not predicted). Only
+ * that rung is retired: the route may present a coarser one through another
+ * kernel (1920x1090 presents x4 at x1 but x8 at 240x136), so sustained overload
+ * still reaches every coarser rung that is not retired (r3, adversary r2 A1). */
 struct PlaybackQualityCpuAutoScaleController
 {
     static constexpr size_t kDowngradeWindow = 10;
     static constexpr size_t kUpgradeWindow = 24;
     static constexpr int kWarmupFrames = 4;
     static constexpr int kUpgradeCooldownFrames = 48;
+    static constexpr int kUpgradeProbationFrames = 48;
+    static constexpr double kDowngradeWorkFraction = 0.95;
+    static constexpr double kUpgradeWorkFraction = 0.42;
+    static constexpr double kCadenceMissFraction = 1.10;
+    /* Post-warmup presentations in a row whose achieved scale is finer than the rung before that rung is
+     * retired (the warmup already covers the frames in flight at the old scale). */
+    static constexpr int kUnpresentableSamples = 3;
+    /* Retired rungs are re-probed this many presentations after the last retirement, so a live route change
+     * (zebras, scopes or Zoom Fit turned off) can restore them in the same play (r1c A1). A still-unpresentable
+     * rung is retired again after kWarmupFrames + kUnpresentableSamples frames. */
+    static constexpr int kCapReprobeFrames = 240;
 
-    void reset( int initialScale = 2 )
+    /* Full reset: a new play session (play start/stop, clip open, a workload change). */
+    void reset()
     {
-        (void)initialScale;
+        resetWindows();
+        m_upgradeCooldown = 0;
+        m_minAllowedScale = 1;
+        m_retiredRungs = 0;
+        m_capAgeFrames = 0;
+        m_lastBudgetMs = 0.0;
+        m_unpresentableRun = 0;
+        m_unpresentableRung = 0;
+        /* r4 (A1): a new play session starts its residency over (its first frames may still be in flight at the
+         * seeded scale); it also re-opens every retired rung, so this reset never holds a hole rung either. */
+        m_residentScale = 0;
+        m_residentFrames = 0;
+        clearProbation();
+    }
+
+    /* Sample windows only: keeps the session floor, cap and any upgrade probation (a mid-session change that keeps
+     * the workload, r1 A6, r1c A3). A frame-budget change voids the probation and floor on the next sample
+     * (r1b A5). */
+    void resetWindows()
+    {
         m_workWindow.clear();
         m_presentWindow.clear();
         m_warmupRemaining = kWarmupFrames;
-        m_upgradeCooldown = 0;
-        m_minAllowedScale = 1;
-        m_lastUpgradedTargetScale = 0;
+        /* r3 (adversary r3 pass 2 A4): the unpresentable run is NOT cleared here -- it belongs to its rung
+         * (m_unpresentableRung), so repeated keep-floor resets (Auto target picks) cannot hold a hole rung forever. */
     }
 
+    /* achievedScale: the scale the last presented frame was actually developed at (clip width / developed
+     * width); 0 when unknown. */
     int recordFrameAndDecide( int currentScale,
                               double workMs,
                               double presentIntervalMs,
-                              double budgetMs )
+                              double budgetMs,
+                              int achievedScale = 0 )
     {
         if ( ( currentScale != 1 && currentScale != 2 && currentScale != 4 && currentScale != 8 )
-          || budgetMs <= 0.0
-          || workMs <= 0.0 )
+          || !( budgetMs > 0.0 ) || !std::isfinite( budgetMs )
+          || !( workMs > 0.0 ) || !std::isfinite( workMs ) )
         {
             return currentScale;
+        }
+        /* The floor and any probation belong to the budget they were learned at: a new frame budget re-opens
+         * every rung and voids the probation (r1 A6, r1b A5). */
+        /* r3 (adversary r3 pass 2 A3): ANY change of the effective budget counts (30 fps vs 30.0000000333 fps differs
+         * by ~1e-8 ms); the budget is 1000 / clip rate, computed the same way every frame, so it never jitters. */
+        if ( m_lastBudgetMs > 0.0 && budgetMs != m_lastBudgetMs )
+        {
+            m_minAllowedScale = 1;
+            clearProbation();
+            /* r3 (adversary r3 A6): a new budget re-opens the retired rungs too (a conform pick often comes with a
+             * route change such as Zoom Fit); a still-unpresentable rung is retired again in 7 frames. */
+            m_retiredRungs = 0;
+            m_capAgeFrames = 0;
+        }
+        m_lastBudgetMs = budgetMs;
+        if ( m_framesSinceUpgrade >= 0 ) ++m_framesSinceUpgrade;
+        if ( m_framesSinceUpgrade > kUpgradeProbationFrames )
+        {
+            clearProbation();
+        }
+        if ( m_retiredRungs != 0 && ++m_capAgeFrames >= kCapReprobeFrames )
+        {
+            m_retiredRungs = 0;
+            m_capAgeFrames = 0;
+        }
+        if ( rungRetired( currentScale ) )
+        {
+            resetWindows();
+            return stepOffRetiredRung( currentScale );
+        }
+        /* r4 (adversary r3 pass 3 A1): the frames a step leaves in flight are measured by RESIDENCY -- presentations
+         * since the rung last changed -- not by the sample warmup, which every keep-floor resetWindows() restarts.
+         * Once kWarmupFrames presentations at this rung are behind it, an unpresentable presentation counts toward
+         * retirement whatever reset came in between, so resets at any period cannot hold a hole rung. */
+        if ( currentScale != m_residentScale )
+        {
+            m_residentScale = currentScale;
+            m_residentFrames = 0;
+        }
+        if ( m_residentFrames <= kWarmupFrames ) ++m_residentFrames;
+        const bool residentPastWarmup = m_residentFrames > kWarmupFrames;
+        if ( residentPastWarmup )
+        {
+            if ( currentScale > 1 && achievedScale > 0 && achievedScale < currentScale )
+            {
+                /* The route presents this rung finer than requested (the prep or recon refused the reduction):
+                 * retire this rung only (r1 A3, r1b A2/A3, r3 A1). The overload that asked for it goes on to the next
+                 * coarser rung that is not retired; with none left, it steps back to the finer rung below. */
+                if ( m_unpresentableRung != currentScale )
+                {
+                    m_unpresentableRung = currentScale;
+                    m_unpresentableRun = 0;
+                }
+                if ( ++m_unpresentableRun >= kUnpresentableSamples )
+                {
+                    m_unpresentableRun = 0;
+                    m_retiredRungs |= currentScale;
+                    m_capAgeFrames = 0;
+                    const int coarsest = maxScale();
+                    if ( m_minAllowedScale > coarsest ) m_minAllowedScale = coarsest;
+                    resetWindows();
+                    clearProbation();
+                    return stepOffRetiredRung( currentScale );
+                }
+            }
+            else
+            {
+                m_unpresentableRun = 0;
+            }
         }
         if ( m_warmupRemaining > 0 )
         {
@@ -966,8 +1096,10 @@ struct PlaybackQualityCpuAutoScaleController
         {
             m_workWindow.pop_front();
         }
-        if ( presentIntervalMs > 0.0 && presentIntervalMs <= 500.0 )
+        if ( presentIntervalMs > 0.0 && std::isfinite( presentIntervalMs ) )
         {
+            /* Every positive interval is admitted unclamped: a long interval is overload, never headroom, at any
+             * native rate (r1 A13, r1b A8). */
             m_presentWindow.push_back( presentIntervalMs );
             if ( m_presentWindow.size() > kUpgradeWindow )
             {
@@ -976,45 +1108,40 @@ struct PlaybackQualityCpuAutoScaleController
         }
 
         const size_t workCount = m_workWindow.size();
-        if ( workCount >= kDowngradeWindow && currentScale < 8 )
+        const double cadenceMs = tailMeanPresentMs();
+        const bool cadenceMissed = cadenceMs > budgetMs * kCadenceMissFraction;
+        const int coarserRung = coarserOpenRung( currentScale );
+        if ( workCount >= kDowngradeWindow && coarserRung != 0 )
         {
             double workSum = 0.0;
-            const size_t tailCount = kDowngradeWindow;
-            for ( size_t i = workCount - tailCount; i < workCount; ++i )
+            for ( size_t i = workCount - kDowngradeWindow; i < workCount; ++i )
             {
                 workSum += m_workWindow[i];
             }
-            const double avgWorkMs = workSum / static_cast<double>( tailCount );
-            double avgPresentMs = 0.0;
-            if ( m_presentWindow.size() >= tailCount )
+            const double avgWorkMs = workSum / static_cast<double>( kDowngradeWindow );
+            if ( avgWorkMs > budgetMs * kDowngradeWorkFraction || cadenceMissed )
             {
-                double presentSum = 0.0;
-                const size_t pCount = m_presentWindow.size();
-                for ( size_t i = pCount - tailCount; i < pCount; ++i )
-                {
-                    presentSum += m_presentWindow[i];
-                }
-                avgPresentMs = presentSum / static_cast<double>( tailCount );
-            }
-            if ( avgWorkMs > budgetMs * 0.95
-              || ( avgPresentMs > 0.0 && avgPresentMs > budgetMs * 1.10 ) )
-            {
-                const int nextScale = currentScale * 2;
-                if ( nextScale > m_minAllowedScale )
+                const int nextScale = coarserRung;
+                const bool failedUpgrade =
+                    m_lastUpgradedTargetScale == currentScale && m_framesSinceUpgrade >= 0;
+                if ( failedUpgrade && nextScale > m_minAllowedScale )
                 {
                     m_minAllowedScale = nextScale;
                 }
-                m_workWindow.clear();
-                m_presentWindow.clear();
-                m_warmupRemaining = kWarmupFrames;
+                resetWindows();
+                clearProbation();
                 m_upgradeCooldown = kUpgradeCooldownFrames;
                 return nextScale;
             }
         }
 
+        const int finerRung = finerOpenRung( currentScale );
         if ( workCount >= kUpgradeWindow
           && m_upgradeCooldown == 0
-          && currentScale > m_minAllowedScale )
+          && currentScale > 1
+          && finerRung >= m_minAllowedScale
+          && m_presentWindow.size() >= kDowngradeWindow
+          && !cadenceMissed )
         {
             double workSum = 0.0;
             for ( const double v : m_workWindow )
@@ -1022,13 +1149,12 @@ struct PlaybackQualityCpuAutoScaleController
                 workSum += v;
             }
             const double avgWorkMs = workSum / static_cast<double>( workCount );
-            if ( avgWorkMs < budgetMs * 0.42 )
+            if ( avgWorkMs < budgetMs * kUpgradeWorkFraction )
             {
-                const int nextScale = currentScale / 2;
-                m_workWindow.clear();
-                m_presentWindow.clear();
-                m_warmupRemaining = kWarmupFrames;
+                const int nextScale = finerRung;
+                resetWindows();
                 m_lastUpgradedTargetScale = nextScale;
+                m_framesSinceUpgrade = 0;
                 return nextScale;
             }
         }
@@ -1037,15 +1163,211 @@ struct PlaybackQualityCpuAutoScaleController
     }
 
     int minAllowedScale() const { return m_minAllowedScale; }
+    /* The coarsest rung that is not retired (1 is never retired). */
+    int maxScale() const
+    {
+        for ( int s = 8; s > 1; s /= 2 )
+            if ( !rungRetired( s ) ) return s;
+        return 1;
+    }
+    bool rungRetired( int scale ) const { return scale > 1 && ( m_retiredRungs & scale ) != 0; }
 
 private:
+    /* Next coarser rung above scale that is not retired; 0 when none. */
+    int coarserOpenRung( int scale ) const
+    {
+        for ( int s = scale * 2; s <= 8; s *= 2 )
+            if ( !rungRetired( s ) ) return s;
+        return 0;
+    }
+    /* Next finer rung below scale that is not retired (1 at the latest). */
+    int finerOpenRung( int scale ) const
+    {
+        for ( int s = scale / 2; s > 1; s /= 2 )
+            if ( !rungRetired( s ) ) return s;
+        return 1;
+    }
+    /* Leaving a retired rung: on to the next coarser open rung, else back to the finer open one. */
+    int stepOffRetiredRung( int scale ) const
+    {
+        const int coarser = coarserOpenRung( scale );
+        return coarser != 0 ? coarser : finerOpenRung( scale );
+    }
+
+    void clearProbation()
+    {
+        m_lastUpgradedTargetScale = 0;
+        m_framesSinceUpgrade = -1;
+    }
+
+    /* Mean of the last kDowngradeWindow presented intervals (0 when fewer) = the delivered throughput, so a
+     * few long gaps among on-time frames still read as the miss they are (r1b A7). */
+    double tailMeanPresentMs() const
+    {
+        const size_t n = m_presentWindow.size();
+        if ( n < kDowngradeWindow ) return 0.0;
+        double sum = 0.0;
+        for ( size_t i = n - kDowngradeWindow; i < n; ++i ) sum += m_presentWindow[i];
+        return sum / static_cast<double>( kDowngradeWindow );
+    }
+
     std::deque<double> m_workWindow;
     std::deque<double> m_presentWindow;
     int m_warmupRemaining = kWarmupFrames;
     int m_upgradeCooldown = 0;
     int m_minAllowedScale = 1;
+    int m_retiredRungs = 0;   /* bit mask of retired rungs (2, 4, 8) */
+    int m_capAgeFrames = 0;
+    double m_lastBudgetMs = 0.0;
     int m_lastUpgradedTargetScale = 0;
+    int m_framesSinceUpgrade = -1;
+    int m_unpresentableRun = 0;
+    int m_unpresentableRung = 0;   /* the rung m_unpresentableRun counts for */
+    /* r4 (adversary r3 pass 3 A1): the rung of the last presentation and how many presentations in a row were at it
+     * (saturates at kWarmupFrames + 1). Only a rung change clears it; no reset does. */
+    int m_residentScale = 0;
+    int m_residentFrames = 0;
 };
+
+/* r1 (A7): the controller's frame budget is the clip's own playback rate; 24 fps only when the rate is unknown. */
+inline double playbackCpuAutoScaleBudgetMs( double playbackFps )
+{
+    return ( playbackFps > 0.0 && std::isfinite( playbackFps ) ) ? 1000.0 / playbackFps : 1000.0 / 24.0;
+}
+
+/* r1 (A5, r1b A4, r1c A2): the work sample is every ACTIVE stage that produced and presented the frame, never a
+ * queue wait (the draw-ready -> prep wait, a slot sitting Decoded / ProcessReady). The spans do not overlap: the
+ * Phase3 workers run before the render takes the slot; pre-enqueue is the GUI draw-ready work up to the prep
+ * enqueue (the early advance included); the prep setup and GPU regions (the non-CUDA RGB16 present call) and the
+ * image region run on the GUI before the present span starts; the tail advance (timerFrameEvent after the
+ * decision) is the previous frame's, carried to this decision. Non-finite or negative parts count as zero. */
+struct PlaybackCpuAutoScaleWorkSpans
+{
+    double phase3DecodeMs = 0.0;   /* DecodeWorker: phase3_decode_active_ms */
+    double phase3ReconMs = 0.0;    /* ReconWorker: phase3_recon_active_ms */
+    double renderWorkMs = 0.0;     /* render_thread_work_ms */
+    double preEnqueueMs = 0.0;     /* playback_prep_pre_enqueue_ms */
+    double prepBuildMs = 0.0;      /* playback_prep_worker_build_ms */
+    double prepSetupMs = 0.0;      /* playback_prep_region_setup_ms */
+    double prepGpuMs = 0.0;        /* playback_prep_region_gpu_ms (presentRgb16 / texture present) */
+    double imageHandOffMs = 0.0;   /* playback_prep_region_image_ms */
+    double presentMs = 0.0;        /* the GUI present span */
+    double finishMs = 0.0;         /* finishPresentedFrame up to the decision */
+    double tailAdvanceMs = 0.0;    /* the previous frame's tail advance */
+    /* r3 (adversary r2 A2): the GUI draw-ready work before display_start (the early-advance decision and its
+     * timerFrameEvent) and after the enqueue stamp (the owned RGB16 / texture copies up to the pending store).
+     * With preEnqueueMs they tile drawReadyBeforeEarlyAdvance -> pending store with no gap and no overlap. */
+    double drawReadyEarlyMs = 0.0; /* playback_draw_ready_early_window_ms */
+    double dispatchTailMs = 0.0;   /* playback_prep_dispatch_tail_ms */
+    /* r4 (adversary r3 pass 3 A6): the raw-prefetch worker's LJ92 decode of a raw a consumer took as a prefetch
+     * hit (cpu_auto_raw_producer_ms). It ran on the prefetch thread, outside every other span; a direct decode is
+     * inside its reader's span and is never counted here. */
+    double rawProducerMs = 0.0;
+};
+
+inline double playbackCpuAutoScaleWorkMs( const PlaybackCpuAutoScaleWorkSpans & s )
+{
+    double sum = 0.0;
+    for ( const double v : { s.phase3DecodeMs, s.phase3ReconMs, s.renderWorkMs, s.preEnqueueMs, s.prepBuildMs,
+                             s.prepSetupMs, s.prepGpuMs, s.imageHandOffMs, s.presentMs, s.finishMs,
+                             s.tailAdvanceMs, s.drawReadyEarlyMs, s.dispatchTailMs, s.rawProducerMs } )
+    {
+        if ( v > 0.0 && std::isfinite( v ) ) sum += v;
+    }
+    return sum;
+}
+
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r3 pass 3 A2/A4/A5): an active span is its wall time minus EVERY wait
+ * this thread took inside it. threadWaitMs is the difference of two reads of the thread's cumulative wait total
+ * (getMlvThreadWaitTotalMilliseconds), so a wait counts whichever reader, recovery read or classification produced
+ * it, and however many there were. Non-finite or negative parts count as zero; the result is never negative. */
+inline double playbackCpuAutoActiveSpanMs( double spanMs, double threadWaitMs )
+{
+    if ( !( spanMs > 0.0 ) || !std::isfinite( spanMs ) ) return 0.0;
+    const double wait = ( threadWaitMs > 0.0 && std::isfinite( threadWaitMs ) ) ? threadWaitMs : 0.0;
+    return spanMs > wait ? spanMs - wait : 0.0;
+}
+
+/* r4 (adversary r3 pass 3 A3): the Phase3 worker's decode is this frame's work only when its raw made the frame: the
+ * worker decoded it, the render still holds it after the provenance and bad-frame redraw checks, and the render
+ * obtained no raw of its own (getMlvThreadRawReadCount did not move across the render span). */
+inline bool playbackCpuAutoWorkerRawContributed( bool workerDecodedRaw,
+                                                 bool renderStillHoldsWorkerRaw,
+                                                 bool renderReadOwnRaw )
+{
+    return workerDecodedRaw && renderStillHoldsWorkerRaw && !renderReadOwnRaw;
+}
+
+/* r4 (adversary r3 pass 3 A6): the producer cost of the raw the frame consumed. A prefetch hit (or an in-flight-wait
+ * hit) was decoded by the prefetch worker in frameLj92Ms, outside every consumer span; a direct decode is already
+ * inside its reader's span, so it adds nothing here. */
+inline double playbackCpuAutoRawProducerMs( bool rawFromPrefetchHit, double frameLj92Ms )
+{
+    return ( rawFromPrefetchHit && frameLj92Ms > 0.0 && std::isfinite( frameLj92Ms ) ) ? frameLj92Ms : 0.0;
+}
+
+/* r2 (r1c A5): a GUI scale-override change keeps the controller's failed-upgrade floor while an environment scale
+ * override (the auto alias -1 or a fixed 1/2/4/8) takes precedence, because the effective scale policy did not
+ * change. envScaleOverride is playback_scale_factor_env_override(): 0 = unset or invalid (the GUI decides). */
+inline bool playbackScaleOverrideChangeKeepsCpuAutoScaleFloor( int envScaleOverride )
+{
+    return envScaleOverride == -1 || envScaleOverride == 1 || envScaleOverride == 2
+        || envScaleOverride == 4 || envScaleOverride == 8;
+}
+
+/* r2b (adversary r2 A3): the playback proxy cores' effective state for a proxy level, as a mask (bit 0 = the half-res
+ * x1 preview core, bit 1 = the quarter-res x2 preview core, bit 2 = the x1 core's second halving, which video_mlv.c
+ * requests only at the Quarter level). Mirrors mlv_halfres_x1_preview_enabled / mlv_quarterres_x2_preview_enabled and
+ * the proxyHalvings choice in video_mlv.c: a set, non-empty MLVAPP_DISABLE_*_PREVIEW value pins its core (off unless
+ * it is "0" or "false"); unset, the core is on unless the level is Full (0). A Preview Resolution pick that leaves
+ * the mask unchanged leaves the proxy workload unchanged and keeps the CPU auto-scale floor. */
+inline int playbackProxyCoresEffectiveMask( int proxyLevel, const char * disableHalfresX1Env,
+                                            const char * disableQuarterresX2Env )
+{
+    const auto coreOn = [proxyLevel]( const char * v ) -> bool
+    {
+        if ( v && *v )
+            return std::strcmp( v, "0" ) == 0 || std::strcmp( v, "false" ) == 0;
+        return proxyLevel != 0;
+    };
+    const bool halfresX1 = coreOn( disableHalfresX1Env );
+    return ( halfresX1 ? 1 : 0 ) | ( coreOn( disableQuarterresX2Env ) ? 2 : 0 )
+         | ( ( halfresX1 && proxyLevel == 2 ) ? 4 : 0 );
+}
+
+/* r2 (r1c A5 sibling): a GUI preview-mode change keeps the floor when the EFFECTIVE aggressive mode
+ * (mlvPlaybackAggressivePreviewMode(), env precedence included) is the same before and after it. */
+inline bool playbackPreviewModeChangeKeepsCpuAutoScaleFloor( int effectiveAggressiveBefore,
+                                                            int effectiveAggressiveAfter )
+{
+    return ( effectiveAggressiveBefore != 0 ) == ( effectiveAggressiveAfter != 0 );
+}
+
+/* r1 (A11): the request policy pins x8 for Fast (or Auto + aggressive preview) Dual ISO under automatic scale.
+ * Shared by playbackScaleFactorPolicyDecision() and the controller ownership gate so they cannot disagree. */
+inline bool playbackScalePolicyPinsFastDualIsoX8( bool scalePolicyAuto,
+                                                 PlaybackQualityMode mode,
+                                                 bool aggressivePreview,
+                                                 bool dualIsoClip )
+{
+    return scalePolicyAuto
+        && dualIsoClip
+        && ( mode == PlaybackQualityMode::Fast
+          || ( mode == PlaybackQualityMode::Auto && aggressivePreview ) );
+}
+
+/* r1 (A1 / Dot a / G8, A4, A11): the CPU controller owns the active scale on a non-CUDA machine while playing
+ * whenever the scale is automatic -- every quality mode, Auto included -- unless the request policy pins x8.
+ * envScaleOverride: 1/2/4/8 fixed, -1 the env auto alias, 0 unset or invalid (GUI decides). */
+inline bool playbackCpuAutoScaleControllerOwnsScale( bool playing,
+                                                    bool cudaReconUsable,
+                                                    int envScaleOverride,
+                                                    int guiScaleOverride,
+                                                    bool fastDualIsoX8Pinned )
+{
+    const bool scaleAuto = envScaleOverride == -1 || ( envScaleOverride == 0 && guiScaleOverride == 0 );
+    return playing && !cudaReconUsable && scaleAuto && !fastDualIsoX8Pinned;
+}
 
 struct PlaybackQualityAutoCapabilityTracker
 {
