@@ -68,6 +68,7 @@ enum Fault
     NoFault, NoChannel,
     HoldBeforeStart, HoldInStart, HoldBeforeResume,   // the launcher stops: right before the creation, before it says that this returned, before the resume
     HoldInCreation, HoldInResume,                     // the launcher stops between its check and the call that this permits
+    HoldAfterQuestion,                                // the child stops between its question to the clock and its body
     EndTimeMissing, EndTimeDamaged,                   // what the child finds in the channel
     NoMemoryInSetup, NoMemoryInLauncher,              // an allocation fails there
     StallInSetup, LifecyclePauseLeftOn,               // the body of a failed-start row stops there
@@ -134,13 +135,17 @@ int refusalOf(const Channel & channel, long long now)
     return now < channel.ends ? 0 : LateStart;
 }
 
-// The launcher can be held between its check and the call that this permits, so a child checks the end time itself, before any body.
+// The child asks the clock once, directly before it enters the body: when the limit has passed at that question, no body runs. A child
+// that was in time and is paused after it may enter, or still be in, its body after the limit. Such a run never counts: the row refuses
+// every result it observes after the limit, reports SeamFailed and ends the child through the job.
 bool isChildOf(const char * row)
 {
     g_channel = openChannel(row);
     if (!g_channel) return false;
     const int refusal = refusalOf(*g_channel, Clock::now().time_since_epoch().count());
     if (refusal) endProcess(static_cast<Verdict>(refusal), refusal == LateStart ? "late start" : "no readable end time");
+    if (g_channel->fault == HoldAfterQuestion)
+        for (InterlockedExchange(&g_channel->at_fault, 1); g_channel->at_fault != 2;) Sleep(1);   // until its row lets it go on
     InterlockedExchange(&g_channel->entered, 1);
     return true;
 }
@@ -208,9 +213,9 @@ struct Unmap { void operator()(Channel * view) const { UnmapViewOfFile(view); } 
 // Runs the body of the named row in a child process and gives its verdict; SeamFailed when there is none within the limit.
 //
 // Windows gives the start of a process no limit, so a launcher thread does it. The child is created suspended and already inside a
-// job that ends it when the last handle of the job closes, at the latest with this process. It is created, and then resumed, only
-// while the row still waits and the limit has not passed: the launcher reads the clock and the state right before each of the two.
-// A launcher that is held after such a check can still make a late child. That child runs no body (isChildOf) and is ended.
+// job that ends it when the last handle of the job closes, at the latest with this process. The launcher reads the clock and the state
+// right before it creates and right before it resumes the child, and does neither when that reading says no. It can be held after a
+// reading, so a child can still be started late; such a child gets its own no from the clock (isChildOf), runs no body and is ended.
 struct ChildRow : std::enable_shared_from_this<ChildRow>
 {
     enum State { Waiting, Starting, Running, GivenUp };
@@ -321,7 +326,7 @@ private:
     }
 
     void allocate(Fault here) const { if (fault == here) throw std::bad_alloc(); }   // the next allocation fails
-    // Whether the call that follows may be made: the limit has not passed and the row has not given up.
+    // Asked right before a call: whether, at this question, the limit had not passed and the row had not given up.
     bool may(int from, int to) { return elapsed() < limit && state.compare_exchange_strong(from, to); }
     bool held(Fault here) { hold(here); return true; }
 
@@ -629,11 +634,11 @@ TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause)
 namespace
 {
 // True when the launcher thread has ended and no process of the row is left. let_go is set first: a held launcher goes on, late.
-bool leavesNothing(ChildRow & child)
+bool leavesNothing(ChildRow & child, DWORD wait_ms = kWaitMs)
 {
     SetEvent(child.let_go);
-    if (WaitForSingleObject(child.launcher, kWaitMs) != WAIT_OBJECT_0) return false;
-    return !child.process || WaitForSingleObject(child.process, kWaitMs) == WAIT_OBJECT_0;
+    if (WaitForSingleObject(child.launcher, wait_ms) != WAIT_OBJECT_0) return false;
+    return !child.process || WaitForSingleObject(child.process, wait_ms) == WAIT_OBJECT_0;
 }
 
 struct Setting   // of this process, until the end of the scope
@@ -673,7 +678,7 @@ TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow)
 }
 
 // Here the launcher runs first: run() waits for its end before it reads the clock. The launcher reads at_creation, then at_resume, and
-// the row gives up at the reading with the number gives_up_at.
+// the row gives up at the reading with the number gives_up_at. The launcher is never paused between a reading and its call here.
 void checkLauncherFirst(std::chrono::nanoseconds limit, std::chrono::nanoseconds at_creation, std::chrono::nanoseconds at_resume, int gives_up_at = 0)
 {
     const auto child = std::make_shared<ChildRow>(kFailedStartRow);
@@ -714,14 +719,42 @@ TEST(CacheThreadDetach, ALateChildRunsNoBodyWhereverItsLauncherWasHeld)
                 child->limit = std::chrono::milliseconds(limit_ms);
                 child->clock = [=, row = child.get(), row_thread = GetCurrentThreadId(), readings = 0]() mutable -> nanoseconds {
                     if (GetCurrentThreadId() != row_thread) return readings++ < yes ? nanoseconds(0) : Clock::now() - row->begin;
-                    std::this_thread::sleep_until(row->begin + std::chrono::milliseconds(limit_ms + past_ms));
-                    return leavesNothing(*row) ? nanoseconds(0) : row->limit;
+                    for (const auto until = row->begin + std::chrono::milliseconds(limit_ms + past_ms); Clock::now() < until;) std::this_thread::sleep_until(until);   // it can wake early
+                    return leavesNothing(*row, 6 * kWaitMs) ? nanoseconds(0) : row->limit;   // a late child may be slow to start
                 };
                 ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
                 ASSERT_TRUE(child->channel->at_fault == 1 && child->creations == 1 && child->resumes == yes - 1);
                 ASSERT_EQ(0, child->channel->entered);
                 ASSERT_EQ(static_cast<DWORD>(yes == 1 ? SeamFailed : LateStart), child->exit_code);
             }
+}
+
+// The child is held after its question until the limit has passed for its row. It goes on and ends before the row's look at the clock,
+// or before the look that observes the end; or it is still held at the look, and the job ends it. None of the three counts.
+TEST(CacheThreadDetach, AChildPausedAfterItsQuestionNeverCounts)
+{
+    using std::chrono::nanoseconds;
+    enum { EndsBeforeTheLook, EndsAtTheLook, HeldThroughTheLook };
+    for (const int when : { EndsBeforeTheLook, EndsAtTheLook, HeldThroughTheLook })
+    {
+        const auto child = std::make_shared<ChildRow>(kFailedStartRow, HoldAfterQuestion);
+        child->clock = [=, row = child.get(), row_thread = GetCurrentThreadId(), looks = 0]() mutable -> nanoseconds {
+            if (GetCurrentThreadId() != row_thread) return nanoseconds(0);
+            if (++looks == 1) for (const auto until = Clock::now() + kRowLimit; row->channel->at_fault != 1 && Clock::now() < until;) Sleep(1);
+            if (looks == 3 && when != HeldThroughTheLook)   // the look before the wait for the child
+            {
+                InterlockedExchange(&row->channel->at_fault, 2);   // it goes on, and has ended when this look returns
+                WaitForSingleObject(row->process, kWaitMs);
+            }
+            return looks > (when == EndsAtTheLook ? 3 : 2) ? row->limit + nanoseconds(1) : nanoseconds(0);
+        };
+        ASSERT_EQ(static_cast<int>(SeamFailed), child->run());
+        ASSERT_TRUE(child->gone && leavesNothing(*child));
+        const int ran = when != HeldThroughTheLook;
+        ASSERT_TRUE(child->channel->entered == ran && child->channel->results == ran);
+        DWORD code = 0;   // a result that ran is whole and matches its exit code
+        ASSERT_TRUE(GetExitCodeProcess(child->process, &code) && verdictOf(code, *child->channel, child->token) == (ran ? Kept : SeamFailed));
+    }
 }
 
 TEST(CacheThreadDetach, AChildNeedsAReadableEndTimeThatIsStillAhead)
@@ -837,6 +870,7 @@ TEST(CacheThreadDetach, ARowKeepsItsLimitForEveryEndAndEveryPause) { SKIP_TEST("
 TEST(CacheThreadDetach, AChildThatStartsLateOrStallsNeverOutlivesItsRow) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, NothingIsCreatedOrResumedPastTheLimitWhoeverRunsFirst) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, ALateChildRunsNoBodyWhereverItsLauncherWasHeld) { SKIP_TEST("winpthreads only"); }
+TEST(CacheThreadDetach, AChildPausedAfterItsQuestionNeverCounts) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AChildNeedsAReadableEndTimeThatIsStillAhead) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, AFailedAllocationLeaksNoHandleAndEndsNothing) { SKIP_TEST("winpthreads only"); }
 TEST(CacheThreadDetach, OnlyTheChildOfARowEntersChildMode) { SKIP_TEST("winpthreads only"); }
