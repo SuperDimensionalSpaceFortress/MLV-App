@@ -1,4 +1,5 @@
 #include "../common/minitest.h"
+#include "../../platform/qt/PlaybackAvSyncPolicy.h"
 #include "../../platform/qt/PlaybackFrameHandoff.h"
 #include <algorithm>
 #include "../common/repo_paths.h"
@@ -25,9 +26,9 @@ TEST(PlaybackFrameHandoff, RetainsRequestedAndSelectedInputsAndBothSizes)
     Recorder trace;
     trace.begin( true );
     trace.note( held );
-    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None, 3, 1234567890123 } );
+    trace.note( { 18, 52, 53, -1, 0, 0, 0, 0, 0, 0, -1, Presenter::None, 3, 1234567890123, true } );
     ASSERT_EQ( 2u, trace.seen() );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0;18,52,53,-1,0,0,0,0,0,0,-1,0,3,1234567890123"), trace.batch( 0 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0,0;18,52,53,-1,0,0,0,0,0,0,-1,0,3,1234567890123,1"), trace.batch( 0 ) );
     ASSERT_TRUE( trace.batch( 2 ).empty() );
     // One value for each column that the header line names.
     const std::string columns = Recorder::columns(), first = trace.batch( 1 );
@@ -45,6 +46,20 @@ TEST(PlaybackFrameHandoff, AStageTimeIsRoundedToItsNearestMicrosecond)
         ASSERT_TRUE( microseconds( ( double( us ) + 0.4 ) / 1e6 ) == us );
         ASSERT_TRUE( microseconds( ( double( us ) - 0.4 ) / 1e6 ) == us );
     }
+}
+
+// Review finding A1 of 51d54655. The app hands over the return of the swap when it has one at or before the presenter's return
+// (playback_av_sync::presentHandOffStageTime), and the row must say which of the two its time is.
+TEST(PlaybackFrameHandoff, ATimeIsNamedAfterTheMomentTheAppTook)
+{
+    using playback_frame_handoff::isSwapReturn;
+    const double presenter = 100.0;
+    for( const double swap : { 0.0, 99.5, 99.9999999, 100.0, 100.0000001, 140.0 } )
+    {
+        const double taken = playback_av_sync::presentHandOffStageTime( presenter, swap );
+        ASSERT_EQ( swap > 0.0 && swap <= presenter, isSwapReturn( taken, swap ) );
+    }
+    ASSERT_FALSE( isSwapReturn( 0.0, 0.0 ) );
 }
 
 // The order of the calls is MainWindow's: hold, tick, drop, then the frame's normal row, which a closed session refuses.
@@ -168,7 +183,7 @@ TEST(PlaybackFrameHandoff, BoundedBatchesKeepLargeSerialsAndExposeOverflow)
     const auto first = trace.batch( 0 );
     ASSERT_TRUE( first.find( "18446744073709551615," ) == 0 );
     ASSERT_EQ( 7, std::count( first.begin(), first.end(), ';' ) );
-    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0"), trace.batch( Recorder::limit - 1 ) );
+    ASSERT_EQ( std::string("17,51,51,48,1808,2268,904,1134,2,4,-1,1,0,0,0"), trace.batch( Recorder::limit - 1 ) );
     ASSERT_TRUE( trace.batch( Recorder::limit ).empty() );
 }
 

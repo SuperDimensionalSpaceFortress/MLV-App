@@ -465,14 +465,15 @@ void GpuDisplayWindow::noteRealSwapAt(double stageTime, bool atReturn)
         qInfo().noquote()
             << QStringLiteral(
                    "gpu_window.swap session=%1 serial=%2 qpc_ms=%3 utc=%4 "
-                   "presented_serial=%5 presented_serial_valid=%6 at_return=%7" )
+                   "presented_serial=%5 presented_serial_valid=%6" )
                    .arg( static_cast<qulonglong>( g_swapTelemetrySessionId ) )
                    .arg( static_cast<qulonglong>( record.swapSerial ) )
                    .arg( record.qpcMs, 0, 'f', 3 )
                    .arg( utc )
                    .arg( static_cast<qulonglong>( record.presentedSerial ) )
                    .arg( record.presentedSerialValid ? 1 : 0 )
-                   .arg( record.atReturn ? 1 : 0 );
+               // Only with the hand-off record: without it this line keeps the form it had.
+               + ( playback_frame_handoff::requested() ? QStringLiteral( " at_return=%1" ).arg( record.atReturn ? 1 : 0 ) : QString() );
     }
 }
 

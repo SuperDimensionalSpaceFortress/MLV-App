@@ -32,8 +32,12 @@ A frame first painted after Play stop is outside playback_window; painted_after_
 A tick of the last frame's own finish can stop Play. The app then still writes that frame's row, so its count time lies after
 the stop and its hand-over before it. The finish-part timings of that one frame are missing from the app's averages.
 presentation_window runs from the first hand-over to Play stop, and its presented rate counts the hand-overs in it. Both use
-handoff_us, the time in each row at which the presenter returned. The app's own first_present_ms, paced_elapsed_ms and rates
-run from the time a frame was counted, which is later; they are checked, not reported.
+handoff_us of each row. That is the time at which the swap returned when the app paints at the submission, and the time at
+which the presenter returned otherwise. handoff_at_swap of each row says which (1 or 0). These are two moments of one frame, so
+compare only figures of the same kind: first_present_time names the kind of the first hand-over, and a presented rate is given
+only when all rows are of that kind. A log with rows of both kinds gives null for the rate. An older log that does not say the
+kind gives null for the window as well. unknown_handoff_times gives the reason in both cases. The app's own first_present_ms,
+paced_elapsed_ms and rates run from the time a frame was counted, which is later; they are checked, not reported.
 submitted_after_play_stop counts frames handed over after the stop, which the rate leaves out. When a hand-over falls in the
 microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null.
 A log without handoff_us gives null for all of these, whatever other times it holds.
@@ -93,6 +97,8 @@ COLUMNS = ("serial,display,request,render_input,image_w,image_h,"
            "recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter")
 CPU_COLUMNS = COLUMNS + ",cpu_observation"
 TIMED_COLUMNS = CPU_COLUMNS + ",handoff_us"
+KIND_COLUMNS = TIMED_COLUMNS + ",handoff_at_swap"
+HANDOFF_TIMES = ("presenter_return", "swap_return")     # by handoff_at_swap
 SWAP_COLUMNS = "serial,qpc_ms,presented_serial,valid"
 CPU_OBSERVATIONS = ("unobserved", "bilinear", "amaze", "cache", "ambiguous")
 PRESENTERS = ("none", "cuda_direct", "cuda_retained", "cuda_bridge", "gl_compute", "bilinear", "unknown", "amaze_texture")
@@ -108,7 +114,7 @@ TAGS = ("start", "measured_session", "summary", "pace_unpaced", "pace_summary", 
 MARKER = re.compile(r"playback_smoke\.(" + "|".join(TAGS) + r")\b")
 VERBOSE = re.compile(r"playback_smoke\.(" + "|".join(TAGS) +
                      r"|swap_ring|swap_batch|gpu_window_swaps)\b|(gpu_window\.swap)\b")
-PREFIX = re.compile(r"^\[[0-9T:.Z-]+\] \[INFO\] \[[^]\r\n]+\] $")
+PREFIX = re.compile(r"^\[[0-9T:.Z-]+\] \[(INFO|WARNING)\] \[[^]\r\n]+\] $")
 # Time, level and thread: what stands before a message, whatever the level.
 MESSAGE = re.compile(r"(?:\[[^]\r\n]*\] ){3}")
 FIELD = re.compile(r' ([a-zA-Z0-9_]+)=("[^"\r\n]*"|[^\s"]*)(?= |$)')
@@ -148,13 +154,16 @@ def record_fields(line, offset):
     return fields, offset
 
 
-def record_at(line, marker):
+def record_at(line, marker, may_warn=None):
     """The record a line holds, read from the start of its message; both checkers select their records here. Text further on,
-    a quoted path for one, is never a record. A record at the start of a message must be framed as the app frames it."""
+    a quoted path for one, is never a record. A record at the start of a message must be framed as the app frames it: as
+    information, and the one record named may_warn also as a warning."""
     head = MESSAGE.match(line)
     match = marker.match(line, head.end() if head else 0)
     if match:
-        require(PREFIX.fullmatch(line[:match.start()]), "unexpected log framing")
+        framing = PREFIX.fullmatch(line[:match.start()])
+        require(framing and (framing[1] == "INFO" or may_warn and line.startswith(may_warn + " ", match.start())),
+                "unexpected log framing")
     return match
 
 
@@ -208,12 +217,13 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def presentation_window(summary, timing, n, clock, handed, cut_in, repaid):
+def presentation_window(summary, timing, n, clock, handed, kinds, cut_in, repaid):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates start where the first frame was counted and run to the close of the session, after
     the work that stopping does. They are only checked. What is reported runs from the first hand-over to Play stop. handed
-    holds the hand-over times on the Play clock, and is empty for a log without them. cut_in is the first source frame of the
+    holds the hand-over times on the Play clock, and is empty for a log without them. kinds holds the handoff_at_swap of each, and is
+    empty for a log that does not say it. cut_in is the first source frame of the
     cut, from 0, or None when it moved or the log does not say. repaid is the part of the app's catch-up made after the first count,
     or None when the log does not say. A figure the log cannot date is None, never a guess."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
@@ -253,11 +263,19 @@ def presentation_window(summary, timing, n, clock, handed, cut_in, repaid):
         if (after == 0 and counted > 1 and None not in (cut_in, position, repaid)
                 and cut_in != number(position) >= number(last)):
             timeline = round(max(0, moved - (catchup - repaid)) * 1_000_000 / counted, 3)
-    return dict(play_to_first_present_ms=lead / 1000 if handed else None, first_present_to_stop_ms=window / 1000 if handed else None,
-                window_end="play_stop" if handed else None, submitted_after_play_stop=after,
+    extra = {}
+    if handed and len(set(kinds)) != 1:
+        # The count and the travel stand: the app stops Play on the same thread, so a stop never falls between the two moments of a frame.
+        presented = None
+        extra["unknown_handoff_times"] = (
+            f"{sum(kinds)} of {n} hand-over times are the return of the swap, the others the return of the presenter" if kinds else
+            "the log does not say whether a hand-over time is the return of the swap or of the presenter")
+    return dict(play_to_first_present_ms=lead / 1000 if kinds else None, first_present_to_stop_ms=window / 1000 if kinds else None,
+                window_end="play_stop" if kinds else None, first_present_time=HANDOFF_TIMES[kinds[0]] if kinds else None,
+                submitted_after_play_stop=after,
                 presented_fps_after_first_present=presented, timeline_fps_after_first_present=timeline,
                 first_present_catchup_frames=catchup, native_fps=native / 1000,
-                configured_pace_fps=target / 1000, fps_override=summary["fps_override"] == "1")
+                configured_pace_fps=target / 1000, fps_override=summary["fps_override"] == "1", **extra)
 
 
 def p95(samples):
@@ -569,14 +587,14 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
     require(0 <= low <= high < number(summary.get("total_frames", "")), "invalid cut")
     n = number(summary.get("presented_frames", ""), 4096)
     require(n >= 2 and str(n) == header.get("rows") == header.get("seen"), "missing or capped rows")
-    require(header.get("cols") in (COLUMNS, CPU_COLUMNS, TIMED_COLUMNS), "unknown columns")
-    observed, timed = header["cols"] != COLUMNS, header["cols"] == TIMED_COLUMNS
+    require(header.get("cols") in (COLUMNS, CPU_COLUMNS, TIMED_COLUMNS, KIND_COLUMNS), "unknown columns")
+    observed, timed = header["cols"] != COLUMNS, header["cols"] in (TIMED_COLUMNS, KIND_COLUMNS)
     cpu = collections.Counter()
     expected_cpu = {0: "bilinear", 1: "amaze"}.get(engine_mode)
     if require_cpu_observations:
         require(observed and pipeline == "cpu" and expected_cpu, "missing CPU evidence or wrong route")
     required = {"session", "rows", "seen", "cols"}
-    clock, handed = None, []
+    clock, handed, kinds = None, [], []
     # Where the toolbar Stop seeks to is the cut-in of that moment. The start line holds the one of the Play start.
     # One moved and moved back stands where it stood, so the app also says whether it moved.
     moved = header.get("cut_in_moved")
@@ -613,6 +631,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         for row in rows:
             parts = row.split(",")
             require(len(parts) == header["cols"].count(",") + 1, "row shape")
+            if header["cols"] == KIND_COLUMNS:
+                kinds.append(number(parts.pop(), 1))
             if timed:
                 handed.append(number(parts.pop()))
             if observed:
@@ -707,7 +727,7 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
     repaid = check_side_records(side, shown, summary)
-    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, cut_in, repaid)
+    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, kinds, cut_in, repaid)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.

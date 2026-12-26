@@ -208,6 +208,43 @@ class GradeHeldThroughPlay(unittest.TestCase):
         refused = "gui_smoke.mid_session_exposure_change requested=1 applied=0 reason=invalid_at_ms"
         self.assertEqual(check(self.with_line(refused, 10), require_measured=True), expected)
 
+    def warned(self, line, at):
+        rows = self.with_line(line, at)
+        rows[at] = rows[at].replace("[INFO]", "[WARNING]")
+        return rows
+
+    def test_the_warning_of_an_invalid_exposure_setting_changes_nothing(self):
+        # The input of review finding A2 of 51d54655: AT_MS=abc, and AT_MS=500 with DELTA=abc. The app writes both as a warning.
+        step = "gui_smoke.mid_session_exposure_change"
+        for options in (dict(require_measured=True), dict(require_play_scale=True)):
+            whole = measured_trace()
+            whole[11] += " play_scale=1"
+            expected = check(whole, **options)
+            def warned(line, at, level="WARNING"):
+                prefix = whole[0].split("interaction_trace", 1)[0].replace("INFO", level)
+                return check([*whole[:at], prefix + line, *whole[at:]], **options)
+            for at in range(len(whole) + 1):
+                for reason in ("invalid_at_ms", "invalid_delta"):
+                    with self.subTest(at=at, reason=reason, options=options):
+                        self.assertEqual(warned(f"{step} requested=1 applied=0 reason={reason}", at), expected)
+                for fields in ("applied=1", "applied=00", "applied=", "requested=1", "applied=0 applied=1", "applied=0 APPLIED=1"):
+                    with self.subTest(at=at, fields=fields, options=options), self.assertRaises(ValueError):
+                        warned(f"{step} {fields}", at)
+            for level in ("ERROR", "CRITICAL", "DEBUG", "FATAL", "Warning", "WARN", "INFO WARNING", ""):
+                with self.subTest(level=level, options=options), self.assertRaisesRegex(ValueError, "log framing"):
+                    warned(f"{step} requested=1 applied=0", 13, level)
+            with self.assertRaisesRegex(ValueError, "log framing"):
+                warned(step + "-x applied=0", 13)
+
+    def test_no_other_record_may_be_a_warning(self):
+        for rows, options in ((trace(), {}), (measured_trace(), dict(require_measured=True))):
+            for i in range(len(rows)):
+                bad = [row.replace("[INFO]", "[WARNING]") if i == at else row for at, row in enumerate(rows)]
+                with self.subTest(i=i, options=options), self.assertRaisesRegex(ValueError, "log framing"):
+                    check(bad, **options)
+        with self.assertRaisesRegex(ValueError, "log framing"):
+            check(self.warned("interaction_trace event=look_assist.apply.result ok=1", 0), require_measured=True)
+
     def test_a_look_applied_or_switched_during_play_is_refused_and_not_before_it(self):
         expected = check(measured_trace(), require_measured=True)
         play = next(i for i, row in enumerate(measured_trace()) if "playback_smoke.start" in row)

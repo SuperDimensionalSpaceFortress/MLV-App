@@ -48,6 +48,29 @@ TEST(LogLineField, EveryCharacterThatCouldEndAFieldIsMapped)
     }
 }
 
+// PLAYBACK-FRAME-HANDOFF-LAND-1 r16 (adversary A3 on 51d54655): MLVAPP_FORCE_THREADS=8" went into the start line as it was. The two
+// offline playback readers take an unquoted value up to the first space or '"', so no code point may leave one of them in a value.
+TEST(LogLineField, NoCodePointLeavesASpaceOrAQuoteInAField)
+{
+    using log_line_field::fieldValue;
+    ASSERT_TRUE(fieldValue(QStringLiteral("8\"")) == QStringLiteral("8_"));
+    ASSERT_TRUE(fieldValue(QStringLiteral("\" scale_request=4 x=\"")) == QStringLiteral("__scale_request=4_x=_"));
+    ASSERT_TRUE(fieldValue(QStringLiteral("a=b'c")) == QStringLiteral("a=b'c"));
+    // what Python's \s takes, which the readers use
+    const QString ends = QString::fromUtf8("\t\n\v\f\r\x1c\x1d\x1e\x1f \"\xc2\x85\xc2\xa0\xe1\x9a\x80\xe2\x80\x80\xe2\x80\x81\xe2\x80\x82\xe2\x80\x83\xe2\x80\x84"
+                                           "\xe2\x80\x85\xe2\x80\x86\xe2\x80\x87\xe2\x80\x88\xe2\x80\x89\xe2\x80\x8a\xe2\x80\xa8\xe2\x80\xa9\xe2\x80\xaf\xe2\x81\x9f\xe3\x80\x80");
+    ASSERT_EQ(30, int(ends.size()));
+    int wrong = 0;
+    for (char32_t u = 0; u <= 0x10ffff; ++u)
+    {
+        const QString value = fieldValue(QStringLiteral("a") + QString::fromUcs4(&u, 1) + QStringLiteral("b"));
+        if (value.size() < 3 || !value.startsWith(QLatin1Char('a')) || !value.endsWith(QLatin1Char('b'))) ++wrong;
+        for (const QChar c : value)
+            if (ends.contains(c)) ++wrong;
+    }
+    ASSERT_EQ(0, wrong);
+}
+
 TEST(LogLineField, ASupplementaryFormatCharacterOrALoneSurrogateIsMapped)
 {
     // r3 (sol A3 and fable on #726): U+E0001 is two UTF-16 surrogate halves, and neither half is Other_Format, so a walk by code unit kept it.

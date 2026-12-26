@@ -76,8 +76,17 @@ struct Row
     int engineMode;
     Presenter texturePresenter;
     int cpuObservation = 0; // MLV_CPU_* for this render attempt only
-    std::int64_t handoffUs = 0; // when the presenter returned, on the clock of the Play start and stop
+    // On the clock of the Play start and stop: when the swap returned if the app painted at the submission, else when the
+    // presenter returned. handoffAtSwap says which. The two are different moments, so no rate may mix them.
+    std::int64_t handoffUs = 0;
+    bool handoffAtSwap = false;
 };
+
+// Whether a hand-over time is the return of this frame's own swap. The app takes over that very value, and keeps 0 for no swap.
+inline bool isSwapReturn( double handoffStageSeconds, double swapReturnStageSeconds )
+{
+    return swapReturnStageSeconds > 0.0 && handoffStageSeconds == swapReturnStageSeconds;
+}
 
 inline std::int64_t microseconds( double stageSeconds )
 {
@@ -156,7 +165,7 @@ public:
     // sequence of batch offsets and independently matched run/session binding.
     static const char *columns()
     {
-        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us";
+        return "serial,display,request,render_input,image_w,image_h,recon_texture_w,recon_texture_h,scale,pipeline,engine_mode,texture_presenter,cpu_observation,handoff_us,handoff_at_swap";
     }
 
     std::string batch( std::size_t first ) const
@@ -173,7 +182,8 @@ public:
                   + ',' + std::to_string( r.scale ) + ',' + std::to_string( r.pipeline )
                   + ',' + std::to_string( r.engineMode )
                   + ',' + std::to_string( static_cast<int>( r.texturePresenter ) )
-                  + ',' + std::to_string( r.cpuObservation ) + ',' + std::to_string( r.handoffUs );
+                  + ',' + std::to_string( r.cpuObservation ) + ',' + std::to_string( r.handoffUs )
+                  + ( r.handoffAtSwap ? ",1" : ",0" );
         }
         return data;
     }

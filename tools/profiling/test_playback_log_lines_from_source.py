@@ -30,6 +30,7 @@ def joined(literals):
 
 MAIN = source("MainWindow.cpp")
 WINDOW = source("GpuDisplayWindow.cpp")
+LOG_FIELD = source("LogLineField.h")
 SMOKE_FORMATS = [joined(m[1]) for text in (MAIN, WINDOW) for m in re.finditer(LITERAL, text)
                  if joined(m[1]).startswith("playback_smoke.")]
 
@@ -93,7 +94,7 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
     texture = pipeline == handoffs.PIPELINES[4]
     observations = observations or [2] * rows
     data = [f"{14 + i},{i},{i},{i},1808,2268,{'1808,2268' if texture else '0,0'},1,{handoffs.PIPELINES.index(pipeline)},1,"
-            f"{int(texture)},{0 if texture else observations[i]},{handed[i]}" for i in range(rows)]
+            f"{int(texture)},{0 if texture else observations[i]},{handed[i]},{int(texture)}" for i in range(rows)]
     out += [smoke("handoff_batch", first=i, data=";".join(data[i:i + 8])) for i in range(0, rows, 8)]
     if unpaced:
         header = joined(re.search(r'\*header\(\)\s*\{\s*return ((?:"[^"]*"\s*)+);', source("PlaybackPresentTrace.h"))[1])
@@ -248,9 +249,18 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         self.assertEqual(code[0], "if ( swapTelemetryEnabled() ) win->noteRealSwapAt( mlv_stage_timing_now() );")
         # Both log forms print the mark of the record itself.
         self.assertEqual(WINDOW.count("record.atReturn = atReturn;"), 1)
-        self.assertEqual(WINDOW.count(".arg( record.atReturn ? 1 : 0 );"), 1)
+        self.assertEqual(WINDOW.count(".arg( record.atReturn ? 1 : 0 )"), 1)
         self.assertEqual(WINDOW.count(".arg( r.atReturn ? 1 : 0 );"), 1)
         self.assertIn('data << QStringLiteral( "%1,%2,%3,%4,%5" )', WINDOW)
+
+    def test_without_the_record_the_swap_line_keeps_the_form_it_had(self):
+        # Review finding A4 of 51d54655. The first text is the one of master, and only the switch of the record adds the mark.
+        start = WINDOW.index('"gpu_window.swap session=%1')
+        line = WINDOW[start:WINDOW.index(";\n", start)]
+        self.assertEqual(joined(line[:line.index(" )\n")]), "gpu_window.swap session=%1 serial=%2 qpc_ms=%3 utc=%4 "
+                         "presented_serial=%5 presented_serial_valid=%6")
+        self.assertEqual([part.strip() for part in line.split("\n") if "atReturn" in part or "at_return" in part], [
+            '+ ( playback_frame_handoff::requested() ? QStringLiteral( " at_return=%1" ).arg( record.atReturn ? 1 : 0 ) : QString() )'])
 
     def test_the_smoke_runner_starts_the_app_without_an_inherited_switch(self):
         runner = (QT.parents[1] / "tools" / "profiling" / "run-release-gui-smoke.ps1").read_text(encoding="utf-8")
@@ -319,7 +329,7 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         app = audit(lines, pace="paced", require_stop_clock=True)["presentation_window"]
         self.assertEqual([app[k] for k in self.DATED], [13, 200, "play_stop", 4, 20, None])
         for unpaced in (False, True):
-            older = [re.sub(r",\d{6}(?=;|$)", "", line).replace(",handoff_us", "") if "handoff" in line else line
+            older = [re.sub(r",\d{6},[01](?=;|$)", "", line).replace(",handoff_us,handoff_at_swap", "") if "handoff" in line else line
                      for line in run(unpaced=unpaced)]
             app = audit(older, pace="unpaced" if unpaced else "paced", require_stop_clock=True)["presentation_window"]
             with self.subTest(unpaced=unpaced):
@@ -413,7 +423,11 @@ class RecordsOfOnePlayAgree(unittest.TestCase):
         self.assertLess(toggle.index(self.stop_stamp), write)
         self.assertRegex(toggle[write:], r"\{ notePlaybackSmokePresentedFrame\( frame, ready, context \); \} \);\s+finishPlaybackSmokeTelemetry\(")
         # The row takes the stamp of the hand-over itself. No clock is read for it.
-        self.assertRegex(MAIN, r"playback_frame_handoff::microseconds\( m_lastPlaybackPresentEndStageTime \)[^\n]*\n\s*\} \);")
+        # The kind of that stamp comes from the frame's own swap, which every presentation clears first.
+        self.assertRegex(MAIN, r"playback_frame_handoff::microseconds\( m_lastPlaybackPresentEndStageTime \),[^\n]*\n\s*playback_frame_handoff::"
+                               r"isSwapReturn\( m_lastPlaybackPresentEndStageTime, m_lastPresentTailTiming\.swap_return_stage_time \)\n\s*\} \);")
+        present = MAIN[:MAIN.index("double presentHandOffStageTime = 0.0;")]
+        self.assertIn("    m_lastPresentTailTiming = GpuPresentTailTiming();", present[present.rindex("\n}\n"):])
 
     stop_stamp = HandoffLinesOfTheCurrentSource.STAMP
 
@@ -568,6 +582,107 @@ class PreparationLinesOfTheCurrentSource(unittest.TestCase):
         for options in (dict(require_measured=True), dict(require_play_scale=True)):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.verify(unbound, **options)
+
+
+def writer(text, at):
+    """The level of the statement that holds this place: the last log call begun before it."""
+    return re.findall(r"\bq(Debug|Info|Warning|Critical)\(\)", text[:at])[-1]
+
+
+class TheReadersTakeTheLinesAsTheAppFramesThem(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r16, review findings A2 and A3 of 51d54655, and the sweep of every other record of the two readers."""
+
+    STRICT = (dict(require_measured=True), dict(require_play_scale=True))
+    BREAKS = LOG_FIELD[LOG_FIELD.index("inline bool breaksField( uint u )"):LOG_FIELD.index("// A value written as one field")]
+
+    def bound(self):
+        """The preparation lines with the grade binding, which PR 1089 adds to the app."""
+        digest = hashlib.sha256(b"0:120:6100:4;936:140:6200:5").hexdigest()
+        more = {"sample_start ": f" raw_fixes_enabled=1 inputs_sha256={'1' * 64}",
+                "sample_complete ": f" measured=1 open_generation=7 curve_sha256={digest} binding_sha256={'3' * 64}",
+                "play.triggered.end ": " open_generation=7 play_raw=1 play_iso=1 play_interp=1 play_alias=0 play_fullres=1 play_force_mean=0 "
+                                       f"play_disable_alias=0 play_scale=1 binding_sha256={'3' * 64}"}
+        lines = [line + "".join(text for name, text in more.items() if name in line)
+                 for line in PreparationLinesOfTheCurrentSource().lines()]
+        return [re.sub(r"curve_sha256=2{64}", "curve_sha256=" + digest, line) for line in lines]
+
+    def prepared(self, lines, **options):
+        return PreparationLinesOfTheCurrentSource().verify(lines, **options)
+
+    def test_a_refused_exposure_step_is_read_in_the_frame_the_app_gives_it(self):
+        found = [(m.start(), joined(m[1])) for m in re.finditer(LITERAL, MAIN) if joined(m[1]).startswith(preparation.EXPOSURE_STEP + " ")]
+        steps = [(writer(MAIN, at), fill(text, dict(applied=1))) for at, text in found]
+        self.assertEqual([(level, re.search(r"applied=\S+(?: reason=\S+)?", text)[0]) for level, text in steps], [
+            ("Warning", "applied=0 reason=invalid_at_ms"), ("Warning", "applied=0 reason=invalid_delta"), ("Info", "applied=1")])
+        lines = self.bound()
+        at = next(i for i, line in enumerate(lines) if "measured_session" in line) + 1
+        for options in self.STRICT:
+            expected = self.prepared(lines, **options)
+            for level, text in steps:
+                line = PREFIX.replace("INFO", level.upper()) + text
+                with self.subTest(line=text, options=options):
+                    if level == "Warning":
+                        self.assertEqual(self.prepared([*lines[:at], line, *lines[at:]], **options), expected)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "grade changed during Play"):
+                            self.prepared([*lines[:at], line, *lines[at:]], **options)
+
+    def test_every_other_record_of_the_readers_is_information(self):
+        levels = {}
+        for text in (MAIN, WINDOW):
+            for found in re.finditer(LITERAL, text):
+                name = re.match(r"playback_smoke\.(\w+) |(gpu_window\.swap) ", joined(found[1]))
+                if name:
+                    levels.setdefault(name[1] or name[2], set()).add(writer(text, found.start()))
+        # Three records are put together first and written later.
+        for name, text, statement in (("slip_summary", MAIN, "qInfo().noquote() << fields.join( QLatin1Char(' ') );"),
+                                      ("run_identity", MAIN, "qInfo().noquote() << log_line_field::runIdentityLine( identity );"),
+                                      ("swap_ring", WINDOW, "for ( const auto &line : lines ) qInfo().noquote() << line;")):
+            self.assertEqual(text.count(statement), 1, name)
+            levels[name] = {"Info"}
+        levels["swap_batch"] = levels["swap_ring"]
+        for name in (*handoffs.TAGS, "swap_ring", "swap_batch", "gpu_window_swaps", "gpu_window.swap"):
+            with self.subTest(name=name):
+                self.assertEqual(levels[name], {"Info"})
+        # Every event goes through one function.
+        event_writer = MAIN[MAIN.index("static void logInteractionEvent("):]
+        self.assertTrue(event_writer[:event_writer.index("\n}\n")].endswith("\n    qInfo().noquote() << message;"))
+        self.assertEqual(MAIN.count('"interaction_trace event='), 1)
+
+    def written(self, raw):
+        """An environment value as the app writes it. The single characters it maps are read from LogLineField.h; the classes it
+        names there are controls, spaces, separators, format characters and lone surrogates."""
+        import unicodedata
+        mapped = {m[1] for m in re.finditer(r"u == '(.)'", self.BREAKS)}
+        return "".join("_" if c in mapped or c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Cs", "Zs", "Zl", "Zp") else c
+                       for c in raw) or "unset"
+
+    def test_a_value_of_the_environment_is_one_field_for_both_readers(self):
+        # '8"' is the input of the review. Each value of the start line goes where the app prints an environment value.
+        clean, prepared = audit(run()), self.prepared(self.bound(), require_measured=True)
+        values = ['8"', '"', '"8"', '""', 'a"b"c', "8'", "a b", "a\tb", "a=b", "=", "x scale_request=4", '" scale_request=4 x="',
+                  "x\r\nscale_request=4", "x\x00y", "x\x1ay", "x\x7fy", "x\x85y", "x\xa0y", "x\u2028y", "x\ufeffy", "", " ", "%5", "(a.cpp:3)",
+                  "x (a.cpp:3)"]
+        names = re.findall(r"env_\w+(?==)", next(f for f in SMOKE_FORMATS if f.startswith("playback_smoke.start ")))
+        self.assertGreater(len(names), 15)
+        for raw in values:
+            value = self.written(raw)
+            for name in names:
+                def line_with(lines, text):
+                    return [re.sub(rf" {name}=\S*", lambda _: f" {name}={text}", line) if "playback_smoke.start " in line else line
+                            for line in lines]
+                with self.subTest(raw=raw, name=name):
+                    line = next(line for line in line_with(run(), value) if "playback_smoke.start " in line)
+                    fields, _ = handoffs.record_fields(line, line.index(" session="))
+                    self.assertEqual((fields[name], fields["scale_request"]), (value, "1"))
+                    self.assertEqual(audit(line_with(run(), value)), clean)
+                    self.assertEqual(self.prepared(line_with(self.bound(), value), require_measured=True), prepared)
+        # An older build wrote the quote as it was. Both readers refuse that line, as before.
+        for lines, read in ((run(), audit), (self.bound(), self.prepared)):
+            old = [re.sub(r" env_force_threads=\S*", ' env_force_threads=8"', line) for line in lines]
+            self.assertNotEqual(old, lines)
+            with self.assertRaisesRegex(ValueError, "invalid or duplicate field"):
+                read(old)
 
 
 if __name__ == "__main__":

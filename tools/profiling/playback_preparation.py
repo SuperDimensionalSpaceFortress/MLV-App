@@ -18,7 +18,9 @@ only begins, or the line of a trigger alone, does not end it.
 A printed curve must follow the app's own rules for each keyframe and lie inside
 the cut, in every mode. With the measured checks, these logged grade changes
 during Play refuse the run: the smoke exposure step, a look applied, a Look
-Assist box clicked. Other changes of the grade are not looked for.
+Assist box clicked. Other changes of the grade are not looked for. An exposure
+step that the app did not make (applied=0) changes nothing, also where the app
+warns that its setting is invalid.
 Compare the returned curve digest across legs separately.
 The binding includes live controls and can differ across debayer choices. No launch,
 writes, performance credit or inference of the actual rendering backend.
@@ -130,18 +132,19 @@ def verify(raw, digest, *, require_measured=False, require_play_scale=False):
     thread = None
     event, order = (MEASURED_EVENT, MEASURED_ORDER) if require_measured else (EVENT, ORDER)
     for line in physical_lines(raw):
-        match = record_at(line, event)
+        match = record_at(line, event, may_warn=EXPOSURE_STEP)
         if not match:
             continue
         prefix = line[:match.start()]
         tag = match[1] or match[0]
-        if tag in LOOK_CHANGES or tag == EXPOSURE_STEP:
-            # Before Play a look is applied in the ordinary course, and after its summary nothing is measured any more.
-            if len(rows) < len(order):
-                if tag == EXPOSURE_STEP:
-                    require(record_fields(line, match.end())[0].get("applied") == "0", "the grade changed during Play")
-                else:
-                    require(PLAY not in order[:len(rows)], "the grade changed during Play")
+        # Before Play a look is applied in the ordinary course, and after its summary nothing is measured any more.
+        if tag == EXPOSURE_STEP:
+            # A step the app refused is a warning. A step it made never is, so a warning of one is no line of the app.
+            if len(rows) < len(order) or " [WARNING] " in prefix:
+                require(record_fields(line, match.end())[0].get("applied") == "0", "the grade changed during Play")
+            continue
+        if tag in LOOK_CHANGES:
+            require(len(rows) == len(order) or PLAY not in order[:len(rows)], "the grade changed during Play")
             continue
         fields, _ = record_fields(line, match.end())
         current = prefix.rsplit("[", 1)[1]

@@ -3,7 +3,7 @@ import hashlib
 from pathlib import Path
 import unittest
 
-from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, PIPELINES, TIMED_COLUMNS, audit
+from tools.profiling.playback_handoffs import COLUMNS, CPU_COLUMNS, KIND_COLUMNS, PIPELINES, TIMED_COLUMNS, audit
 
 
 NONCE = "abc3" * 8
@@ -37,18 +37,21 @@ def log(n=9, pipeline=TEXTURE):
     return "".join(f"[2026-12-23T00:44:57.705Z] [INFO] [0x28288] playback_smoke.{t}\r\n" for t in tags)
 
 
-def dated(text, handed=None, stop=427, closed=427):
+def dated(text, handed=None, stop=427, closed=427, start=86, kinds=None):
     """The log with what the app adds to it: the Play clock from 86 ms, cut-in at the close, and when each frame was handed
-    over, in microseconds. log() counts frame i at 99 + 41 i ms; by default it was handed over 2 ms before that."""
+    over, in microseconds. log() counts frame i at 99 + 41 i ms; by default it was handed over 2 ms before that. kinds holds the
+    handoff_at_swap of each frame, all 1 by default; False writes the log of an app that does not say it."""
     times = iter(handed or [97_000 + 41_000 * i for i in range(9)])
+    marks = iter([] if kinds is False else kinds or [1] * 9)
     out = []
-    for line in text.replace(COLUMNS, TIMED_COLUMNS).splitlines(keepends=True):
+    for line in text.replace(COLUMNS, TIMED_COLUMNS if kinds is False else KIND_COLUMNS).splitlines(keepends=True):
         if "handoff_batch" in line:
             head, data = line.rstrip("\r\n").split(" data=")
-            line = head + " data=" + ";".join(f"{row},0,{next(times)}" for row in data.split(";")) + "\r\n"
+            line = head + " data=" + ";".join(f"{row},0,{next(times)}" + ("" if kinds is False else f",{next(marks)}")
+                                              for row in data.split(";")) + "\r\n"
         if "playback_smoke.handoffs " in line:
             out.append(line.split("playback_smoke.")[0] + "playback_smoke.slip_summary session=1 startup_catchup_after_first=0\r\n")
-        out.append(line.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 "
+        out.append(line.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms={start}.000 stop_qpc_ms={stop}.000 "
                                                        f"closed_qpc_ms={closed}.000 closed_cut_in=1 cut_in_moved=0 "))
     return "".join(out)
 
@@ -680,7 +683,8 @@ class PlaybackHandoffTests(unittest.TestCase):
         window = (root / "GpuDisplayWindow.cpp").read_text(encoding="utf-8")
         main = (root / "MainWindow.cpp").read_text(encoding="utf-8")
         self.assertIn("gpu_window.swap session=%1 serial=%2 qpc_ms=%3 utc=%4", window)
-        self.assertIn('presented_serial=%5 presented_serial_valid=%6 at_return=%7"', window)
+        self.assertIn('presented_serial=%5 presented_serial_valid=%6" )', window)
+        self.assertIn('QStringLiteral( " at_return=%1" )', window)
         stop = window.split("GpuDisplayWindow::swapTelemetrySnapshot()", 1)[1].split(
             "void GpuDisplayWindow::noteRealSwap()", 1)[0]
         self.assertLess(stop.index("g_swapTelemetrySessionActive = false;"), stop.index("::summarize("))
@@ -694,7 +698,7 @@ class PlaybackHandoffTests(unittest.TestCase):
         self.assertIn("task.gpuPresentationOptions.presentationSerial = task.requestSerial;", main)
         self.assertIn("playback_smoke.gpu_window_swaps session=%1", main)
         header = (root / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
-        self.assertIn('return "' + TIMED_COLUMNS + '";', header)
+        self.assertIn('return "' + KIND_COLUMNS + '";', header)
         self.assertIn("None = 0, CudaDirect, CudaRetained, CudaBridge, GlCompute, Bilinear, Unknown, AmazeTexture }", header)
         self.assertIn("batchSize = 8;", header)
         self.assertIn("limit = 4096;", header)
@@ -916,6 +920,80 @@ class ASwapIsDatedAtItsReturnOrItsTimeIsUnknown(unittest.TestCase):
         from tools.profiling import playback_handoffs
         for part in ("MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0", "at_return", "unknown_swap_times"):
             self.assertIn(part, playback_handoffs.__doc__)
+
+
+class AHandOverTimeSaysWhichMomentItIs(unittest.TestCase):
+    """PLAYBACK-FRAME-HANDOFF-LAND-1 r16, review finding A1 of 51d54655. The time is the return of the swap when the app paints at the
+    submission, and the return of the presenter otherwise."""
+
+    FIGURES = ("play_to_first_present_ms", "first_present_to_stop_ms", "window_end", "first_present_time", "presented_fps_after_first_present")
+
+    def window(self, text):
+        return inspect(text, require_stop_clock=True)["presentation_window"]
+
+    def review(self, kinds):
+        # Play starts at 87.000 and stops at 140.999. The swaps return at 99.500 and 140.500, the presenter at 100.000 and 140.900.
+        moments = ((100_000, 140_900), (99_500, 140_500))
+        handed = [moments[kind][i] for i, kind in enumerate(kinds or (1, 1))]
+        return dated(log(2), handed, 141, 141, 87, kinds).replace("stop_qpc_ms=141.000", "stop_qpc_ms=140.999")
+
+    def test_the_input_of_the_review(self):
+        for kind, expected in ((1, [12.5, 41.499, "play_stop", "swap_return", 24.097]),
+                               (0, [13, 40.999, "play_stop", "presenter_return", 24.391])):
+            with self.subTest(kind=kind):
+                app = self.window(self.review([kind, kind]))
+                self.assertEqual([app[name] for name in self.FIGURES], expected)
+                self.assertNotIn("unknown_handoff_times", app)
+
+    def test_two_kinds_in_one_log_give_no_rate(self):
+        for kinds, first in (([1, 0], [12.5, 41.499, "play_stop", "swap_return", None]),
+                             ([0, 1], [13, 40.999, "play_stop", "presenter_return", None])):
+            with self.subTest(kinds=kinds):
+                app = self.window(self.review(kinds))
+                self.assertEqual([app[name] for name in self.FIGURES], first)
+                self.assertEqual(app["submitted_after_play_stop"], 0)
+                self.assertEqual(app["unknown_handoff_times"],
+                                 "1 of 2 hand-over times are the return of the swap, the others the return of the presenter")
+
+    def test_a_log_that_does_not_say_the_kind_gives_no_window(self):
+        app = self.window(self.review(False))
+        self.assertEqual([app[name] for name in self.FIGURES], [None] * 5)
+        self.assertIn("does not say", app["unknown_handoff_times"])
+        for name in ("submitted_after_play_stop", "timeline_fps_after_first_present"):
+            self.assertEqual(app[name], self.window(self.review([1, 1]))[name])
+
+    def test_a_rate_is_the_one_of_its_kind_or_unknown(self):
+        # The oracle holds both moments of every frame. Whatever the mix, the rate is exact for one kind or it is null.
+        from fractions import Fraction
+        import random
+        rng = random.Random(1185)
+        for _ in range(400):
+            presenter = [97_000 + 41_000 * i for i in range(9)]
+            swap = [t - rng.randint(1, 9_000) for t in presenter]
+            kinds = [rng.randint(0, 1)] * 9 if rng.random() < .5 else [rng.randint(0, 1) for _ in range(9)]
+            handed = [(presenter, swap)[kind][i] for i, kind in enumerate(kinds)]
+            with self.subTest(handed=handed, kinds=kinds):
+                app = self.window(dated(log(), handed, kinds=kinds))
+                one = len(set(kinds)) == 1
+                self.assertEqual(app["presented_fps_after_first_present"],
+                                 round(float(Fraction(8 * 10**6, 427_000 - handed[0])), 3) if one else None)
+                self.assertEqual("unknown_handoff_times" in app, not one)
+                self.assertEqual(app["first_present_time"], ("presenter_return", "swap_return")[kinds[0]])
+                self.assertEqual(app["play_to_first_present_ms"], (handed[0] - 86_000) / 1000)
+
+    def test_every_row_says_it_in_one_digit(self):
+        for bad in ("2", "", "-1", "01", "1,1"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.window(self.review([1, 1]).replace("99500,1", "99500," + bad))
+
+    def test_the_help_and_the_app_say_the_same(self):
+        from tools.profiling import playback_handoffs
+        text = " ".join(playback_handoffs.__doc__.split())
+        self.assertIn("the time at which the swap returned when the app paints at the submission, and the time at which the presenter "
+                      "returned otherwise", text)
+        header = (Path(__file__).resolve().parents[2] / "platform" / "qt" / "PlaybackFrameHandoff.h").read_text(encoding="utf-8")
+        self.assertIn("when the swap returned if the app painted at the submission, else when the presenter returned",
+                      " ".join(header.replace("//", " ").split()))
 
 
 class ARepaintOfTheFrameFromBeforePlay(unittest.TestCase):
