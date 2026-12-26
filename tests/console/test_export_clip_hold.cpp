@@ -1175,10 +1175,11 @@ QStringList jobEndProblems( const QString &function )
     return problems;
 }
 
-// The functions exportHandler starts for a job, read from its text, so a new one is checked too.
+// The functions exportHandler starts for a job, read from its text, so a new one is checked too. A call on another object, as
+// m_pStatusDialog->startExportTime(), is no job.
 QStringList batchExportFunctions( const QString &source )
 {
-    static const QRegularExpression start( QStringLiteral( "\\b(startExport\\w*)\\(" ) );
+    static const QRegularExpression start( QStringLiteral( "(?<![\\w>.])(startExport\\w*)\\(" ) );
     QStringList names;
     for( auto it = start.globalMatch( codeOnly( functionBody( source, "void MainWindow::exportHandler( void )" ) ) ); it.hasNext(); )
         names << it.next().captured( 1 );
