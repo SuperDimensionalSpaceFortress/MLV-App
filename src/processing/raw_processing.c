@@ -709,6 +709,20 @@ unsigned long processingDebugFinalMatrixPrintCount(void)
     return __atomic_load_n(&g_processing_final_matrix_print_count, __ATOMIC_RELAXED);
 }
 
+/* Test seams (PROCESSING-GAMMA-TABLE-REBUILD-COUNT-1): how often each gamma table was filled. */
+static unsigned long g_processing_gamma_table_fill_count = 0;
+static unsigned long g_processing_gamma_gradient_table_fill_count = 0;
+
+unsigned long processingDebugGammaTableFillCount(void)
+{
+    return __atomic_load_n(&g_processing_gamma_table_fill_count, __ATOMIC_RELAXED);
+}
+
+unsigned long processingDebugGammaGradientTableFillCount(void)
+{
+    return __atomic_load_n(&g_processing_gamma_gradient_table_fill_count, __ATOMIC_RELAXED);
+}
+
 /* Because why compile a whole .o just for this? */
 #include "processing.c"
 /* Default image profiles */
@@ -1184,8 +1198,8 @@ processingObject_t * initProcessingObject()
     /* Default settings */
     processingSetWhiteBalance(processing, 6000.0, 0.0);
     processingSetBlackAndWhiteLevel(processing, 2048, 15000, 14); /* 14 bit! */
+    processingSetTransferFunction(processing, default_image_profiles[PROFILE_TONEMAPPED].transfer_function);
     processingSetExposureStops(processing, 0.0);
-    processingSetTransferFunction(processing, "pow(x/(1+x), 1/3.15)");
     processingSetGamma(processing, STANDARD_GAMMA);
     processingSetGammaGradient(processing, STANDARD_GAMMA);
     processingSetVibrance(processing, 1.0);
@@ -5753,16 +5767,28 @@ void processingSetGamma(processingObject_t * processing, double gammaValue)
     /* Exposure */
     double exposure_factor = pow(2.0, processing->exposure_stops);
     if (processing->exposure_stops < 0) exposure_factor = 1;
-    /* Precalculate the curve */
-    for (int i = 0; i < 65536; ++i)
+    if (processing->pre_calc_gamma_valid && processing->pre_calc_gamma_factor == exposure_factor)
     {
-        /* Tone mapping also (reinhard) */
-        double pixel = (double)i/65535.0;
-        pixel *= exposure_factor;
-        processing->x_value = pixel;
-        pixel = te_eval(processing->transfer_function) * 65535.0;
-        pixel = LIMIT16(pixel);
-        processing->pre_calc_gamma[i] = pixel;
+        /* Same transfer function and factor: the table stands. x ends where the loop leaves it. */
+        processing->x_value = exposure_factor;
+    }
+    else
+    {
+        processing->pre_calc_gamma_valid = 0;
+        __atomic_fetch_add(&g_processing_gamma_table_fill_count, 1, __ATOMIC_RELAXED);
+        /* Precalculate the curve */
+        for (int i = 0; i < 65536; ++i)
+        {
+            /* Tone mapping also (reinhard) */
+            double pixel = (double)i/65535.0;
+            pixel *= exposure_factor;
+            processing->x_value = pixel;
+            pixel = te_eval(processing->transfer_function) * 65535.0;
+            pixel = LIMIT16(pixel);
+            processing->pre_calc_gamma[i] = pixel;
+        }
+        processing->pre_calc_gamma_factor = exposure_factor;
+        processing->pre_calc_gamma_valid = 1;
     }
 
     /* So highlight reconstruction works */
@@ -5781,14 +5807,28 @@ void processingSetGammaGradient(processingObject_t * processing, double gammaVal
     /* Exposure */
     double exposure_factor = pow(2.0, processing->exposure_stops+processing->gradient_exposure_stops);
     if (processing->exposure_stops < 0) exposure_factor = 1;
-    /* Precalculate the curve */
-    for (int i = 0; i < 65536; ++i)
+    if (processing->pre_calc_gamma_gradient_valid && processing->pre_calc_gamma_gradient_factor == exposure_factor)
     {
-        /* Tone mapping also (reinhard) */
-        double pixel = (double)i/65535.0;
-        pixel *= exposure_factor;
-        processing->x_value = pixel;
-        processing->pre_calc_gamma_gradient[i] = (uint16_t)LIMIT16(65535.0 * te_eval(processing->transfer_function));
+        /* Same transfer function and factor: the table stands. x ends where the loop leaves it. */
+        processing->x_value = exposure_factor;
+    }
+    else
+    {
+        processing->pre_calc_gamma_gradient_valid = 0;
+        __atomic_fetch_add(&g_processing_gamma_gradient_table_fill_count, 1, __ATOMIC_RELAXED);
+        /* Precalculate the curve */
+        for (int i = 0; i < 65536; ++i)
+        {
+            /* Tone mapping also (reinhard) */
+            double pixel = (double)i/65535.0;
+            pixel *= exposure_factor;
+            processing->x_value = pixel;
+            /* LIMIT16 is a macro: evaluate the curve once, outside it */
+            pixel = 65535.0 * te_eval(processing->transfer_function);
+            processing->pre_calc_gamma_gradient[i] = (uint16_t)LIMIT16(pixel);
+        }
+        processing->pre_calc_gamma_gradient_factor = exposure_factor;
+        processing->pre_calc_gamma_gradient_valid = 1;
     }
 
     /* So highlight reconstruction works */
@@ -6117,9 +6157,9 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
         return NULL;
     }
 
-    /* The default setters in initProcessingObject (about 15 tinyexpr gamma-table
-     * builds) are overwritten below by *clone = *src, so only allocate. Exception:
-     * a source with no transfer function string leaves the clone with the default
+    /* The default setters in initProcessingObject (one tinyexpr build of each
+     * gamma table, and the other tables) are overwritten below by *clone = *src,
+     * so only allocate. Exception: a source with no transfer function string leaves the clone with the default
      * one that init compiles, so that case keeps the full init. */
     processingObject_t * clone = src->transfer_function_string
                                ? alloc_processing_object_buffers()
@@ -6157,6 +6197,9 @@ static processingObject_t * processingCloneForAnalysisOnce(const processingObjec
     }
 
     *clone = *src;
+    /* The first setter on a clone builds its gamma tables again */
+    clone->pre_calc_gamma_valid = 0;
+    clone->pre_calc_gamma_gradient_valid = 0;
 
     /* Rebind EVERY owned pointer to the clone's own buffers and clear all borrowed
      * scratch/context pointers BEFORE any fallible allocation or copy. If anything
@@ -7035,6 +7078,14 @@ int processingSetTransferFunction(processingObject_t * processing, char * functi
     te_variable * var = &processing->x_variable;
     te_expr * expression = te_compile(function_string, var, 1, NULL);
     if (expression == NULL) {free(function_string); return 1;}
+
+    /* Another function: both gamma tables are stale */
+    if (processing->transfer_function_string_formatted == NULL
+        || strcmp(processing->transfer_function_string_formatted, function_string) != 0)
+    {
+        processing->pre_calc_gamma_valid = 0;
+        processing->pre_calc_gamma_gradient_valid = 0;
+    }
 
     if (processing->transfer_function_string != NULL) free(processing->transfer_function_string);
     if (processing->transfer_function_string_formatted != NULL) free(processing->transfer_function_string_formatted);

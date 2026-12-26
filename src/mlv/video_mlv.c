@@ -2662,6 +2662,7 @@ static void mlv_copy_processed8_prefetch_processing_state(processingObject_t * d
     memcpy(dst->pre_calc_gamma,
            src->pre_calc_gamma,
            sizeof(dst->pre_calc_gamma));
+    dst->pre_calc_gamma_valid = 0; /* not built from dst's own transfer function and exposure */
     memcpy(dst->pre_calc_curve_r,
            src->pre_calc_curve_r,
            sizeof(dst->pre_calc_curve_r));

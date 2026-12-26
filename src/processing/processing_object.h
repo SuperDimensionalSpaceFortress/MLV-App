@@ -252,6 +252,12 @@ typedef struct {
     te_variable x_variable;
     te_expr * transfer_function;
 
+    /* The exposure factor each gamma table was built with; valid = 0: build it again */
+    uint8_t pre_calc_gamma_valid;
+    uint8_t pre_calc_gamma_gradient_valid;
+    double pre_calc_gamma_factor;
+    double pre_calc_gamma_gradient_factor;
+
 } processingObject_t;
 
 #endif
