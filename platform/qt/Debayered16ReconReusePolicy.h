@@ -76,6 +76,10 @@ enum class Debayered16HonourScaleRefusal : int
     UnsupportedDebayer,
     ScaleUnsupported,
     PrepWouldNotReduce,
+    /*! r3 (adversary r2 A4): AMaZE (1) and the reduced recon's dims (full / recon scale) are not even and at least
+     *  36 in both directions, or manual CA is on: the reduced AMaZE consumer
+     *  (getMlvRawFrameDebayeredFromReducedReconnedRaw16) would refuse it and the render would debayer full size. */
+    AmazeReducedGeometry,
     Count
 };
 
@@ -94,6 +98,7 @@ inline const char * debayered16HonourScaleRefusalName( Debayered16HonourScaleRef
     case Debayered16HonourScaleRefusal::UnsupportedDebayer: return "unsupported_debayer";
     case Debayered16HonourScaleRefusal::ScaleUnsupported: return "scale_unsupported";
     case Debayered16HonourScaleRefusal::PrepWouldNotReduce: return "prep_would_not_reduce";
+    case Debayered16HonourScaleRefusal::AmazeReducedGeometry: return "amaze_reduced_geometry";
     case Debayered16HonourScaleRefusal::Count: break;
     }
     return "unknown";
@@ -121,6 +126,8 @@ inline const char * debayered16HonourScaleRefusalReason( Debayered16HonourScaleR
         return "debayered16 reduced recon: preview scale is not 2, 4 or 8";
     case Debayered16HonourScaleRefusal::PrepWouldNotReduce:
         return "debayered16 reduced recon: the playback prep would not box-reduce this frame to the preview scale";
+    case Debayered16HonourScaleRefusal::AmazeReducedGeometry:
+        return "debayered16 reduced recon: AMaZE needs an even reduced width and height of at least 36 and manual CA off";
     case Debayered16HonourScaleRefusal::Count: break;
     }
     return "unknown";
@@ -150,7 +157,27 @@ struct Debayered16HonourScaleInputs
      *  4 times what the prep does with the x4 reduced debayer's output, so an x8
      *  frame the prep would leave at x4 is not admitted. */
     int prepFactor = 1;
+    /*! r3 (adversary r2 A4): the clip's full dims (getMlvWidth / getMlvHeight); 0 = not supplied, which refuses
+     *  AMaZE (its reduced geometry cannot be proven). */
+    int fullWidth = 0;
+    int fullHeight = 0;
+    /*! video->ca_red / ca_blue outside (-0.1, 0.1): the reduced AMaZE consumer keeps manual CA at full size. */
+    bool amazeManualCa = false;
 };
+
+/*! r3 (adversary r2 A4, r3 A1): the reduced AMaZE consumer's own acceptance test (video_mlv.c,
+ *  getMlvRawFrameDebayeredFromReducedReconnedRaw16) applied to the dims the reduced-recon PLANNER supplies
+ *  (video_mlv.c reduced plan: x2 crops the source to whole 8-row blocks, x4 to whole 16-row blocks, so the reduced
+ *  height is (full / (4 * reconScale)) * 4 and the width full / reconScale). AMaZE requires both dims even and >= 36,
+ *  with manual CA off. 1808x2268 at x4 is 452x564 (admitted); 1804x2268 at x4 is 451x564 (odd width, refused). */
+inline bool debayered16HonourScaleAmazeReducedGeometryOk( int fullWidth, int fullHeight, int reconScale,
+                                                          bool manualCa )
+{
+    if( manualCa || ( reconScale != 2 && reconScale != 4 ) || fullWidth <= 0 || fullHeight <= 0 ) return false;
+    const int w = fullWidth / reconScale;
+    const int h = ( fullHeight / ( 4 * reconScale ) ) * 4;
+    return w >= 36 && h >= 36 && ( w & 1 ) == 0 && ( h & 1 ) == 0;
+}
 
 inline bool debayered16HonourScaleKillSwitchSet( void )
 {
@@ -208,6 +235,10 @@ inline Debayered16HonourScaleRefusal debayered16HonourScaleRefusal( const Debaye
     const int targetReconScale = debayered16HonourScaleReducedReconScale( in.requestedScale );
     if( targetReconScale <= 1 ) return Debayered16HonourScaleRefusal::ScaleUnsupported;
     if( in.prepFactor != in.requestedScale ) return Debayered16HonourScaleRefusal::PrepWouldNotReduce;
+    if( in.debayerType == 1
+     && !debayered16HonourScaleAmazeReducedGeometryOk( in.fullWidth, in.fullHeight, targetReconScale,
+                                                       in.amazeManualCa ) )
+        return Debayered16HonourScaleRefusal::AmazeReducedGeometry;
     return Debayered16HonourScaleRefusal::None;
 }
 

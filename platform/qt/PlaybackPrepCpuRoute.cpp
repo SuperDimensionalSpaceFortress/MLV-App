@@ -46,6 +46,23 @@ const char * playbackPrepReducedKillSwitchName(void)
     return "MLVAPP_DISABLE_PLAYBACK_PREP_REDUCED";
 }
 
+namespace {
+/* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A4): the geometry playbackPrepBuildReducedConfig accepts for an output at
+ * outputScale of an mlvWidth x mlvHeight frame whose source is sourceWidth x sourceHeight at achievedScale
+ * (playbackPrepReducedSourceConfig's exactness check for a reduced source, the builder's validDims for the output). */
+bool playbackPrepReducedConfigGeometryOk(int sourceWidth, int sourceHeight, int mlvWidth, int mlvHeight,
+                                         int achievedScale, int outputScale)
+{
+    if ( achievedScale > 1
+      && ( sourceWidth * achievedScale != mlvWidth || sourceHeight * achievedScale != mlvHeight ) )
+        return false;   /* a padded or cropped reduced source has no exact config geometry */
+    if ( outputScale == 8 )
+        return mlvWidth >= 8 && mlvHeight >= 8 && mlvWidth % 4 == 0 && mlvHeight % 4 == 0;
+    return ( outputScale == 2 || outputScale == 4 )
+        && mlvWidth > 0 && mlvHeight > 0 && mlvWidth % outputScale == 0 && mlvHeight % outputScale == 0;
+}
+} // namespace
+
 PlaybackPrepReducedDecision playbackPrepDecideReduced(const PlaybackPrepReducedInputs & in)
 {
     PlaybackPrepReducedDecision d;
@@ -80,6 +97,16 @@ PlaybackPrepReducedDecision playbackPrepDecideReduced(const PlaybackPrepReducedI
       || ( d.residual == 2 ? ( in.sourceWidth < 2 || in.sourceHeight < 2 )
                            : ( in.sourceWidth % d.residual != 0 || in.sourceHeight % d.residual != 0 ) ) )
         return refuse(PlaybackPrepReducedRefusal::DimsNotDivisible);
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r2 (r1c A4): the residual-2 loosening (#1077) is only for an x8 frame from an
+     * exact x4 source; every admitted factor must have a config at its output geometry, or the full-size masks
+     * (gradient, vignette, Shadows/Highlights) are read with the reduced frame's stride. An odd-height x2 (full
+     * source 1808x2269, or its padded 904x1134 reduced recon) is refused here. */
+    {
+        const int mlvHeight = in.mlvHeight > 0 ? in.mlvHeight : in.sourceHeight * d.achievedScale;
+        if ( !playbackPrepReducedConfigGeometryOk(in.sourceWidth, in.sourceHeight, mlvWidth, mlvHeight,
+                                                  d.achievedScale, d.achievedScale * d.residual) )
+            return refuse(PlaybackPrepReducedRefusal::DimsNotDivisible);
+    }
     if ( in.shQuarterBlur && ( in.sourceWidth % 4 != 0 || in.sourceHeight % 4 != 0 ) )
         return refuse(PlaybackPrepReducedRefusal::ShQuarterDimsNotDivisible);
     d.factor = d.residual;
@@ -505,9 +532,12 @@ PlaybackPrepCpuRouteResult playbackPrepCpuRouteRun(PlaybackPrepCpuWorkspace & wo
         return workspace.scratch16(w, h);
     };
     const int factor = decision.factor;
+    /* r2 (r1c A4 sibling): the odd-dims x2 reduction is only for a config already at the output geometry (an x8
+     * frame from an x4 source); a full-geometry config builds only for exact multiples, so an odd frame never
+     * pays for a box reduction the config builder then refuses. */
     if ( factor > 1 && input16
-      && ( factor == 2 ? ( width >= 2 && height >= 2 )
-                       : ( width % factor == 0 && height % factor == 0 ) ) )
+      && ( ( factor == 2 && configAtOutputGeometry ) ? ( width >= 2 && height >= 2 )
+                                                     : ( width % factor == 0 && height % factor == 0 ) ) )
     {
         const int rw = width / factor;
         const int rh = height / factor;

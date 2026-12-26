@@ -359,6 +359,10 @@ typedef struct {
     uint32_t raw_uint16_prefetch_slot_generation[MLV_RAW_UINT16_PREFETCH_SLOTS];
     /* The LJ92 ms that produced each slot's frame, and whether any reader copied it since it was published. */
     double raw_uint16_prefetch_slot_decode_ms[MLV_RAW_UINT16_PREFETCH_SLOTS];
+    /* CPU-AUTO-RESOLUTION-CADENCE-1 r4 (adversary r4 A3): the part of that decode no consumer span has been charged
+     * for -- a prefetch WORKER's decode, until the first reader copies the slot; 0 for a slot a foreground reader
+     * stored (its decode is inside that reader's span) and after the first copy (it counts once). */
+    double raw_uint16_prefetch_slot_uncharged_ms[MLV_RAW_UINT16_PREFETCH_SLOTS];
     uint8_t raw_uint16_prefetch_slot_consumed[MLV_RAW_UINT16_PREFETCH_SLOTS];
     uint32_t raw_uint16_prefetch_next_slot;
     uint64_t raw_uint16_prefetch_decode_failures;

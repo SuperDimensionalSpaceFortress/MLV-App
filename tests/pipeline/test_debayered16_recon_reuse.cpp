@@ -987,6 +987,9 @@ Debayered16HonourScaleInputs admittedHonourScaleInputs(int scale)
     in.cpuPreviewRoute = true;
     in.requestedScale = scale;
     in.prepFactor = scale;
+    // r3 (adversary r2 A4): AMaZE needs the full dims; 1920x1080 is even and >= 36 at x2 / x4 / x8 (x4 recon).
+    in.fullWidth = 1920;
+    in.fullHeight = 1080;
     return in;
 }
 
@@ -1055,6 +1058,11 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
     expect(in, Debayered16HonourScaleRefusal::PrepWouldNotReduce);
     in = admittedHonourScaleInputs(4); in.prepFactor = 2;
     expect(in, Debayered16HonourScaleRefusal::PrepWouldNotReduce);
+    // r3 (adversary r2 A4): 1804x2268 AMaZE x8 -> x4 recon 451x567, odd: the reduced AMaZE consumer refuses it.
+    in = admittedHonourScaleInputs(8); in.debayerType = 1; in.fullWidth = 1804; in.fullHeight = 2268;
+    expect(in, Debayered16HonourScaleRefusal::AmazeReducedGeometry);
+    in.debayerType = 0;   /* bilinear has no geometry floor */
+    expect(in, Debayered16HonourScaleRefusal::None);
 
     DEBAYERED16_REUSE_TEST_SETENV(MLVAPP_CPU_DEBAYERED16_HONOUR_SCALE_ENV, "0");
     // Every other input admits, and an input that would refuse is never reached.
@@ -1088,6 +1096,71 @@ TEST(Debayered16ReconReuse, HonourScaleAdmissionNamesEveryRefusal)
     }
     ASSERT_EQ(static_cast<size_t>(Debayered16HonourScaleRefusal::Count), names.size());
     ASSERT_EQ(static_cast<size_t>(Debayered16HonourScaleRefusal::Count), reasons.size());
+}
+
+// CPU-AUTO-RESOLUTION-CADENCE-1 r3 (adversary r2 A4): property sweep. For AMaZE the admission equals the reduced
+// AMaZE consumer's own acceptance (video_mlv.c getMlvRawFrameDebayeredFromReducedReconnedRaw16), restated here as
+// an independent oracle: recon dims = full / reconScale (x8 -> x4 recon), both even and >= 36, |ca| < 0.1.
+// Bilinear is never refused on geometry. Unknown full dims refuse AMaZE.
+TEST(Debayered16ReconReuse, HonourScaleAmazeAdmissionMatchesTheReducedConsumer)
+{
+    HonourScaleSwitchGuard guard;
+    // r3 (adversary r3 A1): the consumer sees the PLANNER's dims, not full / reconScale: the planner crops the source
+    // height to whole blocks of 8 rows (x2) or 16 rows (x4) before reducing (video_mlv.c reduced plan, source_h).
+    const auto consumerAccepts = [](int fullW, int fullH, int reconScale, double caRed, double caBlue) {
+        const int block = reconScale == 2 ? 8 : 16;
+        const int sourceH = (fullH / block) * block;
+        const int outW = fullW / reconScale;
+        const int outH = sourceH / reconScale;
+        return !(outW < 36 || outH < 36 || (outW & 1) != 0 || (outH & 1) != 0
+                 || caRed <= -0.1 || caRed >= 0.1 || caBlue <= -0.1 || caBlue >= 0.1);
+    };
+    int admitted = 0;
+    int refused = 0;
+    for (const int scale : { 2, 4, 8 })
+    {
+        const int reconScale = debayered16HonourScaleReducedReconScale(scale);
+        for (int w = 60; w <= 420; w += 7)
+        {
+            for (int h = 60; h <= 420; h += 11)
+            {
+                for (const double ca : { 0.0, 0.05, 0.1, -0.1, -0.09 })
+                {
+                    Debayered16HonourScaleInputs in = admittedHonourScaleInputs(scale);
+                    in.debayerType = 1;
+                    in.fullWidth = w;
+                    in.fullHeight = h;
+                    in.amazeManualCa = ca <= -0.1 || ca >= 0.1;
+                    const bool expect = consumerAccepts(w, h, reconScale, ca, 0.0);
+                    const Debayered16HonourScaleRefusal got = debayered16HonourScaleRefusal(in);
+                    ASSERT_EQ(expect, got == Debayered16HonourScaleRefusal::None);
+                    if (!expect) ASSERT_TRUE(got == Debayered16HonourScaleRefusal::AmazeReducedGeometry);
+                    expect ? ++admitted : ++refused;
+                    in.debayerType = 0;
+                    ASSERT_TRUE(debayered16HonourScaleRefusal(in) == Debayered16HonourScaleRefusal::None);
+                }
+            }
+        }
+    }
+    std::printf("[debayered16-honour-scale] AMaZE geometry sweep: admitted=%d refused=%d\n", admitted, refused);
+    ASSERT_TRUE(admitted > 0 && refused > 0);
+    Debayered16HonourScaleInputs unknown = admittedHonourScaleInputs(4);
+    unknown.debayerType = 1;
+    unknown.fullWidth = 0;
+    ASSERT_TRUE(debayered16HonourScaleRefusal(unknown) == Debayered16HonourScaleRefusal::AmazeReducedGeometry);
+    // r3 (adversary r3 A1) rows: 1808x2268 at x4 / x8 is planned 452x564 (2256 source rows) and admitted;
+    // 1920x146 at x2 is planned 960x72 (144 source rows) and admitted; 1804x2268 stays refused (451 is odd).
+    for (const int scale : { 4, 8 })
+    {
+        Debayered16HonourScaleInputs row = admittedHonourScaleInputs(scale);
+        row.debayerType = 1; row.fullWidth = 1808; row.fullHeight = 2268;
+        ASSERT_TRUE(debayered16HonourScaleRefusal(row) == Debayered16HonourScaleRefusal::None);
+        row.fullWidth = 1804;
+        ASSERT_TRUE(debayered16HonourScaleRefusal(row) == Debayered16HonourScaleRefusal::AmazeReducedGeometry);
+    }
+    Debayered16HonourScaleInputs x2 = admittedHonourScaleInputs(2);
+    x2.debayerType = 1; x2.fullWidth = 1920; x2.fullHeight = 146;
+    ASSERT_TRUE(debayered16HonourScaleRefusal(x2) == Debayered16HonourScaleRefusal::None);
 }
 
 // CPU-SCALE8-CONSUMER-SCOPE-1 G2: an honoured x8 debayered16 frame is reconstructed at x4 and the

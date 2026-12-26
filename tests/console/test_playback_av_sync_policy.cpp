@@ -804,7 +804,8 @@ TEST( PlaybackAvSyncPolicy, R10_MainWindowWiring )
                                       QStringLiteral( "void MainWindow::applyEffectiveDualIsoPlaybackSettings( void )" ) );
     ASSERT_TRUE( play.contains( QStringLiteral( "m_avSync.clearAnchor();" ) ) );
     ASSERT_TRUE( play.indexOf( QStringLiteral( "m_avSync.clearAnchor();" ) ) < play.indexOf( QStringLiteral( "if( !doesMlvHaveAudio( m_pMlvObject ) )" ) ) );
-    // the discontinuities are flagged (3 original + 1 CPU auto-resolution step)
+    // the discontinuities are flagged
+    // CPU-AUTO-RESOLUTION-CADENCE-1: the CPU auto-scale controller's step is the fourth quality change
     ASSERT_EQ( 4, source.count( QStringLiteral( "m_avSync.noteDiscontinuity( playback_av_sync::Cause::QualityChange );" ) ) );
     // the enable switch is resolved once
     ASSERT_EQ( 1, source.count( QStringLiteral( "playback_av_sync::enabledFor(" ) ) );
