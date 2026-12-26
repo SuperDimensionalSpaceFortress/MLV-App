@@ -179,8 +179,11 @@ const qint64 kPartialRemovalStepMs = 50;
  * encoder created no replacement, so the receipt must not say none (r8 adversary A2 on 9221e0ac). Its answer describes
  * the moment it ran, so it is called right where the receipt line is written, never earlier (r15).
  * RENDER-DEBAYER-FAILURE-BLACK-FRAME-1 (sol r4): on Windows a program that has the file open without delete sharing (a virus
- * scanner) makes the removal fail for as long as it does, usually a moment. So a failed removal is tried again every 50 ms;
- * the last try starts at most 2 s after the first. The first try does not wait. */
+ * scanner) makes the removal fail for as long as it does, usually a moment. So a failed removal is tried again every 50 ms.
+ * The first try does not wait and has no condition. The clock is read after every failed try and again after every wait, and
+ * once it says that more than 2 s have passed since the first try, no further removal starts (sol r5: a wait can end late). A
+ * removal or an existence check that is already running then cannot be interrupted and finishes. Accepted limit: a file that
+ * another program puts at this path between two tries, after it moved this run's own partial away, is removed like the partial. */
 QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemoved = false)
 {
     if( partialPath.isEmpty() ) return QString();
@@ -192,6 +195,7 @@ QString removeRenderedPartial(const QString &partialPath, bool stalePartialRemov
         const qint64 left = kPartialRemovalBoundMs - ( s_partialRemovalClock->nowMs() - start );
         if( left <= 0 ) break;
         s_partialRemovalClock->sleepMs( static_cast<int>( qMin( left, kPartialRemovalStepMs ) ) );
+        if( s_partialRemovalClock->nowMs() - start > kPartialRemovalBoundMs ) break;
     }
     BatchLogger::err(QStringLiteral("[BATCH] WARNING RENDER_PARTIAL_KEPT path=%1 (could not be removed)\n")
         .arg(partialPath));

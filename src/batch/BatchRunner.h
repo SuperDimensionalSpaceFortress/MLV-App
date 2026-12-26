@@ -87,8 +87,8 @@ public:
      * existing final is never removed first, so a stop or a failed rename leaves the old final whole. */
     static bool publishRenderedOutput( const QString &partialPath, const QString &finalPath );
     /* RENDER-DEBAYER-FAILURE-BLACK-FRAME-1: the clock of the partial's removal (removeRenderedPartial), and a way to call
-     * that removal alone, for tests. nowMs is read once before the first try and once after every failed try. A null
-     * clock is the real one again; the caller keeps the clock alive while it is set. */
+     * that removal alone, for tests. nowMs is read once before the first try, once after every failed try and once after
+     * every wait. A null clock is the real one again; the caller keeps the clock alive while it is set. */
     struct PartialRemovalClock { qint64 (*nowMs)(); void (*sleepMs)( int ms ); };
     static void setPartialRemovalClockForTests( const PartialRemovalClock *clock );
     static QString removeRenderedPartialForTests( const QString &partialPath );
