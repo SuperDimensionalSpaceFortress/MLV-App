@@ -599,6 +599,7 @@ HEADERS += MainWindow.h \
     NoScrollSpinBox.h \
     NoScrollComboBox.h \
     TranscodeDialog.h \
+    TranscodeJobRunner.h \
     CrossElement.h \
     BadPixelFileHandler.h \
     ../../src/processing/tinyexpr/tinyexpr.h \

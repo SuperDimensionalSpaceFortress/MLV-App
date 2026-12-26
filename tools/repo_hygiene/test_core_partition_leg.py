@@ -5474,9 +5474,14 @@ class PlaybackWorkerThreadsEvidenceTests(unittest.TestCase):
             with self.subTest(case=name):
                 v = self.verdict(self.CAPPED, self.log(self.start("8") + tail), self.PROOF)
                 self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
-                self.assertIn("DUPLICATE_START_FIELD", v["reason"])
+                # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r7 (HUB RULING 20261214T0259Z; adversary pass 8 A3 on c9c6c02d): a bare `|` token is not the
+                # app's exact line shape, so the folded line is START_RECORD_NOT_EXACT (still refused), not a duplicate of one exact record
+                self.assertIn("START_RECORD_NOT_EXACT" if "|" in tail else "DUPLICATE_START_FIELD", v["reason"])
         v = self.verdict(self.CAPPED, self.log(self.start("12") + " env_force_singlethread=0 worker_threads=8"), self.PROOF)
-        self.assertEqual((v["observed"], v["verdict"]), (12, "HONOURED"), "a value with a Unicode space stays inside its own field")
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r3 (hub ruling (a) on r2 pass 4 A4): the line above holds a U+00A0 between the two fields, so the
+        # record is UNREADABLE whole, never split one way or the other: the worker count is refused, not read as the first value
+        self.assertEqual((v["verdict"], v["blocks"]), ("NOT_HONOURED", True), v)
+        self.assertIn("START_RECORD_UNREADABLE_CHARACTER", v["reason"])
 
     def test_an_empty_valued_duplicate_is_refused_in_either_order_and_case(self) -> None:
         # r3 (sol ADV-A2 on #726, CR 6538542792): `worker_threads=12 worker_threads=` returned duplicates=[] and HONOURED because the reader skipped an empty
@@ -5484,13 +5489,20 @@ class PlaybackWorkerThreadsEvidenceTests(unittest.TestCase):
         for name, line in (("empty after", self.start("12") + " worker_threads="), ("empty before", self.start("12").replace("worker_threads=12", "worker_threads= worker_threads=12")),
                            ("empty upper case after", self.start("12") + " WORKER_THREADS="),
                            ("empty upper case before", self.start("12").replace("worker_threads=12", "WORKER_THREADS= worker_threads=12")),
-                           ("empty before a location suffix", self.start("12") + " worker_threads= (C:/build (x)/MainWindow.cpp:25848)")):
+                           ("empty before a location suffix", self.start("12") + " worker_threads= (C:/build x/MainWindow.cpp:25848)")):
             with self.subTest(case=name):
                 v = self.verdict(self.CAPPED, self.log(line), self.PROOF)
                 self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
                 self.assertIn("DUPLICATE_START_FIELD", v["reason"])
-        v = self.verdict(self.CAPPED, self.log("[2026-10-31T00:00:00.000Z] [INFO] [0x1] " + self.start("12") + " (C:/build (x)/MainWindow.cpp:25848)"), self.PROOF)
+        v = self.verdict(self.CAPPED, self.log("[2026-10-31T00:00:00.000Z] [INFO] [0x1] " + self.start("12") + " (C:/build x/MainWindow.cpp:25848)"), self.PROOF)
         self.assertEqual((v["observed"], v["verdict"]), (12, "HONOURED"), "one genuine count with a location suffix still honours")
+        # VENUE-TEAM-PARTITION-OFF-F4A-CONTRACT-1 r8 (forced companion of r7 pass 8 A4 on c9c6c02d: a location path holds no second ` (`, so body text can
+        # never pass as the path): the same rows with a `(x)` directory read START_RECORD_NOT_EXACT, refused, never HONOURED
+        for line in (self.start("12") + " worker_threads= (C:/build (x)/MainWindow.cpp:25848)", self.start("12") + " (C:/build (x)/MainWindow.cpp:25848)"):
+            with self.subTest(case=line[-40:]):
+                v = self.verdict(self.CAPPED, self.log(line), self.PROOF)
+                self.assertEqual((v["observed"], v["verdict"], v["blocks"]), (None, "NOT_HONOURED", True), v)
+                self.assertIn("START_RECORD_NOT_EXACT", v["reason"])
 
     def test_only_a_recognised_failure_terminal_may_omit_the_proof(self) -> None:
         # adversary r1 A1 (2166f68a): a summary with no result, or a result that is not exactly a capture or a known failure terminal, skipped the proof
