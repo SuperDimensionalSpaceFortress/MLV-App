@@ -5850,7 +5850,8 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 function Get-CimInstance {
                     [CmdletBinding()] param([Parameter(Position = 0)][string]$ClassName, [string]$Filter)
                     Step-RsClock $script:RsOpCost
-                    if ($Filter -ceq 'ParentProcessId=4000') { return @(4001, 4002, 4003, 4004 | ForEach-Object { [pscustomobject]@{ ProcessId = $_ } }) }
+                    # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1: a listed row is a child only with a creation time at or after its parent's.
+                    if ($Filter -ceq 'ParentProcessId=4000') { return @(4001, 4002, 4003, 4004 | ForEach-Object { [pscustomobject]@{ ProcessId = $_; CreationDate = $t0.AddSeconds(1) } }) }
                     return @()
                 }
                 function Get-ProcessIdentity { param([int]$ProcessId) Step-RsClock $script:RsOpCost; return [pscustomobject]@{ exists = $true; processId = $ProcessId; startEpochMs = 1 } }
@@ -5873,11 +5874,19 @@ try { $out = @(Add-LeaseSlotSnapshot -JobId 'jB4a' -Phase 'request') } catch { $
                 $script:QuietLease = $lease; $script:QuietLeaseWaiting = $null; $script:LeaseBatch = $null
                 $hasOnEach = (Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('OnEach')
                 $slices = [System.Collections.Generic.List[object]]::new()
-                # Slice lengths (walk + 5 s wait): 70-90 s, the 90 s ones twice; 9 clock steps per walk (5 CIM queries, 4 identities).
+                # Slice lengths (walk + 5 s wait): 70-90 s, the 90 s ones twice. Clock steps per walk: 5 CIM queries (an agent before
+                # ULTRA-MAGNUS-AGENT-WALK-CREATION-ORDER-1 takes no parent start and also reads 4 identities: 9).
+                $walkArgs = @{ ParentProcessId = 4000 }
+                $opsPerWalk = 9.0
+                if ((Get-Command Get-DescendantProcessIdentities).Parameters.ContainsKey('ParentStartEpochMs')) {
+                    $walkArgs.ParentStartEpochMs = [DateTimeOffset]::new($t0).ToUnixTimeMilliseconds()
+                    $opsPerWalk = 5.0
+                }
+                if ($hasOnEach) { $walkArgs.OnEach = { Invoke-QuietLeaseRenewTick } }
                 foreach ($target in @(70, 90, 80, 75, 90, 85, 72, 88)) {
                     $sliceStart = Get-Date
-                    $script:RsOpCost = ($target - 5) / 9.0
-                    $walk = if ($hasOnEach) { @(Get-DescendantProcessIdentities -ParentProcessId 4000 -OnEach { Invoke-QuietLeaseRenewTick }) } else { @(Get-DescendantProcessIdentities -ParentProcessId 4000) }
+                    $script:RsOpCost = ($target - 5) / $opsPerWalk
+                    $walk = @(Get-DescendantProcessIdentities @walkArgs)
                     Invoke-QuietLeaseRenewTick
                     $gap = Get-QuietLeaseRenewOkGapSec -Lease $lease
                     Step-RsClock 5
