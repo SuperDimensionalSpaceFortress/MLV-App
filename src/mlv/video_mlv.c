@@ -1314,23 +1314,20 @@ static uint64_t mlv_render_mutable_state_fingerprint(mlvObject_t * video)
     return hash;
 }
 
-/* The receipt's four raw-fix flags. A render judges them once and keeps that choice, so when one is edited meanwhile its
- * picture may lack the edit, while a signature taken after the edit has it. Such a picture is returned but not cached,
- * and the next request renders again. An entry point samples this before the signature it looks up, and compares it
- * after the signature it stores under. */
-static uint64_t mlv_receipt_fix_flags_fingerprint(const mlvObject_t * video)
+/* How often the receipt's four raw-fix flags have changed. A picture made while one changed may have the edit or lack it,
+ * whatever the flags say afterwards: a flag switched on and back off reads the same as before. Such a picture is returned
+ * but not cached, and the next request renders again. An entry point samples this before the signature it looks up, and
+ * compares it after the signature it stores under. */
+static uint64_t mlv_receipt_fix_flag_changes(mlvObject_t * video)
 {
-    uint64_t hash = MLV_FNV1A_OFFSET_BASIS;
-    const llrawprocObject_t * shared = video ? video->llrawproc : NULL;
-    if (!shared)
+    if (!video || !video->llrawproc)
     {
-        return hash;
+        return 0;
     }
-    hash = mlv_hash_bytes(hash, &shared->focus_pixels, sizeof(shared->focus_pixels));
-    hash = mlv_hash_bytes(hash, &shared->bad_pixels, sizeof(shared->bad_pixels));
-    hash = mlv_hash_bytes(hash, &shared->vertical_stripes, sizeof(shared->vertical_stripes));
-    hash = mlv_hash_bytes(hash, &shared->pattern_noise, sizeof(shared->pattern_noise));
-    return hash;
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    const uint64_t changes = video->llrawproc->fix_flag_changes;
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+    return changes;
 }
 
 /* For a returned 8-bit picture that is not cached: the frame's consumers read these fields after the render. */
@@ -2876,6 +2873,7 @@ static void mlv_processed8_prefetch_note_request(mlvObject_t * video,
                                                  uint64_t frameIndex,
                                                  int threads,
                                                  uint64_t stateSignature,
+                                                 uint64_t fixFlagChanges,
                                                  int scaleFactor)
 {
     pthread_mutex_lock(&video->processed8_prefetch_mutex);
@@ -2921,6 +2919,7 @@ static void mlv_processed8_prefetch_note_request(mlvObject_t * video,
     video->processed8_prefetch_request_frame = frameIndex;
     video->processed8_prefetch_request_threads = threads;
     video->processed8_prefetch_request_scale = scaleFactor;
+    video->processed8_prefetch_request_fix_flag_changes = fixFlagChanges;
     video->processed8_prefetch_request_pending = 1;
     /* Broadcast: the cond has several distinct-predicate waiters, and a signal
      * absorbed by a test waiter would strand the worker with pending=1. */
@@ -2935,6 +2934,7 @@ typedef struct
     uint64_t baseFrame;
     int threads;
     uint64_t stateSignature;
+    uint64_t fixFlagChanges; /* sampled before stateSignature, see mlv_receipt_fix_flag_changes */
     uint32_t generation;
     uint64_t rgb_frame_size;
     uint32_t offsetStart;
@@ -3097,6 +3097,7 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
                   task->scaleFactor);
         const int phase4bPath = renderOk ? mlv_phase4bv2_last_path_taken() : 0;
         const int phase4bYCropRows = renderOk ? mlv_phase4bv3_last_y_crop_rows() : 0;
+        const int fixFlagsKept = mlv_receipt_fix_flag_changes(task->video) == task->fixFlagChanges;
 
         int debugStored = 0;
         pthread_mutex_lock(&task->video->processed8_prefetch_mutex);
@@ -3115,6 +3116,7 @@ static void mlv_processed8_prefetch_execute_task(const mlv_processed8_prefetch_t
             pthread_cond_broadcast(&task->video->processed8_prefetch_cond);
         }
         if (renderOk
+            && fixFlagsKept
             && !task->video->processed8_prefetch_stop
             && task->generation == task->video->processed8_prefetch_generation
             && !mlv_processed_frame_8bit_cache_contains_locked_with_scale(task->video,
@@ -3211,6 +3213,7 @@ static void * mlv_processed8_prefetch_thread_main(void * opaque)
         int threads = video->processed8_prefetch_request_threads;
         int taskScale = requestScale;
         uint64_t stateSignature = video->processed8_prefetch_last_state_signature;
+        uint64_t fixFlagChanges = video->processed8_prefetch_request_fix_flag_changes;
         uint32_t generation = video->processed8_prefetch_generation;
         if (prefetchProcessing && video->processed8_prefetch_processing)
         {
@@ -3227,6 +3230,7 @@ static void * mlv_processed8_prefetch_thread_main(void * opaque)
             .baseFrame = baseFrame,
             .threads = threads,
             .stateSignature = stateSignature,
+            .fixFlagChanges = fixFlagChanges,
             .generation = generation,
             .rgb_frame_size = rgb_frame_size,
             .offsetStart = 1,
@@ -7928,7 +7932,8 @@ static int mlv_render_scaled_rgb16(mlvObject_t * video,
 int mlvRenderScaledRgb16ForTesting(mlvObject_t * video, uint64_t frameIndex,
                                    uint16_t * outputFrame, int scaleFactor, int threads)
 {
-    if (scaleFactor != 2 && scaleFactor != 4 && scaleFactor != 8) return 0;
+    /* also a scale the clip's size does not allow: the kernels then write nothing, and say nothing */
+    if (scaleFactor <= 1 || mlv_effective_playback_scale_factor(video, scaleFactor) != scaleFactor) return 0;
     return mlv_render_scaled_rgb16(video, frameIndex, outputFrame, scaleFactor, threads);
 }
 
@@ -9070,7 +9075,8 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
                                                    int threads,
                                                    int scaleFactor,
                                                    int store_processed16_cache,
-                                                   uint64_t precomputed_signature)
+                                                   uint64_t precomputed_signature,
+                                                   uint64_t precomputed_fix_changes)
 {
     const double total_start = mlv_stage_timing_now();
     g_mlv_phase4bv2_path_taken = 0;
@@ -9112,7 +9118,10 @@ static void getMlvProcessedFrame16_with_scale_impl(mlvObject_t * video,
     uint64_t rgb_frame_size = (uint64_t)height * width * 3;
     uint64_t requested_signature = 0;
     uint64_t entry_state_fingerprint = 0;
-    const uint64_t entry_fix_flags = mlv_receipt_fix_flags_fingerprint(video);
+    /* A precomputed signature is as old as its own sample, so that sample counts here, not a newer one. */
+    const uint64_t entry_fix_changes = precomputed_signature
+        ? precomputed_fix_changes
+        : mlv_receipt_fix_flag_changes(video);
     if (store_processed16_cache)
     {
         /* Round-4 item R4-1: the playback 8-bit entry already computed this
@@ -9409,7 +9418,7 @@ processed16_store:
             : mlv_processed_frame_signature_with_scale(video,
                                                        frameIndex,
                                                        normalizedScale);
-        const int cacheable = mlv_receipt_fix_flags_fingerprint(video) == entry_fix_flags;
+        const int cacheable = mlv_receipt_fix_flag_changes(video) == entry_fix_changes;
         uint16_t * processed_cache = !cacheable
             ? NULL
             : mlv_ensure_u16_buffer(&video->rgb_processed_current_frame,
@@ -9459,7 +9468,8 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
                                               int threads,
                                               int scaleFactor,
                                               int store_processed16_cache,
-                                              uint64_t precomputed_signature)
+                                              uint64_t precomputed_signature,
+                                              uint64_t precomputed_fix_changes)
 {
     processingObject_t * dng_override = mlv_create_dng_frame_processing_override(video, frameIndex);
     processingObject_t * prev_override = NULL;
@@ -9469,7 +9479,7 @@ static void getMlvProcessedFrame16_with_scale(mlvObject_t * video,
         precomputed_signature = 0;
     }
     getMlvProcessedFrame16_with_scale_impl(video, frameIndex, outputFrame, threads, scaleFactor,
-                                           store_processed16_cache, precomputed_signature);
+                                           store_processed16_cache, precomputed_signature, precomputed_fix_changes);
     if (dng_override)
     {
         mlvSetThreadLocalProcessingOverride(prev_override);
@@ -9483,7 +9493,7 @@ void getMlvProcessedFrame16(mlvObject_t * video, uint64_t frameIndex, uint16_t *
     /* r5 (adversary 22d1a0a7 A1): the render entry (BatchRunner.cpp export loop, CdngSequenceExport.cpp, the GUI
      * exports). Every llrawproc run this thread makes inside the call carries the render-decode mark. */
     ++g_mlv_render_decode_depth;
-    getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, 1, 1, 0);
+    getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, 1, 1, 0, 0);
     --g_mlv_render_decode_depth;
 }
 
@@ -9495,7 +9505,7 @@ void getMlvProcessedFrame16Scaled(mlvObject_t * video,
                                   int threads,
                                   int scaleFactor)
 {
-    getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, scaleFactor, 1, 0);
+    getMlvProcessedFrame16_with_scale(video, frameIndex, outputFrame, threads, scaleFactor, 1, 0, 0);
 }
 
 /* Get a processed frame in 8 bit */
@@ -9600,7 +9610,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
      && ((normalizedScale == 1)
       || (!direct8PathActive && normalizedScale == 2));
     uint64_t requested_state_signature = 0;
-    const uint64_t entry_fix_flags = mlv_receipt_fix_flags_fingerprint(video);
+    const uint64_t entry_fix_changes = mlv_receipt_fix_flag_changes(video);
 
     if (direct8PathActive || processed8PrefetchActive)
     {
@@ -9613,6 +9623,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                                 frameIndex,
                                                 threads,
                                                 requested_state_signature,
+                                                entry_fix_changes,
                                                 normalizedScale);
         }
     }
@@ -9719,7 +9730,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
         const int stored_phase4b_path = mlv_phase4bv2_last_path_taken();
         const int stored_phase4b_y_crop_rows = mlv_phase4bv3_last_y_crop_rows();
 
-        if (mlv_receipt_fix_flags_fingerprint(video) == entry_fix_flags)
+        if (mlv_receipt_fix_flag_changes(video) == entry_fix_changes)
         {
             mlv_store_processed_frame_8bit_cache_with_scale(video,
                                                             frameIndex,
@@ -9796,7 +9807,8 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
                                       threads,
                                       normalizedScale,
                                       skip_processed8_main_cache ? 0 : 1,
-                                      requested_signature);
+                                      requested_signature,
+                                      entry_fix_changes);
     g_mlv_last_processed16_for_8bit_ms = (mlv_stage_timing_now() - processed16_start) * 1000.0;
     mlv_stage_timing_note_elapsed("processed16_for_8bit", frameIndex, g_mlv_last_processed16_for_8bit_ms);
 
@@ -9857,7 +9869,7 @@ static void getMlvProcessedFrame8_with_scale(mlvObject_t * video,
             video->current_processed_frame_active
                 ? video->current_processed_frame_signature
                 : mlv_processed_frame_signature_with_scale(video, frameIndex, normalizedScale);
-        if (mlv_receipt_fix_flags_fingerprint(video) == entry_fix_flags)
+        if (mlv_receipt_fix_flag_changes(video) == entry_fix_changes)
         {
             mlv_store_processed_frame_8bit_cache_with_scale(
                 video,
@@ -9992,7 +10004,7 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
     }
 
     mlv_sync_processing_black_white_levels(video);
-    const uint64_t entry_fix_flags = mlv_receipt_fix_flags_fingerprint(video);
+    const uint64_t entry_fix_changes = mlv_receipt_fix_flag_changes(video);
     const uint64_t requested_state_signature =
         mlv_processed_frame_state_signature_with_scale(video, normalizedScale);
     const uint64_t requested_signature =
@@ -10025,7 +10037,7 @@ int getMlvProcessedFrame8ScaledFromRaw16(mlvObject_t * video,
         mlv_processed_frame_signature_with_scale(video, frameIndex, normalizedScale);
     const int stored_phase4b_path = mlv_phase4bv2_last_path_taken();
     const int stored_phase4b_y_crop_rows = mlv_phase4bv3_last_y_crop_rows();
-    if (!skip_processed8_main_cache && mlv_receipt_fix_flags_fingerprint(video) != entry_fix_flags)
+    if (!skip_processed8_main_cache && mlv_receipt_fix_flag_changes(video) != entry_fix_changes)
     {
         mlv_note_processed_frame_8bit_not_cached(video);
     }

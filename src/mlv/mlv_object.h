@@ -294,6 +294,7 @@ typedef struct {
     int processed8_prefetch_worker_busy;
     uint64_t processed8_prefetch_request_frame;
     int processed8_prefetch_request_threads;
+    uint64_t processed8_prefetch_request_fix_flag_changes; /* llrawproc's fix_flag_changes when that request was made */
     uint64_t processed8_prefetch_last_request_frame;
     int processed8_prefetch_last_request_threads;
     uint64_t processed8_prefetch_last_state_signature;

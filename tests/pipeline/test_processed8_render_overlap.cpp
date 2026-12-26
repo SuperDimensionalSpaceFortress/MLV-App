@@ -5,7 +5,8 @@
  *        time, and the user can edit the receipt meanwhile. A render must not write the receipt's raw-fix flags
  *        (focus_pixels, bad_pixels, vertical_stripes, pattern_noise) of the shared llrawproc object: the other render
  *        reads them to choose its path, and an edit made meanwhile is lost when they are written back. A render must also
- *        keep the path it chose when a flag is edited, and its picture must not be cached as a picture with that edit.
+ *        keep the path it chose when a flag is edited, and its picture must not be cached as a picture with that edit, nor
+ *        as one without it when the edit is undone before the render ends.
  *
  *        The stage-group hook (video_mlv.h) runs on the rendering thread between the reduced reconstruction and the
  *        debayer. It fires only when MLVAPP_STAGE_TIMING was set at process start, so all rows run in one re-exec of this
@@ -39,6 +40,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -50,6 +52,7 @@ namespace
 
 const char * const kOverlapChildVar = "MLVAPP_TEST_PROCESSED8_RENDER_OVERLAP_CHILD";   // the parent's temporary folder
 const char * const kTimingFileName = "stage-timing.log";                                // which holds this file
+const char * const kParentFileName = "made-by-the-overlap-parent";                      // and this one, made by the parent
 
 // CI stops a pipeline shard after 240 s without a word about the row that hung, so the child has to end well before that.
 const int kCiShardLimitMs = 240000;
@@ -57,13 +60,43 @@ const int kAllLimitsMs = 200000;
 struct ProcessLimits
 {
     int start_ms;
+    int child_ms;    // then the child ends itself (ChildDeadline)
     int finish_ms;
     int kill_ms;
     int destructor_ms;   // ~QProcess waits this long for a child that is still there
     int total() const { return start_ms + finish_ms + kill_ms + destructor_ms; }
 };
-const ProcessLimits kLimits = { 10000, 120000, 10000, 30000 };
+const ProcessLimits kLimits = { 10000, 130000, 140000, 10000, 30000 };
 const auto kHangLimit = std::chrono::seconds(10);   // one wait inside the child
+
+// Calls `expired` unless it is destroyed within `limit`. A thread whose render never returns is joined without a limit, so
+// without this the child would stand there until the parent kills it, and print nothing.
+class ChildDeadline
+{
+public:
+    ChildDeadline(std::chrono::milliseconds limit, std::function<void()> expired)
+        : m_thread([this, limit, expired] {
+              std::unique_lock<std::mutex> lock(m_mutex);
+              if (!m_cv.wait_for(lock, limit, [this] { return m_done; })) expired();
+          })
+    {
+    }
+    ~ChildDeadline()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_done = true;
+        }
+        m_cv.notify_all();
+        m_thread.join();
+    }
+
+private:
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    bool m_done = false;
+    std::thread m_thread;   // last, so it starts when the others are there
+};
 
 using ReceiptFlags = std::array<int, 4>;   // focus_pixels, bad_pixels, vertical_stripes, pattern_noise
 const ReceiptFlags kAllOff = { 0, 0, 0, 0 };
@@ -74,13 +107,13 @@ ReceiptFlags readFlags(const mlvObject_t * video)
     return { shared->focus_pixels, shared->bad_pixels, shared->vertical_stripes, shared->pattern_noise };
 }
 
+// The setters of the app and of the receipt loader, in the order of ReceiptFlags.
+void (* const kFlagSetters[4])(mlvObject_t *, int) = { &llrpSetFocusPixelMode, &llrpSetBadPixelMode, &llrpSetVerticalStripeMode,
+                                                       &llrpSetPatternNoiseMode };
+
 void writeFlags(mlvObject_t * video, const ReceiptFlags & flags)
 {
-    llrawprocObject_t * shared = video->llrawproc;
-    shared->focus_pixels = flags[0];
-    shared->bad_pixels = flags[1];
-    shared->vertical_stripes = flags[2];
-    shared->pattern_noise = flags[3];
+    for (std::size_t i = 0; i < flags.size(); ++i) kFlagSetters[i](video, flags[i]);
 }
 
 std::string describe(const ReceiptFlags & flags)
@@ -324,10 +357,10 @@ void rowEditIsKept(MlvPipelineFixture & fixture, int scale)
     report(3, scale, hook.fired && after == 1, "vertical_stripes_after=" + std::to_string(after) + " edit=1");
 }
 
-// Runs `render` on its own thread and turns vertical_stripes on while it stands between its choice of a path and its
-// decode. Returns whether it stood there.
-template <typename Render>
-bool editBetweenChoiceAndDecode(mlvObject_t * video, const Render & render, Picture * picture)
+// Runs `render` on its own thread and calls `edit` while it stands between its choice of a path and its decode. Returns
+// whether it stood there.
+template <typename Edit, typename Render>
+bool editBetweenChoiceAndDecode(const Edit & edit, const Render & render, Picture * picture)
 {
     std::mutex m;
     std::condition_variable cv;
@@ -349,7 +382,7 @@ bool editBetweenChoiceAndDecode(mlvObject_t * video, const Render & render, Pict
             held = mlvRawUint16ForegroundHeldCountForTesting() == 1;
             if (!held) cv.wait_for(lock, std::chrono::milliseconds(1));
         }
-        if (held) turnStripesOn(video);
+        if (held) edit();
     }
     hold.close();
     renderer.join();
@@ -377,7 +410,7 @@ void rowEditAfterTheChoice(MlvPipelineFixture & fixture, int row, int scale, int
     writeFlags(video, kAllOff);
     invalidateMlvProcessedPreviewCache(video);
     Picture got;
-    const bool held = editBetweenChoiceAndDecode(video, render, &got);
+    const bool held = editBetweenChoiceAndDecode([video] { turnStripesOn(video); }, render, &got);
     const int after = llrpGetVerticalStripeMode(video);
     bool green = held && unedited.path == expected_path && samePicture(got, unedited) && after == 1;
     std::string detail = "held=" + std::to_string(held ? 1 : 0) + " edited_during: " + describeDifference(got, unedited)
@@ -423,8 +456,156 @@ void rowEditIsNotHiddenByACache(MlvPipelineFixture & fixture, int row, int scale
                + std::to_string(fresh.path));
 }
 
+// An edit as the app makes it: the setter, then the caches are emptied.
+void editFlag(mlvObject_t * video, std::size_t flag, int value)
+{
+    kFlagSetters[flag](video, value);
+    invalidateMlvProcessedPreviewCache(video);
+}
+
+// One flag is switched on and back off while a render stands between its lookup and its store. All flags then read as
+// before, but nobody can tell whether the picture has the edit. So the same request again must render, not find a cached
+// picture, and come out as without any edit. One verdict for the four flags.
+void rowUndoneEditIsNotCached(MlvPipelineFixture & fixture, int row, int scale, Entry entry, bool direct8)
+{
+    const Entry asks_again = (entry == Entry::Rgb16) ? Entry::Rgb16 : Entry::Rgb8;
+    mlvObject_t * video = fixture.video();
+    writeFlags(video, kAllOff);
+    invalidateMlvProcessedPreviewCache(video);
+    const Picture fresh = renderThroughEntry(fixture, asks_again, 0, scale);
+    bool green = true;
+    std::string detail = "expected_path=" + std::to_string(fresh.path);
+    for (std::size_t flag = 0; flag < kAllOff.size(); ++flag)
+    {
+        struct Edit { mlvObject_t * video; std::size_t flag; } edit = { video, flag };
+        WindowHook on_and_off;
+        on_and_off.owner = std::this_thread::get_id();
+        on_and_off.context = &edit;
+        on_and_off.action = [](void * context) {
+            const Edit * e = static_cast<Edit *>(context);
+            editFlag(e->video, e->flag, 1);
+            editFlag(e->video, e->flag, 0);
+        };
+        invalidateMlvProcessedPreviewCache(video);
+        {
+            ScopedWindowHook scoped(&on_and_off);
+            renderThroughEntry(fixture, entry, 0, scale);
+        }
+        const bool took_direct8 = getMlvLastProcessed8DirectPathActive() != 0;
+        WindowHook renders;
+        renders.owner = std::this_thread::get_id();
+        renders.action = [](void *) {};
+        Picture again;
+        {
+            ScopedWindowHook scoped(&renders);
+            again = renderThroughEntry(fixture, asks_again, 0, scale);
+        }
+        green = green && on_and_off.fired && took_direct8 == direct8 && readFlags(video) == kAllOff && renders.fired
+             && samePicture(again, fresh);
+        detail += " flag" + std::to_string(flag) + ": edited=" + std::to_string(on_and_off.fired) + " direct8="
+                + std::to_string(took_direct8 ? 1 : 0) + " rendered_again=" + std::to_string(renders.fired) + " "
+                + describeDifference(again, fresh);
+    }
+    report(row, scale, green, detail);
+}
+
+// The same with a picture that is really wrong. Focus pixels are on, so the render repairs the full frame. Bad pixels are
+// switched on after its choice of a path, so the repair has them too, and off again after its reconstruction.
+void rowUndoneEditInThePicture(MlvPipelineFixture & fixture, int row, int scale)
+{
+    mlvObject_t * video = fixture.video();
+    const auto render = [&] { return renderThroughEntry(fixture, Entry::Rgb8, 0, scale); };
+    writeFlags(video, { 1, 0, 0, 0 });
+    invalidateMlvProcessedPreviewCache(video);
+    const Picture fresh = render();
+    invalidateMlvProcessedPreviewCache(video);
+    WindowHook hook;
+    hook.context = video;
+    hook.action = [](void * context) { editFlag(static_cast<mlvObject_t *>(context), 1, 0); };
+    Picture edited;
+    bool held = false;
+    {
+        ScopedWindowHook scoped(&hook);
+        held = editBetweenChoiceAndDecode([video] { editFlag(video, 1, 1); },
+                                          [&] {
+                                              hook.owner = std::this_thread::get_id();
+                                              return render();
+                                          },
+                                          &edited);
+    }
+    const Picture again = render();
+    report(row, scale, held && hook.fired && edited.pixels != fresh.pixels && samePicture(again, fresh),
+           "held=" + std::to_string(held ? 1 : 0) + " undone=" + std::to_string(hook.fired) + " edited: "
+               + describeDifference(edited, fresh) + " again: " + describeDifference(again, fresh) + " expected_path="
+               + std::to_string(fresh.path));
+}
+
+// The same in the read-ahead worker, which stores under the state of the request that started it. Nothing empties the caches
+// here, as with the bare setter: that would drop the worker's picture anyway. The worker is kept from making frame 1 for the
+// first request of frame 0. The second request finds frame 0 in the cache, so only the worker decodes and stands in the hold.
+void rowReadAheadKeepsItsReceipt(MlvPipelineFixture & fixture, int row, int scale)
+{
+    struct Worker
+    {
+        mlvObject_t * video;
+        std::thread::id requester;
+        int renders;
+        static void run(void * opaque)
+        {
+            Worker * worker = static_cast<Worker *>(opaque);
+            if (std::this_thread::get_id() == worker->requester) return;
+            ++worker->renders;
+            llrpSetBadPixelMode(worker->video, 0);
+        }
+    } worker = { fixture.video(), std::thread::id(), 0 };
+    const uint32_t idle_ms = static_cast<uint32_t>(std::chrono::milliseconds(kHangLimit).count() / 2);
+    writeFlags(worker.video, { 1, 0, 0, 0 });
+    invalidateMlvProcessedPreviewCache(worker.video);
+    const Picture fresh = renderThroughEntry(fixture, Entry::Rgb8, 1, scale);
+    invalidateMlvProcessedPreviewCache(worker.video);
+    qputenv("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "1");
+    mlvSetProcessed8PrefetchPrepareFailuresForTesting(worker.video, 1);
+    renderThroughEntry(fixture, Entry::Rgb8, 0, scale);
+    bool idle = mlvWaitForProcessed8PrefetchIdleForTesting(worker.video, idle_ms) != 0;
+    mlvSetProcessed8PrefetchPrepareFailuresForTesting(worker.video, 0);
+
+    std::mutex m;
+    DecodeHold hold(m);
+    bool held = false;
+    int request_hit = 0;
+    mlvSetLlrawprocStageGroupWriteHookForTest(&Worker::run, &worker);
+    hold.arm();
+    // on a thread of its own: if it did decode, it would stand in the hold too
+    std::thread requester([&] {
+        worker.requester = std::this_thread::get_id();
+        renderThroughEntry(fixture, Entry::Rgb8, 0, scale);
+        request_hit = getMlvLastProcessed8CacheHit();
+    });
+    const auto limit = std::chrono::steady_clock::now() + kHangLimit;
+    while (!held && std::chrono::steady_clock::now() < limit)
+    {
+        held = mlvRawUint16ForegroundHeldCountForTesting() == 1;
+        if (!held) std::this_thread::yield();
+    }
+    if (held) llrpSetBadPixelMode(worker.video, 1);
+    hold.close();
+    requester.join();
+    idle = mlvWaitForProcessed8PrefetchIdleForTesting(worker.video, idle_ms) != 0 && idle;
+    mlvSetLlrawprocStageGroupWriteHookForTest(nullptr, nullptr);
+
+    const Picture got = renderThroughEntry(fixture, Entry::Rgb8, 1, scale);
+    const int prefetched = getMlvLastProcessed8PrefetchHit();
+    idle = mlvWaitForProcessed8PrefetchIdleForTesting(worker.video, idle_ms) != 0 && idle;
+    qputenv("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH", "0");
+    report(row, scale, idle && held && request_hit && worker.renders == 1 && samePicture(got, fresh),
+           "idle=" + std::to_string(idle ? 1 : 0) + " held=" + std::to_string(held ? 1 : 0) + " request_hit="
+               + std::to_string(request_hit) + " worker_renders=" + std::to_string(worker.renders) + " prefetched_hit="
+               + std::to_string(prefetched) + " frame1: " + describeDifference(got, fresh) + " expected_path="
+               + std::to_string(fresh.path));
+}
+
 // The test entry point refuses what the reduced renderer does not make. The clip is not opened a second time for this.
-void rowUnsupportedScales(const MlvPipelineFixture & fixture)
+void rowUnsupportedScales(MlvPipelineFixture & fixture)
 {
     std::vector<uint16_t> pixels(static_cast<std::size_t>(fixture.width()) * static_cast<std::size_t>(fixture.height()) * 3u);
     std::string rendered;
@@ -432,18 +613,65 @@ void rowUnsupportedScales(const MlvPipelineFixture & fixture)
     {
         if (mlvRenderScaledRgb16ForTesting(fixture.video(), 0, pixels.data(), scale, 1)) rendered += std::to_string(scale) + ",";
     }
-    report(10, 3, rendered.empty(), "rendered_scales=" + rendered);
+    // As many pixels in another shape, or the decoder refuses the frame first: 2 and 4 do not divide this height.
+    std::string unaligned;
+    auto & shape = fixture.video()->RAWI;
+    const auto width = shape.xRes;
+    const auto height = shape.yRes;
+    shape.xRes = static_cast<uint16_t>(width * 4);
+    shape.yRes = static_cast<uint16_t>(height / 4);
+    const int odd_height = shape.yRes;
+    for (const int scale : { 2, 4 })
+    {
+        if (mlvRenderScaledRgb16ForTesting(fixture.video(), 0, pixels.data(), scale, 1)) unaligned += std::to_string(scale) + ",";
+    }
+    shape.xRes = width;
+    shape.yRes = height;
+    const bool same_pixels = height % 4 == 0 && odd_height % 2 == 1;
+    report(10, 3, rendered.empty() && same_pixels && unaligned.empty(),
+           "rendered_scales=" + rendered + " odd_height=" + std::to_string(odd_height) + " rendered_with_it=" + unaligned);
 }
 
-// What the variable says about this process. Only a parent's temporary folder makes it the child.
+// What the variable says about this process. Only a folder that a parent made makes it the child.
 enum class Role { Parent, Child, Foreign };
 
 Role roleFor(const QString & value, const QString & timing_file)
 {
     if (value.isEmpty()) return Role::Parent;
     const bool parents_folder = QFileInfo(value).isDir() && !timing_file.isEmpty()
-                             && timing_file == QDir(value).filePath(QString::fromLatin1(kTimingFileName));
+                             && timing_file == QDir(value).filePath(QString::fromLatin1(kTimingFileName))
+                             && QFileInfo(QDir(value).filePath(QString::fromLatin1(kParentFileName))).isFile();
     return parents_folder ? Role::Child : Role::Foreign;
+}
+
+// The parent's mark in its folder.
+bool markAsParentsFolder(const QString & folder)
+{
+    QFile mark(QDir(folder).filePath(QString::fromLatin1(kParentFileName)));
+    return mark.open(QIODevice::WriteOnly);
+}
+
+// The environment of the child. No switch of the app comes through from outside: one of them could turn off the route a row
+// looks at. MLVAPP_TEST_ variables say where the fixtures are.
+QProcessEnvironment childEnvironment(const QProcessEnvironment & outside, const QString & folder)
+{
+    QProcessEnvironment env = outside;
+    for (const QString & name : outside.keys())
+    {
+        if (name.startsWith(QStringLiteral("MLVAPP_"), Qt::CaseInsensitive)
+            && !name.startsWith(QStringLiteral("MLVAPP_TEST_"), Qt::CaseInsensitive))
+        {
+            env.remove(name);
+        }
+    }
+    env.insert(QString::fromLatin1(kOverlapChildVar), folder);
+    env.insert(QStringLiteral("MLVAPP_STAGE_TIMING"), QStringLiteral("1"));
+    env.insert(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"), QDir(folder).filePath(QString::fromLatin1(kTimingFileName)));
+    env.insert(QStringLiteral("MLVAPP_DISABLE_RAW_UINT16_PREFETCH"), QStringLiteral("1"));   // a ring hit skips the hold
+    env.insert(QStringLiteral("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH"), QStringLiteral("0"));   // row 16 turns it on
+    // test_main.cpp sets this to 1 too late for its own process, so only a child would run on one OpenMP thread
+    env.remove(QStringLiteral("OMP_NUM_THREADS"));
+    return env;
 }
 
 Role roleOfThisProcess()
@@ -452,19 +680,23 @@ Role roleOfThisProcess()
 }
 
 // Empty when the row has exactly one verdict for each of `scales`, each GREEN, and no other line; otherwise what is wrong.
-// The verdict is the third field. The text behind it is for people only.
+// The verdict is the third field. The text behind it is for people only. A line that names no row, or names it in another
+// spelling than report() does (04), could be about any row, so it is wrong for all of them.
 std::string judgeRow(const QString & output, int row, const std::vector<int> & scales)
 {
-    static const QRegularExpression form(QStringLiteral("^\\[OVERLAP\\] row=(\\d+) scale=(\\d+) (GREEN|RED)( .*)?$"));
+    static const QRegularExpression named(QStringLiteral("^\\[OVERLAP\\] row=([1-9][0-9]*) "));
+    static const QRegularExpression form(QStringLiteral("^\\[OVERLAP\\] row=[1-9][0-9]* scale=([0-9]+) (GREEN|RED)( .*)?$"));
     std::vector<int> missing = scales;
     std::string wrong;
     for (const QString & raw_line : output.split(QLatin1Char('\n')))
     {
         const QString line = raw_line.trimmed();
-        if (!line.startsWith(QStringLiteral("[OVERLAP] row=%1 ").arg(row))) continue;
+        if (!line.startsWith(QStringLiteral("[OVERLAP]"))) continue;
+        const QRegularExpressionMatch name = named.match(line);
+        if (name.hasMatch() && name.captured(1) != QString::number(row)) continue;
         const QRegularExpressionMatch match = form.match(line);
-        const auto open = match.hasMatch() ? std::find(missing.begin(), missing.end(), match.captured(2).toInt()) : missing.end();
-        if (open == missing.end() || match.captured(3) != QStringLiteral("GREEN"))
+        const auto open = match.hasMatch() ? std::find(missing.begin(), missing.end(), match.captured(1).toInt()) : missing.end();
+        if (open == missing.end() || match.captured(2) != QStringLiteral("GREEN"))
         {
             wrong += "not a wanted GREEN verdict: " + line.toStdString() + "\n";
             continue;
@@ -487,17 +719,9 @@ const ChildResult & runRowsOnce()
     static const ChildResult result = [] {
         ChildResult run;
         QTemporaryDir dir;
-        if (!dir.isValid()) return run;
-        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
-        env.insert(QString::fromLatin1(kOverlapChildVar), dir.path());
-        env.insert(QStringLiteral("MLVAPP_STAGE_TIMING"), QStringLiteral("1"));
-        env.insert(QStringLiteral("MLVAPP_STAGE_TIMING_FILE"), dir.filePath(QString::fromLatin1(kTimingFileName)));
-        env.insert(QStringLiteral("MLVAPP_DISABLE_RAW_UINT16_PREFETCH"), QStringLiteral("1"));   // a ring hit skips the hold
-        env.insert(QStringLiteral("MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH"), QStringLiteral("0"));
-        // test_main.cpp sets this to 1 too late for its own process, so only a child would run on one OpenMP thread
-        env.remove(QStringLiteral("OMP_NUM_THREADS"));
+        if (!dir.isValid() || !markAsParentsFolder(dir.path())) return run;
         QProcess child;
-        child.setProcessEnvironment(env);
+        child.setProcessEnvironment(childEnvironment(QProcessEnvironment::systemEnvironment(), dir.path()));
         child.setProcessChannelMode(QProcess::MergedChannels);
         child.start(QCoreApplication::applicationFilePath(),
                     { QStringLiteral("--gtest_filter=Processed8RenderOverlap.ChildRunsTheRowsUnderTheReExec") });
@@ -543,6 +767,11 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     if (roleOfThisProcess() == Role::Parent) return;
     ASSERT_TRUE(roleOfThisProcess() == Role::Child);
     ASSERT_TRUE(mlv_stage_timing_enabled());
+    const ChildDeadline deadline(std::chrono::milliseconds(kLimits.child_ms), [] {
+        std::printf("[OVERLAP] the child ran out of time in the row after the last one above\n");
+        std::fflush(stdout);
+        std::_Exit(3);
+    });
 
     MlvPipelineFixture fixture;
     QString error_message;
@@ -579,6 +808,11 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     rowEditIsNotHiddenByACache(fixture, 7, 4, Entry::Rgb16, false);
     rowEditIsNotHiddenByACache(fixture, 8, 4, Entry::Rgb8, true);
     rowEditIsNotHiddenByACache(fixture, 9, 4, Entry::Rgb8FromRaw, true);
+    rowUndoneEditIsNotCached(fixture, 11, 4, Entry::Rgb16, false);
+    rowUndoneEditIsNotCached(fixture, 12, 4, Entry::Rgb8, true);
+    rowUndoneEditIsNotCached(fixture, 13, 4, Entry::Rgb8FromRaw, true);
+    rowUndoneEditInThePicture(fixture, 15, 4);
+    rowReadAheadKeepsItsReceipt(fixture, 16, 4);
 
     // Row 5: the half-size x2 route. Row 6: the quarter-size x2 picture and the half-size x1 picture of the 8-bit entry
     // when it goes through the 16-bit one, which a little sharpening makes it do.
@@ -588,6 +822,7 @@ TEST(Processed8RenderOverlap, ChildRunsTheRowsUnderTheReExec)
     processingSetSharpening(fixture.processing(), 0.01);
     rowEditAfterTheChoice(fixture, 6, 2, 11, true, [&] { return renderThroughEntry(fixture, Entry::Rgb8, 0, 2); });
     rowEditAfterTheChoice(fixture, 6, 1, 7, false, [&] { return renderThroughEntry(fixture, Entry::Rgb8, 0, 1); });
+    rowUndoneEditIsNotCached(fixture, 14, 4, Entry::Rgb8, false);
     rowUnsupportedScales(fixture);
 }
 
@@ -645,6 +880,40 @@ TEST(Processed8RenderOverlap, TheTestEntryPointTakesSupportedScalesOnly)
     assertRowIsGreen(10, { 3 });
 }
 
+// Rows 11 to 14: each of the four flags switched on and back off within one render. Its picture is in no cache afterwards
+// (16-bit, direct 8-bit, 8-bit from a decoded frame, 8-bit behind the 16-bit render).
+TEST(Processed8RenderOverlap, AnUndoneEditIsNotHiddenByThe16BitCache)
+{
+    assertRowIsGreen(11, { 4 });
+}
+
+TEST(Processed8RenderOverlap, AnUndoneEditIsNotHiddenByTheDirect8Cache)
+{
+    assertRowIsGreen(12, { 4 });
+}
+
+TEST(Processed8RenderOverlap, AnUndoneEditIsNotHiddenByTheFromRawCache)
+{
+    assertRowIsGreen(13, { 4 });
+}
+
+TEST(Processed8RenderOverlap, AnUndoneEditIsNotHiddenByTheIndirect8Cache)
+{
+    assertRowIsGreen(14, { 4 });
+}
+
+// Row 15: the same where the picture has the edit in it.
+TEST(Processed8RenderOverlap, APictureWithAnUndoneEditIsNotServedAgain)
+{
+    assertRowIsGreen(15, { 4 });
+}
+
+// Row 16: a picture the read-ahead worker made with an edited flag is not served for the receipt without it.
+TEST(Processed8RenderOverlap, ReadAheadStoresNoPictureOfAnotherReceipt)
+{
+    assertRowIsGreen(16, { 4 });
+}
+
 // The judge of the rows, on made-up child output.
 TEST(Processed8RenderOverlap, ARowNeedsOneGreenVerdictPerScale)
 {
@@ -671,6 +940,13 @@ TEST(Processed8RenderOverlap, ARowNeedsOneGreenVerdictPerScale)
         good4 + good2 + QStringLiteral("[OVERLAP] row=4 scale=2 RED held=1\n"),
         good4 + QStringLiteral("note: [OVERLAP] row=4 scale=2 GREEN held=1\n"),
         good4 + QStringLiteral("[OVERLAP] row=40 scale=2 GREEN held=1\n"),
+        good4 + good2 + QStringLiteral("[OVERLAP] row=04 scale=2 RED held=1\n"),
+        good4 + good2 + QStringLiteral("[OVERLAP] row=04 scale=2 GREEN held=1\n"),
+        good4 + good2 + QStringLiteral("[OVERLAP] row=+4 scale=2 RED held=1\n"),
+        good4 + good2 + QStringLiteral("[OVERLAP] row= 4 scale=2 RED held=1\n"),
+        good4 + good2 + QStringLiteral("[OVERLAP]  row=4 scale=2 RED held=1\n"),
+        good4 + good2 + QStringLiteral("[OVERLAP] row=4\n"),
+        good4 + good2 + QStringLiteral("[OVERLAP] the child ran out of time\n"),
     };
     std::string accepted;
     for (std::size_t i = 0; i < refused.size(); ++i)
@@ -687,6 +963,8 @@ TEST(Processed8RenderOverlap, OnlyAParentMakesAChild)
     ASSERT_TRUE(dir.isValid());
     const QString timing_file = dir.filePath(QString::fromLatin1(kTimingFileName));
     ASSERT_TRUE(roleFor(QString(), QString()) == Role::Parent);
+    ASSERT_TRUE(roleFor(dir.path(), timing_file) == Role::Foreign);   // a folder that is there, but that no parent made
+    ASSERT_TRUE(markAsParentsFolder(dir.path()));
     ASSERT_TRUE(roleFor(dir.path(), timing_file) == Role::Child);
     std::string accepted;
     for (const QString & value : { QStringLiteral("0"), QStringLiteral("1"), QStringLiteral("no"),
@@ -696,6 +974,49 @@ TEST(Processed8RenderOverlap, OnlyAParentMakesAChild)
     }
     if (roleFor(dir.path(), QString()) != Role::Foreign) accepted += "no-timing-file ";
     ASSERT_EQ(std::string(), accepted);
+}
+
+// A switch of the app that is set where the tests run does not reach the child. Each of these would send a row another way.
+TEST(Processed8RenderOverlap, NoSwitchFromOutsideReachesTheChild)
+{
+    QProcessEnvironment outside;
+    for (const char * const name : { "MLVAPP_DISABLE_PHASE4BV2", "MLVAPP_DISABLE_PHASE4BV3", "MLVAPP_ENABLE_DUAL_ISO_X2_FULLRES_FIXES",
+                                     "MLVAPP_ENABLE_DUAL_ISO_X4_FULLRES_FIXES", "MLVAPP_ENABLE_DUAL_ISO_FAST_X4_IN_HQ",
+                                     "MLVAPP_DISABLE_QUARTERRES_X2_PREVIEW", "MLVAPP_DISABLE_HALFRES_X1_PREVIEW",
+                                     "MLVAPP_PLAYBACK_AGGRESSIVE_PREVIEW", "MLVAPP_PROCESSED8_LOOKAHEAD", "OMP_NUM_THREADS" })
+    {
+        outside.insert(QString::fromLatin1(name), QStringLiteral("1"));
+    }
+    outside.insert(QStringLiteral("MLVAPP_STAGE_TIMING"), QStringLiteral("0"));
+    outside.insert(QStringLiteral("MLVAPP_TEST_REPO_ROOT"), QStringLiteral("root"));
+    outside.insert(QStringLiteral("PATH"), QStringLiteral("path"));
+    QStringList names = childEnvironment(outside, QStringLiteral("folder")).keys();
+    names.sort();
+    ASSERT_EQ(std::string("MLVAPP_DISABLE_RAW_UINT16_PREFETCH MLVAPP_EXPERIMENTAL_PROCESSED8_PREFETCH MLVAPP_STAGE_TIMING "
+                          "MLVAPP_STAGE_TIMING_FILE MLVAPP_TEST_PROCESSED8_RENDER_OVERLAP_CHILD MLVAPP_TEST_REPO_ROOT PATH"),
+              names.join(QLatin1Char(' ')).toStdString());
+    ASSERT_EQ(std::string("1"), childEnvironment(outside, QStringLiteral("folder"))
+                                    .value(QStringLiteral("MLVAPP_STAGE_TIMING")).toStdString());
+}
+
+// The child ends itself when a row never comes back, and not when its rows are done.
+TEST(Processed8RenderOverlap, TheDeadlineEndsAChildThatHangs)
+{
+    std::mutex m;
+    std::condition_variable cv;
+    bool ended = false;
+    const auto end = [&] {
+        std::lock_guard<std::mutex> lock(m);
+        ended = true;
+        cv.notify_all();
+    };
+    {
+        const ChildDeadline deadline(std::chrono::hours(1), end);
+    }
+    ASSERT_TRUE(!ended);
+    const ChildDeadline deadline(std::chrono::milliseconds(0), end);
+    std::unique_lock<std::mutex> lock(m);
+    ASSERT_TRUE(cv.wait_for(lock, kHangLimit, [&] { return ended; }));
 }
 
 // The hold and the cleanup in every order around the cleanup's limit, on a made-up clock. After the cleanup nothing may be
@@ -724,22 +1045,25 @@ TEST(Processed8RenderOverlap, NothingIsHeldAfterTheCleanup)
     ASSERT_EQ(std::string(), left_armed);
 }
 
-// However long the child takes, the parent has its answer before CI stops the shard.
+// However long the rows take, the child ends itself before the parent gives up, and the parent has its answer before CI
+// stops the shard. What the shard spent before this file is not in the sum: a test cannot know it.
 TEST(Processed8RenderOverlap, TheChildEndsBeforeTheShardLimit)
 {
     std::string late;
-    for (int child_ms = 0; child_ms <= 2 * kCiShardLimitMs; child_ms += 10000)
+    for (int rows_ms = 0; rows_ms <= 2 * kCiShardLimitMs; rows_ms += 10000)
     {
-        const bool ends_itself = child_ms <= kLimits.finish_ms;
+        const int child_ms = std::min(rows_ms, kLimits.child_ms);
+        const bool ends_itself = child_ms < kLimits.finish_ms;
         const int parent_ms = kLimits.start_ms
                             + (ends_itself ? child_ms : kLimits.finish_ms + kLimits.kill_ms + kLimits.destructor_ms);
-        if (parent_ms >= kAllLimitsMs) late += std::to_string(child_ms) + " ";
+        if (!ends_itself || parent_ms >= kAllLimitsMs) late += std::to_string(rows_ms) + " ";
     }
     ASSERT_EQ(std::string(), late);
     ASSERT_TRUE(kLimits.kill_ms > 0);
     ASSERT_TRUE(kLimits.total() < kAllLimitsMs);
     // if every wait of the child ran out, it would still print its rows itself: per scale row 2 waits up to three limits
-    // (its hook one, its main thread two, at the same time) and row 4 one; rows 5 and 6 wait three in all
-    const int waits = 2 * (2 + 1) + 3;
-    ASSERT_TRUE(waits * std::chrono::duration_cast<std::chrono::milliseconds>(kHangLimit).count() < kLimits.finish_ms);
+    // (its hook one, its main thread two, at the same time) and row 4 one; rows 5 and 6 wait three in all, row 15 one, and
+    // row 16 one and three halves
+    const int half_waits = 2 * (2 * (2 + 1) + 3 + 1 + 1) + 3;
+    ASSERT_TRUE(half_waits * std::chrono::duration_cast<std::chrono::milliseconds>(kHangLimit).count() / 2 < kLimits.child_ms);
 }

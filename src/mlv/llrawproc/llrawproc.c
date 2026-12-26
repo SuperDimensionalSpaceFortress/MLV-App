@@ -9338,9 +9338,22 @@ int llrpGetVerticalStripeMode(mlvObject_t * video)
     return video->llrawproc->vertical_stripes;
 }
 
+/* Writes one of the four flags fix_flag_changes counts. Write and count are one step under the lock, so a render that read
+ * the new value finds the count raised when it asks for it (mlv_receipt_fix_flag_changes in video_mlv.c). */
+static void llrawproc_set_fix_flag(mlvObject_t * video, int * flag, int value)
+{
+    pthread_mutex_lock(&video->llrawproc_mutex);
+    if (*flag != value)
+    {
+        *flag = value;
+        ++video->llrawproc->fix_flag_changes;
+    }
+    pthread_mutex_unlock(&video->llrawproc_mutex);
+}
+
 void llrpSetVerticalStripeMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->vertical_stripes = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->vertical_stripes, value);
 }
 
 void llrpComputeStripesOn(mlvObject_t * video)
@@ -9357,7 +9370,7 @@ int llrpGetFocusPixelMode(mlvObject_t * video)
 
 void llrpSetFocusPixelMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->focus_pixels = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->focus_pixels, value);
 }
 
 int llrpGetFocusPixelInterpolationMethod(mlvObject_t * video)
@@ -9377,7 +9390,7 @@ int llrpGetBadPixelMode(mlvObject_t * video)
 
 void llrpSetBadPixelMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->bad_pixels = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->bad_pixels, value);
 }
 
 int llrpGetBadPixelSearchMethod(mlvObject_t *video)
@@ -9417,7 +9430,7 @@ int llrpGetPatternNoiseMode(mlvObject_t * video)
 
 void llrpSetPatternNoiseMode(mlvObject_t * video, int value)
 {
-    video->llrawproc->pattern_noise = value;
+    llrawproc_set_fix_flag(video, &video->llrawproc->pattern_noise, value);
 }
 
 int llrpGetDeflickerTarget(mlvObject_t * video)
