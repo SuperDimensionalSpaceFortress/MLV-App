@@ -8233,7 +8233,8 @@ function Test-DvCriteria {
     if ($criteriaList.Count -eq 0) { return [pscustomobject]@{ pass = $true; informational = $true; failures = @(); unreadable = @(); unreadableNote = ''; failureText = '' } }
     $failures = [System.Collections.Generic.List[string]]::new()
     # one {metric, reason} per unreadable metric, in criteria order (names compared without case, as the metric lookup does)
-    $unreadable = [System.Collections.Generic.List[object]]::new()
+    # ($unreadableRows and $noteNames, not $unreadable and $names: the splice scan follows variable names file-wide, and both of those are used elsewhere in this file.)
+    $unreadableRows = [System.Collections.Generic.List[object]]::new()
     $unreadableNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($c in $criteriaList) {
         $prop = $null
@@ -8243,7 +8244,7 @@ function Test-DvCriteria {
             $why = $(if ($null -ne $Metrics) { $Metrics.PSObject.Properties["$($c.metric)CouldNotCheck"] } else { $null })
             $reason = $(if ($null -ne $why -and -not [string]::IsNullOrWhiteSpace([string]$why.Value)) { [string]$why.Value } else { 'metric absent' })
             $failures.Add("$($c.metric): $reason")
-            if ($unreadableNames.Add([string]$c.metric)) { $unreadable.Add([pscustomobject]@{ metric = [string]$c.metric; reason = $reason }) }
+            if ($unreadableNames.Add([string]$c.metric)) { $unreadableRows.Add([pscustomobject]@{ metric = [string]$c.metric; reason = $reason }) }
             continue
         }
         $actual = $prop.Value; $want = $c.value; $ok = $false
@@ -8261,12 +8262,12 @@ function Test-DvCriteria {
         }
         if (-not $ok) { $failures.Add("$($c.metric) $($c.op) $want failed (actual $actual)") }
     }
-    $names = @($unreadable | ForEach-Object {
+    $noteNames = @($unreadableRows | ForEach-Object {
             if ($_.metric -cmatch '\A[A-Za-z0-9_.\-]+\z') { $_.metric }
             else { (ConvertTo-Json -InputObject ([string]$_.metric) -Compress).Replace('[', '\u005b').Replace(']', '\u005d') }
         })
-    $note = $(if ($unreadable.Count -gt 0) { " [METRICS_UNREADABLE (could not be measured, which is no missed target): $($names -join ', ')]" } else { '' })
-    [pscustomobject]@{ pass = ($failures.Count -eq 0); informational = $false; failures = @($failures); unreadable = @($unreadable); unreadableNote = $note
+    $note = $(if ($unreadableRows.Count -gt 0) { " [METRICS_UNREADABLE (could not be measured, which is no missed target): $($noteNames -join ', ')]" } else { '' })
+    [pscustomobject]@{ pass = ($failures.Count -eq 0); informational = $false; failures = @($failures); unreadable = @($unreadableRows); unreadableNote = $note
         failureText = (($failures -join '; ') -replace '\[(?=METRICS_UNREADABLE)', '(') + $note }
 }
 
