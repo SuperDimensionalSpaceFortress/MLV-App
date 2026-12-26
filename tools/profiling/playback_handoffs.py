@@ -38,10 +38,11 @@ submitted_after_play_stop counts frames handed over after the stop, which the ra
 microsecond of the stop or the next one, the log does not say which came first, and that count and both rates are null.
 A log without handoff_us gives null for all of these, whatever other times it holds.
 timeline_fps_after_first_present is slider travel from the first count to the stop, because the app measures the travel of
-the first wait at that count. It is null where the travel, read when the session closes, need not be the travel up to the
-stop: a frame was handed over after the stop, the slider stands before the last frame shown or on cut-in, where the toolbar
+the first wait at that count. Travel that repays that wait after the first count is in it. The app leaves it out of its own figure
+of this name and adds it to first_present_catchup_frames; slip_summary says how much it was. The figure is null where the travel,
+read when the session closes, need not be the travel up to the stop: a frame was handed over after the stop, the slider stands before the last frame shown or on cut-in, where the toolbar
 Stop puts it, or cut-in moved during Play, also when it was put back. A log that does not say so, or does not say where
-cut-in stood at the close, gives null too.
+cut-in stood at the close, gives null too, and so does one without that part of the slip_summary.
 Qt can repaint the frame of before Play until the first new one is painted. Its serial is below start_serial. Such swaps
 are checked with the app's totals and then left out of every figure; repaints_before_first_frame counts them.
 A swap's own time is the moment it returned. The app reads that moment for the swaps it makes itself. For a swap that Qt makes
@@ -49,7 +50,8 @@ on its own (all of them with MLVAPP_GPU_WINDOW_PAINT_PER_SUBMIT=0) it has only a
 between, so that time is late by an unknown amount. The log says which of the two each time is (at_return). Figures of the
 swaps come from return times only. The first swap is unknown when its own time is not one, every figure of the gaps and rates
 of new frames when the time of any new frame is not one, and those of all swaps when the time of any swap is not one. They are
-then null, and unknown_swap_times gives the reason. An older log does not say it for any swap, so there all of them are null.
+then null, and unknown_swap_times gives the reason. The figures up to Play stop are also null when a new frame is dated in the
+microsecond of the stop, as the log does not say which came first. An older log does not say it for any swap, so there all of them are null.
 A null figure is unknown; take it from no other field.
 These contradictions are refused: a scale clamp that is off but names a requested scale, a frame record
 (HEAVY arm) that differs from its row, a run identity with another native rate or another render size, a summary of
@@ -100,7 +102,7 @@ PIPELINES = ("cpu", "gpu_preview", "gpu_recon_readback", "gpu_texture_readback",
 TRACE_COLUMNS = ("i,frame,pos,t,iv,ready,uil,draw,render,queue,grab,credit,prev_end,ticks,busy,pred,max_tick_gap,"
                  "adv,adv_frames,last_adv,last_tick_diff,audio_syncs")
 # Records about the same Play that have no fixed place in the stream. check_side_records() compares some of their fields.
-SIDE = ("frame", "run_identity", "cpu_dualiso_recon_scale_summary", "gpu_dualiso_recon_scale_summary")
+SIDE = ("frame", "run_identity", "slip_summary", "cpu_dualiso_recon_scale_summary", "gpu_dualiso_recon_scale_summary")
 TAGS = ("start", "measured_session", "summary", "pace_unpaced", "pace_summary", "gpu_summary", "handoffs", "handoff_batch",
         "present_trace_header", "present_trace", *SIDE)
 MARKER = re.compile(r"playback_smoke\.(" + "|".join(TAGS) + r")\b")
@@ -192,7 +194,7 @@ def checked_fps(value, intervals, span_us, rounding_us):
     # Cross-multiply to keep the producer's half milli-fps rounding separate
     # from the error in the independently rounded clocks and tail gap.
     rate = thousandths(value)
-    require(rate > 0 and span_us > rounding_us
+    require(span_us > rounding_us
             and abs(rate * span_us - intervals * 1_000_000_000)
             <= rate * rounding_us + (span_us + rounding_us + 1) // 2,
             "inconsistent reported rate")
@@ -206,13 +208,14 @@ def travel_fps(value, frames, span_us):
     return 0.0
 
 
-def presentation_window(summary, timing, n, clock, handed, cut_in):
+def presentation_window(summary, timing, n, clock, handed, cut_in, repaid):
     """Audit the application's first-present clock separately from GPU swaps.
 
     The app's own paced span and rates start where the first frame was counted and run to the close of the session, after
     the work that stopping does. They are only checked. What is reported runs from the first hand-over to Play stop. handed
     holds the hand-over times on the Play clock, and is empty for a log without them. cut_in is the first source frame of the
-    cut, from 0, or None when it moved or the log does not say. A figure the log cannot date is None, never a guess."""
+    cut, from 0, or None when it moved or the log does not say. repaid is the part of the app's catch-up made after the first count,
+    or None when the log does not say. A figure the log cannot date is None, never a guess."""
     elapsed = thousandths(summary.get("elapsed_ms", ""))
     first = thousandths(timing.get("first_present_ms", ""))
     span = thousandths(timing.get("paced_elapsed_ms", ""))
@@ -230,6 +233,7 @@ def presentation_window(summary, timing, n, clock, handed, cut_in):
     checked_fps(summary.get("presented_fps", ""), n, elapsed, 1)
     travel_fps(summary.get("timeline_fps", ""), moved, elapsed)
     travel_fps(timing.get("timeline_fps_after_first_present", ""), max(0, moved - catchup), span)
+    require(repaid is None or repaid <= catchup, "more catch-up after the first frame than in all")
     lead = window = after = presented = timeline = None
     if handed:
         start, stop, _ = clock
@@ -246,9 +250,9 @@ def presentation_window(summary, timing, n, clock, handed, cut_in):
         # stands there says nothing.
         counted = stop - start - first
         position, last = summary.get("current_position"), summary.get("last_presented_frame", "")
-        if (after == 0 and counted > 1 and cut_in is not None and position is not None
+        if (after == 0 and counted > 1 and None not in (cut_in, position, repaid)
                 and cut_in != number(position) >= number(last)):
-            timeline = round(max(0, moved - catchup) * 1_000_000 / counted, 3)
+            timeline = round(max(0, moved - (catchup - repaid)) * 1_000_000 / counted, 3)
     return dict(play_to_first_present_ms=lead / 1000 if handed else None, first_present_to_stop_ms=window / 1000 if handed else None,
                 window_end="play_stop" if handed else None, submitted_after_play_stop=after,
                 presented_fps_after_first_present=presented, timeline_fps_after_first_present=timeline,
@@ -411,9 +415,10 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
     def known(figures, dated):
         return figures if all(dated) else dict.fromkeys(figures)
 
+    reasons = []
     if not all(returned):
-        extra["unknown_swap_times"] = ("the log does not say which swap times were read at the return of the swap" if marks == {None} else
-                                       f"{returned.count(False)} of {count} swaps are dated after their return, by Qt's signal")
+        reasons.append("the log does not say which swap times were read at the return of the swap" if marks == {None} else
+                       f"{returned.count(False)} of {count} swaps are dated after their return, by Qt's signal")
     if clock is not None:
         start, stop, closed = clock
         # The app resets the swap counters just before Play. Three rounded values can disagree by one microsecond.
@@ -426,6 +431,10 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
                 "swap events outside Play or stop after summary gate")
         overhead = gate - stop
         # A last frame can still be painted while the app handles the stop. It is no part of the Play window.
+        # Both times are printed from the same clock with the same rounding, so only equal ones leave the order open.
+        ordered = [*frames_returned, all(now != stop for _, now in frames)]
+        if not ordered[-1]:
+            reasons.append("a new frame is dated in the microsecond of the stop")
         painted = sum(now <= stop for _, now in frames)
         require(painted > 0 and times[0] < stop, "no frame painted before Play stopped")
         play_intervals = intervals[:painted - 1]
@@ -434,7 +443,7 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
         longest = max(play_gaps)
         first = play_gaps.index(longest)
         terminal = first == len(play_intervals)
-        extra.update(known(dict(source_jump_timing=source_jump_timing(sources[:painted], play_intervals, native_mfps)), frames_returned))
+        extra.update(known(dict(source_jump_timing=source_jump_timing(sources[:painted], play_intervals, native_mfps)), ordered))
         # The gate is the last swap's time plus the app's own distance to it, so what that time is does not matter here.
         extra["playback_window"] = dict(play_stop_to_summary_gate_ms=max(0, overhead) / 1000)
         extra["playback_window"].update(known(dict(play_to_first_swap_ms=(times[0] - start) / 1000), returned[:1]))
@@ -449,7 +458,9 @@ def swap_trace(events, totals, serials, sources, compact, clock, native_mfps, fl
                              native_periods=round(longest * native_mfps / 1_000_000_000, 3),
                              occurrences=play_gaps.count(longest)),
             frames_per_second=round(painted * 1_000_000 / (stop - times[0]), 3),
-            painted_after_play_stop=len(frames) - painted), frames_returned))
+            painted_after_play_stop=len(frames) - painted), ordered))
+    if reasons:
+        extra["unknown_swap_times"] = "; ".join(reasons)
     return dict(swaps=count, repaints=count - len(frames),
                 **known(dict(max_swap_gap_ms=maximum / 1000, swap_fps=swap_rate), returned),
                 **known(dict(
@@ -478,8 +489,9 @@ def check_play_settings(start, summary, first_source, expected):
 
 def check_side_records(side, rows, summary):
     """Compare what else the app wrote about this Play with the frame record and the summary, in the fields read here.
-    rows holds (serial, display, scale, image width, image height) of every frame."""
-    indexes, identities = set(), 0
+    rows holds (serial, display, scale, image width, image height) of every frame. Returns the frames of the catch-up that were made
+    after the first count, or None when the log does not say."""
+    indexes, identities, slips, repaid = set(), 0, 0, None
     for tag, fields in side:
         if tag == "frame":
             # A HEAVY arm writes one of these for a frame, counted from 1, out of the same values as its row.
@@ -494,10 +506,16 @@ def check_side_records(side, rows, summary):
             require(identities == 1 and fields.get("native_fps") == summary.get("native_fps")
                     and fields.get("render_size_last") in ("na", "%dx%d" % rows[-1][3:]),
                     "run identity contradicts the summary or the rows")
+        elif tag == "slip_summary":
+            slips += 1
+            require(slips == 1, "two slip summaries")
+            if "startup_catchup_after_first" in fields:
+                repaid = number(fields["startup_catchup_after_first"])
         else:
             # Both recon summaries, CPU and GPU, count a frame as reduced only at a scale above 1.
             require(fields.get("reduced_recon_frames") == "0",
                     "a reduced reconstruction contradicts full-resolution playback")
+    return repaid
 
 
 def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, presenter,
@@ -688,8 +706,8 @@ def audit(raw, *, sha256, nonce, width, height, pipeline, engine_mode, pace, pre
             events, trace, serials, sources, compact, clock, thousandths(summary["native_fps"]), floor)
         tag, trace = next(stream, (None, None))
     require(tag is None, "extra evidence")
-    check_side_records(side, shown, summary)
-    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, cut_in)
+    repaid = check_side_records(side, shown, summary)
+    extra["presentation_window"] = presentation_window(summary, timing_summary, n, clock, handed, cut_in, repaid)
     for label in PIPELINES:
         require(counts[label] == number(gpu.get(label + "_frames", ""), n), "pipeline totals disagree")
     # One name only when every row carries it. A cached, ambiguous or unobserved row among fresh kernels makes it mixed.

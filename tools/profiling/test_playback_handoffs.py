@@ -46,6 +46,8 @@ def dated(text, handed=None, stop=427, closed=427):
         if "handoff_batch" in line:
             head, data = line.rstrip("\r\n").split(" data=")
             line = head + " data=" + ";".join(f"{row},0,{next(times)}" for row in data.split(";")) + "\r\n"
+        if "playback_smoke.handoffs " in line:
+            out.append(line.split("playback_smoke.")[0] + "playback_smoke.slip_summary session=1 startup_catchup_after_first=0\r\n")
         out.append(line.replace("handoffs session=1 ", f"handoffs session=1 start_qpc_ms=86.000 stop_qpc_ms={stop}.000 "
                                                        f"closed_qpc_ms={closed}.000 closed_cut_in=1 cut_in_moved=0 "))
     return "".join(out)
@@ -207,6 +209,9 @@ class PlaybackHandoffTests(unittest.TestCase):
                 self.assertEqual(app["submitted_after_play_stop"], None if open_ else 0 if both else 1)
                 self.assertEqual(app["timeline_fps_after_first_present"], round(1000 / (stop - 99), 3) if both else None)
                 window = result["window_swap_trace"]["playback_window"]
+                if stop == 150:
+                    self.assertIsNone(window["painted_after_play_stop"])    # the same for the second swap
+                    continue
                 painted = [t for t in (100, 150) if t <= stop]
                 gaps = [b - a for a, b in zip(painted, painted[1:])] + [stop - painted[-1]]
                 self.assertEqual(window["painted_after_play_stop"], 2 - len(painted))
@@ -329,6 +334,67 @@ class PlaybackHandoffTests(unittest.TestCase):
                 self.assertIn(got, (None, (end - begin) * rate >= 2 * 10**6))
                 self.assertEqual(got is None, low != high)
         self.assertEqual(seen, {True, False, None})
+
+    def test_a_new_frame_in_the_microsecond_of_the_stop_has_no_side(self):
+        # The input of review finding A1 of 71df9e86: the second swap returns at 160.0004 or 159.9997 ms, both printed as 160.000, and
+        # Play stops at 160.000. The app rounds both times alike, so a swap printed one microsecond off is on a known side.
+        window = ("last_new_frame_to_play_stop_ms", "max_gap_ms", "p95_gap_ms", "gaps_at_least_two_native_periods", "longest_gap",
+                  "frames_per_second", "painted_after_play_stop")
+        for ring in (False, True):
+            for second, late in ((159.999, 0), (160, None), (160.001, 1)):
+                text = painted([(100, 14), (second, 15)], ring, stop=161, gate=216).replace("stop_qpc_ms=161.000", "stop_qpc_ms=160.000")
+                with self.subTest(ring=ring, second=second):
+                    trace = inspect(text, require_swap_trace=True, require_stop_clock=True)["window_swap_trace"]
+                    play = trace["playback_window"]
+                    self.assertEqual(play["painted_after_play_stop"], late)
+                    self.assertEqual((play["play_to_first_swap_ms"], play["play_stop_to_summary_gate_ms"]), (14, 56))
+                    self.assertEqual(trace["max_between_frames_ms"], round(second - 100, 3))
+                    if late is None:
+                        self.assertEqual([play[name] for name in window], [None] * len(window))
+                        self.assertIsNone(trace["source_jump_timing"])
+                        self.assertEqual(trace["unknown_swap_times"], "a new frame is dated in the microsecond of the stop")
+                    else:
+                        self.assertEqual(play["longest_gap"]["end"], "play_stop" if late else "new_frame")
+                        self.assertNotIn("unknown_swap_times", trace)
+
+    def test_a_rate_too_small_to_print_is_no_contradiction(self):
+        # The input of review finding A2 of 71df9e86: two frames in 3000 s are 0.00033 fps, which the app prints as 0.000.
+        text = dated(retime(log(2), 3_000_000), [97_000, 138_000], 3_000_086, 3_000_086)
+        self.assertIn("presented_fps_after_first_present=0.000", text)
+        app = inspect(text, require_stop_clock=True)["presentation_window"]
+        self.assertEqual((app["submitted_after_play_stop"], app["presented_fps_after_first_present"]), (0, 0))
+        # 0.000 stands for less than half a thousandth. One frame in 2000 s is 0.0005 fps, which rounds either way.
+        from tools.profiling.playback_handoffs import checked_fps
+        self.assertEqual(checked_fps("0.000", 1, 2_000_000_001, 1), 0)
+        for span in (1_999_999_000, 1_000_000_000, 41_000):
+            with self.subTest(span=span), self.assertRaisesRegex(ValueError, "inconsistent reported rate"):
+                checked_fps("0.000", 1, span, 1)
+
+    def test_travel_that_repays_the_first_wait_later_is_travel(self):
+        # The input of review finding A3 of 71df9e86. Source 0, then 10. The slider stood on 1 at the first count and on 11 at the stop:
+        # ten frames in 19.833 s. The app adds the three frames repaid after the first count to its catch-up of one.
+        text = (dated(log(2), [253_000, 19_086_000], 20_086, 20_086)
+                .replace("elapsed_ms=54.000", "elapsed_ms=20000.000").replace("paced_elapsed_ms=41.000", "paced_elapsed_ms=19833.000")
+                .replace("first_present_ms=13.000", "first_present_ms=167.000").replace("catchup_frames=1", "catchup_frames=4")
+                .replace(" presented_fps=37.037", " presented_fps=0.100").replace(" timeline_fps=37.037", " timeline_fps=0.550")
+                .replace("timeline_fps_after_first_present=24.390", "timeline_fps_after_first_present=0.353")
+                .replace("presented_fps_after_first_present=24.390", "presented_fps_after_first_present=0.050")
+                .replace("timeline_delta=2 ", "timeline_delta=11 ").replace("timeline_delta_abs=2 ", "timeline_delta_abs=11 ")
+                .replace("skipped_or_unpresented_frames=0", "skipped_or_unpresented_frames=9")
+                .replace("last_presented_frame=1 current_position=1", "last_presented_frame=10 current_position=11")
+                .replace("15,1,1,1,1808", "15,10,10,10,1808"))
+        said = "startup_catchup_after_first=0"
+        self.assertEqual(text.count(said), 1)
+        for repaid, travel in ((3, round(10_000 / 19_833, 3)), (0, round(7_000 / 19_833, 3)), (4, round(11_000 / 19_833, 3)), (None, None)):
+            with self.subTest(repaid=repaid):
+                sample = text.replace(said, "other=0" if repaid is None else f"startup_catchup_after_first={repaid}")
+                app = inspect(sample, require_stop_clock=True)["presentation_window"]
+                self.assertEqual((app["timeline_fps_after_first_present"], app["first_present_catchup_frames"]), (travel, 4))
+        line = next(part for part in text.splitlines(keepends=True) if said in part)
+        self.assertIsNone(inspect(text.replace(line, ""), require_stop_clock=True)["presentation_window"]["timeline_fps_after_first_present"])
+        for bad in (text.replace(said, "startup_catchup_after_first=5"), text.replace(line, line * 2), text.replace(said, "startup_catchup_after_first=-1")):
+            with self.assertRaises(ValueError):
+                inspect(bad, require_stop_clock=True)
 
     def test_a_hand_over_in_the_microsecond_of_the_stop_has_no_side(self):
         # The input of review finding A2 of 647245b4: the second hand-over reads 150.001 ms and the stop 150.000 ms.

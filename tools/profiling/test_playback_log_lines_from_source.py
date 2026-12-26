@@ -47,6 +47,14 @@ def smoke(tag, **values):
     return PREFIX + fill(found.pop(), {"session": 1, **values})
 
 
+def smoke_joined(tag, **values):
+    """A line the app puts together from one format string per field."""
+    start = MAIN.index(f'QStringLiteral("playback_smoke.{tag} session=%1")')
+    body = MAIN[start:MAIN.index("fields.join( QLatin1Char(' ') )", start)]
+    parts = [joined(m[1]) for m in re.finditer(r"<< " + LITERAL, "<< " + body)]
+    return PREFIX + fill(" ".join(part for part in parts if re.match(r"(?:playback_smoke\.)?\w+[ =]", part)), {"session": 1, **values})
+
+
 def events(name):
     """Every format string logged for one interaction event, in source order."""
     return [joined(m[1]) for m in re.finditer(rf'QStringLiteral\("{re.escape(name)}"\),\s*{LITERAL}', MAIN)]
@@ -78,7 +86,8 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
         out.append(smoke("pace_unpaced", active=1, drop_frame=0, run_nonce=NONCE))
     out += [smoke("pace_summary", first_present_ms="13.000", paced_elapsed_ms=f"{span}.000", pace_fps="23.976",
                   timeline_fps_after_first_present=fps, presented_fps_after_first_present=fps, first_present_catchup_frames=1),
-            smoke("gpu_summary", **{p + "_frames": n for p, n in tag.items()})]
+            smoke("gpu_summary", **{p + "_frames": n for p, n in tag.items()}),
+            smoke_joined("slip_summary", startup_catchup_after_first=0)]
     columns = re.search(r'columns\(\)\s*\{\s*return "([^"]+)"', source("PlaybackFrameHandoff.h"))[1]
     out.append(smoke("handoffs", seen=rows, rows=rows, cols=columns, start_qpc_ms="87.000", stop_qpc_ms=f"{100 + span}.000", closed_qpc_ms=f"{100 + span}.000", closed_cut_in=1))
     texture = pipeline == handoffs.PIPELINES[4]
@@ -92,11 +101,12 @@ def run(rows=9, pipeline="cpu", observations=None, unpaced=True, handed=None):
         out += [smoke("present_trace", row=f"{i},{i},{i},{13 + 41 * i}.000" + ",0" * (header.count(",") - 3)) for i in range(rows)]
     if texture:
         out.append(smoke("swap_ring", seen=rows, rows=rows))
-        swaps = [f"{i + 1},{100 + 41 * i}.000,{14 + i},1,1" for i in range(rows)]
+        # The swap returns half a millisecond before the presenter does, so the last one is not in the microsecond of the stop.
+        swaps = [f"{i + 1},{99 + 41 * i}.500,{14 + i},1,1" for i in range(rows)]
         out += [smoke("swap_batch", first=i, data=";".join(swaps[i:i + 8])) for i in range(0, rows, 8)]
         out.append(smoke("gpu_window_swaps", window_active=1, telemetry_enabled=1, swaps=rows, frames_presented=rows,
                          new_frame_swaps=rows, max_gap_ms="41.000", max_gap_before_serial=1, max_gap_after_serial=2,
-                         head_gap_ms="13.500", tail_gap_ms="5.000", swap_fps=fps, new_frame_swap_fps=f"{rows * 1000 / (span + 5):.3f}",
+                         head_gap_ms="13.000", tail_gap_ms="5.500", swap_fps=fps, new_frame_swap_fps=f"{rows * 1000 / (span + 5.5):.3f}",
                          new_frame_max_gap_ms="41.000", new_frame_p95_gap_ms="41.000", first_swap_utc="2026-12-25T01:02:03.004Z"))
     return out
 
@@ -134,10 +144,16 @@ class HandoffLinesOfTheCurrentSource(unittest.TestCase):
         mixed = [part for line in lines for part in (line, *others)]
         self.assertEqual(audit(mixed, **self.CPU), audit(lines, **self.CPU))
 
+    def test_the_app_says_how_much_of_the_catch_up_came_after_the_first_frame(self):
+        # Review finding A3 of 71df9e86. The app adds this part to first_present_catchup_frames and prints it in slip_summary.
+        self.assertRegex(run()[6], r"playback_smoke\.slip_summary session=1 .* startup_catchup_after_first=0 ")
+        self.assertEqual(MAIN.count("m_playbackSmokeFirstPresentTimelineDeltaAbs += slipSummary.startupCatchupAfterFirstFrames;"), 1)
+        self.assertIn('<< QStringLiteral("startup_catchup_after_first=%1").arg( slip.startupCatchupAfterFirstFrames )', MAIN)
+
     def test_a_capped_record_is_refused(self):
         lines = run()
-        self.assertIn("seen=9 rows=9", lines[6])
-        lines[6] = lines[6].replace("seen=9 rows=9", "seen=5000 rows=4096")
+        self.assertIn("seen=9 rows=9", lines[7])
+        lines[7] = lines[7].replace("seen=9 rows=9", "seen=5000 rows=4096")
         with self.assertRaisesRegex(ValueError, "missing or capped rows"):
             audit(lines, **self.CPU)
 
