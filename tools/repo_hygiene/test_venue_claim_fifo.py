@@ -2353,8 +2353,8 @@ $b1 = Request-VenueClaim -Venue bachelor -RunDir 'run-B' -ClaimDir $d -Ticket $B
             self.fail(f"{exc}\n{self.batch_log(p)}")
         self.assertEqual(tickets(), [], f"a ticket exists at BATCH_WAIT although the worker is slow: the slow-worker seam did not bite\n{self.batch_log(p)}")
         self.wait_for_cooldown_ticket(p)
-        there, log = [f.name for f in tickets()], self.batch_log(p)
-        self.assertEqual(there, re.findall(r"TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown", log), f"TICKET_TAKEN is logged but the ticket file it names is not there\n{log}")
+        self.assert_the_taken_ticket_is_there(p)
+        log = self.batch_log(p)
         self.assertLess(log.index("BATCH_WAIT batch=2"), log.index("TICKET_TAKEN batch=2"))
         p.wait(timeout=180)
 
@@ -2389,15 +2389,20 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         spec_b.write_text(json.dumps({"schema": "mlv-app/dual-venue-leg/v1", "card": "TEST-CARD", "legId": "fx-b", "backends": ["cpu", "cuda"], "scaleFactor": 1}), encoding="utf-8")
         p = self.start_batch("W", claim_poll=1, specs=f"{self.spec},{spec_b}", extra=("-TicketBeatSec", "1"), cooldown="14", FAKE_LEASE_REMAIN="70,2700", FAKE_LEG_REMAIN="50,2600")
         self.wait_for_cooldown_ticket(p)
-        def ticket() -> dict:   # the batch replaces the file every second for its heartbeat
-            return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p))
-        t1 = ticket()
+        t1 = self.taken_ticket(p)
         self.assertEqual(t1["phase"], "cooldown")
         self.assertLessEqual(t1["staleAfterSec"], 900, "the ticket's lifetime must not grow with the wait")
         time.sleep(4.0)
-        t2 = ticket()
+        t2 = self.taken_ticket(p)
         self.assert_the_wait_beat(t1, t2)
         p.wait(timeout=180)
+
+    def assert_the_taken_ticket_is_there(self, p: subprocess.Popen) -> None:
+        there, log = [f.name for f in self.ticket_dir.glob("*.ticket.json")], self.batch_log(p)
+        self.assertEqual(there, re.findall(r"TICKET_TAKEN batch=2 ticket=(\S+) phase=cooldown", log), f"TICKET_TAKEN is logged but the ticket file it names is not there\n{log}")
+
+    def taken_ticket(self, p: subprocess.Popen) -> dict:   # the batch replaces the file every second for its heartbeat
+        return read_one_ticket(self.ticket_dir, context=lambda: self.batch_log(p))
 
     def assert_the_wait_beat(self, t1: dict, t2: dict) -> None:
         self.assertEqual((t2["phase"], t2["nonce"]), ("cooldown", t1["nonce"]), "the second read is not the same ticket still in its cooldown: its heartbeatUtc says nothing about the wait's heartbeat")
@@ -2452,6 +2457,27 @@ $left = @(Get-ChildItem -LiteralPath (Split-Path -Parent $A.path) -Force | Where
         for name, t2 in (("no beat", t1), ("the flip to waiting", {**t1, "phase": "waiting", "heartbeatUtc": "2026-12-26T20:00:14Z"}), ("a new ticket", {**t1, "nonce": "b", "heartbeatUtc": "2026-12-26T20:00:05Z"})):
             with self.subTest(name), self.assertRaises(AssertionError):
                 self.assert_the_wait_beat(t1, t2)
+
+    def test_only_the_ticket_the_log_names_as_taken_for_the_cooldown_is_accepted(self) -> None:
+        # adversary A1, A2 on a575035a: no ticket at all passed when the log named none for the cooldown (it was taken later, phase=waiting), and a ticket taken anew after a loss passed for the first one
+        from types import SimpleNamespace
+        p, first, other = SimpleNamespace(run_dir=self.case), "0000000000000000101-p1-1", "0000000000000000102-p1-1"
+        cooldown = f"T TICKET_TAKEN batch=2 ticket={first}.ticket.json phase=cooldown (before the wait)\n"
+        waiting = f"T TICKET_UNAVAILABLE batch=2 timeout\nT TICKET_TAKEN batch=2 ticket={first}.ticket.json phase=waiting position=1/1\n"
+        for name, log, there, good in (("the named one", cooldown, first, True), ("another one", cooldown, other, False), ("none", cooldown, None, False), ("none, none named", waiting, None, False),
+                                       ("taken after the wait", waiting, first, False)):
+            for f in self.ticket_dir.glob("*"):
+                f.unlink()
+            if there:
+                self.a_ticket_file(name=there)
+            (self.case / "batch.log").write_text(log, encoding="utf-8")
+            for check in (self.assert_the_taken_ticket_is_there, self.taken_ticket):
+                with self.subTest(name, check=check.__name__):
+                    if good:
+                        check(p)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            check(p)
 
     def test_every_other_ticket_fault_is_raised_at_once(self) -> None:
         def no_sleep(sec: float) -> None:
