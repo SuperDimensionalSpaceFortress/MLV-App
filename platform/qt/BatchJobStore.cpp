@@ -1,6 +1,7 @@
 #include "BatchJobStore.h"
 
 #include "AtomicFileReplace.h"
+#include "GpuExportProof.h"
 #include "../../src/batch/BatchJob.h"
 
 #include <QDateTime>
@@ -372,6 +373,12 @@ void refreshTotals( QueuedJob *job )
 
 } // namespace
 
+qint64 BatchJobStore::telemetryCount( const QJsonValue &value )
+{
+    qint64 n = -1;
+    return gpu_export_proof::exactJsonInteger( value, &n ) && n >= 0 ? n : -1;
+}
+
 bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
 {
     const QString kind = event.value( QStringLiteral("event") ).toString();
@@ -386,6 +393,21 @@ bool BatchJobStore::applyEvent( QueuedJob *job, const QJsonObject &event )
             return true;
         }
         return false;
+    }
+    /* IN-APP-BATCH-GPU-EXPORT-GATE-1 (adversary 14b07074 A6): a GPU job whose child reconstructed none of a clip's frames on
+     * the GPU (the DLL did not load, or the clip is outside the GPU's scope) ran on the CPU; the row says so and why. An
+     * earlier reason (the launch's own fallback, a GPU_FALLBACK line) is kept. */
+    if( kind == QLatin1String("gpu") )
+    {
+        /* adversary ad126a4c A12: only integral telemetry counts (a fractional or non-numeric gpuFrames is not zero). */
+        const qint64 gpuFrames = telemetryCount( event.value( QStringLiteral("gpuFrames") ) );
+        const qint64 frames = telemetryCount( event.value( QStringLiteral("frames") ) );
+        /* ad126a4c A7: the first clip without GPU frames is named; BatchManager says "partly" when another clip ran on it. */
+        if( !job->gpuExport || gpuFrames != 0 || frames <= 0 || !job->gpuFallbackReason.isEmpty() ) return false;
+        job->gpuFallbackReason = QStringLiteral("the CUDA backend reconstructed none of the %1 frame(s) of clip %2")
+                                     .arg( frames ).arg( event.value( QStringLiteral("clip") ).toString() );
+        job->message = QStringLiteral("GPU export unavailable (%1); running on the CPU").arg( job->gpuFallbackReason );
+        return true;
     }
     /* sol r4b A7: a job can export one clip twice (two output names), and both exports report the clip's
      * name. The child exports its clips one after another and opens each with a FILE event, so progress is

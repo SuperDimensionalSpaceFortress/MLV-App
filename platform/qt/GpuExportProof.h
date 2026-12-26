@@ -1,32 +1,39 @@
 #ifndef GPUEXPORTPROOF_H
 #define GPUEXPORTPROOF_H
 
-/* IN-APP-BATCH-GPU-EXPORT-GATE-1: the proof that unlocks GPU CDNG export in the batch queue.
+/* IN-APP-BATCH-GPU-EXPORT-GATE-1: GPU CDNG export in the batch queue, and the GPU/CPU compare tool.
  *
  * The queue's "Use GPU" option runs a CDNG job with MLVAPP_GPU_EXPORT=1 and MLVAPP_GPU_EXPORT_TRUSTED=1:
- * the Dual ISO reconstruction comes from the CUDA backend and the CPU oracle is skipped. That is only
- * allowed on a machine where it has been shown to produce the same files as the CPU, byte for byte.
+ * the Dual ISO reconstruction comes from the CUDA backend and the CPU oracle is skipped.
  *
- * A proof is one verification run: the same job exported twice, once with the GPU switches removed
- * from the child's environment (the reference) and once with them set, then every output file compared
+ * Owner ruling 2026-11-29: every CUDA flow is taken to write the same bytes. ONE dev proof, recorded in the
+ * repo (gpu_export_dev_proof, docs/receipts/gpu-export-dev-proof.json), ungates the option on every machine
+ * whose CUDA backend is usable (GpuExportIdentity::backendUsable). There is no per-machine proof, and no
+ * app, DLL or driver change re-locks it. A gpu-export-proof.json or .revoked file an older build left in the
+ * batch directory is never read.
+ *
+ * GpuExportProof is now the record of one opt-in "Compare GPU and CPU export" run: the same job exported
+ * twice, once with the GPU switches removed from the child's environment (the reference) and once with them
+ * set, then every output file compared
  * byte for byte (anchored to opened root handles/fds on Windows and POSIX, refusing any symlink, NTFS
  * junction or reparse point at any ancestor or leaf). It passes only when both runs succeeded, every file
  * matches, nothing is missing or extra on either side, expected clips match all three receipts (CPU done,
  * GPU done, GPU telemetry) 1-to-1 with CPU frames == GPU done frames == GPU telemetry frames, actual
  * CinemaDNG (.dng) files reconcile exactly with per-clip and total exported frames, and the GPU really
- * produced frames.
+ * produced frames. A run that passes says the two exports are identical; one with differing, missing or
+ * extra files is a DELTA, reported with defectReport() so the user can raise a defect. It never locks.
+ * Anything else (a failed child, no GPU frames, the backend changing mid-run) is inconclusive.
  *
- * A proof is bound to what produced it: the MLVApp executable, the CUDA backend DLL (both by 64-char
- * lowercase SHA-256 hex), the selected single GPU UUID, GPU model, driver version, CUDA_VISIBLE_DEVICES,
- * and CUDA_DEVICE_ORDER. Single-GPU systems, explicit GPU-/MIG- UUIDs in CUDA_VISIBLE_DEVICES, and
- * multi-GPU systems with CUDA_DEVICE_ORDER=PCI_BUS_ID resolve to one unambiguous GPU UUID that
- * BatchWorkerPool pins via CUDA_VISIBLE_DEVICES=<gpuUuid>; multi-GPU systems with ambiguous FASTEST_FIRST
- * numeric ordering fail closed until CUDA_VISIBLE_DEVICES=<GPU-UUID> or CUDA_DEVICE_ORDER=PCI_BUS_ID is set.
+ * The identity records what produced a compare (for the report) and what a GPU job is pinned to: the CUDA
+ * backend DLL path and SHA-256 and one GPU UUID. Single-GPU systems, explicit GPU-/MIG- UUIDs in
+ * CUDA_VISIBLE_DEVICES, and multi-GPU systems with CUDA_DEVICE_ORDER=PCI_BUS_ID resolve to one unambiguous
+ * GPU UUID that BatchWorkerPool pins via CUDA_VISIBLE_DEVICES=<gpuUuid>; multi-GPU systems with ambiguous
+ * FASTEST_FIRST numeric ordering are not usable until CUDA_VISIBLE_DEVICES=<GPU-UUID> or
+ * CUDA_DEVICE_ORDER=PCI_BUS_ID is set.
  *
- * Trust boundary: gpu-export-proof.json is an accidental-mismatch / staleness gate stored in the
- * user-owned batch directory (the same trust boundary as QSettings and MLVAPP_GPU_EXPORT_TRUSTED), while
- * enforcing strict structural, SHA-256 format, diagnostic-list consistency, overflow-checked arithmetic,
- * and frame/DNG count invariants so malformed or incomplete records are always rejected.
+ * Compare reports (<batch dir>/gpu-compare-reports/<stamp>.json) keep the strict structural, SHA-256
+ * format, diagnostic-list consistency, overflow-checked arithmetic and frame/DNG count invariants, so a
+ * malformed or incomplete record is rejected when read back.
  *
  * QtCore only (no widgets), so the console suite tests the rules without a window or a GPU. */
 
@@ -58,9 +65,14 @@ struct GpuExportIdentity
     QString driverVersion;
     QString cudaVisibleDevices; /* empty when CUDA_VISIBLE_DEVICES is unset; trimmed value when set */
     QString cudaDeviceOrder;    /* empty when CUDA_DEVICE_ORDER is unset; trimmed value when set */
+    QString gpuError;           /* why the GPU fields are empty, from the probe (never saved, never compared) */
 
     /* Every field is valid (64-char lowercase hex SHA-256 for app & DLL, valid single GPU UUID, non-empty name & driver). */
     bool complete() const;
+    /* The GPU export gate's machine half: the CUDA backend DLL exists and hashed (on Windows it must be a PE image:
+     * "MZ" and "PE\0\0" at e_lfanew, adversary 14b07074 A6), one GPU UUID is pinnable, and nvidia-smi gave its name
+     * and driver. appSha256 is not required. *why says what is missing. */
+    bool backendUsable( QString *why = nullptr ) const;
     /* Returns gpuUuid if it names a single unambiguous GPU suitable for CUDA_VISIBLE_DEVICES pinning, else empty. */
     QString singlePinnedGpuUuid() const;
     bool operator==( const GpuExportIdentity &other ) const;
@@ -99,15 +111,24 @@ struct GpuExportProof
     qint64 missingInGpuCount = 0;
     qint64 extraInGpuCount = 0;
     QString comparisonError;    /* non-empty when receipts failed, compareTrees refused a link, cancelled, or failed */
+    /* adversary 14b07074 A3: a delta kept through a late cancel. The counts cover only the files compared before the
+     * cancel ("at least N differ"); partialReason says so. Written as "partial"/"partialReason" in the json. */
+    bool partial = false;
+    QString partialReason;
     QList<GpuExportProofClip> clips;
 
     qint64 framesTotal() const;
     qint64 gpuFramesTotal() const;
     qint64 missingTotal() const;
-    /* The run itself proved bit-exact GPU output (independent of the machine it is checked on). */
+    /* The run itself showed bit-exact GPU output (independent of the machine it is checked on). */
     bool passed( QString *why = nullptr ) const;
-    /* passed() and produced by exactly this identity. */
-    bool validFor( const GpuExportIdentity &current, QString *why = nullptr ) const;
+    /* True when the trees were compared and differ (differing, missing or extra files): a defect, not a lock. */
+    bool hasDelta() const { return mismatchedCount > 0 || missingInGpuCount > 0 || extraInGpuCount > 0; }
+    /* Plain text for a defect: the job, each clip's differing files and frame numbers, missing and extra
+     * files, counts, GPU name and UUID, driver, app version and SHA-256, CUDA DLL path and SHA-256, createdUtc. */
+    QString defectReport() const;
+    /* One line for a status bar: "clip X, frames 2, 7; clip Y" (differing files, from the listed paths). */
+    QString deltaSummary() const;
 
     QJsonObject toJson() const;
     static bool fromJson( const QJsonObject &o, GpuExportProof *out, QString *error );
@@ -129,6 +150,10 @@ struct GpuExportProof
 namespace gpu_export_proof {
 
 bool isValidSha256Hex( const QString &hex );
+/* A JSON number that is a whole value strictly inside (-2^53, 2^53), where each double is exactly one integer: true and
+ * *out set; false for anything else (fraction, NaN, infinity, +-2^53 and beyond, non-number). adversary 14b07074 A9 and
+ * ad126a4c A12: every count read from a report or child telemetry goes through this one check. */
+bool exactJsonInteger( const QJsonValue &value, qint64 *out );
 /* True if path itself is a symlink, NTFS junction/reparse point, or cannot be stat'd safely (missing path = false). */
 bool isLinkOrReparsePoint( const QString &path );
 /* True if path OR ANY ancestor directory component from filesystem root down to path is a symlink,
@@ -151,12 +176,6 @@ bool selectGpuIdentityFromDevices( const QList<GpuSmiDevice> &devices,
                                    QString *errorOut = nullptr );
 /* Verify raw POSIX directory entry bytes round-trip losslessly through QFile::decodeName/encodeName. */
 bool roundTripFilenameBytes( const QByteArray &rawName, QString *decodedOut = nullptr );
-/* Sibling revocation marker (<proofPath>.revoked) written when a failed verification cannot overwrite
- * or delete a locked gpu-export-proof.json, persisting lockout across restarts until a passing proof saves. */
-QString revocationMarkerPath( const QString &proofPath );
-bool isRevoked( const QString &proofPath );
-bool writeRevocationMarker( const QString &proofPath, const QString &reason, QString *error = nullptr );
-bool clearRevocationMarker( const QString &proofPath, QString *error = nullptr );
 
 /* The backend DLL a child export loads: MLVAPP_GPU_EXPORT_DLL, then MLVAPP_GPU_RECON_DLL, else
  * igpu_recon_cuda.dll next to the executable (the loader's own order, llrawproc.c).
@@ -170,6 +189,48 @@ QString trustedNvidiaSmiPath();
 bool queryNvidiaSmiIdentity( GpuExportIdentity *idOut, QString *errorOut = nullptr );
 /* The identity of this machine and build (respecting CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER). */
 GpuExportIdentity currentIdentity( const QString &appPath );
+
+} // namespace gpu_export_proof
+
+/* The developers' one GPU export proof (owner ruling 2026-11-29): the dev GPU tests, run on a CUDA machine, showed
+ * GPU and CPU CDNG export byte-identical, and the receipt is committed in the repo. recorded() is a compile-time
+ * constant flipped in the same commit that records a passing receipt; the console test
+ * DevProofReceiptIsRecordedAndPassing pins the two together. */
+namespace gpu_export_dev_proof {
+
+bool recorded();
+const char *receiptPath();
+
+/* adversary 14b07074 A4: what a build binds its receipt to. The commit that records a passing receipt compiles in the
+ * receipt's source commit and evidence packet SHA-256 (next to kRecorded); requiredTests are the GPU byte-exact dev
+ * tests the receipt must list. An empty commit or packet hash binds nothing, and no receipt is valid against it. */
+struct ReceiptBinding
+{
+    QString sourceCommit;
+    QString evidencePacketSha256;
+    QStringList requiredTests;
+};
+/* The GPU byte-exact dev tests (Suite.Name) a receipt must list, each passed >= 1, skipped == 0 and failed == 0. */
+QStringList requiredDevTests();
+/* This build's binding (empty while the receipt is pending). */
+ReceiptBinding compiledBinding();
+/* adversary 6e788946 A5 + 14b07074 A4: true only for a measured, passing receipt: schema, status "passed", non-blank
+ * host, GPU name and driver, sourceCommit and evidencePacketSha256 equal to the binding's, non-zero app/DLL SHA-256s, a
+ * createdUtc with a time zone (Z or +hh:mm), every test entry with integral passed, skipped AND failed counters and no
+ * failure, each required test present with passed > 0 and skipped == 0, integral counts with
+ * 0 < gpuReplacedFrames <= dngPairsMatched <= filesCompared and mismatched == 0. */
+bool validateReceiptAgainst( const QJsonObject &receipt, const ReceiptBinding &binding, QString *why = nullptr );
+/* validateReceiptAgainst( receipt, compiledBinding() ). */
+bool validateReceipt( const QJsonObject &receipt, QString *why = nullptr );
+
+} // namespace gpu_export_dev_proof
+
+namespace gpu_export_proof {
+
+/* adversary 6e788946 A6: the backend name a GPU export child asks the DLL for (MLVAPP_GPU_EXPORT_BACKEND, else
+ * MLVAPP_GPU_RECON_BACKEND, else "cuda", the loader's order in llrawproc.c). The CUDA DLL accepts exactly "cuda";
+ * anything else makes GPU export unavailable, with *why naming the variable. */
+bool exportBackendSelectorUsable( QString *why = nullptr );
 
 } // namespace gpu_export_proof
 
